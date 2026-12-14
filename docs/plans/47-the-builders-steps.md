@@ -21,6 +21,8 @@ By the maintainer, on 2026-12-13 and 14:
   first run with.
 - **Only a migration quantizes.** An engine opens what its files hold, and never converts weights to another quantization as it
   reads them.
+- **A transport is a value given to the builder,** from the transport's own crate. A rank alone says nothing of ranks or links,
+  and no step is named for a kind of transport.
 
 ## What is so today
 
@@ -44,6 +46,7 @@ not `build()`.
 | A preset | A constant of the family's type: `Glm5` carries GLM-5.3-Flash's tuning for two hosts. It is what a caller who gives no settings gets. GLM-5's and routed Qwen4's don't build without a host's `store.gib` | | |
 | A backend's settings | `HostSettings`, three fields, all Metal's; and `store.keep_freed_mib`, which Metal's and CUDA's preparation read | `Prepare` | |
 | Ranks | Two, written in: owners 0 or 1, one connector, the serving rank is rank 1. `Placement` and the pass take more | | |
+| The link | What a closure makes of the backend and `LinkSettings`. Over RDMA it reads who connects to whom from JACCL's environment variables | `Requesting<B>` and `ServingLink<B>`, the builder's own over `rheon-transport`'s `Requests` and `Serves` | `inproc`'s two ends; the link over RDMA, whose implementations are in `rheon` (`builder/metal.rs`), behind `transport-apple-rdma`, for Metal's backend by name |
 
 So the engine's crates compose, and the builder exposes one composition of them. The store's type is in the family's contract too:
 `ExpertParts`, `LoadRouted::load` and each family's implementation name `Store<B, X>`, though the models are generic over their
@@ -62,13 +65,13 @@ Engine::for_model::<Glm53Flash>()
             .cached_in(OnDemand::keeping(Faded))     // what holds them, with its reader and what it keeps
             .guessed_by(Lookahead)                   // or .without_guesses()
     })
-    .routing(connect, |ranks| ranks.placed_by(HelperShare))
+    .routing_over(AppleRdma::direct(cable), |ranks| ranks.placed_by(HelperShare))
     .with_text()
     .with_settings(settings)                         // the numbers
     .build()
 ```
 
-A model without experts has no such step, and a serving rank ends otherwise:
+A rank alone leaves `routing_over` out, a model without experts has no `with_experts`, and a serving rank ends otherwise:
 
 ```rust
 Engine::for_model::<Llama3>()
@@ -80,7 +83,7 @@ Engine::for_model::<Llama3>()
 Engine::for_model::<Glm53Flash>()
     .with_tensors(Tensors::open(&folder)?.stored_as::<Affine>())
     .using_backend(backend)
-    .serving(listen)
+    .serving_over(AppleRdma::direct(cable))
     .with_settings(settings)
     .serve_experts()
 ```
@@ -95,8 +98,8 @@ after them, as `routing` and `serving` do today; this plan doesn't promise any o
 | `with_tensors` | The model's tensors, opened by the caller; the folders its experts are read from; and the type of the form they are stored in | Below |
 | `using_backend` | A backend, with that backend's own settings | `Prepare` |
 | `with_experts` | A closure over what can be chosen about experts on any rank: what makes the store, and what makes a guesser | Below |
-| `routing` | A link's connector, and a closure over what only the routing rank chooses: what assigns experts | Below |
-| `serving` | A link's connector | As today |
+| `routing_over` | What makes a link to the other rank, and a closure over what only the routing rank chooses: what assigns experts | Below |
+| `serving_over` | What makes a link to the rank that routes | Below |
 | `with_text`, `with_tokenizer` | | As today |
 
 **Why closures.** `with_experts` is one method bounded by `M` having experts, so a model without them lacks one step, with one
@@ -106,8 +109,8 @@ back, and it holds no reference to the builder. Nothing in it can fail: each cho
 run a choice is known once both are, so those bounds are `build()`'s and `serve_experts()`'s, with a message of their own, and
 leave `routing` and `serving`, which ask for `LoadRouted<B>` today.
 
-**Why the placement is `routing`'s.** Alone, a rank runs every expert; a serving rank hears its placement. A step for experts
-would let both choose one that is then ignored.
+**Why the placement is `routing_over`'s.** Alone, a rank runs every expert; a serving rank hears its placement. A step for
+experts would let both choose one that is then ignored.
 
 **A step takes what makes a part, not the part,** and `build()` makes the parts in the order each path has today:
 
@@ -212,13 +215,41 @@ one has. Two things to look at:
   model times every form. It also turns on the formats' features: a family that reads any form names none, where GLM-5's and
   Qwen4's crates turn on `quant-mlx` themselves today, as [plan 46](46-families-depend-up.md) left it.
 
+### What makes a link
+
+A transport's crate gives a value, and the builder makes the link from it once the backend is prepared, as today's closure does:
+a link that lands replies needs the backend's memory. There is a trait for each end, what asks and what serves, generic over the
+backend, each naming its link (`Requesting<B>`, `ServingLink<B>`) and its settings. `AppleRdma` is both; `inproc`'s two ends are
+one each, and make themselves. A backend that a transport can't land on is refused by the bound, when compiled.
+
+- **A transport makes one link, and the step says how many there are.** All that rheon does between ranks is ask each serving
+  rank from the one that routes, so its layouts are numbers of links: one today, and one for each serving rank when the builder
+  takes more than two. A transport needs nothing new for that: over RDMA each link has its own addresses, protection domain and
+  pinned memory. The pass has a limit of its own, to be lifted then: of a layer's replies, one peer's lands and the others' are
+  copied. JACCL's ring and mesh are for collectives, in which every rank takes part; rheon has none, so no step offers them.
+- **Who connects to whom is in the value.** `AppleRdma::direct` takes the device that reaches the other host and the routing
+  end's `host:port`, and the step says which end this is. That is all a pair needs: the routing end is JACCL's rank 0 and the
+  other its rank 1, in that link alone, and each names its own device both ways, as it opens only its own. The small channel
+  takes the next port, as today, so each link has two of its own. `AppleRdma::from_env` reads JACCL's environment variables, as
+  the program goes on doing.
+- **No step is named for RDMA.** What the engine asks of a link is whether replies can land where the device reads them, which
+  `Lands` says, whatever carries them. A step for each kind of transport would repeat the roles and the placement, and two
+  crates that each added a method of one name to the builder would clash where both are imported.
+- **A transport depends on `rheon`, as a family does.** `AppleRdma` and the link's implementations move from `rheon` into
+  `rheon-transport-jaccl`, over any backend that pins memory and combines replies where they landed, and `transport-apple-rdma`
+  goes; the program then turns on `backend-metal` itself, which that feature did for it. `inproc`'s stay in `rheon`, which
+  depends on `rheon-transport`. The backends' tests use GLM-5, whose tests use the link, so a cycle is left through
+  dev-dependencies alone, which Cargo allows. The move waits for the work on the transport over RDMA, which
+  [plan 45](45-reduce.md#not-in-this-plan) leaves alone until it lands; until then `AppleRdma` is where the link's
+  implementations are.
+
 ### What assigns experts
 
-A trait whose first implementor is today's share, chosen in `routing`'s closure. It is given the catalog, the ranks there are,
-and what this rank has; it knows nothing of another rank's disks, which that rank checks in the hello. It gives an owner for
-every expert of the catalog: a placement that leaves some out would skip their checks and their loading without a word. Today's
-closure can't name a rank that isn't there, or give this rank an expert its disks lack; a strategy can, so the builder refuses
-both when the engine is built.
+A trait whose first implementor is today's share, chosen in `routing_over`'s closure. It is given the catalog, the ranks there
+are, and what this rank has; it knows nothing of another rank's disks, which that rank checks in the hello. It gives an owner
+for every expert of the catalog: a placement that leaves some out would skip their checks and their loading without a word.
+Today's closure can't name a rank that isn't there, or give this rank an expert its disks lack; a strategy can, so the builder
+refuses both when the engine is built.
 
 ### What makes a guesser
 
@@ -270,6 +301,8 @@ family's root.
 | GLM-5's `profile` and `drafts`; Qwen4's `guessing` | Loading, arithmetic, agreement, migration | The family's options |
 | Qwen4's `bits` and `group_size` | The format, agreement, migration | What makes the stored form, for files that don't say |
 | `tables.on_disk` | Opening tables, and the model's plan | The family's options |
+| `link.*` | Making a link: frames of JACCL's slots | The transport's settings. The program reads settings before it knows a rank's role, so its schema has the section of the transport its backend is offered with; a rank alone uses none of it, as today. With no transport to offer, the section stays known, so that one preset serves every backend |
+| `placement.helper_share` | The placement | What assigns experts; the same |
 
 A step chooses which implementation; its numbers are its section of the settings, which the builder hands to what the step gave.
 A caller who wants other numbers changes the settings, with a layer of its own. So nothing is said in two places, and what wasn't
@@ -297,12 +330,13 @@ settings two ranks compare (step 3, above).
 
 | | What | Waits for |
 | ---- | ---- | ---- |
-| 1 | `Model`, apart from its family and saying whether it has experts; `detect` and the program's list over models; `for_model` and `with_tensors`, over today's folder and formats. Every caller moves to `for_model` here; step 3 adds `stored_as` to them, and step 5 the closure to those that route. `Qwen4Dense` as a type for a form goes | [Plan 46](46-families-depend-up.md)'s step 2 |
+| 1 | `Model`, apart from its family and saying whether it has experts; `detect` and the program's list over models; `for_model` and `with_tensors`, over today's folder and formats. Every caller moves to `for_model` here; step 3 adds `stored_as` to them, and step 5 changes those over a link. `Qwen4Dense` as a type for a form goes | [Plan 46](46-families-depend-up.md)'s step 2 |
 | 2 | Who owns each setting: a backend's preparation and its settings, the family's options, presets chosen by what offers a model. The program's schema, its order and its reports stay | 1 |
 | 3 | The form tensors are stored in: `stored_as`, loaders generic over `Q`, a format made from its files, its numbers and raw types in the hello and in a migration's copy; namings found from the tensors; the program's forms by model, and the formats' features with them. Each family's first other form, over a made-up folder on the CPU | 2 |
 | 4 | `with_experts` and what makes a store: the loaders and the routed engine's types generic over it, a rank's preparation and the record through it, today's guesser over any store. `ranks::serving` makes its store in the hello, beside its guesser, where it borrows one that is there today | 3 |
-| 5 | What makes a guesser, and `routing`'s closure with what assigns experts | 4 |
-| 6 | The design documents ([composition](../design/composition.md), [ready-made parts](../design/ready-made.md), [crates](../design/crates.md), [cluster](../design/cluster.md)), [status](../status.md), the agent guide, the port-model and new-capability skills, with each step | |
+| 5 | What makes a guesser, `routing_over` and `serving_over` with what makes a link, and what assigns experts | 4 |
+| 6 | The link over RDMA into its own crate, and `transport-apple-rdma` gone | 5, and the work on that transport |
+| 7 | The design documents ([composition](../design/composition.md), [ready-made parts](../design/ready-made.md), [crates](../design/crates.md), [cluster](../design/cluster.md)), [status](../status.md), the agent guide, the port-model and new-capability skills, with each step | |
 
 With each step go what uses the builder: the program's `run`, `serve`, `migrate`, `verify` and reports; `bench`'s programs that
 build a store or read settings, and GLM-5's `stored()`; the facade's and the families' tests, the compile checks on each backend,
@@ -319,7 +353,7 @@ DeepSeek-V4.1's wiring changes by the lines each contract forces, until [plan 46
 | Where presets are | Files in the family's crate, chosen by what offers the model | With the program |
 | A second implementor for each new slot, in this plan | Ones that exist, in tests: a store keeping by `Popular`, and one over another reader or `Resident`; a placement written out; no guesser, and one that only observes | Only the default, until an experiment brings another |
 | What a caller who gives no settings gets | Each part's defaults, and no model's tuning: a test or a program that means a preset names it. Today that caller gets the family's preset | The family's preset stays the default, as a value the family gives and not a constant of a model's type |
-| More than two ranks | Not here. What assigns experts is given the ranks there are; the builder still writes two in | |
+| More than two ranks | Not here. What assigns experts is given the ranks there are, and a transport makes one link whatever their number; the builder still writes two in | |
 
 ## Not in this plan
 
