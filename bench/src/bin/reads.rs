@@ -39,11 +39,7 @@ mod macos {
     use bench_experts::reads;
     use rheon::ExpertKey;
     use rheon::{
-        builder::{
-            Prepare as _, Store,
-            glm5::{self, Glm5},
-            parts,
-        },
+        builder::{Prepare as _, Store, parts},
         experts_store::{
             Recording, SourceReader,
             recording::{self, Line},
@@ -52,6 +48,7 @@ mod macos {
         metal::Backend,
         safetensors::Checkpoint,
     };
+    use rheon_arch_glm5::family::{self as glm5, Glm5};
     use rheon_bench::stats::Draws;
     use serde_json::json;
 

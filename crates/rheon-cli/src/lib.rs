@@ -1,31 +1,38 @@
 //! rheon, the program: a model's folder, text in and out (`run`); serving it (`serve`); migrating its experts (`migrate`, `verify`).
 //!
-//! Its family is detected from the folder's `config.json`, or named with `--family`; each command is the whole of it for that
-//! family, on the platform's backend.
+//! Its adapters are named once, in a list that says what each has; a folder's is detected from its `config.json`, or named with
+//! `--family`; each command is the whole of it for that adapter, on any backend the builder builds it on.
 
 use std::{
     io::{Read, Write},
+    marker::PhantomData,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 
 use rheon::{
-    Engine,
+    Architecture, Engine, Experts, ReadBack, SequenceState,
     builder::{
-        Prepare,
-        detect::{Detected, detect},
-        glm5::Glm5,
-        llama::Llama,
-        qwen4::{Qwen4, Qwen4Dense},
-        sections::HostSettings,
+        DenseEngine, Prepare, Requesting, RoutedBackend, RoutedEngine, RoutedModel, ServingLink,
+        Slot, Unlinked,
+        detect::{self, Visit},
+        sections::{HostSettings, LinkSettings},
         text::HasText,
     },
     chat::{Defaults, Format as _},
     cpu,
-    family::{Family, Folder, LoadRouted, Migrate as MigrateExperts},
+    family::{Family, Folder, LoadDense, LoadRouted, Migrate as MigrateExperts},
+    layers::{
+        base::{BestTokens, ChoosingOn},
+        moe::RunsExperts,
+    },
     safetensors::{Checkpoint, Mmap},
+    timed::Timing,
 };
+use rheon_arch_glm5::family::Glm5;
+use rheon_arch_llama::family::Llama;
+use rheon_arch_qwen4::family::{Qwen4, Qwen4Dense};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -107,8 +114,17 @@ impl Head {
 
 /// A backend the program runs on.
 pub trait Platform: Prepare + Sized + 'static {
+    /// The link its ranks connect by; none for a backend whose ranks run alone.
+    type Link: Requesting<Self> + ServingLink<Self>;
+
     /// The backend.
     fn make() -> rheon::Result<Self>;
+
+    /// What makes the link, for the builder's `routing` and `serving`; `asks` says whether this end sends requests. None for a
+    /// backend whose ranks run alone.
+    fn connect(
+        asks: bool,
+    ) -> Option<impl FnOnce(&Arc<Self>, &LinkSettings) -> rheon::Result<Self::Link> + Send>;
 
     /// The files it writes itself, as `host` says, by their settings.
     fn writes(host: &HostSettings) -> Vec<(&'static str, PathBuf)> {
@@ -118,15 +134,31 @@ pub trait Platform: Prepare + Sized + 'static {
 }
 
 impl Platform for cpu::Backend {
+    type Link = Unlinked;
+
     fn make() -> rheon::Result<Self> {
         Ok(Self::new())
+    }
+
+    fn connect(
+        _: bool,
+    ) -> Option<impl FnOnce(&Arc<Self>, &LinkSettings) -> rheon::Result<Self::Link> + Send> {
+        None::<fn(&Arc<Self>, &LinkSettings) -> rheon::Result<Unlinked>>
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Platform for rheon::metal::Backend {
+    type Link = rheon::builder::metal::Link;
+
     fn make() -> rheon::Result<Self> {
         Self::new()
+    }
+
+    fn connect(
+        asks: bool,
+    ) -> Option<impl FnOnce(&Arc<Self>, &LinkSettings) -> rheon::Result<Self::Link> + Send> {
+        Some(rheon::builder::metal::connect(asks))
     }
 
     fn writes(host: &HostSettings) -> Vec<(&'static str, PathBuf)> {
@@ -137,7 +169,7 @@ impl Platform for rheon::metal::Backend {
     }
 }
 
-/// The commands, for a family on backend `B`.
+/// The commands, for an adapter on backend `B`.
 pub trait Commands<B>: Family {
     /// The files its settings name.
     fn files(settings: &Self::Settings) -> Files;
@@ -177,50 +209,87 @@ impl Command {
     }
 }
 
-/// The family of `command`'s model, detected or as named.
-pub fn family_of(command: &Command) -> Result<Detected, Failure> {
+/// How an adapter loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loads {
+    /// With routed experts.
+    Routed,
+    /// Dense.
+    Dense,
+}
+
+/// The text an adapter's files give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Text {
+    /// A chat format.
+    Chat,
+    /// A tokenizer only.
+    Tokenizer,
+}
+
+/// What the program's list says of an adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offered {
+    /// Its family's name, as `--family` takes it.
+    pub family: &'static str,
+    /// How it loads.
+    pub loads: Loads,
+    /// Its text.
+    pub text: Text,
+    /// Whether it migrates its experts.
+    pub migrates: bool,
+}
+
+/// An adapter of the program's list.
+pub trait Listed: Family {
+    /// What the list says of it.
+    const OFFERED: Offered;
+}
+
+/// What the list says of the adapter it visits.
+struct Which;
+
+impl<F: Listed> Visit<F> for Which {
+    type Output = Offered;
+
+    fn visit(self) -> Offered {
+        F::OFFERED
+    }
+}
+
+/// The adapter of `command`'s model, detected or as named.
+pub fn family_of(command: &Command) -> Result<Offered, Failure> {
     let model = command.model();
-    Ok(detect(&model.dir, model.family.as_deref())?)
+    let family = model.family.as_deref();
+    Ok(detect::detect::<Adapters, _>(&model.dir, family, Which)?)
 }
 
-/// `$body` with `$f` the type of `$detected`'s family.
-macro_rules! dispatch {
-    ($detected:expr, $f:ident => $body:expr) => {
-        match $detected {
-            Detected::Glm5 => {
-                type $f = Glm5;
-                $body
-            }
-            Detected::Qwen4 => {
-                type $f = Qwen4;
-                $body
-            }
-            Detected::Qwen4Dense => {
-                type $f = Qwen4Dense;
-                $body
-            }
-            Detected::Llama => {
-                type $f = Llama;
-                $body
-            }
-        }
-    };
+/// A command for one adapter on one backend.
+pub type Runs = fn(&Command, &mut Io<'_>) -> Result<(), Failure>;
+
+/// The command of the adapter it visits, on backend `B`.
+pub struct On<B>(PhantomData<fn() -> B>);
+
+impl<B, F: Commands<B>> Visit<F> for On<B> {
+    type Output = Runs;
+
+    fn visit(self) -> Runs {
+        command_on::<B, F>
+    }
 }
 
-/// Runs `command` on backend `B`.
+/// Runs `command` on backend `B`, for the adapter of the program's list that its model is. `B` has every listed adapter's commands.
 pub fn main_on<B>(command: &Command, io: &mut Io<'_>) -> Result<(), Failure>
 where
-    B: Platform,
-    Glm5: Commands<B>,
-    Qwen4: Commands<B>,
-    Qwen4Dense: Commands<B>,
-    Llama: Commands<B>,
+    Adapters: detect::Adapters<On<B>, Output = Runs>,
 {
-    let detected = family_of(command)?;
-    dispatch!(detected, F => command_on::<B, F>(command, io))
+    let model = command.model();
+    let family = model.family.as_deref();
+    let runs = detect::detect::<Adapters, _>(&model.dir, family, On::<B>(PhantomData))?;
+    runs(command, io)
 }
 
-/// `command`, for family `F` on backend `B`.
+/// `command`, for adapter `F` on backend `B`.
 fn command_on<B, F: Commands<B>>(command: &Command, io: &mut Io<'_>) -> Result<(), Failure> {
     let model = command.model();
     let mut layers = F::layers();
@@ -291,12 +360,12 @@ fn owned(model: &Model) -> Model {
     }
 }
 
-/// Runs `$run` alone from `$builder`, on the path its input takes; `chat` if the family has a chat format, else `raw`.
+/// Runs `$run` from `$builder`, on the path its input takes; `chat` if the adapter has a chat format, else `tokenizer`.
 macro_rules! paths {
-    ($builder:expr, $run:expr, $head:expr, $io:expr, $chat:ident) => {{
+    ($builder:expr, $run:expr, $head:expr, $io:expr, $text:ident) => {{
         let text = text_of($run.text.as_ref(), &$run.model);
         match $run.path() {
-            TextPath::Chat => paths!(@chat $chat, $builder, text, $run, $head, $io),
+            TextPath::Chat => paths!(@chat $text, $builder, text, $run, $head, $io),
             TextPath::Raw => run::raw(|| Ok($builder.with_tokenizer_from(text).build()?), $run, $head, $io),
             TextPath::Ids { decoded } => {
                 let defaults = Defaults::from_folder(text)?;
@@ -311,19 +380,44 @@ macro_rules! paths {
     (@chat chat, $builder:expr, $text:expr, $run:expr, $head:expr, $io:expr) => {
         run::chat(|| Ok($builder.with_text_from($text).build()?), $run, $head, $io)
     };
-    (@chat raw, $builder:expr, $text:expr, $run:expr, $head:expr, $io:expr) => {
+    (@chat tokenizer, $builder:expr, $text:expr, $run:expr, $head:expr, $io:expr) => {
         Err(format!("{} has no chat format: --raw reads a prompt through its tokenizer, and --input-tokens reads ids", Self::NAME).into())
     };
 }
 
-/// A family with routed experts and a chat format on a backend: alone, and, with a connector, leading or helping over a link.
+/// What makes backend `B`'s link for a rank of `role`, which asks if `asks`; refused on a backend whose ranks run alone.
+fn linked<B: Platform>(
+    role: Role,
+    asks: bool,
+) -> Result<impl FnOnce(&Arc<B>, &LinkSettings) -> rheon::Result<B::Link>, Failure> {
+    B::connect(asks).ok_or_else(|| {
+        format!(
+            "a {} rank runs alone on this backend: lead and helper link hosts on Metal",
+            role.name()
+        )
+        .into()
+    })
+}
+
+/// An adapter with routed experts, a chat format and a migration, on any backend the builder builds it on: alone, and, where the
+/// backend's ranks connect by a link, leading or helping over it.
 macro_rules! routed {
-    ($family:ty, $backend:ty $(, $connect:path)?) => {
-        impl Commands<$backend> for $family {
+    ($family:ty) => {
+        impl<B> Commands<B> for $family
+        where
+            B: Platform + RoutedBackend<<Self as LoadRouted<B>>::Experts>,
+            Self: LoadRouted<B>,
+            <RoutedModel<B, Self> as Architecture<B>>::State: SequenceState,
+            <<RoutedModel<B, Self> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
+            <<Self as LoadRouted<B>>::Experts as Experts>::By: RunsExperts<B, <Self as LoadRouted<B>>::Experts>,
+            Slot: ChoosingOn<B>,
+            RoutedEngine<B, Self, Unlinked>: Timing,
+            RoutedEngine<B, Self, B::Link>: Timing,
+        {
             fn files(settings: &Self::Settings) -> Files {
-                let store = <Self as LoadRouted<$backend>>::store(settings);
+                let store = <Self as LoadRouted<B>>::store(settings);
                 let record = store.record.clone().map(|path| ("store.record", path));
-                let written = <$backend as Platform>::writes(Self::host(settings));
+                let written = B::writes(Self::host(settings));
                 Files {
                     reads: store.sources.clone(),
                     writes: record.into_iter().chain(written).collect(),
@@ -333,28 +427,21 @@ macro_rules! routed {
             fn run(run: &Run, settings: Self::Settings, head: &Head, io: &mut Io<'_>) -> Result<(), Failure> {
                 let tensors = tensors(&run.model)?;
                 let builder = Engine::builder()
-                    .with_backend(<$backend as Platform>::make()?)
+                    .with_backend(B::make()?)
                     .with_model::<Self, _>(folder(&run.model, &tensors))
                     .with_settings(settings);
                 match run.role {
                     Role::Alone => paths!(builder, run, head, io, chat),
-                    $(
-                        Role::Lead => {
-                            let builder = builder.routing($connect(true));
-                            paths!(builder, run, head, io, chat)
-                        }
-                        Role::Helper => {
-                            let report = run::helper_report(run, &head.files)?;
-                            let served = builder.serving($connect(false)).serve_experts()?;
-                            run::helped(&served, report, head, io)
-                        }
-                    )?
-                    #[allow(unreachable_patterns, reason = "a backend with a connector has none")]
-                    Role::Lead | Role::Helper => Err(format!(
-                        "a {} rank runs alone on this backend: lead and helper link hosts on Metal",
-                        run.role.name()
-                    )
-                    .into()),
+                    Role::Lead => {
+                        let builder = builder.routing(linked::<B>(run.role, true)?);
+                        paths!(builder, run, head, io, chat)
+                    }
+                    Role::Helper => {
+                        let connect = linked::<B>(run.role, false)?;
+                        let report = run::helper_report(run, &head.files)?;
+                        let served = builder.serving(connect).serve_experts()?;
+                        run::helped(&served, report, head, io)
+                    }
                 }
             }
 
@@ -362,30 +449,28 @@ macro_rules! routed {
                 let text = text_of(serve.text.as_ref(), &serve.model).to_path_buf();
                 let format = <Self as HasText>::format(&text)?;
                 let (model, ends) = (owned(&serve.model), format.defaults().ends.clone());
-                match serve.role {
-                    $(
-                        Role::Lead => serve::serve(serve, head, io, format, move || {
-                            serve::made(tensors(&model)?, &ends, &text, |tensors| {
-                                Ok(Engine::builder()
-                                    .with_backend(<$backend as Platform>::make()?)
-                                    .with_model::<Self, _>(folder(&model, tensors))
-                                    .with_settings(settings)
-                                    .routing($connect(true))
-                                    .build()?)
-                            })
-                        }),
-                    )?
-                    Role::Alone => serve::serve(serve, head, io, format, move || {
+                let connect = (serve.role == Role::Lead).then(|| B::connect(true)).flatten();
+                match (serve.role, connect) {
+                    (Role::Lead, Some(connect)) => serve::serve(serve, head, io, format, move || {
                         serve::made(tensors(&model)?, &ends, &text, |tensors| {
                             Ok(Engine::builder()
-                                .with_backend(<$backend as Platform>::make()?)
+                                .with_backend(B::make()?)
+                                .with_model::<Self, _>(folder(&model, tensors))
+                                .with_settings(settings)
+                                .routing(connect)
+                                .build()?)
+                        })
+                    }),
+                    (Role::Alone, _) => serve::serve(serve, head, io, format, move || {
+                        serve::made(tensors(&model)?, &ends, &text, |tensors| {
+                            Ok(Engine::builder()
+                                .with_backend(B::make()?)
                                 .with_model::<Self, _>(folder(&model, tensors))
                                 .with_settings(settings)
                                 .build()?)
                         })
                     }),
-                    #[allow(unreachable_patterns, reason = "a backend with a connector has none")]
-                    Role::Lead | Role::Helper => Err(format!(
+                    (Role::Lead | Role::Helper, _) => Err(format!(
                         "a {} rank doesn't serve on this backend",
                         serve.role.name()
                     )
@@ -411,14 +496,23 @@ macro_rules! routed {
     };
 }
 
-/// A dense family on a backend, `chat` if it has a chat format, else `raw`: alone only, with no experts to migrate.
+/// A dense adapter, with a chat format (`chat`) or a tokenizer alone (`tokenizer`), on any backend the builder builds it on: alone
+/// only, with no experts to migrate.
 macro_rules! dense {
-    ($family:ty, $backend:ty, $chat:ident) => {
-        impl Commands<$backend> for $family {
+    ($family:ty, $text:ident) => {
+        impl<B> Commands<B> for $family
+        where
+            B: Platform + BestTokens + ReadBack,
+            Self: LoadDense<B>,
+            <<Self as LoadDense<B>>::Model as Architecture<B>>::State: SequenceState,
+            <<<Self as LoadDense<B>>::Model as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
+            Slot: ChoosingOn<B>,
+            DenseEngine<B, Self>: Timing,
+        {
             fn files(settings: &Self::Settings) -> Files {
                 Files {
                     reads: Vec::new(),
-                    writes: <$backend as Platform>::writes(Self::host(settings)),
+                    writes: B::writes(Self::host(settings)),
                 }
             }
 
@@ -428,17 +522,17 @@ macro_rules! dense {
                 }
                 let tensors = tensors(&run.model)?;
                 let builder = Engine::builder()
-                    .with_backend(<$backend as Platform>::make()?)
+                    .with_backend(B::make()?)
                     .with_model::<Self, _>(folder(&run.model, &tensors))
                     .with_settings(settings);
-                paths!(builder, run, head, io, $chat)
+                paths!(builder, run, head, io, $text)
             }
 
             fn serve(serve: &Serve, settings: Self::Settings, head: &Head, io: &mut Io<'_>) -> Result<(), Failure> {
                 if serve.role != Role::Alone {
                     return Err(dense_alone(Self::NAME, serve.role));
                 }
-                dense!(@serve $chat, $backend, serve, settings, head, io)
+                dense!(@serve $text, serve, settings, head, io)
             }
 
             fn migrate(_: &Migrate, _: &Self::Settings, _: &mut Io<'_>) -> Result<(), Failure> {
@@ -446,7 +540,7 @@ macro_rules! dense {
             }
         }
     };
-    (@serve chat, $backend:ty, $serve:expr, $settings:expr, $head:expr, $io:expr) => {{
+    (@serve chat, $serve:expr, $settings:expr, $head:expr, $io:expr) => {{
         let text = text_of($serve.text.as_ref(), &$serve.model).to_path_buf();
         let format = <Self as HasText>::format(&text)?;
         let (model, ends) = (owned(&$serve.model), format.defaults().ends.clone());
@@ -454,14 +548,14 @@ macro_rules! dense {
         serve::serve($serve, $head, $io, format, move || {
             serve::made(tensors(&model)?, &ends, &text, |tensors| {
                 Ok(Engine::builder()
-                    .with_backend(<$backend as Platform>::make()?)
+                    .with_backend(B::make()?)
                     .with_model::<Self, _>(folder(&model, tensors))
                     .with_settings(settings)
                     .build()?)
             })
         })
     }};
-    (@serve raw, $backend:ty, $serve:expr, $settings:expr, $head:expr, $io:expr) => {{
+    (@serve tokenizer, $serve:expr, $settings:expr, $head:expr, $io:expr) => {{
         let _ = ($serve, $settings, $head, $io);
         Err(format!("{} has no chat format to serve", Self::NAME).into())
     }};
@@ -476,16 +570,40 @@ fn dense_alone(family: &str, role: Role) -> Failure {
     .into()
 }
 
-routed!(Glm5, cpu::Backend);
-routed!(Qwen4, cpu::Backend);
-dense!(Qwen4Dense, cpu::Backend, chat);
-dense!(Llama, cpu::Backend, raw);
+/// The program's adapters, named once: for each, how it loads (`routed` or `dense`), its text (`chat`, or `tokenizer` alone), and
+/// `migrates` if it migrates its experts. Makes the list detection reads ([`Adapters`]), what it says of each ([`Listed`]), and
+/// each one's commands on any backend the builder builds it on.
+macro_rules! adapters {
+    ($($family:ident: $loads:ident, $text:ident $(, $migrates:ident)?;)+) => {
+        /// The adapters the program offers, as detection reads them.
+        pub type Adapters = ($($family,)+);
 
-#[cfg(target_os = "macos")]
-routed!(Glm5, rheon::metal::Backend, rheon::builder::metal::connect);
-#[cfg(target_os = "macos")]
-routed!(Qwen4, rheon::metal::Backend, rheon::builder::metal::connect);
-#[cfg(target_os = "macos")]
-dense!(Qwen4Dense, rheon::metal::Backend, chat);
-#[cfg(target_os = "macos")]
-dense!(Llama, rheon::metal::Backend, raw);
+        $(
+            impl Listed for $family {
+                const OFFERED: Offered = Offered {
+                    family: <Self as Family>::NAME,
+                    loads: adapters!(@loads $loads),
+                    text: adapters!(@text $text),
+                    migrates: adapters!(@migrates $($migrates)?),
+                };
+            }
+
+            adapters!(@commands $family: $loads, $text $(, $migrates)?);
+        )+
+    };
+    (@loads routed) => { Loads::Routed };
+    (@loads dense) => { Loads::Dense };
+    (@text chat) => { Text::Chat };
+    (@text tokenizer) => { Text::Tokenizer };
+    (@migrates migrates) => { true };
+    (@migrates) => { false };
+    (@commands $family:ident: routed, chat, migrates) => { routed!($family); };
+    (@commands $family:ident: dense, $text:ident) => { dense!($family, $text); };
+}
+
+adapters! {
+    Glm5: routed, chat, migrates;
+    Qwen4: routed, chat, migrates;
+    Qwen4Dense: dense, chat;
+    Llama: dense, tokenizer;
+}

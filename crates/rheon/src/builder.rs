@@ -1,11 +1,14 @@
 //! The builder: [`Engine::builder`] collects a backend, a family's folder and its settings, and a rank's role among several; `build`
 //! (or `serve_experts`, for a rank that serves) does the work, in the order it must happen. A family is what implements the
-//! contracts in [`family`] and [`text`]; the ranks it puts together are in [`ranks`](crate::ranks). On Unix.
+//! contracts in [`family`] and [`text`], in a crate of its own; [`detect`] tells which of a list of them a folder is; the ranks it
+//! puts together are in [`ranks`](crate::ranks). On Unix.
+//!
+//! With `F` a family's adapter, from its crate:
 //!
 //! ```ignore
 //! let mut ready = rheon::Engine::builder()
 //!     .with_backend(metal::Backend::new()?)
-//!     .with_model::<Qwen4, _>(Folder::new(&dir, &tensors))
+//!     .with_model::<F, _>(Folder::new(&dir, &tensors))
 //!     .with_settings(settings)
 //!     .build()?;
 //! ```
@@ -93,21 +96,11 @@
 
 #[cfg(feature = "deepseek4")]
 pub mod deepseek4;
-#[cfg(any(
-    feature = "llama",
-    all(any(feature = "glm5", feature = "qwen4"), feature = "quant-mlx")
-))]
 pub mod detect;
 pub mod family;
-#[cfg(all(feature = "glm5", feature = "quant-mlx"))]
-pub mod glm5;
-#[cfg(feature = "llama")]
-pub mod llama;
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 pub mod metal;
 pub mod parts;
-#[cfg(all(feature = "qwen4", feature = "quant-mlx"))]
-pub mod qwen4;
 pub mod sections;
 pub mod text;
 
@@ -429,7 +422,7 @@ pub trait ServingLink<B: Backend>: Serves + Sized {
     fn close(self) -> Result<()>;
 }
 
-/// No link: one rank alone.
+/// No link, at either end: one rank alone.
 pub enum Unlinked {}
 
 impl Requests for Unlinked {
@@ -453,6 +446,34 @@ impl<B: Backend> Requesting<B> for Unlinked {
     type Counts = ();
 
     fn counts(&self) -> Option<Arc<()>> {
+        match *self {}
+    }
+
+    fn close(self) -> Result<()> {
+        match self {}
+    }
+}
+
+impl Serves for Unlinked {
+    type Request = inproc::Incoming;
+
+    fn next(&self, _: Option<std::time::Instant>) -> Result<Option<inproc::Incoming>> {
+        match *self {}
+    }
+
+    fn reply(&self, _: inproc::Incoming, _: &[u8]) -> Result<()> {
+        match *self {}
+    }
+
+    fn fail(&self, _: inproc::Incoming, _: &str) -> Result<()> {
+        match *self {}
+    }
+}
+
+impl<B: Backend> ServingLink<B> for Unlinked {
+    type Reads = Copied;
+
+    fn in_place(&self) -> u64 {
         match *self {}
     }
 

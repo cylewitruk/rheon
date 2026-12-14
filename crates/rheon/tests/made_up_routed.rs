@@ -9,17 +9,13 @@
 use std::{
     fs,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     thread,
-    time::Instant,
 };
 
 use rheon::{
     Backend as _, Engine, ExpertKey, Result,
-    builder::{Ready, Requesting, Served},
+    builder::{Ready, Served},
     chat::{
         Choosing, Content, Conversation, Finish, Format as _, Message, Request,
         testing::{self as made, Scripted},
@@ -32,12 +28,11 @@ use rheon::{
     sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
     testing::{
-        self, Config, Lands, MadeUpRouted, MadeUpStaying, ROUTED, RoutedSettings, Routing, Stays,
-        picks,
+        self, Config, Lands, MadeUpRouted, MadeUpStaying, ROUTED, RoutedSettings, Routing, Seen,
+        Stays, Watched, picks,
     },
-    transport::{Requests, inproc},
+    transport::inproc,
 };
-use rheon_parallel_expert::Copied;
 use rheon_testing::folder::Folder as Made;
 use serde_json::{Value, json};
 
@@ -376,54 +371,6 @@ fn two_ranks_guessing_ahead_are_one() {
     let [guessed, _] = served.guessed.expect("a guesser");
     assert!(served.answered > 0 && guessed > 0, "{served:?}");
     assert_eq!(served.room, [12, RECORD]);
-}
-
-/// What was done with a [`Watched`] link.
-#[derive(Default)]
-struct Seen {
-    made: AtomicBool,
-    stopped: AtomicBool,
-    closed: AtomicBool,
-}
-
-/// A link to a rank in the same process that tells what was done with it.
-struct Watched(inproc::Requester, Arc<Seen>);
-
-impl Requests for Watched {
-    type Ticket = <inproc::Requester as Requests>::Ticket;
-
-    fn submit(
-        &self,
-        tag: u64,
-        request: &[u8],
-        reply: usize,
-        until: Option<Instant>,
-    ) -> Result<Self::Ticket> {
-        self.0.submit(tag, request, reply, until)
-    }
-
-    fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize> {
-        self.0.wait(ticket, into, until)
-    }
-
-    fn stop(&self) -> Result<()> {
-        self.1.stopped.store(true, Ordering::Relaxed);
-        self.0.stop()
-    }
-}
-
-impl Requesting<Backend> for Watched {
-    type Exchange = Copied;
-    type Counts = ();
-
-    fn counts(&self) -> Option<Arc<()>> {
-        None
-    }
-
-    fn close(self) -> Result<()> {
-        self.1.closed.store(true, Ordering::Relaxed);
-        Ok(())
-    }
 }
 
 /// Runs a rank that serves experts from the folder `helper`, and a routing rank of `lead`, reading its text files from `text` if

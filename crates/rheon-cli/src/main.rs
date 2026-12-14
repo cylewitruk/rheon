@@ -3,7 +3,7 @@
 use std::{env, io, process};
 
 #[cfg(not(target_os = "macos"))]
-use rheon::builder::detect::Detected;
+use rheon_cli::Loads;
 use rheon_cli::{Io, args, main_on};
 
 fn main() {
@@ -31,10 +31,7 @@ fn on_platform(command: &args::Command, io: &mut Io<'_>) -> Result<(), rheon_cli
 /// Off macOS, what is qualified: `run`, alone, of a dense family.
 #[cfg(not(target_os = "macos"))]
 fn on_platform(command: &args::Command, io: &mut Io<'_>) -> Result<(), rheon_cli::Failure> {
-    let dense = matches!(
-        rheon_cli::family_of(command)?,
-        Detected::Qwen4Dense | Detected::Llama
-    );
+    let dense = rheon_cli::family_of(command)?.loads == Loads::Dense;
     let alone = matches!(command, args::Command::Run(run) if run.role == args::Role::Alone);
     if !(dense && alone) {
         return Err("off macOS, rheon runs a dense family alone (`run`, on the CPU)".into());

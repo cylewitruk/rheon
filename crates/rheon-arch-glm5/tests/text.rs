@@ -1,10 +1,9 @@
 //! Text through the builder on the CPU, with the made-up GLM-5 and a tokenizer written for the test (`fixtures/text`, from its
 //! `generate.py`) beside GLM-5's template: a conversation's ids are those transformers gives; a reply comes apart as GLM-5's reader
 //! reads it; the raw path reads the rendered text without a template and replies as the chat path does; with no text files the
-//! engine takes ids and replies the same; the engine's end ids must be the format's. With Qwen4's text files in the cache, its
-//! conversations' ids are those its authors' code gives.
+//! engine takes ids and replies the same; the engine's end ids must be the format's.
 
-#![cfg(all(unix, feature = "backend-cpu", feature = "glm5", feature = "quant-mlx"))]
+#![cfg(unix)]
 
 use std::{
     assert_matches, fs,
@@ -13,21 +12,22 @@ use std::{
 
 use rheon::{
     Engine,
-    builder::{
-        ReadyAlone,
-        glm5::{Glm5, Settings as Glm5Settings},
-        text::Chat,
+    builder::{ReadyAlone, text::Chat},
+    chat::{
+        Choosing, Conversation, Finish, Format as _, Reply, Request, Settings,
+        testing::{self as made, Scripted},
     },
-    chat::{Choosing, Conversation, Finish, Format as _, Reply, Request, Settings},
     cpu::Backend,
     family::{Family as _, Folder},
-    glm5::chat,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     tokens::Specials,
 };
-use rheon_arch_glm5::testing::{TEXT_FILES as ALL, text_folder};
-use rheon_chat::testing::{self as made, Scripted};
+use rheon_arch_glm5::{
+    chat,
+    family::{Glm5, Settings as Glm5Settings},
+    testing::{TEXT_FILES as ALL, text_folder},
+};
 use rheon_testing::{fixtures, fixtures::Fixtures, folder::Folder as Made};
 use serde_json::{Value, json};
 
@@ -389,91 +389,4 @@ fn text_files_with_other_ends_are_refused() {
         .to_string();
     let user = id("<|user|>");
     assert!(refused.contains(&format!("at [{user}]")), "{refused}");
-}
-
-/// Qwen4 without experts, made up, with the checkpoint's text files: its authors' encoder, which needs their tokenizer's whole
-/// vocabulary, so the ids are past the made-up model's and aren't run.
-#[cfg(feature = "qwen4")]
-mod qwen4 {
-    use std::fs;
-
-    use rheon::{
-        Engine,
-        builder::qwen4::Qwen4Dense,
-        chat::{Conversation, Format as _, Settings},
-        cpu::Backend,
-        family::Folder,
-        safetensors::Checkpoint,
-        tokens,
-    };
-    use serde_json::Value;
-
-    use rheon_testing::fixtures::Fixtures;
-
-    use rheon_arch_qwen4::testing::folder_of as qwen4_folder_of;
-
-    use super::read;
-
-    /// Each case of the shared conversations with the ids Qwen4's authors' code gives it (none where it refuses it), its thinking
-    /// settings mapped as their generator passes them.
-    fn cases(fixture_ids: &Value) -> Vec<(String, Conversation, Settings, Option<Vec<u32>>)> {
-        let all = read(&Fixtures::of_crate("rheon-chat").path("conversations.json"));
-        let tools = all["tools"].as_object().unwrap();
-        (all["cases"].as_array().unwrap().iter())
-            .map(|case| {
-                let name = case["name"].as_str().unwrap();
-                let ids = (fixture_ids[name].get("ids"))
-                    .map(|ids| serde_json::from_value(ids.clone()).unwrap());
-                let tools = case["tools"]
-                    .as_str()
-                    .map_or(&[][..], |name| tools[name].as_array().unwrap());
-                let conversation =
-                    Conversation::from_openai(case["messages"].as_array().unwrap(), tools).unwrap();
-                let given = &case["settings"];
-                let settings = Settings {
-                    thinking: given["enable_thinking"].as_bool(),
-                    reasoning_effort: given["reasoning_effort"].as_str().map(str::to_owned),
-                    keep_reasoning: given["preserve_thinking"].as_bool(),
-                    ..Settings::default()
-                };
-                (name.to_owned(), conversation, settings, ids)
-            })
-            .collect()
-    }
-
-    #[test]
-    #[ignore = "needs Qwen4's text files in the Hugging Face cache"]
-    fn a_conversations_ids_are_those_its_authors_code_gives() {
-        let authors = read(&Fixtures::of_crate("rheon-arch-qwen4").path("chat/chat.json"));
-        let text = tokens::cached(
-            authors["repo"].as_str().unwrap(),
-            authors["revision"].as_str().unwrap(),
-        );
-        let made = qwen4_folder_of("dense", |_| false);
-        // The made-up model's own ends are its; the checkpoint's generation settings give the engine the format's.
-        fs::copy(
-            text.join("generation_config.json"),
-            made.0.join("generation_config.json"),
-        )
-        .unwrap();
-        let tensors = Checkpoint::read(&made.0).unwrap();
-        let ready = Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<Qwen4Dense, _>(Folder::new(&made.0, &tensors))
-            .with_text_from(&text)
-            .build()
-            .unwrap();
-        let format = ready.text().format();
-        for (name, conversation, settings, ids) in cases(&authors["cases"]) {
-            // A case without ids is one the authors' encoder refuses.
-            let encoded = format
-                .encode(&conversation, &settings)
-                .map(|encoded| encoded.ids);
-            match (encoded, ids) {
-                (Ok(got), Some(ids)) => assert_eq!(got, ids, "{name}"),
-                (Err(_), None) => assert!(authors["cases"][&name].get("error").is_some(), "{name}"),
-                (got, ids) => panic!("{name}: {got:?} against {ids:?}"),
-            }
-        }
-    }
 }

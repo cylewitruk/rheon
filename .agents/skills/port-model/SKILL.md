@@ -99,7 +99,9 @@ Review the plan until clean (Review, below) before building, then start if the u
 
 1. **Design.** If the plan's section isn't exact enough to implement, write the step's design into it first ("… as designed (step
    N)") and review that. While a design is open, advance only work an accepted design already covers.
-2. **Build.** Reuse before writing. Keep platform specifics in backends, model specifics in the `arch-*` crate.
+2. **Build.** Reuse before writing. Keep platform specifics in backends, model specifics in the `arch-*` crate: its model, and
+   its adapter for the builder in the crate's `family` module, with its preset. That crate depends on `rheon` and names no
+   backend; no feature of `rheon` turns a family on, and the program offers it by an entry in its list of adapters.
 3. **Prove the tests.** For a new test of a bug or an invariance, run it against the code with the bug put back: it must fail.
 4. **Sweep.** Before each round: look for duplicated code the round adds or leaves (a reader copied into a second crate, say) and
    remove it; search the diff, case-insensitively, for private names and local paths; check every scripted edit actually applied

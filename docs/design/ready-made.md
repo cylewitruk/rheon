@@ -10,8 +10,8 @@ row, and is as good as the others.
 2. **Two things share a name if they share the contract:** what is asked of a behavior, what is kept, what is read. Two that only
    share a word don't.
 3. **Where a behavior lives.** What several families use is in `rheon-layers` (or `rheon-mixers`, `rheon-decoder`), named for
-   what it does. What one family does is in its `arch-*` crate. Both implement the same trait, and neither the architecture nor a
-   backend knows which it has.
+   what it does. What one family does is in its `arch-*` crate, its adapter for the builder and its preset too. Both implement
+   the same trait, and neither the architecture nor a backend knows which it has.
 4. **One's own uses the same contracts,** steps and recording interface as ours. Each slot is shown to be one by a replacement from
    outside the crate that defines it.
 5. **Numbers stay numbers.** A choice that differs only in a size isn't another choice.
