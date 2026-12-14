@@ -26,9 +26,15 @@
   rows the step reads, and resolves a host `Signal`; one that lands in pinned memory it claims without copying its
   payload (it checks the reply, keeps its lease, writes where it landed and signals), and the combine reads it there.
   The combine waits on its `Completion`.
-- **Own wire format.** A request is the layer, the rows, how each matrix's products are calculated, each pick's row and
-  expert in expert order, then the rows' values from a 16-byte boundary; the reply is each pick's output row, in the
-  request's order.
+- **In what order.** The exchanges are sent first, then the shared expert runs, then this rank's own experts, which may have to be
+  loaded. A peer without picks in a step is asked for nothing.
+- **Every reply is claimed,** also one whose step failed or went away, and waited for until 60 s after its request was sent.
+- **Own wire format.** A request is the layer, the rows, how each matrix's products are calculated (chosen once for the whole
+  step, so that every rank calculates alike), each pick's row, expert and weight in expert order, then the rows' values from a
+  16-byte boundary; the reply is each pick's output row, in the request's order. A serving rank sees rows of
+  numbers only, never tokens or the conversation.
+- **Marks** (`Marks`) sum where exchanges spend their time on each end, decoded rows apart from longer ones; a serving rank takes
+  them only when asked.
 - **Start-up handshake.** Before any request, the routing rank and each serving rank agree on the parsed model configuration, shared
   settings, the arithmetic that the experts' format carries (`QuantFormat::arithmetic`, such as rounding a product's input) and how the
   experts that both have are quantized (`agree`; weight bytes aren't compared). Each serving rank says which
@@ -61,6 +67,27 @@ transport's. A part given after its deadline ends the group, as does a wait that
 | ---- | ---- |
 | `rheon-transport`'s `inproc` module | Both ends in one process over channels, copying bytes. Parallelism tests run on it, on the CPU backend, with any rank count. Dropping the serving end fails waiting requests |
 | `rheon-transport-jaccl` | Two ranks on two hosts over `jaccl-rs` channels on Thunderbolt RDMA; rheon owns no verbs code. One channel for everything and, if asked for, one with small slots for decoded rows' requests and replies. The channel for everything copies bytes once each way; the small one, connected without copies (`Link::connect_zero_copy`), sends requests from registered memory, lands replies in pinned memory where the device reads them, and reads requests where they landed; the serving rank's replies are still copied into their send slots, as is an exchange that doesn't fit a small slot. If one channel stops, the other is aborted, so a ticket fails rather than waits. Its `fake` feature runs on `jaccl-rs`'s in-process transport, for tests without RDMA |
+
+### Without copies
+
+The small channel of a link made by `Link::connect_zero_copy`, behind contracts that any link and backend may have: `Pins` (a
+backend's memory that another device may use too), `Lands` and `ServesInPlace` (a link whose messages stay where they landed), and
+`MoeCombinePlaced` (a combine that reads a part from such memory).
+
+- **Where a reply lands isn't known before it does:** a send fills the oldest receive posted. So the combine is encoded ahead and
+  reads the reply's place from a word that the host writes once it is in and checked; only then does the batch go on.
+- **One reply lands a combine.** Other peers' are copied, and so is what finds no credit or no free part to send from.
+- **The small channel carries only requests whose reply lands,** so that every reply in the arena has a credit: 32 receive slots, 30
+  credits, one slot left for the stop. A reply of two slots goes on the large channel, copied.
+- **A slot is posted again** once every batch that reads it has resolved (`Batch::keep`), also when one fails. A reply to land that
+  nobody claims stops the whole link, as it would hold its slot for good.
+- **Registered memory is written only through its registered part,** as `jaccl-rs` asks. It doesn't say how a GPU may borrow one, so
+  the serving rank's replies are copied into their send slots.
+
+Slots are sized in frames of 4 KiB; the presets have 5 for a request and 9 for a reply, which hold two rows and up to 4 picks of
+GLM-5.3-Flash's. An exchange of an 8 KiB request and a 36 KiB reply took 14.5 µs without copies and 20.8 with
+([measured](../benchmarks/glm5/an-exchange.md)), and decoding on two hosts about 1 ms a token less, within what runs vary by
+([measured](../benchmarks/glm5/split-over-two-hosts.md#without-copies-against-copied)).
 
 ## Not built
 

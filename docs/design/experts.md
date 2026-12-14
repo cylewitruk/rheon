@@ -64,9 +64,10 @@ any experts of a layer whatever their sizes, each in one piece:
 | `Stacked` | Experts whose tensors are slices of stacked tensors |
 | `Ways` | Every way in which a folder may keep a model's experts: each on its own or in a family's stacks, under any of its prefixes. A folder's is the one in which the most experts are whole, every part of every matrix there; a folder with parts of some and none whole is refused. Reading, writing and verifying go by it. Other weights are what isn't an expert's in any way, and a copy's own experts are those in its experts' shards |
 
-Rules of what to keep (`Keep`) change how often experts are read, never an answer: `Recent` (least recently used),
-`Faded` (uses that fade, by two half-lives) and `Popular` (keeps the most-used group, chosen anew now and then, its
-memory optionally kept ready for the GPU).
+Rules of what to keep (`Keep`) change how often experts are read, never an answer. A rule hears each request with the step's rows
+and how many of them use each expert, and names what to drop among what nothing uses: `Recent` (least recently used), `Faded`
+(uses that fade, by two half-lives) and `Popular` (keeps the most-used group, chosen anew now and then, its memory optionally kept
+ready for the GPU).
 
 The builder takes what makes a rank's store (`rheon::builder::store::MakeStore`, [composition](composition.md#builder)): by default an
 `OnDemand` over `Disks` that keeps by `Faded`, its rule and its reader each replaceable (`OnDemand::keeping`, `reading`). It names what the
@@ -77,23 +78,29 @@ rank holds, makes the store for what the rank runs, and tells a report its room 
 - **Records stay in the checkpoint, or in opt-in copies.** `Disks` finds each expert's tensors once from the shards' headers and
   checks them against the catalog. An opt-in tool migrates a checkpoint beside it, still safetensors: each expert's record one
   range on a 16 KiB boundary, laid out as a slot, with a manifest naming the checkpoint the weights came from; optionally with the
-  model's other weights and files, making a model folder (`rheon_experts_ssd::contiguous`, `rheon migrate`, [plan
-  32](../plans/32-aligned-reads.md#migrating)). Each expert's tensors are its own there, also where the checkpoint stacks them,
-  and in a model folder they are beside the others, wherever the checkpoint keeps the model. Each source tells by its own tensors
-  where it keeps the experts and how it stacks them, so a copy serves a checkpoint under another prefix, and the stacked folder it
-  was made from. A copy may store each quantized matrix's scales and biases as a palette instead ([below](#palettes)).
+  model's other weights and files, making a model folder ([contiguous copies](#contiguous-copies)). Each expert's tensors are its
+  own there, also where the checkpoint stacks them, and in a model folder they are beside the others, wherever the checkpoint
+  keeps the model. Each source tells by its own tensors where it keeps the experts and how it stacks them, so a copy serves a
+  checkpoint under another prefix, and the stacked folder it was made from. A copy may store its matrices in an encoding of fewer
+  bytes: [palettes](#palettes), [escaped](#escaped-matrices).
 - **Direct reads.** `pread` past the system's cache (`F_NOCACHE`, on macOS only; elsewhere reads go through the system's cache)
-  from a pool of reader threads (`OnDemand::with_workers`), into slots. On Apple silicon each piece is read as whole blocks: straight
-  into its slot when the slot, offset and length are aligned, otherwise through a buffer of the reading thread's. Linux's
-  `O_DIRECT` reads are built and tested, and wait for a Linux host to measure them. On unified memory a slot is GPU-visible, so a
-  refill needs no further copy to the GPU. Metal's I/O queue was dropped:
-  scattered reads were slower, and errors were missed ([measured](../benchmarks/experts/metals-loading-queue.md)).
+  from a pool of reader threads (`OnDemand::with_workers`), into slots. On Apple silicon each piece is read as whole blocks:
+  straight into its slot when the slot, offset and length are aligned, otherwise through a buffer of the reading thread's; what a
+  short read leaves is read as asked, and so is a file that refuses such reads, from then on. It took 24% off what requests wait
+  ([measured](../benchmarks/experts/aligned-reads.md)). Linux's `O_DIRECT` reads are built and tested, and wait for [a Linux host
+  to measure them](../plans/32-aligned-reads.md). On unified memory a slot is GPU-visible, so a refill needs no further copy to
+  the GPU. Metal's I/O queue was dropped: scattered reads were slower, and errors were missed
+  ([measured](../benchmarks/experts/metals-loading-queue.md)).
 - **Mapped files or direct reads.** Direct reads for streamed experts; mapping suits start-up and models that fit in
   memory. The store knows the current picks, the guesses and what should stay; the OS knows none of that. A mapped copy
   can leave a second copy in the file cache, a page that isn't in memory stalls whoever touches it, and a failed page
   read can end the process (`SIGBUS`), while a failed direct read fails only its load.
-- **Priorities.** Demand reads go before guesses (`Priority::Demand`, `Priority::Prefetch`), a request for a loading
-  expert waits on that load, and `with_guessing` caps the threads that read guesses.
+- **Requests.** With threads that read, a request returns at once, its leases in the order asked, repeats included; finding an
+  expert, joining its load or starting one is one step under the store's lock, and reading happens outside it.
+- **Priorities.** Demand reads go before guesses (`Priority::Demand`, `Priority::Prefetch`), a request for a loading expert waits
+  on that load, and one that is needed while it is read as a guess goes on with what is needed, from its next piece. A guess is
+  left out where there is no room, and isn't read if nobody holds it when its read would begin. `with_guessing` caps the threads
+  that read guesses.
 - **Sources, composed.** `Disks` reads from the sources added to it, each opened as what it is: a folder of safetensors files
   (`Safetensors`: the checkpoint, a plain mirror, a rank's folder) or a contiguous copy (`Contiguous`), each checked against the
   catalog, and optionally (`of`) against a reference: their origins, the checkpoints their weights came from, mustn't contradict. Each
@@ -101,17 +108,65 @@ rank holds, makes the store for what the rank runs, and tells a report its room 
   speed. The ready-made engines name them in `store.sources`.
 - **Runs.** A reader says which ranges of a slot it reads a record into (`Reader::runs`): its parts, or for an expert that a copy
   holds in one range, the whole record, which the store then cuts into pieces as it does parts (`store.whole_records`, off unless set:
-  measured slower, [plan 32](../plans/32-aligned-reads.md#measured-whole-records)). A piece of a whole record from a copy laid out
+  [measured slower](../benchmarks/experts/whole-records.md)). A piece of a whole record from a copy laid out
   otherwise reads each part it overlaps.
-- **Recording and replay.** `OnDemand::with_recording` notes every call, lease release and load, by one clock
-  (`rheon_experts::recording`); the ready-made engines record with `store.record`. `bench/`'s `reads` program replays a
-  recording on a store built as the engine builds it, and checks every load against the checkpoint ([plan
-  32](../plans/32-aligned-reads.md#the-replay)).
 - **Guesses.** `rheon-predict`'s `Lookahead` runs later layers' routers on the rows an earlier layer's router saw, and
   asks the store for their experts as guesses, held until their layer asks. A lowering feeds it through `Guesses`.
-  It runs on the routing rank and on serving ranks.
+  - Each router (`Gate`) rounds, scores and picks as the model's route does. Its sums may be added in another order than the
+    device's, so a guess can part from the route where scores are close, which costs a load and changes no answer.
+  - A layer without a router, or routed by token, is passed over; those after it are still guessed. A step of `guesses.many` rows
+    or more, a prompt's, asks for all that the rank runs of the nearest later layer with a router.
+  - If guesses pin room that is needed, they are let go of, and none are asked for until the next layer asks.
+  - It runs on every rank. One host alone then splits its layers into picks, experts and sum, as the routing rank does; that lands
+    every route, so a host whose experts stay has no guesser. Guessing saved 6 to 15% of a token for GLM-5.3-Flash on one host,
+    and next to nothing for Qwen4, whose store holds 97% of what is asked for
+    ([measured](../benchmarks/experts/guesses-on-one-host.md)).
 - **Expert masks** (from pruning) aren't built. When they are, a mask removes experts from routing and storage,
-  composes with any store, and outputs are compared against a reference run with the same mask.
+  composes with any store, and outputs are compared against a reference run with the same mask
+  ([open](../plans/06-loading-experts.md#masks)).
+
+### Contiguous copies
+
+`rheon migrate` writes one and `rheon verify` checks it (`rheon_experts_ssd::contiguous`). It costs the disk room and minutes, and
+is worth it where experts' reads matter: decode 2% faster for GLM-5.3-Flash on two hosts
+([measured](../benchmarks/experts/contiguous-copies.md)), and 6% for Qwen4 on one, its prompts 21%
+([measured](../benchmarks/experts/copies-qwen4.md)).
+
+- **Still safetensors.** Each record starts on a 16 KiB boundary, its tensors placed as in a slot. As the format allows no gaps,
+  what lies between is `U8` padding tensors under a reserved name, which other readers see. Shards end at records, and an index
+  names each tensor's shard.
+- **The manifest** names the experts held, each shard's length and header hash, the encodings used, and the *origin*: the shards
+  of the checkpoint the weights came from. A copy of a copy names the first one's origin. It holds checksums of every file and
+  record, or none: they are off unless asked for, as they take most of the time. An unknown version, codec or encoding is refused.
+- **Written beside its source, whole or not at all.** One writer at a time, by a lock file beside the destination. It writes to a
+  staging folder, several shards at once, and publishes it with one rename that refuses to replace anything. The next run removes
+  what a writer that died left behind, if it proves to be this tool's. The files are the same for any number of threads.
+- **What is taken** is every expert, a list (`migrate.experts`) or what another folder holds (`experts_of`), less `exclude`; with
+  `migrate.weights`, the model's other tensors and files too, byte for byte.
+- **Opening reads headers, not payloads:** that the shards, the index and the experts are what the manifest declares and the
+  catalog lays out. Between sources, a shard that two origins both name must have the same length, header and known checksum. That
+  doesn't prove equal weights: a fine-tune in files of other names passes, and so does a file changed in place.
+- **Verify reads everything:** each record as its source and encoding give it, the padding, and for a model folder its other
+  tensors and files. Without checksums, the same change to both the source and the copy isn't seen, nor one to a tensor that
+  wasn't copied.
+
+### Recording and replay
+
+`OnDemand::with_recording` notes every call with its outcome, each lease's release, and each load's issue, commitment and end, by
+one clock (`rheon_experts::recording`); engines record with `store.record`. A recording holds expert numbers, times, the numbers of threads and requests, marks and
+what errors said, and no text or tokens; but it comes from somebody's session.
+
+- **`bench/`'s `reads`** makes a recording's calls again, at their times, on GLM-5's store built as the engine builds it, and lets
+  go of each lease when it was let go of. What goes otherwise than recorded is counted.
+- **Compare arms within the replay,** alternating on the same recordings. It waits somewhat more than the live run did, and its
+  repeats spread up to 10% in the mean wait, so a smaller difference isn't a result
+  ([measured](../benchmarks/experts/replay-against-live.md)). Its times are the recorded ones: a faster read doesn't bring the
+  next request sooner ([a clock that reacts](../plans/44-decode-cost.md) isn't built).
+- **Decoding starts** at the engine's mark. A serving rank has none, so it is taken to start after the last request of more than
+  two rows, too early if a prompt's last chunk had two or fewer.
+- **`--check true`** compares every load that succeeded, part by part and in a pass that isn't timed, with the checkpoint read another
+  way. **`--random SEED`**
+  asks for random experts instead, one request at a time.
 
 ### Palettes
 
@@ -145,6 +200,25 @@ every output is bitwise that of the plain matrix.
 
 Dense weights and shared experts aren't paletted: they are read once and stay in memory, and room for experts is what pays.
 
+### Escaped matrices
+
+The exponents of `bf16` weights take few of their 256 values. A copy written with `migrate.encoding = "escaped"` stores each
+weight's sign and fraction as a byte, and its exponent as a 3-bit code for one of the matrix's seven most frequent, or as an
+escape whose exponent is stored apart (`rheon_core::escaped`). Every output is bitwise that of the plain matrix.
+
+- **The layout follows from descriptors alone,** as the number of escapes is a tensor's length, so a peer that only describes an
+  expert needs no data. A matrix that isn't `bf16`, or whose inputs aren't a multiple of 128, stays plain. Matrices end on a block,
+  and a copy of a copy keeps them, as with [palettes](#palettes).
+- **Every lookup stays inside.** A kernel clamps an escape's place, so a corrupt count reads a wrong exponent, never outside a
+  tensor. The host's decode refuses codes and counts that disagree; a code changed to another common one only verify finds.
+- **It is the dense format's,** so any family whose experts are `bf16` reads it with nothing in its crate changed, also where an
+  affine format leaves them unquantized. Block-scaled formats refuse it. One copy may hold escaped and paletted matrices, and
+  ranks choose apart.
+- **It pays where it changes what a host holds** ([measured](../benchmarks/experts/escaped-experts.md)): Qwen4's experts take at
+  most 4.375 MiB each for 6.0, and one host decodes 9 to 14% faster, two hosts at 24 GiB each 11%. Where every plain expert is
+  held already it costs: 9% a token and 25% a prompt, as its products are slower. Qwen4's preset stays plain until [the mixed
+  prompts](../plans/39-escaped-experts.md#what-is-open) agree.
+
 ## Why: measured
 
 GLM-5.3-Flash in 4 bits (169 GB) decoding on two Apple silicon hosts linked by Thunderbolt, each reading its experts
@@ -152,20 +226,21 @@ from its own SSD, greedy, in ms a token, unless noted.
 
 | Decision | Effect |
 | ---- | ---- |
-| Rules that count a prompt's rows (`Keep::used_by`), with other weights | 190 to 171 after a 1,973-token prompt; about 150 to 144 after 283 |
-| Uses that fade (`Faded`) | 5 to 12% fewer loads in most replayed recordings, 1% more in one |
-| Guesses with the next layers' routers | 163–167 to 152–153 |
-| Reads in pieces of 512 KB to 1 MB, the most urgent first (`with_pieces`) | 126 to 112–115; 256 KB is slower than whole tensors |
-| A copy on a serving host's second disk, read from whichever is less busy | 115.5–116.0 to 109.6–111.8 |
-| Each row of a check gets its own guesses, four layers ahead (8, 6, 4, 2 experts) | 109.4–109.5 to 106.1–108.1, the same text |
+| Rules that count a prompt's rows (`Keep::used_by`), with other weights | 190 to 171 after a 1,973-token prompt; about 150 to 144 after 283 ([measured](../benchmarks/experts/reading.md#rules-that-count-a-prompts-rows)) |
+| Uses that fade (`Faded`) | 5 to 12% fewer loads at most sizes of room in one replayed session, 1% more at one ([counted](../benchmarks/experts/rules-replayed.md)) |
+| Guesses with the next layers' routers | 163–167 to 152–153 ([measured](../benchmarks/experts/reading.md#guesses-of-the-next-layers-experts)) |
+| Reads in pieces of 512 KB to 1 MB, the most urgent first (`with_pieces`) | 126 to 112–115; 256 KB is slower than whole tensors ([measured](../benchmarks/experts/reading.md#pieces)) |
+| A copy on a serving host's second disk, read from whichever is less busy | 115.5–116.0 to 109.6–111.8 ([measured](../benchmarks/experts/reading.md#a-second-disk)) |
+| Reads of whole blocks | 112.8 to 98.3 at the medians of sixteen runs ([measured](../benchmarks/experts/aligned-reads.md#in-the-engine)) |
+| Each row of a check gets its own guesses, four layers ahead (8, 6, 4, 2 experts) | 109.4–109.5 to 106.1–108.1, the same text ([measured](../benchmarks/experts/where-loading-waits.md)) |
 | Starting with the experts already loaded (`MoeEarly`) | 8 layers on one GPU: 24 to 27% less time, and the same with none loaded ([measured](../benchmarks/backends/chain-of-layers.md#starting-early-from-a-list-as-built)). Not with real loads, and in no ready-made engine |
-| What each piece is worth, one off at a time | All on 104.4–107.1, all off 177–183. GPU kept awake +45, router guesses +21, the model's own guesses +12, second disk +8, pieces +6, each row's guesses +4 |
+| What each piece is worth, one off at a time | All on 104.4–107.1, all off 177–183. GPU kept awake +45, router guesses +21, the model's own guesses +12, second disk +8, pieces +6, each row's guesses +4 ([measured](../benchmarks/experts/what-each-piece-is-worth.md)) |
 | Scales and biases stored as a palette, 7.7% more experts in the same room ([measured](../benchmarks/experts/paletted-two-hosts.md)) | 95.4 to 83.4 (prompts 6.9% faster), the same text; at equal room, 89.8 from smaller reads alone |
-| 24 prompts of other kinds, all on against all off | 104.3 ± 6.1 against 219.3 ± 8.4 (2.12×; short prompts 2.18×), the same text in every pair; 2.71 against 2.37 J a token |
+| 24 prompts of other kinds, all on against all off | 104.3 ± 6.1 against 219.3 ± 8.4 (2.12×; short prompts 2.18×), the same text in every pair; 2.71 against 2.37 J a token ([measured](../benchmarks/experts/what-each-piece-is-worth.md#24-prompts-all-on-against-all-off-with-power)) |
 
 How often a later layer's router, on an earlier layer's rows, names a row's 8 experts of 288: 70.6, 61.2, 55.3 and
-50.6% at 1 to 4 layers ahead after a short prompt; 67.2 down to 46.0% after a long one. That bounds how far ahead
-guessing pays.
+50.6% at 1 to 4 layers ahead after a short prompt; 67.2 down to 46.0% after a long one
+([measured](../benchmarks/experts/later-layers-routers.md)). That bounds how far ahead guessing pays.
 
 Tried and not kept:
 

@@ -81,8 +81,8 @@ For supported models and settings. What anyone plugs in has the promises its tes
 GLM-5's text model was read in full against the authors' code (Transformers `glm5_next`, `eager` attention and experts, on
 the CPU), on tiny made-up models, with every stage of rheon's CPU given the authors' inputs. In `f32` every stage agrees to
 about `1e-5` of the row's largest value. In `bf16`, latent attention differs by noise of the same size as the authors' own
-`bf16` differs from their `f32`. So the measure is the distance to a more exact answer (their `f32`, same inputs and keys), and
-the native profile settles each difference by it:
+`bf16` differs from their `f32` ([measured](../benchmarks/glm5/against-the-authors-code.md)). So the measure is the distance to a
+more exact answer (their `f32`, same inputs and keys), and the native profile settles each difference by it:
 
 | Difference | Native |
 | ---- | ---- |
@@ -96,11 +96,27 @@ the native profile settles each difference by it:
 | An index without the unfinished block (`tail` off) | Refused |
 
 Config settings rheon would otherwise ignore are read as theirs are, or refused: a latent layer that reuses the previous
-layer's choice (`indexer_types`, `index_topk_*`), a decay without a lower bound, attention biases, tied embeddings and
-activations other than SiLU are refused. Defaults (`index_kpool` 16, `n_shared_experts` 1, `swiglu_limit` 10) are theirs.
+layer's choice (`indexer_types`, `index_topk_*`), a decay without a lower bound, attention biases, tied embeddings, key heads
+that query heads share, unknown layer types and activations other than SiLU are refused. Defaults (`index_kpool` 16,
+`n_shared_experts` 1, `swiglu_limit` 10, where 0 makes products of 0) are theirs.
 
 `Replay` stays GLM-5's config default until `Native` has qualified at real sizes, with compressed weights, over long runs and
 on every backend. A regression that repeats there reopens the choice of `Once`.
+
+### Qwen3.5 and Qwen4
+
+Their reference is transformers (`qwen3_5_moe`; `qwen4`, `qwen4_moe`, `qwen4_exp`, and `MtpModel` for the layer that guesses). MLX is what
+a real Qwen3.5 checkpoint's runs can be replayed against, and llama.cpp a comparison; neither decides. Both are built `Native`, the
+distances are recorded for [Qwen3.5](../benchmarks/qwen35/against-the-authors-code.md) and
+[Qwen4](../benchmarks/qwen4/against-the-authors-code.md), and rheon differs on purpose here:
+
+| Difference | Native |
+| ---- | ---- |
+| Equal scores of the index's blocks: their `topk` leaves open which wins, and scores of 0 are common | The earlier block; a score that isn't a number is the worst |
+| Rotation: theirs rounds `cos`, `sin` and each step to `T` | Rounds once |
+| The softmax's weights: their eager attention rounds them to `T` before the values | Not rounded |
+| The n-grams' gate: theirs rounds each step to `T` | `f32` through, rounded once |
+| The rows of the layer that guesses: their `MtpCache` counts them from one, so that on a prompt a pair's picks reach the next pair's row, a later one | Counted from zero, so the index is causal as the trunk's is; the fixtures run theirs on a plain cache, which is too |
 
 ## Testing and conformance
 
@@ -119,6 +135,9 @@ on every backend. A regression that repeats there reopens the choice of `Once`.
 - **GLM-5's limits** (`rheon-arch-glm5/tests/reference.rs`): each stage within `2^-15` of the row's largest value in `f32`;
   latent attention in `bf16` on average at most 1.15 times as far from the exact answer as theirs, no row further than twice
   theirs plus `2^-6`, near-tie rows left out; the same experts; a whole `f32` run with logits within `2^-12`.
+- **Qwen3.5's and Qwen4's limits** (their crates' `tests/model.rs`): the first `n` layers' logits within `n / 256` of the authors', relative
+  to the larger of a logit and one, and the same picks; the layer that guesses within `5 / 256`. Metal's logits within `1 / 16` of the
+  CPU's largest in `bf16`.
 - Fixtures are made by `generate*.py` scripts beside each crate's tests, which import the authors' code and copy none. A
   capture is used once two captures of the same run are bitwise equal. Captured tensors of real models stay out of this
   repository.

@@ -8,7 +8,7 @@ Whether that is faster isn't known, because each checked token may need other ex
 
 ## One round
 
-The engine holds `t`: picked, but not read yet. A guesser offers `d1 d2 d3`. (Checking a given draft is part of the [plain engine's](02-plain-engine.md) driver. It is told here in full.)
+The engine holds `t`: picked, but not read yet. A guesser offers `d1 d2 d3`. (Checking a given draft is part of [the plain engine](../design/execution.md#the-plain-engine). It is told here in full.)
 
 | | What | Example |
 | ---- | ---- | ---- |
@@ -137,7 +137,7 @@ On two hosts, the extra layer's router still goes to the host, as every layer's 
 
 #### Step 1, as built
 
-`Block::Best` follows a head when a plan is made with `PlanCtx::picking`: each row's best token, by `best_token` (the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row with a NaN). The trial reads `k + 1` ids at the cut. Before it, the host's decision took about 0.4 ms a round: reading 1.2 MB of scores and finding the best. With it, that is gone; on two hosts, 126.6 ms a token against 127.1 without it, within the noise of a run ([measured](03-expert-parallel.md#measured-the-lean-exchange-on-two-hosts)).
+`Block::Best` follows a head when a plan is made with `PlanCtx::picking`: each row's best token, by `best_token` (the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row with a NaN). The trial reads `k + 1` ids at the cut. Before it, the host's decision took about 0.4 ms a round: reading 1.2 MB of scores and finding the best. With it, that is gone; on two hosts, 126.6 ms a token against 127.1 without it, within the noise of a run ([measured](../benchmarks/glm5/an-exchange.md#decoding)).
 
 #### Step 2, as built
 
@@ -271,7 +271,7 @@ guessing, and with guessing one at a time.
 ### Other guessers, each an experiment
 
 A recording of the words shows how often copying is right, and a draft model if it runs with proven
-[independence](00-numbers-and-speed.md#promises); otherwise the draft has to read the text in the same cuts and turns. The model's own guesser and
+[independence](../design/numbers.md#promises); otherwise the draft has to read the text in the same cuts and turns. The model's own guesser and
 a trained one also need the big model's inner rows. For trees a recording shows which path would have been right, and not what the others
 would have cost. Time is measured in live runs.
 

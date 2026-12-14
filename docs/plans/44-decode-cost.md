@@ -1,7 +1,7 @@
 # Predicting time per decoded token
 
 **Planned.** Can a change in slots, disk speed or ownership be ranked before a live run?
-[Critical paths](01-baseline.md#where-the-time-goes) explain a run. The [store replay](32-aligned-reads.md#the-replay)
+[Critical paths](01-baseline.md#where-the-time-goes) explain a run. The [store replay](../design/experts.md#recording-and-replay)
 reissues recorded calls at their original times. A prediction must also move later calls when earlier work changes:
 this is the clock that reacts, which [plan 6](06-loading-experts.md#replay) asks of a replay.
 

@@ -55,7 +55,7 @@ measure = false
 [tables]
 # Read from disk, or joined in memory.
 on_disk = true
-# KiB read around each row, aligned to its file (step 7's fastest).
+# KiB read around each row, aligned to its file: the fastest measured.
 window_kb = 4
 threads = 16
 # Rows kept in memory.

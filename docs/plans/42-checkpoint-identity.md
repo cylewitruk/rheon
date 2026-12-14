@@ -13,7 +13,7 @@ So do two disks that can supply different pieces of one expert. This is the weig
 ## What is checked today
 
 At `8b0462a`, the [handshake](../design/cluster.md#expert-parallelism) compares configuration and shared settings.
-For [composed sources](32-aligned-reads.md#sources-composed), `contiguous::agree` checks the length and header hash
+For [composed sources](../design/experts.md#contiguous-copies), `contiguous::agree` checks the length and header hash
 of each shard named by both origins, and its file hash if both have one. Disjoint origins pass. Even with checksums,
 opening a copy and verifying its payload are separate operations. Keep
 `a_payload_changed_in_place_passes_open_and_fails_verify` as the control; it runs with checksums off, so the same change

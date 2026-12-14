@@ -1,7 +1,6 @@
 # Benchmarks: backends
 
-Kernels, launches and products, measured alone on made-up weights unless a row says otherwise. Each record is where its plan has it
-until the plan is closed or cut down.
+Kernels, launches and products, measured alone on made-up weights unless a row says otherwise.
 
 | Record | What was measured |
 | ---- | ---- |
@@ -19,12 +18,13 @@ until the plan is closed or cut down.
 | [Rows of a prompt in latent attention](prompt-rows-together.md) | A 1,973-token prompt on two hosts: each row's read in a launch of its own against rows together |
 | [Products of several rows](fused-products.md#experts-alone) | 133 experts of 4096 by 2048, 4 bits: `Stored` against `Fused`, at 28 rows and at 1, on both host classes |
 | [Rows in place](rows-in-place.md) | One layer of latent attention for one token, 2,048 keys chosen in blocks: rows from one prompt and a buffer for each row against rows in place |
-| [Why shared reads](../../plans/38-shared-reads.md#why-measured) | A prototype on rheon's kernel source and real Qwen4 experts: dense products that read each weight once for several rows, and fast math |
-| [Shared reads](../../plans/38-shared-reads.md#measured) | Qwen4-35B-A3B `bf16` through the engine, against the build before, alternating. Two builds: shared reads at every row count, prompts on each host alone and on two hosts; and the kept one, `gemv` below three rows, decode on the 48 GB host and on two hosts and a prompt on the 48 GB host only |
+| [Why shared reads](shared-reads.md#before-building) | A prototype on rheon's kernel source and real Qwen4 experts: dense products that read each weight once for several rows, and fast math |
+| [Shared reads](shared-reads.md#through-the-engine) | Qwen4-35B-A3B `bf16` through the engine, against the build before, alternating. Two builds: shared reads at every row count, prompts on each host alone and on two hosts; and the kept one, `gemv` below three rows, decode on the 48 GB host and on two hosts and a prompt on the 48 GB host only |
+| [A call's dense experts in one launch](dense-experts-together.md) | Qwen4-35B-A3B `bf16`: a call's dense experts in one launch a projection against the build before, alternating; decode, prompt, launches and steps |
 | [What the palette costs the GPU](palette-lookup.md) | The fused picked kernel against a copy that reads scales and biases through a palette: 300 recorded decode selections a rank replayed on 48 real experts, on both hosts |
 | [Palettes decoded before the product](palettes-decoded.md#experts) | 256 made-up experts of Qwen4's shapes on Metal: products of plain matrices against paletted ones decoded first |
 | [Embeddings and dispatch with palettes](palettes-decoded.md#embeddings) | An embedding table of 151,936 rows: plain against paletted rows read in place, at 1 and 64 tokens, and the whole table decoded for one token; and plain products' encoding and GPU time on this work against the build before it, 48 pairs (`bench/src/bin/dispatch.rs`) |
-| [Escaped products by rows](../../plans/39-escaped-experts.md#why-measured) | One layer's eight Qwen4 experts as the engine launches them: plain against escaped products that decode in registers, GPU time at 1 to 16 rows an expert, on both host classes |
-| [Escaped experts read in place or decoded first](../../plans/39-escaped-experts.md#step-4b-measured) | GPU time of 16 escaped experts' gate projections, read in place against decoded first, by rows, on both host classes |
+| [Escaped products by rows](escaped-products.md#plain-against-escaped-before-building) | One layer's eight Qwen4 experts as the engine launches them: plain against escaped products that decode in registers, GPU time at 1 to 16 rows an expert, on both host classes |
+| [Escaped experts read in place or decoded first](escaped-products.md#in-place-against-decoded-first-as-built) | GPU time of 16 escaped experts' gate projections, read in place against decoded first, by rows, on both host classes |
 | [Uses of one memory](../../design/backends.md#gpu-queues-rheon-queue) | The host's time to begin and end a layer's 256 reads of one memory beside as many standing uses as a large store's tables hold, looking at each use against only those around it (the ignored test `uses_beside_a_large_stores`). Recorded only there |
 | [A launch's cost](../../status.md#latest-numbers) | GPU time of a command buffer of `gemv`s over their count, when each launch reads the one before and when none does (the ignored test `launch_cost`). Recorded only in status |

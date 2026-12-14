@@ -283,6 +283,14 @@ impl ResidualKind for HyperConnections {
 
 /// Several streams; each sublayer reads the mean of the normed streams, each value weighed by a low-rank mixer of them, and its output
 /// is added to each stream, weighed per stream. Qwen4's.
+///
+/// Of a row of `s` streams `x`, in `f32` but where `T(…)` rounds to the activation type:
+///
+/// - `n = T(x · (Σ x² / width + eps)^-1/2 · norm)`, each stream on its own, rounded once.
+/// - What the sublayer reads, each channel: `T(Σ g / s)` over the streams' values `g = T(T(sigmoid(T(up · low))) · n)`, in order of the
+///   streams, where `low = T(silu(T(T(down · n) / s)))`. The last mixer gives the rows that the head reads, with no norm after.
+/// - Written back, each stream is `T(x + T(output · w))`, `x` as it was before the norm, of the stream's `w = T(2 ·
+///   T(sigmoid(T(T(inject · n) / s))))`.
 #[derive(Clone, Copy, Debug)]
 pub struct GatedStreams;
 

@@ -25,7 +25,7 @@ A chunk picks 16,384 times per layer, but could use anywhere from 8 to all 288 e
 ## Why the answer stays the same
 
 - A chunk in a layer needs its own result of the layer before, and what earlier chunks left in *this* layer. Both are there.
-- A row's numbers don't depend on [cuts or neighbours](00-numbers-and-speed.md#promises). Only the order of work changes.
+- A row's numbers don't depend on [cuts or neighbours](../design/numbers.md#promises). Only the order of work changes.
 - An expert's result for a pick doesn't depend on the other picks.
 
 ## One layer
@@ -67,7 +67,7 @@ With half of the picks on another host, 8 chunks send up to 128 MiB of rows (mor
 
 ## Stopping and failing
 
-A window is published whole or not at all. `prefill` works as [before](02-plain-engine.md#each-step-is-all-or-nothing): an error says how many new tokens were read in *earlier windows*, and hands back the chunks that are left, cut as they were. Work that is still under way ends before anything is used again.
+A window is published whole or not at all. `prefill` works as [before](../design/execution.md#the-plain-engine): an error says how many new tokens were read in *earlier windows*, and hands back the chunks that are left, cut as they were. Work that is still under way ends before anything is used again.
 
 So a cancel loses up to one window. That is a reason to limit its size.
 
