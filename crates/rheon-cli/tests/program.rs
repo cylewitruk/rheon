@@ -14,8 +14,10 @@ use std::{
 };
 
 use rheon::{
-    TensorDesc, TensorView, cpu,
+    DType, TensorDesc, TensorView, cpu,
+    quant_mlx::AffineParams,
     safetensors::{Safetensors, write},
+    testing::forms,
     tokens::{Specials, Tokens},
 };
 use rheon_arch_glm5::{
@@ -23,7 +25,7 @@ use rheon_arch_glm5::{
     testing::{TEXT_FILES, text_folder as glm5_text_folder},
 };
 use rheon_arch_qwen4::{
-    family::{Qwen4, Qwen4Dense},
+    family::{Qwen4, Qwen4Moe},
     testing::folder_of as qwen4_folder_of,
 };
 use rheon_cli::{Failure, Io, Listed as _, args, family_of, main_on, tok};
@@ -175,6 +177,47 @@ fn a_prompt_from_a_file_or_standard_input_runs_through_the_chat_format() {
     let from_stdin = glm5_run(&made, &args, "Hello there!");
     from_stdin.outcome.unwrap();
     assert_eq!(tok::read(&ids).unwrap(), picked);
+}
+
+/// The report of `model` run over a few ids with `args`.
+fn reported(model: &Made, args: &[&str]) -> Value {
+    let out = Made::new("out");
+    let (input, written) = (out.0.join("in.tok"), out.0.join("report.json"));
+    tok::write(&input, &[1, 7, 3, 2]).unwrap();
+    let base = ["run", "--model", at(&model.0), "--input-tokens", at(&input)];
+    let rest = ["--max-tokens", "1", "--report", at(&written)];
+    let ran = program(&[&base[..], &rest, args].concat(), "");
+    ran.outcome.unwrap();
+    report(&written)
+}
+
+#[test]
+fn a_report_has_the_settings_as_read_and_names_those_nothing_reads() {
+    // A model with experts: the preset, the file, then the changes; every section with its defaults, its migration's too.
+    let made = glm5(&[]);
+    let host = made.0.join("host.toml");
+    fs::write(&host, "[store]\nreaders = 2\nsoonest = true\n").unwrap();
+    let args = [
+        &GLM5[..],
+        &["--settings", at(&host), "--set", "store.readers=3"],
+        &["--set", "store.typo=1", "--set", "tables.threads=1"],
+    ];
+    let told = reported(&made, &args.concat());
+    let settings = &told["settings"];
+    assert_eq!(settings["store"]["readers"], 3);
+    assert_eq!(settings["store"]["soonest"], true);
+    assert_eq!(settings["store"]["keep_freed_mib"], 1024);
+    assert_eq!(settings["guesses"]["ahead"], json!([8, 6, 4, 2]));
+    assert_eq!(settings["load"]["stay"], false);
+    assert_eq!(settings["migrate"]["encoding"], "paletted");
+    assert_eq!(told["unread"], json!(["store.typo", "tables"]));
+    // One without reads no store.
+    let dense = qwen4_folder_of("dense", |_| false);
+    let told = reported(&dense, &["--set", "store.gib=1"]);
+    assert_eq!(told["settings"]["model"], json!({"guessing": "auto"}));
+    assert_eq!(told["settings"]["engine"]["choose_on_device"], true);
+    assert_eq!(told["settings"]["store"], Value::Null);
+    assert_eq!(told["unread"], json!(["store"]));
 }
 
 #[test]
@@ -335,14 +378,14 @@ fn a_family_is_found_by_its_tags_or_its_name() {
     let glm5 = glm5(&[]);
     assert_eq!(detected(&glm5, None), Ok(Glm5::OFFERED));
     let routed = qwen4_folder_of("moe", |_| false);
-    assert_eq!(detected(&routed, None), Ok(Qwen4::OFFERED));
+    assert_eq!(detected(&routed, None), Ok(Qwen4Moe::OFFERED));
     // An outer tag alone.
     let dense = qwen4_folder_of("dense", |_| false);
     retag(&dense, Some("qwen4"), None);
-    assert_eq!(detected(&dense, None), Ok(Qwen4Dense::OFFERED));
-    // A name of two adapters: the config picks one.
-    assert_eq!(detected(&dense, Some("qwen4")), Ok(Qwen4Dense::OFFERED));
-    assert_eq!(detected(&routed, Some("qwen4")), Ok(Qwen4::OFFERED));
+    assert_eq!(detected(&dense, None), Ok(Qwen4::OFFERED));
+    // A name of two models: the config picks one.
+    assert_eq!(detected(&dense, Some("qwen4")), Ok(Qwen4::OFFERED));
+    assert_eq!(detected(&routed, Some("qwen4")), Ok(Qwen4Moe::OFFERED));
     // No tags: refused, naming `--family`; named, the family's parser reads it.
     retag(&glm5, None, None);
     let untagged = detected(&glm5, None).unwrap_err();
@@ -490,10 +533,14 @@ fn migrate_then_verify_each_family_with_routed_experts() {
         args.extend(rest);
         program(&args, "")
     };
-    let migrated = migrate("migrate", &glm5, &GLM5);
+    // Its preset asks for palettes, which its unquantized experts have no scales for.
+    let refused = migrate("migrate", &glm5, &GLM5).outcome.unwrap_err();
+    assert!(refused.to_string().contains("paletted"), "{refused}");
+    let plain = [&GLM5[..], &["--set", "migrate.encoding=plain"]].concat();
+    let migrated = migrate("migrate", &glm5, &plain);
     migrated.outcome.unwrap();
     let wrote: Value = serde_json::from_str(&migrated.stdout).unwrap();
-    let verified = migrate("verify", &glm5, &GLM5);
+    let verified = migrate("verify", &glm5, &plain);
     verified.outcome.unwrap();
     let read: Value = serde_json::from_str(&verified.stdout).unwrap();
     assert_eq!(read["verified"], wrote["migrated"]);
@@ -542,6 +589,113 @@ fn migrate_then_verify_each_family_with_routed_experts() {
             .to_string()
             .contains("no routed experts")
     );
+}
+
+/// A setting that another took the place of is refused by every command that reads its section, naming that one.
+#[test]
+fn every_command_refuses_a_setting_that_is_gone() {
+    let (to, qwen4) = (Made::new("to"), qwen4_folder_of("moe", |_| false));
+    let (copy, ids) = (to.0.join("copy"), to.0.join("in.tok"));
+    fs::write(&ids, "1 7 3").unwrap();
+    let out = to.0.join("out.tok");
+    for (command, rest) in [
+        (
+            "run",
+            ["--input-tokens", at(&ids), "--output-tokens", at(&out)].as_slice(),
+        ),
+        ("migrate", &["--to", at(&copy)]),
+        ("verify", &["--to", at(&copy)]),
+    ] {
+        for (gone, now) in [
+            ("store.copies=[\"a\"]", "store.sources"),
+            ("migrate.palette=true", "migrate.encoding"),
+        ] {
+            let args = [
+                &[command, "--model", at(&qwen4.0), "--set", "store.gib=1"],
+                rest,
+                &["--set", gone],
+            ];
+            let refused = program(&args.concat(), "").outcome.unwrap_err().to_string();
+            assert!(refused.contains(now), "{command} {gone}: {refused}");
+        }
+    }
+}
+
+/// A migration takes the experts of a layer that guesses whether or not the model is to guess, and so tells the format by them too.
+#[test]
+fn a_migration_tells_the_format_by_every_expert_it_takes() {
+    let qwen4 = qwen4_folder_of("moe", |_| false);
+    let read = Safetensors::read(&qwen4.0.join("model.safetensors")).unwrap();
+    let file = read.to_file().unwrap();
+    let four = AffineParams::new(4, 32).unwrap();
+    let own = |name: &str| name.starts_with("mtp.layers.0.mlp.experts.");
+    let picks = |name: &str| own(name) && forms::in_groups(&file, name);
+    let [quantized, _] = forms::copies(&file, four, DType::BF16, picks);
+    assert!(
+        quantized
+            .tensors
+            .keys()
+            .any(|name| own(name) && name.ends_with(".scales"))
+    );
+    let config = fs::read_to_string(qwen4.0.join("config.json")).unwrap();
+    let mixed = forms::folder("mixed", &config, &quantized);
+    let to = Made::new("to");
+    let copy = to.0.join("copy");
+    for command in ["migrate", "verify"] {
+        let args = [command, "--model", at(&mixed.0), "--to", at(&copy)];
+        let sets = ["--set", "model.guessing=false", "--set", "store.gib=1"];
+        program(&[&args[..], &sets].concat(), "").outcome.unwrap();
+    }
+}
+
+/// The format a folder is in is told by its tensors, and held to when `--stored-as` names it; a folder of experts that holds none tells
+/// nothing, and what says it is named.
+#[test]
+fn a_folders_form_is_told_by_its_tensors_or_named() {
+    let qwen4 = qwen4_folder_of("moe", |_| false);
+    let ids = Made::new("ids");
+    let prompt = ids.0.join("in.tok");
+    fs::write(&prompt, "1 7 3 2 8 4").unwrap();
+    let out = ids.0.join("out.tok");
+    let run = |more: &[&str]| {
+        let args = [
+            &[
+                "run",
+                "--model",
+                at(&qwen4.0),
+                "--input-tokens",
+                at(&prompt),
+            ][..],
+            &["--output-tokens", at(&out), "--max-tokens", "4", "--greedy"],
+            &["--set", "store.gib=1", "--set", "store.slots=40"],
+            more,
+        ]
+        .concat();
+        let ran = program(&args, "");
+        (ran.outcome).map(|()| fs::read_to_string(&out).unwrap())
+    };
+    let told = run(&[]).unwrap();
+    for form in ["dense", "affine"] {
+        assert_eq!(run(&["--stored-as", form]).unwrap(), told, "{form}");
+    }
+    let refused = |more: &[&str], parts: &[&str]| {
+        let error = run(more).unwrap_err().to_string();
+        for part in parts {
+            assert!(error.contains(part), "{error}");
+        }
+    };
+    refused(
+        &["--stored-as", "block-float"],
+        &["block-float", "isn't built in for qwen4", "dense, affine"],
+    );
+    let none = Made::new("none");
+    let empty = write([], &BTreeMap::new()).unwrap();
+    fs::write(none.0.join("model.safetensors"), empty).unwrap();
+    let parts = ["holds no routed expert", "--stored-as", "dense, affine"];
+    refused(&["--experts", at(&none.0)], &parts);
+    // The experts' numbers are the files' to say.
+    let gone = ["--set", "model.bits=4"];
+    refused(&gone, &["model.bits is gone", "the files say"]);
 }
 
 /// The program itself, off macOS: a dense family's ids alone, on the CPU.
@@ -810,13 +964,13 @@ fn a_flat_config_is_found_by_its_text_models_tag() {
         document["model_type"] = json!("qwen4_text");
     });
     let command = args::read(["run", "--model", at(&flat.0)].map(str::to_owned)).unwrap();
-    assert_eq!(family_of(&command).unwrap(), Qwen4Dense::OFFERED);
+    assert_eq!(family_of(&command).unwrap(), Qwen4::OFFERED);
     // A null `text_config` is none.
     let path = flat.0.join("config.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     document["text_config"] = Value::Null;
     fs::write(&path, document.to_string()).unwrap();
-    assert_eq!(family_of(&command).unwrap(), Qwen4Dense::OFFERED);
+    assert_eq!(family_of(&command).unwrap(), Qwen4::OFFERED);
 }
 
 #[test]

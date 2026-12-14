@@ -6,7 +6,7 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 Unix. A cargo feature of it is named for the crate it brings: a backend (`backend-cpu`, `backend-metal`, `backend-cuda`), a
 weight format (`quant-mlx`, `quant-fp`), or the link between Apple hosts over Thunderbolt (`transport-apple-rdma`). No feature
 turns a family on: a family's crate depends on `rheon`, and a user adds it beside `rheon` (`rheon-arch-glm5`, `rheon-arch-llama`,
-`rheon-arch-qwen4`; GLM-5's and Qwen4's turn on `quant-mlx`). DeepSeek-V4.1's adapter is the one still in the facade, behind
+`rheon-arch-qwen4`). Nor does a family turn on a format, as it is read in any: what offers a model does. DeepSeek-V4.1's wiring is the one still in the facade, behind
 `deepseek4`, until it moves the same way. Its `testing` feature brings a made-up family that belongs to none (`rheon::testing`),
 generic over the backend, which the builder's own tests run over on the CPU. It has no feature for `train`, which is depended on
 directly.
@@ -14,18 +14,18 @@ directly.
 | Layer | Crates | Notes |
 | ---- | ---- | ---- |
 | Core | `core` (dtypes, tensors, errors, the step IR and its values, plan passes, backend, store, sequence, architecture and capability traits) | No op families and no heavy dependencies. The IR lives in core because `Architecture::plan` returns it, and plan passes beside it, as its `pass` module |
-| Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus rheon's own; see [Backends](backends.md)), `backend-cuda` (cudarc; not yet run on a GPU), `queue` (what GPU queues share apart from encoding) | No `backend-mlx`: MLX's runtime stays out of rheon |
+| Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus rheon's own; see [Backends](backends.md)), `backend-cuda` (cudarc; not yet run on a GPU), `queue` (what GPU queues share apart from encoding; the CPU takes its access to memory) | No `backend-mlx`: MLX's runtime stays out of rheon |
 | Formats | `quant-mlx` (MLX affine quantization), `quant-fp` (FP8 and FP4 with E8M0 block scales, and tables of rows with their scales), `weights-safetensors` (read, or memory-mapped with memmap2) | |
 | Layers | `layers` (a module a family: `base`, `embed`, `attn`, `ssm`, `ffn`, `moe`, `residual`) | Op-family traits and their default compositions, without cargo features. See [Layer families](#layer-families) |
 | Composed models | `states` (what a layer keeps of a sequence), `mixers` (what reads the past), `decoder` (a model made of parts) | Parts over the op families. See [Ready-made parts](ready-made.md) |
-| Architectures | `arch-deepseek4`, `arch-glm5`, `arch-llama`, `arch-qwen35`, `arch-qwen4` | One per model family: its model, and in its `family` module, on Unix, its adapters for the builder with their presets (GLM-5's, Llama's and Qwen4's) |
+| Architectures | `arch-deepseek4`, `arch-glm5`, `arch-llama`, `arch-qwen35`, `arch-qwen4` | One per model family: its model, and in its `family` module, on Unix, its family and models for the builder (GLM-5's, Llama's and Qwen4's), releases of them, and their presets |
 | Experts | `experts` (stores, readers, keep rules, stacked records; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (reads records from a checkpoint's files, past the system cache on macOS and as whole blocks on Apple silicon, from one or more copies; writes contiguous copies), `predict` (guesses of later layers' experts) | See [Experts](experts.md) |
 | Cluster | `transport` (link traits; its `inproc` module is a link with both ends in one process, which the builder can put ranks on and tests use), `transport-jaccl` (over `jaccl-rs`), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
 | Scheduling | `sched-single` (one conversation on one host: the plain engine) | |
-| Support | `settings` (layered settings, read strictly), `bench` (times, checks and compares parts of models), `testing` (what tests share that no family owns: values, buffers of any backend, folders, recorded bytes, a device backend's contract) | `testing` isn't published and depends on no backend or family. A family's or a crate's own fixtures are its `testing` feature |
-| Text and the program | `tokens` (tokenizers), `sample` (choosing a reply's tokens: greedy or sampled, penalties, a pick's limits; and the interface a conversation runner drives an engine by), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | The program names its adapters once, in a list that says what each has (how it loads, its text, whether it migrates), detects which of them a folder is and builds it with the facade's builder. The list is one for every backend, so the program runs on a backend that has every listed adapter's ops; offering one that has only some needs a list a backend. DeepSeek-V4.1's isn't in the list yet |
+| Support | `settings` (layered settings, read strictly, whole or a section by each part), `bench` (times, checks and compares parts of models), `testing` (what tests share that no family owns: values, buffers of any backend, folders, recorded bytes, a device backend's contract) | `testing` isn't published and depends on no backend or family. A family's or a crate's own fixtures are its `testing` feature |
+| Text and the program | `tokens` (tokenizers), `sample` (choosing a reply's tokens: greedy or sampled, penalties, a pick's limits; and the interface a conversation runner drives an engine by), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | The program names its models once, in a list that says what each has (how it loads, its text, whether it migrates, its preset), detects which of them a folder is and builds it with the facade's builder. The list is one for every backend, so the program runs on a backend that has every listed model's ops; offering one that has only some needs a list a backend. DeepSeek-V4.1's isn't in the list yet |
 | Training | `train` (what an update learns from, how it steps, and the trainer that runs a model's forwards and backwards for it) | See [Training](training.md) |
-| Facade | `rheon` | The engine's pieces, re-exported. `rheon::builder` holds the builder (`rheon::Engine::builder()`) over a family contract (`rheon::family`), which a family's crate implements; detection over a list of adapters (`rheon::builder::detect`); and the routing and serving ranks they are put together from (`rheon::ranks`, on every target). It depends on no family but DeepSeek-V4.1, whose adapter it still holds. Cargo features for backends, formats and the link between Apple hosts |
+| Facade | `rheon` | The engine's pieces, re-exported. `rheon::builder` holds the builder (`rheon::Engine::for_model`) over the contracts of a family and its models (`rheon::family`), which a family's crate implements; detection over a list of models (`rheon::builder::detect`); what makes an engine's parts (`rheon::builder::{store, guesser, link, placement}`), which a crate of one's own implements; and the routing and serving ranks they are put together from (`rheon::ranks`, on every target). It depends on no family but DeepSeek-V4.1, whose wiring it still holds. Cargo features for backends, formats and the link between Apple hosts |
 
 `rheon` (`cli`) replaces the programs written for each family. `examples/qwen4`, a workspace member, quantizes a Qwen4 checkpoint's experts (`qwen4-quantize`) until a migration writes them.
 `examples/foreign-expert`, outside the workspace, is a crate that brings its own expert and its own way to pick.
@@ -99,7 +99,9 @@ and where the *Native* and *Replay* profiles differ ([Numbers](numbers.md)). Thi
 Each family that a model can run exactly has an `Exact*` marker beside it.
 
 **Quantized weights.** `Linear<Affine>` uses the same `Matrix` type as `Dense`, so a family built from matrices has one
-implementation, generic over `Q`, and a checkpoint may mix the two. Quantized values stay packed in memory. `Affine`
-reads a config's quantization block: a default of bits and group size, per-matrix entries, and `false` for a matrix
-left unquantized. Modes and widths the format doesn't read are errors that name the entry. Resolving a matrix checks
-its tensors' descriptors and reads no values.
+implementation, generic over `Q`, and a checkpoint may mix the two. Quantized values stay packed in memory. Whether a matrix
+is quantized, its tensors say (`QuantFormat::held`). `Affine` reads a config's quantization block for the numbers: a default of
+bits and group size, per-matrix entries, and `false` for a matrix said to be left unquantized; without one they follow from a
+matrix's shapes and columns, but for a paletted one's. Modes and widths the format doesn't read are errors that name the entry.
+Resolving a matrix checks its tensors' descriptors and reads no values. A format that the builder makes from a checkpoint's files
+implements `FromFiles`, which also holds a matrix against what they say.

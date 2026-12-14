@@ -20,7 +20,7 @@ use rheon_serve::{Config, Lines, SealingKey};
 use serde_json::{Value, json};
 
 use crate::{
-    Failure, Head, Io, Tensors,
+    Failure, Head, Io, Mapped,
     args::Serve,
     run::{context_of, open_outputs},
 };
@@ -94,11 +94,11 @@ fn sealing_key(file: &Path) -> Result<SealingKey, Failure> {
 
 /// The engine `build` makes of `tensors`, which it keeps; finished and refused unless it ends at `ends`, the format's from `text`.
 pub fn made<R: Ready>(
-    tensors: Tensors,
+    tensors: Mapped,
     ends: &[u32],
     text: &Path,
-    build: impl FnOnce(&Tensors) -> Result<R, Failure>,
-) -> Result<(R, Tensors), Failure> {
+    build: impl FnOnce(&Mapped) -> Result<R, Failure>,
+) -> Result<(R, Mapped), Failure> {
     let mut ready = build(&tensors)?;
     let agreed = ends_agree(ready.engine().ends(), ends, text);
     if let Err(error) = agreed {
@@ -124,7 +124,7 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
     R: Ready + 'static,
-    M: FnOnce() -> Result<(R, Tensors), Failure> + Send + 'static,
+    M: FnOnce() -> Result<(R, Mapped), Failure> + Send + 'static,
 {
     let text = args.text.as_deref().unwrap_or(&args.model.dir);
     let mut config = args.config(text)?;
@@ -212,7 +212,7 @@ struct Served<R: Ready> {
     ready: Option<R>,
     ends: Vec<u32>,
     finished: mpsc::Sender<Result<(), String>>,
-    _tensors: Tensors,
+    _tensors: Mapped,
 }
 
 impl<R: Ready> Served<R> {

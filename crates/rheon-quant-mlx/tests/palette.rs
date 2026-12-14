@@ -238,8 +238,8 @@ fn a_paletted_matrix_decodes_to_the_quantized_one() {
     source.paletted("m", "p");
     let format = affine(32);
     let (plain, paletted) = (
-        format.matrix(&source, "m").unwrap(),
-        format.matrix(&source, "p").unwrap(),
+        format.matrix(&source, "m", None).unwrap(),
+        format.matrix(&source, "p", None).unwrap(),
     );
     assert!(plain.decoded().unwrap().is_none());
     assert_eq!(plain.layout().decoded(), None);
@@ -304,7 +304,7 @@ fn the_format_reads_a_paletted_matrix_by_its_tensors_and_checks_them() {
     let mut source = Source::default();
     source.quantized("m", [8, 64], 32, DType::BF16, 5);
     let width = source.paletted("m", "p");
-    let tensors = affine(32).matrix(&source, "p").unwrap();
+    let tensors = affine(32).matrix(&source, "p", None).unwrap();
     let layout = tensors.layout();
     assert_eq!(
         layout,
@@ -331,7 +331,7 @@ fn the_format_reads_a_paletted_matrix_by_its_tensors_and_checks_them() {
         TensorDesc::new(DType::U8, [desc.shape[0] + 1]),
         [bytes, vec![0]].concat(),
     );
-    assert_matches!(affine(32).matrix(&source, "p"), Err(Error::Shape(_)));
+    assert_matches!(affine(32).matrix(&source, "p", None), Err(Error::Shape(_)));
     source.put(
         "p.indices",
         desc,
@@ -343,13 +343,13 @@ fn the_format_reads_a_paletted_matrix_by_its_tensors_and_checks_them() {
         TensorDesc::new(desc.dtype, [3, 2]),
         bytes[..3 * 4].to_vec(),
     );
-    assert_matches!(affine(32).matrix(&source, "p"), Err(Error::Shape(_)));
+    assert_matches!(affine(32).matrix(&source, "p", None), Err(Error::Shape(_)));
     source.put(
         "p.palette",
         TensorDesc::new(DType::U8, desc.shape.clone()),
         bytes[..desc.shape[0] * 2].to_vec(),
     );
-    assert_matches!(affine(32).matrix(&source, "p"), Err(Error::Shape(_)));
+    assert_matches!(affine(32).matrix(&source, "p", None), Err(Error::Shape(_)));
 }
 
 #[test]
@@ -360,8 +360,8 @@ fn rows_of_a_paletted_matrix_start_mid_byte() {
     assert_eq!(source.paletted("m", "p"), 3);
     let format = affine(32);
     let (plain, paletted) = (
-        format.matrix(&source, "m").unwrap(),
-        format.matrix(&source, "p").unwrap(),
+        format.matrix(&source, "m", None).unwrap(),
+        format.matrix(&source, "p", None).unwrap(),
     );
     for range in [0..7, 1..3, 3..4, 5..7] {
         let (a, b) = (
@@ -457,7 +457,7 @@ fn a_matrix_whose_weight_is_whole_blocks_ends_on_a_block_and_the_next_starts_on_
     source.paletted("big", "p");
     source.paletted("small", "q");
     let format = affine(32);
-    let layout = |name: &str| format.matrix(&source, name).unwrap().layout();
+    let layout = |name: &str| format.matrix(&source, name, None).unwrap().layout();
     let record = RecordLayout::new([
         (4, 64, layout("q")),
         (512, 64, layout("p")),

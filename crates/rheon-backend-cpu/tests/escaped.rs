@@ -89,7 +89,7 @@ fn products<Q: QuantFormat>(
 where
     Backend: Linear<Q>,
 {
-    let tensors = format.matrix(source, m).unwrap();
+    let tensors = format.matrix(source, m, None).unwrap();
     let outputs = tensors.shape()[0];
     let matrix = Linear::<Q>::matrix(&Backend::new(), &tensors).unwrap();
     let (x, y) = (values(t, rows * COLS, 2), values(t, rows * outputs, 3));
@@ -131,8 +131,8 @@ fn rows_of_an_escaped_matrix_are_the_plain_ones_rows() {
     source.plain("m", 6, 4);
     source.escaped("m", "e");
     let (plain, escaped) = (
-        Dense.matrix(&source, "m").unwrap(),
-        Dense.matrix(&source, "e").unwrap(),
+        Dense.matrix(&source, "m", None).unwrap(),
+        Dense.matrix(&source, "e", None).unwrap(),
     );
     assert_eq!(escaped.layout().encoding(), Some(escaped::ENCODING));
     assert_eq!(escaped.values().unwrap(), plain.values().unwrap());

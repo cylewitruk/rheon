@@ -10,9 +10,9 @@ repository.workspace = true
 half.workspace = true
 rheon-core.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 rheon-weights-safetensors.workspace = true
 
 [lints]

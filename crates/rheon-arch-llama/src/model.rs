@@ -10,7 +10,10 @@ use rheon_decoder::{
 };
 use rheon_layers::{
     attn::{Attend, AttendParams, Rotate, sources::All},
-    base::{BiasedLinear, CopyRows, Embedding, Linear, Loader, load::check_matrix},
+    base::{
+        BiasedLinear, CopyRows, Embedding, Linear, Loader,
+        load::{check_matrix, row_type},
+    },
     ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
 };
@@ -57,7 +60,7 @@ type MixerOf<Q> = <LlamaModel<Q> as Model>::Mixer;
 type Weights<B, Q> = <MixerOf<Q> as Mixer<B, Q>>::Weights;
 
 /// Reads the model's weights from `source`, which uses `format` as it states. Weights keep the type that they are stored in.
-/// Without a type in `config`, activations have that of the embedding, or of the last norm, if the embedding is quantized.
+/// Without a type in `config`, activations have the one that `format` reads the embedding in.
 pub fn load<B, Q>(
     backend: Arc<B>,
     config: Config,
@@ -77,7 +80,7 @@ where
     let c = &config;
     let dtype = match c.dtype {
         Some(dtype) => dtype,
-        None => stored(source)?,
+        None => stored(c, format, source)?,
     };
     let table = Arc::new(loader.f32s(&c.frequencies.table())?);
     let attend = attend(c, dtype);
@@ -140,15 +143,12 @@ where
 const EMBEDDING: &str = "model.embed_tokens";
 const HEAD: &str = "lm_head";
 
-/// The type that a checkpoint is stored in.
-fn stored(source: &impl TensorSource) -> Result<DType> {
-    let dtype = |name: &str| Ok::<_, Error>(source.require(name)?.desc().dtype);
-    let name = [EMBEDDING, HEAD].map(|name| format!("{name}.weight"));
-    let first = name.iter().find(|name| source.tensor(name).is_some());
-    match dtype(first.unwrap_or(&name[0]))? {
-        dtype @ (DType::F32 | DType::F16 | DType::BF16) => Ok(dtype),
-        _ => dtype("model.norm.weight"),
-    }
+/// The type that `format` reads the embedding in, or the head, if it's stored in the embedding's place.
+fn stored<Q: QuantFormat>(c: &Config, format: &Q, source: &impl TensorSource) -> Result<DType> {
+    let first = [EMBEDDING, HEAD]
+        .into_iter()
+        .find(|name| Q::held(source, name).is_some());
+    row_type(format, source, first.unwrap_or(EMBEDDING), c.hidden)
 }
 
 /// Both ends. Tied ones are one matrix, under either name. If both are there and differ, they aren't tied, whatever the settings say.
@@ -157,11 +157,11 @@ fn ends<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
     c: &Config,
 ) -> Result<TableWeights<B::Matrix>> {
     let matrix = |name: &str| loader.matrix(name, c.vocab, c.hidden).map(Arc::new);
-    let there = |name: &str| loader.source.tensor(&format!("{name}.weight")).is_some();
+    let there = |name: &str| Q::held(loader.source, name).is_some();
     let only = match [EMBEDDING, HEAD].map(there) {
         _ if !c.tied => None,
         [false, true] => Some(HEAD),
-        [true, true] if !equal(loader, EMBEDDING, HEAD)? => None,
+        [true, true] if !equal(loader, c.hidden, EMBEDDING, HEAD)? => None,
         _ => Some(EMBEDDING),
     };
     if let Some(name) = only {
@@ -175,14 +175,15 @@ fn ends<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
     })
 }
 
-/// Whether two matrices are stored alike, byte by byte.
+/// Whether two matrices of `cols` columns are stored alike, byte by byte.
 fn equal<B, Q: QuantFormat, T: TensorSource>(
     loader: &Loader<'_, B, Q, T>,
+    cols: usize,
     a: &str,
     b: &str,
 ) -> Result<bool> {
     let stored = |name: &str| {
-        let matrix = loader.format.matrix(loader.source, name)?;
+        let matrix = loader.format.matrix(loader.source, name, Some(cols))?;
         Ok::<_, Error>((matrix.layout(), matrix.shape()))
     };
     let ((first, shape), (second, other)) = (stored(a)?, stored(b)?);
@@ -194,7 +195,7 @@ fn equal<B, Q: QuantFormat, T: TensorSource>(
         .into_iter()
         .zip(Q::part_names(&second, b));
     for (a, b) in parts {
-        if loader.source.require(&a)?.bytes() != loader.source.require(&b)?.bytes() {
+        if loader.source.require_any(&a)?.bytes() != loader.source.require_any(&b)?.bytes() {
             return Ok(false);
         }
     }

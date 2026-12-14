@@ -55,6 +55,7 @@ pub fn format() -> BlockFloat {
     BlockFloat {
         block: [32, 32],
         inputs: Some(inputs),
+        experts: None,
     }
 }
 

@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use rheon_core::{
-    Backend, DType, Error, HostMatrix as _, Layout as _, QuantFormat, Result, TensorDesc,
+    Backend, DType, Error, HostMatrix as _, Layout as _, Numbers, QuantFormat, Result, TensorDesc,
     TensorSource, TensorView,
 };
 
@@ -23,7 +23,7 @@ pub struct Loader<'a, B, Q, T> {
 impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
     /// Matrix `name`, which must be `[rows, cols]`.
     pub fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<B::Matrix> {
-        let tensors = self.format.matrix(self.source, name)?;
+        let tensors = self.format.matrix(self.source, name, Some(cols))?;
         check_matrix(name, tensors.shape(), [rows, cols])?;
         self.backend.matrix(&tensors)
     }
@@ -52,7 +52,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         let mut parts = Vec::with_capacity(shards.len());
         let mut total: usize = 0;
         for shard in shards {
-            let stored = self.format.matrix(self.source, shard)?;
+            let stored = self.format.matrix(self.source, shard, Some(cols))?;
             let [held, width] = stored.shape();
             let own = stored.layout();
             let same = layout.get_or_insert_with(|| own.clone()) == &own;
@@ -71,7 +71,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         let first = shards
             .first()
             .ok_or_else(|| Error::Shape("a matrix of no shards".into()))?;
-        let stored = self.format.matrix(&joined, first)?;
+        let stored = self.format.matrix(&joined, first, Some(cols))?;
         check_matrix(first, stored.shape(), [rows, cols])?;
         self.backend.matrix(&stored)
     }
@@ -84,7 +84,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         [rows, cols]: [usize; 2],
         ranges: &[Range<usize>],
     ) -> Result<B::Matrix> {
-        let stored = self.format.matrix(self.source, name)?;
+        let stored = self.format.matrix(self.source, name, Some(cols))?;
         check_matrix(name, stored.shape(), [rows, cols])?;
         if let [range] = ranges {
             return self.backend.matrix(&stored.rows(range.clone())?);
@@ -97,12 +97,14 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         }
         let parts = Q::part_names(&layout, name);
         let gathered = Gathered::new(self.source, &parts, rows, ranges)?;
-        self.backend.matrix(&self.format.matrix(&gathered, name)?)
+        self.backend
+            .matrix(&self.format.matrix(&gathered, name, Some(cols))?)
     }
 
-    /// Rows of matrix `name`.
-    pub fn rank(&self, name: &str) -> Result<usize> {
-        Ok(self.format.matrix(self.source, name)?.shape()[0])
+    /// Rows of matrix `name`, of `cols` columns.
+    pub fn rank(&self, name: &str, cols: usize) -> Result<usize> {
+        let stored = self.format.matrix(self.source, name, Some(cols))?;
+        Ok(stored.shape()[0])
     }
 
     /// `values` as a buffer of `f32`.
@@ -147,6 +149,18 @@ pub fn values(source: &impl TensorSource, name: &str, shape: &[usize]) -> Result
     let view = source.require(name)?;
     check_shape(name, &view.desc().shape, shape)?;
     view.to_f32s()
+}
+
+/// The type that rows of matrix `name`, of `cols` columns, are read in from `source` in `format`: that of a model's activations where
+/// its settings don't say, if it is its embedding.
+pub fn row_type<Q: QuantFormat>(
+    format: &Q,
+    source: &impl TensorSource,
+    name: &str,
+    cols: usize,
+) -> Result<DType> {
+    let stored = format.matrix(source, name, Some(cols))?;
+    Ok(Q::row_type(&stored.layout()))
 }
 
 /// Checks a matrix's rows and columns.
@@ -308,6 +322,10 @@ impl<T: TensorSource> TensorSource for Joined<'_, T> {
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
         self.source.stored(name)
     }
+
+    fn numbers(&self, name: &str) -> Option<&Numbers> {
+        self.source.numbers(name)
+    }
 }
 
 /// Rows of some of a source's tensors, each of the same rows, one after another.
@@ -363,6 +381,10 @@ impl<T: TensorSource> TensorSource for Gathered<'_, T> {
 
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
         self.source.stored(name)
+    }
+
+    fn numbers(&self, name: &str) -> Option<&Numbers> {
+        self.source.numbers(name)
     }
 }
 

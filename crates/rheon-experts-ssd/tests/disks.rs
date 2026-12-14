@@ -9,7 +9,7 @@ use rheon_core::{
     Activations, Completion as _, DType, Dense, Error, Expert, ExpertCatalog, ExpertStore as _,
     Priority, Set, TensorDesc, TensorView,
 };
-use rheon_experts::{OnDemand, Reader as _, Stacked, Stacks};
+use rheon_experts::{Home, OnDemand, Reader as _, Stacked, Stacks, Ways};
 use rheon_experts_ssd::{
     Contiguous, Disks, Safetensors,
     contiguous::{self, Writing},
@@ -149,7 +149,8 @@ fn stacked_experts_are_read_from_their_slices() {
     let file = write(views, &BTreeMap::new()).unwrap();
     fs::write(dir.path().join("s.safetensors"), file).unwrap();
     let disks = Disks::new(Arc::clone(&catalog))
-        .with(Safetensors::open(dir.path()).unwrap().stacked(&stacks))
+        .kept(&Ways::from(stacks.clone()))
+        .with(Safetensors::open(dir.path()).unwrap())
         .unwrap();
     for e in [0, 2] {
         for m in 0..2 {
@@ -253,7 +254,7 @@ fn a_stack_quantized_unlike_the_default_keeps_its_own_bits() {
         scales,
         biases,
         ..
-    }) = rheon_core::QuantFormat::matrix(&format, &source, "l.experts.2.up")
+    }) = rheon_core::QuantFormat::matrix(&format, &source, "l.experts.2.up", None)
     else {
         panic!("a quantized matrix");
     };
@@ -278,7 +279,8 @@ fn a_stack_quantized_unlike_the_default_keeps_its_own_bits() {
     )
     .unwrap();
     let disks = Disks::new(Arc::new(catalog))
-        .with(Safetensors::open(dir.path()).unwrap().stacked(&stacks))
+        .kept(&Ways::from(stacks.clone()))
+        .with(Safetensors::open(dir.path()).unwrap())
         .unwrap();
     for part in 0..3 {
         assert_eq!(*disks.read(key(2), part).unwrap(), slice(part, 2), "{part}");
@@ -299,7 +301,7 @@ fn a_store_reads_whole_records_from_a_contiguous_copy_in_pieces_cut_from_runs() 
     contiguous::write(
         &catalog,
         source.path(),
-        &Stacks::default(),
+        &Ways::default(),
         &copy,
         &Writing::default(),
     )
@@ -395,4 +397,51 @@ fn a_store_sizes_its_slots_by_the_records_it_holds_not_its_catalogs_largest() {
     assert_eq!(disks.size(), held);
     let store = OnDemand::new(Arc::new(Backend::new()), 2, disks).unwrap();
     assert_eq!((store.slots(), store.slot_bytes()), (2, held));
+}
+
+/// A source that has some tensors of experts, and none whole, isn't one without any: it is refused, naming the first expert and what it
+/// lacks, however they are stacked and wherever they are.
+#[test]
+fn a_source_of_parts_of_experts_alone_is_refused() {
+    let names = |home: &str| -> Vec<Vec<String>> {
+        let expert = |e| ["a", "b"].map(|m| format!("{home}experts.{e}.{m}")).into();
+        (0..3).map(expert).collect()
+    };
+    let all = (0..3u8).flat_map(|e| (0..2).map(move |m| (e, m)));
+    let tensors = all.map(|(e, m)| {
+        let (_, desc, bytes) = tensor(e, m);
+        (
+            format!("{}.weight", names("one.")[usize::from(e)][m]),
+            (desc, bytes),
+        )
+    });
+    let mut catalog = ExpertCatalog::<common::Experts>::default();
+    (catalog.add(&Dense, &Source(tensors.collect()), 0, (), &names("one."))).unwrap();
+    let catalog = Arc::new(catalog);
+    let homes = ["one.", "two."].map(|prefix| Home::new(prefix, "head"));
+    let ways = Ways::new(homes[0], &homes, vec![Stacks::new("experts", "switch")]);
+    let [rows, cols] = SHAPES[0];
+    let of = |tag: &str, name: &str, slices: &[usize]| {
+        let dir = TempDir::new(tag);
+        let desc = TensorDesc::new(DType::U8, [slices, &[rows, cols]].concat());
+        let bytes = vec![0; desc.byte_len()];
+        let view = TensorView::new(desc, &bytes).unwrap();
+        let file = write([(name, view)], &BTreeMap::new()).unwrap();
+        fs::write(dir.path().join("s.safetensors"), file).unwrap();
+        let disks = Disks::new(Arc::clone(&catalog)).kept(&ways);
+        disks.with(Safetensors::open(dir.path()).unwrap())
+    };
+    for (tag, name, slices) in [
+        ("part-stacked", "one.switch.a.weight", &[3][..]),
+        ("part-stacked-there", "two.switch.a.weight", &[3]),
+        ("part-each", "one.experts.0.a.weight", &[]),
+        ("part-each-there", "two.experts.0.a.weight", &[]),
+    ] {
+        let why = of(tag, name, slices).map(drop).unwrap_err().to_string();
+        assert!(why.contains("expert: 0 }"), "{tag}: {why}");
+        assert!(why.contains("some of its tensors"), "{tag}: {why}");
+        assert!(why.contains("experts.0.b.weight"), "{tag}: {why}");
+    }
+    let none = of("part-none", "one.norm.weight", &[]).unwrap();
+    assert!((0..3).all(|e| !none.has(key(e))));
 }

@@ -48,7 +48,7 @@ Everything is static by default:
 | `Backend` | Generic parameter with associated types. No `dyn Backend` |
 | Op families | Trait bounds on the backend, so fused overrides inline |
 | Model | Generic parameter that carries its weight format: GLM-5's `Glm5<B, P, S, D>` through its `P: Parts`, a composed model's `Decoder<M, B, E>` through `M::Quant` |
-| Expert stores | Generic types: `OnDemand<B, R, K>` over a reader and a keep rule |
+| Expert stores | Generic types: `OnDemand<B, R, K>` over a reader and a keep rule. A model loads over any (`LoadRouted::Model<S>`) |
 | Plan passes | A type parameter of the engine; tuples compose them, `()` is none |
 | Observer | Generic. `()` is the no-op implementation, so a disabled observer compiles to nothing |
 
@@ -74,23 +74,94 @@ Rules:
 
 ## Builder
 
-`rheon::Engine::builder()` puts an engine together from a family's folder ([plan 40](../plans/40-text-runner.md)): its steps
-collect a backend (`with_backend`), a family and its folder (`with_model::<F>`), its settings (`with_settings`), its text files
-(`with_text` for its chat format, `with_tokenizer` for raw text; neither, and the engine takes ids) and a rank's role (`routing` or
-`serving`, over the link a connector makes); `build` (or `serve_experts`) does the work, in order. A family (`rheon::family`) is
-what turns a folder into a model: `Family` apart from any backend, `LoadDense` or `LoadRouted` for each backend it loads on, and
-`HasText` or `HasTokenizer` for what its text files hold. The builder knows no family: an adapter lives in its family's crate, in
-its `family` module beside the model (`rheon_arch_glm5::family::Glm5`), with its preset, and that crate depends on `rheon`. The
-builder takes any backend it can prepare (`Prepare`: the CPU's, Metal's and CUDA's, each under its feature of `rheon`), and an
-adapter loads on any that has the ops its model is bounded by, written once for all of them: `rheon`'s tests compile its made-up
-family (`rheon::testing`), dense and with routed experts, through the builder on all three, and each family's crate its own
-adapters on those whose ops they ask for (GLM-5's and Llama's on all three, Qwen4's on the CPU's and Metal's), which for CUDA's is
-all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`); `rheon::ranks::{routing, serving}`
-put a rank together for any architecture, backend, store and link, and the builder over them. Which adapter a folder is,
-`rheon::builder::detect` tells of a list of them, a tuple, by its tags or the name a caller gives; what is done with the one found
-is a visitor of it. The `rheon` program (`crates/rheon-cli`) names its adapters once, in a list that says what each has,
-detects a folder's, runs or serves it through the builder, and migrates or verifies its experts, in place of a program for each
-family.
+`rheon::Engine::for_model::<M>()` starts a builder for a model, whose steps collect its tensors, which the caller opens and says the
+format of (`with_tensors`), a backend (`using_backend`), what makes the parts of a model with routed experts (`with_experts`), a rank's
+role (`routing_over` links or `serving_over` one), its text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither,
+and the engine takes ids) and settings (`with_settings`), in any order that no step's bound forbids; `build` (or `serve_experts`) does
+the work, in order:
+
+```rust
+let mut ready = Engine::for_model::<Glm53Flash>()
+    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
+    .using_backend(metal::Backend::new()?)
+    .with_text()
+    .with_settings(Layers::new().toml(REFERENCE).file(&host).settings()?)
+    .build()?;
+```
+
+**Families and models** (`rheon::family`). A `Family` is an architecture: its name, its config and its options. A `Model` is a type
+that names its family and says what a checkpoint of it can't be without: whether it routes to experts (`Dense` or `Routed`), the tags
+of its config, whether a config fits, and whether its experts may have a folder of their own. `LoadDense` or `LoadRouted` is how it
+loads on a backend from tensors in a format, and `HasText` or `HasTokenizer` what its text files hold. A `Release` is a model held to the sizes it was released
+in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is refused when the engine is built, naming the first that differs.
+
+**The form tensors are stored in** (`rheon::builder::tensors`). A call names the format's type, as kernels are chosen by it:
+`stored_as::<Q>()`, with `Dense` for unquantized weights, or `stored_with(numbers)`. The format makes itself from the folder's files
+(`FromFiles`): `Affine` from the config's `quantization` or its twin `quantization_config`, or the files' metadata, or a matrix's
+shapes and columns where nothing says its numbers; `BlockFloat` from `quantization_config`. How a matrix is encoded (plain, paletted,
+escaped) its tensors say. Before a weight is read, every matrix that the model reads is held against the format and the numbers said, by
+its descriptors: one that lacks a part, one that another format stores, one of other numbers, two sources that differ, or a config that
+describes a quantization no matrix is in is refused, naming the matrix. Bits and group size are told apart by a matrix's columns, which
+are known for experts then, and for another matrix once it is loaded. A format says which tensors are parts of its matrices
+(`QuantFormat::matrix_of`). A family says what it reads each tensor as (`Family::reads`): a matrix, an expert's, a table of its own, or
+nothing, as a vision tower's or those of layers that guess where they aren't loaded, by its options (a migration's say every expert it
+takes, `Model::migrating`), which then tell no form, nor how experts are stacked, and aren't refused. A format whose files say how experts are stored apart from other matrices, as DeepSeek-V4.1's do, holds
+them against that.
+
+A family lists where a folder may keep its tensors and how it may stack its experts (`Family::names`), and names the experts it loads
+(`Family::experts`). Which a folder does is found from its tensors, the experts' folder apart from the model's: the way in which the most
+of those experts are whole. One with parts of some and none whole is refused. GLM-5 and Qwen4 are read as their authors name them, or
+as MLX's converters do, in `switch_mlp`. Nothing is converted on the way: only a migration writes weights anew, and its copy's metadata says how its experts
+are quantized, so that a copy of experts alone is read by itself; a copy with the model's other weights says there only what the model's
+own files, which go with it, don't.
+
+**Parts are chosen by what makes them.** A step takes a value that makes a part, not the part, and the part's numbers are its own section
+of the settings. Nothing in a choice fails, and whether the backend and the model can run it is the bounds of `build` and
+`serve_experts`, whose errors name the choice. A dense model has none of these steps.
+
+```rust
+// the rank that routes
+    .with_experts(|experts| experts
+        .cached_in(OnDemand::keeping(Faded))
+        .guessed_by(Lookahead))
+    .routing_over(AppleRdma::from_env(), |ranks| ranks.placed_by(HelperShare))
+// the rank that serves
+    .serving_over(AppleRdma::direct("rdma_en5", "10.0.0.1:4000"))
+```
+
+| Part | Contract (`rheon::builder`) | Unless told otherwise | Its settings |
+| ---- | ---- | ---- | ---- |
+| The store of experts | `store::MakeStore<B, X>` | `OnDemand`, over a reader (`MakeReader`: `Disks`) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
+| What guesses experts | `guesser::MakeGuesser<B, S>`, over any store | `Lookahead`; `without_guesses()` takes none | `guesses` |
+| The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | None: a rank alone. `inproc`'s two ends make themselves; `AppleRdma` (`builder::metal`) makes either end, from JACCL's environment or from a device and the routing end's address | `link` |
+| Who runs which expert | `placement::AssignExperts`, on the rank that routes | `HelperShare` | `placement` |
+
+A store is made in two phases. Its sources are opened first, which says what experts the rank holds. Once the placement is known, the
+store is made for the experts the rank runs: those to be loaded first are, and whether they stay is told to the guesser. So a store that
+must know its experts up front, such as `Resident`, can be one. A rank that serves makes its store and its guesser when it hears its
+number and the placement, before it answers. What assigns experts is given the catalog and what each rank's disks hold, and gives each expert an owner;
+the builder refuses a placement that leaves an expert out, names a rank that isn't there, or gives a rank one it lacks.
+
+The builder knows no family: its models live in the family's crate, in its `family` module (`rheon_arch_glm5::family::Glm5`), and
+that crate depends on `rheon`. The builder takes any backend it can prepare (`Prepare`: the CPU's, Metal's and CUDA's, each under its
+feature of `rheon`), and a model loads on any that has the ops it is bounded by, written once for all of them: `rheon`'s tests compile
+its made-up family's models (`rheon::testing`), dense and with routed experts, through the builder on all three, and each family's
+crate its own on those whose ops they ask for (GLM-5's and Llama's on all three, Qwen4's on the CPU's and Metal's), which for CUDA's is
+all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`);
+`rheon::ranks::{routing, serving}` put a rank together for any architecture, backend, store and link, and the builder over them.
+
+**Settings** are layers merged into one document (`rheon::settings`), of which each part reads its own section, strictly, with its
+defaults: a family its options, a backend its own, each part chosen its own, and the builder the engine's (`builder::sections`), all
+before any work. A caller who
+gives none gets one plain rank, but must give what has no default, the room of a routed model's store (`store.gib`). What no part
+reads is listed for the caller. No type carries a preset: one is a file in the family's crate, exported as a constant, and who offers
+a model names the one it layers first.
+
+**Which model a folder is,** `rheon::builder::detect` tells of a list of them, a tuple, by its tags or the family's name a caller
+gives; what is done with the one found is a visitor of it. The `rheon` program (`crates/rheon-cli`) names its models once, in a list
+that says what each has, the formats it is read in and its preset, detects a folder's model and then its format
+(`tensors::find_form`: the first of the list that holds every matrix, unless `--stored-as` names one), runs or serves it through the
+builder, and migrates or verifies its experts, in place of a program for each family.
 
 What it keeps:
 

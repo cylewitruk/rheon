@@ -1,13 +1,16 @@
 //! A made-up family that belongs to none, for tests of what builds and runs any model: a small decoder of attention over all rows
-//! and a feed or routed experts, with made-up weights in a folder laid out as a checkpoint's. As families of the builder,
-//! [`MadeUp`] is its dense form, with a tokenizer only, and [`MadeUpRouted`] the one with experts, with a chat format, whose
-//! routes land on the host; [`MadeUpStaying`] is the same on a backend that routes on the device.
+//! and a feed or routed experts, with made-up weights in a folder laid out as a checkpoint's. For the builder, its
+//! models, whose weights are in any format: [`MadeUp`] is dense, with a tokenizer only, and [`MadeUpRouted`] has experts and a chat format, its routes landing on the
+//! host; [`MadeUpStaying`] is the same on a backend that routes on the device; and [`MadeUpRelease`] is [`MadeUpRouted`] released in
+//! the sizes of [`Config::routed`].
 
 #![allow(
     clippy::missing_panics_doc,
     reason = "a helper panics where its test would"
 )]
 
+#[cfg(feature = "quant-mlx")]
+pub mod forms;
 #[cfg(feature = "quant-mlx")]
 pub mod paletted;
 
@@ -18,23 +21,24 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
 
 use rheon_chat::testing as made;
 use rheon_core::{
-    Backend, CombineOrder, DType, Dense as Stored, Described, Error, ExpertArithmetic,
-    ExpertCatalog, ExpertKey, ExpertStore, Experts as ExpertSet, LayerNames, Layered, ReadBack,
-    RecordArithmetic, Result, Set, TensorDesc, TensorFile, TensorSource, TensorView,
+    Backend, CombineOrder, DType, Dense as Stored, Error, Expert as _, ExpertArithmetic,
+    ExpertCatalog, ExpertKey, ExpertStore, Experts as ExpertSet, FromFiles, LayerNames,
+    QuantFormat, ReadBack, RecordArithmetic, Result, Set, TensorDesc, TensorFile, TensorSource,
+    TensorView,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
     Decoder, Gated, GatedWeights, Layout, Loaded as LoadedParts, Model, NoDraft, NoTokens, Part,
     Routed as RoutedExperts, Table, TableParams, TableWeights, Work, experts_arithmetic,
 };
-use rheon_experts::Stacks;
+use rheon_experts::Home;
 use rheon_layers::{
     attn::{Attend, AttendParams, Softmax as SoftmaxOfScores, sources::All},
     base::{Add, BiasedLinear, CopyRows, Embedding, Loader, load},
@@ -52,6 +56,7 @@ use rheon_mixers::{
 use rheon_parallel_expert::Copied;
 use rheon_predict::Gate;
 use rheon_sample::{Chooser, Limit, TokenEngine};
+use rheon_settings::Section;
 use rheon_testing::{folder::Folder as Made, values};
 use rheon_tokens::Tokens;
 use rheon_transport::{Requests, inproc};
@@ -60,13 +65,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::builder::{
-    Dense, Requesting, Routed, Store,
-    family::{ExpertParts, Family, Folder, LoadDense, LoadRouted, Loaded, tagged_as},
-    parts::{self, failed},
-    sections::{
-        EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings, PlacementSettings,
-        StoreSettings,
+    Dense, MakeRequesting, Requesting, Routed,
+    family::{
+        self, ExpertParts, Family, LoadDense, LoadRouted, Loaded, Opened, Reads, Release, Size,
+        Sizes, tagged_as,
     },
+    link::MakeLink,
+    parts::failed,
     text::{HasText, HasTokenizer},
 };
 
@@ -194,14 +199,14 @@ impl<X: ExpertSet> ExpertArithmetic<X> for Config {
     }
 }
 
-/// The made-up models' choices: attention over all rows without places, a gated feed or routed experts, plain residuals, and a
+/// The made-up models' choices, with weights in format `Q`: attention over all rows without places, a gated feed or routed experts, plain residuals, and a
 /// table at each end.
 #[derive(Debug)]
-pub struct Choices;
+pub struct Choices<Q = Stored>(PhantomData<fn() -> Q>);
 
-impl Model for Choices {
+impl<Q: QuantFormat> Model for Choices<Q> {
     type Config = Config;
-    type Quant = Stored;
+    type Quant = Q;
     type Mixer = Attention<Grouped, All, SoftmaxOfScores, NoNorms, NoRotation>;
     type Feed = Gated;
     type Tokens = NoTokens;
@@ -232,20 +237,20 @@ impl Model for Choices {
     }
 }
 
-/// The routed experts of a layer.
-pub type Experts = Set<Swiglu, Stored, Own>;
+/// The routed experts of a layer, in format `Q`.
+pub type Experts<Q = Stored> = Set<Swiglu, Q, Own>;
 
-/// How a made-up model's routes run its experts on backend `B`.
-pub trait Routing<B: Backend>: 'static {
+/// How a made-up model's routes run its experts, in format `Q`, on backend `B`.
+pub trait Routing<B: Backend, Q: QuantFormat = Stored>: 'static {
     /// The route.
     type Route: Routes<B, Params = PartedParams<OfScoresParams>, Weights = PartedWeights<B, Vec<f32>>>;
     /// What runs a layer's experts from a route on the device, where one does.
-    type Runs: RunsRouted<B, Experts, Self::Route>;
+    type Runs: RunsRouted<B, Experts<Q>, Self::Route>;
 
     /// It, for the experts of `catalog` in `store`.
     fn runs(
         backend: &B,
-        catalog: &ExpertCatalog<Experts>,
+        catalog: &ExpertCatalog<Experts<Q>>,
         store: &impl ExpertStore<B>,
     ) -> Result<Self::Runs>;
 }
@@ -254,11 +259,11 @@ pub trait Routing<B: Backend>: 'static {
 #[derive(Debug)]
 pub struct Lands;
 
-impl<B: RouteSteps> Routing<B> for Lands {
+impl<B: RouteSteps, Q: QuantFormat> Routing<B, Q> for Lands {
     type Route = Parted<Softmax, Best, OfScores>;
     type Runs = OnHost;
 
-    fn runs(_: &B, _: &ExpertCatalog<Experts>, _: &impl ExpertStore<B>) -> Result<OnHost> {
+    fn runs(_: &B, _: &ExpertCatalog<Experts<Q>>, _: &impl ExpertStore<B>) -> Result<OnHost> {
         Ok(OnHost)
     }
 }
@@ -268,59 +273,63 @@ impl<B: RouteSteps> Routing<B> for Lands {
 #[derive(Debug)]
 pub struct Stays;
 
-impl<B> Routing<B> for Stays
+impl<B, Q> Routing<B, Q> for Stays
 where
-    B: MoeRouted<Swiglu, Stored> + PackedRoutes<Softmax, OfScores>,
+    B: MoeRouted<Swiglu, Q> + PackedRoutes<Softmax, OfScores>,
+    Q: QuantFormat,
 {
     type Route = Packed<Softmax, Best, OfScores>;
-    type Runs = Lists<B, Experts>;
+    type Runs = Lists<B, Experts<Q>>;
 
     fn runs(
         backend: &B,
-        catalog: &ExpertCatalog<Experts>,
+        catalog: &ExpertCatalog<Experts<Q>>,
         store: &impl ExpertStore<B>,
-    ) -> Result<Lists<B, Experts>> {
+    ) -> Result<Lists<B, Experts<Q>>> {
         Lists::new(backend, catalog, store)
     }
 }
 
 /// The dense model on backend `B`.
-pub type DenseModel<B> = Decoder<Choices, B>;
+pub type DenseModel<B, Q = Stored> = Decoder<Choices<Q>, B>;
 
 /// The model with routed experts on backend `B`, its experts from store `S`, routed as `W` says.
-pub type RoutedModel<B, S, W = Lands> = Decoder<
-    Choices,
+pub type RoutedModel<B, S, W = Lands, Q = Stored> = Decoder<
+    Choices<Q>,
     B,
-    RoutedExperts<B, Experts, <W as Routing<B>>::Route, S, <W as Routing<B>>::Runs>,
+    RoutedExperts<B, Experts<Q>, <W as Routing<B, Q>>::Route, S, <W as Routing<B, Q>>::Runs>,
 >;
 
-/// What a backend runs a made-up model's layers with, its experts aside.
-pub trait Ops:
+/// What a backend runs a made-up model's layers with, its weights in format `Q`, its experts aside.
+pub trait Ops<Q: QuantFormat = Stored>:
     Attend<All>
-    + BiasedLinear<Stored>
+    + BiasedLinear<Q>
     + CopyRows
-    + Embedding<Stored>
-    + FeedForward<Stored>
+    + Embedding<Q>
+    + FeedForward<Q>
     + Residual<Plain>
     + ReadBack
 {
 }
 
-impl<B> Ops for B where
+impl<B, Q: QuantFormat> Ops<Q> for B where
     B: Attend<All>
-        + BiasedLinear<Stored>
+        + BiasedLinear<Q>
         + CopyRows
-        + Embedding<Stored>
-        + FeedForward<Stored>
+        + Embedding<Q>
+        + FeedForward<Q>
         + Residual<Plain>
         + ReadBack
 {
 }
 
 /// What a backend runs the model with routed experts with.
-pub trait RoutedOps: Ops + RouteSteps + MoeBlock<Swiglu, Stored> + Add {}
+pub trait RoutedOps<Q: QuantFormat = Stored>:
+    Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add
+{
+}
 
-impl<B: Ops + RouteSteps + MoeBlock<Swiglu, Stored> + Add> RoutedOps for B {}
+impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedOps<Q> for B {}
 
 /// The name of layer `layer`'s tensors' prefix.
 fn layer_name(layer: usize) -> String {
@@ -346,18 +355,24 @@ pub fn expert_names(config: &Config) -> Result<Vec<LayerNames>> {
             Ok(LayerNames {
                 layer: at,
                 experts: (0..config.experts).map(matrices).collect(),
+                shapes: Swiglu::shapes(&config.feed()),
                 optional: false,
             })
         })
         .collect()
 }
 
-/// The catalog of the routed experts that `source` holds or describes. Reads only their descriptors.
-pub fn catalog(config: &Config, source: &impl TensorSource) -> Result<ExpertCatalog<Experts>> {
+/// The catalog of the routed experts that `source` holds or describes in `format`, with gaps for the others. Reads only their
+/// descriptors.
+pub fn catalog<Q: QuantFormat>(
+    config: &Config,
+    format: &Q,
+    source: &impl TensorSource,
+) -> Result<ExpertCatalog<Experts<Q>>> {
     config.validate()?;
     let mut catalog = ExpertCatalog::default();
     for layer in expert_names(config)? {
-        catalog.add(&Stored, source, layer.layer, config.feed(), &layer.experts)?;
+        catalog.add_held(format, source, config.feed(), &layer)?;
     }
     Ok(catalog)
 }
@@ -374,27 +389,28 @@ pub fn routers(config: &Config, source: &impl TensorSource) -> Result<BTreeMap<u
         .collect()
 }
 
-/// The parts of a model of `config`, read from `source`, and each layer's router, if it has experts.
+/// The parts of a model of `config`, read from `source` in `format`, and each layer's router, if it has experts.
 #[expect(
     clippy::type_complexity,
     reason = "a model's parts, and its routers as the route keeps them"
 )]
-fn loaded<B: Ops>(
+fn loaded<B: Ops<Q>, Q: QuantFormat>(
     backend: &B,
     config: &Config,
+    format: &Q,
     source: &impl TensorSource,
 ) -> Result<(
-    LoadedParts<Choices, B>,
+    LoadedParts<Choices<Q>, B>,
     BTreeMap<u16, PartedWeights<B, Vec<f32>>>,
 )> {
     let c = config;
     let loader = Loader {
         backend,
-        format: &Stored,
+        format,
         source,
     };
     // Validated before the sizes are divided.
-    let layout = Choices::layout(c)?;
+    let layout = Choices::<Q>::layout(c)?;
     let attend = c.attend();
     let mut parts = Vec::new();
     let mut routers = BTreeMap::new();
@@ -484,29 +500,32 @@ fn loaded<B: Ops>(
     Ok((model, routers))
 }
 
-/// Reads the dense model of `config` from `source`.
-pub fn load_dense<B: Ops>(
+/// Reads the dense model of `config` from `source`, its weights in `format`.
+pub fn load_dense<B: Ops<Q>, Q: QuantFormat>(
     backend: Arc<B>,
     config: Config,
+    format: &Q,
     source: &impl TensorSource,
-) -> Result<DenseModel<B>> {
-    let (model, _) = loaded(&*backend, &config, source)?;
+) -> Result<DenseModel<B, Q>> {
+    let (model, _) = loaded(&*backend, &config, format, source)?;
     Decoder::new(backend, config, model)
 }
 
-/// Reads the model of `config` with routed experts from `source`, its experts, of `catalog`, from `store`, routed as `W` says.
-pub fn load_routed<W, B, S>(
+/// Reads the model of `config` with routed experts from `source`, its weights in `format`, its experts, of `catalog`, from `store`, routed as `W` says.
+pub fn load_routed<W, B, Q, S>(
     backend: Arc<B>,
     config: Config,
+    format: &Q,
     source: &impl TensorSource,
-    (catalog, store): (Arc<ExpertCatalog<Experts>>, S),
-) -> Result<RoutedModel<B, S, W>>
+    (catalog, store): (Arc<ExpertCatalog<Experts<Q>>>, S),
+) -> Result<RoutedModel<B, S, W, Q>>
 where
-    W: Routing<B>,
-    B: RoutedOps,
+    W: Routing<B, Q>,
+    B: RoutedOps<Q>,
+    Q: QuantFormat,
     S: ExpertStore<B> + Send + Sync + 'static,
 {
-    let (model, routers) = loaded(&*backend, &config, source)?;
+    let (model, routers) = loaded(&*backend, &config, format, source)?;
     let experts = RoutedExperts {
         routed: W::runs(&*backend, &catalog, &store)?,
         catalog,
@@ -620,10 +639,25 @@ pub struct Seen {
     pub stopped: AtomicBool,
     /// Whether it was closed.
     pub closed: AtomicBool,
+    /// Messages sent on it: what it counts, for a report.
+    pub asked: AtomicU64,
 }
 
-/// A link to a rank in the same process that tells what was done with it.
+/// A link to a rank in the same process that tells what was done with it, and makes itself.
 pub struct Watched(pub inproc::Requester, pub Arc<Seen>);
+
+impl MakeLink for Watched {
+    type Settings = ();
+}
+
+impl<B: Backend> MakeRequesting<B> for Watched {
+    type Link = Self;
+
+    fn requesting(self, _: &Arc<B>, (): &()) -> Result<Self> {
+        self.1.made.store(true, Ordering::Relaxed);
+        Ok(self)
+    }
+}
 
 impl Requests for Watched {
     type Ticket = <inproc::Requester as Requests>::Ticket;
@@ -635,6 +669,7 @@ impl Requests for Watched {
         reply: usize,
         until: Option<Instant>,
     ) -> Result<Self::Ticket> {
+        self.1.asked.fetch_add(1, Ordering::Relaxed);
         self.0.submit(tag, request, reply, until)
     }
 
@@ -650,10 +685,14 @@ impl Requests for Watched {
 
 impl<B: Backend> Requesting<B> for Watched {
     type Exchange = Copied;
-    type Counts = ();
+    type Counts = Seen;
 
-    fn counts(&self) -> Option<Arc<()>> {
-        None
+    fn counts(&self) -> Option<Arc<Seen>> {
+        Some(Arc::clone(&self.1))
+    }
+
+    fn report(seen: &Seen) -> Value {
+        json!({"asked": seen.asked.load(Ordering::Relaxed)})
     }
 
     fn close(self) -> Result<()> {
@@ -662,44 +701,65 @@ impl<B: Backend> Requesting<B> for Watched {
     }
 }
 
-/// Compiles where the dense family `F` loads on backend `B`.
-pub const fn loads_dense<B: Backend, F: LoadDense<B>>() {}
+/// Compiles where the dense model `M`, stored in format `Q`, loads on backend `B`.
+pub const fn loads_dense<B: Backend, M: LoadDense<B, Q>, Q: FromFiles>() {}
 
-/// Compiles where the family with routed experts `F` loads on backend `B`.
-pub const fn loads_routed<B: Backend, F: LoadRouted<B>>() {}
+/// Compiles where the model with routed experts `M`, stored in format `Q`, loads on backend `B`.
+pub const fn loads_routed<B: Backend, M: LoadRouted<B, Q>, Q: FromFiles>() {}
 
-/// The config of the model in `dir`, as family `F` reads it, and `config.json` as it is.
-fn config_of<F: Family<Config = Config>>(dir: &Path) -> Result<(Config, Value)> {
-    let document = fs::read_to_string(dir.join("config.json")).map_err(failed)?;
-    let whole: Value = serde_json::from_str(&document).map_err(failed)?;
-    Ok((F::config(&whole)?, whole))
+/// The made-up models' family.
+pub struct MadeUpFamily;
+
+/// How its models run.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Options {
+    /// The limit on a feed's or an expert's activation's inputs, in place of the config's, if set. Ranks must share it.
+    pub clamp: Option<f32>,
 }
 
-/// The made-up dense model as a family of the builder: its text files hold a tokenizer, and no chat format.
+impl Section for Options {
+    const NAME: &'static str = "model";
+}
+
+impl Options {
+    /// `config` as these change it.
+    fn applied(&self, config: Config) -> Config {
+        Config {
+            clamp: self.clamp.or(config.clamp),
+            ..config
+        }
+    }
+}
+
+impl Family for MadeUpFamily {
+    const NAME: &'static str = "made-up";
+    type Config = Config;
+    type Options = Options;
+
+    fn experts(config: &Config, _: &Options, _: Home) -> Result<Vec<LayerNames>> {
+        if config.experts == 0 {
+            return Ok(Vec::new());
+        }
+        expert_names(config)
+    }
+
+    fn reads(_: &Config, _: &Options) -> impl Fn(&str) -> Reads {
+        |name: &str| {
+            if name.contains(".experts.") {
+                Reads::Expert
+            } else {
+                Reads::Matrix
+            }
+        }
+    }
+}
+
+/// The made-up dense model: its text files hold a tokenizer, and no chat format.
 pub struct MadeUp;
 
 /// What [`MadeUp`]'s `config.json` is tagged.
 pub const DENSE: &str = "made_up";
-
-/// [`MadeUp`]'s preset, in TOML.
-pub const DENSE_PRESET: &str = "
-[engine]
-chunk = 512
-picks_on_device = false
-choose_on_device = false
-
-[host]
-awake = false
-";
-
-/// [`MadeUp`]'s settings, a section for each part.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct DenseSettings {
-    /// The engine.
-    pub engine: EngineSettings,
-    /// The host.
-    pub host: HostSettings,
-}
 
 impl MadeUp {
     /// Its model as a checkpoint's folder.
@@ -708,11 +768,8 @@ impl MadeUp {
     }
 }
 
-impl Family for MadeUp {
-    const NAME: &'static str = "made-up";
-    type Settings = DenseSettings;
-    const PRESET: &'static str = DENSE_PRESET;
-    type Config = Config;
+impl family::Model for MadeUp {
+    type Family = MadeUpFamily;
     type Kind = Dense;
 
     fn tagged(document: &Value) -> bool {
@@ -722,26 +779,19 @@ impl Family for MadeUp {
     fn fits(config: &Config) -> bool {
         config.experts == 0
     }
-
-    fn engine(settings: &DenseSettings) -> &EngineSettings {
-        &settings.engine
-    }
-
-    fn host(settings: &DenseSettings) -> &HostSettings {
-        &settings.host
-    }
 }
 
-impl<B: Ops> LoadDense<B> for MadeUp {
-    type Model = DenseModel<B>;
+impl<B: Ops<Q>, Q: FromFiles> LoadDense<B, Q> for MadeUp {
+    type Model = DenseModel<B, Q>;
 
     fn load<T: TensorSource>(
         backend: Arc<B>,
-        folder: &Folder<'_, T>,
-        _: &DenseSettings,
+        tensors: &Opened<'_, T, Q>,
+        config: Config,
+        options: &Options,
     ) -> Result<Loaded<B, Self::Model>> {
-        let (config, _) = config_of::<Self>(folder.dir)?;
-        let model = load_dense(backend, config, folder.tensors)?;
+        let config = options.applied(config);
+        let model = load_dense(backend, config, &tensors.format, &tensors.tensors)?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded::new(model, config, state))
     }
@@ -753,8 +803,8 @@ impl HasTokenizer for MadeUp {
     }
 }
 
-/// The made-up model with routed experts as a family of the builder, routed as `W` says: its experts read from the folder's files
-/// as routes pick them, alone or split over two ranks, and its text files hold the made-up chat format of [`rheon_chat::testing`].
+/// The made-up model with routed experts, routed as `W` says: its experts read from the folder's files as routes pick them, alone or
+/// split over ranks, and its text files hold the made-up chat format of [`rheon_chat::testing`].
 pub struct MadeUpWith<W>(PhantomData<fn() -> W>);
 
 /// The one whose routes land on the host: on any backend.
@@ -766,75 +816,17 @@ pub type MadeUpStaying = MadeUpWith<Stays>;
 /// What [`MadeUpRouted`]'s `config.json` is tagged.
 pub const ROUTED: &str = "made_up_routed";
 
-/// [`MadeUpRouted`]'s preset, in TOML: room for every expert of [`Config::routed`], none loaded first, none guessed.
+/// A preset of [`MadeUpRouted`], in TOML: room for every expert of [`Config::routed`], half of them given to the rank that serves.
 pub const ROUTED_PRESET: &str = "
-[model]
-
-[engine]
-chunk = 512
-picks_on_device = false
-choose_on_device = false
-
 [store]
 gib = 0
 slots = 12
-whole_records = false
-piece_kb = 512
-soonest = false
-guess_readers = 0
 readers = 2
-all_ready = true
 keep_freed_mib = 0
-fading = [8.0, 32.0, 0.2]
-
-[load]
-preload = false
-stay = false
-
-[guesses]
-ahead = []
-rows = \"each\"
-many = 128
-keep_late = true
-
-[link]
-large_frames = 33
 
 [placement]
 helper_share = 0.5
-
-[host]
-awake = false
 ";
-
-/// [`MadeUpRouted`]'s settings, a section for each part.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RoutedSettings {
-    /// The model.
-    pub model: ModelSettings,
-    /// The engine.
-    pub engine: EngineSettings,
-    /// The store of experts.
-    pub store: StoreSettings,
-    /// What is loaded before a host starts.
-    pub load: LoadSettings,
-    /// Guessed experts.
-    pub guesses: GuessSettings,
-    /// The link between the hosts.
-    pub link: LinkSettings,
-    /// Who runs which expert.
-    pub placement: PlacementSettings,
-    /// The host.
-    pub host: HostSettings,
-}
-
-/// How the model with routed experts runs.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ModelSettings {
-    /// The limit on an expert's activation's inputs, in place of the config's, if set. Ranks must share it.
-    #[serde(default)]
-    pub clamp: Option<f32>,
-}
 
 impl<W> MadeUpWith<W> {
     /// Its model as a checkpoint's folder.
@@ -843,12 +835,10 @@ impl<W> MadeUpWith<W> {
     }
 }
 
-impl<W: 'static> Family for MadeUpWith<W> {
-    const NAME: &'static str = "made-up-routed";
-    type Settings = RoutedSettings;
-    const PRESET: &'static str = ROUTED_PRESET;
-    type Config = Config;
+impl<W: 'static> family::Model for MadeUpWith<W> {
+    type Family = MadeUpFamily;
     type Kind = Routed;
+    const NAME: &'static str = "made-up-routed";
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &[ROUTED], &[])
@@ -857,150 +847,106 @@ impl<W: 'static> Family for MadeUpWith<W> {
     fn fits(config: &Config) -> bool {
         config.experts > 0
     }
+}
 
-    fn engine(settings: &RoutedSettings) -> &EngineSettings {
-        &settings.engine
-    }
+/// The sizes of [`Config::routed`].
+pub struct RoutedSizes;
 
-    fn host(settings: &RoutedSettings) -> &HostSettings {
-        &settings.host
+impl Sizes for RoutedSizes {
+    type Model = MadeUpRouted;
+    const NAME: &'static str = "Made-Up-6x2";
+
+    fn sizes(config: &Config) -> Vec<Size> {
+        let released = Config::routed();
+        vec![
+            Size::new("layers", config.layers, released.layers),
+            Size::new("experts", config.experts, released.experts),
+            Size::new("top", config.top, released.top),
+        ]
     }
 }
+
+/// [`MadeUpRouted`] as released in the sizes of [`Config::routed`].
+pub type MadeUpRelease = Release<RoutedSizes>;
 
 /// A folder of the model with routed experts, read once.
-pub struct Prepared<'a, T> {
-    folder: Folder<'a, T>,
-    /// Its config as `config.json` has it, for comparing with the other rank's.
-    read: Config,
-    /// As the settings change it.
+pub struct Prepared<'a, T, Q> {
+    folder: Opened<'a, T, Q>,
+    /// Its config, as the options change it.
     config: Config,
-    /// What both ranks must share, but `read`.
+    /// What both ranks must share, but the config.
     shared: Value,
-    /// `config.json` as it is.
-    whole: Value,
 }
 
-impl<B: RoutedOps, W: Routing<B>> LoadRouted<B> for MadeUpWith<W> {
-    type Experts = Experts;
-    type Model = RoutedModel<B, Arc<Store<B, Experts>>, W>;
-    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T>;
+impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeUpWith<W> {
+    type Experts = Experts<Q>;
+    type Model<S: ExpertStore<B> + 'static> = RoutedModel<B, Arc<S>, W, Q>;
+    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
     type Score = Softmax;
     type Pick = Best;
 
-    fn store(settings: &RoutedSettings) -> &StoreSettings {
-        &settings.store
-    }
-
-    fn load_settings(settings: &RoutedSettings) -> LoadSettings {
-        settings.load.clone()
-    }
-
-    fn guesses(settings: &RoutedSettings) -> &GuessSettings {
-        &settings.guesses
-    }
-
-    fn link(settings: &RoutedSettings) -> &LinkSettings {
-        &settings.link
-    }
-
-    fn placement(settings: &RoutedSettings) -> &PlacementSettings {
-        &settings.placement
-    }
-
     fn prepare<'a, T: TensorSource + 'a>(
-        folder: &Folder<'a, T>,
-        settings: &RoutedSettings,
-    ) -> Result<Prepared<'a, T>> {
-        let (read, whole) = config_of::<Self>(folder.dir)?;
-        let config = Config {
-            clamp: settings.model.clamp.or(read.clamp),
-            ..read.clone()
-        };
-        let model = serde_json::to_value(&settings.model).map_err(failed)?;
+        folder: Opened<'a, T, Q>,
+        (read, _): (Config, &Value),
+        options: &Options,
+    ) -> Result<Prepared<'a, T, Q>> {
+        let model = serde_json::to_value(options).map_err(failed)?;
         Ok(Prepared {
-            folder: Folder { ..*folder },
-            read,
-            config,
+            folder,
+            config: options.applied(read),
             shared: json!({"model": model}),
-            whole,
         })
     }
 
-    fn whole<'p, 'a, T: TensorSource + 'a>(prepared: &'p Prepared<'a, T>) -> &'p Value {
-        &prepared.whole
+    fn opened<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T, Q>,
+    ) -> &'p Opened<'a, T, Q> {
+        &prepared.folder
     }
 
-    fn agrees<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>, theirs: &Value) -> Result<()> {
-        parts::agrees(theirs, &prepared.read)
-    }
-
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> Value {
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
         prepared.shared.clone()
     }
 
-    fn expert_names<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T>,
-    ) -> Result<Vec<LayerNames>> {
-        expert_names(&prepared.config)
-    }
-
-    fn described<'a, T: TensorSource + 'a, L: Requests>(
-        prepared: &Prepared<'a, T>,
-        link: &L,
-        names: &[LayerNames],
-    ) -> Result<Described> {
-        rheon_parallel_expert::described(link, &Stored, prepared.folder.tensors, names)
-    }
-
     fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &mut Prepared<'a, T>,
-        described: Described,
-    ) -> Result<Arc<ExpertCatalog<Experts>>> {
-        let source = Layered(prepared.folder.tensors, described);
-        Ok(Arc::new(catalog(&prepared.config, &source)?))
+        prepared: &Prepared<'a, T, Q>,
+        source: &impl TensorSource,
+    ) -> Result<ExpertCatalog<Experts<Q>>> {
+        catalog(&prepared.config, &prepared.folder.experts.format, source)
     }
 
-    fn experts<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> (&'a Path, Stacks) {
-        (prepared.folder.dir, Stacks::default())
-    }
-
-    fn tensors<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T>,
-    ) -> &'p (impl TensorSource + 'a) {
-        prepared.folder.tensors
-    }
-
-    fn runs<'a, T: TensorSource + 'a>(_: &Prepared<'a, T>, _: ExpertKey) -> bool {
+    fn runs<'a, T: TensorSource + 'a>(_: &Prepared<'a, T, Q>, _: ExpertKey) -> bool {
         true
     }
 
-    fn arithmetic<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T>,
-    ) -> &'p impl ExpertArithmetic<Experts> {
+    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T, Q>,
+    ) -> &'p impl ExpertArithmetic<Experts<Q>> {
         &prepared.config
     }
 
-    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> usize {
+    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
         prepared.config.top
     }
 
     /// Its routers rank as the model's route does: a softmax of logits of the activations' type, then the best, with no bias.
     fn routers<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T>,
+        prepared: &Prepared<'a, T, Q>,
     ) -> Result<BTreeMap<u16, Gate<Softmax, Best>>> {
         let experts = prepared.config.experts;
-        (routers(&prepared.config, prepared.folder.tensors)?.into_iter())
+        (routers(&prepared.config, &prepared.folder.tensors)?.into_iter())
             .map(|(layer, weight)| Ok((layer, Gate::new(weight, experts, DTYPE, Vec::new())?)))
             .collect()
     }
 
-    fn load<'a, T: TensorSource + 'a>(
+    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
-        prepared: &Prepared<'a, T>,
-        parts: ExpertParts<B, Experts>,
-    ) -> Result<Loaded<B, Self::Model>> {
-        let config = prepared.config.clone();
-        let model = load_routed::<W, _, _>(backend, config, prepared.folder.tensors, parts)?;
+        prepared: &Prepared<'a, T, Q>,
+        parts: ExpertParts<Experts<Q>, S>,
+    ) -> Result<Loaded<B, Self::Model<S>>> {
+        let (config, folder) = (prepared.config.clone(), &prepared.folder);
+        let model =
+            load_routed::<W, _, _, _>(backend, config, &folder.format, &folder.tensors, parts)?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded::new(model, config, state))
     }

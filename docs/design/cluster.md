@@ -5,6 +5,12 @@
 - **`Placement`** (`rheon-parallel-expert`) names the rank that routes and, by layer, the rank that runs each expert;
   an unlisted expert runs where the routing is. It is given explicitly (`Placement::new`, or `by_rule` from a function
   of the expert key).
+- **What assigns experts is a part** the builder takes (`rheon::builder::placement::AssignExperts`): given the catalog and what
+  each rank's disks hold, as that rank says, it names an owner for every expert. `HelperShare` keeps on the routing rank what it holds
+  but for a share, and spreads the rest over the ranks that hold it. An expert given to a rank that lacks it is refused on the routing
+  rank, and a serving rank checks what it is given too.
+- **The builder links any number of ranks.** `routing_over` takes what makes one link, or a list of them, whose ranks are numbered in
+  its order from 1. Over RDMA a rank reaches one other.
 - **Nothing assumes two ranks.** Tests run 2, 3 and 4 ranks emulated in one process, with several placement rules, and
   require the single rank's tokens. Each rank has its own store and rule of what to keep: expert-cache budgets are
   what each host has left after its resident share, so they are usually unequal.
@@ -23,16 +29,33 @@
 - **Own wire format.** A request is the layer, the rows, how each matrix's products are calculated, each pick's row and
   expert in expert order, then the rows' values from a 16-byte boundary; the reply is each pick's output row, in the
   request's order.
-- **Start-up handshake.** Before any request, both ranks agree on the parsed model configuration and shared settings
-  (`agree`; weight bytes aren't compared), the routing rank
-  learns the tensors of the experts it lacks from the serving rank (`ask`), so it needs only its own experts on disk,
-  and the routing rank tells the placement (`tell`, `hear`).
+- **Start-up handshake.** Before any request, the routing rank and each serving rank agree on the parsed model configuration, shared
+  settings, the arithmetic that the experts' format carries (`QuantFormat::arithmetic`, such as rounding a product's input) and how the
+  experts that both have are quantized (`agree`; weight bytes aren't compared). Each serving rank says which
+  experts its folder describes, how they are quantized, and which its disks hold (`has`), in runs of numbers. The routing rank learns
+  the tensors of those it lacks from the first rank that describes them (`described`), with their types and their quantization's
+  numbers, and no names, as each rank's folder may have its own; it takes one only if its own config, or its call, doesn't say otherwise
+  of it. Last it tells each rank its number and the placement (`tell`, `hear`); the serving ranks make their stores and their guessers
+  for what they are given, at the same time, before they answer.
+- **No rank needs every expert.** A rank's catalog is of the experts its folder describes, with gaps for the others, so an expert's
+  number is the same on each. The routing rank's is of all, and an expert that no rank describes is refused, naming it; a layer that a
+  checkpoint may lack is there if any rank has some of it. Two ranks may store an expert in different encodings of one quantization,
+  and each runs its own copy.
+- **A failure lets every rank go.** Whichever rank fails before the first request, and when, the routing rank stops every link made so
+  far and returns that failure, so no serving rank waits out its patience. While ranks make their stores, it waits for all of them at
+  once: the first that fails stops the others, though one that is loading ends that first.
 
 ## Transport
 
 `rheon-transport` is the portable contract: `Requests` (submit a tagged request with its reply size and an optional
 deadline, then wait for the reply into a caller buffer) and `Serves` (next request, `reply`, `fail`). Every reply is
-waited for with a deadline.
+waited for with a deadline. A link that was stopped still serves what was sent before, and takes no further request.
+
+For ranks that all take part in the same operation it has another contract, `Group`: a rank knows its number and how many there
+are, gives its bytes to a tagged gather and waits by a deadline for every rank's, in the ranks' order. A sum is made of a gather:
+each rank adds the parts in `f32` in that order and rounds once, so every transport gives the same bytes. A group fails as one, for
+good; only a gather that had every part outlasts a rank that leaves. How the ranks are connected, as a ring or a mesh, is the
+transport's. A part given after its deadline ends the group, as does a wait that gets past its own. `inproc` has a group of any number of ranks; nothing but tests uses one yet.
 
 | Where | Link |
 | ---- | ---- |

@@ -39,21 +39,32 @@ mod macos {
     use bench_experts::reads;
     use rheon::ExpertKey;
     use rheon::{
-        builder::{Prepare as _, Store, parts},
+        builder::{
+            Prepare as _, Store,
+            sections::{LoadSettings, OnDemandSettings},
+            store::OnDemand,
+        },
         experts_store::{
-            Recording, SourceReader,
+            Reader as _, Recording, SourceReader,
             recording::{self, Line},
         },
-        family::{Family as _, Folder},
+        family::{Model as _, Tensors},
         metal::Backend,
+        quant_mlx::Affine,
         safetensors::Checkpoint,
+        settings::{Layers, Sections as _},
     };
     use rheon_arch_glm5::family::{self as glm5, Glm5};
     use rheon_bench::stats::Draws;
     use serde_json::json;
 
+    /// The store, as the engine makes it.
+    type Kept = Store<Backend, glm5::Experts<Affine>>;
+    /// The experts of the model, in that store.
+    type Stored = glm5::Stored<Backend, Affine, Kept>;
+
     /// Lets go of the store's checker when dropped.
-    struct Stopping<'a>(&'a Store<Backend, glm5::Experts>);
+    struct Stopping<'a>(&'a Kept);
 
     impl Drop for Stopping<'_> {
         fn drop(&mut self) {
@@ -124,22 +135,25 @@ mod macos {
 
     pub fn main() -> Result<(), Box<dyn Error>> {
         let args = Args::read()?;
-        let mut layers = Glm5::layers();
+        let mut layers = Layers::new().toml(glm5::REFERENCE);
         if let Some(file) = &args.settings {
             layers = layers.file(file);
         }
         for change in &args.changes {
             layers = layers.change(change)?;
         }
-        let mut settings = Glm5::settings(layers)?.settings;
-        // The replay's own recording stays in memory: the input's file is never its output.
-        settings.store.record = None;
+        let mut settings = layers.settings()?;
+        let options = Glm5::options(&mut settings)?;
+        let mut store: OnDemandSettings = OnDemandSettings::read(&mut settings)?;
+        // The replay's own recording stays in memory: the input's file is never its output. It asks for what it loads.
+        store.store.record = None;
+        store.load = LoadSettings::default();
+        let host = Backend::settings(&mut settings, true)?;
         // SAFETY: nothing changes the model's files while this runs.
         let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
-        let folder = Folder::new(&args.model, &checkpoint);
-        let keep_freed = parts::bytes(settings.store.keep_freed_mib, 1 << 20)?;
-        let (backend, _awake) = Backend::new()?.prepare(&settings.host, keep_freed)?;
-        let stored = glm5::stored(backend, &folder, &settings)?;
+        let tensors = Tensors::new(&args.model, &checkpoint).stored_as::<Affine>();
+        let (backend, _awake) = Backend::new()?.prepare(&host)?;
+        let stored = glm5::stored(backend, &tensors, &options, (OnDemand::default(), &store))?;
         if let Some(random) = args.random {
             return asked_at_random(&stored, random);
         }
@@ -210,7 +224,7 @@ mod macos {
     /// Asks `stored` for random experts, seeded: `warm` requests untimed, then `timed` that are; prints how the timed ones went, with
     /// the bytes and reads of each copy over them.
     fn asked_at_random(
-        stored: &glm5::Stored<Backend>,
+        stored: &Stored,
         (seed, warm, timed): (u64, usize, usize),
     ) -> Result<(), Box<dyn Error>> {
         let per_token = stored.per_token;

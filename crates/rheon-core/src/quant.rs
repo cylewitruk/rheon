@@ -1,8 +1,10 @@
 //! Weight quantization formats.
 
-use std::{borrow::Cow, fmt, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, fmt, ops::Range};
 
-use crate::{DType, Error, Result, TensorDesc, TensorSource, TensorView, escaped};
+use serde_json::Value;
+
+use crate::{DType, Error, Numbers, Result, TensorDesc, TensorSource, TensorView, escaped};
 
 /// A weight quantization format. Op families are generic over it, so a backend opts into each format. A value of
 /// the type states how one checkpoint uses the format, e.g. which tensors it leaves unquantized.
@@ -21,15 +23,132 @@ pub trait QuantFormat: Send + Sync + 'static {
     /// [parts](Layout::parts).
     fn part_names(layout: &Self::Layout, name: &str) -> Vec<String>;
 
-    /// The matrix `source` stores as `name`, which is its tensors' name without a final `.weight` or the like. Checks
-    /// the tensors' descriptors and reads no values.
-    fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<Self::Tensors<'a>>;
+    /// The matrix that the tensor `tensor` is a part of, by its name alone, if this format names a part of any layout so; a norm's
+    /// `weight` is named as one too.
+    fn matrix_of(tensor: &str) -> Option<&str>;
+
+    /// The matrix `source` stores as `name`, which is its tensors' name without a final `.weight` or the like; of `cols` columns, where
+    /// the caller knows, which may tell what its tensors alone don't. Checks the tensors' descriptors and reads no values.
+    fn matrix<'a>(
+        &self,
+        source: &'a impl TensorSource,
+        name: &str,
+        cols: Option<usize>,
+    ) -> Result<Self::Tensors<'a>>;
+
+    /// Whether `source` stores a matrix called `name` as this format may, and then whether it is quantized: `None` if it stores none,
+    /// or one as only another format may. Told by its tensors' descriptors, stacked or not.
+    fn held(source: &impl TensorSource, name: &str) -> Option<bool>;
+
+    /// The type that rows of a matrix stored as `layout` are read in, as an embedding's are.
+    fn row_type(layout: &Self::Layout) -> DType;
+
+    /// What its products do that neither its layouts' [numbers](Layout::numbers) nor the decoded values say, such as rounding their inputs:
+    /// by name, in words, what ranks must share. By default, nothing.
+    fn arithmetic(&self) -> Numbers {
+        Numbers::new()
+    }
 
     /// The encodings it has names for, as copies and their manifests name them.
     type Encoding: Encoding<Self>;
 
     /// The encoding called `name`: [`PLAIN`] keeps every matrix as it is. Fails for a name it doesn't have.
     fn encoding(name: &str) -> Result<Self::Encoding>;
+
+    /// What files' metadata says of matrices with these names and layouts, so that they can be read from those files alone
+    /// ([`FromFiles::from_files`]). By default, nothing.
+    fn metadata<'a>(
+        matrices: impl IntoIterator<Item = (&'a str, &'a Self::Layout)>,
+    ) -> BTreeMap<String, String> {
+        let _ = matrices;
+        BTreeMap::new()
+    }
+}
+
+/// What a folder's files say of how its matrices are stored, beside its tensors.
+#[derive(Clone, Debug, Default)]
+pub struct Files<'a> {
+    /// Its `config.json`; [`Value::Null`] if it has none.
+    pub config: Value,
+    /// Each tensor file's metadata.
+    pub metadata: Vec<&'a BTreeMap<String, String>>,
+}
+
+impl Files<'_> {
+    /// The sections of a config that describe how its checkpoint is quantized.
+    pub const SECTIONS: [&'static str; 2] = ["quantization", "quantization_config"];
+
+    /// Each section of the config that describes how its checkpoint is quantized, with its name.
+    pub fn sections(&self) -> impl Iterator<Item = (&'static str, &Value)> {
+        (Self::SECTIONS.into_iter())
+            .map(|name| (name, &self.config[name]))
+            .filter(|(_, section)| !section.is_null())
+    }
+}
+
+/// A format that is made from the files of a checkpoint whose matrices are stored in it.
+pub trait FromFiles: QuantFormat + Clone {
+    /// It, as `files` say, and the call that opens them, if that says it (`said`). Fails if two of them say otherwise, or a section of
+    /// the config describes another quantization.
+    fn from_files(files: &Files<'_>, said: Option<&Self>) -> Result<Self>;
+
+    /// Fails unless the matrix that `source` stores as `name`, which this format [holds](QuantFormat::held), one or a stack of them, has
+    /// all its parts and is stored as this says, as far as they tell, with its columns `cols` if they are known: the matrix and both
+    /// sides are named.
+    fn agrees(&self, source: &impl TensorSource, name: &str, cols: Option<usize>) -> Result<()>;
+
+    /// The same of a routed expert's matrix, for a format whose files say how those are stored apart from others.
+    fn expert_agrees(
+        &self,
+        source: &impl TensorSource,
+        name: &str,
+        cols: Option<usize>,
+    ) -> Result<()> {
+        self.agrees(source, name, cols)
+    }
+
+    /// What files' metadata must say where a whole model's files say this, so that its matrices with these names and layouts can be read
+    /// from those files too: all of it where this doesn't say enough of them, and nothing new of other matrices. By default, nothing.
+    /// `source` says what those files may [call](TensorSource::called) each.
+    fn unsaid<'a>(
+        &self,
+        source: &impl TensorSource,
+        matrices: impl IntoIterator<Item = (&'a str, &'a Self::Layout)>,
+    ) -> BTreeMap<String, String> {
+        let _ = (source, matrices);
+        BTreeMap::new()
+    }
+}
+
+/// The files say nothing.
+impl FromFiles for Dense {
+    fn from_files(_: &Files<'_>, _: Option<&Self>) -> Result<Self> {
+        Ok(Self)
+    }
+
+    /// An escaped one has all its parts.
+    fn agrees(&self, source: &impl TensorSource, name: &str, _: Option<usize>) -> Result<()> {
+        if source.any(&format!("{name}.weight")).is_some() {
+            return Ok(());
+        }
+        has_parts(source, name, "escaped", &ESCAPED_PARTS)
+    }
+}
+
+/// Fails unless `source` has each of `parts` of the matrix `name`, which is stored `how`: the first it lacks is named.
+pub fn has_parts(source: &impl TensorSource, name: &str, how: &str, parts: &[&str]) -> Result<()> {
+    let lacks = |part: &&&str| source.any(&format!("{name}.{part}")).is_none();
+    parts.iter().find(lacks).map_or(Ok(()), |part| {
+        Err(Error::InvalidConfig(format!(
+            "{name} is {how}, and has no {part}"
+        )))
+    })
+}
+
+/// The matrix that the tensor `tensor` is a part of, if its last name is one of `parts`.
+pub fn part_of<'n>(tensor: &'n str, parts: &[&str]) -> Option<&'n str> {
+    let (matrix, part) = tensor.rsplit_once('.')?;
+    parts.contains(&part).then_some(matrix)
 }
 
 /// The name of the encoding that keeps every matrix as it is, which every format has.
@@ -59,6 +178,11 @@ pub trait Layout: Clone + fmt::Debug + PartialEq + Send + Sync + 'static {
     /// scales and biases are a palette, decoded to a value of each per group. By default, none.
     fn decoded(&self) -> Option<Self> {
         None
+    }
+    /// The numbers of its quantization, by the names that files' metadata gives them, such as `bits`: what a matrix's tensors may not
+    /// say. By default, none.
+    fn numbers(&self) -> Numbers {
+        Numbers::new()
     }
 }
 
@@ -139,8 +263,17 @@ impl QuantFormat for Dense {
         }
     }
 
+    fn matrix_of(tensor: &str) -> Option<&str> {
+        part_of(tensor, &["weight"]).or_else(|| part_of(tensor, &ESCAPED_PARTS))
+    }
+
     /// Plain where `source` has its weight, else escaped.
-    fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<DenseTensors<'a>> {
+    fn matrix<'a>(
+        &self,
+        source: &'a impl TensorSource,
+        name: &str,
+        _: Option<usize>,
+    ) -> Result<DenseTensors<'a>> {
         if let Some(weight) = source.tensor(&format!("{name}.weight")) {
             return Ok(DenseTensors::Plain(DenseMatrix::new(weight)?));
         }
@@ -160,6 +293,23 @@ impl QuantFormat for Dense {
             .try_into()
             .map_err(|_| Error::Shape(format!("{name}: an escaped matrix is six tensors")))?;
         Ok(DenseTensors::Escaped(Box::new(EscapedMatrix::new(parts)?)))
+    }
+
+    /// Plain if its weight is of floats; escaped if it has no weight, but an escaped one's tensors.
+    fn held(source: &impl TensorSource, name: &str) -> Option<bool> {
+        let weight = format!("{name}.weight");
+        let held = match source.tensor(&weight) {
+            Some(weight) => weight.desc().dtype.is_float(),
+            None => {
+                source.raw(&weight).is_none()
+                    && (source.tensor(&format!("{name}.{}", ESCAPED_PARTS[0]))).is_some()
+            }
+        };
+        held.then_some(false)
+    }
+
+    fn row_type(layout: &DenseLayout) -> DType {
+        layout.dtype()
     }
 
     type Encoding = DenseEncoding;

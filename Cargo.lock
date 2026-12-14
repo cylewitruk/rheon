@@ -1895,8 +1895,10 @@ dependencies = [
  "rheon-mixers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
+ "rheon-queue",
  "rheon-sample",
  "rheon-testing",
+ "rheon-transport",
  "rheon-weights-safetensors",
  "serde_json",
 ]
@@ -2008,6 +2010,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2086,6 +2089,7 @@ dependencies = [
  "rheon-core",
  "rheon-experts",
  "rheon-layers",
+ "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-transport",
 ]

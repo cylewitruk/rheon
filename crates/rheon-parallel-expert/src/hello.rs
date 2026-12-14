@@ -1,11 +1,19 @@
-//! What the rank that routes and a serving rank settle before any request: that they run the same model, the tensors of the experts
-//! the rank that routes lacks, and the placement, so that both agree on who runs what. Each message has its tag, in this order.
+//! What the rank that routes and each serving rank settle before any request: that they run the same model ([`agree`]), what the serving
+//! rank has of its experts ([`has`]), the tensors of those that the rank that routes lacks ([`described`]), and the placement, with the
+//! serving rank's number in it ([`tell`]), so that all agree on who runs what. A serving rank answers them, in this order ([`hear`]).
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    ops::Bound,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use rheon_core::{
-    DType, Described, Error, ExpertCatalog, ExpertKey, Experts, LayerNames, QuantFormat, Result,
-    TensorDesc, TensorSource,
+    DType, Described, Error, ExpertCatalog, ExpertKey, Experts, LayerNames, Layout as _, Numbers,
+    Result, TensorDesc,
 };
 use rheon_transport::{Request as _, Requests, Serves};
 
@@ -14,39 +22,161 @@ use crate::Placement;
 /// How long each message may take.
 const PATIENCE: Duration = Duration::from_secs(300);
 
-/// Tags: the placement's, last; what both must share, first; then asks for experts' tensors, and pieces of the answers.
+/// Tags: the placement's, last; what both must share, first; then what a rank has, asks for experts' tensors, and pieces of the answers
+/// to these two.
 const PLACE: u64 = 0;
 const AGREE: u64 = 1;
 const ASK: u64 = 2;
 const FETCH: u64 = 3;
+const HAS: u64 = 4;
 
 /// Bytes of an answer fetched at a time: few enough for any link's slots.
 const PIECE: usize = 16 << 10;
 
-/// The tensors of one matrix of an expert, as a serving rank's checkpoint has them: the name its matrix is stored under, which a
-/// format's settings for one matrix go by, and each tensor's name and descriptor, as the format names them.
+/// The tensors of one matrix of an expert, as a serving rank's checkpoint has them: the numbers of its quantization, and each tensor, as
+/// the format names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatrixTensors {
-    /// The name the matrix is stored under.
-    pub stored: String,
-    /// Each tensor's name and descriptor, in the order of the format's parts.
-    pub tensors: Vec<(String, TensorDesc)>,
+    /// Its quantization's numbers.
+    pub numbers: Numbers,
+    /// Each tensor, in the order of the format's parts.
+    pub tensors: Vec<PartTensor>,
+}
+
+/// One tensor of a matrix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartTensor {
+    /// Its name after its matrix's, such as `weight`: ranks may name a matrix otherwise.
+    pub name: String,
+    /// Its descriptor, its bytes' if its type has no [`DType`].
+    pub desc: TensorDesc,
+    /// The name of such a type.
+    pub raw: Option<String>,
 }
 
 /// An expert's matrices' tensors, in the order of its record.
 pub type ExpertTensors = Vec<MatrixTensors>;
+
+/// Experts of one layer, by number: runs of them, each its first and its last, in order.
+pub type Runs = Vec<[u16; 2]>;
+
+/// The runs of `ids`, which are in order.
+fn runs(ids: impl IntoIterator<Item = u16>) -> Runs {
+    let mut runs = Runs::new();
+    for id in ids {
+        match runs.last_mut() {
+            Some([_, last]) if last.checked_add(1) == Some(id) => *last = id,
+            _ => runs.push([id, id]),
+        }
+    }
+    runs
+}
+
+/// The experts of `runs`.
+fn ids(runs: &[[u16; 2]]) -> impl Iterator<Item = u16> {
+    runs.iter().flat_map(|&[first, last]| first..=last)
+}
+
+/// How a rank's experts are quantized: of each layer, each way that some are, each matrix's in words, and which are.
+pub type Quantized = BTreeMap<u16, Vec<(Vec<String>, Runs)>>;
+
+/// How the experts of `catalog` are quantized.
+pub fn quantized<X: Experts>(catalog: &ExpertCatalog<X>) -> Result<Quantized> {
+    let mut layers = Quantized::new();
+    for (layer, experts) in catalog.layers() {
+        let mut ways: Vec<(Vec<String>, Vec<u16>)> = Vec::new();
+        for expert in experts.ids() {
+            let said = catalog.quantized(ExpertKey { layer, expert })?;
+            match ways.iter_mut().find(|(way, _)| *way == said) {
+                Some((_, ids)) => ids.push(expert),
+                None => ways.push((said, vec![expert])),
+            }
+        }
+        let ways: Vec<_> = (ways.into_iter())
+            .map(|(way, ids)| (way, runs(ids)))
+            .collect();
+        if !ways.is_empty() {
+            layers.insert(layer, ways);
+        }
+    }
+    Ok(layers)
+}
+
+/// The first expert that both `ours` and `theirs` have, but quantized otherwise, and how each says it is.
+pub fn differing<'a>(
+    ours: &'a Quantized,
+    theirs: &'a Quantized,
+) -> Option<(ExpertKey, [&'a [String]; 2])> {
+    for (&layer, here) in ours {
+        let by_id = |ways: &'a [(Vec<String>, Runs)]| -> BTreeMap<u16, &'a [String]> {
+            let each = |(way, runs): &'a (Vec<String>, Runs)| ids(runs).map(move |id| (id, &**way));
+            ways.iter().flat_map(each).collect()
+        };
+        let there = by_id(theirs.get(&layer).map_or(&[], Vec::as_slice));
+        let differs = (by_id(here).into_iter()).find_map(|(expert, here)| {
+            Some((expert, here, *there.get(&expert)?)).filter(|(_, a, b)| a != b)
+        });
+        if let Some((expert, here, there)) = differs {
+            return Some((ExpertKey { layer, expert }, [here, there]));
+        }
+    }
+    None
+}
+
+/// What a rank has of a model's experts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Has {
+    /// Those its folder describes, and how they are quantized.
+    described: Quantized,
+    /// Those that what it reads experts from holds, by layer.
+    held: BTreeMap<u16, Runs>,
+}
+
+impl Has {
+    /// Those of `catalog`, of which its disks hold those that `holds` says.
+    pub fn of<X: Experts>(
+        catalog: &ExpertCatalog<X>,
+        holds: impl Fn(ExpertKey) -> bool,
+    ) -> Result<Self> {
+        let held = catalog.layers().map(|(layer, experts)| {
+            let held = (experts.ids()).filter(|&expert| holds(ExpertKey { layer, expert }));
+            (layer, runs(held))
+        });
+        Ok(Self {
+            described: quantized(catalog)?,
+            held: held.filter(|(_, runs)| !runs.is_empty()).collect(),
+        })
+    }
+
+    /// The experts that its disks hold, by layer and number.
+    pub fn held(&self) -> impl Iterator<Item = ExpertKey> {
+        (self.held.iter())
+            .flat_map(|(&layer, runs)| ids(runs).map(move |expert| ExpertKey { layer, expert }))
+    }
+}
+
+/// What the rank that routes tells a serving rank last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Told {
+    /// The serving rank's number.
+    pub rank: u16,
+    /// Who runs which expert.
+    pub placement: Placement,
+}
 
 /// What a serving rank answers before it serves.
 pub trait Answers {
     /// Checks what the rank that routes says both must share, `agreed`, against its own. Fails, naming the first part that differs.
     fn agree(&self, agreed: &[u8]) -> Result<()>;
 
-    /// The tensors of experts `experts` of layer `layer`, in that order; `None` if it has no experts of that layer. Fails for an expert
-    /// that it can't describe.
-    fn ask(&self, layer: u16, experts: &[u16]) -> Result<Option<Vec<ExpertTensors>>>;
+    /// What it has of the model's experts.
+    fn has(&self) -> Result<Has>;
 
-    /// Makes itself ready to serve the experts that `placement` gives it. Fails, naming the first it can't serve.
-    fn ready(&mut self, placement: &Placement) -> Result<()>;
+    /// The tensors of experts `experts` of layer `layer`, in that order. Fails for an expert that it doesn't describe.
+    fn ask(&self, layer: u16, experts: &[u16]) -> Result<Vec<ExpertTensors>>;
+
+    /// Makes itself ready to serve the experts that it is `told` it runs. Fails, naming the first it can't serve.
+    fn ready(&mut self, told: &Told) -> Result<()>;
 }
 
 /// The time by which the next message must come.
@@ -69,19 +199,32 @@ pub fn agree<L: Requests>(link: &L, agreed: &[u8]) -> Result<()> {
     exchange(link, AGREE, agreed, 0).map(drop)
 }
 
-/// Asks the rank at the other end of `link` for the tensors of experts `experts` of layer `layer`, in that order; `None` if it has no
-/// experts of that layer.
-pub fn ask<L: Requests>(
-    link: &L,
-    layer: u16,
-    experts: &[u16],
-) -> Result<Option<Vec<ExpertTensors>>> {
+/// Asks the rank at the other end of `link` what it has of the model's experts.
+pub fn has<L: Requests>(link: &L) -> Result<Has> {
+    Reader::whole(&answered(link, HAS, &[])?, Reader::has)
+}
+
+/// Asks the rank at the other end of `link` for the tensors of experts `experts` of layer `layer`, in that order.
+pub fn ask<L: Requests>(link: &L, layer: u16, experts: &[u16]) -> Result<Vec<ExpertTensors>> {
     let request: Vec<u8> = [layer]
         .iter()
         .chain(experts)
         .flat_map(|w| w.to_le_bytes())
         .collect();
-    let len = exchange(link, ASK, &request, 8)?;
+    let answers = decode(&answered(link, ASK, &request)?)?;
+    if answers.len() != experts.len() {
+        return Err(Error::Shape(format!(
+            "answers for {} experts, not {}",
+            answers.len(),
+            experts.len()
+        )));
+    }
+    Ok(answers)
+}
+
+/// The answer to `request`, tagged `tag`, of any length: its length first, then its pieces.
+fn answered<L: Requests>(link: &L, tag: u64, request: &[u8]) -> Result<Vec<u8>> {
+    let len = exchange(link, tag, request, 8)?;
     let len = <[u8; 8]>::try_from(len.as_slice())
         .map(u64::from_le_bytes)
         .map_err(|_| Error::Shape("an answer's length that can't be read".into()))?;
@@ -108,185 +251,238 @@ pub fn ask<L: Requests>(
         }
         answer.extend(got);
     }
-    let answers = decode(&answer)?;
-    if answers
-        .as_ref()
-        .is_some_and(|answers| answers.len() != experts.len())
-    {
-        return Err(Error::Shape(format!(
-            "answers for other than {} experts",
-            experts.len()
-        )));
-    }
-    Ok(answers)
+    Ok(answer)
 }
 
-/// The tensors of the experts of `names` none of whose matrices `format` can read from `tensors`, as the rank at the other end of
-/// `link` describes them, a layer at a time. Fails for an expert that `tensors` has only some matrices of, and for a layer that the
-/// other rank lacks unless a checkpoint may.
-pub fn described<L: Requests, Q: QuantFormat>(
-    link: &L,
-    format: &Q,
-    tensors: &impl TensorSource,
+/// The tensors of the experts of `names` that this rank doesn't describe, `own` being those it does, as the ranks at the other ends of
+/// `links`, by number, describe them, of which `others` says what each has: an expert's are the first rank's that has it. One that no
+/// rank has is left out. Fails, naming the first, if two of the others describe an expert quantized otherwise; that their own are
+/// quantized as this rank's is [agreed](agree) before. All are named as `names` have them, whatever the ranks that have them call them;
+/// and which rank described each expert is given too.
+pub fn described<L: Requests>(
+    links: &BTreeMap<u16, L>,
+    own: &Quantized,
+    others: &BTreeMap<u16, Has>,
     names: &[LayerNames],
-) -> Result<Described> {
-    let (mut descs, mut stored) = (Vec::new(), Vec::new());
-    for layer in names {
-        let mut lacked = Vec::new();
-        for (index, matrices) in layer.experts.iter().enumerate() {
-            let expert = u16::try_from(index).map_err(|_| {
-                Error::InvalidConfig(format!("layer {}'s expert {index}", layer.layer))
-            })?;
-            let held = matrices
-                .iter()
-                .filter(|name| format.matrix(tensors, name).is_ok());
-            match held.count() {
-                0 => lacked.push(expert),
-                n if n == matrices.len() => {}
-                n => {
-                    let key = ExpertKey {
-                        layer: layer.layer,
-                        expert,
-                    };
-                    return Err(Error::InvalidConfig(format!(
-                        "{key:?} has {n} of its {} matrices here",
-                        matrices.len()
-                    )));
-                }
-            }
-        }
-        if lacked.is_empty() {
-            continue;
-        }
-        let Some(answers) = ask(link, layer.layer, &lacked)? else {
-            if layer.optional {
-                continue;
-            }
-            return Err(Error::InvalidConfig(format!(
-                "layer {}'s experts {lacked:?}: neither host has them",
-                layer.layer
-            )));
-        };
-        for (&expert, answer) in lacked.iter().zip(answers) {
-            let matrices = &layer.experts[usize::from(expert)];
-            if answer.len() != matrices.len() {
-                return Err(Error::Shape(format!(
-                    "{} matrices for {}",
-                    answer.len(),
-                    matrices.len()
+) -> Result<(Described, BTreeMap<ExpertKey, u16>)> {
+    for (a, first) in others {
+        for (b, second) in others.range((Bound::Excluded(a), Bound::Unbounded)) {
+            if let Some((key, [one, other])) = differing(&first.described, &second.described) {
+                return Err(Error::InvalidConfig(format!(
+                    "layer {}'s expert {} is {one:?} on rank {a}, {other:?} on rank {b}",
+                    key.layer, key.expert
                 )));
             }
-            for (name, matrix) in matrices.iter().zip(answer) {
-                stored.push((name.clone(), matrix.stored));
-                descs.extend(matrix.tensors);
-            }
         }
     }
-    Ok(Described::new(descs, stored))
+    let of = |has: &Quantized, layer: u16| -> BTreeSet<u16> {
+        let ways = has.get(&layer).into_iter().flatten();
+        ways.flat_map(|(_, runs)| ids(runs)).collect()
+    };
+    let (mut descs, mut raw) = (Vec::new(), Vec::new());
+    let (mut numbers, mut by) = (Vec::new(), BTreeMap::new());
+    for layer in names {
+        let mut known = of(own, layer.layer);
+        for (rank, link) in links {
+            let there = (others.get(rank))
+                .map_or_else(BTreeSet::new, |has| of(&has.described, layer.layer));
+            let asked: Vec<u16> = there.difference(&known).copied().collect();
+            if asked.is_empty() {
+                continue;
+            }
+            let answers = ask(link, layer.layer, &asked).map_err(|error| of_rank(*rank, error))?;
+            for (&expert, answer) in asked.iter().zip(answers) {
+                let matrices = (layer.experts.get(usize::from(expert)))
+                    .filter(|matrices| matrices.len() == answer.len())
+                    .ok_or_else(|| {
+                        Error::Shape(format!(
+                            "rank {rank} describes {} matrices of layer {}'s expert {expert}",
+                            answer.len(),
+                            layer.layer
+                        ))
+                    })?;
+                for (name, matrix) in matrices.iter().zip(answer) {
+                    if !matrix.numbers.is_empty() {
+                        numbers.push((name.clone(), matrix.numbers));
+                    }
+                    for part in matrix.tensors {
+                        let tensor = format!("{name}.{}", part.name);
+                        raw.extend(part.raw.map(|raw| (tensor.clone(), raw)));
+                        descs.push((tensor, part.desc));
+                    }
+                }
+                let key = ExpertKey {
+                    layer: layer.layer,
+                    expert,
+                };
+                by.insert(key, *rank);
+            }
+            known.extend(asked);
+        }
+    }
+    let described = Described::new(descs).with_raw(raw).with_numbers(numbers);
+    Ok((described, by))
 }
 
-/// A serving rank's answers from its catalog, with `names` (each layer's experts' matrices), and its own `tensors`: what both must
-/// share checked by `agree`, and readiness for a placement by `ready`.
-pub struct FromCatalog<'a, X: Experts, T, A, R> {
-    /// Its experts.
+/// A serving rank's answers from its catalog: what both must share checked by `agree`, and readiness for what it
+/// is told by `ready`.
+pub struct FromCatalog<'a, X: Experts, A, R> {
+    /// The experts that its folder describes.
     pub catalog: &'a ExpertCatalog<X>,
-    /// The names of their matrices.
-    pub names: &'a [LayerNames],
-    /// Its own tensors, which say where each matrix is stored.
-    pub tensors: &'a T,
+    /// What it has of them.
+    pub has: &'a Has,
     /// Checks what both must share.
     pub agree: A,
-    /// Makes it ready for a placement.
+    /// Makes it ready for what it is told.
     pub ready: R,
 }
 
-impl<X, T, A, R> Answers for FromCatalog<'_, X, T, A, R>
+impl<X, A, R> Answers for FromCatalog<'_, X, A, R>
 where
     X: Experts,
-    T: TensorSource,
     A: Fn(&[u8]) -> Result<()>,
-    R: FnMut(&Placement) -> Result<()>,
+    R: FnMut(&Told) -> Result<()>,
 {
     fn agree(&self, agreed: &[u8]) -> Result<()> {
         (self.agree)(agreed)
     }
 
-    fn ask(&self, layer: u16, experts: &[u16]) -> Result<Option<Vec<ExpertTensors>>> {
-        if self.catalog.layer(layer).is_err() {
-            return Ok(None);
-        }
-        let names = self.names.iter().find(|names| names.layer == layer);
-        let names =
-            names.ok_or_else(|| Error::InvalidConfig(format!("no names for layer {layer}")))?;
+    fn has(&self) -> Result<Has> {
+        Ok(self.has.clone())
+    }
+
+    fn ask(&self, layer: u16, experts: &[u16]) -> Result<Vec<ExpertTensors>> {
         experts
             .iter()
             .map(|&expert| {
                 let key = ExpertKey { layer, expert };
-                let (layout, tensors) = (self.catalog.layout(key)?, self.catalog.tensors(key)?);
-                let matrices = names.experts.get(usize::from(expert));
-                let matrices =
-                    matrices.ok_or_else(|| Error::InvalidConfig(format!("no {key:?}")))?;
-                let mut tensors = tensors.iter();
+                let (layout, matrices) = (self.catalog.layout(key)?, self.catalog.matrices(key)?);
+                let mut tensors =
+                    (self.catalog.tensors(key)?.iter()).zip(self.catalog.raw_types(key)?);
                 matrices
                     .iter()
                     .zip(layout.matrices())
                     .map(|(name, matrix)| {
                         let parts = (matrix.parts.iter())
                             .map(|part| {
-                                let name = tensors.next().ok_or_else(|| {
-                                    Error::InvalidConfig(format!("{key:?}'s tensors"))
-                                })?;
-                                Ok((name.clone(), part.desc.clone()))
+                                let (part_name, raw) = (tensors.next())
+                                    .and_then(|(tensor, raw)| {
+                                        let part = tensor.strip_prefix(name)?.strip_prefix('.')?;
+                                        Some((part, raw))
+                                    })
+                                    .ok_or_else(|| {
+                                        Error::InvalidConfig(format!("{key:?}'s tensors"))
+                                    })?;
+                                Ok(PartTensor {
+                                    name: part_name.to_owned(),
+                                    desc: part.desc.clone(),
+                                    raw: raw.clone(),
+                                })
                             })
                             .collect::<Result<_>>()?;
                         Ok(MatrixTensors {
-                            stored: self.tensors.stored(name).into_owned(),
+                            numbers: matrix.layout.numbers(),
                             tensors: parts,
                         })
                     })
                     .collect()
             })
-            .collect::<Result<_>>()
-            .map(Some)
+            .collect()
     }
 
-    fn ready(&mut self, placement: &Placement) -> Result<()> {
-        (self.ready)(placement)
+    fn ready(&mut self, told: &Told) -> Result<()> {
+        (self.ready)(told)
     }
 }
 
-/// Tells the rank at the other end of `link` the placement, and waits until it is ready to serve. Fails with its reason if it can't.
-pub fn tell<L: Requests>(link: &L, placement: &Placement) -> Result<()> {
-    exchange(link, PLACE, &placement.to_bytes(), 0).map(drop)
+/// Tells the ranks at the other ends of `links` their numbers, each its own, and the placement, all at once, then waits until each is
+/// ready to serve. At the first failure there is, of a rank that can't be told or can't get ready, every link is
+/// [stopped](Requests::stop); it is returned, naming the rank, once each rank has answered or failed, so one that is getting ready ends
+/// that first.
+pub fn tell<L: Requests>(links: &BTreeMap<u16, L>, placement: &Placement) -> Result<()> {
+    tell_by(links, placement, until())
+}
+
+/// [`tell`], by `until`.
+fn tell_by<L: Requests>(
+    links: &BTreeMap<u16, L>,
+    placement: &Placement,
+    until: Instant,
+) -> Result<()> {
+    let (placement, until) = (&placement.to_bytes(), Some(until));
+    let told = |rank: u16, link: &L| {
+        let told = [&rank.to_le_bytes()[..], placement].concat();
+        let ticket = link.submit(PLACE, &told, 0, until)?;
+        link.wait(ticket, &mut [], until).map(drop)
+    };
+    thread::scope(|scope| {
+        let (ended, ends) = mpsc::channel();
+        for (&rank, link) in links {
+            let (ends, told) = (ended.clone(), &told);
+            // The caller listens until every thread has ended.
+            let tells = move || drop(ends.send((rank, told(rank, link))));
+            if let Err(error) = thread::Builder::new().spawn_scoped(scope, tells) {
+                drop(ended.send((rank, Err(error.into()))));
+            }
+        }
+        drop(ended);
+        let mut outcome = Ok(());
+        for (rank, end) in ends {
+            if let (Ok(()), Err(error)) = (&outcome, end) {
+                outcome = Err(of_rank(rank, error));
+                for link in links.values() {
+                    // One that can't be told to stop has gone.
+                    drop(link.stop());
+                }
+            }
+        }
+        outcome
+    })
+}
+
+/// `error`, of an exchange with rank `rank`, naming it.
+pub fn of_rank(rank: u16, error: Error) -> Error {
+    let named = |why: String| format!("rank {rank}: {why}");
+    match error {
+        Error::InvalidConfig(why) => Error::InvalidConfig(named(why)),
+        Error::Shape(why) => Error::Shape(named(why)),
+        Error::Backend(why) => Error::Backend(named(why)),
+        Error::Lost(why) => Error::Lost(named(why)),
+        Error::Io(why) => Error::Io(io::Error::new(why.kind(), named(why.to_string()))),
+        other if other.is_lost() => Error::Lost(named(other.to_string())),
+        other => Error::Backend(named(other.to_string())),
+    }
 }
 
 /// Answers the rank that routes, on `link`, with `answers`, until it tells the placement, in order: what both must share first, then
-/// any asks, then the placement, which it acknowledges once `answers` is ready. `None` if the rank that routes stopped before. A
-/// failure fails the request too, so that the rank that routes fails with its reason.
-pub fn hear<V: Serves>(link: &V, answers: &mut impl Answers) -> Result<Option<Placement>> {
-    // The answer to the last ask, which fetches read.
+/// what it has and any asks, then the placement, which it acknowledges once `answers` is ready. `None` if the rank that routes stopped
+/// before. A failure fails the request too, so that the rank that routes fails with its reason.
+pub fn hear<V: Serves>(link: &V, answers: &mut impl Answers) -> Result<Option<Told>> {
+    // The last answer of any length, which fetches read.
     let (mut agreed, mut answer) = (false, None::<Vec<u8>>);
     loop {
         let Some(request) = link.next(Some(until()))? else {
             return Ok(None);
         };
         let (tag, bytes) = (request.tag(), request.bytes());
+        let mut long = |done: Vec<u8>| {
+            let len = u64::try_from(done.len()).unwrap_or(u64::MAX);
+            answer = Some(done);
+            len.to_le_bytes().to_vec()
+        };
         let outcome = match tag {
             AGREE if !agreed => answers.agree(bytes).map(|()| {
                 agreed = true;
                 Vec::new()
             }),
-            ASK if agreed => asked(answers, bytes).map(|done| {
-                let len = u64::try_from(done.len()).unwrap_or(u64::MAX);
-                answer = Some(done);
-                len.to_le_bytes().to_vec()
-            }),
+            HAS if agreed => answers.has().map(|has| long(encode_has(&has))),
+            ASK if agreed => asked(answers, bytes).map(long),
             FETCH if let Some(answer) = &answer => piece(answer, bytes),
-            PLACE if agreed => match Placement::from_bytes(bytes) {
-                Some(placement) => match answers.ready(&placement) {
+            PLACE if agreed => match told(bytes) {
+                Some(told) => match answers.ready(&told) {
                     Ok(()) => {
                         link.reply(request, &[])?;
-                        return Ok(Some(placement));
+                        return Ok(Some(told));
                     }
                     Err(error) => Err(error),
                 },
@@ -306,6 +502,15 @@ pub fn hear<V: Serves>(link: &V, answers: &mut impl Answers) -> Result<Option<Pl
     }
 }
 
+/// What [`tell`] told in `bytes`.
+fn told(bytes: &[u8]) -> Option<Told> {
+    let (rank, placement) = bytes.split_first_chunk::<2>()?;
+    Some(Told {
+        rank: u16::from_le_bytes(*rank),
+        placement: Placement::from_bytes(placement)?,
+    })
+}
+
 /// The encoded answer to an ask, `bytes`.
 fn asked(answers: &impl Answers, bytes: &[u8]) -> Result<Vec<u8>> {
     let (words, rest) = bytes.as_chunks::<2>();
@@ -313,7 +518,7 @@ fn asked(answers: &impl Answers, bytes: &[u8]) -> Result<Vec<u8>> {
     let layer = words.next().filter(|_| rest.is_empty());
     let layer = layer.ok_or_else(|| Error::Shape("an ask that can't be read".into()))?;
     let experts: Vec<u16> = words.collect();
-    Ok(encode(answers.ask(layer, &experts)?.as_deref()))
+    Ok(encode(&answers.ask(layer, &experts)?))
 }
 
 /// The piece of `answer` that `bytes`, its place and length, asks for.
@@ -354,30 +559,64 @@ const TYPES: [DType; 6] = [
     DType::U8,
 ];
 
-/// `answers`, or none for a layer without experts, as bytes: a flag, then each expert's matrices, each with its stored name and its
-/// tensors' names and descriptors, every count and length before what it counts.
-fn encode(answers: Option<&[ExpertTensors]>) -> Vec<u8> {
+/// Adds `n` to `out`: how many of something follow.
+fn count(out: &mut Vec<u8>, n: usize) {
+    out.extend(u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+}
+
+/// Adds `text` to `out`, after its length.
+fn text(out: &mut Vec<u8>, text: &str) {
+    count(out, text.len());
+    out.extend(text.as_bytes());
+}
+
+/// Adds `runs` to `out`, after how many there are.
+fn put_runs(out: &mut Vec<u8>, runs: &Runs) {
+    count(out, runs.len());
+    out.extend(runs.iter().flatten().flat_map(|id| id.to_le_bytes()));
+}
+
+/// `has` as bytes: each layer's ways that experts are quantized, each way's matrices and the runs of experts; then each layer's runs of
+/// held experts; every count and length before what it counts.
+fn encode_has(has: &Has) -> Vec<u8> {
     let mut out = Vec::new();
-    let count = |out: &mut Vec<u8>, n: usize| {
-        out.extend(u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
-    };
-    let text = |out: &mut Vec<u8>, text: &str| {
-        count(out, text.len());
-        out.extend(text.as_bytes());
-    };
-    let Some(answers) = answers else {
-        out.push(0);
-        return out;
-    };
-    out.push(1);
+    count(&mut out, has.described.len());
+    for (layer, ways) in &has.described {
+        out.extend(layer.to_le_bytes());
+        count(&mut out, ways.len());
+        for (way, runs) in ways {
+            count(&mut out, way.len());
+            for said in way {
+                text(&mut out, said);
+            }
+            put_runs(&mut out, runs);
+        }
+    }
+    count(&mut out, has.held.len());
+    for (layer, runs) in &has.held {
+        out.extend(layer.to_le_bytes());
+        put_runs(&mut out, runs);
+    }
+    out
+}
+
+/// `answers` as bytes: each expert's matrices, each with its numbers, and its tensors' names, descriptors and raw types
+/// (empty for none), every count and length before what it counts.
+fn encode(answers: &[ExpertTensors]) -> Vec<u8> {
+    let mut out = Vec::new();
     count(&mut out, answers.len());
     for expert in answers {
         count(&mut out, expert.len());
         for matrix in expert {
-            text(&mut out, &matrix.stored);
-            count(&mut out, matrix.tensors.len());
-            for (name, desc) in &matrix.tensors {
+            count(&mut out, matrix.numbers.len());
+            for (name, number) in &matrix.numbers {
                 text(&mut out, name);
+                text(&mut out, number);
+            }
+            count(&mut out, matrix.tensors.len());
+            for PartTensor { name, desc, raw } in &matrix.tensors {
+                text(&mut out, name);
+                text(&mut out, raw.as_deref().unwrap_or_default());
                 out.push(code(desc.dtype));
                 count(&mut out, desc.shape.len());
                 out.extend(
@@ -395,6 +634,17 @@ fn encode(answers: Option<&[ExpertTensors]>) -> Vec<u8> {
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
+    /// What `read` reads of `bytes`, which must be all of them.
+    fn whole<T>(bytes: &'a [u8], read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mut reader = Self(bytes);
+        let value = read(&mut reader)?;
+        if reader.0.is_empty() {
+            Ok(value)
+        } else {
+            Err(unreadable())
+        }
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (head, tail) = self.0.split_at_checked(n).ok_or_else(unreadable)?;
         self.0 = tail;
@@ -405,9 +655,22 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    fn word(&mut self) -> Result<u16> {
+        let word = <[u8; 2]>::try_from(self.take(2)?).map_err(|_| unreadable())?;
+        Ok(u16::from_le_bytes(word))
+    }
+
     fn count(&mut self) -> Result<usize> {
         let word = <[u8; 4]>::try_from(self.take(4)?).map_err(|_| unreadable())?;
         usize::try_from(u32::from_le_bytes(word)).map_err(|_| unreadable())
+    }
+
+    /// As many of what `each` reads as a count before them says.
+    fn list<T, C: FromIterator<T>>(
+        &mut self,
+        mut each: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<C> {
+        (0..self.count()?).map(|_| each(self)).collect()
     }
 
     fn text(&mut self) -> Result<String> {
@@ -419,16 +682,42 @@ impl<'a> Reader<'a> {
         let dtype = *TYPES
             .get(usize::from(self.byte()?))
             .ok_or_else(unreadable)?;
-        let rank = self.count()?;
-        let shape = (0..rank)
-            .map(|_| {
-                let dim = u64::from_le_bytes(
-                    <[u8; 8]>::try_from(self.take(8)?).map_err(|_| unreadable())?,
-                );
-                usize::try_from(dim).map_err(|_| unreadable())
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let shape: Vec<usize> = self.list(|read| {
+            let dim = <[u8; 8]>::try_from(read.take(8)?).map_err(|_| unreadable())?;
+            usize::try_from(u64::from_le_bytes(dim)).map_err(|_| unreadable())
+        })?;
         Ok(TensorDesc::new(dtype, shape))
+    }
+
+    fn runs(&mut self) -> Result<Runs> {
+        self.list(|read| Ok([read.word()?, read.word()?]))
+    }
+
+    /// Reads what [`encode_has`] wrote.
+    fn has(&mut self) -> Result<Has> {
+        Ok(Has {
+            described: self.list(|read| {
+                let layer = read.word()?;
+                let ways = read.list(|read| Ok((read.list(Self::text)?, read.runs()?)))?;
+                Ok((layer, ways))
+            })?,
+            held: self.list(|read| Ok((read.word()?, read.runs()?)))?,
+        })
+    }
+
+    /// Reads a matrix that [`encode`] wrote.
+    fn matrix(&mut self) -> Result<MatrixTensors> {
+        Ok(MatrixTensors {
+            numbers: self.list(|read| Ok((read.text()?, read.text()?)))?,
+            tensors: self.list(|read| {
+                let (name, raw) = (read.text()?, read.text()?);
+                Ok(PartTensor {
+                    name,
+                    desc: read.desc()?,
+                    raw: (!raw.is_empty()).then_some(raw),
+                })
+            })?,
+        })
     }
 }
 
@@ -437,56 +726,33 @@ fn unreadable() -> Error {
 }
 
 /// Reads what [`encode`] wrote.
-fn decode(bytes: &[u8]) -> Result<Option<Vec<ExpertTensors>>> {
-    let mut read = Reader(bytes);
-    let answers = match read.byte()? {
-        0 => None,
-        1 => {
-            let experts = read.count()?;
-            let expert = |read: &mut Reader<'_>| -> Result<ExpertTensors> {
-                let matrices = read.count()?;
-                (0..matrices)
-                    .map(|_| {
-                        let stored = read.text()?;
-                        let tensors = read.count()?;
-                        let tensors = (0..tensors)
-                            .map(|_| Ok((read.text()?, read.desc()?)))
-                            .collect::<Result<_>>()?;
-                        Ok(MatrixTensors { stored, tensors })
-                    })
-                    .collect()
-            };
-            Some(
-                (0..experts)
-                    .map(|_| expert(&mut read))
-                    .collect::<Result<_>>()?,
-            )
-        }
-        _ => return Err(unreadable()),
-    };
-    if read.0.is_empty() {
-        Ok(answers)
-    } else {
-        Err(unreadable())
-    }
+fn decode(bytes: &[u8]) -> Result<Vec<ExpertTensors>> {
+    Reader::whole(bytes, |read| read.list(|read| read.list(Reader::matrix)))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        assert_matches,
+        sync::{
+            Condvar, Mutex, MutexGuard,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
     use rheon_transport::inproc;
 
     use super::*;
 
     #[test]
     fn answers_read_back_as_written() {
-        let matrix = |stored: &str, n: usize| MatrixTensors {
-            stored: stored.into(),
+        let matrix = |of: &str, n: usize| MatrixTensors {
+            numbers: (0..n).map(|i| (format!("n{i}"), i.to_string())).collect(),
             tensors: (0..n)
-                .map(|i| {
-                    (
-                        format!("{stored}.{i}"),
-                        TensorDesc::new(TYPES[i % 6], vec![i + 1; i]),
-                    )
+                .map(|i| PartTensor {
+                    name: format!("{of}.{i}"),
+                    desc: TensorDesc::new(TYPES[i % 6], vec![i + 1; i]),
+                    raw: (i == 1).then(|| "F8_E4M3".into()),
                 })
                 .collect(),
         };
@@ -494,16 +760,58 @@ mod tests {
             vec![matrix("a.gate", 3), matrix("a.up", 1)],
             vec![matrix("b", 0)],
         ];
-        assert_eq!(
-            decode(&encode(Some(&answers))).unwrap(),
-            Some(answers.clone())
-        );
-        assert_eq!(decode(&encode(None)).unwrap(), None);
-        let mut bytes = encode(Some(&answers));
+        assert_eq!(decode(&encode(&answers)).unwrap(), answers);
+        let mut bytes = encode(&answers);
         bytes.push(0);
         assert!(decode(&bytes).is_err());
         assert!(decode(&bytes[..bytes.len() - 3]).is_err());
         assert!(decode(&[]).is_err());
+    }
+
+    /// A layer whose experts are quantized so, each way with runs of them.
+    fn layer(ways: &[(&str, &[[u16; 2]])]) -> Vec<(Vec<String>, Runs)> {
+        let way = |(way, runs): &(&str, &[[u16; 2]])| (vec![(*way).to_owned(); 3], runs.to_vec());
+        ways.iter().map(way).collect()
+    }
+
+    #[test]
+    fn what_a_rank_has_is_told_in_runs() {
+        assert_eq!(runs([0, 1, 2, 5, 7, 8]), [[0, 2], [5, 5], [7, 8]]);
+        assert_eq!(runs([u16::MAX - 1, u16::MAX]), [[u16::MAX - 1, u16::MAX]]);
+        assert_eq!(
+            ids(&[[3, 4], [u16::MAX, u16::MAX]]).collect::<Vec<_>>(),
+            [3, 4, u16::MAX]
+        );
+        let has = Has {
+            described: [
+                (0, layer(&[("four", &[[0, 287]])])),
+                (
+                    9,
+                    layer(&[("four", &[[0, 1], [3, u16::MAX]]), ("plain", &[[2, 2]])]),
+                ),
+            ]
+            .into(),
+            held: [(9, vec![[1, 2]])].into(),
+        };
+        let bytes = encode_has(&has);
+        assert!(bytes.len() < 200, "{} bytes", bytes.len());
+        assert_eq!(Reader::whole(&bytes, Reader::has).unwrap(), has);
+        assert!(Reader::whole(&bytes[..bytes.len() - 1], Reader::has).is_err());
+        let held: Vec<_> = has.held().map(|key| (key.layer, key.expert)).collect();
+        assert_eq!(held, [(9, 1), (9, 2)]);
+    }
+
+    #[test]
+    fn only_experts_that_both_ranks_have_can_differ() {
+        let of = |ways: &[(&str, &[[u16; 2]])]| Quantized::from([(4, layer(ways))]);
+        let four = of(&[("four", &[[0, 3]])]);
+        assert_eq!(differing(&four, &four), None);
+        assert_eq!(differing(&four, &of(&[("eight", &[[4, 9]])])), None);
+        assert_eq!(differing(&four, &Quantized::new()), None);
+        let mixed = of(&[("four", &[[0, 1], [3, 3]]), ("eight", &[[2, 2], [4, 9]])]);
+        let (key, [here, there]) = differing(&four, &mixed).unwrap();
+        assert_eq!((key.layer, key.expert), (4, 2));
+        assert_eq!((&*here[0], &*there[0]), ("four", "eight"));
     }
 
     /// Agrees to anything, and answers every ask with one expert of one matrix of one tensor.
@@ -514,17 +822,195 @@ mod tests {
             Ok(())
         }
 
-        fn ask(&self, _: u16, _: &[u16]) -> Result<Option<Vec<ExpertTensors>>> {
-            let tensors = vec![("t".into(), TensorDesc::new(DType::F32, [2]))];
-            Ok(Some(vec![vec![MatrixTensors {
-                stored: "t".into(),
-                tensors,
-            }]]))
+        fn has(&self) -> Result<Has> {
+            Ok(Has::default())
         }
 
-        fn ready(&mut self, _: &Placement) -> Result<()> {
+        fn ask(&self, _: u16, _: &[u16]) -> Result<Vec<ExpertTensors>> {
+            let tensors = vec![PartTensor {
+                name: "t".into(),
+                desc: TensorDesc::new(DType::F32, [2]),
+                raw: None,
+            }];
+            Ok(vec![vec![MatrixTensors {
+                numbers: Numbers::new(),
+                tensors,
+            }]])
+        }
+
+        fn ready(&mut self, _: &Told) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// What the rank at the other end of a link does when it is told the placement.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Does {
+        /// Gets ready.
+        Ready,
+        /// Can't be sent to.
+        Refuses,
+        /// Fails.
+        Fails,
+        /// Loads until it is stopped, for at most so long, and is ready.
+        Loads(Duration),
+        /// Never answers.
+        Silent,
+        /// Can't be sent to until it is stopped, or for so long, and fails then.
+        Blocks(Duration),
+    }
+
+    /// A link to such a rank: the tickets out, and how often it was stopped.
+    struct To {
+        does: Does,
+        out: AtomicUsize,
+        stops: Mutex<usize>,
+        stopped: Condvar,
+    }
+
+    impl To {
+        fn new(does: Does) -> Self {
+            Self {
+                does,
+                out: AtomicUsize::new(0),
+                stops: Mutex::new(0),
+                stopped: Condvar::new(),
+            }
+        }
+
+        fn stops(&self) -> MutexGuard<'_, usize> {
+            self.stops.lock().unwrap()
+        }
+
+        /// Waits until it is stopped, for at most `most`.
+        fn loads(&self, most: Duration) {
+            let stops = self.stops();
+            let waited = self
+                .stopped
+                .wait_timeout_while(stops, most, |stops| *stops == 0);
+            drop(waited.unwrap());
+        }
+    }
+
+    impl Requests for To {
+        type Ticket = ();
+
+        fn submit(&self, _: u64, _: &[u8], _: usize, _: Option<Instant>) -> Result<()> {
+            match self.does {
+                Does::Refuses => return Err(Error::Backend("not sent".into())),
+                Does::Blocks(most) => {
+                    self.loads(most);
+                    return Err(Error::Backend("no room in time".into()));
+                }
+                _ => {}
+            }
+            self.out.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn wait(&self, (): (), _: &mut [u8], until: Option<Instant>) -> Result<usize> {
+            self.out.fetch_sub(1, Ordering::Relaxed);
+            match self.does {
+                Does::Fails => return Err(Error::Backend("not ready".into())),
+                Does::Loads(most) => self.loads(most),
+                Does::Silent => {
+                    thread::sleep(until.unwrap().saturating_duration_since(Instant::now()));
+                    return Err(Error::Backend("too late".into()));
+                }
+                Does::Ready | Does::Refuses | Does::Blocks(_) => {}
+            }
+            Ok(0)
+        }
+
+        fn stop(&self) -> Result<()> {
+            *self.stops() += 1;
+            self.stopped.notify_all();
+            Ok(())
+        }
+    }
+
+    /// However the threads run, a rank that fails at once leaves no other's request behind its stop, where it would wait out its time: the
+    /// other's serving end stays, though it serves nothing more.
+    #[test]
+    fn a_rank_that_fails_at_once_leaves_no_request_unanswered() {
+        for _ in 0..500 {
+            let ((gone, _), (there, serves)) = (inproc::link(), inproc::link());
+            let links = BTreeMap::from([(1, gone), (2, there)]);
+            let until = Instant::now() + Duration::from_secs(20);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    while let Some(request) = serves.next(None).unwrap() {
+                        serves.reply(request, &[]).unwrap();
+                    }
+                });
+                let got = tell_by(&links, &Placement::default(), until);
+                assert!(got.is_err_and(|error| error.is_lost()));
+            });
+            assert!(Instant::now() < until);
+        }
+    }
+
+    #[test]
+    fn every_failure_of_a_rank_names_it() {
+        let full = || io::Error::from(io::ErrorKind::WouldBlock);
+        for error in [
+            Error::Io(full()),
+            Error::Unsupported("that"),
+            Error::Lost("gone".into()),
+        ] {
+            let why = error.to_string();
+            let of = of_rank(3, error);
+            assert!(of.to_string().contains("rank 3: "), "{of}: {why}");
+        }
+        assert_matches!(of_rank(3, Error::Io(full())), Error::Io(e) if e.kind() == full().kind());
+        assert!(of_rank(3, Error::Lost("gone".into())).is_lost());
+    }
+
+    /// Less than a rank loads if nobody stops it.
+    const PROMPT: Duration = Duration::from_secs(9);
+
+    #[test]
+    fn the_first_rank_that_fails_stops_every_other_and_leaves_no_ticket_out() {
+        let placement = Placement::by_rule(0, [(0, 4)], |_| 0);
+        let (long, ready) = (Duration::from_secs(30), Does::Ready);
+        let (loads, blocks) = (Does::Loads(long), Does::Blocks(long));
+        for (ranks, why) in [
+            // Sending to the second fails, which leaves the third untold.
+            (
+                [Does::Ready, Does::Refuses, Does::Ready],
+                "rank 2: not sent",
+            ),
+            ([loads, Does::Refuses, Does::Ready], "rank 2: not sent"),
+            ([Does::Fails, Does::Ready, Does::Ready], "rank 1: not ready"),
+            // A later one fails while those before it load.
+            ([loads, Does::Fails, Does::Ready], "rank 2: not ready"),
+            ([loads, loads, Does::Fails], "rank 3: not ready"),
+            // One fails while another is still being told, which stopping it makes fail too.
+            ([Does::Fails, blocks, ready], "rank 1: not ready"),
+            ([blocks, ready, Does::Fails], "rank 3: not ready"),
+            ([blocks, Does::Refuses, loads], "rank 2: not sent"),
+        ] {
+            let links: BTreeMap<u16, To> = (1..).zip(ranks.map(To::new)).collect();
+            let begun = Instant::now();
+            let error = tell(&links, &placement).unwrap_err().to_string();
+            assert!(begun.elapsed() < PROMPT, "{why}: {:?}", begun.elapsed());
+            assert!(error.contains(why), "{error}");
+            for (rank, link) in &links {
+                assert_eq!(link.out.load(Ordering::Relaxed), 0, "{why}: rank {rank}");
+                assert_eq!(*link.stops(), 1, "{why}: rank {rank}");
+            }
+        }
+        // One that never answers is waited for until the deadline, and no longer; the first reason stays.
+        let links = BTreeMap::from([(1, To::new(Does::Fails)), (2, To::new(Does::Silent))]);
+        let begun = Instant::now();
+        let error = tell_by(&links, &placement, begun + Duration::from_millis(50));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("rank 1: not ready"), "{error}");
+        assert!(begun.elapsed() < PROMPT);
+        // None fails: none is stopped.
+        let links = BTreeMap::from([(1, To::new(Does::Ready)), (2, To::new(Does::Ready))]);
+        tell(&links, &placement).unwrap();
+        assert!(links.values().all(|link| *link.stops() == 0));
     }
 
     /// Fetches bytes `at..at + len` of the answer on `link`.
@@ -537,7 +1023,7 @@ mod tests {
     fn fetches_read_only_the_last_answer() {
         let start = || {
             let (requester, server) = inproc::link();
-            let serving = std::thread::spawn(move || hear(&server, &mut One));
+            let serving = thread::spawn(move || hear(&server, &mut One));
             agree(&requester, b"").unwrap();
             (requester, serving)
         };

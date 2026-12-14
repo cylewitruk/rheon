@@ -107,7 +107,7 @@ fn weight(source: &Source, name: &str) -> AffineWeight<'static> {
 }
 
 fn matrix(source: &Source, name: &str) -> Matrix {
-    let tensors = affine().matrix(source, name).unwrap();
+    let tensors = affine().matrix(source, name, None).unwrap();
     Linear::<Affine>::matrix(&Backend::new(), &tensors).unwrap()
 }
 
@@ -229,7 +229,7 @@ fn a_checkpoint_may_leave_a_matrix_unquantized() {
 fn rows_of_a_quantized_matrix_can_be_taken() {
     let mut source = Source::default();
     source.quantized("m", 4, DType::BF16, 9);
-    let tensors = affine().matrix(&source, "m").unwrap();
+    let tensors = affine().matrix(&source, "m", None).unwrap();
     assert_eq!(tensors.shape(), [4, COLS]);
     let part = tensors.rows(1..3).unwrap();
     let m = Linear::<Affine>::matrix(&Backend::new(), &part).unwrap();
@@ -261,7 +261,7 @@ fn resolving_a_matrix_checks_its_tensors() {
         source.quantized("m", 3, DType::BF16, 11);
         let len = TensorDesc::new(dtype, shape).byte_len();
         source.put(&name(part), dtype, shape, vec![0; len]);
-        affine().matrix(&source, "m").map(|t| t.shape())
+        affine().matrix(&source, "m", None).map(|t| t.shape())
     };
     assert_eq!(changed("scales", DType::BF16, &[3, 2]).unwrap(), [3, COLS]);
     for (part, dtype, shape) in [
@@ -278,7 +278,7 @@ fn resolving_a_matrix_checks_its_tensors() {
         );
     }
     assert_matches!(
-        affine().matrix(&Source::default(), "m"),
+        affine().matrix(&Source::default(), "m", None),
         Err(Error::InvalidConfig(_))
     );
 }

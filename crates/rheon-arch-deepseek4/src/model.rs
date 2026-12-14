@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, convert::Infallible, marker::PhantomData, ops::Range, sync::Arc};
 
 use rheon_core::{
-    Backend, CombineOrder, DType, Error, ExpertCatalog, ExpertStore, LayerNames, Profile,
-    QuantFormat, Result, TableRows, TensorSource,
+    Backend, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore, LayerNames,
+    Profile, QuantFormat, Result, TableRows, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -267,13 +267,14 @@ pub fn expert_names(config: &Config) -> Result<Vec<LayerNames>> {
             Ok(LayerNames {
                 layer: Numbers::number(layer)?,
                 experts,
+                shapes: Swiglu::shapes(&expert(config)),
                 optional: false,
             })
         })
         .collect()
 }
 
-/// The routed experts of a checkpoint. Reads only their descriptors.
+/// The routed experts of a checkpoint, with gaps for those it lacks. Reads only their descriptors.
 pub fn catalog<Q: QuantFormat>(
     config: &Config,
     format: &Q,
@@ -281,7 +282,7 @@ pub fn catalog<Q: QuantFormat>(
 ) -> Result<ExpertCatalog<Experts<Q>>> {
     let mut catalog = ExpertCatalog::default();
     for layer in expert_names(config)? {
-        catalog.add(format, source, layer.layer, expert(config), &layer.experts)?;
+        catalog.add_held(format, source, expert(config), &layer)?;
     }
     Ok(catalog)
 }

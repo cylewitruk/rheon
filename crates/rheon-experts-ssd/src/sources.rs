@@ -14,14 +14,14 @@ use std::{
 };
 
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
-use rheon_experts::Stacks;
+use rheon_experts::{Stacks, Ways};
 use rheon_weights_safetensors::Places;
 
 use crate::{
     Added, Disks, Located, Part,
     aligned::{self, Counts, Shard},
     contiguous::{self, Manifest, Sum},
-    place, skip_cache,
+    found, found_in_copy, housed, place, skip_cache,
 };
 
 /// A folder of safetensors files: a checkpoint, a plain mirror of one, or a rank's folder holding some experts. Its places come
@@ -30,7 +30,6 @@ pub struct Safetensors {
     dir: PathBuf,
     places: Places,
     files: Vec<File>,
-    stacks: Stacks,
     /// Its own shards, from the files it opened.
     origin: Vec<Sum>,
 }
@@ -52,16 +51,8 @@ impl Safetensors {
             dir: dir.to_path_buf(),
             places,
             files,
-            stacks: Stacks::default(),
             origin,
         })
-    }
-
-    /// The same, where tensors that `stacks` names are slices of stacked ones.
-    #[must_use]
-    pub fn stacked(mut self, stacks: &Stacks) -> Self {
-        self.stacks = stacks.clone();
-        self
     }
 
     /// The same, if its origin agrees with `reference`'s ([`contiguous::agree`]).
@@ -105,7 +96,7 @@ pub struct Contiguous {
     dir: PathBuf,
     places: Places,
     files: Vec<File>,
-    manifest: Manifest,
+    manifest: Box<Manifest>,
 }
 
 impl fmt::Debug for Contiguous {
@@ -125,7 +116,7 @@ impl Contiguous {
             dir: dir.to_path_buf(),
             places,
             files,
-            manifest,
+            manifest: Box::new(manifest),
         })
     }
 
@@ -183,15 +174,6 @@ impl Source {
         }
     }
 
-    /// The same, safetensors files read with `stacks`.
-    #[must_use]
-    pub fn stacked(self, stacks: &Stacks) -> Self {
-        match self {
-            Self::Safetensors(source) => Self::Safetensors(source.stacked(stacks)),
-            contiguous @ Self::Contiguous(_) => contiguous,
-        }
-    }
-
     /// The same, if its origin agrees with `reference`'s ([`contiguous::agree`]).
     pub fn of(self, reference: &impl Origin) -> Result<Self> {
         Ok(match self {
@@ -221,8 +203,16 @@ impl<X: Experts> Disks<X> {
             held: HashSet::new(),
             whole: HashSet::new(),
             whole_records: false,
+            ways: Ways::default(),
             sources: Vec::new(),
         }
+    }
+
+    /// The same, where each source added from now on may keep experts in any of `ways`.
+    #[must_use]
+    pub fn kept(mut self, ways: &Ways) -> Self {
+        self.ways = ways.clone();
+        self
     }
 
     /// The same, reading the experts `source` holds too, after the sources added before it on a tie. Fails if a tensor there isn't
@@ -239,60 +229,64 @@ impl<X: Experts> Disks<X> {
 
     /// The experts `source` holds, at its own places.
     fn safetensors(&self, source: Safetensors) -> Result<Added> {
-        let mut found = HashMap::new();
-        for (layer, experts) in self.catalog.layers() {
-            for expert in 0..experts.count() {
-                let expert = u16::try_from(expert).map_err(|_| {
-                    Error::InvalidConfig(format!("layer {layer} has too many experts"))
-                })?;
-                let key = ExpertKey { layer, expert };
-                let names = self.catalog.tensors(key)?;
-                let raw_types = self.catalog.raw_types(key)?;
-                let layout = self.catalog.layout(key)?;
-                let mut parts = Vec::with_capacity(names.len());
-                for ((name, stored), raw_type) in names.iter().zip(layout.parts()).zip(raw_types) {
-                    let Some(Located {
-                        file,
-                        desc,
-                        range,
-                        raw,
-                    }) = place(&source.places, &source.stacks, name)
-                    else {
-                        continue;
-                    };
-                    if *desc != stored.desc
-                        || range.end - range.start != stored.range.len() as u64
-                        || raw != raw_type.as_deref()
-                    {
-                        return Err(Error::Shape(format!(
-                            "{name} is {desc:?} of {raw:?}, not {:?} of {raw_type:?}",
-                            stored.desc
-                        )));
-                    }
-                    parts.push(Part { file, range });
+        let mut parts_of = HashMap::new();
+        let stacks = found(&self.catalog, &source.places, &self.ways);
+        for key in self.catalog.keys() {
+            let names = self.catalog.tensors(key)?;
+            let raw_types = self.catalog.raw_types(key)?;
+            let layout = self.catalog.layout(key)?;
+            let (mut parts, mut lacks) = (Vec::with_capacity(names.len()), None);
+            for ((name, stored), raw_type) in names.iter().zip(layout.parts()).zip(raw_types) {
+                let Some(Located {
+                    file,
+                    desc,
+                    range,
+                    raw,
+                }) = place(&source.places, &stacks, name)
+                else {
+                    lacks = lacks.or(Some(name));
+                    continue;
+                };
+                if *desc != stored.desc
+                    || range.end - range.start != stored.range.len() as u64
+                    || raw != raw_type.as_deref()
+                {
+                    return Err(Error::Shape(format!(
+                        "{name} is {desc:?} of {raw:?}, not {:?} of {raw_type:?}",
+                        stored.desc
+                    )));
                 }
-                match parts.len() {
-                    n if n == names.len() => {
-                        found.insert(key, parts.into_boxed_slice());
-                    }
-                    0 => {}
-                    _ => {
-                        return Err(Error::InvalidConfig(format!(
-                            "{key:?} has only some of its tensors in {}",
-                            source.dir.display()
-                        )));
-                    }
+                parts.push(Part { file, range });
+            }
+            match lacks {
+                None => {
+                    parts_of.insert(key, parts.into_boxed_slice());
+                }
+                Some(_) if parts.is_empty() => {}
+                Some(name) => {
+                    return Err(Error::InvalidConfig(format!(
+                        "{key:?} has only some of its tensors in {}, and no {name}",
+                        source.dir.display()
+                    )));
                 }
             }
         }
-        added(&source.dir, source.places.files(), source.files, found)
+        added(
+            (&source.dir, source.places.files()),
+            source.files,
+            stacks,
+            parts_of,
+        )
     }
 
     /// The experts a contiguous copy holds, checked against its manifest and the catalog.
     fn contiguous(&self, source: Contiguous) -> Result<Added> {
+        let copy = (&source.places, &*source.manifest);
+        let stacks = found_in_copy(&self.catalog, copy, &self.ways);
+        let there = housed(&self.catalog, &stacks);
         let checked =
-            contiguous::check_with(&source.dir, &source.places, source.manifest, &self.catalog)?;
-        let mut found = HashMap::with_capacity(checked.records.len());
+            contiguous::check_with(&source.dir, &source.places, *source.manifest, &there)?;
+        let mut parts_of = HashMap::with_capacity(checked.records.len());
         for (&key, held) in &checked.records {
             let parts = (self.catalog.layout(key)?.parts())
                 .map(|part| Part {
@@ -300,18 +294,23 @@ impl<X: Experts> Disks<X> {
                     range: held.start + part.range.start as u64..held.start + part.range.end as u64,
                 })
                 .collect();
-            found.insert(key, parts);
+            parts_of.insert(key, parts);
         }
-        added(&source.dir, source.places.files(), source.files, found)
+        added(
+            (&source.dir, source.places.files()),
+            source.files,
+            stacks,
+            parts_of,
+        )
     }
 }
 
 /// A source added: `files`, named `names` in `dir`, read past the system's cache, as whole blocks where [`aligned::ON`], and the
-/// places of the experts it holds.
+/// places of the experts it holds, kept as `stacks` say.
 fn added(
-    dir: &Path,
-    names: &[String],
+    (dir, names): (&Path, &[String]),
     files: Vec<File>,
+    stacks: Stacks,
     parts: HashMap<ExpertKey, Box<[Part]>>,
 ) -> Result<Added> {
     // The files whose headers were read: another put in a place meanwhile isn't read.
@@ -327,6 +326,7 @@ fn added(
         .collect::<Result<_>>()?;
     Ok(Added {
         files: shards,
+        stacks,
         parts,
         in_one: HashSet::new(),
         busy: AtomicUsize::new(0),

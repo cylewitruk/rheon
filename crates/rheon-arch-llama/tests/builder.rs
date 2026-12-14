@@ -1,21 +1,26 @@
-//! Llama through the builder on the CPU: a made-up folder through it gives the bytes of its engine made by hand; a folder of
-//! experts is refused; its settings read from its preset alone.
+//! Llama through the builder on the CPU: a made-up folder through it gives the bytes of its engine made by hand; a quantized one says
+//! what the same values plain do, and an escaped one's bytes are the plain one's; a folder of experts is refused.
 
 #![cfg(unix)]
 
 use std::{collections::BTreeMap, fs, sync::Arc};
 
 use rheon::{
-    Backend as _, Dense, Engine,
+    Backend as _, DType, Dense, Engine, TensorDesc, TensorFile,
     cpu::Backend,
-    family::{Family as _, Folder},
+    family::Tensors,
+    quant_mlx::{Affine, AffineParams},
     safetensors::{Checkpoint, Safetensors, write},
     sample::checkpoint_ends,
     sched_single::{self, Settings as EngineSettings},
-    testing::picks,
+    testing::{
+        forms::{apart, copies, escaped, folder, in_groups, said},
+        picks,
+    },
 };
 use rheon_arch_llama::{family::Llama, load};
-use rheon_testing::{fixtures, folder::Folder as Made};
+use rheon_testing::{fixtures, folder::Folder as Made, values};
+use serde_json::json;
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -38,9 +43,9 @@ fn llama_folder() -> Made {
 fn a_llama_through_the_builder_is_the_llama_made_by_hand() {
     let made = llama_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut built = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Llama, _>(Folder::new(&made.0, &tensors))
+    let mut built = Engine::for_model::<Llama>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .build()
         .unwrap();
     let config = serde_json::from_str(&fs::read_to_string(made.0.join("config.json")).unwrap());
@@ -48,7 +53,7 @@ fn a_llama_through_the_builder_is_the_llama_made_by_hand() {
     let model = load(Arc::clone(&backend), config.unwrap(), &Dense, &tensors).unwrap();
     let (config, state) = (model.config().clone(), model.state().unwrap());
     let queue = backend.new_queue().unwrap();
-    // The engine's settings as the builder makes them of the preset's `engine` section, with the checkpoint's ends.
+    // The engine's settings as the builder makes them of the `engine` section's defaults, with the checkpoint's ends.
     let settings = EngineSettings {
         chunk: 512,
         picks_on_device: false,
@@ -63,27 +68,118 @@ fn a_llama_through_the_builder_is_the_llama_made_by_hand() {
     built.finish(Ok(())).unwrap();
 }
 
-/// A family without a host's room has none to read, and builds with its preset.
-#[test]
-fn settings_read_as_the_familys_root_says() {
-    Llama::settings(Llama::layers()).unwrap();
-}
-
 #[test]
 fn a_folder_of_experts_is_refused_by_a_family_that_reads_none() {
     let made = llama_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let folder = Folder {
-        experts: Some((made.0.as_path(), &tensors)),
-        ..Folder::new(&made.0, &tensors)
-    };
-    let got = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Llama, _>(folder)
+    let folder = Tensors::new(&made.0, &tensors).experts_from(&made.0, &tensors);
+    let got = Engine::for_model::<Llama>()
+        .with_tensors(folder.stored_as::<Dense>())
+        .using_backend(Backend::new())
         .build();
     let error = got.err().expect("refused").to_string();
     assert!(
         error.contains("llama reads no folder of experts"),
         "{error}"
     );
+}
+
+/// A made-up Llama whose matrices' rows are whole groups, and an escaped one's whole blocks, of 128, and its `config.json`, which says the type of its activations if `dtype`
+/// names one.
+fn wide(dtype: Option<&str>) -> (TensorFile, String) {
+    let mut config = json!({"hidden_size": 128, "intermediate_size": 128, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "vocab_size": 60, "rms_norm_eps": 1e-5, "rope_theta": 10000.0});
+    if let Some(dtype) = dtype {
+        config["dtype"] = dtype.into();
+    }
+    let mut file = TensorFile::default();
+    let mut add = |name: &str, shape: &[usize]| {
+        let seed = name
+            .bytes()
+            .fold(7, |seed, b| (seed * 31 + usize::from(b)) % 9973);
+        let made = values::around(shape.iter().product(), seed, 0.5);
+        let desc = TensorDesc::new(DType::F32, shape);
+        file.insert(
+            format!("{name}.weight"),
+            desc,
+            values::bytes(DType::F32, &made),
+        )
+        .unwrap();
+    };
+    for end in ["model.embed_tokens", "lm_head"] {
+        add(end, &[60, 128]);
+    }
+    add("model.norm", &[128]);
+    for layer in 0..2 {
+        let name = |part: &str| format!("model.layers.{layer}.{part}");
+        for norm in ["input_layernorm", "post_attention_layernorm"] {
+            add(&name(norm), &[128]);
+        }
+        for (part, shape) in [
+            ("self_attn.q_proj", [128, 128]),
+            ("self_attn.k_proj", [64, 128]),
+            ("self_attn.v_proj", [64, 128]),
+            ("self_attn.o_proj", [128, 128]),
+            ("mlp.gate_proj", [128, 128]),
+            ("mlp.up_proj", [128, 128]),
+            ("mlp.down_proj", [128, 128]),
+        ] {
+            add(&name(part), &shape);
+        }
+    }
+    (file, config.to_string())
+}
+
+/// What the Llama in `dir`, stored as `$form`, says.
+macro_rules! says {
+    ($dir:expr, $form:ty) => {{
+        let tensors = Checkpoint::read($dir).unwrap();
+        let mut ready = Engine::for_model::<Llama>()
+            .with_tensors(Tensors::new($dir, &tensors).stored_as::<$form>())
+            .using_backend(Backend::new())
+            .build()
+            .unwrap();
+        let got = said(ready.engine(), &PROMPT, NEW);
+        ready.finish(Ok(got)).unwrap()
+    }};
+}
+
+/// The most a log probability may differ between a quantized model and the same values plain, in `f32`: chosen before it was run.
+const LIMIT: f32 = 1e-3;
+
+#[test]
+fn a_quantized_llama_says_what_its_values_say_plain() {
+    let (file, config) = wide(Some("float32"));
+    let params = AffineParams::new(4, 32).unwrap();
+    let [quantized, plain] = copies(&file, params, DType::F32, |name| in_groups(&file, name));
+    assert!(quantized.tensors.contains_key("model.embed_tokens.scales"));
+    let (quantized, plain) = (
+        folder("llama-affine", &config, &quantized),
+        folder("llama-plain", &config, &plain),
+    );
+    let far = apart(&says!(&quantized.0, Affine), &says!(&plain.0, Dense));
+    eprintln!("llama in affine: {far:e} of {LIMIT:e}");
+    assert!(far <= LIMIT, "{far}");
+}
+
+/// The config doesn't say the activations' type: the form does, of an embedding that has no `.weight` too.
+#[test]
+fn an_escaped_llamas_embedding_gives_its_activations_type() {
+    let (mut file, config) = wide(None);
+    for (desc, bytes) in file.tensors.values_mut() {
+        let floats = values::floats(desc.dtype, bytes);
+        desc.dtype = DType::BF16;
+        *bytes = values::bytes(DType::BF16, &floats);
+    }
+    let copy = escaped(&file, |name| !name.ends_with("norm"));
+    assert!(!copy.tensors.contains_key("model.embed_tokens.weight"));
+    let (plain, copy) = (
+        folder("llama-bf16", &config, &file),
+        folder("llama-escaped", &config, &copy),
+    );
+    let want = says!(&plain.0, Dense);
+    assert_eq!(says!(&copy.0, Dense), want);
+    // So in affine, with nothing quantized.
+    assert_eq!(says!(&plain.0, Affine), want);
+    assert_eq!(says!(&copy.0, Affine), want);
 }

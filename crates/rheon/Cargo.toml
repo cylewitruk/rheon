@@ -26,7 +26,7 @@ quant-fp = [
 ]
 # The link between Apple hosts over Thunderbolt RDMA, for ranks on Metal: `rheon-transport-jaccl`, and the Metal backend.
 transport-apple-rdma = ["backend-metal", "dep:rheon-transport-jaccl"]
-# A family's model, and its adapter for the builder.
+# A family's model, and what the builder takes of it.
 deepseek4 = ["quant-fp", "dep:rheon-arch-deepseek4"]
 # A made-up family that belongs to none, for tests of what builds and runs any model, on any backend.
 testing = ["dep:rheon-testing", "rheon-chat/testing"]
@@ -66,8 +66,24 @@ rheon-chat = { workspace = true, features = ["testing"] }
 rheon-testing.workspace = true
 
 [[test]]
+name = "arena"
+required-features = ["testing", "backend-cpu", "quant-mlx"]
+
+[[test]]
+name = "choices"
+required-features = ["testing", "backend-cpu"]
+
+[[test]]
 name = "detect"
 required-features = ["testing"]
+
+[[test]]
+name = "foreign"
+required-features = ["testing", "backend-cpu", "quant-mlx"]
+
+[[test]]
+name = "forms"
+required-features = ["testing", "backend-cpu", "quant-mlx"]
 
 [[test]]
 name = "made_up"
@@ -75,6 +91,14 @@ required-features = ["testing", "backend-cpu"]
 
 [[test]]
 name = "made_up_routed"
+required-features = ["testing", "backend-cpu"]
+
+[[test]]
+name = "ranks"
+required-features = ["testing", "backend-cpu", "quant-mlx"]
+
+[[test]]
+name = "tcp"
 required-features = ["testing", "backend-cpu"]
 
 [lints]

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, thread};
 
 use rheon::{
-    DType, Error, Result, TensorDesc, TensorSource, TensorView,
+    DType, Dense, Error, Result, TensorDesc, TensorSource, TensorView,
     experts_store::Stacked,
     quant_mlx::{AffineParams, Quantized},
 };
@@ -18,7 +18,7 @@ pub type Written = (String, TensorDesc, Vec<u8>);
 /// The feeds whose experts `config` has in `source`, as the authors name them: every layer's, then the layer that guesses' if the
 /// settings declare one.
 pub fn feeds(config: &Config, source: &impl TensorSource) -> Result<Vec<String>> {
-    let (prefix, _) = names(source)?;
+    let prefix = names::<Dense>(source)?.prefix;
     let layers = (0..config.layers.len()).map(|l| format!("{prefix}layers.{l}.mlp"));
     let guess = (!config.guesses.is_empty()).then(|| GUESSES.to_owned());
     Ok(layers.chain(guess).collect())

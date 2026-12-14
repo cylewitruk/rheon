@@ -5,17 +5,23 @@
 
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
 use rheon::{
-    DType, Engine, Result,
+    DType, Dense, Engine, Result,
     builder::parts::reads,
-    family::{Family as _, Folder as ModelFolder},
+    family::Tensors,
     metal,
     parallel_expert::Placement,
+    quant_mlx::Affine,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single,
+    settings::Layers,
     testing::paletted,
 };
-use rheon_arch_qwen4::{Config, family::Qwen4, testing as qwen4};
+use rheon_arch_qwen4::{
+    Config,
+    family::{DENSE, Qwen4, Qwen4Moe, TUNING},
+    testing as qwen4,
+};
 use rheon_testing::{fixtures, recorded::Recorded};
 
 /// Checks `bytes`, which the GPU made, against those recorded as `name`, on the kind of GPU they were recorded on.
@@ -63,12 +69,28 @@ fn picks<E: TokenEngine>(engine: &mut E, reset: impl Fn(&mut E) -> Result<()>) -
     bytes
 }
 
-/// Qwen4 alone, with its tuning and each of `changes`.
+/// What `$model` alone, of `$folder` stored as `$form`, picks with `$settings`.
+macro_rules! alone {
+    ($model:ty, $form:ty, $folder:expr, $settings:expr) => {{
+        let tensors = Checkpoint::read(&$folder.0).unwrap();
+        let mut ready = Engine::for_model::<$model>()
+            .with_tensors(Tensors::new(&$folder.0, &tensors).stored_as::<$form>())
+            .using_backend(metal::Backend::new().unwrap())
+            .with_settings($settings)
+            .build()
+            .unwrap();
+        let got = picks(ready.engine(), sched_single::Engine::reset);
+        ready.finish(Ok(())).unwrap();
+        got
+    }};
+}
+
+/// Qwen4 alone, with its tuning and each of `changes`: unquantized as the checkpoint is, and the same in affine that quantizes nothing.
 fn qwen4_alone(changes: &[&str]) -> Vec<u8> {
     let folder = qwen4::folder();
-    let tensors = Checkpoint::read(&folder.0).unwrap();
     // Room for every expert, its layers' and the layer that guesses'.
-    let mut layers = Qwen4::layers()
+    let mut layers = Layers::new()
+        .toml(TUNING)
         .change("store.gib=1")
         .unwrap()
         .change("store.slots=40")
@@ -76,16 +98,10 @@ fn qwen4_alone(changes: &[&str]) -> Vec<u8> {
     for change in changes {
         layers = layers.change(change).unwrap();
     }
-    let settings = Qwen4::settings(layers).unwrap().settings;
-    let mut ready = Engine::builder()
-        .with_backend(metal::Backend::new().unwrap())
-        .with_model::<Qwen4, _>(ModelFolder::new(&folder.0, &tensors))
-        .with_settings(settings)
-        .build()
-        .unwrap();
-    let got = picks(ready.engine(), sched_single::Engine::reset);
-    ready.finish(Ok(())).unwrap();
-    got
+    let settings = || layers.clone().settings().unwrap();
+    let dense = alone!(Qwen4Moe, Dense, folder, settings());
+    assert_eq!(alone!(Qwen4Moe, Affine, folder, settings()), dense);
+    dense
 }
 
 /// Every expert held for good, and preloaded.
@@ -99,6 +115,16 @@ fn qwen4_alone_with_every_expert() {
 fn qwen4_alone_with_room_for_a_few() {
     let changes = ["store.slots=12", "load.stay=false", "guesses.ahead=[4, 2]"];
     check_gpu("qwen4_alone_metal", &qwen4_alone(&changes));
+}
+
+/// The model without experts, unquantized, is the affine one that quantizes nothing.
+#[test]
+fn qwen4_without_experts_is_one_model_in_either_form() {
+    let folder = qwen4::folder_of("dense", |_| false);
+    let settings = || Layers::new().toml(DENSE).settings().unwrap();
+    let dense = alone!(Qwen4, Dense, folder, settings());
+    assert!(dense.len() > 4 * 40, "{} bytes", dense.len());
+    assert_eq!(alone!(Qwen4, Affine, folder, settings()), dense);
 }
 
 /// Qwen4's experts run stored, which reads a paletted one decoded: every rank runs them.

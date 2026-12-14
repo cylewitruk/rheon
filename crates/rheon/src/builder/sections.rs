@@ -1,16 +1,126 @@
-//! The sections of the settings that every family's root shares: how its engine reads and picks, its store of experts, what is loaded
-//! before a host starts, guessed experts, n-gram tables, the link between hosts, who runs which expert, and the host.
+//! The sections of the settings, each with its defaults and read by the part it belongs to: how an engine reads and picks, its store
+//! of experts, what reads them and what is kept, what is loaded before a host starts, guessed experts, n-gram tables, the link between
+//! hosts, who runs which expert, and the host; and those that a build reads, together.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    result,
+};
 
 use rheon_core::Result;
 use rheon_experts_ssd::{DiskRows, Reading};
-use serde::{Deserialize, Serialize};
+use rheon_settings::{self as settings, Section, Sections, Settings};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny},
+};
 
-use super::{family::Tables, parts::bytes};
+use super::{
+    Prepare,
+    family::{Model, OptionsOf, Tables},
+    parts::{bytes, failed},
+};
+use crate::migrate;
+
+/// What the build of dense model `M` on backend `B` reads of the settings.
+pub struct DenseSettings<B: Prepare, M: Model> {
+    /// The family's options.
+    pub options: OptionsOf<M>,
+    /// The engine.
+    pub engine: EngineSettings,
+    /// The backend's.
+    pub backend: B::Settings,
+}
+
+impl<B: Prepare, M: Model> DenseSettings<B, M> {
+    /// Reads them.
+    pub fn read(settings: &mut Settings) -> Result<Self> {
+        Ok(Self {
+            options: M::options(settings).map_err(failed)?,
+            engine: settings.section().map_err(failed)?,
+            backend: B::settings(settings, false).map_err(failed)?,
+        })
+    }
+}
+
+/// What the build of model `M`, with routed experts, on backend `B` reads of the settings: what no part of it owns, and `P`, what the
+/// parts it is made of read.
+pub struct RoutedSettings<B: Prepare, M: Model, P = EveryPart> {
+    /// The family's options.
+    pub options: OptionsOf<M>,
+    /// The engine.
+    pub engine: EngineSettings,
+    /// Its parts', each its own.
+    pub parts: P,
+    /// The backend's.
+    pub backend: B::Settings,
+}
+
+impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
+    /// Reads them, refusing settings that are gone, naming what replaced them.
+    pub fn read(settings: &mut Settings) -> Result<Self> {
+        migrate::check_replaced(settings)?;
+        Ok(Self {
+            options: M::options(settings).map_err(failed)?,
+            engine: settings.section().map_err(failed)?,
+            parts: P::read(settings).map_err(failed)?,
+            backend: B::settings(settings, true).map_err(failed)?,
+        })
+    }
+}
+
+/// What the parts that a builder takes unless told otherwise read, whatever a rank's role: for who reads one file of settings that
+/// serves every role.
+#[derive(Clone, Debug)]
+pub struct EveryPart {
+    /// What makes the store.
+    pub store: OnDemandSettings,
+    /// What makes the guesser.
+    pub guesses: GuessSettings,
+    /// The link between the hosts.
+    pub link: LinkSettings,
+    /// What assigns experts.
+    pub placement: PlacementSettings,
+}
+
+impl Sections for EveryPart {
+    fn read(settings: &mut Settings) -> settings::Result<Self> {
+        Ok(Self {
+            store: Sections::read(settings)?,
+            guesses: settings.section()?,
+            link: settings.section()?,
+            placement: settings.section()?,
+        })
+    }
+}
+
+/// What a store that loads experts when they are asked for reads, over a reader that reads `R` and a rule that reads `K`.
+#[derive(Clone, Debug)]
+pub struct OnDemandSettings<K = FadingSettings, R = SourceSettings> {
+    /// The store's own.
+    pub store: StoreSettings,
+    /// What reads the experts.
+    pub reader: R,
+    /// What is kept.
+    pub rule: K,
+    /// What is loaded first.
+    pub load: LoadSettings,
+}
+
+impl<K: Sections, R: Sections> Sections for OnDemandSettings<K, R> {
+    fn read(settings: &mut Settings) -> settings::Result<Self> {
+        Ok(Self {
+            store: settings.section()?,
+            reader: R::read(settings)?,
+            rule: K::read(settings)?,
+            load: settings.section()?,
+        })
+    }
+}
 
 /// How the engine reads and picks.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct EngineSettings {
     /// Tokens a step of a prompt reads at most.
     pub chunk: usize,
@@ -20,44 +130,117 @@ pub struct EngineSettings {
     pub choose_on_device: bool,
 }
 
-/// The store of experts.
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            chunk: 512,
+            picks_on_device: false,
+            choose_on_device: false,
+        }
+    }
+}
+
+impl Section for EngineSettings {
+    const NAME: &'static str = "engine";
+}
+
+/// The store of experts, but for what reads them ([`SourceSettings`]) and what it keeps ([`FadingSettings`]), which are beside it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StoreSettings {
-    /// GiB of slots: the host's.
+    /// GiB of slots: the host's, so it has no default.
     pub gib: usize,
     /// Slots, exactly, in place of those `gib` holds: for measurements that compare stores of equal room. None unless set.
     #[serde(default)]
     pub slots: Option<u32>,
-    /// The folders experts are read from, in that order: safetensors files, or contiguous copies. None named reads the engine's
-    /// own folder of experts. The host's.
-    #[serde(default)]
-    pub sources: Vec<PathBuf>,
-    /// Refused: `sources` took its place.
-    #[serde(default)]
-    pub copies: Option<Vec<PathBuf>>,
-    /// Whether an expert a source holds in one range is read as one, in pieces.
-    pub whole_records: bool,
     /// KiB a thread reads before it takes the most urgent piece; 0 reads whole tensors.
+    #[serde(default = "piece_kb")]
     pub piece_kb: usize,
     /// Whether threads read the guess needed soonest first, rather than the oldest.
+    #[serde(default)]
     pub soonest: bool,
     /// The most threads that read guesses at a time; 0 lets them all.
+    #[serde(default)]
     pub guess_readers: usize,
     /// Threads that read.
+    #[serde(default = "readers")]
     pub readers: usize,
     /// Whether every slot is kept ready.
+    #[serde(default = "all_ready")]
     pub all_ready: bool,
-    /// MiB of freed memory kept for reuse.
-    pub keep_freed_mib: usize,
-    /// The faster-forgetting rule: the fast and slow half-lives, in steps of a layer, and the slow one's weight.
-    pub fading: [f64; 3],
     /// A file to save a recording of the store's calls and loads in, for replay: the host's. None records nothing.
     #[serde(default)]
     pub record: Option<PathBuf>,
 }
 
+const fn piece_kb() -> usize {
+    512
+}
+
+const fn readers() -> usize {
+    12
+}
+
+const fn all_ready() -> bool {
+    true
+}
+
+impl Section for StoreSettings {
+    const NAME: &'static str = "store";
+}
+
+/// Where experts are read from.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SourceSettings {
+    /// The folders experts are read from, in that order: safetensors files, or contiguous copies. None named reads the engine's
+    /// own folder of experts. The host's.
+    pub sources: Vec<PathBuf>,
+    /// Refused: `sources` took its place.
+    #[serde(deserialize_with = "copies_are_gone")]
+    pub copies: Option<()>,
+    /// Whether an expert a source holds in one range is read as one, in pieces.
+    pub whole_records: bool,
+}
+
+/// Fails for anything but null, naming what took the place of `store.copies`.
+fn copies_are_gone<'de, D: Deserializer<'de>>(given: D) -> result::Result<Option<()>, D::Error> {
+    match Option::<IgnoredAny>::deserialize(given)? {
+        None => Ok(None),
+        Some(_) => Err(de::Error::custom(
+            "it is now store.sources: name the experts' folder first, then the copies",
+        )),
+    }
+}
+
+/// Beside the store's own.
+impl Section for SourceSettings {
+    const NAME: &'static str = "store";
+}
+
+/// How uses of experts fade, for what is kept by them.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct FadingSettings {
+    /// The faster-forgetting rule: the fast and slow half-lives, in steps of a layer, and the slow one's weight.
+    pub fading: [f64; 3],
+}
+
+impl Default for FadingSettings {
+    fn default() -> Self {
+        Self {
+            fading: [8.0, 32.0, 0.2],
+        }
+    }
+}
+
+/// Beside the store's own.
+impl Section for FadingSettings {
+    const NAME: &'static str = "store";
+}
+
 /// What is loaded before a host starts.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct LoadSettings {
     /// Whether the experts this host runs are loaded first, as many as its store has room for, layer by layer.
     pub preload: bool,
@@ -66,8 +249,13 @@ pub struct LoadSettings {
     pub stay: bool,
 }
 
+impl Section for LoadSettings {
+    const NAME: &'static str = "load";
+}
+
 /// Guessed experts.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct GuessSettings {
     /// Experts guessed for each of the next layers; none guesses nothing.
     pub ahead: Vec<usize>,
@@ -78,8 +266,23 @@ pub struct GuessSettings {
     /// Whether a guess that comes once its layer has asked is held until the next layer asks.
     pub keep_late: bool,
     /// Whether each row's best experts of the next layers are measured against what those layers pick.
-    #[serde(default)]
     pub measure: bool,
+}
+
+impl Default for GuessSettings {
+    fn default() -> Self {
+        Self {
+            ahead: Vec::new(),
+            rows: GuessRows::Each,
+            many: 128,
+            keep_late: true,
+            measure: false,
+        }
+    }
+}
+
+impl Section for GuessSettings {
+    const NAME: &'static str = "guesses";
 }
 
 /// Which rows of a step experts are guessed from, and how many for each.
@@ -96,6 +299,7 @@ pub enum GuessRows {
 
 /// The n-gram tables.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct TableSettings {
     /// Whether their rows are read from disk, rather than the tables joined in memory.
     pub on_disk: bool,
@@ -105,6 +309,21 @@ pub struct TableSettings {
     pub threads: usize,
     /// MiB of rows kept in memory.
     pub cache_mib: usize,
+}
+
+impl Default for TableSettings {
+    fn default() -> Self {
+        Self {
+            on_disk: true,
+            window_kb: 4,
+            threads: 16,
+            cache_mib: 512,
+        }
+    }
+}
+
+impl Section for TableSettings {
+    const NAME: &'static str = "tables";
 }
 
 impl TableSettings {
@@ -128,6 +347,7 @@ impl TableSettings {
 
 /// The link between the hosts.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct LinkSettings {
     /// Frames of 4 KiB in each slot of the link for everything.
     pub large_frames: usize,
@@ -135,24 +355,97 @@ pub struct LinkSettings {
     pub small_frames: Option<[usize; 2]>,
 }
 
-/// Who runs which expert: the routing rank those its disks hold, but for a share of them that the serving rank runs instead, spread
-/// evenly over every layer's experts; the serving rank the rest. The serving rank's disks must hold what it runs.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+impl Default for LinkSettings {
+    fn default() -> Self {
+        Self {
+            large_frames: 33,
+            small_frames: Some([5, 9]),
+        }
+    }
+}
+
+impl Section for LinkSettings {
+    const NAME: &'static str = "link";
+}
+
+/// Who runs which expert: the routing rank those its disks hold, but for a share of them that the serving ranks run instead, spread
+/// evenly over every layer's experts; the serving ranks the rest, each those that its disks hold.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct PlacementSettings {
-    /// The share, from 0 to 1, of the experts the routing rank's disks hold that the serving rank runs.
+    /// The share, from 0 to 1, of the experts the routing rank's disks hold that the serving ranks run.
     pub helper_share: f64,
+}
+
+impl Section for PlacementSettings {
+    const NAME: &'static str = "placement";
 }
 
 /// The host.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct HostSettings {
     /// Whether the GPU is kept from sleeping between steps.
     pub awake: bool,
     /// A file on this host to write every command buffer's times to, as it completes, for diagnostics; none writes nothing.
-    #[serde(default)]
     pub gpu_times: Option<PathBuf>,
     /// Rows an expert from which a forward product decodes escaped weights first instead of reading them in place; none reads them in
     /// place. Measured per host class.
-    #[serde(default)]
     pub escaped_decoded_from: Option<usize>,
+}
+
+impl Section for HostSettings {
+    const NAME: &'static str = "host";
+}
+
+/// The freed memory that a backend keeps.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct FreedSettings {
+    /// MiB of freed memory kept for reuse.
+    pub keep_freed_mib: usize,
+}
+
+impl Default for FreedSettings {
+    fn default() -> Self {
+        Self {
+            keep_freed_mib: 1024,
+        }
+    }
+}
+
+/// Beside the store's own.
+impl Section for FreedSettings {
+    const NAME: &'static str = "store";
+}
+
+/// What every backend here reads of the settings, so that one file of them serves each, whatever it makes use of.
+#[derive(Clone, Debug)]
+pub struct BackendSettings {
+    /// The host.
+    pub host: HostSettings,
+    /// MiB of freed memory kept for reuse.
+    pub keep_freed_mib: usize,
+}
+
+impl BackendSettings {
+    /// Reads them: freed memory is kept beside a store alone, so for a model without `experts` none is, and the store's section stays
+    /// unread.
+    pub fn read(settings: &mut Settings, experts: bool) -> settings::Result<Self> {
+        let host = settings.section()?;
+        let keep_freed_mib = if experts {
+            settings.section::<FreedSettings>()?.keep_freed_mib
+        } else {
+            0
+        };
+        Ok(Self {
+            host,
+            keep_freed_mib,
+        })
+    }
+
+    /// Bytes of freed memory kept for reuse.
+    pub fn keep_freed(&self) -> Result<usize> {
+        bytes(self.keep_freed_mib, 1 << 20)
+    }
 }

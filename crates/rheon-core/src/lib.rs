@@ -38,8 +38,8 @@ pub mod tensor;
 pub use arch::{Architecture, Commit, SequenceState};
 pub use arithmetic::{ExpertArithmetic, Profile, RecordArithmetic, WeightArithmetic};
 pub use backend::{
-    Backend, Batch, BatchId, BufferId, BufferWriter, CacheRows, Completion, DeviceBuffer, Frozen,
-    Queue, QueueId, ReadBack, Signal,
+    Backend, Batch, BatchId, Blocks, BufferId, BufferWriter, CacheRows, Completion, DeviceBuffer,
+    Frozen, Queue, QueueId, ReadBack, Signal,
 };
 pub use blocks::{BlockEncoding, Minifloat, ScaleRule};
 pub use drive::{Draft, Drive, Scoring};
@@ -55,7 +55,8 @@ pub use params::{ParamKey, ParamUse, ProductKey};
 pub use pins::{Landed, Pins};
 pub use quant::{
     Dense, DenseEncoding, DenseLayout, DenseMatrix, DenseTensors, Encoded, Encoding, EscapedMatrix,
-    HostMatrix, Layout, PLAIN, QuantFormat, Unchanged, escape, named, unknown_encoding,
+    Files, FromFiles, HostMatrix, Layout, PLAIN, QuantFormat, Unchanged, escape, has_parts, named,
+    part_of, unknown_encoding,
 };
 pub use records::{
     Activations, EncodedRecord, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts,
@@ -64,7 +65,9 @@ pub use records::{
 };
 pub use sequence::{Boundary, Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
 pub use table::{GatherRows, TableRows};
-pub use tensor::{Described, Layered, TensorDesc, TensorFile, TensorSource, TensorView};
+pub use tensor::{
+    Described, Layered, Listed, Numbers, TensorDesc, TensorFile, TensorSource, TensorView,
+};
 
 /// What [`best_token`] says of a row with a score that isn't a number.
 pub const NOT_A_NUMBER: u32 = u32::MAX;

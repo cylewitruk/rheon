@@ -55,18 +55,18 @@ mod ssm;
 mod steps;
 mod term;
 
-use std::{path::Path, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc};
 
 use kernels::Kernels;
 use memory::{Allocation, Raw, WORD};
-pub use memory::{Pinned, Reserved};
+pub use memory::{Block, Pinned, Reserved};
 use noted::Sink;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use queue::{Kept, Leases, Step};
 use ready::Ready;
 use rheon_core::{
-    BatchId, CacheRows, DType, Error, Frozen, Pins, Result, TensorDesc, TensorView, backend,
+    BatchId, Blocks, CacheRows, DType, Error, Frozen, Pins, Result, TensorDesc, TensorView, backend,
 };
 use rheon_queue::{access, freed::Freed};
 
@@ -304,6 +304,23 @@ fn buffer<const N: usize>(backend: &Backend, dtype: DType, shape: [usize; N]) ->
 #[derive(Debug)]
 pub struct Buffer(Arc<Allocation>);
 
+/// Device memory that its user divides.
+impl Blocks for Backend {
+    type Block = Block;
+
+    fn largest_block(&self) -> usize {
+        Block::largest(self)
+    }
+
+    fn block(&self, len: usize) -> Result<Block> {
+        Block::new(self, len)
+    }
+
+    fn take(block: &Block, range: Range<usize>) -> Result<Buffer> {
+        Ok(Buffer(Arc::new(block.take(&range)?)))
+    }
+}
+
 /// A buffer of memory of its own, pinned for another device's driver: [`Pins`]' memory on Metal.
 #[derive(Clone, Debug)]
 pub struct Pinning {
@@ -339,7 +356,7 @@ unsafe impl Pins for Backend {
 
     unsafe fn part(
         pinned: &Pinning,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         owner: impl Send + Sync + 'static,
     ) -> Result<Buffer> {
         // SAFETY: forwarded caller contract.

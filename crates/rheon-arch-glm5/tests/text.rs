@@ -18,14 +18,16 @@ use rheon::{
         testing::{self as made, Scripted},
     },
     cpu::Backend,
-    family::{Family as _, Folder},
+    family::Tensors,
+    quant_mlx::Affine,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
+    settings::{self, Layers},
     tokens::Specials,
 };
 use rheon_arch_glm5::{
     chat,
-    family::{Glm5, Settings as Glm5Settings},
+    family::{Glm5, REFERENCE},
     testing::{TEXT_FILES as ALL, text_folder},
 };
 use rheon_testing::{fixtures, fixtures::Fixtures, folder::Folder as Made};
@@ -54,12 +56,12 @@ fn expected() -> Value {
 }
 
 /// The reference's tuning, with room for every expert, without its extra layer.
-fn settings() -> Glm5Settings {
-    let mut layers = Glm5::layers();
+fn settings() -> settings::Settings {
+    let mut layers = Layers::new().toml(REFERENCE);
     for change in ["store.gib=1", "store.slots=15", "model.drafts=false"] {
         layers = layers.change(change).unwrap();
     }
-    Glm5::settings(layers).unwrap().settings
+    layers.settings().unwrap()
 }
 
 /// Each conversation of `rheon-chat`'s shared cases, its settings passed as template arguments, as the generator passes them.
@@ -110,9 +112,9 @@ fn case(name: &str) -> (Conversation, Settings) {
 fn a_conversations_ids_are_those_transformers_gives() {
     let made = folder(&ALL);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Glm5, _>(Folder::new(&made.0, &tensors))
+    let mut ready = Engine::for_model::<Glm5>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
         .with_settings(settings())
         .with_text()
         .build()
@@ -141,10 +143,10 @@ fn a_conversations_ids_are_those_transformers_gives() {
 fn chatting(
     made: &Made,
     tensors: &Checkpoint<Vec<u8>>,
-) -> ReadyAlone<Backend, Glm5, Chat<chat::Glm5>> {
-    Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Glm5, _>(Folder::new(&made.0, tensors))
+) -> ReadyAlone<Backend, Glm5, Affine, Chat<chat::Glm5>> {
+    Engine::for_model::<Glm5>()
+        .with_tensors(Tensors::new(&made.0, tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
         .with_settings(settings())
         .with_text()
         .build()
@@ -214,9 +216,9 @@ fn chat_reply(name: &str) -> (Vec<u32>, Vec<u32>) {
 fn raw_text_takes_no_template_and_replies_as_chat_does() {
     let made = folder(&ALL[..3]);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let refused = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Glm5, _>(Folder::new(&made.0, &tensors))
+    let refused = Engine::for_model::<Glm5>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
         .with_settings(settings())
         .with_text()
         .build()
@@ -226,9 +228,9 @@ fn raw_text_takes_no_template_and_replies_as_chat_does() {
     assert!(refused.contains("no single chat template"), "{refused}");
     assert!(refused.contains("raw path (`with_tokenizer`)"), "{refused}");
 
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Glm5, _>(Folder::new(&made.0, &tensors))
+    let mut ready = Engine::for_model::<Glm5>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
         .with_settings(settings())
         .with_tokenizer()
         .build()
@@ -260,9 +262,9 @@ fn raw_text_takes_no_template_and_replies_as_chat_does() {
 fn raw_text_ends_as_the_engine_says() {
     let made = folder(&ALL);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Glm5, _>(Folder::new(&made.0, &tensors))
+    let ready = Engine::for_model::<Glm5>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
         .with_settings(settings())
         .with_tokenizer()
         .build()
@@ -308,9 +310,9 @@ fn raw_text_ends_as_the_engine_says() {
 fn ids_take_no_text_files_and_reply_as_chat_does() {
     let made = folder(&[]);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Glm5, _>(Folder::new(&made.0, &tensors))
+    let mut ready = Engine::for_model::<Glm5>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
         .with_settings(settings())
         .build()
         .unwrap();
@@ -378,9 +380,9 @@ fn text_files_with_other_ends_are_refused() {
         json!({"eos_token_id": id("<|user|>")}).to_string(),
     )
     .unwrap();
-    let refused = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Glm5, _>(Folder::new(&made.0, &tensors))
+    let refused = Engine::for_model::<Glm5>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
         .with_settings(settings())
         .with_text_from(&text.0)
         .build()

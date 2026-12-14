@@ -9,7 +9,7 @@ The models built first make it easy to take their habits for rules. This page is
 ## Rules
 
 1. **Core, plans, backends and the builder know no family.** Names, constants, orders and roundings of a model come from its
-   `arch-*` crate, as values; so does its adapter for the builder, and that crate depends on the engine, never the engine on it.
+   `arch-*` crate, as values; so do its models for the builder, and that crate depends on the engine, never the engine on it.
 2. **Layers are named for what they do,** not for the model that has them.
 3. **One model's finding is a finding about that model** until another family shows it, too.
 4. **A change that sets a shared contract** (in core, plans or `rheon-layers`) **is held against three unlike families** in its design:
@@ -63,7 +63,7 @@ family differ. "All backends" is CPU, Metal and CUDA; CUDA's kernels haven't run
 
 | Lean | What would fix it |
 | ---- | ---- |
-| A store's slots have the size of its largest record | Slots sized per record, when one model mixes experts of different sizes |
+| `OnDemand`'s slots have the size of its largest record | A store that lays records out in `Blocks`, when one model mixes experts of different sizes: shown by an arena in the tests, and not measured |
 | Metal runs only SwiGLU experts | Metal's steps for experts written in steps, as the CPU and CUDA have |
 | Latent attention has no positions, and isn't a choice of `Attention` | Latent keys as a `Keys` choice, with a rotated part |
 | A residual has one norm, before | A second, optional one, with the first model that has it |

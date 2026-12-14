@@ -90,6 +90,8 @@ fn tell<'a>(
     let mut resources: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = buffers
         .map(|buffer| NonNull::from(ProtocolObject::from_ref(buffer)))
         .collect();
+    // Parts of one memory are the same buffer, and leased ones come by their memories.
+    resources.dedup();
     if resources.is_empty() {
         return;
     }

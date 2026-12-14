@@ -131,7 +131,7 @@ fn products_round_their_inputs_as_the_reference_does() {
         ("fp8", "layers.0.attn.wq_a"),
         ("fp4", "layers.0.ffn.experts.0.w1"),
     ] {
-        let tensors = format.matrix(&file, name).unwrap();
+        let tensors = format.matrix(&file, name, None).unwrap();
         let [rows, cols] = tensors.shape();
         let weights = tensors.values().unwrap();
         let matrix = Linear::<BlockFloat>::matrix(&Backend::new(), &tensors).unwrap();
@@ -183,7 +183,9 @@ fn products_round_their_inputs_as_the_reference_does() {
 #[test]
 fn a_rows_product_is_the_same_alone_and_among_rows_that_cores_share() {
     let file = fixture();
-    let tensors = format(&file).matrix(&file, "layers.0.attn.wq_a").unwrap();
+    let tensors = format(&file)
+        .matrix(&file, "layers.0.attn.wq_a", None)
+        .unwrap();
     let matrix = Linear::<BlockFloat>::matrix(&Backend::new(), &tensors).unwrap();
     // Work for several cores, and a count that doesn't share out evenly.
     let rows = (1 << 22) / (matrix.rows() * matrix.cols()) + 3;
@@ -199,7 +201,7 @@ fn a_rows_product_is_the_same_alone_and_among_rows_that_cores_share() {
 fn inputs_past_what_their_decoded_values_hold_are_as_stored() {
     let file = fixture();
     let format = format(&file);
-    let tensors = format.matrix(&file, "edge").unwrap();
+    let tensors = format.matrix(&file, "edge", None).unwrap();
     let matrix = Linear::<BlockFloat>::matrix(&Backend::new(), &tensors).unwrap();
     let x = floats(&file, "product.edge.x");
     let got = product(&matrix, DType::BF16, false, &x);
@@ -222,7 +224,7 @@ fn products_without_rounded_inputs_or_transposed_are_those_of_the_decoded_matrix
     };
     let backend = Backend::new();
     for name in ["layers.0.attn.wq_a", "layers.0.ffn.experts.0.w2"] {
-        let tensors = plain.matrix(&file, name).unwrap();
+        let tensors = plain.matrix(&file, name, None).unwrap();
         let [rows, cols] = tensors.shape();
         let decoded: Vec<u8> = (tensors.values().unwrap().iter())
             .flat_map(|v| v.to_le_bytes())
@@ -231,7 +233,7 @@ fn products_without_rounded_inputs_or_transposed_are_those_of_the_decoded_matrix
         let dense =
             Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into()).unwrap();
         let unrounded = Linear::<BlockFloat>::matrix(&backend, &tensors).unwrap();
-        let rounds = rounding.matrix(&file, name).unwrap();
+        let rounds = rounding.matrix(&file, name, None).unwrap();
         let rounds = Linear::<BlockFloat>::matrix(&backend, &rounds).unwrap();
         let x = common::values(DType::BF16, 2 * cols, 3);
         let got = product(&unrounded, DType::BF16, false, &x);
@@ -267,7 +269,7 @@ fn rows_and_shards_of_block_matrices_load_as_those_rows() {
         format: &format,
         source: &file,
     };
-    let direct = |name: &str| format.matrix(&file, name).unwrap().values().unwrap();
+    let direct = |name: &str| format.matrix(&file, name, None).unwrap().values().unwrap();
     // FP4 matrices are stored row by row: rows of several ranges, and shards joined.
     let name = "layers.0.ffn.experts.0.w2";
     let ranges = [2..4, 0..1, 60..64];
@@ -291,7 +293,7 @@ fn rows_and_shards_of_block_matrices_load_as_those_rows() {
             .unwrap();
         assert_eq!(values(&one), want, "{range:?}");
         let part = format
-            .matrix(&file, name)
+            .matrix(&file, name, None)
             .unwrap()
             .rows(range.clone())
             .unwrap();
@@ -395,9 +397,10 @@ fn a_product_that_doesnt_round_its_input_is_the_decoded_matrixs_however_large() 
     let format = BlockFloat {
         block: [32, 32],
         inputs: None,
+        experts: None,
     };
     let matrix =
-        Linear::<BlockFloat>::matrix(&Backend::new(), &format.matrix(&source, "m").unwrap())
+        Linear::<BlockFloat>::matrix(&Backend::new(), &format.matrix(&source, "m", None).unwrap())
             .unwrap();
     let mut x = vec![0.0; 32];
     x[0] = bf16::MAX.to_f32();
@@ -431,8 +434,9 @@ fn blocks_of_inputs_and_weights_that_dont_nest_end_each_run_at_the_nearer() {
     let format = BlockFloat {
         block: [32, 32],
         inputs: Some(inputs),
+        experts: None,
     };
-    let tensors = format.matrix(&source, "m").unwrap();
+    let tensors = format.matrix(&source, "m", None).unwrap();
     let weights = tensors.values().unwrap();
     let matrix = Linear::<BlockFloat>::matrix(&Backend::new(), &tensors).unwrap();
     // Each input block at a scale of its own, so that runs ending only at the weights' blocks would be wrong.
@@ -482,6 +486,7 @@ fn grouped_products_are_each_groups_own() {
     let format = BlockFloat {
         block: [32, 32],
         inputs: Some(inputs),
+        experts: None,
     };
     let matrices: Vec<Matrix> = (0..groups)
         .map(|group| {
@@ -493,7 +498,7 @@ fn grouped_products_are_each_groups_own() {
                 ("m.weight", "F8_E4M3", vec![outputs, cols], weight),
                 ("m.scale", "F8_E8M0", vec![1, 2], vec![124, 126]),
             ]);
-            let tensors = format.matrix(&source, "m").unwrap();
+            let tensors = format.matrix(&source, "m", None).unwrap();
             Linear::<BlockFloat>::matrix(&Backend::new(), &tensors).unwrap()
         })
         .collect();

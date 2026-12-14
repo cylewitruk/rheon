@@ -1,17 +1,13 @@
-//! Llama as a family of the builder: dense, its weights as the checkpoint stores them. Its chat format isn't ported, so it takes
-//! raw text only.
+//! Llama for the builder: its family and its model ([`Llama`]), dense, its weights in any format. Its chat format isn't ported, so it takes raw text only. It has no preset: each part's defaults are its settings.
 
-use std::{fs, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use rheon::{
-    Dense as Stored, ReadBack, Result, TensorSource,
-    builder::{
-        parts::failed,
-        sections::{EngineSettings, HostSettings},
-        text::{HasTokenizer, tokenizer_json},
-    },
+    FromFiles, LayerNames, ReadBack, Result, TensorSource,
+    builder::text::{HasTokenizer, tokenizer_json},
     chat,
-    family::{Dense, Family, Folder, LoadDense, Loaded, tagged_as},
+    experts_store::Home,
+    family::{self, Dense, Family, LoadDense, Loaded, Names, Opened, Reads, tagged_as},
     layers::{
         attn::{Attend, Rotate, sources::All},
         base::{BiasedLinear, CopyRows, Embedding},
@@ -20,76 +16,73 @@ use rheon::{
     },
     tokens::Tokens,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{Config, load};
 
-/// The preset, in TOML.
-pub const PRESET: &str = "
-[engine]
-chunk = 512
-picks_on_device = false
-choose_on_device = false
+/// Llama's family, without options.
+pub struct LlamaFamily;
 
-[host]
-awake = false
-";
+impl Family for LlamaFamily {
+    const NAME: &'static str = "llama";
+    type Config = Config;
+    type Options = ();
 
-/// Llama.
-pub struct Llama;
+    fn names() -> Names {
+        Names::only(Home::new("model.", "lm_head"), "embed_tokens")
+    }
 
-/// The settings, a section for each part.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Settings {
-    /// The engine.
-    pub engine: EngineSettings,
-    /// The host.
-    pub host: HostSettings,
+    fn experts(_: &Config, (): &(), _: Home) -> Result<Vec<LayerNames>> {
+        Ok(Vec::new())
+    }
+
+    fn reads(config: &Config, (): &()) -> impl Fn(&str) -> Reads {
+        let (names, layers) = (Self::names(), config.layers);
+        move |name| {
+            let text = names.of_text(name, 0..layers, &["embed_tokens", "norm"]);
+            if text || names.of_head(name) {
+                Reads::Matrix
+            } else {
+                Reads::Nothing
+            }
+        }
+    }
 }
 
-impl Family for Llama {
-    const NAME: &'static str = "llama";
-    type Settings = Settings;
-    const PRESET: &'static str = PRESET;
-    type Config = Config;
+/// Llama, of any size.
+pub struct Llama;
+
+impl family::Model for Llama {
+    type Family = LlamaFamily;
     type Kind = Dense;
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &["llama"], &[])
     }
-
-    fn engine(settings: &Settings) -> &EngineSettings {
-        &settings.engine
-    }
-
-    fn host(settings: &Settings) -> &HostSettings {
-        &settings.host
-    }
 }
 
-/// On any backend that has its layers.
-impl<B> LoadDense<B> for Llama
+/// On any backend that has its layers, its weights in any format that they read.
+impl<B, Q> LoadDense<B, Q> for Llama
 where
     B: Attend<All>
         + Rotate
-        + BiasedLinear<Stored>
+        + BiasedLinear<Q>
         + CopyRows
-        + Embedding<Stored>
-        + FeedForward<Stored>
+        + Embedding<Q>
+        + FeedForward<Q>
         + Residual<Plain>
         + ReadBack,
+    Q: FromFiles,
 {
-    type Model = crate::Llama<B, Stored>;
+    type Model = crate::Llama<B, Q>;
 
     fn load<T: TensorSource>(
         backend: Arc<B>,
-        folder: &Folder<'_, T>,
-        _: &Settings,
+        tensors: &Opened<'_, T, Q>,
+        config: Config,
+        (): &(),
     ) -> Result<Loaded<B, Self::Model>> {
-        let document = fs::read_to_string(folder.dir.join("config.json")).map_err(failed)?;
-        let config: Config = serde_json::from_str(&document).map_err(failed)?;
-        let model = load(backend, config, &Stored, folder.tensors)?;
+        let model = load(backend, config, &tensors.format, &tensors.tensors)?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded::new(model, config, state))
     }
@@ -99,5 +92,30 @@ where
 impl HasTokenizer for Llama {
     fn tokenizer(dir: &Path) -> chat::Result<Tokens> {
         tokenizer_json(dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_reads_what_its_models_load_and_nothing_else() {
+        let config = serde_json::json!({
+            "model_type": "llama", "hidden_size": 32, "intermediate_size": 64, "num_attention_heads": 2,
+            "num_hidden_layers": 2, "rms_norm_eps": 1e-5, "vocab_size": 16,
+        });
+        let config = LlamaFamily::config(&config).unwrap();
+        let reads = LlamaFamily::reads(&config, &());
+        for (name, want) in [
+            ("model.embed_tokens.weight", Reads::Matrix),
+            ("model.norm.weight", Reads::Matrix),
+            ("model.layers.1.mlp.up_proj.weight", Reads::Matrix),
+            ("lm_head.weight", Reads::Matrix),
+            ("model.layers.2.mlp.up_proj.weight", Reads::Nothing),
+            ("vision_model.layers.0.mlp.up_proj.weight", Reads::Nothing),
+        ] {
+            assert_eq!(reads(name), want, "{name}");
+        }
     }
 }

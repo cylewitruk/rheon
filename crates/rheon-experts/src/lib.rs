@@ -17,5 +17,5 @@ pub use keep::{Faded, Keep, Most, Popular, Popularity, Recent};
 pub use reader::{MemoryReader, Reader, SourceReader};
 pub use recording::Recording;
 pub use resident::Resident;
-pub use stacked::{Part, Slice, Stacked, Stacks};
+pub use stacked::{Home, Part, Slice, Stacked, Stacks, Ways};
 pub use store::OnDemand;

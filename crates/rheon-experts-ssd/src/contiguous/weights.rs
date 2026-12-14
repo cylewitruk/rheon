@@ -2,21 +2,25 @@
 //! source's other files, copied ([plan 32](../../../docs/plans/32-aligned-reads.md#migrating)).
 
 use std::{
+    borrow::Cow,
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
     io::{self, BufWriter},
     os::unix::fs::FileExt as _,
     path::{Path, PathBuf},
 };
 
-use rheon_core::{ExpertCatalog, ExpertKey, Experts, Result};
+use rheon_core::{ExpertCatalog, Experts, Files, FromFiles, QuantFormat as _, Result};
+use rheon_experts::Ways;
 use rheon_weights_safetensors::{FileSum, Laid, Places, Streaming};
+use serde_json::Value;
 
 use super::{
     CHUNK, Hashing, INDEX, MANIFEST, Model, OWNER, PADDING, Sum, Writing, checksum_of,
-    expert_names, hash_file, header_sum, keys, manifest, origin_of_files, refused,
+    expert_names, hash_file, header_sum, manifest, origin_of_files, refused,
 };
+use crate::matrices_of;
 
 /// One of a folder's tensors as laid out in its shard, and that shard, of [`Places::files`].
 struct Other {
@@ -58,17 +62,29 @@ fn padded(dir: &Path) -> Result<BTreeSet<String>> {
     }
 }
 
-/// The tensors of the folder in `dir`, whose headers are `places`, that aren't experts', in name order: all but `catalog`'s
-/// experts' and the padding of an earlier migration's expert shards. A tensor named like padding anywhere else is refused.
+/// The tensors of the folder in `dir`, whose headers are `places`, that aren't experts', in name order: all but those of `catalog`'s
+/// experts in any of `ways`, also one that the folder isn't read in, and the padding of an earlier migration's expert shards. A tensor
+/// named like padding anywhere else is refused.
 fn others<X: Experts>(
-    catalog: &ExpertCatalog<X>,
+    (catalog, ways): (&ExpertCatalog<X>, &Ways),
     dir: &Path,
     places: &Places,
 ) -> Result<Vec<Other>> {
-    let (experts, padded) = (expert_names(catalog, keys(catalog))?, padded(dir)?);
+    let mut experts = HashSet::new();
+    for way in ways.every() {
+        for name in matrices_of(catalog).into_iter().flatten() {
+            experts.extend([way.housed(name), way.stored(name)].map(Cow::into_owned));
+        }
+    }
+    let of_expert = |name: &str| {
+        // A stack may be a tensor of no part's name.
+        experts.contains(name)
+            || X::Quant::matrix_of(name).is_some_and(|name| experts.contains(name))
+    };
+    let padded = padded(dir)?;
     let mut others = Vec::new();
     for (name, file) in places.tensors() {
-        if experts.contains(name) {
+        if of_expert(name) {
             continue;
         }
         if name.starts_with(PADDING) {
@@ -105,31 +121,33 @@ fn metadata(dir: &Path, places: &Places) -> Result<BTreeMap<String, String>> {
     Ok(all)
 }
 
-/// The metadata of the source in `source`'s shards, as one, refused if its experts in `held`, every one it holds, aren't each stored
-/// as tensors of their own: a stacked source can't yet be migrated with its other weights.
-pub fn metadata_of<X: Experts>(
-    catalog: &ExpertCatalog<X>,
-    source: &Path,
-    held: &[ExpertKey],
-) -> Result<BTreeMap<String, String>> {
-    let places = Places::read(source)?;
-    for &key in held {
-        let tensors = catalog.tensors(key)?;
-        if tensors.iter().any(|name| other(&places, name).is_none()) {
-            return Err(refused(
-                source,
-                "its experts are slices of stacked tensors: it can't yet be migrated with its other weights",
-            ));
-        }
-    }
-    metadata(source, &places)
+/// The metadata of the source in `source`'s shards, as one.
+pub fn metadata_of(source: &Path) -> Result<BTreeMap<String, String>> {
+    metadata(source, &Places::read(source)?)
 }
 
-/// The model of the source in `source` written into `staging` as `writing` says: its other tensors in name order, a new shard once
-/// `shard_bytes` would be passed, `metadata` in each header, each read back against its checksum with checksums; its other files
+/// The format that the files of the source in `source`, whose shards' metadata is `metadata`, say its matrices are stored in, as a copy's
+/// will, which has them too.
+pub fn format_of<Q: FromFiles>(source: &Path, metadata: &BTreeMap<String, String>) -> Result<Q> {
+    let path = source.join("config.json");
+    let config = match fs::read(&path) {
+        Ok(text) => serde_json::from_slice(&text)
+            .map_err(|error| refused(source, &format!("its config.json: {error}")))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(error) => return Err(error.into()),
+    };
+    let files = Files {
+        config,
+        metadata: vec![metadata],
+    };
+    Q::from_files(&files, None)
+}
+
+/// The model of the source in `source` written into `staging` as `writing` says, but for `experts`, its catalog and every way it may
+/// keep them in: its other tensors in name order, a new shard once `shard_bytes` would be passed, `metadata` in each header, each read back against its checksum with checksums; its other files
 /// copied. The model, and each other tensor's shard.
 pub fn write<X: Experts>(
-    catalog: &ExpertCatalog<X>,
+    experts: (&ExpertCatalog<X>, &Ways),
     source: &Path,
     staging: &Path,
     metadata: &BTreeMap<String, String>,
@@ -142,7 +160,7 @@ pub fn write<X: Experts>(
             sum.sha256 = Some(checksum_of(file, &source.join(&sum.name))?);
         }
     }
-    let others = others(catalog, source, &places)?;
+    let others = others(experts, source, &places)?;
     let mut shards: Vec<Vec<&Other>> = Vec::new();
     let mut bytes = 0;
     for other in &others {
@@ -243,7 +261,7 @@ pub fn check<X: Experts>(
     places: &Places,
     model: &Model,
 ) -> Result<()> {
-    let experts = expert_names(catalog, keys(catalog))?;
+    let experts = expert_names(catalog, catalog.keys())?;
     let shards: BTreeSet<&str> = model.weights.iter().map(|sum| sum.name.as_str()).collect();
     let misplaced = (places.tensors()).find(|(name, file)| {
         shards.contains(places.files()[*file].as_str())
@@ -354,7 +372,7 @@ fn same(
 /// bytes, and the same other files, of their recorded lengths, byte for byte; and their checksums, where `model` holds them.
 pub fn verify<X: Experts>(
     dir: &Path,
-    catalog: &ExpertCatalog<X>,
+    experts: (&ExpertCatalog<X>, &Ways),
     source: &Path,
     model: &Model,
 ) -> Result<()> {
@@ -366,7 +384,7 @@ pub fn verify<X: Experts>(
         .filter(|(_, file)| shards.contains(ours.files()[*file].as_str()))
         .map(|(name, _)| name)
         .collect();
-    let others = others(catalog, source, &theirs)?;
+    let others = others(experts, source, &theirs)?;
     if !names
         .iter()
         .copied()

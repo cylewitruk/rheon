@@ -1,0 +1,942 @@
+//! Three and four ranks through the builder, in one process on the CPU, over the made-up family: whatever each rank's disks hold, its
+//! budget and who runs what, they give one rank's tokens and log probabilities; what can't run is refused, naming what is missing or
+//! differs; and whichever rank fails, and when, every other ends soon.
+
+#![cfg(unix)]
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use rheon::{
+    Backend, DType, Dense, Engine, Error, ExpertCatalog, ExpertKey, Experts, Result, TensorFile,
+    builder::{
+        MakeRequesting, Ready, Requesting, Served,
+        link::MakeLink,
+        placement::{AssignExperts, Held, HelperShare, Owners},
+        sections::PlacementSettings,
+    },
+    cpu,
+    experts_ssd::contiguous::{self, Writing},
+    experts_store::Ways,
+    family::Tensors,
+    parallel_expert::Copied,
+    quant_mlx::{Affine, AffineParams},
+    safetensors::Checkpoint,
+    settings::{Layers, Settings},
+    testing::{
+        self, Config, MadeUpRouted, ROUTED, ROUTED_PRESET, Seen, Watched, folder_of,
+        forms::{Said, copies, folder, in_groups, paletted, said},
+        weights,
+    },
+    transport::{Requests, inproc},
+};
+use rheon_testing::folder::Folder;
+use serde_json::{Value, json};
+
+/// The prompt every run reads.
+const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
+/// Tokens decoded after it, at most.
+const NEW: usize = 12;
+/// Bytes of an expert's record in `f32`.
+const RECORD: u64 = 3 * 24 * 16 * 4;
+/// How long ranks of which one fails may take to end: less than any of them waits for a message, or for a link to be let go of.
+const SOON: Duration = Duration::from_secs(9);
+
+/// A rank: the folder it reads and the settings it changes.
+#[derive(Clone, Copy)]
+struct Rank<'a>(&'a Path, &'a [&'a str]);
+
+/// The made-up family's preset with each of `changes`.
+fn settings(changes: &[&str]) -> Settings {
+    let layers = (changes.iter()).try_fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
+        layers.change(change)
+    });
+    layers.unwrap().settings().unwrap()
+}
+
+/// What the model in `$dir` says alone, its tensors in the form `$form`.
+macro_rules! alone {
+    ($form:ty, $dir:expr) => {{
+        let dir: &Path = $dir;
+        let tensors = Checkpoint::read(dir).unwrap();
+        let mut ready = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_as::<$form>())
+            .using_backend(cpu::Backend::new())
+            .with_settings(settings(&[]))
+            .build()
+            .unwrap();
+        let got = said(ready.engine(), &PROMPT, NEW);
+        ready.finish(Ok(())).unwrap();
+        got
+    }};
+}
+
+/// Runs the routing rank `$lead` and the serving ranks `$helpers`, their tensors in the form `$form`, each expert run where `$place` says,
+/// over the links that `$link` makes of the requesting ends, in the ranks' order: what the routing rank says,
+/// and what each serving rank did, or why each failed.
+macro_rules! over_ranks {
+    ($form:ty, $lead:expr, $helpers:expr, $place:expr, $link:expr) => {{
+        let (lead, helpers): (Rank<'_>, &[Rank<'_>]) = ($lead, $helpers);
+        let tensors = Checkpoint::read(lead.0).unwrap();
+        let (asks, answers): (Vec<_>, Vec<_>) = helpers.iter().map(|_| inproc::link()).unzip();
+        thread::scope(|scope| {
+            let serving: Vec<_> = (helpers.iter().zip(answers))
+                .map(|(&Rank(dir, changes), link)| {
+                    scope.spawn(move || {
+                        let tensors = Checkpoint::read(dir).unwrap();
+                        Engine::for_model::<MadeUpRouted>()
+                            .with_tensors(Tensors::new(dir, &tensors).stored_as::<$form>())
+                            .using_backend(cpu::Backend::new())
+                            .serving_over(link)
+                            .with_settings(settings(changes))
+                            .serve_experts()
+                    })
+                })
+                .collect();
+            let routing = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(lead.0, &tensors).stored_as::<$form>())
+                .using_backend(cpu::Backend::new())
+                .routing_over($link(asks), $place)
+                .with_settings(settings(lead.1))
+                .build()
+                .and_then(|mut ready| {
+                    let got = said(ready.engine(), &PROMPT, NEW);
+                    ready.finish(Ok(got))
+                });
+            let served: Vec<Result<Served>> = serving
+                .into_iter()
+                .map(|rank| rank.join().unwrap())
+                .collect();
+            (routing, served)
+        })
+    }};
+}
+
+/// What ranks over plain links come to, placed as the builder does or as the strategy given says.
+fn ranks<P: AssignExperts>(
+    lead: Rank<'_>,
+    helpers: &[Rank<'_>],
+    placed: P,
+) -> (Result<Said>, Vec<Result<Served>>) {
+    over_ranks!(
+        Dense,
+        lead,
+        helpers,
+        |ranks| ranks.placed_by(placed),
+        |asks: Vec<inproc::Requester>| asks
+    )
+}
+
+/// The experts `held` of each layer, of [`Config::routed`]'s six, in a folder with the rest of the model.
+fn holding(held: [&[usize]; 2]) -> Folder {
+    let lacks = |name: &str| {
+        held.iter().enumerate().any(|(layer, held)| {
+            (0..6)
+                .filter(|expert| !held.contains(expert))
+                .any(|expert| name.starts_with(&format!("layers.{layer}.experts.{expert}.")))
+        })
+    };
+    folder_of(&Config::routed(), ROUTED, lacks)
+}
+
+const ALL: &[usize] = &[0, 1, 2, 3, 4, 5];
+
+#[test]
+fn ranks_of_any_number_holding_any_parts_are_one() {
+    let whole = MadeUpRouted::folder();
+    let want = alone!(Dense, &whole.0);
+    assert!(want[0].1.len() > 200, "{} tokens", want[0].1.len());
+    let none = holding([&[], &[]]);
+    let some = holding([&[0, 3], &[1]]);
+    // Parts that hold nothing alike, those that share some, and one that has none of a layer.
+    let apart = [
+        holding([&[0, 1], &[4, 5]]),
+        holding([&[2, 3], &[0, 3]]),
+        holding([&[4, 5], &[1, 2]]),
+    ];
+    let alike = [holding([&[0, 1, 2, 3], &[]]), holding([&[2, 4, 5], ALL])];
+    let sets: [&[&Folder]; 6] = [
+        &[&whole, &whole],
+        &[&whole, &whole, &whole],
+        &[&apart[0], &apart[1], &apart[2]],
+        &[&apart[2], &apart[0], &apart[1]],
+        &[&alike[0], &alike[1]],
+        &[&alike[0], &apart[0], &alike[1]],
+    ];
+    // Uneven budgets: the last has room for the fewest. Then with a guesser on every rank.
+    let budgets: [&[&str]; 3] = [&["store.slots=12"], &["store.slots=8"], &["store.slots=6"]];
+    let guessing = ["guesses.ahead=[3]", "guesses.many=1"];
+    for (share, guesses) in [
+        ("0.0", false),
+        ("0.5", false),
+        ("1.0", false),
+        ("0.5", true),
+    ] {
+        let share = format!("placement.helper_share={share}");
+        let more: &[&str] = if guesses { &guessing } else { &[] };
+        let changes: Vec<Vec<&str>> = budgets
+            .iter()
+            .map(|budget| [*budget, more].concat())
+            .collect();
+        let leads = [&["store.slots=7", &share], more].concat();
+        for lead in [&whole, &some, &none] {
+            for set in sets {
+                let helpers: Vec<_> = (set.iter().zip(&changes))
+                    .map(|(folder, changes)| Rank(&folder.0, changes))
+                    .collect();
+                let (got, served) = ranks(Rank(&lead.0, &leads), &helpers, HelperShare);
+                assert_eq!(got.unwrap(), want, "{share}");
+                for (served, room) in served.into_iter().zip([12, 8, 6]) {
+                    let served = served.unwrap();
+                    assert_eq!(served.room[0], room);
+                    assert_eq!(served.guessed.is_some(), guesses);
+                    // It runs some, unless the routing rank keeps what it holds.
+                    if std::ptr::eq(lead, &raw const none) || share.ends_with("1.0") {
+                        assert!(served.answered > 0, "{served:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A placement written out.
+#[derive(Clone)]
+struct Written([Vec<u16>; 2]);
+
+impl AssignExperts for Written {
+    type Settings = ();
+
+    fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
+        Ok((0..).zip(self.0).collect())
+    }
+}
+
+#[test]
+fn each_rank_runs_what_is_placed_on_its_number() {
+    let whole = MadeUpRouted::folder();
+    let want = alone!(Dense, &whole.0);
+    // Two experts for rank 1, six for rank 2, three for rank 3, and one for the routing rank.
+    let placed = Written([vec![2, 1, 2, 3, 2, 0], vec![2, 2, 3, 1, 3, 2]]);
+    let rank = Rank(&whole.0, &["load.preload=true"]);
+    let (got, served) = ranks(rank, &[rank; 3], placed);
+    assert_eq!(got.unwrap(), want);
+    // Each loads those it runs first, and no others ever.
+    let read: Vec<u64> = (served.into_iter())
+        .map(|served| served.unwrap().read[0] / RECORD)
+        .collect();
+    assert_eq!(read, [2, 6, 3]);
+}
+
+/// Gives each expert to the rank that holds it and has been given the fewest, and checks what it is told that they hold.
+#[derive(Clone)]
+struct Fewest(Vec<Held>);
+
+impl AssignExperts for Fewest {
+    type Settings = ();
+
+    fn assign<X: Experts>(
+        self,
+        catalog: &ExpertCatalog<X>,
+        held: &[Held],
+        (): &(),
+    ) -> Result<Owners> {
+        assert_eq!(held, self.0);
+        let mut given = vec![0; held.len()];
+        let mut owners = Owners::new();
+        for key in catalog.keys() {
+            let holding = (0_u16..).zip(held).filter(|(_, held)| held.contains(&key));
+            let rank = holding
+                .map(|(rank, _)| rank)
+                .min_by_key(|&rank| given[usize::from(rank)]);
+            let rank = rank.ok_or_else(|| Error::InvalidConfig(format!("{key:?} is nowhere")))?;
+            given[usize::from(rank)] += 1;
+            owners.entry(key.layer).or_default().push(rank);
+        }
+        Ok(owners)
+    }
+}
+
+/// The experts of `layers`, as a rank holds them.
+fn held(layers: [&[usize]; 2]) -> Held {
+    (0..)
+        .zip(layers)
+        .flat_map(|(layer, held)| {
+            held.iter().map(move |&expert| ExpertKey {
+                layer,
+                expert: u16::try_from(expert).unwrap(),
+            })
+        })
+        .collect()
+}
+
+/// A copy of layer `layer`'s `experts` alone of the folder `made`, beside `at`.
+fn copy_of(made: &Path, at: &Folder, layer: u16, experts: Range<u16>) -> PathBuf {
+    let tensors = Checkpoint::read(made).unwrap();
+    let catalog = Arc::new(testing::catalog(&Config::routed(), &Dense, &tensors).unwrap());
+    let copy = at.0.join("copy");
+    let writing = Writing {
+        experts: Some(experts.map(|expert| ExpertKey { layer, expert }).collect()),
+        ..Writing::default()
+    };
+    contiguous::write(&catalog, made, &Ways::default(), &copy, &writing).unwrap();
+    copy
+}
+
+#[test]
+fn what_assigns_experts_is_told_what_each_ranks_disks_hold() {
+    let whole = MadeUpRouted::folder();
+    let want = alone!(Dense, &whole.0);
+    let (some, part) = (holding([&[0, 3], &[1]]), holding([&[0, 1, 2, 4], &[0, 1]]));
+    // Rank 2's folder describes every expert, but it reads a copy that holds four of one layer.
+    let beside = Folder::new("copies");
+    let copy = format!("store.sources=[{:?}]", copy_of(&whole.0, &beside, 1, 2..6));
+    let copied = [copy.as_str()];
+    let helpers = [
+        Rank(&part.0, &[]),
+        Rank(&whole.0, &copied),
+        Rank(&whole.0, &[]),
+    ];
+    let sets = vec![
+        held([&[0, 3], &[1]]),
+        held([&[0, 1, 2, 4], &[0, 1]]),
+        held([&[], &[2, 3, 4, 5]]),
+        held([ALL, ALL]),
+    ];
+    let (got, served) = ranks(Rank(&some.0, &[]), &helpers, Fewest(sets));
+    assert_eq!(got.unwrap(), want);
+    for served in served {
+        assert!(served.unwrap().answered > 0);
+    }
+}
+
+/// How `HelperShare` places `layers` of six experts over ranks that hold `held`.
+fn shared(held: &[Held], share: f64) -> Owners {
+    let config = Config::routed();
+    let catalog = testing::catalog(&config, &Dense, &weights(&config)).unwrap();
+    let settings = PlacementSettings {
+        helper_share: share,
+    };
+    HelperShare.assign(&catalog, held, &settings).unwrap()
+}
+
+#[test]
+fn a_share_is_spread_over_the_ranks_that_hold_it() {
+    let all = || held([ALL, ALL]);
+    // Over one serving rank that holds everything, as it always was.
+    let two = shared(&[all(), all()], 0.5);
+    let want = [(0, vec![1, 0, 0, 1, 1, 0]), (1, vec![0, 1, 1, 0, 0, 1])];
+    assert_eq!(two, want.into());
+    // Over three, the same experts stay on the routing rank, and each of the others goes where it is held.
+    let parts = [
+        held([&[0, 1, 2, 3], &[]]),
+        held([&[2, 4, 5], ALL]),
+        held([&[1, 4], &[0, 2]]),
+    ];
+    let sets = [&[all()][..], &parts].concat();
+    let many = shared(&sets, 0.5);
+    for (layer, owners) in &many {
+        for ((expert, &owner), &alone) in (0..).zip(owners).zip(&two[layer]) {
+            let key = ExpertKey {
+                layer: *layer,
+                expert,
+            };
+            assert_eq!(owner == 0, alone == 0, "{key:?}");
+            assert!(sets[usize::from(owner)].contains(&key), "{key:?}");
+        }
+    }
+    // All given away, each rank runs some.
+    let given: HashSet<u16> = shared(&sets, 1.0).into_values().flatten().collect();
+    assert_eq!(given, HashSet::from([1, 2, 3]));
+}
+
+/// A config whose matrices' rows are whole groups.
+fn wide() -> Config {
+    Config {
+        hidden: 64,
+        inner: 128,
+        ..Config::routed()
+    }
+}
+
+fn bits(bits: u8) -> AffineParams {
+    AffineParams::new(bits, 32).unwrap()
+}
+
+/// [`wide`]'s model, quantized as `params` say but for its routers.
+fn quantized(params: AffineParams) -> TensorFile {
+    let file = weights(&wide());
+    let [quantized, _] = copies(&file, params, DType::F32, |name| {
+        in_groups(&file, name) && !name.ends_with(".router")
+    });
+    quantized
+}
+
+/// What a config says of matrices quantized as `params` say.
+fn block(params: AffineParams) -> Value {
+    json!({"bits": params.bits(), "group_size": params.group_size()})
+}
+
+/// A folder of `file`, quantized as `params` say, with the experts `held` alone.
+fn affine_folder(file: &TensorFile, params: AffineParams, held: [&[usize]; 2]) -> Folder {
+    said_folder(file, &block(params), held)
+}
+
+/// A folder of `file`, quantized as its config's block `said` says, if it isn't null, with the experts `held` alone.
+fn said_folder(file: &TensorFile, said: &Value, held: [&[usize]; 2]) -> Folder {
+    let mut document = serde_json::to_value(wide()).unwrap();
+    document["model_type"] = ROUTED.into();
+    document["quantization"] = said.clone();
+    let mut file = file.clone();
+    file.tensors.retain(|name, _| {
+        let expert = name.split_once(".experts.").map(|(layer, rest)| {
+            let number = |text: &str| text.parse::<usize>().unwrap();
+            let expert = rest.split_once('.').unwrap().0;
+            (
+                number(layer.strip_prefix("layers.").unwrap()),
+                number(expert),
+            )
+        });
+        expert.is_none_or(|(layer, expert)| held[layer].contains(&expert))
+    });
+    folder("ranks", &document.to_string(), &file)
+}
+
+/// What ranks over plain links come to, their tensors in affine.
+fn affine_ranks(
+    lead: Rank<'_>,
+    helpers: &[Rank<'_>],
+    placed: [Vec<u16>; 2],
+) -> (Result<Said>, Vec<Result<Served>>) {
+    over_ranks!(
+        Affine,
+        lead,
+        helpers,
+        |ranks| ranks.placed_by(Written(placed)),
+        |asks: Vec<inproc::Requester>| asks
+    )
+}
+
+#[test]
+fn a_rank_runs_its_own_copy_of_what_another_has_in_another_encoding() {
+    let plain = quantized(bits(4));
+    let palettes = paletted(&plain, bits(4), |name| name.contains(".experts."));
+    let of = |file, held| affine_folder(file, bits(4), held);
+    let want = alone!(Affine, &of(&plain, [ALL, ALL]).0);
+    let copies = of(&palettes, [ALL, ALL]);
+    assert_eq!(alone!(Affine, &copies.0), want);
+    let (lead, first) = (of(&plain, [&[0, 1], &[]]), of(&plain, [&[2, 3, 4, 5], ALL]));
+    let (none, whole) = (of(&plain, [&[], &[]]), of(&plain, [ALL, ALL]));
+    // Experts that both serving ranks have, on the one with palettes, and on the one without; also such that the routing rank has.
+    let placed = [vec![0, 2, 1, 2, 2, 1], vec![2, 1, 2, 1, 2, 1]];
+    for (lead, first, placed) in [
+        (&lead, &first, placed.clone()),
+        (&none, &whole, [vec![2; 6], vec![2; 6]]),
+        (&copies, &whole, placed),
+    ] {
+        let helpers = [Rank(&first.0, &[]), Rank(&copies.0, &[])];
+        for swapped in [false, true] {
+            let (helpers, placed) = if swapped {
+                let swap = |rank: &u16| [0, 2, 1][usize::from(*rank)];
+                let placed = placed
+                    .each_ref()
+                    .map(|layer| layer.iter().map(swap).collect());
+                ([helpers[1], helpers[0]], placed)
+            } else {
+                (helpers, placed.clone())
+            };
+            let (got, served) = affine_ranks(Rank(&lead.0, &[]), &helpers, placed);
+            assert_eq!(got.unwrap(), want);
+            for served in served {
+                served.unwrap();
+            }
+        }
+    }
+}
+
+/// Checks that each of `served` ended because the routing rank stopped, but for those that `fails` gives a reason of their own.
+#[track_caller]
+fn let_go(served: Vec<Result<Served>>, fails: &[(usize, &str)]) {
+    for (rank, served) in (1..).zip(served) {
+        let own = fails.iter().find(|(at, _)| *at == rank);
+        match (served, own) {
+            // It had heard everything, and no request came.
+            (Ok(served), None) => assert_eq!(served.answered, 0, "rank {rank}"),
+            (Ok(_), Some(why)) => panic!("rank {rank} didn't fail: {why:?}"),
+            (Err(error), own) => {
+                let why = own.map_or("stopped first", |(_, why)| why);
+                let error = error.to_string();
+                assert!(error.contains(why), "rank {rank}: {error}: {why}");
+            }
+        }
+    }
+}
+
+/// Runs `ranks`, whose routing rank must fail saying each of `why`, all of them soon, the serving ranks as [`let_go`] checks.
+#[track_caller]
+fn refused<T>(
+    why: &[&str],
+    fails: &[(usize, &str)],
+    ranks: impl FnOnce() -> (Result<T>, Vec<Result<Served>>),
+) {
+    let begun = Instant::now();
+    let (got, served) = ranks();
+    let took = begun.elapsed();
+    let Err(got) = got else {
+        panic!("not refused: {why:?}")
+    };
+    let got = got.to_string();
+    for why in why {
+        assert!(got.contains(why), "{got}: {why}");
+    }
+    let_go(served, fails);
+    assert!(took < SOON, "{took:?}");
+}
+
+#[test]
+fn what_ranks_hold_must_agree_and_be_everything() {
+    let whole = MadeUpRouted::folder();
+    let rank = |folder: &Folder| -> PathBuf { folder.0.clone() };
+    // Nobody has two experts: the first is named.
+    let [a, b, c] = [
+        holding([&[0, 1, 2], &[0, 1]]),
+        holding([ALL, &[2, 5]]),
+        holding([&[3], &[0]]),
+    ]
+    .map(|folder| (rank(&folder), folder));
+    refused(
+        &["layer 1's expert 3", "layers.1.experts.3.gate"],
+        &[],
+        || {
+            let helpers = [Rank(&b.0, &[]), Rank(&c.0, &[])];
+            ranks(Rank(&a.0, &[]), &helpers, HelperShare)
+        },
+    );
+    // A strategy names a rank that isn't there, gives a rank what its disks lack, or leaves an expert out.
+    let written = |first: [u16; 6], second: &[u16]| Written([first.into(), second.into()]);
+    for (placed, why) in [
+        (
+            written([0, 1, 2, 0, 3, 0], &[0; 6]),
+            "layer 0's expert 4 to rank 3, of 3 ranks",
+        ),
+        (
+            written([0, 1, 0, 2, 2, 0], &[0; 6]),
+            "ExpertKey { layer: 0, expert: 4 } isn't on rank 2's disks",
+        ),
+        (written([0; 6], &[1; 4]), "layer 1's expert 4 to no rank"),
+    ] {
+        refused(&[why], &[], || {
+            let helpers = [Rank(&whole.0, &[]), Rank(&c.0, &[])];
+            ranks(Rank(&whole.0, &[]), &helpers, placed)
+        });
+    }
+    // Two ranks have an expert quantized otherwise, which the routing rank lacks; or which it has too.
+    let (four, eight) = (quantized(bits(4)), quantized(bits(8)));
+    let lead = affine_folder(&four, bits(4), [&[0, 1, 2], ALL]);
+    let one = affine_folder(&four, bits(4), [&[3, 4, 5], &[]]);
+    let placed = || [vec![0, 0, 0, 1, 1, 1], vec![0; 6]];
+    // The numbers of the experts alone are other ones: their other matrices go unread.
+    let other = affine_folder(&eight, bits(8), [&[4], &[]]);
+    refused(
+        &[
+            "layer 0's expert 4",
+            "affine of bits 4, group_size 32",
+            "on rank 1",
+            "affine of bits 8, group_size 32",
+            "on rank 2",
+        ],
+        &[],
+        || {
+            let helpers = [Rank(&one.0, &[]), Rank(&other.0, &[])];
+            affine_ranks(Rank(&lead.0, &[]), &helpers, placed())
+        },
+    );
+    let other = affine_folder(&eight, bits(8), [&[1], &[]]);
+    refused(
+        &["rank 2", "experts of layer 0 differ", "expert 1"],
+        &[(2, "experts of layer 0 differ")],
+        || {
+            let helpers = [Rank(&one.0, &[]), Rank(&other.0, &[])];
+            affine_ranks(Rank(&lead.0, &[]), &helpers, placed())
+        },
+    );
+}
+
+/// [`wide`]'s model in 4 bits in groups of 32, but for layer 0's expert 4: that one is quantized as `params` say, or not at all.
+fn unlike(params: Option<AffineParams>) -> TensorFile {
+    let file = weights(&wide());
+    let own = |name: &str| name.starts_with("layers.0.experts.4.");
+    let others = |name: &str| in_groups(&file, name) && !name.ends_with(".router") && !own(name);
+    let [quantized, _] = copies(&file, bits(4), DType::F32, others);
+    match params {
+        Some(params) => copies(&quantized, params, DType::F32, own)[0].clone(),
+        None => quantized,
+    }
+}
+
+/// `block` with an entry that says `said` of each matrix of layer 0's expert 4.
+fn entry(mut block: Value, said: &Value) -> Value {
+    for part in ["gate", "up", "down"] {
+        block[format!("layers.0.experts.4.{part}")] = said.clone();
+    }
+    block
+}
+
+/// What another rank describes is held against what this rank's files or its call say of it, as its own experts are.
+#[test]
+fn an_expert_that_another_rank_describes_is_as_this_ranks_files_say() {
+    let held: [&[usize]; 2] = [&[0, 1, 2, 3, 5], ALL];
+    let placed = || [vec![0, 1, 0, 0, 1, 0], vec![0; 6]];
+    let (four, eight, wider) = (bits(4), bits(8), AffineParams::new(4, 64).unwrap());
+    let same_product = bits(8);
+    // What the routing rank's config says, how the other rank's expert is quantized, and what must be named of both sides.
+    let cases = [
+        (
+            block(four),
+            Some(eight),
+            ["8 bits in groups of 32", "4 bits in groups of 32"],
+        ),
+        (
+            entry(block(four), &block(wider)),
+            Some(same_product),
+            ["8 bits in groups of 32", "4 bits in groups of 64"],
+        ),
+        (
+            entry(block(four), &block(eight)),
+            Some(four),
+            ["4 bits in groups of 32", "8 bits in groups of 32"],
+        ),
+        (
+            entry(block(four), &false.into()),
+            Some(four),
+            ["4 bits in groups of 32", "said not to be"],
+        ),
+        (
+            entry(block(four), &block(four)),
+            None,
+            ["isn't quantized", "4 bits in groups of 32"],
+        ),
+    ];
+    for (said, theirs, sides) in cases {
+        let file = unlike(theirs);
+        let lead = said_folder(&file, &said, held);
+        // Its own config says what its expert is.
+        let own = match theirs {
+            Some(params) => entry(block(four), &block(params)),
+            None => block(four),
+        };
+        let helper = said_folder(&file, &own, [ALL, ALL]);
+        let named = ["layer 0's expert 4", "rank 1", "layers.0.experts.4.gate"];
+        refused(&[&named[..], &sides].concat(), &[], || {
+            affine_ranks(Rank(&lead.0, &[]), &[Rank(&helper.0, &[])], placed())
+        });
+    }
+    // Said as it is, or not at all, it is taken.
+    let file = unlike(Some(eight));
+    let own = entry(block(four), &block(eight));
+    let helper = said_folder(&file, &own, [ALL, ALL]);
+    let want = alone!(Affine, &helper.0);
+    for said in [own, Value::Null] {
+        let lead = said_folder(&file, &said, held);
+        let (got, served) = affine_ranks(Rank(&lead.0, &[]), &[Rank(&helper.0, &[])], placed());
+        assert_eq!(got.unwrap(), want);
+        assert!(
+            served
+                .into_iter()
+                .all(|served| served.unwrap().answered > 0)
+        );
+    }
+    // What the call says counts as the files do.
+    let lead = said_folder(&file, &Value::Null, held);
+    let tensors = Checkpoint::read(&lead.0).unwrap();
+    let (asks, answers) = inproc::link();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let tensors = Checkpoint::read(&helper.0).unwrap();
+            let served = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(&helper.0, &tensors).stored_as::<Affine>())
+                .using_backend(cpu::Backend::new())
+                .serving_over(answers)
+                .with_settings(settings(&[]))
+                .serve_experts();
+            assert!(served.is_err());
+        });
+        let built = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(&lead.0, &tensors).stored_with(Affine::from(four)))
+            .using_backend(cpu::Backend::new())
+            .routing_over(asks, |ranks| ranks)
+            .with_settings(settings(&[]))
+            .build();
+        let error = built.map(drop).unwrap_err().to_string();
+        for part in ["layer 0's expert 4", "rank 1", "8 bits in groups of 32"] {
+            assert!(error.contains(part), "{error}: {part}");
+        }
+    });
+}
+
+#[test]
+fn a_rank_that_routes_over_no_links_is_told_to_leave_the_step_out() {
+    // Before anything is read.
+    let dir = Path::new("nowhere");
+    let tensors = weights(&Config::routed());
+    let builder = || {
+        Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+            .using_backend(cpu::Backend::new())
+    };
+    let none: [inproc::Requester; 0] = [];
+    let array = builder().routing_over(none, |ranks| ranks).build();
+    let list = builder().routing_over(Vec::<inproc::Requester>::new(), |ranks| ranks);
+    for refused in [array.map(drop), list.build().map(drop)] {
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("`routing_over`") && refused.contains("leaves that step out"),
+            "{refused}"
+        );
+    }
+}
+
+/// Makes a link that breaks at its `breaks`-th use: 0 is when it is made, and the others are messages sent on it.
+struct Frail {
+    link: inproc::Requester,
+    breaks: Option<usize>,
+    uses: AtomicUsize,
+}
+
+impl Frail {
+    /// Counts a use of it, and fails if it breaks at it.
+    fn used(&self) -> Result<()> {
+        let at = self.uses.fetch_add(1, Ordering::Relaxed);
+        if self.breaks == Some(at) {
+            return Err(Error::Backend("the link broke".into()));
+        }
+        Ok(())
+    }
+}
+
+impl MakeLink for Frail {
+    type Settings = ();
+}
+
+impl<B: Backend> MakeRequesting<B> for Frail {
+    type Link = Self;
+
+    fn requesting(self, _: &Arc<B>, (): &()) -> Result<Self> {
+        self.used()?;
+        Ok(self)
+    }
+}
+
+impl Requests for Frail {
+    type Ticket = <inproc::Requester as Requests>::Ticket;
+
+    fn submit(
+        &self,
+        tag: u64,
+        request: &[u8],
+        reply: usize,
+        until: Option<Instant>,
+    ) -> Result<Self::Ticket> {
+        self.used()?;
+        self.link.submit(tag, request, reply, until)
+    }
+
+    fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize> {
+        self.link.wait(ticket, into, until)
+    }
+
+    fn stop(&self) -> Result<()> {
+        self.link.stop()
+    }
+}
+
+impl<B: Backend> Requesting<B> for Frail {
+    type Exchange = Copied;
+    type Counts = ();
+
+    fn counts(&self) -> Option<Arc<()>> {
+        None
+    }
+
+    fn close(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_link_that_breaks_at_any_message_lets_every_rank_go() {
+    let whole = MadeUpRouted::folder();
+    // The routing rank asks each for something that it alone holds.
+    let (lead, [a, b, c]) = (
+        holding([&[0, 1, 2], &[0, 1, 2]]),
+        [
+            holding([&[3], &[3]]),
+            holding([&[4], &[4]]),
+            holding([&[5], &[5]]),
+        ],
+    );
+    let helpers = [&a, &b, &c].map(|folder| Rank(&folder.0, &[]));
+    for breaking in 1..=3 {
+        // When it is made; agreeing; what it has, told and fetched; two asks, each told and fetched; the placement. After that the
+        // engine runs.
+        for at in 0..=8 {
+            let links = |asks: Vec<inproc::Requester>| -> Vec<Frail> {
+                (1..)
+                    .zip(asks)
+                    .map(|(rank, link)| Frail {
+                        link,
+                        breaks: (rank == breaking).then_some(at),
+                        uses: AtomicUsize::new(0),
+                    })
+                    .collect()
+            };
+            refused(
+                &[&format!("rank {breaking}: "), "the link broke"],
+                &[],
+                || over_ranks!(Dense, Rank(&lead.0, &[]), &helpers, |ranks| ranks, links),
+            );
+        }
+    }
+    // None breaks.
+    let want = alone!(Dense, &whole.0);
+    let (got, served) = ranks(Rank(&lead.0, &[]), &helpers, HelperShare);
+    assert_eq!(got.unwrap(), want);
+    for served in served {
+        assert!(served.unwrap().answered > 0);
+    }
+}
+
+/// Why a store that fades backwards isn't made.
+const FADING: &str = "half_lives: [-1.0, 1.0]";
+
+/// Fails to place anything.
+struct Fails;
+
+impl AssignExperts for Fails {
+    type Settings = ();
+
+    fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
+        Err(Error::InvalidConfig("no placement today".into()))
+    }
+}
+
+#[test]
+fn a_rank_that_fails_at_any_stage_lets_every_other_go() {
+    let whole = MadeUpRouted::folder();
+    let good = Rank(&whole.0, &[]);
+    // The routing rank: opening what it reads experts from, placing them, making its store, and loading its model.
+    let unread = Rank(&whole.0, &["store.sources=[\"nowhere\"]"]);
+    let unmade = Rank(&whole.0, &["store.fading=[-1.0, 1.0, 0.5]"]);
+    let lacks = folder_of(&Config::routed(), ROUTED, |name| name == "norm.weight");
+    for (lead, why) in [
+        (unread, "No such file"),
+        (unmade, FADING),
+        (Rank(&lacks.0, &[]), "norm.weight"),
+    ] {
+        refused(&[why], &[], || ranks(lead, &[good; 3], HelperShare));
+    }
+    refused(&["no placement today"], &[], || {
+        ranks(good, &[good; 3], Fails)
+    });
+    // Each serving rank in turn: before it links, at what it is asked to agree to, and making its store once it is told the placement,
+    // when the others may be ready.
+    let other = Config {
+        top: 3,
+        ..Config::routed()
+    };
+    let other = folder_of(&other, ROUTED, |_| false);
+    for at in 1..=3 {
+        let named = format!("rank {at}: ");
+        for (rank, whys, own) in [
+            (
+                unread,
+                &[&*named, "the peer has stopped"][..],
+                "No such file",
+            ),
+            (
+                Rank(&other.0, &[]),
+                &[&*named, "model settings differ"],
+                "model settings differ",
+            ),
+            (unmade, &[&*named, FADING], FADING),
+        ] {
+            let mut helpers = [good; 3];
+            helpers[at - 1] = rank;
+            refused(whys, &[(at, own)], || ranks(good, &helpers, HelperShare));
+        }
+    }
+    // Two of them: the first to fail is told of, and the other may have been let go before it was told the placement.
+    let (got, served) = ranks(good, &[good, unmade, unmade], HelperShare);
+    let got = got.map(drop).unwrap_err().to_string();
+    assert!(got.contains(FADING), "{got}");
+    let told = |at: usize| got.contains(&format!("rank {at}: "));
+    assert!(told(2) || told(3), "{got}");
+    let failed = |at: usize| {
+        let own = served[at - 1].as_ref().err();
+        told(at) || own.is_some_and(|error| error.to_string().contains(FADING))
+    };
+    let own = [2, 3].into_iter().filter(|&at| failed(at));
+    let own: Vec<_> = own.map(|at| (at, FADING)).collect();
+    let_go(served, &own);
+}
+
+#[test]
+fn a_report_holds_each_links_counts() {
+    let whole = MadeUpRouted::folder();
+    let rank = Rank(&whole.0, &[]);
+    let tensors = Checkpoint::read(&whole.0).unwrap();
+    // The links' part of a report of a rank that routes to as many others.
+    let report = |others: usize| -> (Value, Vec<u64>) {
+        let seen: Vec<_> = (0..others).map(|_| Arc::new(Seen::default())).collect();
+        let (asks, answers): (Vec<_>, Vec<_>) = (0..others).map(|_| inproc::link()).unzip();
+        let report = thread::scope(|scope| {
+            for link in answers {
+                let builder = Engine::for_model::<MadeUpRouted>()
+                    .with_tensors(Tensors::new(rank.0, &tensors).stored_as::<Dense>())
+                    .using_backend(cpu::Backend::new());
+                scope.spawn(move || {
+                    let served = builder.serving_over(link).with_settings(settings(&[]));
+                    served.serve_experts().unwrap()
+                });
+            }
+            let links = asks.into_iter().zip(&seen);
+            let links: Vec<_> = links
+                .map(|(link, seen)| Watched(link, Arc::clone(seen)))
+                .collect();
+            let mut ready = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(rank.0, &tensors).stored_as::<Dense>())
+                .using_backend(cpu::Backend::new())
+                .routing_over(links, |ranks| ranks)
+                .with_settings(settings(&[]))
+                .build()
+                .unwrap();
+            said(ready.engine(), &PROMPT, NEW);
+            let (counts, _) = ready.exchanges();
+            assert_eq!(counts.len(), others);
+            Ready::finish(ready, Ok(())).unwrap().1
+        });
+        let asked = seen.iter().map(|seen| seen.asked.load(Ordering::Relaxed));
+        (report, asked.collect())
+    };
+    // One link's are beside the pass's, as ever.
+    let (one, asked) = report(1);
+    let want = json!({"exchanges": {"asked": asked[0], "copied_by_policy": 0}});
+    assert_eq!(one, want);
+    let (three, asked) = report(3);
+    assert!(asked.iter().all(|asked| *asked > 0));
+    let ranks: BTreeMap<String, Value> = (1..)
+        .zip(asked)
+        .map(|(rank, asked): (u16, _)| (rank.to_string(), json!({"asked": asked})))
+        .collect();
+    let want = json!({"exchanges": {"ranks": ranks, "copied_by_policy": 0}});
+    assert_eq!(three, want);
+}

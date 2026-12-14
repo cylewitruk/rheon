@@ -12,6 +12,12 @@ pub trait Reader: Send + Sync {
     fn size(&self) -> usize;
     /// Where each part of `key`'s record is. Fails if there is no such expert.
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>>;
+
+    /// Whether it has the expert `key`. By default, whether it says where its [parts](Self::parts) are.
+    fn has(&self, key: ExpertKey) -> bool {
+        self.parts(key).is_ok()
+    }
+
     /// The bytes of part `part` of `key`'s record.
     fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>>;
 
@@ -150,6 +156,10 @@ impl MemoryReader {
 impl Reader for MemoryReader {
     fn size(&self) -> usize {
         self.records.values().map(Vec::len).max().unwrap_or(0)
+    }
+
+    fn has(&self, key: ExpertKey) -> bool {
+        self.records.contains_key(&key)
     }
 
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {

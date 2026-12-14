@@ -46,6 +46,8 @@ pub struct Device {
     failure: (Mutex<Option<Signal>>, Completion),
     /// The most blocks a launch's grid has.
     max_grid: u32,
+    /// Bytes of its memory.
+    memory: usize,
     /// Bytes copied from device memory to device memory, transfers that the host waited for, and memories zeroed.
     traffic: [AtomicU64; 3],
 }
@@ -102,6 +104,7 @@ impl Device {
         let max_grid = context
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X)
             .map_err(|e| failed("device", e))?;
+        let memory = context.total_mem().map_err(|e| failed("device", e))?;
         let (signal, failure) = Signal::new();
         Ok(Arc::new(Self {
             context,
@@ -110,6 +113,7 @@ impl Device {
             gate: RwLock::new(()),
             failure: (Mutex::new(Some(signal)), failure),
             max_grid: u32::try_from(max_grid).unwrap_or(u32::MAX),
+            memory,
             traffic: Default::default(),
         }))
     }
@@ -181,6 +185,11 @@ impl Device {
     /// The most blocks a launch's grid has.
     pub const fn max_grid(&self) -> u32 {
         self.max_grid
+    }
+
+    /// Bytes of its memory, used or not.
+    pub const fn memory(&self) -> usize {
+        self.memory
     }
 
     /// Runs `copy`, a transfer between the host and the device, with leave to put work on the device and its context bound; then,

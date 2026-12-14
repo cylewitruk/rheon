@@ -16,7 +16,8 @@ is static: no `dyn` in a backend's traits, and a model that needs an op a backen
 | `Queue` | In order; `commit` never blocks. A failed wait or command skips the rest of its batch; work already submitted behind a failed part may still run, so its outputs aren't known. A stopped queue or a panic fails the batch rather than leaving it unresolved |
 | `Batch` | Records commands; nothing runs until commit. `wait` gates later commands on a completion, `retain` pins a lease until the batch resolves, `atomically` takes back everything a failed recording added |
 | `Completion`, `Signal` | One producer each, resolved once. A dropped `Signal` fails with `Error::Abandoned`. Both come from `rheon_core::host` on every backend |
-| `keep_ready` | A residency hint. It never changes an answer; a backend without such memory does nothing |
+| `keep_ready` | A residency hint, by buffer: a memory is kept ready while any of its buffers wishes it, and a wish goes with its buffer. It never changes an answer; a backend without such memory does nothing |
+| `Blocks` | Memory that its user divides: `block` makes one (`largest_block` says how large it can be), which starts at a multiple of `COPY_BLOCK`, and `take` gives a part as a buffer like any other. A part starts at a multiple of `RECORD_ALIGN`, may have any length, and has its bytes up to the next such multiple until its last handle, writer or command has gone, or that of anything frozen of it or put behind it. `take` refuses bytes in use (`Error::Pinned`) and ranges that can't be (`Error::Shape`). Safe, as the backend counts every handle's range (`core::host::Reach`) |
 | `ReadBack` | The host reads a buffer once the work that wrote it has completed: in place where it can, else a copy |
 
 **Checks on the host.** A command that can reject values (an embedding of an unknown token) can't fail on a GPU as on the CPU. A GPU
@@ -53,6 +54,8 @@ the streams' mixes share their rows (experts, their picks) over the host's cores
 arithmetic stays on one thread, so its bytes are the same on any number of cores. Activations are `bf16` or `f32`, rows may
 start at any byte, and every family that a GPU backend has, it has too.
 
+- A block's uses wait for each other only where they have bytes in common, by `rheon-queue`'s `Access`, and it is written in place.
+  Other memory is behind one lock each.
 - It fixes *weight arithmetic* (stored or rounded weights, as declared) and matches a GPU's *reduction* within per-op tolerance. It
   doesn't copy a GPU's order of sums or its `exp`, which aren't portable.
 - GPU tests compare with the CPU within its tolerance as well as with their own fixtures, so a mistake shared with a fixture still
@@ -62,7 +65,8 @@ start at any byte, and every family that a GPU backend has, it has too.
 
 ## GPU queues (`rheon-queue`)
 
-What a GPU queue does apart from encoding for its device is one crate, used by Metal and CUDA alike:
+What a GPU queue does apart from encoding for its device is one crate, used by Metal and CUDA alike, and its access to memory by the
+CPU's blocks too:
 
 - **Worker.** Splits a batch at its waits and checks. A wait for what has already succeeded doesn't split it, so such work runs back to
   back. The part after a wait is encoded while what it waits for runs, and committed once that has succeeded, behind earlier parts that
@@ -72,7 +76,9 @@ What a GPU queue does apart from encoding for its device is one crate, used by M
 - **Access and grants.** Who uses which bytes of a memory: a host write waits for every other user, a host read for every writer; uses by
   the same queue never conflict, as the device orders them. A part takes its grants just before it is committed, after its waits, once
   per memory for its strongest use and in order of memory ids, so queues can't deadlock. The device's completion ends them, without the
-  worker.
+  worker. Uses are in order of their bytes, and only those around a new one are looked at: beside 15,360 of one memory (60 layers of
+  256 experts, each read by a table), beginning and ending a layer's 256 took 1.6 ms when every one was, and takes 28 µs (an Apple M4
+  Max (64 GB), the ignored test `uses_beside_a_large_stores`).
 - **Freed memory.** Kept by size up to a limit (`keep_freed`; none by default), oldest first, and handed out by `alloc_unset`.
 - **Kept values.** What another device's driver must not reuse while the GPU may read it stays until the batch resolves.
 - **Panics** are contained (`contain`): nothing unwinds into a driver, and a panic stays with its batch.
@@ -101,8 +107,9 @@ encoders don't, and stay on the queue's worker.
   memory, ready showed no gain in a model whose experts are all loaded; popular experts stay ready if that is set.
 - **Reuse.** Freed memory is reused as a setting. With it, and next states that aren't cleared, four delta layers went from 5.80 to
   4.81 ms (5.19 without the setting).
-- **Experts as separate buffers.** Each expert's record is a buffer of its own. Slots in a few large buffers were dropped: a table of
-  addresses costs nothing that shows.
+- **Experts as separate buffers.** In rheon's stores, each expert's record is a buffer of its own. Slots in a few large buffers were
+  dropped: a table of addresses costs nothing that shows. A store that wants them, as for records of unlike sizes, divides `Blocks`;
+  keeping one part ready keeps its whole block.
 
 ### Queues and submission
 

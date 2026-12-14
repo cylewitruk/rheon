@@ -7,18 +7,19 @@
 use std::{assert_matches, fs, sync::Arc};
 
 use rheon::{
-    Backend as _, Engine, Error, Result,
-    builder::Ready,
+    Backend as _, Dense, Engine, Error, Result,
+    builder::{Ready, parts::failed, sections::DenseSettings},
     chat::{
         Choosing, Finish,
         testing::{self as made, Scripted},
     },
     cpu::Backend,
-    family::{Family as _, Folder},
+    family::Tensors,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
-    testing::{self, Config, DENSE, DenseSettings, MadeUp, picks},
+    settings::{Layers, Settings},
+    testing::{self, Config, DENSE, MadeUp, picks},
     timed,
     tokens::Specials,
 };
@@ -30,21 +31,21 @@ const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
 /// Tokens decoded after it, at most.
 const NEW: usize = 12;
 
-/// The preset with each of `changes`.
-fn settings(changes: &[&str]) -> DenseSettings {
-    let mut layers = MadeUp::layers();
+/// The settings of `changes`.
+fn settings(changes: &[&str]) -> Settings {
+    let mut layers = Layers::new();
     for change in changes {
         layers = layers.change(change).unwrap();
     }
-    MadeUp::settings(layers).unwrap().settings
+    layers.settings().unwrap()
 }
 
 /// The picks of the model in `made` through the builder, with `settings`.
-fn built(made: &Made, settings: DenseSettings) -> Vec<u8> {
+fn built(made: &Made, settings: Settings) -> Vec<u8> {
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    let mut ready = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .with_settings(settings)
         .build()
         .unwrap();
@@ -56,9 +57,9 @@ fn built(made: &Made, settings: DenseSettings) -> Vec<u8> {
 /// Why the builder refuses the model in `made`.
 fn refused(made: &Made) -> String {
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let got = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    let got = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .build();
     got.err().expect("refused").to_string()
 }
@@ -68,7 +69,8 @@ fn a_model_through_the_builder_is_the_model_made_by_hand() {
     let made = MadeUp::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let backend = Arc::new(Backend::new());
-    let model = testing::load_dense(Arc::clone(&backend), Config::dense(), &tensors).unwrap();
+    let model =
+        testing::load_dense(Arc::clone(&backend), Config::dense(), &Dense, &tensors).unwrap();
     let (config, state) = (model.config().clone(), model.state().unwrap());
     let queue = backend.new_queue().unwrap();
     let by_hand = EngineSettings {
@@ -81,10 +83,10 @@ fn a_model_through_the_builder_is_the_model_made_by_hand() {
         sched_single::Engine::new(backend, model, config, state, queue, (), by_hand, ()).unwrap();
     let want = picks(&mut engine, &PROMPT, NEW);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
-    // With no settings given, the preset's.
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    // With no settings given, each part's defaults.
+    let mut ready = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .build()
         .unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
@@ -95,11 +97,11 @@ fn a_model_through_the_builder_is_the_model_made_by_hand() {
 
 /// [`NEW`] picks of the model in `made` after [`PROMPT`], with `settings`, chosen by `chooser`; and how many of them the device's
 /// choice gave, and how many of those it left to the host.
-fn chosen(made: &Made, settings: DenseSettings, chooser: &Chooser) -> (Vec<u32>, [u64; 2]) {
+fn chosen(made: &Made, settings: Settings, chooser: &Chooser) -> (Vec<u32>, [u64; 2]) {
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    let mut ready = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .with_settings(settings)
         .build()
         .unwrap();
@@ -140,50 +142,48 @@ fn choosing_on_the_device_changes_no_token() {
     assert_ne!(on_host, greedy);
 }
 
+/// What the build reads of `layers`, and what it leaves unread; or why it fails.
+fn read(layers: Layers) -> Result<(DenseSettings<Backend, MadeUp>, Vec<String>)> {
+    let mut settings = layers.settings().map_err(failed)?;
+    let read = DenseSettings::read(&mut settings)?;
+    Ok((read, settings.unread()))
+}
+
 #[test]
 fn settings_are_read_in_layers_and_what_nobody_reads_is_named() {
     let made = Made::new("settings");
     let host = made.0.join("host.toml");
     fs::write(&host, "[engine]\nchunk = 7\n").unwrap();
-    // The preset, then a host's file, then a change.
-    let preset = MadeUp::settings(MadeUp::layers()).unwrap();
-    assert_eq!(preset.settings.engine.chunk, 512);
-    assert!(preset.unread.is_empty(), "{:?}", preset.unread);
-    let read = MadeUp::settings(MadeUp::layers().file(&host)).unwrap();
-    assert_eq!(read.settings.engine.chunk, 7);
-    assert!(!read.settings.engine.choose_on_device);
-    let changed = MadeUp::layers()
-        .file(&host)
-        .change("engine.chunk=3")
-        .unwrap();
-    assert_eq!(MadeUp::settings(changed).unwrap().settings.engine.chunk, 3);
+    // The defaults, then a host's file, then a change.
+    let (defaults, unread) = read(Layers::new()).unwrap();
+    assert_eq!(defaults.engine.chunk, 512);
+    assert_eq!(unread, [""; 0]);
+    let layers = || Layers::new().file(&host);
+    let (file, _) = read(layers()).unwrap();
+    assert_eq!(file.engine.chunk, 7);
+    assert!(!file.engine.choose_on_device);
+    let (changed, _) = read(layers().change("engine.chunk=3").unwrap()).unwrap();
+    assert_eq!(changed.engine.chunk, 3);
     // A name nobody reads is read as nothing, and listed.
-    let typo = MadeUp::layers()
-        .file(&host)
-        .change("engine.chunkz=3")
-        .unwrap();
-    let typo = MadeUp::settings(typo).unwrap();
-    assert_eq!(typo.unread, ["engine.chunkz"]);
-    assert_eq!(typo.settings.engine.chunk, 7);
+    let (typo, unread) = read(layers().change("engine.chunkz=3").unwrap()).unwrap();
+    assert_eq!(unread, ["engine.chunkz"]);
+    assert_eq!(typo.engine.chunk, 7);
     // A section nobody reads is listed whole.
-    let section = MadeUp::layers().change("store.gib=1").unwrap();
-    assert_eq!(MadeUp::settings(section).unwrap().unread, ["store"]);
+    let (_, unread) = read(layers().change("store.gib=1").unwrap()).unwrap();
+    assert_eq!(unread, ["store"]);
     // A wrong type fails.
-    let wrong = MadeUp::layers().change("engine.chunk=\"many\"").unwrap();
-    assert_matches!(MadeUp::settings(wrong), Err(Error::InvalidConfig(_)));
+    let wrong = read(layers().change("engine.chunk=\"many\"").unwrap()).map(drop);
+    assert_matches!(wrong, Err(Error::InvalidConfig(m)) if m.contains("engine.chunk"));
 }
 
 #[test]
 fn a_folder_of_experts_is_refused_by_a_family_that_reads_none() {
     let made = MadeUp::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let folder = Folder {
-        experts: Some((made.0.as_path(), &tensors)),
-        ..Folder::new(&made.0, &tensors)
-    };
-    let got = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(folder)
+    let folder = Tensors::new(&made.0, &tensors).experts_from(&made.0, &tensors);
+    let got = Engine::for_model::<MadeUp>()
+        .with_tensors(folder.stored_as::<Dense>())
+        .using_backend(Backend::new())
         .build();
     let error = got.err().expect("refused").to_string();
     assert!(
@@ -221,9 +221,9 @@ fn a_folder_the_family_cant_load_is_refused_saying_why() {
 /// The engine's end ids of the model in `made`.
 fn ends(made: &Made) -> Vec<u32> {
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    let mut ready = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .build()
         .unwrap();
     ready.engine().ends().to_vec()
@@ -278,9 +278,9 @@ fn most_likely() -> Choosing {
 fn raw_text_goes_through_the_familys_tokenizer() {
     let made = MadeUp::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    let mut ready = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .with_tokenizer()
         .build()
         .unwrap();
@@ -292,9 +292,9 @@ fn raw_text_goes_through_the_familys_tokenizer() {
     let completion = ready.complete(text, &most_likely(), Some(NEW)).unwrap();
     assert_eq!(completion.prompt, prompt);
     // The ids are those the engine gives for the prompt's ids, with no text files.
-    let mut ids = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    let mut ids = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .build()
         .unwrap();
     let want = greedy(ids.engine(), &prompt, NEW);
@@ -317,9 +317,9 @@ fn a_tokenizer_is_read_from_the_folder_named_and_refused_where_there_is_none() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     // The model's folder without its tokenizer's file.
     fs::remove_file(made.0.join(made::RANKS)).unwrap();
-    let refused = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    let refused = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .with_tokenizer()
         .build()
         .map(drop)
@@ -331,9 +331,9 @@ fn a_tokenizer_is_read_from_the_folder_named_and_refused_where_there_is_none() {
     // Another folder's, then.
     let text = Made::new("text");
     made::write_tokens(&text.0);
-    let ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    let ready = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .with_tokenizer_from(&text.0)
         .build()
         .unwrap();
@@ -345,9 +345,9 @@ fn a_tokenizer_is_read_from_the_folder_named_and_refused_where_there_is_none() {
 fn raw_text_ends_as_its_engine_says() {
     let made = MadeUp::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+    let ready = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .with_tokenizer()
         .build()
         .unwrap();
@@ -388,9 +388,9 @@ fn what_is_built_reports_and_ends_as_any_does() {
     let made = MadeUp::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let build = || {
-        Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<MadeUp, _>(Folder::new(&made.0, &tensors))
+        Engine::for_model::<MadeUp>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
             .build()
             .unwrap()
     };

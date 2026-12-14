@@ -1,95 +1,118 @@
-//! The builder: [`Engine::builder`] collects a backend, a family's folder and its settings, and a rank's role among several; `build`
-//! (or `serve_experts`, for a rank that serves) does the work, in the order it must happen. A family is what implements the
-//! contracts in [`family`] and [`text`], in a crate of its own; [`detect`] tells which of a list of them a folder is; the ranks it
-//! puts together are in [`ranks`](crate::ranks). On Unix.
+//! The builder: [`Engine::for_model`] starts one for a model, whose steps collect its tensors, a backend, settings, text files and a
+//! rank's role among several; `build` (or `serve_experts`, for a rank that serves) does the work, in the order it must happen. A model
+//! is a type that implements the contracts in [`family`] and [`text`], in a crate of its family; [`detect`] tells which of a list of
+//! them a folder is; the ranks it puts together are in [`ranks`](crate::ranks). On Unix.
 //!
-//! With `F` a family's adapter, from its crate:
+//! With `M` a model, from its family's crate:
 //!
 //! ```ignore
-//! let mut ready = rheon::Engine::builder()
-//!     .with_backend(metal::Backend::new()?)
-//!     .with_model::<F, _>(Folder::new(&dir, &tensors))
+//! let mut ready = rheon::Engine::for_model::<M>()
+//!     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
+//!     .using_backend(metal::Backend::new()?)
+//!     .with_settings(Layers::new().toml(TUNING).file(&host).settings()?)
+//!     .build()?;
+//! ```
+//!
+//! `stored_as` names the format that the folder's tensors are in, whose numbers its files say ([`tensors`]).
+//!
+//! Without settings, each part has its defaults ([`sections`]), but for what has none: the room of a routed model's store. A step
+//! that's missing is named, whatever the backend:
+//!
+//! ```compile_fail,E0277
+//! # use rheon::{Dense, Engine, family::Tensors, safetensors::Checkpoint, testing::MadeUp};
+//! # fn no_backend(tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
+//! let ready = Engine::for_model::<MadeUp>().with_tensors(tensors.stored_as::<Dense>()).build();
+//! # }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! # use rheon::{Engine, builder::Prepare, layers::base::{BestTokens, ChooseTokens}, testing::{MadeUp, Ops}};
+//! # fn no_tensors(backend: impl Prepare + Ops + BestTokens + ChooseTokens) {
+//! let ready = Engine::for_model::<MadeUp>().using_backend(backend).build();
+//! # }
+//! ```
+//!
+//! What an engine is made of is chosen by what makes each part: its store of experts and its guesser on any rank ([`store`],
+//! [`guesser`]), and on the rank that routes, its links to the others and who runs which expert ([`link`], [`placement`]). What isn't
+//! chosen is the builder's own; the numbers of each are its section of the settings:
+//!
+//! ```ignore
+//! let ready = rheon::Engine::for_model::<M>()
+//!     .with_tensors(tensors.stored_as::<Affine>())
+//!     .using_backend(backend)
+//!     .with_experts(|experts| {
+//!         experts
+//!             .cached_in(OnDemand::keeping(Faded))
+//!             .without_guesses()
+//!     })
+//!     .routing_over(link, |ranks| ranks.placed_by(HelperShare))
 //!     .with_settings(settings)
 //!     .build()?;
 //! ```
 //!
-//! A step that's missing is named, whatever the backend:
+//! Over a list of links of one type, the ranks that they lead to are numbered in its order, from 1:
+//!
+//! ```ignore
+//!     .routing_over([first, second, third], |ranks| ranks)
+//! ```
+//!
+//! A dense model has no experts to choose for, nor other ranks to route to:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, family::Folder, safetensors::Checkpoint, testing::MadeUp};
-//! # fn no_backend(folder: Folder<'_, Checkpoint<Vec<u8>>>) {
-//! let ready = Engine::builder().with_model::<MadeUp, _>(folder).build();
-//! # }
+//! # use rheon::{Engine, testing::MadeUp};
+//! let builder = Engine::for_model::<MadeUp>().with_experts(|experts| experts.without_guesses());
 //! ```
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, builder::Prepare};
-//! # fn no_model(backend: impl Prepare) {
-//! let ready = Engine::builder().with_backend(backend).build();
+//! # use rheon::{Engine, testing::MadeUp, transport::inproc::Requester};
+//! # fn dense(link: Requester) {
+//! let builder = Engine::for_model::<MadeUp>().routing_over(link, |ranks| ranks);
 //! # }
 //! ```
 //!
-//! A dense family has no other ranks to route to:
-//!
-//! ```compile_fail,E0599
-//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint, testing::MadeUp};
-//! # use rheon::transport::inproc::Requester;
-//! # fn dense(backend: impl Prepare, folder: Folder<'_, Checkpoint<Vec<u8>>>, link: Requester) {
-//! let ready = Engine::builder()
-//!     .with_backend(backend)
-//!     .with_model::<MadeUp, _>(folder)
-//!     .routing(move |_: &_, _: &_| Ok(link));
-//! # }
-//! ```
-//!
-//! A family without a chat format takes raw text only (`with_tokenizer`):
+//! A model without a chat format takes raw text only (`with_tokenizer`):
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint, testing::MadeUp};
-//! # fn chat(backend: impl Prepare, folder: Folder<'_, Checkpoint<Vec<u8>>>) {
-//! let ready = Engine::builder()
-//!     .with_backend(backend)
-//!     .with_model::<MadeUp, _>(folder)
-//!     .with_text();
-//! # }
+//! # use rheon::{Engine, testing::MadeUp};
+//! let builder = Engine::for_model::<MadeUp>().with_text();
 //! ```
 //!
 //! A rank that serves experts reads no text files, in either order:
 //!
 //! ```compile_fail,E0599
-//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint};
-//! # use rheon::{testing::{MadeUpRouted, RoutedOps}, transport::inproc::Server};
-//! # fn serving<B: Prepare + RoutedOps>(backend: B, folder: Folder<'_, Checkpoint<Vec<u8>>>, link: Server) {
-//! let served = Engine::builder()
-//!     .with_backend(backend)
-//!     .with_model::<MadeUpRouted, _>(folder)
-//!     .with_text()
-//!     .serving(move |_: &_, _: &_| Ok(link));
+//! # use rheon::{Engine, testing::MadeUpRouted, transport::inproc::Server};
+//! # fn serving(link: Server) {
+//! let builder = Engine::for_model::<MadeUpRouted>().with_text().serving_over(link);
 //! # }
 //! ```
 //!
 //! ```compile_fail,E0599
-//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint};
-//! # use rheon::{testing::{MadeUpRouted, RoutedOps}, transport::inproc::Server};
-//! # fn serving<B: Prepare + RoutedOps>(backend: B, folder: Folder<'_, Checkpoint<Vec<u8>>>, link: Server) {
-//! let served = Engine::builder()
-//!     .with_backend(backend)
-//!     .with_model::<MadeUpRouted, _>(folder)
-//!     .serving(move |_: &_, _: &_| Ok(link))
-//!     .with_text();
+//! # use rheon::{Engine, testing::MadeUpRouted, transport::inproc::Server};
+//! # fn serving(link: Server) {
+//! let builder = Engine::for_model::<MadeUpRouted>().serving_over(link).with_text();
+//! # }
+//! ```
+//!
+//! It is told who runs which expert, and says nothing of it:
+//!
+//! ```compile_fail,E0061
+//! # use rheon::{Engine, builder::placement::HelperShare, testing::MadeUpRouted, transport::inproc::Server};
+//! # fn serving(link: Server) {
+//! let builder = Engine::for_model::<MadeUpRouted>()
+//!     .serving_over(link, |ranks| ranks.placed_by(HelperShare));
 //! # }
 //! ```
 //!
 //! And a rank that serves experts builds no engine:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint};
+//! # use rheon::{Dense, Engine, builder::Prepare, family::Tensors, safetensors::Checkpoint};
 //! # use rheon::{testing::{MadeUpRouted, RoutedOps}, transport::inproc::Server};
-//! # fn serving<B: Prepare + RoutedOps>(backend: B, folder: Folder<'_, Checkpoint<Vec<u8>>>, link: Server) {
-//! let ready = Engine::builder()
-//!     .with_backend(backend)
-//!     .with_model::<MadeUpRouted, _>(folder)
-//!     .serving(move |_: &_, _: &_| Ok(link))
+//! # fn serving<B: Prepare + RoutedOps>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) {
+//! let ready = Engine::for_model::<MadeUpRouted>()
+//!     .with_tensors(tensors.stored_as::<Dense>())
+//!     .using_backend(backend)
+//!     .serving_over(link)
 //!     .build();
 //! # }
 //! ```
@@ -98,23 +121,30 @@
 pub mod deepseek4;
 pub mod detect;
 pub mod family;
+pub mod guesser;
+pub mod link;
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 pub mod metal;
 pub mod parts;
+pub mod placement;
+pub mod release;
 pub mod sections;
+pub mod store;
+pub mod tensors;
 pub mod text;
 
 use std::{
-    cell::Cell,
     collections::BTreeMap,
+    iter,
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use rheon_chat::{Choosing, Completion, Event, Format, Report, Request};
 use rheon_core::{
-    Architecture, Backend, Described, Drive as _, ExpertCatalog, ExpertKey, ExpertLayout, Experts,
-    ReadBack, Result, SequenceState, TensorSource,
+    Architecture, Backend, Drive as _, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore,
+    Experts, FromFiles, Layered, Listed, Numbers, ReadBack, Result, SequenceState, TensorSource,
     ir::{Scored, StepShape},
 };
 use rheon_experts::Recording;
@@ -123,43 +153,106 @@ use rheon_layers::{
     base::{BestTokens, ChoosingOn, OnDevice, Reads},
     moe::{MoeCombine, RunsExperts},
 };
-use rheon_parallel_expert::{Copied, Exchange, FromCatalog, Marks, Placement};
+use rheon_parallel_expert::{self as parallel, FromCatalog, Has, Marks, Placement, Told};
 use rheon_predict::Accuracy;
 use rheon_sample::TokenEngine;
-use rheon_transport::{Requests, Serves, inproc};
-use serde_json::{Value, json};
+use rheon_settings::{self as settings, Settings};
+use rheon_transport::Requests;
+use serde_json::{Map, Value, json};
 
 use crate::{
     ranks::{Routing, Split, give_up, routing_on, serving},
     timed::Timing,
 };
-use family::{Family, Folder, LoadDense, LoadRouted, Loaded, Tables};
-pub use parts::Store;
-use parts::{Guesser, Saved};
-use sections::{HostSettings, LinkSettings, LoadSettings};
+use family::{
+    ConfigOf, Family as _, Form, LoadDense, LoadRouted, Loaded, Model, Opened, OptionsOf, Tables,
+    Tensors,
+};
+use guesser::{GuessFor, Lookahead, MakeGuesser, NoGuesses};
+use link::MakeLink;
+pub use link::{MakeLinks, MakeRequesting, MakeServing, Requesting, ServingLink, Unlinked};
+use placement::{AssignExperts, Held, HelperShare};
+use sections::{DenseSettings, EngineSettings, RoutedSettings};
+pub use store::Store;
+use store::{BySource, ExpertFiles, Made, MakeStore, OnDemand, Saved};
 use text::{Answer, Chat, FromText, FromTokenizer, HasText, HasTokenizer, Raw};
 
-/// The engine a builder makes: [`Engine::builder`].
+/// The engine a builder makes: [`Engine::for_model`].
 pub struct Engine;
 
 impl Engine {
-    /// A builder with no step taken.
-    pub const fn builder() -> Builder<Unset, Unset, Alone> {
+    /// A builder of an engine for the model `M`, with no step taken.
+    pub fn for_model<M: Model>() -> Builder<M, Unset, Unset, Alone> {
         Builder {
+            model: PhantomData,
+            tensors: Unset,
             backend: Unset,
-            model: Unset,
             role: Alone,
             text: NoText,
+            experts: ExpertChoices {
+                model: PhantomData,
+                store: OnDemand::default(),
+                guesser: Lookahead,
+            },
+            settings: Settings::default(),
         }
     }
 }
 
-/// A builder, with its backend `Bk`, its model `M`, its rank's role `R` and its text files `X`, each collected but not yet used.
-pub struct Builder<Bk, M, R, X = NoText> {
+/// A builder for the model `M`, with its tensors `T`, its backend `Bk`, its rank's role `R`, its text files `X` and what is chosen about
+/// its experts, `E`, each collected but not yet used. A dense model has no use for the last.
+pub struct Builder<M, T, Bk, R, X = NoText, E = ExpertChoices<M>> {
+    model: PhantomData<fn() -> M>,
+    tensors: T,
     backend: Bk,
-    model: M,
     role: R,
     text: X,
+    experts: E,
+    settings: Settings,
+}
+
+/// What is chosen about model `M`'s experts, on any rank ([`Builder::with_experts`]): `S` makes their store, and `G` the guesser.
+pub struct ExpertChoices<M, S = OnDemand, G = Lookahead> {
+    model: PhantomData<fn() -> M>,
+    store: S,
+    guesser: G,
+}
+
+impl<M, S, G> ExpertChoices<M, S, G> {
+    /// Holds the rank's experts in the store that `store` makes ([`MakeStore`]).
+    pub fn cached_in<N>(self, store: N) -> ExpertChoices<M, N, G> {
+        ExpertChoices {
+            model: self.model,
+            store,
+            guesser: self.guesser,
+        }
+    }
+
+    /// Guesses which experts later layers will ask for with what `guesser` makes ([`MakeGuesser`]).
+    pub fn guessed_by<N>(self, guesser: N) -> ExpertChoices<M, S, N> {
+        ExpertChoices {
+            model: self.model,
+            store: self.store,
+            guesser,
+        }
+    }
+
+    /// Guesses no experts.
+    pub fn without_guesses(self) -> ExpertChoices<M, S, NoGuesses> {
+        self.guessed_by(NoGuesses)
+    }
+}
+
+/// What only the rank that routes chooses ([`Builder::routing_over`]): `P` assigns experts to ranks.
+pub struct RankChoices<P = HelperShare> {
+    placed: P,
+}
+
+impl<P> RankChoices<P> {
+    /// Each expert runs on the rank that `strategy` says ([`AssignExperts`]).
+    pub fn placed_by<N>(self, strategy: N) -> RankChoices<N> {
+        RankChoices { placed: strategy }
+    }
 }
 
 /// A step not taken yet.
@@ -167,12 +260,6 @@ pub struct Unset;
 
 /// A backend given.
 pub struct Backed<B>(B);
-
-/// A family's folder given, and its settings if they are.
-pub struct Modeled<'a, F: Family, T> {
-    folder: Folder<'a, T>,
-    settings: Option<F::Settings>,
-}
 
 /// One rank alone.
 pub struct Alone;
@@ -182,20 +269,23 @@ pub trait TakesText {}
 
 impl TakesText for Alone {}
 
-impl<C> TakesText for RoutingOver<C> {}
+impl<L, P> TakesText for RoutingOver<L, P> {}
 
-/// The rank that routes, over the link that its connector makes.
-pub struct RoutingOver<C>(C);
+/// The rank that routes, over the links that each `L` makes, each expert run where `P` says.
+pub struct RoutingOver<L, P> {
+    links: Vec<L>,
+    placed: P,
+}
 
-/// A rank that serves experts to the rank that routes, over the link that its connector makes.
-pub struct ServingOver<C>(C);
+/// A rank that serves experts to the rank that routes, over the link that `L` makes.
+pub struct ServingOver<L>(L);
 
 /// No text files: the engine takes ids.
 pub struct NoText;
 
-/// What a builder reads of family `F`'s text files once its folder is prepared, and holds the engine's end ids to once the model is
+/// What a builder reads of model `M`'s text files once its folder is prepared, and holds the engine's end ids to once the model is
 /// loaded.
-pub trait TextFiles<F: Family> {
+pub trait TextFiles<M: Model> {
     /// What it reads.
     type Text;
 
@@ -206,7 +296,7 @@ pub trait TextFiles<F: Family> {
     fn agrees(text: &Self::Text, ends: &[u32]) -> Result<()>;
 }
 
-impl<F: Family> TextFiles<F> for NoText {
+impl<M: Model> TextFiles<M> for NoText {
     type Text = ();
 
     fn read(self, _: &Path) -> Result<()> {
@@ -220,17 +310,17 @@ impl<F: Family> TextFiles<F> for NoText {
 
 /// The steps a builder may lack.
 pub mod step {
-    /// A backend: `with_backend`.
+    /// A model's tensors: `with_tensors`.
+    pub struct Tensors;
+    /// A backend: `using_backend`.
     pub struct Backend;
-    /// A model: `with_model::<F, _>(folder)`.
-    pub struct Model;
 }
 
 /// What a builder's state holds once the step `S` is taken.
 #[diagnostic::on_unimplemented(
     message = "this builder has no {S} step yet",
     label = "taken before every step it needs",
-    note = "call `with_backend(…)` and `with_model::<F, _>(folder)` before `build`"
+    note = "call `with_tensors(…)` and `using_backend(…)` before `build`"
 )]
 pub trait Given<S> {
     /// What the step gave.
@@ -248,7 +338,7 @@ impl<B> Given<step::Backend> for Backed<B> {
     }
 }
 
-impl<F: Family, T> Given<step::Model> for Modeled<'_, F, T> {
+impl<T, F> Given<step::Tensors> for Tensors<'_, T, F> {
     type Value = Self;
 
     fn given(self) -> Self {
@@ -256,89 +346,134 @@ impl<F: Family, T> Given<step::Model> for Modeled<'_, F, T> {
     }
 }
 
-impl<M, R, X> Builder<Unset, M, R, X> {
-    /// Runs everything on `backend`, which the host's settings prepare once they are read.
-    pub fn with_backend<B: Prepare>(self, backend: B) -> Builder<Backed<B>, M, R, X> {
-        Builder {
-            backend: Backed(backend),
-            model: self.model,
-            role: self.role,
-            text: self.text,
-        }
-    }
-}
-
-impl<Bk, R, X> Builder<Bk, Unset, R, X> {
-    /// The model of family `F` in `folder`.
-    pub fn with_model<F: Family, T: TensorSource>(
+impl<M, Bk, R, X, E> Builder<M, Unset, Bk, R, X, E> {
+    /// Reads the model from `tensors`, which say the format they are stored in ([`Tensors::stored_as`]).
+    pub fn with_tensors<T: Listed, F: Form>(
         self,
-        folder: Folder<'_, T>,
-    ) -> Builder<Bk, Modeled<'_, F, T>, R, X> {
+        tensors: Tensors<'_, T, F>,
+    ) -> Builder<M, Tensors<'_, T, F>, Bk, R, X, E> {
         Builder {
+            model: self.model,
+            tensors,
             backend: self.backend,
-            model: Modeled {
-                folder,
-                settings: None,
-            },
             role: self.role,
             text: self.text,
+            experts: self.experts,
+            settings: self.settings,
         }
     }
 }
 
-impl<Bk, F: Family, T, R, X> Builder<Bk, Modeled<'_, F, T>, R, X> {
-    /// The family's settings: its preset's if not given.
+impl<M, T, R, X, E> Builder<M, T, Unset, R, X, E> {
+    /// Runs everything on `backend`, which its settings prepare once they are read.
+    pub fn using_backend<B: Prepare>(self, backend: B) -> Builder<M, T, Backed<B>, R, X, E> {
+        Builder {
+            model: self.model,
+            tensors: self.tensors,
+            backend: Backed(backend),
+            role: self.role,
+            text: self.text,
+            experts: self.experts,
+            settings: self.settings,
+        }
+    }
+}
+
+/// A kind of model that routes to experts: one with a store of them, and other ranks to run them on.
+#[diagnostic::on_unimplemented(
+    message = "a dense model has no experts to choose for, nor other ranks to run them on",
+    label = "the model's kind is `{Self}`",
+    note = "a dense model is built without `with_experts`, `routing_over` and `serving_over`"
+)]
+pub trait HasExperts {}
+
+impl HasExperts for Routed {}
+
+impl<M: Model, T, Bk, R, X> Builder<M, T, Bk, R, X> {
+    /// Chooses what holds the model's experts on this rank and what guesses them: `choose` is given the builder's own choices.
+    pub fn with_experts<S, G>(
+        self,
+        choose: impl FnOnce(ExpertChoices<M>) -> ExpertChoices<M, S, G>,
+    ) -> Builder<M, T, Bk, R, X, ExpertChoices<M, S, G>>
+    where
+        M::Kind: HasExperts,
+    {
+        Builder {
+            model: self.model,
+            tensors: self.tensors,
+            backend: self.backend,
+            role: self.role,
+            text: self.text,
+            experts: choose(self.experts),
+            settings: self.settings,
+        }
+    }
+}
+
+impl<M: Model, T, Bk, X, E> Builder<M, T, Bk, Alone, X, E> {
+    /// This rank routes, over a link to each rank that serves experts: `links` is what makes one once the backend is prepared
+    /// ([`MakeRequesting`]), or an array or a [`Vec`] of such, whose ranks are numbered in its order from 1. `choose` says what only this
+    /// rank does, given the builder's own choices.
+    pub fn routing_over<L: MakeLinks, P>(
+        self,
+        links: L,
+        choose: impl FnOnce(RankChoices) -> RankChoices<P>,
+    ) -> Builder<M, T, Bk, RoutingOver<L::Each, P>, X, E>
+    where
+        M::Kind: HasExperts,
+    {
+        let RankChoices { placed } = choose(RankChoices {
+            placed: HelperShare,
+        });
+        Builder {
+            model: self.model,
+            tensors: self.tensors,
+            backend: self.backend,
+            role: RoutingOver {
+                links: links.each(),
+                placed,
+            },
+            text: self.text,
+            experts: self.experts,
+            settings: self.settings,
+        }
+    }
+}
+
+impl<M: Model, T, Bk, E> Builder<M, T, Bk, Alone, NoText, E> {
+    /// This rank serves experts to the rank that routes, over the link that `link` makes once the backend is prepared
+    /// ([`MakeServing`]).
+    pub fn serving_over<L>(self, link: L) -> Builder<M, T, Bk, ServingOver<L>, NoText, E>
+    where
+        M::Kind: HasExperts,
+    {
+        Builder {
+            model: self.model,
+            tensors: self.tensors,
+            backend: self.backend,
+            role: ServingOver(link),
+            text: self.text,
+            experts: self.experts,
+            settings: self.settings,
+        }
+    }
+}
+
+impl<M, T, Bk, R, X, E> Builder<M, T, Bk, R, X, E> {
+    /// Each part reads its own of `settings`, and has its defaults for what they don't give.
     #[must_use]
-    pub fn with_settings(mut self, settings: F::Settings) -> Self {
-        self.model.settings = Some(settings);
+    pub fn with_settings(mut self, settings: Settings) -> Self {
+        self.settings = settings;
         self
     }
-}
 
-impl<'a, B: Prepare, F: LoadRouted<B>, T, X> Builder<Backed<B>, Modeled<'a, F, T>, Alone, X> {
-    /// This rank routes, over the link to a rank that serves experts that `connect` makes, once the backend is prepared, of the link's
-    /// settings.
-    pub fn routing<L, C>(
-        self,
-        connect: C,
-    ) -> Builder<Backed<B>, Modeled<'a, F, T>, RoutingOver<C>, X>
-    where
-        L: Requesting<B>,
-        C: FnOnce(&Arc<B>, &LinkSettings) -> Result<L>,
-    {
-        Builder {
-            backend: self.backend,
-            model: self.model,
-            role: RoutingOver(connect),
-            text: self.text,
-        }
-    }
-}
-
-impl<'a, B: Prepare, F: LoadRouted<B>, T> Builder<Backed<B>, Modeled<'a, F, T>, Alone> {
-    /// This rank serves experts to the rank that routes, over the link that `connect` makes, once the backend is prepared, of the
-    /// link's settings.
-    pub fn serving<V, C>(self, connect: C) -> Builder<Backed<B>, Modeled<'a, F, T>, ServingOver<C>>
-    where
-        V: ServingLink<B>,
-        C: FnOnce(&Arc<B>, &LinkSettings) -> Result<V>,
-    {
-        Builder {
-            backend: self.backend,
-            model: self.model,
-            role: ServingOver(connect),
-            text: self.text,
-        }
-    }
-}
-
-impl<Bk, M, R, X> Builder<Bk, M, R, X> {
-    /// Builds the engine: reads the settings; reads and checks the config, and prepares the folder; reads the text files; prepares the
-    /// backend; for a family with routed experts, makes the catalog, then the store, places the experts, lets them stay and preloads
-    /// them; loads the model, and checks that the engine's end ids are the chat format's; makes the engine. A dense family reads its
-    /// config as it loads its model, so its text files are read first. The rank that routes prepares the backend and links to the
-    /// other rank first, then reads its folder, agrees with the other and takes its experts' descriptions, and once its engine is
-    /// made tells the other the placement; any failure once it is linked lets the other rank go.
+    /// Builds the engine: each part reads its settings; reads and checks the config, and prepares the folder; reads the text files;
+    /// prepares the backend; for a model with routed experts, makes the catalog and opens what they are read from, places them, makes
+    /// the store for those this rank runs, loading first and keeping what its settings say, and makes the guesser; loads the model, and
+    /// checks that the engine's end ids are the chat format's; makes the engine. A dense model's config is read once the backend is
+    /// prepared, so its text files are read first. The rank that routes prepares the backend and links to the others first, then
+    /// reads its folder, agrees with each, hears which experts each has and takes the descriptions of those it lacks, and once its
+    /// engine is made tells each its number and the placement; any failure once it is linked lets every other rank go.
     pub fn build<Ready>(self) -> Result<Ready>
     where
         Self: Builds<Ready>,
@@ -353,136 +488,57 @@ pub trait Builds<Ready> {
     fn build(self) -> Result<Ready>;
 }
 
-impl<Bk, M, R, X> Builds<R::Ready> for Builder<Bk, M, R, X>
+impl<M, T, Bk, R, X, E> Builds<R::Ready> for Builder<M, T, Bk, R, X, E>
 where
+    T: Given<step::Tensors>,
     Bk: Given<step::Backend>,
-    M: Given<step::Model>,
-    R: Build<Bk::Value, M::Value, X>,
+    R: Build<Bk::Value, M, T::Value, X, E>,
 {
     fn build(self) -> Result<R::Ready> {
-        (self.role).build(self.backend.given(), self.model.given(), self.text)
+        let (backend, tensors) = (self.backend.given(), self.tensors.given());
+        (self.role).build(backend, tensors, self.settings, self.text, self.experts)
     }
 }
 
-impl<B: Prepare, F: LoadRouted<B>, T: TensorSource, C>
-    Builder<Backed<B>, Modeled<'_, F, T>, ServingOver<C>, NoText>
+impl<M, T, F, B, L, S, G>
+    Builder<M, Tensors<'_, T, F>, Backed<B>, ServingOver<L>, NoText, ExpertChoices<M, S, G>>
+where
+    M: LoadRouted<B, F::Quant>,
+    T: Listed,
+    F: Form,
+    B: Prepare,
 {
-    /// Serves this rank's experts to the rank that routes until it stops: everything this rank runs first, then the link; it runs the
-    /// experts the placement gives it, and closes the link at the end.
-    pub fn serve_experts<V>(self) -> Result<Served>
+    /// Serves this rank's experts to the rank that routes until it stops: everything this rank knows of its own first, then the link;
+    /// once it is told its number and the placement, it makes its store for the experts that gives it, and runs them; it closes the link at the end.
+    pub fn serve_experts(self) -> Result<Served>
     where
-        V: ServingLink<B>,
-        C: FnOnce(&Arc<B>, &LinkSettings) -> Result<V>,
-        B: RoutedBackend<F::Experts>,
-        <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
+        L: MakeServing<B>,
+        S: MakeStore<B, M::Experts>,
+        G: MakeGuesser<B, S::Store>,
+        B: RoutedBackend<M::Experts>,
+        <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     {
-        let ServingOver(connect) = self.role;
-        serve::<B, F, T, V>(self.backend.0, &self.model, connect)
+        let ServingOver(link) = self.role;
+        let backend = self.backend.0;
+        serve::<B, M, T, F, L, S, G>(backend, &self.tensors, self.settings, link, self.experts)
     }
 }
 
-/// A backend the builder prepares, once the host's settings are read: what it keeps while it runs, such as a hold that keeps it awake.
+/// A backend the builder prepares, once its settings are read: what it keeps while it runs, such as a hold that keeps it awake.
 pub trait Prepare: Backend + Sized {
     /// What it keeps.
     type Hold;
+    /// Its settings.
+    type Settings;
 
-    /// Prepares it as `host` says, keeping `keep_freed` bytes of freed memory for reuse.
-    fn prepare(self, host: &HostSettings, keep_freed: usize) -> Result<(Arc<Self>, Self::Hold)>;
+    /// Reads them, for a model with routed experts if `experts`.
+    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<Self::Settings>;
+
+    /// Prepares it as `settings` say.
+    fn prepare(self, settings: &Self::Settings) -> Result<(Arc<Self>, Self::Hold)>;
 }
 
-/// A link of the rank that routes, as the builder uses it.
-pub trait Requesting<B: Backend>: Requests + Send + Sync + Sized + 'static {
-    /// How the replies come back.
-    type Exchange: Exchange<B, Arc<Self>>;
-    /// What it counts of its exchanges.
-    type Counts: Send + Sync + 'static;
-
-    /// Its counts, if it keeps any.
-    fn counts(&self) -> Option<Arc<Self::Counts>>;
-
-    /// `counts`, for a report.
-    fn report(counts: &Self::Counts) -> Value {
-        let _ = counts;
-        Value::Null
-    }
-
-    /// Closes it, once nothing else holds it.
-    fn close(self) -> Result<()>;
-}
-
-/// A link of a rank that serves experts, as the builder uses it.
-pub trait ServingLink<B: Backend>: Serves + Sized {
-    /// How requests are read.
-    type Reads: rheon_parallel_expert::Reads<B, Self>;
-
-    /// Requests read where they landed, so far.
-    fn in_place(&self) -> u64;
-
-    /// Closes it.
-    fn close(self) -> Result<()>;
-}
-
-/// No link, at either end: one rank alone.
-pub enum Unlinked {}
-
-impl Requests for Unlinked {
-    type Ticket = ();
-
-    fn submit(&self, _: u64, _: &[u8], _: usize, _: Option<std::time::Instant>) -> Result<()> {
-        match *self {}
-    }
-
-    fn wait(&self, (): (), _: &mut [u8], _: Option<std::time::Instant>) -> Result<usize> {
-        match *self {}
-    }
-
-    fn stop(&self) -> Result<()> {
-        match *self {}
-    }
-}
-
-impl<B: Backend> Requesting<B> for Unlinked {
-    type Exchange = Copied;
-    type Counts = ();
-
-    fn counts(&self) -> Option<Arc<()>> {
-        match *self {}
-    }
-
-    fn close(self) -> Result<()> {
-        match self {}
-    }
-}
-
-impl Serves for Unlinked {
-    type Request = inproc::Incoming;
-
-    fn next(&self, _: Option<std::time::Instant>) -> Result<Option<inproc::Incoming>> {
-        match *self {}
-    }
-
-    fn reply(&self, _: inproc::Incoming, _: &[u8]) -> Result<()> {
-        match *self {}
-    }
-
-    fn fail(&self, _: inproc::Incoming, _: &str) -> Result<()> {
-        match *self {}
-    }
-}
-
-impl<B: Backend> ServingLink<B> for Unlinked {
-    type Reads = Copied;
-
-    fn in_place(&self) -> u64 {
-        match *self {}
-    }
-
-    fn close(self) -> Result<()> {
-        match self {}
-    }
-}
-
-/// What a backend must do to run a family with routed experts `X` on the builder's store.
+/// What a backend must do to run a model with routed experts `X`.
 pub trait RoutedBackend<X: Experts>:
     Prepare + BestTokens + ReadBack + MoeCombine + Reads<ExpertLayout<X>>
 {
@@ -495,91 +551,121 @@ where
 {
 }
 
-/// A role a builder builds an engine for, on backend `B` with the model `M`.
+/// A role a builder builds an engine for, on backend `B` for the model `M` of the tensors `T`.
 #[diagnostic::on_unimplemented(
-    message = "a builder whose rank is `{Self}` doesn't build an engine of this family on this backend",
-    note = "a rank that serves experts ends with `serve_experts()`; `routing` needs a family with routed experts; the family must load on the backend"
+    message = "a builder whose rank is `{Self}` doesn't build an engine of this model on this backend",
+    note = "a rank that serves experts ends with `serve_experts()`; `routing_over` needs a model with routed experts; the model must load on the backend"
 )]
-pub trait Build<B, M, X> {
+pub trait Build<B, M, T, X, E> {
     /// What it builds.
     type Ready;
 
-    /// Builds it, reading the text files as `text` says.
-    fn build(self, backend: B, model: M, text: X) -> Result<Self::Ready>;
+    /// Builds it, each part reading its `settings`, the text files as `text` says, and the parts of `experts` as chosen.
+    fn build(
+        self,
+        backend: B,
+        tensors: T,
+        settings: Settings,
+        text: X,
+        experts: E,
+    ) -> Result<Self::Ready>;
 }
 
-/// Whether a family is dense or routes to experts: how it builds alone, reading its text files as `X` says.
-pub trait Kind<'a, B, F: Family, T, X> {
+/// Whether a model is dense or routes to experts: how it builds alone, of tensors `T` stored as `F` says, reading its text files as `X`
+/// says, with what `E` chooses about its experts.
+pub trait Kind<'a, B, M: Model, T, F, X, E> {
     /// What it builds alone.
     type Ready;
 
     /// Builds it.
-    fn alone(backend: B, model: Modeled<'a, F, T>, text: X) -> Result<Self::Ready>;
+    fn alone(
+        backend: B,
+        tensors: Tensors<'a, T, F>,
+        settings: Settings,
+        text: X,
+        experts: E,
+    ) -> Result<Self::Ready>;
 }
 
-/// A dense family.
+/// A dense model.
 pub struct Dense;
 
-/// A family with routed experts.
+/// A model with routed experts.
 pub struct Routed;
 
-impl<'a, B, F, T, X> Build<B, Modeled<'a, F, T>, X> for Alone
+impl<'a, B, M, T, F, X, E> Build<B, M, Tensors<'a, T, F>, X, E> for Alone
 where
-    F: Family,
-    F::Kind: Kind<'a, B, F, T, X>,
+    M: Model,
+    M::Kind: Kind<'a, B, M, T, F, X, E>,
 {
-    type Ready = <F::Kind as Kind<'a, B, F, T, X>>::Ready;
+    type Ready = <M::Kind as Kind<'a, B, M, T, F, X, E>>::Ready;
 
-    fn build(self, backend: B, model: Modeled<'a, F, T>, text: X) -> Result<Self::Ready> {
-        F::Kind::alone(backend, model, text)
+    fn build(
+        self,
+        backend: B,
+        tensors: Tensors<'a, T, F>,
+        settings: Settings,
+        text: X,
+        experts: E,
+    ) -> Result<Self::Ready> {
+        M::Kind::alone(backend, tensors, settings, text, experts)
     }
 }
 
 /// Where the engine chooses: on the device if its settings say so.
 pub type Slot = Option<OnDevice>;
 
-/// A dense family's model.
-type DenseModel<B, F> = <F as LoadDense<B>>::Model;
+/// A dense model, on its backend.
+type DenseModel<B, M, Q> = <M as LoadDense<B, Q>>::Model;
 
-/// The engine of a dense family alone.
-pub type DenseEngine<B, F> =
-    rheon_sched_single::Engine<B, DenseModel<B, F>, (), <B as Backend>::Queue, (), Slot>;
+/// The engine of a dense model alone, its matrices stored in format `Q`.
+pub type DenseEngine<B, M, Q> =
+    rheon_sched_single::Engine<B, DenseModel<B, M, Q>, (), <B as Backend>::Queue, (), Slot>;
 
-/// A dense family's engine, ready, with what it read of its text files.
-pub struct ReadyDense<B: Prepare, F: LoadDense<B>, X = ()> {
-    engine: DenseEngine<B, F>,
+/// A dense model's engine, ready, with what it read of its text files.
+pub struct ReadyDense<B: Prepare, M: LoadDense<B, Q>, Q: FromFiles, X = ()> {
+    engine: DenseEngine<B, M, Q>,
     tables: Tables,
     text: X,
     _hold: B::Hold,
 }
 
-impl<'a, B, F, T, X> Kind<'a, B, F, T, X> for Dense
+impl<'a, B, M, T, F, X, E> Kind<'a, B, M, T, F, X, E> for Dense
 where
     B: Prepare + BestTokens + ReadBack,
-    F: LoadDense<B>,
-    T: TensorSource,
-    X: TextFiles<F>,
-    <DenseModel<B, F> as Architecture<B>>::State: SequenceState,
-    <<DenseModel<B, F> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
+    M: LoadDense<B, F::Quant>,
+    T: Listed,
+    F: Form,
+    X: TextFiles<M>,
+    <DenseModel<B, M, F::Quant> as Architecture<B>>::State: SequenceState,
+    <<DenseModel<B, M, F::Quant> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
     Slot: ChoosingOn<B>,
 {
-    type Ready = ReadyDense<B, F, X::Text>;
+    type Ready = ReadyDense<B, M, F::Quant, X::Text>;
 
-    fn alone(backend: B, model: Modeled<'a, F, T>, text: X) -> Result<Self::Ready> {
-        let settings = settings_of(&model)?;
-        model.folder.read_by::<F>()?;
-        let text = text.read(model.folder.dir)?;
-        let (backend, hold) = backend.prepare(F::host(&settings), 0)?;
+    fn alone(
+        backend: B,
+        tensors: Tensors<'a, T, F>,
+        mut settings: Settings,
+        text: X,
+        _: E,
+    ) -> Result<Self::Ready> {
+        let settings = DenseSettings::<B, M>::read(&mut settings)?;
+        tensors.read_by::<M>()?;
+        let text = text.read(tensors.dir)?;
+        let (backend, hold) = backend.prepare(&settings.backend)?;
+        let (config, whole) = tensors.config::<M>()?;
+        let opened = Opened::of::<M>(&tensors, (&config, &whole), &settings.options, false)?;
         let Loaded {
             model: loaded,
             config,
             state,
             tables,
-        } = F::load(Arc::clone(&backend), &model.folder, &settings)?;
-        let engine_settings = parts::engine_settings(F::engine(&settings), model.folder.dir)?;
+        } = M::load(Arc::clone(&backend), &opened, config, &settings.options)?;
+        let engine_settings = parts::engine_settings(&settings.engine, tensors.dir)?;
         X::agrees(&text, engine_settings.ends_for(loaded.ends()))?;
         let queue = backend.new_queue()?;
-        let slot = F::engine(&settings).choose_on_device.then_some(OnDevice);
+        let slot = settings.engine.choose_on_device.then_some(OnDevice);
         let engine = rheon_sched_single::Engine::new(
             backend,
             loaded,
@@ -600,9 +686,9 @@ where
     }
 }
 
-impl<B: Prepare, F: LoadDense<B>, X> ReadyDense<B, F, X> {
+impl<B: Prepare, M: LoadDense<B, Q>, Q: FromFiles, X> ReadyDense<B, M, Q, X> {
     /// The engine.
-    pub const fn engine(&mut self) -> &mut DenseEngine<B, F> {
+    pub const fn engine(&mut self) -> &mut DenseEngine<B, M, Q> {
         &mut self.engine
     }
 
@@ -623,75 +709,83 @@ impl<B: Prepare, F: LoadDense<B>, X> ReadyDense<B, F, X> {
     }
 }
 
-/// The settings given, else the preset's.
-fn settings_of<F: Family, T>(model: &Modeled<'_, F, T>) -> Result<F::Settings> {
-    let given = model.settings.clone();
-    given.map_or_else(|| Ok(F::settings(F::layers())?.settings), Ok)
-}
+/// The store that `S` makes of model `M`'s experts, its matrices stored in format `Q`, on backend `B`.
+type StoreOf<B, M, Q, S> = <S as MakeStore<B, <M as LoadRouted<B, Q>>::Experts>>::Store;
 
-/// A routed family's model over the builder's store.
-pub type RoutedModel<B, F> = <F as LoadRouted<B>>::Model;
+/// The guesser that `G` makes over that store, if there is something to guess: shared by the engine and whoever reports of it.
+type GuesserOf<B, M, Q, S, G> = Option<Arc<<G as MakeGuesser<B, StoreOf<B, M, Q, S>>>::Guesses>>;
 
-/// The engine of the rank that routes, over link `L`.
-pub type RoutedEngine<B, F, L> = Split<
+/// A model with routed experts, its matrices stored in format `Q`, on its backend, over the store that `S` makes.
+pub type RoutedModel<B, M, Q, S = OnDemand> = <M as LoadRouted<B, Q>>::Model<StoreOf<B, M, Q, S>>;
+
+/// The engine of the rank that routes, over link `L`, its store made by `S` and its guesser by `G`.
+pub type RoutedEngine<B, M, Q, L, S = OnDemand, G = Lookahead> = Split<
     B,
-    RoutedModel<B, F>,
+    RoutedModel<B, M, Q, S>,
     L,
-    Store<B, <F as LoadRouted<B>>::Experts>,
-    Guesser<B, <F as LoadRouted<B>>::Experts>,
+    StoreOf<B, M, Q, S>,
+    GuesserOf<B, M, Q, S, G>,
     <L as Requesting<B>>::Exchange,
     Slot,
 >;
 
 /// The routing rank over link `L`, as the builder makes it.
-type RoutingRank<B, F, L> = Routing<
+type RoutingRank<B, M, Q, L, S, G> = Routing<
     B,
-    RoutedModel<B, F>,
+    RoutedModel<B, M, Q, S>,
     L,
-    Store<B, <F as LoadRouted<B>>::Experts>,
-    Guesser<B, <F as LoadRouted<B>>::Experts>,
+    StoreOf<B, M, Q, S>,
+    GuesserOf<B, M, Q, S, G>,
     <L as Requesting<B>>::Exchange,
     Slot,
 >;
 
-/// What a rank keeps while it runs: the backend, what the backend keeps, the catalog and the store, and its recording.
-struct Host<B: Prepare, X: Experts> {
+/// What a rank keeps while it runs: the backend, what the backend keeps, the catalog, and its store `S`.
+struct Host<B: Prepare, X: Experts, S> {
     backend: Arc<B>,
     _hold: B::Hold,
     catalog: Arc<ExpertCatalog<X>>,
-    store: Arc<Store<B, X>>,
-    /// Last, so that if it isn't saved before, it saves what the rest let go of.
-    saved: Option<Saved>,
+    /// Last, so that if its recording isn't saved before, it saves what the rest let go of.
+    made: Made<S>,
 }
 
-impl<B: Prepare, X: Experts> Host<B, X> {
-    /// Saves the store's recording, if it records.
-    fn save(&self) -> Result<()> {
-        self.saved.as_ref().map_or(Ok(()), Saved::save)
-    }
+/// What each link `L` that counts its exchanges counts, by the rank it leads to.
+type Counts<B, L> = BTreeMap<u16, Arc<<L as Requesting<B>>::Counts>>;
 
-    /// The store's room: its slots, and bytes of each.
-    fn room(&self) -> [usize; 2] {
-        [self.store.slots(), self.store.slot_bytes()]
-    }
-}
-
-/// The rank that routes, over link `L` (none, alone), ready, with what it read of its text files.
-pub struct ReadyRouted<B: Prepare, F: LoadRouted<B>, L: Requesting<B>, X = ()> {
-    routing: RoutingRank<B, F, L>,
-    guesses: Guesser<B, F::Experts>,
-    counts: Option<Arc<L::Counts>>,
+/// The rank that routes, over links `L` (none, alone), ready, its store made by `S` and its guesser by `G`, with what it read of its text
+/// files.
+pub struct ReadyRouted<B, M, Q, L, X = (), S = OnDemand, G = Lookahead>
+where
+    B: Prepare,
+    M: LoadRouted<B, Q>,
+    Q: FromFiles,
+    L: Requesting<B>,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+{
+    routing: RoutingRank<B, M, Q, L, S, G>,
+    guesses: GuesserOf<B, M, Q, S, G>,
+    counts: Counts<B, L>,
     tables: Tables,
     text: X,
-    host: Host<B, F::Experts>,
+    host: Host<B, M::Experts, S::Store>,
 }
 
 /// A rank alone, ready.
-pub type ReadyAlone<B, F, X = ()> = ReadyRouted<B, F, Unlinked, X>;
+pub type ReadyAlone<B, M, Q, X = (), S = OnDemand, G = Lookahead> =
+    ReadyRouted<B, M, Q, Unlinked, X, S, G>;
 
-impl<B: Prepare, F: LoadRouted<B>, L: Requesting<B>, X> ReadyRouted<B, F, L, X> {
+impl<B, M, Q, L, X, S, G> ReadyRouted<B, M, Q, L, X, S, G>
+where
+    B: Prepare,
+    M: LoadRouted<B, Q>,
+    Q: FromFiles,
+    L: Requesting<B>,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+{
     /// The engine.
-    pub const fn engine(&mut self) -> &mut RoutedEngine<B, F, L> {
+    pub const fn engine(&mut self) -> &mut RoutedEngine<B, M, Q, L, S, G> {
         self.routing.engine()
     }
 
@@ -712,35 +806,36 @@ impl<B: Prepare, F: LoadRouted<B>, L: Requesting<B>, X> ReadyRouted<B, F, L, X> 
 
     /// How many experts it guessed, and how many of them weren't loaded yet; none if it doesn't guess.
     pub fn guessed(&self) -> Option<[u64; 2]> {
-        parts::guessed(&self.guesses)
+        self.guesses.as_deref().map(G::counts)
     }
 
     /// What its guesser measured, if `guesses.measure` is set.
     pub fn accuracy(&self) -> Accuracy {
-        (self.guesses.as_ref()).map_or_else(Accuracy::new, |guesses| guesses.accuracy())
+        (self.guesses.as_deref()).map_or_else(Accuracy::new, G::accuracy)
     }
 
     /// This rank's store's room: its slots, and bytes of each.
     pub fn room(&self) -> [usize; 2] {
-        self.host.room()
+        S::room(&self.host.made.store)
     }
 
     /// Bytes this rank's store read from each source, in the order of `store.sources`.
     pub fn read(&self) -> Vec<u64> {
-        self.host.store.reader().bytes()
+        S::read(&self.host.made.store).bytes
     }
 
     /// The store's reads from each source, by how, in the order of `store.sources`.
     pub fn reads(&self) -> Vec<SourceReads> {
-        self.host.store.reader().reads_by_source()
+        S::read(&self.host.made.store).reads
     }
 
     /// The store's recording, if it records: for marking where decoding starts.
     pub fn recording(&self) -> Option<Arc<Recording>> {
-        self.host.store.recording().cloned()
+        let saved = self.host.made.saved.as_ref();
+        saved.map(Saved::recording).cloned()
     }
 
-    /// Ends it after a run that came to `outcome`: tells the other rank that no more requests come, closes the link once the engine has
+    /// Ends it after a run that came to `outcome`: tells every other rank that no more requests come, closes each link once the engine has
     /// let go of it, lets go of the guesser, and saves the store's recording, if it records. The run's failure first, then the stop's
     /// and the close's, then the recording's. A run whose error is of another kind, such as a chat run's, finishes with `Ok(())` and
     /// returns its own error first.
@@ -753,24 +848,28 @@ impl<B: Prepare, F: LoadRouted<B>, L: Requesting<B>, X> ReadyRouted<B, F, L, X> 
         } = self;
         let finished = routing.finish(outcome, L::close);
         drop(guesses);
-        let saved = host.save();
+        let saved = host.made.save();
         let outcome = finished?;
         saved.map(|()| outcome)
     }
 }
 
-impl<B, F, L, X> ReadyRouted<B, F, L, X>
+impl<B, M, Q, L, X, S, G> ReadyRouted<B, M, Q, L, X, S, G>
 where
-    B: RoutedBackend<F::Experts>,
-    F: LoadRouted<B>,
+    B: RoutedBackend<M::Experts>,
+    M: LoadRouted<B, Q>,
+    Q: FromFiles,
     L: Requesting<B>,
-    <RoutedModel<B, F> as Architecture<B>>::State: SequenceState,
-    <<RoutedModel<B, F> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
-    <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+    <RoutedModel<B, M, Q, S> as Architecture<B>>::State: SequenceState,
+    <<RoutedModel<B, M, Q, S> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
+    <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     Slot: ChoosingOn<B>,
 {
-    /// How its exchanges went, as the link counts them; and those copied as the other's of a layer landed.
-    pub fn exchanges(&mut self) -> (Option<Arc<L::Counts>>, u64) {
+    /// How its exchanges went, as each link that counts them does, by the rank it leads to; and those copied as another's of a layer
+    /// landed.
+    pub fn exchanges(&mut self) -> (BTreeMap<u16, Arc<L::Counts>>, u64) {
         let policy = self.routing.engine().passes().copied_by_policy();
         (self.counts.clone(), policy)
     }
@@ -788,44 +887,62 @@ where
     }
 }
 
-impl<'a, B, F, T, X> Kind<'a, B, F, T, X> for Routed
+impl<'a, B, M, T, F, X, S, G> Kind<'a, B, M, T, F, X, ExpertChoices<M, S, G>> for Routed
 where
-    B: RoutedBackend<F::Experts>,
-    F: LoadRouted<B>,
-    T: TensorSource + 'a,
-    X: TextFiles<F>,
-    <RoutedModel<B, F> as Architecture<B>>::State: SequenceState,
-    <<RoutedModel<B, F> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
-    <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
+    B: RoutedBackend<M::Experts>,
+    M: LoadRouted<B, F::Quant>,
+    T: Listed + 'a,
+    F: Form,
+    X: TextFiles<M>,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+    <RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State: SequenceState,
+    <<RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State as SequenceState>::Checkpoint:
+        Clone,
+    <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     Slot: ChoosingOn<B>,
 {
-    type Ready = ReadyAlone<B, F, X::Text>;
+    type Ready = ReadyAlone<B, M, F::Quant, X::Text, S, G>;
 
-    fn alone(backend: B, model: Modeled<'a, F, T>, text: X) -> Result<Self::Ready> {
-        let settings = settings_of(&model)?;
-        model.folder.read_by::<F>()?;
-        let mut prepared = F::prepare(&model.folder, &settings)?;
-        let text = text.read(model.folder.dir)?;
-        let made = prepare::<B, F>(backend, &settings)?;
-        let host = host::<B, F, T, Unlinked>(&mut prepared, &settings, made, None)?;
-        let placement = parts::alone(&host.catalog);
-        let disks = host.store.reader();
-        parts::holds(&placement, 0, |key| disks.has(key))?;
-        let stays = load::<B, F, T>(&host, &prepared, (&placement, 0), &settings)?;
-        let guesses = guesser::<B, F, T>(&host, &prepared, (&placement, 0), &settings, stays)?;
+    fn alone(
+        backend: B,
+        tensors: Tensors<'a, T, F>,
+        mut settings: Settings,
+        text: X,
+        experts: ExpertChoices<M, S, G>,
+    ) -> Result<Self::Ready> {
+        let settings = RoutedSettings::<B, M, (S::Settings, G::Settings)>::read(&mut settings)?;
+        let (stored, guessing) = &settings.parts;
+        tensors.read_by::<M>()?;
+        let folder = Folder::<B, M, F::Quant, T>::of(&tensors, &settings.options)?;
+        let text = text.read(tensors.dir)?;
+        let (backend, hold) = backend.prepare(&settings.backend)?;
+        let catalog = Arc::new(folder.own()?);
+        catalog.whole()?;
+        let opened = folder.open(&catalog, experts.store, stored)?;
+        let placement = parts::alone(&catalog);
+        let runs = (&placement, 0);
+        let made = folder.store::<S>((&backend, &catalog), opened, runs, stored)?;
+        let guesses = folder.guesser(&made, experts.guesser, runs, guessing)?;
+        let host = Host {
+            backend,
+            _hold: hold,
+            catalog,
+            made,
+        };
         let parts = (placement, BTreeMap::new(), guesses.clone());
         let agrees = |ends: &[u32]| X::agrees(&text, ends);
-        let (routing, tables) = engine::<B, F, T, Unlinked>(
+        let (routing, tables) = engine::<B, M, _, T, Unlinked, S, G>(
             &host,
-            &prepared,
-            (model.folder.dir, agrees),
+            &folder.prepared,
+            (tensors.dir, agrees),
             parts,
-            &settings,
+            &settings.engine,
         )?;
         Ok(ReadyRouted {
             routing,
             guesses,
-            counts: None,
+            counts: BTreeMap::new(),
             tables,
             text,
             host,
@@ -833,185 +950,295 @@ where
     }
 }
 
-impl<'a, B, F, T, L, C, X> Build<B, Modeled<'a, F, T>, X> for RoutingOver<C>
+impl<'a, B, M, T, F, L, P, X, S, G> Build<B, M, Tensors<'a, T, F>, X, ExpertChoices<M, S, G>>
+    for RoutingOver<L, P>
 where
-    B: RoutedBackend<F::Experts>,
-    F: LoadRouted<B>,
-    T: TensorSource + 'a,
-    L: Requesting<B>,
-    X: TextFiles<F>,
-    C: FnOnce(&Arc<B>, &LinkSettings) -> Result<L>,
-    <RoutedModel<B, F> as Architecture<B>>::State: SequenceState,
-    <<RoutedModel<B, F> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
-    <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
+    B: RoutedBackend<M::Experts>,
+    M: LoadRouted<B, F::Quant>,
+    T: Listed + 'a,
+    F: Form,
+    L: MakeRequesting<B>,
+    P: AssignExperts,
+    X: TextFiles<M>,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+    <RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State: SequenceState,
+    <<RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State as SequenceState>::Checkpoint:
+        Clone,
+    <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     Slot: ChoosingOn<B>,
 {
-    type Ready = ReadyRouted<B, F, L, X::Text>;
+    type Ready = ReadyRouted<B, M, F::Quant, L::Link, X::Text, S, G>;
 
-    fn build(self, backend: B, model: Modeled<'a, F, T>, text: X) -> Result<Self::Ready> {
-        let settings = settings_of(&model)?;
-        let made = prepare::<B, F>(backend, &settings)?;
-        // After the backend, whose memory the link's small channel may use; before the folder is read, so that a folder that fails
-        // lets the other rank go.
-        let link = Arc::new((self.0)(&made.0, F::link(&settings))?);
-        let built = routing::<B, F, T, L, X>(&model.folder, &settings, made, &link, text);
+    fn build(
+        self,
+        backend: B,
+        tensors: Tensors<'a, T, F>,
+        mut settings: Settings,
+        text: X,
+        experts: ExpertChoices<M, S, G>,
+    ) -> Result<Self::Ready> {
+        if self.links.is_empty() {
+            return Err(Error::InvalidConfig(
+                "`routing_over` was given no link: a rank that runs alone leaves that step out"
+                    .into(),
+            ));
+        }
+        let settings = RoutingSettings::<B, M, F::Quant, S, G, L, P>::read(&mut settings)?;
+        let made = backend.prepare(&settings.backend)?;
+        // After the backend, whose memory a link's small channel may use; before the folder is read, so that a folder that fails
+        // lets the other ranks go, as a link that fails lets go those linked before it.
+        let (_, _, linking, _) = &settings.parts;
+        let mut links = BTreeMap::new();
+        let linked = (1..).zip(self.links).try_for_each(|(rank, link)| {
+            let link = link.requesting(&made.0, linking);
+            let link = link.map_err(|error| parallel::of_rank(rank, error))?;
+            links.insert(rank, Arc::new(link));
+            Ok(())
+        });
+        let built = linked.and_then(|()| {
+            let choices = (experts, self.placed);
+            routing::<B, M, T, F, L, P, X, S, G>(&tensors, &settings, made, &links, text, choices)
+        });
         match built {
             Ok(ready) => Ok(ready),
-            Err(error) => give_up([link], L::close, error),
+            Err(error) => give_up(links.into_values(), L::Link::close, error),
         }
     }
 }
 
-/// The backend, prepared as `settings` say.
-fn prepare<B: Prepare, F: LoadRouted<B>>(
-    backend: B,
-    settings: &F::Settings,
-) -> Result<(Arc<B>, B::Hold)> {
-    let keep_freed = parts::bytes(F::store(settings).keep_freed_mib, 1 << 20)?;
-    backend.prepare(F::host(settings), keep_freed)
+/// What the build of the rank that routes reads of the settings: for what makes its store, its guesser and its link, and for what
+/// assigns experts.
+type RoutingSettings<B, M, Q, S, G, L, P> = RoutedSettings<
+    B,
+    M,
+    (
+        <S as MakeStore<B, <M as LoadRouted<B, Q>>::Experts>>::Settings,
+        <G as MakeGuesser<B, StoreOf<B, M, Q, S>>>::Settings,
+        <L as MakeLink>::Settings,
+        <P as AssignExperts>::Settings,
+    ),
+>;
+
+/// The catalog of every expert, and what each other rank has of them, by number.
+type Merged<X> = (ExpertCatalog<X>, BTreeMap<u16, Has>);
+
+/// A folder of a model with routed experts, read once: its `config.json`, as its family reads it and as it is, which ranks must
+/// share, and what the model prepared of it.
+struct Folder<'a, B: Backend, M: LoadRouted<B, Q>, Q: FromFiles, T: TensorSource + 'a> {
+    config: ConfigOf<M>,
+    whole: Value,
+    prepared: M::Prepared<'a, T>,
 }
 
-/// The rank that routes, over `link`, once connected. Each expert is run on the other rank if this rank's disks lack it or the
-/// placement's share gives it there.
-fn routing<'a, B, F, T, L, X>(
-    folder: &Folder<'a, T>,
-    settings: &F::Settings,
-    made: (Arc<B>, B::Hold),
-    link: &Arc<L>,
+impl<'a, B: Prepare, M: LoadRouted<B, Q>, Q: FromFiles, T: Listed + 'a> Folder<'a, B, M, Q, T> {
+    /// That of `tensors`, prepared as `options` say.
+    fn of(tensors: &Tensors<'a, T, impl Form<Quant = Q>>, options: &OptionsOf<M>) -> Result<Self> {
+        let (config, whole) = tensors.config::<M>()?;
+        let opened = Opened::of::<M>(tensors, (&config, &whole), options, true)?;
+        let prepared = M::prepare(opened, (config.clone(), &whole), options)?;
+        Ok(Self {
+            config,
+            whole,
+            prepared,
+        })
+    }
+
+    /// The arithmetic that its experts' format carries, which ranks must share.
+    fn arithmetic(&self) -> Numbers {
+        M::opened(&self.prepared).experts.format.arithmetic()
+    }
+
+    /// The catalog of the experts that it describes itself, with gaps for the others.
+    fn own(&self) -> Result<ExpertCatalog<M::Experts>> {
+        M::catalog(&self.prepared, &M::opened(&self.prepared).experts.tensors)
+    }
+
+    /// The catalog of every expert, for the rank that routes: it agrees with the ranks that `links` lead to that they run the same
+    /// model, hears what each has, and takes from them the descriptions of those it lacks, one rank after another, the first that fails
+    /// ending it. And what each of them has.
+    fn merged<L: Requests>(&self, links: &BTreeMap<u16, L>) -> Result<Merged<M::Experts>> {
+        let own = self.own()?;
+        let quantized = parallel::quantized(&own)?;
+        let (shared, arithmetic) = (M::shared(&self.prepared), self.arithmetic());
+        let agreed = parts::agreement(&self.whole, &shared, &arithmetic, &quantized);
+        let mut others = BTreeMap::new();
+        for (&rank, link) in links {
+            let has = parallel::agree(link, &agreed).and_then(|()| parallel::has(link));
+            others.insert(rank, has.map_err(|error| parallel::of_rank(rank, error))?);
+        }
+        let (described, by) = parallel::described(
+            links,
+            &quantized,
+            &others,
+            &M::opened(&self.prepared).experts.names,
+        )?;
+        let merged = if described.is_empty() {
+            own
+        } else {
+            // Named as this rank names them, and so called by its settings.
+            let all = Layered(&M::opened(&self.prepared).experts.tensors, described);
+            for (key, rank) in by {
+                self.agrees(&all, key).map_err(|error| {
+                    Error::InvalidConfig(format!(
+                        "layer {}'s expert {}, as rank {rank} describes it: {error}",
+                        key.layer, key.expert
+                    ))
+                })?;
+            }
+            M::catalog(&self.prepared, &all)?
+        };
+        merged.whole()?;
+        Ok((merged, others))
+    }
+
+    /// Fails unless the expert `key` of `source`, which another rank has, is stored as this rank's config, or its call, says, naming the
+    /// matrix and both sides.
+    fn agrees(&self, source: &impl TensorSource, key: ExpertKey) -> Result<()> {
+        let experts = &M::opened(&self.prepared).experts;
+        let layer = experts.names.iter().find(|names| names.layer == key.layer);
+        let matrices = layer.and_then(|names| {
+            let matrices = names.experts.get(usize::from(key.expert))?;
+            Some(matrices.iter().zip(&names.shapes))
+        });
+        for (name, &[_, cols]) in matrices.into_iter().flatten() {
+            if Q::held(source, name).is_none() {
+                return Err(Error::InvalidConfig(format!(
+                    "{name} isn't stored as {}",
+                    Q::NAME
+                )));
+            }
+            experts.said.expert_agrees(source, name, Some(cols))?;
+        }
+        Ok(())
+    }
+
+    /// Opens what the experts of `catalog` are read from, for the store that `make` makes.
+    fn open<S: MakeStore<B, M::Experts>>(
+        &self,
+        catalog: &Arc<ExpertCatalog<M::Experts>>,
+        make: S,
+        settings: &S::Settings,
+    ) -> Result<S::Opened> {
+        let experts = &M::opened(&self.prepared).experts;
+        let files = ExpertFiles {
+            catalog: Arc::clone(catalog),
+            dir: experts.dir,
+            ways: &experts.ways,
+        };
+        make.open(files, settings)
+    }
+
+    /// Makes the store of the experts that `rank` runs by `placement`, of what was `opened`: fails unless it holds each of them, and the
+    /// backend reads those that the model runs.
+    fn store<S: MakeStore<B, M::Experts>>(
+        &self,
+        (backend, catalog): (&Arc<B>, &ExpertCatalog<M::Experts>),
+        opened: S::Opened,
+        (placement, rank): (&Placement, u16),
+        settings: &S::Settings,
+    ) -> Result<Made<S::Store>>
+    where
+        B: Reads<ExpertLayout<M::Experts>>,
+    {
+        parts::holds(placement, rank, |key| S::has(&opened, key))?;
+        let owned: Vec<ExpertKey> = placement.keys_of(rank).collect();
+        let runs = owned.iter().copied();
+        let runs = runs.filter(|&key| M::runs(&self.prepared, key));
+        parts::reads(&**backend, catalog, runs, M::arithmetic(&self.prepared))?;
+        S::make(opened, backend, &owned, settings)
+    }
+
+    /// What `guesser` makes over the store `made`, of the experts that `rank` runs by `placement`.
+    fn guesser<S: ExpertStore<B> + 'static, G: MakeGuesser<B, S>>(
+        &self,
+        made: &Made<S>,
+        guesser: G,
+        (placement, rank): (&Placement, u16),
+        settings: &G::Settings,
+    ) -> Result<Option<Arc<G::Guesses>>> {
+        let wanted = GuessFor {
+            store: &made.store,
+            placement,
+            rank,
+            stays: made.stays,
+            top: M::top(&self.prepared),
+        };
+        let made = guesser.guesser(&wanted, || M::routers(&self.prepared), settings)?;
+        Ok(made.map(Arc::new))
+    }
+}
+
+/// The rank that routes, over `links` to the others by number, once connected, each expert run where `placed` says.
+#[expect(
+    clippy::type_complexity,
+    reason = "the rank that routes, as its parts make it"
+)]
+fn routing<'a, B, M, T, F, L, P, X, S, G>(
+    tensors: &Tensors<'a, T, F>,
+    settings: &RoutingSettings<B, M, F::Quant, S, G, L, P>,
+    (backend, hold): (Arc<B>, B::Hold),
+    links: &BTreeMap<u16, Arc<L::Link>>,
     text: X,
-) -> Result<ReadyRouted<B, F, L, X::Text>>
+    (experts, placed): (ExpertChoices<M, S, G>, P),
+) -> Result<ReadyRouted<B, M, F::Quant, L::Link, X::Text, S, G>>
 where
-    B: RoutedBackend<F::Experts>,
-    F: LoadRouted<B>,
-    T: TensorSource + 'a,
-    L: Requesting<B>,
-    X: TextFiles<F>,
-    <RoutedModel<B, F> as Architecture<B>>::State: SequenceState,
-    <<RoutedModel<B, F> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
-    <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
+    B: RoutedBackend<M::Experts>,
+    M: LoadRouted<B, F::Quant>,
+    T: Listed + 'a,
+    F: Form,
+    L: MakeRequesting<B>,
+    P: AssignExperts,
+    X: TextFiles<M>,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+    <RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State: SequenceState,
+    <<RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State as SequenceState>::Checkpoint:
+        Clone,
+    <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     Slot: ChoosingOn<B>,
 {
-    folder.read_by::<F>()?;
-    let prepared = &mut F::prepare(folder, settings)?;
-    let text = text.read(folder.dir)?;
-    let host = host::<B, F, T, L>(prepared, settings, made, Some(&**link))?;
-    let disks = host.store.reader();
-    let layers = (host.catalog.layers()).map(|(layer, experts)| (layer, experts.count()));
-    let share = F::placement(settings).helper_share;
-    let owner = |key: ExpertKey| u16::from(!disks.has(key) || parts::in_share(key, share));
-    let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), owner);
-    let stays = load::<B, F, T>(&host, prepared, (&placement, 0), settings)?;
-    let guesses = guesser::<B, F, T>(&host, prepared, (&placement, 0), settings, stays)?;
-    let links = BTreeMap::from([(1, Arc::clone(link))]);
+    let (stored, guessing, _, placing) = &settings.parts;
+    tensors.read_by::<M>()?;
+    let folder = Folder::<B, M, F::Quant, T>::of(tensors, &settings.options)?;
+    let text = text.read(tensors.dir)?;
+    let (catalog, others) = folder.merged(links)?;
+    let catalog = Arc::new(catalog);
+    let opened = folder.open(&catalog, experts.store, stored)?;
+    // What each rank's disks hold, this one's first.
+    let here = catalog.keys().filter(|&key| S::has(&opened, key));
+    let ranks: Vec<Held> = iter::once(here.collect())
+        .chain(others.values().map(|has| has.held().collect()))
+        .collect();
+    let owners = placed.assign(&catalog, &ranks, placing)?;
+    let placement = placement::placed(&catalog, owners, &ranks)?;
+    let runs = (&placement, 0);
+    let made = folder.store::<S>((&backend, &catalog), opened, runs, stored)?;
+    let guesses = folder.guesser(&made, experts.guesser, runs, guessing)?;
+    let host = Host {
+        backend,
+        _hold: hold,
+        catalog,
+        made,
+    };
     let agrees = |ends: &[u32]| X::agrees(&text, ends);
-    let (routing, tables) = engine::<B, F, T, L>(
+    let (routing, tables) = engine::<B, M, _, T, L::Link, S, G>(
         &host,
-        prepared,
-        (folder.dir, agrees),
-        (placement, links, guesses.clone()),
-        settings,
+        &folder.prepared,
+        (tensors.dir, agrees),
+        (placement, links.clone(), guesses.clone()),
+        &settings.engine,
     )?;
     Ok(ReadyRouted {
         routing,
         guesses,
-        counts: link.counts(),
+        counts: (links.iter())
+            .filter_map(|(&rank, link)| Some((rank, link.counts()?)))
+            .collect(),
         tables,
         text,
         host,
     })
-}
-
-/// The catalog and the store, as `settings` say. The rank that routes, given its `link`, first agrees with the other that they run the
-/// same model, and builds its catalog with the experts its folder lacks as the other describes them.
-fn host<'a, B, F, T, L>(
-    prepared: &mut F::Prepared<'a, T>,
-    settings: &F::Settings,
-    (backend, hold): (Arc<B>, B::Hold),
-    link: Option<&L>,
-) -> Result<Host<B, F::Experts>>
-where
-    B: Prepare,
-    F: LoadRouted<B>,
-    T: TensorSource + 'a,
-    L: Requests,
-{
-    let described = match link {
-        Some(link) => {
-            let agreed = parts::agreement(F::whole(prepared), &F::shared(prepared));
-            rheon_parallel_expert::agree(link, &agreed)?;
-            let names = F::expert_names(prepared)?;
-            F::described(prepared, link, &names)?
-        }
-        None => Described::default(),
-    };
-    let catalog = F::catalog(prepared, described)?;
-    let (dir, stacks) = F::experts(prepared);
-    let store_settings = F::store(settings);
-    let disks = parts::disks(Arc::clone(&catalog), dir, &stacks, store_settings)?;
-    let store = parts::store(&backend, disks, store_settings)?;
-    let saved = parts::saved(&store, store_settings);
-    Ok(Host {
-        backend,
-        _hold: hold,
-        catalog,
-        store: Arc::new(store),
-        saved,
-    })
-}
-
-/// Readies the experts that `rank` runs by `placement`: fails unless the backend reads those the model runs; has them stay if the
-/// family's `load.stay` and the store has room for every one of them; preloads them if `load.preload`. Returns whether they stay.
-fn load<'a, B, F, T>(
-    host: &Host<B, F::Experts>,
-    prepared: &F::Prepared<'a, T>,
-    (placement, rank): (&Placement, u16),
-    settings: &F::Settings,
-) -> Result<bool>
-where
-    B: RoutedBackend<F::Experts>,
-    F: LoadRouted<B>,
-    T: TensorSource + 'a,
-{
-    let runs = |key: &ExpertKey| F::runs(prepared, *key);
-    let keys = placement.keys_of(rank).filter(runs);
-    parts::reads(&*host.backend, &host.catalog, keys, F::arithmetic(prepared))?;
-    let LoadSettings { preload, stay } = F::load_settings(settings);
-    let stays = stay && placement.keys_of(rank).count() <= host.store.slots();
-    host.store.set_stay(stays);
-    if preload {
-        parts::preload(&host.store, &host.catalog, |key| {
-            placement.owner(key) == rank
-        })?;
-    }
-    Ok(stays)
-}
-
-/// The guesser of the experts that `rank` runs by `placement`, as the family's settings say: none if they guess nothing, or its experts
-/// stay (`stays`), as splitting would land layers that run from the route on the device.
-fn guesser<'a, B, F, T>(
-    host: &Host<B, F::Experts>,
-    prepared: &F::Prepared<'a, T>,
-    (placement, rank): (&Placement, u16),
-    settings: &F::Settings,
-    stays: bool,
-) -> Result<Guesser<B, F::Experts>>
-where
-    B: Prepare,
-    F: LoadRouted<B>,
-    T: TensorSource + 'a,
-{
-    if stays {
-        return Ok(None);
-    }
-    let gates = || F::routers(prepared);
-    let top = F::top(prepared);
-    parts::guesser(
-        &host.store,
-        gates,
-        (placement, rank),
-        F::guesses(settings),
-        top,
-    )
 }
 
 /// The model and the engine of the rank that routes, of the model in `dir`, over `links` to the others, by `placement`, guessing
@@ -1020,35 +1247,39 @@ where
     clippy::type_complexity,
     reason = "the routing rank, as its parts make it"
 )]
-fn engine<'a, B, F, T, L>(
-    host: &Host<B, F::Experts>,
-    prepared: &F::Prepared<'a, T>,
+fn engine<'a, B, M, Q, T, L, S, G>(
+    host: &Host<B, M::Experts, S::Store>,
+    prepared: &M::Prepared<'a, T>,
     (dir, agrees): (&Path, impl FnOnce(&[u32]) -> Result<()>),
-    (placement, links, guesses): (Placement, BTreeMap<u16, Arc<L>>, Guesser<B, F::Experts>),
-    settings: &F::Settings,
-) -> Result<(RoutingRank<B, F, L>, Tables)>
+    (placement, links, guesses): (Placement, BTreeMap<u16, Arc<L>>, GuesserOf<B, M, Q, S, G>),
+    settings: &EngineSettings,
+) -> Result<(RoutingRank<B, M, Q, L, S, G>, Tables)>
 where
-    B: RoutedBackend<F::Experts>,
-    F: LoadRouted<B>,
+    B: RoutedBackend<M::Experts>,
+    M: LoadRouted<B, Q>,
+    Q: FromFiles,
     T: TensorSource + 'a,
     L: Requesting<B>,
-    <RoutedModel<B, F> as Architecture<B>>::State: SequenceState,
-    <<RoutedModel<B, F> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
-    <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+    <RoutedModel<B, M, Q, S> as Architecture<B>>::State: SequenceState,
+    <<RoutedModel<B, M, Q, S> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
+    <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     Slot: ChoosingOn<B>,
 {
-    let parts = (Arc::clone(&host.catalog), Arc::clone(&host.store));
+    let store = &host.made.store;
+    let parts = (Arc::clone(&host.catalog), Arc::clone(store));
     let Loaded {
         model,
         config,
         state,
         tables,
-    } = F::load(Arc::clone(&host.backend), prepared, parts)?;
-    let engine_settings = parts::engine_settings(F::engine(settings), dir)?;
+    } = M::load(Arc::clone(&host.backend), prepared, parts)?;
+    let engine_settings = parts::engine_settings(settings, dir)?;
     agrees(engine_settings.ends_for(model.ends()))?;
     let queue = host.backend.new_queue()?;
-    let slot = F::engine(settings).choose_on_device.then_some(OnDevice);
-    let parts = (placement, links, Arc::clone(&host.store), guesses);
+    let slot = settings.choose_on_device.then_some(OnDevice);
+    let parts = (placement, links, Arc::clone(store), guesses);
     let routing = routing_on(
         Arc::clone(&host.backend),
         (model, config, state),
@@ -1081,144 +1312,150 @@ pub struct Served {
     pub room: [usize; 2],
 }
 
-/// Runs a rank that serves until the rank that routes stops: everything this rank runs first, then the link that `connect` makes; it
-/// runs the experts that the placement gives it, and closes the link at the end.
-fn serve<'a, B, F, T, V>(
+/// Runs a rank that serves until the rank that routes stops: everything this rank knows of its own first, then the link that `link`
+/// makes; it makes its store and its guesser as `experts` say once it is told its number and the placement, runs the experts that gives
+/// it, and closes the link at the end.
+fn serve<'a, B, M, T, F, L, S, G>(
     backend: B,
-    model: &Modeled<'a, F, T>,
-    connect: impl FnOnce(&Arc<B>, &LinkSettings) -> Result<V>,
+    tensors: &Tensors<'a, T, F>,
+    mut settings: Settings,
+    link: L,
+    experts: ExpertChoices<M, S, G>,
 ) -> Result<Served>
 where
-    B: RoutedBackend<F::Experts>,
-    F: LoadRouted<B>,
-    T: TensorSource + 'a,
-    V: ServingLink<B>,
-    <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
+    B: RoutedBackend<M::Experts>,
+    M: LoadRouted<B, F::Quant>,
+    T: Listed + 'a,
+    F: Form,
+    L: MakeServing<B>,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+    <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
 {
-    let settings = settings_of(model)?;
-    model.folder.read_by::<F>()?;
-    let mut prepared = F::prepare(&model.folder, &settings)?;
-    let made = prepare::<B, F>(backend, &settings)?;
-    let host = host::<B, F, T, Unlinked>(&mut prepared, &settings, made, None)?;
-    let names = F::expert_names(&prepared)?;
-    let queue = host.backend.new_queue()?;
-    let link = connect(&host.backend, F::link(&settings))?;
+    let settings =
+        RoutedSettings::<B, M, (S::Settings, G::Settings, L::Settings)>::read(&mut settings)?;
+    let (stored, guessing, linking) = &settings.parts;
+    tensors.read_by::<M>()?;
+    let folder = Folder::<B, M, F::Quant, T>::of(tensors, &settings.options)?;
+    let (backend, _hold) = backend.prepare(&settings.backend)?;
+    let catalog = Arc::new(folder.own()?);
+    let opened = folder.open(&catalog, experts.store, stored)?;
+    let has = Has::of(&catalog, |key| S::has(&opened, key))?;
+    let quantized = parallel::quantized(&catalog)?;
+    let queue = backend.new_queue()?;
+    let link = link.serving(&backend, linking)?;
     let marks = Marks::default();
-    let disks = host.store.reader();
-    let shared = F::shared(&prepared);
-    // Ready once its disks hold every expert that the placement gives it, and those are loaded if asked for.
-    let stays = Cell::new(false);
-    let ready = |placement: &Placement| {
-        parts::holds(placement, 1, |key| disks.has(key))?;
-        stays.set(load::<B, F, T>(
-            &host,
-            &prepared,
-            (placement, 1),
-            &settings,
-        )?);
-        Ok(())
-    };
+    let (shared, arithmetic) = (M::shared(&folder.prepared), folder.arithmetic());
     let agree = |theirs: &[u8]| {
         parts::check(
             theirs,
-            |config| F::agrees(&prepared, config),
+            |config| parts::agrees(&M::Family::config(config)?, &folder.config),
             &shared,
-            F::WAIVED,
+            &arithmetic,
+            &quantized,
         )
     };
     let answers = FromCatalog {
-        catalog: &*host.catalog,
-        names: &names,
-        tensors: F::tensors(&prepared),
+        catalog: &*catalog,
+        has: &has,
         agree,
-        ready,
+        ready: |_: &Told| Ok(()),
     };
-    let guesses = |placement: &Placement| {
-        guesser::<B, F, T>(&host, &prepared, (placement, 1), &settings, stays.get())
+    // Its store and its guesser, once it hears which experts it runs.
+    let mut kept = None;
+    let make = |told: &Told| {
+        let runs = (&told.placement, told.rank);
+        let made = folder.store::<S>((&backend, &catalog), opened, runs, stored)?;
+        let guesses = folder.guesser(&made, experts.guesser, runs, guessing)?;
+        let store = Arc::clone(&made.store);
+        kept = Some(made);
+        Ok((store, guesses))
     };
-    let served = serving::<V::Reads, _, _, _, _, _>(
+    let served = serving::<<L::Link as ServingLink<B>>::Reads, _, _, _, _, _>(
         &link,
-        (&*host.backend, &queue),
-        (&*host.catalog, &*host.store),
+        (&*backend, &queue),
+        &catalog,
         answers,
-        guesses,
+        make,
         Some(&marks),
     );
     let in_place = link.in_place();
     let closed = link.close();
     let (answered, guesses) = served?;
     closed?;
-    let made = parts::guessed(&guesses);
+    let counts = guesses.as_deref().map(G::counts);
     drop(guesses);
-    host.save()?;
+    let Made { store, saved, .. } = kept.ok_or_else(|| Error::InvalidConfig("no store".into()))?;
+    saved.as_ref().map_or(Ok(()), Saved::save)?;
+    let BySource { bytes, reads } = S::read(&store);
     Ok(Served {
         answered,
         marks: marks.means(),
         layers: marks.layers(),
-        guessed: made,
-        read: host.store.reader().bytes(),
-        reads: host.store.reader().reads_by_source(),
+        guessed: counts,
+        read: bytes,
+        reads,
         in_place,
-        room: host.room(),
+        room: S::room(&store),
     })
 }
 
-impl<'a, Bk, F: Family, T, R: TakesText> Builder<Bk, Modeled<'a, F, T>, R, NoText> {
-    /// Text in and out through the family's chat format, read from the model's folder.
-    pub fn with_text(self) -> Builder<Bk, Modeled<'a, F, T>, R, FromText>
+impl<M: Model, T, Bk, R: TakesText, E> Builder<M, T, Bk, R, NoText, E> {
+    /// Text in and out through the model's chat format, read from its folder.
+    pub fn with_text(self) -> Builder<M, T, Bk, R, FromText, E>
     where
-        F: HasText,
+        M: HasText,
     {
         self.text(FromText(None))
     }
 
-    /// Text in and out through the family's chat format, read from `dir`.
-    pub fn with_text_from(
-        self,
-        dir: impl Into<PathBuf>,
-    ) -> Builder<Bk, Modeled<'a, F, T>, R, FromText>
+    /// Text in and out through the model's chat format, read from `dir`.
+    pub fn with_text_from(self, dir: impl Into<PathBuf>) -> Builder<M, T, Bk, R, FromText, E>
     where
-        F: HasText,
+        M: HasText,
     {
         self.text(FromText(Some(dir.into())))
     }
 
-    /// Raw text in and out through the family's tokenizer alone, read from the model's folder with the generation settings that
-    /// choose.
-    pub fn with_tokenizer(self) -> Builder<Bk, Modeled<'a, F, T>, R, FromTokenizer>
+    /// Raw text in and out through the model's tokenizer alone, read from its folder with the generation settings that choose.
+    pub fn with_tokenizer(self) -> Builder<M, T, Bk, R, FromTokenizer, E>
     where
-        F: HasTokenizer,
+        M: HasTokenizer,
     {
         self.text(FromTokenizer(None))
     }
 
-    /// Raw text in and out through the family's tokenizer alone, read from `dir` with the generation settings that choose.
+    /// Raw text in and out through the model's tokenizer alone, read from `dir` with the generation settings that choose.
     pub fn with_tokenizer_from(
         self,
         dir: impl Into<PathBuf>,
-    ) -> Builder<Bk, Modeled<'a, F, T>, R, FromTokenizer>
+    ) -> Builder<M, T, Bk, R, FromTokenizer, E>
     where
-        F: HasTokenizer,
+        M: HasTokenizer,
     {
         self.text(FromTokenizer(Some(dir.into())))
     }
 
-    fn text<Y>(self, text: Y) -> Builder<Bk, Modeled<'a, F, T>, R, Y> {
+    fn text<Y>(self, text: Y) -> Builder<M, T, Bk, R, Y, E> {
         Builder {
-            backend: self.backend,
             model: self.model,
+            tensors: self.tensors,
+            backend: self.backend,
             role: self.role,
             text,
+            experts: self.experts,
+            settings: self.settings,
         }
     }
 }
 
-impl<B, F, Fmt> ReadyDense<B, F, Chat<Fmt>>
+impl<B, M, Q, Fmt> ReadyDense<B, M, Q, Chat<Fmt>>
 where
     B: Prepare,
-    F: LoadDense<B>,
+    M: LoadDense<B, Q>,
+    Q: FromFiles,
     Fmt: Format,
-    DenseEngine<B, F>: TokenEngine,
+    DenseEngine<B, M, Q>: TokenEngine,
 {
     /// The reply to one user message, `prompt`, with the format's defaults.
     pub fn reply_to(&mut self, prompt: &str) -> rheon_chat::Result<Answer> {
@@ -1235,11 +1472,12 @@ where
     }
 }
 
-impl<B, F> ReadyDense<B, F, Raw>
+impl<B, M, Q> ReadyDense<B, M, Q, Raw>
 where
     B: Prepare,
-    F: LoadDense<B>,
-    DenseEngine<B, F>: TokenEngine,
+    M: LoadDense<B, Q>,
+    Q: FromFiles,
+    DenseEngine<B, M, Q>: TokenEngine,
 {
     /// Continues `text`, choosing as `choosing` asks and the checkpoint's defaults say otherwise, until an end token or
     /// `max_tokens` ids.
@@ -1254,13 +1492,16 @@ where
     }
 }
 
-impl<B, F, L, Fmt> ReadyRouted<B, F, L, Chat<Fmt>>
+impl<B, M, Q, L, Fmt, S, G> ReadyRouted<B, M, Q, L, Chat<Fmt>, S, G>
 where
     B: Prepare,
-    F: LoadRouted<B>,
+    M: LoadRouted<B, Q>,
+    Q: FromFiles,
     L: Requesting<B>,
     Fmt: Format,
-    RoutedEngine<B, F, L>: TokenEngine,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+    RoutedEngine<B, M, Q, L, S, G>: TokenEngine,
 {
     /// The reply to one user message, `prompt`, with the format's defaults.
     pub fn reply_to(&mut self, prompt: &str) -> rheon_chat::Result<Answer> {
@@ -1277,12 +1518,15 @@ where
     }
 }
 
-impl<B, F, L> ReadyRouted<B, F, L, Raw>
+impl<B, M, Q, L, S, G> ReadyRouted<B, M, Q, L, Raw, S, G>
 where
     B: Prepare,
-    F: LoadRouted<B>,
+    M: LoadRouted<B, Q>,
+    Q: FromFiles,
     L: Requesting<B>,
-    RoutedEngine<B, F, L>: TokenEngine,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+    RoutedEngine<B, M, Q, L, S, G>: TokenEngine,
 {
     /// Continues `text`, choosing as `choosing` asks and the checkpoint's defaults say otherwise, until an end token or
     /// `max_tokens` ids.
@@ -1317,7 +1561,8 @@ pub trait Ready {
     /// guesses.
     fn report(&mut self) -> Result<Value>;
 
-    /// Ends it after a run that came to `outcome`, as its `finish` does; with what its link counted once it ended.
+    /// Ends it after a run that came to `outcome`, as its `finish` does; with what its links counted once they ended: one link's counts
+    /// beside the pass's own, several links' under `ranks`, by the rank each leads to.
     fn finish<R>(self, outcome: Result<R>) -> Result<(R, Value)>;
 
     /// Its store's recording, if it records: for marking where decoding starts.
@@ -1333,16 +1578,17 @@ fn table_report(reads: RowReads) -> Value {
         "waited_ms": reads.waited.as_secs_f64() * 1e3})
 }
 
-impl<B, F, X> Ready for ReadyDense<B, F, X>
+impl<B, M, Q, X> Ready for ReadyDense<B, M, Q, X>
 where
     B: Prepare,
-    F: LoadDense<B>,
-    DenseEngine<B, F>: Timing,
+    M: LoadDense<B, Q>,
+    Q: FromFiles,
+    DenseEngine<B, M, Q>: Timing,
 {
-    type Engine = DenseEngine<B, F>;
+    type Engine = DenseEngine<B, M, Q>;
     type Text = X;
 
-    fn engine(&mut self) -> &mut DenseEngine<B, F> {
+    fn engine(&mut self) -> &mut DenseEngine<B, M, Q> {
         &mut self.engine
     }
 
@@ -1350,7 +1596,7 @@ where
         &self.text
     }
 
-    fn parts(&mut self) -> (&mut DenseEngine<B, F>, &X) {
+    fn parts(&mut self) -> (&mut DenseEngine<B, M, Q>, &X) {
         (&mut self.engine, &self.text)
     }
 
@@ -1363,21 +1609,24 @@ where
     }
 }
 
-impl<B, F, L, X> Ready for ReadyRouted<B, F, L, X>
+impl<B, M, Q, L, X, S, G> Ready for ReadyRouted<B, M, Q, L, X, S, G>
 where
-    B: RoutedBackend<F::Experts>,
-    F: LoadRouted<B>,
+    B: RoutedBackend<M::Experts>,
+    M: LoadRouted<B, Q>,
+    Q: FromFiles,
     L: Requesting<B>,
-    <RoutedModel<B, F> as Architecture<B>>::State: SequenceState,
-    <<RoutedModel<B, F> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
-    <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
+    S: MakeStore<B, M::Experts>,
+    G: MakeGuesser<B, S::Store>,
+    <RoutedModel<B, M, Q, S> as Architecture<B>>::State: SequenceState,
+    <<RoutedModel<B, M, Q, S> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
+    <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     Slot: ChoosingOn<B>,
-    RoutedEngine<B, F, L>: Timing,
+    RoutedEngine<B, M, Q, L, S, G>: Timing,
 {
-    type Engine = RoutedEngine<B, F, L>;
+    type Engine = RoutedEngine<B, M, Q, L, S, G>;
     type Text = X;
 
-    fn engine(&mut self) -> &mut RoutedEngine<B, F, L> {
+    fn engine(&mut self) -> &mut RoutedEngine<B, M, Q, L, S, G> {
         self.routing.engine()
     }
 
@@ -1385,7 +1634,7 @@ where
         &self.text
     }
 
-    fn parts(&mut self) -> (&mut RoutedEngine<B, F, L>, &X) {
+    fn parts(&mut self) -> (&mut RoutedEngine<B, M, Q, L, S, G>, &X) {
         (self.routing.engine(), &self.text)
     }
 
@@ -1402,18 +1651,25 @@ where
     fn finish<R>(mut self, outcome: Result<R>) -> Result<(R, Value)> {
         let (counts, policy) = self.exchanges();
         let outcome = Self::finish(self, outcome)?;
-        // Once the link has ended, so that parts not taken back are counted.
-        let mut exchanges = counts.map_or(Value::Null, |counts| L::report(&counts));
-        if let Value::Object(fields) = &mut exchanges {
-            fields.insert("copied_by_policy".into(), policy.into());
-        } else {
-            exchanges = json!({"copied_by_policy": policy});
-        }
+        // Once the links have ended, so that parts not taken back are counted.
+        let mut reports: Vec<_> = (counts.iter())
+            .map(|(rank, counts)| (rank.to_string(), L::report(counts)))
+            .collect();
+        let mut exchanges = match (reports.len(), reports.pop()) {
+            (1, Some((_, Value::Object(only)))) => only,
+            (2.., last) => {
+                reports.extend(last);
+                let ranks = reports.into_iter().collect::<Map<_, _>>();
+                Map::from_iter([("ranks".into(), ranks.into())])
+            }
+            _ => Map::new(),
+        };
+        exchanges.insert("copied_by_policy".into(), policy.into());
         Ok((outcome, json!({"exchanges": exchanges})))
     }
 
     fn recording(&self) -> Option<Arc<Recording>> {
-        self.host.store.recording().cloned()
+        Self::recording(self)
     }
 }
 
@@ -1421,8 +1677,13 @@ where
 #[cfg(feature = "backend-cpu")]
 impl Prepare for rheon_backend_cpu::Backend {
     type Hold = ();
+    type Settings = sections::BackendSettings;
 
-    fn prepare(self, _: &HostSettings, _: usize) -> Result<(Arc<Self>, ())> {
+    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<Self::Settings> {
+        sections::BackendSettings::read(settings, experts)
+    }
+
+    fn prepare(self, _: &Self::Settings) -> Result<(Arc<Self>, ())> {
         Ok((Arc::new(self), ()))
     }
 }
@@ -1431,36 +1692,14 @@ impl Prepare for rheon_backend_cpu::Backend {
 #[cfg(feature = "backend-cuda")]
 impl Prepare for rheon_backend_cuda::Backend {
     type Hold = ();
+    type Settings = sections::BackendSettings;
 
-    fn prepare(self, _: &HostSettings, keep_freed: usize) -> Result<(Arc<Self>, ())> {
-        self.keep_freed(keep_freed);
+    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<Self::Settings> {
+        sections::BackendSettings::read(settings, experts)
+    }
+
+    fn prepare(self, settings: &Self::Settings) -> Result<(Arc<Self>, ())> {
+        self.keep_freed(settings.keep_freed()?);
         Ok((Arc::new(self), ()))
-    }
-}
-
-/// A link to a rank in the same process: replies are copied.
-impl<B: Backend> Requesting<B> for inproc::Requester {
-    type Exchange = Copied;
-    type Counts = ();
-
-    fn counts(&self) -> Option<Arc<()>> {
-        None
-    }
-
-    fn close(self) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// The serving end of a link in the same process: requests are copied.
-impl<B: Backend> ServingLink<B> for inproc::Server {
-    type Reads = Copied;
-
-    fn in_place(&self) -> u64 {
-        0
-    }
-
-    fn close(self) -> Result<()> {
-        Ok(())
     }
 }

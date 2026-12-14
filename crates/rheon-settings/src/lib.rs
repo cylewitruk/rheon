@@ -2,17 +2,20 @@
 //!
 //! A later layer wins. Tables are merged, other values replaced. No value is converted, so 2.7 isn't a count, and what no struct
 //! read is listed. A date in TOML is text.
+//!
+//! [`Layers`] are read whole into one struct, or merged into [`Settings`], which each part reads its own [`Section`] of.
 
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::BTreeMap,
     error, fmt,
     path::{Path, PathBuf},
     result,
 };
 
 use config::{Config, ConfigError, File, FileFormat, Map, Source, ValueKind};
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 /// What went wrong, for a reader.
@@ -21,6 +24,13 @@ pub struct Error(String);
 
 /// A result of this crate.
 pub type Result<T, E = Error> = result::Result<T, E>;
+
+impl Error {
+    /// What a part that reads its section finds wrong there, such as a setting that is gone.
+    pub fn new(what: impl Into<String>) -> Self {
+        Self(what.into())
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -104,6 +114,22 @@ impl Layers {
 
     /// Reads all layers.
     pub fn read<T: DeserializeOwned>(self) -> Result<Read<T>> {
+        strictly(&self.merged()?)
+    }
+
+    /// Merges all layers, reading their files, to be read section by section.
+    pub fn settings(self) -> Result<Settings> {
+        match self.merged()? {
+            Value::Object(given) => Ok(Settings {
+                given,
+                read: BTreeMap::new(),
+            }),
+            other => Err(Error(format!("settings that are {other}, not a table"))),
+        }
+    }
+
+    /// All layers, one over the other.
+    fn merged(self) -> Result<Value> {
         let mut all = config::Value::from(Map::<String, config::Value>::new());
         for layer in self.0 {
             match layer {
@@ -123,12 +149,152 @@ impl Layers {
                 Layer::One(one) => one.collect_to(&mut all)?,
             }
         }
-        strictly(&all.try_deserialize()?)
+        Ok(all.try_deserialize()?)
     }
 
     fn with(mut self, layer: Layer) -> Self {
         self.0.push(layer);
         self
+    }
+}
+
+/// A table of the settings that a part reads, by its name at their top. One that isn't given is read as an empty table.
+pub trait Section: DeserializeOwned + Serialize {
+    /// Its name.
+    const NAME: &'static str;
+}
+
+/// What a part reads of the settings: a section, several or none.
+pub trait Sections: Sized {
+    /// Reads it.
+    fn read(settings: &mut Settings) -> Result<Self>;
+}
+
+impl<S: Section> Sections for S {
+    fn read(settings: &mut Settings) -> Result<Self> {
+        settings.section()
+    }
+}
+
+/// Nothing.
+impl Sections for () {
+    fn read(_: &mut Settings) -> Result<Self> {
+        Ok(())
+    }
+}
+
+macro_rules! sections_of {
+    ($($part:ident),+) => {
+        /// Each part's, in order.
+        impl<$($part: Sections),+> Sections for ($($part,)+) {
+            fn read(settings: &mut Settings) -> Result<Self> {
+                Ok(($($part::read(settings)?,)+))
+            }
+        }
+    };
+}
+
+sections_of!(A, B);
+sections_of!(A, B, C);
+sections_of!(A, B, C, D);
+
+/// Merged layers, read section by section ([`Layers::settings`]); none given, if made by [`Default`].
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    given: serde_json::Map<String, Value>,
+    /// The sections read so far, by name.
+    read: BTreeMap<&'static str, Found>,
+}
+
+/// What was read of a section.
+#[derive(Clone, Debug)]
+struct Found {
+    /// The settings, with their defaults.
+    settings: Value,
+    /// Paths of those given that no part has read.
+    unread: Vec<String>,
+}
+
+impl Settings {
+    /// Reads the section `S`, strictly. Parts may share one: then what none of them reads is unread.
+    pub fn section<S: Section>(&mut self) -> Result<S> {
+        let given = self.given.get(S::NAME).cloned();
+        let given = given.unwrap_or_else(|| serde_json::Map::new().into());
+        // Under its name, so that paths are whole.
+        let document = Value::Object([(S::NAME.to_owned(), given)].into_iter().collect());
+        let Read {
+            mut settings,
+            unread,
+        } = strictly::<BTreeMap<String, S>>(&document)?;
+        let section =
+            (settings.remove(S::NAME)).ok_or_else(|| Error(format!("no section {}", S::NAME)))?;
+        let settings =
+            serde_json::to_value(&section).map_err(|e| Error(format!("{}: {e}", S::NAME)))?;
+        let found = match self.read.remove(S::NAME) {
+            Some(before) => before.and(Found { settings, unread }),
+            None => Found { settings, unread },
+        };
+        self.read.insert(S::NAME, found);
+        Ok(section)
+    }
+
+    /// Every section read so far, with the defaults of what wasn't given.
+    pub fn as_read(&self) -> Value {
+        (self.read.iter())
+            .map(|(&name, found)| (name.to_owned(), found.settings.clone()))
+            .collect()
+    }
+
+    /// Paths of the settings given that nobody has read so far, sorted: a section that nobody asked for by its name alone.
+    pub fn unread(&self) -> Vec<String> {
+        let mut unread: Vec<_> = (self.given.keys())
+            .flat_map(|name| match self.read.get(name.as_str()) {
+                Some(found) => found.unread.clone(),
+                None => vec![name.clone()],
+            })
+            .collect();
+        unread.sort();
+        unread
+    }
+
+    /// Whether the setting at `path` is given.
+    pub fn has(&self, path: &str) -> bool {
+        let mut names = path.split('.');
+        let first = names.next().and_then(|name| self.given.get(name));
+        names.fold(first, |at, name| at?.get(name)).is_some()
+    }
+}
+
+impl Found {
+    /// What two parts read of a section, together.
+    fn and(self, other: Self) -> Self {
+        let mut settings = self.settings;
+        join(&mut settings, other.settings);
+        // Unread by both: by each, itself or a table it is in.
+        let within = |path: &str, unread: &[String]| {
+            (unread.iter()).any(|above| {
+                path.strip_prefix(above.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
+        };
+        let mut unread = self.unread.clone();
+        unread.retain(|path| within(path, &other.unread));
+        let more = (other.unread.into_iter()).filter(|path| within(path, &self.unread));
+        let more: Vec<_> = more.filter(|path| !unread.contains(path)).collect();
+        unread.extend(more);
+        Self { settings, unread }
+    }
+}
+
+/// Adds what `two` has to `one`, table by table; what both have is as in `two`.
+fn join(one: &mut Value, two: Value) {
+    match (one, two) {
+        (Value::Object(one), Value::Object(two)) => {
+            for (name, value) in two {
+                join(one.entry(name).or_insert(Value::Null), value);
+            }
+        }
+        (one, two) => *one = two,
     }
 }
 
@@ -412,6 +578,140 @@ mod tests {
         }
         let variables = [("RHEON_A[", "1")].map(|(k, v)| (k.into(), v.into()));
         assert!(Layers::new().environment("RHEON_", variables).is_err());
+    }
+
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
+    struct Room {
+        gib: usize,
+        #[serde(default)]
+        slots: Option<u32>,
+    }
+
+    impl Section for Room {
+        const NAME: &'static str = "store";
+    }
+
+    /// Another part's settings of the same section.
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
+    #[serde(default)]
+    struct Kept {
+        freed: usize,
+        tuning: Tuning,
+    }
+
+    impl Default for Kept {
+        fn default() -> Self {
+            Self {
+                freed: 7,
+                tuning: Tuning::default(),
+            }
+        }
+    }
+
+    impl Section for Kept {
+        const NAME: &'static str = "store";
+    }
+
+    #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+    #[serde(default)]
+    struct Tuning {
+        fast: bool,
+    }
+
+    #[test]
+    fn a_section_is_read_alone_with_its_defaults() {
+        let mut settings = (Layers::new().toml("[store]\ngib = 3\n[other]\na = 1"))
+            .change("store.typo=1")
+            .and_then(Layers::settings)
+            .unwrap();
+        assert_eq!(settings.unread(), ["other", "store"]);
+        let room: Room = settings.section().unwrap();
+        assert_eq!(
+            room,
+            Room {
+                gib: 3,
+                slots: None
+            }
+        );
+        assert_eq!(settings.unread(), ["other", "store.typo"]);
+        assert_eq!(
+            settings.as_read(),
+            json!({"store": {"gib": 3, "slots": null}})
+        );
+        assert!(settings.has("store.typo") && settings.has("other"));
+        assert!(!settings.has("store.slots") && !settings.has("none.at.all"));
+        // Not given, it has its defaults, or names what has none.
+        let mut none = Layers::new().settings().unwrap();
+        assert_eq!(none.section::<Kept>().unwrap(), Kept::default());
+        let error = none.section::<Room>().unwrap_err().to_string();
+        assert!(
+            error.contains("store") && error.contains("`gib`"),
+            "{error}"
+        );
+        assert_eq!(none.unread(), [""; 0]);
+        // Nothing is converted, and the whole path is named.
+        let wrong = Layers::new().change("store.gib=2.5").unwrap();
+        let error = wrong.settings().unwrap().section::<Room>().unwrap_err();
+        assert!(
+            error.to_string().starts_with("setting store.gib: "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parts_that_share_a_section_read_it_together() {
+        let given = "[store]\ngib = 3\nfreed = 5\ntypo = 1\ntuning = { fast = true, slow = true }";
+        let given = || Layers::new().toml(given).settings().unwrap();
+        // In either order: one reads what the other doesn't.
+        let (mut one, mut two) = (given(), given());
+        one.section::<Room>().unwrap();
+        assert_eq!(one.unread(), ["store.freed", "store.tuning", "store.typo"]);
+        let kept: Kept = one.section().unwrap();
+        assert!(kept.freed == 5 && kept.tuning.fast);
+        two.section::<Kept>().unwrap();
+        two.section::<Room>().unwrap();
+        for settings in [one, two] {
+            assert_eq!(settings.unread(), ["store.tuning.slow", "store.typo"]);
+            assert_eq!(
+                settings.as_read(),
+                json!({"store": {"gib": 3, "slots": null, "freed": 5, "tuning": {"fast": true}}})
+            );
+        }
+    }
+
+    /// A third part's settings of the same section, some in a table that [`Kept`] reads too.
+    #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+    #[serde(default)]
+    struct Tuned {
+        tuning: Slow,
+    }
+
+    impl Section for Tuned {
+        const NAME: &'static str = "store";
+    }
+
+    #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+    #[serde(default)]
+    struct Slow {
+        slow: bool,
+    }
+
+    #[test]
+    fn parts_that_share_a_table_of_a_section_are_both_reported() {
+        let given = "[store]\ntuning = { fast = true, slow = true, odd = 1 }";
+        let given = || Layers::new().toml(given).settings().unwrap();
+        let (mut one, mut two) = (given(), given());
+        one.section::<Kept>().unwrap();
+        one.section::<Tuned>().unwrap();
+        two.section::<Tuned>().unwrap();
+        two.section::<Kept>().unwrap();
+        for settings in [one, two] {
+            assert_eq!(settings.unread(), ["store.tuning.odd"]);
+            assert_eq!(
+                settings.as_read(),
+                json!({"store": {"freed": 7, "tuning": {"fast": true, "slow": true}}})
+            );
+        }
     }
 
     #[test]

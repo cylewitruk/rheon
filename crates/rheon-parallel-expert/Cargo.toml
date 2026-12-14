@@ -15,6 +15,7 @@ rheon-transport.workspace = true
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-experts.workspace = true
+rheon-quant-fp.workspace = true
 rheon-quant-mlx.workspace = true
 
 [lints]

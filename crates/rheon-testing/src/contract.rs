@@ -4,6 +4,7 @@
 use rheon_core::{Backend, Result};
 
 pub mod behind;
+pub mod blocks;
 pub mod completions;
 pub mod memory;
 
@@ -50,6 +51,26 @@ macro_rules! behind_contract {
             buffers_are_put_behind_the_last_one,
             room_is_given_out_once,
             frozen_handles_read_all_and_forks_share_them,
+        }
+    };
+}
+
+/// Declares the tests of [`contract::blocks`]($crate::contract::blocks) on the [`Device`]($crate::contract::Device) an
+/// expression gives, each with the attributes after it.
+#[macro_export]
+macro_rules! blocks_contract {
+    ($device:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::contract_tests! {
+            [$(#[$attr])*] $device, blocks:
+            parts_hold_their_own_bytes,
+            a_part_that_cannot_be_is_told_from_one_in_use,
+            pieces_of_a_part_written_at_once_all_stay,
+            loading_a_part_waits_for_no_use_of_another,
+            bytes_are_given_again_once_nothing_uses_them,
+            bytes_go_to_one_of_many,
+            threads_that_divide_a_block_keep_their_bytes,
+            parts_outlive_their_block,
+            a_slot_is_given_only_a_buffer_that_nothing_uses,
         }
     };
 }

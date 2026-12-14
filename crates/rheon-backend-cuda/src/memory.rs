@@ -1,11 +1,11 @@
 //! Device memory and the uses of it.
 
-use std::{mem, slice, sync::Arc};
+use std::{mem, ops::Range, sync::Arc};
 
 use cudarc::driver::{result, sys};
-use rheon_core::{Error, Result, host::Reach};
+use rheon_core::{Error, Result, host::Reach, records::COPY_BLOCK};
 use rheon_queue::{
-    access::{self, Access, Claim, Use, User},
+    access::{self, Access, Claim, Held, Use, User},
     freed::Freed,
     grant::Claimed,
 };
@@ -53,6 +53,8 @@ struct Memory {
     id: u64,
     /// Taken when the memory is dropped.
     raw: Option<Raw>,
+    /// Where in those bytes its allocations count theirs from.
+    base: usize,
     access: Access,
     reach: Reach,
     /// Where it goes once nobody uses it.
@@ -84,6 +86,7 @@ impl Memory {
         Ok(Self {
             id: access::unique_id(),
             raw: Some(raw),
+            base: 0,
             access: Access::default(),
             reach: Reach::new(len),
             freed: Arc::clone(freed),
@@ -114,9 +117,22 @@ pub struct Allocation {
     start: usize,
     /// Bytes asked for. There may be more; see [`padded`](Self::padded).
     len: usize,
+    /// What the memory counts for it: its padded bytes, or for a part of a block, up to where the next may start.
+    counted: Range<usize>,
 }
 
 impl Allocation {
+    /// `len` bytes of `memory` from `start` on, of which it counts `counted`.
+    fn counted(memory: Arc<Memory>, (start, len): (usize, usize), counted: Range<usize>) -> Self {
+        Self {
+            id: access::unique_id(),
+            memory,
+            start,
+            len,
+            counted,
+        }
+    }
+
     /// Allocates `len` bytes in a memory of their own, zeroed or holding anything, with room for `room` more behind them, which
     /// hold anything.
     pub fn new(
@@ -129,13 +145,8 @@ impl Allocation {
         let own = padded(len).ok_or_else(failed)?;
         let all = own.checked_add(room).and_then(padded).ok_or_else(failed)?;
         let memory = Memory::new(device, freed, all, if zeroed { own } else { 0 })?;
-        memory.reach.add(own);
-        Ok(Self {
-            id: access::unique_id(),
-            memory: Arc::new(memory),
-            start: 0,
-            len,
-        })
+        memory.reach.add(&(0..own));
+        Ok(Self::counted(Arc::new(memory), (0, len), 0..own))
     }
 
     /// `len` bytes right behind these, if nothing else is there. They hold anything. Only whole words can be.
@@ -145,13 +156,9 @@ impl Allocation {
             return None;
         }
         let start = self.start + self.len;
-        self.memory.reach.add_after(start, len)?;
-        Some(Self {
-            id: access::unique_id(),
-            memory: Arc::clone(&self.memory),
-            start,
-            len,
-        })
+        let end = self.memory.reach.add_after(start, len)?;
+        let memory = Arc::clone(&self.memory);
+        Some(Self::counted(memory, (start, len), start..end))
     }
 
     /// The first `bytes` of `last`, with what `before` has before it, as one. `None` if they aren't next to each other, or can't be cut
@@ -166,14 +173,11 @@ impl Allocation {
             Some(before) => before.start,
             None => last.start,
         };
-        let joined = Self {
-            id: access::unique_id(),
-            memory: Arc::clone(&last.memory),
-            start,
-            len: last.start + bytes - start,
-        };
-        joined.memory.reach.add(joined.end());
-        Some(joined)
+        let end = last.start + bytes;
+        let counted = start..end.next_multiple_of(WORD);
+        last.memory.reach.add(&counted);
+        let memory = Arc::clone(&last.memory);
+        Some(Self::counted(memory, (start, end - start), counted))
     }
 
     /// Whether `next` starts where these end, in the same memory.
@@ -184,11 +188,6 @@ impl Allocation {
     /// Whether `other` is bytes of the same memory.
     pub fn shares_memory(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.memory, &other.memory)
-    }
-
-    /// Where the bytes that are theirs alone end.
-    fn end(&self) -> usize {
-        self.start + self.padded()
     }
 
     /// Tells these bytes from others.
@@ -208,7 +207,7 @@ impl Allocation {
 
     /// Where the device has them.
     pub fn address(&self) -> sys::CUdeviceptr {
-        self.memory.raw().address + self.start as u64
+        self.memory.raw().address + (self.memory.base + self.start) as u64
     }
 
     /// The device it is on.
@@ -218,7 +217,7 @@ impl Allocation {
 
     /// The contents, once no submitted work writes them.
     pub fn read(&self) -> Result<Vec<u8>> {
-        let _held = Held::new(self, Use::Read, 0..self.len);
+        let _held = self.hold(Use::Read, 0..self.len);
         let mut bytes = vec![0; self.len];
         if self.len > 0 {
             self.device().transfer(false, || {
@@ -236,7 +235,7 @@ impl Allocation {
         if bytes.is_empty() {
             return Ok(());
         }
-        let _held = Held::new(self, Use::Write, offset..offset + bytes.len());
+        let _held = self.hold(Use::Write, offset..offset + bytes.len());
         // A copy from pageable memory may return once the bytes are staged, before the device has them: fenced.
         self.device().transfer(true, || {
             // SAFETY: the range is within the allocation, and the host's write access keeps everyone else out of it.
@@ -261,7 +260,7 @@ impl Allocation {
         device.check()?;
         let mut staging = device.staging(len)?;
         fill(staging.bytes_mut())?;
-        let _held = Held::new(self, Use::Write, offset..offset + len);
+        let _held = self.hold(Use::Write, offset..offset + len);
         let copied = device.try_transfer(false, || {
             // SAFETY: as in `write`; a copy from pinned memory is synchronous, so the staging bytes may be used again after it.
             unsafe { result::memcpy_htod_sync(self.address() + offset as u64, staging.bytes()) }
@@ -284,6 +283,12 @@ impl Allocation {
         }
     }
 
+    /// The host's use of bytes `range` of it, until it is dropped.
+    fn hold(&self, mode: Use, range: Range<usize>) -> Held<'_> {
+        let bytes = self.start + range.start..self.start + range.end;
+        self.memory.access.hold(bytes, mode)
+    }
+
     fn fits(&self, offset: usize, len: usize) -> Result<()> {
         if offset.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(Error::Shape(format!(
@@ -297,7 +302,7 @@ impl Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.memory.reach.release(self.end());
+        self.memory.reach.release(&self.counted);
     }
 }
 
@@ -327,27 +332,28 @@ fn padded(len: usize) -> Option<usize> {
     len.max(1).checked_next_multiple_of(WORD)
 }
 
-/// A host use of bytes of an allocation, until it is dropped.
-struct Held<'a>(&'a Allocation, Claim);
+/// A memory that its user divides into allocations: [`Blocks`](rheon_core::Blocks)' on CUDA.
+#[derive(Debug)]
+pub struct Block(Arc<Memory>);
 
-impl<'a> Held<'a> {
-    /// The host's use of bytes `range` of `allocation`.
-    fn new(allocation: &'a Allocation, mode: Use, range: std::ops::Range<usize>) -> Self {
-        let start = allocation.start + range.start;
-        let end = allocation.start + range.end.max(range.start + 1);
-        let claim = Claim {
-            user: User::Host,
-            mode,
-            bytes: start..end,
-        };
-        allocation.access().begin(slice::from_ref(&claim));
-        Self(allocation, claim)
+impl Block {
+    /// A block of `len` bytes that hold anything, from a multiple of [`COPY_BLOCK`] on.
+    pub fn new(device: &Arc<Device>, freed: &Arc<Freed<Raw>>, len: usize) -> Result<Self> {
+        let all = len.checked_add(COPY_BLOCK).and_then(padded);
+        let all = all.ok_or_else(|| Error::Backend(format!("can't allocate {len} bytes")))?;
+        let mut memory = Memory::new(device, freed, all, 0)?;
+        let past = memory.raw().address % COPY_BLOCK as u64;
+        // Less than a block.
+        memory.base = usize::try_from(past).map_or(0, |past| (COPY_BLOCK - past) % COPY_BLOCK);
+        memory.reach = Reach::new(len);
+        Ok(Self(Arc::new(memory)))
     }
-}
 
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        self.0.access().end(&self.1);
+    /// Bytes `range` of it, if no other allocation has any of them.
+    pub fn take(&self, range: &Range<usize>) -> Result<Allocation> {
+        let counted = self.0.reach.take(range)?;
+        let bytes = (range.start, range.len());
+        Ok(Allocation::counted(Arc::clone(&self.0), bytes, counted))
     }
 }
 
@@ -359,7 +365,7 @@ mod tests {
         time::Duration,
     };
 
-    use rheon_core::{Backend as _, DType, Frozen, TensorDesc};
+    use rheon_core::{Backend as _, Blocks as _, DType, Frozen, TensorDesc};
     use rheon_queue::{
         access::{self, Use, User},
         grant::Grant,
@@ -385,5 +391,56 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the read waited for the write behind it");
         drop((writing, read));
+    }
+
+    /// While the write of one piece of a part is granted, the host writes another, in place and through pinned memory.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn a_piece_is_written_while_another_of_its_part_is() {
+        let backend = Backend::new().unwrap();
+        let block = backend.block(256).unwrap();
+        let part = Backend::take(&block, 32..66).unwrap();
+        // Not whole words.
+        let writing = part.0.hold(Use::Write, 0..7);
+        let (tell, told) = mpsc::channel();
+        let other = Arc::clone(&part.0);
+        thread::spawn(move || {
+            other.write(7, &[1; 13]).unwrap();
+            let fill = |to: &mut [u8]| {
+                to.fill(2);
+                Ok(())
+            };
+            other.write_with(20, 14, fill).unwrap();
+            tell.send(()).unwrap();
+        });
+        told.recv_timeout(Duration::from_secs(5))
+            .expect("the writes waited for that of another piece");
+        drop(writing);
+        assert_eq!(
+            part.0.read().unwrap()[7..],
+            [vec![1; 13], vec![2; 14]].concat()
+        );
+    }
+
+    /// While a queue holds the read of a part, the host loads those beside it.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn a_part_is_loaded_while_a_queue_reads_its_neighbour() {
+        let backend = Backend::new().unwrap();
+        let block = backend.block(256).unwrap();
+        let [before, read, after] =
+            [0..18, 32..50, 64..82].map(|range| Backend::take(&block, range).unwrap());
+        let queue = User::Queue(access::unique_id());
+        let reading = Grant::one(queue, Arc::clone(&read.0), Use::Read);
+        let (tell, told) = mpsc::channel();
+        thread::spawn(move || {
+            for part in [&before, &after] {
+                part.0.write(0, &[1; 18]).unwrap();
+            }
+            tell.send(()).unwrap();
+        });
+        told.recv_timeout(Duration::from_secs(5))
+            .expect("the writes waited for the read between them");
+        drop(reading);
     }
 }

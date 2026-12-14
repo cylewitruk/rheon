@@ -98,7 +98,7 @@ fn within_bounds(forms: &[Form]) {
         "layers.0.ffn.experts.0.w1",
         "layers.0.ffn.experts.0.w2",
     ] {
-        let tensors = format.matrix(&file, name).unwrap();
+        let tensors = format.matrix(&file, name, None).unwrap();
         let [outputs, cols] = tensors.shape();
         let weights = tensors.values().unwrap();
         let matrix = Linear::<BlockFloat>::matrix(&metal, &tensors).unwrap();
@@ -128,7 +128,7 @@ fn within_bounds(forms: &[Form]) {
 #[test]
 fn inputs_past_what_their_decoded_values_hold_are_as_stored() {
     let (file, metal) = (fixture(), metal());
-    let tensors = format(&file).matrix(&file, "edge").unwrap();
+    let tensors = format(&file).matrix(&file, "edge", None).unwrap();
     let matrix = Linear::<BlockFloat>::matrix(&metal, &tensors).unwrap();
     let x = file.require("product.edge.x").unwrap().to_f32s().unwrap();
     let want = file.require("product.edge.y").unwrap().to_f32s().unwrap();
@@ -145,7 +145,7 @@ fn a_rows_bytes_dont_depend_on_the_rows_beside_it() {
     let (file, metal) = (fixture(), metal());
     let format = format(&file);
     for name in ["layers.0.attn.wq_a", "layers.0.ffn.experts.0.w1"] {
-        let tensors = format.matrix(&file, name).unwrap();
+        let tensors = format.matrix(&file, name, None).unwrap();
         let [outputs, cols] = tensors.shape();
         let matrix = Linear::<BlockFloat>::matrix(&metal, &tensors).unwrap();
         let all: Vec<f32> = values(40 * cols, 7, 3.0)

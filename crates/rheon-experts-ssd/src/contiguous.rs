@@ -5,6 +5,7 @@
 //! structure from its headers; [`verify`] reads everything, the source's files and the copy's, against the manifest.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs::{self, File},
     io::{self, BufWriter, Read as _},
@@ -20,18 +21,19 @@ use std::{
 };
 
 use rheon_core::{
-    DType, EncodedRecord, Encoding, Error, ExpertCatalog, ExpertKey, ExpertLayout, Experts, Layout,
-    PLAIN, QuantFormat, RecordLayout, Result, TensorDesc, TensorView, encode_record,
+    DType, EncodedRecord, Encoding, Error, ExpertCatalog, ExpertKey, ExpertLayout, Experts,
+    FromFiles, Layout, PLAIN, QuantFormat, RecordLayout, Result, TensorDesc, TensorFile,
+    TensorView, encode_record,
     records::{COPY_BLOCK, RECORD_ALIGN},
 };
-use rheon_experts::{Reader as _, Stacks};
+use rheon_experts::{Reader as _, Stacked, Ways};
 use rheon_weights_safetensors::{
     Hashing, Laid, Place, Places, Stage, Staging, Streaming, hex, parent_and_name, write_synced,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::{Disks, Source};
+use crate::{Disks, Source, found_in_copy, housed};
 
 #[cfg(test)]
 mod ambiguity;
@@ -191,18 +193,20 @@ impl Default for Writing {
     }
 }
 
-/// Writes a contiguous copy of the experts of `catalog` that the checkpoint in `source` holds (whose tensors `stacks` names
-/// may be slices of stacked ones) to `dest`, which must not exist, each in the encoding `writing` names, or as the catalog lays it
-/// out; its manifest. See [`write_with`].
+/// Writes a contiguous copy of the experts of `catalog` that the checkpoint in `source` holds, in one of `ways`, to `dest`, which must not
+/// exist, each in the encoding `writing` names, or as the catalog lays it out; its manifest. See [`write_with`].
 pub fn write<X: Experts>(
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
     dest: &Path,
     writing: &Writing,
-) -> Result<Manifest> {
+) -> Result<Manifest>
+where
+    X::Quant: FromFiles,
+{
     let encoding = X::Quant::encoding(writing.encoding.as_deref().unwrap_or(PLAIN))?;
-    write_with(catalog, source, stacks, dest, writing, &encoding)
+    write_with(catalog, source, ways, dest, writing, &encoding)
 }
 
 /// Writes a contiguous copy as [`write`] does, each record's matrices in `encoding`, which a first pass over the experts' records
@@ -217,11 +221,14 @@ pub fn write<X: Experts>(
 pub fn write_with<X: Experts, E: Encoding<X::Quant>>(
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
     dest: &Path,
     writing: &Writing,
     encoding: &E,
-) -> Result<Manifest> {
+) -> Result<Manifest>
+where
+    X::Quant: FromFiles,
+{
     let (parent, name) = parent_and_name(dest)?;
     let lock = parent.join(format!(".{name}.lock"));
     let prefix = format!(".{name}.staging.");
@@ -234,7 +241,7 @@ pub fn write_with<X: Experts, E: Encoding<X::Quant>>(
         progress(writing, Progress::Naming);
     })?;
     progress(writing, Progress::Staged);
-    let manifest = fill(catalog, source, stacks, staging.path(), writing, encoding)?;
+    let manifest = fill(catalog, source, ways, staging.path(), writing, encoding)?;
     progress(writing, Progress::Publishing);
     let published = staging.publish()?;
     progress(writing, Progress::Published);
@@ -274,14 +281,18 @@ fn progress(writing: &Writing, at: Progress) {
 fn fill<X: Experts, E: Encoding<X::Quant>>(
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
     staging: &Path,
     writing: &Writing,
     encoding: &E,
-) -> Result<Manifest> {
-    let from = Source::open(source)?.stacked(stacks);
+) -> Result<Manifest>
+where
+    X::Quant: FromFiles,
+{
+    let from = Source::open(source)?;
     let origin = origin_to_record(&from, writing.checksums)?;
-    let disks = Disks::new(Arc::clone(catalog)).with(from)?;
+    let disks = Disks::new(Arc::clone(catalog)).kept(ways).with(from)?;
+    let stacks = &disks.sources[0].stacks;
     let experts: Vec<ExpertKey> = match &writing.experts {
         Some(chosen) => {
             let chosen: BTreeSet<ExpertKey> = chosen.iter().copied().collect();
@@ -292,7 +303,7 @@ fn fill<X: Experts, E: Encoding<X::Quant>>(
             }
             chosen.into_iter().collect()
         }
-        None => keys(catalog).filter(|&key| disks.has(key)).collect(),
+        None => catalog.keys().filter(|&key| disks.has(key)).collect(),
     };
     if let Some(key) = writing.exclude.iter().find(|&&key| !disks.has(key)) {
         return Err(Error::InvalidConfig(format!(
@@ -304,22 +315,21 @@ fn fill<X: Experts, E: Encoding<X::Quant>>(
         .into_iter()
         .filter(|key| !left_out.contains(key))
         .collect();
-    // The copy's own catalog: its records as the encoding lays them out.
+    // The copy's own catalog: its records as the encoding lays them out; beside the model's other weights, named as they are.
     let record = |key| encoded_record(catalog, &disks, key, encoding);
+    let named = if writing.weights {
+        housed(catalog, stacks)
+    } else {
+        Cow::Borrowed(catalog)
+    };
     let encoded = (!encoding.keeps())
-        .then(|| encoded(catalog, &experts, &record, writing.threads))
+        .then(|| encoded(&named, &experts, &record, writing.threads))
         .transpose()?;
-    let out = encoded.as_ref().unwrap_or(catalog);
+    let out = encoded.as_ref().unwrap_or(&named);
     let shards = lay_out(out, &experts, writing.shard_bytes)?;
     let count = shards.len();
     let name = |n: usize| format!("experts-{:05}-of-{count:05}.safetensors", n + 1);
-    // With weights, the source is checked whole before anything is written, and its metadata goes into every shard.
-    let held: Vec<ExpertKey> = keys(catalog).filter(|&key| disks.has(key)).collect();
-    let metadata = if writing.weights {
-        weights::metadata_of(catalog, source, &held)?
-    } else {
-        BTreeMap::new()
-    };
+    let metadata = metadata_of(out, &experts, (source, ways), writing.weights)?;
     let shared = Writer {
         catalog,
         out,
@@ -345,7 +355,8 @@ fn fill<X: Experts, E: Encoding<X::Quant>>(
     }
     let mut model = None;
     if writing.weights {
-        let (written, others) = weights::write(catalog, source, staging, &metadata, writing)?;
+        let parts = (&**catalog, ways);
+        let (written, others) = weights::write(parts, source, staging, &metadata, writing)?;
         index.extend(others);
         model = Some(written);
     }
@@ -372,6 +383,48 @@ fn fill<X: Experts, E: Encoding<X::Quant>>(
     File::open(staging)?.sync_all()?;
     progress(writing, Progress::Checked);
     Ok(manifest)
+}
+
+/// The metadata of each shard of a copy of `experts`, as `out` has them, of the folder `source` that keeps them in one of `ways`: all
+/// that their format says of them; or with the model's other `weights`, the source's, with what the copy's files don't say of them.
+fn metadata_of<X: Experts>(
+    out: &ExpertCatalog<X>,
+    experts: &[ExpertKey],
+    (source, ways): (&Path, &Ways),
+    weights: bool,
+) -> Result<BTreeMap<String, String>>
+where
+    X::Quant: FromFiles,
+{
+    let written = matrices(out, experts)?;
+    if !weights {
+        return Ok(X::Quant::metadata(written));
+    }
+    let mut metadata = weights::metadata_of(source)?;
+    let said = weights::format_of::<X::Quant>(source, &metadata)?;
+    // The source's settings may go by the names of any stacks.
+    let called = Stacked {
+        source: None::<TensorFile>,
+        stacks: ways.each(),
+    };
+    metadata.extend(said.unsaid(&called, written));
+    Ok(metadata)
+}
+
+/// The matrices of `experts` of `catalog`, with their layouts.
+fn matrices<'c, X: Experts>(
+    catalog: &'c ExpertCatalog<X>,
+    experts: &[ExpertKey],
+) -> Result<Vec<(&'c str, &'c ExpertLayout<X>)>> {
+    let mut matrices = Vec::new();
+    for &key in experts {
+        let layouts = catalog.layout(key)?.matrices().iter();
+        matrices.extend(
+            (catalog.matrices(key)?.iter().zip(layouts))
+                .map(|(name, matrix)| (name.as_str(), &matrix.layout)),
+        );
+    }
+    Ok(matrices)
 }
 
 /// The encodings, other than their format's own, that `experts` of `catalog` are stored in, in order.
@@ -827,7 +880,7 @@ fn lay_out<X: Experts>(
 ) -> Result<Vec<Shard>> {
     // Every name of the catalog, chosen or not: none may take the padding's prefix, and none may repeat.
     let mut names = BTreeSet::new();
-    for key in keys(catalog) {
+    for key in catalog.keys() {
         for name in catalog.tensors(key)? {
             if name.starts_with(PADDING) || name == METADATA {
                 return Err(Error::InvalidConfig(format!(
@@ -933,7 +986,7 @@ pub fn check_with<X: Experts>(
     validate(dir, &manifest)?;
     check_shards(dir, places, &manifest)?;
     let mut held = BTreeMap::new();
-    for key in keys(catalog) {
+    for key in catalog.keys() {
         let names = catalog.tensors(key)?;
         let layout = catalog.layout(key)?;
         let found: Vec<_> = names.iter().filter_map(|name| places.get(name)).collect();
@@ -986,7 +1039,7 @@ pub fn check_with<X: Experts>(
         ));
     }
     // A declared expert the catalog doesn't name, such as a layer that guesses an engine leaves off, is the copy's, not read.
-    let named: BTreeSet<ExpertKey> = keys(catalog).collect();
+    let named: BTreeSet<ExpertKey> = catalog.keys().collect();
     let declared: BTreeSet<ExpertKey> = (manifest.experts.iter())
         .map(|&[layer, expert]| ExpertKey { layer, expert })
         .filter(|key| named.contains(key))
@@ -1217,9 +1270,8 @@ fn validate(dir: &Path, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-/// Checks every copied record: the copy in `dir` is [`check`]ed; the source in `source` (whose tensors `stacks` names may be slices
-/// of stacked ones) must be the one its manifest names; each record must equal its canonical bytes read from the source, and the
-/// bytes between records must be zeros. A copy written with checksums must also match them all, the source's and its own. Without
+/// Checks every copied record: the copy in `dir` is [`check`]ed; the source in `source`, which keeps them in one of `ways`, must be the
+/// one its manifest names; each record must equal its canonical bytes read from the source, and the bytes between records must be zeros. A copy written with checksums must also match them all, the source's and its own. Without
 /// checksums, a change to a tensor of the source that wasn't copied, or the same change to both, isn't seen.
 ///
 /// Each matrix is checked as the copy shows it was written: kept, or in one of the encodings its manifest lists, by the names its
@@ -1229,9 +1281,9 @@ pub fn verify<X: Experts>(
     dir: &Path,
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
 ) -> Result<Manifest> {
-    verify_among(dir, catalog, source, stacks, &listed::<X>(dir)?)
+    verify_among(dir, catalog, source, ways, &listed::<X>(dir)?)
 }
 
 /// The same, each matrix kept or in one of `encodings`: whichever's tensors the copy holds, by their names, descriptors and bytes.
@@ -1239,10 +1291,10 @@ fn verify_among<X: Experts, E: Encoding<X::Quant>>(
     dir: &Path,
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
     encodings: &[E],
 ) -> Result<Manifest> {
-    verify_in(dir, catalog, source, stacks, &Expected::Inferred(encodings))
+    verify_in(dir, catalog, source, ways, &Expected::Inferred(encodings))
 }
 
 /// The encodings the manifest of the copy in `dir` lists, as format `X::Quant` names them.
@@ -1259,10 +1311,10 @@ pub fn verify_with<X: Experts, E: Encoding<X::Quant>>(
     dir: &Path,
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
     encoding: &E,
 ) -> Result<Manifest> {
-    verify_in(dir, catalog, source, stacks, &Expected::Replayed(encoding))
+    verify_in(dir, catalog, source, ways, &Expected::Replayed(encoding))
 }
 
 /// The same, each record as `expected` says.
@@ -1270,21 +1322,24 @@ fn verify_in<X: Experts, E: Encoding<X::Quant>>(
     dir: &Path,
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
     expected: &Expected<'_, E>,
 ) -> Result<Manifest> {
     let declared = manifest(dir)?;
-    let from = Source::open(source)?.stacked(stacks);
+    let from = Source::open(source)?;
     same_origin(dir, &declared, &from)?;
-    let disks = Disks::new(Arc::clone(catalog)).with(from)?;
+    let disks = Disks::new(Arc::clone(catalog)).kept(ways).with(from)?;
     // The copy's catalog: the experts it declares, of those `catalog` names, as the encoding lays them out.
-    let named: BTreeSet<ExpertKey> = keys(catalog).collect();
+    let named: BTreeSet<ExpertKey> = catalog.keys().collect();
     let experts: Vec<ExpertKey> = (declared.experts.iter())
         .map(|&[layer, expert]| ExpertKey { layer, expert })
         .filter(|key| named.contains(key))
         .collect();
     let threads = thread::available_parallelism().map_or(1, NonZero::get);
     let (places, files) = Places::open(dir)?;
+    // As the copy names them, which may keep them elsewhere than the source.
+    let there = housed(catalog, &found_in_copy(catalog, (&places, &declared), ways));
+    let (own, catalog) = (catalog, &*there);
     let copy = Copied {
         dir,
         places: &places,
@@ -1324,7 +1379,7 @@ fn verify_in<X: Experts, E: Encoding<X::Quant>>(
     }
     compare_shards(dir, &manifest, (&places, &held), out, &record)?;
     if let Some(model) = &manifest.model {
-        weights::verify(dir, catalog, source, model)?;
+        weights::verify(dir, (own, ways), source, model)?;
     }
     Ok(manifest)
 }
@@ -1449,13 +1504,13 @@ pub fn verify_model<X: Experts>(
     dir: &Path,
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
 ) -> Result<Manifest> {
     let Some(model) = manifest(dir)?.model else {
         return Err(not_a_model(dir));
     };
     weights::input(dir, source, &model)?;
-    verify(dir, catalog, source, stacks)
+    verify(dir, catalog, source, ways)
 }
 
 /// The same for a copy written in `encoding`, as [`verify_with`] checks one.
@@ -1463,14 +1518,14 @@ pub fn verify_model_with<X: Experts, E: Encoding<X::Quant>>(
     dir: &Path,
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
     encoding: &E,
 ) -> Result<Manifest> {
     let Some(model) = manifest(dir)?.model else {
         return Err(not_a_model(dir));
     };
     weights::input(dir, source, &model)?;
-    verify_with(dir, catalog, source, stacks, encoding)
+    verify_with(dir, catalog, source, ways, encoding)
 }
 
 /// Refuses the copy in `dir`, which holds the model's experts alone.
@@ -1481,15 +1536,24 @@ fn not_a_model(dir: &Path) -> Error {
     )
 }
 
-/// The experts of `catalog` that the folder in `dir` holds, whose tensors `stacks` names may be slices of stacked ones: such as a
-/// rank's current folder, for a migration of its share.
+/// The experts of `catalog` that the folder in `dir` holds, which keeps them in one of `ways`: such as a
+/// rank's current folder, for a migration of its share. Fails if it holds none.
 pub fn experts_of<X: Experts>(
     catalog: &Arc<ExpertCatalog<X>>,
     dir: &Path,
-    stacks: &Stacks,
+    ways: &Ways,
 ) -> Result<Vec<ExpertKey>> {
-    let disks = Disks::new(Arc::clone(catalog)).with(Source::open(dir)?.stacked(stacks))?;
-    Ok(keys(catalog).filter(|&key| disks.has(key)).collect())
+    let disks = Disks::new(Arc::clone(catalog))
+        .kept(ways)
+        .with(Source::open(dir)?)?;
+    let held: Vec<ExpertKey> = catalog.keys().filter(|&key| disks.has(key)).collect();
+    if held.is_empty() {
+        return Err(Error::InvalidConfig(format!(
+            "{} holds none of the experts",
+            dir.display()
+        )));
+    }
+    Ok(held)
 }
 
 /// Whether `file` holds `bytes` at `start`.
@@ -1516,18 +1580,6 @@ fn zeros(file: &File, range: Range<u64>, chunk: &mut [u8]) -> Result<bool> {
         }
     }
     Ok(true)
-}
-
-/// Every expert of `catalog`, in order.
-fn keys<X: Experts>(catalog: &ExpertCatalog<X>) -> impl Iterator<Item = ExpertKey> + '_ {
-    catalog.layers().flat_map(|(layer, experts)| {
-        (0..experts.count()).filter_map(move |expert| {
-            Some(ExpertKey {
-                layer,
-                expert: u16::try_from(expert).ok()?,
-            })
-        })
-    })
 }
 
 /// The sha256 of a safetensors file's JSON header, padding included.

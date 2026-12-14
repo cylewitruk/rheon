@@ -1,0 +1,540 @@
+//! A link written from scratch, with what any crate has: over TCP, between two ranks that the builder makes, with settings of its own.
+//! They give one rank's tokens and log probabilities; and whichever end goes away, and when, the other one ends soon, saying so.
+
+#![cfg(unix)]
+
+use std::{
+    collections::HashMap,
+    io::{self, Read as _, Write as _},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    path::Path,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use rheon::{
+    Backend, Dense, Engine, Error, Result,
+    builder::{MakeRequesting, MakeServing, Requesting, Served, ServingLink, link::MakeLink},
+    cpu,
+    family::Tensors,
+    parallel_expert::Copied,
+    safetensors::Checkpoint,
+    settings::{Layers, Section, Settings},
+    testing::{MadeUpRouted, ROUTED_PRESET, picks},
+    transport::{Request, Requests, Serves},
+};
+use serde::{Deserialize, Serialize};
+
+/// What a link over TCP reads of the settings.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TcpSettings {
+    /// How long the ends wait for each other at first.
+    patience_ms: u64,
+    /// The most bytes of a message.
+    most: usize,
+}
+
+impl Section for TcpSettings {
+    const NAME: &'static str = "tcp";
+}
+
+/// What a message is. A request, with its tag before its bytes, is answered by a reply or why there is none, under its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Request = 0,
+    Reply = 1,
+    Failed = 2,
+    Stop = 3,
+}
+
+/// A message: what it is, its number, and its bytes.
+type Message = (Kind, u64, Vec<u8>);
+
+/// Bytes before a message's own: its kind, its number and how many there are.
+const HEAD: usize = 17;
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lost(why: &(impl ToString + ?Sized)) -> Error {
+    Error::Lost(why.to_string())
+}
+
+/// One end's connection: whoever holds it sends whole messages. It ends with the link.
+struct Connection {
+    stream: Mutex<TcpStream>,
+    most: usize,
+    /// For a test: after how many uses it goes away, as a host that stops would, and how many there were.
+    dies: Option<usize>,
+    uses: AtomicUsize,
+}
+
+impl Connection {
+    /// Makes `stream` one, and hands each message that comes to `took`, and why there are no more, on a thread of its own.
+    fn new(
+        stream: TcpStream,
+        settings: &TcpSettings,
+        dies: Option<usize>,
+        mut took: impl FnMut(io::Result<Message>) + Send + 'static,
+    ) -> Result<Arc<Self>> {
+        stream.set_nodelay(true)?;
+        let (mut from, most) = (stream.try_clone()?, settings.most);
+        thread::spawn(move || {
+            loop {
+                let message = receive(&mut from, most);
+                let ended = message.is_err();
+                took(message);
+                if ended {
+                    return;
+                }
+            }
+        });
+        Ok(Arc::new(Self {
+            stream: Mutex::new(stream),
+            most,
+            dies,
+            uses: AtomicUsize::new(0),
+        }))
+    }
+
+    /// Sends a message of `bytes`, those of `parts` one after another.
+    fn send(&self, kind: Kind, number: u64, parts: &[&[u8]]) -> Result<()> {
+        let len: usize = parts.iter().map(|part| part.len()).sum();
+        if len > self.most {
+            return Err(Error::Shape(format!(
+                "a message of {len} bytes, of at most {}",
+                self.most
+            )));
+        }
+        let mut message = Vec::with_capacity(HEAD + len);
+        message.push(kind as u8);
+        message.extend(number.to_le_bytes());
+        message.extend((len as u64).to_le_bytes());
+        message.extend(parts.concat());
+        lock(&self.stream)
+            .write_all(&message)
+            .map_err(|error| lost(&error))
+    }
+
+    /// Counts a use, and goes away if it is time.
+    fn used(&self) {
+        if Some(self.uses.fetch_add(1, Ordering::Relaxed)) == self.dies {
+            self.end();
+        }
+    }
+
+    fn end(&self) {
+        // It may have ended already.
+        drop(lock(&self.stream).shutdown(Shutdown::Both));
+    }
+}
+
+/// The next message, of at most `most` bytes.
+fn receive(from: &mut TcpStream, most: usize) -> io::Result<Message> {
+    let mut head = [0; HEAD];
+    from.read_exact(&mut head)?;
+    let kinds = [Kind::Request, Kind::Reply, Kind::Failed, Kind::Stop];
+    let word = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().unwrap());
+    let len = usize::try_from(word(9)).ok().filter(|len| *len <= most);
+    let (Some(kind), Some(len)) = (kinds.get(usize::from(head[0])), len) else {
+        return Err(io::Error::other("not a message"));
+    };
+    let mut bytes = vec![0; len];
+    from.read_exact(&mut bytes)?;
+    Ok((*kind, word(1), bytes))
+}
+
+/// What comes for a request: a reply, or why there is none.
+type Answer = Result<Vec<u8>, String>;
+
+/// Who waits for which number, until no more answers come.
+type Waiting = Arc<Mutex<Option<HashMap<u64, Sender<Answer>>>>>;
+
+/// The end that asks.
+struct Asks {
+    connection: Arc<Connection>,
+    waiting: Waiting,
+    next: AtomicUsize,
+    /// Set while nothing else sends.
+    stopped: AtomicBool,
+}
+
+/// A request sent.
+struct Ticket(Receiver<Answer>);
+
+impl Requests for Asks {
+    type Ticket = Ticket;
+
+    fn submit(&self, tag: u64, request: &[u8], _: usize, _: Option<Instant>) -> Result<Ticket> {
+        let number = self.next.fetch_add(1, Ordering::Relaxed) as u64;
+        let (answer, ticket) = mpsc::channel();
+        let mut waiting = lock(&self.waiting);
+        let waiting = waiting
+            .as_mut()
+            .ok_or_else(|| lost("the other end has gone"))?;
+        if self.stopped.load(Ordering::Relaxed) {
+            return Err(lost("the link was stopped"));
+        }
+        waiting.insert(number, answer);
+        let sent = [&tag.to_le_bytes(), request];
+        self.connection.send(Kind::Request, number, &sent)?;
+        self.connection.used();
+        Ok(Ticket(ticket))
+    }
+
+    fn wait(
+        &self,
+        Ticket(ticket): Ticket,
+        into: &mut [u8],
+        until: Option<Instant>,
+    ) -> Result<usize> {
+        let gone = || lost("the other end has gone");
+        let answer = match until {
+            None => ticket.recv().map_err(|_| gone())?,
+            Some(until) => ticket
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .map_err(|error| match error {
+                    RecvTimeoutError::Timeout => Error::Backend("no answer in time".into()),
+                    RecvTimeoutError::Disconnected => gone(),
+                })?,
+        };
+        let reply = answer.map_err(Error::Backend)?;
+        let (got, room) = (reply.len(), into.len());
+        let to = into.get_mut(..got);
+        to.ok_or_else(|| Error::Shape(format!("a reply of {got} bytes into {room}")))?
+            .copy_from_slice(&reply);
+        Ok(got)
+    }
+
+    fn stop(&self) -> Result<()> {
+        let _sending = lock(&self.waiting);
+        if !self.stopped.swap(true, Ordering::Relaxed) {
+            // One that has gone has stopped.
+            drop(self.connection.send(Kind::Stop, 0, &[]));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Asks {
+    fn drop(&mut self) {
+        self.connection.end();
+    }
+}
+
+impl<B: Backend> Requesting<B> for Asks {
+    type Exchange = Copied;
+    type Counts = ();
+
+    fn counts(&self) -> Option<Arc<()>> {
+        None
+    }
+
+    fn close(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The end that serves.
+struct Answers {
+    connection: Arc<Connection>,
+    requests: Mutex<Receiver<io::Result<Message>>>,
+}
+
+/// A request received. Dropped unanswered, it fails at the other end.
+struct Asked {
+    number: u64,
+    tag: u64,
+    bytes: Vec<u8>,
+    connection: Option<Arc<Connection>>,
+}
+
+impl Asked {
+    fn answer(mut self, kind: Kind, bytes: &[u8]) -> Result<()> {
+        let connection = self.connection.take();
+        connection.map_or(Ok(()), |to| to.send(kind, self.number, &[bytes]))
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            drop(connection.send(Kind::Failed, self.number, &[b"dropped unanswered"]));
+        }
+    }
+}
+
+impl Request for Asked {
+    fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Serves for Answers {
+    type Request = Asked;
+
+    fn next(&self, until: Option<Instant>) -> Result<Option<Asked>> {
+        let requests = lock(&self.requests);
+        let next = match until {
+            None => requests.recv().map_err(|error| lost(&error))?,
+            Some(until) => requests
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .map_err(|error| Error::Backend(format!("no request: {error}")))?,
+        };
+        let (kind, number, mut bytes) =
+            next.map_err(|error| lost(&format!("no stop came: {error}")))?;
+        if kind == Kind::Stop {
+            return Ok(None);
+        }
+        let Some((tag, _)) = bytes.split_first_chunk::<8>() else {
+            return Err(lost("a request without a tag"));
+        };
+        let tag = u64::from_le_bytes(*tag);
+        bytes.drain(..8);
+        self.connection.used();
+        Ok(Some(Asked {
+            number,
+            tag,
+            bytes,
+            connection: Some(Arc::clone(&self.connection)),
+        }))
+    }
+
+    fn reply(&self, request: Asked, reply: &[u8]) -> Result<()> {
+        request.answer(Kind::Reply, reply)
+    }
+
+    fn fail(&self, request: Asked, why: &str) -> Result<()> {
+        request.answer(Kind::Failed, why.as_bytes())
+    }
+}
+
+impl Drop for Answers {
+    fn drop(&mut self) {
+        self.connection.end();
+    }
+}
+
+impl<B: Backend> ServingLink<B> for Answers {
+    type Reads = Copied;
+
+    fn in_place(&self) -> u64 {
+        0
+    }
+
+    fn close(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Connects to a rank that serves at an address. For a test, the connection goes away at the use named.
+struct To(SocketAddr, Option<usize>);
+
+impl MakeLink for To {
+    type Settings = TcpSettings;
+}
+
+impl<B: Backend> MakeRequesting<B> for To {
+    type Link = Asks;
+
+    fn requesting(self, _: &Arc<B>, settings: &TcpSettings) -> Result<Asks> {
+        let patience = Duration::from_millis(settings.patience_ms);
+        let stream = TcpStream::connect_timeout(&self.0, patience)?;
+        let waiting = Waiting::new(Mutex::new(Some(HashMap::new())));
+        let told = Arc::clone(&waiting);
+        let took = move |message: io::Result<Message>| {
+            let mut waiting = lock(&told);
+            let Ok((kind, number, bytes)) = message else {
+                // Whoever waits hears of it as its sender goes.
+                *waiting = None;
+                return;
+            };
+            let waits = waiting.as_mut().and_then(|all| all.remove(&number));
+            if let Some(waits) = waits {
+                let answer = match kind {
+                    Kind::Reply => Ok(bytes),
+                    _ => Err(String::from_utf8_lossy(&bytes).into_owned()),
+                };
+                // Nobody may wait any more.
+                drop(waits.send(answer));
+            }
+        };
+        Ok(Asks {
+            connection: Connection::new(stream, settings, self.1, took)?,
+            waiting,
+            next: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
+        })
+    }
+}
+
+/// Serves who connects to a listener first. For a test, the connection goes away at the use named.
+struct At(TcpListener, Option<usize>);
+
+impl MakeLink for At {
+    type Settings = TcpSettings;
+}
+
+impl<B: Backend> MakeServing<B> for At {
+    type Link = Answers;
+
+    fn serving(self, _: &Arc<B>, settings: &TcpSettings) -> Result<Answers> {
+        let until = Instant::now() + Duration::from_millis(settings.patience_ms);
+        self.0.set_nonblocking(true)?;
+        let stream = loop {
+            match self.0.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() > until {
+                        return Err(Error::Backend("nobody connected".into()));
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        stream.set_nonblocking(false)?;
+        let (come, requests) = mpsc::channel();
+        let took = move |message| drop(come.send(message));
+        Ok(Answers {
+            connection: Connection::new(stream, settings, self.1, took)?,
+            requests: Mutex::new(requests),
+        })
+    }
+}
+
+/// The prompt every run reads.
+const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
+/// Tokens decoded after it, at most.
+const NEW: usize = 12;
+/// How long a rank may take to end once the other has gone: less than any waits for a message, or for a link to be let go of.
+const SOON: Duration = Duration::from_secs(9);
+
+fn settings(changes: &[&str]) -> Settings {
+    let own = ["tcp.patience_ms=5000", "tcp.most=1048576"];
+    let layers = (own.iter().chain(changes))
+        .try_fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
+            layers.change(change)
+        });
+    layers.unwrap().settings().unwrap()
+}
+
+/// Two ranks over the model in `dir`, each with `changes` and its end of the link going away at the use that `dies` names: what the
+/// routing rank picks, or why it failed, and whether it then runs again; and what the serving rank did.
+fn two_ranks(
+    dir: &Path,
+    changes: &[&str],
+    dies: [Option<usize>; 2],
+) -> (Result<Vec<u8>>, Result<Served>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let tensors = Checkpoint::read(dir).unwrap();
+    let builder = || {
+        Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+            .using_backend(cpu::Backend::new())
+    };
+    thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            builder()
+                .serving_over(At(listener, dies[1]))
+                .with_settings(settings(changes))
+                .serve_experts()
+        });
+        let routing = builder()
+            .routing_over(To(address, dies[0]), |ranks| ranks)
+            .with_settings(settings(changes))
+            .build()
+            .and_then(|mut ready| {
+                let engine = ready.engine();
+                if dies == [None; 2] {
+                    let got = picks(engine, &PROMPT, NEW);
+                    return ready.finish(Ok(got));
+                }
+                let mut ran = engine.read(&PROMPT).map(drop);
+                while ran.is_ok() {
+                    ran = engine.decode().map(drop);
+                }
+                // It is gone for good: nothing new is read.
+                assert!(engine.read(&PROMPT[1..]).is_err());
+                ready.finish(ran.map(|()| Vec::new()))
+            });
+        (routing, serving.join().unwrap())
+    })
+}
+
+/// What the model in `dir` picks alone.
+fn alone(dir: &Path) -> Vec<u8> {
+    let tensors = Checkpoint::read(dir).unwrap();
+    let mut ready = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+        .using_backend(cpu::Backend::new())
+        .with_settings(settings(&[]))
+        .build()
+        .unwrap();
+    let got = picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(got)).unwrap()
+}
+
+#[test]
+fn ranks_over_tcp_give_one_ranks_tokens() {
+    let made = MadeUpRouted::folder();
+    let want = alone(&made.0);
+    for share in ["0.5", "1.0"] {
+        let share = format!("placement.helper_share={share}");
+        let (got, served) = two_ranks(&made.0, &[&share], [None; 2]);
+        assert_eq!(got.unwrap(), want, "{share}");
+        assert!(served.unwrap().answered > 0);
+    }
+    // Its settings are its own: without them neither end is made, nor when they are too small for what is sent.
+    let (got, served) = two_ranks(&made.0, &["tcp.most=40"], [None; 2]);
+    assert!(got.is_err() && served.is_err());
+}
+
+#[test]
+fn an_end_that_goes_away_ends_the_other_soon() {
+    let made = MadeUpRouted::folder();
+    let all = ["placement.helper_share=1.0"];
+    // While the ranks agree, as the engine starts, and as it runs.
+    for at in (0..12).chain([20, 30]) {
+        for (dies, other) in [([Some(at), None], "serving"), ([None, Some(at)], "routing")] {
+            let begun = Instant::now();
+            let (got, served) = two_ranks(&made.0, &all, dies);
+            let (got, served) = (got.map(drop), served.map(drop));
+            let took = begun.elapsed();
+            assert!(took < SOON, "{took:?}");
+            let left = if other == "serving" { served } else { got };
+            let left = left.expect_err("the other end has gone");
+            assert!(left.is_lost(), "{at}, {other}: {left}");
+        }
+    }
+}
+
+/// A link that was stopped takes no request, though its other end is there.
+#[test]
+fn a_stopped_link_takes_no_further_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let settings = settings(&[]).section::<TcpSettings>().unwrap();
+    let backend = Arc::new(cpu::Backend::new());
+    let asks = To(address, None).requesting(&backend, &settings).unwrap();
+    let before = asks.submit(1, &[1], 1, None);
+    asks.stop().unwrap();
+    let late = asks.submit(2, &[2], 1, None).map(drop);
+    assert!(late.is_err_and(|error| error.is_lost()));
+    // What was sent before is still there to be served.
+    assert!(before.is_ok());
+    let (mut from, _) = listener.accept().unwrap();
+    let kinds = [(); 2].map(|()| receive(&mut from, settings.most).unwrap().0 as u8);
+    assert_eq!(kinds, [Kind::Request as u8, Kind::Stop as u8]);
+}

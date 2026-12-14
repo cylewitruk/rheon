@@ -690,7 +690,7 @@ mod tests {
 
     use rheon::chat::Call;
 
-    use rheon::{builder::ReadyDense, cpu};
+    use rheon::{Dense, builder::ReadyDense, cpu};
     use rheon_arch_llama::family::Llama;
 
     use super::*;
@@ -886,7 +886,7 @@ mod tests {
             listening: None,
         };
         let mut calls = 0;
-        let make = || -> Result<ReadyDense<cpu::Backend, Llama>, Failure> {
+        let make = || -> Result<ReadyDense<cpu::Backend, Llama, Dense>, Failure> {
             calls += 1;
             Err("built".into())
         };

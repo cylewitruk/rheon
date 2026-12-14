@@ -9,10 +9,10 @@ use std::{
 
 use rheon_core::{
     Architecture, Backend, Batch as _, Boundary, Cut, DType, Decision, DenseMatrix,
-    DeviceBuffer as _, Draft as Drafting, Drive, Error, ExpertArithmetic, ExpertCatalog,
-    ExpertLayout, ExpertParams, ExpertStore, Experts, HostMatrix as _, LayerNames, Layout as _,
-    Profile, QuantFormat, Queue, RecordArithmetic, RecordLayout, Records as _, Result, Scoring,
-    Set, TensorDesc, TensorSource, WeightArithmetic,
+    DeviceBuffer as _, Draft as Drafting, Drive, Error, Expert as _, ExpertArithmetic,
+    ExpertCatalog, ExpertLayout, ExpertParams, ExpertStore, Experts, HostMatrix as _, LayerNames,
+    Layout as _, Profile, QuantFormat, Queue, RecordArithmetic, RecordLayout, Records as _, Result,
+    Scoring, Set, TensorDesc, TensorSource, WeightArithmetic,
     capability::ExactOn,
     ir::{
         Bindings, Block, Bound, Effect, Lane, Mix, Passing, PlanCtx, Scored, Stage, StateUse,
@@ -21,6 +21,7 @@ use rheon_core::{
     lower::LowerCx,
     sequence::StepSequence,
 };
+use rheon_experts::Home;
 use rheon_layers::{
     attn::{
         CacheRows, Chunk, ExactLatentAttention, IndexWeights, LatentAttention, LatentWeights,
@@ -52,8 +53,10 @@ use crate::{
     WaitingView, limits::DECODE_ROWS,
 };
 
+/// Where its tensors' names are, as its authors have them.
+pub const HOME: Home = Home::new("model.language_model.", "lm_head");
 /// Prefix of the text model's tensors.
-const PREFIX: &str = "model.language_model.";
+const PREFIX: &str = HOME.prefix;
 
 enum Attention<M, B: Backend> {
     /// With the ranks of the decay and the output gate.
@@ -313,7 +316,10 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
     ) -> Result<(SwigluParams, SwigluWeights<B::Matrix>)> {
         let (hidden, inner) = (params.hidden, params.intermediate);
         let [gate, up, down] = ["gate", "up", "down"].map(|part| format!("{name}.{part}_proj"));
-        let layout = |name: &str| Ok::<_, Error>(self.format.matrix(self.source, name)?.layout());
+        let layout = |name: &str| {
+            let stored = self.format.matrix(self.source, name, Some(hidden))?;
+            Ok::<_, Error>(stored.layout())
+        };
         let params = SwigluParams {
             stacked: layout(&gate)? == layout(&up)?,
             ..params
@@ -349,7 +355,8 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
                 )))
             }
         };
-        let layout = |name: &str| Ok::<_, Error>(self.format.matrix(self.source, name)?.layout());
+        let layout =
+            |name: &str| Ok::<_, Error>(self.format.matrix(self.source, name, None)?.layout());
         let forward = |name: &str| check(name, &layout(name)?, &coverage.forward);
         // Matrices that the reference stacks into one.
         let stacked = |names: &[String]| -> Result<()> {
@@ -461,7 +468,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         let bias = self
             .values(&bias, &[width])
             .or_else(|_| self.values(&bias, &[heads, dim]))?;
-        let rank = |part: &str| self.rank(&format!("{name}.{part}"));
+        let rank = |part: &str| self.rank(&format!("{name}.{part}"), p.hidden);
         let (f, g) = (rank("f_a_proj")?, rank("g_a_proj")?);
         let weights = DeltaWeights {
             q: m("q_proj", width, p.hidden)?,
@@ -490,7 +497,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
             .ok_or_else(|| Error::InvalidConfig("no index".into()))?;
         // Each head's rows are its key matrix, then its value matrix.
         let kv_name = format!("{name}.kv_b_proj");
-        let kv = self.format.matrix(self.source, &kv_name)?;
+        let kv = (self.format).matrix(self.source, &kv_name, Some(p.latent.latent))?;
         let (query, value) = (p.latent.query, p.latent.value);
         let per = query + value;
         check_matrix(
@@ -508,7 +515,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         let gate = self.source.require(&gate_name)?;
         let gate = DenseMatrix::new(gate)?;
         check_matrix(&gate_name, gate.shape(), [index.dim, p.hidden])?;
-        let rank = self.rank(&format!("{name}.q_a_proj"))?;
+        let rank = self.rank(&format!("{name}.q_a_proj"), p.hidden)?;
         if let Some(want) = p.query_rank.filter(|want| *want != rank) {
             return Err(Error::Shape(format!(
                 "{name}.q_a_proj has rank {rank}, not {want}"
@@ -592,11 +599,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         layer: usize,
     ) -> Result<Draft<B::Matrix, B, R::Weights>> {
         let name = format!("{PREFIX}layers.{layer}");
-        if self
-            .source
-            .tensor(&format!("{name}.eh_proj.weight"))
-            .is_none()
-        {
+        if Q::held(self.source, &format!("{name}.eh_proj")).is_none() {
             return Err(Error::InvalidConfig(format!(
                 "no layer {layer} that guesses"
             )));
@@ -695,13 +698,14 @@ pub fn expert_names<X: GlmExperts>(config: &Config) -> Result<Vec<LayerNames>> {
             Ok(LayerNames {
                 layer: at,
                 experts,
+                shapes: X::Kind::shapes(&X::params(config, layer)?),
                 optional,
             })
         })
         .collect()
 }
 
-/// The routed experts of a checkpoint. Reads only its tensors' descriptors.
+/// The routed experts of a checkpoint, with gaps for those it lacks. Reads only its tensors' descriptors.
 pub fn catalog<X: GlmExperts>(
     config: &Config,
     format: &X::Quant,
@@ -709,13 +713,8 @@ pub fn catalog<X: GlmExperts>(
 ) -> Result<ExpertCatalog<X>> {
     let mut catalog = ExpertCatalog::default();
     for layer in expert_names::<X>(config)? {
-        let first = &layer.experts[0];
-        // Those of layers that guess further ahead, where the checkpoint has them.
-        if layer.optional && !first.iter().all(|name| format.matrix(source, name).is_ok()) {
-            continue;
-        }
         let params = X::params(config, usize::from(layer.layer))?;
-        catalog.add(format, source, layer.layer, params, &layer.experts)?;
+        catalog.add_held(format, source, params, &layer)?;
     }
     Ok(catalog)
 }
@@ -752,7 +751,7 @@ where
             source,
         });
         if config.limits.is_some() {
-            let own = (0..config.layers.len(), &["lm_head"][..]);
+            let own = (0..config.layers.len(), &[HOME.head][..]);
             loader.covered(&config, &catalog, coverage, own)?;
         }
         let layers = (0..config.layers.len())
@@ -761,7 +760,7 @@ where
         let (vocab, hidden) = (config.vocab, config.hidden);
         let route = P::Route::params(&config)?;
         let embed = loader.matrix(&format!("{PREFIX}embed_tokens"), vocab, hidden)?;
-        let head = loader.matrix("lm_head", vocab, hidden)?;
+        let head = loader.matrix(HOME.head, vocab, hidden)?;
         let norm = loader.tensor(&format!("{PREFIX}norm.weight"), &[config.hidden])?;
         let terms = Glm5Terms::empty(config.layers.len());
         Ok(Self {

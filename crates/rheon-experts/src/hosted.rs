@@ -198,6 +198,10 @@ impl<R: Reader> Reader for Hosted<R> {
         self.reader.size()
     }
 
+    fn has(&self, key: ExpertKey) -> bool {
+        self.reader.has(key)
+    }
+
     /// A kept record's places, or those of one being read, from memory; else the reader's.
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
         let known = {

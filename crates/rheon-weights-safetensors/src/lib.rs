@@ -16,6 +16,7 @@ use std::{
     fmt::{self, Write as _},
     fs::{self, File},
     io::{self, Read as _},
+    iter,
     marker::PhantomData,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -25,7 +26,7 @@ use std::{
 
 /// The memory a mapped file or checkpoint reads from.
 pub use memmap2::Mmap;
-use rheon_core::{DType, Error, Result, TensorDesc, TensorFile, TensorSource, TensorView};
+use rheon_core::{DType, Error, Listed, Result, TensorDesc, TensorFile, TensorSource, TensorView};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer},
@@ -415,6 +416,26 @@ impl<S: AsRef<[u8]>> TensorSource for Checkpoint<S> {
 
     fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
         Checkpoint::raw(self, name).map(|raw| (raw.dtype, raw.shape, raw.bytes))
+    }
+}
+
+impl<S: AsRef<[u8]>> Listed for Safetensors<S> {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        Self::names(self)
+    }
+
+    fn metadata(&self) -> impl Iterator<Item = &BTreeMap<String, String>> {
+        iter::once(&self.metadata)
+    }
+}
+
+impl<S: AsRef<[u8]>> Listed for Checkpoint<S> {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        Self::names(self)
+    }
+
+    fn metadata(&self) -> impl Iterator<Item = &BTreeMap<String, String>> {
+        self.shards.iter().map(|shard| &shard.metadata)
     }
 }
 

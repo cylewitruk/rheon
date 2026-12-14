@@ -1,36 +1,48 @@
 //! DeepSeek-V4.1 through the builder: the made-up model's folder, by ids, gives the bytes of its engine made by hand, on the CPU and on
-//! Metal; and every tensor the family asks of a checkpoint is there, stored as the checkpoint's headers say it is.
+//! Metal; and every tensor the family loads of a checkpoint is there, stored as the checkpoint's headers say it is.
 
 #![cfg(all(unix, feature = "backend-cpu", feature = "deepseek4"))]
 
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
-    env, fs,
+    collections::{BTreeMap, BTreeSet},
+    env, fs, mem,
     path::Path,
     slice,
     sync::{Arc, Mutex, PoisonError},
+    thread,
 };
 
 #[cfg(all(target_os = "macos", feature = "backend-metal"))]
 use rheon::timed;
 use rheon::{
-    Backend as _, BlockEncoding, DType, Engine, ExpertKey, Minifloat, Result, ScaleRule,
-    TensorSource, TensorView,
+    Backend, BlockEncoding, DType, Engine, ExpertKey, Experts, Listed, Minifloat, Result,
+    ScaleRule, TensorSource, TensorView,
     builder::{
-        ReadyAlone,
-        deepseek4::{DeepSeek4, Settings},
+        deepseek4::{DeepSeek4, TUNING},
+        store::{self, ExpertFiles, MakeStore, OnDemand},
     },
     deepseek4::{self, Config},
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
-    family::{Family as _, Folder},
+    family::Tensors,
     layers::{base::OnDevice, moe::OnHost},
     quant_fp::{BlockFloat, INPUT_FLOOR, ScaledRows},
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Settings as EngineSettings},
+    settings::{Layers, Settings},
+    transport::inproc,
 };
+#[cfg(all(feature = "quant-mlx", feature = "testing"))]
+use rheon::{
+    Dense, HostMatrix as _, QuantFormat as _, TensorDesc, TensorFile,
+    quant_mlx::{Affine, AffineParams},
+    safetensors::{self, Laid},
+    testing::forms::{apart, copies, in_groups, said},
+};
+#[cfg(all(feature = "quant-mlx", feature = "testing"))]
+use rheon_testing::values;
 use rheon_testing::{fixtures::Fixtures, folder::Folder as Made};
 use rheon_tokens::Tokens;
 use serde::Deserialize as _;
@@ -92,11 +104,11 @@ fn picks(engine: &mut impl TokenEngine) -> Vec<u8> {
 
 /// The tuning with each of `changes`.
 fn settings(changes: &[&str]) -> Settings {
-    let mut layers = DeepSeek4::layers().change("store.gib=1").unwrap();
+    let mut layers = Layers::new().toml(TUNING).change("store.gib=1").unwrap();
     for change in changes {
         layers = layers.change(change).unwrap();
     }
-    DeepSeek4::settings(layers).unwrap().settings
+    layers.settings().unwrap()
 }
 
 /// The made-up model in `dir` made by hand on `backend`: every expert resident, its tables read from disk, on one rank with no pass.
@@ -155,9 +167,9 @@ macro_rules! built {
     ($backend:expr, $dir:expr, $settings:expr) => {{
         let dir = $dir;
         let tensors = Checkpoint::read(dir).unwrap();
-        let mut ready = Engine::builder()
-            .with_backend($backend)
-            .with_model::<DeepSeek4, _>(Folder::new(dir, &tensors))
+        let mut ready = Engine::for_model::<DeepSeek4>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
+            .using_backend($backend)
             .with_settings($settings)
             .build()
             .unwrap();
@@ -199,10 +211,128 @@ fn the_made_up_model_through_the_builder_is_the_model_made_by_hand_on_metal() {
     }
 }
 
+/// The most a log probability may differ between the model in affine and over the same values plain, its activations in `bf16`: chosen
+/// before it was run, as four steps of `bf16` at a logit between 8 and 16.
+#[cfg(all(feature = "quant-mlx", feature = "testing"))]
+const LIMIT: f32 = 0.25;
+
+/// A tensor's type without a `DType`, its shape and its bytes.
+#[cfg(all(feature = "quant-mlx", feature = "testing"))]
+type Raw<'a> = (&'a str, &'a [usize], &'a [u8]);
+
+/// `file`, then `raw`'s tensors, by name, as a folder of `config`.
+#[cfg(all(feature = "quant-mlx", feature = "testing"))]
+fn folder_with(tag: &str, config: &str, file: &TensorFile, raw: &[(String, Raw<'_>)]) -> Made {
+    let typed = (file.tensors.iter()).map(|(name, (desc, bytes))| {
+        let laid = Laid::new(name.as_str(), desc, 0..0);
+        (laid, bytes.as_slice())
+    });
+    let raw = raw.iter().map(|(name, (dtype, shape, bytes))| {
+        let laid = Laid {
+            name: name.clone(),
+            dtype: (*dtype).to_owned(),
+            shape: shape.to_vec(),
+            range: 0..0,
+        };
+        (laid, *bytes)
+    });
+    let mut end = 0;
+    let (laid, bytes): (Vec<Laid>, Vec<&[u8]>) = (typed.chain(raw))
+        .map(|(laid, bytes)| {
+            let start = end;
+            end += bytes.len() as u64;
+            let range = start..end;
+            (Laid { range, ..laid }, bytes)
+        })
+        .unzip();
+    let mut written = safetensors::header(laid, &BTreeMap::new(), 8).unwrap();
+    written.extend(bytes.concat());
+    let made = Made::new(tag);
+    fs::write(made.0.join("config.json"), config).unwrap();
+    fs::write(made.0.join("model.safetensors"), written).unwrap();
+    let tokenizer = Fixtures::of_crate("rheon-arch-deepseek4").path("tokenizer.json");
+    fs::copy(tokenizer, made.0.join("tokenizer.json")).unwrap();
+    made
+}
+
+/// The made-up model with the values of its matrices quantized in affine, which round no product's input, says what the same values
+/// say plain: the model's own code over unquantized matrices, whose products round none either. Its tables stay as they are.
+#[cfg(all(feature = "quant-mlx", feature = "testing"))]
+#[test]
+fn in_affine_it_says_what_its_values_say_without_rounded_inputs() {
+    let made = made_up();
+    let source = Checkpoint::read(&made.0).unwrap();
+    let mut config = document(&made.0);
+    let format = BlockFloat::deserialize(&config["quantization_config"]).unwrap();
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("quantization_config");
+    let config = config.to_string();
+    let (mut file, mut raw) = (TensorFile::default(), Vec::new());
+    for name in source.names() {
+        if let Some(view) = source.tensor(name) {
+            let bytes = view.bytes().to_vec();
+            file.insert(name.to_owned(), view.desc().clone(), bytes)
+                .unwrap();
+        } else if name.contains(".engram.embed.") {
+            raw.push((name.to_owned(), TensorSource::raw(&source, name).unwrap()));
+        } else if let Some(matrix) = name.strip_suffix(".weight") {
+            let matrix = format.matrix(&source, matrix, None).unwrap();
+            let desc = TensorDesc::new(DType::F32, matrix.shape());
+            let bytes = values::bytes(DType::F32, &matrix.values().unwrap());
+            file.insert(name.to_owned(), desc, bytes).unwrap();
+        }
+    }
+    let params = AffineParams::new(4, 32).unwrap();
+    let [affine_file, plain] = copies(&file, params, DType::BF16, |name| {
+        in_groups(&file, name) && !name.ends_with(".ffn.gate")
+    });
+    for part in ["embed", "layers.0.attn.wq_a", "layers.0.ffn.experts.0.w1"] {
+        assert!(
+            affine_file.tensors.contains_key(&format!("{part}.scales")),
+            "{part}"
+        );
+    }
+    let (affine, plain) = (
+        folder_with("deepseek4-affine", &config, &affine_file, &raw),
+        folder_with("deepseek4-plain", &config, &plain, &raw),
+    );
+    // Beside the text model, the experts of a layer that guesses a block of tokens, beyond its own, and a matrix of the vision tower, left
+    // as the checkpoint has them: neither tells the form, nor is refused.
+    let expert = "layers.0.ffn.experts.0.w1";
+    let [weight, scale] = ["weight", "scale"]
+        .map(|part| TensorSource::raw(&source, &format!("{expert}.{part}")).unwrap());
+    for matrix in ["layers.10.ffn.experts.0.w1", "vision.blocks.0.attn.wq"] {
+        raw.push((format!("{matrix}.weight"), weight));
+        raw.push((format!("{matrix}.scale"), scale));
+    }
+    let more = folder_with("deepseek4-whole", &config, &affine_file, &raw);
+    macro_rules! says {
+        ($dir:expr, $form:ty) => {{
+            let tensors = Checkpoint::read($dir).unwrap();
+            let mut ready = Engine::for_model::<DeepSeek4>()
+                .with_tensors(Tensors::new($dir, &tensors).stored_as::<$form>())
+                .using_backend(rheon::cpu::Backend::new())
+                .with_settings(settings(&["store.slots=40"]))
+                .build()
+                .unwrap();
+            let got = said(ready.engine(), &PROMPT, NEW);
+            ready.finish(Ok(got)).unwrap()
+        }};
+    }
+    assert_eq!(says!(&more.0, Affine), says!(&affine.0, Affine));
+    let want = says!(&plain.0, BlockFloat);
+    assert_eq!(says!(&plain.0, Dense), want);
+    let far = apart(&says!(&affine.0, Affine), &want);
+    eprintln!("deepseek4 in affine: {far:e} of {LIMIT:e}");
+    assert!(far <= LIMIT, "{far}");
+}
+
 /// A source that notes every name asked of it.
 struct Noted<T> {
     source: T,
-    asked: Mutex<BTreeSet<String>>,
+    asked: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl<T> Noted<T> {
@@ -225,6 +355,16 @@ impl<T: TensorSource> TensorSource for Noted<T> {
     fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
         self.note(name);
         self.source.raw(name)
+    }
+}
+
+impl<T: Listed> Listed for Noted<T> {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.source.names()
+    }
+
+    fn metadata(&self) -> impl Iterator<Item = &BTreeMap<String, String>> {
+        self.source.metadata()
     }
 }
 
@@ -291,10 +431,46 @@ fn stored_as(source: &impl TensorSource, name: &str, block: [usize; 2]) -> (Stri
     }
 }
 
-/// Builds DeepSeek-V4.1 of the folder `dir` through the builder on the CPU, noting each tensor the family asks for: each that is there
-/// is stored as the checkpoint's form says; with `whole`, every tensor of a layer of the text model is asked for. `quantization_config`
-/// reads as `BlockFloat` with FP8 inputs in blocks of 32. Returns how many tensors were checked.
-fn names_checked(dir: &Path, whole: bool) -> usize {
+/// Makes the builder's own store, which is opened after the folder's form is checked and before the model loads: then it leaves in what was
+/// asked the experts' tensors alone, which the catalog names, and forgets what checking asked of every matrix.
+struct FromHere(Arc<Mutex<BTreeSet<String>>>);
+
+impl<B: Backend, X: Experts> MakeStore<B, X> for FromHere {
+    type Settings = <OnDemand as MakeStore<B, X>>::Settings;
+    type Opened = <OnDemand as MakeStore<B, X>>::Opened;
+    type Store = <OnDemand as MakeStore<B, X>>::Store;
+
+    fn open(self, files: ExpertFiles<'_, X>, settings: &Self::Settings) -> Result<Self::Opened> {
+        let mut named = BTreeSet::new();
+        for key in files.catalog.keys() {
+            named.extend(files.catalog.tensors(key)?.iter().cloned());
+        }
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = named;
+        MakeStore::<B, X>::open(OnDemand::default(), files, settings)
+    }
+
+    fn has(opened: &Self::Opened, key: ExpertKey) -> bool {
+        <OnDemand as MakeStore<B, X>>::has(opened, key)
+    }
+
+    fn make(
+        opened: Self::Opened,
+        backend: &Arc<B>,
+        owned: &[ExpertKey],
+        settings: &Self::Settings,
+    ) -> Result<store::Made<Self::Store>> {
+        <OnDemand as MakeStore<B, X>>::make(opened, backend, owned, settings)
+    }
+
+    fn room(store: &Self::Store) -> [usize; 2] {
+        <OnDemand as MakeStore<B, X>>::room(store)
+    }
+}
+
+/// Builds DeepSeek-V4.1 of the folder `dir` through the builder on the CPU, noting each tensor the family loads: each that is there is
+/// stored as the checkpoint's form says. `quantization_config` reads as `BlockFloat` with FP8 inputs in blocks of 32. Returns how many
+/// tensors were checked, and those of the text model's layers that weren't loaded.
+fn names_checked(dir: &Path) -> (usize, Vec<String>) {
     let config: Config = serde_json::from_value(document(dir)).unwrap();
     let format = BlockFloat::deserialize(&document(dir)["quantization_config"]).unwrap();
     let inputs = BlockEncoding::new(
@@ -310,19 +486,19 @@ fn names_checked(dir: &Path, whole: bool) -> usize {
     let checkpoint = unsafe { Checkpoint::map(dir) }.unwrap();
     let noted = Noted {
         source: checkpoint,
-        asked: Mutex::default(),
+        asked: Arc::default(),
     };
-    {
-        let tensors = Folder::new(dir, &noted);
-        let ready: Result<ReadyAlone<rheon::cpu::Backend, DeepSeek4>> = Engine::builder()
-            .with_backend(rheon::cpu::Backend::new())
-            .with_model::<DeepSeek4, _>(tensors)
-            .with_settings(settings(&["store.slots=8"]))
-            .build();
-        ready.unwrap().finish(Ok(())).unwrap();
-    }
+    Engine::for_model::<DeepSeek4>()
+        .with_tensors(Tensors::new(dir, &noted).stored_as::<BlockFloat>())
+        .using_backend(rheon::cpu::Backend::new())
+        .with_experts(|experts| experts.cached_in(FromHere(Arc::clone(&noted.asked))))
+        .with_settings(settings(&["store.slots=8"]))
+        .build()
+        .unwrap()
+        .finish(Ok(()))
+        .unwrap();
     let Noted { source, asked } = noted;
-    let mut asked = asked.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let mut asked = mem::take(&mut *asked.lock().unwrap_or_else(PoisonError::into_inner));
     // The tables, which are read from their files, not asked of the source.
     for &layer in config.ngrams.iter().flat_map(|n| &n.layers) {
         for part in ["weight", "scale"] {
@@ -336,36 +512,57 @@ fn names_checked(dir: &Path, whole: bool) -> usize {
         let want = stored_as(&source, name, format.block);
         assert_eq!(header(&source, name).unwrap(), want, "{name}");
     }
-    if whole {
-        let text = (0..config.layers.len()).map(|l| format!("layers.{l}."));
-        let text: Vec<String> = text.collect();
-        // The router's bias for image tokens is vision's.
-        let names = (source.names())
-            .filter(|n| text.iter().any(|t| n.starts_with(t)) && !n.ends_with(".gate.bias_vl"));
-        let unasked: Vec<&str> = names.filter(|name| !asked.contains(*name)).collect();
-        assert!(
-            unasked.is_empty(),
-            "tensors of the text layers not read: {unasked:?}"
-        );
-    }
-    held.len()
+    let text: Vec<String> = (0..config.layers.len())
+        .map(|l| format!("layers.{l}."))
+        .collect();
+    // The router's bias for image tokens is vision's.
+    let names = (source.names())
+        .filter(|n| text.iter().any(|t| n.starts_with(t)) && !n.ends_with(".gate.bias_vl"));
+    let unasked = names.filter(|name| !asked.contains(*name));
+    (held.len(), unasked.map(str::to_owned).collect())
 }
 
 #[test]
-fn every_tensor_the_family_asks_of_the_made_up_checkpoint_is_stored_as_its_form_says() {
+fn every_tensor_the_family_loads_of_the_made_up_checkpoint_is_stored_as_its_form_says() {
     let made = made_up();
-    let checked = names_checked(&made.0, true);
+    let (checked, unasked) = names_checked(&made.0);
     assert!(checked > 400, "{checked} tensors");
+    assert_eq!(unasked, [""; 0]);
+}
+
+/// One more matrix in a layer than the model loads is told: that the form of each is looked at loads none.
+#[cfg(all(feature = "quant-mlx", feature = "testing"))]
+#[test]
+fn a_tensor_that_is_looked_at_and_not_loaded_is_told() {
+    let made = made_up();
+    let source = Checkpoint::read(&made.0).unwrap();
+    let (mut file, mut raw) = (TensorFile::default(), Vec::new());
+    for name in source.names() {
+        match source.tensor(name) {
+            Some(view) => {
+                let (desc, bytes) = (view.desc().clone(), view.bytes().to_vec());
+                file.insert(name.to_owned(), desc, bytes).unwrap();
+            }
+            None => raw.push((name.to_owned(), TensorSource::raw(&source, name).unwrap())),
+        }
+    }
+    let more = "layers.0.attn.more.weight";
+    let desc = TensorDesc::new(DType::BF16, [2, 2]);
+    file.insert(more.to_owned(), desc, vec![0; 8]).unwrap();
+    let config = document(&made.0).to_string();
+    let made = folder_with("deepseek4-more", &config, &file, &raw);
+    assert_eq!(names_checked(&made.0).1, [more]);
 }
 
 /// The real checkpoint, in the folder `DEEPSEEK_V41_CHECKPOINT` names: its index and shards' headers. Builds its text model on the CPU,
 /// with its 9.17 GiB of resident weights.
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT"]
-fn every_tensor_the_family_asks_of_the_checkpoint_is_stored_as_its_form_says() {
+fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() {
     let dir = env::var_os("DEEPSEEK_V41_CHECKPOINT").expect("DEEPSEEK_V41_CHECKPOINT");
-    let checked = names_checked(Path::new(&dir), true);
+    let (checked, unasked) = names_checked(Path::new(&dir));
     eprintln!("{checked} tensors checked");
+    assert_eq!(unasked, [""; 0]);
 }
 
 /// Greedy tokens of the real checkpoint, in the folder `DEEPSEEK_V41_CHECKPOINT` names, after each prompt of `DEEPSEEK_V41_PROMPTS`
@@ -381,9 +578,9 @@ fn the_checkpoints_greedy_tokens_are_printed() {
     let dir = Path::new(&dir);
     // SAFETY: nothing changes the checkpoint's files while the test runs.
     let tensors = unsafe { Checkpoint::map(dir) }.unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(rheon::metal::Backend::new().unwrap())
-        .with_model::<DeepSeek4, _>(Folder::new(dir, &tensors))
+    let mut ready = Engine::for_model::<DeepSeek4>()
+        .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
+        .using_backend(rheon::metal::Backend::new().unwrap())
         .with_settings(settings(&[&format!("store.gib={gib}")]))
         .build()
         .unwrap();
@@ -403,4 +600,98 @@ fn the_checkpoints_greedy_tokens_are_printed() {
         );
     }
     ready.finish(Ok(())).unwrap();
+}
+
+/// What the made-up model of `dir` comes to over two ranks, its tensors stored as `$lead` says on the rank that routes and as
+/// `$helper` does on the one that serves: whether each was built.
+macro_rules! two_ranks {
+    ($dir:expr, $lead:expr, $helper:expr) => {{
+        let dir: &Path = $dir;
+        let tensors = Checkpoint::read(dir).unwrap();
+        let (asks, answers) = inproc::link();
+        let builder = || {
+            Engine::for_model::<DeepSeek4>()
+                .with_tensors(Tensors::new(dir, &tensors).stored_with($helper))
+                .using_backend(rheon::cpu::Backend::new())
+                .with_settings(settings(&["store.slots=40"]))
+        };
+        thread::scope(|scope| {
+            let serving = scope.spawn(|| builder().serving_over(answers).serve_experts().map(drop));
+            let built = Engine::for_model::<DeepSeek4>()
+                .with_tensors(Tensors::new(dir, &tensors).stored_with($lead))
+                .using_backend(rheon::cpu::Backend::new())
+                .with_settings(settings(&["store.slots=40"]))
+                .routing_over(asks, |ranks| ranks)
+                .build();
+            let routed = built.and_then(|ready| ready.finish(Ok(())));
+            (routed, serving.join().unwrap())
+        })
+    }};
+}
+
+/// A copy of the made-up model's folder whose `config.json` is as `change` makes it.
+fn changed(change: impl FnOnce(&mut Value)) -> Made {
+    let made = made_up();
+    let mut config = document(&made.0);
+    change(&mut config);
+    fs::write(made.0.join("config.json"), config.to_string()).unwrap();
+    made
+}
+
+/// Two ranks whose calls round products' inputs otherwise, which no file says, are refused, naming both.
+#[test]
+fn ranks_agree_on_how_products_round_their_inputs() {
+    let said = document(&made_up().0)["quantization_config"].clone();
+    let rounded = BlockFloat::deserialize(&said).unwrap();
+    let unrounded = BlockFloat {
+        inputs: None,
+        ..rounded
+    };
+    let silent = changed(|config| {
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("quantization_config");
+    });
+    for format in [rounded, unrounded] {
+        let (routed, served) = two_ranks!(&silent.0, format, format);
+        routed.unwrap();
+        served.unwrap();
+    }
+    for (lead, helper) in [(rounded, unrounded), (unrounded, rounded)] {
+        let (routed, served) = two_ranks!(&silent.0, lead, helper);
+        for got in [routed, served] {
+            let why = got.unwrap_err().to_string();
+            assert!(why.contains("arithmetic differ"), "{why}");
+            assert!(
+                why.contains("inputs") && why.contains("in blocks of 32"),
+                "{why}"
+            );
+        }
+    }
+}
+
+/// What the config says routed experts are stored in is what they are, or the folder is refused before a weight is read.
+#[test]
+fn experts_are_stored_in_the_type_the_config_says() {
+    let built = |made: &Made| {
+        let tensors = Checkpoint::read(&made.0).unwrap();
+        let built = Engine::for_model::<DeepSeek4>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
+            .using_backend(rheon::cpu::Backend::new())
+            .with_settings(settings(&["store.slots=40"]))
+            .build();
+        built.and_then(|ready| ready.finish(Ok(())))
+    };
+    let typed =
+        |dtype: Value| changed(|config| config["quantization_config"]["expert_dtype"] = dtype);
+    for dtype in ["fp4".into(), Value::Null] {
+        built(&typed(dtype)).unwrap();
+    }
+    let why = built(&typed("fp8".into())).unwrap_err().to_string();
+    for part in ["layers.0.ffn.experts.0.w1", "fp4", "expert_dtype", "fp8"] {
+        assert!(why.contains(part), "{why}: {part}");
+    }
+    let why = built(&typed("fp2".into())).unwrap_err().to_string();
+    assert!(why.contains("expert_dtype fp2"), "{why}");
 }

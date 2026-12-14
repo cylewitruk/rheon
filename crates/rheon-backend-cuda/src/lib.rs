@@ -36,16 +36,20 @@ mod residual;
 mod ssm;
 mod tables;
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use device::Device;
 use memory::{Allocation, Raw, WORD};
 use queue::{Kept, Leases, Step};
-use rheon_core::{BatchId, CacheRows, Error, Frozen, Result, TensorDesc, TensorView, backend};
+use rheon_core::{
+    BatchId, Blocks, CacheRows, Error, Frozen, Result, TensorDesc, TensorView, backend,
+    records::COPY_BLOCK,
+};
 use rheon_queue::freed::Freed;
 
 pub use device::Traffic;
 pub use matrix::{Matrix, Stored};
+pub use memory::Block;
 pub use queue::Queue;
 pub use rheon_core::host::{Completion, Signal};
 
@@ -173,6 +177,24 @@ impl backend::Backend for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         rheon_layers::base::CopyRows::copy_rows(self, batch, width, from, out)
+    }
+}
+
+/// Device memory that its user divides.
+impl Blocks for Backend {
+    type Block = Block;
+
+    /// All of the device's memory, but for what a block may need to start where it does.
+    fn largest_block(&self) -> usize {
+        self.device.memory().saturating_sub(COPY_BLOCK)
+    }
+
+    fn block(&self, len: usize) -> Result<Block> {
+        Block::new(&self.device, &self.freed, len)
+    }
+
+    fn take(block: &Block, range: Range<usize>) -> Result<Buffer> {
+        Ok(Buffer(Arc::new(block.take(&range)?)))
     }
 }
 

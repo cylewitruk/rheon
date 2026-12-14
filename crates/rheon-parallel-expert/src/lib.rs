@@ -14,7 +14,8 @@ mod request;
 mod serve;
 
 pub use hello::{
-    Answers, ExpertTensors, FromCatalog, MatrixTensors, agree, ask, described, hear, tell,
+    Answers, ExpertTensors, FromCatalog, Has, MatrixTensors, Quantized, Runs, Told, agree, ask,
+    described, differing, has, hear, of_rank, quantized, tell,
 };
 pub use landing::{Copied, Exchange, Landing, Never, Reads};
 pub use marks::{Mark, Marks};

@@ -7,7 +7,7 @@
 
 use std::{
     fmt,
-    ops::Deref,
+    ops::{Deref, Range},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -40,8 +40,9 @@ pub trait Backend: Send + Sync + Sized + 'static {
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Self::Buffer>;
     /// Creates a command queue.
     fn new_queue(&self) -> Result<Self::Queue>;
-    /// Asks for buffers' memory to be kept where the device can use it at once, or no longer: each with whether. Only a hint: it
-    /// never changes an answer, and a backend without such memory does nothing.
+    /// Asks for buffers' memory to be kept where the device can use it at once, or no longer: each with whether. A memory is kept so
+    /// while any of its buffers asks, and what a buffer asks goes with it. Only a hint: it never changes an answer, and a backend
+    /// without such memory does nothing.
     fn keep_ready(&self, _changes: &[(&Self::Buffer, bool)]) {}
     /// Creates a completion resolved from the host, with its single producer.
     fn host_completion(&self) -> Result<(Self::Signal, Self::Completion)>;
@@ -89,6 +90,37 @@ pub trait Backend: Send + Sync + Sized + 'static {
     ) -> Result<()> {
         Err(Error::Unsupported("rows that move"))
     }
+}
+
+/// A backend whose memory its user may divide: a block of it, and parts of that, each a buffer as any other, wherever the user puts
+/// it. What is where, what is cleared for what, and what is done about gaps is the user's; that no two buffers have the same bytes is
+/// the backend's, which counts what its handles have.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` gives out no memory in blocks",
+    label = "asked to divide its memory",
+    note = "a backend whose memory a store may lay out implements `rheon_core::Blocks`"
+)]
+pub trait Blocks: Backend {
+    /// A block of memory. It goes once it and every part of it have.
+    type Block: fmt::Debug + Send + Sync + 'static;
+
+    /// The bytes of the largest block there can be, were there memory for it.
+    fn largest_block(&self) -> usize;
+
+    /// A block of `len` bytes that hold anything. It starts at a multiple of [`COPY_BLOCK`](crate::records::COPY_BLOCK) in memory, as a
+    /// record does in a copy of experts.
+    fn block(&self, len: usize) -> Result<Self::Block>;
+
+    /// Bytes `range` of `block` as a buffer, whose [id](DeviceBuffer::id) no other ever had. They hold anything.
+    ///
+    /// They are its own up to the next multiple of [`RECORD_ALIGN`](crate::records::RECORD_ALIGN), where another may start, until the
+    /// last handle, writer or command that uses any of them has gone, what was [frozen](Backend::freeze) of them or
+    /// [put behind them](Backend::alloc_after) too: then they can be taken again. Work on a part waits for none on another part, and
+    /// threads that write other bytes of one part don't wait for each other.
+    ///
+    /// Fails with [`Error::Pinned`] while any of them are another buffer's, and with [`Error::Shape`] if there can't be such a part:
+    /// one that is empty, doesn't start at a multiple of `RECORD_ALIGN`, or isn't within the block.
+    fn take(block: &Self::Block, range: Range<usize>) -> Result<Self::Buffer>;
 }
 
 /// A buffer that is only read from now on.

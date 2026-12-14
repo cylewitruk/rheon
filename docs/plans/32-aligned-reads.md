@@ -163,13 +163,13 @@ The tool becomes a migration: from a source folder to a new one, as a spec says.
   is the model's other weights. An expert not selected is left out whole. Two experts' tensors sharing one name stay refused.
 - **With weights,** the other weights are written byte for byte, of any type the reader takes, into plain safetensors shards of their
   own after the experts', in name order; the source shards' metadata, as one (metadata that differs between them is refused), goes
-  into every shard's header, the experts' too. The whole source is checked for stacked experts first, whatever experts are chosen. The
+  into every shard's header, the experts' too. The
   source's other files are copied: every regular file under the folder, links to files followed, links to folders skipped, except
   safetensors files, an index, a manifest, and this tool's lock, staging and owner names (`.rheon-copy` stays this run's); each folder
   made is synced before publishing. The destination is then a model folder: an engine loads it as its model, and with no
-  `store.sources` named reads its experts from it, opened as contiguous. Only sources whose experts are named per expert, as GLM-5.3's
-  are, are migrated with weights: a stacked source, or Qwen with experts in a folder of their own, is refused, as the destination
-  can't yet say how its experts are quantized.
+  `store.sources` named reads its experts from it, opened as contiguous. Experts that the source stacks are
+  each their own there, named as the source names the rest, and quantized as its settings say of their stacks or the metadata of each.
+  A source with experts in a folder of their own is refused.
 - **One index, two shard lists.** The index names every tensor of the destination once: experts', padding and the other weights'.
   The manifest lists the experts' shards (`shards`) and the other weights' (`weights`, empty if absent, as in copies made before)
   apart; open checks the index against both, and record alignment and padding only in the experts'.

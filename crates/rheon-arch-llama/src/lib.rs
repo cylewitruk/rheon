@@ -1,4 +1,4 @@
-//! Llama, as in its authors' public code; and, on Unix, as a family of rheon's builder ([`family`]).
+//! Llama, as in its authors' public code; and, on Unix, as a model of rheon's builder ([`family`]).
 
 #![forbid(unsafe_code)]
 

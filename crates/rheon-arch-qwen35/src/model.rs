@@ -3,15 +3,15 @@
 use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
-    Backend, CombineOrder, DType, Error, ExpertCatalog, ExpertStore, HostMatrix as _, LayerNames,
-    Profile, QuantFormat, Result, Set, TensorSource,
+    Backend, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore, HostMatrix as _,
+    LayerNames, Profile, QuantFormat, Result, Set, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
     Copied, Decoder, Gated, GatedWeights, Layout, Loaded, Model, NoTokens, Part, Routed, Scaled,
     ScaledParams, ScaledWeights, Table, TableParams, TableWeights, Work,
 };
-use rheon_experts::Stacks;
+use rheon_experts::{Home, Stacks};
 use rheon_layers::{
     attn::{Attend, AttendParams, Rotate, sources::All},
     base::{
@@ -97,24 +97,11 @@ pub type Shared<M, B> = (
     ScaledWeights<GatedWeights<M, B>, M>,
 );
 
-/// Where a checkpoint keeps the text model's tensors, and its head: as MLX's converter names them, as the authors' do, or as a
-/// model of text alone does.
-const NAMES: [(&str, &str); 3] = [
-    ("language_model.model.", "language_model.lm_head"),
-    ("model.language_model.", "lm_head"),
-    ("model.", "lm_head"),
-];
-
-/// The prefix of the text model's tensors in `source`, and the name of its head, wherever a Qwen of this family keeps them.
-pub fn names(source: &impl TensorSource) -> Result<(&'static str, &'static str)> {
-    let has = |prefix: &str| {
-        source
-            .tensor(&format!("{prefix}embed_tokens.weight"))
-            .is_some()
-    };
-    NAMES
-        .into_iter()
-        .find(|(prefix, _)| has(prefix))
+/// Where `source` keeps the text model's tensors and its head, of those that a Qwen of this family may ([`Home::USUAL`]): where its
+/// embedding is, as format `Q` stores it.
+pub fn names<Q: QuantFormat>(source: &impl TensorSource) -> Result<Home> {
+    (Home::USUAL.into_iter())
+        .find(|home| Q::held(source, &format!("{}embed_tokens", home.prefix)).is_some())
         .ok_or_else(|| Error::InvalidConfig("no embedding of a Qwen".into()))
 }
 
@@ -161,16 +148,22 @@ pub fn catalog_of<Q: QuantFormat>(
     experts: usize,
     params: SwigluParams,
 ) -> Result<ExpertCatalog<Experts<Q>>> {
-    let (prefix, _) = names(source)?;
+    let Home { prefix, .. } = names::<Q>(source)?;
     let mut catalog = ExpertCatalog::default();
-    for layer in expert_names_of(prefix, layers, experts)? {
+    for layer in expert_names_of(prefix, layers, experts, &params)? {
         catalog.add(format, source, layer.layer, params, &layer.experts)?;
     }
     Ok(catalog)
 }
 
-/// The matrices of the routed experts of `layers` layers of `experts` each, whose tensors are named after `prefix`.
-pub fn expert_names_of(prefix: &str, layers: usize, experts: usize) -> Result<Vec<LayerNames>> {
+/// The matrices of the routed experts of `layers` layers of `experts` each, of settings `params`, whose tensors are named after
+/// `prefix`.
+pub fn expert_names_of(
+    prefix: &str,
+    layers: usize,
+    experts: usize,
+    params: &SwigluParams,
+) -> Result<Vec<LayerNames>> {
     (0..layers)
         .map(|layer| {
             let at =
@@ -185,6 +178,7 @@ pub fn expert_names_of(prefix: &str, layers: usize, experts: usize) -> Result<Ve
             Ok(LayerNames {
                 layer: at,
                 experts,
+                shapes: Swiglu::shapes(params),
                 optional: false,
             })
         })
@@ -253,7 +247,7 @@ where
 {
     config.validate()?;
     let c = &config;
-    let (prefix, head) = names(source)?;
+    let Home { prefix, head } = names::<Q>(source)?;
     let loader = Loader {
         backend: &*backend,
         format,
@@ -481,7 +475,7 @@ pub fn router_values<Q: QuantFormat>(
     shape: [usize; 2],
     name: &str,
 ) -> Result<Vec<f32>> {
-    let matrix = format.matrix(source, name)?;
+    let matrix = format.matrix(source, name, Some(shape[1]))?;
     rheon_layers::base::load::check_matrix(name, matrix.shape(), shape)?;
     let values = matrix.values()?.into_iter();
     Ok(values.map(|w| dtype.round(w)).collect())
@@ -521,8 +515,8 @@ pub fn shared<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
 }
 
 /// The type a checkpoint's activations are in, if its settings don't say: that of its last norm.
-pub fn stored(source: &impl TensorSource) -> Result<DType> {
-    let (prefix, _) = names(source)?;
+pub fn stored<Q: QuantFormat>(source: &impl TensorSource) -> Result<DType> {
+    let Home { prefix, .. } = names::<Q>(source)?;
     Ok(source
         .require(&format!("{prefix}norm.weight"))?
         .desc()

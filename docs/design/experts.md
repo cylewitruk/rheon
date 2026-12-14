@@ -10,7 +10,7 @@ An expert is one record, so a lease is one buffer (`rheon_core::records`):
   know what the matrices mean: the expert kind does (a SwiGLU reads gate, up and down).
 - **Catalog.** An `ExpertCatalog` holds, per layer, its experts' settings and each expert's layout and tensor names. It is built from
   tensor descriptors alone, before any store or model exists, and refuses an expert whose matrices don't have the kind's shapes.
-  Experts of one layer may be stored differently.
+  Experts of one layer may be stored differently. One made of a folder that holds some experts only has gaps at the others' numbers.
 - **One catalog.** The store's reader, the model and expert parallelism share one catalog: the model exposes it
   (`Architecture::experts`), passes receive it, and the families find each expert's layout by its lease's whole key, so a lease of
   another layer is refused.
@@ -22,11 +22,12 @@ saved at most about 17% of decode in the reference prototype.
 
 The slot-lifetime rule, enforced by ownership (`rheon_core::experts`):
 
-- **Slot.** Holds one expert's buffer, which it allocates itself, so no writer to it exists outside the slot. A store
+- **Slot.** Holds one expert's buffer: one it allocates (`Slot::new`), or one that nothing uses (`Slot::over`, which refuses
+  any other), such as a part of a block that the store divides. So no writer to it exists outside the slot. A store
   keeps exactly one `Arc<Slot>` per slot; every fill and lease holds another. `Slot::assign` needs the store's `Arc` to
   be the only one and the buffer not to be `in_use`, so a slot is never reassigned while a load still writes it or any
   reader, including a command whose lease has since been dropped, still uses it. A late write can't land in a newer
-  expert.
+  expert. A slot that its store drops keeps its bytes until its last user has gone.
 - **Fill.** `Slot::assign` returns the in-flight load (`Fill`): the only write access to the slot. It creates the
   load's completion itself, so readers always wait on the load that writes the slot. Finishing resolves it; dropping it
   unfinished fails the load with `Error::Abandoned`.
@@ -48,7 +49,10 @@ The slot-lifetime rule, enforced by ownership (`rheon_core::experts`):
 ## Expert stores
 
 The store contract is portable: a lease gives the backend a readable expert buffer, however it got there. Stores are
-type parameters of the engine (`rheon-experts`):
+type parameters of the engine (`rheon-experts`), and decide where an expert lies: rheon's give each a buffer of its own, and one's
+own may put experts of unlike sizes into [blocks](backends.md#what-every-backend-provides) as it likes
+([an arena](../../crates/rheon/tests/arena.rs) in the tests does, alone and over ranks). `ExpertStore::kept` promises room for
+any experts of a layer whatever their sizes, each in one piece:
 
 | Store or reader | What it does |
 | ---- | ---- |
@@ -58,10 +62,15 @@ type parameters of the engine (`rheon-experts`):
 | `Disks` (`rheon-experts-ssd`) | Reads records from a checkpoint's files (past the system's cache on macOS, as whole blocks on Apple silicon), from one copy or several, plain or contiguous |
 | `Hosted<R>` | A host-memory tier between a device store and a reader from disk, for devices with memory of their own |
 | `Stacked` | Experts whose tensors are slices of stacked tensors |
+| `Ways` | Every way in which a folder may keep a model's experts: each on its own or in a family's stacks, under any of its prefixes. A folder's is the one in which the most experts are whole, every part of every matrix there; a folder with parts of some and none whole is refused. Reading, writing and verifying go by it. Other weights are what isn't an expert's in any way, and a copy's own experts are those in its experts' shards |
 
 Rules of what to keep (`Keep`) change how often experts are read, never an answer: `Recent` (least recently used),
 `Faded` (uses that fade, by two half-lives) and `Popular` (keeps the most-used group, chosen anew now and then, its
 memory optionally kept ready for the GPU).
+
+The builder takes what makes a rank's store (`rheon::builder::store::MakeStore`, [composition](composition.md#builder)): by default an
+`OnDemand` over `Disks` that keeps by `Faded`, its rule and its reader each replaceable (`OnDemand::keeping`, `reading`). It names what the
+rank holds, makes the store for what the rank runs, and tells a report its room and what it read.
 
 ## Expert streaming
 
@@ -69,7 +78,9 @@ memory optionally kept ready for the GPU).
   checks them against the catalog. An opt-in tool migrates a checkpoint beside it, still safetensors: each expert's record one range
   on a 16 KiB boundary, laid out as a slot, with a manifest naming the checkpoint the weights came from; optionally with the model's
   other weights and files, making a model folder (`rheon_experts_ssd::contiguous`, `rheon migrate`, [plan
-  32](../plans/32-aligned-reads.md#migrating)). A copy may store each quantized matrix's scales and biases as a palette instead
+  32](../plans/32-aligned-reads.md#migrating)). Each expert's tensors are its own there, also where the checkpoint stacks them, and in a
+  model folder they are beside the others, wherever the checkpoint keeps the model. Each source tells by its own tensors where it keeps
+  the experts and how it stacks them, so a copy serves a checkpoint under another prefix, and the stacked folder it was made from. A copy may store each quantized matrix's scales and biases as a palette instead
   (`migrate.encoding = "paletted"`, layout version 2, [plan 34](../plans/34-paletted-scales.md#copies)): its own catalog comes from its headers,
   and verify encodes the source's records again to compare.
 - **Direct reads.** `pread` past the system's cache (`F_NOCACHE`, on macOS only; elsewhere reads go through the system's cache)
