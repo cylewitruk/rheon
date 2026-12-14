@@ -14,15 +14,15 @@ use objc2::{
     runtime::ProtocolObject,
 };
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder as _, MTLCommandQueue,
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder as _, MTLCommandQueue,
     MTLComputeCommandEncoder as _, MTLDevice as _, MTLResourceOptions, MTLSize,
 };
-use rheon_core::{Error, Result};
+use rheon_core::{Error, Result, host::Outcome};
 
 use crate::{
     Backend,
     kernels::{Family, Kernel, Pipeline},
-    queue::ran,
+    queue::{outcome, ran},
 };
 
 /// Threads of the one threadgroup.
@@ -36,17 +36,21 @@ const ROUNDS: [f64; 2] = [1e3, 4e8];
 
 /// Keeps the GPU at work, with one threadgroup, until it's dropped. A GPU that stops often, as when a model's layers wait for the host,
 /// lowers its clock, and what it's given then takes longer. This costs power, and the share of the GPU that one threadgroup has. If a
-/// launch fails, it ends: [`is_running`](Self::is_running) says so.
+/// launch fails, it ends: [`finish`](Self::finish) says why.
 #[derive(Debug)]
 pub struct Awake {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Outcome>>,
+}
+
+/// What is said when Metal gives no queue, buffer or encoder, or the thread panicked.
+fn failed() -> Error {
+    Error::Backend("can't keep the GPU awake".into())
 }
 
 impl Backend {
     /// Keeps the GPU [awake](Awake).
     pub fn keep_awake(&self) -> Result<Awake> {
-        let failed = || Error::Backend("can't keep the GPU awake".into());
         let kernel = Kernel::new(Family::Awake, "spin", &["uint".into()]);
         let pipeline = self.kernels.get(kernel)?;
         let queue = self.device.newCommandQueue().ok_or_else(failed)?;
@@ -65,8 +69,11 @@ impl Backend {
         };
         let thread = thread::Builder::new().name("rheon-awake".into());
         let thread = thread.spawn(move || {
-            while !stopped.load(Ordering::Relaxed) && spinning.next() {}
-            spinning.end();
+            let mut went = Ok(());
+            while went.is_ok() && !stopped.load(Ordering::Relaxed) {
+                went = spinning.next();
+            }
+            went.and(spinning.end())
         })?;
         Ok(Awake {
             stop,
@@ -76,20 +83,24 @@ impl Backend {
 }
 
 impl Awake {
-    /// Whether it still keeps the GPU at work.
-    pub fn is_running(&self) -> bool {
-        let thread = self.thread.as_ref();
-        thread.is_some_and(|thread| !thread.is_finished())
+    /// Ends it, as dropping it does, and says why a launch failed, if one did.
+    pub fn finish(mut self) -> Outcome {
+        self.end()
+    }
+
+    /// Stops the thread and waits for it. Once it has, there is nothing more to say.
+    fn end(&mut self) -> Outcome {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().map_or(Ok(()), |thread| {
+            thread.join().unwrap_or_else(|_| Err(Arc::new(failed())))
+        })
     }
 }
 
 impl Drop for Awake {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            // It doesn't panic, and nobody would hear of it.
-            let _ = thread.join();
-        }
+        // Nobody would hear of it.
+        let _ = self.end();
     }
 }
 
@@ -110,20 +121,19 @@ type Launch = (Retained<ProtocolObject<dyn MTLCommandBuffer>>, f64);
 unsafe impl Send for Spinning {}
 
 impl Spinning {
-    /// Submits a launch, and waits for the one before. Returns whether that went well.
-    fn next(&mut self) -> bool {
+    /// Submits a launch, and waits for the one before.
+    fn next(&mut self) -> Outcome {
         autoreleasepool(|_| {
-            let Some(launch) = self.submit() else {
-                return false;
+            let launch = self.submit().ok_or_else(failed)?;
+            let Some((before, rounds)) = self.last.replace(launch) else {
+                return Ok(());
             };
-            self.last.replace(launch).is_none_or(|(before, rounds)| {
-                before.waitUntilCompleted();
-                if let Some([start, end]) = ran(&before).filter(|[start, end]| end > start) {
-                    let [least, most] = ROUNDS;
-                    self.rounds = (rounds * LONG / (end - start)).clamp(least, most);
-                }
-                before.status() == MTLCommandBufferStatus::Completed
-            })
+            before.waitUntilCompleted();
+            if let Some([start, end]) = ran(&before).filter(|[start, end]| end > start) {
+                let [least, most] = ROUNDS;
+                self.rounds = (rounds * LONG / (end - start)).clamp(least, most);
+            }
+            outcome(&before)
         })
     }
 
@@ -154,10 +164,12 @@ impl Spinning {
         Some((commands, self.rounds))
     }
 
-    fn end(&mut self) {
-        if let Some((last, _)) = self.last.take() {
+    /// Waits for the launch under way.
+    fn end(&mut self) -> Outcome {
+        self.last.take().map_or(Ok(()), |(last, _)| {
             last.waitUntilCompleted();
-        }
+            outcome(&last)
+        })
     }
 }
 
@@ -198,8 +210,7 @@ mod tests {
             let awake = backend.keep_awake().unwrap();
             assert_eq!(sum(), want);
             thread::sleep(Duration::from_millis(5));
-            assert!(awake.is_running(), "a launch failed");
-            drop(awake);
+            awake.finish().unwrap();
         }
         let two = [backend.keep_awake(), backend.keep_awake()];
         assert_eq!(sum(), want);
