@@ -29,6 +29,8 @@ By the maintainer, on 2026-12-13 and 14:
 - **An engine with nothing said about hosts or tuning runs alone, by each part's defaults.** A preset is named by who wants it.
 - **The builder takes more than two ranks,** tested in one process, and there is a contract for ranks that work as a group,
   which ring and mesh are ways to connect, with a test over three ranks on the CPU.
+- **A store may lay out its own memory:** an expert may be part of a block that the store divides, as an arena does, and needn't
+  have a buffer of its own.
 
 ## What is so today
 
@@ -71,7 +73,7 @@ Engine::for_model::<Glm53Flash>()
             .cached_in(OnDemand::keeping(Faded))     // what holds them, with its reader and what it keeps
             .guessed_by(Lookahead)                   // or .without_guesses()
     })
-    .routing_over(AppleRdma::direct(cable), |ranks| ranks.placed_by(HelperShare))
+    .routing_over(AppleRdma::direct(device, address), |ranks| ranks.placed_by(HelperShare))
     .with_text()
     .with_settings(settings)                         // the numbers
     .build()
@@ -89,7 +91,7 @@ Engine::for_model::<Llama3>()
 Engine::for_model::<Glm53Flash>()
     .with_tensors(Tensors::open(&folder)?.stored_as::<Affine>())
     .using_backend(backend)
-    .serving_over(AppleRdma::direct(cable))
+    .serving_over(AppleRdma::direct(device, address))
     .with_settings(settings)
     .serve_experts()
 ```
@@ -148,6 +150,52 @@ there, after the placement is heard and before the hello is answered.
 `LoadRouted` becomes generic over the store, a family's experts being known before the store for them is chosen, and the store's
 type is carried through the routed engine's types. A reader that borrows the caller's tensors can't be a store's in a thread: what
 makes a store says what it owns.
+
+### Memory that a store divides
+
+A store decides what it loads, when, and what goes. Where an expert lies it can't: `Slot::new` allocates, and a `Lease` is a
+slot's, so every expert has a buffer of its own. Nobody can pack records of unlike sizes into one block, or clear neighbours for
+a larger one, rheon included. What is below would let them: kernels read each matrix at its place in the expert's buffer, and
+every backend keeps count of the live handles of a memory (`Reach`), each from when it is made until its last use has ended.
+
+```rust
+let block = backend.block(bytes)?;                 // a capability of its own, `Blocks`
+let part = B::take(&block, at..at + len)?;         // a buffer; refused while a live handle has any of those bytes
+let slot = Slot::over(index, part)?;               // beside `Slot::new`, which allocates
+```
+
+- **A part is a buffer** as any other: filled, leased, read by work, its id never used before. Its bytes are taken until the
+  last handle, writer, recorded command or work on the device that has them is gone, and then they are free, without a word from
+  the store. Where things go, what is cleared and how gaps are dealt with is the store's.
+- **It is safe to use,** from any crate, and needs no unsafe contract: `Reach` counts where handles end today, and comes to
+  count their ranges, so that a backend itself refuses bytes that are in use. What is made of a part, as by `freeze` or
+  `alloc_after`, is counted the same way. `Pins` stays as it is: it lends memory to another device, which may have the same
+  bytes twice.
+- **`take` says why it refuses:** `Pinned` for bytes in use, which callers try again, and another error for a range that can't
+  be. A record of any length fits: its range is claimed to the next multiple of `RECORD_ALIGN`, where the next may start, and
+  the buffer is as long as was asked.
+- **`Slot::over` takes a buffer that nothing uses,** and refuses one that a writer or a command still has, so that a fill is the
+  only way to write a slot, as now.
+- **Loading one part waits for no work on another,** nor for the loading of another piece of the same. Metal and CUDA order uses
+  by their bytes. The CPU doesn't: one lock holds a whole memory, and pinned memory is written by copying a part out and back,
+  which would lose one of two pieces written at once. Its blocks order uses by range, by what the other two have.
+- **Kept ready is the block's,** as Metal keeps whole buffers ready: each buffer holds its own wish, the block is ready while
+  any has one, and a buffer's goes with it. So a store that keeps part of a block ready keeps all of it, and chooses its blocks'
+  sizes by that.
+- **A backend says how large a block may be,** so that a large store can have several. A block starts where a copy's blocks may
+  (`COPY_BLOCK`), and a store that puts records there reads them straight from disk, as today's does.
+- **What a store promises of its room** is said for experts of unlike sizes: after `kept(layer, need)`, any `need` experts of
+  the layer can each be placed, each in one piece, as a caller tries once more for room and then fails.
+
+**Measured before it is built on:** uses of one memory are a list that every launch compares with, and a layer's table holds a
+use for each of its experts, so a block of many experts may need them sorted by range. A test times that with as many as a large
+store has.
+
+**Shown by** a store in the tests that is an arena: records of unlike sizes, first fit, neighbours cleared for a larger one;
+alone and over ranks, on the CPU and on Metal, with the tokens of the builder's own store. And by each backend alone: two
+threads filling one part while others are read; bytes refused while a writer, a lease, a frozen handle or work has them, and
+given after; a part that was kept ready let go. Whether it is faster isn't claimed: what it saves depends on how much records'
+sizes differ, and is measured on a real checkpoint first. No such store is added to rheon here.
 
 ### The form tensors are stored in
 
@@ -299,7 +347,9 @@ to take part in the same operation, and that is what a ring or a mesh connects. 
   Each gather has a tag that every rank gives alike, so that two under way at once can't be mixed up, in whatever order ranks
   submit them. The bytes given are copied before it returns, and those gathered are written where the waiter says. Memory that a
   device reads is added later as `Lands` adds it to `Requests`.
-- **It fails as one:** when a rank fails, leaves or runs out of time, every rank's tickets fail, and the group is done.
+- **It fails as one:** when a rank fails or runs out of time, every ticket not yet waited for fails on every rank, and the group
+  is done. A rank that leaves fails only the gathers that lack a part, so that one that is finished first doesn't take the
+  others' last answer with it.
 - **How ranks are connected is the transport's** and not the contract's, so `AppleRdma::ring` and `AppleRdma::mesh` would each
   be a group; they wait for the work on that transport.
 
@@ -411,8 +461,9 @@ form where an experts' folder holds none, and a caller in code who gives no sett
 | 4 | `with_experts` and what makes a store: the loaders and the routed engine's types generic over it, a rank's preparation and the record through it, today's guesser over any store. `ranks::serving` makes its store in the hello, beside its guesser, where it borrows one that is there today | 3 |
 | 5 | What makes a guesser, `routing_over` and `serving_over` with what makes a link, and what assigns experts | 4 |
 | 6 | More than two ranks through the builder, and the contract for a group with its test. The two are independent | 5 |
-| 7 | The link over RDMA into its own crate, and `transport-apple-rdma` gone | 5, and the work on that transport |
-| 8 | The design documents ([composition](../design/composition.md), [ready-made parts](../design/ready-made.md), [crates](../design/crates.md), [cluster](../design/cluster.md)), [status](../status.md), the agent guide, the port-model and new-capability skills, with each step | |
+| 7 | Memory that a store divides: handles counted by range, `Blocks` on each backend, `Slot::over` | 4 |
+| 8 | The link over RDMA into its own crate, and `transport-apple-rdma` gone | 5, and the work on that transport |
+| 9 | The design documents ([composition](../design/composition.md), [ready-made parts](../design/ready-made.md), [crates](../design/crates.md), [cluster](../design/cluster.md)), [status](../status.md), the agent guide, the port-model and new-capability skills, with each step | |
 
 With each step go what uses the builder: the program's `run`, `serve`, `migrate`, `verify` and reports; `bench`'s programs that
 build a store or read settings, and GLM-5's `stored()`; the facade's and the families' tests, the compile checks on each backend,
