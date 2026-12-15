@@ -32,8 +32,8 @@ pub use tokens::{
 };
 
 use rheon_core::{
-    QuantFormat, Result,
-    ir::{Effect, Passing, StateUse},
+    QuantFormat, RecordArithmetic, Result,
+    ir::{Effect, Passing, StateUse, StepShape},
 };
 use rheon_layers::residual::{MixReads, ResidualKind};
 use serde::de::DeserializeOwned;
@@ -86,6 +86,14 @@ pub trait Model: Send + Sync + 'static {
         false
     }
 
+    /// The weights that the products of `of` use in a step of `shape`, a choice for each in its record's order: a reference may
+    /// round weights by how many rows a step has. By default, as stored. A model that chooses others for its routed experts says
+    /// every choice a step may make in its config's [`ExpertArithmetic`](rheon_core::ExpertArithmetic), which serving ranks check.
+    fn arithmetic(config: &Self::Config, shape: StepShape, of: ProductsOf) -> RecordArithmetic {
+        let _ = (config, shape, of);
+        RecordArithmetic::default()
+    }
+
     /// Whether the [`Tokens`](Work::Tokens) part `part` reads rows of its tables that the host gathers, as tables kept on disk are:
     /// then its ids are made in a stage of their own first, and the step is cut after it and before the part. By default, no part.
     fn rows_from_host(config: &Self::Config, part: u16) -> bool {
@@ -97,6 +105,17 @@ pub trait Model: Send + Sync + 'static {
 /// What a slot that a model leaves empty has ([`NoFeed`], [`NoTokens`]), of which there is nothing: no part of it can be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Never {}
+
+/// What a model chooses the weights of products for, by a step's shape ([`Model::arithmetic`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProductsOf {
+    /// The feed-forward of a part, by number: its own, or the shared expert beside its routed experts.
+    Feed(u16),
+    /// The routed experts of a layer, by number.
+    Experts(u16),
+    /// The join of the layer that guesses.
+    Join,
+}
 
 /// The parts of a model, in order.
 pub type Layout = Vec<Work<Uses, (), StateUse>>;
