@@ -19,15 +19,14 @@ use crate::{
     catalog,
 };
 use rheon_core::{
-    Architecture, Backend, CacheRows, Commit, Completion as _, Cut, DType, Decision, Error,
-    ExpertCatalog, ExpertKey, ExpertStore, Priority, ReadBack, Result, Sequence, Step, TensorDesc,
-    TensorFile, TensorView,
+    Architecture, Backend, CacheRows, Commit, Cut, DType, Error, ExpertCatalog, ExpertKey,
+    ExpertStore, Priority, ReadBack, Result, Sequence, Step, TensorDesc, TensorFile, TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_experts::{Keep, OnDemand, Reader, SourceReader};
 use rheon_layers::{
-    base::{BestTokens, CopyRows, DecideTokens, Linear, Picker, load},
+    base::{CopyRows, Linear, load},
     moe::{Fused, MoeRouter, OnHost, RunsRouted},
 };
 use rheon_quant_mlx::{Affine, AffineParams};
@@ -699,78 +698,6 @@ where
             commits,
             segments,
         })
-    }
-
-    /// A check of `tokens` whose device decides what it keeps, finished keeping that: the decision, and the guess after it.
-    pub fn check_on_device(
-        &self,
-        sequence: &mut Seq<B>,
-        tokens: &[u32],
-    ) -> Result<(Decision, Vec<u32>)>
-    where
-        B: BestTokens + DecideTokens,
-    {
-        let shape = StepShape::Verify {
-            draft: tokens.len() - 1,
-        };
-        let mut cx = PlanCtx::new(&*self.backend).deciding(true);
-        let plan = Model::<B, S, D>::plan(self.model.config(), shape, &mut cx)?;
-        let mut values = Bindings::new(&plan);
-        values.bind(
-            plan.inputs()[0],
-            Bound::Buffer(load::u32s(&*self.backend, tokens)?),
-        )?;
-        let waited = sequence.state().waits();
-        let mut step = Step::new(&self.queue);
-        step.stage_checked(sequence, tokens.len())?;
-        let (cuts, lands) = self.model.cuts(&plan);
-        let mut landed = lands.iter();
-        let picker = Picker {
-            backend: &*self.backend,
-            dtype: self.model.config().dtype,
-            width: self.model.config().vocab,
-        };
-        step.encode_segmented(
-            &self.queue,
-            &plan,
-            &(Arch(&self.model), picker),
-            &mut values,
-            &[&*sequence],
-            &cuts,
-            |at, values| {
-                self.model.land(
-                    at,
-                    landed.next().expect("a boundary per route that lands"),
-                    values,
-                )
-            },
-        )?;
-        let running = step.submit(&self.queue)?;
-        for done in running.completions() {
-            done.wait_host()?;
-        }
-        let record = plan
-            .stages()
-            .iter()
-            .find(|s| s.block == Block::DraftInput { decided: true });
-        let record = values.buffer(record.expect("a decision").outputs[1])?;
-        let decision = self.backend.read_decision(record, tokens.len(), waited)?;
-        running.finish(&mut [sequence], &[decision.kept])?;
-        let guess = plan
-            .stages()
-            .iter()
-            .filter(|s| s.block == Block::Best)
-            .nth(1)
-            .expect("a guess");
-        let ids = self.backend.read_back(values.buffer(guess.outputs[0])?)?;
-        Ok((
-            decision,
-            ids.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|w| u32::from_le_bytes(*w))
-                .collect(),
-        ))
     }
 
     /// The logits of a step of one sequence, which keeps all its tokens.

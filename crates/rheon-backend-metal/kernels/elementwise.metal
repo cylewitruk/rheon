@@ -132,61 +132,6 @@ template <typename T>
   }
 }
 
-// What a check of `rows` tokens keeps, from each row's best token: as `rheon_core::decide`, writing its record (rows kept, the next
-// token, whether it failed, the index of the guessing layer's pair that goes on) and the `room` tokens after the pairs' rows. One
-// thread.
-template <typename W>
-[[kernel]] void decide(
-    const device W* picks [[buffer(0)]],
-    const device uint* tokens [[buffer(1)]],
-    device uint* record [[buffer(2)]],
-    device uint* copy [[buffer(3)]],
-    device uint* after [[buffer(4)]],
-    const constant int& rows [[buffer(5)]],
-    const constant int& room [[buffer(6)]],
-    const constant int& waited [[buffer(7)]]) {
-  const uint nan = 0xFFFFFFFFu;
-  uint kept = 1;
-  while (kept < uint(rows) && picks[kept - 1] == tokens[kept] && tokens[kept] != nan) {
-    kept++;
-  }
-  const uint next = picks[kept - 1];
-  bool failed = false;
-  for (uint i = 0; i < kept; i++) {
-    failed = failed || picks[i] == nan;
-  }
-  const uint4 words = uint4(kept, next, failed ? 1u : 0u, uint(waited) + kept - 1);
-  for (uint i = 0; i < 4; i++) {
-    record[i] = words[i];
-    copy[i] = words[i];
-  }
-  uint at = 0;
-  if (!failed) {
-    for (uint i = waited != 0 ? 0u : 1u; i < kept; i++) {
-      after[at++] = tokens[i];
-    }
-  }
-  for (; at < uint(room); at++) {
-    after[at] = failed ? 0u : next;
-  }
-}
-
-// The sum, as `add`'s, of row `index[at]` of `a` and of `b`, which have `rows` of `width`, or of the first, if that is past them.
-template <typename T>
-[[kernel]] void add_row_at(
-    const device T* a [[buffer(0)]],
-    const device T* b [[buffer(1)]],
-    const device uint* index [[buffer(2)]],
-    device T* out [[buffer(3)]],
-    const constant int& width [[buffer(4)]],
-    const constant int& rows [[buffer(5)]],
-    const constant int& at [[buffer(6)]],
-    uint value [[thread_position_in_grid]]) {
-  const uint row = index[at] < uint(rows) ? index[at] : 0u;
-  const size_t from = size_t(row) * uint(width) + value;
-  out[value] = a[from] + b[from];
-}
-
 // Values as another type.
 template <typename T, typename U>
 [[kernel]] void convert(

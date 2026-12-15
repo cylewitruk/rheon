@@ -158,7 +158,7 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 | Guesser | What | Status |
 | ---- | ---- | ---- |
 | None | One token at a time | Built |
-| The model's own layer (MTP) | Guesses in the step; the host or the device picks each row's token (a setting), and the plain scheduler decides what a check keeps on the host (the decision on the device is built, not enabled there) | Built (GLM-5, Qwen4) |
+| The model's own layer (MTP) | Guesses in the step; the host or the device picks each row's token (a setting), and the plain scheduler decides what a check keeps on the host | Built (GLM-5, Qwen4) |
 | From outside | Any line of guesses, checked by `Engine::check` | Built |
 | Prompt lookup, draft model, early exit, trained heads, block drafting | | Not built |
 

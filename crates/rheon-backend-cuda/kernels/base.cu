@@ -340,43 +340,6 @@ LOGITS(bf16, bf16)
 BEST(f32)
 BEST(bf16)
 
-// A check's decision, by one thread: rows kept (the first, and each guess the row before picked), the next token, whether a row read
-// had no number; its record into both `records`; and the tokens after it into `after`, `room` of them: those after the row that
-// waited if `waited`, and after each kept row, then the next token; all zeros if it failed.
-extern "C" __global__ void decide(const u32* picks, const u32* tokens, u64 rows, u32 waited, u32* first, u32* second, u32* after,
-                                  u64 room) {
-    if (index() != 0) return;
-    u64 kept = 1;
-    while (kept < rows && picks[kept - 1] == tokens[kept] && tokens[kept] != NOT_A_NUMBER) ++kept;
-    u32 next = rows > 0 ? picks[kept - 1] : NOT_A_NUMBER;
-    bool failed = rows == 0;
-    for (u64 i = 0; i < kept && i < rows; ++i) failed = failed || picks[i] == NOT_A_NUMBER;
-    u64 pair = (u64)waited + kept - 1;
-    u32 record[4] = {kept > 0xffffffffull ? NOT_A_NUMBER : (u32)kept, next, failed ? 1u : 0u,
-                     pair > 0xffffffffull ? NOT_A_NUMBER : (u32)pair};
-    for (int w = 0; w < 4; ++w) {
-        first[w] = record[w];
-        second[w] = record[w];
-    }
-    u64 from = waited ? 0 : 1, at = 0;
-    for (u64 i = from; i < kept && at < room && !failed; ++i) after[at++] = tokens[i];
-    for (; at < room; ++at) after[at] = failed ? 0 : next;
-}
-
-// Channel `c` of the sum of row `indexes[at]` of `a` and of `b`, rows `width` wide, or of their first rows if there is no such row.
-#define ADD_ROW_AT(T)                                                                                                             \
-    extern "C" __global__ void add_row_at_##T(const void* a, const void* b, const u32* indexes, u64 at, void* out, u64 rows,     \
-                                              u64 width) {                                                                        \
-        u64 c = index();                                                                                                          \
-        if (c >= width) return;                                                                                                   \
-        u64 row = indexes[at];                                                                                                    \
-        if (row >= rows) row = 0;                                                                                                 \
-        store_##T(out, c, load_##T(a, row * width + c) + load_##T(b, row * width + c));                                           \
-    }
-
-ADD_ROW_AT(f32)
-ADD_ROW_AT(bf16)
-
 // A low-rank term's first product, `h[row][r] = Σ_i a[r][i] · x[row][i]`, over the inputs in order, in f32, as the CPU sums: a thread
 // for each `r` of each row.
 #define LOW_RANK_DOWN(T)                                                                                                          \
