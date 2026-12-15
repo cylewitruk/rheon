@@ -7,7 +7,9 @@ An expert is one record, so a lease is one buffer (`rheon_core::records`):
 - **Layouts.** A format's layout describes how a matrix is stored, without data (an element type, or bits, group size and the
   scales' type), and lists its tensors. A `RecordLayout` is a list of matrices; a record holds all their tensors in order, with the
   checkpoint's bytes unchanged, each starting at a multiple of 16 bytes, its ranges computed with checked arithmetic. Core doesn't
-  know what the matrices mean: the expert kind does (a SwiGLU reads gate, up and down).
+  know what the matrices mean: the expert kind does (a SwiGLU reads gate, up and down). A tensor of a type that rheon has no
+  `DType` for (FP8 and FP4 values, E8M0 scales) is read as its bytes, and the catalog keeps the type's name, which a source on
+  disk must match.
 - **Catalog.** An `ExpertCatalog` holds, per layer, its experts' settings and each expert's layout and tensor names. It is built from
   tensor descriptors alone, before any store or model exists, and refuses an expert whose matrices don't have the kind's shapes.
   Experts of one layer may be stored differently. One made of a folder that holds some experts only has gaps at the others' numbers.

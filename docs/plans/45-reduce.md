@@ -134,7 +134,7 @@ decision. Without that record, it stays.
 
 | What | Said to have lost | Reached from | Found |
 | ---- | ---- | ---- | ---- |
-| `Form::Mlx` and `Family::FpMlx`: MLX's product for block floats, with the three vendored headers only it reaches | Faster, but with other arithmetic, so never chosen | `bench`'s `engine` and `single`; Metal's `tests/fp.rs`; `kernels.rs`, the checksum lists and the vendor notes | Kept. Its [record](37-deepseek-v41.md) times it beside the packed form, faster, and rules it out for its arithmetic: a timing diagnostic, so it didn't lose |
+| `Form::Mlx` and `Family::FpMlx`: MLX's product for block floats, with the three vendored headers only it reaches | Faster, but with other arithmetic, so never chosen | `bench`'s `engine` and `single`; Metal's `tests/fp.rs`; `kernels.rs`, the checksum lists and the vendor notes | Kept. Its [record](../benchmarks/deepseek4/products-on-metal.md#beside-it-never-chosen) times it beside the packed form, faster, and rules it out for its arithmetic: a timing diagnostic, so it didn't lose |
 | `store.whole_records` | Measured slower | Both presets; `Disks::whole_records`. Tests of reads that both paths share stay | Kept. Its [record](../benchmarks/experts/whole-records.md) keeps it as a setting for comparisons, off, like `store.soonest` |
 | `bench`'s programs `paletted`, `decoding` and `dispatch`, each on its own | Their plan used them; whether each is finished with is what verifying settles | `bench/` only | `paletted` kept: [predicting decode time](https://github.com/cylewitruk/rheon/issues/125) still asks for what its `timing` mode does. `decoding` and `dispatch` retired, and in history at `0d570a5`; what was recorded of them stays in [its record](../benchmarks/backends/palettes-decoded.md) |
 | The two-rank prototype of the expert-parallel pass, kept as a test | The real pass replaced it | `rheon-plan/tests/expert_parallel.rs`. First the real pass's tests cover what only it covers | Retired, once the real pass's tests asserted what only it did; one rule wasn't carried over, recorded below |
@@ -210,8 +210,8 @@ Done: 23 plans are closed, and those built in part hold only what is open.
 | Overtaken, and closed: what was open in them is in the plan that goes on | 12 into 07; 14 into 35; 16 and 18 into 15; 19, 20 and 21 into 05 |
 | Closed, and an issue each, as they are small or not decided on | 27 ([#126](https://github.com/cylewitruk/rheon/issues/126)), 32 ([#127](https://github.com/cylewitruk/rheon/issues/127)), 39 ([#128](https://github.com/cylewitruk/rheon/issues/128)), 42 ([#123](https://github.com/cylewitruk/rheon/issues/123)), 43 ([#124](https://github.com/cylewitruk/rheon/issues/124)), 44 ([#125](https://github.com/cylewitruk/rheon/issues/125)) |
 | Built, and closed: what is left is in [#129](https://github.com/cylewitruk/rheon/issues/129) and [#130](https://github.com/cylewitruk/rheon/issues/130) | 47 |
-| Built in part, and cut down to what is open | 00, 01, 02, 03, 04, 05, 06, 15, 24, 25, 26, 28 |
-| In progress | 07, 35, 37 |
+| Built in part, and cut down to what is open | 00, 01, 02, 03, 04, 05, 06, 15, 24, 25, 26, 28, 35, 37 |
+| In progress | 07 |
 | Not started: kept as they are | 08, 09, 10, 11, 13, 31, 33, 41 |
 
 ## After this plan

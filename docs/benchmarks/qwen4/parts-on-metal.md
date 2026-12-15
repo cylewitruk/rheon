@@ -86,4 +86,4 @@ The 10 attention layers of a whole model then pay about 4.8 ms a token for their
 The settings sweep contexts of 2,047, 2,051, 4,096, 32,768, 131,072 and 1,048,575 rows, after which a call's own rows come. The first
 table names some by the rows seen with the first row (2,048, 2,052, 1,048,576), the second by the context.
 
-A later change of how picks are found, and its times, is [indexed](README.md) with Qwen4's picks on the shared pieces.
+A later change of how picks are found, and its times, has [a record of its own](picks-on-shared-pieces.md).

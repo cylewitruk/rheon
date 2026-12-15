@@ -1,13 +1,21 @@
 # Pruning and training
 
-Built of this ([plan 35](../plans/35-backward.md#where-it-stands)): backward plans derived from forward ones; on the CPU, the
-backward operations and parts that LoRA on a Llama needs (products, norms, feed-forward layers, rotations, attention's reads, plain
-residuals, the head's statistics); LoRA terms beside products on the CPU and Metal, and on CUDA with the CPU in the device's place;
-and a trainer (`rheon-train`) for LoRA on a made-up Llama on the CPU. The rest isn't built, the backward of routed experts, recurrent
-layers and other residuals, pruned models and direct training among it: these are the constraints the rest of the design must leave
-room for.
+rheon trains LoRA terms on a made-up Llama, on the CPU. The backward of routed experts, recurrent layers and other residuals,
+sequences longer than a step, pruned models and direct training aren't built: [plan 35](../plans/35-backward.md) has the design of
+training's rest, and the sections below marked so are constraints that everything else must leave room for.
+
+| | Built | Where |
+| ---- | ---- | ---- |
+| [Backward plans](#backward-plans) | Derived from forward ones, for the blocks of GLM-5, Qwen4, Qwen3.5 and Llama, not yet DeepSeek-V4.1's; expert parallelism declares its blocks' | `rheon_core::ir` |
+| [Terms](#terms) on products | LoRA on the CPU and Metal, and on CUDA with the CPU in the device's place | `rheon_layers::base` |
+| [Backward families](#backward-families) | What LoRA on a Llama needs, on the CPU only | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
+| [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence a step, one owner | `rheon-train` |
+
+How close they are to the references, and an update's time, is [measured](../benchmarks/training/README.md).
 
 ## Pruned models
+
+Not built.
 
 - **Layers may have different numbers of experts.** A mask hides experts; a pruned checkpoint leaves them out. `Glm5::load`
   refuses a layer whose expert count isn't the config's (`check_experts` in `rheon-arch-glm5`); that check must give way to a
@@ -27,15 +35,11 @@ room for.
 | Adapters, the whole model | Adapters; gradients walk back through all layers |
 | Direct | Base weights, in either way |
 
-- **Adapters** stay apart from base weights, in memory and on disk. A product takes an optional one beside its matrix, as it
-  takes its `WeightArithmetic`; the family's contract says where its term is added and rounded. Without adapters, outputs equal
-  the plain engine's bit for bit.
-- **Backward passes are optional,** like exact forms: a backend without them still runs the model, and an update that runs
-  backwards on it doesn't compile (`Trains<B>`); an update from forwards only needs none. Each family has its own backward,
-  written by hand; each planned stage declares its backward, and the backward plan is derived from those declarations ([plan
-  35](../plans/35-backward.md#the-backward-plan) has the rules: its seeds, its sums' order, passes' fragments). Input gradients of
-  `Y = X·Wᵀ` are `dX = dY·W` with the forward pass's effective weights (`LinearBack`, in `f32`). Parameter gradients (`dW =
-  dYᵀ·X`, summed over every use, also inside fused expert calls) are `LinearGrad`'s.
+- **Adapters** stay apart from base weights, in memory and on disk: they are [terms](#terms) on products. Without them, outputs
+  equal the plain engine's bit for bit.
+- **Backward passes are optional,** like exact forms: a backend without them still runs the model, with its terms, and an update that
+  runs backwards on it doesn't compile (`Trains<B>`); an update from forwards only needs none (`Stats<B>` is its bound; no such update
+  is built). Each family has its own backward, written by hand.
 - **Trainable parameters live in parameter stores,** leased for reading and for adding gradients, never in the base checkpoint's
   files. An expert's adapter lives with the expert, on the rank that owns it, so no parameter gradient is summed across hosts;
   activation gradients are, on the routing rank, in the order one rank sums them. An update is current only once every owner has
@@ -52,6 +56,138 @@ room for.
   pick's input gradient and weight gradient ([plan 35](../plans/35-backward.md#experts-from-disk-on-several-hosts)). Today's expert
   exchange (`Block::Exchange`) carries rows forward only.
 
+Of these, the trainer has adapters of the whole model; parameter stores, a layer alone, replays, and the backward of experts aren't
+built.
+
+## Backward plans
+
+`ir::backward(&forward, &seeds)` derives the backward plan from the forward one, after every pass has rewritten it. A lowerer orders
+nothing.
+
+- **Each stage declares** (`Grads`) which of its inputs have a gradient, and which inputs and outputs its backward reads. A value's
+  gradient has a kind of its own: an activation's is `f32` rows, a route's one number a pick, in its pick order; tokens and pick sets
+  have none. Gradients don't pass through choices, and a rounding is passed through as if it weren't there.
+- **It starts from seeds** (`Seeds`): values whose gradient is given (an objective's, of the statistics) and states whose gradient the
+  next chunk gives. So a chunk whose targets are all masked still has a backward when a later chunk reads what it wrote.
+- **It goes only as far as a parameter.** A stage has a backward if a gradient reaches it and it lies below a trainable parameter
+  (`ParamUse`), also through what an earlier chunk's parameters gave a kept state. The forward values that those backwards read are
+  listed for the caller to keep, also values from below the lowest parameter.
+- **Sums have one order.** A value that several stages read gets a gradient from each, summed by a `Block::GradSum` in the order
+  backward visits its readers in the plan before passes: by each stage's place there (`Stage::origin`), latest first, a seed before
+  all. A pass gives what it puts in a block's place that block's place, so the order doesn't depend on how experts are placed. Stages
+  that add to one parameter or one state's gradient are ordered the same way. A plan whose places a pass broke is refused.
+- **A pass declares its blocks' backward** as one `Fragment`: its stages and the edges between them, from the replaced block's output
+  gradient to its input gradients. It covers stateless stages in one block's place, runs whole on the gradient of the one covered
+  value that later places read, or not at all. Expert parallelism makes one only for a training plan (one that uses parameters, or
+  says `StepPlan::for_training`), and refuses to train a block of experts that uses a state or takes the shared expert in its sum.
+  Its stages can't be lowered yet.
+- **States.** A backward stage reads a state as the forward's step left it, and never writes it. Its block says which states' gradients
+  it adds to or reads (`GradientUse`): a stage that read what the step wrote adds to that gradient, and the stage that wrote it takes the
+  sum.
+- **What is inside a block stays there:** its backward makes a gate or attention's weights again from its operands.
+
+**Lowering.** A model that makes statistics implements `Stats<B>`, and one whose stages' backwards run, `Trains<B>: Stats<B>`; a pass's
+blocks need `TrainsPass<B>`. Each is a capability apart from the forward's, with a compile-fail test. `Decoder` implements `Stats` where the
+backend makes the statistics and the terms are exact, and `Trains` where its parts and its terms have backwards too; GLM-5 neither. A backward stage that no lowerer owns is refused before anything is encoded.
+
+## Terms
+
+A **term** is what a logical product takes beside its matrix and its `WeightArithmetic`, with parameters of its own: `y = base + t(x,
+base)`. It belongs to the product, not to a weight format, so the base matrix keeps its format, layout and leases.
+
+- **`Term<B>`** (`rheon_layers::base`) says what its record must fit and encodes it. It runs through backend families that its impl
+  bounds on, so a term from another crate brings its own. `LowRank` is LoRA: `((x · Aᵀ) · Bᵀ) · scale`, in `f32`, reading only `x`.
+  `NoTerm` is none: its record can't be made.
+- **Where it is added** (`AddAt`) is part of the product's arithmetic, kept with each record: after the base's rounding, `T(base +
+  term)`, which every backend can compose, or inside it, which only a kernel that adds to a product's sums can do (the CPU's;
+  Metal and CUDA refuse it).
+- **At its identity a term changes no byte:** a term's zero is added as `−0.0`, which leaves every value but a NaN as it is. LoRA's is
+  zero with `B` zero, while `x · Aᵀ` and the scale are finite. On Metal a nonzero term that meets a subnormal, or makes one, flushes it.
+- **A biased product** adds its bias, then its term. It refuses a term added inside its rounding or one that reads its base output.
+- **A layer with terms** runs its products one by one with them, or, in a backend's fused form, its base products grouped as that
+  form groups them and the terms after (Metal's feed-forward layer). With no term it is the plain layer.
+
+**In a model.** Each kind of part names a slot for each of its products (`type Terms<R>`), each an optional record. `Decoder` has slots on
+attention (its index's products too), feeds (also the one beside routed experts), n-grams, the head, and the layer that guesses with its
+join; `Glm5` on its dense layers, shared experts, head and join. Whole kernels (`GatedDelta`, GLM-5's attention), routed experts and routers take none.
+
+- `with_terms` checks every record against its product's shape and gives a model of its own: a sequence of the model without them is
+  refused.
+- A model asks for `ExactTerm`: each row's bytes are its own whatever the call's width, as a decoder picks rows and scores in blocks on
+  that. `LowRank` and `NoTerm` claim it.
+
+**Term files.** One safetensors file holds a model's terms, each record's tensors under its product's address (`ProductKey`:
+`parts.4.keys.queries`, `layers.2.feed.up`), with where it is added, the kind's own metadata, and the model it is for: the base's name
+and revision, and the term set's (`Adapted`). Two term sets on one base are two models, and a file that is renamed is the same one. A
+file of another kind or base, with a tensor that no slot takes, or a record that lacks a field, is refused.
+
+**A term's backward** is `TermBack<B>`, a capability of its own: from the forward's rows, the base output if the term reads it, and the
+gradient of the product's output, it gives each of these only if asked: its parameters' gradients, its share of the input's, and what it
+gives the base output's. `product_back_with` makes a product's whole input gradient, the base's and then the term's share, and adds it
+once.
+
+**Terms on one input, together.** `Stacked<T>` is term kind `T` whose terms of products that read the same rows (queries, keys and
+values; gate and up) run as one product of their `A`s, where the backend has it (`LowRankStacked`, the CPU's). It takes terms added
+after the rounding of unbiased products, and gives the bytes they give one by one. A training forward can keep each `x · Aᵀ` for the
+backward, which made an update 1.9% faster on the CPU; stacking alone made no difference there
+([measured](../benchmarks/training/stacked-terms.md)).
+
+## Backward families
+
+Each forward family that trains has a backward trait beside it, whose rustdoc states its arithmetic and the order of its sums.
+
+- **Gradients are `f32`,** whatever the activations are. Input gradients of `Y = X·Wᵀ` are `dX = dY·W` with the weights the forward used
+  for its arithmetic (`LinearBack`: dense and MLX's affine matrices, plain or paletted). A matrix's own, `dW = Σ dYᵀ·X` (`LinearGrad`), is a fold that goes on in row
+  order across calls; how it groups rows is a form, a type.
+- **A contribution is written or added** (`Contribution`). One that is added is made whole first and added once, with no fused
+  multiply-add, so it gives the bytes of a separate sum.
+- **A part makes again what is inside it** (a gate, queries, the read) through its forward's own code and terms. It is asked for the
+  gradient of its rows, and of the terms that train, each apart, and runs only what those need.
+- **Attention's weights are never held.** A training read writes each row's and head's largest score and sum, as its backend keeps them;
+  the backward makes each weight again from those. The read's output is the plain read's bytes.
+- **The head's statistics** (`HeadStats`: each row's `[log p, log Σ]` against its target) run over a chunk at once, or in blocks of rows
+  that hold one block's scores at a time, where products and terms give each row alone. Both give the same bytes, gradients included.
+  `Decoder::with_head` sets the block and a budget, and the path is chosen before the step.
+
+| Has a backward, on the CPU | Doesn't yet |
+| ---- | ---- |
+| Products plain and biased (the bias frozen), both RMS norms, elementwise functions, SwiGLU and the gated feed-forward layer | The scaled feed, routed experts and routes |
+| Rotations; attention over rows (`All`, `Window`), by softmax, with a sink and score steps, plain or gated keys | Attention by an index or over several sources, latent attention, recurrent layers |
+| The plain residual; a head (`Table`) and token statistics | Other residuals, n-gram parts, the join of the layer that guesses, embeddings |
+
+Metal and CUDA have none of them.
+
+## The trainer
+
+`rheon-train`'s `Trainer` holds a backend, a queue, a model, the keys that train (`ParamKey`), an `Objective` and an `Optimizer`.
+
+- **An update** takes sequences, each with its targets and a mask. `CrossEntropy` seeds each row that counts with `(−1/N, 0)`, `N` the
+  rows that count in the whole update; with none, the update is skipped and changes nothing.
+- **Each sequence is one step,** in data order: a training plan (`PlanCtx::training`), whose forward scores every row into statistics and
+  leaves one layer and enters the next in two stages (not the fused `ResidualStep`, which has no backward), and its backward plan, both
+  encoded together (`Step::encode_training`). The step is discarded, never published.
+- **What the backward reads is kept:** every forward value it names, and, of terms that run together, their `x · Aᵀ` (`Captures`).
+- **A record's partials are added in data order,** the first written, each next added. `Adam` then steps each record into new memory, as
+  `torch.optim.Adam` does on the CPU, without weight decay.
+- **An update is all or nothing.** Records, moments and the count are published together once the step has succeeded, and the model gets
+  a new identity; a failure before leaves all of them as they were, and the next update is the one a clean trainer makes.
+
+## Saved runs
+
+A `Run` is a folder of one run of one base model, open to one writer. Its `manifest.json` names the current version: a number that each
+save moves on, the count of updates, and each owner's folder with every file's length and sha256. A run has no version until its
+first save.
+
+- **A save** writes each owner's files into a staging folder, synced, and renames it into place; once every owner has, the manifest is
+  replaced. Until that rename the version before is current. If a commit's outcome can't be read back, the run refuses everything
+  until it is opened again.
+- **What the manifest doesn't name** goes only if it is newer than the manifest's version and proves itself the run's and its owner's:
+  when the run is opened, and before each save. Older versions stay; removing them is the caller's.
+- **The trainer saves** its terms as a term file, which a serving model reads as any other, and its state: the optimizer's, its
+  settings, the count, the keys, and a string of the caller's that says its place in the data.
+- **Going on** (`Trainer::go_on`) checks the version whole first, and refuses another base, optimizer, settings, keys or terms, changing
+  nothing. A run that goes on is bitwise one that never stopped.
+
 ## Model identity
 
 State and caches depend on the model that made them. Today that is checked by `Arc::ptr_eq` on the model's config or states
@@ -61,10 +197,15 @@ State and caches depend on the model that made them. Today that is checked by `A
   mask, adapters, hooks that change answers (in order) and product limits.
 - Saved state of another identity is refused, and expert stores keep identities apart. Copies such as repacked records name
   the identity they were made from, and are rebuilt when it doesn't match.
+- Built of this: a model's terms carry a name and revision, its base's and their own (`Adapted`), and an update gives the model a new
+  identity within the process.
 - A version never changes; a training update makes a new one. A forward pass, its recomputation and its backward pass hold one
   version. A trainer's working file isn't a version: what it changes in place is private to an update until the update publishes it.
 
 ## Writing base weights
+
+Not built. Saved terms follow the same rule ([saved runs](#saved-runs)), and the staging folders it needs exist (`Staging` in
+`rheon-weights-safetensors`, which contiguous copies use).
 
 - Base weights are read-only unless the user asks for direct training. Direct training saves a new checkpoint, into a
   directory the save creates; it fails if the directory exists, so it can't land on the source.
@@ -78,13 +219,14 @@ State and caches depend on the model that made them. Today that is checked by `A
 - **An unfinished save is never loadable.** Today's reader (`rheon-weights-safetensors`'s `Checkpoint`) takes every
   `*.safetensors` in a directory without an index, so a new version's files go where that search doesn't look. A first save is
   written into a staging folder beside its destination, synced, and renamed into place, then the parent directory is synced, as
-  contiguous copies already are (their staging, lock and rename move down to `rheon-weights-safetensors` for it); a reader never
-  looks in a staging folder, so a crash leaves no checkpoint or a whole one.
+  contiguous copies already are; a reader never looks in a staging folder, so a crash leaves no checkpoint or a whole one.
 
 ## Checks
 
-- Gradients against numerical ones, in `f32` on the CPU, including the gradient that flows through the router. An adapter
-  `B·A` with `B` zero leaves outputs unchanged and gives `B` a nonzero gradient.
+Shown, on the CPU: gradients against numerical ones and the references' autograd in `f32`; LoRA with `B` zero leaving outputs unchanged
+and giving `B` a nonzero gradient; a run that stops and goes on. With what they check, these come too:
+
+- Gradients that flow through the router, against numerical ones.
 - A pruned checkpoint, renumbered or not, equals the full one under the same mask, including a tie whose order renumbering
   would change.
 - A layer run alone from saved inputs equals its part of the full run, also after its experts were evicted.
