@@ -155,7 +155,7 @@ Each step is a change that leaves every gate passing, the clippy of each feature
 | 2 | Llama's, GLM-5's and Qwen4's wiring into their crates, their loaders generic over the backend, their presets with them; the facade's tests of each, and Metal's test of Qwen4 in `ready/metal.rs`; `detect` over a list, and the program's lists of adapters and of backends, CUDA's among them; `rheon` without those dependencies and features; `bench/` and `examples/qwen4` on the families' crates | 1 |
 | 3 | DeepSeek-V4.1's wiring and tests, the same way, and into the program's list | 2, and [plan 37](37-deepseek-v41.md)'s remaining steps, which edit the file this moves and add it to the program before it migrates |
 | 4 | The engine's suites generic; the engine's tests leave the family crates' own text; the backends' family tests move to the families; the stand-in backend | 2 |
-| 5 | The agent guide, [plan 45](45-reduce.md)'s rule of what the engine is, the design documents ([composition](../design/composition.md), [crates](../design/crates.md), [ready-made parts](../design/ready-made.md)) and the port-model skill, with each step that makes them wrong | |
+| 5 | The agent guide's rule of what the engine is, the design documents ([composition](../design/composition.md), [crates](../design/crates.md), [ready-made parts](../design/ready-made.md)) and the port-model skill, with each step that makes them wrong | |
 
 ## What was weighed
 
@@ -170,5 +170,5 @@ Each step is a change that leaves every gate passing, the clippy of each feature
 
 - **New capabilities,** and anything that could change an answer.
 - **GLM-5 on the decoder,** `Topology` and a host's settings apart from a family's, and where training lives: each is still its own
-  design ([plan 45](45-reduce.md#after-this-plan)).
+  design ([#135](https://github.com/cylewitruk/rheon/issues/135)).
 - **Moving a family out of this repository.** This plan makes it a move of a crate; it moves none.

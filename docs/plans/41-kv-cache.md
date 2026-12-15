@@ -163,18 +163,18 @@ These are qualification cases. The cache sees source schemas and read requests i
 | Dense or windowed grouped attention, including Qwen3.5's full-attention layers | Read the visible range. Delta layers keep their own recurrent state. | Use the same range across page boundaries. A bounded window can release rows once every reader and saved point is past them. | Fetch known ranges ahead. A dense query must fit its whole range. Cycling layers of one history through a pool can cost a full scan per layer per token. A resident window needs no disk read. |
 
 The [attention choices](../design/ready-made.md), [Qwen4's index](../design/crates.md#layer-families) and
-[DeepSeek-V4.1's layers](../benchmarks/deepseek4/the-checkpoint.md#its-settings) describe the family arithmetic and fixtures.
+[DeepSeek-V4.1's layers](../../crates/rheon-arch-deepseek4/docs/the-checkpoint.md#its-settings) describe the family arithmetic and fixtures.
 Model-defined compression is part of the stored bytes. Changing their precision belongs to the separate
 [plan for changes to answers](13-may-change-answers.md).
 
 ### Deciding whether to build file backing
 
 After step 1, run **2a** alongside paging. Start with Qwen4-35B-A3B for its potential memory saving. At
-[its checkpoint's shapes](../benchmarks/qwen4/one-host-and-two.md#the-checkpoint), ten attention layers each keep two 256-wide
+[its checkpoint's shapes](../../crates/rheon-arch-qwen4/docs/one-host-and-two.md#the-checkpoint), ten attention layers each keep two 256-wide
 heads of both K and V in `bf16`. That is 20 KiB per token, 20 GiB at 1,048,576 tokens, excluding the 640 MiB of pooled keys scanned there.
 For comparison, [plan 13](13-may-change-answers.md) estimates 1.2 GB for GLM-5.3-Flash at 100,000 tokens.
 DeepSeek-V4.1's decoded entries take
-[3.125 GiB](../benchmarks/deepseek4/the-checkpoint.md#what-a-row-reads-and-a-sequence-keeps) **including** index keys at
+[3.125 GiB](../../crates/rheon-arch-deepseek4/docs/the-checkpoint.md#what-a-row-reads-and-a-sequence-keeps) **including** index keys at
 1,048,576 tokens. Compare the bytes actually eligible for eviction at matched lengths and concurrency.
 
 A Qwen4 row reads up to 2,048 selected rows plus three tail rows per attention layer. Four rows take 4 KiB
@@ -189,7 +189,7 @@ synchronization. These are size and time estimates. Measure reuse between tokens
    misses, dirty evictions, aligned bytes and repeated reads across tiles. Replay the resulting I/O on the target
    storage, alone and beside expert reads. Separate simulated occupancy and projected stalls from measured I/O.
 3. Pair resident runs with and without a forced empty landing per attention layer. Count actual waits.
-   The [record of the route on the device](../benchmarks/qwen4/route-on-the-device.md) has the whole resident route path without this
+   The [record of the route on the device](../../crates/rheon-arch-qwen4/docs/route-on-the-device.md) has the whole resident route path without this
    control. The difference estimates
    synchronization overhead. Measure compaction, readback and split kernels separately once built.
 
@@ -231,7 +231,7 @@ end to end in step 3.
 
 #### Early fetch experiment
 
-In [DeepSeek-V4.1](../benchmarks/deepseek4/the-checkpoint.md#its-settings) at `8b0462a`, layer 20 keeps up to 2,048
+In [DeepSeek-V4.1](../../crates/rheon-arch-deepseek4/docs/the-checkpoint.md#its-settings) at `8b0462a`, layer 20 keeps up to 2,048
 blocks of eight entries. Layers 24, 28, 32 and 36 pick up to 512 entries each inside that mask. This gives
 4–16 layers of lead time but up to 16,384 candidates. Compare fetching on demand, reusing exact picks and warming
 candidate pages within spare capacity. Count unused bytes, displaced hits and exposed waits. Preserve the actual

@@ -227,7 +227,7 @@ the ids of every reply, to replay a run. Each request has a line by its connecti
 `id`, if the engine ran it, with its service order and the digest of the prompt's ids. They hold prompts, so the file is made new and readable by its owner alone.
 
 It listens on this host unless told otherwise, over plain HTTP, and checks no token.
-[Harnesses](../../crates/rheon-serve/harnesses.md) that work are pinned with their configurations, and
+[Harnesses](../../crates/rheon-serve/docs/harnesses.md) that work are pinned with their configurations, and
 [recorded](../benchmarks/serving/agent-harnesses.md).
 
 ## The program

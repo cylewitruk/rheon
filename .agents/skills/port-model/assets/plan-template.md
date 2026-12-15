@@ -53,7 +53,7 @@ depends on `rheon`, and names no backend. The program's list of models gets an e
 | 1 | | |
 
 <!-- Each step below gets "### <Step> (step N, as designed)" when its design is reviewed, and "### <Step> (step N)" with what was
-built and where tests ran, when it is adopted. What was measured is a record in docs/benchmarks/<subject>/, linked from the step. -->
+built and where tests ran, when it is adopted. What was measured is a record in the family crate's docs/, listed in its readme and linked from the step. -->
 
 ## Not in this plan
 

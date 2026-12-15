@@ -1,4 +1,4 @@
-<!-- A measured result, as it goes into docs/benchmarks/<subject>/, linked from its plan step and docs/status.md. Use the form that
+<!-- A measured result, as it goes into docs/benchmarks/<subject>/ or a family crate's docs/, linked from its plan step and docs/status.md. Use the form that
 fits; delete the other and the comments.
 Name raw results by a public-safe identifier; private run-folder names stay in the step record. -->
 

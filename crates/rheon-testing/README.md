@@ -1,0 +1,57 @@
+# rheon-testing
+
+What rheon's tests share that no family or model owns: made-up values and how close two sets of them are, buffers of any backend,
+fixture files and temporary folders, recorded bytes, the prompt sets, and the contract a device backend's memory and completions
+keep. Nothing here is part of an engine, and the crate isn't published.
+
+## Where it fits
+
+A dev-dependency of the backends, the composed-model crates, the families, the facade and the program, and what the `testing`
+features of the facade, GLM-5's and Qwen4's crates bring. It depends on `rheon-core`,
+`rheon-layers` and `rheon-weights-safetensors`, and on no backend, family or chat crate: what runs on a backend is generic over
+`rheon_core::Backend`, and a backend's tests name theirs. A family's own made-up models are behind its crate's `testing` feature,
+and the facade's made-up family behind `rheon`'s. [Numbers](../../docs/design/numbers.md#testing-and-conformance) owns how rheon
+is tested.
+
+| Module | Holds |
+| ---- | ---- |
+| `values` | Made-up values as numbers and bytes, rounding to a type, `near`, `close`, numerical gradients |
+| `device` | Uploading, reading back and running on any backend; matrices and low-rank terms of made-up values |
+| `fixtures` | A crate's `tests/fixtures` files (`fixtures!`), safetensors cases and their tensors |
+| `folder`, `recorded` | Temporary folders; bytes recorded before a change that must keep them |
+| `prompts` | The prompt sets in [`bench/prompts`](../../bench/prompts/README.md), with the ids kept for a family |
+| `grown`, `host` | A term made outside `rheon_layers::base`; a made-up table whose rows the host gathers from memory |
+| `contract` | A device backend's promises of its buffers, queues and completions, as tests generic over the backend |
+
+## How it is used
+
+A backend's tests declare the contract's tests on its device, as `rheon-backend-metal`'s and `rheon-backend-cuda`'s do:
+
+```rust,ignore
+use rheon_testing::behind_contract;
+
+behind_contract!(device());
+// Or, in its place, on a device the runner may not have (the same tests, by the same names):
+// behind_contract!(device(), #[ignore = "needs a CUDA device"]);
+```
+
+Bytes a change must keep, as GLM-5's and Qwen4's tests check them, recorded again with `RHEON_RECORD` set:
+
+```rust,ignore
+use rheon_testing::{fixtures, recorded::Recorded};
+
+Recorded::new(fixtures!().path("recorded")).check_gpu(&gpu, name, bytes);
+```
+
+The rest is in [the crate's documentation](src/lib.rs).
+
+## State
+
+Built and used across the workspace. The contract's four modules (`behind`, `blocks`, `completions`, `memory`) run on Metal on Apple
+silicon; the CPU runs `blocks`; CUDA declares all four, ignored until a CUDA device runs them. Nothing is measured here.
+
+## To know
+
+- `Recorded::check_gpu` checks bytes only on the kind of GPU that recorded them (`gpu.txt` beside them), and checks nothing on
+  another: other kinds round otherwise. A test that wants more there checks it itself.
+- `Fixtures::of_crate` and `prompts::set` find other folders by assuming the workspace's layout (sibling crates, `bench/prompts`).

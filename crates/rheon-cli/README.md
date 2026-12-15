@@ -1,0 +1,87 @@
+# rheon-cli
+
+`rheon`, the program: give it a model's folder and it runs it from text to text (`run`), serves it over OpenAI's HTTP APIs
+(`serve`), or migrates its experts to contiguous copies and reads them back (`migrate`, `verify`). Not published.
+
+## Where it fits
+
+The top of the stack: it builds every engine with the facade's builder (`rheon::Engine::for_model`), serves through
+[`rheon-serve`](../rheon-serve), and names its models once, in a list in `src/lib.rs` that says how each loads, its text,
+whether it migrates, the formats it is read in and its preset:
+
+| `--family` | Model | Loads | Text | Migrates | Formats | Preset |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| `glm5` | [`rheon-arch-glm5`](../rheon-arch-glm5)'s `Glm5` | Routed | Chat | Yes | `dense`, `affine` | `glm5::REFERENCE` |
+| `qwen4` | [`rheon-arch-qwen4`](../rheon-arch-qwen4)'s `Qwen4Moe` | Routed | Chat | Yes | `dense`, `affine` | `qwen4::TUNING` |
+| `qwen4` | `rheon-arch-qwen4`'s `Qwen4` | Dense | Chat | No | `dense`, `affine` | `qwen4::DENSE` |
+| `llama` | [`rheon-arch-llama`](../rheon-arch-llama)'s `Llama` | Dense | Tokenizer | No | `dense`, `affine` | None |
+
+A folder's model is detected from its `config.json`'s tags, or its family named with `--family`; its format from its tensors, or
+named with `--stored-as`. [Text and serving](../../docs/design/text-and-serving.md#the-program) owns the program; the code is
+[the crate's documentation](src/lib.rs).
+
+## How it is used
+
+```text
+rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+              [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
+              [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
+              [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
+              [--settings HOST.toml] [--set path=value]...
+rheon serve   --model DIR [--family NAME] [--role alone|lead] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+              [--id NAME] [--alias NAME]...
+              [--address HOST:PORT] [--context IDS] [--queue N] [--body-limit BYTES] [--buffer CHUNKS] [--send-budget-ms MS]
+              [--held N] [--sealing-key FILE] [--mark-prefix true|false] [--traces FILE] [--settings HOST.toml] [--set path=value]...
+rheon migrate --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
+              [--set path=value]...
+rheon verify  --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
+              [--set path=value]...
+```
+
+Command lines from `tests/program.rs`, each with the made-up model's `--set`s:
+
+```text
+rheon run --model DIR --prompt prompt.txt --greedy --max-tokens 6 --output-tokens ids.tok --reasoning reasoning.txt
+rheon run --model DIR --conversation conversation.json --output-tokens ids.tok --report report.json
+rheon run --model DIR --prompt prompt.txt --raw --greedy --max-tokens 5 --output-tokens raw.tok
+rheon run --model DIR --input-tokens lines.tok --greedy --max-tokens 5 --output-tokens got.tok --text DIR
+rheon serve --model DIR --id made --address 127.0.0.1:0
+rheon migrate --model DIR --to COPY --set migrate.encoding=plain
+rheon verify --model DIR --to COPY --set migrate.encoding=plain
+rheon migrate --model DIR --experts EXPERTS --to COPY --set store.gib=1
+```
+
+`serve` listens on `127.0.0.1:8000` unless told, and answers `/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
+`/v1/models` and `/health`. On two hosts, the serving host runs `rheon run --role helper` and the routing host `run` or `serve`
+with `--role lead`; on macOS they link over Thunderbolt RDMA as JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`,
+`JACCL_COORDINATOR`).
+
+## State
+
+- **Built:** the four commands; chat, raw and ids paths; `.tok` files both ways (ids one a line, or a JSON array); a versioned
+  report with the build's revision; detection; every role.
+- **Tested** on the CPU over made-up folders (`tests/program.rs`): every input and output, detection, the roles a model refuses,
+  `serve` answering a request, and `migrate` then `verify` for GLM-5 and Qwen4 with experts.
+- **Real checkpoints, on Metal (Apple silicon):** Qwen4-35B-A3B `bf16` on one 48 GB host and on two, and GLM-5.3-Flash in 4 bits
+  on two, give the ids and guesses of the programs it replaced. In elapsed time (decode's per token, the prompt's whole) every mean
+  difference from them is below zero; only Qwen4's prompt on one host is shown to be within ±1%, the other five comparisons are
+  inconclusive. Three agent harnesses completed tool turns over `rheon serve` on GLM-5.3-Flash, alone on a 48 GB host and on two.
+- **Measured:** [`rheon` against the examples it replaced](../../docs/benchmarks/text/rheon-against-the-examples.md) and
+  [agent harnesses](../../docs/benchmarks/serving/agent-harnesses.md).
+- **Open:** DeepSeek-V4.1 isn't in the list ([plan 37](../../docs/plans/37-deepseek-v41.md#its-chat-format-and-serving)), nor
+  Qwen3.5, which has no family for the builder ([plan 24](../../docs/plans/24-qwen35.md)). GLM-5.3-Flash's folder and two hosts
+  through today's builder ([#130](https://github.com/cylewitruk/rheon/issues/130)). `migrate` doesn't quantize yet:
+  `examples/qwen4` (`qwen4-quantize`) writes Qwen4's 4-bit experts.
+
+## To know
+
+- **Platforms.** On macOS every command runs on Metal. Elsewhere only `run`, alone, of a dense model, on the CPU; the rest is
+  refused.
+- **Roles.** A dense model runs alone. `serve` is `alone` or `lead`; a helper runs `rheon run --role helper`.
+- **Settings** are layered: the model's preset, then `--settings HOST.toml`, then each `--set`, in order. A host adds its own
+  `store.gib` and `store.sources`. The report lists what nothing read.
+- **What can fail early does:** input is read and outputs are opened before the engine is built; an output that is one of the
+  model's files, or another output, is refused before any file is emptied.
+- **The model's files are mapped** (`Checkpoint::map`): they mustn't change while the program runs.
+- **The revision** in a report is `git rev-parse HEAD` when the program was built, marked `-dirty` if the tree differed; edits not
+  yet staged don't rebuild it, so the mark can lag.

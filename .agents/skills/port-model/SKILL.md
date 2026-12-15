@@ -116,7 +116,7 @@ Review the plan until clean (Review, below) before building, then start if the u
    reviewer accepted. Resubmit substantive fixes until the reviewer adopts the round; note any final edits the reviewer agreed could
    go in without another pass.
 7. **Adopt.** Update the plan's step section ("As built") with what was built, write what was measured as a record in
-   [`docs/benchmarks/<subject>/`](../../../docs/benchmarks/README.md) that the step links, and update
+   the family crate's `docs/`, listed in its readme ([where records go](../../../docs/benchmarks/README.md)) that the step links, and update
    [`docs/status.md`](../../../docs/status.md).
    Back up the round (a patch, plus new untracked files) and check the backup applies, then mark it accepted the way the user's
    workflow does (for example, staging it). Update the [step record](assets/step-record.md) beside the backup, so a fresh session can

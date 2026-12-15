@@ -26,7 +26,10 @@ truth; read the relevant ones before changing the design or the code.
 
 - What a user chooses or leaves out is its own crate: a backend, a model family, a format, a store, a transport, a strategy or
   an optimization, exporting types that plug into a slot of `Engine<…>`. Contracts that are always used together are modules
-  of one crate, as the layer families are of `rheon-layers`.
+  of one crate, as the layer families are of `rheon-layers`. Every crate has a `README.md`: what it is, how it is used, its state.
+  Its other docs go in its `docs/`, which the readme indexes.
+- **Features are a convenience of the facade.** Every crate can be depended on directly. Elsewhere a feature exists only where it
+  keeps a dependency out of a build, or a crate's fixtures out of one (`testing`).
 - Structural requirements are trait bounds, with `#[diagnostic::on_unimplemented]` messages; each documented
   invalid combination gets a compile-fail test. What depends on the actual model, hardware or configuration is
   checked when the engine is built. Numerical claims are proven by fixtures, never by types alone.
@@ -38,6 +41,8 @@ truth; read the relevant ones before changing the design or the code.
 
 - **Search before writing.** Before adding a function, type, op, kernel or state, look for one that already does the job, and reuse
   it.
+- **Retire an experiment only after verifying it,** by a reader who didn't propose retiring it: every caller found, and the record
+  that shows it lost.
 - **Generalize on the second use.** When another family needs a variant of something one family has (an index, a router, a residual
   kind), extract the shared part into a composable piece named for what it does, and move the first family onto it with its bytes
   unchanged. Don't copy it into the new family's crate.
@@ -90,7 +95,8 @@ capabilities are worth building (from measured effects), outputs to replay, and 
   passed only where it ran; say where.
 - Design changes go into `docs/design/`, or a plan in `docs/plans/`, first and are reviewed until clean before implementation.
 - A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and its plan, with it.
-  What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), which both link.
+  What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), or for a model itself in its family's
+  crate's `docs/`, which both link.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
 
 ### A plan's life
@@ -98,7 +104,7 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - **For work that is decided on and needs a design.** A defect, a small, clear task or an idea that is parked is an issue instead.
 - **Open** while something designed in it isn't built.
 - **Closed** by the change that moves its contracts into `docs/design/` and its measurements into
-  [`docs/benchmarks/`](docs/benchmarks/README.md), and says where what was still open went. Links to it move in the same change.
+  [`docs/benchmarks/`](docs/benchmarks/README.md) or, for a model itself, its family's crate, and says where what was still open went. Links to it move in the same change.
 - **Numbered once.** A new plan takes the number after the highest ever used, closed plans included, so a number in history means
   one plan. If another branch's plan lands with that number first, renumber yours, and the links to it, before it lands.
 - **Not cited from code.** Code and its comments don't name plans or their steps.

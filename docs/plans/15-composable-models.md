@@ -57,7 +57,7 @@ let engine = Engine::for_model::<Glm53Flash>()
   type has, loading says so and stops today; the caller's value then counts. What is merely unusual isn't refused.
 - **Model identity** covers every choice, changed setting, adapter (its contents, targets and order) and hook that can change answers.
   Saved states and caches of another are refused. Today ranks compare configs, and a sequence of another model is refused.
-- **GLM-5 is an architecture of its own,** not a list of these choices ([reduce](45-reduce.md#after-this-plan)). Its bytes don't change
+- **GLM-5 is an architecture of its own,** not a list of these choices ([composed on the decoder later](https://github.com/cylewitruk/rheon/issues/135)). Its bytes don't change
   when it becomes one: today's tests, with Replay, decide.
 - **Every setting of the authors is on one of three lists:** read, refused, or doesn't matter here. `generate.py` writes theirs
   down, with the default values, and a test compares them with ours, so that a new one is noticed when the version of their code

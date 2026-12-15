@@ -6,7 +6,7 @@ which keeps and computes it, and one host runs the rest of the model. What trave
 **Built,** on any number of ranks in one process and on two hosts over Thunderbolt. How ranks divide a layer, what they send, how
 they agree at the start and how the small channel avoids copies is in [Cluster](../design/cluster.md); the builder takes the links
 and what assigns experts ([Composition](../design/composition.md#builder)). Measured on two hosts: [an
-exchange](../benchmarks/glm5/an-exchange.md), [the split with copies and without](../benchmarks/glm5/split-over-two-hosts.md).
+exchange](../benchmarks/two-hosts/an-exchange.md), [the split with copies and without](../benchmarks/two-hosts/split-over-two-hosts.md).
 
 What follows is open. None of it is needed for two hosts to decode. Shares, copies of experts and several links are
 [plan 11](11-more-hosts.md)'s, as is moving work.
@@ -47,7 +47,7 @@ channel, and a channel that stops stops the link's other one. Left is what a fai
 ## A lean exchange
 
 Slots sized to their messages, work encoded before the reply is in, and messages without copies are
-[built](../design/cluster.md#without-copies) and [measured](../benchmarks/glm5/an-exchange.md). What could still be cut is small
+[built](../design/cluster.md#without-copies) and [measured](../benchmarks/two-hosts/an-exchange.md). What could still be cut is small
 next to loading experts:
 
 - **The serving rank's replies** are still copied into their send slots, until `jaccl-rs` says how a GPU may borrow a registered
@@ -58,9 +58,9 @@ next to loading experts:
 
 ### Reply slot size
 
-**Measured, parked.** [The trial's baseline](../benchmarks/glm5/from-the-trial.md#the-baseline) compared 9 and 31 reply frames in
+**Measured, parked.** [The trial's baseline](../benchmarks/two-hosts/from-the-trial.md#the-baseline) compared 9 and 31 reply frames in
 the trial. More replies landed without a copy at similar token time. [Rheon's
-comparison](../benchmarks/glm5/split-over-two-hosts.md#without-copies-against-copied) changed copying and was within run
+comparison](../benchmarks/two-hosts/split-over-two-hosts.md#without-copies-against-copied) changed copying and was within run
 variation. The GLM-5 and Qwen4 presets use 5 request and 9 reply frames. Revisit only if faster storage or a different workload
 exposes copy time; the real mix of picks then decides, against 5 and 17 and against one channel. Count requests read in place and
 replies landed separately, with size and credit fallbacks, pinned bytes and token latency.

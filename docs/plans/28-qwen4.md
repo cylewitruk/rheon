@@ -13,7 +13,7 @@ and a layer that guesses the token after next.
 | The models `qwen4_moe`, `qwen4_exp` and the dense `qwen4`; their builder family, release and presets | `rheon-arch-qwen4`, [composition](../design/composition.md#builder) |
 | What is right, and where rheon rounds otherwise than the authors | [Numbers](../design/numbers.md#qwen35-and-qwen4) |
 
-Qwen4-35B-A3B runs on one host or two, in `bf16` or with 4-bit experts. [The records](../benchmarks/qwen4/README.md) have its
+Qwen4-35B-A3B runs on one host or two, in `bf16` or with 4-bit experts. [The records](../../crates/rheon-arch-qwen4/README.md#measured) have its
 speed, its parts measured alone and its distance from the authors' code; its latest numbers are in
 [status](../status.md#latest-numbers).
 
@@ -32,7 +32,7 @@ What follows is open.
 ## Matrix products of many rows
 
 A prompt's chunk is 512 rows, and the mixer of streams reads its large matrix `up` once per tile of 8 of them (512 rows: 64 times
-4 MiB, [1.28 ms](../benchmarks/qwen4/parts-on-metal.md#the-mixer)). Dense products of three rows or more have shared their reads
+4 MiB, [1.28 ms](../../crates/rheon-arch-qwen4/docs/parts-on-metal.md#the-mixer)). Dense products of three rows or more have shared their reads
 since ([which kernel](../design/backends.md#which-kernel)); products tiled with `simdgroup` matrices were never tried for either.
 
 - **They are kept only if they win and give each row the bytes it gets alone,** as the mixer's invariance needs. The test runs the
@@ -59,17 +59,17 @@ download and a GGUF conversion of about 20 GB.
 
 ## What wasn't measured
 
-On the checkpoint, beside what the [records](../benchmarks/qwen4/README.md) have:
+On the checkpoint, beside what the [records](../../crates/rheon-arch-qwen4/README.md#measured) have:
 
 | What | Why it matters |
 | ---- | ---- |
 | Joules a token on each host, and time to the first token when cold, for each arm | Planned for every arm; only prompt times were kept |
 | Where experts stream: the hit rate and the disk bytes a token | A token that finds none in memory reads about 2.01 GB, so the hit rate decides the speed. Status has one figure: 97% of what is asked for already held, on one host |
-| Landing's cost alone: the resident executor with a host read and wait forced at each layer, against none | The [gain measured](../benchmarks/qwen4/route-on-the-device.md) is the whole resident path's. [Plan 41](41-kv-cache.md#deciding-whether-to-build-file-backing) wants the same control |
+| Landing's cost alone: the resident executor with a host read and wait forced at each layer, against none | The [gain measured](../../crates/rheon-arch-qwen4/docs/route-on-the-device.md) is the whole resident path's. [Plan 41](41-kv-cache.md#deciding-whether-to-build-file-backing) wants the same control |
 | What the layer that guesses costs: the misses of its experts and the wait they leave per token, apart from what right guesses save | Only its net gain is known |
 | The time to a first guess. transformers' assisted generation guesses from a prompt's last row at once; rheon waits a step for the first pick | To be reported apart |
-| Table rows: the time a token and a prompt chunk wait for them with expert reads running beside, the cache's hit rate and the disk bytes a row, against tables in memory where they fit; and the extra landing for their ids | The waits and hits of two runs are in [status](../status.md#latest-numbers), without that comparison. Windows of 4 KiB from 16 threads were the fastest [alone](../benchmarks/qwen4/reading-table-rows.md), a start and not a given |
-| Contexts of 8,000 tokens and more. A row's attention reads at most 2,051 rows, but its index reads every pooled key: at a million rows, 64 MiB in `bf16` per layer and row, 640 MiB over the ten layers, beside 20 GiB of keys and values | The scan is [measured alone](../benchmarks/qwen4/parts-on-metal.md#the-scan): about 4.8 ms a token for the ten layers at a million rows. Long contexts also need [memory budgets](02-plain-engine.md), and their [numbers checked](00-numbers-and-speed.md#real-checkpoints-over-long-contexts) |
+| Table rows: the time a token and a prompt chunk wait for them with expert reads running beside, the cache's hit rate and the disk bytes a row, against tables in memory where they fit; and the extra landing for their ids | The waits and hits of two runs are in [status](../status.md#latest-numbers), without that comparison. Windows of 4 KiB from 16 threads were the fastest [alone](../../crates/rheon-arch-qwen4/docs/reading-table-rows.md), a start and not a given |
+| Contexts of 8,000 tokens and more. A row's attention reads at most 2,051 rows, but its index reads every pooled key: at a million rows, 64 MiB in `bf16` per layer and row, 640 MiB over the ten layers, beside 20 GiB of keys and values | The scan is [measured alone](../../crates/rheon-arch-qwen4/docs/parts-on-metal.md#the-scan): about 4.8 ms a token for the ten layers at a million rows. Long contexts also need [memory budgets](02-plain-engine.md), and their [numbers checked](00-numbers-and-speed.md#real-checkpoints-over-long-contexts) |
 
 ## The index where every block fits
 
@@ -82,7 +82,7 @@ out for such calls, while still keeping its raw and pooled keys. The bytes must 
 - **The decision on the device.** GLM-5 can decide on the device what a check keeps (`DraftInput { decided: true }`); the decoder,
   and so Qwen4, has the host's decision only. [Guessing ahead](07-guessing-ahead.md) has the scheduler's side.
 - **GLM-5's pairs.** GLM-5 keeps its waiting row and its count of pairs in a state of its own; `Paired` in `rheon-states` is the shared
-  form, for when [GLM-5 is on the decoder](45-reduce.md#after-this-plan).
+  form, for when [GLM-5 is on the decoder](https://github.com/cylewitruk/rheon/issues/135).
 - **A failing read of table rows** is tested in the store (`rheon-experts-ssd`'s `tests/tables.rs`). No test shows that the
   model's step then publishes nothing.
 - **The streams' gates and mixes with `f32` activations** aren't held against the authors' code: their fixtures have `bf16` ones only.
