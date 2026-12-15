@@ -14,12 +14,14 @@ use rheon_layers::{
         check_early, check_list, check_rest, check_routed, swiglu_record,
     },
 };
+#[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::Affine;
 
+#[cfg(feature = "quant-mlx")]
+use crate::affine::{self, Places};
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
-    affine::{self, Picks, Places},
     base::{self, DensePlaces, Scalar, Size, Stored, constant, view},
     dispatch::{Arguments, Found},
     ffn,
@@ -38,10 +40,20 @@ pub struct Table {
     places: Option<Projections>,
 }
 
+/// A route on the device, as `route` of `moe.metal` writes it.
+#[derive(Clone, Debug)]
+pub struct Picks {
+    /// For each row, its picks' ids and then their weights.
+    pub route: View,
+    /// Picks of a row.
+    pub top: usize,
+}
+
 /// Where a layer's experts' gates, ups and downs are, by their kind.
 #[derive(Debug)]
 enum Projections {
     /// Quantized.
+    #[cfg(feature = "quant-mlx")]
     Affine([Places; 3]),
     /// Dense, plain or escaped.
     Dense([DensePlaces; 3]),
@@ -51,14 +63,17 @@ impl Projections {
     /// Projection `at`'s table, its experts and each one's words.
     fn table(&self, at: usize) -> (&View, usize, usize) {
         match self {
+            #[cfg(feature = "quant-mlx")]
             Self::Affine(places) => places[at].table(),
             Self::Dense(places) => places[at].table(),
         }
     }
 
     /// Whether routed products take projection `at`'s weights with `arithmetic`. Dense weights give the same product with each.
+    #[cfg_attr(not(feature = "quant-mlx"), allow(unused_variables))]
     fn takes(&self, at: usize, arithmetic: WeightArithmetic) -> bool {
         match self {
+            #[cfg(feature = "quant-mlx")]
             Self::Affine(places) => places[at].takes(arithmetic),
             Self::Dense(_) => true,
         }
@@ -74,9 +89,10 @@ pub struct List {
 
 impl ExactMoeRouted<Swiglu, Dense> for Backend {}
 
+#[cfg(feature = "quant-mlx")]
 impl ExactMoeRouted<Swiglu, Affine> for Backend {}
 
-/// With the stored weights of quantized matrices that are alike.
+/// With the stored weights of matrices that are alike: quantized, or dense, plain or escaped.
 impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     type List = List;
     type Table = Table;
@@ -119,17 +135,26 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
                 .map(|matrices| matrices.as_ref().map(|all| &all[at]))
                 .collect()
         };
-        let [gate, up, down] = [0, 1, 2].map(|at| Places::new(self, params.dtype, &of(at)));
-        let places = if let (Some(gate), Some(up), Some(down)) = (gate?, up?, down?) {
-            Some(Projections::Affine([gate, up, down]))
-        } else {
-            let [gate, up, down] =
-                [0, 1, 2].map(|at| DensePlaces::new(self, params.dtype, &of(at)));
-            if let (Some(gate), Some(up), Some(down)) = (gate?, up?, down?) {
-                Some(Projections::Dense([gate, up, down]))
-            } else {
-                None
-            }
+        // Quantized if every matrix is, else dense if every one is.
+        #[cfg(feature = "quant-mlx")]
+        let quantized = match [0, 1, 2].map(|at| Places::new(self, params.dtype, &of(at))) {
+            [gate, up, down] => match (gate?, up?, down?) {
+                (Some(gate), Some(up), Some(down)) => Some(Projections::Affine([gate, up, down])),
+                _ => None,
+            },
+        };
+        #[cfg(not(feature = "quant-mlx"))]
+        let quantized = None;
+        let places = match quantized {
+            Some(places) => Some(places),
+            None => match [0, 1, 2].map(|at| DensePlaces::new(self, params.dtype, &of(at))) {
+                [gate, up, down] => match (gate?, up?, down?) {
+                    (Some(gate), Some(up), Some(down)) => {
+                        Some(Projections::Dense([gate, up, down]))
+                    }
+                    _ => None,
+                },
+            },
         };
         let table = Table {
             params: *params,
@@ -289,6 +314,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
 struct Call<'a> {
     params: &'a SwigluParams,
     places: &'a Projections,
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     arithmetic: [WeightArithmetic; 3],
     found: &'a Arc<Found>,
     picks: Picks,
@@ -342,12 +368,23 @@ impl<'a> Call<'a> {
     /// Records each pick's output, unweighted, from the rows of `x`. That of one that isn't listed is zeros. Matrices read decoded
     /// are decoded first, together.
     fn record(&self, backend: &Backend, batch: &mut Batch, x: View, outputs: View) -> Result<()> {
-        let places = match self.places {
-            Projections::Affine(places) => places,
-            Projections::Dense(places) => {
-                return self.record_dense(backend, batch, places, x, outputs);
-            }
-        };
+        match self.places {
+            #[cfg(feature = "quant-mlx")]
+            Projections::Affine(places) => self.record_affine(backend, batch, places, x, outputs),
+            Projections::Dense(places) => self.record_dense(backend, batch, places, x, outputs),
+        }
+    }
+
+    /// [`Call::record`] for quantized experts.
+    #[cfg(feature = "quant-mlx")]
+    fn record_affine(
+        &self,
+        backend: &Backend,
+        batch: &mut Batch,
+        places: &[Places; 3],
+        x: View,
+        outputs: View,
+    ) -> Result<()> {
         let matrices = [0, 1, 2].map(|at| (&places[at], self.arithmetic[at]));
         // SAFETY: the route holds its picks, and the list its experts.
         let decoded = unsafe {

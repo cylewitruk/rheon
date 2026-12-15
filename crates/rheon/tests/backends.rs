@@ -85,12 +85,11 @@ builds_on!(rheon::cuda::Backend, Dense);
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 builds_on!(rheon::metal::Backend, Dense);
 
-/// The made-up model whose layers run from the route on the device, on the backends that route there: the CPU's, and Metal's
-/// with `quant-mlx`, which its routed experts are behind whatever their format. CUDA's doesn't yet: it lacks `MoeRouted` and
-/// `PackedRoutes`.
+/// The made-up model whose layers run from the route on the device, on the backends that route there: the CPU's and Metal's.
+/// CUDA's doesn't yet: it lacks `MoeRouted` and `PackedRoutes`.
 #[cfg(any(
     feature = "backend-cpu",
-    all(feature = "backend-metal", feature = "quant-mlx", target_os = "macos")
+    all(feature = "backend-metal", target_os = "macos")
 ))]
 mod staying {
     use rheon::{
@@ -116,7 +115,7 @@ mod staying {
 
     #[cfg(feature = "backend-cpu")]
     stays_on!(rheon::cpu::Backend, Dense);
-    #[cfg(all(feature = "backend-metal", feature = "quant-mlx", target_os = "macos"))]
+    #[cfg(all(feature = "backend-metal", target_os = "macos"))]
     stays_on!(rheon::metal::Backend, Dense);
 }
 
