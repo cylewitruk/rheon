@@ -602,6 +602,9 @@ where
         let params = records.params();
         let picks = cx.values.picks(picks)?;
         let activations = Y::Kind::activations(params);
+        let x = cx.values.buffer(x)?;
+        // One row a row of the route, as the block it replaces checks.
+        activations.rows(picks.rows).check_bytes(x.byte_len())?;
         let mut rows = self
             .pass
             .backend
@@ -613,7 +616,6 @@ where
         if let Some(experts) = &asked {
             (self.pass.marks).experts(layer, picks.rows, || counted(experts, guesses));
         }
-        let x = cx.values.buffer(x)?;
         // What is needed is asked for first; then the guesser hears of it, and of what the router saw, which is done: the route
         // landed.
         if guesses.on() {
@@ -648,6 +650,9 @@ where
         };
         let picks = cx.values.picks(picks)?;
         let activations = Y::Kind::activations(self.layer(layer)?.params());
+        activations
+            .rows(picks.rows)
+            .check_bytes(cx.values.buffer(x)?.byte_len())?;
         let desc = activations.rows(picks.picks.len());
         // Nothing to ask for.
         if picks.picks.is_empty() {

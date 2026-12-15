@@ -13,9 +13,9 @@ use std::{
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture, Backend as _, CombineOrder, Completion as _, Cut, DType, Dense, DenseLayout,
-    Described, DeviceBuffer as _, Error, Expert, ExpertCatalog, ExpertKey, Experts, Layered, Picks,
-    Priority, Queue as _, RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Sequence, Set,
-    Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
+    Described, DeviceBuffer as _, Error, Expert, ExpertCatalog, ExpertKey, Experts, Guesses,
+    Layered, Picks, Priority, Queue as _, RecordArithmetic, RecordLayout, Result, RouteRow,
+    Routing, Sequence, Set, Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
     lower::{Arch, Lower, LowerCx},
@@ -374,10 +374,10 @@ fn planned(step: &[Layer]) -> (StepPlan<Backend>, Vec<Routing>) {
 }
 
 /// What one rank makes of `rows` through the layers of `step`, and what the real pass makes of them over `ranks` ranks in one
-/// step, after `change` to the plan it rewrote; then how many requests each serving rank answered. Rank 0 routes, expert `e` is
-/// rank `e % ranks`'s, and each rank holds only its own: a layer left whole there can't run.
+/// step, telling `guesses`, after `change` to the plan it rewrote; then how many requests each serving rank answered. Rank 0
+/// routes, expert `e` is rank `e % ranks`'s, and each rank holds only its own: a layer left whole there can't run.
 fn on_ranks<X: Experts>(
-    ranks: u16,
+    (ranks, guesses): (u16, impl Guesses),
     (catalog, tensors): (&Arc<ExpertCatalog<X>>, &Tensors),
     (rows, step): (&[u8], &[Layer]),
     change: impl Fn(&mut StepPlan<Backend>),
@@ -413,7 +413,8 @@ where
         experts: of(0),
     };
     let pass =
-        ExpertParallel::<Backend, X, _, _>::new(Arc::new(Backend::new()), placement, links, of(0));
+        ExpertParallel::<Backend, X, _, _>::new(Arc::new(Backend::new()), placement, links, of(0))
+            .guessing(guesses);
     // In a tuple, as an engine's passes are.
     let passes = ((), pass);
     passes.run(&mut plan).unwrap();
@@ -447,7 +448,7 @@ fn ran_on_ranks<X: Experts>(
 where
     X::By: RunsExperts<Backend, X>,
 {
-    let (made, answered) = on_ranks(ranks, experts, (rows, step), change);
+    let (made, answered) = on_ranks((ranks, ()), experts, (rows, step), change);
     assert_eq!(answered, requests(ranks, step), "{ranks} ranks");
     made.map(Result::unwrap)
 }
@@ -494,6 +495,49 @@ fn the_pass_over_ranks_gives_one_ranks_rows_of_experts_that_weigh_their_picks() 
         ..PARAMS
     };
     assert_ne!(on_one_and_two(plain, &x, &route)[0], single);
+}
+
+/// A guesser that is on and guesses nothing: the pass splits every layer for it, a peer or not.
+struct On;
+
+impl Guesses for On {}
+
+#[test]
+fn rows_beyond_the_routes_are_refused_as_the_block_refuses_them() {
+    let route = Routing {
+        rows: vec![
+            RouteRow {
+                ids: vec![2, 1],
+                weights: vec![0.75, 0.25],
+            },
+            RouteRow {
+                ids: vec![1, 3],
+                weights: vec![1.5, -0.5],
+            },
+        ],
+        order: CombineOrder::ExpertId,
+    };
+    // Three rows for a route of two.
+    let rows = bytes(&[0.5; 3 * 4]);
+    let (catalog, step) = (catalog(PARAMS), [(RecordArithmetic::default(), route)]);
+    let split = |plan: &mut StepPlan<Backend>| {
+        let stages = plan.stages().iter();
+        assert!(
+            stages
+                .clone()
+                .any(|s| matches!(s.block, Block::Dispatch { .. }))
+        );
+        assert!(!stages.clone().any(|s| matches!(s.block, Block::Moe { .. })));
+    };
+    let refused = |made: Result<Vec<u8>>| made.expect_err("rows beyond the route's").to_string();
+    let experts = (&catalog, &Tensors::new());
+    let ([block, local], _) = on_ranks((1, On), experts, (&rows, &step), split);
+    let ([_, peer], answered) = on_ranks((2, ()), experts, (&rows, &step), split);
+    let refusal = refused(block);
+    assert_eq!(refused(local), refusal, "every expert local");
+    assert_eq!(refused(peer), refusal, "over two ranks");
+    // Refused before the peer was asked.
+    assert_eq!(answered, [0]);
 }
 
 /// Experts of `bf16` weights, 128 wide, with rare exponents that escape, each stored escaped or not as `escaped` says: the tensors of
@@ -890,7 +934,7 @@ mod unquantized {
         let tensors = by_layer();
         let catalog = catalog::<Plain>(&tensors, SwigluArithmetic::DEFAULT);
         let step = (&bytes(&ROWS[..HIDDEN])[..], &two_layers()[..]);
-        let ([single, split], _) = on_ranks(2, (&catalog, &tensors), step, |_| ());
+        let ([single, split], _) = on_ranks((2, ()), (&catalog, &tensors), step, |_| ());
         assert_matches!(single, Err(Error::Shape(_)));
         assert_matches!(split, Err(Error::Shape(_)));
     }
