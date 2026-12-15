@@ -32,7 +32,7 @@ What follows is open.
 | 4 | [What could be faster](#what-could-be-faster) | Ranked by the trace of 3; what pays is built, or is a plan's |
 | 5 | [On CUDA](#on-cuda), and [the authors' kernels captured](#the-authors-kernels-captured) | Both need a device |
 | 6 | [Not yet measured or shown](#not-yet-measured-or-shown) | Each a test or a line in a record |
-| 7 | [Its wiring in its family's crate](#its-wiring-in-its-familys-crate) | `rheon` has no `deepseek4` feature, and depends on no family |
+| 7 | [Its wiring in its family's crate](#its-wiring-in-its-familys-crate) | `rheon` has no `deepseek4` feature, and the engine builds and tests with every family's crate removed |
 
 7 comes after 1 and 3, which edit the files it moves and add the family to the program.
 
@@ -140,8 +140,8 @@ reference.
 
 DeepSeek-V4.1's wiring moves into `rheon-arch-deepseek4` as GLM-5's, Llama's and Qwen4's did: its loader generic over the backend,
 its preset with it, `rheon`'s tests of it (`crates/rheon/tests/deepseek4.rs`, `deepseek4_cut.rs`) into the family, and `rheon` without
-its `deepseek4` feature and dependency. The design documents ([composition](../design/composition.md), [crates](../design/crates.md),
-[ready-made parts](../design/ready-made.md)) and the port-model skill change with it, where they say the facade still holds it.
+its `deepseek4` feature and dependency. What says the facade still holds it changes with it: [crates](../design/crates.md) (its
+layout and facade, and its tests' exception), and the readmes of `rheon`, `rheon-arch-deepseek4` and `rheon-quant-fp`.
 
 ## Not in this plan
 

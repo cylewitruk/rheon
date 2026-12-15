@@ -6,7 +6,7 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 Unix. A cargo feature of it is named for the crate it brings: a backend (`backend-cpu`, `backend-metal`, `backend-cuda`), a
 weight format (`quant-mlx`, `quant-fp`), or the link between Apple hosts over Thunderbolt (`transport-apple-rdma`). No feature
 turns a family on: a family's crate depends on `rheon`, and a user adds it beside `rheon` (`rheon-arch-glm5`, `rheon-arch-llama`,
-`rheon-arch-qwen4`). The builder and text are behind no feature either. Nor does a family turn on a format, as it is read in any: what offers a model does. DeepSeek-V4.1's wiring is the one still in the facade, behind
+`rheon-arch-qwen4`). The builder is behind no feature either, and text is behind none in `rheon` or in a family's crate. Nor does a family turn on a format, as it is read in any: what offers a model does. DeepSeek-V4.1's wiring is the one still in the facade, behind
 `deepseek4`, until it moves the same way. Its `testing` feature brings a made-up family that belongs to none (`rheon::testing`),
 generic over the backend, which the builder's own tests run over on the CPU. It has no feature for `train`, which is depended on
 directly.
@@ -94,7 +94,7 @@ Tests point the way dependencies do: a family's tests are in its crate, and noth
 - **A backend's contract.** A device backend's buffers, queues and completions are checked by `rheon_testing::contract`'s suites,
   declared in the backend's tests.
 - **Without any family.** The engine builds and tests with every family's crate removed, and with them the workspace's members that
-  choose among families (the program, an example).
+  choose among families (the program, an example). All but DeepSeek-V4.1's can be: `rheon` still names its crate.
 
 ## Layer and model crates
 
