@@ -28,8 +28,9 @@ quant-fp = [
 transport-apple-rdma = ["backend-metal", "dep:rheon-transport-jaccl"]
 # A family's model, and what the builder takes of it.
 deepseek4 = ["quant-fp", "dep:rheon-arch-deepseek4"]
-# A made-up family that belongs to none, for tests of what builds and runs any model, on any backend.
-testing = ["dep:rheon-testing", "rheon-chat/testing"]
+# A made-up family that belongs to none, for tests of what builds and runs any model, on any backend; and the engine's suites, which a
+# model's tests declare.
+testing = ["dep:rheon-testing", "rheon-chat/testing", "rheon-sched-single/testing"]
 
 [dependencies]
 rheon-core.workspace = true
@@ -76,6 +77,10 @@ required-features = ["testing", "backend-cpu"]
 [[test]]
 name = "detect"
 required-features = ["testing"]
+
+[[test]]
+name = "engine"
+required-features = ["testing", "backend-cpu"]
 
 [[test]]
 name = "foreign"

@@ -20,7 +20,7 @@ rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-ml
 rheon-backend-cpu.workspace = true
 rheon-backend-cuda.workspace = true
 rheon-sample.workspace = true
-rheon-sched-single.workspace = true
+rheon-sched-single = { workspace = true, features = ["testing"] }
 rheon-settings.workspace = true
 rheon-states.workspace = true
 rheon-testing.workspace = true

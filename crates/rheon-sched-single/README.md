@@ -10,12 +10,13 @@ builder makes one for you.
 `rheon-parallel-expert`'s on a routing rank), a queue `Q`, an observer `O` (`Observe`, `()` by default) and where it chooses `C`
 (on the host by default; `choosing` moves it to the device where the model can). It implements `rheon-sample`'s `TokenEngine`,
 which `rheon-chat`'s runner and `rheon-serve` drive, and core's `EngineApi`. The builder (`rheon::Engine::for_model`) and the
-facade's `rheon::ranks` make one. It depends on `rheon-core`, `rheon-layers` and `rheon-sample`.
+facade's `rheon::ranks` make one. It depends on `rheon-core`, `rheon-layers` and `rheon-sample`, and with `testing` on
+`rheon-testing`.
 [Execution](../../docs/design/execution.md#the-plain-engine) owns the subject.
 
 ## How it is used
 
-Made by hand, as Llama's tests do ([`tests/engine.rs`](../rheon-arch-llama/tests/engine.rs)):
+Made by hand, as its suite does ([`src/testing.rs`](src/testing.rs)):
 
 ```rust,ignore
 use std::sync::Arc;
@@ -28,7 +29,7 @@ let queue = backend.new_queue()?;
 let mut engine = Engine::new(Arc::new(backend), model, config, state, queue, (), settings, ())?;
 ```
 
-Then, as GLM-5's tests drive it: `read` takes the whole conversation and reads only what a saved point doesn't hold, `decode`
+Then, as its suite drives it: `read` takes the whole conversation and reads only what a saved point doesn't hold, `decode`
 gives one token, `check` reads a draft.
 
 ```rust,ignore
@@ -43,9 +44,11 @@ The rest is in [the crate's documentation](src/lib.rs).
 ## State
 
 Built: reading in chunks, decoding, checks of drafts kept in part, saved points (the least recently used past `Settings::points`
-dropped), going back, and choosing on the device. Its own tests are two; what it promises is tested under the families' made-up
-models on the CPU (GLM-5's `tests/model.rs` holds most: points, follow-ups, stopped reads, checks, choices on the device) and
-through the builder, whose engines run on it, on Metal and on real checkpoints too. It isn't measured apart from the engines it
+dropped), going back, and choosing on the device. Its own tests are two. What it promises of any model is its suite, behind
+`testing`: tests generic over a `Subject`, a model loaded anew for each engine and a prompt, declared by `scheduler_suite!` (points,
+follow-ups, stopped reads, checks, limits, choices on the device), and for a model that guesses its next token by `drafting_suite!`
+and `right_guess_suite!`. `rheon` runs it over the made-up family's models, and GLM-5's, Qwen4's and Llama's tests over their own
+made-up models, on the CPU; the builder's engines run on it too, on Metal and on real checkpoints. It isn't measured apart from the engines it
 runs. Open: memory budgets ([plan 2](../../docs/plans/02-plain-engine.md)), branches ([plan
 4](../../docs/plans/04-turns-and-prefixes.md)), the device's decision of a check in it ([plan
 7](../../docs/plans/07-guessing-ahead.md)), several conversations at once ([plan 9](../../docs/plans/09-helpers.md)).

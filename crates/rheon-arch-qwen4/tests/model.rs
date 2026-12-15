@@ -24,12 +24,11 @@ use rheon_core::{
 };
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
-    base::{Embedding, Loader, OnDevice},
+    base::{Embedding, Loader},
     moe::{Best, OnHost, Pick, Raw, Score, Softmax, Table},
 };
 use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_predict::{Far, Gate, Lookahead};
-use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine};
 use rheon_sched_single::{Engine, Settings as EngineSettings};
 use rheon_states::{KeptPaired, Or};
 use rheon_transport::inproc::{self, Requester};
@@ -886,160 +885,6 @@ fn a_prompt_chunk_kept_in_part_waits_with_its_last_kept_row() {
     assert_eq!(ran.commit.unwrap(), Commit::Truncated);
     let (_, rest) = decode(&model, &mut sequence, &tokens, 2);
     assert_eq!(bits(&rest), bits(&guesses[2 * vocab..]));
-}
-
-/// An engine over the model of `config`, reading prompts in chunks of 4.
-fn chunked_engine(
-    config: &Config,
-) -> Engine<Backend, Moe, (), <Backend as rheon_core::Backend>::Queue> {
-    let source = source("moe");
-    let model = moe(&source, config);
-    let (config, state) = (model.config().clone(), model.state().unwrap());
-    let settings = EngineSettings {
-        chunk: 4,
-        ..EngineSettings::default()
-    };
-    let queue = Backend::new().new_queue().unwrap();
-    Engine::new(
-        Arc::new(Backend::new()),
-        model,
-        config,
-        state,
-        queue,
-        (),
-        settings,
-        (),
-    )
-    .unwrap()
-}
-
-/// Reads `prompt` with `chooser`, and decodes `n` tokens with it.
-fn choose_reply(
-    engine: &mut impl TokenEngine,
-    prompt: &[u32],
-    chooser: &Chooser,
-    n: usize,
-) -> Vec<u32> {
-    engine.read(prompt, chooser, &Limit::None).unwrap();
-    (0..n)
-        .map(|_| engine.decode(chooser, &Limit::None).unwrap().token)
-        .collect()
-}
-
-#[test]
-fn choices_on_the_device_are_the_host_s_in_a_model_that_guesses() {
-    let source = source("moe");
-    let prompt = &tokens(&source)[..10];
-    let sampled = Chooser {
-        mode: Mode::Sampled(Sampling {
-            temperature: 0.8,
-            top_k: Some(8),
-            top_p: 0.9,
-            min_p: 0.0,
-            seed: 5,
-        }),
-        reply_from: prompt.len(),
-        ..Chooser::greedy()
-    };
-    let penalized = Chooser {
-        penalties: Penalties {
-            frequency: 0.5,
-            presence: 0.5,
-        },
-        ..sampled.clone()
-    };
-    // Prompts in chunks; with the layer that guesses, rounds decide in the step.
-    for config in [config("moe"), guessing_config()] {
-        for chooser in [&sampled, &penalized] {
-            let want = choose_reply(&mut chunked_engine(&config), prompt, chooser, 8);
-            let mut device = chunked_engine(&config).choosing(OnDevice);
-            assert_eq!(
-                choose_reply(&mut device, prompt, chooser, 8),
-                want,
-                "{chooser:?}"
-            );
-            assert_eq!(device.device_choices(), [8, 0]);
-        }
-    }
-}
-
-#[test]
-fn the_scheduler_guesses_through_chunks_and_a_wrong_guess_as_by_hand() {
-    type Engine =
-        rheon_sched_single::Engine<Backend, Moe, (), <Backend as rheon_core::Backend>::Queue>;
-    let engine = |config: &Config| -> Engine {
-        let source = source("moe");
-        let model = moe(&source, config);
-        let (config, state) = (model.config().clone(), model.state().unwrap());
-        let settings = rheon_sched_single::Settings {
-            chunk: 4,
-            ..rheon_sched_single::Settings::default()
-        };
-        let queue = Backend::new().new_queue().unwrap();
-        Engine::new(
-            Arc::new(Backend::new()),
-            model,
-            config,
-            state,
-            queue,
-            (),
-            settings,
-            (),
-        )
-        .unwrap()
-    };
-    let source = source("moe");
-    let prompt = &tokens(&source)[..10];
-    let (mut plain, mut guessing) = (engine(&config("moe")), engine(&guessing_config()));
-    // Each layer's route lands; guessing adds the guessing layer's and the host's decision of what a step keeps.
-    let landings = |engine: &Engine, shape| engine.landings(shape, Scored::Every).unwrap();
-    for shape in [
-        StepShape::Decode { sequences: 1 },
-        StepShape::Verify { draft: 1 },
-    ] {
-        assert_eq!(landings(&plain, shape), 4, "{shape:?}");
-        assert_eq!(landings(&guessing, shape), 4 + 2, "{shape:?}");
-    }
-    plain.read(prompt).unwrap();
-    guessing.read(prompt).unwrap();
-    // Each round's guess, after the tokens read before it.
-    let mut rounds = Vec::new();
-    let (mut wrong, mut rejected) = (false, 0);
-    while guessing.tokens().len() < 20 {
-        match guessing.guess() {
-            // Every other guess given wrong, so that a check keeps one row.
-            Some(guess) if wrong => {
-                let before = guessing.tokens().len();
-                guessing.check(&[(guess + 1) % 64]).unwrap();
-                // Unless the wrong guess is what the model picks after all, the check keeps its held row alone.
-                rejected += usize::from(guessing.tokens().len() == before + 1);
-            }
-            _ => {
-                guessing.decode().unwrap();
-            }
-        }
-        wrong = !wrong;
-        if let Some(guess) = guessing.guess() {
-            rounds.push((guessing.tokens().len(), guess));
-        }
-    }
-    assert!(rejected > 0);
-    let read = guessing.tokens().to_vec();
-    while plain.tokens().len() < read.len() {
-        plain.decode().unwrap();
-    }
-    assert_eq!(&plain.tokens()[..read.len()], &read[..]);
-    // As the model guesses decoding the same tokens one by one: after `at` tokens read and the one held, the guess of pair `at - 1`.
-    let held = guessing.held().token().unwrap();
-    let all = [&read[..], &[held]].concat();
-    let model = moe(&source, &guessing_config());
-    let vocab = model.config().vocab;
-    let (_, guesses) = decode(&model, &mut Sequence::new(model.state().unwrap()), &all, 0);
-    assert_ne!(rounds, []);
-    for (at, guess) in rounds {
-        let row = &guesses[(at - 1) * vocab..at * vocab];
-        assert_eq!(guess, best_token(row.iter().copied()), "{at}");
-    }
 }
 
 /// The moe fixture with its first n-gram layer's hash buffers as checkpoints keep them, each of `dtype` (of 4 bytes if `I32`, else of

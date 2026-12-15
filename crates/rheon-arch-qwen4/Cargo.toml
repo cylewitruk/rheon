@@ -36,8 +36,7 @@ rheon-experts-ssd.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-quant-mlx.workspace = true
 rheon-predict.workspace = true
-rheon-sample.workspace = true
-rheon-sched-single.workspace = true
+rheon-sched-single = { workspace = true, features = ["testing"] }
 rheon-transport.workspace = true
 rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true

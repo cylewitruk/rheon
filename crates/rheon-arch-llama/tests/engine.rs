@@ -1,16 +1,17 @@
-//! The plain engine over a tiny Llama, whose plans score every row of a chunk: choices on the device are the host's.
+//! The engine's suite over a tiny Llama, whose plans score every row of a chunk; and a backward of each trained stage of a prompt.
 
 use std::{path::Path, sync::Arc};
 
 use rheon_arch_llama::{Config, Llama, load};
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    Backend as _, Dense, Drive as _, ParamUse, TensorSource, TensorView,
+    Dense, ParamUse, TensorSource, TensorView,
     ir::{Block, PlanCtx, Seeds, StepShape, backward},
 };
-use rheon_layers::base::OnDevice;
-use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine};
-use rheon_sched_single::{Engine, Settings};
+use rheon_sched_single::{
+    scheduler_suite,
+    testing::{Loaded, Subject},
+};
 use rheon_weights_safetensors::Safetensors;
 
 type Model = Llama<Backend, Dense>;
@@ -42,74 +43,30 @@ fn model() -> (Model, Vec<u32>) {
     (model, tokens)
 }
 
-/// An engine over the model, reading prompts in chunks of 2, with no token that ends a reply.
-fn engine() -> (
-    Engine<Backend, Model, (), <Backend as rheon_core::Backend>::Queue>,
-    Vec<u32>,
-) {
-    let (model, tokens) = model();
-    let (config, state) = (model.config().clone(), model.state().unwrap());
-    let settings = Settings {
-        chunk: 2,
-        ends: Some(Vec::new()),
-        ..Settings::default()
-    };
-    let queue = Backend::new().new_queue().unwrap();
-    let engine = Engine::new(
-        Arc::new(Backend::new()),
-        model,
-        config,
-        state,
-        queue,
-        (),
-        settings,
-        (),
-    )
-    .unwrap();
-    (engine, tokens)
-}
+/// The tiny model.
+struct Tiny;
 
-fn reply(engine: &mut impl TokenEngine, prompt: &[u32], chooser: &Chooser, n: usize) -> Vec<u32> {
-    engine.read(prompt, chooser, &Limit::None).unwrap();
-    (0..n)
-        .map(|_| engine.decode(chooser, &Limit::None).unwrap().token)
-        .collect()
-}
+impl Subject for Tiny {
+    type Backend = Backend;
+    type Model = Model;
 
-#[test]
-fn choices_on_the_device_are_the_host_s_with_every_row_scored() {
-    let (host, prompt) = engine();
-    assert!(
-        !host.model().scoring().last_only,
-        "the fixture scores every row"
-    );
-    assert!(prompt.len() > 2, "a prompt of several chunks");
-    let sampled = Chooser {
-        mode: Mode::Sampled(Sampling {
-            temperature: 0.9,
-            top_k: Some(5),
-            top_p: 0.95,
-            min_p: 0.0,
-            seed: 3,
-        }),
-        reply_from: prompt.len(),
-        ..Chooser::greedy()
-    };
-    let penalized = Chooser {
-        penalties: Penalties {
-            frequency: 0.5,
-            presence: 0.5,
-        },
-        ..sampled.clone()
-    };
-    for chooser in [&sampled, &penalized] {
-        let want = reply(&mut engine().0, &prompt, chooser, 6);
-        let mut device = engine().0.choosing(OnDevice);
-        assert_eq!(reply(&mut device, &prompt, chooser, 6), want, "{chooser:?}");
-        // The prompt's last chunk and five rounds: none of the chunks before it.
-        assert_eq!(device.device_choices(), [6, 0], "{chooser:?}");
+    fn model(&self) -> Loaded<Backend, Model> {
+        let (model, _) = model();
+        let (config, state) = (model.config().clone(), model.state().unwrap());
+        Loaded {
+            backend: Arc::new(Backend::new()),
+            model,
+            config,
+            state,
+        }
+    }
+
+    fn prompt(&self) -> Vec<u32> {
+        model().1
     }
 }
+
+scheduler_suite!(Tiny);
 
 #[test]
 fn every_trained_stage_of_a_prompt_has_a_backward() {

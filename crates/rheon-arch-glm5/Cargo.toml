@@ -42,7 +42,7 @@ rheon-parallel-expert.workspace = true
 rheon-predict.workspace = true
 rheon-sample.workspace = true
 rheon-quant-mlx.workspace = true
-rheon-sched-single.workspace = true
+rheon-sched-single = { workspace = true, features = ["testing"] }
 rheon-transport.workspace = true
 rheon-transport-jaccl = { path = "../rheon-transport-jaccl", features = ["fake"] }
 rheon-testing.workspace = true
