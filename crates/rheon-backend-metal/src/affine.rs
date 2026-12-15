@@ -20,6 +20,7 @@ use crate::{
     dispatch::{Arguments, Found, Grid},
     kernels::{Family, Kernel},
     memory::{Allocation, View},
+    routed::Picks,
 };
 
 /// A quantized matrix on the device.
@@ -1278,15 +1279,6 @@ impl Places {
             self.shape.place() / size_of::<u64>(),
         )
     }
-}
-
-/// A route on the device, as `route` of `moe.metal` writes it.
-#[derive(Clone, Debug)]
-pub struct Picks {
-    /// For each row, its picks' ids and then their weights.
-    pub route: View,
-    /// Picks of a row.
-    pub top: usize,
 }
 
 /// The plain places of a routed matrix whose places are paletted, for the experts that a route's picks name: a table of an entry per

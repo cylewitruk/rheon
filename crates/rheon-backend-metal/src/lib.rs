@@ -49,7 +49,6 @@ mod queue;
 mod ready;
 mod residual;
 mod rotate;
-#[cfg(feature = "quant-mlx")]
 mod routed;
 mod ssm;
 mod steps;
