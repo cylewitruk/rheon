@@ -89,11 +89,11 @@ mod tests {
     use super::Recorded;
     use crate::folder::Folder;
 
-    /// A folder holding `[1, 2, 3]` recorded as `bytes` on a GPU of kind `made`.
+    /// A folder holding `[1, 2, 3]` recorded as `fixture-42` on a GPU of kind `gpu-a`.
     fn recorded() -> (Folder, Recorded) {
         let folder = Folder::new("recorded");
-        fs::write(folder.path().join("gpu.txt"), "made\n").unwrap();
-        fs::write(folder.path().join("bytes.bin"), [1, 2, 3]).unwrap();
+        fs::write(folder.path().join("gpu.txt"), "gpu-a\n").unwrap();
+        fs::write(folder.path().join("fixture-42.bin"), [1, 2, 3]).unwrap();
         let recorded = Recorded::new(folder.path());
         (folder, recorded)
     }
@@ -102,11 +102,11 @@ mod tests {
     fn bytes_are_checked_on_the_kind_of_gpu_that_recorded_them() {
         let (_folder, recorded) = recorded();
         assert_eq!(
-            recorded.gpu_checked(false, "made", "bytes", &[1, 2, 3]),
+            recorded.gpu_checked(false, "gpu-a", "fixture-42", &[1, 2, 3]),
             None
         );
         let other =
-            panic::catch_unwind(|| recorded.gpu_checked(false, "made", "bytes", &[1, 2, 4]));
+            panic::catch_unwind(|| recorded.gpu_checked(false, "gpu-a", "fixture-42", &[1, 2, 4]));
         assert!(other.is_err(), "other bytes passed");
     }
 
@@ -114,9 +114,9 @@ mod tests {
     fn on_another_kind_of_gpu_the_check_is_skipped_and_says_so() {
         let (_folder, recorded) = recorded();
         let skipped = recorded
-            .gpu_checked(false, "another", "bytes", &[1, 2, 4])
+            .gpu_checked(false, "gpu-b", "fixture-42", &[1, 2, 4])
             .unwrap();
-        for named in ["bytes", "made", "another"] {
+        for named in ["fixture-42", "gpu-a", "gpu-b"] {
             assert!(skipped.contains(named), "{skipped}: {named}");
         }
     }
