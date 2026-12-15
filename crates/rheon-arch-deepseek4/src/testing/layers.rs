@@ -217,10 +217,8 @@ impl Ran {
             self.passed.entry(*value).or_default().extend(bytes);
         }
         for (layer, (heads, out)) in outs.iter().enumerate() {
-            self.outputs[layer]
-                .0
-                .extend(values::floats(T, &b.read_back(heads).unwrap()));
-            let out = values::floats(T, &b.read_back(out).unwrap());
+            self.outputs[layer].0.extend(device::read(b, T, heads));
+            let out = device::read(b, T, out);
             self.outputs[layer].1.extend(&out[..rows * HIDDEN]);
         }
     }

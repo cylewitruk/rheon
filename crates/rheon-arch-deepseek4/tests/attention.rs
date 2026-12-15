@@ -78,11 +78,7 @@ fn read_wide_each_layers_attention_is_the_authors_whose_kernel_keeps_its_weights
     );
     let mut apart = 0;
     for (layer, ((_, wide), (_, blocked))) in wide.iter().zip(&blocked).enumerate() {
-        assert_eq!(
-            differ("model_run_f32", layer, wide),
-            0,
-            "layer {layer}"
-        );
+        assert_eq!(differ("model_run_f32", layer, wide), 0, "layer {layer}");
         apart += differ("model_run_f32", layer, blocked);
     }
     assert!(apart > 0);

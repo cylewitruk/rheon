@@ -306,8 +306,7 @@ pub fn step_watched<B: Runs, A: Drive<B, Config = Config>>(
     if every {
         watch(At::Ran(count - 1), &mut values).unwrap();
     }
-    let desc = TensorDesc::new(t, [bytes.len() / t.size_bytes()]);
-    TensorView::new(desc, &bytes).unwrap().to_f32s().unwrap()
+    values::floats(t, &bytes)
 }
 
 /// The scores of every row of a step of `shape` of `sequences` on `b`, each of its `tokens`, each keeping its first `accepted`;
