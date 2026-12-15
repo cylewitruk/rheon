@@ -152,7 +152,8 @@ impl<X: Experts> Disks<X> {
         self.whole = whole;
     }
 
-    /// The least busy of the sources holding `key`, the first added on a tie, counted busy, with its parts there.
+    /// The least busy of the sources holding `key` as their counts were seen, the first added on a tie, counted busy, with its parts
+    /// there.
     fn least_busy(&self, key: ExpertKey) -> Result<(Busy<'_>, &[Part])> {
         let missing = || Error::InvalidConfig(format!("no {key:?} here"));
         let holding = || {
@@ -163,8 +164,8 @@ impl<X: Experts> Disks<X> {
             return Ok((Busy::of(source), parts));
         }
 
-        // A count is taken only if it is still the one the choice saw; else the choice is made again, so that threads choosing at
-        // once spread as the counts say.
+        // The least count seen is taken only if it is still that count, else the choice is made again: threads choosing at once
+        // never take the same count of one source, so they spread as the counts say.
         loop {
             let counted = holding()
                 .map(|(source, parts)| (source.busy.load(Ordering::Relaxed), source, parts));
@@ -965,33 +966,32 @@ mod tests {
         let copy = copied(&catalog, source.path(), &beside, None);
         let disks = opened(catalog, source.path(), &[mirror.path().to_path_buf(), copy]).unwrap();
         let (copies, each) = (disks.sources.len(), 4);
-        let (chosen, counted) = (Barrier::new(copies * each), Barrier::new(copies * each + 1));
-
-        // Every thread chooses at once and holds its count until all have chosen and the counts are read.
-        let busy = thread::scope(|scope| {
-            for _ in 0..copies * each {
-                scope.spawn(|| {
-                    chosen.wait();
-                    let _busy = disks.least_busy(key(0)).unwrap();
-                    counted.wait();
-                    counted.wait();
-                });
-            }
-            counted.wait();
-            let busy: Vec<usize> = (disks.sources.iter())
+        let start = Barrier::new(copies * each);
+        let counts = || -> Vec<usize> {
+            (disks.sources.iter())
                 .map(|source| source.busy.load(Ordering::Relaxed))
-                .collect();
-            counted.wait();
-            busy
-        });
+                .collect()
+        };
 
-        assert_eq!(busy, vec![each; copies]);
-        assert!(
-            disks
-                .sources
-                .iter()
-                .all(|source| source.busy.load(Ordering::Relaxed) == 0)
-        );
+        // Every thread chooses at once, and hands back its count, held until the counts are read.
+        let held: Vec<_> = thread::scope(|scope| {
+            let choosing: Vec<_> = (0..copies * each)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        disks.least_busy(key(0)).map(|(busy, _)| busy)
+                    })
+                })
+                .collect();
+            choosing
+                .into_iter()
+                .map(|thread| thread.join().unwrap().unwrap())
+                .collect()
+        });
+        assert_eq!(counts(), vec![each; copies]);
+
+        drop(held);
+        assert_eq!(counts(), vec![0; copies]);
     }
 
     #[test]
