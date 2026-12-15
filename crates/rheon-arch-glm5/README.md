@@ -13,7 +13,7 @@ on one host or split over several.
 - **Depends on** [`rheon`](../rheon) for its adapters, `rheon-layers` for its op families, and `rheon-chat` and `rheon-tokens` for
   its text; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family glm5`). Its tests run its made-up model on Metal and
   CUDA (`tests/devices.rs`), and so dev-depend on those backends.
-- GLM-5 isn't yet composed on `rheon-decoder` as the other families are ([#135](https://github.com/cylewitruk/rheon/issues/135)).
+- GLM-5 isn't yet composed on `rheon-decoder` as the other families are ([plan 49](../../docs/plans/49-glm5-on-the-decoder.md)).
 
 [Model families](../../docs/design/families.md) and [Composition](../../docs/design/composition.md#builder) own the subject; the
 rest is in [the crate's documentation](src/lib.rs).
@@ -54,7 +54,7 @@ From a folder: `rheon run --model DIR --prompt prompt.txt`, with a host's `--set
   on a 48 GB Apple silicon host, and on two linked by Thunderbolt RDMA (an Apple M4 Max (64 GB) routing, an Apple M4 Pro (48 GB)
   serving), through `rheon run` on two hosts and `rheon serve` on one and two. Since the builder took tensors in any format, its
   folder hasn't been opened again ([#130](https://github.com/cylewitruk/rheon/issues/130)).
-- **Open:** [#130](https://github.com/cylewitruk/rheon/issues/130), [#135](https://github.com/cylewitruk/rheon/issues/135), and
+- **Open:** [#130](https://github.com/cylewitruk/rheon/issues/130), [plan 49](../../docs/plans/49-glm5-on-the-decoder.md), and
   guessing ahead's next steps ([#159](https://github.com/cylewitruk/rheon/issues/159)).
 
 ## Measured
