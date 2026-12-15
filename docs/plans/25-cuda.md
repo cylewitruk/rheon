@@ -109,7 +109,8 @@ resolve once, with the retry's bytes.
 
 A named checkpoint on one GPU, matched inputs: logits against the public code where it fits, warm decoding, time to the first
 token when cold, peak host and device memory, host transfers and synchronizations per token, and the time from a route to its
-demand reads. The builder prepares CUDA's backend; the program doesn't offer it ([crates](../design/crates.md#crate-layout)).
+demand reads. The builder prepares CUDA's backend; the program doesn't offer it until its backends are listed once
+([crates](../design/crates.md#crate-layout)).
 
 ## The comparison
 

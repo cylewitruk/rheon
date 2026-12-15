@@ -6,7 +6,7 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 Unix. A cargo feature of it is named for the crate it brings: a backend (`backend-cpu`, `backend-metal`, `backend-cuda`), a
 weight format (`quant-mlx`, `quant-fp`), or the link between Apple hosts over Thunderbolt (`transport-apple-rdma`). No feature
 turns a family on: a family's crate depends on `rheon`, and a user adds it beside `rheon` (`rheon-arch-glm5`, `rheon-arch-llama`,
-`rheon-arch-qwen4`). Nor does a family turn on a format, as it is read in any: what offers a model does. DeepSeek-V4.1's wiring is the one still in the facade, behind
+`rheon-arch-qwen4`). The builder and text are behind no feature either. Nor does a family turn on a format, as it is read in any: what offers a model does. DeepSeek-V4.1's wiring is the one still in the facade, behind
 `deepseek4`, until it moves the same way. Its `testing` feature brings a made-up family that belongs to none (`rheon::testing`),
 generic over the backend, which the builder's own tests run over on the CPU. It has no feature for `train`, which is depended on
 directly.
@@ -23,7 +23,7 @@ directly.
 | Cluster | `transport` (link traits; its `inproc` module is a link with both ends in one process, which the builder can put ranks on and tests use), `transport-jaccl` (over `jaccl-rs`), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
 | Scheduling | `sched-single` (one conversation on one host: the plain engine) | |
 | Support | `settings` (layered settings, read strictly, whole or a section by each part), `bench` (times, checks and compares parts of models), `testing` (what tests share that no family owns: values, buffers of any backend, folders, recorded bytes, step and read runners, a device backend's contract, and `tests_on!`, which declares a generic test on each subject) | `testing` isn't published and depends on no backend or family. A family's or a crate's own fixtures are its `testing` feature |
-| Text and the program | `tokens` (tokenizers), `sample` (choosing a reply's tokens: greedy or sampled, penalties, a pick's limits; and the interface a conversation runner drives an engine by), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | See [Text and serving](text-and-serving.md). The program names its models once, in a list that says what each has (how it loads, its text, whether it migrates, its preset), detects which of them a folder is and builds it with the facade's builder. The list is one for every backend, so the program runs on a backend that has every listed model's ops; offering one that has only some needs a list a backend. DeepSeek-V4.1's isn't in the list yet |
+| Text and the program | `tokens` (tokenizers), `sample` (choosing a reply's tokens: greedy or sampled, penalties, a pick's limits; and the interface a conversation runner drives an engine by), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | See [Text and serving](text-and-serving.md). The program names its models once, in a list that says what each has (how it loads, its text, whether it migrates, its preset), detects which of them a folder is and builds it with the facade's builder. The list is one for every backend it offers, the CPU and Metal, which both have every listed model's ops. Offering one that has only some (CUDA, which lacks some of Qwen4's) needs backends listed once: each named once, with how it is opened, the link its ranks connect by and the models offered on it, and a model listed on a backend whose ops don't meet its bounds failing to compile, naming the op. DeepSeek-V4.1's isn't in the list yet |
 | Training | `train` (what an update learns from, how it steps, and the trainer that runs a model's forwards and backwards for it) | See [Training](training.md) |
 | Facade | `rheon` | The engine's pieces, re-exported. `rheon::builder` holds the builder (`rheon::Engine::for_model`) over the contracts of a family and its models (`rheon::family`), which a family's crate implements; detection over a list of models (`rheon::builder::detect`); what makes an engine's parts (`rheon::builder::{store, guesser, link, placement}`), which a crate of one's own implements; and the routing and serving ranks they are put together from (`rheon::ranks`, on every target). It depends on no family but DeepSeek-V4.1, whose wiring it still holds. Cargo features for backends, formats and the link between Apple hosts |
 
@@ -93,6 +93,8 @@ Tests point the way dependencies do: a family's tests are in its crate, and noth
 - **What uses a backend only as a type.** Core's tests of plans and passes run over a stand-in backend that holds and runs nothing.
 - **A backend's contract.** A device backend's buffers, queues and completions are checked by `rheon_testing::contract`'s suites,
   declared in the backend's tests.
+- **Without any family.** The engine builds and tests with every family's crate removed, and with them the workspace's members that
+  choose among families (the program, an example).
 
 ## Layer and model crates
 
