@@ -41,8 +41,9 @@ struct Guesses {
 }
 
 /// The picks of a greedy run of `engine` over `prompt`, then, after a reset, those of a run reporting log probabilities: each pick's
-/// token, then the second run's log probabilities, as bytes. If `guessing` says what `engine` holds and guesses, each pick is
-/// followed by the guess it checked, `u32::MAX` for none; and the guesses are counted.
+/// token, then the second run's log probabilities, as bytes. If `guessing` says what `engine` holds and guesses, each pick of the
+/// greedy run, whose chooser lets guesses be checked, is followed by the guess it had, `u32::MAX` for none; and checked guesses are
+/// counted.
 fn picks<E: TokenEngine>(
     engine: &mut E,
     prompt: &[u32],
@@ -61,7 +62,7 @@ fn picks<E: TokenEngine>(
         engine.read(prompt, chooser, &Limit::None).unwrap();
         for _ in 0..NEW {
             // A returned pick is read with the guess after it, which a right guess leaves held, ready to return.
-            let before = guessing(engine);
+            let before = guessing(engine).filter(|_| chooser.guesses());
             let pick = engine.decode(chooser, &Limit::None).unwrap();
             bytes.extend(pick.token.to_le_bytes());
             if let Some((held, guess)) = before {

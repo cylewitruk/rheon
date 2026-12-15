@@ -12,5 +12,6 @@ indexes moved onto the shared pieces. The CPU's bytes hold anywhere.
 
 From revision `0b6ad64`, before the model moved onto the shared decoder, the same way: with its layer that guesses on, the made-up
 model's logits and guesses over a prompt in two chunks, checks that keep part and all of their rows, and decoded tokens
-(`glm5_guesses_*_{metal,cpu}`); and the ready-made engine's picks, each followed by the guess it checked, over a prompt read in
-steps of 20 tokens, the device picking and the host deciding, in each profile (`glm5_guessing_*_metal`).
+(`glm5_guesses_*_{metal,cpu}`); and the ready-made engine's picks over a prompt read in steps of 20 tokens, in each profile: a greedy run, each
+pick followed by the guess it checked, the device picking and the host deciding; then one with log probabilities, which checks no
+guesses (`glm5_guessing_*_metal`).
