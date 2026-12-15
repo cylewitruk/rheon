@@ -889,13 +889,6 @@ pub fn grouped(
         )));
     }
     let views = [view(x), view(out)];
-    #[cfg(feature = "quant-fp")]
-    if arithmetic != WeightArithmetic::Rounded
-        // SAFETY: `size` is what both hold.
-        && unsafe { fp::turns(backend, batch, dtype, matrices, &views, size) }?
-    {
-        return Ok(());
-    }
     // SAFETY: `size` is what both hold, and matrices of records don't leave this crate.
     if unsafe {
         turns(
