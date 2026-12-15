@@ -12,7 +12,8 @@ n-gram tables are read from disk, by token ids.
   host), are in [`rheon`](../rheon) behind its `deepseek4` feature, until they move here
   ([plan 46](../../docs/plans/46-families-depend-up.md#order), step 3).
 - **Depends on** `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-states` and `rheon-tokens`; on no backend.
-  **Used by** `rheon` (feature `deepseek4`) and the backends' tests.
+  **Used by** `rheon` (feature `deepseek4`). Its tests run its candidate blocks on Metal and CUDA (`tests/devices.rs`), and so
+  dev-depend on those backends.
 - What is right is the authors' code (`inference/model.py`, `engram.py`, `kernel.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1017`
   at `08c8657f`). The fixtures run `model.py` and `engram.py` with `kernel.py`'s six TileLang kernels replaced by torch functions
   (`rheon-quant-fp`'s `tests/fixtures/kernels.py`), so their results are provisional until those are checked on a CUDA device.

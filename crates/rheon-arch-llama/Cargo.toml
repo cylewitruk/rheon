@@ -18,6 +18,7 @@ serde_json.workspace = true
 [dev-dependencies]
 rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-mlx", "testing"] }
 rheon-backend-cpu.workspace = true
+rheon-backend-cuda.workspace = true
 rheon-sample.workspace = true
 rheon-sched-single.workspace = true
 rheon-settings.workspace = true
@@ -29,6 +30,7 @@ tempfile = "3.27"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rheon = { workspace = true, features = ["backend-metal"] }
+rheon-backend-metal.workspace = true
 
 [lints]
 workspace = true

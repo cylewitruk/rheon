@@ -8,6 +8,7 @@ use rheon_core::{
     TensorView, backend,
 };
 
+/// What the stand-in answers to anything that would hold or run something.
 const NOTHING: Error = Error::Unsupported("a stand-in backend holds and runs nothing");
 
 /// Gives out no memory, queues or completions.

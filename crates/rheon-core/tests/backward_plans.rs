@@ -556,48 +556,47 @@ fn declared(inputs: Vec<ValueKind>, outputs: Vec<ValueKind>) -> Block {
 #[test]
 fn a_fragment_that_doesnt_fit_the_plan_is_refused() {
     use ValueKind::Activation;
-    let fragment = |outputs: Vec<FragmentOutput>, kinds: Vec<ValueKind>, origin| Fragment {
-        covers: Vec::new(),
-        origin,
-        stages: vec![FragmentStage {
-            block: declared(Vec::new(), kinds),
-            lane: Lane::Gpu,
-            inputs: Vec::new(),
-            outputs,
-            params: Vec::new(),
-        }],
-    };
-    let refused = |fragment: Fragment| {
+    // A fragment that reads the covered value's gradient, as it must, and writes `outputs` of `kinds`: refused for `why`.
+    let refused = |outputs: Vec<FragmentOutput>, kinds: Vec<ValueKind>, why: &str| {
         let (mut plan, _, out) = covered();
-        let mut fragment = fragment;
-        fragment.covers.push(out);
-        plan.add_fragment(fragment);
+        plan.add_fragment(Fragment {
+            covers: vec![out],
+            origin: 2,
+            stages: vec![FragmentStage {
+                block: declared(vec![Activation], kinds),
+                lane: Lane::Gpu,
+                inputs: vec![FragmentInput::Gradient(out)],
+                outputs,
+                params: Vec::new(),
+            }],
+        });
         assert_matches!(
             backward(&plan, &seeded(vec![out])),
-            Err(Error::InvalidConfig(_))
+            Err(Error::InvalidConfig(e)) if e.contains(why),
+            "{why}"
         );
     };
     // A value the plan hasn't declared: one of a larger plan.
     let mut larger = prefill();
     let undeclared = (0..100).map(|_| larger.value(Activation)).last().unwrap();
-    refused(fragment(
+    refused(
         vec![FragmentOutput::Contribution(undeclared)],
         vec![Activation],
-        2,
-    ));
+        "which no stage it covers reads",
+    );
     // A local written twice.
-    refused(fragment(
+    refused(
         vec![FragmentOutput::Local(0), FragmentOutput::Local(0)],
         vec![Activation; 2],
-        2,
-    ));
+        "a second time",
+    );
     // A contribution of another kind than the value's gradient.
     let (_, trained, _) = covered();
-    refused(fragment(
+    refused(
         vec![FragmentOutput::Contribution(trained)],
         vec![ValueKind::Weights],
-        2,
-    ));
+        "contributes a Weights",
+    );
 }
 
 fn one_stage_fragment(trained: ValueId, out: ValueId, params: Vec<ParamUse>) -> Fragment {

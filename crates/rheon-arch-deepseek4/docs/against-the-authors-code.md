@@ -68,7 +68,8 @@ Under `Native`:
 
 ## Metal against the CPU
 
-The same model on two Apple silicon hosts' GPUs, both profiles (`rheon-backend-metal/tests/deepseek.rs`):
+The same model on two Apple silicon hosts' GPUs, both profiles (then `rheon-backend-metal/tests/deepseek.rs`; now this crate's
+`tests/devices.rs`, on Metal):
 
 | | Distance | Held to |
 | ---- | ---- | ---- |

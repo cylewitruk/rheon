@@ -11,7 +11,8 @@ on one host or split over several.
   GLM-5.3-Flash's sizes; `REFERENCE` is the preset (`presets/glm5-flash.toml`). They implement the facade's
   [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasText`.
 - **Depends on** [`rheon`](../rheon) for its adapters, `rheon-layers` for its op families, and `rheon-chat` and `rheon-tokens` for
-  its text; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family glm5`) and the backends' tests.
+  its text; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family glm5`). Its tests run its made-up model on Metal and
+  CUDA (`tests/devices.rs`), and so dev-depend on those backends.
 - GLM-5 isn't yet composed on `rheon-decoder` as the other families are ([#135](https://github.com/cylewitruk/rheon/issues/135)).
 
 [Model families](../../docs/design/families.md) and [Composition](../../docs/design/composition.md#builder) own the subject; the

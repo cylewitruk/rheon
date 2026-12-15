@@ -35,6 +35,8 @@ rheon-arch-glm5 = { path = ".", features = ["testing"] }
 rheon-tokens.workspace = true
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
+rheon-backend-cuda = { workspace = true, features = ["quant-mlx"] }
+rheon-experts-ssd.workspace = true
 jaccl-rs.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-predict.workspace = true
@@ -46,10 +48,12 @@ rheon-transport-jaccl = { path = "../rheon-transport-jaccl", features = ["fake"]
 rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
+tempfile = "3.27"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-metal = { workspace = true, features = ["MTLDevice", "MTLAllocation"] }
 rheon = { workspace = true, features = ["backend-metal"] }
+rheon-backend-metal = { workspace = true, features = ["quant-mlx"] }
 
 [lints]
 workspace = true

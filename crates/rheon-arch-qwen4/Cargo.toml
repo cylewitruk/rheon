@@ -31,8 +31,10 @@ serde = { workspace = true, features = ["derive", "std"] }
 rheon = { workspace = true, features = ["backend-cpu", "quant-mlx", "testing"] }
 rheon-arch-qwen4 = { path = ".", features = ["testing"] }
 rheon-tokens.workspace = true
-rheon-backend-cpu.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
+rheon-experts-ssd.workspace = true
 rheon-parallel-expert.workspace = true
+rheon-quant-mlx.workspace = true
 rheon-predict.workspace = true
 rheon-sample.workspace = true
 rheon-sched-single.workspace = true
@@ -44,6 +46,7 @@ serde_json.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-metal = { workspace = true, features = ["MTLDevice", "MTLAllocation"] }
 rheon = { workspace = true, features = ["backend-metal"] }
+rheon-backend-metal = { workspace = true, features = ["quant-mlx"] }
 
 [lints]
 workspace = true
