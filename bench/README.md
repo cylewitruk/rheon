@@ -52,12 +52,12 @@ Measured with it, among others ([the records' index](../docs/benchmarks/README.m
   [launches on Metal](../docs/benchmarks/backends/launches-on-metal.md),
   [a store's replay against live recordings](../docs/benchmarks/experts/replay-against-live.md) and
   [paletted copies](../docs/benchmarks/experts/paletted-migration.md).
-- Qwen4: [mix and scan](../crates/rheon-arch-qwen4/benchmarks/parts-on-metal.md),
-  [picks on shared pieces](../crates/rheon-arch-qwen4/benchmarks/picks-on-shared-pieces.md) and
-  [table rows read from disk](../crates/rheon-arch-qwen4/benchmarks/reading-table-rows.md).
-- DeepSeek-V4.1, on Metal: [products](../crates/rheon-arch-deepseek4/benchmarks/products-on-metal.md),
-  [reads](../crates/rheon-arch-deepseek4/benchmarks/read-on-metal.md) and
-  [its index](../crates/rheon-arch-deepseek4/benchmarks/index-on-metal.md).
+- Qwen4: [mix and scan](../crates/rheon-arch-qwen4/docs/parts-on-metal.md),
+  [picks on shared pieces](../crates/rheon-arch-qwen4/docs/picks-on-shared-pieces.md) and
+  [table rows read from disk](../crates/rheon-arch-qwen4/docs/reading-table-rows.md).
+- DeepSeek-V4.1, on Metal: [products](../crates/rheon-arch-deepseek4/docs/products-on-metal.md),
+  [reads](../crates/rheon-arch-deepseek4/docs/read-on-metal.md) and
+  [its index](../crates/rheon-arch-deepseek4/docs/index-on-metal.md).
 
 ## To know
 

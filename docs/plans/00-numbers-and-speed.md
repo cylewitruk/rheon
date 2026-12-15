@@ -6,7 +6,7 @@ than MLX and the reference prototype in every way that matters to a user, for mo
 **Built.** [Numbers](../design/numbers.md) has the promises, the *Native* and *Replay* profiles, what decides each difference from
 the authors' code, how limits are set, and the [harness](../design/numbers.md#the-harness) that times parts of models against
 other engines. On made-up GLM-5 models, every stage on the CPU is checked against the authors' code
-([record](../../crates/rheon-arch-glm5/benchmarks/against-the-authors-code.md)), and on the CPU and Metal a Native prompt gives the same bytes whole,
+([record](../../crates/rheon-arch-glm5/docs/against-the-authors-code.md)), and on the CPU and Metal a Native prompt gives the same bytes whole,
 cut around 16 and 17 rows, checked as a draft, or decoded.
 
 What follows is open.

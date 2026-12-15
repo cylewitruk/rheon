@@ -53,7 +53,7 @@ rows. Tested on the CPU backend on macOS, and on Linux in CI with direct reads. 
 | [Whole records](../../docs/benchmarks/experts/whole-records.md) | One read a record against one a part: slower, so off |
 | [A second disk](../../docs/benchmarks/experts/reading.md#a-second-disk) | A mirror on a serving host's second disk |
 | [Paletted](../../docs/benchmarks/experts/paletted-two-hosts.md) and [escaped](../../docs/benchmarks/experts/escaped-experts.md) copies | Room, decode and prompt against plain copies |
-| [Table rows](../rheon-arch-qwen4/benchmarks/reading-table-rows.md) | Qwen4's n-gram rows read from shards |
+| [Table rows](../rheon-arch-qwen4/docs/reading-table-rows.md) | Qwen4's n-gram rows read from shards |
 
 Open: Linux's direct reads are built and tested, and off until
 [a Linux host measures them](https://github.com/cylewitruk/rheon/issues/127);

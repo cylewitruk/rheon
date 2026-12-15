@@ -46,8 +46,8 @@ and reports made again from a run's folder.
 Tested on the CPU, in CI: whole runs with invented engines in Python (`tests/engine.py`, `tests/kind.py`) and in Rust, and stopping
 a run. What it measured is recorded, among others, in
 [one layer's experts against MLX](../../docs/benchmarks/backends/experts-against-mlx.md),
-[Qwen4's parts on Metal](../rheon-arch-qwen4/benchmarks/parts-on-metal.md) and DeepSeek-V4.1's
-[products](../rheon-arch-deepseek4/benchmarks/products-on-metal.md) on Metal; [`bench/`](../../bench/README.md) lists the rest.
+[Qwen4's parts on Metal](../rheon-arch-qwen4/docs/parts-on-metal.md) and DeepSeek-V4.1's
+[products](../rheon-arch-deepseek4/docs/products-on-metal.md) on Metal; [`bench/`](../../bench/README.md) lists the rest.
 Many target rows of the scoreboard (time per token of a whole model, peak memory, energy) aren't built.
 
 ## To know

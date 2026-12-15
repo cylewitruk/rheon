@@ -37,7 +37,7 @@ against the trial's 311.7.
 ## The split over two hosts
 
 The engine's split without guesses against the trial's control, and then the small channel without copies, are records of their own
-([GLM-5](../../../crates/rheon-arch-glm5/benchmarks/README.md)).
+([GLM-5](../../../crates/rheon-arch-glm5/README.md#measured)).
 
 ## Both guessers in the engine
 

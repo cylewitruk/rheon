@@ -27,6 +27,7 @@ truth; read the relevant ones before changing the design or the code.
 - What a user chooses or leaves out is its own crate: a backend, a model family, a format, a store, a transport, a strategy or
   an optimization, exporting types that plug into a slot of `Engine<…>`. Contracts that are always used together are modules
   of one crate, as the layer families are of `rheon-layers`. Every crate has a `README.md`: what it is, how it is used, its state.
+  Its other docs go in its `docs/`, which the readme indexes.
 - **Features are a convenience of the facade.** Every crate can be depended on directly. Elsewhere a feature exists only where it
   keeps a dependency out of a build, or a crate's fixtures out of one (`testing`).
 - Structural requirements are trait bounds, with `#[diagnostic::on_unimplemented]` messages; each documented
@@ -95,7 +96,7 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - Design changes go into `docs/design/`, or a plan in `docs/plans/`, first and are reviewed until clean before implementation.
 - A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and its plan, with it.
   What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), or for a model itself in its family's
-  crate (`benchmarks/`), which both link.
+  crate's `docs/`, which both link.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
 
 ### A plan's life

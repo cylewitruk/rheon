@@ -62,7 +62,7 @@ queue.commit(batch).wait_host()?;
   Metal's and CUDA's tests compare with. Every made-up model runs whole on it. On a cut of DeepSeek-V4.1's real checkpoint its
   logits are the authors' without error where their `f32` sums are taken in rheon's order and it follows their picks (its own
   differ at exact ties), against their code with its kernels replaced by torch functions
-  ([the record](../rheon-arch-deepseek4/benchmarks/a-cut-of-the-checkpoint.md)).
+  ([the record](../rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md)).
 - **Measured:** gradients and updates ([training records](../../docs/benchmarks/training/README.md)); against the authors' code in
   each family's records ([benchmarks](../../docs/benchmarks/README.md)).
 - **Open:** whether *Portable*, the CPU's bytes on every tested GPU, becomes a profile

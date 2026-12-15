@@ -30,4 +30,4 @@ would have been a slowdown, to fix before landing. An Apple silicon host, its ch
   they were recorded on, as another kind's `exp` rounds otherwise.
 
 The cutoff between counting and a threshold moved since, for calls of up to 16 rows ([the
-index](../../rheon-arch-deepseek4/benchmarks/index-on-metal.md#forms)).
+index](../../rheon-arch-deepseek4/docs/index-on-metal.md#forms)).

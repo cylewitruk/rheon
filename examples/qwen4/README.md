@@ -27,7 +27,7 @@ the file it went to.
 Built. Tested on the CPU, in CI, by its unit tests on a made-up Qwen4 of four layers and one that guesses: each expert's gate and up
 are quantized from the fused tensor's halves, and a missing tensor or a stack of another count of experts fails. On the real
 checkpoint it wrote the 4-bit experts (groups of 64, `bf16` scales and biases, 18.6 GB) that Qwen4's
-[records](../../crates/rheon-arch-qwen4/benchmarks/one-host-and-two.md) run. Quantizing in `rheon migrate`, for every family, is
+[records](../../crates/rheon-arch-qwen4/docs/one-host-and-two.md) run. Quantizing in `rheon migrate`, for every family, is
 [remaining work](../../docs/roadmap.md#remaining-work-by-area).
 
 ## To know

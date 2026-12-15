@@ -54,8 +54,8 @@ A family's loader reads the weights into a `Loaded` and calls `Decoder::new(back
   authors' public code; prompts in pieces, checks kept in part, branches and sequences together giving the same bytes; experts
   split over two ranks. Its families' made-up models run whole on the CPU; Qwen3.5, Qwen4 and DeepSeek-V4.1 on Metal too (Llama is
   built there, not shown by a test); on CUDA, Llama, Qwen3.5 and DeepSeek-V4.1 with the CPU in the device's place only.
-- **Measured:** through the families built on it ([Qwen4](../rheon-arch-qwen4/benchmarks/README.md),
-  [DeepSeek-V4.1](../rheon-arch-deepseek4/benchmarks/README.md)).
+- **Measured:** through the families built on it ([Qwen4](../rheon-arch-qwen4/README.md#measured),
+  [DeepSeek-V4.1](../rheon-arch-deepseek4/README.md#measured)).
 - **Open:** one description of a model that lays it out, loads it and runs it, so a model can be written in code alone
  .
 

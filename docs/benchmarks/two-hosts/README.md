@@ -2,7 +2,7 @@
 
 The engine split over two Apple silicon hosts linked by Thunderbolt, measured on GLM-5.3-Flash in 4 bits: one exchange alone, the split
 with copies and without, and the trial program it replaced. What else was measured on GLM-5.3-Flash is
-[indexed with its family](../../../crates/rheon-arch-glm5/benchmarks/README.md).
+[indexed with its family](../../../crates/rheon-arch-glm5/README.md#measured).
 
 | Record | What was measured |
 | ---- | ---- |

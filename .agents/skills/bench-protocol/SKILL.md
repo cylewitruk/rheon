@@ -90,8 +90,8 @@ details.
 ## Recording
 
 Write each result as a record in [`docs/benchmarks/<subject>/`](../../../docs/benchmarks/README.md), or, when it measures a model
-itself (its distance from its authors' code, its checkpoint, its own parts), in its family's crate's `benchmarks/`: a file named for what
-it measures, listed in that folder's `README.md`. Use [the results template](assets/results.md) (one form for a whole model, one for a
+itself (its distance from its authors' code, its checkpoint, its own parts), in its family's crate's `docs/`: a file named for what
+it measures, listed in the subject's `README.md` or the crate's. Use [the results template](assets/results.md) (one form for a whole model, one for a
 component): the workload or case, the hardware by chip, memory and topology, the source and checkpoint revisions, the arithmetic
 profile, settings that differ from the defaults, the table of arms with ranges, and what it shows and what isn't measured yet. In
 the same change, the plan's step links the record and [`docs/status.md`](../../../docs/status.md) gives its number with a link to

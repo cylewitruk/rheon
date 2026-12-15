@@ -11,7 +11,7 @@ skills, instructions or settings reach the prompt, and its own configuration fol
 export HOME=$(mktemp -d)
 ```
 
-The server's tests replay Qwen4's captured requests ([`tests/harnesses`](tests/harnesses)), from a task that fixes `calc.py`.
+The server's tests replay Qwen4's captured requests ([`tests/harnesses`](../tests/harnesses)), from a task that fixes `calc.py`.
 
 | Harness | Version | API |
 | ---- | ---- | ---- |

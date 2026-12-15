@@ -38,7 +38,7 @@ pub type Mixer = Either<GatedDelta, IndexedAttention>;
   the whole (`tests/attention.rs`); attention's backward against autograd in `torch` and numerical gradients
   (`tests/attention_back.rs`). Through the models that use it, on Metal, and on CUDA with the CPU in the device's place only.
 - **Measured:** the scan of Qwen4's index on Metal, with that family
-  ([parts on Metal](../rheon-arch-qwen4/benchmarks/parts-on-metal.md)).
+  ([parts on Metal](../rheon-arch-qwen4/docs/parts-on-metal.md)).
 - **Open:** kinds not built: a selective scan, cross attention, every `n`-th row, a convolution as a mixer
   ([ready-made parts](../../docs/design/ready-made.md#reading-the-past)); whether it joins `rheon-decoder`, though it has users
   without it ([#134](https://github.com/cylewitruk/rheon/issues/134)).

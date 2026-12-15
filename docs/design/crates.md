@@ -36,7 +36,7 @@ observer crate, conformance fixtures, Python bindings and a `dyn` adapter.
 
 ### Each crate's readme
 
-What it is, how it is used and its state, a readme a crate:
+What it is, how it is used and its state, a readme a crate; a crate's other docs are in its `docs/`, which the readme indexes:
 
 | Crate | What it is |
 | ---- | ---- |

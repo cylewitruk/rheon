@@ -2,7 +2,7 @@
 
 Whether public agent harnesses work against `rheon serve`: each is given a task, to fix a bug, and has to make a tool call, read its
 result and give a final reply, over the API it speaks. It records that requests were answered and tasks done, and no speed. The
-pinned configurations are in [the harnesses' page](../../../crates/rheon-serve/harnesses.md). No revision was recorded; Qwen4's
+pinned configurations are in [the harnesses' page](../../../crates/rheon-serve/docs/harnesses.md). No revision was recorded; Qwen4's
 runs were served by the program that `rheon serve` replaced.
 
 - **Harnesses:** Codex CLI 0.171.0 over Responses; Pi 0.73.1 and mini-swe-agent 2.4.6 (through LiteLLM 1.112.3) over Chat

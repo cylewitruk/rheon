@@ -196,7 +196,7 @@ same arithmetic, which give each row the same bytes.
 | Quantized, transposed | `qvm` for stored or fused weights, `qmm_n` for rounded ones |
 | Dense, forward, a matrix stored by outputs | From three rows, rheon's `gemv_rows`, a port of MLX's `gemv` with the one-row arithmetic its logical shape picks; rows share a read of the weights, in tiles of up to 8. One and two rows: `gemv` itself, a batch for each row, as fast there. One output keeps `gemv`'s arithmetic, not MLX's `dot` ([measured](../benchmarks/backends/shared-reads.md)) |
 | Dense, transposed | MLX's `gemv_t`, chosen as for one row; several rows are the kernel's batch |
-| Small floats in blocks (`quant-fp`), forward | rheon's, over the input packed by a pass of its own (`RoundBlocks`), in one order of additions for any number of rows: a SIMD group's lanes up to 8 rows, tiles of its 8 × 8 matrices past that ([measured](../../crates/rheon-arch-deepseek4/benchmarks/products-on-metal.md)). Experts' are read from their records and listed in one launch a form, gate and up on one packing; so are the groups of a `GroupedLinear` |
+| Small floats in blocks (`quant-fp`), forward | rheon's, over the input packed by a pass of its own (`RoundBlocks`), in one order of additions for any number of rows: a SIMD group's lanes up to 8 rows, tiles of its 8 × 8 matrices past that ([measured](../../crates/rheon-arch-deepseek4/docs/products-on-metal.md)). Experts' are read from their records and listed in one launch a form, gate and up on one packing; so are the groups of a `GroupedLinear` |
 | A matrix that is computed (attention) | MLX's selector for the measured GPU class: `gemv`, `steel_gemm_splitk` or `steel_gemm_fused` |
 | Per-head maps | One launch for all heads, each with its own matrix |
 | Quantized experts | One launch per matrix for all picks, which reads each record by address, so there is no stack to gather. Stored weights run MLX's `qmv_fast` or `qmv` per pick, never `qmv_quad`, which reads past a record; rounded ones its sorted gather's kernel as a stack of one |
@@ -223,15 +223,15 @@ same arithmetic, which give each row the same bytes.
   kernel that steps through a row's blocks in order (`ReadForm`). 8 heads of one key head go together where a key head has a multiple
   of 8, channels go in 8s and the GPU's threadgroup memory holds them; else `Blocks` goes a head at a time, and `Wide` by the tree. Heads together give a row the same bytes
   however its channels are split and whether its scores are made once, so only that follows the rows: scores once from 8 rows of a
-  sequence, else more splits the fewer rows a call has ([measured](../../crates/rheon-arch-deepseek4/benchmarks/read-on-metal.md)). A cache cut into
+  sequence, else more splits the fewer rows a call has ([measured](../../crates/rheon-arch-deepseek4/docs/read-on-metal.md)). A cache cut into
   segments is joined by a copy for each call.
 - **An index of weighted heads.** `IndexScores` gives the CPU's bytes in both profiles, unless a product or sum passes `f32`'s range or
   is subnormal, which a GPU may flush; keys in segments take a launch a run. `PickBest` ranks keys made from the scores' bits, so no
-  flush changes a pick ([measured](../../crates/rheon-arch-deepseek4/benchmarks/index-on-metal.md)).
+  flush changes a pick ([measured](../../crates/rheon-arch-deepseek4/docs/index-on-metal.md)).
 - An index's best places are found by counting where there are few and by a threshold past 768 (past 1,024 for a call of
   up to 16 rows), the same picks: over a million
   rows' blocks the whole scan took 0.48 ms of GPU time with a threshold and 1.11 by counting
-  ([measured](../../crates/rheon-arch-qwen4/benchmarks/parts-on-metal.md#the-scan)).
+  ([measured](../../crates/rheon-arch-qwen4/docs/parts-on-metal.md#the-scan)).
 - With GLM-5's sizes and made-up weights, a layer takes 1.4 ms with delta attention and 1.9 to 2.2 ms with latent attention, before
   what follows. Nothing to compare with yet.
 - `ExactLinear<Dense>` and `ExactMoe` for `Dense` and `Affine` are claimed. `ExactLinear<Affine>` isn't: a rounded product's parts

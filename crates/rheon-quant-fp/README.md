@@ -36,7 +36,7 @@ let values = matrix.values().unwrap();
   silicon); CUDA's against the CPU, with the CPU in the device's place only. Tables of rows are tested where they are read
   (`rheon-experts-ssd`, `rheon-arch-deepseek4`).
 - **Measured:** products of small floats on Metal, with DeepSeek-V4.1's family
-  ([products on Metal](../rheon-arch-deepseek4/benchmarks/products-on-metal.md)).
+  ([products on Metal](../rheon-arch-deepseek4/docs/products-on-metal.md)).
 - **Open:** NVFP4 and other block formats are planned, not built ([crates](../../docs/design/crates.md#crate-layout)).
 
 ## To know
