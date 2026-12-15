@@ -49,7 +49,7 @@ match outcome {
   hosted Macs, and CUDA's on no device yet.
 - **Measured:** looking only at the uses around a new one, beginning and ending a layer's 256 reads of a memory beside 15,360
   standing ones takes 28 µs, against 1.6 ms when every use was looked at, on an Apple M4 Max (64 GB) (the ignored test
-  `uses_beside_a_large_stores`; recorded in [Backends](../../docs/design/backends.md#gpu-queues-rheon-queue)).
+  `uses_beside_a_large_stores_reads`; recorded in [Backends](../../docs/design/backends.md#gpu-queues-rheon-queue)).
 - **Open:** whether GPU plumbing that Metal and CUDA both write moves here
   ([#134](https://github.com/cylewitruk/rheon/issues/134)).
 
