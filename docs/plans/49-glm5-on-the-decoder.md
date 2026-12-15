@@ -10,12 +10,10 @@ parts.
 
 At every step, in both profiles, on the CPU and Metal. Test plumbing may change; assertions and fixtures don't.
 
-- **What pins them today:** the recorded logits (`tests/devices.rs`, 16 recordings, Metal's checked only on the GPU that recorded
-  them), Metal against the CPU, the recorded picks (`tests/ready.rs`), the authors' fixtures (`tests/reference.rs`, within
-  tolerances), the model's CPU tests (`tests/model.rs`), cuts and ranks (`tests/engine.rs`), the builder's and the program's tests.
-- **What doesn't:** the recorded logits are of a check without the guessing layer, and `ready.rs` turns drafts off. So the first
-  change records, before anything moves, the draft's logits, its guesses and the tokens that follow, in both profiles on the CPU
-  and Metal; every step after checks them.
+- **What pins them:** the recorded logits (`tests/devices.rs`, Metal's checked only on the GPU that recorded them): each kind and
+  profile, with the guessing layer and without, and four-bit replays under product limits; Metal against the CPU; the recorded
+  picks, guessing too (`tests/ready.rs`); the authors' fixtures (`tests/reference.rs`, within tolerances); the model's CPU tests
+  (`tests/model.rs`); cuts and ranks (`tests/engine.rs`); the builder's and the program's tests.
 - **The real checkpoint:** GLM-5.3-Flash's tokens on one host and two, as
   [#130](https://github.com/cylewitruk/rheon/issues/130) opens its folder again, recorded before step 3 and compared after it.
 
@@ -29,34 +27,25 @@ CUDA's suite is written as if it ran, and only compiles.
 | Embedding and head: separate matrices, the head's arithmetic stored | `Table<Copied>` | Its bounds (`BiasedLinear`, `ReadBack`) to check |
 | Hyper-connections | `Shortcut = HyperConnections` | GLM-5's own rounding (DeepSeek-V4.1 carries `pre` and merges by it): a choice of the shortcut |
 | Routed and shared experts, cuts, landing | `Routed` over the same `RoutedParts` | GLM-5's catalog checks, interchangeable `Parts`, optional draft experts, the arithmetic it tells serving ranks (`Routed::check` checks less) |
-| Feed-forward, experts and the join's arithmetic, by the step's shape (`limits.rs`: `Fused` in Native, limits and coverage in Replay), refusing others after expert parallelism rewrites a plan | Nothing: the decoder's arithmetic is stored, and its join is given no shape | Step 2a |
+| Feed-forward, experts and the join's arithmetic, by the step's shape (`limits.rs`: `Fused` in Native, limits and coverage in Replay), refusing others after expert parallelism rewrites a plan | `Model::arithmetic`, checked by the decoder's `accepts` | Its `Choices` given through it, in step 3 |
 | Delta attention (`DeltaAttention`) | `Recurrent` for its state | No mixer over the op (`GatedDelta` is another op) |
 | Latent attention with its index (`LatentAttention`, one op per backend), rounding once in Native; in Replay, in stages for a prompt chunk past 16 rows, and otherwise once for a row whose keys the index picks and in stages for the rest | Its parts, in [step 4](#4-its-sparse-attention-by-parts) | No mixer over the op |
 | The draft: its own plain residual and weights, fed every trunk row merged | `DraftJoin`, one `Shortcut` for trunk and draft, fed every trunk row's streams | Step 2b |
-| Picks on the device (`Best` after both heads), which the scheduler uses with the host deciding | Nothing: the decoder refuses plans that pick | Step 2c |
+| Picks on the device (`Best` after both heads), which the scheduler uses with the host deciding | The decoder's `Best` after each head when a plan picks | None |
 | Its exactness (`ExactOn`, with its negative doctest), adapters' terms and their addresses (`with_terms`) | A `Decoder` impl of each, which a GLM-5 alias can't add | Step 3 |
 
 ## Steps
 
 | | What | Done when |
 | ---- | ---- | ---- |
-| 2a | [Arithmetic by shape](#2a-arithmetic-by-shape) | The decoder asks the model, by shape, for each feed, expert and join arithmetic |
 | 2b | [A draft's own residual](#2b-a-drafts-own-residual) | A draft with its own residual, fed merged rows, runs on a made-up model |
-| 2c | [Picked on the device](#2c-picked-on-the-device) | The decoder plans picks, the host deciding |
 | 3 | [GLM-5 as a `Decoder`](#3-glm-5-as-a-decoder) | GLM-5's crate implements `Model`, not its own architecture |
 | 4 | [Its sparse attention by parts](#4-its-sparse-attention-by-parts) | Each part's result against the whole op's, in Native, equal or its cause recorded |
 | 5 | [Latent keys](#5-latent-keys), a sketch | Designed only if step 4 keeps the parts |
 
-Order: 2a, 2b and 2c in any order, then 3. 4 is independent. Each of 2a, 2b and 2c is adopted alone, its default
-today's behaviour, and held against Llama (dense, plain residuals), Qwen4 (indexed attention, streams, a guessing layer) and
+Order: 2b, then 3. 4 is independent. 2b is adopted alone, its default today's behaviour, and held against Llama (dense, plain residuals), Qwen4 (indexed attention, streams, a guessing layer) and
 DeepSeek-V4.1 (hyper-connections carrying `pre`, a sparse mixer, a shared expert in the sum): their plans and bytes unchanged, and
 each new choice tested on a made-up model that isn't GLM-5.
-
-### 2a. Arithmetic by shape
-
-The model gives the decoder, for each step's shape, the arithmetic of each feed-forward, routed experts and the join; the default is
-stored. The decoder checks the plan after expert parallelism's rewrites (`MoeLocal`, `Exchange`, `MoeShared`) against them, as GLM-5
-does. Limits, stacking, coverage and the records' order stay the model's.
 
 ### 2b. A draft's own residual
 
@@ -69,18 +58,13 @@ does. Limits, stacking, coverage and the records' order stay the model's.
   model of 32,768 layers without one (GLM-5's limit) still builds.
 - **Tested** with nothing, the last row and every row scored, the guessing layer on.
 
-### 2c. Picked on the device
-
-`Best` after either head, and a draft given the step's picks (`Drive::draft`), with the host still deciding (`Drive::scoring`, the
-plain scheduler's decision and cuts unchanged), as the scheduler uses GLM-5's today.
-
 ### 3. GLM-5 as a `Decoder`
 
 - **Its mixers stay in its crate,** as DeepSeek-V4.1's `Sparse` does: `Latent` over `LatentAttention` and `Delta` over
   `DeltaAttention`, each lowered whole with today's rounding by the step's shape and place. So does its join. They move to
   `rheon-mixers` when a second family uses them.
 - **Its `Model`:** the layout from `config.json`'s kinds, `HyperConnections` with its rounding, `Gated`, `Routed` with its checks,
-  its draft (2b) and its arithmetic (2a). Its loader keeps the checkpoint's names.
+  its draft (2b) and its arithmetic (`Model::arithmetic`). Its loader keeps the checkpoint's names.
 - **Its contracts:** `ExactOn` as a conditional impl on `Decoder`, given by evidence the model supplies, its negative doctest kept;
   adapters' terms on feeds, the head and the join at the same addresses, or renamed by a decision in this step.
 - **Gone:** its `Architecture` impl, plan, lowering and `Drive`; `state.rs`; the testing helpers' own types.
