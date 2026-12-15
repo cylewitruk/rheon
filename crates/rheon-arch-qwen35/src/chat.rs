@@ -70,7 +70,7 @@ impl Format for Qwen35 {
         true
     }
 
-    /// A name's header: `\\n<function=NAME>\\n` after the opener, as the template's text is tokenized whole.
+    /// A name's header: a line break, `<function=NAME>` and a line break after the opener, as the template's text is tokenized whole.
     fn limits(
         &self,
         encoded: &Encoded,
@@ -89,7 +89,7 @@ impl Format for Qwen35 {
             &self.whitespace,
             &encoded.ids,
             (choice, tools, parallel),
-            |name| Ok(vec![encode(&format!("\\n<function={name}>\\n"))?]),
+            |name| Ok(vec![encode(&format!("\n<function={name}>\n"))?]),
         )
     }
 

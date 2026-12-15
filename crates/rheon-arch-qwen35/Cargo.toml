@@ -20,6 +20,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
 rheon-tokens.workspace = true
+rheon-sample.workspace = true
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-backend-cuda.workspace = true
