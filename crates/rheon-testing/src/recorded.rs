@@ -44,7 +44,7 @@ impl Recorded {
     }
 
     /// As [`check`](Self::check), for bytes that a GPU of kind `gpu` made, which other kinds round otherwise: checked only on the
-    /// kind they were recorded on, named in `gpu.txt` beside them.
+    /// kind they were recorded on, named in `gpu.txt` beside them. On another, the check is skipped, and says so on standard error.
     pub fn check_gpu(&self, gpu: &str, name: &str, bytes: &[u8]) {
         let path = self.folder.join("gpu.txt");
         if env::var_os(RECORD).is_some() {
@@ -53,10 +53,45 @@ impl Recorded {
         } else {
             let recorded =
                 fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            if recorded.trim() != gpu {
+            let recorded = recorded.trim();
+            if recorded != gpu {
+                eprintln!(
+                    "skipped: the bytes recorded as {name}, made on {recorded}, as this GPU is {gpu}"
+                );
                 return;
             }
         }
         self.check(name, bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, panic};
+
+    use super::Recorded;
+    use crate::folder::Folder;
+
+    /// A folder holding `[1, 2, 3]` recorded as `bytes` on a GPU of kind `made`.
+    fn recorded() -> (Folder, Recorded) {
+        let folder = Folder::new("recorded");
+        fs::write(folder.path().join("gpu.txt"), "made\n").unwrap();
+        fs::write(folder.path().join("bytes.bin"), [1, 2, 3]).unwrap();
+        let recorded = Recorded::new(folder.path());
+        (folder, recorded)
+    }
+
+    #[test]
+    fn bytes_are_checked_on_the_kind_of_gpu_that_recorded_them() {
+        let (_folder, recorded) = recorded();
+        recorded.check_gpu("made", "bytes", &[1, 2, 3]);
+        let other = panic::catch_unwind(|| recorded.check_gpu("made", "bytes", &[1, 2, 4]));
+        assert!(other.is_err(), "other bytes passed");
+    }
+
+    #[test]
+    fn on_another_kind_of_gpu_the_check_is_skipped() {
+        let (_folder, recorded) = recorded();
+        recorded.check_gpu("another", "bytes", &[1, 2, 4]);
     }
 }
