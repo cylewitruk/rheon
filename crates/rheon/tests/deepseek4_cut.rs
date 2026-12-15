@@ -93,14 +93,12 @@ use rheon::{
     settings::{Layers, Settings},
 };
 use rheon_states::{Or, RowTensor};
+use rheon_testing::values;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value as Json, json};
 
-#[path = "../../rheon-arch-deepseek4/tests/common/mod.rs"]
-mod made;
-
-use made::{
-    bf16s,
+use rheon::deepseek4::testing::{
+    T,
     compare::{
         allowance_among, allowance_needed, block_scores, kept_blocks, logits_share, logits_within,
         picked_alike_by,
@@ -2028,7 +2026,7 @@ struct Apart {
 impl Apart {
     /// `bf16` values `got` against the CPU's `want`, in rows of `width`, but rows `without`.
     fn of(got: &[u8], want: &[u8], width: usize, without: &BTreeSet<usize>) -> Self {
-        let (got, want) = (bf16s(got), bf16s(want));
+        let (got, want) = (values::floats(T, got), values::floats(T, want));
         let mut apart = Self::default();
         let rows = got.chunks(width).zip(want.chunks(width)).enumerate();
         for (_, (g, w)) in rows.filter(|(row, _)| !without.contains(row)) {
@@ -2175,7 +2173,8 @@ impl Fed<'_> {
                 .collect();
             eprintln!("{name}: past a step of the row's largest, (row, share) {rows:?}");
         }
-        let left = (without.iter()).flat_map(|&row| bf16s(&got[row * width * 2..][..width * 2]));
+        let left = (without.iter())
+            .flat_map(|&row| values::floats(T, &got[row * width * 2..][..width * 2]));
         let finite = apart.share.is_finite() && left.into_iter().all(f32::is_finite);
         let within = self.bounds.is_none_or(|b| {
             let bound = b.values.get(kind).map_or(0.0, |b| b.share);

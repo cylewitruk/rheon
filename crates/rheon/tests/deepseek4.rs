@@ -41,9 +41,9 @@ use rheon::{
     safetensors::{self, Laid},
     testing::forms::{apart, copies, in_groups, said},
 };
+use rheon_testing::folder::Folder as Made;
 #[cfg(all(feature = "quant-mlx", feature = "testing"))]
 use rheon_testing::values;
-use rheon_testing::{fixtures::Fixtures, folder::Folder as Made};
 use rheon_tokens::Tokens;
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -66,7 +66,7 @@ fn made_up() -> Made {
         ("model.safetensors", "model.safetensors"),
         ("tokenizer.json", "tokenizer.json"),
     ];
-    let fixtures = Fixtures::of_crate("rheon-arch-deepseek4");
+    let fixtures = deepseek4::testing::fixtures();
     for (from, to) in files {
         fs::copy(fixtures.path(from), made.0.join(to)).unwrap();
     }
@@ -255,7 +255,7 @@ fn folder_with(tag: &str, config: &str, file: &TensorFile, raw: &[(String, Raw<'
     let made = Made::new(tag);
     fs::write(made.0.join("config.json"), config).unwrap();
     fs::write(made.0.join("model.safetensors"), written).unwrap();
-    let tokenizer = Fixtures::of_crate("rheon-arch-deepseek4").path("tokenizer.json");
+    let tokenizer = deepseek4::testing::fixtures().path("tokenizer.json");
     fs::copy(tokenizer, made.0.join("tokenizer.json")).unwrap();
     made
 }

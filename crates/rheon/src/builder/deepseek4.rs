@@ -220,8 +220,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, path::Path};
+    use std::{assert_matches, fs, path::Path};
 
+    use rheon_arch_deepseek4::testing;
     use rheon_core::TensorFile;
     use rheon_quant_fp::BlockFloat;
 
@@ -261,8 +262,8 @@ mod tests {
             on_disk: false,
             ..TableSettings::default()
         };
-        let document = include_str!("../../../rheon-arch-deepseek4/tests/fixtures/model.json");
-        let whole: Value = serde_json::from_str(document).unwrap();
+        let document = fs::read_to_string(testing::fixtures().path("model.json")).unwrap();
+        let whole: Value = serde_json::from_str(&document).unwrap();
         let config = DeepSeek4Family::config(&whole).unwrap();
         let none = TensorFile::default();
         let folder = Tensors::new(Path::new("nowhere"), &none).stored_as::<BlockFloat>();

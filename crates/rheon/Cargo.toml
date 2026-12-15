@@ -32,6 +32,7 @@ deepseek4 = ["quant-fp", "dep:rheon-arch-deepseek4"]
 # model's tests declare.
 testing = [
     "dep:rheon-testing",
+    "rheon-arch-deepseek4?/testing",
     "rheon-chat/testing",
     "rheon-parallel-expert/testing",
     "rheon-predict/testing",

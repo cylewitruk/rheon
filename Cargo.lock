@@ -1769,6 +1769,7 @@ name = "rheon-arch-deepseek4"
 version = "0.1.0"
 dependencies = [
  "half",
+ "rheon-arch-deepseek4",
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",

@@ -88,4 +88,5 @@ Its own records are in [`docs/`](docs); the others were measured on it under a [
   authors' code is settled until the kernels' replacements are checked against the kernels' outputs.
 - **The authors' code reads a prompt from place 0, then a token a step;** it is held to rheon there, and prompts cut elsewhere
   are compared within rheon.
-- **No `testing` feature:** its made-up model is in `tests/fixtures`, which other crates' tests read by path.
+- **`testing`** adds the made-up model with the authors' runs of it, its layers and the whole on any backend, and how their outputs
+  are compared with the authors', for tests of what runs a model.
