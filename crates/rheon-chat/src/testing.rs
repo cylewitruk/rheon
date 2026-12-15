@@ -412,6 +412,12 @@ impl TokenEngine for Scripted {
     }
 }
 
+/// The conversations every family's chat tests run (`tests/fixtures/conversations.json`): `cases`, and the `tools` they name.
+pub fn conversations() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conversations.json");
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
 /// The script of `text`, its tags' spellings as their tokens.
 pub fn script(text: &str) -> Vec<u32> {
     tokens().encode(text, Specials::Allowed).unwrap()

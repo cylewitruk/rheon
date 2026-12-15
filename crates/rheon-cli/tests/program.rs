@@ -22,14 +22,14 @@ use rheon::{
 };
 use rheon_arch_glm5::{
     family::Glm5,
-    testing::{TEXT_FILES, text_folder as glm5_text_folder},
+    testing::{TEXT_FILES, fixtures as glm5_fixtures, text_folder as glm5_text_folder},
 };
 use rheon_arch_qwen4::{
     family::{Qwen4, Qwen4Moe},
     testing::folder_of as qwen4_folder_of,
 };
 use rheon_cli::{Failure, Io, Listed as _, args, family_of, main_on, tok};
-use rheon_testing::{fixtures::Fixtures, folder::Folder as Made};
+use rheon_testing::folder::Folder as Made;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -75,14 +75,12 @@ const GLM5: [&str; 6] = [
 
 /// The file `name` of GLM-5's text fixtures.
 fn text_fixture(name: &str) -> PathBuf {
-    Fixtures::of_crate("rheon-arch-glm5")
-        .path("text")
-        .join(name)
+    glm5_fixtures().path("text").join(name)
 }
 
 /// The made-up GLM-5 with the text files `files`, its config tagged as GLM-5's.
 fn glm5(files: &[&str]) -> Made {
-    let made = glm5_text_folder(&Fixtures::of_crate("rheon-arch-glm5").path("text"), files);
+    let made = glm5_text_folder(&glm5_fixtures().path("text"), files);
     retag(&made, Some("glm5_next"), Some("glm5_next_text"));
     made
 }

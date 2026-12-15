@@ -66,4 +66,4 @@ silicon; the CPU runs `blocks`; CUDA declares all four, ignored until a CUDA dev
 - `Recorded::check_gpu` checks bytes only on the kind of GPU that recorded them (`gpu.txt` beside them): other kinds round otherwise.
   On another it checks nothing, and says on standard error which recording it skipped and for which GPU (shown by
   `cargo nextest run --success-output immediate`). A test that wants more there checks it itself.
-- `Fixtures::of_crate` and `prompts::set` find other folders by assuming the workspace's layout (sibling crates, `bench/prompts`).
+- `prompts::set` finds `bench/prompts` by assuming the workspace's layout.

@@ -8,7 +8,7 @@ use std::{fs, path::Path};
 
 use rheon_arch_glm5::chat;
 use rheon_chat::{
-    Conversation, DeveloperAs, Format as _, Settings, Template, Templated, special_tokens,
+    Conversation, DeveloperAs, Format as _, Settings, Template, Templated, special_tokens, testing,
 };
 use serde_json::{Map, Value};
 
@@ -22,7 +22,7 @@ fn here() -> &'static Path {
 
 /// Each case of the shared conversations, with its settings passed through as template arguments, as the generator passes them.
 fn cases() -> Vec<(String, Conversation, Settings)> {
-    let all = read(&here().join("../rheon-chat/tests/fixtures/conversations.json"));
+    let all = testing::conversations();
     let tools = all["tools"].as_object().unwrap();
     all["cases"]
         .as_array()
@@ -124,7 +124,7 @@ fn every_conversation_encodes_to_transformers_ids() {
 fn read_reply(format: &chat::Glm5, text: &str) -> rheon_chat::Reply {
     use rheon_chat::{Cause, Encoded, Format as _, Reader as _, Reply};
     use rheon_tokens::Specials;
-    let all = read(&here().join("../rheon-chat/tests/fixtures/conversations.json"));
+    let all = testing::conversations();
     let tools = Conversation::from_openai(&[], all["tools"]["weather"].as_array().unwrap())
         .unwrap()
         .tools;

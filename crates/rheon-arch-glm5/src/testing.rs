@@ -11,7 +11,7 @@ use rheon_core::{DType, TensorDesc, TensorFile, TensorView};
 use rheon_weights_safetensors::write;
 use serde_json::{Value, json};
 
-use rheon_testing::{fixtures, folder::Folder};
+use rheon_testing::{fixtures::Fixtures, folder::Folder};
 
 pub mod loaded;
 pub mod steps;
@@ -22,6 +22,11 @@ pub const HIDDEN: usize = 8;
 pub const VOCAB: usize = 11;
 /// How many routed experts each of its layers that has them has.
 pub const EXPERTS: u16 = 5;
+
+/// The model's fixtures: its runs, its template and the text fixtures.
+pub fn fixtures() -> Fixtures {
+    rheon_testing::fixtures!()
+}
 
 /// Delta attention and a dense layer, then both kinds of attention with experts.
 pub fn document() -> String {
@@ -217,7 +222,7 @@ pub fn text_folder(text: &Path, files: &[&str]) -> Folder {
     let made = folder_of(usize::try_from(vocab).unwrap());
     for &name in files {
         let from = if name == "chat_template.jinja" {
-            fixtures!().path("chat/chat_template.jinja")
+            fixtures().path("chat/chat_template.jinja")
         } else {
             text.join(name)
         };
