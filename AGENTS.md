@@ -99,6 +99,9 @@ capabilities are worth building (from measured effects), outputs to replay, and 
   affects, with it. What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), or for a model itself
   in its family's crate's `docs/`; status links it, as does the design that uses its conclusion.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
+- Issues: a title that starts with its area (`experts: …`), and a label for each area it touches, by namespace (`arch:`,
+  `backend:`, `attention:`, `experts:`, `quant:`, `area:`), `waits:` for what it waits on, and its kind (`bug`, `enhancement`,
+  `question`). An area without a label gets one in its namespace.
 
 ### A plan's life
 
@@ -108,8 +111,8 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - **Holds only what is open.** When a step is accepted, its shared contracts and bounds move into `docs/design/`, its measurements into
   records, and the step leaves the plan and its order; the other steps keep their numbers. A plan keeps no "as built" history.
 - **Waiting is an issue's job.** A step that waits on something nobody has (a device, a checkpoint), its main work built without it,
-  leaves the plan for one issue labelled for what it waits on (`cuda` for a CUDA device), with the design it still needs in short form
-  and what could still be built meanwhile. When the wait ends, the maintainer decides whether it becomes a plan again.
+  leaves the plan for one issue labelled for what it waits on (`waits:cuda` for a CUDA device), with the design it still needs in
+  short form and what could still be built meanwhile. When the wait ends, the maintainer decides whether it becomes a plan again.
 - **Closed** when every designed step is accepted, when its steps all wait, or when the maintainer drops it. The file is deleted, and
   links to it move in the same change. Work still wanted goes into one issue, new or existing, a checklist that links the plan's last
   revision; dropped work goes nowhere.
