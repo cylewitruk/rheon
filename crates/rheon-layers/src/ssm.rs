@@ -1,4 +1,4 @@
-//! Recurrent layers: delta attention (KDA), gated delta attention ([`GatedDelta`], Qwen3.5's), and a short convolution
+//! Recurrent layers: delta attention (KDA), gated delta attention ([`GatedDelta`]), and a short convolution
 //! ([`ShortConv`]).
 //!
 //! `T` is the activation type; `T(…)` rounds to it and everything else is `f32`. A sequence starts with a zero
@@ -252,7 +252,7 @@ pub trait DeltaAttention<Q: QuantFormat>: Linear<Q> {
 /// as exact mode requires.
 pub trait ExactDeltaAttention<Q: QuantFormat>: DeltaAttention<Q> {}
 
-/// Sizes and settings of a gated delta-attention layer: Qwen3.5's. `T` is the activation type; `T(…)` rounds to it, everything else is
+/// Sizes and settings of a gated delta-attention layer. `T` is the activation type; `T(…)` rounds to it, everything else is
 /// `f32`. A sequence starts with a zero window and state. For each of its rows, in order:
 ///
 /// - One projection gives `q | k | v`; three more give the gate `z`, the strength `b` and the decay input `a`, `b` and `a` one per value
@@ -290,7 +290,7 @@ pub struct GatedDeltaParams {
 /// The activation of a gated delta layer's output gate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputGate {
-    /// `silu`: Qwen3.5's.
+    /// `silu`.
     #[default]
     Silu,
     /// `sigmoid`.

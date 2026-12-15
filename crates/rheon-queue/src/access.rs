@@ -258,7 +258,7 @@ mod tests {
     /// What a memory's uses take while a host's tables of a large store's experts, all in that memory, hold a read each.
     #[test]
     #[ignore = "a measurement, in release"]
-    fn uses_beside_a_large_stores() {
+    fn uses_beside_a_large_stores_reads() {
         const EXPERT: usize = 1 << 20;
         const LAYER: usize = 256;
         let reads = |user, experts: Range<usize>| -> Vec<Claim> {

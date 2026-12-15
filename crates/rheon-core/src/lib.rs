@@ -1,8 +1,8 @@
 //! Core types and traits for rheon.
 //!
 //! Dispatch is static throughout: backends, op families (in `rheon-layers`), architectures and
-//! expert stores are generic parameters, never trait objects. [`EngineApi`] is the one object-safe trait, so a
-//! `rheon-dyn` adapter can box any engine without changing this crate.
+//! expert stores are generic parameters, never trait objects. [`EngineApi`] is object-safe, so a
+//! `dyn` adapter could box any engine without changing this crate.
 
 // Only to declare what lends memory to another device (`pins`); there is no `unsafe` block.
 #![deny(unsafe_code)]
