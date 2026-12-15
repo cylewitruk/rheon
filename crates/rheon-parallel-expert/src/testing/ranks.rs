@@ -16,9 +16,9 @@ use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_sched_single::testing::{Subject, prompt};
 
 use super::{
-    How, Links, Over, Routed, Split, all_of_the_next, answered, conversation, experts, layers,
-    lookahead, near, one_step, placed, plain, plain_engine, plain_engine_with, serving, split,
-    split_with, whole_prompt,
+    Counts as _, How, Links, Over, Routed, Split, Talk, all_of_the_next, answered, conversation,
+    experts, layers, lookahead, near, one_step, placed, plain, plain_engine, plain_engine_with,
+    serving, split, split_with, whole_prompt,
 };
 use crate::Copied;
 
@@ -207,35 +207,41 @@ impl Guesses for Heard {
     }
 }
 
-/// Each layer's gate picks what its route picks: of every row, or of the rows the subject holds clear, which are most.
+/// Each layer's gate picks what its route picks, through a conversation and through the whole prompt read at once: of every row,
+/// or of the rows the subject holds clear, which are most.
 pub fn each_layers_gate_picks_what_its_route_picks<S: Routed, K: Links<S::Backend>>(
     Over(subject, _): &Over<S, K>,
 ) {
-    let heard = Arc::new(Heard::default());
-    let told = Arc::clone(&heard);
-    let none = BTreeMap::<u16, Arc<K::Link>>::new();
-    let mut engine: Split<S, Arc<K::Link>, Arc<Heard>> =
-        split::<S, _, _, Copied>(subject.shared(), &placed(subject, |_| 0), none, |_| told);
-    conversation(subject, &mut engine);
-    let (gates, top) = (subject.gates(), subject.top());
-    let pairs = heard.pairs.lock().unwrap();
-    assert!(!pairs.is_empty());
-    let (mut checked, mut judged) = (0, false);
-    for (layer, row, picks) in pairs.iter() {
-        let clear = subject.clear(*layer, row);
-        judged |= clear.is_some();
-        if clear == Some(false) {
-            continue;
+    let (gates, top, clearance) = (subject.gates(), subject.top(), subject.clearance());
+    for talk in Talk::BOTH {
+        let heard = Arc::new(Heard::default());
+        let told = Arc::clone(&heard);
+        let to = (
+            &placed(subject, |_| 0),
+            BTreeMap::<u16, Arc<K::Link>>::new(),
+        );
+        let mut engine: Split<S, Arc<K::Link>, Arc<Heard>> =
+            split_with::<S, _, _, Copied>(subject.shared(), to, |_| told, talk.settings(subject));
+        talk.picks(subject, &mut engine, |_| ());
+        let pairs = heard.pairs.lock().unwrap();
+        assert!(!pairs.is_empty(), "{talk:?}");
+        let mut checked = 0;
+        for (layer, row, picks) in pairs.iter() {
+            if clearance.as_ref().is_some_and(|clear| !clear(*layer, row)) {
+                continue;
+            }
+            let mut guessed = gates[layer].best(row, top);
+            let mut picks = picks.clone();
+            guessed.sort_unstable();
+            picks.sort_unstable();
+            assert_eq!(guessed, picks, "{talk:?}, layer {layer}");
+            checked += 1;
         }
-        let mut guessed = gates[layer].best(row, top);
-        let mut picks = picks.clone();
-        guessed.sort_unstable();
-        picks.sort_unstable();
-        assert_eq!(guessed, picks, "layer {layer}");
-        checked += 1;
-    }
-    if judged {
-        assert!(checked * 2 > pairs.len(), "{checked} of {}", pairs.len());
+        assert!(
+            checked * 2 > pairs.len(),
+            "{talk:?}: {checked} of {}",
+            pairs.len()
+        );
     }
 }
 
@@ -262,51 +268,60 @@ pub fn experts_guessed_ahead_on_both_ranks_change_no_tokens<S: Routed, K: Links<
     let [(_, helper)] = answered(&links, servers)[..] else {
         panic!("one helper")
     };
-    let lead = ours.unwrap().counts();
+    let lead = ours.unwrap().counted();
     assert!(lead[0] > 0 && helper.unwrap()[0] > 0, "{lead:?} {helper:?}");
 }
 
-/// Experts guessed on one rank, alone, change no tokens.
+/// Experts guessed on one rank, alone, the next two layers' and measured, change no tokens, through a conversation and through the
+/// whole prompt read at once; and some are guessed.
 pub fn experts_guessed_on_one_rank_change_no_tokens<S: Routed, K: Links<S::Backend>>(
     Over(subject, _): &Over<S, K>,
 ) {
-    let want = conversation(subject, &mut plain(subject));
     let placement = placed(subject, |_| 0);
-    let far = near(experts(subject), subject.top());
-    let mut ours = None;
-    let guessing = |store| {
-        let guesses = lookahead(subject, store, (&placement, 0), far);
-        ours = Some(Arc::clone(&guesses));
-        guesses
-    };
-    let none = BTreeMap::<u16, Arc<K::Link>>::new();
-    let mut engine: Split<S, Arc<K::Link>, _> =
-        split::<S, _, _, Copied>(subject.shared(), &placement, none, guessing);
-    assert_eq!(conversation(subject, &mut engine), want);
-    assert!(ours.unwrap().counts()[0] > 0);
+    for talk in Talk::BOTH {
+        let far = near(experts(subject), subject.top());
+        let mut ours = None;
+        let guessing = |store| {
+            let guesses = lookahead(subject, store, (&placement, 0), far);
+            ours = Some(Arc::clone(&guesses));
+            guesses
+        };
+        let to = (&placement, BTreeMap::<u16, Arc<K::Link>>::new());
+        let mut engine: Split<S, Arc<K::Link>, _> =
+            split_with::<S, _, _, Copied>(subject.shared(), to, guessing, talk.settings(subject));
+        let got = talk.picks(subject, &mut engine, |_| ());
+        assert_eq!(got, talk.plain(subject), "{talk:?}");
+        assert!(ours.unwrap().counted()[0] > 0, "{talk:?}");
+    }
 }
 
-/// A guesser of nothing only splits: the same tokens, and nothing guessed.
+/// A guesser of nothing only splits, through a conversation and through the whole prompt read at once: the same tokens, and
+/// nothing guessed.
 pub fn a_guesser_of_nothing_only_splits<S: Routed, K: Links<S::Backend>>(
     Over(subject, _): &Over<S, K>,
 ) {
-    let want = conversation(subject, &mut plain(subject));
     let placement = placed(subject, |_| 0);
-    let far = Far {
-        counts: vec![0; layers(&subject.catalog()).len()],
-        many: usize::MAX,
-        measure: None,
-        ..near(0, 0)
-    };
-    let mut ours = None;
-    let guessing = |store| {
-        let guesses = lookahead(subject, store, (&placement, 0), far);
-        ours = Some(Arc::clone(&guesses));
-        guesses
-    };
-    let none = BTreeMap::<u16, Arc<K::Link>>::new();
-    let mut engine: Split<S, Arc<K::Link>, _> =
-        split::<S, _, _, Copied>(subject.shared(), &placement, none, guessing);
-    assert_eq!(conversation(subject, &mut engine), want);
-    assert_eq!(ours.unwrap().counts(), [0, 0]);
+    let layers = layers(&subject.catalog());
+    let last = layers.last().map_or(0, |&(layer, _)| usize::from(layer));
+    for talk in Talk::BOTH {
+        // Nothing, as far ahead as any layer is.
+        let far = Far {
+            counts: vec![0; last + 1],
+            many: usize::MAX,
+            measure: None,
+            ..near(0, 0)
+        };
+        let mut ours = None;
+        let guessing = |store| {
+            let guesses = lookahead(subject, store, (&placement, 0), far);
+            ours = Some(Arc::clone(&guesses));
+            guesses
+        };
+        let to = (&placement, BTreeMap::<u16, Arc<K::Link>>::new());
+        let mut engine: Split<S, Arc<K::Link>, _> =
+            split_with::<S, _, _, Copied>(subject.shared(), to, guessing, talk.settings(subject));
+        let got = talk.picks(subject, &mut engine, |_| ());
+        assert_eq!(got, talk.plain(subject), "{talk:?}");
+        assert_eq!(ours.unwrap().counted(), [0, 0], "{talk:?}");
+    }
 }

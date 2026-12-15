@@ -1,5 +1,6 @@
 //! A guesser passes over a layer it can't guess, reads a prompt's rows at the nearest layer with a router, guesses nothing of
-//! routes by token, and keeps what a farther guess holds when a nearer one guesses nothing of it.
+//! routes by token, and keeps what a farther guess holds when a nearer one guesses nothing of it. Each test needs four layers with a
+//! router numbered one after another; a guesser counts its distances by layer number.
 
 use std::collections::BTreeMap;
 
@@ -9,11 +10,15 @@ use rheon_layers::moe::{Raw, Table};
 use super::{Subject, every_expert, far, layers, lookahead, rows};
 use crate::Gate;
 
-/// The subject's first four layers with a router, and how many experts the first has.
+/// The subject's first four layers with a router numbered one after another, and the most experts one of them has: what a guess of
+/// any of them may take, as each takes at most its own.
 fn four<S: Subject>(subject: &S) -> ([u16; 4], usize) {
     let layers = layers(subject);
-    assert!(layers.len() >= 4, "four layers with a router");
-    ([0, 1, 2, 3].map(|at| layers[at].0), layers[0].1)
+    let run = (layers.windows(4))
+        .find(|run| run[3].0.checked_sub(run[0].0) == Some(3))
+        .expect("four layers with a router numbered one after another");
+    let most = run.iter().map(|&(_, experts)| experts).max().unwrap();
+    ([0, 1, 2, 3].map(|at| run[at].0), most)
 }
 
 /// A layer that can't be guessed, its router taken out, is passed over: the one after is still guessed.

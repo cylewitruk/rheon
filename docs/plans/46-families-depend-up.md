@@ -33,6 +33,11 @@ program's list, and `rheon` without its `deepseek4` feature and dependency. The 
 the facade still holds it. It waits for [plan 37](37-deepseek-v41.md)'s chat format and serving, which edit the file this moves and add
 the family to the program before it migrates.
 
+**Backends listed once,** each with the models offered on it, is not built: the program has one list of models for every backend it
+offers, CPU and Metal, which both have every listed model's ops. When a backend that lacks some (CUDA, for Qwen4) is offered in
+`rheon run`, the program names each backend once, with how it is opened, the link its ranks connect by, and the models offered there;
+a model listed on a backend whose ops don't meet its bounds doesn't compile, naming the op.
+
 ## What was weighed
 
 | Question | Decided | The other way, and its cost |

@@ -58,6 +58,12 @@ let mut ready = Engine::for_model::<Glm5>()
   cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only -E 'not test(memory_of_another_device_is_refused)'
   ```
 
+  The families' tests of their models on CUDA are in their crates (`tests/devices.rs`, module `cuda`):
+
+  ```text
+  cargo nextest run -p rheon-arch-glm5 -p rheon-arch-deepseek4 -p rheon-arch-llama -p rheon-arch-qwen35 --all-features --run-ignored only -E 'binary(devices) & test(/^cuda::/)'
+  ```
+
 - **Features:** `quant-mlx` (`rheon-quant-mlx`'s `Affine`) and `quant-fp` (`rheon-quant-fp`'s `BlockFloat`). Without them it has
   `Dense` alone.
 - **Loaded at run time.** The driver is loaded dynamically, so no toolkit is needed to build. `Backend::new` (or `on(ordinal)`)

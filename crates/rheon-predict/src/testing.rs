@@ -26,7 +26,7 @@ pub trait Subject {
     /// How they pick them.
     type Pick: Pick;
 
-    /// Each layer's router on the host, ranking as its route does: of at least four layers.
+    /// Each layer's router on the host, ranking as its route does. What each suite needs of them, it says.
     fn gates(&self) -> BTreeMap<u16, Gate<Self::Score, Self::Pick>>;
 
     /// A store of its experts with room for `slots` of them.
@@ -89,7 +89,7 @@ fn rows<S: Subject>(subject: &S, rows: usize) -> Vec<u8> {
 }
 
 /// Declares the tests of [`testing::guesser`](crate::testing::guesser) on the [`Subject`](crate::testing::Subject) an expression
-/// gives, each with the attributes after it.
+/// gives, each with the attributes after it. Its routers must have four layers numbered one after another.
 #[macro_export]
 macro_rules! guesser_suite {
     ($subject:expr $(, #[$attr:meta])* $(,)?) => {

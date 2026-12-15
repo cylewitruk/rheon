@@ -80,7 +80,7 @@ What it is, how it is used and its state, a readme a crate; a crate's other docs
 
 ### Tests
 
-Tests point the way dependencies do: a family's tests are in its crate, and nothing below `rheon` names a family, tests included.
+Tests point the way dependencies do: a family's tests are in its crate, and nothing below `rheon` depends on a family, tests included.
 
 - **The engine's suites.** What the scheduler (`sched-single`), the pass over ranks and its links (`parallel-expert`) and the
   guesser (`predict`) must do for any model is written once, in that crate's `testing` module, as functions over a subject: a

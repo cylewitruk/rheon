@@ -137,21 +137,23 @@ impl Routed for WithExperts {
         top
     }
 
-    /// Whether `row`'s `top`-th best logit, reckoned in `f64`, is clear of the next by more than rounding to `bf16` can move it.
-    fn clear(&self, layer: u16, row: &[f32]) -> Option<bool> {
+    /// Whether a row's `top`-th best logit, reckoned in `f64`, is clear of the next by more than rounding to `bf16` can move it.
+    fn clearance(&self) -> Option<impl Fn(u16, &[f32]) -> bool> {
         let (_, routers) = routers(&config("moe"), &Dense, &source("moe")).unwrap();
-        let mut logits: Vec<f64> = (routers[&layer].chunks_exact(row.len()))
-            .map(|w| {
-                w.iter()
-                    .zip(row)
-                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                    .sum()
-            })
-            .collect();
-        logits.sort_by(|a, b| b.total_cmp(a));
         let top = Routed::top(self);
-        let (last, next) = (logits[top - 1], logits[top]);
-        Some(last - next > 4.0 * last.abs().max(next.abs()) / 128.0)
+        Some(move |layer, row: &[f32]| {
+            let mut logits: Vec<f64> = (routers[&layer].chunks_exact(row.len()))
+                .map(|w| {
+                    w.iter()
+                        .zip(row)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum()
+                })
+                .collect();
+            logits.sort_by(|a, b| b.total_cmp(a));
+            let (last, next) = (logits[top - 1], logits[top]);
+            last - next > 4.0 * last.abs().max(next.abs()) / 128.0
+        })
     }
 }
 

@@ -79,11 +79,10 @@ pub trait Routed: Subject<Backend: MoeCombine> {
     /// How many experts a row picks.
     fn top(&self) -> usize;
 
-    /// Whether the route's pick of `row` at `layer` is clear of the next best, by the subject's own reckoning: then a gate must pick
-    /// the same. `None`, by default, holds every row clear.
-    fn clear(&self, layer: u16, row: &[f32]) -> Option<bool> {
-        let _ = (layer, row);
-        None
+    /// What tells, by the subject's own reckoning, whether the route's pick of a row at a layer is clear of the next best: then a
+    /// gate must pick the same, of most rows. `None`, by default, holds every row clear.
+    fn clearance(&self) -> Option<impl Fn(u16, &[f32]) -> bool> {
+        None::<fn(u16, &[f32]) -> bool>
     }
 }
 
@@ -269,11 +268,60 @@ fn conversation_with<S: Subject, E: TokenEngine>(
 
 /// The picks of reading the subject's whole prompt in one step, then decoding six tokens.
 fn whole_prompt<S: Subject>(subject: &S, engine: &mut impl TokenEngine) -> Vec<u32> {
+    whole_prompt_with(subject, engine, |_| ())
+}
+
+/// The same, `before` looking at the engine before each pick.
+fn whole_prompt_with<S: Subject, E: TokenEngine>(
+    subject: &S,
+    engine: &mut E,
+    mut before: impl FnMut(&E),
+) -> Vec<u32> {
     let greedy = Chooser::greedy();
     engine
         .read(&subject.prompt(), &greedy, &Limit::None)
         .unwrap();
-    decoded(engine, 6, &mut |_| ())
+    decoded(engine, 6, &mut before)
+}
+
+/// How a suite talks to an engine: a conversation, its prompt read in chunks of 4, then a follow-up; or the subject's whole prompt
+/// in one step, then six tokens decoded one after another.
+#[derive(Clone, Copy, Debug)]
+enum Talk {
+    Conversation,
+    WholePrompt,
+}
+
+impl Talk {
+    /// Both.
+    const BOTH: [Self; 2] = [Self::Conversation, Self::WholePrompt];
+
+    /// The settings its engines read with.
+    fn settings<S: Subject>(self, subject: &S) -> Settings {
+        match self {
+            Self::Conversation => settings(),
+            Self::WholePrompt => one_step(subject),
+        }
+    }
+
+    /// Its picks of `engine`, `before` looking at the engine before each.
+    fn picks<S: Subject, E: TokenEngine>(
+        self,
+        subject: &S,
+        engine: &mut E,
+        before: impl FnMut(&E),
+    ) -> Vec<u32> {
+        match self {
+            Self::Conversation => conversation_with(subject, engine, before),
+            Self::WholePrompt => whole_prompt_with(subject, engine, before),
+        }
+    }
+
+    /// The plain engine's picks.
+    fn plain<S: Subject>(self, subject: &S) -> Vec<u32> {
+        let mut engine = plain_engine_with(subject, self.settings(subject));
+        self.picks(subject, &mut engine, |_| ())
+    }
 }
 
 /// Settings that read a prompt of the subject's in one step.
@@ -395,7 +443,7 @@ where
         .unzip()
 }
 
-/// What a guesser counts: what it guessed, and what of that was used.
+/// What a guesser counts, once it has dealt with everything it heard: what it guessed, and how much of that wasn't loaded yet.
 trait Counts {
     fn counted(&self) -> [u64; 2];
 }
@@ -405,6 +453,7 @@ where
     S: ExpertStore<B> + Send + Sync + 'static,
 {
     fn counted(&self) -> [u64; 2] {
+        self.accuracy();
         self.counts()
     }
 }
@@ -495,7 +544,7 @@ macro_rules! drafting_ranks_suite {
 }
 
 /// Declares the tests of [`testing::needed`](crate::testing::needed) on the [`rheon_predict::testing::Subject`] an expression
-/// gives, each with the attributes after it.
+/// gives, each with the attributes after it. Its routers must have two layers.
 #[macro_export]
 macro_rules! needed_suite {
     ($subject:expr $(, #[$attr:meta])* $(,)?) => {

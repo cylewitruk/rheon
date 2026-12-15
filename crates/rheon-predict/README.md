@@ -39,7 +39,7 @@ The rest is in [the crate's documentation](src/lib.rs).
 ### Its suite
 
 What a guesser must do for any model with routed experts is a suite behind `testing` ([`src/testing.rs`](src/testing.rs)): a
-model's tests implement `testing::Subject` (its routers as `Gate`s, of at least four layers; a store of its experts with room for as
+model's tests implement `testing::Subject` (its routers as `Gate`s, of four layers numbered one after another; a store of its experts with room for as
 many as asked; a row of its width; `top`) and declare `guesser_suite!(subject)`: a layer that can't be guessed is passed over, a
 prompt reads the nearest layer with a router, routes by token guess nothing, and a nearer guess of nothing keeps what a farther one
 holds. `rheon-parallel-expert`'s `needed_suite!` runs over the same subject.

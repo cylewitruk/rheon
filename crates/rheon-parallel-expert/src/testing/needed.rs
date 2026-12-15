@@ -1,4 +1,4 @@
-//! What a request needs of a store gets its room before what a guesser asked for.
+//! What a request needs of a store gets its room before what a guesser asked for. It needs two layers with a router.
 
 use std::sync::Arc;
 
@@ -13,10 +13,13 @@ pub fn guesses_give_way_to_what_is_needed<S: Subject>(subject: &S) {
         panic!("two layers with a router")
     };
     let store = Arc::new(subject.store(1));
-    let far = far(vec![experts], 128, None);
+    // As far as the next layer with a router, by number.
+    let far = far(vec![experts; usize::from(next - first)], 128, None);
     let guesses = lookahead(Arc::clone(&store), subject.gates(), far, |_| true);
     // A prompt's rows at the first layer: the next one's experts are guessed, as many as fit.
     guesses.saw(first, &[], DType::F32, 128);
+    // Once the guesser has dealt with it.
+    guesses.accuracy();
     assert!(guesses.counts()[0] > 0);
     for expert in 0..u16::try_from(experts).unwrap() {
         let picks = Picks {

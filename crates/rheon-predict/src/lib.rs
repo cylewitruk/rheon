@@ -316,11 +316,9 @@ where
         })
     }
 
-    /// What was measured, if [`Far::measure`] is set, once the guesser's thread has dealt with everything before.
+    /// What was measured, if [`Far::measure`] is set, once the guesser's thread has dealt with everything before: after it,
+    /// [`counts`](Self::counts) holds at least what was guessed of that.
     pub fn accuracy(&self) -> Accuracy {
-        if self.far.measure.is_none() {
-            return Accuracy::new();
-        }
         let (to, from) = mpsc::channel();
         let sender = self.saw.lock().unwrap_or_else(PoisonError::into_inner);
         let sent = sender.as_ref().map(|sender| sender.send(Heard::Read(to)));

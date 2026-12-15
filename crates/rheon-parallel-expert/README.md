@@ -49,7 +49,7 @@ What the pass must do for any model with routed experts is a suite behind `testi
 | ---- | ---- | ---- |
 | `ranks_suite!(s)`, or `links_suite!(s, links)` over other `Links` | `Routed`: the experts' catalog, a store, the model sharing its store with the pass, its routers as `Gate`s, `top`, and a clearance of its own if its routes round | Ranks give one rank's tokens however experts are placed, replies come late or fail; a whole prompt then decoding; one rank plans as the plain engine; each gate picks what its route picks; experts guessed ahead change nothing |
 | `drafting_ranks_suite!(s)` | `RoutedDrafting`: the same model guessing its next token | Both guesses, on both ranks and one; each guesser runs |
-| `backward_suite!(s)` | `Trained`: any `Subject`, saying whether its plans have experts and a layer that guesses | Every trained stage of a prompt has a backward, on 1, 2 and 3 ranks where there are experts, with the same sums |
+| `backward_suite!(s)` | `Trained`: any `Subject`, saying whether its plans have experts and a layer that guesses | Every trained stage of a prompt's trunk has a backward, and a layer that guesses none, on 1, 2 and 3 ranks where there are experts, with the same sums |
 | `landing_suite!(s, links)` | `Routed`, over `landing::Landed` links | Replies that land give one rank's tokens |
 | `needed_suite!(s)` | `rheon-predict`'s guesser `Subject` | What a request needs takes the store's room before a guess |
 
