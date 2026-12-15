@@ -21,18 +21,8 @@ rheon-quant-mlx = { workspace = true, optional = true }
 rheon-queue.workspace = true
 
 [dev-dependencies]
-rheon-arch-deepseek4.workspace = true
-rheon-arch-glm5 = { workspace = true, features = ["testing"] }
-rheon-arch-llama.workspace = true
-rheon-arch-qwen35.workspace = true
-rheon-experts-ssd.workspace = true
-rheon-mixers.workspace = true
 rheon-states.workspace = true
-rheon-tokens.workspace = true
 rheon-testing.workspace = true
-rheon-weights-safetensors.workspace = true
-serde_json.workspace = true
-tempfile = "3.27"
 rheon-experts.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-fp", "quant-mlx"] }
 
@@ -46,14 +36,6 @@ required-features = ["quant-mlx"]
 
 [lints]
 workspace = true
-
-[[test]]
-name = "model"
-required-features = ["quant-mlx"]
-
-[[test]]
-name = "deepseek"
-required-features = ["quant-fp"]
 
 [[test]]
 name = "fp"

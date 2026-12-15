@@ -33,8 +33,8 @@ What follows is open.
 | 5 | [On CUDA](#on-cuda), and [the authors' kernels captured](#the-authors-kernels-captured) | Both need a device |
 | 6 | [Not yet measured or shown](#not-yet-measured-or-shown) | Each a test or a line in a record |
 
-[Families depend up](46-families-depend-up.md#order) waits for what 1 and 3 change in the code: they edit the files that its
-third step moves, and add the family to the program before it migrates.
+[Families depend up](46-families-depend-up.md#what-is-left) waits for what 1 and 3 change in the code: they edit the files that it
+moves, and add the family to the program before it migrates.
 
 ## The checkpoint
 

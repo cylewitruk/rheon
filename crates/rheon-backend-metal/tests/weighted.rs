@@ -4,13 +4,11 @@
 
 use std::iter;
 
-use half::bf16;
-use rheon_arch_deepseek4::{CandidateParams, IndexOps, Picked, candidates};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::{Backend, PickForm, pick_best_in, tiles};
 use rheon_core::{
-    Backend as BackendTrait, CacheRows, Completion as _, DType, Dense, Profile, Queue as _,
-    TensorDesc, TensorView,
+    Backend as BackendTrait, CacheRows, Completion as _, DType, Profile, Queue as _, TensorDesc,
+    TensorView,
 };
 use rheon_layers::{
     attn::{
@@ -19,8 +17,7 @@ use rheon_layers::{
     },
     base::{RowBlockMax as _, load},
 };
-use rheon_states::Place;
-use rheon_testing::device::shaped as upload;
+use rheon_testing::{device::shaped as upload, values::hashed as values};
 
 trait Readable {
     fn bytes(&self) -> Vec<u8>;
@@ -94,23 +91,6 @@ fn same_scores(name: &str, got: &[f32], want: &[f32]) {
         got.len(),
         wrong[0]
     );
-}
-
-/// Values of `bf16` from a hash, mostly within ±4, a few of them `-0`.
-fn values(count: usize, seed: u64) -> Vec<f32> {
-    (0..count as u64)
-        .map(|i| {
-            let h = (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ i.wrapping_mul(0xBF58_476D_1CE4_E5B9))
-            .wrapping_mul(0x94D0_49BB_1331_11EB);
-            if h.is_multiple_of(23) {
-                return -0.0;
-            }
-            #[expect(clippy::cast_precision_loss, reason = "a small value")]
-            let v = ((h >> 40) % 4096) as f32 / 512.0 - 4.0;
-            bf16::from_f32(v).to_f32()
-        })
-        .collect()
 }
 
 /// A sequence: its rows, and its keys in segments of `cuts` keys, a buffer each.
@@ -552,148 +532,5 @@ fn masks_of_blocks_are_the_cpus() {
             })
         };
         assert_eq!(got, want, "{places} places, blocks of {block}");
-    }
-}
-
-/// `backend`'s scores of rows at `at`, each sequence's `places` keys made up, 8 heads of 16, rounded as the reference rounds.
-fn made_scores<B: BackendTrait + IndexOps<Dense>>(
-    backend: &B,
-    batch: &mut B::Batch,
-    at: &[Place],
-    places: usize,
-) -> B::Buffer {
-    let rows: usize = at.iter().map(|at| at.rows).sum();
-    let (heads, dim) = (8, 16);
-    let params = ScoreParams {
-        dtype: DType::BF16,
-        heads,
-        dim,
-        scale: 0.25,
-        profile: Profile::Replay,
-        places,
-    };
-    let q = upload(
-        backend,
-        DType::BF16,
-        &[rows, heads * dim],
-        &values(rows * heads * dim, 21),
-    );
-    let w = upload(
-        backend,
-        DType::BF16,
-        &[rows, heads],
-        &values(rows * heads, 22),
-    );
-    let keys: Vec<B::Buffer> = (0..at.len() as u64)
-        .map(|s| {
-            upload(
-                backend,
-                DType::BF16,
-                &[places, dim],
-                &values(places * dim, 23 + s),
-            )
-        })
-        .collect();
-    let sequences: Vec<ScoredRows<'_, B>> = (at.iter().zip(&keys))
-        .map(|(at, buffer)| ScoredRows {
-            rows: at.rows,
-            keys: vec![CacheRows {
-                buffer,
-                start: 0,
-                rows: places,
-            }],
-        })
-        .collect();
-    let mut out = backend
-        .alloc(&TensorDesc::new(DType::F32, [rows, places]))
-        .unwrap();
-    backend
-        .index_scores(batch, &params, &q, &w, &sequences, &mut out)
-        .unwrap();
-    out
-}
-
-/// The model's candidates of rows of three sequences, and each row's best entries among them: from the same scores (ties, NaN and -∞
-/// among them), or if `made` from the backend's own of made-up queries and keys. A sequence whose newest block is partly visible, and one
-/// that sees fewer blocks than kept.
-fn candidates_of<B: BackendTrait + IndexOps<Dense>>(backend: &B, made: bool) -> (Vec<u8>, Vec<u32>)
-where
-    B::Buffer: Readable,
-{
-    let pattern = [
-        3.0,
-        1.0,
-        0.0,
-        -1.0,
-        2.0,
-        f32::NAN,
-        3.0,
-        -0.0,
-        f32::NEG_INFINITY,
-        0.5,
-    ];
-    let (places, keep) = (100, 16);
-    let at = [
-        Place { start: 0, rows: 3 },
-        Place { start: 90, rows: 2 },
-        Place { start: 40, rows: 1 },
-    ];
-    let rows: usize = at.iter().map(|at| at.rows).sum();
-    let scores: Vec<f32> = (0..rows * places)
-        .map(|i| pattern[(i * 7 + i / 13) % pattern.len()])
-        .collect();
-    let seen: Vec<u32> = (at.iter())
-        .flat_map(|at| at.start..at.start + at.rows)
-        .map(|p| u32::try_from(p + 1).unwrap())
-        .collect();
-    let queue = backend.new_queue().unwrap();
-    let mut batch = queue.batch();
-    // Or the backend's own.
-    let scores = if made {
-        made_scores(backend, &mut batch, &at, places)
-    } else {
-        upload(backend, DType::F32, &[rows, places], &scores)
-    };
-    let picked = Picked {
-        scores,
-        places,
-        counts: load::u32s(backend, &seen).unwrap(),
-        picks: backend
-            .alloc(&TensorDesc::new(DType::U32, [rows, keep]))
-            .unwrap(),
-    };
-    let params = CandidateParams { block: 8, keep: 4 };
-    let mask = candidates::<B, Dense>(backend, &mut batch, (&params, 1), &picked, &at).unwrap();
-    let mut picks = backend
-        .alloc(&TensorDesc::new(DType::U32, [rows, keep]))
-        .unwrap();
-    let pick = PickParams { places, keep };
-    (backend.pick_best(
-        &mut batch,
-        &pick,
-        &picked.scores,
-        &picked.counts,
-        Some(&mask),
-        &mut picks,
-    ))
-    .unwrap();
-    queue.commit(batch).wait_host().unwrap();
-    (mask.bytes(), words(&picks.bytes()))
-}
-
-#[test]
-fn candidates_and_their_picks_are_the_cpus() {
-    // From the same scores, and from each backend's own.
-    for made in [false, true] {
-        let (got, want) = (
-            candidates_of(&Backend::new().unwrap(), made),
-            candidates_of(&Cpu::new(), made),
-        );
-        assert_eq!(got.0, want.0, "masks, made: {made}");
-        assert_eq!(got.1, want.1, "picks, made: {made}");
-        assert!(
-            want.0.contains(&0) && want.0.contains(&1),
-            "a mask that keeps some and not all"
-        );
     }
 }

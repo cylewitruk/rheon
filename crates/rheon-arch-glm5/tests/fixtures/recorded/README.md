@@ -5,3 +5,7 @@ engines together must keep. They were recorded, with `RHEON_RECORD=1`, from revi
 the pinned toolchain (Rust 1.100.1), before the engines moved onto the builder.
 
 They hold only on the kind of GPU they were recorded on, named in `gpu.txt`; elsewhere they are left unchecked.
+
+Beside them, the made-up model's logits on Metal and the CPU, in each kind and profile (`glm5_*_{metal,cpu}`), which
+`tests/devices.rs` holds its runs to. They were recorded from revision `7467d47` the same way, on the GPU and the CPU, before the
+indexes moved onto the shared pieces. The CPU's bytes hold anywhere.

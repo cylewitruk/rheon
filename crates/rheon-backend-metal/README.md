@@ -39,8 +39,8 @@ let mut ready = Engine::for_model::<Glm5>()
 - **Exact:** `ExactLinear<Dense>`, `ExactMoe` and `ExactMoeRouted` for `Dense` and `Affine`, the residuals, and the attention and
   recurrent families for `Dense`. `ExactLinear<Affine>` isn't claimed: a rounded product's parts depend on the number of rows.
 - **Tested** on Apple silicon hosts and on CI's hosted Macs: against MLX's outputs (`tests/fixtures`), against the CPU within its
-  tolerance, against bytes recorded on one GPU class (`tests/fixtures/recorded`, checked only there), and whole made-up models of
-  GLM-5, Qwen3.5, Qwen4 and DeepSeek-V4.1. Real checkpoints run on it: GLM-5.3-Flash and Qwen4-35B-A3B on one host or two, and
+  tolerance, against bytes recorded on one GPU class (`tests/fixtures/recorded`, checked only there). The families' crates run their made-up
+  models on it (`tests/devices.rs` in each); it dev-depends on none. Real checkpoints run on it: GLM-5.3-Flash and Qwen4-35B-A3B on one host or two, and
   DeepSeek-V4.1-Flash-1017 by token ids on one ([status](../../docs/status.md#what-runs)).
 - **Measured:** launches, products, palettes, escaped matrices and rows in place
   ([backends' records](../../docs/benchmarks/backends/README.md)); DeepSeek-V4.1's pieces with

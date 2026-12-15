@@ -3,7 +3,6 @@
 
 use std::iter;
 
-use half::bf16;
 use rheon_core::{
     Backend, CacheRows, Completion as _, DType, Profile, Queue as _, ReadBack, TensorDesc,
     TensorView,
@@ -12,7 +11,7 @@ use rheon_layers::{
     attn::{IndexScores, MaskBlocks as _, PickBest, PickParams, ScoreParams, ScoredRows, UNPICKED},
     base::{RowBlockMax as _, load},
 };
-use rheon_testing::device::shaped as upload;
+use rheon_testing::{device::shaped as upload, values::hashed as values};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Device = rheon_backend_cuda::Backend;
@@ -67,23 +66,6 @@ fn same_scores(name: &str, got: &[f32], want: &[f32]) {
         got.len(),
         wrong[0]
     );
-}
-
-/// Values of `bf16` from a hash, mostly within ±4, a few of them `-0`.
-fn values(count: usize, seed: u64) -> Vec<f32> {
-    (0..count as u64)
-        .map(|i| {
-            let h = (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ i.wrapping_mul(0xBF58_476D_1CE4_E5B9))
-            .wrapping_mul(0x94D0_49BB_1331_11EB);
-            if h.is_multiple_of(23) {
-                return -0.0;
-            }
-            #[expect(clippy::cast_precision_loss, reason = "a small value")]
-            let v = ((h >> 40) % 4096) as f32 / 512.0 - 4.0;
-            bf16::from_f32(v).to_f32()
-        })
-        .collect()
 }
 
 /// A sequence: its rows, and its keys in segments of `cuts` keys, a buffer each; or, if `joined`, all in one buffer, one after another.

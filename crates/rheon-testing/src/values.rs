@@ -137,6 +137,23 @@ pub fn pattern(n: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
+/// `count` values of `bf16` from a hash of `seed`, mostly within ±4, a few of them `-0`.
+pub fn hashed(count: usize, seed: u64) -> Vec<f32> {
+    (0..count as u64)
+        .map(|i| {
+            let h = (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ i.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            .wrapping_mul(0x94D0_49BB_1331_11EB);
+            if h.is_multiple_of(23) {
+                return -0.0;
+            }
+            #[expect(clippy::cast_precision_loss, reason = "a small value")]
+            let v = ((h >> 40) % 4096) as f32 / 512.0 - 4.0;
+            bf16::from_f32(v).to_f32()
+        })
+        .collect()
+}
+
 /// `count` values around zero, up to `most`, from `seed`.
 pub fn around(count: usize, seed: usize, most: f32) -> Vec<f32> {
     let mixed = (0..count).map(|i| (seed * 13 + i * 37 + i * i * 7 + i / 11) % 197);

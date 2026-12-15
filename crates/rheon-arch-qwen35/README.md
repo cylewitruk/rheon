@@ -13,8 +13,8 @@ builds on its layers; Qwen3.5 itself runs only from code for now, as it has no f
   (gated delta attention, attention with an output gate, the routed experts and their route, the shared expert, tensor names and
   MLX's stacks).
 - **Depends on** `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-experts`, and `rheon-chat` and
-  `rheon-tokens` for its text; not on `rheon`, nor on a backend. **Used by** `rheon-arch-qwen4` and the Metal and CUDA backends'
-  tests.
+  `rheon-tokens` for its text; not on `rheon`, nor on a backend. **Used by** `rheon-arch-qwen4`. Its tests run its made-up model on
+  Metal and CUDA (`tests/devices.rs`), and so dev-depend on those backends.
 
 [Ready-made parts](../../docs/design/ready-made.md) owns the subject; the rest is in [the crate's documentation](src/lib.rs).
 
@@ -49,8 +49,8 @@ let model = load(backend, config, &Dense, &source, catalog, store)?;
 ## State
 
 - **A made-up model,** whole: on the CPU against the authors' code, logits after each layer, unquantized and as a 4-bit
-  converter writes it; on Metal near the CPU's, the same bytes however its steps are cut; on CUDA, written, its tests waiting
-  for a GPU, as CUDA's kernels have run on none.
+  converter writes it; on Metal near the CPU's and the authors', the same bytes however its steps are cut, beside others and
+  after a check kept in part (`tests/devices.rs`); on CUDA, the same tests, waiting for a GPU, as CUDA's kernels have run on none.
 - **No real checkpoint has run,** and no speed is measured.
 - **Open,** in [plan 24](../../docs/plans/24-qwen35.md): a family for the builder; Qwen3.5-35B on one host and the comparison with
   MLX over the same files; Qwen3.5-122B on two hosts; the authors' own checkpoints. A held tool call's header has a literal `\n`
@@ -72,4 +72,4 @@ Its own records are in [`docs/`](docs); the others were measured on it under a [
   otherwise than the authors: [Numbers](../../docs/design/numbers.md#qwen35-and-qwen4).
 - **A router's matrix** is widened to `f32` once, when it is loaded; routers and shared experts' gates may be quantized as the
   rest.
-- **No `testing` feature:** its made-up model is in `tests/fixtures`, which the backends' tests read by path.
+- **No `testing` feature:** its made-up model is in `tests/fixtures`, which its own tests read.
