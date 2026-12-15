@@ -33,6 +33,10 @@ use rheon_testing::{
     values::{bytes, rows_view as view, same},
 };
 
+use experts::written;
+
+mod experts;
+
 type Experts = Set<Swiglu, Affine, Own>;
 
 /// Tensors in memory.
@@ -809,18 +813,6 @@ impl Fixture {
 }
 
 type List = <Backend as MoeRouted<Swiglu, Affine>>::List;
-
-/// A route as a router writes it.
-fn written(backend: &Backend, route: &Routing) -> Buffer {
-    let rows = route.rows.iter().flat_map(|row| {
-        let ids = row.ids.iter().flat_map(|&id| u32::from(id).to_le_bytes());
-        ids.chain(row.weights.iter().flat_map(|w| w.to_le_bytes()))
-    });
-    let rows: Vec<u8> = rows.collect();
-    backend
-        .upload(&view(DType::U32, route.rows.len(), &rows))
-        .unwrap()
-}
 
 /// A route of one pick per row, of experts `ids`.
 fn one_each(ids: &[u16]) -> Routing {
