@@ -1,0 +1,68 @@
+# bench
+
+Parts of models as benchmarks for [`rheon-bench`](../crates/rheon-bench/README.md)'s driver: the kinds of cases (what makes their
+inputs and checks their outputs), rheon's engines and MLX's, the settings files that compare them, two programs that replay what a
+real store or copy did, and the prompt sets that whole-model measurements read. Use it to measure one part of a model alone, at real
+sizes, against another way of running it.
+
+## Where it fits
+
+A crate of its own, `bench-experts`, outside rheon's workspace with its own `Cargo.lock`, so no workspace build compiles it. It
+depends on rheon's crates by path; on macOS also on the facade, GLM-5's crate and the Metal backend. Each engine answers the
+driver's protocol through `rheon_bench::serve`. [Numbers](../docs/design/numbers.md#the-harness) owns the harness: what a case is,
+how results are checked and how engines are compared.
+
+| What | Holds |
+| ---- | ---- |
+| `experts` | The kind `routed-experts` (one layer's experts): `experts generate <case> <folder>`, `experts check <limit> <case> <outputs>` |
+| `parts` | The kinds of single parts, the same two commands: `fp-product`, `gated-mix`, `index-scan`, `picked-read`, `table-rows`, `weighted-index` |
+| `engine` | rheon's engines: `cpu`, `cpu-steps` and `metal` for experts; `mix`, `scan`, `fp`, `read`, `index` and `reads` for single parts, with flags for device times, keeping the GPU awake and reusing freed memory |
+| `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv` |
+| `experts.toml`, `mix.toml`, `scan.toml`, `table.toml` | The cases and comparisons that were run: experts against MLX, Qwen4's gated mix and index scan on Metal, table rows read from disk |
+| `reads` | Replays a recording of GLM-5's store on a store built as the engine builds it, or asks it for random experts; `--check true` checks every load |
+| `paletted` | A paletted GLM-5 copy's experts against the same experts plain, through Metal's dispatch: every expert (`sweep`), or recorded steps timed (`timing`) |
+| [`prompts`](prompts/README.md) | The `reference` and `mixed` prompt sets, with the ids kept for each family |
+
+## How it is used
+
+Each settings file starts with how to run it; for example:
+
+```text
+cargo build --release --manifest-path bench/Cargo.toml
+cargo run --release -p rheon-bench -- run bench/experts.toml --to <folder>
+```
+
+The programs that replay take a model's folder, and print or fail. `reads` reads GLM-5's preset, then the host's file and each
+`--set`; one of them gives the store's room (`store.gib`), which has no default:
+
+```text
+bench/target/release/reads --model DIR --recording FILE --settings HOST.toml [--set path=value]... [--check true]
+bench/target/release/reads --model DIR --recording FILE --set store.gib=GIB [--check true]
+bench/target/release/paletted sweep --model DIR
+```
+
+## State
+
+Tested in CI on macOS (the `outside` job: format, clippy and tests): the kinds' programs and rheon's engine on the CPU at tiny
+sizes, and a store's recording replayed and checked on a made-up checkpoint. Their Metal engines run only on Apple silicon, by hand.
+
+Measured with it, among others ([the records' index](../docs/benchmarks/README.md) lists all):
+
+- Experts: [one layer's experts against MLX](../docs/benchmarks/backends/experts-against-mlx.md),
+  [launches on Metal](../docs/benchmarks/backends/launches-on-metal.md),
+  [a store's replay against live recordings](../docs/benchmarks/experts/replay-against-live.md) and
+  [paletted copies](../docs/benchmarks/experts/paletted-migration.md).
+- Qwen4: [mix and scan](../crates/rheon-arch-qwen4/benchmarks/parts-on-metal.md),
+  [picks on shared pieces](../crates/rheon-arch-qwen4/benchmarks/picks-on-shared-pieces.md) and
+  [table rows read from disk](../crates/rheon-arch-qwen4/benchmarks/reading-table-rows.md).
+- DeepSeek-V4.1, on Metal: [products](../crates/rheon-arch-deepseek4/benchmarks/products-on-metal.md),
+  [reads](../crates/rheon-arch-deepseek4/benchmarks/read-on-metal.md) and
+  [its index](../crates/rheon-arch-deepseek4/benchmarks/index-on-metal.md).
+
+## To know
+
+- `fp-product`, `picked-read` and `weighted-index` have no settings file here: their records describe the cases they ran.
+- The cases are made-up sizes and settings that name no model; `table.toml`'s `checkpoint` case reads a real checkpoint's tables
+  from `with.tables.dir`.
+- Runs use the GPU or the disk alone: nothing else should run, and the display should be off. `experts.toml` makes 3.8 GiB of
+  inputs.

@@ -1,0 +1,64 @@
+# rheon-backend-metal
+
+rheon's fast path on Apple silicon: the op families as Metal kernels, MLX's vendored and rheon's own, run from shared memory. Use
+it to run a model on a Mac's GPU, alone or as one of several hosts.
+
+## Where it fits
+
+It fills the backend slot of `Engine<…>` (the builder's `using_backend`). It implements `rheon-core`'s backend traits and the op
+families of [`rheon-layers`](../rheon-layers/README.md) for its own `Backend`; its queues are a Metal command queue each and a
+worker from [`rheon-queue`](../rheon-queue/README.md). The facade re-exports it as `rheon::metal`, behind `rheon`'s
+`backend-metal` feature, which its `transport-apple-rdma` turns on too. [Backends](../../docs/design/backends.md#metal-backend)
+owns the subject: memory, queues, which kernel a product takes and Replay's rules. [The crate's documentation](src/lib.rs) has its
+API.
+
+## How it is used
+
+In the builder, as `rheon-arch-glm5/tests/ready.rs` builds GLM-5 on it, with room for its store, and text as
+`tests/text.rs` adds it on the CPU (the facade's `backend-metal` and `quant-mlx` features):
+
+```rust,ignore
+use rheon::{Engine, family::Tensors, metal::Backend, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon_arch_glm5::family::{Glm5, REFERENCE};
+
+let tensors = Checkpoint::read(&dir)?;
+let mut ready = Engine::for_model::<Glm5>()
+    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
+    .using_backend(Backend::new()?)
+    .with_settings(Layers::new().toml(REFERENCE).change("store.gib=1")?.settings()?)
+    .with_text()
+    .build()?;
+```
+
+## State
+
+- **Built:** every forward family of `rheon-layers` but experts written as steps (`ExpertSteps`), for `Dense` and, by feature,
+  MLX's affine format and blocks of small floats; both arithmetic profiles, *Replay* (MLX's or the reference prototype's bytes, on
+  the GPU class they were recorded on) and *Native*; routes that stay on the device; paletted matrices read in place, escaped ones
+  read in place or decoded first. No backward families: LoRA terms on products, forward only.
+- **Exact:** `ExactLinear<Dense>`, `ExactMoe` and `ExactMoeRouted` for `Dense` and `Affine`, the residuals, and the attention and
+  recurrent families for `Dense`. `ExactLinear<Affine>` isn't claimed: a rounded product's parts depend on the number of rows.
+- **Tested** on Apple silicon hosts and on CI's hosted Macs: against MLX's outputs (`tests/fixtures`), against the CPU within its
+  tolerance, against bytes recorded on one GPU class (`tests/fixtures/recorded`, checked only there), and whole made-up models of
+  GLM-5, Qwen3.5, Qwen4 and DeepSeek-V4.1. Real checkpoints run on it: GLM-5.3-Flash and Qwen4-35B-A3B on one host or two, and
+  DeepSeek-V4.1-Flash-1017 by token ids on one ([status](../../docs/status.md#what-runs)).
+- **Measured:** launches, products, palettes, escaped matrices and rows in place
+  ([backends' records](../../docs/benchmarks/backends/README.md)); DeepSeek-V4.1's pieces with
+  [its family](../rheon-arch-deepseek4/benchmarks/README.md).
+- **Open:** tiled products for prompt speed ([Qwen4's plan](../../docs/plans/28-qwen4.md#matrix-products-of-many-rows)); kernels
+  compiled ahead of time and waits on the device ([roadmap](../../docs/roadmap.md#remaining-work-by-area)).
+
+## To know
+
+- **macOS only.** The crate compiles to nothing elsewhere. Kernels need macOS 15 and SIMD groups of 32; those that read matrices
+  by address need tier-2 argument buffers. They are compiled at run time, when first used.
+- **Features:** `quant-mlx` (`rheon-quant-mlx`'s `Affine`) and `quant-fp` (`rheon-quant-fp`'s `BlockFloat`). Without them it has
+  `Dense` alone.
+- **Tests**, as the crate, are `#![cfg(target_os = "macos")]`; five, measurements and one that needs a checkpoint, are
+  `#[ignore]`d. On CI a test that reaches Metal is tried again, as hosted GPUs fail launches under load (`.config/nextest.toml`).
+- **Refused** when the command is recorded, never swapped for another kernel: arithmetic the backend can't do, and for blocks of
+  small floats, transposed and biased products, embeddings, rounded weights and inputs that aren't rounded.
+- **MLX's MIT notice** is part of every kernel source compiled, so it ships in binaries; MLX 0.32.4's headers are vendored
+  unmodified and checksummed (`vendor/mlx`).
+- `Backend::keep_awake` keeps the GPU's clock up while the host works, at a cost in power; `with_gpu_times` writes every command
+  buffer's GPU times to a file, for diagnostics.

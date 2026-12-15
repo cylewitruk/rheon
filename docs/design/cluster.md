@@ -86,8 +86,8 @@ backend's memory that another device may use too), `Lands` and `ServesInPlace` (
 
 Slots are sized in frames of 4 KiB; the presets have 5 for a request and 9 for a reply, which hold two rows and up to 4 picks of
 GLM-5.3-Flash's. An exchange of an 8 KiB request and a 36 KiB reply took 14.5 µs without copies and 20.8 with
-([measured](../benchmarks/glm5/an-exchange.md)), and decoding on two hosts about 1 ms a token less, within what runs vary by
-([measured](../benchmarks/glm5/split-over-two-hosts.md#without-copies-against-copied)).
+([measured](../benchmarks/two-hosts/an-exchange.md)), and decoding on two hosts about 1 ms a token less, within what runs vary by
+([measured](../benchmarks/two-hosts/split-over-two-hosts.md#without-copies-against-copied)).
 
 ## Not built
 

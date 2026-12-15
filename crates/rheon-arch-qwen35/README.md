@@ -1,0 +1,69 @@
+# rheon-arch-qwen35
+
+Qwen3.5 with experts for rheon: layers of gated delta attention, and every fourth of attention over all rows, each followed by
+routed experts and a shared one. A `Decoder` of `rheon-decoder`, with its settings, tensor names, choices and chat format. Qwen4
+builds on its layers; Qwen3.5 itself runs only from code for now, as it has no family for the builder.
+
+## Where it fits
+
+- **A model, not yet a family:** it has no `family` module, so neither the builder (`rheon::Engine::for_model`) nor `rheon`
+  opens a folder of it, and its chat format is joined to no model ([plan 24](../../docs/plans/24-qwen35.md), step 1). It is
+  loaded by hand: `load` over a backend, a format, a tensor source, an expert catalog and a store.
+- **Shares code with Qwen4:** [`rheon-arch-qwen4`](../rheon-arch-qwen4) depends on it for the layers the two have in common
+  (gated delta attention, attention with an output gate, the routed experts and their route, the shared expert, tensor names and
+  MLX's stacks).
+- **Depends on** `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-experts`, and `rheon-chat` and
+  `rheon-tokens` for its text; not on `rheon`, nor on a backend. **Used by** `rheon-arch-qwen4` and the Metal and CUDA backends'
+  tests.
+
+[Ready-made parts](../../docs/design/ready-made.md) owns the subject; the rest is in [the crate's documentation](src/lib.rs).
+
+| Reads | How |
+| ---- | ---- |
+| Releases | A `config.json` alone or under `text_config`, as transformers' `qwen3_5_moe` writes it; the tag isn't checked, as nothing detects a folder of it yet. Aimed at Qwen3.5-35B-A3B and -122B-A10B; every size comes from the config |
+| Formats | The checkpoint as MLX's converter writes it: norms as applied, experts in MLX's stacks. Tested unquantized and in MLX's 4-bit `Affine`. Not yet the authors' own files (`model.language_model.` names, norms applied as `1 + w`) |
+| Chat format | The checkpoint's template, rendered as transformers renders it; replies read as transformers' fallback for `qwen3_5` reads them; arguments coerced by the tool's schema. Thinking on or off (`enable_thinking`); an effort is refused; a developer message is rendered as a system one |
+
+## How it is used
+
+From `tests/model.rs`, every expert held in memory, on the CPU:
+
+```rust,ignore
+use std::sync::Arc;
+
+use rheon_arch_qwen35::{Config, catalog, load, stacks};
+use rheon_backend_cpu::Backend;
+use rheon_core::Dense;
+use rheon_experts::{Resident, SourceReader, Stacked};
+use rheon_weights_safetensors::Safetensors;
+
+let source = Arc::new(Stacked { source: Arc::new(Safetensors::read(&file)?), stacks: stacks() });
+let config: Config = serde_json::from_value(document)?;
+let catalog = Arc::new(catalog(&config, &Dense, &source)?);
+let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(&source));
+let backend = Arc::new(Backend::new());
+let store = Resident::load(&*backend, &reader, keys)?; // `keys`: every layer's every expert
+let model = load(backend, config, &Dense, &source, catalog, store)?;
+```
+
+## State
+
+- **A made-up model,** whole: on the CPU against the authors' code, logits after each layer, unquantized and as a 4-bit
+  converter writes it; on Metal near the CPU's, the same bytes however its steps are cut; on CUDA, written, its tests waiting
+  for a GPU, as CUDA's kernels have run on none.
+- **No real checkpoint has run,** and no speed is measured.
+- **Open,** in [plan 24](../../docs/plans/24-qwen35.md): a family for the builder; Qwen3.5-35B on one host and the comparison with
+  MLX over the same files; Qwen3.5-122B on two hosts; the authors' own checkpoints. A held tool call's header has a literal `\n`
+  where the template has a line break ([#113](https://github.com/cylewitruk/rheon/issues/113)).
+
+## Measured
+
+Its made-up model against the authors' code: [benchmarks](benchmarks/README.md).
+
+## To know
+
+- **Arithmetic:** built `Native`; MLX is what real checkpoints' runs can be replayed against, not what is right. Where it rounds
+  otherwise than the authors: [Numbers](../../docs/design/numbers.md#qwen35-and-qwen4).
+- **A router's matrix** is widened to `f32` once, when it is loaded; routers and shared experts' gates may be quantized as the
+  rest.
+- **No `testing` feature:** its made-up model is in `tests/fixtures`, which the backends' tests read by path.

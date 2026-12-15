@@ -1,7 +1,7 @@
 # DeepSeek-V4.1
 
 DeepSeek-V4.1-Flash is a model of routed experts in FP4 and most else in FP8 ([some in `bf16` and
-`f32`](../benchmarks/deepseek4/the-checkpoint.md)), whose attention reads a window of recent
+`f32`](../../crates/rheon-arch-deepseek4/benchmarks/the-checkpoint.md)), whose attention reads a window of recent
 rows beside compressed entries that an index picks, with n-gram embeddings before some layers. Its real checkpoint is larger
 than the memory of any host it runs on here, so its experts and n-gram tables are read from disk.
 
@@ -18,7 +18,7 @@ than the memory of any host it runs on here, so its experts and n-gram tables ar
 
 On a cut of the real checkpoint, rheon's CPU gives the authors' logits without error where the authors' code adds its `f32` sums in
 rheon's order and rheon follows the authors' picks; its own differ at exact ties only. [The
-records](../benchmarks/deepseek4/README.md) have that, its device work measured alone, and the checkpoint's sizes.
+records](../../crates/rheon-arch-deepseek4/benchmarks/README.md) have that, its device work measured alone, and the checkpoint's sizes.
 
 What follows is open.
 
@@ -39,7 +39,7 @@ third step moves, and add the family to the program before it migrates.
 ## The checkpoint
 
 `deepseek-ai/DeepSeek-V4.1-Flash-1017` at `08c8657f02291e11b6f6b63e0e16014f8e748518`, 475.24 GiB in 48 shards ([its settings and
-sizes whole](../benchmarks/deepseek4/the-checkpoint.md)). What the chat format and the measurements need of it:
+sizes whole](../../crates/rheon-arch-deepseek4/benchmarks/the-checkpoint.md)). What the chat format and the measurements need of it:
 
 - **Tags:** `deepseek_v41`, and its `text_config`'s `deepseek_v41_text`. Token ids: begin 0, end 1. The model's pad, which the
   n-gram hash uses, is 2, apart from the tokenizer configuration's padding.
@@ -86,12 +86,12 @@ Each is kept only if it pays, and measured on the checkpoint.
 
 | What | Known | Shown by |
 | ---- | ---- | ---- |
-| Index keys in segments, a launch each | 2.6 times the contiguous time for a decoded row of 1,048,576 entries ([times](../benchmarks/deepseek4/index-on-metal.md#times)) | The same scores |
+| Index keys in segments, a launch each | 2.6 times the contiguous time for a decoded row of 1,048,576 entries ([times](../../crates/rheon-arch-deepseek4/benchmarks/index-on-metal.md#times)) | The same scores |
 | Candidates pin each row's newest block by copies, 3 a row | 184 copies for 64 rows | The same candidates |
-| A cut cache is joined by a copy to be read; read it in place | 128 MB a sequence at 131,072 entries, 4.4 ms of a decoded row ([the read](../benchmarks/deepseek4/read-on-metal.md#launches-copies-and-scratch)) | The same bytes |
+| A cut cache is joined by a copy to be read; read it in place | 128 MB a sequence at 131,072 entries, 4.4 ms of a decoded row ([the read](../../crates/rheon-arch-deepseek4/benchmarks/read-on-metal.md#launches-copies-and-scratch)) | The same bytes |
 | One decoded row read `Wide` (the builder's engine reads `Blocks`), and a launch for each sequence | 1.3 times the one-source kernel's time | |
 | A masked pick scans every place; a fused or gathered form | 0.62 ms for 16,384 eligible of 1,048,576 | The same picks |
-| Products of four decoded rows | Where [MLX's products](../benchmarks/deepseek4/products-on-metal.md#beside-it-never-chosen) are furthest ahead | The format's arithmetic |
+| Products of four decoded rows | Where [MLX's products](../../crates/rheon-arch-deepseek4/benchmarks/products-on-metal.md#beside-it-never-chosen) are furthest ahead | The format's arithmetic |
 | Caches stored packed: a `BlockEncoding` on a state's rows | 0.87 GiB in place of 3.125 at 1,048,576 rows | Decoded values, picks and continued logits byte for byte |
 | Table rows read before the step is submitted, from the kept history after a partial check or a fork | | The same bytes, repeated ids and concurrent gathers included |
 | A contiguous copy of the text experts (`migrate`, `verify`) | Another 269 GiB of disk | Its records byte for byte against the shards |
@@ -124,14 +124,14 @@ reference.
 
 | What | Today |
 | ---- | ---- |
-| The time of experts gathered as a route picks them: six picks a row, over rows with repeated and distinct experts, gate and up on one rounding of their input | Their sizes are [timed as plain products](../benchmarks/deepseek4/products-on-metal.md), and their launches counted |
-| Reads in `Blocks` over grown caches; in `Wide`, for 4 sequences and for 512 rows | [Timed](../benchmarks/deepseek4/read-on-metal.md) over contiguous ones, and `Wide` over grown ones for 1 and 64 rows |
+| The time of experts gathered as a route picks them: six picks a row, over rows with repeated and distinct experts, gate and up on one rounding of their input | Their sizes are [timed as plain products](../../crates/rheon-arch-deepseek4/benchmarks/products-on-metal.md), and their launches counted |
+| Reads in `Blocks` over grown caches; in `Wide`, for 4 sequences and for 512 rows | [Timed](../../crates/rheon-arch-deepseek4/benchmarks/read-on-metal.md) over contiguous ones, and `Wide` over grown ones for 1 and 64 rows |
 | A fixture with a near tie at each cutoff (candidate blocks, entries, experts), held by the score-error rule, also on Metal, and the invariances over it | The made-up model's generator refuses a tie, and no row is made to be near one. The cut had exact ties, on the CPU |
 | How clear each cutoff of the whole model's test on Metal is: the least separation of its blocks, entries and experts | The choices are compared directly with the CPU's, and are the same on two GPUs. One whose arithmetic moves a near tie would fail, and need tokens whose cutoffs are clear |
 | On Metal, reads in `Blocks` of 63 and 64 slots, of a row with no pick, and under a sink that is NaN in one head | On the CPU; Metal's tests have them for `Wide` of one source, and 65 slots |
 | The whole made-up model on Metal by the forms the checkpoint takes | It has 4 query heads and 7 slots a read, so its reads go a head at a time, in one block of 64. Heads together, over several blocks, are tested alone, and ran on the cut |
 | Bounds of Metal's pieces and whole model frozen on draws apart, as the CPU's are | Constants each test names (1/64, 1/128, 10^-5) |
-| On the cut: how many rows of Metal's chained run are past `E`, where each first departs, and the selections that differ at each cutoff; the same of the authors' code in torch's order; and the long prompt's peak memory and time on both sides | [Medians alone](../benchmarks/deepseek4/a-cut-of-the-checkpoint.md#run-through-reported). The tests write the first two, when the cut is run again |
+| On the cut: how many rows of Metal's chained run are past `E`, where each first departs, and the selections that differ at each cutoff; the same of the authors' code in torch's order; and the long prompt's peak memory and time on both sides | [Medians alone](../../crates/rheon-arch-deepseek4/benchmarks/a-cut-of-the-checkpoint.md#run-through-reported). The tests write the first two, when the cut is run again |
 | On the cut: Metal's attention of the rows where it picks as neither the CPU nor the authors | Checked to be finite |
 | A later entry or token changing no earlier pick, in both profiles and on Metal | On the CPU under `Replay` (`tests/index.rs`); the whole model changes a token and compares logits |
 | Training: the decoder refuses the backward of this model's parts, entries and merge, its head's statistics (scores wider than its rows) and experts run by parts, and no test runs the backward refusals | [Plan 35](35-backward.md) has the other families' |
@@ -146,7 +146,7 @@ reference.
   (`NGramHash`'s `stop`).
 - **Other block encodings:** NVFP4 (E4M3 scales per 16 values and a scale per tensor) is one of the same kind. DeepSeek-V3's
   blocks of 128 × 128 are the same layout as FP8's here, which Metal's kernels don't read.
-- **Latent attention as a `Keys` choice,** and [GLM-5 on the decoder](45-reduce.md#after-this-plan): the pieces built here make
+- **Latent attention as a `Keys` choice,** and [GLM-5 on the decoder](https://github.com/cylewitruk/rheon/issues/135): the pieces built here make
   them possible. This model's attention is one mixer of its own; its parts become choices of `rheon-mixers` when a second family
   uses them. Latent attention would need matrices for each head around the shared one, which is unproven.
 - **Other engines:** none is compared with.

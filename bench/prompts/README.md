@@ -10,7 +10,9 @@ those. The measuring skill's scripts run a set through `rheon` and compare `.tok
 The two prompts Qwen4's measurements read, kept as Qwen4 ids: `01-short` (33 ids) and `02-long` (2,266 ids). Their ids decode to
 one user's turn with Qwen4's defaults: a system turn setting the reasoning effort to `high`, no tools, and the generation prefix
 `<think>`. That text through Qwen4's format (`Qwen/Qwen4-35B-A3B@849378c8`) gives the kept ids, every one, so the text and the ids
-are the same workload. `02-long` pastes the first 9,000 characters of `docs/design.md` as of `7ccc2c2`.
+are the same workload. `02-long` pastes the first 9,000 characters of `docs/design.md` as of `7ccc2c2`. The same texts as
+DeepSeek-V4.1's ids (`.deepseek.tok`, 15 and 2,192) are the input of [a cut of its
+checkpoint](../../crates/rheon-arch-deepseek4/benchmarks/a-cut-of-the-checkpoint.md).
 
 ## `mixed`
 

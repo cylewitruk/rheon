@@ -1,0 +1,59 @@
+# rheon-parallel-expert
+
+Expert parallelism: a model's experts split over ranks, each run by the rank that a `Placement` names, the routing rank asking the
+others for theirs over links and combining the replies in the route's order. Use it when a model's experts don't fit on one host,
+or another host's disks and GPU should share the work; the split changes no byte of the output.
+
+## Where it fits
+
+- **`ExpertParallel`** is a plan pass (core's `Pass`) on the routing rank. It rewrites each `Moe` block whose experts span ranks
+  into this rank's part and an exchange with each peer, then a combine; a layer whose experts are all local stays one block. Model
+  crates know nothing of it.
+- **`serve`** (and `serve_with`, `serve_in_place`, `serve_by`) is a serving rank's loop: it answers requests with its own store.
+- **`Placement`** names the routing rank and, by layer, the rank that runs each expert (`new`, or `by_rule`). The builder makes it
+  with what assigns experts (`rheon::builder::placement::AssignExperts`, by default `HelperShare`); to place otherwise, implement
+  that, as [`choices.rs`](../rheon/tests/choices.rs)' and [`ranks.rs`](../rheon/tests/ranks.rs)' `Written` and `Fewest` do.
+- **The handshake** (`agree`, `has`, `described`, `tell`, `hear`) runs before any request: ranks agree on the model,
+  settings and quantization, say which experts they hold, and learn the placement.
+- **`Copied`** and **`Landing`** say how replies come back: copied into the step's rows, or landed where the device reads them.
+
+It depends on `rheon-core`, `rheon-layers` and `rheon-transport` (any link that implements `Requests` and `Serves`). The facade
+re-exports it as `rheon::parallel_expert` and its builder puts ranks together with it.
+[Cluster](../../docs/design/cluster.md#expert-parallelism) owns the subject.
+
+## How it is used
+
+From [`tests/weights.rs`](tests/weights.rs): serving ranks on threads, each over an in-process link, and the pass on the routing
+rank.
+
+```rust,ignore
+let (requester, link) = inproc::link();
+thread::spawn(move || rheon_parallel_expert::serve(&link, &backend, &queue, &catalog, &store));
+// `links`: each serving rank's requester, by its number.
+let placement = Placement::by_rule(0, counts, |key| key.expert % ranks);
+let pass = ExpertParallel::<Backend, X, _, _>::new(Arc::new(Backend::new()), placement, links, own_store);
+let passes = ((), pass);
+passes.run(&mut plan)?;
+```
+
+Through the builder, `routing_over(links, |ranks| ranks.placed_by(…))` on the routing rank and `serving_over(link)` on each other.
+The rest is in [the crate's documentation](src/lib.rs).
+
+## State
+
+Built, on any number of ranks. Tested on the CPU over `rheon-transport`'s in-process links: 2 to 4 ranks give one rank's bytes,
+also with experts stored in different ways on different ranks (`tests/weights.rs`), the handshake (`tests/hello.rs`), and the
+backward of a split layer (`tests/backward.rs`); the builder's tests run 3 and 4 ranks of uneven budgets. Run on two Apple silicon
+hosts over Thunderbolt for GLM-5.3-Flash and Qwen4-35B-A3B. Measured: [one
+exchange](../../docs/benchmarks/two-hosts/an-exchange.md), [the split, with copies and
+without](../../docs/benchmarks/two-hosts/split-over-two-hosts.md). Open: [plan 3](../../docs/plans/03-expert-parallel.md) (memory,
+registered ranges, stalls) and [plan 11](../../docs/plans/11-more-hosts.md) (shares, copies of experts, several links).
+
+## To know
+
+- **Its own wire format.** A request carries the layer, rows, each pick's row, expert and weight in expert order, and the rows'
+  values; a serving rank sees numbers, never tokens or text.
+- **No rank needs every expert.** A rank's catalog has gaps for experts its folder doesn't describe; the routing rank learns the
+  tensors of those it lacks from a rank that describes them.
+- **Every reply is waited for,** up to 60 s after its request; a serving rank answers what it can't compute with a failure.
+- **A failure lets every rank go:** whichever fails, before or after the first request, the others end soon.

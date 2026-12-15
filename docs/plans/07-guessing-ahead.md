@@ -137,7 +137,7 @@ On two hosts, the extra layer's router still goes to the host, as every layer's 
 
 #### Step 1, as built
 
-`Block::Best` follows a head when a plan is made with `PlanCtx::picking`: each row's best token, by `best_token` (the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row with a NaN). The trial reads `k + 1` ids at the cut. Before it, the host's decision took about 0.4 ms a round: reading 1.2 MB of scores and finding the best. With it, that is gone; on two hosts, 126.6 ms a token against 127.1 without it, within the noise of a run ([measured](../benchmarks/glm5/an-exchange.md#decoding)).
+`Block::Best` follows a head when a plan is made with `PlanCtx::picking`: each row's best token, by `best_token` (the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row with a NaN). The trial reads `k + 1` ids at the cut. Before it, the host's decision took about 0.4 ms a round: reading 1.2 MB of scores and finding the best. With it, that is gone; on two hosts, 126.6 ms a token against 127.1 without it, within the noise of a run ([measured](../benchmarks/two-hosts/an-exchange.md#decoding)).
 
 #### Step 2, as built
 

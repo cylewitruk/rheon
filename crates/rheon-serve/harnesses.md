@@ -3,7 +3,7 @@
 Pinned configurations that complete a tool call, its result and a final reply on Qwen4, alone and as the routing rank of two
 hosts, with the server at `http://127.0.0.1:8000/v1` serving the id `qwen4`: `rheon serve --model DIR --id qwen4`, alone or with
 `--role lead` beside `rheon run --model DIR --role helper` on the other host. The same configurations serve GLM-5.3-Flash with the
-changes [below](#glm-53-flash). They were recorded with the server program `rheon serve`
+changes [below](#glm-53-flash). They were recorded with the program that `rheon serve`
 replaced, whose options it keeps. Each runs with an empty home folder, so no user
 skills, instructions or settings reach the prompt, and its own configuration folder:
 

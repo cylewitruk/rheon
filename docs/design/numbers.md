@@ -44,7 +44,8 @@ For supported models and settings. What anyone plugs in has the promises its tes
 | `RecordArithmetic` | One `WeightArithmetic` per matrix of a record | A matrix without a choice is `Stored` |
 
 - A model's config chooses the profile and passes it to its families; the router's rule for a single pick follows it. GLM-5's
-  config defaults to `Replay`; the ready-made GLM-5.3-Flash engine runs `Native`; Qwen3.5 is built `Native`.
+  config, read alone, defaults to `Replay`; through the builder its family's option (`model.profile`) defaults to `Native`, as GLM-5.3-Flash's
+  preset runs; Qwen3.5 is built `Native`.
 - DeepSeek-V4.1's config defaults to `Replay`: its index rounds as the authors' code does, and its read weighs picks in blocks of 64,
   each weight rounded to `bf16` for its product with the value, as the authors' kernel does. `Native` scores the index in `f32` and
   reads `Wide`.
@@ -89,7 +90,7 @@ For supported models and settings. What anyone plugs in has the promises its tes
 GLM-5's text model was read in full against the authors' code (Transformers `glm5_next`, `eager` attention and experts, on
 the CPU), on tiny made-up models, with every stage of rheon's CPU given the authors' inputs. In `f32` every stage agrees to
 about `1e-5` of the row's largest value. In `bf16`, latent attention differs by noise of the same size as the authors' own
-`bf16` differs from their `f32` ([measured](../benchmarks/glm5/against-the-authors-code.md)). So the measure is the distance to a
+`bf16` differs from their `f32` ([measured](../../crates/rheon-arch-glm5/benchmarks/against-the-authors-code.md)). So the measure is the distance to a
 more exact answer (their `f32`, same inputs and keys), and the native profile settles each difference by it:
 
 | Difference | Native |
@@ -115,8 +116,8 @@ on every backend. A regression that repeats there reopens the choice of `Once`.
 
 Their reference is transformers (`qwen3_5_moe`; `qwen4`, `qwen4_moe`, `qwen4_exp`, and `MtpModel` for the layer that guesses). MLX is what
 a real Qwen3.5 checkpoint's runs can be replayed against, and llama.cpp a comparison; neither decides. Both are built `Native`, the
-distances are recorded for [Qwen3.5](../benchmarks/qwen35/against-the-authors-code.md) and
-[Qwen4](../benchmarks/qwen4/against-the-authors-code.md), and rheon differs on purpose here:
+distances are recorded for [Qwen3.5](../../crates/rheon-arch-qwen35/benchmarks/against-the-authors-code.md) and
+[Qwen4](../../crates/rheon-arch-qwen4/benchmarks/against-the-authors-code.md), and rheon differs on purpose here:
 
 | Difference | Native |
 | ---- | ---- |
@@ -149,7 +150,7 @@ arithmetic, and no distance here is settled until those are
 | Exact ties of candidate blocks, entries or experts: any | The earlier | On the cut, every selection that differs is one: 1,312 rows of picks and 2 of experts |
 | Which block of 64 a pick is weighed in: a prompt shorter than the window narrows the window's slots, and a decoded row whose window isn't full lists its empty slots first | A source's slots are always its picks' width, picks first, so that a row's blocks follow from the row alone | Not apart. The same for a prompt at least as long as the window, and every row decoded after it; for shorter ones a weight may round otherwise |
 | The grouped output `wo_a` converted to `bf16` (`convert.py:157`), its input rounded in place (`model.py:784-789`) | A product of FP8 as stored, which rounds its input | The same values: every layer's attention to the bit |
-| Routed experts converted to FP8 (`convert.py`), −0 as +0 | FP4 as stored | Exact wherever [the scales of a block are near enough](../benchmarks/deepseek4/against-the-authors-code.md#parts-alone-on-the-cpu) |
+| Routed experts converted to FP8 (`convert.py`), −0 as +0 | FP4 as stored | Exact wherever [the scales of a block are near enough](../../crates/rheon-arch-deepseek4/benchmarks/against-the-authors-code.md#parts-alone-on-the-cpu) |
 
 `Native` differs in two more, and its whole distance isn't measured:
 
@@ -158,8 +159,8 @@ arithmetic, and no distance here is settled until those are
 | The index rounds each product, head weight, term and sum to `bf16` (`model.py:551-558`) | `f32` through | Each score within 0.017 of its terms' magnitude, the same choices by the score-error rule |
 | The read weighs picks in blocks of 64, each weight rounded to `bf16` before its value (`kernel.py:324-382`) | `Wide` | Over the picks of `Replay`'s index, every layer's attention is, bit for bit, theirs with the kernel's weights kept in `f32`. In a made-up model that one step changes later layers enough to move greedy tokens |
 
-The records: [a made-up model](../benchmarks/deepseek4/against-the-authors-code.md) and [a cut of the real
-checkpoint](../benchmarks/deepseek4/a-cut-of-the-checkpoint.md), with how far Metal is from the CPU on both.
+The records: [a made-up model](../../crates/rheon-arch-deepseek4/benchmarks/against-the-authors-code.md) and [a cut of the real
+checkpoint](../../crates/rheon-arch-deepseek4/benchmarks/a-cut-of-the-checkpoint.md), with how far Metal is from the CPU on both.
 
 ## Testing and conformance
 
@@ -186,7 +187,7 @@ checkpoint](../benchmarks/deepseek4/a-cut-of-the-checkpoint.md), with how far Me
   is, held to 6 · 10^-5), and the best token the same where theirs is clear; `Native`'s picks by the score-error rule. Metal's whole
   model has the CPU's routes, picks and candidates, and logits within `1 / 16` of the CPU's largest. The cut's bounds, most twice what
   another prompt measures and some with a floor or fixed (`rheon/tests/deepseek4_cut.rs`, run by hand), changed their form twice after earlier ones failed
-  on the prompts they check, so they [describe Metal's distance more than they test it](../benchmarks/deepseek4/a-cut-of-the-checkpoint.md#metal-against-rheons-cpu-stage-by-stage).
+  on the prompts they check, so they [describe Metal's distance more than they test it](../../crates/rheon-arch-deepseek4/benchmarks/a-cut-of-the-checkpoint.md#metal-against-rheons-cpu-stage-by-stage).
 - Fixtures are made by `generate*.py` scripts beside each crate's tests, which import the authors' code and copy none. A
   capture is used once two captures of the same run are bitwise equal. Captured tensors of real models stay out of this
   repository.

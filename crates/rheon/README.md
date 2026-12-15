@@ -1,0 +1,110 @@
+# rheon
+
+The engine's facade: rheon's pieces, re-exported, and the builder that puts an engine together for a model from its family's
+crate, a backend, its tensors in a format and settings. A program that runs a model from code depends on this crate, a backend
+feature and the family's crate.
+
+## Where it fits
+
+- **Re-exports.** `rheon-core` at the root; the other crates as modules (`layers`, `decoder`, `experts_store`, `experts_ssd`,
+  `sample`, `chat`, `tokens`, `settings`, `transport`, …). A backend, a format and the link between Apple hosts are features.
+- **The builder** (`rheon::builder`, on Unix). `Engine::for_model::<M>()` takes any `M` that implements the contracts in
+  `rheon::family` (`Family`, `Model`, `LoadDense` or `LoadRouted`); text, if asked for, needs `rheon::builder::text`'s
+  `HasText` (`with_text`) or `HasTokenizer` (`with_tokenizer`). A family's crate implements them and depends on this one:
+  [`rheon-arch-glm5`](../rheon-arch-glm5), [`rheon-arch-qwen4`](../rheon-arch-qwen4), [`rheon-arch-llama`](../rheon-arch-llama).
+  `builder::detect` tells which model of a list a folder is. What makes each part of an engine
+  (`builder::{store, guesser, link, placement}`) is a contract that a crate of one's own may implement.
+- **Ranks** (`rheon::ranks`, on every target): the rank that routes and the ranks that serve experts to it, which the builder
+  puts together. `rheon::migrate` (Unix) is a migration's settings and checks; `rheon::timed` times decoding.
+- **Depends on** every engine crate, and on no family but DeepSeek-V4.1 (feature `deepseek4`). **Depended on by** the family
+  crates and [`rheon-cli`](../rheon-cli).
+
+[Composition](../../docs/design/composition.md#builder) owns the builder, [Crates](../../docs/design/crates.md) the layout and
+[Cluster](../../docs/design/cluster.md) the ranks. The rest is in [the crate's documentation](src/lib.rs).
+
+| Feature | Brings |
+| ---- | ---- |
+| `backend-cpu`, `backend-cuda` | `rheon::cpu`, `rheon::cuda` |
+| `backend-metal` | `rheon::metal` and `builder::metal`, on macOS |
+| `quant-mlx` | `rheon::quant_mlx` (MLX's `Affine`), on each backend that is on |
+| `quant-fp` | `rheon::quant_fp` (FP8 and FP4 in blocks, `BlockFloat`), on each backend that is on |
+| `transport-apple-rdma` | `rheon::transport_jaccl` and `builder::metal::AppleRdma`, the link over Thunderbolt RDMA; brings `backend-metal` |
+| `deepseek4` | `rheon::deepseek4` and `builder::deepseek4` (DeepSeek-V4.1 and its preset, `ready/deepseek4.toml`); brings `quant-fp` |
+| `testing` | `rheon::testing` (Unix): a made-up family that belongs to none, for tests of what builds and runs any model |
+
+## How it is used
+
+From `tests/made_up.rs` and `tests/made_up_routed.rs`, over the made-up family; a family's model takes the place of `MadeUp`:
+
+```rust,ignore
+use rheon::{
+    Dense, Engine, cpu::Backend, family::Tensors, safetensors::Checkpoint, settings::Layers,
+    testing::{MadeUp, picks},
+};
+
+let tensors = Checkpoint::read(&dir)?;
+let mut ready = Engine::for_model::<MadeUp>()
+    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
+    .using_backend(Backend::new())
+    .with_settings(Layers::new().change("engine.chunk=3")?.settings()?)
+    .build()?;
+let got = picks(ready.engine(), &PROMPT, NEW);
+ready.finish(Ok(()))?;
+```
+
+Two ranks over a link in one process: one serves experts, the other routes to it.
+
+```rust,ignore
+let (requester, server) = inproc::link();
+// On a thread of its own:
+Engine::for_model::<MadeUpRouted>()
+    .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Dense>())
+    .using_backend(Backend::new())
+    .with_settings(helper_settings)
+    .serving_over(server)
+    .serve_experts()?;
+// Here:
+let mut ready = Engine::for_model::<MadeUpRouted>()
+    .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
+    .using_backend(Backend::new())
+    .with_settings(lead_settings)
+    .routing_over(requester, |ranks| ranks)
+    .build()?;
+```
+
+`with_text()` adds a model's chat format and `with_tokenizer()` raw text; without either the engine takes ids.
+
+## State
+
+- **Built:** the builder's steps, with choices of store, guesser, link and placement; detection; ranks of any number, of uneven
+  budgets, each holding any part of the experts.
+- **Tested** over the made-up family on the CPU: an engine through the builder gives the bytes of one made by hand, alone and
+  on two to four ranks in one process; a store, a link over TCP, a family and a format written in tests with only what another
+  crate could use are taken as the builder's own; every form a folder is read in, and what is refused. On Metal (Apple
+  silicon): the arena store on two ranks, and DeepSeek-V4.1's made-up model. On CUDA, `tests/backends.rs` only compiles each
+  model's builder: `rheon-backend-cuda`'s kernels have run on no GPU.
+- **Real checkpoints:** of those rheon has run, only Qwen4-35B-A3B's folder has been opened by today's builder; GLM-5.3-Flash's,
+  DeepSeek-V4.1's and two hosts over RDMA wait ([#130](https://github.com/cylewitruk/rheon/issues/130)).
+- **Measured:** the builder's engines against the trial program they replaced
+  ([from the trial](../../docs/benchmarks/two-hosts/from-the-trial.md)); the rest is indexed in
+  [benchmarks](../../docs/benchmarks/README.md).
+- **Open:** DeepSeek-V4.1's wiring moves into its family's crate ([plan 46](../../docs/plans/46-families-depend-up.md#order));
+  a backend's preparation out of the facade ([#136](https://github.com/cylewitruk/rheon/issues/136)); the RDMA link in its own
+  crate ([#129](https://github.com/cylewitruk/rheon/issues/129)); [#104](https://github.com/cylewitruk/rheon/issues/104),
+  [#105](https://github.com/cylewitruk/rheon/issues/105) and [#107](https://github.com/cylewitruk/rheon/issues/107); memory
+  budgets aren't built.
+
+## To know
+
+- **Unix only:** `builder`, `Engine`, `family`, `migrate` and `testing`. Nothing checks a build for another target
+  ([#108](https://github.com/cylewitruk/rheon/issues/108)).
+- **No feature turns a family on,** and a family turns on no format: add the family's crate, and the format the folder is in.
+  DeepSeek-V4.1 is the exception, behind `deepseek4`.
+- **What can't work doesn't compile:** a builder without tensors or a backend, experts or ranks for a dense model, a chat format
+  for a model with only a tokenizer, text on a rank that serves. The doctests hold each as a compile-fail check.
+- **Every matrix is held against the format before a value is read** (`stored_as::<Dense>()`, `Affine`, `BlockFloat`); a folder
+  that contradicts itself or the call is refused, naming the matrix.
+- **Settings are layered** (`rheon::settings::Layers`: a preset, a host's file, changes) and read strictly: what nothing reads is
+  reported. Without settings each part takes its defaults, but a routed model's store has none for its room (`store.gib`).
+  `host.awake`, `host.gpu_times` and `host.escaped_decoded_from` are Metal's; the CPU and CUDA ignore them.
+- **`testing`** brings `rheon-testing`, which isn't published; it is for tests.

@@ -1,0 +1,68 @@
+# rheon-backend-cuda
+
+**A placeholder: none of its kernels has ever run on a GPU.** Its device tests have run only with the CPU backend in the device's
+place, which checks the tests, not the kernels. It compiles, and passes clippy, on any host.
+
+It is rheon's backend for a GPU with memory of its own, there to show which backend contracts hold off shared memory, and then to
+be a second place to measure speed. Use it to build for NVIDIA GPUs; don't rely on its answers until its tests have passed on one.
+
+## Where it fits
+
+It fills the backend slot of `Engine<…>` (the builder's `using_backend`). It implements `rheon-core`'s backend traits and the op
+families of [`rheon-layers`](../rheon-layers/README.md) for its own `Backend`, binds the driver through `cudarc`, and shares what
+a GPU queue does with Metal through [`rheon-queue`](../rheon-queue/README.md). The facade re-exports it as `rheon::cuda`, behind
+`rheon`'s `backend-cuda` feature. [Backends](../../docs/design/backends.md#cuda-backend) owns the subject.
+[The crate's documentation](src/lib.rs) has its API.
+
+## How it is used
+
+In the builder, as `rheon-arch-glm5/tests/backends.rs` builds GLM-5 on it (compiled there, never run), with the facade's
+`backend-cuda` and `quant-mlx` features and room for its store:
+
+```rust,ignore
+use rheon::{Engine, cuda::Backend, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon_arch_glm5::family::{Glm5, REFERENCE};
+
+let tensors = Checkpoint::read(&dir)?;
+let mut ready = Engine::for_model::<Glm5>()
+    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
+    .using_backend(Backend::new()?)
+    .with_settings(Layers::new().toml(REFERENCE).change("store.gib=1")?.settings()?)
+    .build()?;
+```
+
+## State
+
+- **Written:** the families that GLM-5, Llama, Qwen3.5 and DeepSeek-V4.1 ask for, for `Dense` and, by feature, MLX's affine format
+  and blocks of small floats; experts written as steps (`ExpertSteps`); LoRA terms on products, forward only. *Native* is its
+  profile: latent attention and the recurrent layers answer `Unsupported` to *Replay*, and index scores are the CPU's bytes in
+  either. `ExactLinear` is claimed for every format, as a product's order doesn't depend on its rows.
+- **Not written:** Qwen4's pieces (`PoolKeys`, `RectifiedScores`, `ExpandBlocks`, `ShortConv`, `StreamGate`, `GatedStreams`
+  residuals), routes that stay on the device (`PackedRoutes`, `MoeRouted`, `MoeEarly`), a combine that reads another device's
+  outputs from pinned memory (`MoeCombinePlaced`), and backward families. Nor are picked reads weighed in blocks, which
+  DeepSeek-V4.1's config asks for, so its model [can't run](https://github.com/cylewitruk/rheon/issues/122) as configured.
+- **Tested** with the CPU in the device's place only. The made-up GLM-5, Llama, Qwen3.5 and DeepSeek-V4.1 (in *Native*, reading
+  `Wide`) are whole in its tests: Llama's and Qwen3.5's logits against their authors' code, the others' against the CPU's
+  ([status](../../docs/status.md#what-runs)).
+- **Measured:** nothing.
+- **Open:** its device tests on a GPU, then what memory of its own changes, a real model, its profiles and a comparison
+  ([plan 25](../../docs/plans/25-cuda.md)).
+
+## To know
+
+- **Device tests** are `#[ignore = "needs a CUDA device"]`, and one `#[ignore = "needs two CUDA devices"]`. On a host with one GPU
+  ([device evidence](../../docs/plans/25-cuda.md#device-evidence); drop the filter with two):
+
+  ```text
+  cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only -E 'not test(memory_of_another_device_is_refused)'
+  ```
+
+- **Features:** `quant-mlx` (`rheon-quant-mlx`'s `Affine`) and `quant-fp` (`rheon-quant-fp`'s `BlockFloat`). Without them it has
+  `Dense` alone.
+- **Loaded at run time.** The driver is loaded dynamically, so no toolkit is needed to build. `Backend::new` (or `on(ordinal)`)
+  fails without a driver or device, and compiles every kernel at once with NVRTC: no fast math, no flushing to zero, no
+  contraction.
+- **Memory is the device's.** The host reads and writes it only by copies, and uploads are synchronous. `keep_ready` does nothing;
+  `traffic` counts copies and host transfers. Paletted and escaped matrices are decoded before every product.
+- **Experts** that miss on the device come from a cache of records in host memory (`rheon_experts::Hosted`) behind the store's
+  reader; tests put it there, and the builder has no reader that does.

@@ -1,0 +1,66 @@
+# rheon-decoder
+
+A decoder made of choices: what reads the past, what else a layer does, how a part joins the stream, parts that read tokens, the
+ends and a layer that guesses, with the order of parts as data. Use it to make a model from ready-made parts and one's own,
+without writing an architecture.
+
+## Where it fits
+
+A `Model` lists the choices as associated types and gives a `Layout`; `Decoder<M, B, E, T>` runs any such model on backend `B`,
+with routed experts `E` if it has them and LoRA terms `T` on its products. `Decoder` implements `rheon-core`'s `Architecture` and
+`Drive`, so the engine runs it as it runs any model. It depends on `rheon-core`, `rheon-layers`,
+[`rheon-mixers`](../rheon-mixers/README.md) and [`rheon-states`](../rheon-states/README.md); Llama, Qwen3.5, Qwen4 and
+DeepSeek-V4.1 are decoders, GLM-5 is an architecture of its own. The facade re-exports it as `rheon::decoder`.
+[Ready-made parts](../../docs/design/ready-made.md) owns the subject.
+
+| Slot of `Model` | Ready-made choices |
+| ---- | ---- |
+| `Mixer` | A [`rheon-mixers`](../rheon-mixers/README.md) mixer |
+| `Feed` | `Gated` (SwiGLU), `Scaled<F>` (a feed scaled per row by a sigmoid gate) |
+| `Tokens` | `NoTokens`, `NGrams` (n-gram embeddings, from tables in memory or rows the host gathers) |
+| `Shortcut` | A residual kind of `rheon-layers`: `Plain`, `HyperConnections`, `GatedStreams` |
+| `Ends` | `Table`: a matrix with a row for each token at either end, which may be one |
+| `Join` | `NoDraft`, `StreamJoin` (Qwen4's): how a layer that guesses joins the trunk's rows and the next tokens |
+| Experts, beside the model | `NoExperts`, `Routed` |
+
+## How it is used
+
+As Llama is one (`rheon-arch-llama/src/model.rs`):
+
+```rust,ignore
+impl<Q: QuantFormat> Model for LlamaModel<Q> {
+    type Config = Config;
+    type Quant = Q;
+    type Mixer = Attention;
+    type Feed = Gated;
+    type Tokens = NoTokens;
+    type Shortcut = Plain;
+    type Ends = Table;
+    type Join = rheon_decoder::NoDraft;
+
+    fn layout(config: &Config) -> Result<Layout> { … }
+}
+
+pub type Llama<B, Q> = Decoder<LlamaModel<Q>, B>;
+```
+
+A family's loader reads the weights into a `Loaded` and calls `Decoder::new(backend, config, loaded)`.
+
+## State
+
+- **Built:** every slot above; states and values of the step that one part writes and later parts read; routed experts, also split
+  over hosts by a pass; a layer that guesses; the head's statistics and training with LoRA terms.
+- **Tested** on the CPU with made-up models (`tests/`): Qwen3.5's experts and shared expert and Qwen4's n-grams against their
+  authors' public code; prompts in pieces, checks kept in part, branches and sequences together giving the same bytes; experts
+  split over two ranks. Its families' made-up models run whole on the CPU; Qwen3.5, Qwen4 and DeepSeek-V4.1 on Metal too (Llama is
+  built there, not shown by a test); on CUDA, Llama, Qwen3.5 and DeepSeek-V4.1 with the CPU in the device's place only.
+- **Measured:** through the families built on it ([Qwen4](../rheon-arch-qwen4/benchmarks/README.md),
+  [DeepSeek-V4.1](../rheon-arch-deepseek4/benchmarks/README.md)).
+- **Open:** one description of a model that lays it out, loads it and runs it, so a model can be written in code alone
+ .
+
+## To know
+
+- Each family's loader reads its weights by hand today, walking its own layout.
+- A model is refused when it is made if its parts don't fit their states, values or the residual's reads.
+- [The crate's documentation](src/lib.rs) has each slot's contract.

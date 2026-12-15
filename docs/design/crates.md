@@ -34,6 +34,50 @@ Planned, not built: more formats (GGUF, NVFP4), a `Topology`, a TCP transport, d
 pipeline and tensor parallelism, paged and quantized KV caches, batching, durable checkpoints, memory budgets, an
 observer crate, conformance fixtures, Python bindings and a `dyn` adapter.
 
+### Each crate's readme
+
+What it is, how it is used and its state, a readme a crate:
+
+| Crate | What it is |
+| ---- | ---- |
+| [`rheon`](../../crates/rheon/README.md) | The engine's facade: rheon's pieces, re-exported, and the builder that puts an engine together for a model from its family's crate, a backend, its tensors in a format and settings. |
+| [`rheon-arch-deepseek4`](../../crates/rheon-arch-deepseek4/README.md) | DeepSeek-V4.1 for rheon: its text model on the decoder, whose attention reads a window of recent rows beside compressed entries that an index picks, then routed experts and a shared one; n-gram embeddings before some layers, and several streams joining sublayers. |
+| [`rheon-arch-glm5`](../../crates/rheon-arch-glm5/README.md) | GLM-5 for rheon: hyper-connected layers of delta attention or sparse latent attention, then a dense feed-forward layer or routed experts, and an extra layer that guesses the next token. |
+| [`rheon-arch-llama`](../../crates/rheon-arch-llama/README.md) | Llama for rheon, as in its authors' public code: a dense decoder of attention over all earlier rows and a gated feed-forward layer. |
+| [`rheon-arch-qwen35`](../../crates/rheon-arch-qwen35/README.md) | Qwen3.5 with experts for rheon: layers of gated delta attention, and every fourth of attention over all rows, each followed by routed experts and a shared one. |
+| [`rheon-arch-qwen4`](../../crates/rheon-arch-qwen4/README.md) | Qwen4 for rheon: layers of gated delta attention, every fourth of attention over the rows an index picks, between four streams mixed by weights of their own; n-gram embeddings before some layers; routed experts with a shared one, or a dense feed-forward layer; and a layer that guesses the next token. |
+| [`rheon-backend-cpu`](../../crates/rheon-backend-cpu/README.md) | rheon's reference backend: every op family on the host's cores, in `bf16` or `f32`. |
+| [`rheon-backend-cuda`](../../crates/rheon-backend-cuda/README.md) | A placeholder: none of its kernels has ever run on a GPU. |
+| [`rheon-backend-metal`](../../crates/rheon-backend-metal/README.md) | rheon's fast path on Apple silicon: the op families as Metal kernels, MLX's vendored and rheon's own, run from shared memory. |
+| [`rheon-bench`](../../crates/rheon-bench/README.md) | The benchmark harness: a driver that times one part of a model on several engines, checks their results and compares them in paired blocks with an interval, and the protocol an engine answers. |
+| [`rheon-chat`](../../crates/rheon-chat/README.md) | Chat formats and the conversation runner: a conversation to a model's ids, and its reply back to content, reasoning and tool calls, streamed. |
+| [`rheon-cli`](../../crates/rheon-cli/README.md) | `rheon`, the program: give it a model's folder and it runs it from text to text (`run`), serves it over OpenAI's HTTP APIs (`serve`), or migrates its experts to contiguous copies and reads them back (`migrate`, `verify`). |
+| [`rheon-core`](../../crates/rheon-core/README.md) | The contracts every rheon engine is built from: element types, tensors and their sources, errors, the step plan and its values, the backend, expert stores and leases, sequence state, models and capabilities. |
+| [`rheon-decoder`](../../crates/rheon-decoder/README.md) | A decoder made of choices: what reads the past, what else a layer does, how a part joins the stream, parts that read tokens, the ends and a layer that guesses, with the order of parts as data. |
+| [`rheon-experts-ssd`](../../crates/rheon-experts-ssd/README.md) | Reads experts' records straight from a checkpoint's files on disk, past the system's file cache, from one copy or several; writes and verifies contiguous copies of them; and reads rows of tables stored in shards. |
+| [`rheon-experts`](../../crates/rheon-experts/README.md) | Stores of a model's experts and what they are made of: where records come from (a `Reader`), which experts stay (a `Keep` rule), and the stores that put them in slots. |
+| [`rheon-layers`](../../crates/rheon-layers/README.md) | The op families' contracts: the traits a backend implements for each kind of operation, their default compositions, and the weight, state and shape descriptions they take, a module a family. |
+| [`rheon-mixers`](../../crates/rheon-mixers/README.md) | What reads the past: ready-made layers that attend to, or keep a memory of, a sequence's earlier rows, and the contract one's own has to meet. |
+| [`rheon-parallel-expert`](../../crates/rheon-parallel-expert/README.md) | Expert parallelism: a model's experts split over ranks, each run by the rank that a `Placement` names, the routing rank asking the others for theirs over links and combining the replies in the route's order. |
+| [`rheon-predict`](../../crates/rheon-predict/README.md) | Guesses of the experts that later layers will ask for, so a store can start reading them early: `Lookahead` runs later layers' routers on the rows an earlier layer's router saw, on a thread of its own, and asks the store for their experts as guesses. |
+| [`rheon-quant-fp`](../../crates/rheon-quant-fp/README.md) | Weights in small floats with block scales as a rheon format: FP8 (E4M3) matrices with an E8M0 scale per block, FP4 (E2M1) experts with an E8M0 scale per run of a row, the rounding of a product's input in blocks, and tables of rows stored that way. |
+| [`rheon-quant-mlx`](../../crates/rheon-quant-mlx/README.md) | MLX's affine weight quantization as a rheon format: a matrix's packed values with a scale and a bias per group, read from a checkpoint's files, held against its tensors, and computed on the host as the reference that devices are checked against. |
+| [`rheon-queue`](../../crates/rheon-queue/README.md) | What a GPU backend's queues do apart from encoding commands for their device: the worker that runs a batch in parts, batches resolved in commit order, who uses which bytes of a memory, freed memory kept for reuse, and panics kept out of drivers. |
+| [`rheon-sample`](../../crates/rheon-sample/README.md) | Choosing a reply's tokens from a model's scores, greedy or sampled, with penalties, limits and log probabilities, by one fixed arithmetic so that a seed gives the same ids on every host. |
+| [`rheon-sched-single`](../../crates/rheon-sched-single/README.md) | The plain engine: one conversation on one host (its experts may be split over others), over any model, plan passes and queue. |
+| [`rheon-serve`](../../crates/rheon-serve/README.md) | An OpenAI-compatible HTTP server over one engine: Chat Completions, Responses and text completions, whole and streamed, with the model list and health. |
+| [`rheon-settings`](../../crates/rheon-settings/README.md) | Settings in layers, read strictly: files, the environment, `path=value` changes and settings built into a program, merged into one document of which each part reads its own section. |
+| [`rheon-states`](../../crates/rheon-states/README.md) | What layers keep of a sequence: a key-value cache's rows, a recurrence's state, pooled rows, and the states of a layer that guesses. |
+| [`rheon-testing`](../../crates/rheon-testing/README.md) | What rheon's tests share that no family or model owns: made-up values and how close two sets of them are, buffers of any backend, fixture files and temporary folders, recorded bytes, the prompt sets, and the contract a device backend's memory and completions keep. |
+| [`rheon-tokens`](../../crates/rheon-tokens/README.md) | A checkpoint's tokenizer: text to ids and back, and ids decoded as they come, releasing text only once a character is whole. |
+| [`rheon-train`](../../crates/rheon-train/README.md) | Training updates: what an update learns from (`Objective`), how it steps each trained record (`Optimizer`), and the `Trainer` that runs a model's forwards and backwards for them, with runs saved to a folder and gone on from. |
+| [`rheon-transport-jaccl`](../../crates/rheon-transport-jaccl/README.md) | The link between two ranks on two Apple silicon hosts over Thunderbolt RDMA, through `jaccl-rs`'s channels; rheon has no verbs code of its own. |
+| [`rheon-transport`](../../crates/rheon-transport/README.md) | The portable contracts of a link between ranks: one end sends tagged requests and waits for their replies, the other serves them; and ranks that all take part in one operation, as a group. |
+| [`rheon-weights-safetensors`](../../crates/rheon-weights-safetensors/README.md) | Safetensors files and checkpoints for rheon: read into memory, memory-mapped, or only their headers; and written, whole or not at all. |
+| [`bench`](../../bench/README.md) | Parts of models as benchmarks for `rheon-bench`'s driver: the kinds of cases (what makes their inputs and checks their outputs), rheon's engines and MLX's, the settings files that compare them, two programs that replay what a real store or copy did, and the prompt sets that whole-model measurements read. |
+| [`foreign-expert`](../../examples/foreign-expert/README.md) | A crate outside rheon's workspace that brings an expert and a way to pick that rheon doesn't have, and runs them in a model rheon does have, GLM-5, with nothing of rheon changed. |
+| [`qwen4`](../../examples/qwen4/README.md) | `qwen4-quantize`, the one program that quantizes: it writes a Qwen4 checkpoint's routed experts, the layer that guesses' too, in MLX's affine format, as a folder of their own. |
+
 ## Layer and model crates
 
 A new model is a new `arch-*` crate, or a composition of ready-made parts, plus any layer that doesn't exist yet. Core
