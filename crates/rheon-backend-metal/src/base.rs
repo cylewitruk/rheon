@@ -10,8 +10,8 @@ use rheon_core::{
     backend::{Backend as _, Batch as _, Completion as _, DeviceBuffer as _, Queue as _},
 };
 use rheon_layers::base::{
-    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, Operation, Read, Reads,
-    RmsNorm, RmsNormOnce, Usage,
+    Add, BestTokens, CopyRows, ExactLinear, NormParams, Operation, Read, Reads, RmsNorm,
+    RmsNormOnce, Usage,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -2102,105 +2102,6 @@ impl Format for Dense {
 
 /// Every row is a batch of its own.
 impl ExactLinear<Dense> for Backend {}
-
-impl DecideTokens for Backend {
-    fn decide(
-        &self,
-        batch: &mut Batch,
-        picks: &Buffer,
-        tokens: &Buffer,
-        waited: bool,
-        [record, copy]: [&mut Buffer; 2],
-        after: &mut Buffer,
-    ) -> Result<()> {
-        let rows = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
-        TensorDesc::new(DType::U32, [rows]).check_bytes(picks.byte_len())?;
-        for record in [&*record, &*copy] {
-            TensorDesc::new(DType::U32, [rheon_core::Decision::WORDS])
-                .check_bytes(record.byte_len())?;
-        }
-        let room = TensorDesc::count_rows(DType::U32, 1, after.byte_len())?;
-        if room < rows + usize::from(waited) {
-            return Err(Error::Shape(format!(
-                "room for {room} after a check of {rows}"
-            )));
-        }
-        let launched = Launch {
-            kernel: Kernel::new(Family::Elementwise, "decide", &["uint".to_string()]),
-            grid: Grid::Threads([1, 1, 1]),
-            group: [1, 1, 1],
-        };
-        let buffers = [
-            (view(picks), Use::Read),
-            (view(tokens), Use::Read),
-            (view(record), Use::Write),
-            (view(copy), Use::Write),
-            (view(after), Use::Write),
-        ];
-        let arguments = Arguments::in_order(
-            buffers,
-            [constant(rows)?, constant(room)?, i32::from(waited)],
-        );
-        // SAFETY: one thread reads `rows` of each input, and writes the record's words twice and `room` tokens.
-        unsafe { launch(self, batch, &launched, arguments) }
-    }
-
-    fn read_decision(
-        &self,
-        record: &Buffer,
-        rows: usize,
-        waited: bool,
-    ) -> Result<rheon_core::Decision> {
-        record
-            .read_with(|bytes| rheon_core::Decision::read(bytes, rows, waited))
-            .ok_or_else(|| Error::Shape("a decision that can't be read".into()))
-    }
-
-    fn add_row_at(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        width: usize,
-        [a, b]: [&Buffer; 2],
-        (index, at): (&Buffer, usize),
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let bytes = TensorDesc::new(dtype, [width]).checked_byte_len();
-        let bytes = bytes.ok_or_else(|| Error::Shape(format!("a row of {width} values")))?;
-        let word = at.checked_add(1).and_then(|words| words.checked_mul(WORD));
-        let held = a.byte_len();
-        let whole =
-            bytes > 0 && held >= bytes && held.is_multiple_of(bytes) && b.byte_len() == held;
-        if !whole || word.is_none_or(|word| word > index.byte_len()) || out.byte_len() != bytes {
-            return Err(Error::Shape(format!("a row of {width} values by index")));
-        }
-        let launched = Launch {
-            kernel: Kernel::new(
-                Family::Elementwise,
-                "add_row_at",
-                &[Scalar::new(dtype)?.to_string()],
-            ),
-            grid: Grid::Threads([width, 1, 1]),
-            group: [width.min(32), 1, 1],
-        };
-        let buffers = [
-            (view(a), Use::Read),
-            (view(b), Use::Read),
-            (view(index), Use::Read),
-            (view(out), Use::Write),
-        ];
-        let constants = [constant(width)?, constant(held / bytes)?, constant(at)?];
-        // SAFETY: a thread a value of the row, which is within both whatever the index says.
-        unsafe {
-            launch(
-                self,
-                batch,
-                &launched,
-                Arguments::in_order(buffers, constants),
-            )
-        }
-    }
-}
 
 impl BestTokens for Backend {
     fn best_tokens(

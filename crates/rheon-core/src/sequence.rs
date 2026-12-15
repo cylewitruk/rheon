@@ -929,15 +929,6 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
             ));
         }
         outcome?;
-        // What the device decided counts, once everything has succeeded.
-        for (staged, _) in self
-            .staged
-            .iter_mut()
-            .zip(accepted)
-            .filter(|(_, n)| **n > 0)
-        {
-            S::settle(&mut staged.step)?;
-        }
         if self
             .staged
             .iter()

@@ -11,7 +11,7 @@ use rheon_core::{
     ir::Mix,
 };
 use rheon_layers::{
-    base::{DecideTokens as _, Embedding, Linear, NormParams, RmsNorm as _},
+    base::{Embedding, Linear, NormParams, RmsNorm as _},
     ffn::{ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
     residual::{
         ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, NormRounding,
@@ -70,25 +70,6 @@ fn an_embedding_is_a_row_per_token() {
         let want: Vec<f32> = [4, 5, 0, 1, 4, 5].iter().map(|&i| round(t, w[i])).collect();
         assert_eq!(read(t, &out), want);
     }
-}
-
-#[test]
-fn a_row_by_index_too_wide_to_count_is_refused() {
-    let backend = Backend::new();
-    let mut batch = backend.new_queue().unwrap().batch();
-    let one = || empty(&TensorDesc::new(DType::F32, [1]));
-    let (a, b, mut out) = (one(), one(), one());
-    let index = Buffer::from_bytes(0_u32.to_le_bytes().to_vec());
-    let wide = usize::MAX / 4 + 2;
-    let got = backend.add_row_at(
-        &mut batch,
-        DType::F32,
-        wide,
-        [&a, &b],
-        (&index, 0),
-        &mut out,
-    );
-    assert_matches!(got, Err(Error::Shape(_)));
 }
 
 #[test]

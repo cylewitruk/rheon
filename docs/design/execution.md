@@ -68,8 +68,8 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   writes `[input, mix]`, `ResidualStep` reads `[streams, output, mix]` and writes `[streams, input, mix]`,
   `ResidualExit` writes `[streams]`.
 - **The final row is a value.** `ResidualMerge` writes it, `Head` reads it, and a draft layer reads the same row:
-  `DraftInput` joins it with the next tokens' embeddings, so the draft never reruns the backbone. With `decided`, the
-  device also decides what a check keeps. `Best` picks each row's token on the device.
+  `DraftInput` joins it with the next tokens' embeddings, so the draft never reruns the backbone. `Best` picks each row's
+  token on the device.
 - **Shared experts** are a `FeedForward` stage beside the routed experts, joined by `Add` after the combine, so the
   shared output is added once, after the ordered, rounded routed sum; or, where the model says so (`Moe`'s `shared`,
   DeepSeek-V4.1's), a last term of the experts' `f32` sum, before it rounds. Expert parallelism rewrites only `Moe`.
@@ -174,26 +174,10 @@ does.
 - **Published together:** the trunk's kept rows, the guessing layer's pairs and the new waiting row, all or none. A failure in the
   guessing layer, after the head, publishes nothing either.
 
-**Decided on the device.** A plan made with `PlanCtx::deciding` (GLM-5's, for a check of one sequence) has no cut after the head.
-`Best` writes each row's best token (`best_token`: the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row with a NaN),
-and `DraftInput { decided: true }` runs `decide` on those picks and the step's tokens: it keeps the first row and each guess that the
-row before picked, up to the first it didn't, and takes the last kept row's pick as the next token. A NaN in a row it reads fails
-it; one after the stop doesn't. It writes a record (rows kept, the next token, whether it failed, the index of the pair that goes
-on) and the tokens after the pairs' rows, the room filled with valid tokens, also when it fails. It has no rule for an end token or a
-limit: a caller that asks for the device's decision offers no guess that is one, or past it. (The plain scheduler doesn't ask for it,
-and handles ends on the host.)
-
-- **Sizes are fixed at staging.** How many pairs there are comes from the record, never from a buffer's size, as the room is
-  always full. The pair that goes on is read at the index the device wrote, checked against the room.
-- **Tokens the device wrote are checked there** (`Embedding::embed_written`), before the weights are read: one out of range fails
-  the batch. On Metal, whose embedding kernel checks under a function constant, it reads row zero meanwhile.
-- **Settling.** Once every segment has succeeded, before anything publishes, `SequenceState::settle` reads the record and checks
-  it; a decision that failed fails the step. The record sets `Decided { pairs: w + kept, waits: false }`, and the host finishes
-  with its count.
-
-It is tested against the host's decision on the same picks, on the CPU and Metal, to the bytes of the next step. The plain engine
-has its picks made on the device where the model can (`PlanCtx::picking`, on by default) and decides at the cut; it doesn't ask for
-the device's decision.
+**Picked on the device.** A plan made with `PlanCtx::picking`, where the model plans picks (GLM-5's; the shared decoder refuses
+them), gives each scored row's best token (`Best`, `best_token`: the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row
+with a NaN) in place of its scores; the host reads those at the cut and decides what a check keeps. Deciding on the device as well,
+with no cut after the head, waits on two hosts ([#177](https://github.com/cylewitruk/rheon/issues/177)).
 
 **Planned pass landings (plan 41).** Extend `Pass` with optional preparation of cuts on the final rewritten plan
 and a typed landing handler. The defaults contribute no cuts and do no work. After staging, preparation declares

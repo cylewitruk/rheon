@@ -307,44 +307,6 @@ pub trait BestTokens: Backend {
     ) -> Result<()>;
 }
 
-/// What a check keeps, decided on the device.
-pub trait DecideTokens: Backend {
-    /// Encodes [`decide`](rheon_core::decide) on `picks` and `tokens` (`u32` each, as many), writing its
-    /// [record](rheon_core::Decision::record) into both of `records`, for two owners, and [`tokens_after`](rheon_core::tokens_after)
-    /// into `after`, which holds `room` of them. A row waited before the step if `waited`.
-    fn decide(
-        &self,
-        batch: &mut Self::Batch,
-        picks: &Self::Buffer,
-        tokens: &Self::Buffer,
-        waited: bool,
-        records: [&mut Self::Buffer; 2],
-        after: &mut Self::Buffer,
-    ) -> Result<()>;
-
-    /// The decision in `record`, once the work that wrote it has completed, for a check of `rows` rows, after a row that waited
-    /// if `waited`.
-    fn read_decision(
-        &self,
-        record: &Self::Buffer,
-        rows: usize,
-        waited: bool,
-    ) -> Result<rheon_core::Decision>;
-
-    /// Encodes the sum of one row of each of `rows`, `width` values of `dtype`, into `out`, as [`Add`] sums: the row whose index is
-    /// word `at` of `index` when the work runs. One past the rows adds the first. Both hold as many rows, at least one, and `index`
-    /// holds word `at`.
-    fn add_row_at(
-        &self,
-        batch: &mut Self::Batch,
-        dtype: DType,
-        width: usize,
-        rows: [&Self::Buffer; 2],
-        index: (&Self::Buffer, usize),
-        out: &mut Self::Buffer,
-    ) -> Result<()>;
-}
-
 /// Lowers [`Block::Best`] after a head of `width` scores of type `dtype`, for any architecture whose plans pick.
 #[derive(Clone, Copy, Debug)]
 pub struct Picker<'a, B> {

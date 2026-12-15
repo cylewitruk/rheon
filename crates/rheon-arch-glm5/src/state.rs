@@ -15,7 +15,6 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{CacheRows, IndexState, LatentState, PooledIndex},
-    base::DecideTokens,
     ssm::DeltaState,
 };
 use rheon_states::{Grown, GrownStep, RowTensor};
@@ -116,8 +115,6 @@ enum PendingLayer<B: Backend> {
         /// The step's row that waits after it, if one does.
         row: B::Buffer,
         decided: Option<Decided>,
-        /// What the device decided, if it decides: its record, read by the backend's reader once the step's work has succeeded.
-        record: Option<(B::Buffer, ReadDecision<B>)>,
     },
 }
 
@@ -156,7 +153,6 @@ impl<B: Backend> PendingLayer<B> {
                     also,
                 ]
             }
-            // A decision's record joins the step after it is staged, and is read once its work has succeeded.
             Self::Waiting { row, .. } => [Some(row), None, None, None, None, None],
         }
     }
@@ -171,7 +167,6 @@ impl<B: Backend> PendingCaches<B> {
 /// A step's uncommitted work.
 #[derive(Debug)]
 pub struct Pending<B: Backend> {
-    backend: Arc<B>,
     tokens: usize,
     /// Whether a row waited when the step was staged.
     waited: bool,
@@ -249,17 +244,7 @@ pub enum LayerView<'a, B: Backend> {
         /// What it decided.
         decided: Decided,
     },
-    /// The same, decided on the device: every pair of the room is filled, and the record says which goes on.
-    OnDevice {
-        /// Pairs it has room for.
-        room: usize,
-        /// The decision's record, as [`Decision::record`](rheon_core::Decision::record) writes it.
-        record: &'a B::Buffer,
-    },
 }
-
-/// How a backend reads a decision's record back: [`DecideTokens::read_decision`].
-type ReadDecision<B> = fn(&B, &<B as Backend>::Buffer, usize, bool) -> Result<rheon_core::Decision>;
 
 /// The row that waits for its token, and the step's part, for the layer that guesses.
 #[derive(Debug)]
@@ -271,7 +256,6 @@ pub struct WaitingView<'a, B: Backend> {
     /// Where the step's row that waits after it goes, if one does.
     pub next: &'a mut B::Buffer,
     decided: &'a mut Option<Decided>,
-    record: &'a mut Option<(B::Buffer, ReadDecision<B>)>,
 }
 
 impl<B: Backend> WaitingView<'_, B> {
@@ -280,14 +264,8 @@ impl<B: Backend> WaitingView<'_, B> {
         self.rows + usize::from(self.kept.is_some())
     }
 
-    /// Records what the step gives. Fails if it has no room for that, or if it keeps no row, or more than it has, or if the device
-    /// decides.
+    /// Records what the step gives. Fails if it has no room for that, or if it keeps no row, or more than it has.
     pub fn decide(&mut self, decided: Decided) -> Result<()> {
-        if self.record.is_some() {
-            return Err(Error::InvalidConfig(
-                "a step that the device decides, decided on the host".into(),
-            ));
-        }
         let kept = (decided.pairs.checked_add(usize::from(decided.waits)))
             .and_then(|all| all.checked_sub(usize::from(self.kept.is_some())));
         if decided.pairs > self.room() || !kept.is_some_and(|kept| (1..=self.rows).contains(&kept))
@@ -299,19 +277,6 @@ impl<B: Backend> WaitingView<'_, B> {
             )));
         }
         *self.decided = Some(decided);
-        Ok(())
-    }
-
-    /// Records that the device decides what the step gives, in `record`, which the step keeps until it is settled. A check of one
-    /// sequence only.
-    pub fn decide_on_device(&mut self, record: B::Buffer) -> Result<()>
-    where
-        B: DecideTokens,
-    {
-        if self.decided.is_some() || self.record.is_some() {
-            return Err(Error::InvalidConfig("a step decided twice".into()));
-        }
-        *self.record = Some((record, B::read_decision));
         Ok(())
     }
 }
@@ -432,7 +397,6 @@ impl<B: Backend> State<B> {
             self.pending(layer, start, rows, checked && own)
         });
         Ok(Pending {
-            backend: Arc::clone(&self.backend),
             tokens,
             waited: self.waits(),
             layers: layers.collect::<Result<_>>()?,
@@ -480,7 +444,6 @@ impl<B: Backend> State<B> {
             Layer::Waiting(_) => Ok(PendingLayer::Waiting {
                 row: b.alloc_unset(&TensorDesc::new(c.dtype, [1, c.hidden]))?,
                 decided: None,
-                record: None,
             }),
         }
     }
@@ -590,17 +553,14 @@ impl<B: Backend> SequenceState for State<B> {
         let (start, rows) = self.span(layer, tokens);
         let pending = step.layers.get_mut(layer);
         if used.effect == Effect::ReadsStep
-            && let Some(PendingLayer::Waiting {
-                decided, record, ..
-            }) = pending
+            && let Some(PendingLayer::Waiting { decided, .. }) = pending
         {
-            return match (decided, record) {
-                (Some(decided), _) => Ok(LayerView::Decided {
+            return match decided {
+                Some(decided) => Ok(LayerView::Decided {
                     room: rows,
                     decided: *decided,
                 }),
-                (None, Some((record, _))) => Ok(LayerView::OnDevice { room: rows, record }),
-                (None, None) => Err(Error::InvalidConfig(
+                None => Err(Error::InvalidConfig(
                     "what the step gives the layer that guesses is undecided".into(),
                 )),
             };
@@ -637,20 +597,14 @@ impl<B: Backend> SequenceState for State<B> {
                     rows,
                 }))
             }
-            (
-                Some(Layer::Waiting(kept)),
-                Some(PendingLayer::Waiting {
-                    row,
+            (Some(Layer::Waiting(kept)), Some(PendingLayer::Waiting { row, decided })) => {
+                Ok(LayerView::Waiting(WaitingView {
+                    kept: kept.as_deref(),
+                    rows: tokens,
+                    next: row,
                     decided,
-                    record,
-                }),
-            ) => Ok(LayerView::Waiting(WaitingView {
-                kept: kept.as_deref(),
-                rows: tokens,
-                next: row,
-                decided,
-                record,
-            })),
+                }))
+            }
             _ => Err(Error::InvalidConfig(format!(
                 "no layer {layer} in the state"
             ))),
@@ -664,34 +618,6 @@ impl<B: Backend> SequenceState for State<B> {
                 PendingLayer::Latent(step) => step.grown().all(GrownStep::is_recorded),
             });
         recorded && !step.buffers().any(B::Buffer::in_use)
-    }
-
-    /// A step whose device decided what it gives reads that decision: pairs for the row that waited, if one did, and each kept row.
-    fn settle(step: &mut Pending<B>) -> Result<()> {
-        let (waited, tokens) = (step.waited, step.tokens);
-        let Some(PendingLayer::Waiting {
-            decided: decided @ None,
-            record: Some((record, read)),
-            ..
-        }) = step.layers.last_mut()
-        else {
-            return Ok(());
-        };
-        // Nothing else may still write it: only the step's own work, which has completed.
-        if record.in_use() {
-            return Err(Error::Pinned);
-        }
-        let decision = read(&step.backend, record, tokens, waited)?;
-        if decision.failed {
-            return Err(Error::Backend(
-                "the device's decision read a score that isn't a number".into(),
-            ));
-        }
-        *decided = Some(Decided {
-            pairs: usize::from(waited) + decision.kept,
-            waits: false,
-        });
-        Ok(())
     }
 
     fn accepts(step: &Pending<B>, accepted: usize) -> bool {

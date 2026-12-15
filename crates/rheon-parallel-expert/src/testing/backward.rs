@@ -85,7 +85,7 @@ pub fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several<S:
         let mut plan = S::Model::plan(&config, shape, &mut PlanCtx::new(&*backend)).unwrap();
         // Where the layer that guesses begins, if there is one.
         let draft = (plan.stages().iter())
-            .find(|s| matches!(s.block, Block::DraftInput { .. }))
+            .find(|s| matches!(s.block, Block::DraftInput))
             .map_or(u32::MAX, |s| s.origin);
         assert_eq!(draft < u32::MAX, S::DRAFTS, "a layer that guesses");
         let moe = |s: &Stage| matches!(s.block, Block::Moe { .. });

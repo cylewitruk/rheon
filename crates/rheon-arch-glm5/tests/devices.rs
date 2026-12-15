@@ -24,7 +24,7 @@ use rheon_core::{
 use rheon_experts::Resident;
 use rheon_layers::{
     attn::LatentAttention,
-    base::{Add, BestTokens, CopyRows, DecideTokens, Embedding, Linear, RmsNorm},
+    base::{Add, CopyRows, Embedding, Linear, RmsNorm},
     ffn::FeedForward,
     moe::{MoeBlock, MoeCombine, MoeRouter, OnHost, Swiglu},
     residual::{HyperConnections, Plain, Residual},
@@ -40,9 +40,7 @@ mod recorded;
 trait Runs:
     Debug
     + Add
-    + BestTokens
     + CopyRows
-    + DecideTokens
     + DeltaAttention<Affine>
     + Embedding<Affine>
     + FeedForward<Affine>
@@ -61,9 +59,7 @@ trait Runs:
 impl<B> Runs for B where
     B: Debug
         + Add
-        + BestTokens
         + CopyRows
-        + DecideTokens
         + DeltaAttention<Affine>
         + Embedding<Affine>
         + FeedForward<Affine>
@@ -224,57 +220,6 @@ fn guesses_agree_with_the_cpus<B: Runs>(device: &Device<B>) {
             }
         }
     }
-}
-
-/// A check that the device decides keeps what the host would from the same picks: the same decision and guess, and the same next
-/// step, to the byte.
-fn checks_decided_on_the_device_keep_what_the_host_would<B: Runs>(device: &Device<B>) {
-    for (dtype, format) in KINDS {
-        for &profile in device.profiles {
-            checks_decided_on_the_device(device, (dtype, format), profile);
-        }
-    }
-}
-
-/// [`checks_decided_on_the_device_keep_what_the_host_would`] for one kind and profile.
-fn checks_decided_on_the_device<B: Runs>(
-    device: &Device<B>,
-    (dtype, format): (DType, Format),
-    profile: Profile,
-) {
-    let made = Made::new(dtype, format);
-    let config = made::drafting(dtype).with_profile(profile);
-    let model = Engine::on_demand(device.backend(), config, &made, 12).with_drafts(&made);
-    let tokens = tokens(24);
-    let (mut on_device, mut host) = (model.start(), model.start());
-    for sequence in [&mut on_device, &mut host] {
-        model.guess(sequence, &tokens[..9], 9, None).unwrap();
-        model.guess(sequence, &tokens[9..20], 11, None).unwrap();
-        model
-            .guess(sequence, &tokens[20..21], 1, Some(tokens[21]))
-            .unwrap();
-    }
-    let check = [tokens[21], tokens[22]];
-    let (decision, guess) = model.check_on_device(&mut on_device, &check).unwrap();
-    let ran = model
-        .guess(&mut host, &check, decision.kept, Some(decision.next))
-        .unwrap();
-    let best = |bytes: &[u8]| -> Vec<u32> {
-        floats(dtype, bytes)
-            .chunks(VOCAB)
-            .map(|row| rheon_core::best_token(row.iter().copied()))
-            .collect()
-    };
-    let name = format!("{dtype:?}, {format:?}, {profile:?}");
-    assert_eq!(
-        decision,
-        rheon_core::decide(&best(&ran.logits), &check),
-        "{name}"
-    );
-    assert_eq!(guess, best(&ran.guess.unwrap()), "{name}");
-    let after = |sequence: &mut _| model.guess(sequence, &[decision.next], 1, Some(3)).unwrap();
-    let (got, want) = (after(&mut on_device), after(&mut host));
-    assert_eq!((got.logits, got.guess), (want.logits, want.guess), "{name}");
 }
 
 /// Below and above the index's `topk`, and the 16 rows that replays tell apart: the same bytes however a prompt is cut.
@@ -806,7 +751,6 @@ macro_rules! on_each_device {
             [$(#[$attr])*] $device, [super]:
             logits_agree_with_the_cpus,
             guesses_agree_with_the_cpus,
-            checks_decided_on_the_device_keep_what_the_host_would,
             how_a_prompt_is_cut_changes_nothing,
             sequences_in_one_step_equal_their_solo_runs,
             drafts_forks_and_checkpoints_change_nothing,

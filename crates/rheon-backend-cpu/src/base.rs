@@ -8,10 +8,10 @@ use rheon_core::{
     backend::DeviceBuffer as _,
 };
 use rheon_layers::base::{
-    Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
-    Elementwise, Embedding, ExactLinear, GroupedLinear, Linear, NormParams, Outcome, Reads,
-    RmsNorm, RmsNormOnce, RoundBlocks, RowBlockMax, Unary, Usage, check_pack_blocks,
-    check_round_blocks, check_row_block_max,
+    Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, Elementwise,
+    Embedding, ExactLinear, GroupedLinear, Linear, NormParams, Outcome, Reads, RmsNorm,
+    RmsNormOnce, RoundBlocks, RowBlockMax, Unary, Usage, check_pack_blocks, check_round_blocks,
+    check_row_block_max,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -1144,12 +1144,10 @@ impl CopyRows for Backend {
     }
 }
 
-/// Best tokens, a check's decision, and what follows from it.
+/// Best tokens, and tokens chosen.
 pub enum Picks {
     Best(Best),
     Choose(Choose),
-    Decide(Decide),
-    RowAt(AddRowAt),
 }
 
 impl Picks {
@@ -1157,8 +1155,6 @@ impl Picks {
         match self {
             Self::Best(best) => best.run(),
             Self::Choose(choose) => choose.run(),
-            Self::Decide(decide) => decide.run(),
-            Self::RowAt(copy) => copy.run(),
         }
     }
 }
@@ -1217,139 +1213,6 @@ impl Choose {
                 .flat_map(u32::to_le_bytes)
                 .collect::<Vec<_>>(),
         )
-    }
-}
-
-/// A check's decision, from its picks and tokens.
-pub struct Decide {
-    picks: Buffer,
-    tokens: Buffer,
-    waited: bool,
-    records: [Buffer; 2],
-    after: Buffer,
-}
-
-impl Decide {
-    fn run(self) -> Result<()> {
-        let words = |buffer: &Buffer| decode(&buffer.lock(), u32::from_le_bytes);
-        let (picks, tokens) = (words(&self.picks), words(&self.tokens));
-        let decision = rheon_core::decide(&picks, &tokens);
-        let room = self.after.byte_len() / 4;
-        let after = rheon_core::tokens_after(&tokens, &decision, self.waited, room);
-        let record = decision.record(self.waited);
-        let record: Vec<_> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
-        for copy in &self.records {
-            copy.overwrite(&record)?;
-        }
-        self.after.overwrite(
-            &after
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )
-    }
-}
-
-/// The sum of the row of each of `rows` whose index a word says.
-pub struct AddRowAt {
-    t: Element,
-    width: usize,
-    rows: [Buffer; 2],
-    index: Buffer,
-    at: usize,
-    out: Buffer,
-}
-
-impl AddRowAt {
-    fn run(self) -> Result<()> {
-        let word = self.index.lock()[self.at * 4..][..4].try_into();
-        let row = word.map_or(0, |word| u32::from_le_bytes(word) as usize);
-        let rows = self.rows[0].byte_len() / (self.width * self.t.dtype().size_bytes());
-        let row = if row < rows { row } else { 0 };
-        let values = row * self.width..(row + 1) * self.width;
-        let [a, b] = self
-            .rows
-            .map(|rows| self.t.read_part(&rows, values.clone()));
-        let sum: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
-        self.t.write(&self.out, &sum)
-    }
-}
-
-/// Whether a row of `width` bytes can be copied from `from` bytes by word `at` of `index` bytes: at least a whole row, and the word.
-fn rows_by_index(width: usize, from: usize, index: usize, at: usize) -> bool {
-    let word = at.checked_add(1).and_then(|words| words.checked_mul(4));
-    width > 0
-        && from >= width
-        && from.is_multiple_of(width)
-        && word.is_some_and(|word| word <= index)
-}
-
-impl DecideTokens for Backend {
-    fn decide(
-        &self,
-        batch: &mut Batch,
-        picks: &Buffer,
-        tokens: &Buffer,
-        waited: bool,
-        records: [&mut Buffer; 2],
-        after: &mut Buffer,
-    ) -> Result<()> {
-        let rows = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
-        TensorDesc::new(DType::U32, [rows]).check_bytes(picks.byte_len())?;
-        for record in &records {
-            TensorDesc::new(DType::U32, [rheon_core::Decision::WORDS])
-                .check_bytes(record.byte_len())?;
-        }
-        let room = TensorDesc::count_rows(DType::U32, 1, after.byte_len())?;
-        if room < rows + usize::from(waited) {
-            return Err(Error::Shape(format!(
-                "room for {room} after a check of {rows}"
-            )));
-        }
-        batch.run(Command::Base(Op::Picks(Picks::Decide(Decide {
-            picks: picks.alias(),
-            tokens: tokens.alias(),
-            waited,
-            records: records.map(|record| record.alias()),
-            after: after.alias(),
-        }))));
-        Ok(())
-    }
-
-    fn read_decision(
-        &self,
-        record: &Buffer,
-        rows: usize,
-        waited: bool,
-    ) -> Result<rheon_core::Decision> {
-        rheon_core::Decision::read(&record.lock(), rows, waited)
-            .ok_or_else(|| Error::Shape("a decision that can't be read".into()))
-    }
-
-    fn add_row_at(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        width: usize,
-        rows: [&Buffer; 2],
-        (index, at): (&Buffer, usize),
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let bytes = TensorDesc::new(dtype, [width]).checked_byte_len();
-        let bytes = bytes.ok_or_else(|| Error::Shape(format!("a row of {width} values")))?;
-        let [a, b] = rows.map(Buffer::byte_len);
-        if a != b || !rows_by_index(bytes, a, index.byte_len(), at) || out.byte_len() != bytes {
-            return Err(Error::Shape(format!("a row of {width} values by index")));
-        }
-        batch.run(Command::Base(Op::Picks(Picks::RowAt(AddRowAt {
-            t: Element::new(dtype)?,
-            width,
-            rows: rows.map(Buffer::alias),
-            index: index.alias(),
-            at,
-            out: out.alias(),
-        }))));
-        Ok(())
     }
 }
 

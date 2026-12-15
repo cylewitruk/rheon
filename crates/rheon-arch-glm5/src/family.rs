@@ -22,7 +22,7 @@ use rheon::{
     },
     layers::{
         attn::LatentAttention,
-        base::{Add, CopyRows, DecideTokens, Embedding, RmsNorm},
+        base::{Add, CopyRows, Embedding, RmsNorm},
         ffn::FeedForward,
         moe::{Best, MoeBlock, MoeRouter, Sigmoid, Swiglu},
         residual::{HyperConnections, Plain, Residual},
@@ -183,7 +183,6 @@ impl<B, Q> LoadRouted<B, Q> for Glm5
 where
     B: Add
         + CopyRows
-        + DecideTokens
         + DeltaAttention<Q>
         + Embedding<Q>
         + FeedForward<Q>

@@ -30,7 +30,7 @@ use rheon_core::{
 use rheon_experts::{Keep, OnDemand, Recording, Resident, SourceReader};
 use rheon_layers::{
     attn::CacheRows,
-    base::{ExactTerm, NoTerm, Picker, load},
+    base::{ExactTerm, NoTerm, load},
     ffn::{SwigluParams, SwigluWeights},
     moe::{Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu},
 };
@@ -2468,151 +2468,7 @@ where
     Ok((heads.next().unwrap(), heads.next(), watched.collect()))
 }
 
-/// Runs a check of `tokens` whose device decides what it keeps, and finishes it keeping `finish` rows, or what it decided. Returns
-/// the decision and the guess after it.
-fn device_check(
-    model: &Model,
-    sequence: &mut Seq,
-    tokens: &[u32],
-    finish: Option<usize>,
-) -> Result<(rheon_core::Decision, Vec<u32>)> {
-    let backend = Backend::new();
-    let shape = StepShape::Verify {
-        draft: tokens.len() - 1,
-    };
-    let plan = Model::plan(
-        model.config(),
-        shape,
-        &mut PlanCtx::new(&backend).deciding(true),
-    )?;
-    let mut values = Bindings::new(&plan);
-    let stage = |block: Block| plan.stages().iter().filter(move |s| s.block == block);
-    let record = stage(Block::DraftInput { decided: true })
-        .next()
-        .unwrap()
-        .outputs[1];
-    let guess = stage(Block::Best).nth(1).unwrap().outputs[0];
-    values.keep(record);
-    values.keep(guess);
-    values.bind(
-        plan.inputs()[0],
-        Bound::Buffer(load::u32s(&Backend::new(), tokens)?),
-    )?;
-    let queue = backend.new_queue()?;
-    let waited = sequence.state().waits();
-    let mut step = Step::new(&queue);
-    step.stage_checked(sequence, tokens.len())?;
-    let boundaries = Model::boundaries(&plan);
-    let cuts: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
-    let mut routes = boundaries.iter();
-    let picker = Picker {
-        backend: &backend,
-        dtype: model.config().dtype,
-        width: model.config().vocab,
-    };
-    step.encode_segmented(
-        &queue,
-        &plan,
-        &(Arch(model), picker),
-        &mut values,
-        &[&*sequence],
-        &cuts,
-        |done, values| model.land(done, routes.next().unwrap(), values),
-    )?;
-    let submitted = step.submit(&queue)?;
-    for done in submitted.completions() {
-        done.wait_host()?;
-    }
-    let decision =
-        rheon_core::Decision::read(&values.buffer(record)?.to_bytes(), tokens.len(), waited)
-            .unwrap();
-    submitted.finish(&mut [sequence], &[finish.unwrap_or(decision.kept)])?;
-    let ids = values.buffer(guess)?.to_bytes();
-    Ok((
-        decision,
-        ids.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| u32::from_le_bytes(*w))
-            .collect(),
-    ))
-}
-
-/// A check whose device decides keeps what the host would from the same picks: the same decision, guess, and steps after it. A
-/// finish with another count is refused, and one with none keeps nothing.
-#[test]
-fn checks_decided_on_the_device_keep_what_the_host_would() {
-    let model = loaded::guessing_model::<Backend>();
-    let history = |sequence: &mut Seq| {
-        guess_step(&model, sequence, &TOKENS[..5], 5, None);
-        guess_step(&model, sequence, &[7], 1, Some(2));
-    };
-    // What the check's first row picks: the guess that is right.
-    let mut probe = sequence(&model);
-    history(&mut probe);
-    let first = picks(&guess_step(&model, &mut probe, &[2, 0], 1, Some(0)).0)[0];
-    for guess in [first, (first + 1) % u32::try_from(VOCAB).unwrap()] {
-        let (mut host, mut device) = (sequence(&model), sequence(&model));
-        history(&mut host);
-        history(&mut device);
-        let tokens = [2, guess];
-        let (decision, guessed) = device_check(&model, &mut device, &tokens, None).unwrap();
-        let (logits, host_guess) = guess_step(
-            &model,
-            &mut host,
-            &tokens,
-            decision.kept,
-            Some(decision.next),
-        );
-        assert_eq!(
-            decision,
-            rheon_core::decide(&picks(&logits), &tokens),
-            "{guess}"
-        );
-        assert_eq!(decision.kept, if guess == first { 2 } else { 1 });
-        assert_eq!(guessed, picks(&host_guess.unwrap()));
-        let after = |sequence: &mut Seq| guess_step(&model, sequence, &[decision.next], 1, Some(3));
-        assert_eq!(after(&mut device), after(&mut host));
-    }
-    // Checks of what the layer that guesses guessed, right or not, for as long as the pooled index fills its blocks.
-    let (mut host, mut device) = (sequence(&model), sequence(&model));
-    history(&mut host);
-    history(&mut device);
-    let (mut held, mut guess) = (2, first);
-    for round in 0..9 {
-        let tokens = [held, guess];
-        let (decision, guessed) = device_check(&model, &mut device, &tokens, None).unwrap();
-        let (logits, host_guess) = guess_step(
-            &model,
-            &mut host,
-            &tokens,
-            decision.kept,
-            Some(decision.next),
-        );
-        assert_eq!(
-            decision,
-            rheon_core::decide(&picks(&logits), &tokens),
-            "round {round}"
-        );
-        assert_eq!(guessed, picks(&host_guess.unwrap()), "round {round}");
-        (held, guess) = (decision.next, guessed[0]);
-    }
-    let after = |sequence: &mut Seq| guess_step(&model, sequence, &[held], 1, Some(3));
-    assert_eq!(after(&mut device), after(&mut host));
-    // Another count than decided is refused; none keeps nothing.
-    let mut wrong = sequence(&model);
-    history(&mut wrong);
-    let refused = device_check(&model, &mut wrong, &[2, first], Some(1));
-    assert_matches!(refused, Err(Error::InvalidConfig(_)));
-    let (mut none, mut untouched) = (sequence(&model), sequence(&model));
-    history(&mut none);
-    history(&mut untouched);
-    device_check(&model, &mut none, &[2, first], Some(0)).unwrap();
-    let after = |sequence: &mut Seq| guess_step(&model, sequence, &[2], 1, Some(3));
-    assert_eq!(after(&mut none), after(&mut untouched));
-}
-
-/// The same, finished keeping what it kept.
+/// A step of `tokens` for `sequence`, whose first `kept` are kept and after which `next` is read, finished keeping them.
 fn guess_step<T: ExactTerm<Backend>>(
     model: &Termed<T>,
     sequence: &mut Seq,
@@ -2987,7 +2843,7 @@ fn the_extra_layers_input_is_its_formula() {
             norm: 0,
             previous: false,
         },
-        Block::DraftInput { decided: false },
+        Block::DraftInput,
     ];
     let prompt = (&TOKENS[..5], 5, None);
     let (_, _, prompt) = guess_step_as(&model, &mut sequence, prompt, 5, &watch).unwrap();
