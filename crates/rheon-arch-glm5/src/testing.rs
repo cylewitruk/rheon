@@ -163,6 +163,16 @@ pub fn folder() -> Folder {
     folder_of(VOCAB)
 }
 
+/// [`folder`], whose config also names its layer that guesses, so that a model of it may guess.
+pub fn guessing_folder() -> Folder {
+    let folder = folder();
+    let path = folder.0.join("config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    config["text_config"]["num_nextn_predict_layers"] = 1.into();
+    fs::write(&path, config.to_string()).unwrap();
+    folder
+}
+
 /// [`folder`], with `vocab` ids.
 pub fn folder_of(vocab: usize) -> Folder {
     let folder = Folder::new("glm5");

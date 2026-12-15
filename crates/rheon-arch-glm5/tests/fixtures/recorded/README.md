@@ -10,6 +10,7 @@ Beside them, the made-up model's logits on Metal and the CPU, in each kind and p
 `tests/devices.rs` holds its runs to. They were recorded from revision `7467d47` the same way, on the GPU and the CPU, before the
 indexes moved onto the shared pieces. The CPU's bytes hold anywhere.
 
-And the made-up model's logits and guesses with its layer that guesses on (`glm5_guesses_*_{metal,cpu}`), over a prompt in two
-chunks, a check that keeps part of its rows and decoded tokens, recorded the same way from revision `0b6ad64`, before the model
-moved onto the shared decoder.
+From revision `0b6ad64`, before the model moved onto the shared decoder, the same way: with its layer that guesses on, the made-up
+model's logits and guesses over a prompt in two chunks, checks that keep part and all of their rows, and decoded tokens
+(`glm5_guesses_*_{metal,cpu}`); and the ready-made engine's picks, each followed by the guess it checked, over a prompt read in
+steps of 20 tokens, the device picking and the host deciding, in each profile (`glm5_guessing_*_metal`).

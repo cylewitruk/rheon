@@ -25,10 +25,11 @@ use rheon::{
 };
 use rheon_arch_glm5::{
     family::{Glm5, REFERENCE},
-    testing::{TEXT_FILES, folder as glm5_folder, text_folder as glm5_text_folder},
+    testing::{
+        TEXT_FILES, folder as glm5_folder, guessing_folder, text_folder as glm5_text_folder,
+    },
 };
 use rheon_testing::{fixtures, folder::Folder};
-use serde_json::Value;
 
 /// `load`'s settings are every routed model's: GLM-5's routes land all the same, over experts that are there.
 #[test]
@@ -148,11 +149,7 @@ fn a_routing_rank_whose_ends_differ_lets_the_other_go() {
 
 /// GLM-5's folder, whose model has a layer that guesses further ahead, without the tensors that `lacks` names.
 fn part(lacks: impl Fn(&str) -> bool) -> Folder {
-    let folder = glm5_folder();
-    let path = folder.0.join("config.json");
-    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    config["text_config"]["num_nextn_predict_layers"] = 1.into();
-    fs::write(&path, config.to_string()).unwrap();
+    let folder = guessing_folder();
     let path = folder.0.join("model.safetensors");
     let file = Safetensors::read(&path).unwrap();
     let kept = file.names().filter(|name| !lacks(name));

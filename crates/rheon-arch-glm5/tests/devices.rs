@@ -179,15 +179,18 @@ fn logits_agree_with_the_cpus<B: Runs>(device: &Device<B>) {
     }
 }
 
-/// Steps with the layer that guesses, over `tokens` (24): a prompt in two chunks, a check that keeps part of its rows, and decoded
-/// tokens. Each is its tokens, the rows it keeps and the token after them, if known.
-fn guessing_steps(tokens: &[u32]) -> [(&[u32], usize, Option<u32>); 5] {
+/// Steps with the layer that guesses, over `tokens` (24): a prompt in two chunks, a check that keeps part of its rows, a decoded
+/// token, a check that keeps every row, and a decoded token after it. Each is its tokens, the rows it keeps and the token after
+/// them, if known.
+fn guessing_steps(tokens: &[u32]) -> [(&[u32], usize, Option<u32>); 7] {
     [
         (&tokens[..9], 9, None),
         (&tokens[9..20], 11, None),
         (&tokens[20..23], 2, Some(5)),
         (&[5], 1, Some(tokens[23])),
         (&tokens[23..], 1, Some(3)),
+        (&[3, 9], 2, Some(11)),
+        (&[11], 1, Some(4)),
     ]
 }
 
