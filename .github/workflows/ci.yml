@@ -90,6 +90,19 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
+      # Metal's compiled kernels, which each shard otherwise compiles anew. Saved from `main`, for each shard, runner image and state
+      # of the Metal backend, whose sources make the kernels.
+      - id: metal
+        run: |
+          echo "dir=$(getconf DARWIN_USER_CACHE_DIR)" >> "$GITHUB_OUTPUT"
+          echo "key=metal-$ImageOS-$ImageVersion-${{ matrix.shard }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.metal.outputs.dir }}com.apple.metal
+            ${{ steps.metal.outputs.dir }}com.apple.metalfe
+          key: ${{ steps.metal.outputs.key }}-${{ hashFiles('crates/rheon-backend-metal/**') }}
+          restore-keys: ${{ steps.metal.outputs.key }}-
       # Called without cargo, so the pinned toolchain isn't installed. Extracted into the checkout, so paths built into the
       # tests (fixtures, `CARGO_BIN_EXE_*`) are where the build left them.
       - run: >-
@@ -98,6 +111,13 @@ jobs:
           --workspace-remap ${{ github.workspace }}
           --extract-to ${{ github.workspace }}
           --partition slice:${{ matrix.shard }}/${{ strategy.job-total }}
+      - if: ${{ !cancelled() && steps.metal.outcome == 'success' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.metal.outputs.dir }}com.apple.metal
+            ${{ steps.metal.outputs.dir }}com.apple.metalfe
+          key: ${{ steps.metal.outputs.key }}-${{ hashFiles('crates/rheon-backend-metal/**') }}
 
   # Crates outside the workspace: a foreign expert, and the benchmark's programs on the CPU.
   outside:
