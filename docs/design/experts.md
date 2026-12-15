@@ -7,7 +7,9 @@ An expert is one record, so a lease is one buffer (`rheon_core::records`):
 - **Layouts.** A format's layout describes how a matrix is stored, without data (an element type, or bits, group size and the
   scales' type), and lists its tensors. A `RecordLayout` is a list of matrices; a record holds all their tensors in order, with the
   checkpoint's bytes unchanged, each starting at a multiple of 16 bytes, its ranges computed with checked arithmetic. Core doesn't
-  know what the matrices mean: the expert kind does (a SwiGLU reads gate, up and down).
+  know what the matrices mean: the expert kind does (a SwiGLU reads gate, up and down). A tensor of a type that rheon has no
+  `DType` for (FP8 and FP4 values, E8M0 scales) is read as its bytes, and the catalog keeps the type's name, which a source on
+  disk must match.
 - **Catalog.** An `ExpertCatalog` holds, per layer, its experts' settings and each expert's layout and tensor names. It is built from
   tensor descriptors alone, before any store or model exists, and refuses an expert whose matrices don't have the kind's shapes.
   Experts of one layer may be stored differently. One made of a folder that holds some experts only has gaps at the others' numbers.
@@ -88,7 +90,7 @@ rank holds, makes the store for what the rank runs, and tells a report its room 
   straight into its slot when the slot, offset and length are aligned, otherwise through a buffer of the reading thread's; what a
   short read leaves is read as asked, and so is a file that refuses such reads, from then on. It took 24% off what requests wait
   ([measured](../benchmarks/experts/aligned-reads.md)). Linux's `O_DIRECT` reads are built and tested, and wait for [a Linux host
-  to measure them](../plans/32-aligned-reads.md). On unified memory a slot is GPU-visible, so a refill needs no further copy to
+  to measure them](https://github.com/cylewitruk/rheon/issues/127). On unified memory a slot is GPU-visible, so a refill needs no further copy to
   the GPU. Metal's I/O queue was dropped: scattered reads were slower, and errors were missed
   ([measured](../benchmarks/experts/metals-loading-queue.md)).
 - **Mapped files or direct reads.** Direct reads for streamed experts; mapping suits start-up and models that fit in
@@ -161,7 +163,7 @@ what errors said, and no text or tokens; but it comes from somebody's session.
 - **Compare arms within the replay,** alternating on the same recordings. It waits somewhat more than the live run did, and its
   repeats spread up to 10% in the mean wait, so a smaller difference isn't a result
   ([measured](../benchmarks/experts/replay-against-live.md)). Its times are the recorded ones: a faster read doesn't bring the
-  next request sooner ([a clock that reacts](../plans/44-decode-cost.md) isn't built).
+  next request sooner ([a clock that reacts](https://github.com/cylewitruk/rheon/issues/125) isn't built).
 - **Decoding starts** at the engine's mark. A serving rank has none, so it is taken to start after the last request of more than
   two rows, too early if a prompt's last chunk had two or fewer.
 - **`--check true`** compares every load that succeeded, part by part and in a pass that isn't timed, with the checkpoint read another
@@ -217,7 +219,7 @@ escape whose exponent is stored apart (`rheon_core::escaped`). Every output is b
 - **It pays where it changes what a host holds** ([measured](../benchmarks/experts/escaped-experts.md)): Qwen4's experts take at
   most 4.375 MiB each for 6.0, and one host decodes 9 to 14% faster, two hosts at 24 GiB each 11%. Where every plain expert is
   held already it costs: 9% a token and 25% a prompt, as its products are slower. Qwen4's preset stays plain until [the mixed
-  prompts](../plans/39-escaped-experts.md#what-is-open) agree.
+  prompts](https://github.com/cylewitruk/rheon/issues/128) agree.
 
 ## Why: measured
 

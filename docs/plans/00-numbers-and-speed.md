@@ -56,6 +56,7 @@ A regression that repeats in any of these reopens the choice of rounding latent 
 | ---- | ---- |
 | **Picked blocks** | Compared with the authors' directly. Today rows whose blocks nearly tie are left out, and what rheon picks there is tested only in its own CPU tests |
 | **Each operation** | Against a much more exact answer, with a limit set before, in public CI on any GPU. Some products, parts of Llama and one layer's experts are |
+| **Models in a format new to them** | All logits, within limits. Today's tests compare the tokens picked and some [log probabilities](../design/numbers.md#qualification) |
 | **Decisions** | Chosen experts and blocks with and without a margin |
 | **Byte fixtures on another kind of GPU** | Skip only the comparison of bytes, and show it as skipped: recorded bytes are passed over in silence there, and MLX's become a provisional tolerance. The same inputs should still be checked for accuracy, for being the same twice, and split against whole |
 

@@ -95,6 +95,7 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 
 ### A plan's life
 
+- **For work that is decided on and needs a design.** A defect, a small, clear task or an idea that is parked is an issue instead.
 - **Open** while something designed in it isn't built.
 - **Closed** by the change that moves its contracts into `docs/design/` and its measurements into
   [`docs/benchmarks/`](docs/benchmarks/README.md), and says where what was still open went. Links to it move in the same change.

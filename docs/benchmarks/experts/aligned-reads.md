@@ -106,5 +106,5 @@ out the first eight computing rounds, then divides the time by the tokens made.
   two runs, one of each arm, failed with Metal out of memory. The second set ran while another job compiled and tested on that
   host, arms alternating.
 
-Not measured: Linux's direct reads, which are built and tested in CI and off until [a host there](../../plans/32-aligned-reads.md)
+Not measured: Linux's direct reads, which are built and tested in CI and off until [a host there](https://github.com/cylewitruk/rheon/issues/127)
 measures them.

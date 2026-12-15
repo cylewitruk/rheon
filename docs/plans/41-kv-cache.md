@@ -162,9 +162,10 @@ These are qualification cases. The cache sees source schemas and read requests i
 | DeepSeek-V4.1 | Read a recent window and selected source entries in one softmax. Layers can share entries, index keys and picks. Grouped sources also keep unfinished compression state. | Address window rows and source entries in their own units. Preserve both source order and empty slots, including where a reduction block straddles the sources. | Keep the window, index and unfinished group resident. Back completed entries once per shared source. Compare demand reads, reuse of earlier exact picks and candidate prefetch. |
 | Dense or windowed grouped attention, including Qwen3.5's full-attention layers | Read the visible range. Delta layers keep their own recurrent state. | Use the same range across page boundaries. A bounded window can release rows once every reader and saved point is past them. | Fetch known ranges ahead. A dense query must fit its whole range. Cycling layers of one history through a pool can cost a full scan per layer per token. A resident window needs no disk read. |
 
-The [attention choices](../design/ready-made.md), [Qwen4's index](../design/crates.md#layer-families) and [DeepSeek-V4.1 sources](37-deepseek-v41.md)
-describe the family arithmetic and fixtures. Model-defined compression is part of the stored bytes. Changing their
-precision belongs to the separate [plan for changes to answers](13-may-change-answers.md).
+The [attention choices](../design/ready-made.md), [Qwen4's index](../design/crates.md#layer-families) and
+[DeepSeek-V4.1's layers](../benchmarks/deepseek4/the-checkpoint.md#its-settings) describe the family arithmetic and fixtures.
+Model-defined compression is part of the stored bytes. Changing their precision belongs to the separate
+[plan for changes to answers](13-may-change-answers.md).
 
 ### Deciding whether to build file backing
 
@@ -172,7 +173,8 @@ After step 1, run **2a** alongside paging. Start with Qwen4-35B-A3B for its pote
 [its checkpoint's shapes](../benchmarks/qwen4/one-host-and-two.md#the-checkpoint), ten attention layers each keep two 256-wide
 heads of both K and V in `bf16`. That is 20 KiB per token, 20 GiB at 1,048,576 tokens, excluding the 640 MiB of pooled keys scanned there.
 For comparison, [plan 13](13-may-change-answers.md) estimates 1.2 GB for GLM-5.3-Flash at 100,000 tokens.
-[Plan 37](37-deepseek-v41.md) counts 3.125 GiB for DeepSeek-V4.1's decoded entries **including** index keys at
+DeepSeek-V4.1's decoded entries take
+[3.125 GiB](../benchmarks/deepseek4/the-checkpoint.md#what-a-row-reads-and-a-sequence-keeps) **including** index keys at
 1,048,576 tokens. Compare the bytes actually eligible for eviction at matched lengths and concurrency.
 
 A Qwen4 row reads up to 2,048 selected rows plus three tail rows per attention layer. Four rows take 4 KiB
@@ -229,7 +231,7 @@ end to end in step 3.
 
 #### Early fetch experiment
 
-In [DeepSeek-V4.1](37-deepseek-v41.md) at `8b0462a`, layer 20 keeps up to 2,048
+In [DeepSeek-V4.1](../benchmarks/deepseek4/the-checkpoint.md#its-settings) at `8b0462a`, layer 20 keeps up to 2,048
 blocks of eight entries. Layers 24, 28, 32 and 36 pick up to 512 entries each inside that mask. This gives
 4–16 layers of lead time but up to 16,384 candidates. Compare fetching on demand, reusing exact picks and warming
 candidate pages within spare capacity. Count unused bytes, displaced hits and exposed waits. Preserve the actual
@@ -315,7 +317,7 @@ of sealed pages with deferred writeback under pressure, including bytes written 
 **Device baselines.** At rheon `8b0462a`, Metal reads up to four picked sources with `Wide` or supported 64-slot
 `Blocks` forms. CUDA implements multi-source `Wide` and checks picks on the host inside the batch. Its device run is
 pending at that revision. Qualify paged reads against the corresponding resident form on each device.
-[DeepSeek-V4.1, steps 6b and 7b](37-deepseek-v41.md)
+[Which kernel](../design/backends.md#which-kernel) and [CUDA](../design/backends.md#cuda-backend) have both.
 
 - Plan the same model and shape with direct, paged and file-backed tensors. Check the stage graph, including a backed
   index before selection, shared picks and a resident-only layer in a mixed model. Vary hits without rebuilding the plan.

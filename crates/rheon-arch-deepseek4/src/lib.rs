@@ -1,4 +1,12 @@
 //! DeepSeek-V4.1 on the decoder: its settings, the names of its tensors, its token map and n-grams, and its choices.
+//!
+//! What is right is the authors' code, `inference/model.py`, `engram.py` and `kernel.py` of
+//! `deepseek-ai/DeepSeek-V4.1-Flash-1017` at `08c8657f02291e11b6f6b63e0e16014f8e748518`, which the fixtures run. It is the text
+//! model alone: not the checkpoint's vision encoder, nor its layers that guess a block of tokens.
+//!
+//! A layer is an attention of its own ([`Sparse`]), then routed experts whose picks weigh their activations and one shared
+//! expert, added in one `f32` sum; the n-gram parts ([`NGrams`]) come before some layers, between sublayers. Several streams join
+//! them by the previous sublayer's `pre` ([`hyper`]), and the head's logits are `f32`.
 
 #![forbid(unsafe_code)]
 

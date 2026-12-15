@@ -26,7 +26,8 @@ adapter can box any engine.
 
 **Combine order is the architecture's.** `MoeCombine` rounds each weighted output to `T` and adds in `T`, in the order
 the route carries: `Routing`'s `CombineOrder` (expert-id order, the default and GLM-5's, or pick order), set by the
-architecture when it produces the route. Another architecture's exact contract can use the same op family.
+architecture when it produces the route. Another architecture's exact contract can use the same op family: outputs that their experts
+weighed already are added in `f32`, a shared expert's last, and rounded once (`Sum`).
 
 ## Completion points
 
@@ -76,12 +77,20 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
 - **States.** One stage writes a state in a step, and any number read it: what the step writes (`ReadsStep`, only after the
   writer) or only what was kept (`ReadsKept`). A plan writes all of a sequence's states or none, and then advances nothing.
   So a rewrite gives each effect to one stage. The whole plan is checked before anything is encoded, and a lowerer gets
-  a state only as its stage declared it.
+  a state only as its stage declared it. A decoder's part names the states it uses, each once (`Uses`), and its mixer is handed one
+  held state for each, in that order.
+- **Values a part passes** to later parts (`Passing`) live in the step from the writer to the last reader, across its cuts. A model whose
+  part reads one before a part writes it, or where two write it, is refused. They aren't kept with the sequence: after a check kept in
+  part, or a fork, the next step makes them again from the kept states.
+- **Carried mixes.** Where a residual's settings say that a sublayer enters by the mix of the one before, or that the head reads by the
+  last (`MixReads`), the stage names that mix, also past token parts. Two things are refused there: a layer that guesses beside a merge
+  by the last mix, and the backward of a part that uses several states or passes values, or of a stage that reads a carried mix.
 - **Token parts.** `TokenIds` gives the ids by which a part reads its tables, the host gathers those rows, and
   `TokenRows` adds them to the streams; `TokenStreams` is the same with tables on the device. `Router { tokens }`
   routes on tokens as well.
 - **Rows from the host** come through core's `TableRows`: a gather owns its request, and writes one raw row for each id, in order.
-  `rheon-experts-ssd`'s `DiskRows` reads them from disk. The decoder's `NGrams<R>` and a model take any, and neither knows a
+  `rheon-experts-ssd`'s `DiskRows` reads them from disk, and `rheon-quant-fp`'s `ScaledRows` joins a table of values and one of their
+  scales into `bf16` rows. The decoder's `NGrams<R>` and a model take any, and neither knows a
   platform: a loader is handed an opener, called once for each layer of n-grams with its tables' names, and the plan takes rows
   from the host only if one is given. `Infallible`, the default, is no such table.
 - **Lowering.** `lower::check` validates the plan and confirms a lowerer owns every stage; `lower::encode` hands each

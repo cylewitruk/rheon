@@ -40,7 +40,7 @@ rank and uses `in_share` for the rest. Compare on the same eligible sources and 
 
 1. Replay uniform, skewed and shifting routes. Use frequencies and co-occurring picks, per-rank residency,
    [disk service](06-loading-experts.md#choosing-a-disk), compute and communication to
-   [predict](44-decode-cost.md) the last completion at each join. Account for overlap and queueing.
+   [predict](https://github.com/cylewitruk/rheon/issues/125) the last completion at each join. Account for overlap and queueing.
 2. Choose a deterministic placement at load time first. Validate coverage, reachability and memory against
    the supplied topology. Compare with the control on held-out routes and live runs. Record prediction error,
    last rank, misses, traffic, prompt time and decode tails. Vary rank counts and uneven budgets in emulation.

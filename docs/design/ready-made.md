@@ -47,6 +47,7 @@ A layer that reads the past is a `Mixer` (`rheon-mixers`). Two kinds in one mode
 | **Keys** (`Keys`): what is made and kept for each row | `Grouped` (MHA, GQA and MQA are one, with a number of heads). `GatedGrouped`: reads gated by a projection of the row (Qwen3.5, Qwen4). Latent (MLA): built as an op family (`LatentAttention`), not as a `Keys` choice. One's own |
 | **Reading** (`Reading`): which rows a row reads | Any `Sources`: `All`, `Window` (the last `n`), `Chunk` (its block of `n`). `Indexed`. Every `n`-th: not built. One's own |
 | **Combine** (`Combine`): scores to weights | `Softmax`, `Sink` (a learned score of nothing). One's own, from steps before the softmax: a function of each score, an offset or a slope times distance per head (enough for Gemma's soft cap and ALiBi) |
+| **How weights meet values** (`Weighting`) | `Wide`: the softmax and its products in `f32` or wider. `Blocks`: in blocks of picks, each weight rounded before its value, as DeepSeek-V4.1's reference kernel does; only `AttendPicked` reads so, in DeepSeek-V4.1's own mixer, on the CPU and Metal. Normalized weights rounded to `T` before the values, as Llama 3's reference does: not built |
 | **Head norms** (`HeadNorms`) | `NoNorms`, `RmsHeads` (queries and keys). One's own |
 | **Rotation** (`Rotation`) | `Rotary`, `PartialRotary`, `NoRotation`. See positions below |
 | **Cache storage** | Resident by default, growing in place where supported, otherwise a buffer per step. [Plan 41](../plans/41-kv-cache.md) adds shared pages per tensor and evaluates NVMe backing from read traces. The reader supplies the logical order. [Lossy formats](../plans/13-may-change-answers.md) are separate. |
@@ -81,7 +82,7 @@ change it row by row. Delta and gated delta are separate op families in `rheon_l
 | Slot | Choices |
 | ---- | ---- |
 | **Kind** | Rotation (RoPE), none (NoPE). A penalty by distance (ALiBi) as one's own combine. A learned relative bias (T5), a learned row (GPT-2): not built. One's own `Rotation` |
-| **Frequencies** | Plain; Llama 3's (`Scaling::Smoothed`); YaRN's (`Scaling::Yarn`). Linear, LongRoPE's: not built. They are tables, from a formula, that layers may share |
+| **Frequencies** | Plain; Llama 3's (`Scaling::Smoothed`); YaRN's (`Scaling::Yarn`, as DeepSeek-V4.1's reference computes it; another family's is checked against that first). Linear, LongRoPE's: not built. They are tables, from a formula, that layers may share |
 | **When they change** | Never. With the length (dynamic): not built |
 | **What is turned** | The whole head (`Rotary`), its first channels (`PartialRotary`); its last channels, in adjacent pairs, and turned back (`Channels::Last`, `Pairs::Adjacent`, `Unrotate`: DeepSeek-V4.1's, in its own mixer). Several axes (vision): not built |
 

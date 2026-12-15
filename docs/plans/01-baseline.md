@@ -132,7 +132,7 @@ same arithmetic). If not, it stops. (A cold prompt of 100,000 tokens may take mi
 - **Cost:** marks on against marks off is a comparison like any other. If they cost more than 1% of a token, fewer are sampled.
 - **Time per kernel** comes from a diagnostic mode: GPU counters where the GPU has them, or a command buffer per kernel (Metal's timed queue can do that for a benchmark; no engine does). It changes totals, so it is never used for them.
 
-Use these measurements to [predict changes in decode time](44-decode-cost.md) and check them on held-out runs.
+Use these measurements to [predict changes in decode time](https://github.com/cylewitruk/rheon/issues/125) and check them on held-out runs.
 
 ## Quality test
 
