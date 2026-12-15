@@ -1768,7 +1768,6 @@ unsafe fn listed<'a>(
 /// Where a projection's dense matrices of a layer's experts are, for routes on the device: an entry an expert of `stride` 64-bit
 /// words, whose first is zero where the expert isn't there. A plain matrix's entry is its address; an escaped one's, its six parts'
 /// addresses (its exponents' for its escapes where it has none) and its escape count.
-#[cfg(feature = "quant-mlx")]
 #[derive(Debug)]
 pub struct DensePlaces {
     shape: Shape,
@@ -1777,7 +1776,6 @@ pub struct DensePlaces {
     table: View,
 }
 
-#[cfg(feature = "quant-mlx")]
 impl DensePlaces {
     /// Where `matrices` are. `None` if there are none, or one isn't dense, of the others' shape and kind, or for activations of type
     /// `dtype`.
@@ -1841,7 +1839,6 @@ impl DensePlaces {
 /// # Safety
 ///
 /// `x` and `out` must hold the rows of `size` (a row a pick), and `found` the experts the table holds.
-#[cfg(feature = "quant-mlx")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn dense_routed(
     backend: &Backend,
