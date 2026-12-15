@@ -89,7 +89,7 @@ Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 
 
 | | What |
 | ---- | ---- |
-| [Guessing ahead](design/execution.md) | Built and [measured](../crates/rheon-arch-glm5/docs/guessing-ahead.md) on GLM-5.3; next ([#159](https://github.com/cylewitruk/rheon/issues/159)): loading what the guesses name sooner, and enabling the existing device decision in the plain scheduler |
+| [Guessing ahead](design/execution.md) | Built and [measured](../crates/rheon-arch-glm5/docs/guessing-ahead.md) on GLM-5.3; next ([#159](https://github.com/cylewitruk/rheon/issues/159)): loading what the guesses name sooner; deciding on the device what a check keeps was retired, its design parked in [#177](https://github.com/cylewitruk/rheon/issues/177) |
 | [Qwen4](plans/28-qwen4.md) | Built, and runs on its real checkpoint ([records](../crates/rheon-arch-qwen4/README.md#measured)); next: tiled products for prompt speed, a comparison with llama.cpp, and what wasn't measured (energy, landing alone, long contexts) |
 | [Qwen3.5 with experts](https://github.com/cylewitruk/rheon/issues/165) | Runs made-up on the CPU and Metal; next: a family for the builder, the real 35B, and the comparison with MLX on the same files |
 | [CUDA](https://github.com/cylewitruk/rheon/issues/170) | Written and tested on the CPU's terms; its 157 device tests, 126 in its crate and 31 of the families' models (one of them needs two GPUs), wait for a GPU, then what memory of its own changes, and a real model |

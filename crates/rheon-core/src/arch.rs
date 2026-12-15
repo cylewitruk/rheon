@@ -121,12 +121,6 @@ pub trait SequenceState: Send {
         let _ = (step, accepted);
         true
     }
-    /// Reads what `step` decided on the device, once all of its work has succeeded, before it is published with any rows. A
-    /// decision that can't be read, or that failed, fails it.
-    fn settle(step: &mut Self::Pending) -> Result<()> {
-        let _ = step;
-        Ok(())
-    }
     /// Whether `step` may keep `accepted` tokens. A step that decided how many it keeps while it ran keeps only that many, or none.
     fn accepts(step: &Self::Pending, accepted: usize) -> bool {
         let _ = (step, accepted);

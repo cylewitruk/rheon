@@ -11,9 +11,7 @@ use rheon_core::{
     Queue as _, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
-use rheon_layers::base::{
-    Add as _, BestTokens as _, DecideTokens as _, Embedding, Linear, NormParams, RmsNorm as _,
-};
+use rheon_layers::base::{Add as _, BestTokens as _, Embedding, Linear, NormParams, RmsNorm as _};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 use rheon_testing::{
     device::output_over as run,
@@ -622,128 +620,6 @@ fn best_tokens_equal_the_reference() {
             assert_eq!(got, want, "{width} {dtype:?}");
         }
     }
-}
-
-/// A check decided on the GPU is the reference's decision, with the tokens after the pairs and the record; the pair it names is copied
-/// by that index; one past the rows copies the first.
-#[test]
-fn decisions_equal_the_reference() {
-    let backend = Backend::new().unwrap();
-    let words =
-        |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|w| w.to_le_bytes()).collect() };
-    let read = |bytes: Vec<u8>| -> Vec<u32> {
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| u32::from_le_bytes(*w))
-            .collect()
-    };
-    let nan = rheon_core::NOT_A_NUMBER;
-    let cases: [(&[u32], &[u32]); 5] = [
-        (&[7, 9], &[3, 7]),
-        (&[8, 9], &[3, 7]),
-        (&[7, 9, 4], &[3, 7, 9]),
-        (&[nan, 9], &[3, 7]),
-        (&[8, nan], &[3, 7]),
-    ];
-    for (picks, tokens) in cases {
-        for waited in [false, true] {
-            let room = tokens.len() + usize::from(waited);
-            let up = |values: &[u32]| {
-                backend
-                    .upload(&view(DType::U32, values.len(), &words(values)))
-                    .unwrap()
-            };
-            let (picks_on, tokens_on) = (up(picks), up(tokens));
-            let mut record = backend.alloc(&desc(DType::U32, 4, 1)).unwrap();
-            let mut copy = backend.alloc(&desc(DType::U32, 4, 1)).unwrap();
-            let after = run(
-                &backend,
-                &desc(DType::U32, room, 1),
-                0xee,
-                |batch, after| {
-                    let records = [&mut record, &mut copy];
-                    backend.decide(batch, &picks_on, &tokens_on, waited, records, after)
-                },
-            );
-            let decision = rheon_core::decide(picks, tokens);
-            assert_eq!(
-                read(after),
-                rheon_core::tokens_after(tokens, &decision, waited, room),
-                "{picks:?} {tokens:?} {waited}"
-            );
-            for record in [&record, &copy] {
-                assert_eq!(
-                    read(record.to_bytes()),
-                    decision.record(waited),
-                    "{picks:?} {tokens:?} {waited}"
-                );
-            }
-            assert_eq!(
-                backend
-                    .read_decision(&record, tokens.len(), waited)
-                    .unwrap(),
-                decision
-            );
-        }
-    }
-}
-
-/// The chosen row is summed as `add` sums, read where it is.
-#[test]
-fn rows_by_index_are_added_in_place() {
-    let backend = Backend::new().unwrap();
-    let words =
-        |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|w| w.to_le_bytes()).collect() };
-    let up = |values: &[f32]| {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        backend.upload(&view(DType::F32, 3, &bytes)).unwrap()
-    };
-    let (a, b) = (
-        up(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
-        up(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
-    );
-    for (at, want) in [(1, [33.0, 44.0]), (2, [55.0, 66.0]), (3, [11.0, 22.0])] {
-        let index = backend
-            .upload(&view(DType::U32, 2, &words(&[9, at])))
-            .unwrap();
-        let got = run(&backend, &desc(DType::F32, 1, 2), 0xee, |batch, out| {
-            backend.add_row_at(batch, DType::F32, 2, [&a, &b], (&index, 1), out)
-        });
-        assert_eq!(floats(DType::F32, &got), want);
-    }
-    // Nothing to add, rows unlike, or no word to say where, is refused before anything is recorded.
-    let index = backend.upload(&view(DType::U32, 1, &words(&[0]))).unwrap();
-    let mut out = backend.alloc(&desc(DType::F32, 1, 2)).unwrap();
-    let empty = backend.alloc(&desc(DType::F32, 0, 2)).unwrap();
-    let short = backend.alloc(&desc(DType::F32, 2, 2)).unwrap();
-    let mut batch = backend.new_queue().unwrap().batch();
-    for (rows, at) in [
-        ([&empty, &empty], 0),
-        ([&a, &short], 0),
-        ([&a, &b], usize::MAX),
-        ([&a, &b], 1),
-    ] {
-        assert!(
-            backend
-                .add_row_at(&mut batch, DType::F32, 2, rows, (&index, at), &mut out)
-                .is_err()
-        );
-    }
-    // A row too wide for its bytes to be counted.
-    let one = backend.alloc(&desc(DType::F32, 1, 1)).unwrap();
-    let mut out = backend.alloc(&desc(DType::F32, 1, 1)).unwrap();
-    let wide = usize::MAX / 4 + 2;
-    let got = backend.add_row_at(
-        &mut batch,
-        DType::F32,
-        wide,
-        [&one, &one],
-        (&index, 0),
-        &mut out,
-    );
-    assert_matches!(got, Err(Error::Shape(_)));
 }
 
 /// Tokens that the GPU wrote are embedded as checked tokens are; one out of range fails the batch.

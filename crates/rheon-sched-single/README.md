@@ -69,7 +69,7 @@ and by `right_guess_suite!` for one whose guesses come right (GLM-5's alone). `r
 made-up models, on the CPU; the builder's engines run on it too, on Metal and on real checkpoints. It isn't measured apart from the engines it
 runs. Open: memory budgets ([plan 2](../../docs/plans/02-plain-engine.md)), branches ([plan
 4](../../docs/plans/04-turns-and-prefixes.md)), the device's decision of a check in it
-([#159](https://github.com/cylewitruk/rheon/issues/159)), several conversations at once ([#160](https://github.com/cylewitruk/rheon/issues/160)).
+([#177](https://github.com/cylewitruk/rheon/issues/177)), several conversations at once ([#160](https://github.com/cylewitruk/rheon/issues/160)).
 
 ## To know
 

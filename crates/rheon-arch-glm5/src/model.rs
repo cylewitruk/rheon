@@ -8,15 +8,15 @@ use std::{
 };
 
 use rheon_core::{
-    Architecture, Backend, Batch as _, Boundary, Cut, DType, Decision, DenseMatrix,
-    DeviceBuffer as _, Draft as Drafting, Drive, Error, Expert as _, ExpertArithmetic,
-    ExpertCatalog, ExpertLayout, ExpertParams, ExpertStore, Experts, HostMatrix as _, LayerNames,
-    Layout as _, Profile, QuantFormat, Queue, RecordArithmetic, RecordLayout, Records as _, Result,
-    Scoring, Set, TensorDesc, TensorSource, WeightArithmetic,
+    Architecture, Backend, Boundary, Cut, DType, DenseMatrix, DeviceBuffer as _, Draft as Drafting,
+    Drive, Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertLayout, ExpertParams,
+    ExpertStore, Experts, HostMatrix as _, LayerNames, Layout as _, Profile, QuantFormat, Queue,
+    RecordArithmetic, RecordLayout, Records as _, Result, Scoring, Set, TensorDesc, TensorSource,
+    WeightArithmetic,
     capability::ExactOn,
     ir::{
-        Bindings, Block, Bound, Effect, Lane, Mix, Passing, PlanCtx, Scored, Stage, StateUse,
-        StepPlan, StepShape, ValueId, ValueKind,
+        Bindings, Block, Bound, Effect, Lane, Passing, PlanCtx, Scored, Stage, StateUse, StepPlan,
+        StepShape, ValueId, ValueKind,
     },
     lower::LowerCx,
     sequence::StepSequence,
@@ -28,9 +28,8 @@ use rheon_layers::{
         Rounding,
     },
     base::{
-        Add, CopyRows, DecideTokens, Embedding, ExactLinear, ExactTerm, Fill, Gather, Linear,
-        NoTerm, NormParams, RmsNorm, SlotVisit, Term, TermRecords, TermSlot, borrow_slot,
-        check_slot,
+        Add, CopyRows, Embedding, ExactLinear, ExactTerm, Fill, Gather, Linear, NoTerm, NormParams,
+        RmsNorm, SlotVisit, Term, TermRecords, TermSlot, borrow_slot, check_slot,
         load::{self, check_matrix, f32s, values},
         product_with, within,
     },
@@ -1038,22 +1037,12 @@ where
     }
 
     /// Where the layer that guesses begins in `plan`, if it does, and the tokens after its rows. In a prompt chunk they are known
-    /// before the step; in a check or a decode they are bound at a [`Cut::Land`] there, once the host has decided what is kept. A
-    /// check whose device decides has none: see [`decision`](Self::decision).
+    /// before the step; in a check or a decode they are bound at a [`Cut::Land`] there, once the host has decided what is kept.
     pub fn draft_input(plan: &StepPlan<B>) -> Option<(usize, ValueId)> {
         let stages = plan.stages().iter().enumerate();
         stages
-            .filter(|(_, stage)| stage.block == Block::DraftInput { decided: false })
+            .filter(|(_, stage)| stage.block == Block::DraftInput)
             .find_map(|(at, stage)| Some((at, *stage.inputs.get(1)?)))
-    }
-
-    /// The record of what a check of `plan` whose device decides kept, if its device decides: a value of four `u32`, as
-    /// [`Decision::record`] writes it.
-    pub fn decision(plan: &StepPlan<B>) -> Option<ValueId> {
-        let stages = plan.stages().iter();
-        stages
-            .filter(|stage| stage.block == Block::DraftInput { decided: true })
-            .find_map(|stage| stage.outputs.get(1).copied())
     }
 }
 
@@ -1117,7 +1106,6 @@ where
     S: ExpertStore<B>,
     D: RunsRouted<B, P::Experts, P::Route>,
     B: Add
-        + DecideTokens
         + Embedding<Quant<P>>
         + FeedForward<Quant<P>>
         + DeltaAttention<Quant<P>>
@@ -1222,22 +1210,15 @@ where
                 Some(push::<B, 1>(&mut plan, own, Block::LastRows { mix: false }, &[row])[0])
             }
         };
-        let mut picks = None;
         if let Some(read) = read {
             let [logits] = push(&mut plan, own, Block::Head, &[read]);
             // Lowered by a [`Picker`](rheon_layers::base::Picker).
             if cx.picked() {
-                let [best] = push(&mut plan, own, Block::Best, &[logits]);
-                picks = Some(best);
+                push::<B, 1>(&mut plan, own, Block::Best, &[logits]);
             }
         }
         if config.guessing {
-            // A check's device decides what it keeps from its rows' picks, if the plan asks.
-            let decided = (cx.decided() && matches!(shape, StepShape::Verify { .. }))
-                .then_some(())
-                .and(picks);
-            let after = decided.map(|picks| (picks, tokens));
-            Self::draft_stages(&mut plan, config, &choices, (own, cx.picked(), after), row)?;
+            Self::draft_stages(&mut plan, config, &choices, (own, cx.picked()), row)?;
         }
         Ok(plan)
     }
@@ -1265,7 +1246,7 @@ where
                 | Block::Router { .. }
                 | Block::Moe { shared: false, .. }
                 | Block::Head
-                | Block::DraftInput { .. }
+                | Block::DraftInput
                 | Block::LastRows { mix: false }
         )
     }
@@ -1335,7 +1316,7 @@ where
                 self.plain(stage, cx)
             }
             Block::ResidualMerge { norm: 1, .. } => self.plain(stage, cx),
-            Block::DraftInput { decided } => self.draft_join(stage, *decided, cx),
+            Block::DraftInput => self.draft_join(stage, cx),
             Block::LastRows { .. } => self.last_rows(stage, cx),
             Block::Embed => {
                 let mut embedded = b.alloc(&row)?;
@@ -1486,28 +1467,15 @@ where
         plan: &mut StepPlan<B>,
         config: &Config,
         choices: &Choices<'_>,
-        (own, picked, decided): (u16, bool, Option<(ValueId, ValueId)>),
+        (own, picked): (u16, bool),
         rows: ValueId,
     ) -> Result<()> {
         if P::Route::TOKENS {
             return Err(Error::Unsupported("guessing with routes that read tokens"));
         }
         let sublayer = 2 * own;
-        // Its picks and the step's tokens, if it decides, and it gives the decision's record too.
-        let (x, after) = if let Some((picks, tokens)) = decided {
-            let block = Block::DraftInput { decided: true };
-            let [x, _record] = push(plan, own, block, &[rows, picks, tokens]);
-            (x, tokens)
-        } else {
-            let after = plan.input(ValueKind::Tokens);
-            let [x] = push(
-                plan,
-                own,
-                Block::DraftInput { decided: false },
-                &[rows, after],
-            );
-            (x, after)
-        };
+        let after = plan.input(ValueKind::Tokens);
+        let [x] = push(plan, own, Block::DraftInput, &[rows, after]);
         let [input, mix] = push(
             plan,
             own,
@@ -1723,17 +1691,12 @@ impl<B, P, S, D, T> Glm5<B, P, S, D, T>
 where
     T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
-    B: Embedding<Quant<P>> + CopyRows + DecideTokens + RmsNorm + Residual<Plain>,
+    B: Embedding<Quant<P>> + CopyRows + RmsNorm + Residual<Plain>,
 {
     /// The input of the layer that guesses: for each sequence, the row that waited, if one did, and the step's rows, each beside the
     /// embedding of the token after it. Records how many pairs there are, and keeps the row that waits after the step, if one does.
     /// The room's pairs after them get the rows' own embeddings: what they give isn't kept.
-    fn draft_join(
-        &self,
-        stage: &Stage,
-        decided: bool,
-        cx: &mut LowerCx<'_, B, State<B>>,
-    ) -> Result<()> {
+    fn draft_join(&self, stage: &Stage, cx: &mut LowerCx<'_, B, State<B>>) -> Result<()> {
         let (b, c) = (&*self.backend, &*self.config);
         let own = u16::try_from(c.layers.len())
             .map_err(|_| Error::InvalidConfig("too many layers".into()))?;
@@ -1748,25 +1711,8 @@ where
                 _ => Err(mismatch(own + 1)),
             })
             .collect::<Result<Vec<_>>>()?;
-        // Decided on the device: the tokens after the pairs fill the room, and the record goes with the step.
-        let written = if decided {
-            let [view] = &mut views[..] else {
-                return Err(Error::Unsupported(
-                    "checks of several sequences that the device decides",
-                ));
-            };
-            let at = (shape, stage);
-            let (record, after) = self.decide_on_device(cx.batch, cx.values, at, view)?;
-            cx.values.bind(stage.outputs[1], Bound::Buffer(record))?;
-            Some(after)
-        } else {
-            None
-        };
         let rows = cx.values.buffer(stage.inputs[0])?;
-        let after = match &written {
-            Some(after) => after,
-            None => cx.values.buffer(stage.inputs[1])?,
-        };
+        let after = cx.values.buffer(stage.inputs[1])?;
         // A first prompt chunk of one token has none.
         let count = match after.byte_len() {
             0 => 0,
@@ -1785,15 +1731,13 @@ where
                 "{count} tokens after the rows of {pairs:?} pairs"
             )));
         }
-        if !decided {
-            for (view, &pairs) in views.iter_mut().zip(&pairs) {
-                view.decide(Decided { pairs, waits })?;
-            }
+        for (view, &pairs) in views.iter_mut().zip(&pairs) {
+            view.decide(Decided { pairs, waits })?;
         }
         let room: usize = views.iter().map(WaitingView::room).sum();
         let desc = |rows| TensorDesc::new(c.dtype, [rows, c.hidden]);
         // Embedded first: on some backends the embedding checks its tokens on the host, which then waits for what is before it.
-        let tokens_after = self.embed_after(cx.batch, (after, count), decided)?;
+        let tokens_after = self.embed_after(cx.batch, (after, count))?;
         // The rows, and the embeddings beside them, copied where a row waited or the room has pairs that aren't. Every scratch
         // buffer here is written whole.
         let copied;
@@ -1841,63 +1785,19 @@ where
         cx.values.bind(stage.outputs[0], Bound::Buffer(joined))
     }
 
-    /// The embeddings of the `count` tokens `after` the pairs' rows, if there are any: tokens that the device wrote, if `written`.
+    /// The embeddings of the `count` tokens `after` the pairs' rows, if there are any.
     fn embed_after(
         &self,
         batch: &mut B::Batch,
         (after, count): (&B::Buffer, usize),
-        written: bool,
     ) -> Result<Option<B::Buffer>> {
         let (b, c) = (&*self.backend, &*self.config);
         if count == 0 {
             return Ok(None);
         }
         let mut out = b.alloc_unset(&TensorDesc::new(c.dtype, [count, c.hidden]))?;
-        if written {
-            b.embed_written(batch, c.dtype, &self.embed, after, &mut out)?;
-        } else {
-            b.embed(batch, c.dtype, &self.embed, after, &mut out)?;
-        }
+        b.embed(batch, c.dtype, &self.embed, after, &mut out)?;
         Ok(Some(out))
-    }
-
-    /// Encodes what a check keeps, decided from its rows' picks and its tokens, and gives the decision's record and the tokens after
-    /// the pairs, the room full. The same record, written alongside, goes with the step, which reads it once its work has succeeded.
-    fn decide_on_device(
-        &self,
-        batch: &mut B::Batch,
-        values: &Bindings<B>,
-        (shape, stage): (StepShape, &Stage),
-        view: &mut WaitingView<'_, B>,
-    ) -> Result<(B::Buffer, B::Buffer)> {
-        let b = &*self.backend;
-        if shape
-            != (StepShape::Verify {
-                draft: view.rows - 1,
-            })
-        {
-            return Err(Error::Unsupported(
-                "decisions on the device of steps other than checks",
-            ));
-        }
-        let words = |count| TensorDesc::new(DType::U32, [count]);
-        let (mut record, mut kept, mut after) = (
-            b.alloc_unset(&words(Decision::WORDS))?,
-            b.alloc_unset(&words(Decision::WORDS))?,
-            b.alloc_unset(&words(view.room()))?,
-        );
-        let picks = values.buffer(stage.inputs[1])?;
-        let tokens = values.buffer(stage.inputs[2])?;
-        b.decide(
-            batch,
-            picks,
-            tokens,
-            view.kept.is_some(),
-            [&mut record, &mut kept],
-            &mut after,
-        )?;
-        view.decide_on_device(kept)?;
-        Ok((record, after))
     }
 
     /// The last row of each sequence.
@@ -2003,24 +1903,6 @@ where
                 let mut last = Vec::new();
                 let mut at = 0;
                 let held = cx.sequences.held(own + 1)?;
-                // Decided on the device: the pair that goes on is where the record says, once the work runs. Its sum is the plain
-                // residual's exit, read in place.
-                if let [LayerView::OnDevice { record, .. }] = &held[..] {
-                    let Mix::Unit = cx.values.mix(stage.inputs[2])? else {
-                        return Err(Error::Shape("a plain residual has no mix".into()));
-                    };
-                    let (mut sum, mut input) = (b.alloc_unset(&desc(1))?, b.alloc_unset(&desc(1))?);
-                    let weights = &draft.layer.residuals[1];
-                    let mix = cx.batch.atomically(|batch| {
-                        let rows = [x, attended];
-                        b.add_row_at(batch, c.dtype, c.hidden, rows, (*record, 3), &mut sum)?;
-                        Residual::<Plain>::enter(b, batch, &params, weights, &sum, None, &mut input)
-                    })?;
-                    drop(held);
-                    cx.values.bind(stage.outputs[0], Bound::Buffer(sum))?;
-                    cx.values.bind(stage.outputs[1], Bound::Buffer(input))?;
-                    return cx.values.bind(stage.outputs[2], Bound::Mix(mix));
-                }
                 for view in held {
                     let LayerView::Decided { room, decided } = view else {
                         return Err(mismatch(own + 1));
@@ -2185,7 +2067,7 @@ fn states(block: &Block, own: u16) -> Vec<StateUse> {
             state: sublayer / 2,
             effect: Effect::Writes,
         }],
-        Block::DraftInput { .. } => waiting(Effect::Writes),
+        Block::DraftInput => waiting(Effect::Writes),
         Block::ResidualStep { next } if next / 2 == own => waiting(Effect::ReadsStep),
         _ => Vec::new(),
     }
@@ -2274,7 +2156,6 @@ where
     S: ExpertStore<B>,
     D: RunsRouted<B, P::Experts, P::Route>,
     B: Add
-        + DecideTokens
         + Embedding<Quant<P>>
         + FeedForward<Quant<P>>
         + DeltaAttention<Quant<P>>

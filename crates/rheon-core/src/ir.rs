@@ -232,12 +232,8 @@ pub enum Block {
         /// Weights the shared experts' products use. The two can differ.
         shared: RecordArithmetic,
     },
-    /// Joins final rows with the embeddings of the tokens after them, as a draft's input. If `decided`, the device decides what a
-    /// check keeps from its rows' best tokens and its tokens ([`decide`](crate::decide)), and it also gives the decision's record.
-    DraftInput {
-        /// Whether the device decides.
-        decided: bool,
-    },
+    /// Joins final rows with the embeddings of the tokens after them, as a draft's input.
+    DraftInput,
     /// The last row of each sequence: of the streams, and of a mix if `mix`, a second input and output.
     LastRows {
         /// Whether it also picks a mix's rows.
@@ -296,7 +292,7 @@ impl Block {
             Self::Exchange { .. } => "exchange",
             Self::Combine { .. } => "combine",
             Self::MoeShared { .. } => "moe-shared",
-            Self::DraftInput { .. } => "draft-input",
+            Self::DraftInput => "draft-input",
             Self::LastRows { .. } => "last-rows",
             Self::Head => "head",
             Self::Best => "best",
@@ -339,14 +335,11 @@ impl Block {
             Self::FeedForward { .. } | Self::Head => (vec![Activation], vec![Activation]),
             Self::Add => (vec![Activation, Activation], vec![Activation]),
             Self::Best | Self::Choose => (vec![Activation], vec![Tokens]),
-            Self::TokenStreams { .. } | Self::DraftInput { decided: false } => {
+            Self::TokenStreams { .. } | Self::DraftInput => {
                 (vec![Activation, Tokens], vec![Activation])
             }
             Self::TokenIds { .. } => (vec![Tokens], vec![Tokens]),
             Self::TokenRows { .. } => (vec![Activation, Tokens, Activation], vec![Activation]),
-            Self::DraftInput { decided: true } => {
-                (vec![Activation, Tokens, Tokens], vec![Activation, Tokens])
-            }
             Self::Router { tokens: false, .. } => (vec![Activation], vec![Route]),
             Self::Router { tokens: true, .. } => (vec![Activation, Tokens], vec![Route]),
             Self::Moe { shared, .. } => (
@@ -416,11 +409,7 @@ impl Block {
                 (all(inputs), none(inputs), none(n.outputs.len()))
             }
             Self::Add => (all(2), none(2), none(1)),
-            Self::TokenStreams { .. } | Self::DraftInput { decided: false } => {
-                (vec![true, false], all(2), none(1))
-            }
             Self::TokenRows { .. } => (vec![true, false, false], all(3), none(1)),
-            Self::DraftInput { decided: true } => (vec![true, false, false], all(3), none(2)),
             Self::Router { tokens, .. } => {
                 let inputs = 1 + usize::from(tokens);
                 let mut differentiable = none(inputs);
@@ -440,7 +429,9 @@ impl Block {
                 let inputs = differentiable.len();
                 (differentiable, all(inputs), none(1))
             }
-            Self::MoeLocal { .. }
+            Self::TokenStreams { .. }
+            | Self::DraftInput
+            | Self::MoeLocal { .. }
             | Self::Exchange { .. }
             | Self::Stats { .. }
             | Self::HeadStats { .. } => (vec![true, false], all(2), none(1)),
@@ -1044,7 +1035,6 @@ pub struct PlanCtx<'b, B: Backend> {
     backend: &'b B,
     scored: Scored,
     picked: bool,
-    decided: bool,
     training: Option<Training>,
 }
 
@@ -1055,7 +1045,6 @@ impl<'b, B: Backend> PlanCtx<'b, B> {
             backend,
             scored: Scored::Every,
             picked: false,
-            decided: false,
             training: None,
         }
     }
@@ -1072,18 +1061,6 @@ impl<'b, B: Backend> PlanCtx<'b, B> {
         self.training.as_ref()
     }
 
-    /// The same, for plans of checks whose kept rows the device decides, if `decided`. They pick too.
-    #[must_use]
-    pub const fn deciding(mut self, decided: bool) -> Self {
-        self.decided = decided;
-        self
-    }
-
-    /// Whether the device decides what a check keeps.
-    pub const fn decided(&self) -> bool {
-        self.decided
-    }
-
     /// The same, for plans that give each scored row's best token instead of its scores, if `picked`.
     #[must_use]
     pub const fn picking(mut self, picked: bool) -> Self {
@@ -1091,9 +1068,9 @@ impl<'b, B: Backend> PlanCtx<'b, B> {
         self
     }
 
-    /// Whether the plan gives each scored row's best token instead of its scores: if asked, or if the device decides.
+    /// Whether the plan gives each scored row's best token instead of its scores.
     pub const fn picked(&self) -> bool {
-        self.picked || self.decided
+        self.picked
     }
 
     /// The same, for plans whose prompt chunks score the rows `scored` says.

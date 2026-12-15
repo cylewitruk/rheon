@@ -9,9 +9,9 @@ use rheon_core::{
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
 use rheon_layers::base::{
-    Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
-    ExactLinear, GroupedLinear, Linear, LowRankProduct, NormParams, Operation, RmsNorm,
-    RmsNormOnce, Unary, Usage,
+    Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, Elementwise, Embedding, ExactLinear,
+    GroupedLinear, Linear, LowRankProduct, NormParams, Operation, RmsNorm, RmsNormOnce, Unary,
+    Usage,
 };
 use rheon_queue::worker::HostCheck;
 
@@ -97,7 +97,6 @@ const UNARY: Family = family!("unary");
 const SCALE_ROWS: Family = family!("scale_rows");
 const RMS_NORM: Family = family!("rms_norm");
 const BEST: Family = family!("best");
-const ADD_ROW_AT: Family = family!("add_row_at");
 const LOW_RANK_DOWN: Family = family!("low_rank_down");
 const LOW_RANK_UP: Family = Family::new("low_rank_up", "low_rank_up");
 const ADD_TERM: Family = family!("add_term");
@@ -542,92 +541,6 @@ impl BestTokens for Backend {
         let mut args = vec![Arg::In(Arc::clone(&scores.0)), Arg::Out(Arc::clone(&out.0))];
         args.extend([rows, width].map(|n| Arg::U64(u64_of(n))));
         record(batch, launch_over(self, t, BEST, rows, args)?);
-        Ok(())
-    }
-}
-
-impl DecideTokens for Backend {
-    fn decide(
-        &self,
-        batch: &mut Batch,
-        picks: &Buffer,
-        tokens: &Buffer,
-        waited: bool,
-        records: [&mut Buffer; 2],
-        after: &mut Buffer,
-    ) -> Result<()> {
-        let rows = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
-        TensorDesc::new(DType::U32, [rows]).check_bytes(picks.byte_len())?;
-        for record in &records {
-            TensorDesc::new(DType::U32, [rheon_core::Decision::WORDS])
-                .check_bytes(record.byte_len())?;
-        }
-        let room = TensorDesc::count_rows(DType::U32, 1, after.byte_len())?;
-        if room < rows + usize::from(waited) {
-            return Err(Error::Shape(format!(
-                "room for {room} after a check of {rows}"
-            )));
-        }
-        let [first, second] = records;
-        let args = vec![
-            Arg::In(Arc::clone(&picks.0)),
-            Arg::In(Arc::clone(&tokens.0)),
-            Arg::U64(u64_of(rows)),
-            Arg::U32(u32::from(waited)),
-            Arg::Out(Arc::clone(&first.0)),
-            Arg::Out(Arc::clone(&second.0)),
-            Arg::Out(Arc::clone(&after.0)),
-            Arg::U64(u64_of(room)),
-        ];
-        record(
-            batch,
-            Launch::over(&self.device, kernel(self, "decide")?, 1, args)?,
-        );
-        Ok(())
-    }
-
-    fn read_decision(
-        &self,
-        record: &Buffer,
-        rows: usize,
-        waited: bool,
-    ) -> Result<rheon_core::Decision> {
-        rheon_core::Decision::read(&record.to_bytes()?, rows, waited)
-            .ok_or_else(|| Error::Shape("a decision that can't be read".into()))
-    }
-
-    fn add_row_at(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        width: usize,
-        rows: [&Buffer; 2],
-        (index, at): (&Buffer, usize),
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let t = Element::new(dtype)?;
-        let bytes = TensorDesc::new(dtype, [width]).checked_byte_len();
-        let bytes = bytes.ok_or_else(|| Error::Shape(format!("a row of {width} values")))?;
-        let [a, b] = rows.map(Buffer::byte_len);
-        let word = at
-            .checked_add(1)
-            .and_then(|words| words.checked_mul(size_of::<u32>()));
-        let fits = bytes > 0
-            && a >= bytes
-            && a.is_multiple_of(bytes)
-            && word.is_some_and(|word| word <= index.byte_len());
-        if a != b || !fits || out.byte_len() != bytes {
-            return Err(Error::Shape(format!("a row of {width} values by index")));
-        }
-        let mut args = vec![
-            Arg::In(Arc::clone(&rows[0].0)),
-            Arg::In(Arc::clone(&rows[1].0)),
-            Arg::In(Arc::clone(&index.0)),
-            Arg::U64(u64_of(at)),
-            Arg::Out(Arc::clone(&out.0)),
-        ];
-        args.extend([a / bytes, width].map(|n| Arg::U64(u64_of(n))));
-        record(batch, launch_over(self, t, ADD_ROW_AT, width, args)?);
         Ok(())
     }
 }

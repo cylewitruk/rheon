@@ -699,7 +699,7 @@ where
         let guesses = self.guessing.is_some()
             && matches!(
                 block,
-                Block::DraftInput { decided: false } | Block::ResidualMerge { norm: 1, .. }
+                Block::DraftInput | Block::ResidualMerge { norm: 1, .. }
             );
         own || guesses || self.experts.owns(block)
     }
@@ -709,7 +709,7 @@ where
             return self.layer_states(block);
         };
         match block {
-            Block::DraftInput { decided: false } => vec![StateUse {
+            Block::DraftInput => vec![StateUse {
                 state: guessing.waiting,
                 effect: Effect::Writes,
             }],
@@ -781,7 +781,7 @@ where
                 let row = self.input_rows(stage, cx)?;
                 self.experts.lower(b, &row, stage, cx)
             }
-            Block::DraftInput { decided: false } => draft::input(self, stage, cx),
+            Block::DraftInput => draft::input(self, stage, cx),
             Block::LastRows { mix } => {
                 let x = cx.values.buffer(stage.inputs[0])?;
                 let mut sequences = cx.sequences.iter();
@@ -1235,7 +1235,7 @@ where
         if picked {
             return None;
         }
-        let block = Block::DraftInput { decided: false };
+        let block = Block::DraftInput;
         let stage = plan
             .stages()
             .iter()
@@ -1942,7 +1942,7 @@ fn draft_stages<B: Backend>(
         effect,
     };
     let after = plan.input(ValueKind::Tokens);
-    let block = Block::DraftInput { decided: false };
+    let block = Block::DraftInput;
     let [mut streams] = push(plan, block, &[streams, after], &[waiting(Effect::Writes)]);
     let mut pending: Option<(ValueId, ValueId)> = None;
     let mut passed = HashMap::new();

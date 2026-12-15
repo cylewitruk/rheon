@@ -97,94 +97,9 @@ pub fn rank<I: Ord>(a: &(f32, I), b: &(f32, I)) -> std::cmp::Ordering {
     scores.then_with(|| a.1.cmp(&b.1))
 }
 
-/// What a check keeps, as [`decide`] says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Decision {
-    /// Rows kept: the first, and each guess that the row before it picked.
-    pub kept: usize,
-    /// The token after the last kept row: its pick.
-    pub next: u32,
-    /// Whether a row that the decision read had a score that isn't a number. Nothing is kept then.
-    pub failed: bool,
-}
-
-impl Decision {
-    /// Words of its record on the device: rows kept, the next token, whether it failed, and the index of the guessing layer's pair
-    /// that goes on.
-    pub const WORDS: usize = 4;
-
-    /// The record, for a step whose guessing layer has a pair for a row that waited, if `waited`.
-    pub fn record(&self, waited: bool) -> [u32; Self::WORDS] {
-        let pair = usize::from(waited) + self.kept - 1;
-        [
-            self.kept,
-            self.next as usize,
-            usize::from(self.failed),
-            pair,
-        ]
-        .map(|word| u32::try_from(word).unwrap_or(u32::MAX))
-    }
-
-    /// Reads a record back, if it holds a decision for a check of `rows` rows, after a row that waited if `waited`: every word as
-    /// [`record`](Self::record) writes it.
-    pub fn read(record: &[u8], rows: usize, waited: bool) -> Option<Self> {
-        let words: &[[u8; 4]; Self::WORDS] = record.as_chunks::<4>().0.as_array()?;
-        if record.len() != Self::WORDS * 4 {
-            return None;
-        }
-        let words = words.map(u32::from_le_bytes);
-        let kept = usize::try_from(words[0])
-            .ok()
-            .filter(|kept| (1..=rows).contains(kept))?;
-        let failed = match words[2] {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let decision = Self {
-            kept,
-            next: words[1],
-            failed,
-        };
-        // A decision that read only numbers has a next token.
-        let whole = failed || decision.next != NOT_A_NUMBER;
-        (whole && decision.record(waited) == words).then_some(decision)
-    }
-}
-
-/// What a check of `tokens` keeps, from each row's best token `picks`: the first row, then each guess that the row before it
-/// picked, up to the first that it didn't; the token after them is the last kept row's pick. A row that it reads whose pick is
-/// [`NOT_A_NUMBER`] fails it.
-pub fn decide(picks: &[u32], tokens: &[u32]) -> Decision {
-    let mut kept = 1;
-    while kept < tokens.len()
-        && picks.get(kept - 1) == Some(&tokens[kept])
-        && tokens[kept] != NOT_A_NUMBER
-    {
-        kept += 1;
-    }
-    let next = picks.get(kept - 1).copied().unwrap_or(NOT_A_NUMBER);
-    let failed = picks
-        .get(..kept)
-        .is_none_or(|read| read.contains(&NOT_A_NUMBER));
-    Decision { kept, next, failed }
-}
-
-/// The tokens after the guessing layer's pairs once a check of `tokens` has decided: those after the row that waited, if one did,
-/// and after each kept row, the room full, padded with the next token. All zeros if the decision failed.
-pub fn tokens_after(tokens: &[u32], decision: &Decision, waited: bool, room: usize) -> Vec<u32> {
-    if decision.failed {
-        return vec![0; room];
-    }
-    let mut after: Vec<u32> = tokens[usize::from(!waited)..decision.kept].to_vec();
-    after.push(decision.next);
-    after.resize(room, decision.next);
-    after
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Decision, NOT_A_NUMBER, best_token, decide, tokens_after};
+    use super::{NOT_A_NUMBER, best_token};
 
     /// The highest wins, the lowest index of a tie, also at minus infinity; a NaN anywhere, or nothing, says so.
     #[test]
@@ -194,54 +109,5 @@ mod tests {
         assert_eq!(best_token([0.0, f32::INFINITY, f32::INFINITY]), 1);
         assert_eq!(best_token([5.0, f32::NAN, 1.0]), NOT_A_NUMBER);
         assert_eq!(best_token([]), NOT_A_NUMBER);
-    }
-
-    /// A right guess keeps both rows, a wrong one the first; a NaN read fails it, one after where it stops doesn't.
-    #[test]
-    fn a_check_keeps_the_guesses_that_were_picked() {
-        let right = decide(&[7, 9], &[3, 7]);
-        assert_eq!(
-            right,
-            Decision {
-                kept: 2,
-                next: 9,
-                failed: false
-            }
-        );
-        assert_eq!(tokens_after(&[3, 7], &right, true, 3), [3, 7, 9]);
-        assert_eq!(tokens_after(&[3, 7], &right, false, 2), [7, 9]);
-        let wrong = decide(&[8, 9], &[3, 7]);
-        assert_eq!(
-            wrong,
-            Decision {
-                kept: 1,
-                next: 8,
-                failed: false
-            }
-        );
-        assert_eq!(tokens_after(&[3, 7], &wrong, false, 2), [8, 8]);
-        assert!(decide(&[NOT_A_NUMBER, 9], &[3, 7]).failed);
-        assert!(!decide(&[8, NOT_A_NUMBER], &[3, 7]).failed);
-        assert!(decide(&[7, NOT_A_NUMBER], &[3, 7]).failed);
-        let record = right.record(true);
-        assert_eq!(record, [2, 9, 0, 2]);
-        let bytes: Vec<u8> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(Decision::read(&bytes, 2, true), Some(right));
-        assert_eq!(Decision::read(&bytes, 1, true), None);
-        // The pair's index has to agree too.
-        assert_eq!(Decision::read(&bytes, 2, false), None);
-        assert_eq!(Decision::read(&bytes[..12], 2, true), None);
-        assert_eq!(
-            Decision::read(&[bytes.clone(), vec![0; 4]].concat(), 2, true),
-            None
-        );
-        let unread = Decision {
-            kept: 1,
-            next: NOT_A_NUMBER,
-            failed: false,
-        }
-        .record(false);
-        let unread: Vec<u8> = unread.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(Decision::read(&unread, 2, false), None);
     }
 }
