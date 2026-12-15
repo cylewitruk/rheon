@@ -15,6 +15,8 @@ mod config;
 mod model;
 mod ngrams;
 mod numpy;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod tokens;
 
 pub use attention::{

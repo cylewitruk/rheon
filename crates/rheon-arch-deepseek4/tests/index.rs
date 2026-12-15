@@ -6,10 +6,12 @@ mod common;
 
 use std::{assert_matches, iter};
 
+use rheon_testing::values;
+
 use common::{
     HIDDEN, KEY, RATIOS, T, authors_cuts, bf16_buffer,
     compare::{block_scores, kept_blocks, picked_alike, picked_alike_by},
-    fixture, format, frequencies, inputs, ints,
+    fixtures, format, frequencies, inputs, ints,
 };
 use rheon_arch_deepseek4::{
     CandidateParams, IndexParams, IndexWeights, Picked, candidates, fp4_keys, picks,
@@ -51,7 +53,7 @@ struct Weights {
 }
 
 fn weights(layer: usize) -> Weights {
-    let (b, f) = (Backend::new(), fixture("model.safetensors"));
+    let (b, f) = (Backend::new(), fixtures().file("model"));
     let loader = Loader {
         backend: &b,
         format: &format(),
@@ -338,7 +340,7 @@ fn magnitudes(
     let mut alone = queue.batch();
     std::mem::swap(batch, &mut alone);
     queue.commit(alone).wait_host()?;
-    let absolute: Vec<f32> = common::bf16s(&weights.to_bytes())
+    let absolute: Vec<f32> = values::floats(T, &weights.to_bytes())
         .into_iter()
         .map(f32::abs)
         .collect();
@@ -375,8 +377,11 @@ fn magnitudes(
 
 /// The index keys of a source, as it wrote them over the authors' run.
 fn keys(source: usize) -> Vec<f32> {
-    let r = fixture("model_run.safetensors");
-    common::bf16s(r.require(&format!("layers.{source}.keys")).unwrap().bytes())
+    let r = fixtures().file("model_run");
+    values::floats(
+        T,
+        r.require(&format!("layers.{source}.keys")).unwrap().bytes(),
+    )
 }
 
 /// Whose candidates the indices after the candidate source pick inside.
@@ -390,7 +395,7 @@ enum Candidates {
 
 /// The authors' candidates of each row, each of the entries it sees.
 fn authors_candidates() -> Vec<Vec<u8>> {
-    let r = fixture("model_run.safetensors");
+    let r = fixtures().file("model_run");
     let view = r.require("layers.6.candidates").unwrap();
     let width = view.desc().shape[1];
     let ratio = RATIOS[CANDIDATE_SOURCE];
@@ -448,7 +453,7 @@ fn rows<T: Clone>(steps: &[Step], of: impl Fn(&Step) -> &[Vec<T>]) -> Vec<Vec<T>
 
 /// The values of `f32` tensor `name`, `[rows, width]`, and its width.
 fn floats(name: &str) -> (Vec<f32>, usize) {
-    let r = fixture("model_run.safetensors");
+    let r = fixtures().file("model_run");
     let view = r.require(name).unwrap();
     let width = view.desc().shape[1];
     (view.to_f32s().unwrap(), width)
@@ -550,7 +555,7 @@ fn the_native_allowance_holds_on_its_draws_and_isnt_nothing() {
 fn natively_scored_candidates_and_picks_are_the_authors_by_the_score_error_rule() {
     let share = NATIVE_SHARE;
     let cuts = authors_cuts();
-    let r = fixture("model_run.safetensors");
+    let r = fixtures().file("model_run");
     let want_candidates = authors_candidates();
     for (layer, source) in INDICES {
         // On the authors' candidates, so that each index's picks are compared on their own.
@@ -633,7 +638,7 @@ fn the_score_error_rule_allows_only_swaps_at_the_cutoff() {
 #[test]
 fn each_index_scores_as_the_authors_do_and_picks_alike_by_the_score_error_rule() {
     let cuts = authors_cuts();
-    let r = fixture("model_run.safetensors");
+    let r = fixtures().file("model_run");
     let mut tied = 0;
     for (layer, source) in INDICES {
         // The indices after the candidate source pick inside the authors' candidates, so that their picks are their own to compare.

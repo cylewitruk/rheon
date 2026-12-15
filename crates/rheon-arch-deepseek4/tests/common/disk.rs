@@ -1,25 +1,18 @@
 //! The made-up DeepSeek-V4.1 with its experts and n-gram tables read from disk, as the checkpoint stores them: the bytes of the model
 //! with every expert resident and its tables in memory.
 
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    process, slice,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{fs, path::Path, slice, sync::Arc};
 
 use rheon_arch_deepseek4::{Config, Experts};
 use rheon_core::{Profile, Sequence};
 use rheon_experts::OnDemand;
 use rheon_experts_ssd::{DiskRows, Disks, Reading, Safetensors};
 use rheon_quant_fp::{BlockFloat, ScaledRows};
+use rheon_testing::{folder::Folder, values};
 
 use super::{
-    fixture, fixtures,
-    whole::{Model, Runs, bits, loaded_with, logits_seen, logits_seen_of, profiled},
+    fixtures,
+    whole::{Model, Runs, loaded_with, logits_seen, logits_seen_of, profiled},
 };
 
 /// The made-up model, its experts loaded from disk as routes pick them, its tables' rows read from disk.
@@ -30,34 +23,16 @@ pub type FromDisk<B> =
 const SLOTS: u32 = 8;
 
 /// A folder holding the made-up model's checkpoint alone, removed when dropped.
-pub struct Folder(PathBuf);
-
-impl Folder {
-    pub fn new() -> Self {
-        static MADE: AtomicUsize = AtomicUsize::new(0);
-        let at = MADE.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("rheon-deepseek4-{}-{at}", process::id()));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap();
-        let file = "model.safetensors";
-        fs::copy(fixtures().join(file), dir.join(file)).unwrap();
-        Self(dir)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
-    }
+fn checkpoint() -> Folder {
+    let folder = Folder::new("deepseek4");
+    let file = "model.safetensors";
+    fs::copy(fixtures().path(file), folder.path().join(file)).unwrap();
+    folder
 }
 
 /// The made-up model of `config` on `b`, its experts and tables read from the checkpoint in `dir`.
 pub fn from_disk<B: Runs>(b: &B, config: &Config, dir: &Path) -> FromDisk<B> {
-    let source = fixture("model.safetensors");
+    let source = fixtures().file("model");
     let store = |b: &B, catalog: &Arc<_>| {
         let disks = Disks::new(Arc::clone(catalog)).with(Safetensors::open(dir)?)?;
         OnDemand::new(Arc::new(b.clone()), SLOTS, disks)
@@ -83,11 +58,11 @@ pub fn from_disk<B: Runs>(b: &B, config: &Config, dir: &Path) -> FromDisk<B> {
 pub fn from_disk_is_resident<B: Runs>(b: &B, profile: Profile) {
     let c = profiled(profile);
     let (want, want_seen) = logits_seen(b, &c);
-    let folder = Folder::new();
+    let folder = checkpoint();
     let model = from_disk(b, &c, folder.path());
     let sequence = Sequence::new(model.state().unwrap());
     let (got, got_seen) = logits_seen_of(b, (&model, &c), sequence);
-    assert_eq!(bits(&got), bits(&want), "{profile:?}");
+    assert_eq!(values::bits(&got), values::bits(&want), "{profile:?}");
     assert_eq!(got_seen.len(), want_seen.len());
     for (step, (got, want)) in got_seen.iter().zip(&want_seen).enumerate() {
         got.chose_as(want, 0.0, &format!("{profile:?}, step {step}"));

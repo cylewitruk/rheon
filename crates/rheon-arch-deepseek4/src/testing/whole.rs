@@ -3,9 +3,6 @@
 
 use std::{collections::BTreeMap, fs, sync::Arc};
 
-use rheon_arch_deepseek4::{
-    Config, DeepSeek, DeepSeekOps, Experts, SparseState, attention, catalog, load, token_map, uses,
-};
 use rheon_core::{
     Architecture, Completion as _, Cut, DType, Drive, ExpertCatalog, ExpertKey, ExpertStore,
     Profile, ReadBack, Routing, Sequence, Step, TableRows, TensorDesc, TensorSource, TensorView,
@@ -16,12 +13,14 @@ use rheon_experts::{Resident, SourceReader};
 use rheon_layers::moe::{MoeBlock, OnHost, RouteSteps, Swiglu};
 use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_states::{KeptPaired, Or, State};
+use rheon_testing::{host::HostRows, values};
 use rheon_tokens::Tokens;
 use rheon_weights_safetensors::Safetensors;
 
-use super::{fixture, fixtures, ints};
-
-use rheon_testing::host::HostRows;
+use super::{fixtures, ints};
+use crate::{
+    Config, DeepSeek, DeepSeekOps, Experts, SparseState, attention, catalog, load, token_map, uses,
+};
 
 /// What a backend runs the whole model with, and reads back.
 pub trait Runs:
@@ -47,7 +46,7 @@ pub type Checkpoint = Safetensors<Vec<u8>>;
 
 /// The fixture's settings, cut to their first `layers` layers.
 pub fn config(layers: usize) -> Config {
-    let text = fs::read_to_string(fixtures().join("model.json")).unwrap();
+    let text = fs::read_to_string(fixtures().path("model.json")).unwrap();
     let mut config: Config = serde_json::from_str(&text).unwrap();
     config.layers.truncate(layers);
     if let Some(n) = &mut config.ngrams {
@@ -85,7 +84,7 @@ pub fn loaded<B: Runs>(
     map: impl FnOnce(Vec<u32>, u32) -> (Vec<u32>, u32),
     rows: impl Fn(Vec<u8>) -> Vec<u8>,
 ) -> rheon_core::Result<Model<B>> {
-    let source = Arc::new(fixture("model.safetensors"));
+    let source = Arc::new(fixtures().file("model"));
     let resident = |b: &B, catalog: &Arc<_>| {
         let reader = SourceReader::new(Arc::clone(catalog), Arc::clone(&source));
         let keys = catalog.layers().flat_map(|(layer, experts)| {
@@ -122,7 +121,7 @@ where
     let format = super::format();
     let catalog = Arc::new(catalog(config, &format, source)?);
     let store = store(b, &catalog)?;
-    let tokens = Tokens::from_tokenizer_json(fixtures().join("tokenizer.json"))
+    let tokens = Tokens::from_tokenizer_json(fixtures().path("tokenizer.json"))
         .map_err(|e| rheon_core::Error::InvalidConfig(e.to_string()))?;
     let (ids, count) = token_map(&tokens)?;
     let (ids, count) = map(ids, count);
@@ -143,6 +142,7 @@ where
 pub struct Seen {
     /// Each row's experts and their weights, by expert.
     pub routes: BTreeMap<usize, Vec<Vec<(u16, f32)>>>,
+    /// The bytes of each value that parts passed, by its order in the plan.
     pub passed: BTreeMap<usize, Vec<u8>>,
     /// How many routes and passed values the plan has.
     pub planned: [usize; 2],
@@ -306,8 +306,7 @@ pub fn step_watched<B: Runs, A: Drive<B, Config = Config>>(
     if every {
         watch(At::Ran(count - 1), &mut values).unwrap();
     }
-    let desc = TensorDesc::new(t, [bytes.len() / t.size_bytes()]);
-    TensorView::new(desc, &bytes).unwrap().to_f32s().unwrap()
+    values::floats(t, &bytes)
 }
 
 /// The scores of every row of a step of `shape` of `sequences` on `b`, each of its `tokens`, each keeping its first `accepted`;
@@ -397,7 +396,7 @@ pub fn step<B: Runs, A: Drive<B, Config = Config>>(
 
 /// The fixture's tokens and the rows of its prompt.
 pub fn tokens() -> (Vec<u32>, usize) {
-    let r = fixture("model_run.safetensors");
+    let r = fixtures().file("model_run");
     let tokens = ints(&r, "tokens")
         .into_iter()
         .map(|t| u32::try_from(t).unwrap())
@@ -438,10 +437,6 @@ pub fn logits<B: Runs>(b: &B, config: &Config) -> Vec<f32> {
     logits_seen(b, config).0
 }
 
-pub fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|v| v.to_bits()).collect()
-}
-
 /// The n-grams' history each part keeps of `sequence`, by its state's number.
 pub fn histories<B: Runs>(b: &B, c: &Config, sequence: &Seq<B>) -> Vec<Vec<u8>> {
     let n = c.ngrams.as_ref().unwrap();
@@ -475,7 +470,7 @@ pub fn caches<B: Runs>(
 
 /// The params of each attention state of the made-up model of `c`, by its number.
 pub fn state_params<B: Runs>(b: &B, c: &Config) -> BTreeMap<u16, StateParams<B>> {
-    state_params_of(b, c, (&super::format(), &fixture("model.safetensors")))
+    state_params_of(b, c, (&super::format(), &fixtures().file("model")))
 }
 
 /// The same of a model of `c` whose weights `source` holds in `format`.
@@ -524,7 +519,7 @@ pub fn a_prompt_in_pieces_then_decoding_is_the_whole<B: Runs>(b: &B, profile: Pr
     for &token in &tokens[16..] {
         got.extend(step(b, (&model, &c), &mut pieces, &[token]));
     }
-    assert_eq!(bits(&got), bits(&all), "{profile:?}");
+    assert_eq!(values::bits(&got), values::bits(&all), "{profile:?}");
 }
 
 /// A check kept in none, part or whole goes on as a replay of what it kept.
@@ -555,7 +550,11 @@ pub fn a_check_kept_in_none_part_or_whole_goes_on_as_a_replay_of_what_it_kept<B:
                 step(b, (&model, &c), &mut checked, &[token]),
                 step(b, (&model, &c), &mut replayed, &[token]),
             );
-            assert_eq!(bits(&got), bits(&want), "{profile:?}, {kept} kept");
+            assert_eq!(
+                values::bits(&got),
+                values::bits(&want),
+                "{profile:?}, {kept} kept"
+            );
         }
     }
 }
@@ -613,8 +612,8 @@ pub fn branches_from_inside_a_group_go_on_each_as_a_replay_of_its_own<B: Runs>(
         &[&tokens[..9], &other[..]].concat(),
     );
     assert_eq!(
-        bits(&trunk_rows),
-        bits(&replayed[9 * c.vocab..]),
+        values::bits(&trunk_rows),
+        values::bits(&replayed[9 * c.vocab..]),
         "{profile:?}"
     );
     assert_eq!(
@@ -625,7 +624,11 @@ pub fn branches_from_inside_a_group_go_on_each_as_a_replay_of_its_own<B: Runs>(
     let mut branch = Sequence::new(model.state().unwrap());
     branch.restore(made).ok().unwrap();
     let rest = step(b, (&model, &c), &mut branch, &tokens[9..]);
-    assert_eq!(bits(&rest), bits(&all[9 * c.vocab..]), "{profile:?}");
+    assert_eq!(
+        values::bits(&rest),
+        values::bits(&all[9 * c.vocab..]),
+        "{profile:?}"
+    );
     assert_eq!(
         histories(b, &c, &branch),
         histories(b, &c, &whole),
@@ -652,13 +655,13 @@ pub fn a_later_token_changes_no_earlier_row<B: Runs>(b: &B, profile: Profile) {
         &tokens,
     );
     assert_eq!(
-        bits(&changed[..20 * c.vocab]),
-        bits(&all[..20 * c.vocab]),
+        values::bits(&changed[..20 * c.vocab]),
+        values::bits(&all[..20 * c.vocab]),
         "{profile:?}"
     );
     assert_ne!(
-        bits(&changed[20 * c.vocab..]),
-        bits(&all[20 * c.vocab..]),
+        values::bits(&changed[20 * c.vocab..]),
+        values::bits(&all[20 * c.vocab..]),
         "{profile:?}"
     );
 }
@@ -689,8 +692,8 @@ pub fn rows_beside_rows_of_other_lengths_decode_as_each_alone<B: Runs>(b: &B, pr
     for (at, &length) in lengths.iter().enumerate() {
         let alone = step(b, (&model, &c), &mut made(length), &next[at]);
         assert_eq!(
-            bits(&got[at * c.vocab..][..c.vocab]),
-            bits(&alone),
+            values::bits(&got[at * c.vocab..][..c.vocab]),
+            values::bits(&alone),
             "{profile:?}, {length} rows"
         );
     }

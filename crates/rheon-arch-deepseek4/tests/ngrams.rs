@@ -22,7 +22,9 @@ use rheon_testing::host::HostRows;
 use rheon_tokens::Tokens;
 use rheon_weights_safetensors::Safetensors;
 
-use common::{HIDDEN, bf16s, fixture, fixtures, format, steps_apart};
+use rheon_testing::values;
+
+use common::{HIDDEN, T, fixtures, format, steps_apart};
 
 mod common;
 
@@ -58,12 +60,12 @@ fn unsigned(values: &[i64]) -> Vec<u64> {
 }
 
 fn made_up() -> Tokens {
-    Tokens::from_tokenizer_json(fixtures().join("tokenizer.json")).unwrap()
+    Tokens::from_tokenizer_json(fixtures().path("tokenizer.json")).unwrap()
 }
 
 #[test]
 fn the_map_of_a_tokenizer_is_the_authors() {
-    let f = fixture("ngrams.safetensors");
+    let f = fixtures().file("ngrams");
     let (map, count) = token_map(&made_up()).unwrap();
     assert_eq!(
         unsigned(&map.iter().map(|&m| i64::from(m)).collect::<Vec<_>>()),
@@ -87,7 +89,7 @@ fn the_map_of_a_tokenizer_is_the_authors() {
 #[ignore = "needs the checkpoint's tokenizer.json, named by DEEPSEEK_V41_TOKENIZER"]
 fn the_map_of_the_checkpoints_tokenizer_is_the_authors() {
     let path = std::env::var("DEEPSEEK_V41_TOKENIZER").unwrap();
-    let f = fixture("real.safetensors");
+    let f = fixtures().file("real");
     let (map, count) = token_map(&Tokens::from_tokenizer_json(path).unwrap()).unwrap();
     assert_eq!(count, 99_092);
     assert_eq!(i64::from(count), ints(&f, "count")[0]);
@@ -114,7 +116,7 @@ fn the_map_of_the_checkpoints_tokenizer_is_the_authors() {
 
 #[test]
 fn each_layers_multipliers_are_numpys() {
-    let f = fixture("numpy.safetensors");
+    let f = fixtures().file("numpy");
     for vocabulary in [99_092_u64, 129_280, 3] {
         for layer in [0, 1, 14, 3] {
             let want = unsigned(&ints(&f, &format!("multipliers.{layer}.{vocabulary}")));
@@ -160,7 +162,7 @@ fn hash_of(layer: u16, at: usize, count: u32, fill: u32) -> rheon_layers::embed:
 
 #[test]
 fn each_layers_hash_is_the_authors() {
-    let f = fixture("ngrams.safetensors");
+    let f = fixtures().file("ngrams");
     let (map, count) = token_map(&made_up()).unwrap();
     let fill = map[2];
     assert_eq!(i64::from(fill), ints(&f, "fill")[0]);
@@ -291,7 +293,7 @@ type Part = NGrams<ScaledRows<HostRows, HostRows>>;
 /// The fixture's tokens through the part as the authors ran it: the prompt, then a token at a time. Gives each step's ids and the
 /// streams out. The part is [`part`]'s.
 fn steps(of: (bool, bool)) -> (Vec<u32>, Vec<f32>) {
-    let f = fixture("ngrams.safetensors");
+    let f = fixtures().file("ngrams");
     let b = Backend::new();
     let (params, weights) = part(&f, of);
     let from_host = of.0;
@@ -378,7 +380,7 @@ fn steps(of: (bool, bool)) -> (Vec<u32>, Vec<f32>) {
         )
         .unwrap();
         queue.commit(batch).wait_host().unwrap();
-        out.extend(bf16s(&done.to_bytes()));
+        out.extend(values::floats(T, &done.to_bytes()));
         kept = Recurrent::kept(&b, &state, kept, step, at, at.rows);
         start = end;
     }
@@ -399,7 +401,7 @@ fn prompt_of(f: &Safetensors<Vec<u8>>) -> usize {
 
 #[test]
 fn each_rows_ids_are_the_authors_over_a_prompt_and_a_token_at_a_time() {
-    let f = fixture("ngrams.safetensors");
+    let f = fixtures().file("ngrams");
     let want: Vec<i64> = ints(&f, "ids");
     // The fixture's ids are both layers' side by side, four each.
     let rows = ints(&f, "tokens").len();
@@ -419,8 +421,8 @@ fn each_rows_ids_are_the_authors_over_a_prompt_and_a_token_at_a_time() {
 
 #[test]
 fn the_parts_streams_are_the_authors_within_a_rounding() {
-    let f = fixture("ngrams.safetensors");
-    let want = bf16s(f.require("out").unwrap().bytes());
+    let f = fixtures().file("ngrams");
+    let want = values::floats(T, f.require("out").unwrap().bytes());
     for from_host in [false, true] {
         let (_, got) = steps((from_host, false));
         assert_eq!(got.len(), want.len());
