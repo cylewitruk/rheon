@@ -205,8 +205,8 @@ first save.
 
 ## Model identity
 
-State and caches depend on the model that made them. Today that is checked by `Arc::ptr_eq` on the model's config or states
-(for example GLM-5's `State::belongs_to`), so only within one process, and an `ExpertKey` is a layer and an expert number.
+State and caches depend on the model that made them. Today that is checked by `Arc::ptr_eq` on the model's states
+(`States::belong_to`), so only within one process, and an `ExpertKey` is a layer and an expert number.
 
 - Each version of a model needs an identity that lasts, covering its architecture, config and choices, weights, expert map,
   mask, adapters, hooks that change answers (in order) and product limits.

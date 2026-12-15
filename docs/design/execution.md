@@ -158,11 +158,10 @@ goes on to the layer that guesses. A right guess gives two picks, the first retu
 saved point remembers its guess, and whether the model's state pairs the held pick with what it read: such a point is gone on from
 only by tokens that go on with that pick.
 
-**Its pairs.** A model with a layer that guesses keeps two more states (`rheon_states::Paired`; GLM-5's state has the same
-contract): the guessing layer's cache, whose entry for row `p` pairs that row with the token at `p + 1`, and the trunk's last row
-while its next token isn't known (the row that *waits*), so that cache is a row behind the trunk's while one waits. A step that keeps
-`k` rows adds `w + k − e` pairs, `w` 1 if a row waited before it and `e` 1 if its last kept row waits after it, as a prompt chunk's
-does.
+**Its pairs.** A model with a layer that guesses keeps two more states (`rheon_states::Paired`): the guessing layer's cache, whose
+entry for row `p` pairs that row with the token at `p + 1`, and the trunk's last row while its next token isn't known (the row that
+*waits*), so that cache is a row behind the trunk's while one waits. A step that keeps `k` rows adds `w + k − e` pairs, `w` 1 if a
+row waited before it and `e` 1 if its last kept row waits after it, as a prompt chunk's does.
 
 - **Room is reserved at staging:** `w` plus the step's rows. All of it is filled, the room past the kept pairs with other rows
   (GLM-5's host path copies in paired rows); a pair attends to no later one, so those change nothing before them, and they aren't

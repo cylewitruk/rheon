@@ -17,10 +17,10 @@ mod states;
 pub use both::Both;
 pub use either::{Either, Or};
 pub use grown::{Grown, GrownStep};
-pub use paired::{Decided, KeptPaired, Paired, PairedStep, Pairing};
+pub use paired::{Decided, KeptPaired, Paired, PairedStep, Pairing, pair, successors};
 pub use pooled::{KeptPooled, Pooled, PooledParams, PooledStep};
 pub use recurrent::{KeptRecurrent, Recurrent, RecurrentParams, RecurrentStep};
-pub use rows::{KeptRows, RowTensor, Rows, RowsParams, RowsStep};
+pub use rows::{KeptRows, RowTensor, Rows, RowsParams, RowsStep, Written};
 pub use states::{Pending, States, StatesCheckpoint};
 
 use std::fmt;

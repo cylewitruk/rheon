@@ -23,6 +23,7 @@ rheon-chat.workspace = true
 rheon-core.workspace = true
 rheon-experts.workspace = true
 rheon-layers.workspace = true
+rheon-mixers.workspace = true
 rheon-quant-mlx = { workspace = true, optional = true }
 rheon-states.workspace = true
 rheon-testing = { workspace = true, optional = true }

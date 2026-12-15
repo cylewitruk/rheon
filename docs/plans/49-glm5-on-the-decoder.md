@@ -8,8 +8,7 @@ parts.
 
 ## Its bytes don't change
 
-At every step, in both profiles, on the CPU and Metal. Test plumbing may change; assertions and fixtures don't, but for those of
-the decision on the device, which [step 0](#0-its-decision-on-the-device-retired) retires.
+At every step, in both profiles, on the CPU and Metal. Test plumbing may change; assertions and fixtures don't.
 
 - **What pins them today:** the recorded logits (`tests/devices.rs`, 16 recordings, Metal's checked only on the GPU that recorded
   them), Metal against the CPU, the recorded picks (`tests/ready.rs`), the authors' fixtures (`tests/reference.rs`, within
@@ -33,20 +32,14 @@ CUDA's suite is written as if it ran, and only compiles.
 | Feed-forward, experts and the join's arithmetic, by the step's shape (`limits.rs`: `Fused` in Native, limits and coverage in Replay), refusing others after expert parallelism rewrites a plan | Nothing: the decoder's arithmetic is stored, and its join is given no shape | Step 2a |
 | Delta attention (`DeltaAttention`) | `Recurrent` for its state | No mixer over the op (`GatedDelta` is another op) |
 | Latent attention with its index (`LatentAttention`, one op per backend), rounding once in Native; in Replay, in stages for a prompt chunk past 16 rows, and otherwise once for a row whose keys the index picks and in stages for the rest | Its parts, in [step 4](#4-its-sparse-attention-by-parts) | No mixer over the op |
-| Latents; the index's keys and gates of the unfinished block, and pooled keys | `Rows` over `Grown`; `Pooled`, exposing only the unfinished block (`unfinished_of`) for both | None |
-| Delta's state, kept as Replay keeps it when a step is cut short (`Commit::Replay`) | `Recurrent`, whose `can_keep` is the same rule | None |
-| The waiting row and pairs, decided on the host | `Paired`, the same contract | None |
 | The draft: its own plain residual and weights, fed every trunk row merged | `DraftJoin`, one `Shortcut` for trunk and draft, fed every trunk row's streams | Step 2b |
 | Picks on the device (`Best` after both heads), which the scheduler uses with the host deciding | Nothing: the decoder refuses plans that pick | Step 2c |
-| Deciding on the device what a check keeps (`DraftInput { decided: true }`, the `DecideTokens` op, its record and `settle`), which nothing but its tests asks for | Nothing | Retired in step 0; parked in [#177](https://github.com/cylewitruk/rheon/issues/177) |
 | Its exactness (`ExactOn`, with its negative doctest), adapters' terms and their addresses (`with_terms`) | A `Decoder` impl of each, which a GLM-5 alias can't add | Step 3 |
 
 ## Steps
 
 | | What | Done when |
 | ---- | ---- | ---- |
-| 0 | [Its decision on the device, retired](#0-its-decision-on-the-device-retired) | Nothing decides on the device; GLM-5's pairs are `Paired`'s contract alone |
-| 1 | [Its state on `rheon-states`](#1-its-state-on-rheon-states) | `state.rs` composes shared states |
 | 2a | [Arithmetic by shape](#2a-arithmetic-by-shape) | The decoder asks the model, by shape, for each feed, expert and join arithmetic |
 | 2b | [A draft's own residual](#2b-a-drafts-own-residual) | A draft with its own residual, fed merged rows, runs on a made-up model |
 | 2c | [Picked on the device](#2c-picked-on-the-device) | The decoder plans picks, the host deciding |
@@ -54,33 +47,10 @@ CUDA's suite is written as if it ran, and only compiles.
 | 4 | [Its sparse attention by parts](#4-its-sparse-attention-by-parts) | Each part's result against the whole op's, in Native, equal or its cause recorded |
 | 5 | [Latent keys](#5-latent-keys), a sketch | Designed only if step 4 keeps the parts |
 
-Order: 0, then 1, then 2a, 2b and 2c in any order, then 3. 4 is independent. Each of 1, 2a, 2b and 2c is adopted alone, its default
+Order: 2a, 2b and 2c in any order, then 3. 4 is independent. Each of 2a, 2b and 2c is adopted alone, its default
 today's behaviour, and held against Llama (dense, plain residuals), Qwen4 (indexed attention, streams, a guessing layer) and
 DeepSeek-V4.1 (hyper-connections carrying `pre`, a sparse mixer, a shared expert in the sum): their plans and bytes unchanged, and
 each new choice tested on a made-up model that isn't GLM-5.
-
-### 0. Its decision on the device, retired
-
-Before anything moves, so that GLM-5's pairs are `Paired`'s contract alone. Nothing but GLM-5's tests asks for it, and its only
-numbers are from the trial program before most of today's optimizations
-([the record](../../crates/rheon-arch-glm5/docs/guessing-ahead.md#the-decision-on-the-gpu)): no win shown, none disproved. A reader
-who didn't propose it found every caller. The design to bring it back to the decoder, for every family that guesses, waits on two
-hosts in [#177](https://github.com/cylewitruk/rheon/issues/177).
-
-- **Gone:** GLM-5's plans for it, its record, the device's `settle`, and their tests; the `DecideTokens` op (`decide`,
-  `read_decision`) and its kernels on the CPU, Metal and CUDA, with `add_row_at`, which only it uses; core's contracts that only
-  it fills: `PlanCtx::deciding` and `decided`, `DraftInput`'s `decided`, `Decision`, `decide`, `tokens_after` and
-  `SequenceState::settle` with its call.
-- **Kept:** `BestTokens`, `Picker`, `best_token` and `NOT_A_NUMBER`, `embed_written` (the decoder's n-grams), choosing on the
-  device, the host's `Draft::Decided`, `Paired`'s `Decided`, `SequenceState::settled` and `accepts`, and CUDA's best-token test.
-- **Docs with it:** the execution design's *Decided on the device* and `DraftInput`'s `decided`, and its mentions in the
-  ready-made parts, crates, the scheduler's README, status, the roadmap and [#159](https://github.com/cylewitruk/rheon/issues/159);
-  the records' measurements stay as they are.
-
-### 1. Its state on `rheon-states`
-
-Latents as `Rows` over `Grown`, the index as `Pooled`, joined with `Both`; delta as `Recurrent`; the waiting row and pairs as
-`Paired`. Shown by the tests above and `Paired`'s own.
 
 ### 2a. Arithmetic by shape
 

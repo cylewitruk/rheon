@@ -11,32 +11,12 @@ use rheon_layers::{
     residual::{Residual, Streams as _},
 };
 use rheon_mixers::Mixer;
-use rheon_states::{Decided, Held, KeptPaired, Paired, State, States};
+use rheon_states::{Decided, Held, Paired, State, States, successors as after_pairs};
 
 use super::{Decoder, KeptOf, StateOf, map_mix};
 use crate::{DraftJoin, Ends, ExpertPart, Feed, Model, TokenPart};
 
 type Cx<'a, 'b, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
-
-/// Records each sequence's pairs, as the step decided them in the waiting row's state `waiting`, in the first part's state `pairs`.
-pub fn pair<B: Backend, S: State<B>>(
-    cx: &mut LowerCx<'_, B, States<B, Paired<S>>>,
-    waiting: u16,
-    pairs: u16,
-) -> Result<()> {
-    let decided = cx.sequences.held(waiting)?;
-    let decided = (decided.iter())
-        .map(|held| {
-            held.decided()
-                .ok_or_else(|| Error::InvalidConfig("pairs that no stage decided".into()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut held = cx.sequences.held(pairs)?;
-    for (held, decided) in held.iter_mut().zip(decided) {
-        held.decide(decided)?;
-    }
-    Ok(())
-}
 
 /// The input of the layer that guesses: for each sequence, the row that waited, if one did, and the step's rows, each joined with the
 /// embedding of the token after it. Decides how many pairs there are, and keeps the row that waits after the step, if one does. The
@@ -322,21 +302,6 @@ where
             .chain(next)
             .collect());
     };
-    let waited = match state.kept(usize::from(guessing.waiting)) {
-        Some(KeptPaired::Waiting(row)) => row.is_some(),
-        _ => return Err(Error::InvalidConfig("a sequence of another model".into())),
-    };
-    if kept == 0 || kept > tokens.len() {
-        return Err(Error::Shape(format!(
-            "{kept} of {} tokens kept",
-            tokens.len()
-        )));
-    }
-    // A row that waited takes the step's first token; the step's first row takes its second.
-    let from = usize::from(!waited);
-    Ok(tokens[from.min(kept)..kept]
-        .iter()
-        .copied()
-        .chain(next)
-        .collect())
+    let waited = state.waits(usize::from(guessing.waiting))?;
+    after_pairs(waited, tokens, kept, next)
 }

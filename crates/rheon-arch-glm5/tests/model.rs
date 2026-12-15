@@ -14,7 +14,7 @@ use std::{
 
 use rheon_arch_glm5::{
     AttentionKind, Choices, Config, Coverage, ExpertLimits, FeedForwardKind, Glm5, GlmExperts,
-    LayerView, Parts, Preset, ProductLimits, State,
+    Parts, Preset, ProductLimits, State, state,
 };
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
@@ -966,17 +966,18 @@ impl Lower<Backend, State<Backend>> for Copying<'_> {
                 segments.iter().flat_map(held).collect()
             };
             let mut held = self.1.borrow_mut();
-            match cx.sequences.held(sublayer / 2)?.remove(0) {
-                LayerView::Delta(own) => {
+            let layer = cx.sequences.held(sublayer / 2)?.remove(0);
+            match self.0.config().layers[usize::from(sublayer / 2)].0 {
+                AttentionKind::Delta => {
+                    let own = state::delta(layer)?;
                     held.extend([own.window.to_bytes(), own.state.to_bytes()]);
                 }
-                LayerView::Latent(view) => {
-                    let cache = view.record(&Backend::new(), cx.batch)?;
+                AttentionKind::Latent => {
+                    let cache = state::latent(layer, (&Backend::new(), cx.batch), |_| Vec::new())?;
                     let index = cache.index.unwrap();
                     held.push(rows(&cache.latents, 5));
                     held.extend([&index.keys, &index.gates, &index.pooled].map(|s| rows(s, 3)));
                 }
-                _ => unreachable!("only attention is held here"),
             }
         }
         self.0.lower(stage, cx)
@@ -997,9 +998,10 @@ impl Lower<Backend, State<Backend>> for IndexRows<'_> {
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
         if let Block::Attention { sublayer, .. } = stage.block
-            && let LayerView::Latent(view) = cx.sequences.held(sublayer / 2)?.remove(0)
+            && self.0.config().layers[usize::from(sublayer / 2)].0 == AttentionKind::Latent
         {
-            let cache = view.record(&Backend::new(), cx.batch)?;
+            let held = cx.sequences.held(sublayer / 2)?.remove(0);
+            let cache = state::latent(held, (&Backend::new(), cx.batch), |_| Vec::new())?;
             let index = cache.index.unwrap();
             for rows in [&index.keys, &index.gates] {
                 let held = rows.iter().map(|r| r.rows).sum();
@@ -1619,8 +1621,10 @@ fn a_matrix_on_its_side_is_refused_even_with_one_row() {
 fn states_and_plans_check_the_settings_they_are_given() {
     let mut no_block = config(DType::F32);
     no_block.latent.index.as_mut().unwrap().block = 0;
-    let state = State::new(Arc::new(Backend::new()), Arc::new(no_block));
-    assert_matches!(state.err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(
+        state::params(&no_block).err(),
+        Some(Error::InvalidConfig(_))
+    );
 
     let mut deep = config(DType::F32);
     deep.layers = vec![deep.layers[0]; (1 << 15) + 1];
@@ -1673,9 +1677,7 @@ impl Lower<Backend, State<Backend>> for Keeping<'_> {
                 passing: Passing::NONE,
             })
         {
-            let LayerView::Delta(own) = cx.sequences.held(0)?.remove(0) else {
-                unreachable!("layer 0 is recurrent");
-            };
+            let own = state::delta(cx.sequences.held(0)?.remove(0))?;
             *self.1.borrow_mut() = Some(own.next_state.writer());
         }
         self.0.lower(stage, cx)
@@ -2418,7 +2420,30 @@ where
     for<'a> P::Lower<'a, Routed>: Lower<Backend, State<Backend>> + Takes<Routed>,
 {
     let shape = guess_shape(tokens.len(), next);
-    let after = sequence.state().successors(tokens, kept, next)?;
+    let after = model.successors(sequence.state(), tokens, kept, next)?;
+    run_step(
+        model,
+        passes,
+        sequence,
+        (tokens, &after, shape),
+        (finished, watch),
+    )
+}
+
+/// Runs a step of `shape` of `tokens` for `sequence`, the tokens `after` its pairs' rows given to the layer that guesses, its plan
+/// rewritten by `passes`, and finishes it keeping `finished`.
+fn run_step<T, P>(
+    model: &Termed<T>,
+    passes: &P,
+    sequence: &mut Seq,
+    (tokens, after, shape): (&[u32], &[u32], StepShape),
+    (finished, watch): (usize, &[Block]),
+) -> Result<Guessed>
+where
+    T: ExactTerm<Backend>,
+    P: Pass<Backend>,
+    for<'a> P::Lower<'a, Routed>: Lower<Backend, State<Backend>> + Takes<Routed>,
+{
     let queue = Backend::new().new_queue()?;
     let mut plan = plan(model, shape);
     passes.run(&mut plan)?;
@@ -2441,7 +2466,7 @@ where
         Bound::Buffer(load::u32s(&Backend::new(), tokens)?),
     )?;
     let (_, input) = Termed::<T>::draft_input(&plan).expect("a layer that guesses");
-    values.bind(input, Bound::Buffer(load::u32s(&Backend::new(), &after)?))?;
+    values.bind(input, Bound::Buffer(load::u32s(&Backend::new(), after)?))?;
     let mut step = Step::new(&queue);
     if matches!(shape, StepShape::Verify { .. }) {
         step.stage_checked(sequence, tokens.len())?;
@@ -2586,13 +2611,35 @@ fn a_check_keeps_only_what_it_decided() {
     );
 }
 
+/// A prompt chunk after a row that waited, whose layer that guesses is given no tokens after its rows, keeps none of them: it is
+/// refused, and the sequence goes on as if it hadn't run.
+#[test]
+fn pairs_that_keep_no_row_are_refused() {
+    let model = loaded::guessing_model::<Backend>();
+    let mut sequence = sequence(&model);
+    guess_step(&model, &mut sequence, &TOKENS[..5], 5, None);
+
+    let chunk = (&TOKENS[5..7], &[][..], StepShape::Prefill { tokens: 2 });
+    let refused = run_step(&model, &(), &mut sequence, chunk, (2, &[]));
+    assert_matches!(refused, Err(Error::Shape(_)));
+    assert_eq!(
+        (sequence.position(), model.waits(sequence.state()).unwrap()),
+        (5, true)
+    );
+
+    let mut fresh = self::sequence(&model);
+    guess_step(&model, &mut fresh, &TOKENS[..5], 5, None);
+    let next = |sequence: &mut Seq| guess_step(&model, sequence, &TOKENS[5..7], 2, None);
+    assert_eq!(next(&mut sequence), next(&mut fresh));
+}
+
 /// A fork of a sequence whose last row waits pairs that row with its own next token.
 #[test]
 fn a_fork_pairs_the_row_that_waits_with_its_own_token() {
     let model = loaded::guessing_model::<Backend>();
     let mut first = sequence(&model);
     guess_step(&model, &mut first, &TOKENS[..5], 5, None);
-    assert!(first.state().waits());
+    assert!(model.waits(first.state()).unwrap());
     let mut fork = sequence(&model);
     fork.restore(first.checkpoint()).unwrap();
     let one = guess_step(&model, &mut first, &[5], 1, Some(2));
@@ -2750,7 +2797,7 @@ fn decide_mid_step(
             }
             done.wait()?;
             let (kept, next) = decide(&values.buffer(logits)?.to_bytes())?;
-            let mut after = sequence.state().successors(rows, kept, Some(next))?;
+            let mut after = model.successors(sequence.state(), rows, kept, Some(next))?;
             after.extend(extra);
             decided = Some((kept, next));
             values.bind(
@@ -2802,11 +2849,17 @@ fn a_failure_after_the_head_changes_nothing() {
         Err(Error::Backend("refused".into()))
     });
     assert_matches!(failed, Err(Error::Backend(_)));
-    assert_eq!((checked.position(), checked.state().waits()), (5, true));
+    assert_eq!(
+        (checked.position(), model.waits(checked.state()).unwrap()),
+        (5, true)
+    );
     // One token more than the step has room for: the extra layer's input refuses it.
     let failed = decide_mid_step(&model, &mut checked, (rows, &[1]), |_| Ok((3, 8)));
     assert_matches!(failed, Err(Error::Shape(_)));
-    assert_eq!((checked.position(), checked.state().waits()), (5, true));
+    assert_eq!(
+        (checked.position(), model.waits(checked.state()).unwrap()),
+        (5, true)
+    );
     let mut known = sequence(&model);
     guess_step(&model, &mut known, &TOKENS[..5], 5, None);
     assert_eq!(

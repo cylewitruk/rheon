@@ -15,8 +15,7 @@ use std::{
 };
 
 use crate::{
-    AttentionKind, Config, Coverage, FeedForwardKind, Glm5, LayerView, Parts, Preset, State,
-    catalog,
+    AttentionKind, Config, Coverage, FeedForwardKind, Glm5, Parts, Preset, State, catalog,
 };
 use rheon_core::{
     Architecture, Backend, CacheRows, Commit, Cut, DType, Error, ExpertCatalog, ExpertKey,
@@ -30,12 +29,12 @@ use rheon_layers::{
     moe::{Fused, MoeRouter, OnHost, RunsRouted},
 };
 use rheon_quant_mlx::{Affine, AffineParams};
+use rheon_states::Or;
 use rheon_weights_safetensors::write;
 
 use rheon_testing::values::bytes;
 
-/// Lowers as the model does, and copies what each attention layer of each sequence holds before the step, after the moves that
-/// the step records, in the same batch.
+/// Lowers as the model does, and copies what each attention layer of each sequence holds before the step, in the same batch.
 pub struct Copying<'a, M, B: Backend> {
     model: &'a M,
     config: &'a Config,
@@ -66,18 +65,18 @@ where
             let size = config.dtype.size_bytes();
             let index = config.latent.index.map_or(1, |index| index.dim);
             let mut held = self.held.borrow_mut();
-            for view in cx.sequences.held(sublayer / 2)? {
-                match view {
-                    LayerView::Delta(own) => {
+            for state in cx.sequences.held(sublayer / 2)? {
+                match state.inner()?.split() {
+                    Or::First(own) => {
                         // The committed slot of each, of those that the buffers hold.
                         let widths = [config.delta.window(), config.delta.state()]
                             .map(|desc| desc.byte_len());
-                        for (buffer, width) in [own.window, own.state].into_iter().zip(widths) {
+                        for (buffer, width) in own.kept.tensors.iter().zip(widths) {
                             let desc = TensorDesc::new(DType::U8, [width]);
                             let mut copy = self.backend.alloc_unset(&desc)?;
                             let slot = CacheRows {
                                 buffer,
-                                start: own.slot,
+                                start: own.kept.slot,
                                 rows: 1,
                             };
                             self.backend
@@ -85,8 +84,8 @@ where
                             held.push(copy);
                         }
                     }
-                    LayerView::Latent(view) => {
-                        let cache = view.record(self.backend, cx.batch)?;
+                    Or::Second(own) => {
+                        let (latents, index_rows) = own.split();
                         let mut rows =
                             |segments: &[CacheRows<'_, B>], width: usize| -> Result<()> {
                                 // Rows that a layer doesn't hold yet aren't copied.
@@ -100,14 +99,14 @@ where
                                 }
                                 Ok(())
                             };
-                        rows(&cache.latents, config.latent.latent * size)?;
-                        if let Some(own) = &cache.index {
-                            for segments in [&own.keys, &own.gates, &own.pooled] {
-                                rows(segments, index * size)?;
-                            }
+                        let kept: Vec<_> = latents.kept.tensor(0).collect();
+                        rows(&kept, config.latent.latent * size)?;
+                        let pooled: Vec<_> = index_rows.kept.pooled_of(0).collect();
+                        let [keys, gates] = [0, 1].map(|tensor| index_rows.unfinished_of(tensor));
+                        for segments in [keys?, gates?, pooled] {
+                            rows(&segments, index * size)?;
                         }
                     }
-                    _ => {}
                 }
             }
         }
@@ -599,7 +598,9 @@ where
             (Some(_), 1) => StepShape::Decode { sequences: 1 },
             (Some(_), rows) => StepShape::Verify { draft: rows - 1 },
         };
-        let after = sequence.state().successors(tokens, kept, next)?;
+        let after = self
+            .model
+            .successors(sequence.state(), tokens, kept, next)?;
         self.step_after(shape, &mut [sequence], &[tokens], &[kept], Some(&after))
     }
 

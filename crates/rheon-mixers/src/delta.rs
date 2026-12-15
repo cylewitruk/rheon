@@ -1,12 +1,12 @@
 use rheon_core::{
-    Error, QuantFormat, Result,
+    Backend, Error, QuantFormat, Result,
     ir::{Effect, Passing, StepShape},
 };
 use rheon_layers::{
     base::{SlotVisit, Term},
     ssm::{self as ssm, DeltaState, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights},
 };
-use rheon_states::{Access, Recurrent, RecurrentParams};
+use rheon_states::{Access, Held, Recurrent, RecurrentParams};
 
 use crate::{
     Mixer, MixerLayer, MixerSlots, Passed, UsedStates, one_use, one_use_mut, passes_nothing,
@@ -92,28 +92,7 @@ where
     ) -> Result<()> {
         let mut sequences = one_use_mut(states)?
             .iter_mut()
-            .map(|held| {
-                let (Access::Write(step), [window, state]) =
-                    (&mut held.step, &held.kept.tensors[..])
-                else {
-                    return Err(Error::InvalidConfig(
-                        "gated delta attention without its state to write".into(),
-                    ));
-                };
-                let every_row = step.every_row;
-                let [next_window, next_state] = &mut step.tensors[..] else {
-                    return Err(Error::InvalidConfig("a step of another state".into()));
-                };
-                Ok(DeltaState {
-                    rows: held.at.rows,
-                    window,
-                    state,
-                    slot: held.kept.slot,
-                    next_window,
-                    next_state,
-                    every_row,
-                })
-            })
+            .map(|held| delta_state(held.reborrow()))
             .collect::<Result<Vec<_>>>()?;
         backend.gated_delta(
             batch,
@@ -141,4 +120,26 @@ where
     ) -> Result<()> {
         Ok(())
     }
+}
+
+/// A sequence's state of delta attention, as the stage that writes it holds it: the window and recurrence kept, and the step's.
+pub fn delta_state<B: Backend>(held: Held<'_, B, Recurrent>) -> Result<DeltaState<'_, B>> {
+    let (Access::Write(step), [window, state]) = (held.step, &held.kept.tensors[..]) else {
+        return Err(Error::InvalidConfig(
+            "delta attention without its state to write".into(),
+        ));
+    };
+    let every_row = step.every_row;
+    let [next_window, next_state] = &mut step.tensors[..] else {
+        return Err(Error::InvalidConfig("a step of another state".into()));
+    };
+    Ok(DeltaState {
+        rows: held.at.rows,
+        window,
+        state,
+        slot: held.kept.slot,
+        next_window,
+        next_state,
+        every_row,
+    })
 }
