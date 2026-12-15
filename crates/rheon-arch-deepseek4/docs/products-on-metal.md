@@ -16,8 +16,8 @@ codes for NaN too, which the final build doesn't; without that check prompts mea
 
 Its cases are in [`bench/fp.toml`](../../../bench/fp.toml) and, for the grouped output,
 [`bench/fp-grouped.toml`](../../../bench/fp-grouped.toml), every engine keeping the GPU awake and 1 GiB of freed memory. The fused
-form and the scales carried in the operands are gone, so they compare what is left: the packed form with MLX's, and the grouped
-call with the copies.
+form and the scales carried in the operands are gone, so they compare what is left, by elapsed time: the packed form with MLX's,
+and the grouped call with the copies. The GPU's time of a kernel alone takes the engines' `times` and `apart` words.
 
 ## The input packed first, or rounded as it is read
 
