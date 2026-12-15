@@ -404,6 +404,7 @@ where
             reads,
             in_sum: |layer| M::shared_in_sum(&config, layer),
             arithmetic: |of| M::arithmetic(&config, shape, of),
+            picks: false,
         };
         let scoring = (Scored::Every, None);
         let plan = plan::<B>(&layout, guessing.as_ref(), shape, &settings, scoring)?;
@@ -654,9 +655,6 @@ where
     }
 
     fn plan(config: &M::Config, shape: StepShape, cx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>> {
-        if cx.picked() {
-            return Err(Error::Unsupported("plans that pick the best tokens"));
-        }
         let guessing = M::draft(config)?;
         let settings = Settings {
             tokens: E::TOKENS,
@@ -664,6 +662,7 @@ where
             reads: M::mix_reads(config),
             in_sum: |layer| M::shared_in_sum(config, layer),
             arithmetic: |of| M::arithmetic(config, shape, of),
+            picks: cx.picked(),
         };
         plan(
             &M::layout(config)?,
@@ -1274,7 +1273,8 @@ where
         M::ends(&self.config)
     }
 
-    /// Rows are picked alone where the ends pick rows as wide as the streams', and as each buffer of a mix that the merge reads.
+    /// Rows are picked alone where the ends pick rows as wide as the streams', and as each buffer of a mix that the merge reads. Each
+    /// head's best tokens may be picked on the device, by a [`Picker`](rheon_layers::base::Picker) beside the model.
     fn scoring(&self) -> Scoring {
         let shortcut = &self.loaded.shortcut;
         let mut widths = [shortcut.streams(1).byte_len()]
@@ -1282,7 +1282,7 @@ where
             .chain(shortcut.mix_widths());
         Scoring {
             last_only: widths.all(|width| M::Ends::picks(&self.backend, width)),
-            picks: false,
+            picks: true,
         }
     }
 
@@ -1292,9 +1292,6 @@ where
     }
 
     fn draft(&self, plan: &StepPlan<B>, picked: bool) -> Option<Draft> {
-        if picked {
-            return None;
-        }
         let block = Block::DraftInput;
         let stage = plan
             .stages()
@@ -1304,11 +1301,9 @@ where
         if matches!(plan.shape(), StepShape::Prefill { .. }) {
             return Some(Draft::Known { after });
         }
-        // The trunk's head, then the layer that guesses': the second is the guess.
-        let heads = plan
-            .stages()
-            .iter()
-            .filter(|stage| stage.block == Block::Head);
+        // The trunk's head, then the layer that guesses': the second is the guess, its scores or its best token if `picked`.
+        let head = if picked { Block::Best } else { Block::Head };
+        let heads = plan.stages().iter().filter(|stage| stage.block == head);
         let guess = heads
             .filter_map(|stage| stage.outputs.first().copied())
             .nth(1)?;
@@ -1530,7 +1525,7 @@ fn other_kind(part: u16) -> Error {
     Error::InvalidConfig(format!("part {part} is of another kind"))
 }
 
-/// What a model's settings say of its plans beyond its layout.
+/// What a model's settings, and the step planned, say of its plans beyond its layout.
 struct Settings<H, S, A> {
     /// Whether its routers read the rows' tokens.
     tokens: bool,
@@ -1542,6 +1537,8 @@ struct Settings<H, S, A> {
     in_sum: S,
     /// The weights products use in the step planned ([`Model::arithmetic`]).
     arithmetic: A,
+    /// Whether each head's scores are followed by each row's best token, picked on the device ([`Block::Best`]).
+    picks: bool,
 }
 
 /// The plan of a model that is made of `layout`, and of `guessing` after it if it guesses, as `settings` say. A prompt chunk scores
@@ -1641,7 +1638,10 @@ fn plan<B: Backend>(
         _ => (streams, last),
     };
     let [row] = merge::<B>(&mut plan, 0, merged, &[]);
-    let [_scores] = push(&mut plan, Block::Head, &[row], &[]);
+    let [logits] = push(&mut plan, Block::Head, &[row], &[]);
+    if settings.picks {
+        push::<B, 1>(&mut plan, Block::Best, &[logits], &[]);
+    }
     if let Some(guessing) = guessing {
         draft_stages(&mut plan, first, guessing, streams, settings)?;
     }
@@ -2066,7 +2066,10 @@ fn draft_stages<B: Backend>(
         Vec::new()
     };
     let [row] = merge(plan, 1, (streams, None), &picking);
-    let [_guess] = push(plan, Block::Head, &[row], &[]);
+    let [guess] = push(plan, Block::Head, &[row], &[]);
+    if settings.picks {
+        push::<B, 1>(plan, Block::Best, &[guess], &[]);
+    }
     Ok(())
 }
 
