@@ -183,6 +183,60 @@ fn replies_read_as_transformers_fallback_reads_them() {
     }
 }
 
+/// A reply held to a call of one name is held to the ids the template itself writes for that call's header.
+#[test]
+#[ignore = "needs Qwen3.5's tokenizer files in the Hugging Face cache"]
+fn a_held_calls_header_is_the_templates_own() {
+    use rheon_chat::ToolChoice;
+    use rheon_sample::Limit;
+    let fixture = read(&here().join("tests/fixtures/chat/chat.json"));
+    let folder = rheon_tokens::cached(
+        fixture["repo"].as_str().unwrap(),
+        fixture["revision"].as_str().unwrap(),
+    );
+    let format = chat::format(&folder).unwrap();
+    let all = read(&here().join("../rheon-chat/tests/fixtures/conversations.json"));
+    let defined = all["tools"]["weather"].as_array().unwrap();
+    let ask = serde_json::json!({"role": "user", "content": "Weather in Paris?"});
+    let asked = Conversation::from_openai(std::slice::from_ref(&ask), defined).unwrap();
+    let name = asked.tools[0].name.clone();
+    let settings = Settings {
+        thinking: Some(false),
+        ..Settings::default()
+    };
+    // The template's own encoding of a call to `name`, from its opener on.
+    let call = serde_json::json!({"role": "assistant", "content": "", "tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": name, "arguments": {"city": "Paris"}}}
+    ]});
+    let called = Conversation::from_openai(&[ask, call], defined).unwrap();
+    let written = format.encode(&called, &settings).unwrap().ids;
+    let opener = format.tokens().added("<tool_call>").unwrap();
+    let from = written.iter().rposition(|&id| id == opener).unwrap();
+    let prompt = format.encode(&asked, &settings).unwrap();
+    let mut limits = format
+        .limits(
+            &prompt,
+            &ToolChoice::Named(name.clone()),
+            &asked.tools,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    // Held id by id through the header; then the call's body is free but for the end.
+    let mut held = 0;
+    for &id in &written[from..] {
+        match limits.limit() {
+            Limit::None | Limit::Banned(_) => break,
+            Limit::Forced(only) => assert_eq!(id, only, "after {held} ids"),
+            Limit::Allowed(ids) => assert!(ids.contains(&id), "after {held} ids"),
+        }
+        limits.push(id);
+        held += 1;
+    }
+    let header = format.tokens().decode(&written[from..from + held]);
+    assert_eq!(header, format!("<tool_call>\n<function={name}>\n"));
+}
+
 #[test]
 fn a_reasoning_effort_is_refused_by_name() {
     let settings = Settings {
