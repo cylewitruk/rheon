@@ -15,8 +15,8 @@ for the builder. Use it to run Qwen4-35B-A3B, in memory or with its experts and 
   (gated delta attention, attention with an output gate, the routed experts and their route, the shared expert, tensor names and
   MLX's stacks), and re-exports `Experts`, `names` and `mlx_stacks` from it.
 - **Depends on** [`rheon`](../rheon) for its adapters, `rheon-decoder` (a `Decoder` of ready-made parts), `rheon-layers`,
-  `rheon-chat` and `rheon-tokens`; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family qwen4`), the Metal
-  backend's tests and `examples/qwen4`.
+  `rheon-chat` and `rheon-tokens`; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family qwen4`) and
+  `examples/qwen4`.
 
 [Ready-made parts](../../docs/design/ready-made.md) and [Composition](../../docs/design/composition.md#builder) own the subject;
 the rest is in [the crate's documentation](src/lib.rs).
@@ -50,9 +50,11 @@ room, with `--experts DIR` for a folder of experts ([`rheon-cli`](../rheon-cli))
 
 - **Made-up models,** with experts and dense: on the CPU, against the authors' code after each first part of their layers, the
   layer that guesses and the n-gram hash included; on Metal, near the CPU's and both held to recorded logits
-  (`rheon-backend-metal`'s `tests/qwen.rs`). Through the builder on Metal (`tests/ready.rs`): the one with experts held to
+  (`tests/devices.rs`). Through the builder on Metal (`tests/ready.rs`): the one with experts held to
   recorded picks and log probabilities, the dense one the same bytes unquantized and in affine. Through the builder on the CPU:
-  alone and on two ranks of uneven budgets in one process, one rank's bytes; read in each form above. Not on CUDA: its backend lacks some of the layers (listed in `tests/backends.rs`).
+  alone and on two ranks of uneven budgets in one process, one rank's bytes; read in each form above. The engine's suites run
+  over the one with experts on the CPU (`tests/engine.rs`): the scheduler's, with its layer that guesses on and off; ranks, its
+  route finished on the device; guesses on ranks; backwards on ranks, for the trunk and none for the layer that guesses; and the guesser's own. Not on CUDA: its backend lacks some of the layers (listed in `tests/backends.rs`).
 - **The real checkpoint:** Qwen4-35B-A3B, `bf16` or with 4-bit experts, on one Apple silicon host (an Apple M4 Max (64 GB) or an
   Apple M4 Pro (48 GB)) and on both linked by Thunderbolt RDMA; `bf16` through `rheon run` on one host and two. Its own `bf16`
   files gave the same greedy tokens through today's builder as before, on the 64 GB host. Cut to four layers, on Metal, it gives

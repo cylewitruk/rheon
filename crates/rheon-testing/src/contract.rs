@@ -25,19 +25,23 @@ pub struct Device<B: Backend> {
     pub overwrite: fn(&mut B::Buffer, &[u8]) -> Result<()>,
 }
 
-/// Declares a test for each function named, of a module of [`contract`](crate::contract), on a device.
-#[doc(hidden)]
+/// Declares a test for each function named, of the module whose path is in brackets, on what an expression gives: `fn name()` calls
+/// `module::name(&device)`. Each has the attributes in the brackets before.
+///
+/// ```ignore
+/// rheon_testing::tests_on! { [#[ignore = "needs a CUDA device"]] cuda(), [super]: runs_alone, runs_beside_others }
+/// ```
 #[macro_export]
-macro_rules! contract_tests {
-    (@one [$(#[$attr:meta])*] $device:expr, $module:ident, $name:ident) => {
+macro_rules! tests_on {
+    (@one [$(#[$attr:meta])*] $device:expr, [$($module:tt)*], $name:ident) => {
         #[test]
         $(#[$attr])*
         fn $name() {
-            $crate::contract::$module::$name(&$device);
+            $($module)*::$name(&$device);
         }
     };
-    ($attrs:tt $device:expr, $module:ident: $($name:ident),* $(,)?) => {
-        $($crate::contract_tests! { @one $attrs $device, $module, $name })*
+    ($attrs:tt $device:expr, $module:tt: $($name:ident),* $(,)?) => {
+        $($crate::tests_on! { @one $attrs $device, $module, $name })*
     };
 }
 
@@ -46,8 +50,8 @@ macro_rules! contract_tests {
 #[macro_export]
 macro_rules! behind_contract {
     ($device:expr $(, #[$attr:meta])* $(,)?) => {
-        $crate::contract_tests! {
-            [$(#[$attr])*] $device, behind:
+        $crate::tests_on! {
+            [$(#[$attr])*] $device, [$crate::contract::behind]:
             buffers_are_put_behind_the_last_one,
             room_is_given_out_once,
             frozen_handles_read_all_and_forks_share_them,
@@ -60,8 +64,8 @@ macro_rules! behind_contract {
 #[macro_export]
 macro_rules! blocks_contract {
     ($device:expr $(, #[$attr:meta])* $(,)?) => {
-        $crate::contract_tests! {
-            [$(#[$attr])*] $device, blocks:
+        $crate::tests_on! {
+            [$(#[$attr])*] $device, [$crate::contract::blocks]:
             parts_hold_their_own_bytes,
             a_part_that_cannot_be_is_told_from_one_in_use,
             pieces_of_a_part_written_at_once_all_stay,
@@ -80,8 +84,8 @@ macro_rules! blocks_contract {
 #[macro_export]
 macro_rules! completions_contract {
     ($device:expr $(, #[$attr:meta])* $(,)?) => {
-        $crate::contract_tests! {
-            [$(#[$attr])*] $device, completions:
+        $crate::tests_on! {
+            [$(#[$attr])*] $device, [$crate::contract::completions]:
             reordered_completions_resolve_independently,
             failed_read_leaves_output_untouched_and_propagates,
             a_failure_midway_keeps_what_ran_and_skips_the_rest,
@@ -100,8 +104,8 @@ macro_rules! completions_contract {
 #[macro_export]
 macro_rules! memory_contract {
     ($device:expr $(, #[$attr:meta])* $(,)?) => {
-        $crate::contract_tests! {
-            [$(#[$attr])*] $device, memory:
+        $crate::tests_on! {
+            [$(#[$attr])*] $device, [$crate::contract::memory]:
             buffers_start_zeroed_and_have_the_length_asked_for,
             an_overwrite_must_fill_its_buffer,
             writers_and_queued_commands_keep_a_buffer_in_use,

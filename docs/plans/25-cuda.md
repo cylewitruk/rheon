@@ -38,6 +38,8 @@ At `5b65e93` the crate has 153 ignored tests (142 at `8b0462a`): 152 say `needs 
 (`memory_of_another_device_is_refused`). Recount from the test binaries at the revision under test. Run them explicitly on suitable
 hardware with `cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only`; on one GPU add
 `-E 'not test(memory_of_another_device_is_refused)'`, as that test opens a second device.
+Since `abe9a5d` the tests of a family's model on CUDA are in the families' crates: run them too, with
+`cargo nextest run -p rheon-arch-glm5 -p rheon-arch-deepseek4 -p rheon-arch-llama -p rheon-arch-qwen35 --all-features --run-ignored only -E 'binary(devices) & test(/^cuda::/)'`.
 Record the GPU class, driver, toolkit and compiler versions, compute capability, features, revision, passes, skips and failures.
 CPU substitutions and successful compilation leave the device result open.
 
