@@ -231,7 +231,9 @@ fn unweighted_picks_are_served_in_the_order_of_their_experts() {
     };
     let served = pick_order(&experts(&store, &picks));
     assert_eq!(served, [pick(0, 1), pick(0, 0), pick(0, 2)]);
-    let by_expert: Vec<PickId> = picks.by_expert().into_values().flatten().collect();
+    let by_expert: Vec<PickId> = (picks.by_expert_weighted().into_values().flatten())
+        .map(|(pick, _)| pick)
+        .collect();
     assert_eq!(served, by_expert);
 }
 

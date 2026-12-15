@@ -135,20 +135,13 @@ where
 
 /// An engine timed as it runs: its last prompt's read, and each decode since, whether it ran a round, and the guesses it checked.
 /// It calls `M` once its first prompt is read: to mark where decoding starts.
-pub struct Timed<'e, E, M = fn()> {
+pub struct Timed<'e, E, M> {
     engine: &'e mut E,
     read: Option<(rheon_sample::Read, f64)>,
     calls: Vec<(bool, f64)>,
     checked: usize,
     right: usize,
     decoding: Option<M>,
-}
-
-impl<'e, E: Timing> Timed<'e, E> {
-    /// `engine`, timed.
-    pub fn new(engine: &'e mut E) -> Self {
-        Timed::marked(engine, || {})
-    }
 }
 
 impl<'e, E: Timing, M: FnOnce()> Timed<'e, E, M> {

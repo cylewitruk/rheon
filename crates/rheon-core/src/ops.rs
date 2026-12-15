@@ -140,15 +140,6 @@ impl Picks {
         }
     }
 
-    /// The picks each expert serves, by ascending expert id.
-    pub fn by_expert(&self) -> BTreeMap<u16, Vec<PickId>> {
-        let mut experts = BTreeMap::<_, Vec<_>>::new();
-        for &(pick, expert) in &self.picks {
-            experts.entry(expert).or_default().push(pick);
-        }
-        experts
-    }
-
     /// Fails unless there are no weights, each pick's being 1, or one for each pick.
     pub fn check_weights(&self) -> Result<()> {
         check_weights(self.picks.len(), self.weights.len())
@@ -208,7 +199,12 @@ mod tests {
         let picks = Picks::select(&route(CombineOrder::Pick), |id| id != 1);
         assert_eq!((picks.rows, picks.picks.len()), (2, 5));
         assert_eq!(
-            picks.by_expert().into_iter().collect::<Vec<_>>(),
+            (picks.by_expert_weighted().into_iter())
+                .map(|(expert, served)| (
+                    expert,
+                    served.into_iter().map(|(pick, _)| pick).collect()
+                ))
+                .collect::<Vec<(u16, Vec<PickId>)>>(),
             [
                 (2, vec![pick(0, 1), pick(1, 0)]),
                 (7, vec![pick(0, 0), pick(0, 2)]),
