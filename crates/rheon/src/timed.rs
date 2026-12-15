@@ -144,13 +144,6 @@ pub struct Timed<'e, E, M = fn()> {
     decoding: Option<M>,
 }
 
-impl<'e, E: Timing> Timed<'e, E> {
-    /// `engine`, timed.
-    pub fn new(engine: &'e mut E) -> Self {
-        Timed::marked(engine, || {})
-    }
-}
-
 impl<'e, E: Timing, M: FnOnce()> Timed<'e, E, M> {
     /// `engine`, timed, calling `decoding` once its first prompt is read.
     pub const fn marked(engine: &'e mut E, decoding: M) -> Self {
