@@ -164,8 +164,8 @@ impl<X: Experts> Disks<X> {
             return Ok((Busy::of(source), parts));
         }
 
-        // The least count seen is taken only if it is still that count, else the choice is made again: threads choosing at once
-        // never take the same count of one source, so they spread as the counts say.
+        // The least count seen is taken only if it is still that count, else the choice is made again: while no reads finish, threads
+        // choosing at once never take the same count of one source, so they spread as the counts say.
         loop {
             let counted = holding()
                 .map(|(source, parts)| (source.busy.load(Ordering::Relaxed), source, parts));
