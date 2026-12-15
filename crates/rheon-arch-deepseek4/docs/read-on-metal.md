@@ -14,6 +14,9 @@ caches are in segments of 4,096 rows, others in one buffer.
 One Apple silicon host; its chip wasn't noted, nor the revision: it came with [#80](https://github.com/cylewitruk/rheon/pull/80)
 (`2c3cf4b`).
 
+Its cases are in [`bench/read-wide.toml`](../../../bench/read-wide.toml) and
+[`bench/read-blocks.toml`](../../../bench/read-blocks.toml), every engine keeping the GPU awake and 1 GiB of freed memory.
+
 ## `Wide`
 
 Time of the forms chosen over the kernel that reads one source (leaves of 32 merged as a tree). In brackets, the chosen forms'
