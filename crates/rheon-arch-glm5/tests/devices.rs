@@ -179,8 +179,22 @@ fn logits_agree_with_the_cpus<B: Runs>(device: &Device<B>) {
     }
 }
 
-/// The layer that guesses gives what it gives on the CPU: after a prompt in two chunks, a check that keeps part of its rows, and
-/// decoded tokens.
+/// Steps with the layer that guesses, over `tokens` (24): a prompt in two chunks, a check that keeps part of its rows, two decoded
+/// tokens, a check that keeps every row, and a decoded token after it. Each is its tokens, the rows it keeps and the token after
+/// them, if known.
+fn guessing_steps(tokens: &[u32]) -> [(&[u32], usize, Option<u32>); 7] {
+    [
+        (&tokens[..9], 9, None),
+        (&tokens[9..20], 11, None),
+        (&tokens[20..23], 2, Some(5)),
+        (&[5], 1, Some(tokens[23])),
+        (&tokens[23..], 1, Some(3)),
+        (&[3, 9], 2, Some(11)),
+        (&[11], 1, Some(4)),
+    ]
+}
+
+/// The layer that guesses gives what it gives on the CPU, over [`guessing_steps`].
 fn guesses_agree_with_the_cpus<B: Runs>(device: &Device<B>) {
     for (dtype, format) in KINDS {
         for &profile in device.profiles {
@@ -191,14 +205,7 @@ fn guesses_agree_with_the_cpus<B: Runs>(device: &Device<B>) {
             let cpu = cpu.with_drafts(&made);
             let tokens = tokens(24);
             let (mut got, mut want) = (model.start(), cpu.start());
-            let steps = [
-                (&tokens[..9], 9, None),
-                (&tokens[9..20], 11, None),
-                (&tokens[20..23], 2, Some(5)),
-                (&[5][..], 1, Some(tokens[23])),
-                (&tokens[23..], 1, Some(3)),
-            ];
-            for (at, (piece, kept, next)) in steps.into_iter().enumerate() {
+            for (at, (piece, kept, next)) in guessing_steps(&tokens).into_iter().enumerate() {
                 let name = format!("{dtype:?}, {format:?}, {profile:?}, step {at}");
                 let got = model.guess(&mut got, piece, kept, next).unwrap();
                 let want = cpu.guess(&mut want, piece, kept, next).unwrap();
@@ -821,12 +828,12 @@ macro_rules! on_each_device {
 mod metal {
     use std::sync::Arc;
 
-    use rheon_arch_glm5::testing::steps::{Engine, Made, config};
+    use rheon_arch_glm5::testing::steps::{self as made, Engine, Made, config};
     use rheon_backend_cpu::Backend as Cpu;
     use rheon_backend_metal::Backend;
     use rheon_core::Profile::{Native, Replay};
 
-    use super::{Device, KINDS, pieces, recorded, shape, tokens};
+    use super::{Device, KINDS, guessing_steps, pieces, recorded, shape, tokens};
 
     /// Metal, in both profiles.
     fn metal() -> Device<Backend> {
@@ -864,6 +871,45 @@ mod metal {
                     want.extend(cpu.run(shape, &mut on_cpu, piece).unwrap());
                 }
                 let name = format!("glm5_{dtype:?}_{format:?}_{profile:?}");
+                recorded::check_gpu(&format!("{name}_metal"), &got);
+                recorded::check(&format!("{name}_cpu"), &want);
+            }
+        }
+    }
+
+    /// Each kind's logits and guesses with the layer that guesses, on Metal and the CPU in both profiles, over
+    /// [`guessing_steps`], as recorded.
+    #[test]
+    fn guesses_are_those_recorded() {
+        let tokens = tokens(24);
+        for (dtype, format) in KINDS {
+            for profile in [Replay, Native] {
+                let made = Made::new(dtype, format);
+                let config = || made::drafting(dtype).with_profile(profile);
+                let metal = Engine::on_demand(metal().backend(), config(), &made, 12);
+                let metal = metal.with_drafts(&made);
+                let cpu = Engine::on_demand(Arc::new(Cpu::new()), config(), &made, 12);
+                let cpu = cpu.with_drafts(&made);
+                let (mut on_metal, mut on_cpu) = (metal.start(), cpu.start());
+
+                // Each step's logits, then its guess's, one after another.
+                let (mut got, mut want) = (Vec::new(), Vec::new());
+                for (piece, kept, next) in guessing_steps(&tokens) {
+                    let ran = metal.guess(&mut on_metal, piece, kept, next).unwrap();
+                    got.extend(
+                        ran.logits
+                            .into_iter()
+                            .chain(ran.guess.into_iter().flatten()),
+                    );
+                    let ran = cpu.guess(&mut on_cpu, piece, kept, next).unwrap();
+                    want.extend(
+                        ran.logits
+                            .into_iter()
+                            .chain(ran.guess.into_iter().flatten()),
+                    );
+                }
+
+                let name = format!("glm5_guesses_{dtype:?}_{format:?}_{profile:?}");
                 recorded::check_gpu(&format!("{name}_metal"), &got);
                 recorded::check(&format!("{name}_cpu"), &want);
             }
