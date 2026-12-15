@@ -135,7 +135,7 @@ where
 
 /// An engine timed as it runs: its last prompt's read, and each decode since, whether it ran a round, and the guesses it checked.
 /// It calls `M` once its first prompt is read: to mark where decoding starts.
-pub struct Timed<'e, E, M = fn()> {
+pub struct Timed<'e, E, M> {
     engine: &'e mut E,
     read: Option<(rheon_sample::Read, f64)>,
     calls: Vec<(bool, f64)>,
