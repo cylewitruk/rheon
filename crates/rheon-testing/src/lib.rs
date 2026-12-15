@@ -18,4 +18,5 @@ pub mod grown;
 pub mod host;
 pub mod prompts;
 pub mod recorded;
+pub mod steps;
 pub mod values;

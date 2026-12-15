@@ -21,7 +21,9 @@ is tested.
 | `folder`, `recorded` | Temporary folders; bytes recorded before a change that must keep them |
 | `prompts` | The prompt sets in [`bench/prompts`](../../bench/prompts/README.md), with the ids kept for a family |
 | `grown`, `host` | A term made outside `rheon_layers::base`; a made-up table whose rows the host gathers from memory |
+| `steps` | Steps of any model on any backend, every row scored and routes landed on the host; checks that cuts and forks keep bytes |
 | `contract` | A device backend's promises of its buffers, queues and completions, as tests generic over the backend |
+| `tests_on!` | Declares tests written once, generic over the backend, on one backend: the contract's, and the families' device tests |
 
 ## How it is used
 
@@ -33,6 +35,15 @@ use rheon_testing::behind_contract;
 behind_contract!(device());
 // Or, in its place, on a device the runner may not have (the same tests, by the same names):
 // behind_contract!(device(), #[ignore = "needs a CUDA device"]);
+```
+
+A family's tests are written once, generic over the backend, and declared on each device backend with `tests_on!`, as
+`rheon-arch-glm5`'s `tests/devices.rs` does:
+
+```rust,ignore
+mod cuda {
+    rheon_testing::tests_on! { [#[ignore = "needs a CUDA device"]] cuda(), [super]: logits_agree_with_the_cpus }
+}
 ```
 
 Bytes a change must keep, as GLM-5's and Qwen4's tests check them, recorded again with `RHEON_RECORD` set:

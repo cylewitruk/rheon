@@ -1,9 +1,11 @@
 //! The step IR can describe hyper-connected residuals, layers without experts, shared experts and a draft that starts from
 //! the backbone's final row.
 
+mod common;
+
 use std::assert_matches;
 
-use rheon_backend_cpu::Backend;
+use common::Backend;
 use rheon_core::{
     Error, RecordArithmetic,
     ir::{Bindings, Block, Bound, Lane, Mix, Passing, StepPlan, StepShape, ValueId, ValueKind},
