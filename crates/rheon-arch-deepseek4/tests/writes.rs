@@ -6,8 +6,10 @@ mod common;
 
 use std::{assert_matches, num::NonZeroUsize};
 
+use rheon_testing::values;
+
 use common::{
-    HEAD, HIDDEN, KEY, RATIOS, ROPE, T, WINDOW, authors_cuts, bf16s, fixture, format, frequencies,
+    HEAD, HIDDEN, KEY, RATIOS, ROPE, T, WINDOW, authors_cuts, fixtures, format, frequencies,
     inputs, rows_of,
 };
 
@@ -175,9 +177,7 @@ impl Writer {
     fn new(layer: usize) -> Self {
         let b = Backend::new();
         let (pooled, plain) = source_state(RATIOS[layer]);
-        let source = weights(&fixture("model.safetensors"), layer)
-            .source
-            .is_some();
+        let source = weights(&fixtures().file("model"), layer).source.is_some();
         let kept = match (pooled, plain) {
             (Some(p), _) if source => Some(Kept::Pooled(Pooled::empty(&b, &p).unwrap())),
             (_, Some(p)) if source => Some(Kept::Rows(Rows::empty(&b, &p).unwrap())),
@@ -228,7 +228,7 @@ fn step_all(writers: &mut [&mut Writer], xs: &[&[f32]], accepted: &[usize], chec
     let backend = Backend::new();
     let layer = writers[0].layer;
     let ratio = RATIOS[layer];
-    let layer_weights = weights(&fixture("model.safetensors"), layer);
+    let layer_weights = weights(&fixtures().file("model"), layer);
     let (written, freqs) = (params(ratio), frequencies(ratio));
     let places: Vec<Place> = (writers.iter().zip(xs))
         .map(|(writer, x)| Place {
@@ -450,19 +450,21 @@ fn differ(got: &[f32], want: &[f32]) -> (usize, f32) {
 
 #[test]
 fn each_layers_writes_are_the_authors_to_the_bit() {
-    let r = fixture("model_run.safetensors");
+    let r = fixtures().file("model_run");
     let cuts = authors_cuts();
     for layer in 0..RATIOS.len() {
         let writer = run(layer, &cuts);
         let (window, kept) = (&writer.rows, writer.kept.as_ref().map(kept_of));
-        let want = bf16s(
+        let want = values::floats(
+            T,
             r.require(&format!("layers.{layer}.window"))
                 .unwrap()
                 .bytes(),
         );
         assert_eq!(differ(window, &want), (0, 0.0), "layer {layer}'s window");
         let want = |what: &str| {
-            bf16s(
+            values::floats(
+                T,
                 r.require(&format!("layers.{layer}.{what}"))
                     .unwrap()
                     .bytes(),
@@ -658,7 +660,7 @@ fn write_with<S: State<Backend>, R>(
 
 #[test]
 fn writes_into_states_of_other_tensors_or_groups_are_refused() {
-    let f = fixture("model.safetensors");
+    let f = fixtures().file("model");
     let (two, one) = (weights(&f, 2), weights(&f, 6));
     let freqs = frequencies(2);
     // A window of two tensors.

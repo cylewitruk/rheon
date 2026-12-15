@@ -52,7 +52,7 @@ fn each_layers_attention_from_the_same_inputs_is_near_the_cpus<B: layers::Runs>(
 ) {
     for &profile in device.profiles {
         let c = whole::profiled(profile);
-        let run = "model_run.safetensors";
+        let run = "model_run";
         // The authors' steps, and a row a step: the window keeps a sequence's last `WINDOW - 1` rows, so with a row a step each is
         // compared right after it is written.
         let rows = whole::tokens().0.len();

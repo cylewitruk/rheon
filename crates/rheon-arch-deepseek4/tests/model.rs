@@ -5,7 +5,7 @@ mod common;
 
 use std::{assert_matches, fs};
 
-use common::{compare::logits_within, fixture, whole};
+use common::{compare::logits_within, fixtures, whole};
 use rheon_arch_deepseek4::{Config, attention};
 use rheon_backend_cpu::Backend;
 use rheon_core::{DType, Profile, TensorSource as _};
@@ -174,7 +174,7 @@ const EXPLAINED: [(usize, usize, f32); 1] = [(8, 6, 6e-5)];
 
 #[test]
 fn each_layers_logits_are_the_authors() {
-    let r = fixture("model_run.safetensors");
+    let r = fixtures().file("model_run");
     let layers = config(usize::MAX).layers.len();
     for layer in 0..layers {
         let c = config(layer + 1);
@@ -199,7 +199,7 @@ fn each_layers_logits_are_the_authors() {
 
 #[test]
 fn the_assembled_model_reads_and_scores_by_its_profile() {
-    let (b, f) = (Backend::new(), fixture("model.safetensors"));
+    let (b, f) = (Backend::new(), fixtures().file("model"));
     let blocks = Weighting::Blocks {
         slots: 64,
         rounded: DType::BF16,

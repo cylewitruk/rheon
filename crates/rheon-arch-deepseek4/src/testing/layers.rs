@@ -3,20 +3,20 @@
 
 use std::collections::BTreeMap;
 
-use half::bf16;
-use rheon_arch_deepseek4::{
-    Config, Sparse, SparseOps, SparseParams, SparseState, SparseWeights, attention, output, uses,
-};
 use rheon_core::{
-    Backend, CacheRows, Completion as _, DType, Queue as _, ReadBack, TensorDesc,
-    TensorSource as _, TensorView, ir::Effect,
+    Backend, CacheRows, Completion as _, Queue as _, ReadBack, TensorDesc, TensorSource as _,
+    ir::Effect,
 };
 use rheon_layers::{attn::Weighting, base::Linear};
 use rheon_mixers::Passed;
 use rheon_quant_fp::BlockFloat;
 use rheon_states::{Access, Held, Or, Place, RowTensor, State};
+use rheon_testing::{device, values};
 
-use super::{HIDDEN, authors_cuts, bf16s, fixture, format};
+use super::{HIDDEN, T, authors_cuts, fixtures, format};
+use crate::{
+    Config, Sparse, SparseOps, SparseParams, SparseState, SparseWeights, attention, output, uses,
+};
 
 /// What a backend runs a layer's attention with, and reads back.
 pub trait Runs: SparseOps<BlockFloat> + ReadBack {}
@@ -33,7 +33,7 @@ type Layer<B> = (
 
 /// Each layer's attention of `c`, its read's weights as `weighting` says.
 pub fn layers<B: Runs>(b: &B, (c, weighting): (&Config, Weighting)) -> Vec<Layer<B>> {
-    let f = fixture("model.safetensors");
+    let f = fixtures().file("model");
     (0..c.layers.len())
         .map(|l| {
             let (params, weights) = attention(b, c, (&format(), &f), l).unwrap();
@@ -46,16 +46,6 @@ pub fn layers<B: Runs>(b: &B, (c, weighting): (&Config, Weighting)) -> Vec<Layer
             )
         })
         .collect()
-}
-
-/// `values` as a buffer of `bf16`.
-pub fn bf16_on<B: Backend>(b: &B, values: &[f32]) -> B::Buffer {
-    let bytes: Vec<u8> = values
-        .iter()
-        .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
-        .collect();
-    let desc = TensorDesc::new(DType::BF16, [values.len()]);
-    b.upload(&TensorView::new(desc, &bytes).unwrap()).unwrap()
 }
 
 /// Each layer's heads' values before the grouped output, and its outputs, over the authors' steps, each row's, from its inputs in
@@ -90,9 +80,10 @@ pub fn run_layers<B: Runs>(
     weighting: Weighting,
 ) -> Ran {
     let layers = layers(b, (c, weighting));
-    let run = fixture(run);
+    let run = fixtures().file(run);
     let inputs: Vec<_> = (0..c.layers.len())
-        .map(|l| bf16s(run.require(&format!("layers.{l}.input")).unwrap().bytes()))
+        .map(|l| run.require(&format!("layers.{l}.input")).unwrap())
+        .map(|input| values::floats(T, input.bytes()))
         .collect();
     let mut kept: BTreeMap<u16, (Params<B>, Kept<B>)> = BTreeMap::new();
     let mut ran = Ran {
@@ -143,7 +134,7 @@ pub fn run_layers<B: Runs>(
                     at,
                 }]);
             }
-            let x = bf16_on(b, &inputs[layer][start * HIDDEN..end * HIDDEN]);
+            let x = device::upload(b, T, &inputs[layer][start * HIDDEN..end * HIDDEN]);
             let mut out = b
                 .alloc_unset(&TensorDesc::new(c.dtype, [at.rows, HIDDEN]))
                 .unwrap();
@@ -228,8 +219,8 @@ impl Ran {
         for (layer, (heads, out)) in outs.iter().enumerate() {
             self.outputs[layer]
                 .0
-                .extend(bf16s(&b.read_back(heads).unwrap()));
-            let out = bf16s(&b.read_back(out).unwrap());
+                .extend(values::floats(T, &b.read_back(heads).unwrap()));
+            let out = values::floats(T, &b.read_back(out).unwrap());
             self.outputs[layer].1.extend(&out[..rows * HIDDEN]);
         }
     }

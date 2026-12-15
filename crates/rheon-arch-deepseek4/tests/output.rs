@@ -5,7 +5,9 @@ mod common;
 
 use std::ops::Range;
 
-use common::{HIDDEN, RATIOS, T, bf16_buffer, bf16s, fixture, format, rows_of};
+use rheon_testing::values;
+
+use common::{HIDDEN, RATIOS, T, bf16_buffer, fixtures, format, rows_of};
 use rheon_arch_deepseek4::{Groups, OutputParams, OutputWeights, output};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{Backend as _, Completion as _, Queue as _, TensorDesc, TensorSource as _};
@@ -27,11 +29,7 @@ fn weights(
     format: &BlockFloat,
     bias: Option<f32>,
 ) -> OutputWeights<rheon_backend_cpu::Matrix, Backend> {
-    let (b, f, rounded) = (
-        Backend::new(),
-        fixture("model.safetensors"),
-        common::format(),
-    );
+    let (b, f, rounded) = (Backend::new(), fixtures().file("model"), common::format());
     let loader = |format| Loader {
         backend: &b,
         format,
@@ -65,10 +63,14 @@ fn output_of(layer: usize, format: &BlockFloat) -> (Vec<f32>, Vec<f32>) {
 
 /// The same, each group's product with a bias of `bias`, if given.
 fn biased_output_of(layer: usize, format: &BlockFloat, bias: Option<f32>) -> (Vec<f32>, Vec<f32>) {
-    let r = fixture("model_run.safetensors");
+    let r = fixtures().file("model_run");
     let b = Backend::new();
-    let values = bf16s(r.require(&format!("layers.{layer}.heads")).unwrap().bytes());
-    let want = bf16s(
+    let values = values::floats(
+        T,
+        r.require(&format!("layers.{layer}.heads")).unwrap().bytes(),
+    );
+    let want = values::floats(
+        T,
         r.require(&format!("layers.{layer}.output"))
             .unwrap()
             .bytes(),
