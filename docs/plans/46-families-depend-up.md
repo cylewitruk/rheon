@@ -4,7 +4,7 @@ The builder is how an engine is put together, and it knows no model family. A fa
 implements the builder's contracts; a user adds that crate beside `rheon` and builds with it. This plan turns that dependency, and
 with it gives the engine tests of its own. It builds no capability and changes no output byte. Built: the made-up family and the
 builder's tests over it; GLM-5's, Llama's and Qwen4's wiring in their crates; the engine's suites, the families' device tests and
-core's stand-in backend ([crates](../design/crates.md#tests)). Left: DeepSeek-V4.1.
+core's stand-in backend ([crates](../design/crates.md#tests)). Left: DeepSeek-V4.1, and backends listed once.
 
 ## Decided
 

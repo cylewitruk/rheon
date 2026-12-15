@@ -804,7 +804,8 @@ where
         self.tables.reads()
     }
 
-    /// How many experts it guessed, and how many of them weren't loaded yet; none if it doesn't guess.
+    /// How many experts it guessed, and how many of them weren't loaded yet, once its guesser has taken in what it was told; none if
+    /// it doesn't guess.
     pub fn guessed(&self) -> Option<[u64; 2]> {
         self.guesses.as_deref().map(G::counts)
     }

@@ -93,7 +93,9 @@ impl<B: Backend, S: ExpertStore<B> + 'static> MakeGuesser<B, S> for Lookahead {
         predict::Lookahead::new(Arc::clone(rank.store), routers()?, far, owns).map(Some)
     }
 
+    /// Once its thread has taken in what it was told.
     fn counts(guesses: &Self::Guesses) -> [u64; 2] {
+        guesses.accuracy();
         guesses.counts()
     }
 
