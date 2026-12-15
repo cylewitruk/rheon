@@ -1,11 +1,13 @@
 //! Backward plans derived from forward ones.
 
+mod common;
+
 use std::{assert_matches, collections::BTreeSet, convert::Infallible};
 
-use rheon_backend_cpu::{Backend, Buffer};
+use common::{Backend, Buffer};
 use rheon_core::{
-    Activations, Architecture, DType, Dense, Error, Expert, ParamKey, ParamUse, ProductKey,
-    RecordArithmetic, Result, Set,
+    Activations, Architecture, DType, Dense, DeviceBuffer as _, Error, Expert, ParamKey, ParamUse,
+    ProductKey, RecordArithmetic, Result, Set,
     capability::{Stats, Trains},
     ir::{
         Back, Block, Effect, Fragment, FragmentInput, FragmentOutput, FragmentStage, GradientUse,
@@ -1152,22 +1154,23 @@ fn captures_are_kept_by_their_forward_stages_place_and_key_and_taken_once() {
     // The embedding and the entry have no backward: nothing of theirs is wanted.
     assert_eq!(captures.wanted(0).count(), 0);
     assert_eq!(captures.wanted(1).count(), 0);
-    let one = |v: f32| Buffer::from_f32s(&[v]);
+    let [kept, again, apart] = [(); 3].map(|()| Buffer::new());
+    let [kept_id, apart_id] = [kept.id(), apart.id()];
     assert_matches!(
-        captures.put(0, gate.clone(), one(0.0)),
+        captures.put(0, gate.clone(), Buffer::new()),
         Err(Error::InvalidConfig(_))
     );
-    captures.put(2, gate.clone(), one(1.0)).unwrap();
+    captures.put(2, gate.clone(), kept).unwrap();
     assert_matches!(
-        captures.put(2, gate.clone(), one(9.0)),
+        captures.put(2, gate.clone(), again),
         Err(Error::InvalidConfig(_))
     );
     // The same key at another stage of the same origin is apart.
-    captures.put(3, gate.clone(), one(2.0)).unwrap();
+    captures.put(3, gate.clone(), apart).unwrap();
     let taken = captures.take(2);
     assert_eq!(taken.len(), 1);
-    assert_eq!(taken[&gate].to_f32s(), [1.0]);
+    assert_eq!(taken[&gate].id(), kept_id);
     assert!(captures.take(2).is_empty());
-    assert_eq!(captures.take(3)[&gate].to_f32s(), [2.0]);
+    assert_eq!(captures.take(3)[&gate].id(), apart_id);
     assert_eq!(captures.counts(), [2, 2]);
 }
