@@ -95,6 +95,14 @@ impl<'a> Busy<'a> {
         source.busy.fetch_add(1, Ordering::Relaxed);
         Self(source)
     }
+
+    /// Counts `source` busy if its count is still `seen`.
+    fn if_still(source: &'a Added, seen: usize) -> Option<Self> {
+        (source.busy)
+            .compare_exchange(seen, seen + 1, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(source))
+    }
 }
 
 impl Drop for Busy<'_> {
@@ -144,16 +152,28 @@ impl<X: Experts> Disks<X> {
         self.whole = whole;
     }
 
-    /// The least busy of the sources holding `key`, the first added on a tie, with its parts there.
-    fn least_busy(&self, key: ExpertKey) -> Result<(&Added, &[Part])> {
-        let mut holding =
-            (self.sources.iter()).filter_map(|source| Some((source, &**source.parts.get(&key)?)));
-        // As far as the counts say: two threads may pick the same at once.
-        let chosen = match &*self.sources {
-            [_] => holding.next(),
-            _ => holding.min_by_key(|(source, _)| source.busy.load(Ordering::Relaxed)),
+    /// The least busy of the sources holding `key`, the first added on a tie, counted busy, with its parts there.
+    fn least_busy(&self, key: ExpertKey) -> Result<(Busy<'_>, &[Part])> {
+        let missing = || Error::InvalidConfig(format!("no {key:?} here"));
+        let holding = || {
+            (self.sources.iter()).filter_map(|source| Some((source, &**source.parts.get(&key)?)))
         };
-        chosen.ok_or_else(|| Error::InvalidConfig(format!("no {key:?} here")))
+        if let [source] = &*self.sources {
+            let parts = source.parts.get(&key).ok_or_else(missing)?;
+            return Ok((Busy::of(source), parts));
+        }
+
+        // A count is taken only if it is still the one the choice saw; else the choice is made again, so that threads choosing at
+        // once spread as the counts say.
+        loop {
+            let counted = holding()
+                .map(|(source, parts)| (source.busy.load(Ordering::Relaxed), source, parts));
+            let (seen, source, parts) =
+                counted.min_by_key(|(seen, ..)| *seen).ok_or_else(missing)?;
+            if let Some(busy) = Busy::if_still(source, seen) {
+                return Ok((busy, parts));
+            }
+        }
     }
 
     /// Bytes read from each source, in the order added.
@@ -208,7 +228,7 @@ impl<X: Experts> Reader for Disks<X> {
     }
 
     fn read_into(&self, key: ExpertKey, part: usize, at: usize, to: &mut [u8]) -> Result<()> {
-        let (source, parts) = self.least_busy(key)?;
+        let (busy, parts) = self.least_busy(key)?;
         let Some(Part { file, range }) = parts.get(part) else {
             return Err(Error::InvalidConfig(format!("no part {part} of {key:?}")));
         };
@@ -223,7 +243,7 @@ impl<X: Experts> Reader for Disks<X> {
                 to.len()
             )));
         };
-        let _busy = Busy::of(source);
+        let source = busy.0;
         source.read(*file, start, to)
     }
 
@@ -260,8 +280,8 @@ impl<X: Experts> Reader for Disks<X> {
         };
         let layout = self.catalog.layout(key)?;
         // One source for the whole piece, counted busy until its last read.
-        let (source, parts) = self.least_busy(key)?;
-        let _busy = Busy::of(source);
+        let (busy, parts) = self.least_busy(key)?;
+        let source = busy.0;
         // A source holding the record in one run reads the piece whole, gaps included, from where its first part lies.
         if source.in_one.contains(&key) {
             let first = (layout.parts().map(|part| part.range.start).zip(parts))
@@ -455,7 +475,8 @@ mod tests {
         ops::Range,
         os::unix::fs::FileExt as _,
         path::{Path, PathBuf},
-        sync::{Arc, atomic::Ordering},
+        sync::{Arc, Barrier, atomic::Ordering},
+        thread,
     };
 
     use rheon_core::{DType, Error, ExpertCatalog, Result, TensorDesc, TensorView};
@@ -930,6 +951,46 @@ mod tests {
         assert_matches!(
             Contiguous::open(&copy).unwrap().of(&rank_model),
             Err(Error::InvalidConfig(m)) if m.contains("isn't the one the other names")
+        );
+    }
+
+    #[test]
+    fn threads_choosing_at_once_spread_over_the_copies_as_the_counts_say() {
+        let (source, mirror) = (
+            TempDir::checkpoint("ssd-spread"),
+            TempDir::checkpoint("ssd-spread-mirror"),
+        );
+        let catalog = catalog();
+        let beside = TempDir::new("ssd-spread-copy");
+        let copy = copied(&catalog, source.path(), &beside, None);
+        let disks = opened(catalog, source.path(), &[mirror.path().to_path_buf(), copy]).unwrap();
+        let (copies, each) = (disks.sources.len(), 4);
+        let (chosen, counted) = (Barrier::new(copies * each), Barrier::new(copies * each + 1));
+
+        // Every thread chooses at once and holds its count until all have chosen and the counts are read.
+        let busy = thread::scope(|scope| {
+            for _ in 0..copies * each {
+                scope.spawn(|| {
+                    chosen.wait();
+                    let _busy = disks.least_busy(key(0)).unwrap();
+                    counted.wait();
+                    counted.wait();
+                });
+            }
+            counted.wait();
+            let busy: Vec<usize> = (disks.sources.iter())
+                .map(|source| source.busy.load(Ordering::Relaxed))
+                .collect();
+            counted.wait();
+            busy
+        });
+
+        assert_eq!(busy, vec![each; copies]);
+        assert!(
+            disks
+                .sources
+                .iter()
+                .all(|source| source.busy.load(Ordering::Relaxed) == 0)
         );
     }
 
