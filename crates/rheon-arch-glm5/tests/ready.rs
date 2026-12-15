@@ -70,7 +70,11 @@ fn glm5_alone(changes: &[&str]) -> Vec<u8> {
         .unwrap()
         .change("store.slots=15")
         .unwrap();
-    for change in ["model.drafts=false"].iter().chain(changes) {
+    // A GPU kept awake gives the same bytes, and slows a virtual one.
+    for change in ["model.drafts=false", "host.awake=false"]
+        .iter()
+        .chain(changes)
+    {
         layers = layers.change(change).unwrap();
     }
     macro_rules! alone {
