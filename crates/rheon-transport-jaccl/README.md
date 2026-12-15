@@ -42,8 +42,8 @@ backend's pinned memory (`tests/zero_copy.rs` and unit tests); the real link has
 Apple silicon hosts linked by Thunderbolt for GLM-5.3-Flash and Qwen4-35B-A3B. Measured: [one
 exchange](../../docs/benchmarks/two-hosts/an-exchange.md) (an 8 KiB request and a 36 KiB reply, 14.5 µs without copies against
 20.8 with), and [decoding over it](../../docs/benchmarks/two-hosts/split-over-two-hosts.md#without-copies-against-copied). Open:
-when a registered range can be reused, queue queries after a stall, reply slot sizes ([plan
-3](../../docs/plans/03-expert-parallel.md)).
+when a registered range can be reused, queue queries after a stall, reply slot sizes
+([#156](https://github.com/cylewitruk/rheon/issues/156)).
 
 ## To know
 

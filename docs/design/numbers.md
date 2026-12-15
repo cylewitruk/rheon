@@ -68,6 +68,8 @@ For supported models and settings. What anyone plugs in has the promises its tes
   the same bytes as the others that may do it. Two kinds of GPU may qualify for experts and not for attention; being qualified
   for experts doesn't allow moving a whole conversation there. Work goes where it is placed either way; qualification is
   measured and reported.
+- **Native on made-up GLM-5 models:** on the CPU and Metal a prompt gives the same bytes whole, cut around the 16 rows that replays
+  tell apart (at 16 and at 17), checked as a draft, or decoded (`rheon-arch-glm5`'s `tests/model.rs` and `tests/devices.rs`).
 - **A model in a format new to it** compiles where a backend has the layers. It counts as running once a made-up folder of it has
   run to logits within the limits, and as running a real checkpoint once one has. Today's tests of such pairs compare the tokens
   picked and the log probabilities of some of the likeliest, not yet all logits.

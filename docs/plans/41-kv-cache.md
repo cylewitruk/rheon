@@ -25,7 +25,7 @@ with the cache. A recurrent-only mixer needs no KV store.
 | Transfer implementation | Moves byte ranges between the selected tiers. Reports readiness or failure and retains the source and destination until work finishes. A backend can order the consuming batch after readiness. |
 
 For resident tensors, use today's `CacheRows` and fused kernels directly. For paged tensors, add a paged read operand in
-`rheon-layers-attn`: pool buffers, a versioned logical-page table, first visible entry, page geometry and the step's
+`rheon-layers`' `attn` module: pool buffers, a versioned logical-page table, first visible entry, page geometry and the step's
 visible tail. One source has a common row numbering. Each tensor has its own physical location, width and tier.
 The kernel translates original picks or ranges through the table and splits reductions at the same **logical** slots as
 resident. This avoids a per-pick remapping buffer and concatenating all pages for each read (Metal's `together` copies
@@ -37,7 +37,7 @@ An exact selection becomes actionable when its producer finishes. A later consum
 An architecture may also supply a superset or a prediction as a hint. The cache may warm some, all or none of those
 pages. Attention always resolves its actual read, including misses. The store translates logical hints to page
 identities. Share hint handling with expert prefetch where the semantics agree. Today's `Hinted` is specific to
-expert stores. MFlashKV gives I/O a head start with a
+expert stores, and may go ([#138](https://github.com/cylewitruk/rheon/issues/138)). MFlashKV gives I/O a head start with a
 trained selector and demonstrates batched accelerator-issued transfers. A model's lead time, selection-block size and a device's I/O
 alignment are independent inputs here. [MFlashKV paper, §§5–7](https://arxiv.org/abs/2612.09588v1) · [I/O engine](https://github.com/MiniMax-AI/MFlashKV)
 
@@ -130,7 +130,7 @@ outstanding segments, read scratch and dirty writeback.
 Until runtime [topology](../design/overview.md) and [host budgets](02-plain-engine.md#memory) are built, supply
 pool limits and any backing location explicitly per rank. Check each pool locally and report the sum. Sizing pools
 against all other allocations waits for plan 2. Admitting or delaying helpers against the combined peak belongs to
-[plan 9](09-helpers.md#memory). Neither is needed to page a single sequence.
+helpers ([#160](https://github.com/cylewitruk/rheon/issues/160)). Neither is needed to page a single sequence.
 
 **Earlier consumers have first claim.** Admit reads in consumption order. A later hint can warm evictable pages.
 An early fetch or range pin may use only capacity left after reserving the outstanding needs of every earlier consumer
@@ -165,14 +165,14 @@ These are qualification cases. The cache sees source schemas and read requests i
 The [attention choices](../design/ready-made.md), [Qwen4's index](../design/crates.md#layer-families) and
 [DeepSeek-V4.1's layers](../../crates/rheon-arch-deepseek4/docs/the-checkpoint.md#its-settings) describe the family arithmetic and fixtures.
 Model-defined compression is part of the stored bytes. Changing their precision belongs to the separate
-[plan for changes to answers](13-may-change-answers.md).
+work on changes to answers ([#163](https://github.com/cylewitruk/rheon/issues/163)).
 
 ### Deciding whether to build file backing
 
 After step 1, run **2a** alongside paging. Start with Qwen4-35B-A3B for its potential memory saving. At
 [its checkpoint's shapes](../../crates/rheon-arch-qwen4/docs/one-host-and-two.md#the-checkpoint), ten attention layers each keep two 256-wide
 heads of both K and V in `bf16`. That is 20 KiB per token, 20 GiB at 1,048,576 tokens, excluding the 640 MiB of pooled keys scanned there.
-For comparison, [plan 13](13-may-change-answers.md) estimates 1.2 GB for GLM-5.3-Flash at 100,000 tokens.
+For comparison, [plan 4](04-turns-and-prefixes.md#what-a-point-costs) estimates 1.2 GB for GLM-5.3-Flash at 100,000 tokens.
 DeepSeek-V4.1's decoded entries take
 [3.125 GiB](../../crates/rheon-arch-deepseek4/docs/the-checkpoint.md#what-a-row-reads-and-a-sequence-keeps) **including** index keys at
 1,048,576 tokens. Compare the bytes actually eligible for eviction at matched lengths and concurrency.
@@ -263,7 +263,8 @@ a retry starts from the same committed point. Reclaim extents after the last ver
 
 The engine creates a private temporary file on the rank's chosen storage device. Take the directory from topology
 or the explicit rank setting. Generate names inside it and make the directory and file owner-only from creation,
-as for [saved conversations](10-saving.md#privacy). Only [save/load](10-saving.md) creates restartable conversations.
+as for saved conversations ([#161](https://github.com/cylewitruk/rheon/issues/161)). Only save/load creates restartable
+conversations.
 
 Prefer an anonymous or immediately unlinked file. The last close releases it even after a crash. For named files,
 serialize creation and cleanup, hold an exclusive ownership lock for the file's lifetime, drain transfers and
@@ -305,7 +306,7 @@ of sealed pages with deferred writeback under pressure, including bytes written 
 
 | Step | Work | Evidence before moving on |
 | ---- | ---- | ---- |
-| 1. Resident | Factor logical reads and appends from `rheon-states` (`Rows`, `Pooled`, `Grown`), GLM-5's state and `rheon-layers-attn`. Keep direct kernels. Record exact reads, including [GLM-5's fused choices](#recording-glm-5-reads), and check against fixtures. | Compare resident bytes, allocations and decode time with today's engine on qualified CPU and device paths. Check resident training gradients. |
+| 1. Resident | Factor logical reads and appends from `rheon-states` (`Rows`, `Pooled`, `Grown`), GLM-5's state and `rheon-layers`' `attn` module. Keep direct kernels. Record exact reads, including [GLM-5's fused choices](#recording-glm-5-reads), and check against fixtures. | Compare resident bytes, allocations and decode time with today's engine on qualified CPU and device paths. Check resident training gradients. |
 | 2. Paged | After 1, build paging regardless of 2a. Add region ownership, builder choice and storage description in `PlanCtx`. Wire range, picked and multi-source reads into the attention families. | CPU first, then qualify devices per op. Check growth, rewinds, concurrent fills, GLM's ranked picks and DeepSeek's padded reductions. |
 | 2a. Decide on NVMe | After 1, [replay reads and measure empty landings](#deciding-whether-to-build-file-backing). | Record the workload, budget, estimates, measurements and decision on 2b–4. |
 | 2b. Plan and schedule a fetch | After 2 and a positive decision, implement Select, Resolve, Consume and the tile join over memory first. Validate operands and state uses. Add optional cuts and typed pass landings. Start with Qwen4. For backed GLM split pick/consume with fixed shapes and best-first order, keeping resident fused. | Whole, split and tiled calls give identical bytes on the CPU. Shared boundaries commit once. Abandonment releases pins. Actual landings stay within the reported bound. |

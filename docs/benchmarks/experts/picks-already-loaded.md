@@ -19,4 +19,4 @@ These are one host's own calls. A layer goes on only when all hosts have theirs:
 | One host, room for 79% of all experts | 70% | 63% |
 | One host, room for 91% | 79% | 75% |
 
-These bound what [going on before a route is known](../../plans/05-routed-layer.md#going-on-before-its-known) could win.
+These bound what [going on before a route is known](https://github.com/cylewitruk/rheon/issues/157) could win.

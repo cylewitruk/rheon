@@ -14,7 +14,7 @@ launch's cost) have no record to check against; the [benchmarks](benchmarks/READ
 | GLM-5 | Made-up, whole | Made-up, whole | Made-up, whole; not run on a GPU yet | GLM-5.3-Flash, 4 bits, on one host or two; `rheon run` on two, `rheon serve` on one and two |
 | Qwen3.5 with experts | Made-up, whole | Made-up, whole | Made-up, whole; not run on a GPU yet | Not yet |
 | Qwen4 | Made-up, whole, with its layer that guesses | Made-up, whole | No | Qwen4-35B-A3B, `bf16` or 4 bits, on one host or two; `bf16` through `rheon` on both |
-| Llama | Made-up, whole | Built through the builder and `rheon`; not shown by a test | Made-up, whole; not run on a GPU yet | Not yet |
+| Llama | Made-up, whole | Made-up, whole; through the builder and `rheon` built, not shown by a test | Made-up, whole; not run on a GPU yet | Not yet |
 | DeepSeek-V4.1 | Made-up, whole; a cut of the real checkpoint | Made-up, whole; a cut of the real checkpoint | Made-up, whole; not run on a GPU yet | DeepSeek-V4.1-Flash-1017, greedy tokens by ids on one Apple silicon host; not yet through `rheon`, its speed not measured |
 
 | Capability | State |
@@ -89,14 +89,13 @@ Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 
 
 | | What |
 | ---- | ---- |
-| [Guessing ahead](plans/07-guessing-ahead.md) | Built and measured on GLM-5.3; next: loading what the guesses name sooner, and enabling the existing device decision in the plain scheduler |
+| [Guessing ahead](design/execution.md) | Built and [measured](../crates/rheon-arch-glm5/docs/guessing-ahead.md) on GLM-5.3; next ([#159](https://github.com/cylewitruk/rheon/issues/159)): loading what the guesses name sooner, and enabling the existing device decision in the plain scheduler |
 | [Qwen4](plans/28-qwen4.md) | Built, and runs on its real checkpoint ([records](../crates/rheon-arch-qwen4/README.md#measured)); next: tiled products for prompt speed, a comparison with llama.cpp, and what wasn't measured (energy, landing alone, long contexts) |
-| [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: a family for the builder, the real 35B, and the comparison with MLX on the same files |
+| [Qwen3.5 with experts](https://github.com/cylewitruk/rheon/issues/165) | Runs made-up on the CPU and Metal; next: a family for the builder, the real 35B, and the comparison with MLX on the same files |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 157 device tests, 126 in its crate and 31 of the families' models (one of them needs two GPUs), wait for a GPU, then what memory of its own changes, and a real model |
 | [DeepSeek-V4.1](plans/37-deepseek-v41.md) | Runs whole, made-up, on the CPU and Metal, and its real checkpoint by token ids on one host; on a cut of that, the CPU's logits are the authors' without error, with their `f32` sums taken in rheon's order and their picks followed (rheon's own differ at exact ties only; [records](../crates/rheon-arch-deepseek4/README.md#measured), [where it differs](design/numbers.md#deepseek-v41)). On CUDA it is written, and run on no device. Next: its chat format and serving, its real folder through [today's builder](https://github.com/cylewitruk/rheon/issues/130), then its speed, memory and reads |
 | [Backward passes](plans/35-backward.md) | Steps 1 to 4 built ([how it works](design/training.md), [records](benchmarks/training/README.md)): backward plans derived from forward ones; LoRA as terms on a model's products, on the CPU and Metal, and on CUDA with the CPU in the device's place; the CPU's backward of what a Llama needs; and a trainer (`rheon-train`): LoRA on a made-up Llama on the CPU, one sequence a step, its gradients and an Adam update within 10^-5 and 10^-6 of its authors' code in `torch`, stopping and going on bitwise a run that never stopped. Next: replays and sequences longer than a step (step 5), then experts; and [checks those steps left](plans/35-backward.md#checks-that-steps-1-to-4-left) |
-| [Composable KV caches](plans/41-kv-cache.md) | Resident buffers built. Paging proposed independently of NVMe. Read traces and empty landings await measurement before the [decision on file backing](plans/41-kv-cache.md#deciding-whether-to-build-file-backing) |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md), whose layers Qwen4 brought; [every affine width](https://github.com/cylewitruk/rheon/issues/126) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md); [loaded picks first](plans/33-loaded-picks-first.md), an experiment after paletted scales; quantizing in `rheon migrate`, which alone will quantize |
+| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md), whose layers Qwen4 brought; [every affine width](https://github.com/cylewitruk/rheon/issues/126) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md); [composable KV caches](plans/41-kv-cache.md), paging resident state, and NVMe backing only if read traces and landing costs say so; [loaded picks first](https://github.com/cylewitruk/rheon/issues/167), a parked experiment; quantizing in `rheon migrate`, which alone will quantize |
 
 ## Finished
 
@@ -106,6 +105,7 @@ Built, and measured where a row says so. What a plan leaves open is in the plan;
 | | What |
 | ---- | ---- |
 | The reduce round | Done: shared test support (`rheon-testing`, and `testing` features with each crate's fixtures), experiments retired after they were verified, crates folded (`rheon-layers`, core's `pass`, `rheon-transport`'s `inproc`), Llama's, GLM-5's and Qwen4's wiring moved into their crates, a readme for every crate, 24 plans closed and 14 cut down to what is open. Left: [the headline numbers measured again](https://github.com/cylewitruk/rheon/issues/132), [test support](https://github.com/cylewitruk/rheon/issues/133), and [merges and splits](https://github.com/cylewitruk/rheon/issues/134) weighed |
+| The plan audit | Done: nine plans closed, their contracts moved to the design (guessing ahead's pairs and decision, training's promises, a Native qualification) and their measurements to records ([guessing ahead](../crates/rheon-arch-glm5/docs/guessing-ahead.md), [loaded picks first](benchmarks/experts/loaded-picks-estimate.md)); twelve cut to what is open. What they left is in one issue each: [#156](https://github.com/cylewitruk/rheon/issues/156) to [#168](https://github.com/cylewitruk/rheon/issues/168), four of them parked ideas (helpers, saving, what may change answers, loaded picks first) |
 | [Families depend up](design/crates.md#tests) | Built: the builder knows no family and is behind no feature, over a made-up family its own tests run on; GLM-5's, Llama's and Qwen4's wiring in their crates; the engine's suites, each family's device tests in its crate, and core's tests over a stand-in backend. Left: DeepSeek-V4.1's wiring ([plan 37](plans/37-deepseek-v41.md#its-wiring-in-its-familys-crate)), and backends listed once, which the program needs before it offers one that lacks some model's ops ([remaining work](roadmap.md#remaining-work-by-area)) |
 | [From the trial into rheon](benchmarks/two-hosts/from-the-trial.md) | Done: the builder's engines give the trial program's tokens at its speed, the small channel between hosts without copies ([measured](benchmarks/two-hosts/split-over-two-hosts.md#without-copies-against-copied)); the first step after a prompt costs one cold round (about 60 to 240 ms more than the next) |
 | [Paletted scales and biases](design/experts.md#palettes) | Built: a copy whose experts keep each distinct scale and bias once, every product reading it with the plain matrix's bytes on the CPU and Metal (on every real expert of GLM-5.3, on both hosts) and on CUDA, whose tests wait for a GPU. On two hosts GLM-5.3-Flash decodes 12.8% faster with it (95.4 to 83.4 ms a token) and reads prompts 6.9% faster, the same tokens; over 24 other prompts 12.6% and 8.6% ([measured](benchmarks/experts/paletted-two-hosts.md)). Its preset migrates to it. Qwen4's 4-bit experts grow 5.6% and run 3.5% slower than from a plain copy ([measured](benchmarks/experts/paletted-qwen4.md)). Ranks of paletted and plain copies give one rank's tokens, on the CPU. |
@@ -122,13 +122,13 @@ Built, and measured where a row says so. What a plan leaves open is in the plan;
 
 Recorded against `8b0462a` on 2026-12-12, so that a review's findings aren't lost. None is scheduled: before a first
 release, a check or a protection like these waits until a failure or a measurement asks for it. The cheapest first look
-is the [full-pool replacement baseline](plans/06-loading-experts.md#choosing-victims-in-a-full-pool).
+is the [full-pool replacement baseline](https://github.com/cylewitruk/rheon/issues/119).
 
 | Area | Recorded |
 | ---- | ---- |
-| Expert storage | [Retry on a verified mirror](https://github.com/cylewitruk/rheon/issues/124) after [identity](https://github.com/cylewitruk/rheon/issues/123) is established. Measure [disk selection](plans/06-loading-experts.md#choosing-a-disk) and [memory headroom](plans/02-plain-engine.md#sizing-the-expert-pool) before comparing [ownership](plans/11-more-hosts.md#1-better-shares) |
+| Expert storage | [Retry on a verified mirror](https://github.com/cylewitruk/rheon/issues/124) after [identity](https://github.com/cylewitruk/rheon/issues/123) is established. Measure [disk selection](https://github.com/cylewitruk/rheon/issues/120) and [memory headroom](plans/02-plain-engine.md#sizing-the-expert-pool) before comparing [ownership](https://github.com/cylewitruk/rheon/issues/162) |
 | Decode | [Predict the exposed cost](https://github.com/cylewitruk/rheon/issues/125) and check it on held-out traces |
-| Transport | Qualify [registered memory](plans/03-expert-parallel.md#when-a-registered-range-can-be-reused) and compare [polling after stalls](plans/03-expert-parallel.md#queue-queries-after-a-stall). [Larger reply slots](plans/03-expert-parallel.md#reply-slot-size) stay parked |
+| Transport | Qualify registered memory and compare polling after stalls; larger reply slots stay parked ([#156](https://github.com/cylewitruk/rheon/issues/156)) |
 | Numerics and kernels | [Long contexts on real checkpoints](plans/00-numbers-and-speed.md#real-checkpoints-over-long-contexts) and [CUDA device tests and profiling](plans/25-cuda.md#device-evidence) |
 | Serving | [Concurrent conversations](plans/31-agent-benchmarks.md#concurrent-conversations) through the existing queue before changing scheduling |
 
@@ -150,6 +150,3 @@ design stays here.
 
 What the main speed number is, how much quality loss is acceptable, and which tasks test it ([plan 1](plans/01-baseline.md#for-the-maintainer-to-decide)).
 Whole-model claims beyond those above wait on them.
-
-A row above that the reduce round left as it is, because its sources disagree: [plan 41](plans/41-kv-cache.md) sits under "In
-progress" while the roadmap lists it as planned.

@@ -13,6 +13,21 @@ training's rest, and the sections below marked so are constraints that everythin
 
 How close they are to the references, and an update's time, is [measured](../benchmarks/training/README.md).
 
+## What is right
+
+What training promises of gradients and updates, beside [the forward's](numbers.md#promises):
+
+| Promise | For gradients and updates |
+| ---- | ---- |
+| **Right** | Within limits set per family, against the authors' public code differentiated by its own framework on tiny made-up models (`f32`, per stage and whole), and against numerical gradients on the CPU in `f32` |
+| **Repeatable** | Every byte, for the same data, settings, chunk length, version and hardware |
+| **Independent** | Every byte, on qualified paths and for a fixed chunk length, whatever the values backward reads are kept, recomputed or spilled; whatever stores hold weights and parameters (resident, on demand, read from disk) and whatever they keep; in either order of work (by sequence or by layer, on qualified kernels); and for any number of ranks and any placement |
+| **Not independent of the chunk length** | Another length sums a parameter's gradient in another grouping |
+| **Forward unchanged** | An engine that trains, with no trainable terms or with each at its identity (LoRA's `B` zero), gives the plain engine's bytes. For a term that reads the base output, and for a zero bias given to a product that had none, only where a test shows it, per layout and profile ([terms](#terms); biases in [plan 35](../plans/35-backward.md#trainable-base-weights)) |
+
+*Native* and *Replay* are qualified apart, per backend. A forward `Exact` claim says nothing of a backward's sums, which claim their
+own.
+
 ## Pruned models
 
 Not built.

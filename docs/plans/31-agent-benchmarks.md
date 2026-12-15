@@ -53,14 +53,11 @@ it. Dropping timeouts would favor the slower engine.
 
 ## Replaying traces
 
-The server's opt-in traces record each request body in order, with its arrival time, its rendered prompt digest and resolved seed, and,
-for the run, the engine's service order and any cancellation with the boundary it committed at. Replay
-sends the same requests to an engine without the harness, so every engine sees the same recorded history, whatever it generates itself.
-A Responses request naming a `previous_response_id` names the recording server's store, and the replaying server may answer
-differently or give new call ids; one carrying `encrypted_content` names the recording server's key. So traces also record each such
-request's resolved items (call and result ids, reasoning as plain `content`, no envelopes, earlier instructions left out), and replays
-that hold inputs fixed send those, every prompt digest checked. Mapping recorded
-response ids to new ones is a separate test of stored continuations.
+What the server's opt-in traces record is in [the server](../design/text-and-serving.md#the-server). Replay sends the same requests
+to an engine without the harness, so every engine sees the same recorded history, whatever it generates itself. A Responses request
+naming a `previous_response_id` or carrying `encrypted_content` names the recording server's store or key, so replays that hold
+inputs fixed send the recorded resolved items instead, every prompt digest checked. Mapping recorded response ids to new ones is a
+separate test of stored continuations.
 
 - **Start:** cold, or after a named warm-up prefix that is replayed untimed; a description of another engine's cache can't be restored.
 - **Schedule:** load tests replay the arrival offsets and measure the concurrency that results; reuse checks replay the recorded engine's
@@ -90,7 +87,7 @@ Report sample counts and tails by request mix and concurrency, completed request
 second, reuse and per-rank KV bytes over time and at peak. Measure KV allocations alongside request telemetry.
 Check that cancelled work releases its resources and other requests retain their answers. If queueing or
 head-of-line blocking warrants multi-user scheduling, use the same traces to compare interleaving and
-batching under [plan 9](09-helpers.md).
+batching under [#160](https://github.com/cylewitruk/rheon/issues/160).
 
 ## Comparisons
 
@@ -141,7 +138,7 @@ replay the recorded prompt digests. The forced-path hook
 
 | | What | Shows |
 | ---- | ---- | ---- |
-| 1 | The run folder, the telemetry join, trace recording and replay | A trace joins, re-encodes and reproduces a known run |
+| 1 | The run folder, the join, replay | A trace joins, re-encodes and reproduces a known run |
 | 2 | BFCL's AST and irrelevance categories on GLM-5.3-Flash and Qwen4 | Official category scores beside rheon's parse and validation counts |
 | 3 | mini-swe-agent on a fixed SWE-bench Verified subset, after a pilot | `% resolved` on the subset; time per task; decode speed against context; reuse per turn |
 | 4 | Replay of step 3's traces: rheon's settings, then qualified engine pairs | Serving speed on the same prompts, with fixed work |
@@ -149,5 +146,5 @@ replay the recorded prompt digests. The forced-path hook
 
 ## Not in this plan
 
-Private workloads; training on traces; a harness of rheon's own; several conversations in one step ([helpers](09-helpers.md)), which
+Private workloads; training on traces; a harness of rheon's own; several conversations in one step (helpers, [#160](https://github.com/cylewitruk/rheon/issues/160)), which
 these measurements will motivate or not.

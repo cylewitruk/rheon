@@ -43,13 +43,8 @@ To measure: the first touch of an expert just loaded into memory that is kept re
 - **Long prompts.** From a route on the device, each pick reads its expert's weights on its own. From some number of picks on, sorting them
   by expert is faster.
 
-### Going on before it's known
-
-The GPU goes on into the next layer although a pick was missing, and what follows does nothing, by sizes of zero that the kernel wrote.
-The CPU loads what was missing, and records again from that layer. It is for models that nearly fit: several layers in a row have all
-they need [seldom on two hosts, often where nearly all fits](../benchmarks/experts/picks-already-loaded.md). Not known: what a retry costs,
-and whether a layer's state may be written twice in one step (appended rows may; others are to be shown). A plan of its own, after those
-numbers.
+Going on into the next layer before a missing pick is loaded is parked in
+[#157](https://github.com/cylewitruk/rheon/issues/157).
 
 ### Preparing while the GPU routes
 
@@ -103,4 +98,3 @@ Time per token, and in each layer the branch that ends last: not how short one p
 | 3 | [Preparing while the GPU routes](#preparing-while-the-gpu-routes): on the CPU backend, with all failure tests, then on Metal | CPU, then a free GPU |
 | 4 | [What costs time in a step](#what-costs-time-in-a-step), a row at a time | Free GPU |
 | 5 | [Starting early](#starting-early-and-long-prompts), with real loads and long prompts | Free hosts |
-| 6 | [Going on before it's known](#going-on-before-its-known) | Its own numbers |

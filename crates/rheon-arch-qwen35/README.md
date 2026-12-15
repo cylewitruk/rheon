@@ -7,7 +7,7 @@ builds on its layers; Qwen3.5 itself runs only from code for now, as it has no f
 ## Where it fits
 
 - **A model, not yet a family:** it has no `family` module, so neither the builder (`rheon::Engine::for_model`) nor `rheon`
-  opens a folder of it, and its chat format is joined to no model ([plan 24](../../docs/plans/24-qwen35.md), step 1). It is
+  opens a folder of it, and its chat format is joined to no model ([#165](https://github.com/cylewitruk/rheon/issues/165)). It is
   loaded by hand: `load` over a backend, a format, a tensor source, an expert catalog and a store.
 - **Shares code with Qwen4:** [`rheon-arch-qwen4`](../rheon-arch-qwen4) depends on it for the layers the two have in common
   (gated delta attention, attention with an output gate, the routed experts and their route, the shared expert, tensor names and
@@ -52,13 +52,12 @@ let model = load(backend, config, &Dense, &source, catalog, store)?;
   converter writes it; on Metal near the CPU's and the authors', the same bytes however its steps are cut, beside others and
   after a check kept in part (`tests/devices.rs`); on CUDA, the same tests, waiting for a GPU, as CUDA's kernels have run on none.
 - **No real checkpoint has run,** and no speed is measured.
-- **Open,** in [plan 24](../../docs/plans/24-qwen35.md): a family for the builder; Qwen3.5-35B on one host and the comparison with
-  MLX over the same files; Qwen3.5-122B on two hosts; the authors' own checkpoints. A held tool call's header has a literal `\n`
-  where the template has a line break ([#113](https://github.com/cylewitruk/rheon/issues/113)).
+- **Open,** in [#165](https://github.com/cylewitruk/rheon/issues/165): a family for the builder; Qwen3.5-35B on one host and the comparison with
+  MLX over the same files; Qwen3.5-122B on two hosts; the authors' own checkpoints.
 
 ## Measured
 
-Qwen3.5 with experts, made-up. Its real checkpoint hasn't run, and no speed is measured yet ([what is open](../../docs/plans/24-qwen35.md)).
+Qwen3.5 with experts, made-up. Its real checkpoint hasn't run, and no speed is measured yet ([what is open](https://github.com/cylewitruk/rheon/issues/165)).
 
 Its own records are in [`docs/`](docs); the others were measured on it under a [subject](../../docs/benchmarks/README.md).
 

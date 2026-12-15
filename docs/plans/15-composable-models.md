@@ -55,15 +55,10 @@ let engine = Engine::for_model::<Glm53Flash>()
   slot, and GLM-5's `Parts` can be replaced from outside; no wrapper is built, nor any of these steps of the builder.
 - **A model's config can be overridden,** by layers given on purpose and by code. If a config asks for something else than the
   type has, loading says so and stops today; the caller's value then counts. What is merely unusual isn't refused.
-- **Model identity** covers every choice, changed setting, adapter (its contents, targets and order) and hook that can change answers.
-  Saved states and caches of another are refused. Today ranks compare configs, and a sequence of another model is refused.
-- **GLM-5 is an architecture of its own,** not a list of these choices ([composed on the decoder later](https://github.com/cylewitruk/rheon/issues/135)). Its bytes don't change
-  when it becomes one: today's tests, with Replay, decide.
-- **Every setting of the authors is on one of three lists:** read, refused, or doesn't matter here. `generate.py` writes theirs
-  down, with the default values, and a test compares them with ours, so that a new one is noticed when the version of their code
-  changes. Llama has that test; the other families don't.
-- **No `untagged` enum around a whole document,** as it hides which setting was wrong, and what nobody read. GLM-5's and Qwen3.5's
-  configs have one.
+- **Model identity** is in [training](../design/training.md#model-identity).
+- **GLM-5 on the decoder** is [#135](https://github.com/cylewitruk/rheon/issues/135).
+- Each authors' setting listed as read, refused or doesn't matter beyond Llama, and no `untagged` enum around a whole config
+  document, are in [#164](https://github.com/cylewitruk/rheon/issues/164).
 
 ## Kernels: composed, too
 
@@ -77,7 +72,8 @@ that. So kernels are composed as well.
 | **3** | Another loop, or other memory: a new scan, a new cache | A kernel, with the recording interface | What they make of it |
 | **4** | Anything, for now | Nothing but the steps' order | More launches and scratch. Good enough to be right, and to compare with |
 
-Built: row 1; row 4 for experts (`ByParts`) on the CPU and CUDA, not on Metal; and steps from scores to weights, which Metal's
+Built: row 1; row 4 for experts (`ByParts`) on the CPU and CUDA, not on Metal
+([#142](https://github.com/cylewitruk/rheon/issues/142)); and steps from scores to weights, which Metal's
 attention interprets from a list of its own. The CPU does all of it with generic Rust.
 
 - **Where the line is:**
@@ -183,7 +179,7 @@ as much as speed is. What still needs a fork:
 | | What | Shown by |
 | ---- | ---- | ---- |
 | 1 | **What the first slice left, on the CPU:** two versions of one expert in one step, across a split. Two hooks that don't commute, and one at experts across the split | Today's tests, a crate outside the workspace in CI |
-| 2 | **What the second slice left:** Llama on Metal; a real Llama checkpoint and its speed ([step 2b](../roadmap.md#order)); a mixer with a state of its own from a crate outside the workspace | A test on Metal against public code; the checkpoint against MLX on the same files |
+| 2 | **What the second slice left** (made-up Llamas run whole on Metal against the authors' code, `rheon-arch-llama`'s `tests/devices.rs`): a real Llama checkpoint and its speed ([step 2b](../roadmap.md#order)); a mixer with a state of its own from a crate outside the workspace | The checkpoint against MLX on the same files |
 | 3 | **Composed kernels, on Metal:** one template, three pieces, against the hand-written kernel | Bytes and speed, when the GPU is free. *If pieces are slower, this plan changes* |
 | 4 | **The rest of the slots:** Nemotron-H's experts, Gemma's norms, parts side by side, a made-up Mamba layer; and, each with its model, the [indexes](../design/ready-made.md#reading-the-past) that aren't there: rows as candidates, blocks scored by the rows that can be seen, choices by group of heads, another layer's picks in GLM-5 (refused today). Others are in [Model families](../design/families.md#what-families-need) | Public code |
 | 5 | **The recording interface,** and adapters as a piece of the product's kernel, experts' products split over hosts too | The same bytes as the separate products, added where it was declared |

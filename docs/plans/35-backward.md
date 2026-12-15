@@ -27,17 +27,8 @@ first.
 
 ## What is right
 
-| Promise | For gradients and updates |
-| ---- | ---- |
-| **Right** | Within limits set per family, against the authors' public code differentiated by its own framework on tiny made-up models (`f32`, per stage and whole), and against numerical gradients on the CPU in `f32` |
-| **Repeatable** | Every byte, for the same data, settings, chunk length, version and hardware |
-| **Independent** | Every byte, on qualified paths and for a fixed chunk length, whatever the values backward reads are kept, recomputed or spilled; whatever stores hold weights and parameters (resident, on demand, read from disk) and whatever they keep; in either order of work (by sequence or by layer, on qualified kernels); and for any number of ranks and any placement. Not of the chunk length: another length sums a parameter's gradient in another grouping |
-| **Forward unchanged** | An engine that trains, with no trainable terms or with each at its identity (LoRA's `B` zero), gives the plain engine's bytes; for a term that reads the base output, and for a zero bias given to a product that had none, where a test shows it, per layout and profile ([trainable terms](#trainable-terms), [biases](#trainable-base-weights)) |
-
-Gradients don't pass through choices: which experts a router picks, which blocks an index picks, token ids. Rounding is passed through
-as if it weren't there. A route's *weights* do have gradients, which flow through how
-the model routes back to the router's input, also when the router isn't trained. *Native* and *Replay* are qualified apart, per
-backend; a forward `Exact` claim says nothing of a backward's sums, which claim their own.
+What training promises of gradients and updates, and what gradients don't pass through, is in
+[training's design](../design/training.md#what-is-right).
 
 ## Words used here
 
@@ -597,11 +588,11 @@ And routers that differ (Qwen3.5's softmax, parted; Qwen4's, packed on the devic
 
 ## Checks that steps 1 to 4 left
 
-Planned with those steps and not shown yet. Each comes with the step named, or any time where none is.
+Planned with those steps and not shown yet, each with the step named. Those no step owns are in
+[#168](https://github.com/cylewitruk/rheon/issues/168).
 
 | What | With |
 | ---- | ---- |
-| Backward plans of DeepSeek-V4.1's prompt plan, and of Qwen3.5's split over 2 and 3 ranks, as [the other families' tests](../../crates/rheon-arch-qwen4/tests/model.rs) derive theirs. A decoder refuses the backward of a part with several states or passed values, and of an entry or merge that reads a carried mix, so DeepSeek-V4.1 can't train yet | |
 | A model whose second layer reads the step's rows the first writes, through the decoder and the trainer, against autograd: the writer trained and pruned below its reader, and the writer frozen while the reader trains. The mixers alone show the first; no model that trains shares a step's rows | 5 |
 | The room of a training step: the bytes of captures counted (a group's kept `x · Aᵀ` are `rows × Σ rank × 4`), a backend's own scratch for the head's blocks reserved before the path is chosen, and the whole host's peak held against a budget. Today only the head's own buffers are, against the budget that `Decoder::with_head` is given | 5 |
 | `Recomputed` and `Spilled` with a state without `Replays` don't compile | 5 |
@@ -613,11 +604,6 @@ Planned with those steps and not shown yet. Each comes with the step named, or a
 | A term that reads its base output and overrides its product, through `TermBack::again`; none exists | 13 |
 | A run's reference with its terms switched off gives the plain model's bytes | 15 |
 | Neither kind of update compiles for a model without `Stats` | 17 |
-| In `bf16`: the gated feed's and the composed attention's gradients with terms against autograd, and the composed attention's backward at all. The read's alone is tested | |
-| Rotation and token statistics against numerical gradients at several shapes: each has one | |
-| Gated attention's gradients with terms against numerical ones; the second arm of `Either`, and `Same`, run backwards | |
-| More than three factors of the Llama's against numerical gradients (autograd has every one) | |
-| A trainer gone on from a save whose writer died just after the manifest's rename, or whose folder then failed to sync, bitwise a run that saved there. The run's folder alone is tested so | |
 
 ## Order
 
