@@ -6,8 +6,8 @@ than MLX and the reference prototype in every way that matters to a user, for mo
 **Built.** [Numbers](../design/numbers.md) has the promises, the *Native* and *Replay* profiles, what decides each difference from
 the authors' code, how limits are set, and the [harness](../design/numbers.md#the-harness) that times parts of models against
 other engines. On made-up GLM-5 models, every stage on the CPU is checked against the authors' code
-([record](../../crates/rheon-arch-glm5/docs/against-the-authors-code.md)), and on the CPU and Metal a Native prompt gives the same bytes whole,
-cut around 16 and 17 rows, checked as a draft, or decoded.
+([record](../../crates/rheon-arch-glm5/docs/against-the-authors-code.md)); where Native is qualified is in
+[qualification](../design/numbers.md#qualification).
 
 What follows is open.
 
@@ -56,9 +56,8 @@ A regression that repeats in any of these reopens the choice of rounding latent 
 | ---- | ---- |
 | **Picked blocks** | Compared with the authors' directly. Today rows whose blocks nearly tie are left out, and what rheon picks there is tested only in its own CPU tests |
 | **Each operation** | Against a much more exact answer, with a limit set before, in public CI on any GPU. Some products, parts of Llama and one layer's experts are |
-| **Models in a format new to them** | All logits, within limits. Today's tests compare the tokens picked and some [log probabilities](../design/numbers.md#qualification) |
 | **Decisions** | Chosen experts and blocks with and without a margin |
-| **Byte fixtures on another kind of GPU** | Skip only the comparison of bytes, and show it as skipped: recorded bytes are passed over in silence there, and MLX's become a provisional tolerance. The same inputs should still be checked for accuracy, for being the same twice, and split against whole |
+| **Two kinds of GPU** | Two hosts gave one host's tokens on GLM-5.3-Flash and Qwen4; whether they give the same bytes for experts' results, at the layouts and sizes used, isn't compared: run the expert fixtures on each host. A recorded byte check skipped on another kind of GPU says so ([#115](https://github.com/cylewitruk/rheon/issues/115)) |
 
 ## The arithmetic contract
 
@@ -74,22 +73,10 @@ SIMD width, the order of SIMD sums. Then `exp`.
 
 ## The scoreboard
 
-Rows for models **that fit in memory,** where MLX is the engine to beat, first, as they are easier to measure: dense and expert
-models of common sizes, one conversation and several. Then models that don't. So far there is one case, [one layer's experts for
-one token](../benchmarks/backends/experts-against-mlx.md); whole runs wait for [their workloads](01-baseline.md#workloads).
-
-| Measured for MLX, the prototype and rheon | Best possible, from the hardware |
-| ---- | ---- |
-| Time per kept token | At least the longest of: weights ÷ memory speed, work ÷ GPU speed, missing bytes ÷ disk speed, messages ÷ link speed |
-| Prompt tokens per second, over a long prompt | The same |
-| The main conversation's longest gaps (p95), with helpers | |
-| Time to first token: cold prompt, follow-up | The same, for what has to be read |
-| Peak memory on each host | What must be kept |
-| **Largest checkpoint** that runs at a named speed, context and memory | Missing bytes per token |
-| Energy per token | |
-
-The right column is a floor: steps that must follow each other make it longer. Cold and warm runs are compared with the same
-state. A comparison that can't run (MLX has no streaming) is marked as such.
+Its rows and floors are in [measure first](../design/numbers.md#measure-first). So far there is one case, [one layer's experts for
+one token](../benchmarks/backends/experts-against-mlx.md). Next: rows for models **that fit in memory,** where MLX is the engine to
+beat, as they are easier to measure (dense and expert models of common sizes, one conversation and several), then models that
+don't; whole runs wait for [their workloads](01-baseline.md#workloads).
 
 ## Experiments, against MLX, for speed and accuracy
 
@@ -105,7 +92,7 @@ A result counts [only at real sizes](../design/numbers.md#measure-first).
 | F | **Reading the weights early enough** that loads are hidden | Open |
 | G | **What the GPU waits for** between kernels | [Around a call](../benchmarks/backends/launches-on-metal.md#where-a-call-waits). Between kernels: open |
 | H | **Newer GPUs' matrix hardware,** when there is one | Open |
-| I | **Relaxed math,** per kernel: Metal may join and reorder sums there. Strict and relaxed builds of the same kernels, with their other choices kept (`fast::exp`, contraction), for speed and for how far they are from the exact answer. A relaxed kernel is another arithmetic, with its own checks, for backward passes too | [No faster](../design/backends.md#kernels) for products of experts, and settled there. Other kernels, accuracy and backward passes: open |
+| I | **Relaxed math** in other kernels than experts' products ([settled](../design/backends.md#kernels)): strict and relaxed builds of the same kernels, with their other choices kept (`fast::exp`, contraction), for speed and for how far they are from the exact answer. A relaxed kernel is another arithmetic, with its own checks, for backward passes too | Open |
 | J | **Keeping memory in place:** residency sets, `mlock` of the slots, and neither, with the same slots, budget and recorded accesses, larger than memory and under pressure. What was really locked, page-ins and p95 gaps are recorded, as the system may put residency off. The system's limit on wired memory stays as the user set it | [Residency sets](../benchmarks/experts/memory-kept-ready.md), with every expert loaded. `mlock`, and all of it under pressure: open |
 
 ## Order

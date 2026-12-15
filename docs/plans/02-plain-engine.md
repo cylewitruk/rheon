@@ -7,7 +7,7 @@ budget.
 engine](../design/execution.md#the-plain-engine)); the [builder](../design/composition.md#builder), which checks a folder against
 the model and its form and loads it with its experts' store. GLM-5.3-Flash and Qwen4-35B-A3B run through them
 ([status](../status.md)). Branches and forks in the engine are [plan 4](04-turns-and-prefixes.md)'s, and rounds that return
-several tokens at once [plan 7](07-guessing-ahead.md)'s.
+several tokens at once are [guessing ahead](../design/execution.md).
 
 What follows is open: memory budgets first.
 
@@ -26,7 +26,7 @@ the first weight is uploaded.
 | Conversation | States (two while a step runs), caches with room to grow, held scores |
 | Moving a cache | Its old and new memory, for every cache that moves in the same step |
 | Checkpoints, forks, steps that are ending | The memories and buffers they keep alive |
-| One step | The plan's buffers for the largest chunk, wave results, [link buffers](03-expert-parallel.md#memory) |
+| One step | The plan's buffers for the largest chunk, wave results, [link buffers](#link-buffers) |
 | Scratch | What is in use and what the pool keeps. It grows with the context |
 | Experts, if the model has any | All of them, if they fit; else a number of slots, or what is left after everything above, but at least one |
 
@@ -40,9 +40,9 @@ local record's size (`rheon::builder::store`). Keep explicit sizing available as
 
 From each memory budget subtract the simultaneous peak **excluding expert slots** and any allowance for the
 OS and driver still to be reserved. Include retained scratch, table caches, pinned staging and
-[link buffers](03-expert-parallel.md#memory). Count shared allocations once and separate host and device
+[link buffers](#link-buffers). Count shared allocations once and separate host and device
 pools where they differ. For plan 41's paged KV, count the physical pool, tables, tails, staging and any
-writeback buffers. Keep per-read admission in plan 41 and helper admission in [plan 9](09-helpers.md#memory).
+writeback buffers. Keep per-read admission in plan 41 and helper admission in [#160](https://github.com/cylewitruk/rheon/issues/160).
 Size the remainder in whole local slots. A rank with no local records needs none. Report any shortfall
 against the minimum above, even if a single required slot exceeds the remainder.
 
@@ -51,7 +51,27 @@ Sweep budgets and context lengths on each rank, varying one budget at a time and
 across a cache allocation and sustained decode. Record compression, swap and pressure where available alongside GPU start delays,
 read waits, misses, bytes and token latency over the same intervals. A smaller pool can remove compression and spend the saving on
 reads. Check estimates against measured peaks and test rounding around a slot boundary with uneven emulated budgets. Feed the
-measured trade-off to [placement](11-more-hosts.md#1-better-shares).
+measured trade-off to [placement](https://github.com/cylewitruk/rheon/issues/162).
+
+### Guessing
+
+A step that checks guesses counts what is alive at once: the state before and the kept states after each row (about 282 MiB after a
+check of two rows on GLM-5.3-Flash, [by size](../../crates/rheon-arch-glm5/docs/guessing-ahead.md#the-layer-that-guesses)), projected
+inputs, final rows and scores, the layer that guesses and its cache, expert results and messages. If it doesn't fit, fewer guesses are
+checked. Tested one byte below and at the peak, on each host.
+
+### Link buffers
+
+A limit on messages isn't a limit on memory. Each host's budget counts:
+
+| Host | Parts |
+| ---- | ---- |
+| Routing rank | Link slots; what is queued (two serving ranks may need the same row); all results until they are combined, and the copy that joins them; cancelled work that is still ending |
+| Serving rank | Link slots; one request, its wave's scratch, and its reply |
+
+**A message is one request.** A link may cut it into slots, but it has to fit the largest message that an end takes (256 MiB over
+`jaccl-rs`). One that doesn't is to be cut by *picks*, even within one expert, as an expert that 2,048 rows pick already has 16
+MiB of results; if one pick doesn't fit, the setup is refused.
 
 ### When memory runs out
 
@@ -79,7 +99,7 @@ A read stops between chunks. Between a step's segments it isn't looked at yet, s
 
 ## Tests not written yet
 
-Most of the engine's tests are in `rheon-arch-glm5`'s `tests/model.rs`, on the CPU. Left:
+The engine's tests are its suites (`rheon-sched-single`'s `testing` module), which each family runs over its own models. Left:
 
 - *Against steps by hand:* states and caches, not only ids; and on Metal, where today recorded bytes and the builder's engine are
   compared.

@@ -2,7 +2,7 @@
 
 Step 8 of the [roadmap](../roadmap.md), and tried right after step 3. A long prompt is cut into chunks. Today each chunk goes through the whole model before the next one starts. This plan takes several chunks through the model *together, one layer at a time*. Such a group is a **window**.
 
-**Needs first:** fast execution within a prompt chunk (each row as if decoded alone), the [plain engine](02-plain-engine.md) and [two hosts](03-expert-parallel.md).
+**Needs first:** the [plain engine](02-plain-engine.md).
 
 ## Why
 
@@ -21,6 +21,9 @@ window   layer 1: chunk 1, 2, 3 …      layer 2: chunk 1, 2, 3 …
 | Windows of 8 chunks | 7 | About 100 s |
 
 A chunk picks 16,384 times per layer, but could use anywhere from 8 to all 288 experts. How many it really uses, and how much chunks share, is measured first. The slower host decides.
+
+**Measured.** On GLM-5.3-Flash on two hosts, a 3,467-token prompt in one chunk took 39.6 s, against 49.1 s in chunks of 2,048 and
+77.1 s in chunks of 512 ([record](../../crates/rheon-arch-glm5/docs/guessing-ahead.md)).
 
 ## Why the answer stays the same
 
@@ -43,7 +46,7 @@ Every result keeps its chunk, row and place, also between hosts. An expert's wor
 | ---- | ---- |
 | Two chunks per window | Shows whether it works and how much experts are shared |
 | A window ends at the end of a chunk, also early if a [saved point](04-turns-and-prefixes.md) is wanted there | No states in the middle to put together. A chunk may be cut where a point is wanted, as cuts don't matter. (In Replay they do, so there a point waits for a cut.) |
-| One stop at the CPU per layer | As today |
+| At most one stop at the CPU per layer | As today: one for its route, none where the route [stays on the device](../design/execution.md#cuts-and-landings) |
 
 Then the window grows as far as memory allows and pays.
 
@@ -80,8 +83,8 @@ While one chunk's experts are computed, the next one's attention could run. In t
 | Crate | What changes |
 | ---- | ---- |
 | `rheon-core` | A prefill step may hold several chunks. Each stage knows its chunk's place and length |
-| `rheon-kv-contiguous`, `rheon-arch-glm5` | A staged window that gives each chunk its exact view. A cache moves once per window |
-| `rheon-layers-moe` | Waves over several routes |
+| `rheon-states`, the families | A staged window that gives each chunk its exact view. A cache moves once per window |
+| `rheon-layers` (`moe`) | Waves over several routes |
 | `rheon-parallel-expert` | Requests over several chunks |
 | `rheon-sched-single` | Cutting a prompt into windows |
 

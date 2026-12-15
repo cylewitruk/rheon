@@ -38,17 +38,10 @@ What follows is open.
 
 ## The checkpoint
 
-`deepseek-ai/DeepSeek-V4.1-Flash-1017` at `08c8657f02291e11b6f6b63e0e16014f8e748518`, 475.24 GiB in 48 shards ([its settings and
-sizes whole](../../crates/rheon-arch-deepseek4/docs/the-checkpoint.md)). What the chat format and the measurements need of it:
-
-- **Tags:** `deepseek_v41`, and its `text_config`'s `deepseek_v41_text`. Token ids: begin 0, end 1. The model's pad, which the
-  n-gram hash uses, is 2, apart from the tokenizer configuration's padding.
-- **In memory:** 9.17 GiB, which fits either Apple silicon host in scope (64 and 48 GB). Its 268.95 GiB of text experts and
-  188.83 GiB of tables are read from disk. It runs from its own shards on the 48 GB host, the one with the disk room.
-- **A decoded row** reads at most 240 experts (40 layers, 6 a row, 18,800,640 bytes each: 4.51 GB when none is held) and 48
-  table rows of 264 bytes, so the store's hit rate decides the speed. The preset's 16 GiB of slots hold about 900.
-- **Caches** are small at the lengths to be measured: at 1,048,576 rows one sequence's entries and index keys take 3.125 GiB in
-  `bf16`.
+Its settings, sizes and what a row reads are in [its record](../../crates/rheon-arch-deepseek4/docs/the-checkpoint.md); its tags
+are `deepseek_v41` and, for its `text_config`, `deepseek_v41_text`. It runs from its own shards on the 48 GB host, the one with
+the disk room. A decoded row reads at most 240 experts, so the store's hit rate decides the speed; the preset's 16 GiB of slots
+hold about 900.
 
 ## Its chat format and serving
 
@@ -109,8 +102,6 @@ Metal reads at most four sources in one read; no family reads more than two.
 - **The arithmetic.** The model's config asks for `Replay`, whose reads CUDA refuses
   ([#122](https://github.com/cylewitruk/rheon/issues/122)), so the whole model's tests set `Native`. If CUDA is to run the model
   so, `Native`'s whole distance from the authors' code has to be measured first: only each index and each read are.
-- **GLM-5's pooled keys** moved onto CUDA's `PoolGated`, keeping their arithmetic. The bytes of the code before (`7467d47`) and
-  after (`2b21384`) are still to be compared on one device.
 
 ## The authors' kernels captured
 

@@ -59,7 +59,7 @@ tests: guessed experts change no token. All on the CPU. Measured:
 | [Where loading still waits](../../docs/benchmarks/experts/where-loading-waits.md) | Each row's own guesses, four layers ahead |
 | [How often a later layer's router names its experts](../../docs/benchmarks/experts/later-layers-routers.md) | What bounds how far ahead guessing pays |
 
-Open: loading what the guesses name sooner ([plan 7](../../docs/plans/07-guessing-ahead.md)).
+Open: loading what the guesses name sooner ([#159](https://github.com/cylewitruk/rheon/issues/159)).
 
 ## To know
 
@@ -68,4 +68,4 @@ Open: loading what the guesses name sooner ([plan 7](../../docs/plans/07-guessin
 - A layer without a router, or routed by token (`Pick::TOKENS`), isn't guessed; those after it still are.
 - A rank whose experts all stay gets no guesser from the builder, nor does one when `guesses.ahead` is empty.
 - The model's own guesses of tokens (a layer that drafts) are another thing:
-  [guessing ahead](../../docs/plans/07-guessing-ahead.md).
+  [guessing ahead](../../docs/design/execution.md).

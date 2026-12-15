@@ -34,14 +34,17 @@ What follows is open, in order.
 
 ## Device evidence
 
-At `5b65e93` the crate has 153 ignored tests (142 at `8b0462a`): 152 say `needs a CUDA device`, and one `needs two CUDA devices`
-(`memory_of_another_device_is_refused`). Recount from the test binaries at the revision under test. Run them explicitly on suitable
-hardware with `cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only`; on one GPU add
-`-E 'not test(memory_of_another_device_is_refused)'`, as that test opens a second device.
-Since `abe9a5d` the tests of a family's model on CUDA are in the families' crates: run them too, with
+The device tests are ignored without a device: the crate's say `needs a CUDA device`, and one `needs two CUDA devices`
+(`memory_of_another_device_is_refused`). Recount them from the test binaries at the revision under test. Run them explicitly on
+suitable hardware with `cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only`; on one GPU add
+`-E 'not test(memory_of_another_device_is_refused)'`, as that test opens a second device. The tests of a family's model on CUDA
+are in the families' crates: run them too, with
 `cargo nextest run -p rheon-arch-glm5 -p rheon-arch-deepseek4 -p rheon-arch-llama -p rheon-arch-qwen35 --all-features --run-ignored only -E 'binary(devices) & test(/^cuda::/)'`.
 Record the GPU class, driver, toolkit and compiler versions, compute capability, features, revision, passes, skips and failures.
 CPU substitutions and successful compilation leave the device result open.
+
+GLM-5's pooled keys moved onto CUDA's `PoolGated`, keeping their arithmetic: the bytes of the code before (`7467d47`) and after
+(`2b21384`) are still to be compared on one device.
 
 They cover what each piece promised before it was run: queues, batches, completions and leases, with a failure across two queues
 and a load that fails or is abandoned; dense and affine products, embeddings and norms; experts and routers, split and fused;
@@ -89,7 +92,7 @@ Anything else that turns out to assume shared memory or Metal is recorded here a
 - **A tier type of its own** (`Then<Resident, Then<Host, Ssd<…>>>`) only if measurement asks for it. Whether a hint should also
   bring an expert from the disk into host memory is a policy choice, measured.
 - **Reads past the system's cache on Linux** are built ([aligned reads](../design/experts.md#expert-streaming)) and off until a
-  Linux host measures them. Reads straight from storage to the GPU (GPUDirect Storage) are measured against staged reads on the
+  Linux host measures them ([#127](https://github.com/cylewitruk/rheon/issues/127)). Reads straight from storage to the GPU (GPUDirect Storage) are measured against staged reads on the
   same host, with the bytes physically read.
 
 **If fills become uploads on a copy stream,** tests: with one upload held open and every lease dropped, the load stays pending and
@@ -103,7 +106,7 @@ resolve once, with the retry's bytes.
 - Qwen4 doesn't compile on CUDA: it lacks the gated streams, the index by mean keys, the gate per stream, the short convolution
   and routes on the device.
 - DeepSeek-V4.1's model asks for an arithmetic that CUDA's attention refuses, so it compiles and would fail when run
-  ([found](../status.md#found-in-the-reduce-round)).
+  ([#122](https://github.com/cylewitruk/rheon/issues/122)).
 
 ## A real model
 
@@ -115,7 +118,7 @@ demand reads. The builder prepares CUDA's backend; the program doesn't offer it 
 ## The comparison
 
 The first goal is the contracts; speed comes after a real model has run. Then: the same model and token ids on the same GPU,
-greedy, three alternating runs each, as in [Qwen3.5's comparison](24-qwen35.md#the-comparison). Opponents are engines that run
+greedy, three alternating runs each, by the [measuring skill](../../.agents/skills/bench-protocol/SKILL.md). Opponents are engines that run
 that model on CUDA at their best settings. A model that fits on the device is compared in `bf16` from the same safetensors files;
 a quantized comparison needs a format that both engines read. The case that matters most for rheon is a model larger than device
 memory, with experts in host memory and on disk, against what the other engines offer for that (their own offloading, if any).

@@ -79,8 +79,8 @@ later. So a request to the store says what it is **for**: a prompt, or writing.
 
 ## Tests not written yet
 
-Turns, edits, retries, a dropped pick, the end token, a stop between chunks and the least recently used point are tested by
-hand-written cases in `rheon-arch-glm5`'s `tests/model.rs`. Left:
+Turns, edits, retries, a dropped pick, the end token, a stop between chunks and the least recently used point are tested by the
+engine suites (`rheon-sched-single`'s `testing::any`), which families declare in their `tests/engine.rs`. Left:
 
 - *Whole prompts:* generated requests with and without saved points, against reading from scratch one token at a time: ids,
   scores, states; where cuts change products, how far they differ.
@@ -90,7 +90,8 @@ hand-written cases in `rheon-arch-glm5`'s `tests/model.rs`. Left:
 - *Each kind of request,* with each thing the engine may hold.
 - *Rejected guesses:* points after a replay; several accepted at once.
 - *The same edit* inside a chunk of 17, with a nearer point there, and dropped: the same answer.
-- *Other model:* each thing in its identity. A sequence of another model is refused today.
+- *Other model:* each thing in its identity. A sequence or checkpoint of another model is refused today (`rheon-arch-glm5`'s
+  `tests/model.rs`).
 - *Memory:* peaks of a first write, a move and a growth, one byte below and at the budget; shared allocations; the last user; a
   full budget where nothing can go.
 - *For prompts:* same picks and answers; slots replaced are counted; one usable slot; loaded experts are used wherever they are.

@@ -158,6 +158,43 @@ goes on to the layer that guesses. A right guess gives two picks, the first retu
 saved point remembers its guess, and whether the model's state pairs the held pick with what it read: such a point is gone on from
 only by tokens that go on with that pick.
 
+**Its pairs.** A model with a layer that guesses keeps two more states (`rheon_states::Paired`; GLM-5's state has the same
+contract): the guessing layer's cache, whose entry for row `p` pairs that row with the token at `p + 1`, and the trunk's last row
+while its next token isn't known (the row that *waits*), so that cache is a row behind the trunk's while one waits. A step that keeps
+`k` rows adds `w + k − e` pairs, `w` 1 if a row waited before it and `e` 1 if its last kept row waits after it, as a prompt chunk's
+does.
+
+- **Room is reserved at staging:** `w` plus the step's rows. All of it is filled, the room past the kept pairs with other rows
+  (GLM-5's host path copies in paired rows); a pair attends to no later one, so those change nothing before them, and they aren't
+  published.
+- **The count is decided once,** while the step runs (`Decided { pairs, waits }`), and kept with the step. A finish that keeps rows
+  keeps that count or fails (`SequenceState::accepts`); keeping none discards the step, and the waiting row and the held pick stay
+  as they were.
+- **One pair goes on:** every pair fills the cache; only each sequence's last kept pair goes on to the guess.
+- **Published together:** the trunk's kept rows, the guessing layer's pairs and the new waiting row, all or none. A failure in the
+  guessing layer, after the head, publishes nothing either.
+
+**Decided on the device.** A plan made with `PlanCtx::deciding` (GLM-5's, for a check of one sequence) has no cut after the head.
+`Best` writes each row's best token (`best_token`: the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row with a NaN),
+and `DraftInput { decided: true }` runs `decide` on those picks and the step's tokens: it keeps the first row and each guess that the
+row before picked, up to the first it didn't, and takes the last kept row's pick as the next token. A NaN in a row it reads fails
+it; one after the stop doesn't. It writes a record (rows kept, the next token, whether it failed, the index of the pair that goes
+on) and the tokens after the pairs' rows, the room filled with valid tokens, also when it fails. It has no rule for an end token or a
+limit: a caller that asks for the device's decision offers no guess that is one, or past it. (The plain scheduler doesn't ask for it,
+and handles ends on the host.)
+
+- **Sizes are fixed at staging.** How many pairs there are comes from the record, never from a buffer's size, as the room is
+  always full. The pair that goes on is read at the index the device wrote, checked against the room.
+- **Tokens the device wrote are checked there** (`Embedding::embed_written`), before the weights are read: one out of range fails
+  the batch. On Metal, whose embedding kernel checks under a function constant, it reads row zero meanwhile.
+- **Settling.** Once every segment has succeeded, before anything publishes, `SequenceState::settle` reads the record and checks
+  it; a decision that failed fails the step. The record sets `Decided { pairs: w + kept, waits: false }`, and the host finishes
+  with its count.
+
+It is tested against the host's decision on the same picks, on the CPU and Metal, to the bytes of the next step. The plain engine
+has its picks made on the device where the model can (`PlanCtx::picking`, on by default) and decides at the cut; it doesn't ask for
+the device's decision.
+
 **Planned pass landings (plan 41).** Extend `Pass` with optional preparation of cuts on the final rewritten plan
 and a typed landing handler. The defaults contribute no cuts and do no work. After staging, preparation declares
 candidate boundaries without pinning future reads. Tuple composition merges the passes' requests with
@@ -261,7 +298,7 @@ pass and queue. It reads, picks and goes back; text, requests and limits are [ab
 - **Dependencies come from the architecture.** Each architecture declares what its router depends on (GLM-5's picks
   depend on the layer's own attention output, so nothing routes early) and its reduction order. Lookahead from an
   earlier hidden state is a guess and drives prefetch only. Going on into the next layer before its route is known is
-  [put off](../plans/05-routed-layer.md#going-on-before-its-known): it needs its own numbers.
+  [put off](https://github.com/cylewitruk/rheon/issues/157): it needs its own numbers.
 - **Keep the device busy.** An Apple silicon GPU lowers its clock on short kernels and gaps of about 2 ms. The host
   encodes ahead wherever the plan's dependencies and the one-outstanding-step rule allow, and the Metal backend can keep
   the GPU awake (`keep_awake`): GLM-5.3-Flash on two hosts, 181.5 to 155 ms a token

@@ -25,9 +25,9 @@ What follows is open.
 | ---- | ---- | ---- |
 | 1 | [Matrix products of many rows](#matrix-products-of-many-rows) | Kept if prompts are faster and a row's bytes stay its own; else recorded and closed |
 | 2 | [The comparison with llama.cpp](#the-comparison-with-llamacpp) | Both engines at their best on one host, recorded |
-| 3 | [What wasn't measured](#what-wasnt-measured) on the checkpoint | Each a record, or a line in one |
-| 4 | [The index where every block fits](#the-index-where-every-block-fits) | Faster with the same bytes, or recorded |
-| 5 | [Small things in the code](#small-things-in-the-code) | |
+
+What wasn't measured on the checkpoint, leaving out the index's work where every block fits, the decision on the device for the
+decoder, and the tests the code still lacks are in [#166](https://github.com/cylewitruk/rheon/issues/166).
 
 ## Matrix products of many rows
 
@@ -54,40 +54,8 @@ download and a GGUF conversion of about 20 GB.
   kept with the numbers.
 - **Tokens:** rheon's whole model, `bf16` and 4-bit, against llama.cpp's greedy tokens.
 - **Guesses:** how many are right, against llama.cpp's for the same captured trunk rows, and alongside in whole runs.
-- **Speed,** as in [Qwen3.5's comparison](24-qwen35.md#the-comparison): decoding when warm over a fixed 128 tokens, prompt speed,
-  time to the first token when cold, peak memory and joules a token. Guessing ahead is reported apart.
-
-## What wasn't measured
-
-On the checkpoint, beside what the [records](../../crates/rheon-arch-qwen4/README.md#measured) have:
-
-| What | Why it matters |
-| ---- | ---- |
-| Joules a token on each host, and time to the first token when cold, for each arm | Planned for every arm; only prompt times were kept |
-| Where experts stream: the hit rate and the disk bytes a token | A token that finds none in memory reads about 2.01 GB, so the hit rate decides the speed. Status has one figure: 97% of what is asked for already held, on one host |
-| Landing's cost alone: the resident executor with a host read and wait forced at each layer, against none | The [gain measured](../../crates/rheon-arch-qwen4/docs/route-on-the-device.md) is the whole resident path's. [Plan 41](41-kv-cache.md#deciding-whether-to-build-file-backing) wants the same control |
-| What the layer that guesses costs: the misses of its experts and the wait they leave per token, apart from what right guesses save | Only its net gain is known |
-| The time to a first guess. transformers' assisted generation guesses from a prompt's last row at once; rheon waits a step for the first pick | To be reported apart |
-| Table rows: the time a token and a prompt chunk wait for them with expert reads running beside, the cache's hit rate and the disk bytes a row, against tables in memory where they fit; and the extra landing for their ids | The waits and hits of two runs are in [status](../status.md#latest-numbers), without that comparison. Windows of 4 KiB from 16 threads were the fastest [alone](../../crates/rheon-arch-qwen4/docs/reading-table-rows.md), a start and not a given |
-| Contexts of 8,000 tokens and more. A row's attention reads at most 2,051 rows, but its index reads every pooled key: at a million rows, 64 MiB in `bf16` per layer and row, 640 MiB over the ten layers, beside 20 GiB of keys and values | The scan is [measured alone](../../crates/rheon-arch-qwen4/docs/parts-on-metal.md#the-scan): about 4.8 ms a token for the ten layers at a million rows. Long contexts also need [memory budgets](02-plain-engine.md), and their [numbers checked](00-numbers-and-speed.md#real-checkpoints-over-long-contexts) |
-
-## The index where every block fits
-
-While every block a row sees fits the budget (2,048 rows), its picks are every row through its own, as `All` reads. Nothing is
-scored then, but the index's queries are still projected, normed and turned, and its picks written and read. Measure leaving those
-out for such calls, while still keeping its raw and pooled keys. The bytes must be those of a call that picks.
-
-## Small things in the code
-
-- **The decision on the device.** GLM-5 can decide on the device what a check keeps (`DraftInput { decided: true }`); the decoder,
-  and so Qwen4, has the host's decision only. [Guessing ahead](07-guessing-ahead.md) has the scheduler's side.
-- **GLM-5's pairs.** GLM-5 keeps its waiting row and its count of pairs in a state of its own; `Paired` in `rheon-states` is the shared
-  form, for when [GLM-5 is on the decoder](https://github.com/cylewitruk/rheon/issues/135).
-- **A failing read of table rows** is tested in the store (`rheon-experts-ssd`'s `tests/tables.rs`). No test shows that the
-  model's step then publishes nothing.
-- **The streams' gates and mixes with `f32` activations** aren't held against the authors' code: their fixtures have `bf16` ones only.
-- **Sequences in one step on Metal:** the bytes of each alone, for Qwen4 with experts and dense, and for Qwen3.5. Today's test runs
-  steps of one sequence each, side by side.
+- **Speed,** by the [measuring skill](../../.agents/skills/bench-protocol/SKILL.md): decoding when warm over a fixed 128 tokens,
+  prompt speed, time to the first token when cold, peak memory and joules a token. Guessing ahead is reported apart.
 
 ## Not in this plan
 

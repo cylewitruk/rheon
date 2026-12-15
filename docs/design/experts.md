@@ -125,7 +125,7 @@ rank holds, makes the store for what the rank runs, and tells a report its room 
     ([measured](../benchmarks/experts/guesses-on-one-host.md)).
 - **Expert masks** (from pruning) aren't built. When they are, a mask removes experts from routing and storage,
   composes with any store, and outputs are compared against a reference run with the same mask
-  ([open](../plans/06-loading-experts.md#masks)).
+  ([open](https://github.com/cylewitruk/rheon/issues/163)).
 
 ### Contiguous copies
 
@@ -252,5 +252,5 @@ Tried and not kept:
 | Guessing the draft layer's experts; weighting particular layers more in the cache; a serving rank running a share of the routing rank's experts; reading the soonest-needed guess first (`with_soonest`, off by default) | No faster, or slower |
 
 Not built: taking a loaded expert in place of a slightly better one that isn't, as answers would depend on timing
-([prefer loaded experts](../plans/13-may-change-answers.md#prefer-loaded-experts-38)). Running loaded picks first, with the same picks
-and bytes, is [plan 33](../plans/33-loaded-picks-first.md).
+([#163](https://github.com/cylewitruk/rheon/issues/163)). Running loaded picks first, with the same picks and bytes, is a
+parked experiment ([#167](https://github.com/cylewitruk/rheon/issues/167)).

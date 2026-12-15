@@ -56,8 +56,9 @@ runs](../../docs/benchmarks/experts/replay-against-live.md). Counted without a c
 under each rule: [rules replayed](../../docs/benchmarks/experts/rules-replayed.md). Timed on one host, one layer's experts on
 Metal: [memory kept ready](../../docs/benchmarks/experts/memory-kept-ready.md). `Hosted` is tested, used by no default engine,
 and not measured.
-Open: masks of experts and the choice of victims in a full pool ([plan 6](../../docs/plans/06-loading-experts.md)), and a replay
-clock that reacts ([#125](https://github.com/cylewitruk/rheon/issues/125)).
+Open: the choice of victims in a full pool ([#119](https://github.com/cylewitruk/rheon/issues/119)), a replay clock that reacts
+([#125](https://github.com/cylewitruk/rheon/issues/125)), more loading experiments ([#158](https://github.com/cylewitruk/rheon/issues/158)), and masks of experts
+([#163](https://github.com/cylewitruk/rheon/issues/163)).
 
 ## To know
 

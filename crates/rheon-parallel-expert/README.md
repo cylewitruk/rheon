@@ -69,8 +69,8 @@ under `transport-apple-rdma`), GLM-5's and Qwen4's made-up models; the backward 
 Llama's. Run on two Apple silicon
 hosts over Thunderbolt for GLM-5.3-Flash and Qwen4-35B-A3B. Measured: [one
 exchange](../../docs/benchmarks/two-hosts/an-exchange.md), [the split, with copies and
-without](../../docs/benchmarks/two-hosts/split-over-two-hosts.md). Open: [plan 3](../../docs/plans/03-expert-parallel.md) (memory,
-registered ranges, stalls) and [plan 11](../../docs/plans/11-more-hosts.md) (shares, copies of experts, several links).
+without](../../docs/benchmarks/two-hosts/split-over-two-hosts.md). Open: [#156](https://github.com/cylewitruk/rheon/issues/156) (placement from a file,
+failures, registered ranges, stalls) and [#162](https://github.com/cylewitruk/rheon/issues/162) (shares, copies of experts, several links).
 
 ## To know
 

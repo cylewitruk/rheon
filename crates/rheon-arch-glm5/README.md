@@ -55,7 +55,7 @@ From a folder: `rheon run --model DIR --prompt prompt.txt`, with a host's `--set
   serving), through `rheon run` on two hosts and `rheon serve` on one and two. Since the builder took tensors in any format, its
   folder hasn't been opened again ([#130](https://github.com/cylewitruk/rheon/issues/130)).
 - **Open:** [#130](https://github.com/cylewitruk/rheon/issues/130), [#135](https://github.com/cylewitruk/rheon/issues/135), and
-  [guessing ahead](../../docs/plans/07-guessing-ahead.md)'s next steps.
+  guessing ahead's next steps ([#159](https://github.com/cylewitruk/rheon/issues/159)).
 
 ## Measured
 
@@ -71,11 +71,11 @@ Its own records are in [`docs/`](docs); the others were measured on it under a [
 | [The lean exchange on two hosts](../../docs/benchmarks/two-hosts/an-exchange.md#decoding) | 128 tokens after the short prompt, sized slots for decoded rows: plain decoding and guessing with copies, then without copies and with the GPU picking the best tokens; ms a token and where an exchange's time goes |
 | [The split, copied, on two hosts](../../docs/benchmarks/two-hosts/split-over-two-hosts.md#copied-against-the-trial) | The engine's split over two hosts against the trial's control, 128 tokens after the 283-token prompt: ms a token, prompt seconds and marks of an exchange |
 | [The split without copies on two hosts](../../docs/benchmarks/two-hosts/split-over-two-hosts.md#without-copies-against-copied) | The small channel without copies against the copied build, in turn: ms a token and how many exchanges land |
-| [The decision on the GPU](../../docs/plans/07-guessing-ahead.md#step-2-as-built) | Guessed tokens on two hosts: the GPU deciding a check against the GPU picking and the host deciding, and when the routing rank asks for its experts |
-| [Slow parts of the first version](../../docs/plans/07-guessing-ahead.md#slow-parts-of-the-first-version) | What each part of the model's own guesser costs a step or a prompt: the extra layer's attention and experts, copies, the host's decision, the second head |
-| [Guessing ahead: the first version](../../docs/plans/07-guessing-ahead.md#measured-the-first-version) | Greedy, 128 tokens after each prompt, on two hosts: with the model's own guesses and without; ms a token and guesses right |
-| [Guessing ahead: what a round spends](../../docs/plans/07-guessing-ahead.md#measured-what-a-round-spends) | Recorded guesses replayed on two hosts, each pair in both orders: ms a token and experts read a token |
-| [Guessing ahead: measured before building](../../docs/plans/07-guessing-ahead.md#measured-before-building) | Two tokens a step against one, on two hosts: what checking a right guess costs |
+| [Guessing ahead: before building](docs/guessing-ahead.md#before-building) | Two tokens a step against one, on two hosts: what checking a right guess costs; how often copying text finds a guess |
+| [Guessing ahead: the first version](docs/guessing-ahead.md#the-first-version) | Greedy, 128 tokens after each prompt, on two hosts: with the model's own guesses and without; ms a token and guesses right |
+| [Guessing ahead: what a round spends](docs/guessing-ahead.md#what-a-round-spends) | Recorded guesses replayed on two hosts, each pair in both orders: ms a token and experts read a token; a long prompt in one chunk and in chunks |
+| [Slow parts of the first version](docs/guessing-ahead.md#slow-parts-of-the-first-version) | What each part of the model's own guesser costs a step or a prompt: the extra layer's attention and experts, copies, the host's decision, the second head |
+| [The decision on the GPU](docs/guessing-ahead.md#the-decision-on-the-gpu) | Guessed tokens on two hosts: the GPU deciding a check against the GPU picking and the host deciding, and when the routing rank asks for its experts |
 | [Prompts with `Stored` and `Fused` products](../../docs/benchmarks/backends/fused-products.md#prompts) | The first target on two hosts: prompts of 1,973 and 3,467 tokens with each arithmetic, and first choices against another engine's answer |
 | [Conversations of three turns](../../docs/benchmarks/text/three-turns.md) | Its real checkpoint in conversation, through the chat runner |
 | [Sampled picks](../../docs/benchmarks/text/sampled-picks.md) | Choosing on the device: GLM-5.3-Flash's picks checked; the speed was measured on Qwen4 alone |
