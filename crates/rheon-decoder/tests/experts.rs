@@ -357,3 +357,14 @@ fn experts_whose_rows_are_others_are_refused() {
     other.routers.get_mut(&0).unwrap().matrix = matrix;
     assert_matches!(toy_of(&f, other).err(), Some(Error::InvalidConfig(_)));
 }
+
+/// Latent experts (experiment): rows of a quarter of the trunk's width for the experts, the router still reading the trunk's rows.
+#[test]
+fn latent_experts_are_refused() {
+    let f = Fixture::read();
+    let latent = routed_as(&f, T, HIDDEN / 4);
+    assert_eq!(latent.route.hidden, HIDDEN, "the router reads the trunk");
+    let refused = toy_of(&f, latent).err().expect("refused");
+    eprintln!("latent experts: {refused}");
+    assert_matches!(refused, Error::InvalidConfig(_));
+}
