@@ -19,6 +19,7 @@ rheon-mixers.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
+rheon-chat = { workspace = true, features = ["testing"] }
 rheon-tokens.workspace = true
 rheon-sample.workspace = true
 half.workspace = true

@@ -57,7 +57,7 @@ choices through its own format ([remaining work](../../docs/roadmap.md#remaining
 ## To know
 
 - The `testing` feature adds `testing`: a made-up format (`Made`, with its call grammar `Simple`), a scripted engine (`Scripted`)
-  and their tokenizer, for tests of what runs conversations without a model.
+  and their tokenizer, for tests of what runs conversations without a model, and the conversations every family's chat tests run.
 - A reply's structure is found by token ids, never by spelling: a tag the model spells in ordinary tokens is content.
 - Validation reports and changes nothing: a call's problems are listed with it (a `Call`'s `problems`), and markup that can't be
   read is `Malformed`. A call cut short is never a call.

@@ -1,0 +1,274 @@
+# The pieces of DeepSeek-V4.1's index on Metal, each alone in the forms chosen, timed against themselves: scores of 32 heads of
+# 128, weighted, of 16,000 to 1,048,576 keys (in one buffer, and grown in segments of 4,096; under `Native` and in `f32` once each);
+# picks of the best 512 of 524,288 or 1,048,576 places (all, or 16,384 a mask allows) and of 2,048 blocks of 131,072; candidate
+# blocks as the model builds them; and the gated pooling of rows 512 wide.
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/index.toml --to <folder>
+#
+# It uses the GPU. Nothing else should use the machine. Every engine keeps the GPU awake and 1 GiB of freed memory, as a decoder
+# may.
+
+compare = [["chosen", "chosen"]]
+
+[engine.chosen]
+command = ["bench/target/release/engine", "index", "chosen", "awake", "kept"]
+
+[kind.weighted-index]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "1"]
+
+[run]
+blocks = 6
+settle_ms = 1000
+
+[[case]]
+name = "scores-decode1"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "scores"
+heads = 32
+dim = 128
+rows = 1
+entries = 16000
+activations = "bf16"
+seed = 101
+
+[case.sweep]
+"with.entries" = [16000, 16800, 524288, 1048576]
+
+[[case]]
+name = "scores-decode4"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "scores"
+heads = 32
+dim = 128
+rows = 4
+sequences = 4
+entries = 16000
+activations = "bf16"
+seed = 105
+
+[case.sweep]
+"with.entries" = [16000, 16800, 524288, 1048576]
+
+[[case]]
+name = "scores-prompt8"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "scores"
+heads = 32
+dim = 128
+rows = 8
+entries = 16000
+activations = "bf16"
+seed = 109
+
+[case.sweep]
+"with.entries" = [16000, 16800, 524288, 1048576]
+
+[[case]]
+name = "scores-grown"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "scores"
+heads = 32
+dim = 128
+rows = 1
+entries = 16800
+layout = "grown"
+activations = "bf16"
+seed = 113
+
+[case.sweep]
+"with.rows" = [1, 8]
+"with.entries" = [16800, 1048576]
+
+[[case]]
+name = "scores-native"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "scores"
+heads = 32
+dim = 128
+rows = 8
+entries = 1048576
+profile = "native"
+activations = "bf16"
+seed = 117
+
+[[case]]
+name = "scores-f32"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "scores"
+heads = 32
+dim = 128
+rows = 4
+sequences = 4
+entries = 16800
+activations = "f32"
+seed = 118
+
+[[case]]
+name = "pick"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "pick"
+rows = 1
+entries = 524288
+keep = 512
+activations = "bf16"
+seed = 101
+
+[case.sweep]
+"with.rows" = [1, 4]
+"with.entries" = [524288, 1048576]
+
+[[case]]
+name = "pick-masked"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "pick"
+rows = 1
+entries = 1048576
+keep = 512
+eligible = 16384
+activations = "bf16"
+seed = 104
+
+[case.sweep]
+"with.rows" = [1, 4]
+
+[[case]]
+name = "pick-blocks"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "pick"
+rows = 1
+entries = 131072
+keep = 2048
+activations = "bf16"
+seed = 103
+
+[case.sweep]
+"with.rows" = [1, 4]
+
+[[case]]
+name = "candidates-decode1"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "candidates"
+rows = 1
+entries = 16000
+block = 8
+keep = 2048
+activations = "bf16"
+seed = 109
+
+[case.sweep]
+"with.entries" = [16000, 16800, 1048576]
+
+[[case]]
+name = "candidates-decode4"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "candidates"
+rows = 4
+sequences = 4
+entries = 16000
+block = 8
+keep = 2048
+activations = "bf16"
+seed = 112
+
+[case.sweep]
+"with.entries" = [16000, 16800, 1048576]
+
+[[case]]
+name = "candidates-prompt64"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "candidates"
+rows = 64
+entries = 16000
+block = 8
+keep = 2048
+activations = "bf16"
+seed = 115
+
+[case.sweep]
+"with.entries" = [16000, 16800]
+
+[[case]]
+name = "pool-decode1"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "pool"
+rows = 1
+held = 1
+block = 2
+width = 512
+activations = "bf16"
+seed = 101
+
+[case.sweep]
+"with.held" = [1, 0]
+
+[[case]]
+name = "pool-decode4"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "pool"
+rows = 4
+sequences = 4
+held = 1
+block = 2
+width = 512
+activations = "bf16"
+seed = 102
+
+[[case]]
+name = "pool-prompt"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "pool"
+rows = 64
+block = 2
+width = 512
+activations = "bf16"
+seed = 104
+
+[case.sweep]
+"with.rows" = [64, 512]

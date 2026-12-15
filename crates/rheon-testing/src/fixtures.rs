@@ -29,11 +29,6 @@ impl Fixtures {
         Self(Path::new(manifest_dir).join("tests/fixtures"))
     }
 
-    /// Those of the crate `name` in the folder beside this crate's. A crate finds its own with [`fixtures!`](crate::fixtures!).
-    pub fn of_crate(name: &str) -> Self {
-        Self::of(&format!("{}/../{name}", env!("CARGO_MANIFEST_DIR")))
-    }
-
     /// Where the file `name` is.
     pub fn path(&self, name: &str) -> PathBuf {
         self.0.join(name)

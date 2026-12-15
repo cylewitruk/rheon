@@ -1,0 +1,110 @@
+# DeepSeek-V4.1's read on Metal weighed by `Blocks` of 64 slots: the forms chosen ("chosen") against a threadgroup a head reading
+# all its channels ("head1"). 64 query heads of 512 on one key-value head, a window of 128, alone or with 512 entries picked of
+# 1,024, 16,384 or 131,072, in one softmax with a sink, `bf16`; decode of 1 row and of 4 sequences of a row, prompts of 64 and 512
+# rows of one sequence; caches in one buffer.
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/read-blocks.toml --to <folder>
+#
+# It uses the GPU. Nothing else should use the machine. Every engine keeps the GPU awake and 1 GiB of freed memory, as a decoder
+# may.
+
+compare = [["head1", "chosen"]]
+
+[engine.head1]
+command = ["bench/target/release/engine", "read", "head1", "awake", "kept"]
+
+[engine.chosen]
+command = ["bench/target/release/engine", "read", "chosen", "awake", "kept"]
+
+[kind.picked-read]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "1"]
+
+[run]
+blocks = 6
+settle_ms = 1000
+
+[[case]]
+name = "decode1"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 0
+topk = 512
+rows = 1
+sequences = 1
+layout = "contiguous"
+weighting = "blocks"
+activations = "bf16"
+seed = 42
+
+[case.sweep]
+"with.entries" = [0, 1024, 16384, 131072]
+
+[[case]]
+name = "decode4"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 0
+topk = 512
+rows = 4
+sequences = 4
+layout = "contiguous"
+weighting = "blocks"
+activations = "bf16"
+seed = 44
+
+[case.sweep]
+"with.entries" = [0, 1024, 16384, 131072]
+
+[[case]]
+name = "prompt64"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 0
+topk = 512
+rows = 64
+sequences = 1
+layout = "contiguous"
+weighting = "blocks"
+activations = "bf16"
+seed = 46
+
+[case.sweep]
+"with.entries" = [0, 1024, 16384, 131072]
+
+[[case]]
+name = "prompt512"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 0
+topk = 512
+rows = 512
+sequences = 1
+layout = "contiguous"
+weighting = "blocks"
+activations = "bf16"
+seed = 48
+
+[case.sweep]
+"with.entries" = [0, 1024, 16384, 131072]
