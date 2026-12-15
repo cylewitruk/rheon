@@ -93,18 +93,26 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - Tests that need a device say so: `#[ignore = "needs a CUDA device"]` for CUDA, `#![cfg(target_os = "macos")]` for Metal.
   Without the device, check the test itself by running it once with the CPU backend in the device's place. A test has
   passed only where it ran; say where.
-- Design changes go into `docs/design/`, or a plan in `docs/plans/`, first and are reviewed until clean before implementation.
-- A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and its plan, with it.
-  What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), or for a model itself in its family's
-  crate's `docs/`, which both link.
+- Design changes go into `docs/design/` first, or a plan in `docs/plans/` when they span several independently adopted changes,
+  and are reviewed until clean before implementation.
+- A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and any open plan it
+  affects, with it. What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), or for a model itself
+  in its family's crate's `docs/`; status links it, as does the design that uses its conclusion.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
 
 ### A plan's life
 
-- **For work that is decided on and needs a design.** A defect, a small, clear task or an idea that is parked is an issue instead.
-- **Open** while something designed in it isn't built.
-- **Closed** by the change that moves its contracts into `docs/design/` and its measurements into
-  [`docs/benchmarks/`](docs/benchmarks/README.md) or, for a model itself, its family's crate, and says where what was still open went. Links to it move in the same change.
+- **For work the maintainer has chosen to pursue, whose design spans several independently adopted changes.** A design one change
+  carries goes straight into `docs/design/` with it. A defect, a small, clear task or a parked idea is an issue instead; a defect
+  found in review is fixed in that round where it can be.
+- **Holds only what is open.** When a step is accepted, its shared contracts and bounds move into `docs/design/`, its measurements into
+  records, and the step leaves the plan and its order; the other steps keep their numbers. A plan keeps no "as built" history.
+- **Waiting is an issue's job.** A step that waits on something nobody has (a device, a checkpoint), its main work built without it,
+  leaves the plan for one issue labelled for what it waits on (`cuda` for a CUDA device), with the design it still needs in short form
+  and what could still be built meanwhile. When the wait ends, the maintainer decides whether it becomes a plan again.
+- **Closed** when every designed step is accepted, when its steps all wait, or when the maintainer drops it. The file is deleted, and
+  links to it move in the same change. Work still wanted goes into one issue, new or existing, a checklist that links the plan's last
+  revision; dropped work goes nowhere.
 - **Numbered once.** A new plan takes the number after the highest ever used, closed plans included, so a number in history means
   one plan. If another branch's plan lands with that number first, renumber yours, and the links to it, before it lands.
 - **Not cited from code.** Code and its comments don't name plans or their steps.

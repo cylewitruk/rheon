@@ -59,5 +59,5 @@ download and a GGUF conversion of about 20 GB.
 
 ## Not in this plan
 
-Images; Qwen4-Max (no weights); the comparison with MLX until mlx-lm runs Qwen4; CUDA ([its
-gaps](25-cuda.md#what-memory-of-its-own-changes)).
+Images; Qwen4-Max (no weights); the comparison with MLX until mlx-lm runs Qwen4; CUDA ([what Qwen4
+lacks there](https://github.com/cylewitruk/rheon/issues/170)).

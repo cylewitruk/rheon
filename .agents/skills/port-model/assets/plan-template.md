@@ -1,9 +1,9 @@
 # <Model or family>
 
 <!-- Copy to docs/plans/NN-<name>.md, with NN the number after the highest ever used on main, closed plans included. Delete the
-comments. Write in the repository's plain style: short sentences, tables, no narrative. The plan is open while something designed in
-it isn't built; it closes in the change that moves its contracts into docs/design/ and its measurements into docs/benchmarks/, says
-where what was still open went, and moves the links to it. -->
+comments. Write in the repository's plain style: short sentences, tables, no narrative. The plan holds only what is open: an adopted
+step leaves it, its shared contracts moved into docs/design/ and its measurements into records; it closes, and a waiting step leaves
+it, as AGENTS.md's "A plan's life" says. -->
 
 <What the model is, in two or three sentences, against the nearest family rheon already runs: what it keeps, what it adds. What this
 plan adds, each as a capability other families can use.>
@@ -52,8 +52,10 @@ depends on `rheon`, and names no backend. The program's list of models gets an e
 | ---- | ---- | ---- |
 | 1 | | |
 
-<!-- Each step below gets "### <Step> (step N, as designed)" when its design is reviewed, and "### <Step> (step N)" with what was
-built and where tests ran, when it is adopted. What was measured is a record in the family crate's docs/, listed in its readme and linked from the step. -->
+<!-- Each step below gets "### <Step> (step N, as designed)" when its design is reviewed. When it is adopted it leaves the plan: its
+shared contracts go into docs/design/, the model's own into its rustdoc, its bounds into docs/design/numbers.md, what was measured into
+a record where docs/benchmarks/README.md says (the family crate's docs/ for the model itself), and what was built and where its tests
+ran into the family crate's readme state. -->
 
 ## Not in this plan
 
