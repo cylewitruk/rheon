@@ -23,11 +23,11 @@ pub use draft::{
 pub use ends::{Copied, Ends, EndsSlots, Picking, Table, TableParams, TableWeights, Whole};
 pub use experts::{ExpertPart, NoExperts, Routed};
 pub use feed::{
-    Feed, FeedBack, FeedSlots, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights,
+    Feed, FeedBack, FeedSlots, Gated, GatedWeights, NoFeed, Scaled, ScaledParams, ScaledWeights,
 };
 pub use stats::{Asked, AtOnce, Blocking, Blocks, EndsBack, EndsStats, Pass, Trained};
 pub use tokens::{
-    Holds, NGrams, NGramsParams, NGramsTerms, NGramsWeights, Never, NoTokens, Tables, TokenPart,
+    Holds, NGrams, NGramsParams, NGramsTerms, NGramsWeights, NoTokens, Tables, TokenPart,
     TokenSlots, finish_gather, hashed_ids, start_gather, table_rows,
 };
 
@@ -93,6 +93,10 @@ pub trait Model: Send + Sync + 'static {
         false
     }
 }
+
+/// What a slot that a model leaves empty has ([`NoFeed`], [`NoTokens`]), of which there is nothing: no part of it can be made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Never {}
 
 /// The parts of a model, in order.
 pub type Layout = Vec<Work<Uses, (), StateUse>>;

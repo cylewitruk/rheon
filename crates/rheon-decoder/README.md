@@ -16,7 +16,7 @@ DeepSeek-V4.1 are decoders, GLM-5 is an architecture of its own. The facade re-e
 | Slot of `Model` | Ready-made choices |
 | ---- | ---- |
 | `Mixer` | A [`rheon-mixers`](../rheon-mixers/README.md) mixer |
-| `Feed` | `Gated` (SwiGLU), `Scaled<F>` (a feed scaled per row by a sigmoid gate) |
+| `Feed` | `NoFeed` (a model of mixers alone), `Gated` (SwiGLU), `Scaled<F>` (a feed scaled per row by a sigmoid gate) |
 | `Tokens` | `NoTokens`, `NGrams` (n-gram embeddings, from tables in memory or rows the host gathers) |
 | `Shortcut` | A residual kind of `rheon-layers`: `Plain`, `HyperConnections`, `GatedStreams` |
 | `Ends` | `Table`: a matrix with a row for each token at either end, which may be one |

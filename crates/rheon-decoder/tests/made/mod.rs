@@ -9,9 +9,9 @@ use half::bf16;
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
-    Backend as _, CacheRows, Commit, Completion as _, DType, Dense, DenseMatrix, DeviceBuffer as _,
-    Drive, Error, ExpertCatalog, ExpertKey, RecordArithmetic, Result, Sequence, Set, Step,
-    TensorDesc, TensorFile, TensorView, WeightArithmetic,
+    Backend as Device, CacheRows, Commit, Completion as _, DType, Dense, DenseMatrix,
+    DeviceBuffer as _, Drive, Error, ExpertCatalog, ExpertKey, RecordArithmetic, Result, Sequence,
+    Set, Step, TensorDesc, TensorFile, TensorView, WeightArithmetic,
     ir::{Bindings, Block, Bound, Effect, Passing, Stage, StepPlan, StepShape, ValueId},
     lower::Lower,
     sequence::Cut,
@@ -23,6 +23,7 @@ use rheon_layers::{
     embed::NGramHash,
     ffn::SwigluParams,
     moe::{Own, Swiglu},
+    ssm::{GatedDeltaParams, GatedDeltaWeights},
 };
 use rheon_mixers::{Mixer, Passed, UsedStates};
 use rheon_states::{Access, Rows, RowsParams};
@@ -194,6 +195,26 @@ pub fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
     let bytes = bytes(rows * cols, seed);
     let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
     Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
+}
+
+/// Made-up weights of gated delta attention of `params`, on any backend of the CPU's matrices and buffers.
+pub fn delta<B: Device<Buffer = Buffer>>(
+    params: &GatedDeltaParams,
+    seed: usize,
+) -> GatedDeltaWeights<Matrix, B> {
+    let (p, hidden) = (params, params.hidden);
+    let floats = |n, seed| Buffer::from_f32s(&values(n, seed));
+    GatedDeltaWeights {
+        qkv: matrix(p.channels(), hidden, seed),
+        z: matrix(p.values(), hidden, seed + 1),
+        b: matrix(p.value_heads, hidden, seed + 2),
+        a: matrix(p.value_heads, hidden, seed + 3),
+        o: matrix(hidden, p.values(), seed + 4),
+        conv: floats(p.taps * p.channels(), seed + 5),
+        decay: floats(p.value_heads, seed + 6),
+        bias: floats(p.value_heads, seed + 7),
+        norm: Buffer::from_f32s(&vec![1.0; p.value_dim]),
+    }
 }
 
 pub fn product(rows: usize, cols: usize, seed: usize) -> Product<Matrix, Backend> {

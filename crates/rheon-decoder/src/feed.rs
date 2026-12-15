@@ -16,6 +16,8 @@ use rheon_layers::{
     },
 };
 
+use crate::Never;
+
 /// What a layer does beside reading the past, with weights in format `Q`. Rows don't depend on each other.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't run on `{B}` with weights in format `{Q}`",
@@ -53,6 +55,60 @@ pub trait Feed<B: Backend, Q: QuantFormat>: 'static {
         x: &B::Buffer,
         out: (&mut B::Buffer, Option<&mut Keep<B>>),
     ) -> Result<()>;
+}
+
+/// No such parts: a model whose layout has no feed, as one of mixers alone. Nothing of it can be made, so no layer runs one.
+#[derive(Clone, Copy, Debug)]
+pub struct NoFeed;
+
+impl<B: Backend, Q: QuantFormat> Feed<B, Q> for NoFeed {
+    type Params = Never;
+    type Weights = Never;
+    type Terms<R: Send + Sync> = ();
+
+    fn borrow<R: Send + Sync>((): &()) {}
+
+    fn check_terms<T: Term<B>>(_: &B, params: &Never, _: &Never, (): &()) -> Result<()> {
+        match *params {}
+    }
+
+    fn encode<T: Term<B>>(
+        _: &B,
+        _: &mut B::Batch,
+        params: &Never,
+        _: &Never,
+        (): &(),
+        _: &RecordArithmetic,
+        _: &B::Buffer,
+        _: (&mut B::Buffer, Option<&mut Keep<B>>),
+    ) -> Result<()> {
+        match *params {}
+    }
+}
+
+impl<B: LinearGrad, Q: QuantFormat> FeedBack<B, Q> for NoFeed {
+    fn encode_back<T: TermBack<B>>(
+        _: &B,
+        _: &mut B::Batch,
+        params: &Never,
+        _: &Never,
+        _: FeedTerms<'_, '_, '_, B, Q, Self, T>,
+        _: &RecordArithmetic,
+        _: [&B::Buffer; 2],
+        _: Option<Contribution<'_, B>>,
+    ) -> Result<()> {
+        match *params {}
+    }
+}
+
+impl<B: Backend, Q: QuantFormat> FeedSlots<B, Q> for NoFeed {
+    fn slots<R: Send + Sync>(
+        (params, _): (&Never, &Never),
+        (): &mut (),
+        _: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        match *params {}
+    }
 }
 
 /// A SwiGLU, whose products may have biases.
