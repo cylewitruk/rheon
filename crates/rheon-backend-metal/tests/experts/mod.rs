@@ -66,7 +66,7 @@ pub fn one_each(ids: &[u32]) -> Routing {
     }
 }
 
-/// Rows of three picks of four experts: some rows have an expert twice, and all have each.
+/// Rows of three picks of four experts: some rows have an expert twice.
 pub fn three_each(rows: usize, order: CombineOrder) -> Routing {
     let row = |at: usize| {
         let ids = [at * 7 + 3, at * 5 + 1, at / 3].map(|id| u16::try_from(id % 4).unwrap());

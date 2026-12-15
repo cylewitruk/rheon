@@ -416,7 +416,7 @@ impl Stack {
     }
 }
 
-/// A route of one pick per row.
+/// The values of `tensor`, `u32`.
 fn u32s(tensor: &TensorView<'_>) -> Vec<u32> {
     let words = tensor.bytes().as_chunks().0;
     words.iter().map(|&w| u32::from_le_bytes(w)).collect()
