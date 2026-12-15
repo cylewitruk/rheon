@@ -32,9 +32,9 @@ What follows is open.
 | 4 | [What could be faster](#what-could-be-faster) | Ranked by the trace of 3; what pays is built, or is a plan's |
 | 5 | [On CUDA](#on-cuda), and [the authors' kernels captured](#the-authors-kernels-captured) | Both need a device |
 | 6 | [Not yet measured or shown](#not-yet-measured-or-shown) | Each a test or a line in a record |
+| 7 | [Its wiring in its family's crate](#its-wiring-in-its-familys-crate) | `rheon` has no `deepseek4` feature, and the engine builds and tests with every family's crate removed |
 
-[Families depend up](46-families-depend-up.md#what-is-left) waits for what 1 and 3 change in the code: they edit the files that it
-moves, and add the family to the program before it migrates.
+7 comes after 1 and 3, which edit the files it moves and add the family to the program.
 
 ## The checkpoint
 
@@ -135,6 +135,13 @@ reference.
 | On the cut: Metal's attention of the rows where it picks as neither the CPU nor the authors | Checked to be finite |
 | A later entry or token changing no earlier pick, in both profiles and on Metal | On the CPU under `Replay` (`tests/index.rs`); the whole model changes a token and compares logits |
 | Training: the decoder refuses the backward of this model's parts, entries and merge, its head's statistics (scores wider than its rows) and experts run by parts, and no test runs the backward refusals | [Plan 35](35-backward.md) has the other families' |
+
+## Its wiring in its family's crate
+
+DeepSeek-V4.1's wiring moves into `rheon-arch-deepseek4` as GLM-5's, Llama's and Qwen4's did: its loader generic over the backend,
+its preset with it, `rheon`'s tests of it (`crates/rheon/tests/deepseek4.rs`, `deepseek4_cut.rs`) into the family, and `rheon` without
+its `deepseek4` feature and dependency. What says the facade still holds it changes with it: [crates](../design/crates.md) (its
+layout and facade, and its tests' exception), and the readmes of `rheon`, `rheon-arch-deepseek4` and `rheon-quant-fp`.
 
 ## Not in this plan
 

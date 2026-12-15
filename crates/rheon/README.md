@@ -90,7 +90,7 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
 - **Measured:** the builder's engines against the trial program they replaced
   ([from the trial](../../docs/benchmarks/two-hosts/from-the-trial.md)); the rest is indexed in
   [benchmarks](../../docs/benchmarks/README.md).
-- **Open:** DeepSeek-V4.1's wiring moves into its family's crate ([plan 46](../../docs/plans/46-families-depend-up.md#what-is-left));
+- **Open:** DeepSeek-V4.1's wiring moves into its family's crate ([plan 37](../../docs/plans/37-deepseek-v41.md#its-wiring-in-its-familys-crate));
   a backend's preparation out of the facade ([#136](https://github.com/cylewitruk/rheon/issues/136)); the RDMA link in its own
   crate ([#129](https://github.com/cylewitruk/rheon/issues/129)); [#104](https://github.com/cylewitruk/rheon/issues/104),
   [#105](https://github.com/cylewitruk/rheon/issues/105) and [#107](https://github.com/cylewitruk/rheon/issues/107); memory

@@ -10,7 +10,7 @@ n-gram tables are read from disk, by token ids.
 - **For the builder, through the facade:** this crate doesn't depend on `rheon`. Its family and model for the builder,
   `rheon::builder::deepseek4::DeepSeek4`, and its preset, `TUNING` (`crates/rheon/ready/deepseek4.toml`, for one 48 GB Apple
   host), are in [`rheon`](../rheon) behind its `deepseek4` feature, until they move here
-  ([plan 46](../../docs/plans/46-families-depend-up.md#what-is-left)).
+  ([plan 37](../../docs/plans/37-deepseek-v41.md#its-wiring-in-its-familys-crate)).
 - **Depends on** `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-states` and `rheon-tokens`; on no backend.
   **Used by** `rheon` (feature `deepseek4`). Its tests run its candidate blocks on Metal and CUDA (`tests/devices.rs`), and so
   dev-depend on those backends.
