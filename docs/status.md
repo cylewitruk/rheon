@@ -126,7 +126,7 @@ is the [full-pool replacement baseline](https://github.com/cylewitruk/rheon/issu
 
 | Area | Recorded |
 | ---- | ---- |
-| Expert storage | [Retry on a verified mirror](https://github.com/cylewitruk/rheon/issues/124) after [identity](https://github.com/cylewitruk/rheon/issues/123) is established. Measure [disk selection](https://github.com/cylewitruk/rheon/issues/120) and [memory headroom](plans/02-plain-engine.md#sizing-the-expert-pool) before comparing [ownership](https://github.com/cylewitruk/rheon/issues/162) |
+| Expert storage | [Retry on a verified mirror](https://github.com/cylewitruk/rheon/issues/124) after [identity](https://github.com/cylewitruk/rheon/issues/123) is established. Measure [memory headroom](plans/02-plain-engine.md#sizing-the-expert-pool) before comparing [ownership](https://github.com/cylewitruk/rheon/issues/162) |
 | Decode | [Predict the exposed cost](https://github.com/cylewitruk/rheon/issues/125) and check it on held-out traces |
 | Transport | Qualify registered memory and compare polling after stalls; larger reply slots stay parked ([#156](https://github.com/cylewitruk/rheon/issues/156)) |
 | Numerics and kernels | [Long contexts on real checkpoints](plans/00-numbers-and-speed.md#real-checkpoints-over-long-contexts) and [CUDA device tests and profiling](https://github.com/cylewitruk/rheon/issues/170) |
