@@ -238,8 +238,10 @@ impl ssm::GatedDelta<Dense> for Slim {
             })
             .collect();
         let inner = &mut batch.inner;
-        self.0
-            .gated_delta(inner, params, &weights, arithmetic, x, &mut each, out)
+        let cpu = &self.0;
+        ssm::GatedDelta::<Dense>::gated_delta(
+            cpu, inner, params, &weights, arithmetic, x, &mut each, out,
+        )
     }
 }
 
