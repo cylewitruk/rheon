@@ -12,7 +12,7 @@ mod config;
 pub mod family;
 mod limits;
 mod model;
-mod state;
+pub mod state;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -23,4 +23,4 @@ pub use model::{
     routers,
 };
 pub use rheon_layers::moe::{RouteBoundary, RoutedBlock};
-pub use state::{Decided, LatentView, LayerView, State, StateCheckpoint, WaitingView};
+pub use state::{Kept, LayerState, State, StateCheckpoint, StateParams};

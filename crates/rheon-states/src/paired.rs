@@ -1,8 +1,8 @@
 use std::{fmt, marker::PhantomData, sync::Arc};
 
-use rheon_core::{Backend, Error, Result, TensorDesc};
+use rheon_core::{Backend, Error, Result, TensorDesc, lower::LowerCx};
 
-use crate::{Access, Held, Place, RowTensor, State};
+use crate::{Access, Held, Place, RowTensor, State, States};
 
 /// States `S` of a model with a layer that guesses: a pair of a row and the token after it is its row.
 ///
@@ -365,9 +365,20 @@ impl<'a, B: Backend, S: State<B>> Held<'a, B, Paired<S>> {
         }
     }
 
-    /// Records the step's pairs, once, and gives the room for its row that waits, if it is the waiting row's state.
+    /// Records the step's pairs, once, and gives the room for its row that waits, if it is the waiting row's state. Fails if they
+    /// don't fit the room, or keep none of the step's rows, or more than it has.
     pub fn decide(&mut self, decided: Decided) -> Result<Option<&mut B::Buffer>> {
         let room = self.span()?.rows;
+        // The pairs are the row that waited, if one did, then the step's kept rows; the last kept row may wait instead.
+        let waited = room - self.at.rows;
+        let kept = (decided.pairs.checked_add(usize::from(decided.waits)))
+            .and_then(|all| all.checked_sub(waited));
+        if !kept.is_some_and(|kept| (1..=self.at.rows).contains(&kept)) {
+            return Err(Error::Shape(format!(
+                "{decided:?} of a step of {} rows after {waited} that waited",
+                self.at.rows
+            )));
+        }
         let Access::Write(step) = &mut self.step else {
             return Err(Error::InvalidConfig(
                 "pairs decided by a stage that doesn't write them".into(),
@@ -386,6 +397,55 @@ impl<'a, B: Backend, S: State<B>> Held<'a, B, Paired<S>> {
         *own = Some(decided);
         Ok(row)
     }
+}
+
+impl<B: Backend, S: State<B>> States<B, Paired<S>> {
+    /// Whether a row waits for the token after it, as state `waiting`, the waiting row's, says.
+    pub fn waits(&self, waiting: usize) -> Result<bool> {
+        match self.kept(waiting) {
+            Some(KeptPaired::Waiting(row)) => Ok(row.is_some()),
+            _ => Err(not_waiting()),
+        }
+    }
+}
+
+/// The tokens after the pairs' rows of a step of `tokens` that keeps its first `kept`, after which `next` is read; without `next`, its
+/// last kept row waits. Fails unless it keeps at least one, and at most all.
+pub fn successors(
+    waited: bool,
+    tokens: &[u32],
+    kept: usize,
+    next: Option<u32>,
+) -> Result<Vec<u32>> {
+    if kept == 0 || kept > tokens.len() {
+        return Err(Error::Shape(format!(
+            "{kept} of {} tokens kept",
+            tokens.len()
+        )));
+    }
+    // A row that waited takes the step's first token; the step's first row takes its second.
+    let from = usize::from(!waited);
+    Ok(tokens[from..kept].iter().copied().chain(next).collect())
+}
+
+/// Records each sequence's pairs, as the step decided them in the waiting row's state `waiting`, in the first part's state `pairs`.
+pub fn pair<B: Backend, S: State<B>>(
+    cx: &mut LowerCx<'_, B, States<B, Paired<S>>>,
+    waiting: u16,
+    pairs: u16,
+) -> Result<()> {
+    let decided = cx.sequences.held(waiting)?;
+    let decided = (decided.iter())
+        .map(|held| {
+            held.decided()
+                .ok_or_else(|| Error::InvalidConfig("pairs that no stage decided".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut held = cx.sequences.held(pairs)?;
+    for (held, decided) in held.iter_mut().zip(decided) {
+        held.decide(decided)?;
+    }
+    Ok(())
 }
 
 fn not_waiting() -> Error {

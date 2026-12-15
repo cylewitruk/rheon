@@ -1804,6 +1804,7 @@ dependencies = [
  "rheon-experts",
  "rheon-experts-ssd",
  "rheon-layers",
+ "rheon-mixers",
  "rheon-parallel-expert",
  "rheon-predict",
  "rheon-quant-mlx",

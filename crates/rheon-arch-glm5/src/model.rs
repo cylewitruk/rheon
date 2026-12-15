@@ -46,10 +46,12 @@ use rheon_layers::{
     },
     ssm::{DeltaAttention, DeltaWeights, ExactDeltaAttention},
 };
+use rheon_states::{Decided, Place, pair, successors};
 
 use crate::{
-    AttentionKind, Choices, Config, Coverage, Decided, FeedForwardKind, LayerView, State,
-    WaitingView, limits::DECODE_ROWS,
+    AttentionKind, Choices, Config, Coverage, FeedForwardKind, State,
+    limits::DECODE_ROWS,
+    state::{self, StateParams},
 };
 
 /// Where its tensors' names are, as its authors have them.
@@ -259,6 +261,8 @@ where
 {
     backend: Arc<B>,
     config: Arc<Config>,
+    /// Its sequences' states, which also tell a sequence of this model from others.
+    states: Arc<[StateParams]>,
     embed: B::Matrix,
     layers: Vec<Layer<B::Matrix, B, RouteWeights<P, B>>>,
     /// Layers that guess further ahead, if they were loaded.
@@ -763,6 +767,7 @@ where
         let norm = loader.tensor(&format!("{PREFIX}norm.weight"), &[config.hidden])?;
         let terms = Glm5Terms::empty(config.layers.len());
         Ok(Self {
+            states: state::params(&config)?,
             config: Arc::new(config),
             embed,
             layers,
@@ -823,6 +828,7 @@ where
         self.terms = Glm5Terms::empty(self.layers.len() + self.drafts.len());
         let mut config = Config::clone(&self.config);
         config.guessing = true;
+        self.states = state::params(&config)?;
         self.config = Arc::new(config);
         Ok(self)
     }
@@ -876,6 +882,7 @@ where
         }
         Ok(Glm5 {
             config: Arc::new(Config::clone(&self.config)),
+            states: self.states.iter().cloned().collect(),
             backend: self.backend,
             embed: self.embed,
             layers: self.layers,
@@ -993,6 +1000,7 @@ where
         Ok(Glm5 {
             backend: self.backend,
             config: self.config,
+            states: self.states,
             embed: self.embed,
             layers: self.layers,
             drafts: self.drafts,
@@ -1008,7 +1016,24 @@ where
 
     /// The state of an empty sequence.
     pub fn state(&self) -> Result<State<B>> {
-        State::new(Arc::clone(&self.backend), Arc::clone(&self.config))
+        State::new(Arc::clone(&self.backend), Arc::clone(&self.states))
+    }
+
+    /// Whether a row of `state`, a sequence of this model, waits for the token after it.
+    pub fn waits(&self, state: &State<B>) -> Result<bool> {
+        state::waits(state, &self.config)
+    }
+
+    /// The tokens after the rows that a step of `tokens` for `state` pairs, which keeps the first `kept` of them, and after which
+    /// `next` is read. Without `next`, its last kept row waits. Fails unless it keeps at least one of them.
+    pub fn successors(
+        &self,
+        state: &State<B>,
+        tokens: &[u32],
+        kept: usize,
+        next: Option<u32>,
+    ) -> Result<Vec<u32>> {
+        successors(self.waits(state)?, tokens, kept, next)
     }
 
     fn at(&self, layer: u16) -> Result<&Layer<B::Matrix, B, RouteWeights<P, B>>> {
@@ -1297,7 +1322,7 @@ where
         if !cx
             .sequences
             .iter()
-            .all(|s| Arc::ptr_eq(s.model(), &self.config))
+            .all(|s| Arc::ptr_eq(s.model(), &self.states))
         {
             return Err(Error::InvalidConfig("a sequence of another model".into()));
         }
@@ -1537,7 +1562,7 @@ impl<B, P, S, D, T> Glm5<B, P, S, D, T>
 where
     T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
-    B: Linear<Quant<P>> + DeltaAttention<Quant<P>> + LatentAttention<Quant<P>>,
+    B: Linear<Quant<P>> + DeltaAttention<Quant<P>> + LatentAttention<Quant<P>> + CopyRows,
 {
     fn attention(
         &self,
@@ -1550,17 +1575,19 @@ where
         let weights = self.sublayers(layer)?.attention;
         let mut out = b.alloc(&c.latent.rows(rows))?;
         let shape = cx.shape();
+        // The layer that guesses keeps the pairs that the waiting row's state was given.
+        let own = u16::try_from(c.layers.len())
+            .map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+        if layer == own {
+            pair(cx, own + 1, own)?;
+        }
         let views = cx.sequences.held(layer)?;
         let x = cx.values.buffer(stage.inputs[0])?;
         match weights {
             Attention::Delta(weights, [decay, gate]) => {
                 let arithmetic = Choices::new(c, shape).delta(*decay, *gate);
-                let mut sequences = views
-                    .into_iter()
-                    .map(|view| match view {
-                        LayerView::Delta(own) => Ok(own),
-                        _ => Err(mismatch(layer)),
-                    })
+                let mut sequences = (views.into_iter())
+                    .map(state::delta)
                     .collect::<Result<Vec<_>>>()?;
                 b.delta_attention(
                     cx.batch,
@@ -1574,16 +1601,10 @@ where
             }
             Attention::Latent(weights, rank) => {
                 let arithmetic = Choices::new(c, shape).latent(*rank);
-                let mut sequences = views
-                    .into_iter()
-                    .map(|view| match view {
-                        LayerView::Latent(view) => {
-                            let chunks = chunks(c, shape, view.start, view.rows);
-                            let mut own = view.record(b, cx.batch)?;
-                            own.chunks = chunks;
-                            Ok(own)
-                        }
-                        _ => Err(mismatch(layer)),
+                let mut sequences = (views.into_iter())
+                    .map(|held| {
+                        let chunks = |at: Place| chunks(c, shape, at.start, at.rows);
+                        state::latent(held, (b, cx.batch), chunks)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 b.latent_attention(
@@ -1703,12 +1724,13 @@ where
         let (shape, width) = (cx.shape(), c.hidden * c.dtype.size_bytes());
         let waits = matches!(shape, StepShape::Prefill { .. });
         let tokens: Vec<_> = cx.sequences.iter().map(StepSequence::tokens).collect();
-        let held = cx.sequences.held(own + 1)?;
-        let mut views = held
-            .into_iter()
-            .map(|view| match view {
-                LayerView::Waiting(view) => Ok(view),
-                _ => Err(mismatch(own + 1)),
+        let mut held = cx.sequences.held(own + 1)?;
+        let views = (held.iter())
+            .map(|held| {
+                Ok(Waited {
+                    kept: held.waiting()?,
+                    rows: held.at.rows,
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let rows = cx.values.buffer(stage.inputs[0])?;
@@ -1731,10 +1753,11 @@ where
                 "{count} tokens after the rows of {pairs:?} pairs"
             )));
         }
-        for (view, &pairs) in views.iter_mut().zip(&pairs) {
-            view.decide(Decided { pairs, waits })?;
-        }
-        let room: usize = views.iter().map(WaitingView::room).sum();
+        // Each sequence's room for the row that waits after the step.
+        let next = (held.iter_mut().zip(&pairs))
+            .map(|(held, &pairs)| held.decide(Decided { pairs, waits }))
+            .collect::<Result<Vec<_>>>()?;
+        let room: usize = views.iter().map(Waited::room).sum();
         let desc = |rows| TensorDesc::new(c.dtype, [rows, c.hidden]);
         // Embedded first: on some backends the embedding checks its tokens on the host, which then waits for what is before it.
         let tokens_after = self.embed_after(cx.batch, (after, count))?;
@@ -1770,15 +1793,15 @@ where
         let joined = self.join(cx.batch, shape, [embedded, paired])?;
         // The step's row that waits after it.
         let mut at = 0;
-        for ((view, &pairs), &tokens) in views.iter_mut().zip(&pairs).zip(&tokens) {
-            if waits {
+        for (((view, &pairs), &tokens), next) in views.iter().zip(&pairs).zip(&tokens).zip(next) {
+            if let (true, Some(next)) = (waits, next) {
                 let row = at + pairs - usize::from(view.kept.is_some());
                 let from = [CacheRows {
                     buffer: rows,
                     start: row,
                     rows: 1,
                 }];
-                b.copy_rows(cx.batch, width, &from, view.next)?;
+                b.copy_rows(cx.batch, width, &from, next)?;
             }
             at += tokens;
         }
@@ -1903,16 +1926,18 @@ where
                 let mut last = Vec::new();
                 let mut at = 0;
                 let held = cx.sequences.held(own + 1)?;
-                for view in held {
-                    let LayerView::Decided { room, decided } = view else {
-                        return Err(mismatch(own + 1));
-                    };
+                for held in held {
+                    let decided = held.decided().ok_or_else(|| {
+                        Error::InvalidConfig(
+                            "what the step gives the layer that guesses is undecided".into(),
+                        )
+                    })?;
                     let pair = decided
                         .pairs
                         .checked_sub(1)
                         .ok_or_else(|| Error::Shape("a guess after no pair".into()))?;
                     last.push(at + pair);
-                    at += room;
+                    at += held.span()?.rows;
                 }
                 let mut picked = |buffer| -> Result<B::Buffer> {
                     let from: Vec<_> = last
@@ -1959,13 +1984,26 @@ where
     }
 }
 
+/// A sequence's row that waited before the step, if one did, and its rows of the step.
+struct Waited<'a, B: Backend> {
+    kept: Option<&'a B::Buffer>,
+    rows: usize,
+}
+
+impl<B: Backend> Waited<'_, B> {
+    /// Pairs that the step has room for: one for each of its rows, and one for the row that waited.
+    fn room(&self) -> usize {
+        self.rows + usize::from(self.kept.is_some())
+    }
+}
+
 /// Writes into `out` each sequence's row that waited, if one did, then its rows of the step, from `rows`.
 fn pair_rows<B: CopyRows>(
     backend: &B,
     batch: &mut B::Batch,
     width: usize,
     rows: &B::Buffer,
-    (views, tokens): (&[WaitingView<'_, B>], &[usize]),
+    (views, tokens): (&[Waited<'_, B>], &[usize]),
     out: &mut B::Buffer,
 ) -> Result<()> {
     let mut from = Vec::new();
@@ -1993,7 +2031,7 @@ fn embed_beside<B: CopyRows>(
     batch: &mut B::Batch,
     width: usize,
     (embedded, paired): (Option<&B::Buffer>, &B::Buffer),
-    views: &[WaitingView<'_, B>],
+    views: &[Waited<'_, B>],
     pairs: &[usize],
     out: &mut B::Buffer,
 ) -> Result<()> {
@@ -2049,10 +2087,6 @@ fn chunks(config: &Config, shape: StepShape, start: usize, rows: usize) -> Vec<C
         .collect()
 }
 
-fn mismatch(layer: u16) -> Error {
-    Error::InvalidConfig(format!("layer {layer}'s state isn't for its attention"))
-}
-
 /// Each layer's attention writes its own state. Of a model with `own` layers, the layer that guesses has the next one, and the
 /// state after it is the row that waits: its input writes that, and its second residual reads which row goes on.
 fn states(block: &Block, own: u16) -> Vec<StateUse> {
@@ -2063,10 +2097,17 @@ fn states(block: &Block, own: u16) -> Vec<StateUse> {
         }]
     };
     match block {
-        Block::Attention { sublayer, .. } => vec![StateUse {
-            state: sublayer / 2,
-            effect: Effect::Writes,
-        }],
+        Block::Attention { sublayer, .. } => {
+            let mut uses = vec![StateUse {
+                state: sublayer / 2,
+                effect: Effect::Writes,
+            }];
+            // The layer that guesses takes its count of pairs from the waiting row's state.
+            if sublayer / 2 == own {
+                uses.extend(waiting(Effect::ReadsStep));
+            }
+            uses
+        }
         Block::DraftInput => waiting(Effect::Writes),
         Block::ResidualStep { next } if next / 2 == own => waiting(Effect::ReadsStep),
         _ => Vec::new(),
@@ -2201,7 +2242,7 @@ where
     }
 
     fn known_after(&self, state: &State<B>, tokens: &[u32]) -> Result<Vec<u32>> {
-        state.successors(tokens, tokens.len(), None)
+        self.successors(state, tokens, tokens.len(), None)
     }
 
     fn decided_after(
@@ -2211,7 +2252,7 @@ where
         kept: usize,
         next: u32,
     ) -> Result<Vec<u32>> {
-        state.successors(tokens, kept, Some(next))
+        self.successors(state, tokens, kept, Some(next))
     }
 
     fn cuts(&self, plan: &StepPlan<B>) -> (Vec<Cut>, Vec<RouteBoundary>) {

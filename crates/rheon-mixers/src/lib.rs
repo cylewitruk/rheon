@@ -20,7 +20,7 @@ pub use back::{
     HeadNormsBack, KeysBack, KeysLayer, LayerBack, MadeGrads, MixerBack, NormAgain, NormBack,
     Remade, RotationBack, StatesBack, Turn, WrittenGrads,
 };
-pub use delta::{GatedDelta, GatedDeltaLayer};
+pub use delta::{GatedDelta, GatedDeltaLayer, delta_state};
 pub use indexed::{Indexed, IndexedParams, IndexedRows, IndexedTerms, IndexedWeights, pick_places};
 pub use keys::{
     GatedGrouped, GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights,

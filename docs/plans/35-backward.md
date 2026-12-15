@@ -149,18 +149,19 @@ buffers.
   (`ResidualExit`, `ResidualEnter`), not the fused `ResidualStep`, which gives the same bits (a decoder's plans are). So a layer begins and ends with streams,
   and a model far larger than memory can be handled one layer at a time.
 - **Replaying a layer.** A recomputed layer, and a layer run alone, runs through `Replays` (`rheon_core::capability`, a bound of
-  `Recomputed` and `Spilled`, so a state without it doesn't compile with them; `States` implements it for composed models, GLM-5's
-  state for itself). It holds what the forward left, without a step that could publish. The forward captures each cache's rows of the
-  chunk, before a sliding window trims any; a replayed layer reads its own and other layers' rows from that capture, also when it is
-  replayed alone. What a writer's kernel writes in a replay (rows, a next latent, an index's keys, a recurrent state) goes to private
-  scratch, staged after the chunk's starting state and discarded; a recurrent state is run again from the chunk's start there. The
-  check that a plan writes all of a sequence's states or none is a step's; a replay isn't one.
-- **Across chunks.** A sequence longer than a chunk is read chunk by chunk, keeping the state at each chunk's start. Backward walks the
-  chunks in reverse. `StateBack<B>: State<B>` (`rheon-states`) gives a state's gradient type: one per kept row for a cache, a tensor of
-  the state's size for a recurrent one. Within a chunk, the gradient of what the chunk read of the incoming state, what it wrote, and
-  the outgoing state are kept apart; the outgoing state's gradient comes from the later chunk, and every reader of a shared state adds
-  to it. The last chunk's is absent.
-  Built: the gradient of what one step wrote (`StateBack::Written`), which the step's readers add to and its writer takes.
+  `Recomputed` and `Spilled`, so a state without it doesn't compile with them; `States` implements it, for every model's states). It
+  holds what the forward left, without a step that could publish. The forward captures each cache's rows of the chunk, before a
+  sliding window trims any; a replayed layer reads its own and other layers' rows from that capture, also when it is replayed alone.
+  What a writer's kernel writes in a replay (rows, a next latent, an index's keys, a recurrent state) goes to private scratch,
+  staged after the chunk's starting state and discarded; a recurrent state is run again from the chunk's start there. The check that
+  a plan writes all of a sequence's states or none is a step's; a replay isn't one.
+- **Across chunks.** A sequence longer than a
+  chunk is read chunk by chunk, keeping the state at each chunk's start. Backward walks the chunks in reverse. `StateBack<B>:
+  State<B>` (`rheon-states`) gives a state's gradient type: one per kept row for a cache, a tensor of the state's size for a
+  recurrent one. Within a chunk, the gradient of what the chunk read of the incoming state, what it wrote, and the outgoing state
+  are kept apart; the outgoing state's gradient comes from the later chunk, and every reader of a shared state adds to it. The last
+  chunk's is absent. Built: the gradient of what one step wrote (`StateBack::Written`), which the step's readers add to and its
+  writer takes.
 
 ## Order of work
 

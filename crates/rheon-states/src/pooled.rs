@@ -5,7 +5,7 @@ use rheon_layers::base::CopyRows;
 
 use crate::{
     Access, Held, Place, State,
-    rows::{self, KeptRows, RowTensor, Rows, RowsParams, RowsStep},
+    rows::{self, KeptRows, RowTensor, Rows, RowsParams, RowsStep, Written},
 };
 
 /// Rows that stand for blocks of a sequence's rows: a row for each complete block, and the rows of the unfinished block that it is
@@ -191,7 +191,7 @@ impl<B: Backend> State<B> for Pooled {
     }
 }
 
-impl<B: Backend> Held<'_, B, Pooled> {
+impl<'a, B: Backend> Held<'a, B, Pooled> {
     /// The step's rows, and those of the blocks they complete, if any, to be written by this stage, of a state of one tensor of each.
     /// Also copies what is kept, if that is due, so a stage that writes has to call it.
     pub fn write(
@@ -224,13 +224,29 @@ impl<B: Backend> Held<'_, B, Pooled> {
     where
         B: CopyRows,
     {
-        let Access::Write(step) = &mut self.step else {
+        let (raw, pooled) = self.reborrow().into_written_each(backend, batch)?;
+        let pooled = pooled.map(|pooled| pooled.into_iter().map(|(_, next)| next).collect());
+        Ok((raw, pooled))
+    }
+
+    /// As [`write_each`](Self::write_each), for as long as the state is held, each pooled tensor's step rows beside its kept rows,
+    /// where they are once their move is recorded.
+    #[expect(clippy::type_complexity, reason = "the tensors of each")]
+    pub fn into_written_each(
+        self,
+        backend: &B,
+        batch: &mut B::Batch,
+    ) -> Result<(Vec<&'a mut B::Buffer>, Option<Vec<Written<'a, B>>>)>
+    where
+        B: CopyRows,
+    {
+        let Access::Write(step) = self.step else {
             return Err(Error::InvalidConfig("a stage that only reads".into()));
         };
         let kept = self.kept;
         let raw = step.raw.record(&kept.raw, backend, batch)?;
         let pooled = match &mut step.pooled {
-            Some(pooled) => Some(pooled.record(&kept.pooled, backend, batch)?),
+            Some(pooled) => Some(pooled.record_beside(&kept.pooled, backend, batch)?),
             None => None,
         };
         Ok((raw, pooled))
@@ -238,12 +254,12 @@ impl<B: Backend> Held<'_, B, Pooled> {
 
     /// The kept rows of the unfinished block, its last `start % block`, of the first raw tensor, oldest first. With the step's, they
     /// make the blocks it completes.
-    pub fn unfinished(&self) -> Result<Vec<CacheRows<'_, B>>> {
+    pub fn unfinished(&self) -> Result<Vec<CacheRows<'a, B>>> {
         self.unfinished_of(0)
     }
 
     /// The same, of raw tensor `tensor`.
-    pub fn unfinished_of(&self, tensor: usize) -> Result<Vec<CacheRows<'_, B>>> {
+    pub fn unfinished_of(&self, tensor: usize) -> Result<Vec<CacheRows<'a, B>>> {
         if tensor >= self.params.raw.tensors.len() {
             return Err(Error::InvalidConfig(format!("no raw tensor {tensor}")));
         }

@@ -22,7 +22,7 @@ use rheon_layers::{
     residual::{MixReads, Residual, ResidualKind, Streams as _},
 };
 use rheon_mixers::{Mixer, MixerSlots, Passed};
-use rheon_states::{Held, Paired, Pairing, RowTensor, State, States};
+use rheon_states::{Held, Paired, Pairing, RowTensor, State, States, pair};
 
 use crate::{
     Blocking, DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Feed, FeedSlots, JoinSlots,
@@ -866,7 +866,7 @@ where
             && sublayer == *first
             && let Some(used) = uses.states.first()
         {
-            draft::pair(cx, guessing.waiting, used.state)?;
+            pair(cx, guessing.waiting, used.state)?;
         }
         let mut out = b.alloc(&self.input_rows(stage, cx)?)?;
         let (shape, v) = (cx.shape(), &*cx.values);

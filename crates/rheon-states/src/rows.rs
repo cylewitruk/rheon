@@ -95,6 +95,9 @@ pub struct RowsStep<B: Backend> {
     tensors: Vec<GrownStep<B>>,
 }
 
+/// A tensor's kept rows, where they are once their move is recorded, and where the step's rows go.
+pub type Written<'a, B> = (Vec<CacheRows<'a, B>>, &'a mut <B as Backend>::Buffer);
+
 impl<B: Backend> RowsStep<B> {
     /// Records the move of `kept`, which the step was staged from, if that is due; returns where the step's rows of each tensor go.
     pub fn record<'s>(
@@ -103,9 +106,21 @@ impl<B: Backend> RowsStep<B> {
         backend: &B,
         batch: &mut B::Batch,
     ) -> Result<Vec<&'s mut B::Buffer>> {
+        let written = self.record_beside(kept, backend, batch)?;
+        Ok(written.into_iter().map(|(_, next)| next).collect())
+    }
+
+    /// The same, each beside the tensor's kept rows.
+    pub fn record_beside<'s>(
+        &'s mut self,
+        kept: &'s KeptRows<B>,
+        backend: &B,
+        batch: &mut B::Batch,
+    ) -> Result<Vec<Written<'s, B>>> {
         let tensors = self.tensors.iter_mut().zip(&kept.tensors);
-        let next = tensors.map(|(step, kept)| Ok(step.record(kept, backend, batch)?.1));
-        next.collect()
+        tensors
+            .map(|(step, kept)| step.record(kept, backend, batch))
+            .collect()
     }
 }
 
@@ -169,17 +184,27 @@ impl<B: Backend> State<B> for Rows {
     }
 }
 
-impl<B: Backend> Held<'_, B, Rows> {
+impl<'a, B: Backend> Held<'a, B, Rows> {
     /// The step's rows of each tensor, to be written by this stage. Also records the move of what is kept, if that is due, so a stage
     /// that writes has to call it.
     pub fn write(&mut self, backend: &B, batch: &mut B::Batch) -> Result<Vec<&mut B::Buffer>>
     where
         B: CopyRows,
     {
-        let Access::Write(step) = &mut self.step else {
+        let written = self.reborrow().into_written(backend, batch)?;
+        Ok(written.into_iter().map(|(_, next)| next).collect())
+    }
+
+    /// As [`write`](Self::write), for as long as the state is held, each tensor's step rows beside its kept rows, where they are
+    /// once their move is recorded.
+    pub fn into_written(self, backend: &B, batch: &mut B::Batch) -> Result<Vec<Written<'a, B>>>
+    where
+        B: CopyRows,
+    {
+        let Access::Write(step) = self.step else {
             return Err(Error::InvalidConfig("a stage that only reads".into()));
         };
-        step.record(self.kept, backend, batch)
+        step.record_beside(self.kept, backend, batch)
     }
 
     /// The rows of tensor `tensor` that this stage may read, oldest first: those that are kept, and then the step's, unless the stage
