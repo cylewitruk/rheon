@@ -133,7 +133,10 @@ pub enum Block {
         next: u16,
     },
     /// Writes a sublayer's output back to the streams with its mix.
-    ResidualExit,
+    ResidualExit {
+        /// Sublayer left.
+        sublayer: u16,
+    },
     /// Merges the streams and normalizes them into the row an output head reads.
     ResidualMerge {
         /// The architecture's index of the norm.
@@ -277,7 +280,7 @@ impl Block {
             Self::Embed => "embed",
             Self::ResidualEnter { .. } => "residual-enter",
             Self::ResidualStep { .. } => "residual-step",
-            Self::ResidualExit => "residual-exit",
+            Self::ResidualExit { .. } => "residual-exit",
             Self::ResidualMerge { .. } => "residual-merge",
             Self::Attention { .. } => "attention",
             Self::FeedForward { .. } => "feed-forward",
@@ -316,7 +319,7 @@ impl Block {
                 vec![Activation, Activation, Mix],
                 vec![Activation, Activation, Mix],
             ),
-            Self::ResidualExit => (vec![Activation, Activation, Mix], vec![Activation]),
+            Self::ResidualExit { .. } => (vec![Activation, Activation, Mix], vec![Activation]),
             Self::Attention { passing, .. } => {
                 let reads = vec![Passed; passing.reads];
                 let writes = vec![Passed; passing.writes];
@@ -395,7 +398,7 @@ impl Block {
                 (all(inputs), all(inputs), vec![false, true])
             }
             Self::ResidualStep { .. } => (all(3), all(3), vec![false, false, true]),
-            Self::ResidualExit => (all(3), all(3), none(1)),
+            Self::ResidualExit { .. } => (all(3), all(3), none(1)),
             // The values a mixer passes have no gradient.
             Self::Attention { passing, .. } => {
                 let inputs = 1 + passing.reads;

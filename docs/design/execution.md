@@ -66,7 +66,8 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   passes to later parts of the step.
 - **Residual blocks** carry what a hyper-connection computes before a sublayer and uses after it: `ResidualEnter`
   writes `[input, mix]`, `ResidualStep` reads `[streams, output, mix]` and writes `[streams, input, mix]`,
-  `ResidualExit` writes `[streams]`.
+  `ResidualExit` writes `[streams]`. Each names its part (`ResidualStep` the one it enters, the others the one they enter or
+  leave), so a model whose parts join the stream by unlike kinds lowers each by its own.
 - **The final row is a value.** `ResidualMerge` writes it, `Head` reads it, and a draft layer reads the same row:
   `DraftInput` joins it with the next tokens' embeddings, so the draft never reruns the backbone. `Best` picks each row's
   token on the device.

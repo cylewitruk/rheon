@@ -119,7 +119,7 @@ fn names(plan: &StepPlan<Backend>) -> Vec<Vec<String>> {
                 Block::ResidualStep { .. } => {
                     vec![format!("{before}.streams"), format!("{part}.input")]
                 }
-                Block::ResidualExit => vec![format!("{part}.streams")],
+                Block::ResidualExit { .. } => vec![format!("{part}.streams")],
                 Block::ResidualMerge { .. } => vec!["merged".into()],
                 Block::Head => vec!["scores".into()],
                 other => panic!("no name for {other:?}"),
