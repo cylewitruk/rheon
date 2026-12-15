@@ -282,7 +282,7 @@ impl ResidualKind for HyperConnections {
 }
 
 /// Several streams; each sublayer reads the mean of the normed streams, each value weighed by a low-rank mixer of them, and its output
-/// is added to each stream, weighed per stream. Qwen4's.
+/// is added to each stream, weighed per stream.
 ///
 /// Of a row of `s` streams `x`, in `f32` but where `T(…)` rounds to the activation type:
 ///

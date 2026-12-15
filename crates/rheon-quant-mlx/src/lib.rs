@@ -7,8 +7,9 @@
 //!   group_size`, both in the same float type.
 //!
 //! An element dequantizes to `scale × q + bias`. A stack of matrices (one per expert) adds a leading dimension
-//! to all three tensors; [`AffineWeight::expert`] selects one. This crate validates that layout and gives the
-//! CPU reference its arithmetic; the Metal backend runs MLX's own kernels on the same bytes.
+//! to all three tensors; [`AffineWeight::expert`] selects one. This crate validates that layout, quantizes to it
+//! ([`AffineParams::quantize`]), stores a matrix's scales and biases once each ([`palette`]), and gives the CPU reference its
+//! arithmetic; the Metal backend runs MLX's own kernels on the same bytes, and the CUDA backend its own.
 
 #![forbid(unsafe_code)]
 
