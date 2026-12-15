@@ -2,15 +2,18 @@
 //! ids, but for the template's system turn, and the ids the checkpoint's template gives through transformers (the facade's
 //! `fixtures/prompts`, from its `generate.py`). Each needs the checkpoint's text files in the Hugging Face cache.
 
+#[cfg(unix)]
 use std::fs;
 
+#[cfg(unix)]
+use rheon::testing;
 use rheon::{
     chat::{Content, Conversation, Format as _, Message, Settings},
-    testing,
     tokens::{self, Specials},
 };
 use rheon_arch_glm5::chat as glm5;
 use rheon_testing::prompts;
+#[cfg(unix)]
 use serde_json::Value;
 
 /// One user's turn of `text`.
@@ -50,6 +53,7 @@ fn the_mixed_sets_text_gives_its_kept_ids_but_for_the_templates_system_turn() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs GLM-5.3-Flash's text files in the Hugging Face cache"]
 fn the_mixed_sets_text_through_glm5s_format_is_its_checkpoints_template() {

@@ -75,7 +75,7 @@ use crate::builder::{
     text::{HasText, HasTokenizer},
 };
 
-/// The facade's fixtures, such as the prompts encoded by each family's checkpoint.
+/// The facade's fixtures, such as the ids GLM-5's checkpoint gives the mixed prompts.
 pub fn fixtures() -> Fixtures {
     rheon_testing::fixtures!()
 }
