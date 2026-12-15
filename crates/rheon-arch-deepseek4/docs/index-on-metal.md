@@ -11,6 +11,10 @@ Two Apple silicon hosts, the second with more GPU cores; their chips weren't not
 [#81](https://github.com/cylewitruk/rheon/pull/81) (`ad5a09d`). Numbers are the first host's unless said; the other agrees where
 its intervals decide.
 
+Its cases are in [`bench/index.toml`](../../../bench/index.toml), the forms kept timed, and
+[`bench/index-picks.toml`](../../../bench/index-picks.toml), the picks' two forms, every engine keeping the GPU awake and 1 GiB of
+freed memory. The scores' eight rows a threadgroup and the pool's pairs form are gone, so their comparisons can't be run again.
+
 ## Forms
 
 Paired elapsed time, the second form over the first: the mean of 6 blocks of 50 samples, 24 where 6 left its 95% interval across

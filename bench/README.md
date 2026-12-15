@@ -19,6 +19,7 @@ how results are checked and how engines are compared.
 | `engine` | rheon's engines: `cpu`, `cpu-steps` and `metal` for experts; `mix`, `scan`, `fp`, `read`, `index` and `reads` for single parts, with flags for device times, keeping the GPU awake and reusing freed memory |
 | `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv` |
 | `experts.toml`, `mix.toml`, `scan.toml`, `table.toml` | The cases and comparisons that were run: experts against MLX, Qwen4's gated mix and index scan on Metal, table rows read from disk |
+| `fp.toml`, `fp-grouped.toml`, `read-wide.toml`, `read-blocks.toml`, `index.toml`, `index-picks.toml` | The same for DeepSeek-V4.1's device work on Metal: products in blocks of floats, the read and the index |
 | `reads` | Replays a recording of GLM-5's store on a store built as the engine builds it, or asks it for random experts; `--check true` checks every load |
 | `paletted` | A paletted GLM-5 copy's experts against the same experts plain, through Metal's dispatch: every expert (`sweep`), or recorded steps timed (`timing`) |
 | [`prompts`](prompts/README.md) | The `reference` and `mixed` prompt sets, with the ids kept for each family |
@@ -61,7 +62,6 @@ Measured with it, among others ([the records' index](../docs/benchmarks/README.m
 
 ## To know
 
-- `fp-product`, `picked-read` and `weighted-index` have no settings file here: their records describe the cases they ran.
 - The cases are made-up sizes and settings that name no model; `table.toml`'s `checkpoint` case reads a real checkpoint's tables
   from `with.tables.dir`.
 - Runs use the GPU or the disk alone: nothing else should run, and the display should be off. `experts.toml` makes 3.8 GiB of

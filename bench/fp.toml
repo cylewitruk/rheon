@@ -1,0 +1,129 @@
+# Products with matrices of small floats on Metal, at the sizes of DeepSeek-V4.1's projections and, where a sweep crosses them,
+# others, made-up weights: FP8 (E4M3) and FP4 (E2M1), a scale (E8M0) a run of 32 of a row, the input rounded to FP8 in blocks of 32.
+# The input packed by a pass of its own ("packed", rheon's form) against MLX's products after a rounding pass ("mlx", a diagnostic:
+# they add otherwise than the format).
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/fp.toml --to <folder>
+#
+# It uses the GPU. Nothing else should use the machine. Every engine keeps the GPU awake and 1 GiB of freed memory, as a decoder
+# may.
+
+compare = [["packed", "mlx"]]
+
+[engine.packed]
+command = ["bench/target/release/engine", "fp", "packed", "awake", "kept"]
+
+[engine.mlx]
+command = ["bench/target/release/engine", "fp", "mlx", "awake", "kept"]
+diagnostic = true
+
+[kind.fp-product]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "0"]
+
+[run]
+blocks = 6
+settle_ms = 1000
+
+[[case]]
+name = "fp8"
+kind = "fp-product"
+samples = { warm_up = 50, timed = 100, gap_us = 0 }
+
+[case.with]
+outputs = 1280
+inputs = 5120
+weights = "e4m3"
+rows = 1
+activations = "bf16"
+seed = 1
+
+[case.sweep]
+"with.rows" = [1, 4, 64, 512]
+"with.outputs" = [1280, 512]
+
+[[case]]
+name = "fp8-in-1280"
+kind = "fp-product"
+samples = { warm_up = 50, timed = 100, gap_us = 0 }
+
+[case.with]
+outputs = 32768
+inputs = 1280
+weights = "e4m3"
+rows = 1
+activations = "bf16"
+seed = 2
+
+[case.sweep]
+"with.rows" = [1, 4, 64, 512]
+"with.outputs" = [32768, 4096]
+
+[[case]]
+name = "fp8-wide"
+kind = "fp-product"
+samples = { warm_up = 50, timed = 100, gap_us = 0 }
+
+[case.with]
+outputs = 5120
+inputs = 8192
+weights = "e4m3"
+rows = 1
+activations = "bf16"
+seed = 3
+
+[case.sweep]
+"with.rows" = [1, 4, 64, 512]
+
+[[case]]
+name = "fp8-shared"
+kind = "fp-product"
+samples = { warm_up = 50, timed = 100, gap_us = 0 }
+
+[case.with]
+outputs = 2304
+inputs = 5120
+weights = "e4m3"
+rows = 1
+activations = "bf16"
+seed = 4
+
+[case.sweep]
+"with.rows" = [1, 4, 64, 512]
+"with.outputs" = [2304, 5120]
+"with.inputs" = [5120, 2304]
+
+[[case]]
+name = "fp8-ngrams"
+kind = "fp-product"
+samples = { warm_up = 50, timed = 100, gap_us = 0 }
+
+[case.with]
+outputs = 25600
+inputs = 6144
+weights = "e4m3"
+rows = 1
+activations = "bf16"
+seed = 5
+
+[case.sweep]
+"with.rows" = [1, 4, 64, 512]
+
+[[case]]
+name = "fp4-expert"
+kind = "fp-product"
+samples = { warm_up = 50, timed = 100, gap_us = 0 }
+
+[case.with]
+outputs = 2304
+inputs = 5120
+weights = "e2m1"
+rows = 1
+activations = "bf16"
+seed = 6
+
+[case.sweep]
+"with.rows" = [1, 4, 64, 512]
+"with.outputs" = [2304, 5120]
+"with.inputs" = [5120, 2304]

@@ -1,0 +1,152 @@
+# DeepSeek-V4.1's read on Metal weighed `Wide`: the forms chosen ("chosen") against the kernel that reads one source, leaves of 32
+# merged as a tree ("tree"). 64 query heads of 512 on one key-value head, a window of 128 and 512 entries picked of 1,024, 16,384
+# or 131,072, in one softmax with a sink, `bf16`; decode of 1 row and of 4 sequences of a row, prompts of 64 and 512 rows of one
+# sequence; caches in one buffer, and grown (segments of 4,096 rows, which the read joins by a copy).
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/read-wide.toml --to <folder>
+#
+# It uses the GPU. Nothing else should use the machine. Every engine keeps the GPU awake and 1 GiB of freed memory, as a decoder
+# may.
+
+compare = [["tree", "chosen"]]
+
+[engine.tree]
+command = ["bench/target/release/engine", "read", "tree", "awake", "kept"]
+
+[engine.chosen]
+command = ["bench/target/release/engine", "read", "chosen", "awake", "kept"]
+
+[kind.picked-read]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "1"]
+
+[run]
+blocks = 6
+settle_ms = 1000
+
+[[case]]
+name = "decode1"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 1024
+topk = 512
+rows = 1
+sequences = 1
+layout = "contiguous"
+weighting = "wide"
+activations = "bf16"
+seed = 41
+
+[case.sweep]
+"with.entries" = [1024, 16384, 131072]
+
+[[case]]
+name = "decode4"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 1024
+topk = 512
+rows = 4
+sequences = 4
+layout = "contiguous"
+weighting = "wide"
+activations = "bf16"
+seed = 43
+
+[case.sweep]
+"with.entries" = [1024, 16384, 131072]
+
+[[case]]
+name = "prompt64"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 1024
+topk = 512
+rows = 64
+sequences = 1
+layout = "contiguous"
+weighting = "wide"
+activations = "bf16"
+seed = 45
+
+[case.sweep]
+"with.entries" = [1024, 16384, 131072]
+
+[[case]]
+name = "prompt512"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 1024
+topk = 512
+rows = 512
+sequences = 1
+layout = "contiguous"
+weighting = "wide"
+activations = "bf16"
+seed = 47
+
+[case.sweep]
+"with.entries" = [1024, 16384, 131072]
+
+[[case]]
+name = "decode1-grown"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 16384
+topk = 512
+rows = 1
+sequences = 1
+layout = "grown"
+weighting = "wide"
+activations = "bf16"
+seed = 51
+
+[case.sweep]
+"with.entries" = [16384, 131072]
+
+[[case]]
+name = "prompt64-grown"
+kind = "picked-read"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+heads = 64
+dim = 512
+window = 128
+entries = 16384
+topk = 512
+rows = 64
+sequences = 1
+layout = "grown"
+weighting = "wide"
+activations = "bf16"
+seed = 53
+
+[case.sweep]
+"with.entries" = [16384, 131072]
