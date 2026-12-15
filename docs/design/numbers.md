@@ -142,7 +142,7 @@ weight `843-853` and the experts' sum `894-906`, the head's logits `1010-1014`, 
 
 **Provisional:** its kernels are TileLang, for CUDA. The fixtures replace the six of them by torch functions that follow their
 arithmetic, and no distance here is settled until those are
-[checked against the kernels' own outputs](../plans/37-deepseek-v41.md#the-authors-kernels-captured).
+[checked against the kernels' own outputs](https://github.com/cylewitruk/rheon/issues/170).
 
 `Replay`, which its config and its builder's family take, follows the reference, and differs here:
 

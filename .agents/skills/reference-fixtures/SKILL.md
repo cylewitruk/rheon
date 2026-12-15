@@ -67,7 +67,8 @@ Traps that cost earlier ports rounds:
 Set the metric, its scale, a check that values are finite, and the bound per operation, dtype and arithmetic profile. A bound is a
 claim, written in the test with its reason:
 
-- Calibrate on inputs apart from those the test checks; measure the spread first, then set the bound and quote it in the plan.
+- Calibrate on inputs apart from those the test checks; measure the spread first, then set the bound and quote it in the test and in
+  [numbers](../../../docs/design/numbers.md), where a family's limits are.
 - Exact operations (gathers, integer work) are byte for byte. Selection is exact on identical scores with the same tie rule (two
   rheon paths, a device against the CPU); the computed scores and weights around it are compared under their own bounds.
 - Against the authors' code, every pick outside the ambiguous band agrees. Inside it, a pick may be swapped only for a candidate whose

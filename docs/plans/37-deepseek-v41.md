@@ -30,11 +30,11 @@ What follows is open.
 | 2 | [The real folder through today's builder](https://github.com/cylewitruk/rheon/issues/130) | It opens, and the cut's checks hold |
 | 3 | [Measured](#measured) | Records of its speed, memory and reads, and status gives them |
 | 4 | [What could be faster](#what-could-be-faster) | Ranked by the trace of 3; what pays is built, or is a plan's |
-| 5 | [On CUDA](#on-cuda), and [the authors' kernels captured](#the-authors-kernels-captured) | Both need a device |
 | 6 | [Not yet measured or shown](#not-yet-measured-or-shown) | Each a test or a line in a record |
 | 7 | [Its wiring in its family's crate](#its-wiring-in-its-familys-crate) | `rheon` has no `deepseek4` feature, and the engine builds and tests with every family's crate removed |
 
 7 comes after 1 and 3, which edit the files it moves and add the family to the program.
+Step 5, on CUDA and the authors' kernels captured, waits on a CUDA device: [#170](https://github.com/cylewitruk/rheon/issues/170).
 
 ## The checkpoint
 
@@ -91,25 +91,6 @@ Each is kept only if it pays, and measured on the checkpoint.
 | A route that stays on the device | `Packed` takes no bias to pick, and Metal's device route is `Softmax` alone, so this model routes on the host | The host's picks |
 
 Metal reads at most four sources in one read; no family reads more than two.
-
-## On CUDA
-
-- **The device tests.** They are written, for each family of pieces and for the made-up model, and have run only with the CPU in
-  the device's place; the kernels compile to PTX by clang, which isn't NVRTC's compile. They run with [the
-  others](25-cuda.md#device-evidence): NVRTC's compile, loading, and each family against the CPU, byte for byte but where the
-  device's `exp`, `sin` or `cos` enters; then each layer from the CPU's inputs, the whole model's choices and logits, and its
-  invariances on one device.
-- **The arithmetic.** The model's config asks for `Replay`, whose reads CUDA refuses
-  ([#122](https://github.com/cylewitruk/rheon/issues/122)), so the whole model's tests set `Native`. If CUDA is to run the model
-  so, `Native`'s whole distance from the authors' code has to be measured first: only each index and each read are.
-
-## The authors' kernels captured
-
-The authors' six kernels (`inference/kernel.py`, TileLang) run on CUDA only, and [the fixtures replace
-them](../design/numbers.md#deepseek-v41) by torch functions (`crates/rheon-quant-fp/tests/fixtures/kernels.py`). Capture the
-outputs of all six on a CUDA device, over the inputs the fixtures use, and check the replacements against them. Until then every
-result against the reference, the made-up model's and the cut's, is provisional. If transformers gains the model, it is a second
-reference.
 
 ## Not yet measured or shown
 

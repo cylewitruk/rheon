@@ -79,8 +79,8 @@ Take the number after the highest ever used, closed plans included (check `origi
 requests), and start from [the plan template](assets/plan-template.md). Its sections: what the model is against the nearest family
 rheon has; what is right (the reference and its version, comparisons and what each is for); the open checkpoint (settings from
 `config.json`, stored layout, sizes); what differs from the nearest family; one section per new capability, exact enough to
-implement; crates; the order; what is left out. Each step gets an "as designed" section when its design is reviewed, and an "as
-built" one when it's adopted.
+implement; crates; the order; what is left out. Each step gets an "as designed" section when its design is reviewed, and leaves the
+plan when it's adopted (*Adopt*): a plan holds only what is open ([a plan's life](../../../AGENTS.md#a-plans-life)).
 
 An order that has worked, each step ending in a test that shows something; drop the steps the model doesn't need:
 
@@ -115,9 +115,11 @@ Review the plan until clean (Review, below) before building, then start if the u
 6. **Review.** Send the round (Review, below). Close each finding by a fix, a supported dispute, or an explicit deferral the user or
    reviewer accepted. Resubmit substantive fixes until the reviewer adopts the round; note any final edits the reviewer agreed could
    go in without another pass.
-7. **Adopt.** Update the plan's step section ("As built") with what was built, write what was measured as a record in
-   the family crate's `docs/`, listed in its readme ([where records go](../../../docs/benchmarks/README.md)) that the step links, and update
-   [`docs/status.md`](../../../docs/status.md).
+7. **Adopt.** Move the step's shared contracts into `docs/design/`, the model's own into its crate's rustdoc, and its numerical bounds
+   into [numbers](../../../docs/design/numbers.md); what was measured into a record ([where records
+   go](../../../docs/benchmarks/README.md): the family crate's `docs/` for the model itself, `docs/benchmarks/<subject>/` for a shared
+   part); and what was built and where its tests ran into the family crate's readme state. Update
+   [`docs/status.md`](../../../docs/status.md). Then remove the step from the plan and its order, keeping the other steps' numbers.
    Back up the round (a patch, plus new untracked files) and check the backup applies, then mark it accepted the way the user's
    workflow does (for example, staging it). Update the [step record](assets/step-record.md) beside the backup, so a fresh session can
    resume.
@@ -165,8 +167,8 @@ there is none.
 
 ## Finish
 
-Run the real checkpoint (bench-protocol), record the numbers in the family's folder of
-[`docs/benchmarks/`](../../../docs/benchmarks/README.md), linked from the plan and status, and make sure no doc still credits an
-older tool for numbers rheon now produces. Before a pull request, check the plan's number against current `main` (renumber it and
-its links if another plan took it first) and run every CI job locally. If CI fails where local runs passed, compare what differs:
-a crate or job the local run skipped, or the runner's hardware (its GPU's NaN payloads, subnormals).
+Run the real checkpoint (bench-protocol), record the numbers in the family crate's `docs/`, listed in its readme and linked from
+status, and make sure no doc still credits an older tool for numbers rheon now produces. Then the plan closes, or a step that waits
+moves to an issue, as [a plan's life](../../../AGENTS.md#a-plans-life) says. Before a pull request, check the plan's number against
+current `main` (renumber it and its links if another plan took it first) and run every CI job locally. If CI fails where local runs
+passed, compare what differs: a crate or job the local run skipped, or the runner's hardware (its GPU's NaN payloads, subnormals).

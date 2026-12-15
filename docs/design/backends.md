@@ -280,10 +280,24 @@ same arithmetic, which give each row the same bytes.
   on a wrong one, and writes the tables that the read's kernels take. It reads `Wide` alone, so DeepSeek-V4.1, whose config asks for
   `Blocks`, [can't run](https://github.com/cylewitruk/rheon/issues/122).
 - **Experts.** A device miss is served from a cache of records in host memory (`rheon_experts::Hosted`) behind the store's reader;
-  `ExpertStore` still hands out device leases. Tests put it there; the builder has no reader that does.
+  `ExpertStore` still hands out device leases. Tests put it there; the builder takes a reader given in code that does, but no setting
+  chooses it.
 - **Copies to the device are synchronous:** an upload or a fill has run when the call returns, so a slot's load resolves after it.
 
-None of its device tests has run on a GPU yet ([status](../status.md)).
+- **What is right there.** The model's public code, through the same fixtures and bounds as every backend; agreement with the CPU
+  alone doesn't show it, and equal tokens can hide other logits or recurrent state, so device tests compare logits and state too.
+  Equality with the CPU's bytes is claimed per operation and device, only where a test shows it: kernels don't contract to fused
+  multiply-adds, which doesn't settle `exp` and other functions, and where a CPU path fuses on purpose (the affine embedding's
+  `mul_add`), a Portable operation or one with a rounding contract of its own follows the CPU. Native products may contract wherever
+  they pass their accuracy and independence tests. A row's arithmetic doesn't depend on how many rows share a call, as on Metal.
+- **Where it runs.** Development, and everything but the device tests, anywhere. GitHub's hosted GPU runners (one Tesla T4, compute
+  capability 7.5, for organizations on paid plans) have no `bf16` tensor cores, so they show correctness, not speed; a self-hosted
+  runner on a rented GPU in a public repository runs only trusted pushes, never pull requests from forks. Speed is measured on a
+  rented GPU of a stated public class, the same for every run of a comparison, with its driver and versions recorded.
+- **Not in scope:** several GPUs on one host and a transport between them, tensor parallelism, NVFP4, Windows, other vendors' GPUs.
+
+None of its device tests has run on a GPU yet; what waits for one is in
+[an issue of its own](https://github.com/cylewitruk/rheon/issues/170) ([status](../status.md)).
 
 ## Product arithmetic
 

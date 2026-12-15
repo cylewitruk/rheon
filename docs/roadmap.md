@@ -47,7 +47,7 @@ Beside the order, more models and backends:
 | Plan | State |
 | ---- | ---- |
 | [Qwen3.5 with experts](https://github.com/cylewitruk/rheon/issues/165) | Made-up on the CPU and Metal; next a family for the builder, the real 35B, and the comparison with MLX |
-| [CUDA](plans/25-cuda.md) | Written; its device tests wait for a GPU, then a real model |
+| [CUDA](https://github.com/cylewitruk/rheon/issues/170) | Written; waits for a GPU: its device tests, then a real model |
 | [Qwen3.8-Flash-Next](plans/26-qwen38.md) | Planned. Its layers are Qwen4's, which are built; its checkpoint is not read yet |
 | [Every affine width](https://github.com/cylewitruk/rheon/issues/126) | Planned |
 | [Qwen4](plans/28-qwen4.md) | Runs its real checkpoint; next tiled products and a comparison with llama.cpp |

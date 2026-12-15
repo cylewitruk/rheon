@@ -26,7 +26,7 @@ held-out texts. Record unavailable paths and the longest context actually checke
 2. Separately test the three promises: the same run twice, byte for byte; independence, against a one-rank
    run one token at a time; and portability, against the CPU's bytes where it is claimed. Vary cuts,
    batches, checked guesses, residency and uneven splits on emulated ranks and supported CPU, Metal and
-   [CUDA](25-cuda.md#device-evidence) paths. Hold arithmetic fixed. Demand byte equality for claimed
+   [CUDA](https://github.com/cylewitruk/rheon/issues/170) paths. Hold arithmetic fixed. Demand byte equality for claimed
    independence and portability. Use the stated accuracy bounds for other Native comparisons.
 3. Publish the matrix of passes, differences and untested cells with fixture revisions and replay instructions.
    Qualify only the operations, shapes and hosts that passed. Keep the quality test for any new default.

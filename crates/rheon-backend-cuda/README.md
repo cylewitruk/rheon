@@ -47,12 +47,12 @@ let mut ready = Engine::for_model::<Glm5>()
   dev-depends on no family.
 - **Measured:** nothing.
 - **Open:** its device tests on a GPU, then what memory of its own changes, a real model, its profiles and a comparison
-  ([plan 25](../../docs/plans/25-cuda.md)).
+  ([#170](https://github.com/cylewitruk/rheon/issues/170)).
 
 ## To know
 
 - **Device tests** are `#[ignore = "needs a CUDA device"]`, and one `#[ignore = "needs two CUDA devices"]`. On a host with one GPU
-  ([device evidence](../../docs/plans/25-cuda.md#device-evidence); drop the filter with two):
+  ([what to record](https://github.com/cylewitruk/rheon/issues/170); drop the filter with two):
 
   ```text
   cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only -E 'not test(memory_of_another_device_is_refused)'
