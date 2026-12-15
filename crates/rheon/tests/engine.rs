@@ -1,6 +1,6 @@
 //! The engine's suites on the CPU over the made-up family's models made by hand, dense and with routed experts, which are no
 //! model's: the plain engine over each; ranks in one process, over channels and, with the link between Apple hosts, over its
-//! links in one process; and backwards on ranks.
+//! links in one process; backwards on ranks; and a guesser of experts four layers deep.
 
 #![cfg(unix)]
 
@@ -9,13 +9,13 @@ use std::{collections::BTreeMap, sync::Arc};
 use rheon::{
     Architecture, Dense, ExpertCatalog, ExpertKey, ExpertStore, TensorFile,
     cpu::Backend,
-    experts_store::{Resident, SourceReader},
+    experts_store::{OnDemand, Resident, SourceReader},
     layers::moe::{Best, Softmax},
     parallel_expert::{
-        backward_suite, ranks_suite,
-        testing::{Routed, Sharing},
+        backward_suite, needed_suite, ranks_suite,
+        testing::{Routed, Sharing, Trained},
     },
-    predict::Gate,
+    predict::{Gate, guesser_suite, testing as guessed},
     sched_single::{
         scheduler_suite,
         testing::{Loaded, Subject},
@@ -62,6 +62,11 @@ impl Subject for MadeUp {
     fn vocab(&self) -> u32 {
         u32::try_from(Config::dense().vocab).unwrap()
     }
+}
+
+impl Trained for MadeUp {
+    const EXPERTS: bool = false;
+    const DRAFTS: bool = false;
 }
 
 /// The model with routed experts, every one of them loaded.
@@ -163,6 +168,11 @@ impl Routed for MadeUpRouted {
     }
 }
 
+impl Trained for MadeUpRouted {
+    const EXPERTS: bool = true;
+    const DRAFTS: bool = false;
+}
+
 mod dense {
     use super::{MadeUp, backward_suite, scheduler_suite};
 
@@ -176,6 +186,60 @@ mod routed {
     scheduler_suite!(MadeUpRouted);
     ranks_suite!(MadeUpRouted);
     backward_suite!(MadeUpRouted);
+}
+
+/// The model with routed experts in four layers, guessed ahead.
+struct Deeper;
+
+impl Deeper {
+    fn config() -> Config {
+        Config {
+            layers: 4,
+            ..Config::routed()
+        }
+    }
+}
+
+impl guessed::Subject for Deeper {
+    type Backend = Backend;
+    type Store = OnDemand<Backend, SourceReader<Experts, Arc<TensorFile>>>;
+    type Score = Softmax;
+    type Pick = Best;
+
+    fn gates(&self) -> BTreeMap<u16, Gate<Softmax, Best>> {
+        let config = Self::config();
+        let routers = testing::routers(&config, &testing::weights(&config)).unwrap();
+        (routers.into_iter())
+            .map(|(layer, weight)| {
+                let gate = Gate::new(weight, config.experts, DTYPE, Vec::new()).unwrap();
+                (layer, gate)
+            })
+            .collect()
+    }
+
+    fn store(&self, slots: u32) -> Self::Store {
+        let config = Self::config();
+        let weights = Arc::new(testing::weights(&config));
+        let catalog = Arc::new(testing::catalog(&config, &Dense, &*weights).unwrap());
+        let reader = SourceReader::new(catalog, weights);
+        OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap()
+    }
+
+    fn row(&self) -> Vec<f32> {
+        let hidden = u16::try_from(Self::config().hidden).unwrap();
+        (0..hidden).map(|i| (f32::from(i) * 0.37).sin()).collect()
+    }
+
+    fn top(&self) -> usize {
+        Self::config().top
+    }
+}
+
+mod deeper {
+    use super::{Deeper, guesser_suite, needed_suite};
+
+    guesser_suite!(Deeper);
+    needed_suite!(Deeper);
 }
 
 /// Ranks over the link between Apple hosts, its two ends in one process.

@@ -17,7 +17,8 @@ or another host's disks and GPU should share the work; the split changes no byte
   settings and quantization, say which experts they hold, and learn the placement.
 - **`Copied`** and **`Landing`** say how replies come back: copied into the step's rows, or landed where the device reads them.
 
-It depends on `rheon-core`, `rheon-layers` and `rheon-transport` (any link that implements `Requests` and `Serves`). The facade
+It depends on `rheon-core`, `rheon-layers` and `rheon-transport` (any link that implements `Requests` and `Serves`); with `testing`,
+on `rheon-sched-single`, `rheon-predict` and `rheon-sample` for its suites. The facade
 re-exports it as `rheon::parallel_expert` and its builder puts ranks together with it.
 [Cluster](../../docs/design/cluster.md#expert-parallelism) owns the subject.
 
@@ -39,11 +40,33 @@ passes.run(&mut plan)?;
 Through the builder, `routing_over(links, |ranks| ranks.placed_by(…))` on the routing rank and `serving_over(link)` on each other.
 The rest is in [the crate's documentation](src/lib.rs).
 
+### Its suites
+
+What the pass must do for any model with routed experts is a suite behind `testing`, which a model's tests declare over a subject
+([`src/testing.rs`](src/testing.rs)):
+
+| Macro | Subject | Tests |
+| ---- | ---- | ---- |
+| `ranks_suite!(s)`, or `links_suite!(s, links)` over other `Links` | `Routed`: the experts' catalog, a store, the model sharing its store with the pass, its routers as `Gate`s, `top`, and a clearance of its own if its routes round | Ranks give one rank's tokens however experts are placed, replies come late or fail; a whole prompt then decoding; one rank plans as the plain engine; each gate picks what its route picks; experts guessed ahead change nothing |
+| `drafting_ranks_suite!(s)` | `RoutedDrafting`: the same model guessing its next token | Both guesses, on both ranks and one; each guesser runs |
+| `backward_suite!(s)` | `Trained`: any `Subject`, saying whether its plans have experts and a layer that guesses | Every trained stage of a prompt has a backward, on 1, 2 and 3 ranks where there are experts, with the same sums |
+| `landing_suite!(s, links)` | `Routed`, over `landing::Landed` links | Replies that land give one rank's tokens |
+| `needed_suite!(s)` | `rheon-predict`'s guesser `Subject` | What a request needs takes the store's room before a guess |
+
+```rust,ignore
+impl Routed for MyModel { /* … */ }
+
+ranks_suite!(MyModel);
+```
+
 ## State
 
 Built, on any number of ranks. Tested on the CPU over `rheon-transport`'s in-process links: 2 to 4 ranks give one rank's bytes,
-also with experts stored in different ways on different ranks (`tests/weights.rs`), the handshake (`tests/hello.rs`), and the
-backward of a split layer (`tests/backward.rs`); the builder's tests run 3 and 4 ranks of uneven budgets. Run on two Apple silicon
+also with experts stored in different ways on different ranks (`tests/weights.rs`), the handshake (`tests/hello.rs`), the
+backward of a split layer (`tests/backward.rs`), and stopping (`tests/stop.rs`); the builder's tests run 3 and 4 ranks of uneven
+budgets. Its suites run over `rheon`'s made-up routed model (also over JACCL's links in one process, with copies and landing,
+under `transport-apple-rdma`), GLM-5's and Qwen4's made-up models; the backward suite also over `rheon`'s dense model and
+Llama's. Run on two Apple silicon
 hosts over Thunderbolt for GLM-5.3-Flash and Qwen4-35B-A3B. Measured: [one
 exchange](../../docs/benchmarks/two-hosts/an-exchange.md), [the split, with copies and
 without](../../docs/benchmarks/two-hosts/split-over-two-hosts.md). Open: [plan 3](../../docs/plans/03-expert-parallel.md) (memory,

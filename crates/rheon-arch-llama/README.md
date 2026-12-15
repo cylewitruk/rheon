@@ -44,7 +44,8 @@ From a folder: `rheon run --model DIR --prompt prompt.txt --raw`, or `--input-to
   builder, the bytes of the engine made by hand, a quantized folder what its plain values say, and an escaped one the plain one's
   bytes. On Metal (Apple silicon) and CUDA, whole runs against the authors' code, and rows however a prompt is cut and beside
   others (`tests/devices.rs`); the builder's and `rheon`'s path on them is built and compiled (`tests/backends.rs`). CUDA's tests wait
-  for a GPU, as CUDA's kernels have run on none.
+  for a GPU, as CUDA's kernels have run on none. The engine's suites run over a made-up Llama on the CPU (`tests/engine.rs`): the
+  scheduler's, which scores every row of a chunk, and a backward of each trained stage.
 - **Training:** LoRA on a made-up Llama on the CPU, its gradients against the authors' code differentiated by `torch` and against
   numerical ones, and an Adam update against `torch.optim.Adam`'s (`tests/train.rs`).
 - **No real checkpoint has run.** No open issue names it.

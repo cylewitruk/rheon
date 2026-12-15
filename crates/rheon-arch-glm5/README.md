@@ -47,7 +47,9 @@ From a folder: `rheon run --model DIR --prompt prompt.txt`, with a host's `--set
 - **Made-up models,** whole: on the CPU, every stage against the authors' code in `f32` and `bf16`; on Metal, near the CPU's and
   held to recorded bytes through the builder (`tests/ready.rs`); on CUDA, written, its tests waiting for a GPU, as CUDA's kernels
   have run on none. Through the builder on the CPU: alone, and on three and four ranks in one process that each hold part of the
-  experts, one rank's bytes; read unquantized and under MLX's names, the same bytes.
+  experts, one rank's bytes; read unquantized and under MLX's names, the same bytes. The engine's suites run over it on the CPU
+  (`tests/engine.rs`): the scheduler's, over it and over the one whose layer 3 guesses; ranks, guesses on ranks and backwards on
+  ranks; and what a request needs of a guessed store.
 - **The real checkpoint:** GLM-5.3-Flash, MLX's 4-bit conversion, larger than either host's memory, experts read from disk: alone
   on a 48 GB Apple silicon host, and on two linked by Thunderbolt RDMA (an Apple M4 Max (64 GB) routing, an Apple M4 Pro (48 GB)
   serving), through `rheon run` on two hosts and `rheon serve` on one and two. Since the builder took tensors in any format, its

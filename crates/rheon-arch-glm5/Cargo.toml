@@ -37,7 +37,7 @@ half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-backend-cuda = { workspace = true, features = ["quant-mlx"] }
 rheon-parallel-expert = { workspace = true, features = ["testing"] }
-rheon-predict.workspace = true
+rheon-predict = { workspace = true, features = ["testing"] }
 rheon-sample.workspace = true
 rheon-quant-mlx.workspace = true
 rheon-sched-single = { workspace = true, features = ["testing"] }

@@ -4,19 +4,19 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4, load_routed, routers};
+use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4, catalog, load_routed, routers};
 use rheon_backend_cpu::Backend;
 use rheon_core::{
     Backend as _, Dense, ExpertCatalog,
     ir::{Scored, StepShape},
 };
-use rheon_experts::Resident;
+use rheon_experts::{OnDemand, Resident, SourceReader};
 use rheon_layers::moe::{Best, OfScores, OnHost, Packed, Softmax};
 use rheon_parallel_expert::{
-    backward_suite, drafting_ranks_suite, ranks_suite,
-    testing::{Routed, RoutedDrafting, Sharing},
+    backward_suite, drafting_ranks_suite, needed_suite, ranks_suite,
+    testing::{Routed, RoutedDrafting, Sharing, Trained},
 };
-use rheon_predict::Gate;
+use rheon_predict::{Gate, guesser_suite, testing as guessed};
 use rheon_sched_single::{
     Engine, Settings, drafting_suite, scheduler_suite,
     testing::{Drafting, Loaded, Subject},
@@ -24,7 +24,7 @@ use rheon_sched_single::{
 
 mod common;
 
-use common::{Moe, config, every_expert, guessing_config, moe, source, tokens};
+use common::{Moe, Source, config, every_expert, guessing_config, moe, source, tokens};
 
 /// The model with experts.
 struct WithExperts;
@@ -103,7 +103,7 @@ impl Routed for WithExperts {
     }
 
     fn catalog(&self) -> Arc<ExpertCatalog<Experts<Dense>>> {
-        every_expert(&source("moe"), &config("moe")).unwrap().1
+        Arc::new(catalog(&config("moe"), &Dense, &source("moe")).unwrap())
     }
 
     fn store(&self) -> Resident<Backend> {
@@ -136,6 +136,28 @@ impl Routed for WithExperts {
         };
         top
     }
+
+    /// Whether `row`'s `top`-th best logit, reckoned in `f64`, is clear of the next by more than rounding to `bf16` can move it.
+    fn clear(&self, layer: u16, row: &[f32]) -> Option<bool> {
+        let (_, routers) = routers(&config("moe"), &Dense, &source("moe")).unwrap();
+        let mut logits: Vec<f64> = (routers[&layer].chunks_exact(row.len()))
+            .map(|w| {
+                w.iter()
+                    .zip(row)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum()
+            })
+            .collect();
+        logits.sort_by(|a, b| b.total_cmp(a));
+        let top = Routed::top(self);
+        let (last, next) = (logits[top - 1], logits[top]);
+        Some(last - next > 4.0 * last.abs().max(next.abs()) / 128.0)
+    }
+}
+
+impl Trained for WithExperts {
+    const EXPERTS: bool = true;
+    const DRAFTS: bool = false;
 }
 
 impl RoutedDrafting for WithExperts {
@@ -144,8 +166,38 @@ impl RoutedDrafting for WithExperts {
     }
 }
 
+impl guessed::Subject for WithExperts {
+    type Backend = Backend;
+    type Store = OnDemand<Backend, SourceReader<Experts<Dense>, Source>>;
+    type Score = Softmax;
+    type Pick = Best;
+
+    fn gates(&self) -> BTreeMap<u16, Gate<Softmax, Best>> {
+        Routed::gates(self)
+    }
+
+    fn store(&self, slots: u32) -> Self::Store {
+        let reader = SourceReader::new(Routed::catalog(self), source("moe"));
+        OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap()
+    }
+
+    fn row(&self) -> Vec<f32> {
+        let hidden = u16::try_from(config("moe").hidden).unwrap();
+        (0..hidden).map(|i| (f32::from(i) * 0.37).sin()).collect()
+    }
+
+    fn top(&self) -> usize {
+        Routed::top(self)
+    }
+}
+
 /// The model with its layer that guesses on: its trunk's backward.
 struct Guessing;
+
+impl Trained for Guessing {
+    const EXPERTS: bool = true;
+    const DRAFTS: bool = true;
+}
 
 impl Subject for Guessing {
     type Backend = Backend;
@@ -169,6 +221,8 @@ drafting_suite!(WithExperts);
 ranks_suite!(WithExperts);
 drafting_ranks_suite!(WithExperts);
 backward_suite!(WithExperts);
+guesser_suite!(WithExperts);
+needed_suite!(WithExperts);
 
 mod guessing {
     use super::{Guessing, backward_suite};

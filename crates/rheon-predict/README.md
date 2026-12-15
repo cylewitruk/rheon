@@ -13,7 +13,7 @@ the host, scoring and picking as the model's route does (`Score` and `Pick` from
 The builder makes one on each rank that reads experts (`rheon::builder::guesser::Lookahead`, by `guesses.ahead`, `guesses.rows`,
 `guesses.many`). To guess otherwise, implement `Guesses` and the builder's `MakeGuesser`, as
 [`choices.rs`](../rheon/tests/choices.rs)' `Watch` does; `without_guesses()` takes none. It depends on `rheon-core` and
-`rheon-layers`; the facade re-exports it as `rheon::predict`. [Experts](../../docs/design/experts.md#expert-streaming) owns the
+`rheon-layers`, and with `testing` on `rheon-testing`; the facade re-exports it as `rheon::predict`. [Experts](../../docs/design/experts.md#expert-streaming) owns the
 subject (its "Guesses").
 
 ## How it is used
@@ -36,12 +36,21 @@ let guesses = Arc::new(Lookahead::new(Arc::clone(&store), gates, far, owns)?);
 
 The rest is in [the crate's documentation](src/lib.rs).
 
+### Its suite
+
+What a guesser must do for any model with routed experts is a suite behind `testing` ([`src/testing.rs`](src/testing.rs)): a
+model's tests implement `testing::Subject` (its routers as `Gate`s, of at least four layers; a store of its experts with room for as
+many as asked; a row of its width; `top`) and declare `guesser_suite!(subject)`: a layer that can't be guessed is passed over, a
+prompt reads the nearest layer with a router, routes by token guess nothing, and a nearer guess of nothing keeps what a farther one
+holds. `rheon-parallel-expert`'s `needed_suite!` runs over the same subject.
+
 ## State
 
 Built: guesses of later layers' experts on every rank, each row's own or a step's together, all of the next layer's for a prompt's
 step, and their accuracy measured against the routing rank's picks (`Far::measure`, `Lookahead::accuracy`). The crate's own tests
-cover `Gate` and the counting of guesses; `Lookahead` itself is tested under Qwen4's made-up model on one rank and GLM-5's on two,
-on the CPU, and in the builder's tests: guessed experts change no token. Measured:
+cover `Gate` and the counting of guesses. Its suite runs over `rheon`'s made-up routed model in four layers and Qwen4's made-up
+model; GLM-5's has too few layers with a router. `Lookahead` on ranks is in `rheon-parallel-expert`'s suites, and in the builder's
+tests: guessed experts change no token. All on the CPU. Measured:
 
 | Record | What |
 | ---- | ---- |

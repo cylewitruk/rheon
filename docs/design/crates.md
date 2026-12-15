@@ -22,7 +22,7 @@ directly.
 | Experts | `experts` (stores, readers, keep rules, stacked records; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (reads records from a checkpoint's files, past the system cache on macOS and as whole blocks on Apple silicon, from one or more copies; writes contiguous copies), `predict` (guesses of later layers' experts) | See [Experts](experts.md) |
 | Cluster | `transport` (link traits; its `inproc` module is a link with both ends in one process, which the builder can put ranks on and tests use), `transport-jaccl` (over `jaccl-rs`), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
 | Scheduling | `sched-single` (one conversation on one host: the plain engine) | |
-| Support | `settings` (layered settings, read strictly, whole or a section by each part), `bench` (times, checks and compares parts of models), `testing` (what tests share that no family owns: values, buffers of any backend, folders, recorded bytes, a device backend's contract) | `testing` isn't published and depends on no backend or family. A family's or a crate's own fixtures are its `testing` feature |
+| Support | `settings` (layered settings, read strictly, whole or a section by each part), `bench` (times, checks and compares parts of models), `testing` (what tests share that no family owns: values, buffers of any backend, folders, recorded bytes, step and read runners, a device backend's contract, and `tests_on!`, which declares a generic test on each subject) | `testing` isn't published and depends on no backend or family. A family's or a crate's own fixtures are its `testing` feature |
 | Text and the program | `tokens` (tokenizers), `sample` (choosing a reply's tokens: greedy or sampled, penalties, a pick's limits; and the interface a conversation runner drives an engine by), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | See [Text and serving](text-and-serving.md). The program names its models once, in a list that says what each has (how it loads, its text, whether it migrates, its preset), detects which of them a folder is and builds it with the facade's builder. The list is one for every backend, so the program runs on a backend that has every listed model's ops; offering one that has only some needs a list a backend. DeepSeek-V4.1's isn't in the list yet |
 | Training | `train` (what an update learns from, how it steps, and the trainer that runs a model's forwards and backwards for it) | See [Training](training.md) |
 | Facade | `rheon` | The engine's pieces, re-exported. `rheon::builder` holds the builder (`rheon::Engine::for_model`) over the contracts of a family and its models (`rheon::family`), which a family's crate implements; detection over a list of models (`rheon::builder::detect`); what makes an engine's parts (`rheon::builder::{store, guesser, link, placement}`), which a crate of one's own implements; and the routing and serving ranks they are put together from (`rheon::ranks`, on every target). It depends on no family but DeepSeek-V4.1, whose wiring it still holds. Cargo features for backends, formats and the link between Apple hosts |
@@ -78,10 +78,31 @@ What it is, how it is used and its state, a readme a crate; a crate's other docs
 | [`foreign-expert`](../../examples/foreign-expert/README.md) | A crate outside rheon's workspace that brings an expert and a way to pick that rheon doesn't have, and runs them in a model rheon does have, GLM-5, with nothing of rheon changed. |
 | [`qwen4`](../../examples/qwen4/README.md) | `qwen4-quantize`, the one program that quantizes: it writes a Qwen4 checkpoint's routed experts, the layer that guesses' too, in MLX's affine format, as a folder of their own. |
 
+### Tests
+
+Tests point the way dependencies do: a family's tests are in its crate, and nothing below `rheon` names a family, tests included.
+
+- **The engine's suites.** What the scheduler (`sched-single`), the pass over ranks and its links (`parallel-expert`) and the
+  guesser (`predict`) must do for any model is written once, in that crate's `testing` module, as functions over a subject: a
+  trait that builds the model to run, and what a test needs of it (a model that guesses, a store, the links between ranks). A
+  macro of the crate declares a test for each function over a subject. `rheon` declares them over its made-up family; each
+  family's crate over its own made-up models, keeping in its own tests the numbers only its model has.
+- **A family on a device.** A family's tests of its model on Metal and CUDA are in its `tests/devices.rs`, each written once,
+  generic over the backend, and declared on each with `rheon_testing::tests_on!`: on Metal on macOS, on CUDA ignored until a
+  device runs them. The recorded bytes they read are the family's. No backend dev-depends on a family.
+- **What uses a backend only as a type.** Core's tests of plans and passes run over a stand-in backend that holds and runs nothing.
+- **A backend's contract.** A device backend's buffers, queues and completions are checked by `rheon_testing::contract`'s suites,
+  declared in the backend's tests.
+
 ## Layer and model crates
 
 A new model is a new `arch-*` crate, or a composition of ready-made parts, plus any layer that doesn't exist yet. Core
 doesn't change for it unless the model needs a new block in the plan ([Execution](execution.md)).
+
+A crate is an architecture, not a version: its blocks, their order, the names of its weights, its state and its arithmetic; sizes
+are its config's values. A release whose sizes alone differ is the same model, held to its sizes (a `Release`); one that loads
+differently is another model in the same crate; one whose blocks or arithmetic differ is a crate of its own, which depends on the
+one it grew from, as `arch-qwen4` does on `arch-qwen35`. Which a release is, is found when it is ported, against its public code.
 
 | Crate | Holds | Depends on |
 | ---- | ---- | ---- |

@@ -3196,68 +3196,6 @@ fn conversation(engine: &mut impl Talks) -> Vec<u32> {
     picks
 }
 
-/// Guesses of the experts that `rank` runs by `placement`, for `store`: all of the next layer's, so that each rank has some.
-fn lookahead(
-    store: Arc<Store>,
-    placement: &Placement,
-    rank: u16,
-) -> Arc<rheon_predict::Lookahead<Backend, Store>> {
-    let routers = rheon_arch_glm5::routers(&config(DType::F32), &made::weights()).unwrap();
-    let gates = routers
-        .into_iter()
-        .map(|(layer, router)| {
-            (
-                layer,
-                rheon_predict::Gate::<Sigmoid, Best>::new(
-                    router.weight,
-                    router.bias.len(),
-                    DType::F32,
-                    router.bias,
-                )
-                .unwrap(),
-            )
-        })
-        .collect();
-    let far = rheon_predict::Far {
-        counts: vec![usize::from(EXPERTS)],
-        per_row: false,
-        every_row: true,
-        many: 128,
-        keep_late: true,
-        measure: None,
-    };
-    let placement = placement.clone();
-    let owns = move |key| placement.owner(key) == rank;
-    Arc::new(rheon_predict::Lookahead::new(store, gates, far, owns).unwrap())
-}
-
-#[test]
-fn guesses_give_way_to_what_is_needed() {
-    // Room for one expert, which a guess takes.
-    let reader = SourceReader::new(catalog(), made::weights());
-    let store = Arc::new(OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap());
-    let guesses = lookahead(Arc::clone(&store), &placed(|_| 0), 0);
-    // A prompt's rows at layer 1: layer 2's experts are guessed, as many as fit.
-    guesses.saw(1, &[], DType::F32, 128);
-    assert!(guesses.counts()[0] > 0);
-    // Each of layer 2's experts, needed in turn: none waits behind the guess.
-    for expert in 0..EXPERTS {
-        let picks = rheon_core::Picks {
-            rows: 1,
-            picks: vec![(
-                rheon_core::PickId {
-                    row: 0,
-                    position: 0,
-                },
-                expert,
-            )],
-            weights: Vec::new(),
-        };
-        let needed = rheon_parallel_expert::needed(&*store, &guesses, 2, &picks);
-        assert_eq!(needed.unwrap().len(), 1, "expert {expert}");
-    }
-}
-
 /// The rank that routes lacks every expert of layer 1 and one of layer 3: it agrees with the serving rank, learns their tensors from
 /// it, and builds the catalog of the whole folder; split, the two give one host's tokens.
 #[test]

@@ -1,14 +1,16 @@
-//! Experts guessed ahead, beside the model's own guesses of its next token, change no tokens: on both ranks, and on one alone.
+//! Experts guessed ahead, beside the model's own guesses of its next token, change no tokens: on both ranks, and on one alone. Both
+//! guessers run.
 
 use std::{collections::BTreeMap, sync::Arc};
 
 use super::{
-    How, Links, Over, RoutedDrafting, Split, all_of_the_next, answered, conversation, experts,
-    lookahead, placed, plain, serving, split,
+    How, Links, Over, RoutedDrafting, Split, all_of_the_next, answered, conversation,
+    conversation_with, experts, lookahead, near, placed, plain, serving, split,
 };
 use crate::Copied;
 
-/// Both guesses, of experts and of the next token, on both ranks, change no tokens.
+/// Both guesses, of experts and of the next token, on both ranks, change no tokens; each rank guesses experts, and the model guesses
+/// tokens.
 pub fn both_guesses_on_both_ranks_change_no_tokens<S: RoutedDrafting, K: Links<S::Backend>>(
     over: &Over<S, K>,
 ) {
@@ -19,35 +21,61 @@ pub fn both_guesses_on_both_ranks_change_no_tokens<S: RoutedDrafting, K: Links<S
     let helper = |store, rank| Some(lookahead(subject, store, (&placement, rank), far()));
     let (links, servers) = serving::<S, K, _>(over, (2, &placement, How::default()), helper);
     let kept = (links.iter()).map(|(&rank, link)| (rank, Arc::clone(link)));
-    let guessing = |store| lookahead(subject, store, (&placement, 0), far());
+    let mut ours = None;
+    let guessing = |store| {
+        let guesses = lookahead(subject, store, (&placement, 0), far());
+        ours = Some(Arc::clone(&guesses));
+        guesses
+    };
     let mut engine: Split<S, Arc<K::Link>, _> = split::<S, _, _, Copied>(
         subject.shared_drafting(),
         &placement,
         kept.collect(),
         guessing,
     );
-    assert_eq!(conversation(subject, &mut engine), want);
+    let mut tokens = 0;
+    let got = conversation_with(subject, &mut engine, |e| {
+        tokens += usize::from(e.guess().is_some());
+    });
+    assert_eq!(got, want);
     drop(engine);
-    assert!(answered(&links, servers).iter().all(|&(n, _)| n > 0));
+    let answered = answered(&links, servers);
+    assert!(answered.iter().all(|&(n, _)| n > 0), "{answered:?}");
+    let lead = ours.unwrap().counts();
+    let helpers: Vec<u64> = answered.iter().map(|(_, c)| c.unwrap()[0]).collect();
+    assert!(lead[0] > 0, "{lead:?}");
+    assert!(helpers.iter().all(|&n| n > 0), "{helpers:?}");
+    assert!(tokens > 0, "no token guessed");
 }
 
-/// One host alone is one rank, with no links: guessing experts there changes no tokens, through prompts, decoding and checks of the
-/// model's own guesses.
+/// One host alone is one rank, with no links: guessing experts there, all of the next layer's or the next two layers' measured,
+/// changes no tokens, through prompts, decoding and checks of the model's own guesses; both guess.
 pub fn both_guesses_on_one_rank_change_no_tokens<S: RoutedDrafting, K: Links<S::Backend>>(
     Over(subject, _): &Over<S, K>,
 ) {
     let want = conversation(subject, &mut plain(subject));
     let placement = placed(subject, |_| 0);
-    let mut ours = None;
-    let guessing = |store| {
-        let far = all_of_the_next(experts(subject));
-        let guesses = lookahead(subject, store, (&placement, 0), far);
-        ours = Some(Arc::clone(&guesses));
-        guesses
-    };
-    let none = BTreeMap::<u16, Arc<K::Link>>::new();
-    let mut engine: Split<S, Arc<K::Link>, _> =
-        split::<S, _, _, Copied>(subject.shared_drafting(), &placement, none, guessing);
-    assert_eq!(conversation(subject, &mut engine), want);
-    assert!(ours.unwrap().counts()[0] > 0);
+    let fars = [
+        all_of_the_next(experts(subject)),
+        near(experts(subject), subject.top()),
+    ];
+    for far in fars {
+        let what = format!("{far:?}");
+        let mut ours = None;
+        let guessing = |store| {
+            let guesses = lookahead(subject, store, (&placement, 0), far);
+            ours = Some(Arc::clone(&guesses));
+            guesses
+        };
+        let none = BTreeMap::<u16, Arc<K::Link>>::new();
+        let mut engine: Split<S, Arc<K::Link>, _> =
+            split::<S, _, _, Copied>(subject.shared_drafting(), &placement, none, guessing);
+        let mut tokens = 0;
+        let got = conversation_with(subject, &mut engine, |e| {
+            tokens += usize::from(e.guess().is_some());
+        });
+        assert_eq!(got, want, "{what}");
+        assert!(ours.unwrap().counts()[0] > 0, "{what}");
+        assert!(tokens > 0, "{what}: no token guessed");
+    }
 }

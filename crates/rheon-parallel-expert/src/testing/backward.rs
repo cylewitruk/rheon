@@ -7,18 +7,18 @@ use std::{
 };
 
 use rheon_core::{
-    Architecture, ParamUse,
-    ir::{Backward, Block, PlanCtx, Seeds, StepPlan, StepShape, ValueId, backward},
+    Architecture, Backend, ParamUse,
+    ir::{Backward, Block, PlanCtx, Seeds, Stage, StepPlan, StepShape, ValueId, backward},
     pass::Pass as _,
 };
-use rheon_sched_single::testing::{Loaded, Subject};
+use rheon_sched_single::testing::Loaded;
 use rheon_transport::inproc::{self, Requester};
 
-use super::layers;
+use super::{Trained, layers};
 use crate::{ExpertParallel, Placement};
 
 /// For each forward value with a gradient in `derived`, the places of its contributions, in the order they are added.
-fn sums<B: rheon_core::Backend>(derived: &Backward<B>) -> BTreeMap<ValueId, Vec<u32>> {
+fn sums<B: Backend>(derived: &Backward<B>) -> BTreeMap<ValueId, Vec<u32>> {
     let stages = derived.plan.stages();
     let made = |v| {
         (stages.iter())
@@ -38,7 +38,7 @@ fn sums<B: rheon_core::Backend>(derived: &Backward<B>) -> BTreeMap<ValueId, Vec<
 }
 
 /// Marks every attention, feed and block of experts of `plan` as trained, and returns the places of those before `draft`.
-fn train_all<B: rheon_core::Backend>(plan: &mut StepPlan<B>, draft: u32) -> BTreeSet<u32> {
+fn train_all<B: Backend>(plan: &mut StepPlan<B>, draft: u32) -> BTreeSet<u32> {
     let uses: Vec<_> = (plan.stages().iter().enumerate())
         .filter_map(|(at, stage)| {
             let used = match stage.block {
@@ -64,8 +64,8 @@ fn train_all<B: rheon_core::Backend>(plan: &mut StepPlan<B>, draft: u32) -> BTre
 
 /// Every trained stage of a prompt's trunk has a backward, on one rank and, where the plan has experts, on two and three; the
 /// layer that guesses the next token, if the model has one, and the embedding have none; and each gradient sums the same
-/// contributions, in the same order, on every count of ranks.
-pub fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several<S: Subject>(
+/// contributions, in the same order, on every count of ranks. Its plans have experts and a layer that guesses where the subject says.
+pub fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several<S: Trained>(
     subject: &S,
 ) {
     let Loaded {
@@ -77,7 +77,8 @@ pub fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several<S:
     let experts: BTreeMap<u16, usize> = (model.experts()).map_or_else(BTreeMap::new, |catalog| {
         layers(catalog).into_iter().collect()
     });
-    let counts: &[u16] = if experts.is_empty() { &[1] } else { &[1, 2, 3] };
+    assert_eq!(!experts.is_empty(), S::EXPERTS, "the model's experts");
+    let counts: &[u16] = if S::EXPERTS { &[1, 2, 3] } else { &[1] };
     let mut one = None;
     for &ranks in counts {
         let shape = StepShape::Prefill { tokens: 4 };
@@ -86,6 +87,13 @@ pub fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several<S:
         let draft = (plan.stages().iter())
             .find(|s| matches!(s.block, Block::DraftInput { .. }))
             .map_or(u32::MAX, |s| s.origin);
+        assert_eq!(draft < u32::MAX, S::DRAFTS, "a layer that guesses");
+        let moe = |s: &Stage| matches!(s.block, Block::Moe { .. });
+        assert_eq!(
+            plan.stages().iter().any(moe),
+            S::EXPERTS,
+            "blocks of experts"
+        );
         let trunk = train_all(&mut plan, draft);
         if ranks > 1 {
             let layers = plan.stages().iter().filter_map(|s| match s.block {

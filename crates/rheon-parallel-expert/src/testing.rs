@@ -2,13 +2,15 @@
 //! [`Links`] its ranks talk over, in one process: ranks give one rank's tokens, whoever runs which expert and however their replies
 //! come; experts guessed ahead change no tokens; and every trained stage of a prompt has a backward on any count of ranks. A model's
 //! tests declare them with [`ranks_suite!`](crate::ranks_suite), [`drafting_ranks_suite!`](crate::drafting_ranks_suite),
-//! [`backward_suite!`](crate::backward_suite) and [`landing_suite!`](crate::landing_suite).
+//! [`backward_suite!`](crate::backward_suite), [`landing_suite!`](crate::landing_suite) and, over a guesser's subject,
+//! [`needed_suite!`](crate::needed_suite).
 
 #![allow(clippy::missing_panics_doc, reason = "a test panics where it fails")]
 
 pub mod backward;
 pub mod drafting;
 pub mod landing;
+pub mod needed;
 pub mod ranks;
 
 pub use rheon_sched_single::testing::tests_on;
@@ -31,7 +33,7 @@ use rheon_layers::moe::{MoeCombine, Pick, RunsExperts, Score};
 use rheon_predict::{Far, Gate, Lookahead};
 use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_sched_single::{
-    Engine,
+    Engine, Settings,
     testing::{Drafting, Loaded, Subject, prompt, settings},
 };
 use rheon_transport::{
@@ -76,6 +78,21 @@ pub trait Routed: Subject<Backend: MoeCombine> {
 
     /// How many experts a row picks.
     fn top(&self) -> usize;
+
+    /// Whether the route's pick of `row` at `layer` is clear of the next best, by the subject's own reckoning: then a gate must pick
+    /// the same. `None`, by default, holds every row clear.
+    fn clear(&self, layer: u16, row: &[f32]) -> Option<bool> {
+        let _ = (layer, row);
+        None
+    }
+}
+
+/// A model whose prompts' backwards the suite derives, and what its plans have.
+pub trait Trained: Subject {
+    /// Whether its plans have blocks of experts.
+    const EXPERTS: bool;
+    /// Whether they have a layer that guesses the next token.
+    const DRAFTS: bool;
 }
 
 /// A subject's model whose store the rank that routes shares with the pass, loaded, and that store.
@@ -120,6 +137,14 @@ pub struct Over<S, K = InProcess>(pub S, pub K);
 fn plain_engine<S: Subject>(
     subject: &S,
 ) -> Engine<S::Backend, S::Model, (), <S::Backend as Backend>::Queue> {
+    plain_engine_with(subject, settings())
+}
+
+/// The same, with `settings`.
+fn plain_engine_with<S: Subject>(
+    subject: &S,
+    settings: Settings,
+) -> Engine<S::Backend, S::Model, (), <S::Backend as Backend>::Queue> {
     let Loaded {
         backend,
         model,
@@ -127,7 +152,7 @@ fn plain_engine<S: Subject>(
         state,
     } = subject.model();
     let queue = backend.new_queue().unwrap();
-    Engine::new(backend, model, config, state, queue, (), settings(), ()).unwrap()
+    Engine::new(backend, model, config, state, queue, (), settings, ()).unwrap()
 }
 
 /// An engine whose experts are split by a pass over links `L`, guessed by `G`, its replies coming back as `M` says.
@@ -148,10 +173,26 @@ type Split<S, L, G = (), M = Copied> = Engine<
 /// An engine of `shared` on the rank that routes, whose experts `placement` splits over `links`, guessed by what `guesses` makes
 /// of its store, its replies coming back as `M` says.
 fn split<S, L, G, M>(
-    (loaded, store): Sharing<S>,
+    sharing: Sharing<S>,
     placement: &Placement,
     links: BTreeMap<u16, L>,
     guesses: impl FnOnce(Arc<S::Store>) -> G,
+) -> Split<S, L, G, M>
+where
+    S: Routed,
+    L: Requests + 'static,
+    G: Guesses + 'static,
+    M: Exchange<S::Backend, L>,
+{
+    split_with::<S, L, G, M>(sharing, (placement, links), guesses, settings())
+}
+
+/// The same, with `settings`.
+fn split_with<S, L, G, M>(
+    (loaded, store): Sharing<S>,
+    (placement, links): (&Placement, BTreeMap<u16, L>),
+    guesses: impl FnOnce(Arc<S::Store>) -> G,
+    settings: Settings,
 ) -> Split<S, L, G, M>
 where
     S: Routed,
@@ -169,7 +210,7 @@ where
     let pass = ExpertParallel::exchanging(Arc::clone(&backend), placement.clone(), links, store)
         .guessing(guesses);
     let queue = backend.new_queue().unwrap();
-    Engine::new(backend, model, config, state, queue, pass, settings(), ()).unwrap()
+    Engine::new(backend, model, config, state, queue, pass, settings, ()).unwrap()
 }
 
 /// The same, as a token engine.
@@ -194,28 +235,65 @@ fn experts<S: Routed>(subject: &S) -> usize {
     layers(&subject.catalog())[0].1
 }
 
-/// Three greedy picks of `engine`.
-fn three(engine: &mut impl TokenEngine) -> Vec<u32> {
-    (0..3)
+/// `n` greedy picks of `engine`, each after `before` looks at it.
+fn decoded<E: TokenEngine>(engine: &mut E, n: usize, before: &mut impl FnMut(&E)) -> Vec<u32> {
+    (0..n)
         .map(|_| {
-            engine
-                .decode(&Chooser::greedy(), &Limit::None)
-                .unwrap()
-                .token
+            before(engine);
+            let pick = engine.decode(&Chooser::greedy(), &Limit::None).unwrap();
+            pick.token
         })
         .collect()
 }
 
 /// The picks of reading the subject's prompt and decoding, then of a follow-up and more decoding.
 fn conversation<S: Subject>(subject: &S, engine: &mut impl TokenEngine) -> Vec<u32> {
+    conversation_with(subject, engine, |_| ())
+}
+
+/// The same, `before` looking at the engine before each pick.
+fn conversation_with<S: Subject, E: TokenEngine>(
+    subject: &S,
+    engine: &mut E,
+    mut before: impl FnMut(&E),
+) -> Vec<u32> {
     let tokens = prompt(subject);
     let greedy = Chooser::greedy();
     engine.read(&tokens, &greedy, &Limit::None).unwrap();
-    let mut picks = three(engine);
+    let mut picks = decoded(engine, 3, &mut before);
     let follow = [&tokens[..], &picks, &[7 % subject.vocab(), 2]].concat();
     engine.read(&follow, &greedy, &Limit::None).unwrap();
-    picks.extend(three(engine));
+    picks.extend(decoded(engine, 3, &mut before));
     picks
+}
+
+/// The picks of reading the subject's whole prompt in one step, then decoding six tokens.
+fn whole_prompt<S: Subject>(subject: &S, engine: &mut impl TokenEngine) -> Vec<u32> {
+    let greedy = Chooser::greedy();
+    engine
+        .read(&subject.prompt(), &greedy, &Limit::None)
+        .unwrap();
+    decoded(engine, 6, &mut |_| ())
+}
+
+/// Settings that read a prompt of the subject's in one step.
+fn one_step<S: Subject>(subject: &S) -> Settings {
+    Settings {
+        chunk: subject.prompt().len(),
+        ..settings()
+    }
+}
+
+/// The next layers' experts, the next one's all from a prompt, measuring rows that pick `top`.
+fn near(experts: usize, top: usize) -> Far {
+    Far {
+        counts: vec![experts, 2],
+        per_row: false,
+        every_row: true,
+        many: 4,
+        keep_late: true,
+        measure: Some(top),
+    }
 }
 
 /// How serving ranks behave.
@@ -389,6 +467,7 @@ macro_rules! links_suite {
         $crate::testing::tests_on! {
             [$(#[$attr])*] $crate::testing::Over($subject, $links), [$crate::testing::ranks]:
             experts_split_between_ranks_give_the_single_ranks_tokens,
+            a_whole_prompt_then_decoding_split_over_ranks_gives_one_ranks_tokens,
             replies_that_come_late_are_waited_for,
             a_failed_reply_fails_the_read_and_a_retry_gives_the_same,
             one_rank_without_a_guesser_plans_as_the_plain_engine,
@@ -415,8 +494,20 @@ macro_rules! drafting_ranks_suite {
     };
 }
 
-/// Declares the tests of [`testing::backward`](crate::testing::backward) on the
-/// [`Subject`](rheon_sched_single::testing::Subject) an expression gives, each with the attributes after it.
+/// Declares the tests of [`testing::needed`](crate::testing::needed) on the [`rheon_predict::testing::Subject`] an expression
+/// gives, each with the attributes after it.
+#[macro_export]
+macro_rules! needed_suite {
+    ($subject:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::testing::tests_on! {
+            [$(#[$attr])*] $subject, [$crate::testing::needed]:
+            guesses_give_way_to_what_is_needed,
+        }
+    };
+}
+
+/// Declares the tests of [`testing::backward`](crate::testing::backward) on the [`Trained`](crate::testing::Trained) subject an
+/// expression gives, each with the attributes after it.
 #[macro_export]
 macro_rules! backward_suite {
     ($subject:expr $(, #[$attr:meta])* $(,)?) => {

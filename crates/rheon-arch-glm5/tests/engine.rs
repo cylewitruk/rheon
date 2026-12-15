@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use rheon_arch_glm5::{
     Config, Coverage, Glm5, Preset, routers,
     testing::{
-        self as made, VOCAB,
+        self as made, HIDDEN, VOCAB,
         loaded::{
             self, Model, Routed as Experts, SLOTS, Store, TOKENS, catalog, catalog_of, config,
             drafting,
@@ -18,10 +18,10 @@ use rheon_core::{DType, Dense, ExpertCatalog, Profile};
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers::moe::{Best, Sigmoid};
 use rheon_parallel_expert::{
-    backward_suite, drafting_ranks_suite, ranks_suite,
-    testing::{Routed, RoutedDrafting, Sharing},
+    backward_suite, drafting_ranks_suite, needed_suite, ranks_suite,
+    testing::{Routed, RoutedDrafting, Sharing, Trained},
 };
-use rheon_predict::Gate;
+use rheon_predict::{Gate, testing as guessed};
 use rheon_sched_single::{
     drafting_suite, right_guess_suite, scheduler_suite,
     testing::{Drafting, Loaded, Subject},
@@ -165,6 +165,11 @@ macro_rules! routed {
 }
 
 routed!(Tiny, config(DType::F32));
+
+impl Trained for Tiny {
+    const EXPERTS: bool = true;
+    const DRAFTS: bool = false;
+}
 routed!(Guessing, drafting(DType::F32).with_profile(Profile::Native));
 
 impl RoutedDrafting for Guessing {
@@ -173,12 +178,39 @@ impl RoutedDrafting for Guessing {
     }
 }
 
+/// Its routers have fewer layers than the guesser's own suite needs: what is needed of its store is tested.
+impl guessed::Subject for Tiny {
+    type Backend = Backend;
+    type Store = Store<Backend>;
+    type Score = Sigmoid;
+    type Pick = Best;
+
+    fn gates(&self) -> BTreeMap<u16, Gate<Sigmoid, Best>> {
+        Routed::gates(self)
+    }
+
+    fn store(&self, slots: u32) -> Store<Backend> {
+        let reader = SourceReader::new(catalog(), made::weights());
+        OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap()
+    }
+
+    fn row(&self) -> Vec<f32> {
+        let hidden = u16::try_from(HIDDEN).unwrap();
+        (0..hidden).map(|i| (f32::from(i) * 0.37).sin()).collect()
+    }
+
+    fn top(&self) -> usize {
+        Routed::top(self)
+    }
+}
+
 mod tiny {
-    use super::{Tiny, backward_suite, ranks_suite, scheduler_suite};
+    use super::{Tiny, backward_suite, needed_suite, ranks_suite, scheduler_suite};
 
     scheduler_suite!(Tiny);
     ranks_suite!(Tiny);
     backward_suite!(Tiny);
+    needed_suite!(Tiny);
 }
 
 mod guessing {

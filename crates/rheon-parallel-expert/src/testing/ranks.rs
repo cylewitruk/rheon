@@ -17,7 +17,8 @@ use rheon_sched_single::testing::{Subject, prompt};
 
 use super::{
     How, Links, Over, Routed, Split, all_of_the_next, answered, conversation, experts, layers,
-    lookahead, placed, plain, plain_engine, serving, split,
+    lookahead, near, one_step, placed, plain, plain_engine, plain_engine_with, serving, split,
+    split_with, whole_prompt,
 };
 use crate::Copied;
 
@@ -78,6 +79,38 @@ pub fn experts_split_between_ranks_give_the_single_ranks_tokens<S: Routed, K: Li
             let asked = answered.iter().map(|(count, _)| count).sum::<usize>();
             assert_eq!(asked > 0, (1..ranks).any(owns), "{name}, {ranks} ranks");
         }
+    }
+}
+
+/// The subject's whole prompt, read in one step, then six tokens decoded one after another give the single rank's tokens, its
+/// experts split by expert over two ranks and three, or all on another; each other rank is asked.
+pub fn a_whole_prompt_then_decoding_split_over_ranks_gives_one_ranks_tokens<S, K>(over: &Over<S, K>)
+where
+    S: Routed,
+    K: Links<S::Backend>,
+{
+    type Rule = fn(ExpertKey) -> u16;
+    let Over(subject, _) = over;
+    let want = whole_prompt(subject, &mut plain_engine_with(subject, one_step(subject)));
+    let cases: [(u16, Rule); 3] = [
+        (2, |key| key.expert % 2),
+        (3, |key| key.expert % 3),
+        (2, |_| 1),
+    ];
+    for (ranks, rule) in cases {
+        let placement = placed(subject, rule);
+        let how = (ranks, &placement, How::default());
+        let (links, servers) = serving::<S, K, ()>(over, how, |_, _| None);
+        let to = (&placement, kept(&links));
+        let mut engine: Split<S, Arc<K::Link>> =
+            split_with::<S, _, _, Copied>(subject.shared(), to, |_| (), one_step(subject));
+        assert_eq!(whole_prompt(subject, &mut engine), want, "{ranks} ranks");
+        drop(engine);
+        let answered = answered(&links, servers);
+        assert!(
+            answered.iter().all(|&(n, _)| n > 0),
+            "{ranks} ranks: {answered:?}"
+        );
     }
 }
 
@@ -174,14 +207,7 @@ impl Guesses for Heard {
     }
 }
 
-/// Whether `logits`' `top`-th best is clear of the next, by more than rounding to `bf16` can move it.
-fn clear(mut logits: Vec<f32>, top: usize) -> bool {
-    logits.sort_by(|a, b| b.total_cmp(a));
-    let (last, next) = (logits[top - 1], logits[top]);
-    last - next > 4.0 * last.abs().max(next.abs()) / 128.0
-}
-
-/// Each layer's gate picks what its route picks, where the route's choice is clear: of most rows.
+/// Each layer's gate picks what its route picks: of every row, or of the rows the subject holds clear, which are most.
 pub fn each_layers_gate_picks_what_its_route_picks<S: Routed, K: Links<S::Backend>>(
     Over(subject, _): &Over<S, K>,
 ) {
@@ -194,20 +220,23 @@ pub fn each_layers_gate_picks_what_its_route_picks<S: Routed, K: Links<S::Backen
     let (gates, top) = (subject.gates(), subject.top());
     let pairs = heard.pairs.lock().unwrap();
     assert!(!pairs.is_empty());
-    let mut checked = 0;
+    let (mut checked, mut judged) = (0, false);
     for (layer, row, picks) in pairs.iter() {
-        let gate = &gates[layer];
-        if !clear(gate.logits(row), top) {
+        let clear = subject.clear(*layer, row);
+        judged |= clear.is_some();
+        if clear == Some(false) {
             continue;
         }
-        let mut guessed = gate.best(row, top);
+        let mut guessed = gates[layer].best(row, top);
         let mut picks = picks.clone();
         guessed.sort_unstable();
         picks.sort_unstable();
         assert_eq!(guessed, picks, "layer {layer}");
         checked += 1;
     }
-    assert!(checked * 2 > pairs.len(), "{checked} of {}", pairs.len());
+    if judged {
+        assert!(checked * 2 > pairs.len(), "{checked} of {}", pairs.len());
+    }
 }
 
 /// Experts guessed ahead on both ranks, each of those it runs, change no tokens; both guess.
@@ -235,18 +264,6 @@ pub fn experts_guessed_ahead_on_both_ranks_change_no_tokens<S: Routed, K: Links<
     };
     let lead = ours.unwrap().counts();
     assert!(lead[0] > 0 && helper.unwrap()[0] > 0, "{lead:?} {helper:?}");
-}
-
-/// The next layers' experts, the next one's all from a prompt, measuring rows that pick `top`.
-fn near(experts: usize, top: usize) -> Far {
-    Far {
-        counts: vec![experts, 2],
-        per_row: false,
-        every_row: true,
-        many: 4,
-        keep_late: true,
-        measure: Some(top),
-    }
 }
 
 /// Experts guessed on one rank, alone, change no tokens.

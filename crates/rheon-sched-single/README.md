@@ -16,7 +16,24 @@ facade's `rheon::ranks` make one. It depends on `rheon-core`, `rheon-layers` and
 
 ## How it is used
 
-Made by hand, as its suite does ([`src/testing.rs`](src/testing.rs)):
+A model's tests run its suite by implementing `testing::Subject`, and `testing::Drafting` for a model that guesses its next token:
+
+```rust,ignore
+use rheon_sched_single::{scheduler_suite, testing::{Loaded, Subject}};
+
+impl Subject for MyModel {
+    type Backend = Backend;
+    type Model = Model;
+
+    fn model(&self) -> Loaded<Backend, Model> { /* the model, its config and its first state, on a backend */ }
+    fn prompt(&self) -> Vec<u32> { /* at least nine tokens */ }
+    fn vocab(&self) -> u32 { /* the ids it scores */ }
+}
+
+scheduler_suite!(MyModel);
+```
+
+An engine made by hand, as the suite makes its own ([`src/testing.rs`](src/testing.rs)):
 
 ```rust,ignore
 use std::sync::Arc;
@@ -45,7 +62,8 @@ The rest is in [the crate's documentation](src/lib.rs).
 
 Built: reading in chunks, decoding, checks of drafts kept in part, saved points (the least recently used past `Settings::points`
 dropped), going back, and choosing on the device. Its own tests are two. What it promises of any model is its suite, behind
-`testing`: tests generic over a `Subject`, a model loaded anew for each engine and a prompt, declared by `scheduler_suite!` (points,
+`testing`: tests generic over a `Subject` (a model loaded anew for each engine, a prompt and its vocabulary), declared by
+`scheduler_suite!` (points,
 follow-ups, stopped reads, checks, limits, choices on the device), and for a model that guesses its next token by `drafting_suite!`
 and `right_guess_suite!`. `rheon` runs it over the made-up family's models, and GLM-5's, Qwen4's and Llama's tests over their own
 made-up models, on the CPU; the builder's engines run on it too, on Metal and on real checkpoints. It isn't measured apart from the engines it

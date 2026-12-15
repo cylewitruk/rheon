@@ -3,28 +3,24 @@
 //! delta attention and one of indexed attention, past its budget.
 
 use std::{
-    collections::BTreeMap,
     fs,
     sync::{Arc, Mutex},
 };
 
-use rheon_arch_qwen4::{
-    Config, Experts, FeedKind, Qwen4, catalog, hash, load_dense, load_with_rows, routers,
-};
+use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4, hash, load_dense, load_with_rows};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture as _, Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft,
-    Drive, ExpertArithmetic, ExpertCatalog, ExpertKey, Guesses as _, Queue as _, RecordArithmetic,
-    Sequence, Step, TensorSource, TensorView, best_token,
+    Drive, ExpertArithmetic, ExpertCatalog, Queue as _, RecordArithmetic, Sequence, Step,
+    TensorSource, TensorView, best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
-use rheon_experts::{Resident, SourceReader};
+use rheon_experts::Resident;
 use rheon_layers::{
     base::{Embedding, Loader},
-    moe::{Best, OnHost, Pick, Raw, Score, Softmax, Table},
+    moe::OnHost,
 };
-use rheon_predict::{Far, Gate, Lookahead};
 use rheon_states::{KeptPaired, Or};
 use rheon_weights_safetensors::Safetensors;
 use serde_json::Value;
@@ -948,177 +944,6 @@ fn hash_buffers_kept_in_a_checkpoint_must_be_the_settings() {
         };
         assert!(error.to_string().contains(why), "{error}");
     }
-}
-
-/// The catalog of the made-up model with experts, as `config` has it, and a store of it with every expert loaded.
-fn held_store(config: &Config) -> (Arc<ExpertCatalog<Experts<Dense>>>, Resident<Backend>) {
-    let source = source("moe");
-    let catalog = Arc::new(catalog(config, &Dense, &source).unwrap());
-    let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(&source));
-    let keys = catalog.layers().flat_map(|(layer, experts)| {
-        (0..experts.count()).map(move |e| ExpertKey {
-            layer,
-            expert: u16::try_from(e).unwrap(),
-        })
-    });
-    let store = Resident::load(&Backend::new(), &reader, keys).unwrap();
-    (catalog, store)
-}
-
-/// Each router of the made-up model on the host, ranking as its route does.
-fn gates() -> BTreeMap<u16, Gate<Softmax, Best>> {
-    let (config, source) = (config("moe"), source("moe"));
-    let FeedKind::Experts { experts, .. } = config.feed else {
-        panic!("a model without experts");
-    };
-    let (dtype, routers) = routers(&config, &Dense, &source).unwrap();
-    let gate = |weight| Gate::new(weight, experts, dtype, Vec::new()).unwrap();
-    routers
-        .into_iter()
-        .map(|(layer, weight)| (layer, gate(weight)))
-        .collect()
-}
-
-/// What to guess: `counts` for the next layers, every expert of the next one from `many` rows, measuring rows that pick `measure`.
-const fn far(counts: Vec<usize>, many: usize, measure: Option<usize>) -> Far {
-    Far {
-        counts,
-        per_row: false,
-        every_row: true,
-        many,
-        keep_late: true,
-        measure,
-    }
-}
-
-/// A guesser for `store` with `gates`, as `far` says, of the experts `owns` names.
-fn lookahead<S: Score, P: Pick>(
-    store: Arc<Resident<Backend>>,
-    gates: BTreeMap<u16, Gate<S, P>>,
-    far: Far,
-    owns: impl Fn(ExpertKey) -> bool,
-) -> Arc<Lookahead<Backend, Resident<Backend>>> {
-    Arc::new(Lookahead::new(store, gates, far, owns).unwrap())
-}
-
-/// The made-up model's experts a layer, and how many a row picks.
-fn experts_and_top() -> (usize, usize) {
-    let FeedKind::Experts { experts, top, .. } = config("moe").feed else {
-        panic!("a model without experts");
-    };
-    (experts, top)
-}
-
-/// A store of the made-up model with every expert loaded.
-fn a_store() -> Arc<Resident<Backend>> {
-    Arc::new(held_store(&config("moe")).1)
-}
-
-/// One row of the made-up model's width, as a router sees it.
-fn a_row() -> Vec<u8> {
-    let hidden = config("moe").hidden;
-    let values = (0..u16::try_from(hidden).unwrap()).map(|i| (f32::from(i) * 0.37).sin());
-    values.flat_map(f32::to_le_bytes).collect()
-}
-
-/// `rows` rows of the made-up model's width.
-fn rows(rows: usize) -> Vec<u8> {
-    a_row().repeat(rows)
-}
-
-#[test]
-fn a_layer_that_cant_be_guessed_is_passed_over() {
-    let (experts, top) = experts_and_top();
-    let mut gates = gates();
-    // Layer 2 can't be guessed: layer 3 still is, from layer 0.
-    gates.remove(&2);
-    let guesses = lookahead(
-        a_store(),
-        gates,
-        far(vec![experts; 3], 4, Some(top)),
-        |_| true,
-    );
-    guesses.saw(0, &a_row(), DType::F32, 1);
-    // Once the guesser has dealt with everything before.
-    guesses.accuracy();
-    let held = |layer| guesses.holds(ExpertKey { layer, expert: 0 });
-    assert_eq!([held(1), held(2), held(3)], [true, false, true]);
-}
-
-#[test]
-fn a_prompt_reads_the_nearest_layer_with_a_router() {
-    let mut gates = gates();
-    gates.remove(&1);
-    let guesses = lookahead(a_store(), gates, far(vec![1; 3], 4, None), |_| true);
-    guesses.saw(0, &rows(4), DType::F32, 4);
-    let (experts, _) = experts_and_top();
-    let held = |expert| guesses.holds(ExpertKey { layer: 2, expert });
-    assert!((0..u16::try_from(experts).unwrap()).all(held));
-}
-
-#[test]
-fn routes_by_token_guess_nothing() {
-    let (config, source) = (config("moe"), source("moe"));
-    let (experts, top) = experts_and_top();
-    let (dtype, routers) = routers(&config, &Dense, &source).unwrap();
-    let table: Vec<u16> = (0..u16::try_from(experts).unwrap()).collect();
-    let gates: BTreeMap<u16, Gate<Raw, Table>> = (routers.into_iter())
-        .map(|(layer, weight)| {
-            (
-                layer,
-                Gate::new(weight, experts, dtype, table.clone()).unwrap(),
-            )
-        })
-        .collect();
-    let guesses = lookahead(
-        a_store(),
-        gates,
-        far(vec![experts; 2], 4, Some(top)),
-        |_| true,
-    );
-    // A prompt and a decoded row.
-    guesses.saw(0, &rows(4), DType::F32, 4);
-    guesses.saw(0, &a_row(), DType::F32, 1);
-    guesses.accuracy();
-    assert_eq!(guesses.counts(), [0, 0]);
-}
-
-#[test]
-fn a_nearer_guess_of_nothing_keeps_what_a_farther_one_holds() {
-    let (experts, top) = experts_and_top();
-    // Layer 1's row ranks this expert of layer 2 best; another rank runs it.
-    let theirs = gates()[&2].best(&rows_of(&a_row()), 1)[0];
-    let owns = move |key: ExpertKey| key.layer != 2 || key.expert != theirs;
-    for counts in [vec![0, experts], vec![1, experts]] {
-        let guesses = lookahead(a_store(), gates(), far(counts.clone(), 4, Some(top)), owns);
-        // Layer 2's experts, guessed from layer 0; then, from layer 1, none of it, or only one this rank doesn't run.
-        guesses.saw(0, &a_row(), DType::F32, 1);
-        guesses.accuracy();
-        guesses.asked(1);
-        guesses.saw(1, &a_row(), DType::F32, 1);
-        guesses.accuracy();
-        let mine = u16::from(theirs == 0);
-        assert!(
-            guesses.holds(ExpertKey {
-                layer: 2,
-                expert: mine
-            }),
-            "{counts:?}"
-        );
-        assert!(
-            guesses.holds(ExpertKey {
-                layer: 3,
-                expert: 0
-            }),
-            "{counts:?}"
-        );
-    }
-}
-
-/// The values of a row's bytes.
-fn rows_of(x: &[u8]) -> Vec<f32> {
-    let (values, _) = x.as_chunks::<4>();
-    values.iter().map(|&b| f32::from_le_bytes(b)).collect()
 }
 
 /// Every layer's routed experts run as stored, whatever the step: as the decoder plans them.

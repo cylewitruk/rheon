@@ -10,6 +10,7 @@ repository.workspace = true
 # The suites of what the pass must do for any model with routed experts, which a model's tests declare.
 testing = [
     "dep:rheon-predict",
+    "rheon-predict/testing",
     "dep:rheon-sample",
     "dep:rheon-sched-single",
     "rheon-sched-single/testing",

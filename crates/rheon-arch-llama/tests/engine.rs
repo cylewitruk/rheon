@@ -6,7 +6,7 @@ use std::{path::Path, sync::Arc};
 use rheon_arch_llama::{Config, Llama, load};
 use rheon_backend_cpu::Backend;
 use rheon_core::{Dense, Drive as _, TensorSource, TensorView};
-use rheon_parallel_expert::backward_suite;
+use rheon_parallel_expert::{backward_suite, testing::Trained};
 use rheon_sched_single::{
     scheduler_suite,
     testing::{Loaded, Subject},
@@ -71,6 +71,11 @@ impl Subject for Tiny {
 #[test]
 fn the_fixture_scores_every_row() {
     assert!(!Tiny.model().model.scoring().last_only);
+}
+
+impl Trained for Tiny {
+    const EXPERTS: bool = false;
+    const DRAFTS: bool = false;
 }
 
 scheduler_suite!(Tiny);
