@@ -92,7 +92,7 @@ impl ExactMoeRouted<Swiglu, Dense> for Backend {}
 #[cfg(feature = "quant-mlx")]
 impl ExactMoeRouted<Swiglu, Affine> for Backend {}
 
-/// With the stored weights of quantized matrices that are alike.
+/// With the stored weights of matrices that are alike: quantized, or dense, plain or escaped.
 impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     type List = List;
     type Table = Table;
