@@ -30,7 +30,7 @@ pub fn token_ids<'de, D: Deserializer<'de>>(
 
 /// The outward engine API.
 ///
-/// Object-safe: no generic methods or associated types, so a `rheon-dyn` adapter can box any engine.
+/// Object-safe: no generic methods or associated types, so a `dyn` adapter could box any engine.
 pub trait EngineApi: Send {
     /// Feeds prompt tokens.
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()>;
