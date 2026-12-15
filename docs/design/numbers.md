@@ -170,7 +170,7 @@ checkpoint](../../crates/rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md), 
 | Right, long | Recurrent states after thousands of rows, scores on fixed texts, a quality test before a new default | By hand, recorded |
 | Independent | Every schedule against the same conversation read one token at a time: a prompt whole, in pieces around kernel and rounding boundaries, and decoded | CPU with emulated ranks, and the hardware that ships it |
 | Portable | Each backend against the CPU | Every backend passes the same suite |
-| Replay | Golden fixtures and captured runs, byte for byte | Only on the GPU they come from. Required on another kind of GPU, not yet established by the tests: skip only the byte assertion and report it as skipped, and still check the same inputs for accuracy, repeatability and split against whole (today the fixture helper falls back to a tolerance there) |
+| Replay | Golden fixtures and captured runs, byte for byte | Only on the GPU they come from. Required on another kind of GPU, not yet established by the tests: skip only the byte assertion and report it as skipped, and still check the same inputs for accuracy, repeatability and split against whole (today the fixture helper skips the byte assertion and says so on standard error, and the other checks are each test's own) |
 
 - **Limits** are set per operation before it is measured, and checked on inputs not used to set them. A sum of products is
   judged relative to `Σ|x·w|`, so that cancelling terms don't make it impossible, with a small absolute limit near zero.
