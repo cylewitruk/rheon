@@ -57,7 +57,7 @@ use rheon_parallel_expert::Copied;
 use rheon_predict::Gate;
 use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_settings::Section;
-use rheon_testing::{folder::Folder as Made, values};
+use rheon_testing::{fixtures::Fixtures, folder::Folder as Made, values};
 use rheon_tokens::Tokens;
 use rheon_transport::{Requests, inproc};
 use rheon_weights_safetensors::write;
@@ -74,6 +74,11 @@ use crate::builder::{
     parts::failed,
     text::{HasText, HasTokenizer},
 };
+
+/// The facade's fixtures, such as the prompts encoded by each family's checkpoint.
+pub fn fixtures() -> Fixtures {
+    rheon_testing::fixtures!()
+}
 
 /// The type of the models' activations, and of their weights.
 pub const DTYPE: DType = DType::F32;

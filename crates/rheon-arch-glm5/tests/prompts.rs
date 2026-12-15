@@ -6,10 +6,11 @@ use std::fs;
 
 use rheon::{
     chat::{Content, Conversation, Format as _, Message, Settings},
+    testing,
     tokens::{self, Specials},
 };
 use rheon_arch_glm5::chat as glm5;
-use rheon_testing::{fixtures::Fixtures, prompts};
+use rheon_testing::prompts;
 use serde_json::Value;
 
 /// One user's turn of `text`.
@@ -52,7 +53,7 @@ fn the_mixed_sets_text_gives_its_kept_ids_but_for_the_templates_system_turn() {
 #[test]
 #[ignore = "needs GLM-5.3-Flash's text files in the Hugging Face cache"]
 fn the_mixed_sets_text_through_glm5s_format_is_its_checkpoints_template() {
-    let fixture = Fixtures::of_crate("rheon").path("prompts/mixed_glm5.json");
+    let fixture = testing::fixtures().path("prompts/mixed_glm5.json");
     let fixture: Value = serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
     assert_eq!(
         (fixture["repo"].as_str(), fixture["revision"].as_str()),

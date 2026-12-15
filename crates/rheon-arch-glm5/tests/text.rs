@@ -30,7 +30,7 @@ use rheon_arch_glm5::{
     family::{Glm5, REFERENCE},
     testing::{TEXT_FILES as ALL, text_folder},
 };
-use rheon_testing::{fixtures, fixtures::Fixtures, folder::Folder as Made};
+use rheon_testing::{fixtures, folder::Folder as Made};
 use serde_json::{Value, json};
 
 /// Ids decoded after each prompt, at most.
@@ -66,7 +66,7 @@ fn settings() -> settings::Settings {
 
 /// Each conversation of `rheon-chat`'s shared cases, its settings passed as template arguments, as the generator passes them.
 fn cases() -> Vec<(String, Conversation, Settings)> {
-    let all = read(&Fixtures::of_crate("rheon-chat").path("conversations.json"));
+    let all = made::conversations();
     let tools = all["tools"].as_object().unwrap();
     (all["cases"].as_array().unwrap().iter())
         .map(|case| {
