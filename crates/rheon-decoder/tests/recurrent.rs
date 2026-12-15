@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Architecture as _, Backend as _, Commit, Completion as _, DType, Dense, DenseMatrix, Result,
-    Sequence, Step, TensorDesc, TensorView,
+    Architecture as _, Backend as _, Commit, Completion as _, DType, Dense, Result, Sequence, Step,
     ir::{Bindings, Bound, Effect, PlanCtx, StateUse, StepShape},
     lower::Arch,
 };
@@ -16,15 +15,17 @@ use rheon_decoder::{
 };
 use rheon_layers::{
     attn::{AttendParams, Softmax, sources::All},
-    base::{Linear, Product},
+    base::Product,
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
-    ssm::{GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate},
+    ssm::{GatedDeltaArithmetic, GatedDeltaParams, OutputGate},
 };
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer, Grouped,
     GroupedWeights, NoNorms, NoRotation, Or,
 };
 use rheon_states::States;
+
+mod made;
 
 const T: DType = DType::F32;
 const HIDDEN: usize = 8;
@@ -88,44 +89,9 @@ const LAYER: GatedDeltaLayer = GatedDeltaLayer {
     },
 };
 
-/// Made-up values. A matrix called `seed` is always the same.
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| {
-            let v = (i * 37 + seed * 101 + i * i * 7) % 97;
-            f32::from(u16::try_from(v).unwrap()) / 97.0 - 0.45
-        })
-        .collect()
-}
-
-fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
-    let bytes: Vec<u8> = values(rows * cols, seed)
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
-    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
-}
-
-fn delta(seed: usize) -> GatedDeltaWeights<Matrix, Backend> {
-    let p = &LAYER.params;
-    let floats = |n, seed| Buffer::from_f32s(&values(n, seed));
-    GatedDeltaWeights {
-        qkv: matrix(p.channels(), HIDDEN, seed),
-        z: matrix(p.values(), HIDDEN, seed + 1),
-        b: matrix(p.value_heads, HIDDEN, seed + 2),
-        a: matrix(p.value_heads, HIDDEN, seed + 3),
-        o: matrix(HIDDEN, p.values(), seed + 4),
-        conv: floats(p.taps * p.channels(), seed + 5),
-        decay: floats(p.value_heads, seed + 6),
-        bias: floats(p.value_heads, seed + 7),
-        norm: Buffer::from_f32s(&[1.0; 4]),
-    }
-}
-
 fn product(seed: usize) -> Product<Matrix, Backend> {
     Product {
-        matrix: matrix(HIDDEN, HIDDEN, seed),
+        matrix: made::matrix(HIDDEN, HIDDEN, seed),
         bias: None,
     }
 }
@@ -141,7 +107,11 @@ fn toy(layers: u16) -> Toy {
             10 * usize::from(l),
         );
         if l.is_multiple_of(2) {
-            return Work::Mixer((used.into(), Or::First(LAYER), Or::First(delta(seed))));
+            return Work::Mixer((
+                used.into(),
+                Or::First(LAYER),
+                Or::First(made::delta(&LAYER.params, seed)),
+            ));
         }
         let params = AttentionParams {
             hidden: HIDDEN,
@@ -176,7 +146,7 @@ fn toy(layers: u16) -> Toy {
             Or::Second(Grouped::state(&ATTEND, None).unwrap())
         }
     };
-    let embedding = Arc::new(matrix(VOCAB, HIDDEN, 7));
+    let embedding = Arc::new(made::matrix(VOCAB, HIDDEN, 7));
     let model = Loaded {
         states: (0..layers).map(state).collect(),
         parts: parts.collect(),

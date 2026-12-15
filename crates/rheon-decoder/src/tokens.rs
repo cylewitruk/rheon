@@ -17,6 +17,8 @@ use rheon_layers::{
 };
 use rheon_states::{Access, Either, Held, Or, Recurrent, RecurrentParams, State};
 
+use crate::Never;
+
 /// A part that adds to the streams what it makes of the step's tokens and a state of its own, of a model whose states are `S`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't add to the streams on `{B}` with weights in format `{Q}`, in a model of states `{S}`",
@@ -98,10 +100,6 @@ pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
 /// No such parts: a model's layout has none.
 #[derive(Clone, Copy, Debug)]
 pub struct NoTokens;
-
-/// What [`NoTokens`] has, of which there is nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Never {}
 
 impl<B: Backend, Q: QuantFormat, S: State<B>> TokenPart<B, Q, S> for NoTokens {
     type Params = Never;
