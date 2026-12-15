@@ -102,9 +102,14 @@ fn picks(engine: &mut impl TokenEngine) -> Vec<u8> {
     bytes
 }
 
-/// The tuning with each of `changes`.
+/// The tuning, with a GPU that isn't kept awake (the same bytes, and faster on a virtual GPU), and each of `changes`.
 fn settings(changes: &[&str]) -> Settings {
-    let mut layers = Layers::new().toml(TUNING).change("store.gib=1").unwrap();
+    let mut layers = Layers::new()
+        .toml(TUNING)
+        .change("store.gib=1")
+        .unwrap()
+        .change("host.awake=false")
+        .unwrap();
     for change in changes {
         layers = layers.change(change).unwrap();
     }
