@@ -70,16 +70,29 @@ impl<S: Score, P: Pick> Gate<S, P> {
 
     /// The experts that `row` ranks first, best first: at most `count`. None for a row of another width, or a route by token.
     pub fn best(&self, row: &[f32], count: usize) -> Vec<u16> {
-        if count == 0 || row.len() != self.width || P::TOKENS {
+        if count == 0 || P::TOKENS {
             return Vec::new();
         }
-        let mut scores: Vec<f32> = (self.weight.chunks_exact(self.width))
-            .map(|weights| self.logits.round(dot(weights, row)))
-            .collect();
+        let mut scores = self.logits(row);
+        if scores.is_empty() {
+            return Vec::new();
+        }
         S::score(self.logits, &mut scores);
         let picked = P::pick(&self.pick, count, &scores, |_| true, None);
         let ids = picked.unwrap_or_default().into_iter();
         ids.filter_map(|id| u16::try_from(id).ok()).collect()
+    }
+}
+
+impl<S, P: Pick> Gate<S, P> {
+    /// Each expert's logit of `row`, rounded to the logits' type: none for a row of another width.
+    pub fn logits(&self, row: &[f32]) -> Vec<f32> {
+        if row.len() != self.width {
+            return Vec::new();
+        }
+        (self.weight.chunks_exact(self.width))
+            .map(|weights| self.logits.round(dot(weights, row)))
+            .collect()
     }
 }
 

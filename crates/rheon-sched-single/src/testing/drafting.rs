@@ -8,12 +8,12 @@ use rheon_core::{
     ir::{Scored, StepShape},
 };
 use rheon_layers::base::Outcome;
-use rheon_sample::{Chooser, Limit, Mode, Sampling, TokenEngine};
+use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine};
 use rheon_testing::steps;
 
 use super::{
-    Drafting, Gives, Loaded, On, choose_reply, engine_of, new_engine, penalized_sampler, prompt,
-    sampler, settings, vocab,
+    Drafting, Gives, Loaded, On, choose_reply, chunked, engine_of, new_engine, penalized_sampler,
+    prompt, sampler, settings,
 };
 use crate::{Held, Read};
 
@@ -22,9 +22,19 @@ fn drafting<S: Drafting>(subject: &S) -> On<S> {
     engine_of::<S, _>(subject.drafting(), settings(), ())
 }
 
+/// The same, reading prompts in chunks of `chunk`.
+fn drafting_in<S: Drafting>(subject: &S, chunk: usize) -> On<S> {
+    engine_of::<S, _>(subject.drafting(), chunked(chunk), ())
+}
+
 /// The same model's, without guessing.
 fn plain<S: Drafting>(subject: &S) -> On<S> {
     new_engine(subject, settings())
+}
+
+/// The same, reading prompts in chunks of `chunk`.
+fn plain_in<S: Drafting>(subject: &S, chunk: usize) -> On<S> {
+    new_engine(subject, chunked(chunk))
 }
 
 /// The picks of a conversation, and how many of the model's own guesses were checked and how many were right.
@@ -40,7 +50,7 @@ fn guessed_conversation<S: Drafting>(subject: &S, engine: &mut On<S>) -> (Vec<u3
     };
     engine.read(&tokens).unwrap();
     let mut picks: Vec<u32> = (0..6).map(|_| decode(engine)).collect();
-    let follow = [&tokens[..], &picks, &[7 % vocab(subject), 2]].concat();
+    let follow = [&tokens[..], &picks, &[7 % subject.vocab(), 2]].concat();
     engine.read(&follow).unwrap();
     picks.extend((0..6).map(|_| decode(engine)));
     (picks, counts)
@@ -88,7 +98,8 @@ pub fn a_request_at_an_accepted_guess_is_chosen_as_fresh<S: Drafting>(subject: &
     );
 }
 
-/// Choices on the device, in a model whose rounds decide in the step, are read at the landing: the host's, once for each pick.
+/// Choices on the device, in a model whose rounds decide in the step, are read at the landing: the host's, once for each pick;
+/// after a prompt in chunks of 4, and in chunks whose last has two rows.
 pub fn choices_on_the_device_in_a_model_that_guesses_are_the_host_s<S: Drafting>(subject: &S) {
     let tokens = prompt(subject);
     let top = Chooser {
@@ -102,16 +113,26 @@ pub fn choices_on_the_device_in_a_model_that_guesses_are_the_host_s<S: Drafting>
         reply_from: tokens.len(),
         ..Chooser::greedy()
     };
-    for chooser in [penalized_sampler(3), top] {
-        let want = choose_reply(&mut plain(subject), &tokens, &chooser, 8).1;
-        let host = choose_reply(&mut drafting(subject), &tokens, &chooser, 8).1;
-        assert_eq!(host, want, "{chooser:?}, on the host");
-        let on = Gives::default();
-        let mut device = drafting(subject).choosing(on.clone());
-        let got = choose_reply(&mut device, &tokens, &chooser, 8).1;
-        assert_eq!(got, want, "{chooser:?}");
-        assert!(on.chose() > 0, "{chooser:?}");
-        assert_eq!(device.device_choices(), [8, 0], "{chooser:?}");
+    let top_penalized = Chooser {
+        penalties: Penalties {
+            presence: 0.5,
+            frequency: 0.5,
+        },
+        ..top.clone()
+    };
+    for chooser in [penalized_sampler(3), top, top_penalized] {
+        for chunk in [4, tokens.len() - 2] {
+            let what = format!("{chooser:?}, chunk {chunk}");
+            let want = choose_reply(&mut plain_in(subject, chunk), &tokens, &chooser, 8).1;
+            let host = choose_reply(&mut drafting_in(subject, chunk), &tokens, &chooser, 8).1;
+            assert_eq!(host, want, "{what}, on the host");
+            let on = Gives::default();
+            let mut device = drafting_in(subject, chunk).choosing(on.clone());
+            let got = choose_reply(&mut device, &tokens, &chooser, 8).1;
+            assert_eq!(got, want, "{what}");
+            assert!(on.chose() > 0, "{what}");
+            assert_eq!(device.device_choices(), [8, 0], "{what}");
+        }
     }
 }
 
@@ -128,7 +149,7 @@ pub fn a_row_the_device_leaves_to_the_host_at_a_landing_is_chosen_there<S: Draft
 /// What the device's choice gives at a landing that decides in the step is checked, before what follows is bound.
 pub fn what_the_device_s_choice_gives_at_a_landing_is_checked<S: Drafting>(subject: &S) {
     let tokens = prompt(subject);
-    let past = vocab(subject);
+    let past = subject.vocab();
     for outcome in [
         Outcome::NotNumbers,
         Outcome::NothingLeft,
@@ -163,7 +184,7 @@ pub fn a_point_whose_state_pairs_its_pick_goes_on_only_with_that_pick<S: Draftin
     let after = *kept.last().unwrap();
     // Another token in place of that pick: read again from the prompt's point, whose last row waits; then the same as a fresh read,
     // picks and guesses alike.
-    let other = (after + 1) % vocab(subject);
+    let other = (after + 1) % subject.vocab();
     let changed = [prompt, &[first, second, other]].concat();
     let want = Read {
         reused: 5,
@@ -195,7 +216,7 @@ pub fn a_dropped_pick_after_a_right_guess_reads_again_only_that_round<S: Draftin
         unreachable!()
     };
     // The caller stops before that pick, and goes on with another token.
-    let other = (held + 1) % vocab(subject);
+    let other = (held + 1) % subject.vocab();
     let changed = [&tokens[..], &said, &[other]].concat();
     let read = engine.read(&changed).unwrap();
     assert_eq!(read.read, 3, "{read:?}");
@@ -241,7 +262,7 @@ fn guesses_by_hand<S: Drafting>(subject: &S, tokens: &[u32]) -> Vec<u32> {
 /// hand; it gives the tokens of the model without guessing; and the host lands more of its steps.
 pub fn the_engine_guesses_through_chunks_and_a_wrong_guess_as_by_hand<S: Drafting>(subject: &S) {
     let tokens = prompt(subject);
-    let vocab = vocab(subject);
+    let vocab = subject.vocab();
     let (mut plain, mut guessing) = (plain(subject), drafting(subject));
     // The host decides what a step of the model that guesses keeps.
     for shape in [

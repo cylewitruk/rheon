@@ -1,10 +1,27 @@
-//! The engine's suites over a tiny GLM-5 on the CPU backend: the plain engine over the model, and over one whose layer 3 guesses.
+//! The engine's suites over a tiny GLM-5 on the CPU backend: the plain engine over the model, and over one whose layer 3 guesses;
+//! its experts split over ranks in one process, guessed ahead beside the model's own guesses; and backwards on ranks.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-use rheon_arch_glm5::testing::loaded::{self, Model, TOKENS, drafting};
+use rheon_arch_glm5::{
+    Config, Coverage, Glm5, Preset, routers,
+    testing::{
+        self as made, VOCAB,
+        loaded::{
+            self, Model, Routed as Experts, SLOTS, Store, TOKENS, catalog, catalog_of, config,
+            drafting,
+        },
+    },
+};
 use rheon_backend_cpu::Backend;
-use rheon_core::{DType, Profile};
+use rheon_core::{DType, Dense, ExpertCatalog, Profile};
+use rheon_experts::{OnDemand, SourceReader};
+use rheon_layers::moe::{Best, Sigmoid};
+use rheon_parallel_expert::{
+    backward_suite, drafting_ranks_suite, ranks_suite,
+    testing::{Routed, RoutedDrafting, Sharing},
+};
+use rheon_predict::Gate;
 use rheon_sched_single::{
     drafting_suite, right_guess_suite, scheduler_suite,
     testing::{Drafting, Loaded, Subject},
@@ -35,6 +52,10 @@ impl Subject for Tiny {
     fn prompt(&self) -> Vec<u32> {
         TOKENS.to_vec()
     }
+
+    fn vocab(&self) -> u32 {
+        u32::try_from(VOCAB).unwrap()
+    }
 }
 
 /// The model whose layer 3 guesses, in the native profile; without its guessing, the same.
@@ -53,6 +74,10 @@ impl Subject for Guessing {
     fn prompt(&self) -> Vec<u32> {
         TOKENS.to_vec()
     }
+
+    fn vocab(&self) -> u32 {
+        u32::try_from(VOCAB).unwrap()
+    }
 }
 
 impl Drafting for Guessing {
@@ -61,15 +86,105 @@ impl Drafting for Guessing {
     }
 }
 
+/// The model of `config` whose store, of room for [`SLOTS`] experts, the rank that routes shares with the pass; with its layer 3
+/// guessing if `drafts`.
+fn shared(config: &Config, drafts: bool) -> Sharing<Tiny> {
+    let backend = Arc::new(Backend::new());
+    let reader = SourceReader::new(catalog_of(config), made::weights());
+    let store = Arc::new(OnDemand::new(Arc::new(Backend::new()), SLOTS, reader).unwrap());
+    let weights = made::weights();
+    let model: Glm5<Backend, Preset<Dense>, Arc<Store<Backend>>> = Glm5::load(
+        Arc::clone(&backend),
+        config.clone(),
+        &Dense,
+        &weights,
+        catalog_of(config),
+        Arc::clone(&store),
+        &Coverage::default(),
+    )
+    .unwrap();
+    let model = if drafts {
+        model
+            .with_drafts(&Dense, &weights, &Coverage::default())
+            .unwrap()
+    } else {
+        model
+    };
+    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let loaded = Loaded {
+        backend,
+        model,
+        config,
+        state,
+    };
+    (loaded, store)
+}
+
+/// The routed experts of the model of `f32` and their routers, for any of its subjects.
+macro_rules! routed {
+    ($subject:ty, $config:expr) => {
+        impl Routed for $subject {
+            type Experts = Experts;
+            type Store = Store<Backend>;
+            type Shared = Glm5<Backend, Preset<Dense>, Arc<Store<Backend>>>;
+            type Score = Sigmoid;
+            type Pick = Best;
+
+            fn backend(&self) -> Backend {
+                Backend::new()
+            }
+
+            fn catalog(&self) -> Arc<ExpertCatalog<Experts>> {
+                catalog()
+            }
+
+            fn store(&self) -> Store<Backend> {
+                loaded::experts()
+            }
+
+            fn shared(&self) -> Sharing<Self> {
+                shared(&$config, false)
+            }
+
+            fn gates(&self) -> BTreeMap<u16, Gate<Sigmoid, Best>> {
+                let routers = routers(&config(DType::F32), &made::weights()).unwrap();
+                (routers.into_iter())
+                    .map(|(layer, router)| {
+                        let (experts, bias) = (router.bias.len(), router.bias);
+                        let gate = Gate::new(router.weight, experts, DType::F32, bias).unwrap();
+                        (layer, gate)
+                    })
+                    .collect()
+            }
+
+            fn top(&self) -> usize {
+                config(DType::F32).router.top
+            }
+        }
+    };
+}
+
+routed!(Tiny, config(DType::F32));
+routed!(Guessing, drafting(DType::F32).with_profile(Profile::Native));
+
+impl RoutedDrafting for Guessing {
+    fn shared_drafting(&self) -> Sharing<Self> {
+        shared(&drafting(DType::F32).with_profile(Profile::Native), true)
+    }
+}
+
 mod tiny {
-    use super::{Tiny, scheduler_suite};
+    use super::{Tiny, backward_suite, ranks_suite, scheduler_suite};
 
     scheduler_suite!(Tiny);
+    ranks_suite!(Tiny);
+    backward_suite!(Tiny);
 }
 
 mod guessing {
-    use super::{Guessing, drafting_suite, right_guess_suite};
+    use super::{Guessing, drafting_ranks_suite, drafting_suite, right_guess_suite};
 
     drafting_suite!(Guessing);
     right_guess_suite!(Guessing);
+    drafting_ranks_suite!(Guessing);
 }

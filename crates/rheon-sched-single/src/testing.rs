@@ -19,7 +19,9 @@ use rheon_core::{
     Architecture, Backend, BufferWriter as _, DType, DeviceBuffer as _, Drive, ReadBack, Result,
     Sequence, SequenceState, best_token,
 };
-use rheon_layers::base::{BestTokens, ChooseTokens, Choosing, ChoosingOn, OnHost, Outcome};
+use rheon_layers::base::{
+    BestTokens, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome,
+};
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Pick, Read, Reading, Sampling, TokenEngine};
 use rheon_testing::steps;
 
@@ -49,6 +51,9 @@ pub trait Subject {
 
     /// At least nine tokens that it reads.
     fn prompt(&self) -> Vec<u32>;
+
+    /// How many ids it scores.
+    fn vocab(&self) -> u32;
 }
 
 /// A model that guesses the token after each of its picks. Its [`model`](Subject::model) is the same without guessing.
@@ -67,8 +72,8 @@ type On<S, O = (), C = OnHost> = Engine<
     C,
 >;
 
-/// Settings that read prompts in chunks of 4, with no token that ends a reply.
-fn settings() -> Settings {
+/// Settings that the suites run engines with: prompts read in chunks of 4, and no token that ends a reply.
+pub fn settings() -> Settings {
     Settings {
         chunk: 4,
         ends: Some(Vec::new()),
@@ -105,18 +110,12 @@ fn new_engine<S: Subject>(subject: &S, settings: Settings) -> On<S> {
     engine_of::<S, _>(subject.model(), settings, ())
 }
 
-/// The subject's first nine prompt tokens.
-fn prompt<S: Subject>(subject: &S) -> Vec<u32> {
+/// The subject's first nine prompt tokens, which the suites read.
+pub fn prompt<S: Subject>(subject: &S) -> Vec<u32> {
     let mut prompt = subject.prompt();
     assert!(prompt.len() >= 9, "a prompt of at least nine tokens");
     prompt.truncate(9);
     prompt
-}
-
-/// How many ids the subject's model scores.
-fn vocab<S: Subject>(subject: &S) -> u32 {
-    let (_, width) = subject.model().model.scores();
-    u32::try_from(width).unwrap()
 }
 
 /// The picks of reading `prompt`, then decoding `more` tokens one by one, by steps by hand.
@@ -128,6 +127,11 @@ fn by_hand<S: Subject>(subject: &S, prompt: &[u32], more: usize) -> Vec<u32> {
         state,
     } = subject.model();
     let (_, vocab) = model.scores();
+    assert_eq!(
+        u32::try_from(vocab),
+        Ok(subject.vocab()),
+        "the ids it scores"
+    );
     let mut sequence = Sequence::new(state);
     let mut pick = |tokens: &[u32]| {
         let scores = steps::step(&*backend, (&model, &config), &mut sequence, tokens, None);
@@ -251,7 +255,7 @@ fn stopped_read<S: Subject>(
     (engine, read)
 }
 
-/// A slot that chooses on the device as the backend does, or gives `outcome` for every row; and counts its choices.
+/// A slot that chooses on the device as [`OnDevice`] does, or gives `outcome` for every row; and counts its choices.
 #[derive(Clone, Default)]
 struct Gives {
     outcome: Option<Outcome>,
@@ -273,7 +277,7 @@ impl Gives {
 
 impl<B: ChooseTokens> ChoosingOn<B> for Gives {
     fn chooses(&self, backend: &B, chooser: &Chooser, dtype: DType, width: usize) -> bool {
-        backend.chooses(chooser, dtype, width)
+        OnDevice.chooses(backend, chooser, dtype, width)
     }
 
     fn choose(
@@ -288,7 +292,7 @@ impl<B: ChooseTokens> ChoosingOn<B> for Gives {
     ) -> Result<()> {
         self.chose.fetch_add(1, Ordering::Relaxed);
         match self.outcome {
-            None => backend.choose_tokens(batch, dtype, width, scores, choosing, out),
+            None => OnDevice.choose(backend, batch, dtype, width, scores, choosing, out),
             Some(outcome) => {
                 let bytes: Vec<u8> = (outcome.words().into_iter())
                     .flat_map(u32::to_le_bytes)

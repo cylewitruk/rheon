@@ -30,7 +30,13 @@ transport-apple-rdma = ["backend-metal", "dep:rheon-transport-jaccl"]
 deepseek4 = ["quant-fp", "dep:rheon-arch-deepseek4"]
 # A made-up family that belongs to none, for tests of what builds and runs any model, on any backend; and the engine's suites, which a
 # model's tests declare.
-testing = ["dep:rheon-testing", "rheon-chat/testing", "rheon-sched-single/testing"]
+testing = [
+    "dep:rheon-testing",
+    "rheon-chat/testing",
+    "rheon-parallel-expert/testing",
+    "rheon-sched-single/testing",
+    "rheon-transport-jaccl?/fake",
+]
 
 [dependencies]
 rheon-core.workspace = true
@@ -62,6 +68,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 half.workspace = true
+jaccl-rs.workspace = true
 rheon = { path = ".", features = ["testing"] }
 rheon-chat = { workspace = true, features = ["testing"] }
 rheon-testing.workspace = true

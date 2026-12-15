@@ -1734,6 +1734,7 @@ name = "rheon"
 version = "0.1.0"
 dependencies = [
  "half",
+ "jaccl-rs",
  "rheon",
  "rheon-arch-deepseek4",
  "rheon-backend-cpu",
@@ -1791,7 +1792,6 @@ name = "rheon-arch-glm5"
 version = "0.1.0"
 dependencies = [
  "half",
- "jaccl-rs",
  "objc2-metal",
  "rheon",
  "rheon-arch-glm5",
@@ -1812,7 +1812,6 @@ dependencies = [
  "rheon-testing",
  "rheon-tokens",
  "rheon-transport",
- "rheon-transport-jaccl",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -1831,7 +1830,7 @@ dependencies = [
  "rheon-decoder",
  "rheon-layers",
  "rheon-mixers",
- "rheon-sample",
+ "rheon-parallel-expert",
  "rheon-sched-single",
  "rheon-settings",
  "rheon-states",
@@ -1891,7 +1890,6 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
- "rheon-transport",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -2085,8 +2083,11 @@ dependencies = [
  "rheon-core",
  "rheon-experts",
  "rheon-layers",
+ "rheon-predict",
  "rheon-quant-fp",
  "rheon-quant-mlx",
+ "rheon-sample",
+ "rheon-sched-single",
  "rheon-transport",
 ]
 

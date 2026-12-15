@@ -3,35 +3,29 @@
 //! delta attention and one of indexed attention, past its budget.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     sync::{Arc, Mutex},
-    thread,
 };
 
 use rheon_arch_qwen4::{
-    Config, Experts, FeedKind, Qwen4, catalog, hash, load_dense, load_routed, load_with_rows,
-    routers,
+    Config, Experts, FeedKind, Qwen4, catalog, hash, load_dense, load_with_rows, routers,
 };
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture as _, Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft,
-    Drive, ExpertArithmetic, ExpertCatalog, ExpertKey, Guesses, ParamUse, Queue as _,
-    RecordArithmetic, Routing, Sequence, Step, TensorDesc, TensorSource, TensorView, best_token,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, Seeds, StepShape, backward},
+    Drive, ExpertArithmetic, ExpertCatalog, ExpertKey, Guesses as _, Queue as _, RecordArithmetic,
+    Sequence, Step, TensorSource, TensorView, best_token,
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
-    pass::Pass,
 };
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
     base::{Embedding, Loader},
     moe::{Best, OnHost, Pick, Raw, Score, Softmax, Table},
 };
-use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_predict::{Far, Gate, Lookahead};
-use rheon_sched_single::{Engine, Settings as EngineSettings};
 use rheon_states::{KeptPaired, Or};
-use rheon_transport::inproc::{self, Requester};
 use rheon_weights_safetensors::Safetensors;
 use serde_json::Value;
 
@@ -956,13 +950,6 @@ fn hash_buffers_kept_in_a_checkpoint_must_be_the_settings() {
     }
 }
 
-/// The route finished as the host lands it.
-type Packed = rheon_layers::moe::Packed<
-    rheon_layers::moe::Softmax,
-    rheon_layers::moe::Best,
-    rheon_layers::moe::OfScores,
->;
-
 /// The catalog of the made-up model with experts, as `config` has it, and a store of it with every expert loaded.
 fn held_store(config: &Config) -> (Arc<ExpertCatalog<Experts<Dense>>>, Resident<Backend>) {
     let source = source("moe");
@@ -976,93 +963,6 @@ fn held_store(config: &Config) -> (Arc<ExpertCatalog<Experts<Dense>>>, Resident<
     });
     let store = Resident::load(&Backend::new(), &reader, keys).unwrap();
     (catalog, store)
-}
-
-/// The made-up model with experts, routed by [`Packed`], on rank 0 of `ranks`: those of its experts that `rule` gives other ranks run
-/// there, each on a thread with its own store. Its picks for the prompt, then `more` tokens decoded; and how many requests each other
-/// rank answered.
-fn split(ranks: u16, rule: fn(ExpertKey) -> u16, more: usize) -> (Vec<u32>, Vec<usize>) {
-    split_guessing(&config("moe"), (ranks, rule), more, |_| ())
-}
-
-/// The same, of `config`, telling the guesser that `guesses` makes of rank 0's store what each layer asked for and saw.
-fn split_guessing<G: Guesses + 'static>(
-    config: &Config,
-    (ranks, rule): (u16, fn(ExpertKey) -> u16),
-    more: usize,
-    guesses: impl FnOnce(Arc<Resident<Backend>>) -> G,
-) -> (Vec<u32>, Vec<usize>) {
-    let (config, source) = (config.clone(), source("moe"));
-    let tokens = tokens(&source);
-    let (catalog, store) = held_store(&config);
-    let layers: Vec<(u16, usize)> = catalog
-        .layers()
-        .map(|(layer, experts)| (layer, experts.count()))
-        .collect();
-    let placement = Placement::by_rule(0, layers, rule);
-    let (links, servers): (BTreeMap<_, _>, Vec<_>) = (1..ranks)
-        .map(|rank| {
-            let (requester, link) = inproc::link();
-            let (catalog, store) = held_store(&config);
-            let server = thread::spawn(move || {
-                let backend = Backend::new();
-                let queue = backend.new_queue().unwrap();
-                rheon_parallel_expert::serve(&link, &backend, &queue, &catalog, &store).unwrap()
-            });
-            ((rank, requester), server)
-        })
-        .unzip();
-    let backend = Arc::new(Backend::new());
-    let store = Arc::new(store);
-    let routed = |_: &_, _: &_, _: &_| Ok(OnHost);
-    let model = load_routed::<_, _, _, _, Packed>(
-        Arc::clone(&backend),
-        &config,
-        &Dense,
-        &source,
-        (catalog, Arc::clone(&store)),
-        routed,
-    )
-    .unwrap();
-    let guesses = guesses(Arc::clone(&store));
-    let pass = ExpertParallel::new(Arc::clone(&backend), placement, links, store).guessing(guesses);
-    let state = model.state().unwrap();
-    let queue = backend.new_queue().unwrap();
-    let mut engine = Engine::new(
-        backend,
-        model,
-        config,
-        state,
-        queue,
-        pass,
-        EngineSettings::default(),
-        (),
-    )
-    .unwrap();
-    engine.read(&tokens).unwrap();
-    let picks: Vec<u32> = (0..more).map(|_| engine.decode().unwrap()).collect();
-    drop(engine);
-    (
-        picks,
-        servers.into_iter().map(|s| s.join().unwrap()).collect(),
-    )
-}
-
-#[test]
-fn a_route_finished_on_the_device_split_over_ranks_gives_one_ranks_tokens() {
-    let (want, _) = split(1, |_| 0, 6);
-    for (ranks, rule) in [
-        (2, (|key: ExpertKey| key.expert % 2) as fn(ExpertKey) -> u16),
-        (3, |key| key.expert % 3),
-        (2, |_| 1),
-    ] {
-        let (got, answered) = split(ranks, rule, 6);
-        assert_eq!(got, want, "{ranks} ranks");
-        assert!(
-            answered.iter().all(|&n| n > 0),
-            "{ranks} ranks: {answered:?}"
-        );
-    }
 }
 
 /// Each router of the made-up model on the host, ranking as its route does.
@@ -1112,107 +1012,6 @@ fn experts_and_top() -> (usize, usize) {
 /// A store of the made-up model with every expert loaded.
 fn a_store() -> Arc<Resident<Backend>> {
     Arc::new(held_store(&config("moe")).1)
-}
-
-#[test]
-fn experts_guessed_on_one_rank_change_no_tokens() {
-    let (want, _) = split(1, |_| 0, 6);
-    let (experts, top) = experts_and_top();
-    for config in [config("moe"), guessing_config()] {
-        let mut ours = None;
-        let guessing = |store| {
-            let guesses = lookahead(store, gates(), far(vec![experts, 2], 4, Some(top)), |_| {
-                true
-            });
-            ours = Some(Arc::clone(&guesses));
-            guesses
-        };
-        // With the layer that guesses too: its checks go on as the trunk alone.
-        let (got, _) = split_guessing(&config, (1, |_| 0), 6, guessing);
-        assert_eq!(got, want, "guessing {}", config.guessing);
-        assert!(ours.unwrap().counts()[0] > 0);
-    }
-}
-
-#[test]
-fn a_guesser_of_nothing_only_splits() {
-    let (want, _) = split(1, |_| 0, 6);
-    let mut ours = None;
-    let hooks = |store| {
-        let guesses = lookahead(store, gates(), far(vec![0; 4], usize::MAX, None), |_| true);
-        ours = Some(Arc::clone(&guesses));
-        guesses
-    };
-    let (got, _) = split_guessing(&config("moe"), (1, |_| 0), 6, hooks);
-    assert_eq!(got, want);
-    assert_eq!(ours.unwrap().counts(), [0, 0]);
-}
-
-/// A layer, a row its router saw, and what that row picked.
-type Pair = (u16, Vec<f32>, Vec<u16>);
-
-/// What each layer's router saw and picked, row by row, on the rank that routes: a layer's picks come before its rows.
-#[derive(Default)]
-struct Heard {
-    picked: Mutex<BTreeMap<u16, Vec<Vec<u16>>>>,
-    pairs: Mutex<Vec<Pair>>,
-}
-
-impl Guesses for Heard {
-    fn saw(&self, layer: u16, x: &[u8], dtype: DType, rows: usize) {
-        let picked = self.picked.lock().unwrap().remove(&layer).unwrap();
-        let width = x.len() / dtype.size_bytes() / rows;
-        let view = TensorView::new(TensorDesc::new(dtype, [rows, width]), x).unwrap();
-        let values = view.to_f32s().unwrap();
-        let rows = values.chunks_exact(width).zip(picked);
-        let mut pairs = self.pairs.lock().unwrap();
-        pairs.extend(rows.map(|(row, picks)| (layer, row.to_vec(), picks)));
-    }
-
-    fn picked(&self, layer: u16, route: &Routing) {
-        let rows = route.rows.iter().map(|row| row.ids.clone()).collect();
-        self.picked.lock().unwrap().insert(layer, rows);
-    }
-}
-
-/// Whether `row`'s `top`-th best logit of `weight` is clear of the next, by more than rounding to `bf16` can move it.
-fn clear(weight: &[f32], row: &[f32], top: usize) -> bool {
-    let mut logits: Vec<f64> = (weight.chunks_exact(row.len()))
-        .map(|w| {
-            w.iter()
-                .zip(row)
-                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                .sum()
-        })
-        .collect();
-    logits.sort_by(|a, b| b.total_cmp(a));
-    let (last, next) = (logits[top - 1], logits[top]);
-    last - next > 4.0 * last.abs().max(next.abs()) / 128.0
-}
-
-#[test]
-fn each_layers_gate_picks_what_its_route_picks() {
-    let (_, top) = experts_and_top();
-    let heard = Arc::new(Heard::default());
-    let told = Arc::clone(&heard);
-    split_guessing(&config("moe"), (1, |_| 0), 6, |_| told);
-    let (config, source) = (config("moe"), source("moe"));
-    let (_, matrices) = routers(&config, &Dense, &source).unwrap();
-    let gates = gates();
-    let pairs = heard.pairs.lock().unwrap();
-    let mut checked = 0;
-    for (layer, row, picks) in pairs.iter() {
-        if !clear(&matrices[layer], row, top) {
-            continue;
-        }
-        let mut guessed = gates[layer].best(row, top);
-        let mut picks = picks.clone();
-        guessed.sort_unstable();
-        picks.sort_unstable();
-        assert_eq!(guessed, picks, "layer {layer}");
-        checked += 1;
-    }
-    assert!(checked * 2 > pairs.len(), "{checked} of {}", pairs.len());
 }
 
 /// One row of the made-up model's width, as a router sees it.
@@ -1330,112 +1129,4 @@ fn routed_experts_run_stored() {
         let all = ExpertArithmetic::<Experts<Dense>>::expert_arithmetic(&config, layer);
         assert_eq!(all, [RecordArithmetic::default()]);
     }
-}
-
-#[test]
-fn every_trained_trunk_stage_of_a_prompt_has_a_backward_and_the_guessing_layer_none() {
-    let backend = Backend::new();
-    let config = guessing_config();
-    let mut one = None;
-    for ranks in [1_u16, 2, 3] {
-        let shape = StepShape::Prefill { tokens: 4 };
-        let mut plan = <Moe as rheon_core::Architecture<Backend>>::plan(
-            &config,
-            shape,
-            &mut PlanCtx::new(&backend),
-        )
-        .unwrap();
-        // Where the layer that guesses begins.
-        let draft = plan
-            .stages()
-            .iter()
-            .find(|s| matches!(s.block, Block::DraftInput { .. }))
-            .map(|s| s.origin)
-            .expect("a prompt's plan writes the guessing layer's states");
-        let uses: Vec<_> = plan
-            .stages()
-            .iter()
-            .enumerate()
-            .filter_map(|(at, s)| match s.block {
-                Block::Attention { sublayer, .. } | Block::FeedForward { sublayer, .. } => {
-                    Some((at, ParamUse::Part(sublayer)))
-                }
-                Block::Moe { layer, .. } => Some((at, ParamUse::Experts(layer))),
-                _ => None,
-            })
-            .collect();
-        let mut trunk = BTreeSet::new();
-        for (at, used) in uses {
-            plan.train(at, [used]).unwrap();
-            let origin = plan.stages()[at].origin;
-            if origin < draft {
-                trunk.insert(origin);
-            }
-        }
-        if ranks > 1 {
-            let layers = plan.stages().iter().filter_map(|s| match s.block {
-                Block::Moe { layer, .. } => Some((layer, (0..4).map(|e| e % ranks).collect())),
-                _ => None,
-            });
-            let placement = Placement::new(0, layers.collect());
-            let links = (1..ranks).map(|rank| (rank, inproc::link().0)).collect();
-            let pass: ExpertParallel<Backend, Experts<Dense>, Requester, ()> =
-                ExpertParallel::new(Arc::new(Backend::new()), placement, links, ());
-            Pass::run(&pass, &mut plan).unwrap();
-        }
-        // The trunk's head scores; the layer that guesses has no seed here.
-        let head = plan
-            .stages()
-            .iter()
-            .find(|s| s.block == Block::Head && s.origin < draft)
-            .unwrap();
-        let seeds = Seeds {
-            values: head.outputs.clone(),
-            ..Seeds::default()
-        };
-        let derived = backward(&plan, &seeds).unwrap();
-        let with_back: BTreeSet<_> = derived
-            .plan
-            .stages()
-            .iter()
-            .filter(|s| matches!(s.block, Block::Back(_)))
-            .map(|s| s.origin)
-            .collect();
-        assert!(
-            trunk.is_subset(&with_back),
-            "{ranks} ranks: {trunk:?} not in {with_back:?}"
-        );
-        assert!(
-            with_back.iter().all(|&o| o < draft),
-            "{ranks} ranks: a backward of the guessing layer"
-        );
-        // Each value's gradient sums the same contributions, in the same order, on every count of ranks.
-        let each = sums(&derived);
-        match &one {
-            None => one = Some(each),
-            Some(one) => assert_eq!(&each, one, "{ranks} ranks"),
-        }
-    }
-}
-/// For each forward value with a gradient in `derived`, the places of its contributions, in the order they are added.
-fn sums(
-    derived: &rheon_core::ir::Backward<Backend>,
-) -> BTreeMap<rheon_core::ir::ValueId, Vec<u32>> {
-    let stages = derived.plan.stages();
-    let made = |v| {
-        stages
-            .iter()
-            .find(|s| s.outputs.contains(&v))
-            .map_or(u32::MAX, |s| s.origin)
-    };
-    let sums = derived.gradients.iter().map(|&(forward, gradient)| {
-        let places = match stages.iter().find(|s| s.outputs == [gradient]) {
-            Some(sum) if matches!(sum.block, Block::GradSum { .. }) => {
-                sum.inputs.iter().map(|&v| made(v)).collect()
-            }
-            _ => vec![made(gradient)],
-        };
-        (forward, places)
-    });
-    sums.collect()
 }

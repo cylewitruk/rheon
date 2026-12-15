@@ -10,7 +10,7 @@ use rheon_sample::{Chooser, Limit, Mode, Penalties, Reading, Sampling, TokenEngi
 use super::{
     Gives, Subject, by_hand, choose_reply, choosing_engine, chunked, fresh_read, fresh_reply,
     new_engine, penalized_sampler, prompt, sampler, settings, stopped_read, stopping_engine,
-    tokens_of, vocab,
+    tokens_of,
 };
 use crate::{Held, Read, Settings};
 
@@ -161,7 +161,7 @@ pub fn a_read_stopped_between_chunks_leaves_an_engine_that_reads_on_as_a_fresh_o
 ) {
     // Chunks of 4: the prompt of 9 is read as 4, 4, 1; with a mark at 5, as 4, 1, 4.
     let tokens = prompt(subject);
-    let other = 7 % vocab(subject);
+    let other = 7 % subject.vocab();
     let longer = [&tokens[..], &[other, other]].concat();
     let parted = [&tokens[..5], &[other; 3]].concat();
     let greedy = Chooser::greedy();
@@ -248,7 +248,7 @@ pub fn a_marked_read_saves_a_point_inside_it<S: Subject>(subject: &S) {
         stop: None,
     };
     (engine.read_with(&tokens[..8], &greedy, &Limit::None, reading)).unwrap();
-    let other = 7 % vocab(subject);
+    let other = 7 % subject.vocab();
     let parted = [&tokens[..5], &[other; 3]].concat();
     let read = TokenEngine::read(&mut engine, &parted, &greedy, &Limit::None).unwrap();
     let want = Read {
@@ -288,7 +288,7 @@ pub fn limits_narrow_the_engine_s_picks<S: Subject>(subject: &S) {
     // A limit on a decoded pick; a forced id past the vocabulary fails.
     let pick = TokenEngine::decode(&mut engine, &greedy, &Limit::Allowed(vec![0])).unwrap();
     assert_eq!(pick.token, 0);
-    let past = Limit::Forced(vocab(subject));
+    let past = Limit::Forced(subject.vocab());
     assert_matches!(
         TokenEngine::decode(&mut engine, &greedy, &past),
         Err(Error::InvalidConfig(_))
@@ -302,7 +302,7 @@ pub fn penalties_count_only_the_reply_whatever_reads_the_prompt<S: Subject>(subj
     let within = (2..tokens.len())
         .flat_map(|end| (0..end).map(move |start| tokens[start..end].to_vec()))
         .filter(|prompt| prompt.len() > 2);
-    let led = (0..vocab(subject)).map(|first| [&[first], &tokens[..5]].concat());
+    let led = (0..subject.vocab()).map(|first| [&[first], &tokens[..5]].concat());
     let (prompt, first) = (within.chain(led))
         .map(|prompt| {
             let first = by_hand(subject, &prompt, 0)[0];
@@ -350,7 +350,20 @@ pub fn choices_on_the_device_are_the_host_s<S: Subject>(subject: &S) {
         reply_from: 6,
         ..Chooser::greedy()
     };
-    for chooser in [sampler(7), penalized(), penalized_sampler(5), top] {
+    let top_penalized = Chooser {
+        penalties: Penalties {
+            presence: 0.5,
+            frequency: 0.5,
+        },
+        ..top.clone()
+    };
+    for chooser in [
+        sampler(7),
+        penalized(),
+        penalized_sampler(5),
+        top,
+        top_penalized,
+    ] {
         let want = fresh_reply(subject, prompt, &chooser, 6);
         for chunk in [1, 2, 5, 9] {
             let on = Gives::default();
@@ -433,7 +446,7 @@ pub fn a_row_the_device_leaves_to_the_host_is_chosen_there_and_kept<S: Subject>(
 /// What the device's choice gives is checked: a score that isn't a number, nothing left or an id past the vocabulary fails.
 pub fn what_the_device_s_choice_gives_is_checked<S: Subject>(subject: &S) {
     let prompt = &prompt(subject)[..6];
-    let past = vocab(subject);
+    let past = subject.vocab();
     for outcome in [
         Outcome::NotNumbers,
         Outcome::NothingLeft,
@@ -451,7 +464,7 @@ pub fn what_the_device_s_choice_gives_is_checked<S: Subject>(subject: &S) {
 /// A follow-up reads only what it adds: the same prompt again reads nothing, and the pick read with what follows reads only that.
 pub fn a_follow_up_reads_only_what_it_adds<S: Subject>(subject: &S) {
     let prompt = &prompt(subject)[..5];
-    let vocab = vocab(subject);
+    let vocab = subject.vocab();
     let reused = |read| Read {
         reused: 5,
         ..fresh_read(read)
@@ -486,7 +499,7 @@ pub fn a_given_draft_keeps_what_the_model_agrees_with<S: Subject>(subject: &S) {
     engine.read(prompt).unwrap();
     assert_eq!(engine.decode().unwrap(), want[0]);
     // One right, then one wrong: the model's own in its place.
-    let wrong = (want[2] + 1) % vocab(subject);
+    let wrong = (want[2] + 1) % subject.vocab();
     assert_eq!(engine.check(&[want[1], wrong]).unwrap(), want[1..3]);
     assert_eq!(engine.tokens(), [prompt, &want[..2]].concat());
     assert_eq!(engine.held(), Held::Returned(want[2]));
@@ -509,7 +522,7 @@ pub fn an_end_token_is_returned_once_and_a_tool_goes_on_after_it<S: Subject>(sub
     engine.read(prompt).unwrap();
     assert_eq!(engine.decode().unwrap(), end);
     assert_matches!(engine.decode(), Err(Error::InvalidConfig(_)));
-    let tool = [prompt, &[end], &[4 % vocab(subject); 2]].concat();
+    let tool = [prompt, &[end], &[4 % subject.vocab(); 2]].concat();
     let want = Read {
         reused: 5,
         ..fresh_read(3)
