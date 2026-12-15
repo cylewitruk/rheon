@@ -15,3 +15,8 @@ model's logits and guesses over a prompt in two chunks, checks that keep part an
 (`glm5_guesses_*_{metal,cpu}`); and the ready-made engine's picks over a prompt read in steps of 20 tokens, in each profile: a greedy run, each
 pick followed by the guess it checked, the device picking and the host deciding; then one with log probabilities, which checks no
 guesses (`glm5_guessing_*_metal`).
+
+From revision `7d37b36`, before the decoder chose arithmetic by a step's shape, the same way: four-bit weights in a replay with
+`bf16` activations and product limits, the logits over chunks of 16, 17 and 21 rows, a check and decoded tokens, which keep a
+decode step's weights, round the routed experts' and round some products' while storing others' (`glm5_limits_*`); and, with the
+layer that guesses on, over a 21-row chunk and a check, which reads the join's rounded product (`glm5_limits_guesses_*`).
