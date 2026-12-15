@@ -9,3 +9,7 @@ They hold only on the kind of GPU they were recorded on, named in `gpu.txt`; els
 Beside them, the made-up model's logits on Metal and the CPU, in each kind and profile (`glm5_*_{metal,cpu}`), which
 `tests/devices.rs` holds its runs to. They were recorded from revision `7467d47` the same way, on the GPU and the CPU, before the
 indexes moved onto the shared pieces. The CPU's bytes hold anywhere.
+
+And the made-up model's logits and guesses with its layer that guesses on (`glm5_guesses_*_{metal,cpu}`), over a prompt in two
+chunks, a check that keeps part of its rows and decoded tokens, recorded the same way from revision `0b6ad64`, before the model
+moved onto the shared decoder.
