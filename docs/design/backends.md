@@ -105,7 +105,7 @@ CPU's blocks too:
   per memory for its strongest use and in order of memory ids, so queues can't deadlock. The device's completion ends them, without the
   worker. Uses are in order of their bytes, and only those around a new one are looked at: beside 15,360 of one memory (60 layers of
   256 experts, each read by a table), beginning and ending a layer's 256 took 1.6 ms when every one was, and takes 28 µs (an Apple M4
-  Max (64 GB), the ignored test `uses_beside_a_large_stores`).
+  Max (64 GB), the ignored test `uses_beside_a_large_stores_reads`).
 - **Freed memory.** Kept by size up to a limit (`keep_freed`; none by default), oldest first, and handed out by `alloc_unset`.
 - **Kept values.** What another device's driver must not reuse while the GPU may read it stays until the batch resolves.
 - **Panics** are contained (`contain`): nothing unwinds into a driver, and a panic stays with its batch.
