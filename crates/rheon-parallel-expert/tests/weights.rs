@@ -532,10 +532,12 @@ fn rows_beyond_the_routes_are_refused_as_the_block_refuses_them() {
     let refused = |made: Result<Vec<u8>>| made.expect_err("rows beyond the route's").to_string();
     let experts = (&catalog, &Tensors::new());
     let ([block, local], _) = on_ranks((1, On), experts, (&rows, &step), split);
-    let ([_, peer], _) = on_ranks((2, ()), experts, (&rows, &step), split);
+    let ([_, peer], answered) = on_ranks((2, ()), experts, (&rows, &step), split);
     let refusal = refused(block);
     assert_eq!(refused(local), refusal, "every expert local");
     assert_eq!(refused(peer), refusal, "over two ranks");
+    // Refused before the peer was asked.
+    assert_eq!(answered, [0]);
 }
 
 /// Experts of `bf16` weights, 128 wide, with rare exponents that escape, each stored escaped or not as `escaped` says: the tensors of
