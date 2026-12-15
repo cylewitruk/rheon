@@ -6,7 +6,7 @@ use std::assert_matches;
 use std::{fs, path::Path};
 
 use rheon_arch_qwen4::chat::Qwen4;
-use rheon_chat::{Conversation, Format as _, Settings};
+use rheon_chat::{Conversation, Format as _, Settings, testing};
 use serde_json::Value;
 
 fn read(path: &Path) -> Value {
@@ -19,7 +19,7 @@ fn here() -> &'static Path {
 
 /// Each case of the shared conversations, its thinking settings mapped as the generator passes them to the encoder.
 fn cases() -> Vec<(String, Conversation, Settings)> {
-    let all = read(&here().join("../rheon-chat/tests/fixtures/conversations.json"));
+    let all = testing::conversations();
     let tools = all["tools"].as_object().unwrap();
     all["cases"]
         .as_array()
@@ -110,7 +110,7 @@ fn read_reply(format: &Qwen4, prompt: &[u32], ids: &[u32]) -> rheon_chat::Reply 
         prefix: 0,
     };
     // Calls are recognised only when tools are offered.
-    let all = read(&here().join("../rheon-chat/tests/fixtures/conversations.json"));
+    let all = testing::conversations();
     let tools = Conversation::from_openai(&[], all["tools"]["weather"].as_array().unwrap())
         .unwrap()
         .tools;

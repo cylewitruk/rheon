@@ -32,6 +32,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 [dev-dependencies]
 rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-mlx", "testing"] }
 rheon-arch-glm5 = { path = ".", features = ["testing"] }
+rheon-chat = { workspace = true, features = ["testing"] }
 rheon-tokens.workspace = true
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
