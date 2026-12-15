@@ -4,6 +4,7 @@
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
 use rheon_testing::{fixtures, recorded::Recorded};
 
+/// The crate's recorded bytes.
 fn recorded() -> Recorded {
     Recorded::new(fixtures!().path("recorded"))
 }

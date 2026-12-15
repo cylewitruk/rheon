@@ -64,9 +64,12 @@ impl<B> Runs for B where
 {
 }
 
+/// The made-up model on `B`, every expert resident.
 type Model<B> = Qwen35<B, Dense, Resident<B>>;
+/// Its tensors, experts stacked.
 type Source = Arc<Stacked<Arc<Safetensors<Vec<u8>>>>>;
 
+/// The fixture's tensors.
 fn source() -> Source {
     let file = Safetensors::read(&fixtures!().path("made_up.safetensors")).unwrap();
     Arc::new(Stacked {
@@ -75,6 +78,7 @@ fn source() -> Source {
     })
 }
 
+/// The fixture's settings.
 fn config() -> Config {
     let document = std::fs::read_to_string(fixtures!().path("made_up.json")).unwrap();
     serde_json::from_str(&document).unwrap()
@@ -102,6 +106,7 @@ fn whole<B: Runs>(backend: &Arc<B>, source: &Source) -> Model<B> {
     model(backend, source, config().layers.len())
 }
 
+/// The fixture's tokens.
 fn tokens(source: &Source) -> Vec<u32> {
     let tokens = source.require("tokens").unwrap();
     let tokens = tokens.bytes().as_chunks().0.iter();

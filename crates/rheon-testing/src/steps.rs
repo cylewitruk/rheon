@@ -7,20 +7,16 @@ use std::{
 };
 
 use rheon_core::{
-    Backend, Commit, Completion as _, Cut, DType, Draft, Drive, ReadBack, Sequence, Step,
-    TensorDesc, TensorView,
+    Backend, Commit, Completion as _, Cut, Draft, Drive, ReadBack, Sequence, Step,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape},
     lower::Arch,
 };
+use rheon_layers::base::load;
 
-use crate::values::{floats, near_largest};
-
-/// A buffer of `values`.
-fn words<B: Backend>(backend: &B, values: &[u32]) -> B::Buffer {
-    let bytes: Vec<u8> = values.iter().flat_map(|t| t.to_le_bytes()).collect();
-    let view = TensorView::new(TensorDesc::new(DType::U32, [values.len()]), &bytes).unwrap();
-    backend.upload(&view).unwrap()
-}
+use crate::{
+    device,
+    values::{bits, near_largest},
+};
 
 /// The scores of every row of `tokens`, read as one step of `sequence`, and kept; then those of its guess, if the model guesses,
 /// from the tokens known after the rows, or decided with `next` after them.
@@ -110,7 +106,10 @@ fn run<B: ReadBack, A: Drive<B>>(
     }
     let mut values = Bindings::new(&plan);
     values
-        .bind(plan.inputs()[0], Bound::Buffer(words(backend, tokens)))
+        .bind(
+            plan.inputs()[0],
+            Bound::Buffer(load::u32s(backend, tokens).unwrap()),
+        )
         .unwrap();
     if let Some(draft) = model.draft(&plan, false) {
         let [sequence] = &*sequences else {
@@ -125,7 +124,7 @@ fn run<B: ReadBack, A: Drive<B>>(
                 (after, decided)
             }
         };
-        let after = words(backend, &after.unwrap());
+        let after = load::u32s(backend, &after.unwrap()).unwrap();
         values.bind(at, Bound::Buffer(after)).unwrap();
     }
     let mut lands = lands.iter().zip(rows_landings(&plan, &cuts));
@@ -151,21 +150,11 @@ fn run<B: ReadBack, A: Drive<B>>(
     done.done().wait_host().unwrap();
     let accepted = vec![kept.unwrap_or(rows); sequences.len()];
     let commits = done.finish(sequences, &accepted).unwrap();
-    assert!(
-        commits.iter().all(|c| *c == Commit::Truncated),
-        "{commits:?}"
-    );
+    assert_eq!(commits, vec![Commit::Truncated; sequences.len()]);
     let (t, _) = model.scores();
     let heads = plan.stages().iter().filter(|s| s.block == Block::Head);
     heads
-        .flat_map(|head| {
-            floats(
-                t,
-                &backend
-                    .read_back(values.buffer(head.outputs[0]).unwrap())
-                    .unwrap(),
-            )
-        })
+        .flat_map(|head| device::read(backend, t, values.buffer(head.outputs[0]).unwrap()))
         .collect()
 }
 
@@ -257,11 +246,7 @@ pub fn after_a_check<B: ReadBack, A: Drive<B>>(
         after.extend(step(backend, model, &mut other, &[*token], next));
     }
     let vocab = after.len() / 2;
-    let tail: Vec<u32> = straight[straight.len() - 2 * vocab..]
-        .iter()
-        .map(|v| v.to_bits())
-        .collect();
-    assert_eq!(tail, after.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(bits(&straight[straight.len() - 2 * vocab..]), bits(&after));
 }
 
 /// Where two steps meet, each before it binds a part's gathered rows, so that both have started their gathers before either takes

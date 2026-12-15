@@ -7,6 +7,7 @@
 mod common;
 
 use std::{
+    assert_matches,
     collections::BTreeMap,
     fmt::Debug,
     fs,
@@ -127,6 +128,7 @@ where
     load_routed(backend, config, &Dense, source, held, routed).unwrap()
 }
 
+/// The model with experts, every expert resident, routed on the host.
 fn moe<B: Runs<Dense>>(
     backend: Arc<B>,
     config: &Config,
@@ -169,6 +171,7 @@ fn rows_read<B: Runs<Dense>, H: TableRows>(
     ))
 }
 
+/// The dense model.
 fn dense<B: Qwen4Ops<Dense>>(
     backend: Arc<B>,
     config: &Config,
@@ -177,21 +180,23 @@ fn dense<B: Qwen4Ops<Dense>>(
     load_dense(backend, config, &Dense, source).unwrap()
 }
 
-/// The scores of each model, `moe` or `dense`, of its fixture's tokens read in steps of `cuts` tokens, on `backend`.
+/// The scores of each model, `moe` or `dense`, of its fixture's tokens read in steps of each of `cuts`, by one model on `backend`.
 fn read_kind<B: Runs<Dense>>(
     backend: &Arc<B>,
     kind: &str,
     config: &Config,
-    cuts: &[usize],
-) -> Vec<f32> {
+    cuts: &[&[usize]],
+) -> Vec<Vec<f32>> {
     let source = source(kind);
     let tokens = tokens(&source);
     if kind == "moe" {
         let model = moe(Arc::clone(backend), config, &source);
-        read_by!(&**backend, (&model, config), &tokens, cuts)
+        let read = |cuts| read_by!(&**backend, (&model, config), &tokens, cuts);
+        cuts.iter().map(|cuts| read(cuts)).collect()
     } else {
         let model = dense(Arc::clone(backend), config, &source);
-        read_by!(&**backend, (&model, config), &tokens, cuts)
+        let read = |cuts| read_by!(&**backend, (&model, config), &tokens, cuts);
+        cuts.iter().map(|cuts| read(cuts)).collect()
     }
 }
 
@@ -201,8 +206,10 @@ fn the_models_are_near_the_cpus<B: Runs<Dense> + Clone>(backend: &B) {
         let config = config(kind);
         let n = tokens(&source(kind)).len();
         let cuts = [n - 2, 1, 1];
-        let want = read_kind(&cpu, kind, &config, &cuts);
-        let got = read_kind(&device, kind, &config, &cuts);
+        let [want] = read_kind(&cpu, kind, &config, &[&cuts]).try_into().unwrap();
+        let [got] = read_kind(&device, kind, &config, &[&cuts])
+            .try_into()
+            .unwrap();
         agree(&format!("qwen4 {kind}"), &got, &want, config.vocab);
     }
 }
@@ -214,8 +221,8 @@ fn the_models_are_the_same_however_their_steps_are_cut<B: Runs<Dense> + Clone>(b
         let n = tokens(&source(kind)).len();
         let mut pieces = vec![5, 6];
         pieces.resize(pieces.len() + n - 11, 1);
-        let whole = read_kind(&device, kind, &config, &[n]);
-        let cut = read_kind(&device, kind, &config, &pieces);
+        let read = read_kind(&device, kind, &config, &[&[n], &pieces]);
+        let [whole, cut] = read.try_into().unwrap();
         assert_eq!(bits(&whole), bits(&cut), "{kind}: pieces");
     }
 }
@@ -278,6 +285,7 @@ fn a_check_kept_in_part_then_a_fork_go_on_as_never_checked<B: Runs<Dense> + Clon
 struct OnDisk(PathBuf);
 
 impl OnDisk {
+    /// A folder of its own, with a copy of the fixture.
     fn new() -> Self {
         static MADE: AtomicUsize = AtomicUsize::new(0);
         let made = MADE.fetch_add(1, Ordering::Relaxed);
@@ -638,7 +646,7 @@ fn a_paletted_copy_gives_the_plain_bytes<B: Finds + Clone>(backend: &B) {
         })
         .unwrap();
     for matrix in layout.matrices() {
-        assert!(matches!(matrix.layout, AffineLayout::Paletted { .. }));
+        assert_matches!(matrix.layout, AffineLayout::Paletted { .. });
     }
     let n = tokens(&source.1).len();
     let mut pieces = vec![5, 6];
@@ -681,6 +689,7 @@ mod metal {
 
     use super::{common::tokens, config, read_kind, recorded, source};
 
+    /// The backend the tests run on.
     fn metal() -> Backend {
         Backend::new().unwrap()
     }
@@ -708,8 +717,8 @@ mod metal {
             let config = config(kind);
             let n = tokens(&source(kind)).len();
             let cuts = [n - 2, 1, 1];
-            let on_cpu = read_kind(&cpu, kind, &config, &cuts);
-            let on_metal = read_kind(&gpu, kind, &config, &cuts);
+            let [on_cpu] = read_kind(&cpu, kind, &config, &[&cuts]).try_into().unwrap();
+            let [on_metal] = read_kind(&gpu, kind, &config, &[&cuts]).try_into().unwrap();
             recorded::check(&format!("qwen4_{kind}_cpu"), &bytes(on_cpu));
             recorded::check_gpu(&format!("qwen4_{kind}_metal"), &bytes(on_metal));
         }

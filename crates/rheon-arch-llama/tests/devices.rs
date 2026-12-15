@@ -50,7 +50,9 @@ impl<B> Runs for B where
 {
 }
 
+/// A made-up Llama on `B`.
 type Model<B> = Llama<B, Dense>;
+/// What a sequence of it holds.
 type State<B> = <Model<B> as Architecture<B>>::State;
 
 /// A recorded run of a made-up Llama: its weights, config, and each step's tokens and scores.
@@ -66,6 +68,7 @@ impl TensorSource for Weights<'_> {
 }
 
 impl Run {
+    /// The run that the fixture of `case` records.
     fn read(case: &str) -> Self {
         let path = fixtures!().path(&format!("model_{case}.safetensors"));
         let file = Safetensors::read(&path).unwrap();
@@ -73,30 +76,36 @@ impl Run {
         Self(file, config)
     }
 
+    /// Its activations' type.
     fn dtype(&self) -> DType {
         self.1.dtype.unwrap()
     }
 
+    /// Its steps.
     fn steps(&self) -> impl Iterator<Item = usize> + '_ {
         (0..).take_while(|step| self.0.get(&format!("{step}.tokens")).is_some())
     }
 
+    /// The tokens of `step`.
     fn tokens(&self, step: usize) -> Vec<u32> {
         let tensor = self.0.get(&format!("{step}.tokens")).unwrap();
         let tokens = tensor.bytes().as_chunks().0.iter();
         tokens.map(|&t| u32::from_le_bytes(t)).collect()
     }
 
+    /// The authors' scores of `step`.
     fn scores(&self, step: usize) -> Vec<f32> {
         let tensor = self.0.get(&format!("{step}.scores")).unwrap();
         tensor.to_f32s().unwrap()
     }
 
+    /// The model, on `backend`.
     fn model<B: Runs>(&self, backend: &Arc<B>) -> Model<B> {
         load(Arc::clone(backend), self.1.clone(), &Dense, &Weights(self)).unwrap()
     }
 }
 
+/// The recorded runs.
 const CASES: [&str; 5] = [
     "plain_f32",
     "plain_bf16",

@@ -204,6 +204,7 @@ fn experts_and_tables_from_disk_are_the_resident_ones<B: whole::Runs>(device: &D
     }
 }
 
+/// The `u32`s in `bytes`.
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .as_chunks::<4>()
@@ -383,6 +384,7 @@ mod metal {
 
     use super::Device;
 
+    /// Metal, in both profiles; the rows its layers keep are the CPU's bytes.
     fn metal() -> Device<Backend> {
         Device {
             open: || Backend::new().unwrap(),
@@ -400,6 +402,7 @@ mod cuda {
 
     use super::Device;
 
+    /// CUDA, in its one profile; its pooled states' raw rows are the CPU's bytes.
     fn cuda() -> Device<Backend> {
         Device {
             open: || Backend::new().unwrap(),
