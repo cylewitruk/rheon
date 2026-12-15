@@ -174,6 +174,9 @@ fn settings_are_read_in_layers_and_what_nobody_reads_is_named() {
     // A wrong type fails.
     let wrong = read(layers().change("engine.chunk=\"many\"").unwrap()).map(drop);
     assert_matches!(wrong, Err(Error::InvalidConfig(m)) if m.contains("engine.chunk"));
+    // A setting that is gone is refused, naming what replaced it, though the model migrates nothing.
+    let gone = read(layers().change("migrate.palette=true").unwrap()).map(drop);
+    assert_matches!(gone, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
 }
 
 #[test]

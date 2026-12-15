@@ -33,8 +33,9 @@ pub struct DenseSettings<B: Prepare, M: Model> {
 }
 
 impl<B: Prepare, M: Model> DenseSettings<B, M> {
-    /// Reads them.
+    /// Reads them, refusing settings that are gone, naming what replaced them.
     pub fn read(settings: &mut Settings) -> Result<Self> {
+        migrate::check_replaced(settings)?;
         Ok(Self {
             options: M::options(settings).map_err(failed)?,
             engine: settings.section().map_err(failed)?,
