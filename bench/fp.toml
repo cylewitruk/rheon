@@ -1,7 +1,7 @@
 # Products with matrices of small floats on Metal, at the sizes of DeepSeek-V4.1's projections and, where a sweep crosses them,
 # others, made-up weights: FP8 (E4M3) and FP4 (E2M1), a scale (E8M0) a run of 32 of a row, the input rounded to FP8 in blocks of 32.
-# The input packed by a pass of its own ("packed", rheon's form) against MLX's products after a rounding pass ("mlx", a diagnostic:
-# they add otherwise than the format).
+# The input packed by a pass of its own ("packed", rheon's form) against MLX's products after a rounding pass ("mlx", never
+# chosen: they add otherwise than the format).
 #
 #     cargo build --release --manifest-path bench/Cargo.toml
 #     cargo run --release -p rheon-bench -- run bench/fp.toml --to <folder>
@@ -16,7 +16,6 @@ command = ["bench/target/release/engine", "fp", "packed", "awake", "kept"]
 
 [engine.mlx]
 command = ["bench/target/release/engine", "fp", "mlx", "awake", "kept"]
-diagnostic = true
 
 [kind.fp-product]
 generate = ["bench/target/release/parts", "generate"]
