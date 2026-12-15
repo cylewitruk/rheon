@@ -1,0 +1,59 @@
+# The best 512 of a row's 512 to 1,024 places on Metal, a piece of DeepSeek-V4.1's index, for 1 to 64 rows, all places or 512 a
+# mask allows: by counting ("counting") against by a threshold ("threshold"). 24 blocks, as most intervals at 1,024 places cross
+# a bar after 6.
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/index-picks.toml --to <folder>
+#
+# It uses the GPU. Nothing else should use the machine. Every engine keeps the GPU awake and 1 GiB of freed memory, as a decoder
+# may.
+
+compare = [["counting", "threshold"]]
+
+[engine.counting]
+command = ["bench/target/release/engine", "index", "counting", "awake", "kept"]
+
+[engine.threshold]
+command = ["bench/target/release/engine", "index", "threshold", "awake", "kept"]
+
+[kind.weighted-index]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "1"]
+
+[run]
+blocks = 24
+settle_ms = 1000
+
+[[case]]
+name = "pick"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "pick"
+rows = 1
+entries = 512
+keep = 512
+activations = "bf16"
+seed = 101
+
+[case.sweep]
+"with.rows" = [1, 4, 8, 16, 32, 64]
+"with.entries" = [512, 768, 769, 1024]
+
+[[case]]
+name = "pick-masked"
+kind = "weighted-index"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+piece = "pick"
+rows = 1
+entries = 1024
+keep = 512
+eligible = 512
+activations = "bf16"
+seed = 105
+
+[case.sweep]
+"with.rows" = [1, 4, 8, 16, 32, 64]

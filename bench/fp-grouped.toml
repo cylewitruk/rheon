@@ -1,0 +1,41 @@
+# DeepSeek-V4.1's grouped output (`wo_a`, 8 groups of 1024 × 4096 in FP8) on Metal: one grouped call ("grouped") against each
+# group's rows copied out, its product, and the products copied together ("copied").
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/fp-grouped.toml --to <folder>
+#
+# It uses the GPU. Nothing else should use the machine. Every engine keeps the GPU awake and 1 GiB of freed memory, as a decoder
+# may.
+
+compare = [["copied", "grouped"]]
+
+[engine.grouped]
+command = ["bench/target/release/engine", "fp", "packed", "grouped", "awake", "kept"]
+
+[engine.copied]
+command = ["bench/target/release/engine", "fp", "packed", "copied", "awake", "kept"]
+
+[kind.fp-product]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "0"]
+
+[run]
+blocks = 6
+settle_ms = 1000
+
+[[case]]
+name = "wo_a"
+kind = "fp-product"
+samples = { warm_up = 50, timed = 100, gap_us = 0 }
+
+[case.with]
+groups = 8
+outputs = 1024
+inputs = 4096
+weights = "e4m3"
+rows = 1
+activations = "bf16"
+seed = 11
+
+[case.sweep]
+"with.rows" = [1, 4, 64, 512]

@@ -6,7 +6,7 @@ use std::{assert_matches, fs, path::Path};
 
 use rheon_arch_qwen35::chat;
 use rheon_chat::{
-    Conversation, DeveloperAs, Format as _, Settings, Template, Templated, special_tokens,
+    Conversation, DeveloperAs, Format as _, Settings, Template, Templated, special_tokens, testing,
 };
 use serde_json::{Map, Value};
 
@@ -20,7 +20,7 @@ fn here() -> &'static Path {
 
 /// Each case of the shared conversations, with its settings passed through as template arguments, as the generator passes them.
 fn cases() -> Vec<(String, Conversation, Settings)> {
-    let all = read(&here().join("../rheon-chat/tests/fixtures/conversations.json"));
+    let all = testing::conversations();
     let tools = all["tools"].as_object().unwrap();
     all["cases"]
         .as_array()
@@ -128,7 +128,7 @@ fn replies_read_as_transformers_fallback_reads_them() {
         fixture["revision"].as_str().unwrap(),
     );
     let format = chat::format(&folder).unwrap();
-    let all = read(&here().join("../rheon-chat/tests/fixtures/conversations.json"));
+    let all = testing::conversations();
     let tools = Conversation::from_openai(&[], all["tools"]["weather"].as_array().unwrap())
         .unwrap()
         .tools;
@@ -195,7 +195,7 @@ fn a_held_calls_header_is_the_templates_own() {
         fixture["revision"].as_str().unwrap(),
     );
     let format = chat::format(&folder).unwrap();
-    let all = read(&here().join("../rheon-chat/tests/fixtures/conversations.json"));
+    let all = testing::conversations();
     let defined = all["tools"]["weather"].as_array().unwrap();
     let ask = serde_json::json!({"role": "user", "content": "Weather in Paris?"});
     let asked = Conversation::from_openai(std::slice::from_ref(&ask), defined).unwrap();

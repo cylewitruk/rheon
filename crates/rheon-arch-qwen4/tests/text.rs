@@ -8,7 +8,7 @@ use std::{fs, path::Path};
 
 use rheon::{
     Engine,
-    chat::{Conversation, Format as _, Settings},
+    chat::{Conversation, Format as _, Settings, testing},
     cpu::Backend,
     family::Tensors,
     quant_mlx::Affine,
@@ -16,13 +16,13 @@ use rheon::{
     tokens,
 };
 use rheon_arch_qwen4::{family::Qwen4, testing::folder_of as qwen4_folder_of};
-use rheon_testing::{fixtures, fixtures::Fixtures};
+use rheon_testing::fixtures;
 use serde_json::Value;
 
 /// Each case of the shared conversations with the ids Qwen4's authors' code gives it (none where it refuses it), its thinking
 /// settings mapped as their generator passes them.
 fn cases(fixture_ids: &Value) -> Vec<(String, Conversation, Settings, Option<Vec<u32>>)> {
-    let all = read(&Fixtures::of_crate("rheon-chat").path("conversations.json"));
+    let all = testing::conversations();
     let tools = all["tools"].as_object().unwrap();
     (all["cases"].as_array().unwrap().iter())
         .map(|case| {
