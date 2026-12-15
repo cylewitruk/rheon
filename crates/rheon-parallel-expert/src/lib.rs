@@ -12,6 +12,8 @@ mod pass;
 mod placement;
 mod request;
 mod serve;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use hello::{
     Answers, ExpertTensors, FromCatalog, Has, MatrixTensors, Quantized, Runs, Told, agree, ask,

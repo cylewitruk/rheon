@@ -9,8 +9,8 @@ smallest family: use it to run a Llama from a folder by raw text or ids, or as t
 - **For the builder** (`family`, on Unix): `Llama`, dense, of any size. It implements the facade's
   [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasTokenizer`; it has no chat format and no preset.
 - **Depends on** [`rheon`](../rheon) for its adapter, `rheon-core`, `rheon-layers`, `rheon-mixers` and `rheon-decoder`; on no
-  backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family llama`) and the CUDA backend's tests; its tests drive
-  [`rheon-train`](../rheon-train).
+  backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family llama`). Its tests drive [`rheon-train`](../rheon-train), and run
+  its made-up models on Metal and CUDA (`tests/devices.rs`).
 
 [Composition](../../docs/design/composition.md#builder) owns the builder and [Training](../../docs/design/training.md) the
 trainer; the rest is in [the crate's documentation](src/lib.rs).
@@ -42,8 +42,10 @@ From a folder: `rheon run --model DIR --prompt prompt.txt --raw`, or `--input-to
 
 - **Made-up Llamas:** on the CPU, every stage against the authors' code, plain and with biases, in `f32` and `bf16`; through the
   builder, the bytes of the engine made by hand, a quantized folder what its plain values say, and an escaped one the plain one's
-  bytes. On Metal (Apple silicon) the builder's and `rheon`'s path is built and compiled (`tests/backends.rs`), and no test runs
-  it. On CUDA, against the authors' code in the backend's tests, which wait for a GPU, as CUDA's kernels have run on none.
+  bytes. On Metal (Apple silicon) and CUDA, whole runs against the authors' code, and rows however a prompt is cut and beside
+  others (`tests/devices.rs`); the builder's and `rheon`'s path on them is built and compiled (`tests/backends.rs`). CUDA's tests wait
+  for a GPU, as CUDA's kernels have run on none. The engine's suites run over a made-up Llama on the CPU (`tests/engine.rs`): the
+  scheduler's, which scores every row of a chunk, and a backward of each trained stage.
 - **Training:** LoRA on a made-up Llama on the CPU, its gradients against the authors' code differentiated by `torch` and against
   numerical ones, and an Adam update against `torch.optim.Adam`'s (`tests/train.rs`).
 - **No real checkpoint has run.** No open issue names it.

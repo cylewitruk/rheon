@@ -41,9 +41,10 @@ let mut ready = Engine::for_model::<Glm5>()
   residuals), routes that stay on the device (`PackedRoutes`, `MoeRouted`, `MoeEarly`), a combine that reads another device's
   outputs from pinned memory (`MoeCombinePlaced`), and backward families. Nor are picked reads weighed in blocks, which
   DeepSeek-V4.1's config asks for, so its model [can't run](https://github.com/cylewitruk/rheon/issues/122) as configured.
-- **Tested** with the CPU in the device's place only. The made-up GLM-5, Llama, Qwen3.5 and DeepSeek-V4.1 (in *Native*, reading
-  `Wide`) are whole in its tests: Llama's and Qwen3.5's logits against their authors' code, the others' against the CPU's
-  ([status](../../docs/status.md#what-runs)).
+- **Tested** with the CPU in the device's place only. The made-up DeepSeek-V4.1 (in *Native*, reading `Wide`) is whole in its
+  tests, against the CPU's; the families' crates declare their made-up models' tests on it (`tests/devices.rs` in each): Llama's
+  and Qwen3.5's logits against their authors' code, GLM-5's against the CPU's ([status](../../docs/status.md#what-runs)). It
+  dev-depends on no family.
 - **Measured:** nothing.
 - **Open:** its device tests on a GPU, then what memory of its own changes, a real model, its profiles and a comparison
   ([plan 25](../../docs/plans/25-cuda.md)).
@@ -55,6 +56,12 @@ let mut ready = Engine::for_model::<Glm5>()
 
   ```text
   cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only -E 'not test(memory_of_another_device_is_refused)'
+  ```
+
+  The families' tests of their models on CUDA are in their crates (`tests/devices.rs`, module `cuda`):
+
+  ```text
+  cargo nextest run -p rheon-arch-glm5 -p rheon-arch-deepseek4 -p rheon-arch-llama -p rheon-arch-qwen35 --all-features --run-ignored only -E 'binary(devices) & test(/^cuda::/)'
   ```
 
 - **Features:** `quant-mlx` (`rheon-quant-mlx`'s `Affine`) and `quant-fp` (`rheon-quant-fp`'s `BlockFloat`). Without them it has

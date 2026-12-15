@@ -6,11 +6,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The suite of what the engine must do for any model, which a model's tests declare.
+testing = ["dep:rheon-testing"]
+
 [dependencies]
 half.workspace = true
 rheon-core.workspace = true
 rheon-layers.workspace = true
 rheon-sample.workspace = true
+rheon-testing = { workspace = true, optional = true }
 
 [lints]
 workspace = true
