@@ -35,17 +35,18 @@ pub use tokens::{
     TokenSlots, finish_gather, hashed_ids, start_gather, table_rows,
 };
 
+use std::borrow::Cow;
+
 use rheon_core::{
     QuantFormat, RecordArithmetic, Result,
     ir::{Effect, Passing, StateUse, StepShape},
 };
 use rheon_layers::residual::{MixReads, ResidualKind};
-use serde::de::DeserializeOwned;
 
 /// The choices of a model.
 pub trait Model: Send + Sync + 'static {
     /// Settings, all of them.
-    type Config: DeserializeOwned + Send + Sync;
+    type Config: Send + Sync;
     /// How weights are stored.
     type Quant: QuantFormat;
     /// What reads the past: a [`Mixer`](rheon_mixers::Mixer).
@@ -63,6 +64,11 @@ pub trait Model: Send + Sync + 'static {
 
     /// What a model with these settings is made of, in order.
     fn layout(config: &Self::Config) -> Result<Layout>;
+
+    /// The same, borrowed where the settings hold it. By default, [`layout`](Self::layout)'s, owned.
+    fn layout_ref(config: &Self::Config) -> Result<Cow<'_, Layout>> {
+        Self::layout(config).map(Cow::Owned)
+    }
 
     /// The layer that guesses, if these settings ask for one. By default, none.
     fn draft(config: &Self::Config) -> Result<Option<DraftLayout>> {

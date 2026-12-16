@@ -446,7 +446,7 @@ fn loaded<B: Ops<Q>, Q: QuantFormat>(
                     rotation: (),
                     shift: 0,
                 };
-                ("attn_norm", Work::Mixer((used, params, weights)))
+                ("attn_norm", Work::Mixer((used, params, Arc::new(weights))))
             }
             Work::Feed(()) => {
                 let matrix = |part: &str, rows, cols| {
@@ -457,7 +457,7 @@ fn loaded<B: Ops<Q>, Q: QuantFormat>(
                     up: matrix("up", c.inner, c.hidden)?,
                     down: matrix("down", c.hidden, c.inner)?,
                 });
-                ("feed_norm", Work::Feed((c.feed(), weights)))
+                ("feed_norm", Work::Feed((c.feed(), Arc::new(weights))))
             }
             Work::Experts(layer, _) => {
                 let router = PartedWeights {
@@ -476,7 +476,7 @@ fn loaded<B: Ops<Q>, Q: QuantFormat>(
         };
         parts.push(Part {
             work,
-            shortcut: Some(shortcut),
+            shortcut: Some(Arc::new(shortcut)),
         });
     }
     let model = LoadedParts {

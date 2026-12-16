@@ -631,13 +631,17 @@ where
 {
     let (used, params, weights) = mixer;
     Ok([
-        Part {
-            work: Work::Mixer((used.into(), params, weights)),
-            shortcut: Some(reader.streams(&format!("{name}.attn_hyper_connection"), true)?),
-        },
+        Part::mixer(
+            used.into(),
+            params,
+            weights,
+            reader.streams(&format!("{name}.attn_hyper_connection"), true)?,
+        ),
         Part {
             work: follows,
-            shortcut: Some(reader.streams(&format!("{name}.mlp_hyper_connection"), true)?),
+            shortcut: Some(Arc::new(
+                reader.streams(&format!("{name}.mlp_hyper_connection"), true)?,
+            )),
         },
     ])
 }
@@ -909,8 +913,8 @@ where
         Ok((state, Work::Tokens((used, params, weights))))
     };
     let follows = |mlp: &str, at: u16| {
-        let feed = shared(&r.loader, dtype, [c.hidden, inner], mlp)?;
-        Ok(Work::Experts(at, Some(feed)))
+        let (params, weights) = shared(&r.loader, dtype, [c.hidden, inner], mlp)?;
+        Ok(Work::Experts(at, Some((params, Arc::new(weights)))))
     };
     let model = body::<Qwen4Moe<Q, H>, B, Q, _, _, _>(&r, tokens, follows)?;
     let mut routers = BTreeMap::new();
@@ -970,7 +974,7 @@ where
             up: matrix("up", inner, c.hidden)?,
             down: matrix("down", c.hidden, inner)?,
         });
-        Ok(Work::Feed((params, weights)))
+        Ok(Work::Feed((params, Arc::new(weights))))
     };
     let model = body::<Qwen4Dense<Q>, B, Q, _, _, _>(&r, tokens, follows)?;
     drop(r);

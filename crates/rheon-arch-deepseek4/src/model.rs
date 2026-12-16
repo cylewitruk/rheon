@@ -674,10 +674,7 @@ where
                 state: numbers.ngrams(at)?,
                 effect: Effect::Writes,
             };
-            parts.push(Part {
-                work: Work::Tokens((used, params, weights)),
-                shortcut: None,
-            });
+            parts.push(Part::tokens(used, params, weights));
         }
         let (params, weights) = r.attention(layer)?;
         windows.push(Or::Second(Or::First(params.window_state()?)));
@@ -687,15 +684,18 @@ where
                 .ok_or_else(|| Error::InvalidConfig("a source of no entries".into()))?;
             sources.push(Or::Second(source));
         }
-        parts.push(Part {
-            work: Work::Mixer((numbers.uses(layer)?, params, weights)),
-            shortcut: Some(r.joins(layer, "attn")?),
-        });
+        parts.push(Part::mixer(
+            numbers.uses(layer)?,
+            params,
+            weights,
+            r.joins(layer, "attn")?,
+        ));
         let at = Numbers::number(layer)?;
-        parts.push(Part {
-            work: Work::Experts(at, Some(r.shared(layer)?)),
-            shortcut: Some(r.joins(layer, "ffn")?),
-        });
+        parts.push(Part::experts(
+            at,
+            Some(r.shared(layer)?),
+            r.joins(layer, "ffn")?,
+        ));
         routers.insert(at, r.router(layer)?);
     }
     let states = windows.into_iter().chain(sources).chain(tokens).collect();

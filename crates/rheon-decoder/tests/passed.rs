@@ -157,28 +157,19 @@ fn loaded(config: Config) -> Loaded<Relay, Backend> {
     let mut part = 0;
     let mut joins = || {
         part += 1;
-        Some(PlainWeights {
+        PlainWeights {
             norm: Buffer::from_f32s(&norm(part)),
-        })
+        }
     };
     let p = ngrams(1, HIDDEN, END);
     let parts = layout.iter().map(|work| match work {
         Work::Mixer(uses) => {
             // A probe that writes another number of values than its part says.
             let writes = uses.writes.len() + usize::from(config[1] == 6);
-            Part {
-                work: Work::Mixer((uses.clone(), Or::Second(writes), Or::Second(()))),
-                shortcut: joins(),
-            }
+            Part::mixer(uses.clone(), Or::Second(writes), Or::Second(()), joins())
         }
-        Work::Feed(()) => Part {
-            work: Work::Feed(((), ())),
-            shortcut: joins(),
-        },
-        Work::Experts(layer, _) => Part {
-            work: Work::Experts(*layer, None),
-            shortcut: joins(),
-        },
+        Work::Feed(()) => Part::feed((), (), joins()),
+        Work::Experts(layer, _) => Part::experts(*layer, None, joins()),
         Work::Tokens(used) => {
             let width = p.widths().unwrap().0;
             let tables = if config[0] == GATHERED {
@@ -195,10 +186,7 @@ fn loaded(config: Config) -> Loaded<Relay, Backend> {
                 conv_norm: Buffer::from_f32s(&values(HIDDEN, 35)),
                 conv: Buffer::from_f32s(&values(HIDDEN * p.taps, 36)),
             };
-            Part {
-                work: Work::Tokens((*used, p.clone(), weights)),
-                shortcut: None,
-            }
+            Part::tokens(*used, p.clone(), weights)
         }
     });
     let mut states: Vec<_> = (0..4).map(|_| rows()).collect();
@@ -243,12 +231,14 @@ fn guessing(config: Config) -> Option<LoadedDraft<Relay, Backend>> {
     };
     Some(LoadedDraft {
         states: vec![rows()],
-        parts: vec![Part {
-            work: Work::Mixer((uses, Or::Second(0), Or::Second(()))),
-            shortcut: Some(PlainWeights {
+        parts: vec![Part::mixer(
+            uses,
+            Or::Second(0),
+            Or::Second(()),
+            PlainWeights {
                 norm: Buffer::from_f32s(&norm(7)),
-            }),
-        }],
+            },
+        )],
         shortcut: plain(),
         join: (
             StreamJoinParams {

@@ -9,8 +9,8 @@ without writing an architecture.
 A `Model` lists the choices as associated types and gives a `Layout`; `Decoder<M, B, E, T>` runs any such model on backend `B`,
 with routed experts `E` if it has them and LoRA terms `T` on its products. `Decoder` implements `rheon-core`'s `Architecture` and
 `Drive`, so the engine runs it as it runs any model. It depends on `rheon-core`, `rheon-layers`,
-[`rheon-mixers`](../rheon-mixers/README.md) and [`rheon-states`](../rheon-states/README.md); Llama, Qwen3.5, Qwen4 and
-DeepSeek-V4.1 are decoders, GLM-5 is an architecture of its own. The facade re-exports it as `rheon::decoder`.
+[`rheon-mixers`](../rheon-mixers/README.md) and [`rheon-states`](../rheon-states/README.md); Llama, Qwen3.5, Qwen4,
+DeepSeek-V4.1 and GLM-5 are decoders. The facade re-exports it as `rheon::decoder`.
 [Ready-made parts](../../docs/design/ready-made.md) owns the subject.
 
 | Slot of `Model` | Ready-made choices |
@@ -44,7 +44,9 @@ impl<Q: QuantFormat> Model for LlamaModel<Q> {
 pub type Llama<B, Q> = Decoder<LlamaModel<Q>, B>;
 ```
 
-A family's loader reads the weights into a `Loaded` and calls `Decoder::new(backend, config, loaded)`.
+A family's loader reads the weights into a `Loaded`, each part made by `Part::mixer`, `Part::feed`, `Part::experts` or
+`Part::tokens`, and calls `Decoder::new(backend, config, loaded)`. A mixer's or feed's part holds its weights and its entry into
+the streams by `Arc`, so parts may share them; a token part's weights are its own.
 
 ## State
 
@@ -60,8 +62,10 @@ A family's loader reads the weights into a `Loaded` and calls `Decoder::new(back
   (`Choices`, `Composed`), and a `Spec` of declarations, each a part's weights named once, and the parts that run them, a
   declaration as often as asked, each mixer's run with its own state. A spec resolves once into the decoder's layout, each part
   naming its declaration and each state its writer (`Resolved`), and loads each declaration once onto a backend (`load`): grouped
-  attention with or without rotation, a gated feed, plain residuals and table ends; Llama described so gives its own bytes.
-- **Open:** running a model from its `Spec`, so that a model can be written in code alone
+  attention with or without rotation, a gated feed, plain residuals and table ends. `build` makes the resolved spec a decoder of
+  `Described` choices, whose settings are the resolved spec and whose layout each step borrows; the parts that run one declaration
+  share its weights by `Arc`. Llama described so gives its own bytes, and layers run twice give those of their copies.
+- **Open:** a spec built by the builder, from sources in memory, and from a crate outside
   ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know

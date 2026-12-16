@@ -255,12 +255,9 @@ where
     let layout = M::layout(&config).unwrap();
     let p = ngrams(STREAMS, HIDDEN, END);
     let parts = layout.iter().enumerate().map(|(at, work)| {
-        let shortcut = Some(joins(10 * at));
+        let shortcut = joins(10 * at);
         match work {
-            Work::Mixer(uses) => Part {
-                work: Work::Mixer((uses.clone(), Or::Second(0), Or::Second(()))),
-                shortcut,
-            },
+            Work::Mixer(uses) => Part::mixer(uses.clone(), Or::Second(0), Or::Second(()), shortcut),
             Work::Tokens(used) => {
                 let width = p.widths().unwrap().0;
                 let weights = NGramsWeights {
@@ -272,15 +269,9 @@ where
                     conv_norm: Buffer::from_f32s(&values(STREAMS * HIDDEN, 35)),
                     conv: Buffer::from_f32s(&values(STREAMS * HIDDEN * p.taps, 36)),
                 };
-                Part {
-                    work: Work::Tokens((*used, p.clone(), weights)),
-                    shortcut: None,
-                }
+                Part::tokens(*used, p.clone(), weights)
             }
-            _ => Part {
-                work: Work::Feed(((), ())),
-                shortcut,
-            },
+            _ => Part::feed((), (), shortcut),
         }
     });
     let embedding = Arc::new(matrix(VOCAB, HIDDEN, 7));
@@ -328,10 +319,7 @@ fn guessing(config: Config) -> Option<LoadedDraft<Carried, Backend>> {
     let norm = |seed| Buffer::from_f32s(&values(STREAMS * HIDDEN, seed));
     Some(LoadedDraft {
         states: vec![rows()],
-        parts: vec![Part {
-            work: Work::Mixer((uses, Or::Second(0), Or::Second(()))),
-            shortcut: Some(joins(90)),
-        }],
+        parts: vec![Part::mixer(uses, Or::Second(0), Or::Second(()), joins(90))],
         shortcut: hyper(config[1]),
         join: (
             StreamJoinParams {
@@ -769,14 +757,14 @@ fn plain() -> PlainParams {
 /// [`Merged`] of `config`, its trunk's residual and its own each with weights of their own.
 fn merged_loaded(config: Config) -> Loaded<Merged, Backend> {
     let draft = Merged::draft(&config).unwrap().map(|layout| {
-        let parts = (layout.parts.into_iter().enumerate()).map(|(at, work)| Part {
-            work: match work {
-                Work::Mixer(uses) => Work::Mixer((uses, Or::Second(0), Or::Second(()))),
-                _ => Work::Feed(((), ())),
-            },
-            shortcut: Some(PlainWeights {
+        let parts = (layout.parts.into_iter().enumerate()).map(|(at, work)| {
+            let shortcut = PlainWeights {
                 norm: norm(91 + at),
-            }),
+            };
+            match work {
+                Work::Mixer(uses) => Part::mixer(uses, Or::Second(0), Or::Second(()), shortcut),
+                _ => Part::feed((), (), shortcut),
+            }
         });
         LoadedDraft {
             states: vec![rows()],

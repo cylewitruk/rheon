@@ -124,7 +124,7 @@ where
         for (at, (work, terms)) in parts.into_iter().zip(&self.parts).enumerate() {
             match (work, terms) {
                 (Work::Mixer((uses, params, weights)), Work::Mixer(terms)) => {
-                    let layer = (params, weights);
+                    let layer = (params, &**weights);
                     M::Mixer::check_terms::<T>(backend, layer, terms, &uses.effects())?;
                 }
                 (Work::Feed((params, weights)), Work::Feed(terms)) => {
@@ -233,10 +233,10 @@ where
     Ok(())
 }
 
-/// Settings and weights of what a part does.
+/// Settings and weights of what a part does: a mixer's or a feed's weights shared with the other parts that run them.
 pub type WorkOf<M, B> = Work<
-    (Uses, MixerParams<M, B>, MixerWeights<M, B>),
-    (FeedParams<M, B>, FeedWeights<M, B>),
+    (Uses, MixerParams<M, B>, Arc<MixerWeights<M, B>>),
+    (FeedParams<M, B>, Arc<FeedWeights<M, B>>),
     (StateUse, TokenParams<M, B>, TokenWeights<M, B>),
 >;
 
@@ -249,8 +249,61 @@ where
 {
     /// What it does.
     pub work: WorkOf<M, B>,
-    /// Weights of how it joins the stream: none for a [`Tokens`](Work::Tokens) part, which doesn't.
-    pub shortcut: Option<R::Weights<B>>,
+    /// Weights of how it joins the stream, shared as its work's are: none for a [`Tokens`](Work::Tokens) part, which doesn't.
+    pub shortcut: Option<Arc<R::Weights<B>>>,
+}
+
+impl<M: Model, B: Backend, R: ResidualKind> Part<M, B, R>
+where
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+{
+    /// A mixer of its own weights, which uses states as `uses` says, joining the streams by `shortcut`.
+    pub fn mixer(
+        uses: Uses,
+        params: MixerParams<M, B>,
+        weights: MixerWeights<M, B>,
+        shortcut: R::Weights<B>,
+    ) -> Self {
+        Self {
+            work: Work::Mixer((uses, params, Arc::new(weights))),
+            shortcut: Some(Arc::new(shortcut)),
+        }
+    }
+
+    /// A feed of its own weights, joining the streams by `shortcut`.
+    pub fn feed(
+        params: FeedParams<M, B>,
+        weights: FeedWeights<M, B>,
+        shortcut: R::Weights<B>,
+    ) -> Self {
+        Self {
+            work: Work::Feed((params, Arc::new(weights))),
+            shortcut: Some(Arc::new(shortcut)),
+        }
+    }
+
+    /// Layer `at`'s routed experts, and a feed of its own weights beside them if `feed` is one, joining the streams by `shortcut`.
+    pub fn experts(
+        at: u16,
+        feed: Option<(FeedParams<M, B>, FeedWeights<M, B>)>,
+        shortcut: R::Weights<B>,
+    ) -> Self {
+        let feed = feed.map(|(params, weights)| (params, Arc::new(weights)));
+        Self {
+            work: Work::Experts(at, feed),
+            shortcut: Some(Arc::new(shortcut)),
+        }
+    }
+
+    /// A part that adds what it makes of the step's tokens and the state `used`.
+    pub fn tokens(used: StateUse, params: TokenParams<M, B>, weights: TokenWeights<M, B>) -> Self {
+        Self {
+            work: Work::Tokens((used, params, weights)),
+            shortcut: None,
+        }
+    }
 }
 
 /// A model's settings and weights, loaded.
@@ -364,7 +417,7 @@ where
         mut loaded: Loaded<M, B>,
         experts: E,
     ) -> Result<Self> {
-        let layout = M::layout(&config)?;
+        let layout = M::layout_ref(&config)?;
         let guessing = M::draft(&config)?;
         let mut states: Vec<_> = mem::take(&mut loaded.states)
             .into_iter()
@@ -695,7 +748,7 @@ where
         let part = self.loaded.parts.get(usize::from(at));
         let part =
             part.ok_or_else(|| Error::InvalidConfig(format!("no part {at} of the trunk")))?;
-        part.shortcut.as_ref().ok_or_else(|| other_kind(at))
+        part.shortcut.as_deref().ok_or_else(|| other_kind(at))
     }
 
     /// The weights of how part `at` of the layer that guesses joins its streams.
@@ -704,7 +757,7 @@ where
         let part = own.and_then(|own| self.loaded.draft.as_ref()?.parts.get(own));
         let part =
             part.ok_or_else(|| Error::InvalidConfig(format!("no part {at} that guesses")))?;
-        part.shortcut.as_ref().ok_or_else(|| other_kind(at))
+        part.shortcut.as_deref().ok_or_else(|| other_kind(at))
     }
 
     /// What the layer that guesses is fed of `rows` of the trunk's rows.
@@ -742,8 +795,9 @@ where
             picks: cx.picked(),
             fed: M::Join::FED,
         };
+        let layout = M::layout_ref(config)?;
         plan(
-            &M::layout(config)?,
+            &layout,
             guessing.as_ref(),
             shape,
             &settings,

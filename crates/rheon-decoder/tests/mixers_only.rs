@@ -365,12 +365,14 @@ fn model<B: Runs>(layers: u16) -> Decoder<MixersOnly, B> {
             effect: Effect::Writes,
         };
         let seed = 10 * usize::from(l);
-        Part {
-            work: Work::Mixer((used.into(), LAYER, made::delta::<B>(&LAYER.params, seed))),
-            shortcut: Some(PlainWeights {
+        Part::mixer(
+            used.into(),
+            LAYER,
+            made::delta::<B>(&LAYER.params, seed),
+            PlainWeights {
                 norm: norm(seed + 9),
-            }),
-        }
+            },
+        )
     });
     // Tied: the head is the embedding.
     let embedding = Arc::new(made::matrix(VOCAB, HIDDEN, 7));

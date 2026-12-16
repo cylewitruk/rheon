@@ -14,7 +14,7 @@ use rheon_core::{
 };
 use rheon_decoder::{
     ConcatJoinParams, ConcatJoinWeights, Decoder, GatedWeights, Loaded, LoadedDraft, Model as _,
-    Part, Routed, TableParams, TableWeights, Work,
+    Part, Routed, TableParams, TableWeights,
 };
 use rheon_experts::Home;
 use rheon_layers::{
@@ -914,22 +914,15 @@ where
 {
     let at = number(layer)?;
     let (params, weights) = loader.attention(config, layer)?;
-    let attention = Part {
-        work: Work::Mixer((writes(at), params, weights)),
-        shortcut: Some(first),
-    };
-    let work = match (config.kinds(layer).1, loader.feed(config, layer)?) {
-        (FeedForwardKind::Dense, Some(feed)) => Work::Feed(feed),
-        (FeedForwardKind::Experts, shared) => Work::Experts(at, shared),
+    let attention = Part::mixer(writes(at), params, weights, first);
+    let follows = match (config.kinds(layer).1, loader.feed(config, layer)?) {
+        (FeedForwardKind::Dense, Some((params, weights))) => Part::feed(params, weights, second),
+        (FeedForwardKind::Experts, shared) => Part::experts(at, shared, second),
         (FeedForwardKind::Dense, None) => {
             return Err(Error::InvalidConfig(format!(
                 "layer {layer} without its dense layer"
             )));
         }
-    };
-    let follows = Part {
-        work,
-        shortcut: Some(second),
     };
     Ok((
         [attention, follows],

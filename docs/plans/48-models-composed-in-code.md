@@ -27,7 +27,7 @@ differ.
 | Qwen3.5 | Yes: two kinds of mixers, routed experts | Repeats the layout's order. Rows of two products interleaved in one matrix, a convolution turned, routers rounded |
 | Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | The same, with Qwen3.5's helpers. Tables in shards or on disk, an optional layer with a state of pairs |
 | DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | Shares the numbering of states and values with its layout. Outputs in slices, a token map, scaled rows on disk |
-| GLM-5 | No: an architecture of its own | By hand |
+| GLM-5 | Yes: two kinds of mixers, routed experts, a layer that guesses with a residual of its own | Repeats the layout's order, by layer kind; the layer that guesses may come from a checkpoint of its own |
 
 Four things keep a model from being written in code:
 
@@ -147,9 +147,8 @@ Names of methods are for review. What isn't is how the types meet:
    runs more than once is made apart and referenced by cheap, copyable handles. A declaration may own several pieces' weights, as
    a layer's does its parts' and their residuals'. Its tensors' names are given where it is declared, and a layer it is declared in
    gives their prefix; one referenced from several places loads once, under those names. The loader resolves each declaration to
-   tensors (a name is a detail of the file) or to made weights, and the backend says how loaded ones are held and shared, as one
-   immutable collection that parts read by index or an `Arc` around a piece's: step 1a measures construction, allocations, resident
-   memory and running, and keeps the simpler unless they differ. What is shared is a declaration's weights whole; sharing one
+   tensors (a name is a detail of the file) or to made weights, and the parts that run one hold its loaded weights by `Arc`, which
+   cost no time against weights of their own on Llama's made-up model ([measured](../benchmarks/decoder/shared-weights.md)). What is shared is a declaration's weights whole; sharing one
    product of a piece and not its others, as tied ends do, stays the piece's own. Terms and gradients attach to a parameter or to one part, by choice. A shared parameter that
    trains takes every part's contribution, then one update; an adapter for one part is a parameter of its own. What a part's forward
    keeps for its backward stays the part's, at its stage, though the parts' gradients go to one record. `ParamUse`, `ParamKey` and `ProductKey`
@@ -245,8 +244,8 @@ layouts where their arithmetic is the same may differ.
 | Joins | A norm | Streams with gates, mixed at the end | Hyper-connections that carry a mix on, to the end too | A norm |
 | What its descriptions must say | Ends under either name; a type for rows if none is said | Rows of two products, shards, a shifted guess, experts that run but aren't guessed | Slices of an output, a bias to pick by alone, a shared expert in the sum | A mixer that isn't built |
 
-GLM-5 isn't in the table, as it isn't built of these choices: that is [plan 49](49-glm5-on-the-decoder.md), and the hardest test of
-this one.
+GLM-5 isn't in the table: it is built of these choices, but its sparse attention by parts is still
+[plan 49](49-glm5-on-the-decoder.md)'s, and the hardest test of this one.
 
 ## Order
 
@@ -255,7 +254,7 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 1a | **A dense model, end to end,** in pull requests each reviewed alone: description traits and declarations; loading dense pieces and the resolved spec; the decoder built from it, with the two-pass miniature; the builder and sources in memory; the crate outside and Llama's bytes. The spike on leaving the stream goes apart. Together: the two traits for `Attention` and its choices, `Gated`, `Plain` and `Table`; choices apart from the format; `Spec`, `Composed`, `Engine::composed`; tensors without a folder; parameters declared and referenced; every part's reads and writes in its description, running as today; configs that a file needn't hold, `Architecture`'s and `Model`'s | A crate outside the workspace composes one in code over weights in memory, and another with a mixer of its own. Llama's fixtures, written as a spec, give Llama's bytes, tied ends and terms among them. The same dense model run twice over one set of weights, norms included, gives a copied model's bytes, with a state a pass and one copy of the weights. Compile-fail examples: a piece without a description, one the backend lacks |
+| 1a | **A dense model, end to end,** in pull requests each reviewed alone; left: the builder and sources in memory; the crate outside and Llama's bytes. The spike on leaving the stream goes apart. Together: the two traits for `Attention` and its choices, `Gated`, `Plain` and `Table`; choices apart from the format; `Spec`, `Composed`, `Engine::composed`; tensors without a folder; parameters declared and referenced; every part's reads and writes in its description, running as today; configs that a file needn't hold, `Architecture`'s and `Model`'s | A crate outside the workspace composes one in code over weights in memory, and another with a mixer of its own. Llama's fixtures, written as a spec, give Llama's bytes, tied ends and terms among them. Compile-fail example: a piece the backend lacks |
 | 1b | **Shared terms that train:** `ParamUse`, `ParamKey` and `ProductKey` keyed by parameter; a term on a shared parameter, and one on a single pass | Numerical gradients over both passes; what each pass kept for its backward kept apart, and what each contributes summed in one record, in backward's order, and one update; saved and resumed. The term on one pass trains apart. Two declarations of the same bytes, shapes and settings stay apart: training one leaves the other as it was, while one declaration run twice takes both passes' update |
 | 2 | Llama is its spec, and its loader goes. The config that is read apart from the running one | Its tests |
 | 3 | **Routed experts:** the choice, the loading contract once, ranks comparing specs, a store over a source in memory; mixers of two kinds, gated delta, a feed with a gate. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | The same crate composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
@@ -279,5 +278,4 @@ another type, latent experts and a guesser's observations are held by the design
 - **New pieces:** GELU, a norm before and after, a norm after a gate (Mamba-2's), `relu²` experts, scaled embeddings, selective scans.
 - **Replacing one slot of a family's model** by a wrapper, and hooks: [plan 15](15-composable-models.md#presets-and-overrides)'s, once a
   family is a spec.
-- **GLM-5 on the decoder.**
 - **How an MLX conversion of Qwen4 keeps its norms.** Nobody has checked one, so the names of its tensors don't say it.

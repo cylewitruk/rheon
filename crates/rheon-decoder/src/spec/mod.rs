@@ -17,9 +17,11 @@ use rheon_mixers::{Attention, Grouped, NoNorms, NoRotation, Rotary};
 
 use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Table};
 
+mod build;
 mod load;
 mod resolve;
 
+pub use build::{Described, build};
 pub use load::{
     LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, LoadedDeclaration, LoadedSpec,
     StateParamsOf, load,
@@ -513,6 +515,7 @@ pub struct Spec<C: Choices> {
     ends: Option<Desc<C::Ends>>,
     last: Option<String>,
     within: Option<String>,
+    stops: Vec<u32>,
     declared: Vec<Declaration<C>>,
     runs: Vec<Run>,
     /// Layers declared so far: the next is named after them.
@@ -530,6 +533,7 @@ impl<C: Choices> Spec<C> {
             ends: None,
             last: None,
             within: None,
+            stops: Vec::new(),
             declared: Vec::new(),
             runs: Vec::new(),
             layers: 0,
@@ -568,6 +572,13 @@ impl<C: Choices> Spec<C> {
     #[must_use]
     pub fn within(mut self, prefix: &str) -> Self {
         self.within = Some(prefix.into());
+        self
+    }
+
+    /// The tokens that end a reply.
+    #[must_use]
+    pub fn stops(mut self, tokens: &[u32]) -> Self {
+        self.stops = tokens.into();
         self
     }
 
@@ -724,6 +735,7 @@ impl<C: Choices> fmt::Debug for Spec<C> {
             .field("ends", &self.ends)
             .field("last", &self.last)
             .field("within", &self.within)
+            .field("stops", &self.stops)
             .field("declared", &self.declared)
             .field("runs", &self.runs)
             .finish_non_exhaustive()
