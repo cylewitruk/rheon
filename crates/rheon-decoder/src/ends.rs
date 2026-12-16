@@ -301,7 +301,7 @@ impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> EndsSlots<B, Q>
 }
 
 /// Fails unless a table head of `params` scores in its rows' type, or in `f32` without a term (`termed`).
-fn check_logits(params: &TableParams, termed: bool) -> Result<()> {
+pub fn check_logits(params: &TableParams, termed: bool) -> Result<()> {
     match params.logits() {
         logits if logits == params.dtype => Ok(()),
         DType::F32 if termed => Err(Error::Unsupported(
