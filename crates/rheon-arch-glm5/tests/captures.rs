@@ -15,9 +15,10 @@ use rheon_core::{
     WeightArithmetic::Rounded,
 };
 use rheon_layers::attn::{
-    CaptureLatent, Chunk, IndexState, IndexWeights, LatentArithmetic, LatentAttention,
+    CaptureLatent, Chunk, IndexScores, IndexState, IndexWeights, LatentArithmetic, LatentAttention,
     LatentCapture, LatentParams, LatentState, LatentWeights, PooledIndex,
     Rounding::{self, Once, Staged},
+    ScoredRows,
 };
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_testing::{device, recorded::same_tensors, values};
@@ -703,6 +704,115 @@ fn same(name: &str, got: &[u8], want: &[u8], zero: bool) -> usize {
     aligned
 }
 
+/// Each ranked row's block scores by [`IndexScores`] alone, as [`PooledIndex::score_params`] sets it, from the captured index queries,
+/// head weights and pooled keys of every step of every case in `profile`, all of a step's rows in one call, against those captured
+/// in the file `recorded`; if `zero`, each captured score of `-0` is taken as `+0`. Returns how many scores were compared.
+fn scores_from_captures<B: IndexScores + ReadBack>(
+    b: &B,
+    profile: Profile,
+    recorded: &[u8],
+    zero: bool,
+) -> usize {
+    let recorded = Safetensors::parse(recorded).unwrap();
+    let mut compared = 0;
+    for case in cases()
+        .iter()
+        .filter(|case| case.profiles().contains(&profile))
+    {
+        let (dtype, index) = (case.dtype, case.index);
+        let mut pooled: Vec<Vec<u8>> = (case.held.iter().enumerate())
+            .map(|(sequence, &n)| Cache::made(case, sequence, n).0[3].clone())
+            .collect();
+        let mut starts = case.held.to_vec();
+        for (at, steps) in case.steps.iter().enumerate() {
+            let name = |part: &str| format!("{}.{profile:?}.{at}.{part}", case.name);
+            let get = |part: &str| recorded.get(&name(part)).unwrap().bytes().to_vec();
+            let rows: Vec<usize> = (steps.iter())
+                .map(|chunks| chunks.iter().map(|&(rows, _)| rows).sum())
+                .collect();
+            for (sequence, held) in pooled.iter_mut().enumerate() {
+                if let Some(step) = recorded.get(&name(&format!("{sequence}.pooled"))) {
+                    held.extend(step.bytes());
+                }
+            }
+
+            // Each row's complete blocks, if it ranks them.
+            let seen: Vec<usize> = (starts.iter().zip(&rows))
+                .flat_map(|(&start, &rows)| start + 1..=start + rows)
+                .map(|n| if n > index.topk { n / index.block } else { 0 })
+                .collect();
+            let places = seen.iter().copied().max().unwrap_or(0).max(1);
+            let total = seen.len();
+            let [queries, weights] =
+                ["index_queries", "weights"].map(|part| device::upload_bytes(b, &get(part)));
+            let [queries, weights] = [&queries, &weights].map(|buffer| CacheRows {
+                buffer,
+                start: 0,
+                rows: total,
+            });
+            // A row more, so that no buffer is empty.
+            let row = vec![0; index.dim * dtype.size_bytes()];
+            let keys: Vec<B::Buffer> = (pooled.iter())
+                .map(|held| device::upload_bytes(b, &[&held[..], &row].concat()))
+                .collect();
+            let sequences: Vec<ScoredRows<'_, B>> = (rows.iter().zip(&keys).zip(&pooled))
+                .map(|((&rows, buffer), held)| ScoredRows {
+                    rows,
+                    keys: vec![CacheRows {
+                        buffer,
+                        start: 0,
+                        rows: held.len() / (index.dim * dtype.size_bytes()),
+                    }],
+                })
+                .collect();
+            let params = index.score_params(dtype, profile, places);
+            let mut out = b
+                .alloc(&TensorDesc::new(DType::F32, [total, places]))
+                .unwrap();
+            device::run(b, |batch| {
+                b.index_scores(
+                    batch, &params, &queries, &weights, &sequences, &seen, &mut out,
+                )
+            })
+            .unwrap();
+            let got = values::floats(DType::F32, &b.read_back(&out).unwrap());
+
+            for (row, &seen) in seen.iter().enumerate().filter(|(_, seen)| **seen > 0) {
+                let want = values::floats(DType::F32, &get(&format!("scores.{row}")));
+                let want = want.iter().map(|&w| if zero && w == 0.0 { 0.0 } else { w });
+                let scored = &got[row * places..][..seen];
+                for (place, (got, want)) in scored.iter().zip(want).enumerate() {
+                    let same = got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan();
+                    assert!(
+                        same,
+                        "{}, row {row}, block {place}: {got} for {want}",
+                        name("")
+                    );
+                }
+                // Past its blocks.
+                let past = &got[row * places + seen..(row + 1) * places];
+                assert!(past.iter().all(|&v| v == f32::NEG_INFINITY));
+                compared += seen;
+            }
+            for (start, rows) in starts.iter_mut().zip(rows) {
+                *start += rows;
+            }
+        }
+    }
+    compared
+}
+
+/// The scores that the whole op captured, from its captured inputs, on the CPU.
+#[test]
+fn index_scores_alone_are_the_cpus_captures() {
+    for profile in [Native, Replay] {
+        let path = rheon_testing::fixtures!()
+            .path(&format!("recorded/latent_captures_{profile:?}_cpu.bin"));
+        let recorded = std::fs::read(path).unwrap();
+        assert!(scores_from_captures(&Cpu::new(), profile, &recorded, profile == Native) > 0);
+    }
+}
+
 /// The CPU's captures of each profile, as recorded. They were recorded while the *Native* sum of a block's heads started from `-0`;
 /// it starts from `+0` now, as Metal's does, so every score of `-0` there is `+0` here, and nothing else changed.
 #[test]
@@ -726,7 +836,25 @@ mod metal {
     use rheon_backend_metal::Backend;
     use rheon_core::Profile::{Native, Replay};
 
-    use super::captures;
+    use super::{captures, scores_from_captures};
+
+    /// The scores that the whole op captured, from its captured inputs, on Metal, where they were recorded.
+    #[test]
+    fn index_scores_alone_are_metals_captures() {
+        let recorded = rheon_testing::recorded!();
+        let gpu = rheon_backend_metal::architecture().unwrap();
+        if !recorded.on_recorded_gpu(&gpu) {
+            eprintln!("skipped: Metal's captures were made on another kind of GPU than {gpu}");
+            return;
+        }
+        for profile in [Native, Replay] {
+            let path = rheon_testing::fixtures!()
+                .path(&format!("recorded/latent_captures_{profile:?}_metal.bin"));
+            let recorded = std::fs::read(path).unwrap();
+            let backend = Backend::new().unwrap();
+            assert!(scores_from_captures(&backend, profile, &recorded, false) > 0);
+        }
+    }
 
     /// Metal's captures of each profile, as recorded.
     #[test]

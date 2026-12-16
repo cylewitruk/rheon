@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use rheon_core::{CacheRows, DType, Profile, Result, TensorDesc, backend::Backend as _};
+use rheon_core::{CacheRows, DType, Error, Profile, Result, TensorDesc, backend::Backend as _};
 use rheon_layers::{
     attn::{
-        IndexScores, MaskBlocks, PickBest, PickParams, ScoreParams, ScoredRows, check_index_scores,
-        check_mask_blocks, check_pick_best,
+        HeadSum, IndexScores, MaskBlocks, PickBest, PickParams, ScoreParams, ScoredRows,
+        check_index_scores, check_mask_blocks, check_pick_best,
     },
     base::{RowBlockMax, check_row_block_max},
 };
@@ -16,6 +16,7 @@ use crate::{
     attn::{Part, adjacent, parts},
     base::{Element, Family, kernel, launch_over, record, u64_of},
     kernels::{Arg, Launch},
+    tables::table,
 };
 
 const INDEX_SCORES: Family = Family::new("index_scores_f32", "index_scores_bf16");
@@ -47,36 +48,55 @@ fn runs(keys: &[CacheRows<'_, Backend>], width: usize) -> Vec<(Arg, Vec<Arg>, us
         .collect()
 }
 
-/// Its sums in the CPU's order, a thread a row and key, with contraction off: the CPU's bytes, in both profiles.
+/// Its sums in the CPU's order, a thread a row and key, with contraction off: the CPU's bytes, in both profiles. Every
+/// [`DotOrder`](rheon_layers::attn::DotOrder) adds as `Sequential`; heads interleaved are refused.
 impl IndexScores for Backend {
     fn index_scores(
         &self,
         batch: &mut Batch,
         params: &ScoreParams,
-        queries: &Buffer,
-        weights: &Buffer,
+        queries: &CacheRows<'_, Self>,
+        weights: &CacheRows<'_, Self>,
         sequences: &[ScoredRows<'_, Self>],
+        counts: &[usize],
         out: &mut Buffer,
     ) -> Result<()> {
-        check_index_scores::<Self>(params, queries, weights, sequences, out)?;
+        check_index_scores::<Self>(params, queries, weights, sequences, counts, out)?;
+        if params.head_sum == HeadSum::Interleaved {
+            return Err(Error::Unsupported("index heads added in lanes, on CUDA"));
+        }
         let t = Element::new(params.dtype)?;
         let replay = u32::from(params.profile == Profile::Replay);
-        let width = params.dim * params.dtype.size_bytes();
+        let size = params.dtype.size_bytes();
+        let width = params.dim * size;
+        let [queries, weights] = [
+            (queries, params.heads * width),
+            (weights, params.heads * size),
+        ]
+        .map(|(rows, bytes)| Arg::At(Arc::clone(&rows.buffer.0), rows.start * bytes));
+        let counts = table(self, &counts.iter().map(|&n| u64_of(n)).collect::<Vec<_>>())?;
         let mut launches = Vec::new();
         let mut row = 0;
         for s in sequences.iter().filter(|s| s.rows > 0) {
             let mut first = 0;
             for (keys, held, count) in runs(&s.keys, width) {
+                // No row scores keys past its places, which may be fewer than the keys.
+                let count = count.min(params.places - first);
+                if count == 0 {
+                    break;
+                }
                 let mut args = vec![
-                    Arg::In(Arc::clone(&queries.0)),
-                    Arg::In(Arc::clone(&weights.0)),
+                    queries.clone(),
+                    weights.clone(),
                     keys,
                     Arg::Out(Arc::clone(&out.0)),
+                    Arg::In(Arc::clone(&counts.0)),
                 ];
                 let sizes = [row, s.rows, count, params.heads, params.dim];
                 args.extend(sizes.map(|n| Arg::U64(u64_of(n))));
                 args.extend([params.places, first].map(|n| Arg::U64(u64_of(n))));
-                args.extend([Arg::F32(params.scale), Arg::U32(replay)]);
+                let inner = params.inner.unwrap_or(1.0);
+                args.extend([Arg::F32(params.scale), Arg::F32(inner), Arg::U32(replay)]);
                 args.extend(held);
                 launches.push(launch_over(self, t, INDEX_SCORES, s.rows * count, args)?);
                 first += count;

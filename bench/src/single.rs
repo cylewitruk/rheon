@@ -87,9 +87,9 @@ mod metal {
     };
     use rheon_layers::{
         attn::{
-            AttendParams, Combining, IndexScores as _, KeyedRows, PickParams, PickedSource,
-            PoolGated as _, PoolParams, PooledIndex, ScoreParams, ScoredRows, Span, SumFrom,
-            Weighting,
+            AttendParams, Combining, DotOrder, HeadSum, IndexScores as _, KeyedRows, PickParams,
+            PickedSource, PoolGated as _, PoolParams, PooledIndex, ScoreParams, ScoredRows, Span,
+            SumFrom, Weighting,
         },
         base::{CopyRows as _, GroupedLinear, Linear},
         residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _},
@@ -1142,6 +1142,14 @@ mod metal {
             }
             let mut out = backend.alloc_unset(&out).map_err(told)?;
             let arm = self.arm;
+            // Each row scores all its sequence's keys.
+            let rows = case.own_rows() * ready.keys.len();
+            let all = vec![usize::MAX; rows];
+            let [queries, weights] = [&inputs[0], &inputs[1]].map(|buffer| CacheRows {
+                buffer,
+                start: 0,
+                rows,
+            });
             self.device
                 .run(&ready.queue, times, |batch| match case.piece {
                     weighted::Piece::Scores => {
@@ -1152,6 +1160,9 @@ mod metal {
                             heads: case.heads,
                             dim: case.dim,
                             scale,
+                            inner: None,
+                            head_sum: HeadSum::InOrder,
+                            dots: DotOrder::Blocked,
                             profile: match case.profile {
                                 weighted::Rounds::Replay => rheon_core::Profile::Replay,
                                 weighted::Rounds::Native => rheon_core::Profile::Native,
@@ -1171,7 +1182,7 @@ mod metal {
                             })
                             .collect();
                         backend.index_scores(
-                            batch, &params, &inputs[0], &inputs[1], &sequences, &mut out,
+                            batch, &params, &queries, &weights, &sequences, &all, &mut out,
                         )
                     }
                     weighted::Piece::Pick => {
