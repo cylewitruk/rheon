@@ -39,13 +39,23 @@ pub fn bare<C: Choices<Shortcut = Plain, Ends = Table>>() -> Spec<C> {
 
 /// `file` with made-up `f32` weights of `shape`, named `{name}.weight`: the same for a name.
 pub fn put(file: &mut TensorFile, name: &str, shape: &[usize]) {
-    let seed = name
+    made(file, format!("{name}.weight"), name, shape);
+}
+
+/// `file` with a made-up `f32` tensor of `shape`, named `name` in full: the same for a name.
+pub fn put_tensor(file: &mut TensorFile, name: &str, shape: &[usize]) {
+    made(file, name.into(), name, shape);
+}
+
+/// `file` with made-up `f32` values of `shape` as `tensor`, the same for a `seed`.
+fn made(file: &mut TensorFile, tensor: String, seed: &str, shape: &[usize]) {
+    let seed = seed
         .bytes()
         .fold(7, |seed, b| (seed * 31 + usize::from(b)) % 9973);
     let made = values::around(shape.iter().product(), seed, 0.5);
     let desc = TensorDesc::new(DType::F32, shape);
     let bytes = values::bytes(DType::F32, &made);
-    file.insert(format!("{name}.weight"), desc, bytes).unwrap();
+    file.insert(tensor, desc, bytes).unwrap();
 }
 
 /// Made-up weights of [`bare`]'s ends, last norm and each layer's two norms, and of `parts`, each named under its layer's, of its

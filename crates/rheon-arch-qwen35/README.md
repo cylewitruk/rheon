@@ -8,7 +8,8 @@ builds on its layers; Qwen3.5 itself runs only from code for now, as it has no f
 
 - **A model, not yet a family:** it has no `family` module, so neither the builder (`rheon::Engine::for_model`) nor `rheon`
   opens a folder of it, and its chat format is joined to no model ([#165](https://github.com/cylewitruk/rheon/issues/165)). It is
-  loaded by hand: `load` over a backend, a format, a tensor source, an expert catalog and a store.
+  loaded by hand: `load` over a backend, a format, a tensor source, an expert catalog and a store. Its gated delta attention,
+  attention and shared expert it loads by their descriptions (`rheon_decoder::spec`), which `delta` and `shared` make of its config.
 - **Shares code with Qwen4:** [`rheon-arch-qwen4`](../rheon-arch-qwen4) depends on it for the layers the two have in common
   (gated delta attention, attention with an output gate, the routed experts and their route, the shared expert, tensor names and
   MLX's stacks).

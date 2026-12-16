@@ -84,9 +84,15 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 - **A piece describes itself** without `B` or `Q` (`Describe`): plain data, its sizes and the names of its tensors under its own,
   which it lists (`Named`). A piece without a description isn't held by a spec.
 - **A description loads its piece,** by a trait of its slot over `B` and `Q`: `LoadMixer<B, Q, M>` (its states' settings, its own
-  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`; and attention's rotation, `LoadRotation<B, Q, R>`. It is handed a
-  `LoadCx`: the loader, the rows' type and width, and the rotation tables made so far. The running traits (`Mixer`, `Feed`, …) don't
-  change for it.
+  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`; and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its norms
+  of heads (`LoadHeadNorms<B, Q, N>`) and its rotation (`LoadRotation<B, Q, R>`). It is handed a `LoadCx`: the loader, the rows'
+  type and width, and the rotation tables made so far; a family that loads by hand makes one (`LoadCx::new`) to load a described
+  piece among its own. The running traits (`Mixer`, `Feed`, …) don't change for it.
+- **Pieces with descriptions:** two kinds of mixers, `Either<A, C>`, by `Or` of theirs; attention over all rows of plain or gated
+  keys (`GatedGrouped`, each head's gates beside its queries in one matrix), with or without RMS norms of heads (`RmsHeads`), turned
+  whole, in part (`PartialRotary`) or not; gated delta attention (`GatedDelta`), its convolution stored channel by channel; a gated
+  feed, and one scaled by a gate of its own (`Scaled`); plain residuals; table ends. The rows' type and width aren't a piece's, so
+  no description holds them. Qwen3.5 and Qwen4 load their gated delta, gated keys and shared feeds by these descriptions.
 - **A spec** (`Spec<C>`) is the model's settings, its declarations and its runs, in order. A declaration is a part's weights, named
   once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
   copyable handle and may run any number of times, its runs sharing its weights by `Arc`, and terms on them if they are given to the
@@ -104,8 +110,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   are the spec's parts', as they were its own.
 - **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
   `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. Where its
-  running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds. Two kinds of
-  mixers in one model (`Either`) and routed experts aren't composed yet.
+  running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model
+  of two kinds of mixers, rheon's and its own. Routed experts aren't composed yet.
 
 ## Builder
 

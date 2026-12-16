@@ -3,8 +3,7 @@
 use std::{collections::BTreeMap, convert::Infallible, marker::PhantomData, sync::Arc};
 
 use rheon_arch_qwen35::{
-    Experts, Route, delta, delta_layer, expert_names_of, gated_attention, names, route_of, router,
-    router_values, shared,
+    Experts, Route, delta, expert_names_of, names, route_of, router, router_values, shared,
 };
 use rheon_core::{
     Activations, Backend, DType, Error, Expert as _, ExpertCatalog, ExpertStore, LayerNames,
@@ -12,9 +11,10 @@ use rheon_core::{
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
-    Copied, Decoder, DraftLayout, Gated, GatedWeights, Layout, Loaded, LoadedDraft, Model, NGrams,
-    NGramsParams, NGramsWeights, NoTokens, Part, Routed, Scaled, StreamJoin, StreamJoinParams,
-    StreamJoinWeights, Table, TableParams, TableWeights, Tables, Uses, Work,
+    Copied, Decoder, DraftLayout, Gated, Layout, Loaded, LoadedDraft, Model, NGrams, NGramsParams,
+    NGramsWeights, NoTokens, Part, Routed, Scaled, StreamJoin, StreamJoinParams, StreamJoinWeights,
+    Table, TableParams, TableWeights, Tables, Uses, Work,
+    spec::{GatedGroupedSpec, GatedSpec, LoadCx, LoadFeed, LoadKeys as _, LoadMixer},
 };
 use rheon_experts::{Home, Part as StackedPart, Stacks};
 use rheon_layers::{
@@ -24,7 +24,7 @@ use rheon_layers::{
         load::row_type,
     },
     embed::{NGramHash, NGramIds, StreamGate},
-    ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
+    ffn::{FeedForward, SwigluArithmetic, SwigluParams},
     moe::{
         MoeBlock, Normalize, OfScoresParams, OnHost, PartedParams, PartedWeights, RouteSteps,
         Routes, RunsRouted, Swiglu,
@@ -311,8 +311,12 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
         let c = self.config;
         match kind {
             LayerKind::Delta => {
-                let layer = delta_layer(c.delta);
-                let weights = delta(&self.loader, &c.delta, &format!("{name}.linear_attn"))?;
+                let mut cx = LoadCx::new(self.loader, c.delta.dtype, c.delta.hidden);
+                let (layer, weights) = LoadMixer::<_, _, GatedDelta>::load(
+                    &delta(&c.delta),
+                    &mut cx,
+                    &format!("{name}.linear_attn"),
+                )?;
                 Ok((
                     Or::First(layer.state()?),
                     Or::First(layer),
@@ -336,8 +340,10 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
                     Ok::<_, Error>(Product { matrix, bias: None })
                 };
                 let width = c.attend.key;
+                let mut cx = LoadCx::new(self.loader, c.attend.dtype, c.hidden);
+                let keys = GatedGroupedSpec::default().load(&mut cx, &c.attend, &attention)?;
                 let weights = AttentionWeights {
-                    keys: gated_attention(&self.loader, &c.attend, c.hidden, &attention)?,
+                    keys,
                     reading: IndexedWeights {
                         queries: rows(0..i.heads * i.dim)?,
                         key: rows(i.heads * i.dim..(i.heads + 1) * i.dim)?,
@@ -921,7 +927,9 @@ where
         Ok((state, Work::Tokens((used, params, weights))))
     };
     let follows = |mlp: &str, at: u16| {
-        let (params, weights) = shared(&r.loader, dtype, [c.hidden, inner], mlp)?;
+        let mut cx = LoadCx::new(r.loader, dtype, c.hidden);
+        let (params, weights) =
+            LoadFeed::<_, _, Scaled<Gated>>::load(&shared(inner), &mut cx, mlp)?;
         Ok(Work::Experts(at, Some((params, Arc::new(weights)))))
     };
     let model = body::<Qwen4Moe<Q, H>, B, Q, _, _, _>(&r, tokens, follows)?;
@@ -967,21 +975,9 @@ where
     let dtype = c.streams.dtype;
     let tokens = |_, _| Err(Error::InvalidConfig("a dense Qwen4 with n-grams".into()));
     let follows = |mlp: &str, _| {
-        let matrix =
-            |part: &str, rows, cols| r.loader.matrix(&format!("{mlp}.{part}_proj"), rows, cols);
-        let params = SwigluParams {
-            dtype,
-            hidden: c.hidden,
-            intermediate: inner,
-            clamp: None,
-            stacked: false,
-            arithmetic: SwigluArithmetic::DEFAULT,
-        };
-        let weights = GatedWeights::Plain(SwigluWeights {
-            gate: matrix("gate", inner, c.hidden)?,
-            up: matrix("up", inner, c.hidden)?,
-            down: matrix("down", c.hidden, inner)?,
-        });
+        let mut cx = LoadCx::new(r.loader, dtype, c.hidden);
+        let feed = GatedSpec::new(inner, SwigluArithmetic::DEFAULT);
+        let (params, weights) = LoadFeed::<_, _, Gated>::load(&feed, &mut cx, mlp)?;
         Ok(Work::Feed((params, Arc::new(weights))))
     };
     let model = body::<Qwen4Dense<Q>, B, Q, _, _, _>(&r, tokens, follows)?;

@@ -111,6 +111,20 @@ fn what_isnt_built_is_refused() {
 }
 
 #[test]
+fn attention_and_delta_attention_of_rows_of_another_type_are_refused() {
+    let config = read(text()).unwrap();
+    config.validate().unwrap();
+
+    let mut attention = config.clone();
+    attention.attend.dtype = DType::F32;
+    assert_matches!(attention.validate(), Err(_));
+
+    let mut delta = config;
+    delta.delta.dtype = DType::F32;
+    assert_matches!(delta.validate(), Err(_));
+}
+
+#[test]
 fn what_isnt_said_is_the_authors_default() {
     let mut text = text();
     let map = text.as_object_mut().unwrap();
