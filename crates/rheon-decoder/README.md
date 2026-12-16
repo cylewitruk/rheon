@@ -53,8 +53,10 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
 - **Described in code** (`spec`): pieces' descriptions apart from backend and format (`Describe`), a model's choices
   (`Choices`, `Composed`), and a `Spec` of declarations, each a part's weights named once, and the parts that run them, a
   declaration as often as asked, each mixer's run with its own state. A spec resolves once into the decoder's layout, each part
-  naming its declaration and each state its writer (`Resolved`), and loads each declaration once onto a backend (`load`): grouped
-  attention with or without rotation, a gated feed, plain residuals and table ends. `build` makes the resolved spec a decoder of
+  naming its declaration and each state its writer (`Resolved`), and loads each declaration once onto a backend (`load`): two kinds
+  of mixers (`Either`), grouped attention of plain or gated keys, with or without norms of heads, turned whole, in part or not, gated
+  delta attention, a gated feed and one scaled by a gate, plain residuals and table ends; a model of them equals one built by hand of
+  the same tensors (`tests/spec_pieces.rs`). `build` makes the resolved spec a decoder of
   `Described` choices, whose settings are the resolved spec and whose layout each step borrows; the parts that run one declaration
   share its weights by `Arc`, and the engine shares the resolved spec with it. Llama is its spec, and layers
   run twice give the bytes of their copies. Terms installed by address (`with_term_records`) attach to one part (`parts.N`) or to
@@ -62,7 +64,7 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
   one parameter from all of them. `Resolved::names` lists the tensors a spec reads, which the builder
   (`rheon::Engine::composed`) holds against the format before it builds one, over tensors with or without a folder. A crate outside
   the workspace composes models so, one with a mixer of its own ([`examples/composed`](../../examples/composed/README.md)).
-- **Open:** two kinds of mixers, routed experts, and the other families as specs
+- **Open:** routed experts, and the other families as specs
   ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know

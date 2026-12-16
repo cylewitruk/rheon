@@ -1,7 +1,7 @@
 # composed
 
 A crate outside rheon's workspace that composes models in code, over weights in memory: one of rheon's own pieces, one with a mixer
-rheon doesn't have, and one whose attention is rheon's but for its rotation. It shows that a model needs no family's crate, no
+rheon doesn't have, one whose attention is rheon's but for its rotation, and one of two kinds of mixers, rheon's and its own. It shows that a model needs no family's crate, no
 `config.json` and no folder, and that a piece, or a piece of a piece, can come from a user's own crate, with nothing of rheon changed.
 
 ## Where it fits
@@ -57,6 +57,9 @@ Tested on the CPU, in CI (the `outside` job, on macOS: format, clippy, tests and
 - A model whose attention turns heads by `Interleaved` gives the scores of rheon's `Rotary` over the same weights with each head's
   query and key rows reordered from pairs of neighbours to pairs of halves, within `1e-5` (the order of a head's sums differs), over
   a prompt read in steps of several cuts; over the rows as they are, its scores differ.
+- A model of two kinds of mixers, rheon's gated delta attention and `Shift` (`Either`), each with a feed scaled by a gate, builds over
+  its convolution stored as a checkpoint stores it, and generates through the engine the best token of each row's scores, the same
+  when built again.
 - A mixer that asks for an op no backend has isn't built on the CPU; with the op, it is (doctests).
 
 Its logits aren't held against a reference: nothing defines these models but their parts. Nothing is measured, and it has run on no
@@ -65,4 +68,3 @@ GPU.
 ## To know
 
 - It isn't a workspace member and has its own `Cargo.lock`: the workspace's build and tests don't compile it.
-- Two kinds of mixers in one composed model aren't composable yet: `Either` has no description.
