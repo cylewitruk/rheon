@@ -143,7 +143,7 @@ fn a_conversations_ids_are_those_transformers_gives() {
 fn chatting(
     made: &Made,
     tensors: &Checkpoint<Vec<u8>>,
-) -> ReadyAlone<Backend, Glm5, Affine, Chat<chat::Glm5>> {
+) -> ReadyAlone<Backend, Glm5, Affine, Checkpoint<Vec<u8>>, Chat<chat::Glm5>> {
     Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, tensors).stored_as::<Affine>())
         .using_backend(Backend::new())

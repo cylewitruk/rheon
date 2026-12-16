@@ -292,12 +292,12 @@ impl<B: Blocks, X: Experts> ExpertStore<B> for Arena<B, X> {
     }
 }
 
-impl<B: Blocks, X: Experts> MakeStore<B, X> for InArena {
+impl<B: Blocks, X: Experts, T> MakeStore<B, X, T> for InArena {
     type Settings = ArenaSettings;
     type Opened = (ssd::Disks<X>, Self);
     type Store = Arena<B, X>;
 
-    fn open(self, files: ExpertFiles<'_, X>, _: &ArenaSettings) -> Result<Self::Opened> {
+    fn open(self, files: ExpertFiles<'_, X, T>, _: &ArenaSettings) -> Result<Self::Opened> {
         Ok((Disks.open(files, &SourceSettings::default())?, self))
     }
 

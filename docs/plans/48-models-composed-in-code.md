@@ -237,8 +237,8 @@ layouts where their arithmetic is the same may differ.
 
 - **The model isn't read from a `config.json`.** What one in the folder says of how weights are quantized still is, as a format may need it
   and it may contradict the call.
-- **Tensors need no folder** unless something reads files: experts or tables from disk, text. Experts come from a source in
-  memory through the readers there are, once what makes a store takes a source that owns its tensors and not only a folder.
+- **Tensors need no folder** unless something reads files: experts or tables from disk, text. Experts come from the tensors given
+  through `Given` ([composition](../design/composition.md#builder)), once a routed model is built without a folder.
 - **The tokens that end a reply** are the spec's. Text comes from a folder that the call names.
 
 ## Held against the families
@@ -260,7 +260,7 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 3 | **Routed experts:** the choice, the loading contract once, ranks comparing specs, a store over a source in memory; mixers of two kinds, gated delta, a feed with a gate. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
+| 3 | **Routed experts:** the choice, the loading contract once, ranks comparing specs; mixers of two kinds, gated delta, a feed with a gate. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
 | 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |

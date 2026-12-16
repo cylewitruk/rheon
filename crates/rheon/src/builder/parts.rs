@@ -46,7 +46,7 @@ pub fn holds(placement: &Placement, rank: u16, has: impl Fn(ExpertKey) -> bool) 
     let lacked = placement.keys_of(rank).find(|&key| !has(key));
     lacked.map_or(Ok(()), |key| {
         Err(Error::InvalidConfig(format!(
-            "{key:?} isn't on rank {rank}'s disks"
+            "{key:?} isn't among what rank {rank} holds"
         )))
     })
 }
@@ -273,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rank_whose_disks_lack_an_expert_its_placement_gives_it_fails() {
+    fn a_rank_that_lacks_an_expert_its_placement_gives_it_fails() {
         let catalog = catalog();
         let placement = alone(&catalog);
         holds(&placement, 0, |_| true).unwrap();

@@ -483,13 +483,13 @@ macro_rules! routed {
             B: Platform + RoutedBackend<<Self as ExpertSource<Q>>::Experts>,
             Q: FromFiles,
             Self: LoadRouted<B, Q> + MigrateExperts<Q>,
-            <RoutedModel<B, Self, Q> as Architecture<B>>::State: SequenceState,
-            <<RoutedModel<B, Self, Q> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
+            <RoutedModel<B, Self, Q, Checkpoint<Mmap>> as Architecture<B>>::State: SequenceState,
+            <<RoutedModel<B, Self, Q, Checkpoint<Mmap>> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
             <<Self as ExpertSource<Q>>::Experts as Experts>::By:
                 RunsExperts<B, <Self as ExpertSource<Q>>::Experts>,
             Slot: ChoosingOn<B>,
-            RoutedEngine<B, Self, Q, Unlinked>: Timing,
-            RoutedEngine<B, Self, Q, <B::Link as MakeRequesting<B>>::Link>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, Unlinked>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, <B::Link as MakeRequesting<B>>::Link>: Timing,
         {
             fn run(
                 run: &Run,

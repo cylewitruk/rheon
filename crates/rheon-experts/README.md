@@ -13,7 +13,7 @@ A store is the `ExpertStore` that a model and the expert-parallel pass ask for l
 
 | Piece | What it is | Implemented from outside in |
 | ---- | ---- | ---- |
-| `Reader` | Where records come from: `SourceReader` over any `TensorSource`, `MemoryReader`, `Hosted<R>` (a host-memory tier in front of another reader) | [`choices.rs`](../rheon/tests/choices.rs)' `InMemory`, through the builder's `MakeReader` |
+| `Reader` | Where records come from: `SourceReader` over any `TensorSource`, which has an expert if its source holds the record's tensors; `MemoryReader`, `Hosted<R>` (a host-memory tier in front of another reader) | The builder's `Given` (a `SourceReader`); [`choices.rs`](../rheon/tests/choices.rs)' `InMemory`, through the builder's `MakeReader` |
 | `Keep` | A rule of what stays: `Recent`, `Faded` (uses that fade, by `Fading`'s half-lives), `Popular` | [`tests/on_demand.rs`](tests/on_demand.rs)' `Counted` and `AllReady` |
 | `Resident` | Every expert loaded once, and kept | |
 | `OnDemand<B, R, K>` | A fixed number of slots, loaded when asked for, with threads that read if given | A store of one's own implements core's `ExpertStore`: [the arena](../rheon/tests/arena.rs) |

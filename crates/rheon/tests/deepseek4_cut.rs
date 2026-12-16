@@ -289,7 +289,7 @@ trait CutModel<B: Runs>:
 
 macro_rules! cut_model {
     ($($backend:ty),*) => {$(
-        impl CutModel<$backend> for RoutedModel<$backend, DeepSeek4, BlockFloat> {
+        impl CutModel<$backend> for RoutedModel<$backend, DeepSeek4, BlockFloat, Checkpoint<Mmap>> {
             fn model_config(&self) -> &Config {
                 self.config()
             }
@@ -316,7 +316,7 @@ macro_rules! on_cut {
         // SAFETY: nothing changes the cut's files while the test runs.
         let tensors = unsafe { Checkpoint::map(&dir) }.unwrap();
         let $b = $backend;
-        let mut ready: ReadyAlone<_, DeepSeek4, BlockFloat> = Engine::for_model::<DeepSeek4>()
+        let mut ready: ReadyAlone<_, DeepSeek4, BlockFloat, _> = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&dir, &tensors).stored_as::<BlockFloat>())
             .using_backend($b.clone())
             .with_settings(settings)

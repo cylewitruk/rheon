@@ -320,7 +320,7 @@ pub struct Stored<B: Backend, Q: FromFiles, S> {
 
 /// Builds the experts of the model of `tensors` on `backend` as the engines do, run as `options` say, in the store that `store` makes as
 /// `settings` say, for a rank that runs every one of them.
-pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>>>(
+pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T>>(
     backend: Arc<B>,
     tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
     options: &ModelSettings,
@@ -332,6 +332,7 @@ pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>>>(
         catalog: Arc::clone(&catalog),
         dir: opened.experts.dir,
         ways: &opened.experts.ways,
+        view: &opened.experts.tensors,
     };
     let every: Vec<ExpertKey> = catalog.keys().collect();
     let made = S::make(store.open(files, settings)?, &backend, &every, settings)?;

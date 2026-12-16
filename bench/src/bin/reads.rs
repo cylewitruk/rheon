@@ -51,7 +51,7 @@ mod macos {
         family::{Model as _, Tensors},
         metal::Backend,
         quant_mlx::Affine,
-        safetensors::Checkpoint,
+        safetensors::{Checkpoint, Mmap},
         settings::{Layers, Sections as _},
     };
     use rheon_arch_glm5::family::{self as glm5, Glm5};
@@ -59,7 +59,7 @@ mod macos {
     use serde_json::json;
 
     /// The store, as the engine makes it.
-    type Kept = Store<Backend, glm5::Experts<Affine>>;
+    type Kept = Store<Backend, glm5::Experts<Affine>, Checkpoint<Mmap>>;
     /// The experts of the model, in that store.
     type Stored = glm5::Stored<Backend, Affine, Kept>;
 

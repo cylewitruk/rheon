@@ -1,6 +1,6 @@
 //! What makes a rank's store of experts, for the builder's [`cached_in`](super::ExpertChoices::cached_in): [`MakeStore`], in two
-//! phases, and [`OnDemand`], the one a builder takes unless told otherwise, over what makes its reader ([`MakeReader`]) and its rule of
-//! what is kept ([`MakeRule`]).
+//! phases, and [`OnDemand`], the one a builder takes unless told otherwise, over what makes its reader ([`MakeReader`]: [`Disks`], or
+//! [`Given`] for the tensors the builder is given) and its rule of what is kept ([`MakeRule`]).
 //!
 //! What can't make a store of the model's experts on the builder's backend is refused when the engine is built, here one that asks for
 //! memory that the backend pins:
@@ -12,12 +12,12 @@
 //! # use rheon::builder::{RoutedBackend, store::{ExpertFiles, Made, MakeStore}};
 //! struct Pinned;
 //!
-//! impl<B: Backend + Pins, X: Experts> MakeStore<B, X> for Pinned {
+//! impl<B: Backend + Pins, X: Experts, T> MakeStore<B, X, T> for Pinned {
 //!     // …
 //! #     type Settings = ();
 //! #     type Opened = ();
 //! #     type Store = Resident<B>;
-//! #     fn open(self, _: ExpertFiles<'_, X>, (): &()) -> Result<()> { Ok(()) }
+//! #     fn open(self, _: ExpertFiles<'_, X, T>, (): &()) -> Result<()> { Ok(()) }
 //! #     fn has((): &(), _: ExpertKey) -> bool { true }
 //! #     fn make((): (), _: &Arc<B>, _: &[ExpertKey], (): &()) -> Result<Made<Resident<B>>> { todo!() }
 //! #     fn room(_: &Resident<B>) -> [usize; 2] { [0; 2] }
@@ -46,9 +46,11 @@ use std::{
 
 use rheon_core::{
     Backend, Completion as _, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, Priority,
-    Result,
+    Result, TensorSource,
 };
-use rheon_experts::{self as experts, Fading, Keep, Reader, Recording, Ways};
+use rheon_experts::{
+    self as experts, Fading, Keep, Reader, Recording, SourceReader, Stacked, Ways,
+};
 use rheon_experts_ssd::{self as ssd, Origin as _, Reads, Source, contiguous};
 use rheon_settings::Sections;
 
@@ -57,29 +59,31 @@ use super::{
     sections::{FadingSettings, OnDemandSettings, SourceSettings, StoreSettings},
 };
 
-/// The store that a builder makes unless told otherwise, of experts `X` on backend `B`.
-pub type Store<B, X> = <OnDemand as MakeStore<B, X>>::Store;
+/// The store that a builder makes unless told otherwise, of experts `X` on backend `B`, of tensors `T`.
+pub type Store<B, X, T> = <OnDemand as MakeStore<B, X, T>>::Store;
 
-/// A model's experts, as a store's sources are opened for them.
-pub struct ExpertFiles<'a, X: Experts> {
+/// A model's experts, as a store's sources are opened for them: in a folder, and among the tensors `T` that the builder is given.
+pub struct ExpertFiles<'a, X: Experts, T> {
     /// The experts: every one, those that only another rank holds too, or on a rank that serves, those that its folder describes.
     pub catalog: Arc<ExpertCatalog<X>>,
     /// The folder they are in, which other sources are copies of.
     pub dir: &'a Path,
     /// Every way in which it, or another folder of them, may keep them.
     pub ways: &'a Ways,
+    /// The tensors of that folder, as the model reads its experts' of them: each expert's slice of a stack named as its own.
+    pub view: &'a Stacked<&'a T>,
 }
 
-/// What makes a rank's store of experts `X` on backend `B`: first it opens what the experts are read from, which says those the rank
+/// What makes a rank's store of experts `X` among tensors `T` on backend `B`: first it opens what the experts are read from, which says those the rank
 /// holds, then, once it is known which of them the rank runs, it makes the store for those. Beside the store it gives what the builder
 /// does with one: readying what the rank runs, and what a report says of it. The store may outlive what it was made of, as threads
 /// read for it.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` doesn't make a store of the experts `{X}` on the backend `{B}`",
+    message = "`{Self}` doesn't make a store of the experts `{X}` on the backend `{B}` of the tensors `{T}`",
     label = "chosen with `cached_in`",
     note = "a store's maker implements `rheon::builder::store::MakeStore`, as `OnDemand` does"
 )]
-pub trait MakeStore<B: Backend, X: Experts>: Sized {
+pub trait MakeStore<B: Backend, X: Experts, T>: Sized {
     /// What it reads of the settings.
     type Settings: Sections;
     /// What experts are read from, opened.
@@ -88,7 +92,7 @@ pub trait MakeStore<B: Backend, X: Experts>: Sized {
     type Store: ExpertStore<B> + 'static;
 
     /// Opens what the experts of `files` are read from.
-    fn open(self, files: ExpertFiles<'_, X>, settings: &Self::Settings) -> Result<Self::Opened>;
+    fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Opened>;
 
     /// Whether what it `opened` holds the expert `key`.
     fn has(opened: &Self::Opened, key: ExpertKey) -> bool;
@@ -138,20 +142,20 @@ pub struct BySource {
     pub reads: Vec<Reads>,
 }
 
-/// What opens a reader of experts `X` for a store that loads them when they are asked for ([`OnDemand::reading`]).
+/// What opens a reader of experts `X` among tensors `T` for a store that loads them when they are asked for ([`OnDemand::reading`]).
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` doesn't open a reader of the experts `{X}`",
+    message = "`{Self}` doesn't open a reader of the experts `{X}` of the tensors `{T}`",
     label = "chosen with `OnDemand::reading`",
-    note = "a reader's maker implements `rheon::builder::store::MakeReader`, as `Disks` does"
+    note = "a reader's maker implements `rheon::builder::store::MakeReader`, as `Disks` and `Given` do; `Given` reads tensors that it can hold, such as an `Arc` of them"
 )]
-pub trait MakeReader<X: Experts>: Sized {
+pub trait MakeReader<X: Experts, T>: Sized {
     /// What it reads of the settings.
     type Settings: Sections;
     /// The reader.
     type Reader: Reader + 'static;
 
     /// Opens it for the experts of `files`.
-    fn open(self, files: ExpertFiles<'_, X>, settings: &Self::Settings) -> Result<Self::Reader>;
+    fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Reader>;
 
     /// What `reader` read so far. By default it doesn't say.
     fn read(reader: &Self::Reader) -> BySource {
@@ -201,14 +205,20 @@ impl MakeRule for Faded {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Disks;
 
-impl<X: Experts> MakeReader<X> for Disks {
+impl<X: Experts, T> MakeReader<X, T> for Disks {
     type Settings = SourceSettings;
     type Reader = ssd::Disks<X>;
 
     /// Each of `sources` in turn, each found as it keeps the experts, each one's origin agreeing with that of the experts'
     /// folder and with every other's; or that folder alone if none are named.
-    fn open(self, files: ExpertFiles<'_, X>, settings: &SourceSettings) -> Result<ssd::Disks<X>> {
-        let ExpertFiles { catalog, dir, ways } = files;
+    fn open(
+        self,
+        files: ExpertFiles<'_, X, T>,
+        settings: &SourceSettings,
+    ) -> Result<ssd::Disks<X>> {
+        let ExpertFiles {
+            catalog, dir, ways, ..
+        } = files;
         let mut disks = ssd::Disks::new(catalog)
             .kept(ways)
             .whole_records(settings.whole_records);
@@ -236,6 +246,31 @@ impl<X: Experts> MakeReader<X> for Disks {
             bytes: reader.bytes(),
             reads: reader.reads_by_source(),
         }
+    }
+}
+
+/// Reads experts from the tensors the builder is given, as the model reads them, in place of their folder's files: one that holds them in
+/// memory, or that has mapped them. A store holds what it reads from for as long as it lives, so it holds a clone of the tensors: an
+/// `Arc` of them shares them, where a bare `TensorFile` would be copied whole.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Given;
+
+impl<X, T> MakeReader<X, T> for Given
+where
+    X: Experts,
+    T: TensorSource + Clone + Send + Sync + 'static,
+{
+    type Settings = ();
+    type Reader = SourceReader<X, Stacked<T>>;
+
+    /// What `files` view, held: each expert's tensors as the model reads them, a slice of a stack among them. It has an expert of the
+    /// catalog if they hold every tensor of its record.
+    fn open(self, files: ExpertFiles<'_, X, T>, (): &()) -> Result<Self::Reader> {
+        let view = Stacked {
+            source: files.view.source.clone(),
+            stacks: files.view.stacks.clone(),
+        };
+        Ok(SourceReader::new(files.catalog, view))
     }
 }
 
@@ -274,18 +309,18 @@ impl<K, R> OnDemand<K, R> {
     }
 }
 
-impl<B, X, K, R> MakeStore<B, X> for OnDemand<K, R>
+impl<B, X, T, K, R> MakeStore<B, X, T> for OnDemand<K, R>
 where
     B: Backend,
     X: Experts,
     K: MakeRule,
-    R: MakeReader<X>,
+    R: MakeReader<X, T>,
 {
     type Settings = OnDemandSettings<K::Settings, R::Settings>;
     type Opened = (R::Reader, K);
     type Store = experts::OnDemand<B, R::Reader, K::Rule>;
 
-    fn open(self, files: ExpertFiles<'_, X>, settings: &Self::Settings) -> Result<Self::Opened> {
+    fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Opened> {
         Ok((self.reader.open(files, &settings.reader)?, self.rule))
     }
 
@@ -437,6 +472,8 @@ impl Drop for Saved {
 mod tests {
     use std::{assert_matches, fs};
 
+    use rheon_core::TensorFile;
+    use rheon_experts::Stacks;
     use rheon_experts_ssd::contiguous::{self, Writing};
     use serde_json::json;
 
@@ -453,10 +490,15 @@ mod tests {
         dir: &Path,
         settings: &SourceSettings,
     ) -> Result<ssd::Disks<X>> {
+        let view = Stacked {
+            source: &TensorFile::default(),
+            stacks: Stacks::default(),
+        };
         let files = ExpertFiles {
             catalog: Arc::clone(catalog),
             dir,
             ways: &Ways::default(),
+            view: &view,
         };
         Disks.open(files, settings)
     }
@@ -602,11 +644,11 @@ mod tests {
         /// Opens it.
         struct OpensKnows;
 
-        impl<X: Experts> MakeReader<X> for OpensKnows {
+        impl<X: Experts, T> MakeReader<X, T> for OpensKnows {
             type Settings = ();
             type Reader = Knows;
 
-            fn open(self, _: ExpertFiles<'_, X>, (): &()) -> Result<Knows> {
+            fn open(self, _: ExpertFiles<'_, X, T>, (): &()) -> Result<Knows> {
                 Ok(Knows)
             }
         }
@@ -617,7 +659,7 @@ mod tests {
             fn has<X: Experts>(_: &ExpertCatalog<X>, expert: u16) -> bool {
                 type Over = OnDemand<Faded, OpensKnows>;
                 let key = ExpertKey { layer: 0, expert };
-                <Over as MakeStore<rheon_backend_cpu::Backend, X>>::has(&(Knows, Faded), key)
+                <Over as MakeStore<rheon_backend_cpu::Backend, X, ()>>::has(&(Knows, Faded), key)
             }
             let catalog = catalog();
             assert!(has(&catalog, 1) && !has(&catalog, 0));
