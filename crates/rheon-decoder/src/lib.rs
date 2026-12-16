@@ -15,12 +15,12 @@ mod tokens;
 pub mod spec;
 
 pub use decoder::{
-    Decoder, DecoderTerms, KeptOf, Loaded, LoadedDraft, Part, PartTerms, StateOf, WorkOf,
-    experts_arithmetic,
+    Decoder, DecoderTerms, DraftShortcut, KeptOf, Loaded, LoadedDraft, Part, PartTerms, StateOf,
+    WorkOf, experts_arithmetic,
 };
 pub use draft::{
-    DraftJoin, DraftLayout, JoinSlots, NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms,
-    StreamJoinWeights,
+    ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, DraftLayout, Fed, JoinSlots,
+    NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms, StreamJoinWeights,
 };
 pub use ends::{Copied, Ends, EndsSlots, Picking, Table, TableParams, TableWeights, Whole};
 pub use experts::{ExpertPart, NoExperts, Routed};

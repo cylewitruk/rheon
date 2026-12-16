@@ -68,9 +68,9 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   writes `[input, mix]`, `ResidualStep` reads `[streams, output, mix]` and writes `[streams, input, mix]`,
   `ResidualExit` writes `[streams]`. Each names its part (`ResidualStep` the one it enters, the others the one they enter or
   leave), so a model whose parts join the stream by unlike kinds lowers each by its own.
-- **The final row is a value.** `ResidualMerge` writes it, `Head` reads it, and a draft layer reads the same row:
-  `DraftInput` joins it with the next tokens' embeddings, so the draft never reruns the backbone. `Best` picks each row's
-  token on the device.
+- **The final row is a value.** `ResidualMerge` writes it and `Head` reads it. A draft layer reads the trunk's last streams, or
+  their rows merged, as its join says: `DraftInput` joins them with the next tokens' embeddings, so the draft never reruns the
+  backbone. `Best` picks each row's token on the device.
 - **Shared experts** are a `FeedForward` stage beside the routed experts, joined by `Add` after the combine, so the
   shared output is added once, after the ordered, rounded routed sum; or, where the model says so (`Moe`'s `shared`,
   DeepSeek-V4.1's), a last term of the experts' `f32` sum, before it rounds. Expert parallelism rewrites only `Moe`.
@@ -85,7 +85,7 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   part, or a fork, the next step makes them again from the kept states.
 - **Carried mixes.** Where a residual's settings say that a sublayer enters by the mix of the one before, or that the head reads by the
   last (`MixReads`), the stage names that mix, also past token parts. Two things are refused there: a layer that guesses beside a merge
-  by the last mix, and the backward of a part that uses several states or passes values, or of a stage that reads a carried mix.
+  by the last mix, or whose own merge reads one, and the backward of a part that uses several states or passes values, or of a stage that reads a carried mix.
 - **Token parts.** `TokenIds` gives the ids by which a part reads its tables, the host gathers those rows, and
   `TokenRows` adds them to the streams; `TokenStreams` is the same with tables on the device. `Router { tokens }`
   routes on tokens as well.
@@ -173,6 +173,11 @@ row waited before it and `e` 1 if its last kept row waits after it, as a prompt 
 - **One pair goes on:** every pair fills the cache; only each sequence's last kept pair goes on to the guess.
 - **Published together:** the trunk's kept rows, the guessing layer's pairs and the new waiting row, all or none. A failure in the
   guessing layer, after the head, publishes nothing either.
+- **Its own residual:** the join says how the guessing layer's parts join its streams (`DraftJoin::Shortcut`, the trunk's kind or
+  another) and what it's fed of each trunk row (`Fed`): its streams, or the row merged, every row once, the head reading its rows of
+  those.
+  No step crosses kinds: the trunk exits, the join makes the guessing layer's streams, and its first part enters them. The waiting
+  row is as wide as what it's fed. Its rows are the trunk's width and type, for the head and the embedding they share.
 
 **Picked on the device.** A plan made with `PlanCtx::picking`, where the model plans picks (GLM-5's, and the shared decoder's after
 each head, its guessing layer's too), gives each scored row's best token (`Best`, `best_token`: the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row
