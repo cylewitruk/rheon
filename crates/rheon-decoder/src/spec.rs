@@ -1,0 +1,771 @@
+//! Models described in code: each piece by a description that knows no backend or format, every learned weight by a declaration
+//! apart from where it runs, and a model by the parts it runs, in order, each a declaration's.
+
+use std::{
+    fmt,
+    marker::PhantomData,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use rheon_core::{DType, Error, Result, ir::StateUse};
+use rheon_layers::{
+    attn::{Frequencies, Softmax, sources::All},
+    ffn::SwigluArithmetic,
+    residual::{NormRounding, Plain},
+};
+use rheon_mixers::{Attention, Grouped, NoNorms, NoRotation, Rotary};
+
+use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Table};
+
+/// What a piece is, apart from any backend or format: plain data that a spec holds. The model's width and the type of its rows
+/// aren't a piece's; they are the spec's.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no description, so a spec can't hold it",
+    label = "this doesn't implement `Describe`"
+)]
+pub trait Describe: 'static {
+    /// Its sizes and settings, and the names of its tensors under its own.
+    type Description: Clone + fmt::Debug + PartialEq + Send + Sync + 'static;
+}
+
+/// A piece's description.
+pub type Desc<P> = <P as Describe>::Description;
+
+/// A model's pieces, one a slot, apart from backend and format.
+pub trait Choices: 'static {
+    /// What reads the past.
+    type Mixer: Describe;
+    /// What else a layer does.
+    type Feed: Describe;
+    /// What adds to the streams from the step's tokens.
+    type Tokens: Describe;
+    /// How a part's output joins the stream.
+    type Shortcut: Describe;
+    /// From tokens to the first stream, and from the last to scores.
+    type Ends: Describe;
+    /// How a layer that guesses joins the trunk.
+    type Join: Describe;
+    /// Routed experts: [`NoExperts`] for a dense model.
+    type Experts: Describe;
+}
+
+/// The choices named, and the plain ones for the rest.
+///
+/// A piece without a description can't be one, so no spec holds it:
+///
+/// ```compile_fail
+/// use rheon_decoder::spec::{Composed, Spec};
+///
+/// struct Undescribed;
+///
+/// let spec = Spec::<Composed<Undescribed>>::new(64);
+/// ```
+pub struct Composed<
+    Mixer,
+    Feed = Gated,
+    Shortcut = Plain,
+    Ends = Table,
+    Tokens = NoTokens,
+    Join = NoDraft,
+    Experts = NoExperts,
+>(PhantomData<Slots<Mixer, Feed, Shortcut, Ends, Tokens, Join, Experts>>);
+
+/// [`Composed`]'s slots, as a type.
+type Slots<M, F, S, E, T, J, X> = fn() -> (M, F, S, E, T, J, X);
+
+impl<M, F, S, E, T, J, X> Choices for Composed<M, F, S, E, T, J, X>
+where
+    M: Describe,
+    F: Describe,
+    S: Describe,
+    E: Describe,
+    T: Describe,
+    J: Describe,
+    X: Describe,
+{
+    type Mixer = M;
+    type Feed = F;
+    type Tokens = T;
+    type Shortcut = S;
+    type Ends = E;
+    type Join = J;
+    type Experts = X;
+}
+
+// ---- descriptions of the pieces there are ----
+
+impl Describe for NoFeed {
+    type Description = Never;
+}
+
+impl Describe for NoTokens {
+    type Description = Never;
+}
+
+impl Describe for NoDraft {
+    type Description = Never;
+}
+
+impl Describe for NoExperts {
+    type Description = Never;
+}
+
+/// The sizes of attention's heads, and what scores are scaled by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeadSizes {
+    /// Query heads.
+    pub heads: usize,
+    /// Key and value heads, each shared by as many query heads, in order.
+    pub key_heads: usize,
+    /// Channels of a query and of a key.
+    pub key: usize,
+    /// Channels of a value.
+    pub value: usize,
+    /// What scores are scaled by.
+    pub scale: f32,
+}
+
+/// Attention's description: its heads, and each of its pieces'.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttentionSpec<K, A, C, N, R> {
+    /// Its heads.
+    pub heads: HeadSizes,
+    /// Places that a row is turned past its own: 0, or 1 for a layer whose row stands for a pair.
+    pub shift: usize,
+    /// Of the keys.
+    pub keys: K,
+    /// Of the reading.
+    pub reading: A,
+    /// Of the combine.
+    pub combine: C,
+    /// Of the norms.
+    pub norms: N,
+    /// Of the rotation.
+    pub rotation: R,
+}
+
+impl<K, A, C, N, R> Describe for Attention<K, A, C, N, R>
+where
+    K: Describe,
+    A: Describe,
+    C: Describe,
+    N: Describe,
+    R: Describe,
+{
+    type Description = AttentionSpec<Desc<K>, Desc<A>, Desc<C>, Desc<N>, Desc<R>>;
+}
+
+/// [`Grouped`]'s products: their names under the layer's, whether they have biases, and whether the layer makes keys of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupedSpec {
+    /// The queries', keys', values' and output's names.
+    pub names: [String; 4],
+    /// Whether its products have biases.
+    pub biased: bool,
+    /// Whether the layer makes keys and values of its own, or only reads another layer's.
+    pub keyed: bool,
+}
+
+impl Default for GroupedSpec {
+    /// `q_proj`, `k_proj`, `v_proj` and `o_proj`, without biases, keyed.
+    fn default() -> Self {
+        Self {
+            names: ["q_proj", "k_proj", "v_proj", "o_proj"].map(String::from),
+            biased: false,
+            keyed: true,
+        }
+    }
+}
+
+impl Describe for Grouped {
+    type Description = GroupedSpec;
+}
+
+impl Describe for All {
+    type Description = ();
+}
+
+impl Describe for Softmax {
+    type Description = ();
+}
+
+impl Describe for NoNorms {
+    type Description = ();
+}
+
+impl Describe for NoRotation {
+    type Description = ();
+}
+
+/// Its frequencies, of which loading makes the table that layers share.
+impl Describe for Rotary {
+    type Description = Frequencies;
+}
+
+/// [`Gated`]'s description.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GatedSpec {
+    /// Width between the projections.
+    pub intermediate: usize,
+    /// Limit on the activation's inputs, if any.
+    pub clamp: Option<f32>,
+    /// Whether gate and up are one product of both widths, as a reference may compute them.
+    pub stacked: bool,
+    /// Where its activation rounds.
+    pub arithmetic: SwigluArithmetic,
+    /// Whether its products have biases.
+    pub biased: bool,
+    /// Gate's, up's and down's names.
+    pub names: [String; 3],
+}
+
+impl GatedSpec {
+    /// Of width `intermediate`, its products `gate_proj`, `up_proj` and `down_proj`, without biases, apart, rounding as
+    /// `arithmetic` says.
+    pub fn new(intermediate: usize, arithmetic: SwigluArithmetic) -> Self {
+        Self {
+            intermediate,
+            clamp: None,
+            stacked: false,
+            arithmetic,
+            biased: false,
+            names: ["gate_proj", "up_proj", "down_proj"].map(String::from),
+        }
+    }
+}
+
+impl Describe for Gated {
+    type Description = GatedSpec;
+}
+
+/// [`Plain`]'s settings, the model's for every part. Each part's norm is named where the part is declared.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlainSpec {
+    /// Of the norms.
+    pub eps: f32,
+    /// Where they round.
+    pub rounding: NormRounding,
+}
+
+impl Describe for Plain {
+    type Description = PlainSpec;
+}
+
+/// A tensor's name: under the spec's prefix ([`Spec::within`]), or from the checkpoint's root, as many heads are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Name {
+    /// The name.
+    pub path: String,
+    /// Whether it is from the root, not under the prefix.
+    pub from_root: bool,
+}
+
+impl Name {
+    /// `path`, under the spec's prefix.
+    pub fn under(path: &str) -> Self {
+        Self {
+            path: path.into(),
+            from_root: false,
+        }
+    }
+
+    /// `path`, from the checkpoint's root.
+    pub fn root(path: &str) -> Self {
+        Self {
+            path: path.into(),
+            from_root: true,
+        }
+    }
+}
+
+/// [`Table`]'s description. Both ends keep their names, tied or not: a checkpoint may hold a tied matrix under either, or both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSpec {
+    /// Tokens in the vocabulary.
+    pub vocab: usize,
+    /// The scores' type, if not the rows'.
+    pub logits: Option<DType>,
+    /// The embedding's name.
+    pub embedding: Name,
+    /// The head's name.
+    pub head: Name,
+    /// Whether the two ends may be one matrix.
+    pub tied: bool,
+}
+
+impl<P: 'static, S: 'static> Describe for Table<P, S> {
+    type Description = TableSpec;
+}
+
+// ---- declarations ----
+
+/// Which spec a handle is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SpecId(u64);
+
+impl SpecId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A part's learned weights, declared once: its piece's description and the weights by which it enters the streams, named.
+pub enum Declaration<C: Choices> {
+    /// What reads the past.
+    Mixer(Declared<Desc<C::Mixer>>),
+    /// What else a layer does.
+    Feed(Declared<Desc<C::Feed>>),
+}
+
+impl<C: Choices> Clone for Declaration<C> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Mixer(declared) => Self::Mixer(declared.clone()),
+            Self::Feed(declared) => Self::Feed(declared.clone()),
+        }
+    }
+}
+
+impl<C: Choices> fmt::Debug for Declaration<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mixer(declared) => f.debug_tuple("Mixer").field(declared).finish(),
+            Self::Feed(declared) => f.debug_tuple("Feed").field(declared).finish(),
+        }
+    }
+}
+
+impl<C: Choices> PartialEq for Declaration<C> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Mixer(a), Self::Mixer(b)) => a == b,
+            (Self::Feed(a), Self::Feed(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// A piece's description, the name of its tensors, and that of its part's entry into the streams (a norm, for [`Plain`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Declared<D> {
+    /// The piece.
+    pub piece: D,
+    /// Its tensors' name, the prefix of each of its products'.
+    pub name: String,
+    /// The weights by which its part enters the streams, once named.
+    pub entry: Option<String>,
+}
+
+/// What a declaration is: [`MixerOf`] or [`FeedOf`].
+pub trait Kind: 'static {
+    /// As a part.
+    const PART: PartKind;
+}
+
+/// A mixer's declaration.
+#[derive(Debug)]
+pub enum MixerOf {}
+
+/// A feed's declaration.
+#[derive(Debug)]
+pub enum FeedOf {}
+
+impl Kind for MixerOf {
+    const PART: PartKind = PartKind::Mixer;
+}
+
+impl Kind for FeedOf {
+    const PART: PartKind = PartKind::Feed;
+}
+
+/// Which slot a part fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartKind {
+    /// The mixer's.
+    Mixer,
+    /// The feed's.
+    Feed,
+}
+
+/// A handle to a declaration of `K` in one spec: cheap and `Copy`.
+pub struct Handle<K> {
+    spec: SpecId,
+    at: u32,
+    kind: PhantomData<fn() -> K>,
+}
+
+impl<K> Clone for Handle<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K> Copy for Handle<K> {}
+
+impl<K> fmt::Debug for Handle<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Handle({:?}, {})", self.spec, self.at)
+    }
+}
+
+impl<K> PartialEq for Handle<K> {
+    fn eq(&self, other: &Self) -> bool {
+        (self.spec, self.at) == (other.spec, other.at)
+    }
+}
+
+impl<K> Eq for Handle<K> {}
+
+impl<K> Handle<K> {
+    /// Its declaration's number in its spec.
+    pub const fn at(&self) -> u32 {
+        self.at
+    }
+}
+
+/// A declaration as a part runs it, of whatever kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartRef {
+    spec: SpecId,
+    at: u32,
+    kind: PartKind,
+}
+
+impl PartRef {
+    /// Its declaration's number in its spec.
+    pub const fn at(&self) -> u32 {
+        self.at
+    }
+
+    /// Which slot it fills.
+    pub const fn kind(&self) -> PartKind {
+        self.kind
+    }
+}
+
+impl<K: Kind> From<Handle<K>> for PartRef {
+    fn from(handle: Handle<K>) -> Self {
+        Self {
+            spec: handle.spec,
+            at: handle.at,
+            kind: K::PART,
+        }
+    }
+}
+
+/// The states a mixer's run uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum States {
+    /// One of its own, which it writes: attention's keys and values.
+    Fresh,
+    /// These, in order: another part's, several, or none, for a mixer that keeps nothing.
+    Given(Vec<StateUse>),
+}
+
+/// The values of the step a run reads and writes, numbered in the model: none by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Passed {
+    /// The values it reads, each written by an earlier run.
+    pub reads: Vec<u16>,
+    /// The values it writes, each once in the model.
+    pub writes: Vec<u16>,
+}
+
+/// A part that runs: a declaration, for a mixer the states its run uses, and the values it passes. Two runs of one declaration
+/// share its weights, not their states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// What runs.
+    pub part: PartRef,
+    /// The states it uses, for a mixer.
+    pub states: Option<States>,
+    /// The values of the step it reads and writes, whatever its kind.
+    pub passed: Passed,
+}
+
+/// A layer's parts, declared together, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerParts(Vec<PartRef>);
+
+impl LayerParts {
+    /// Its parts, in order.
+    pub fn parts(&self) -> &[PartRef] {
+        &self.0
+    }
+}
+
+/// A model described in code, of choices `C`: the model's settings, its declarations, and the parts it runs, in order.
+pub struct Spec<C: Choices> {
+    id: SpecId,
+    hidden: usize,
+    shortcut: Option<Desc<C::Shortcut>>,
+    ends: Option<Desc<C::Ends>>,
+    last: Option<String>,
+    within: Option<String>,
+    declared: Vec<Declaration<C>>,
+    runs: Vec<Run>,
+    /// Layers declared so far: the next is named after them.
+    layers: usize,
+}
+
+impl<C: Choices> Spec<C> {
+    /// A model whose rows are `hidden` wide, with nothing declared yet.
+    pub fn new(hidden: usize) -> Self {
+        Self {
+            id: SpecId::next(),
+            hidden,
+            shortcut: None,
+            ends: None,
+            last: None,
+            within: None,
+            declared: Vec::new(),
+            runs: Vec::new(),
+            layers: 0,
+        }
+    }
+
+    /// How parts join the streams, the same for every part.
+    #[must_use]
+    pub fn joins(mut self, shortcut: Desc<C::Shortcut>) -> Self {
+        self.shortcut = Some(shortcut);
+        self
+    }
+
+    /// Its ends.
+    #[must_use]
+    pub fn ends(mut self, ends: Desc<C::Ends>) -> Self {
+        self.ends = Some(ends);
+        self
+    }
+
+    /// The name of the weights by which the streams are merged into the row the head reads.
+    #[must_use]
+    pub fn last(mut self, name: &str) -> Self {
+        self.last = Some(name.into());
+        self
+    }
+
+    /// The prefix of every name but those from the root ([`Name::root`]), as `model` is many checkpoints'.
+    #[must_use]
+    pub fn within(mut self, prefix: &str) -> Self {
+        self.within = Some(prefix.into());
+        self
+    }
+
+    /// Declares a mixer `piece`, its tensors named `name`, its part entering the streams by `entry`; runs it nowhere yet.
+    pub fn declare_mixer(
+        &mut self,
+        piece: Desc<C::Mixer>,
+        name: &str,
+        entry: &str,
+    ) -> Handle<MixerOf> {
+        self.declare(Declaration::Mixer(declared(piece, name, Some(entry))))
+    }
+
+    /// Declares a feed `piece`, its tensors named `name`, its part entering the streams by `entry`; runs it nowhere yet.
+    pub fn declare_feed(
+        &mut self,
+        piece: Desc<C::Feed>,
+        name: &str,
+        entry: &str,
+    ) -> Handle<FeedOf> {
+        self.declare(Declaration::Feed(declared(piece, name, Some(entry))))
+    }
+
+    fn declare<K>(&mut self, declaration: Declaration<C>) -> Handle<K> {
+        let at = u32::try_from(self.declared.len()).expect("fewer than 2³² declarations");
+        self.declared.push(declaration);
+        Handle {
+            spec: self.id,
+            at,
+            kind: PhantomData,
+        }
+    }
+
+    /// Declares `count` layers, each's parts as `layer` declares them; runs none of them. Layers are numbered on from those declared
+    /// before, and the `n`th's names are under `layers.n`.
+    pub fn declare_layers(
+        &mut self,
+        count: usize,
+        mut layer: impl FnMut(&mut Layer<'_, C>),
+    ) -> Vec<LayerParts> {
+        let first = self.layers;
+        self.layers += count;
+        (first..first + count)
+            .map(|n| {
+                let mut declaring = Layer {
+                    spec: self,
+                    prefix: format!("layers.{n}"),
+                    parts: Vec::new(),
+                };
+                layer(&mut declaring);
+                LayerParts(declaring.parts)
+            })
+            .collect()
+    }
+
+    /// Declares `count` layers as [`declare_layers`](Self::declare_layers) does, and runs each once, in order: an ordinary model.
+    #[must_use]
+    pub fn layers(mut self, count: usize, layer: impl FnMut(&mut Layer<'_, C>)) -> Self {
+        let layers = self.declare_layers(count, layer);
+        let parts = layers
+            .iter()
+            .flat_map(|layer| layer.parts().iter().copied());
+        self.runs.extend(parts.map(fresh));
+        self
+    }
+
+    /// Runs `layers`' parts again, in order, each mixer with a state of its own. Fails, running none, for a part of another spec's.
+    pub fn run(&mut self, layers: &[LayerParts]) -> Result<()> {
+        let parts = || {
+            layers
+                .iter()
+                .flat_map(|layer| layer.parts().iter().copied())
+        };
+        parts().try_for_each(|part| self.check(part))?;
+        self.runs.extend(parts().map(fresh));
+        Ok(())
+    }
+
+    /// Runs `part` once: a mixer using `states`, or a state of its own if none are given, reading and writing values as `passed`
+    /// says. Fails for a part of another spec's, or a feed given states.
+    pub fn run_part(
+        &mut self,
+        part: impl Into<PartRef>,
+        states: Option<States>,
+        passed: Passed,
+    ) -> Result<()> {
+        let part = part.into();
+        self.check(part)?;
+        if part.kind == PartKind::Feed && states.is_some() {
+            return Err(Error::InvalidConfig("a feed keeps no states".into()));
+        }
+        let states = states.or(fresh(part).states);
+        self.runs.push(Run {
+            part,
+            states,
+            passed,
+        });
+        Ok(())
+    }
+
+    fn check(&self, part: PartRef) -> Result<()> {
+        if part.spec == self.id {
+            Ok(())
+        } else {
+            Err(Error::InvalidConfig(format!(
+                "declaration {} is of another spec",
+                part.at
+            )))
+        }
+    }
+
+    /// Its rows' width.
+    pub const fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// How parts join the streams, once said.
+    pub const fn shortcut(&self) -> Option<&Desc<C::Shortcut>> {
+        self.shortcut.as_ref()
+    }
+
+    /// Its ends, once said.
+    pub const fn ends_of(&self) -> Option<&Desc<C::Ends>> {
+        self.ends.as_ref()
+    }
+
+    /// The last merge's name, once said.
+    pub fn last_name(&self) -> Option<&str> {
+        self.last.as_deref()
+    }
+
+    /// The prefix of every name but those from the root ([`Name::root`]), once said.
+    pub fn prefix(&self) -> Option<&str> {
+        self.within.as_deref()
+    }
+
+    /// Its declarations, by number.
+    pub fn declarations(&self) -> &[Declaration<C>] {
+        &self.declared
+    }
+
+    /// The parts it runs, in order.
+    pub fn runs(&self) -> &[Run] {
+        &self.runs
+    }
+}
+
+impl<C: Choices> fmt::Debug for Spec<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Spec")
+            .field("hidden", &self.hidden)
+            .field("shortcut", &self.shortcut)
+            .field("ends", &self.ends)
+            .field("last", &self.last)
+            .field("within", &self.within)
+            .field("declared", &self.declared)
+            .field("runs", &self.runs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A run of `part`, a mixer with a state of its own.
+fn fresh(part: PartRef) -> Run {
+    let states = (part.kind == PartKind::Mixer).then_some(States::Fresh);
+    Run {
+        part,
+        states,
+        passed: Passed::default(),
+    }
+}
+
+fn declared<D>(piece: D, name: &str, entry: Option<&str>) -> Declared<D> {
+    Declared {
+        piece,
+        name: name.into(),
+        entry: entry.map(String::from),
+    }
+}
+
+/// A layer being declared: each piece named declares its weights under the layer's name; [`after`](Self::after) names its part's
+/// entry into the streams.
+pub struct Layer<'s, C: Choices> {
+    spec: &'s mut Spec<C>,
+    prefix: String,
+    parts: Vec<PartRef>,
+}
+
+impl<C: Choices> Layer<'_, C> {
+    /// Declares a mixer `piece`, its tensors named `name` under the layer's.
+    pub fn mixer(&mut self, piece: Desc<C::Mixer>, name: &str) -> &mut Self {
+        let declared = declared(piece, &format!("{}.{name}", self.prefix), None);
+        let handle: Handle<MixerOf> = self.spec.declare(Declaration::Mixer(declared));
+        self.parts.push(handle.into());
+        self
+    }
+
+    /// Declares a feed `piece`, its tensors named `name` under the layer's.
+    pub fn feed(&mut self, piece: Desc<C::Feed>, name: &str) -> &mut Self {
+        let declared = declared(piece, &format!("{}.{name}", self.prefix), None);
+        let handle: Handle<FeedOf> = self.spec.declare(Declaration::Feed(declared));
+        self.parts.push(handle.into());
+        self
+    }
+
+    /// Names the weights by which the part declared last enters the streams, under the layer's name.
+    ///
+    /// # Panics
+    ///
+    /// If no part of the layer is declared yet.
+    pub fn after(&mut self, entry: &str) -> &mut Self {
+        let last = self.parts.last().expect("a part declared before its entry");
+        let entry = Some(format!("{}.{entry}", self.prefix));
+        match &mut self.spec.declared[last.at as usize] {
+            Declaration::Mixer(declared) => declared.entry = entry,
+            Declaration::Feed(declared) => declared.entry = entry,
+        }
+        self
+    }
+}
