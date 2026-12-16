@@ -1,0 +1,63 @@
+# composed
+
+A crate outside rheon's workspace that composes models in code, over weights in memory: one of rheon's own pieces, and one with a
+mixer rheon doesn't have. It shows that a model needs no family's crate, no `config.json` and no folder, and that a piece can come
+from a user's own crate, with nothing of rheon changed.
+
+## Where it fits
+
+It depends on the facade, `rheon`, by path, and uses only what it exports.
+
+| Type | Is | Plugs in through |
+| ---- | ---- | ---- |
+| `Shift` | Token shift in its general form, `out = W · [x_t, x_{t−1}]` of a `[hidden, 2·hidden]` matrix, zero before a sequence's first row; it keeps a sequence's last row | `rheon::mixers::Mixer`, with a `Rows` state of window 2, copies of rows and one product |
+| `ShiftSpec` | Its description: its matrix's name | `rheon::decoder::spec::{Describe, Named, LoadMixer}` |
+
+[Composition](../../docs/design/composition.md#models-composed-in-code) owns how a model is composed in code.
+
+## How it is used
+
+As `tests/shift.rs` composes a model of shifts, each with rheon's gated feed, plain residuals and a table at each end:
+
+```rust,ignore
+use composed::{Shift, ShiftSpec};
+use rheon::{Dense, Engine, cpu::Backend, decoder::spec::{Composed, Spec}, family::Tensors};
+
+let spec = Spec::<Composed<Shift>>::new(hidden)
+    .joins(plain)
+    .ends(table)
+    .last("norm")
+    .within("model")
+    .layers(2, |layer| {
+        layer.mixer(ShiftSpec::default(), "shift").after("input_layernorm");
+        layer.feed(feed.clone(), "mlp").after("post_attention_layernorm");
+    });
+let mut ready = Engine::composed(spec)
+    .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+    .using_backend(Backend::new())
+    .build()?;
+```
+
+```text
+cd examples/composed && cargo nextest run && cargo test --doc
+```
+
+## State
+
+Tested on the CPU, in CI (the `outside` job, on macOS: format, clippy, tests and doctests), on made-up weights:
+
+- `Shift` alone gives its product by hand bit for bit, on values exact in any order, over sequences of other histories in one step,
+  and keeps each sequence's last row.
+- A model of shifts gives the same scores of every row and keeps the same rows however a prompt is cut, and two sequences in one step
+  give and keep what each does alone.
+- A model of rheon's attention and gated feed, composed in code, generates through the engine the best token of each row's scores,
+  the same when built again.
+- A mixer that asks for an op no backend has isn't built on the CPU; with the op, it is (doctests).
+
+Its logits aren't held against a reference: nothing defines these models but their parts. Nothing is measured, and it has run on no
+GPU.
+
+## To know
+
+- It isn't a workspace member and has its own `Cargo.lock`: the workspace's build and tests don't compile it.
+- Two kinds of mixers in one composed model aren't composable yet: `Either` has no description.

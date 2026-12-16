@@ -1,0 +1,89 @@
+//! What the crate's models share: sizes, ends and joins, made-up weights in memory, and a model built of them through the builder.
+
+#![allow(dead_code, reason = "each test uses some of it")]
+
+use rheon::{
+    DType, Dense, TensorDesc, TensorFile,
+    builder::composed::ComposedModel,
+    cpu::Backend,
+    decoder::{
+        Table,
+        spec::{Choices, Name, PlainSpec, Spec, TableSpec},
+    },
+    layers::residual::{NormRounding, Plain},
+};
+use rheon_testing::values;
+
+pub const HIDDEN: usize = 16;
+pub const INNER: usize = 32;
+pub const VOCAB: usize = 40;
+pub const LAYERS: usize = 2;
+
+/// A model of choices `C`, `HIDDEN` wide, joined by plain norms, of untied ends and a last norm, under `model`; nothing declared yet.
+pub fn bare<C: Choices<Shortcut = Plain, Ends = Table>>() -> Spec<C> {
+    Spec::new(HIDDEN)
+        .joins(PlainSpec {
+            eps: 1e-5,
+            rounding: NormRounding::Twice,
+        })
+        .ends(TableSpec {
+            vocab: VOCAB,
+            logits: None,
+            embedding: Name::under("embed_tokens"),
+            head: Name::root("lm_head"),
+            tied: false,
+        })
+        .last("norm")
+        .within("model")
+}
+
+/// `file` with made-up `f32` weights of `shape`, named `{name}.weight`: the same for a name.
+pub fn put(file: &mut TensorFile, name: &str, shape: &[usize]) {
+    let seed = name
+        .bytes()
+        .fold(7, |seed, b| (seed * 31 + usize::from(b)) % 9973);
+    let made = values::around(shape.iter().product(), seed, 0.5);
+    let desc = TensorDesc::new(DType::F32, shape);
+    let bytes = values::bytes(DType::F32, &made);
+    file.insert(format!("{name}.weight"), desc, bytes).unwrap();
+}
+
+/// Made-up weights of [`bare`]'s ends, last norm and each layer's two norms, and of `parts`, each named under its layer's, of its
+/// shape.
+pub fn weights(parts: &[(&str, [usize; 2])]) -> TensorFile {
+    let mut file = TensorFile::default();
+    put(&mut file, "model.embed_tokens", &[VOCAB, HIDDEN]);
+    put(&mut file, "lm_head", &[VOCAB, HIDDEN]);
+    put(&mut file, "model.norm", &[HIDDEN]);
+    for layer in 0..LAYERS {
+        let name = |part: &str| format!("model.layers.{layer}.{part}");
+        for norm in ["input_layernorm", "post_attention_layernorm"] {
+            put(&mut file, &name(norm), &[HIDDEN]);
+        }
+        for (part, shape) in parts {
+            put(&mut file, &name(part), shape);
+        }
+    }
+    file
+}
+
+/// The feed's products, `INNER` wide, under `mlp`.
+pub const FEED: [(&str, [usize; 2]); 3] = [
+    ("mlp.gate_proj", [INNER, HIDDEN]),
+    ("mlp.up_proj", [INNER, HIDDEN]),
+    ("mlp.down_proj", [HIDDEN, INNER]),
+];
+
+/// `$spec`'s model through the builder, over `$file` in memory, on the CPU.
+macro_rules! built {
+    ($spec:expr, $file:expr) => {
+        rheon::Engine::composed($spec)
+            .with_tensors(rheon::family::Tensors::of($file).stored_as::<rheon::Dense>())
+            .using_backend(rheon::cpu::Backend::new())
+            .build()
+            .unwrap()
+    };
+}
+
+/// A model of choices `C` on the CPU, its weights plain.
+pub type Model<C> = ComposedModel<Backend, C, Dense>;

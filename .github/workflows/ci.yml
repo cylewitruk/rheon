@@ -121,7 +121,7 @@ jobs:
             ${{ steps.metal.outputs.dir }}com.apple.metalfe
           key: ${{ steps.shaders.outputs.cache-primary-key }}
 
-  # Crates outside the workspace: a foreign expert, and the benchmark's programs on the CPU.
+  # Crates outside the workspace: a foreign expert, models composed in code, and the benchmark's programs on the CPU.
   outside:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -134,6 +134,7 @@ jobs:
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-workspaces: |
             examples/foreign-expert
+            examples/composed
             bench
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
@@ -144,11 +145,23 @@ jobs:
         working-directory: examples/foreign-expert
       - run: cargo nextest run
         working-directory: examples/foreign-expert
+      - run: cargo test --doc
+        working-directory: examples/foreign-expert
+      - run: cargo fmt --check
+        working-directory: examples/composed
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: examples/composed
+      - run: cargo nextest run
+        working-directory: examples/composed
+      - run: cargo test --doc
+        working-directory: examples/composed
       - run: cargo fmt --check
         working-directory: bench
       - run: cargo clippy --all-targets -- -D warnings
         working-directory: bench
       - run: cargo nextest run
+        working-directory: bench
+      - run: cargo test --doc
         working-directory: bench
 
   # Clippy on each feature of each crate alone, and on none: code that only one feature uses is dead without it, which
