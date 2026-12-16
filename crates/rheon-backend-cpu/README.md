@@ -71,7 +71,7 @@ queue.commit(batch).wait_host()?;
 ## To know
 
 - **Features:** `quant-mlx` (`rheon-quant-mlx`'s `Affine`) and `quant-fp` (`rheon-quant-fp`'s `BlockFloat`). Without them it has
-  `Dense` alone.
+  `Dense` alone. `testing` implements `CaptureLatent`, for tests.
 - **A GPU matches it within per-op tolerances.** It fixes where a product rounds, but doesn't copy a GPU's order of sums or its
   `exp`, which aren't portable; equal bytes are claimed only on paths whose tests show them
   ([numbers](../../docs/design/numbers.md#promises)).

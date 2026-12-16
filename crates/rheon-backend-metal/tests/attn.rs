@@ -24,7 +24,6 @@ use rheon_testing::values::{bytes as as_bytes, floats, rows_desc as desc, rows_v
 use rheon_weights_safetensors::Safetensors;
 use rows::gpu;
 
-mod recorded;
 mod rows;
 
 type File = Safetensors<&'static [u8]>;
@@ -688,8 +687,12 @@ fn layers_agree_with_the_cpus() {
                 out.iter().copied().chain(held).collect()
             };
             let file = format!("latent_{at}_{chunks_at}");
-            recorded::check_gpu(&format!("{file}_metal"), &all(&got, &left[0]));
-            recorded::check(&format!("{file}_cpu"), &all(&want, &kept[0]));
+            rheon_testing::recorded!().check_gpu(
+                &rheon_backend_metal::architecture().unwrap(),
+                &format!("{file}_metal"),
+                &all(&got, &left[0]),
+            );
+            rheon_testing::recorded!().check(&format!("{file}_cpu"), &all(&want, &kept[0]));
         }
     }
 }

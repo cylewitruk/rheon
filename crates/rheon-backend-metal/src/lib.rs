@@ -82,6 +82,13 @@ pub use rheon_core::host::{Completion, Signal};
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {}
 
+/// The architecture of the system's default GPU, as Metal names it, such as `applegpu_g16s`. Fails if there is none.
+pub fn architecture() -> Result<String> {
+    let device =
+        MTLCreateSystemDefaultDevice().ok_or_else(|| Error::Backend("no Metal device".into()))?;
+    Ok(device.architecture().name().to_string())
+}
+
 /// The Metal backend, on one device.
 #[derive(Clone, Debug)]
 pub struct Backend {

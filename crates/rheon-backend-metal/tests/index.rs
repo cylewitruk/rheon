@@ -15,8 +15,6 @@ use rheon_layers::{
 use rheon_mixers::{IndexedRows, pick_places};
 use rheon_testing::device::shaped as upload;
 
-mod recorded;
-
 /// Picks as runs of consecutive places, or of [`UNPICKED`], each its first word and length, in bytes.
 fn runs(values: &[u32]) -> Vec<u8> {
     let mut runs: Vec<[u32; 2]> = Vec::new();
@@ -247,7 +245,7 @@ fn picks_equal_the_cpus() {
         for dtype in [DType::F32, DType::BF16] {
             let got = picks(&metal, index, dtype, &STEPS);
             let want = picks(&cpu, index, dtype, &STEPS);
-            recorded::check(&format!("picks_{at}_{dtype:?}"), &runs(&want));
+            rheon_testing::recorded!().check(&format!("picks_{at}_{dtype:?}"), &runs(&want));
             let rows = got.chunks(index.picks()).zip(want.chunks(index.picks()));
             for (row, (got, want)) in rows.enumerate() {
                 assert_eq!(got, want, "{index:?}, {dtype:?}, row {row}");
@@ -339,7 +337,7 @@ fn ties_nan_and_zeros_are_ranked_as_the_cpu_ranks_them() {
         let got = exact_picks(&metal, &index, place, key);
         let want = exact_picks(&cpu, &index, place, key);
         let file = name.replace(", ", "_");
-        recorded::check(&format!("ranked_{file}"), &runs(&want));
+        rheon_testing::recorded!().check(&format!("ranked_{file}"), &runs(&want));
         assert_eq!(got, want, "{name}");
     }
 }

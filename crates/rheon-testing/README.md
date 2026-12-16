@@ -46,12 +46,13 @@ mod cuda {
 }
 ```
 
-Bytes a change must keep, as GLM-5's and Qwen4's tests check them, recorded again with `RHEON_RECORD` set:
+Bytes a change must keep, in the calling crate's `tests/fixtures/recorded`, as GLM-5's and Qwen4's tests check them, recorded again
+with `RHEON_RECORD` set; a safetensors file's tensors are compared by name:
 
 ```rust,ignore
-use rheon_testing::{fixtures, recorded::Recorded};
-
-Recorded::new(fixtures!().path("recorded")).check_gpu(&gpu, name, bytes);
+rheon_testing::recorded!().check(name, bytes);
+rheon_testing::recorded!().check_gpu(&rheon_backend_metal::architecture()?, name, bytes);
+rheon_testing::recorded!().check_tensors(name, safetensors);
 ```
 
 The rest is in [the crate's documentation](src/lib.rs).

@@ -53,7 +53,7 @@ let mut ready = Engine::for_model::<Glm5>()
 - **macOS only.** The crate compiles to nothing elsewhere. Kernels need macOS 15 and SIMD groups of 32; those that read matrices
   by address need tier-2 argument buffers. They are compiled at run time, when first used.
 - **Features:** `quant-mlx` (`rheon-quant-mlx`'s `Affine`) and `quant-fp` (`rheon-quant-fp`'s `BlockFloat`). Without them it has
-  `Dense` alone.
+  `Dense` alone. `testing` implements `CaptureLatent`, for tests.
 - **Tests**, as the crate, are `#![cfg(target_os = "macos")]`; five, measurements and one that needs a checkpoint, are
   `#[ignore]`d. On CI a test that reaches Metal is tried again, as hosted GPUs fail launches under load (`.config/nextest.toml`).
 - **Refused** when the command is recorded, never swapped for another kernel: arithmetic the backend can't do, and for blocks of

@@ -95,7 +95,7 @@ __device__ __forceinline__ u64 key_of(const Rows* rows, u64 r, u64 j) {
 }
 
 // Block `b`'s score for chooser `c`, row `choosers[c]`, whose sequence's pooled keys are at `pooled_spans[r]`, if the block is
-// complete: over the index heads, from -0, of
+// complete: over the index heads, from +0, of
 // `(weight · head_scale) · maximum(scale · (query · key), 0)`, each dot product from -0.
 #define BLOCK_SCORES(T)                                                                                                           \
     extern "C" __global__ void block_scores_##T(const void* queries, const void* weights, const u64* pooled_spans,               \
@@ -107,7 +107,7 @@ __device__ __forceinline__ u64 key_of(const Rows* rows, u64 r, u64 j) {
         if (b >= (places[r] + 1) / block) return;                                                                                 \
         const void* pooled = (const void*)pooled_spans[r];                                                                        \
         const u64 key = b * dim;                                                                                                  \
-        float score = -0.0f;                                                                                                      \
+        float score = 0.0f;                                                                                                       \
         for (u64 h = 0; h < heads; ++h) {                                                                                         \
             float dot = -0.0f;                                                                                                    \
             for (u64 c = 0; c < dim; ++c) dot += load_##T(queries, (r * heads + h) * dim + c) * load_##T(pooled, key + c);        \

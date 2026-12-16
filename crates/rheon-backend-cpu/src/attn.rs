@@ -1,8 +1,14 @@
 //! Latent attention.
 
 use std::ops::Range;
+#[cfg(feature = "testing")]
+use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "testing")]
+use rheon_core::Error;
 use rheon_core::{Profile, QuantFormat, Result};
+#[cfg(feature = "testing")]
+use rheon_layers::attn::{CaptureLatent, LatentCapture};
 use rheon_layers::{
     attn::{
         BlockOrder, CacheRows, Chunk, ExactLatentAttention, LatentArithmetic, LatentAttention,
@@ -27,6 +33,9 @@ pub struct Op {
     x: Buffer,
     sequences: Vec<State>,
     out: Buffer,
+    /// Where a test keeps what each row computes.
+    #[cfg(feature = "testing")]
+    capture: Option<Arc<Mutex<LatentCapture>>>,
 }
 
 struct Weights {
@@ -74,11 +83,11 @@ struct Index {
     next_pooled: Option<Buffer>,
 }
 
-/// One row's queries: latent ones per head, and the index's.
+/// One row's queries: latent ones per head, and the index's with its head weights before they are scaled.
 struct Query {
     latent: Vec<Vec<f32>>,
     index: Vec<f32>,
-    weights: Vec<f32>,
+    projected: Vec<f32>,
 }
 
 impl Op {
@@ -132,11 +141,47 @@ impl Op {
             .flat_map(|(r, (x, rounding))| {
                 let query = self.query(x, &q_norm);
                 let n = start + r + 1;
-                let chosen = self.choose(&query, &pooled, n);
+                let blocks = self.rank(&query, &pooled, n);
+                let chosen = self.keys(n, blocks.as_deref());
+                #[cfg(feature = "testing")]
+                self.capture(
+                    &query,
+                    (&pooled, n, blocks.as_deref()),
+                    (&latents, &chosen, rounding),
+                );
                 let out = self.attend(&query, &latents, &chosen, rounding);
                 w.o.product(t, self.arithmetic.o, &out)
             })
             .collect())
+    }
+
+    /// Keeps what a row with `n` positions computes, if a test asks for it: its scores of the `pooled` keys, its `blocks`, and what
+    /// each head reads of keys `chosen` among `latents`.
+    #[cfg(feature = "testing")]
+    fn capture(
+        &self,
+        query: &Query,
+        (pooled, n, blocks): (&[f32], usize, Option<&[usize]>),
+        (latents, chosen, rounding): (&[f32], &[usize], Rounding),
+    ) {
+        let Some(capture) = &self.capture else {
+            return;
+        };
+        let scores = self.scorer(query, pooled, n).map(|(index, score)| {
+            let blocks = 0..n / index.block;
+            blocks.map(score).collect()
+        });
+        let blocks = blocks.unwrap_or_default().iter();
+        let blocks = blocks.map(|&block| u32::try_from(block).expect("a block id"));
+
+        let mut capture = capture.lock().expect("a test's capture");
+        capture.queries.extend(query.latent.iter().flatten());
+        capture.index_queries.extend(&query.index);
+        capture.weights.extend(&query.projected);
+        capture.scores.push(scores.unwrap_or_default());
+        capture.blocks.push(blocks.collect());
+        let reads = self.reads(query, latents, chosen, rounding);
+        capture.read.extend(reads.flatten());
     }
 
     /// Writes the step's index keys, gates and pooled keys, and returns the pooled key of every complete block.
@@ -206,30 +251,33 @@ impl Op {
             .zip(&w.keys)
             .map(|(q, key)| key.transposed_product(t, choices.keys, q))
             .collect();
-        let (index, weights) = match (&p.index, &w.index) {
-            (Some(params), Some(index)) => {
-                let projected = index.weight.product(t, choices.weight, x);
-                let weights = head_weights(t, choices.profile, params, &projected);
-                (index.query.product(t, choices.query, &low), weights)
-            }
-            _ => (Vec::new(), Vec::new()),
+        let (index, projected) = match &w.index {
+            Some(index) => (
+                index.query.product(t, choices.query, &low),
+                index.weight.product(t, choices.weight, x),
+            ),
+            None => (Vec::new(), Vec::new()),
         };
         Query {
             latent,
             index,
-            weights,
+            projected,
         }
     }
 
-    /// The keys that a row with `n` positions reads, in order.
-    fn choose(&self, query: &Query, pooled: &[f32], n: usize) -> Vec<usize> {
+    /// The index, and the score of a complete block, for a row with `n` positions; none if it reads all its keys.
+    fn scorer<'a>(
+        &'a self,
+        query: &'a Query,
+        pooled: &'a [f32],
+        n: usize,
+    ) -> Option<(PooledIndex, impl Fn(usize) -> f32 + 'a)> {
         let t = self.t;
-        let Some(index) = self.params.index.filter(|i| n > i.topk) else {
-            return (0..n).collect();
-        };
-        let score = |block: usize| {
+        let index = self.params.index.filter(|i| n > i.topk)?;
+        let weights = head_weights(t, self.arithmetic.profile, &index, &query.projected);
+        let score = move |block: usize| {
             let key = &pooled[block * index.dim..(block + 1) * index.dim];
-            let heads = query.index.chunks_exact(index.dim).zip(&query.weights);
+            let heads = query.index.chunks_exact(index.dim).zip(&weights);
             match self.arithmetic.profile {
                 Profile::Native => native_score(&index, heads, key),
                 Profile::Replay => {
@@ -243,6 +291,12 @@ impl Op {
                 }
             }
         };
+        Some((index, score))
+    }
+
+    /// The blocks that a row with `n` positions reads, best first; none if it reads all its keys.
+    fn rank(&self, query: &Query, pooled: &[f32], n: usize) -> Option<Vec<usize>> {
+        let (index, score) = self.scorer(query, pooled, n)?;
         let (mut scored, mut blocks) = (Vec::new(), Vec::new());
         let (seen, keep) = (n / index.block, index.topk / index.block);
         best_blocks(
@@ -253,8 +307,16 @@ impl Op {
             &mut scored,
             &mut blocks,
         );
+        Some(blocks)
+    }
+
+    /// The keys that a row with `n` positions reads, in order: those of its `blocks` if it has them, else all.
+    fn keys(&self, n: usize, blocks: Option<&[usize]>) -> Vec<usize> {
+        let (Some(index), Some(blocks)) = (self.params.index, blocks) else {
+            return (0..n).collect();
+        };
         let mut keys: Vec<usize> = blocks
-            .into_iter()
+            .iter()
             .flat_map(|block| block * index.block..(block + 1) * index.block)
             .collect();
         if index.tail {
@@ -271,6 +333,21 @@ impl Op {
         chosen: &[usize],
         rounding: Rounding,
     ) -> Vec<f32> {
+        let reads = self.reads(query, latents, chosen, rounding);
+        reads
+            .zip(&self.weights.values)
+            .flat_map(|(read, value)| value.product(self.t, self.arithmetic.values, &read))
+            .collect()
+    }
+
+    /// What each head of a row reads of keys `chosen`, a head at a time.
+    fn reads<'a>(
+        &'a self,
+        query: &'a Query,
+        latents: &'a [f32],
+        chosen: &[usize],
+        rounding: Rounding,
+    ) -> impl Iterator<Item = Vec<f32>> + 'a {
         let (t, p) = (self.t, &self.params);
         let scale = p.scale();
         let scale = match rounding {
@@ -281,28 +358,22 @@ impl Op {
             .iter()
             .map(|key| &latents[key * p.latent..][..p.latent])
             .collect();
-        query
-            .latent
-            .iter()
-            .zip(&self.weights.values)
-            .flat_map(|(q, value)| {
-                let inner = |v: f32| match rounding {
-                    Rounding::Once => v,
-                    Rounding::Staged => t.round(v),
-                };
-                let q: Vec<f32> = q.iter().map(|q| inner(scale * q)).collect();
-                let scores: Vec<f32> = keys.iter().map(|key| inner(dot(&q, key))).collect();
-                let weights: Vec<f32> = softmax(&scores).into_iter().map(inner).collect();
-                let mut out = vec![0.0_f32; p.latent];
-                for (weight, key) in weights.iter().zip(&keys) {
-                    for (o, k) in out.iter_mut().zip(*key) {
-                        *o += weight * k;
-                    }
+        query.latent.iter().map(move |q| {
+            let inner = |v: f32| match rounding {
+                Rounding::Once => v,
+                Rounding::Staged => t.round(v),
+            };
+            let q: Vec<f32> = q.iter().map(|q| inner(scale * q)).collect();
+            let scores: Vec<f32> = keys.iter().map(|key| inner(dot(&q, key))).collect();
+            let weights: Vec<f32> = softmax(&scores).into_iter().map(inner).collect();
+            let mut out = vec![0.0_f32; p.latent];
+            for (weight, key) in weights.iter().zip(&keys) {
+                for (o, k) in out.iter_mut().zip(*key) {
+                    *o += weight * k;
                 }
-                let out: Vec<f32> = out.iter().map(|&v| t.round(v)).collect();
-                value.product(t, self.arithmetic.values, &out)
-            })
-            .collect()
+            }
+            out.iter().map(|&v| t.round(v)).collect()
+        })
     }
 }
 
@@ -324,7 +395,7 @@ fn head_sum(t: Element, terms: &[f32]) -> f32 {
     t.round(lanes[0])
 }
 
-/// A block's score from its heads' queries and weights, and its pooled key, in `f32`.
+/// A block's score from its heads' queries and weights, and its pooled key, in `f32`: their terms added in order, from `+0`.
 fn native_score<'a>(
     index: &PooledIndex,
     heads: impl Iterator<Item = (&'a [f32], &'a f32)>,
@@ -333,7 +404,7 @@ fn native_score<'a>(
     let [_, scale] = index.scales();
     heads
         .map(|(q, w)| w * math::maximum(dot(q, key) * scale, 0.0))
-        .sum()
+        .fold(0.0, |sum, term| sum + term)
 }
 
 /// An index's head weights, from their projection.
@@ -475,27 +546,23 @@ fn check_arithmetic(
     .try_for_each(|(matrix, choice)| matrix.check_arithmetic(t, choice))
 }
 
-impl<Q: QuantFormat> LatentAttention<Q> for Backend
-where
-    Self: Linear<Q, Matrix = Matrix>,
-{
-    fn latent_attention(
-        &self,
-        batch: &mut Batch,
+impl Op {
+    /// The layer of a [`LatentAttention::latent_attention`] call, once its operands are checked.
+    fn new(
         params: &LatentParams,
-        weights: &LatentWeights<Matrix, Self>,
+        weights: &LatentWeights<Matrix, Backend>,
         arithmetic: &LatentArithmetic,
         x: &Buffer,
-        sequences: &mut [LatentState<'_, Self>],
-        out: &mut Buffer,
-    ) -> Result<()> {
+        sequences: &[LatentState<'_, Backend>],
+        out: &Buffer,
+    ) -> Result<Self> {
         let t = Element::new(params.dtype)?;
         check_latent(params, weights, weights.q_a.rows(), x, sequences, out)?;
         check_rounding(arithmetic.profile, sequences)?;
         check_matrices(params, weights)?;
         check_arithmetic(t, weights, arithmetic)?;
         let w = weights;
-        batch.run(Command::Attn(Box::new(Op {
+        Ok(Self {
             t,
             params: *params,
             weights: Weights {
@@ -536,8 +603,60 @@ where
                 })
                 .collect(),
             out: out.alias(),
-        })));
+            #[cfg(feature = "testing")]
+            capture: None,
+        })
+    }
+}
+
+impl<Q: QuantFormat> LatentAttention<Q> for Backend
+where
+    Self: Linear<Q, Matrix = Matrix>,
+{
+    fn latent_attention(
+        &self,
+        batch: &mut Batch,
+        params: &LatentParams,
+        weights: &LatentWeights<Matrix, Self>,
+        arithmetic: &LatentArithmetic,
+        x: &Buffer,
+        sequences: &mut [LatentState<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let op = Op::new(params, weights, arithmetic, x, sequences, out)?;
+        batch.run(Command::Attn(Box::new(op)));
         Ok(())
+    }
+}
+
+#[cfg(feature = "testing")]
+impl<Q: QuantFormat> CaptureLatent<Q> for Backend
+where
+    Self: Linear<Q, Matrix = Matrix>,
+{
+    type Capturing = Arc<Mutex<LatentCapture>>;
+
+    fn capture_latent_attention(
+        &self,
+        batch: &mut Batch,
+        params: &LatentParams,
+        weights: &LatentWeights<Matrix, Self>,
+        arithmetic: &LatentArithmetic,
+        x: &Buffer,
+        sequences: &mut [LatentState<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<Self::Capturing> {
+        let mut op = Op::new(params, weights, arithmetic, x, sequences, out)?;
+        let capture = Arc::default();
+        op.capture = Some(Arc::clone(&capture));
+        batch.run(Command::Attn(Box::new(op)));
+        Ok(capture)
+    }
+
+    fn captured(&self, capturing: Self::Capturing) -> Result<LatentCapture> {
+        let capture = capturing.lock();
+        let capture = capture.map_err(|_| Error::Backend("the layer panicked".into()))?;
+        Ok(capture.clone())
     }
 }
 

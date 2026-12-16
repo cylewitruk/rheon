@@ -58,4 +58,5 @@ Linear::<Dense>::matmul(b, batch, t, WeightArithmetic::Stored, &m, &x, &mut out)
   where its parts have them.
 - **Layouts are a backend's to read.** A backend declares which layouts a product reads as stored (`Reads<L>`); `checked` keeps
   that decision with the matrix, and other layouts are decoded to their plain form first, or refused.
-- No cargo features: every family is always compiled. Formats are the backends' features.
+- Every family is always compiled; formats are the backends' features. Its one feature, `testing`, adds `CaptureLatent`: latent
+  attention that keeps what it computes on its way, for tests that compare its parts.

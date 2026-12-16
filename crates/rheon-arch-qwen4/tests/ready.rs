@@ -22,8 +22,6 @@ use rheon_arch_qwen4::{
     testing as qwen4,
 };
 
-mod recorded;
-
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
 /// Tokens decoded after it, at most.
@@ -104,14 +102,22 @@ fn qwen4_alone(changes: &[&str]) -> Vec<u8> {
 /// Every expert held for good, and preloaded.
 #[test]
 fn qwen4_alone_with_every_expert() {
-    recorded::check_gpu("qwen4_alone_metal", &qwen4_alone(&[]));
+    rheon_testing::recorded!().check_gpu(
+        &rheon_backend_metal::architecture().unwrap(),
+        "qwen4_alone_metal",
+        &qwen4_alone(&[]),
+    );
 }
 
 /// Room for a few experts, which land, and guesses of those of the next layers.
 #[test]
 fn qwen4_alone_with_room_for_a_few() {
     let changes = ["store.slots=12", "load.stay=false", "guesses.ahead=[4, 2]"];
-    recorded::check_gpu("qwen4_alone_metal", &qwen4_alone(&changes));
+    rheon_testing::recorded!().check_gpu(
+        &rheon_backend_metal::architecture().unwrap(),
+        "qwen4_alone_metal",
+        &qwen4_alone(&changes),
+    );
 }
 
 /// The model without experts, unquantized, is the affine one that quantizes nothing.

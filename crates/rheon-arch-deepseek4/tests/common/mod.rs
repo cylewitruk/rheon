@@ -8,7 +8,8 @@ pub mod disk;
 pub use rheon_arch_deepseek4::testing::*;
 
 use rheon_backend_cpu::Buffer;
-use rheon_layers::attn::{Frequencies, Scaling};
+use rheon_core::{DType, Profile};
+use rheon_layers::attn::{Frequencies, Scaling, Weighting};
 use rheon_testing::values;
 
 /// `values` as a buffer of `bf16`.
@@ -47,4 +48,15 @@ pub fn frequencies(ratio: usize) -> Buffer {
         }
     };
     Buffer::from_f32s(&table.table())
+}
+
+/// How a profile's read weighs its picks.
+pub fn weighting(profile: Profile) -> Weighting {
+    match profile {
+        Profile::Replay => Weighting::Blocks {
+            slots: 64,
+            rounded: DType::BF16,
+        },
+        Profile::Native => Weighting::Wide,
+    }
 }

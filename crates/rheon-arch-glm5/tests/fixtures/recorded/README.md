@@ -20,3 +20,9 @@ From revision `7d37b36`, before the decoder chose arithmetic by a step's shape, 
 `bf16` activations and product limits, the logits over chunks of 16, 17 and 21 rows, a check and decoded tokens, which keep a
 decode step's weights, round the routed experts' and round some products' while storing others' (`glm5_limits_*`); and, with the
 layer that guesses on, over a 21-row chunk and a check, which reads the join's rounded product (`glm5_limits_guesses_*`).
+
+From revision `cbca65f`, with the captures' instrumentation added and before the CPU's *Native* sum of a block's heads started from
+`+0`, the same way: what the whole latent-attention op computes on its way, on the GPU and the CPU, in each profile
+(`latent_captures_*`, `tests/captures.rs`), before GLM-5's sparse attention moves into shared ops. Each part's inputs and outputs, at
+the rows, heads and widths where the parts' arithmetic changes, and over GLM-5's own schedule of a replay. That sum started from `-0`
+then; the test takes each recorded score of `-0` as `+0`.
