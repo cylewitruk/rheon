@@ -1,9 +1,9 @@
 # Models composed in code
 
 [Plan 15](15-composable-models.md) set the goal: a model is a list of choices, and a model's crate is a config, names of tensors and a
-preset. The choices are there. What is missing is what fills them: a family loads its weights by hand, so a list of choices says what a
-model is and can't make one. This plan makes one description of a model enough to lay it out, load it and run it, so that a model can be
-written in code alone, without a family's crate, a `config.json` or a folder.
+preset. The choices are there, and a dense model of pieces with descriptions is made from its description alone, written in code without
+a family's crate, a `config.json` or a folder. The families still load their weights by hand, so for them a list of choices says what a
+model is and can't make one. This plan makes one description of each enough to lay it out, load it and run it.
 
 ## Asked for
 
@@ -29,15 +29,13 @@ differ.
 | DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | Shares the numbering of states and values with its layout. Outputs in slices, a token map, scaled rows on disk |
 | GLM-5 | Yes: two kinds of mixers, routed experts, a layer that guesses with a residual of its own | Repeats the layout's order, by layer kind; the layer that guesses may come from a checkpoint of its own |
 
-Four things keep a model from being written in code:
+A dense model of attention, a gated feed, plain residuals and table ends, or of pieces of one's own, is written in code today
+([composition](../design/composition.md#models-composed-in-code)). What still keeps others from it:
 
-- **Nobody loads a piece but a family.** `Loader` reads a matrix by name and shape; which names, shapes and extras a piece has is in each
-  family.
-- **A piece's settings can't be named without a backend and a format.** Most are plain types, but the way to them from a piece
-  is `Mixer<B, Q>::Params`, so nothing generic can hold them before both are chosen. `Model::Quant` is one of the model's
-  choices, where a call says it with the tensors.
-- **A config must be one that a file can hold:** `Architecture::Config`, `Model::Config` and the builder's `Family::Config` are
-  all `DeserializeOwned`, and the builder takes it from `config.json` alone. A family's own loader takes a value already.
+- **Pieces without descriptions:** two kinds of mixers (`Either`, `Same`), gated delta, a feed with a gate, streams, n-grams, a layer
+  that guesses. Families load them by hand.
+- **A family's config must be one that a file can hold:** the builder's `Family::Config` is `DeserializeOwned`, and the builder takes it
+  from `config.json` alone.
 - **A routed model needs a family's loading contract** in the builder: names, a catalog, routers, what a record may run with.
 
 ## Held against unlike models
@@ -82,14 +80,20 @@ rewrite, and as configs have it.
 /// What it is made of. The slots not named are the plain ones.
 type Mine = Composed<Attention, Gated>;
 
-let spec = Spec::<Mine>::new(hidden, DType::BF16)
-    .ends(TableSpec { vocab, embedding: "embed_tokens".into(), head: Head::Tied })
+let spec = Spec::<Mine>::new(hidden)
+    .rows(DType::BF16)
+    .ends(TableSpec {
+        vocab,
+        logits: None,
+        embedding: Name::under("embed_tokens"),
+        head: Name::under("embed_tokens"),
+        tied: true,
+    })
     .joins(PlainSpec { eps: 1e-6, rounding: NormRounding::Twice })
     // Each piece named in a layer declares weights of its own, a residual's norm among them.
     .layers(24, |layer| {
-        layer
-            .mixer(attention.clone(), "self_attn").after("input_layernorm")
-            .feed(feed.clone(), "mlp").after("post_attention_layernorm")
+        layer.mixer(attention.clone(), "self_attn").after("input_layernorm");
+        layer.feed(feed.clone(), "mlp").after("post_attention_layernorm");
     })
     .last("norm")
     .within("model");
@@ -104,9 +108,12 @@ Sharing is said, and only sharing. A model that runs its layers' weights again, 
 runs the declarations in each pass:
 
 ```rust
-let mut spec = Spec::<Mine>::new(hidden, DType::BF16).ends(ends).joins(joins);
+let mut spec = Spec::<Mine>::new(hidden).rows(DType::BF16).ends(ends).joins(joins);
 // Declarations: each owns its pieces' weights and its residuals', named here.
-let layers = spec.declare_layers(24, |layer| layer.mixer(attention.clone(), "self_attn").feed(feed.clone(), "mlp"));
+let layers = spec.declare_layers(24, |layer| {
+    layer.mixer(attention.clone(), "self_attn").after("input_layernorm");
+    layer.feed(feed.clone(), "mlp").after("post_attention_layernorm");
+});
 let between = spec.declare(RmsNormSpec { eps }, "norm");
 // After each of the first three passes the shared norm replaces the stream; after the fourth it is the final norm. Four in all.
 let spec = spec
@@ -189,7 +196,7 @@ weights write two.
 
 **Entering and leaving the stream.** A part says how it enters the stream and how it leaves it, which today is the residual kind's alone;
 every ready-made kind adds. Whether that is a residual that holds its entry, exit and the mix between them together (`Part<Body, Residual>`, with a
-residual that replaces as one kind), or an entry and an exit chosen apart, is settled by a spike in step 1 against `Plain`,
+residual that replaces as one kind), or an entry and an exit chosen apart, is settled by a spike, apart from the steps, against `Plain`,
 hyper-connections and Qwen4's gated streams; the way that leaves fewer special cases across the families wins. It is done when it
 shows how a part that leaves by replacing says so both through the fused step, which names the next part (`ResidualStep`), and through
 an exit alone, which names the part it leaves (`ResidualExit`), with mixes carried on as today. Replacing is built with the first model that needs
@@ -254,21 +261,18 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 1a | **A dense model, end to end,** in pull requests each reviewed alone; left: the crate outside and Llama's bytes. The spike on leaving the stream goes apart. Together: the two traits for `Attention` and its choices, `Gated`, `Plain` and `Table`; choices apart from the format; `Spec`, `Composed`, `Engine::composed`; tensors without a folder; parameters declared and referenced; every part's reads and writes in its description, running as today; configs that a file needn't hold, `Architecture`'s and `Model`'s | A crate outside the workspace composes one in code over weights in memory, and another with a mixer of its own. Llama's fixtures, written as a spec, give Llama's bytes, tied ends and terms among them. Compile-fail example: a piece the backend lacks |
 | 1b | **Shared terms that train:** `ParamUse`, `ParamKey` and `ProductKey` keyed by parameter; a term on a shared parameter, and one on a single pass | Numerical gradients over both passes; what each pass kept for its backward kept apart, and what each contributes summed in one record, in backward's order, and one update; saved and resumed. The term on one pass trains apart. Two declarations of the same bytes, shapes and settings stay apart: training one leaves the other as it was, while one declaration run twice takes both passes' update |
 | 2 | Llama is its spec, and its loader goes. The config that is read apart from the running one | Its tests |
-| 3 | **Routed experts:** the choice, the loading contract once, ranks comparing specs, a store over a source in memory; mixers of two kinds, gated delta, a feed with a gate. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | The same crate composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
+| 3 | **Routed experts:** the choice, the loading contract once, ranks comparing specs, a store over a source in memory; mixers of two kinds, gated delta, a feed with a gate. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
 | 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |
 
-The design documents and the port-model and new-capability skills change with each step. Step 1a is worth having alone. After step 3,
-what says whether 4 and 5 go on is what a family's crate lost in lines, how much a next family would write, and that no model runs
-slower or holds more memory than on `main` before the step, measured the same way, beyond the spread of repeated runs and the bytes
-of its resolved spec.
+The design documents and the port-model and new-capability skills change with each step. After step 3, what says whether 4 and 5 go
+on is what a family's crate lost in lines, how much a next family would write, and that no model runs slower or holds more memory than
+on `main` before the step, measured the same way, beyond the spread of repeated runs and the bytes of its resolved spec.
 
-What the design holds and what a step builds differ. Step 1a builds parameters by reference, configs in code and every part's reads
-and writes as a description; 1b, training shared parameters. What a value is, leaving by replacing, new ways to pass values, a stream of
+What the design holds and what a step builds differ. What a value is, leaving by replacing, new ways to pass values, a stream of
 another type, latent experts and a guesser's observations are held by the design and built with the first model that needs each.
 
 ## Not in this plan

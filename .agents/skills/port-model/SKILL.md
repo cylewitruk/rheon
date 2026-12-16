@@ -104,7 +104,8 @@ Review the plan until clean (Review, below) before building, then start if the u
    backend; no feature of `rheon` turns a family on, and the program offers a model by an entry in its list, which names the formats it is
    read in and the preset. The family is generic over the format, names none, and says where checkpoints keep its tensors
    (`Family::names`), the matrices of the experts it loads (`Family::experts`), and which tensors are experts', tables, or never loaded,
-   as a vision tower's (`Family::reads`).
+   as a vision tower's (`Family::reads`). A dense model whose pieces have descriptions can instead be composed in code (`Spec`,
+   `Engine::composed`), its new pieces described and loaded by themselves ([composition](../../../docs/design/composition.md#models-composed-in-code)).
 3. **Prove the tests.** For a new test of a bug or an invariance, run it against the code with the bug put back: it must fail.
 4. **Sweep.** Before each round: look for duplicated code the round adds or leaves (a reader copied into a second crate, say) and
    remove it; search the diff, case-insensitively, for private names and local paths; check every scripted edit actually applied

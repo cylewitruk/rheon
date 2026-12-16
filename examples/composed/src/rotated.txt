@@ -1,0 +1,90 @@
+# // `Rotated`, shared by the crate's examples of a piece the backend lacks.
+# use composed::{Shift, ShiftParams, ShiftSpec};
+# use rheon::{
+#     Backend, Dense, Engine, QuantFormat, Result, TensorFile, TensorSource, cpu,
+#     decoder::spec::{Composed, Describe, LoadCx, LoadMixer, Named, Spec},
+#     family::Tensors,
+#     ir::{Effect, Passing, StateUse, StepShape},
+#     layers::base::{CopyRows, Linear, Term},
+#     mixers::{Mixer, MixerLayer, Passed, UsedStates},
+#     states::{Rows, RowsParams},
+# };
+/// Rows turned in place: an op of this crate's own.
+trait RotateRows: Backend {}
+
+/// [`Shift`], on backends that turn rows.
+struct Rotated;
+
+impl<B: RotateRows + Linear<Q> + CopyRows, Q: QuantFormat> Mixer<B, Q> for Rotated {
+#     type Params = ShiftParams;
+#     type State = Rows;
+#     type Weights = B::Matrix;
+#     type Terms<R: Send + Sync> = ();
+#
+#     fn borrow<R: Send + Sync>((): &()) {}
+#
+#     fn check_terms<T: Term<B>>(
+#         _: &B,
+#         _: (&ShiftParams, &B::Matrix),
+#         (): &(),
+#         _: &[Effect],
+#     ) -> Result<()> {
+#         Ok(())
+#     }
+#
+#     fn check(
+#         params: &ShiftParams,
+#         matrix: &B::Matrix,
+#         states: &[(&RowsParams, Effect)],
+#         passing: Passing,
+#     ) -> Result<()> {
+#         <Shift as Mixer<B, Q>>::check(params, matrix, states, passing)
+#     }
+#
+#     fn encode<T: Term<B>>(
+#         backend: &B,
+#         batch: &mut B::Batch,
+#         params: &ShiftParams,
+#         layer: MixerLayer<'_, '_, '_, B, Q, Self, T>,
+#         shape: StepShape,
+#         x: &B::Buffer,
+#         states: UsedStates<'_, '_, B, Rows>,
+#         passed: &mut Passed<'_, B>,
+#         out: &mut B::Buffer,
+#     ) -> Result<()> {
+#         <Shift as Mixer<B, Q>>::encode::<T>(backend, batch, params, layer, shape, x, states, passed, out)
+#     }
+    // …as `Shift`'s, its own op aside.
+}
+
+/// Described and loaded as [`Shift`] is.
+#[derive(Clone, Debug, PartialEq)]
+struct RotatedSpec(ShiftSpec);
+#
+# impl Describe for Rotated {
+#     type Description = RotatedSpec;
+# }
+#
+# impl Named for RotatedSpec {
+#     fn names(&self, under: Option<&str>) -> Vec<String> {
+#         self.0.names(under)
+#     }
+# }
+#
+# impl<B: RotateRows + Linear<Q> + CopyRows, Q: QuantFormat> LoadMixer<B, Q, Rotated> for RotatedSpec {
+#     fn states<T: TensorSource>(
+#         &self,
+#         cx: &LoadCx<'_, B, Q, T>,
+#         uses: &[StateUse],
+#     ) -> Result<Vec<RowsParams>> {
+#         LoadMixer::<B, Q, Shift>::states(&self.0, cx, uses)
+#     }
+#
+#     fn load<T: TensorSource>(
+#         &self,
+#         cx: &mut LoadCx<'_, B, Q, T>,
+#         name: &str,
+#     ) -> Result<(ShiftParams, B::Matrix)> {
+#         LoadMixer::<B, Q, Shift>::load(&self.0, cx, name)
+#     }
+# }

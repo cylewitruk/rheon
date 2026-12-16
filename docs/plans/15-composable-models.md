@@ -160,8 +160,9 @@ as much as speed is. What still needs a fork:
 | Numbers and lists | Some are data already; also a function of layer, expert, tensor name or step |
 
 - **No private shortcuts.** A crate outside the workspace replaces each slot in CI, so a slot that closes is noticed. Today it
-  ([`examples/foreign-expert`](../../examples/foreign-expert)) brings an expert and a way to pick. Left: a mixer with a state of
-  its own, and the other slots. `rheon`'s own tests bring a store, a reader, a guesser, a placement and a format.
+  ([`examples/foreign-expert`](../../examples/foreign-expert)) brings an expert and a way to pick, and another
+  ([`examples/composed`](../../examples/composed)) a mixer with a state of its own. Left: the other slots. `rheon`'s own tests bring
+  a store, a reader, a guesser, a placement and a format.
 - **Promises are labels, not locks.** Something that changes answers, depends on timing or has no tests *runs*. It loses the
   [promises](../design/numbers.md#promises) it can't keep, and the engine can say which and why. An `Exact` mode is the one that
   refuses, and it is asked for. Neither is built.
@@ -179,7 +180,7 @@ as much as speed is. What still needs a fork:
 | | What | Shown by |
 | ---- | ---- | ---- |
 | 1 | **What the first slice left, on the CPU:** two versions of one expert in one step, across a split. Two hooks that don't commute, and one at experts across the split | Today's tests, a crate outside the workspace in CI |
-| 2 | **What the second slice left** (made-up Llamas run whole on Metal against the authors' code, `rheon-arch-llama`'s `tests/devices.rs`): a real Llama checkpoint and its speed ([step 2b](../roadmap.md#order)); a mixer with a state of its own from a crate outside the workspace | The checkpoint against MLX on the same files |
+| 2 | **What the second slice left** (made-up Llamas run whole on Metal against the authors' code, `rheon-arch-llama`'s `tests/devices.rs`): a real Llama checkpoint and its speed ([step 2b](../roadmap.md#order)) | The checkpoint against MLX on the same files |
 | 3 | **Composed kernels, on Metal:** one template, three pieces, against the hand-written kernel | Bytes and speed, when the GPU is free. *If pieces are slower, this plan changes* |
 | 4 | **The rest of the slots:** Nemotron-H's experts, Gemma's norms, parts side by side, a made-up Mamba layer; and, each with its model, the [indexes](../design/ready-made.md#reading-the-past) that aren't there: rows as candidates, blocks scored by the rows that can be seen, choices by group of heads, another layer's picks in GLM-5 (refused today). Others are in [Model families](../design/families.md#what-families-need) | Public code |
 | 5 | **The recording interface,** and adapters as a piece of the product's kernel, experts' products split over hosts too | The same bytes as the separate products, added where it was declared |

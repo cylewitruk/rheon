@@ -16,6 +16,7 @@ or configuration is checked when the engine is made, and numerical promises are 
 | Guessing ahead with the model's own layer | the model drives drafts (`Drive<B>`, its `Draft`) | |
 | Exact arithmetic | the model is exact on this backend (`A: ExactOn<B>`), which its crate implements where `B` has the exact form of every family it uses | |
 | A model's experts | its experts are run by something that runs them on `B` (`RunsExperts<B, X>`); a composed model's parts implement `Mixer`, `Feed`, `Ends`, `TokenPart`, `DraftJoin` or `ExpertPart` for `B` and its format | |
+| A piece of a model composed in code | its description loads it on `B` in its format (`LoadMixer`, `LoadFeed`, `LoadShortcut`, `LoadEnds`), and it runs there ([below](#models-composed-in-code)) | the spec, when it is resolved; settings, shapes and tensors, when it is loaded |
 
 `rheon_core::capability` also holds bounds for capabilities that aren't built yet, each with a compile-fail doctest:
 `MtpHead` (speculative decoding with an MTP head), `Persist` (durable checkpoints, with a versioned format; an
@@ -28,7 +29,8 @@ Rules:
   only records that a crate claims a property; fixtures prove it.
 - **Each documented invalid combination has a compile-fail test** (doctests with `compile_fail`, run by
   `cargo test --doc`): a model without an MTP head, a state without `Persist`, a model without `ExactOn`, a store
-  without `Hinted`, a pass that lowers other experts than the model's, and routes or picks that don't claim exactness.
+  without `Hinted`, a pass that lowers other experts than the model's, routes or picks that don't claim exactness, and a piece of a
+  model composed in code that the backend lacks.
 - **Sizes and counts are runtime data.** The number of ranks, expert ownership, pool and cache sizes, storage devices,
   chunk length and the number of saved points come from configuration, validated when the engine is made.
 - **Composition invariance.** Under a fixed model, expert mask and [arithmetic profile](numbers.md), on paths and hosts
@@ -72,6 +74,33 @@ Rules:
   functions, so they compile once rather than per instantiation. Concrete engines are named with type aliases
   (`rheon::ranks::Split`).
 
+## Models composed in code
+
+A model can be written in code alone (`rheon_decoder::spec`), without a family's crate, a `config.json` or a folder:
+
+- **Choices know no backend or format.** `Choices` names a piece for each slot; `Composed<Mixer, Feed = Gated, Shortcut = Plain,
+  Ends = Table, …>` is the ready-made one, the other slots empty, so it is dense. The format is the call's (`stored_as`), which makes
+  the choices a `rheon_decoder::Model` (`Described<C, Q>`).
+- **A piece describes itself** without `B` or `Q` (`Describe`): plain data, its sizes and the names of its tensors under its own,
+  which it lists (`Named`). A piece without a description isn't held by a spec.
+- **A description loads its piece,** by a trait of its slot over `B` and `Q`: `LoadMixer<B, Q, M>` (its states' settings, its own
+  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`. It is handed a `LoadCx`: the loader, the rows' type and width, and the
+  rotation tables made so far. The running traits (`Mixer`, `Feed`, …) don't change for it.
+- **A spec** (`Spec<C>`) is the model's settings, its declarations and its runs, in order. A declaration is a part's weights, named
+  once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
+  copyable handle and may run any number of times, its runs sharing its weights by `Arc`. A mixer's run writes a state of its own
+  unless it is given others (`States`); a mixer's run may read and write values of the step (`Passed`), a feed's passes none.
+- **Resolved once** (`Resolved`), knowing no backend: the decoder's layout, each part's declaration, each state's writer, and the
+  matrices it loads (`Resolved::names`). It refuses a declaration without its entry; a state that no part writes, or that two
+  write; a part that uses a state twice, or reads its rows of the step (`ReadsStep`) before their writer runs, while what earlier
+  steps kept (`ReadsKept`) may be read anywhere; a value read before a part writes it, or written twice; and a feed that passes
+  values. A run of another spec's declaration is refused when it is added. `load` reads each declaration once, and `build` makes the
+  decoder, `Decoder<Described<C, Q>, B>`, whose settings are the resolved spec; the builder does both (`Engine::composed`, [below](#builder)).
+- **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
+  `examples/composed` composes a mixer of its own so, outside the workspace. Where its running trait asks for an op the backend
+  lacks, the model isn't built, which a compile-fail doctest there holds. Two kinds of mixers in one model (`Either`) and routed
+  experts aren't composed yet.
+
 ## Builder
 
 `rheon::Engine::for_model::<M>()` starts a builder for a model, whose steps collect its tensors, which the caller opens and says the
@@ -96,7 +125,7 @@ loads on a backend from tensors in a format, and `HasText` or `HasTokenizer` wha
 in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is refused when the engine is built, naming the first that differs.
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
-(`rheon::decoder::spec`): the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, and the steps that need
+([above](#models-composed-in-code)): the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, and the steps that need
 a family (`with_experts`, `routing_over`, `serving_over`, text) are a family's alone. Its tensors need no folder (`Tensors::of`), which a
 family's model can't be built without. A folder's `config.json`, if it has one, is read only for what it says of quantization. The
 matrices that are held against the format are exactly those the spec loads (`Resolved::names`, of each description's `Named`), as

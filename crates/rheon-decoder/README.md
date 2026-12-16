@@ -66,8 +66,10 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
   `Described` choices, whose settings are the resolved spec and whose layout each step borrows; the parts that run one declaration
   share its weights by `Arc`, and the engine shares the resolved spec with it. Llama described so gives its own bytes, and layers
   run twice give those of their copies. `Resolved::names` lists the tensors a spec reads, which the builder
-  (`rheon::Engine::composed`) holds against the format before it builds one, over tensors with or without a folder.
-- **Open:** a spec from a crate outside ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
+  (`rheon::Engine::composed`) holds against the format before it builds one, over tensors with or without a folder. A crate outside
+  the workspace composes models so, one with a mixer of its own ([`examples/composed`](../../examples/composed/README.md)).
+- **Open:** terms on shared parameters, two kinds of mixers, routed experts, and families as specs
+  ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know
 

@@ -20,6 +20,10 @@ first.
   implementations in the backends; a mixer, residual or decoder part in `rheon-mixers`, `rheon_layers::residual`, `rheon-decoder`;
   stores, predictors, transports, parallelism and schedulers in their own crates. Model-specific constants and orders stay in the
   `arch-*` crate, passed in as values.
+- **A piece a model composed in code holds** (a mixer, a feed, a residual kind, ends) has a description beside its running trait:
+  `Describe` and `Named` for what it is and the tensors it names, and its slot's loading (`LoadMixer`, `LoadFeed`, `LoadShortcut`,
+  `LoadEnds`), implemented by the description for the piece it makes ([composition](../../../docs/design/composition.md#models-composed-in-code)).
+  `examples/composed` shows one from outside the workspace.
 - **When it changes a shared contract** (core, plans, a `rheon-layers` trait), hold it against three unlike families (for example a plain
   one, one with unusual norms and inputs, one without attention): which would use it, which wouldn't, and why the contract still fits.
   Write that into the plan or design before building.
