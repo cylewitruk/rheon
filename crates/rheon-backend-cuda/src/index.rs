@@ -1,12 +1,13 @@
-//! Scores of an index, picks of the best, maxima of blocks and masks of picked blocks.
+//! Scores of an index, picks of the best, the places of picked blocks, maxima of blocks and masks of picked blocks.
 
 use std::sync::Arc;
 
 use rheon_core::{CacheRows, DType, Error, Profile, Result, TensorDesc, backend::Backend as _};
 use rheon_layers::{
     attn::{
-        HeadSum, IndexScores, MaskBlocks, PickBest, PickParams, ScoreParams, ScoredRows,
-        check_index_scores, check_mask_blocks, check_pick_best,
+        BlockOrder, ExpandBlocks, HeadSum, IndexScores, MaskBlocks, PickBest, PickParams,
+        PooledIndex, ScoreParams, ScoredRows, Span, check_expand_blocks, check_index_scores,
+        check_mask_blocks, check_pick_best,
     },
     base::{RowBlockMax, check_row_block_max},
 };
@@ -23,6 +24,9 @@ const INDEX_SCORES: Family = Family::new("index_scores_f32", "index_scores_bf16"
 
 /// Threads of a block of `pick_best`, which picks a row's best.
 const PICKERS: u32 = 1024;
+
+/// A row of `expand_blocks` that doesn't rank.
+const ALL_ROWS: u64 = u64::MAX;
 
 /// Keys' rows of one sequence, each run of adjacent ones as the address of its first row, what else it reads there, and its rows.
 fn runs(keys: &[CacheRows<'_, Backend>], width: usize) -> Vec<(Arg, Vec<Arg>, usize)> {
@@ -123,7 +127,8 @@ impl IndexScores for Backend {
     }
 }
 
-/// A block a row: a radix select of the `keep`-th best key, then the places it keeps in order. The CPU's picks.
+/// By place, a block a row: a radix select of the `keep`-th best key, then the places it keeps in order. By score, a thread a row, which
+/// inserts each place into its list. The CPU's picks.
 impl PickBest for Backend {
     fn pick_best(
         &self,
@@ -135,17 +140,72 @@ impl PickBest for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let rows = check_pick_best::<Self>(params, scores, counts, mask, out)?;
-        let args = vec![
+        let mut args = vec![
             Arg::In(Arc::clone(&scores.0)),
             Arg::In(Arc::clone(&counts.0)),
             mask.map_or(Arg::Null, |mask| Arg::In(Arc::clone(&mask.0))),
             Arg::Out(Arc::clone(&out.0)),
-            Arg::U64(u64_of(params.places)),
-            Arg::U64(u64_of(params.keep)),
         ];
-        let function = kernel(self, "pick_best")?;
-        let launch = Launch::blocks(&self.device, function, u64_of(rows), PICKERS, args)?;
+        let launch = match params.order {
+            BlockOrder::ByPlace => {
+                args.extend([params.places, params.keep].map(|n| Arg::U64(u64_of(n))));
+                let function = kernel(self, "pick_best")?;
+                Launch::blocks(&self.device, function, u64_of(rows), PICKERS, args)?
+            }
+            BlockOrder::ByScore => {
+                args.extend([rows, params.places, params.keep].map(|n| Arg::U64(u64_of(n))));
+                let function = kernel(self, "pick_ranked")?;
+                Launch::over(&self.device, function, u64_of(rows), args)?
+            }
+        };
         record(batch, launch);
+        Ok(())
+    }
+}
+
+/// A thread a row, which writes its places in order.
+impl ExpandBlocks for Backend {
+    fn expand_blocks(
+        &self,
+        batch: &mut Batch,
+        index: &PooledIndex,
+        order: BlockOrder,
+        spans: &[Span],
+        ids: Option<&Buffer>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let rows = check_expand_blocks::<Self>(index, order, spans, ids, out)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        // Each row's place, and its row of ids if it ranks.
+        let (mut places, mut slots) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+        let mut ranked = 0;
+        for place in spans.iter().flat_map(|s| s.start..s.start + s.rows) {
+            places.push(u64_of(place));
+            if index.ranks(place, order) {
+                slots.push(u64_of(ranked));
+                ranked += 1;
+            } else {
+                slots.push(ALL_ROWS);
+            }
+        }
+        let args = vec![
+            ids.map_or(Arg::Null, |ids| Arg::In(Arc::clone(&ids.0))),
+            Arg::In(table(self, &places)?.0),
+            Arg::In(table(self, &slots)?.0),
+            Arg::Out(Arc::clone(&out.0)),
+            Arg::U64(u64_of(rows)),
+            Arg::U64(u64_of(index.topk / index.block)),
+            Arg::U64(u64_of(index.block)),
+            Arg::U64(u64_of(index.picks())),
+            Arg::U32(u32::from(index.tail)),
+        ];
+        let function = kernel(self, "expand_blocks")?;
+        record(
+            batch,
+            Launch::over(&self.device, function, u64_of(rows), args)?,
+        );
         Ok(())
     }
 }

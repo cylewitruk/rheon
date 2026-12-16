@@ -9,8 +9,9 @@ use rheon_backend_cpu::Buffer;
 use rheon_core::{Completion as _, DType, Error, TensorDesc};
 use rheon_layers::{
     attn::{
-        CacheRows, Channels, ExpandBlocks as _, Pairs, PoolKeys as _, PooledIndex, RectifiedParams,
-        RectifiedScores as _, Rotate as _, RotateParams, ScoredRows, Span, UNPICKED,
+        BlockOrder, CacheRows, Channels, ExpandBlocks as _, Pairs, PoolKeys as _, PooledIndex,
+        RectifiedParams, RectifiedScores as _, Rotate as _, RotateParams, ScoredRows, Span,
+        UNPICKED,
     },
     base::{NormParams, RmsNormOnce as _},
 };
@@ -116,11 +117,11 @@ fn picked(case: &Case, queries: &[f32], pooled: &[f32], starts: &[usize]) -> Vec
                 start,
                 rows: end - start,
             },
-            pooled: vec![CacheRows {
+            pooled: vec![vec![CacheRows {
                 buffer: &pooled,
                 start: 0,
                 rows: BLOCKS,
-            }],
+            }]],
         })
         .collect();
     let out = run(|b, batch| pick_places(b, batch, t, &INDEX, &queries, &sequences));
@@ -214,11 +215,11 @@ fn one_of_two(pooled: &[f32], dim: usize) -> usize {
     let (pooled, queries) = (buffer(t, pooled), buffer(t, &vec![1.0; dim]));
     let sequences = [IndexedRows {
         span: Span { start: 1, rows: 1 },
-        pooled: vec![CacheRows {
+        pooled: vec![vec![CacheRows {
             buffer: &pooled,
             start: 0,
             rows: 2,
-        }],
+        }]],
     }];
     let out = run(|b, batch| pick_places(b, batch, t, &index, &queries, &sequences));
     let [picked] = &places(&out, index.picks())[..] else {
@@ -250,11 +251,11 @@ fn without_a_budget_a_row_reads_its_unfinished_block_alone() {
     let (pooled, queries) = (buffer(t, &[1.0; 3]), buffer(t, &[1.0; 2]));
     let rows = |start, rows| IndexedRows {
         span: Span { start, rows },
-        pooled: vec![CacheRows {
+        pooled: vec![vec![CacheRows {
             buffer: &pooled,
             start: 0,
             rows: 3,
-        }],
+        }]],
     };
     // A sequence without rows beside one of two.
     let sequences = [rows(0, 0), rows(4, 2)];
@@ -286,11 +287,11 @@ fn calls_whose_sizes_dont_fit_are_refused() {
     );
     let rows = |rows| IndexedRows {
         span: Span { start: 4, rows },
-        pooled: vec![CacheRows {
+        pooled: vec![vec![CacheRows {
             buffer: &pooled,
             start: 0,
             rows: 1,
-        }],
+        }]],
     };
     let backend = rheon_backend_cpu::Backend::new();
     let queue = rheon_core::Backend::new_queue(&backend).unwrap();
@@ -321,7 +322,14 @@ fn calls_whose_sizes_dont_fit_are_refused() {
     let mut batch = rheon_core::Queue::batch(&queue);
     let spans = [Span { start: 4, rows: 4 }];
     assert_matches!(
-        backend.expand_blocks(&mut batch, &INDEX, &spans, None, &mut short),
+        backend.expand_blocks(
+            &mut batch,
+            &INDEX,
+            BlockOrder::ByPlace,
+            &spans,
+            None,
+            &mut short
+        ),
         Err(Error::Shape(_))
     );
     let long = PooledIndex {

@@ -4,8 +4,8 @@ use std::slice;
 
 use rheon_core::{DType, Profile, Result};
 use rheon_layers::attn::{
-    CacheRows, ExpandBlocks, HeadSum, IndexScores, PoolKeys, PooledIndex, RectifiedParams,
-    RectifiedScores, ScoreParams, ScoredRows, Span, UNPICKED, check_expand_blocks,
+    BlockOrder, CacheRows, ExpandBlocks, HeadSum, IndexScores, PoolKeys, PooledIndex,
+    RectifiedParams, RectifiedScores, ScoreParams, ScoredRows, Span, UNPICKED, check_expand_blocks,
     check_index_scores, check_pool_keys, check_rectified_scores,
 };
 
@@ -34,6 +34,7 @@ pub enum Op {
     },
     Expand {
         index: PooledIndex,
+        order: BlockOrder,
         spans: Vec<Span>,
         ids: Option<Buffer>,
         out: Buffer,
@@ -138,16 +139,25 @@ impl Op {
             }
             Self::Expand {
                 index,
+                order,
                 spans,
                 ids,
                 out,
-            } => out.overwrite(&expanded(&index, &spans, ids.map(|ids| ids.to_bytes()))),
+            } => {
+                let ids = ids.map(|ids| ids.to_bytes());
+                out.overwrite(&expanded(&index, order, &spans, ids))
+            }
         }
     }
 }
 
 /// The places of the blocks each row of `spans` reads, as [`ExpandBlocks`] says, in bytes; `ids`' too.
-fn expanded(index: &PooledIndex, spans: &[Span], ids: Option<Vec<u8>>) -> Vec<u8> {
+fn expanded(
+    index: &PooledIndex,
+    order: BlockOrder,
+    spans: &[Span],
+    ids: Option<Vec<u8>>,
+) -> Vec<u8> {
     let keep = index.topk / index.block;
     let ids: Option<Vec<u32>> = ids.map(|ids| {
         ids.as_chunks()
@@ -160,25 +170,39 @@ fn expanded(index: &PooledIndex, spans: &[Span], ids: Option<Vec<u8>>) -> Vec<u8
     let mut ranked = 0;
     for place in spans.iter().flat_map(|s| s.start..s.start + s.rows) {
         let at = words.len();
-        let seen = (place + 1) / index.block;
-        let blocks: Vec<usize> = match &ids {
-            Some(ids) if keep > 0 && seen > keep => (ids[ranked * keep..(ranked + 1) * keep]
-                .iter())
-            .map_while(|&id| usize::try_from(id).ok().filter(|&id| id < seen))
-            .collect(),
-            _ => (0..seen.min(keep)).collect(),
-        };
-        ranked += usize::from(keep > 0 && seen > keep);
-        let block = |b: &usize| b * index.block..(b + 1) * index.block;
-        words.extend(blocks.iter().flat_map(block));
-        if index.tail {
-            words.extend(seen * index.block..=place);
-        }
+        let ranks = index.ranks(place, order);
+        let listed = (ids.as_ref().filter(|_| ranks)).map(|ids| {
+            let row = ids[ranked * keep..(ranked + 1) * keep].iter();
+            row.map(|&id| usize::try_from(id).unwrap_or(usize::MAX))
+        });
+        ranked += usize::from(ranks);
+        words.extend(row_places(index, place, listed));
         words.resize(at + index.picks(), UNPICKED as usize);
     }
     (words.into_iter())
         .flat_map(|w| u32::try_from(w).unwrap_or(UNPICKED).to_le_bytes())
         .collect()
+}
+
+/// The places that the row at `place` reads, as [`ExpandBlocks`] says, but for the [`UNPICKED`] after them: the blocks of `listed`, in
+/// order, up to the first it doesn't see, if it ranks; else its first `min((place + 1) / block, keep)`. Then its unfinished block's,
+/// if `index.tail`.
+pub fn row_places(
+    index: &PooledIndex,
+    place: usize,
+    listed: Option<impl Iterator<Item = usize>>,
+) -> Vec<usize> {
+    let seen = (place + 1) / index.block;
+    let blocks: Vec<usize> = match listed {
+        Some(listed) => listed.take_while(|&id| id < seen).collect(),
+        None => (0..seen.min(index.topk / index.block)).collect(),
+    };
+    let block = |b: &usize| b * index.block..(b + 1) * index.block;
+    let mut places: Vec<usize> = blocks.iter().flat_map(block).collect();
+    if index.tail {
+        places.extend(seen * index.block..=place);
+    }
+    places
 }
 
 /// A row's score of key `k`, as [`RectifiedScores`] says.
@@ -343,13 +367,15 @@ impl ExpandBlocks for Backend {
         &self,
         batch: &mut Batch,
         index: &PooledIndex,
+        order: BlockOrder,
         spans: &[Span],
         ids: Option<&Buffer>,
         out: &mut Buffer,
     ) -> Result<()> {
-        check_expand_blocks::<Self>(index, spans, ids, out)?;
+        check_expand_blocks::<Self>(index, order, spans, ids, out)?;
         batch.run(Command::Index(Op::Expand {
             index: *index,
+            order,
             spans: spans.to_vec(),
             ids: ids.map(Buffer::alias),
             out: out.alias(),

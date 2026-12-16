@@ -13,8 +13,8 @@ use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{CacheRows, DType, DeviceBuffer as _, Profile, TensorDesc, TensorSource as _};
 use rheon_layers::{
     attn::{
-        AttendParams, AttendPicked as _, Channels, Combining, DotOrder, Frequencies, HeadSum,
-        IndexScores as _, KeyedRows, MaskBlocks as _, Pairs, PickBest as _, PickParams,
+        AttendParams, AttendPicked as _, BlockOrder, Channels, Combining, DotOrder, Frequencies,
+        HeadSum, IndexScores as _, KeyedRows, MaskBlocks as _, Pairs, PickBest as _, PickParams,
         PickedSource, PoolGated as _, PoolParams, Rotate as _, RotateParams, Scaling, ScoreParams,
         ScoredRows, Span, SumFrom, UNPICKED, Unrotate as _, Weighting,
     },
@@ -431,11 +431,13 @@ fn candidate_blocks_are_the_references_by_block_maxima_and_the_best_of_them() {
     let params = PickParams {
         places: blocks,
         keep,
+        order: BlockOrder::ByPlace,
     };
     run(|b, batch| b.pick_best(batch, &params, &scores, &counts, None, &mut out));
     let mask = PickParams {
         places: width,
         keep,
+        order: BlockOrder::ByPlace,
     };
     let mut masked = empty(&TensorDesc::new(DType::U8, [rows, width]));
     run(|b, batch| b.mask_blocks(batch, &mask, block, &out, &mut masked));
@@ -454,13 +456,21 @@ fn candidate_blocks_are_the_references_by_block_maxima_and_the_best_of_them() {
 fn a_mask_of_blocks_marks_each_picked_blocks_places_before_the_last() {
     const U: u32 = UNPICKED;
     let picks = u32s([[2, 0, U], [U, U, U], [1, U, 3]].concat());
-    let params = PickParams { places: 7, keep: 3 };
+    let params = PickParams {
+        places: 7,
+        keep: 3,
+        order: BlockOrder::ByPlace,
+    };
     let mut out = empty(&TensorDesc::new(DType::U8, [3, 7]));
     run(|b, batch| b.mask_blocks(batch, &params, 2, &picks, &mut out));
     let want = [[1, 1, 0, 0, 1, 1, 0], [0; 7], [0, 0, 1, 1, 0, 0, 1]].concat();
     assert_eq!(out.to_bytes(), want);
     // Rows of no places.
-    let params = PickParams { places: 0, keep: 3 };
+    let params = PickParams {
+        places: 0,
+        keep: 3,
+        order: BlockOrder::ByPlace,
+    };
     let mut none = empty(&TensorDesc::new(DType::U8, [3, 0]));
     run(|b, batch| b.mask_blocks(batch, &params, 2, &picks, &mut none));
     assert_eq!(none.byte_len(), 0);
@@ -718,7 +728,11 @@ fn best(
     counts: &[u32],
     mask: Option<&[u8]>,
 ) -> Vec<u32> {
-    let params = PickParams { places, keep };
+    let params = PickParams {
+        places,
+        keep,
+        order: BlockOrder::ByPlace,
+    };
     let (s, c) = (buffer(DType::F32, scores), u32s(counts.iter().copied()));
     let m = mask.map(|m| Buffer::from_bytes(m.to_vec()));
     let mut out = empty(&TensorDesc::new(DType::U32, [counts.len(), keep]));

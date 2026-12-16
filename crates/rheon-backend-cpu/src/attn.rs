@@ -22,7 +22,7 @@ use crate::{
     Backend, Batch, Buffer, Command, attend,
     base::{Matrix, grouped_row},
     element::Element,
-    index::RowScores,
+    index::{RowScores, row_places},
     math::{dot, layer_norm, rms_norm, softmax},
 };
 
@@ -266,7 +266,7 @@ impl Op {
         n: usize,
     ) -> Option<(PooledIndex, impl Fn(usize) -> f32 + 'a)> {
         let t = self.t;
-        let index = self.params.index.filter(|i| n > i.topk)?;
+        let index = (self.params.index).filter(|i| i.ranks(n - 1, BlockOrder::ByScore))?;
         let params = index.score_params(t.dtype(), self.arithmetic.profile, n / index.block);
         let row = RowScores::new(t, params, &query.index, &query.projected);
         let score =
@@ -290,19 +290,13 @@ impl Op {
         Some(blocks)
     }
 
-    /// The keys that a row with `n` positions reads, in order: those of its `blocks` if it has them, else all.
+    /// The keys that a row with `n` positions reads, in order: those of its `blocks` if it has them, as [`ExpandBlocks`](rheon_layers::attn::ExpandBlocks) reads them,
+    /// else all.
     fn keys(&self, n: usize, blocks: Option<&[usize]>) -> Vec<usize> {
         let (Some(index), Some(blocks)) = (self.params.index, blocks) else {
             return (0..n).collect();
         };
-        let mut keys: Vec<usize> = blocks
-            .iter()
-            .flat_map(|block| block * index.block..(block + 1) * index.block)
-            .collect();
-        if index.tail {
-            keys.extend(n - n % index.block..n);
-        }
-        keys
+        row_places(&index, n - 1, Some(blocks.iter().copied()))
     }
 
     /// A row's attention over keys `chosen`: the values of every head.

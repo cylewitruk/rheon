@@ -34,14 +34,13 @@ POOL(f32)
 POOL(bf16)
 
 // What each row reads: `places[r]` is its place, so it has `places[r] + 1` positions; its sequence's latents are at the address
-// `spans[r]`. If `picks[r]` is not ALL, the row is chooser `slots[r]`, and reads the blocks `chosen[slots[r] · most ..][.. picks[r]]`,
-// best first, then its unfinished block if `tail`.
+// `spans[r]`. If `picks[r]` is not ALL, the row reads the blocks `chosen[r · most ..][.. picks[r]]`, best first, then its unfinished
+// block if `tail`.
 #define ALL 0xffffffffu
 
 struct Rows {
     const u64* places;
     const u32* picks;
-    const u64* slots;
     const u32* chosen;
     u32 most;
     u64 block;
@@ -52,46 +51,18 @@ __device__ __forceinline__ u64 key_of(const Rows* rows, u64 r, u64 j) {
     u32 picks = rows->picks[r];
     if (picks == ALL) return j;
     u64 picked = (u64)picks * rows->block;
-    if (j < picked) return (u64)rows->chosen[rows->slots[r] * rows->most + j / rows->block] * rows->block + j % rows->block;
+    if (j < picked) return (u64)rows->chosen[r * rows->most + j / rows->block] * rows->block + j % rows->block;
     u64 n = rows->places[r] + 1;
     return n - n % rows->block + (j - picked);
-}
-
-// Whether score `a` of block `x` comes before score `b` of block `y`: the higher first, NaN last, the lower block of two equal ones.
-__device__ __forceinline__ bool before_block(float a, u32 x, float b, u32 y) {
-    if (isnan(a) != isnan(b)) return !isnan(a);
-    if (!isnan(a) && a != b) return a > b;
-    return x < y;
-}
-
-// The best `most` complete blocks of chooser `c`, row `choosers[c]`, whose scores are at `scores + choosers[c] · most_blocks`, in
-// order, into `chosen` from `c · most`. Block numbers fit a `u32`, as checked when recorded.
-extern "C" __global__ void block_choice(const float* scores, const u64* places, const u64* choosers, u32* chosen, u64 count,
-                                        u64 most_blocks, u32 most, u64 block) {
-    u64 c = index();
-    if (c >= count) return;
-    u64 blocks = (places[choosers[c]] + 1) / block;
-    u32 held = 0;
-    u32* own = chosen + c * most;
-    const float* row = scores + choosers[c] * most_blocks;
-    for (u64 b = 0; b < blocks; ++b) {
-        u32 at = held;
-        while (at > 0 && before_block(row[b], (u32)b, row[own[at - 1]], own[at - 1])) --at;
-        if (at >= most) continue;
-        for (u32 k = held < most ? held : most - 1; k > at; --k) own[k] = own[k - 1];
-        own[at] = (u32)b;
-        if (held < most) ++held;
-    }
 }
 
 // The weights of one head of one row, into `weights` from `at[r] + head · count[r]`: the softmax of `(scale · query) · key` over the
 // keys it reads, all `f32`; the top a max from -inf, the sum and dot products from -0.
 #define LATENT_WEIGHTS(T)                                                                                                         \
     extern "C" __global__ void latent_weights_##T(const void* queries, const u64* spans, const u64* places, const u32* picks,     \
-                                                  const u64* slots, const u32* chosen, u32 most, u64 block,                       \
-                                                  const u64* counts,                                                              \
+                                                  const u32* chosen, u32 most, u64 block, const u64* counts,                      \
                                                   const u64* at, float* weights, u64 rows, u64 heads, u64 width, float scale) {   \
-        Rows reads = {places, picks, slots, chosen, most, block};                                                             \
+        Rows reads = {places, picks, chosen, most, block};                                                                    \
         u64 i = index();                                                                                                          \
         if (i >= rows * heads) return;                                                                                            \
         u64 head = i / rows, r = i % rows, count = counts[r];                                                                     \
@@ -119,11 +90,10 @@ LATENT_WEIGHTS(bf16)
 
 // Channel `c` of one head of one row, into `out` as `[heads, rows, width]`: `T(Σ weight · key)` from +0 in `f32`, in order.
 #define LATENT_VALUES(T)                                                                                                          \
-    extern "C" __global__ void latent_values_##T(const u64* spans, const u64* places, const u32* picks, const u64* slots,        \
-                                                 const u32* chosen, u32 most, u64 block, const u64* counts,                       \
-                                                 const u64* at,                                                                   \
+    extern "C" __global__ void latent_values_##T(const u64* spans, const u64* places, const u32* picks, const u32* chosen,       \
+                                                 u32 most, u64 block, const u64* counts, const u64* at,                           \
                                                  const float* weights, void* out, u64 rows, u64 heads, u64 width) {               \
-        Rows reads = {places, picks, slots, chosen, most, block};                                                             \
+        Rows reads = {places, picks, chosen, most, block};                                                                    \
         u64 i = index();                                                                                                          \
         if (i >= rows * heads * width) return;                                                                                    \
         u64 c = i % width, r = (i / width) % rows, head = i / (width * rows), count = counts[r];                                  \

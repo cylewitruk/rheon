@@ -1,5 +1,5 @@
-//! An index of weighted heads and its picks against the CPU's bytes: scores, the best of masked places, block maxima and masks of
-//! blocks.
+//! An index of weighted heads and its picks against the CPU's bytes: scores, the best of masked places, the places of picked blocks,
+//! block maxima and masks of blocks.
 
 use std::iter;
 
@@ -9,8 +9,8 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        DotOrder, HeadSum, IndexScores, MaskBlocks as _, PickBest, PickParams, ScoreParams,
-        ScoredRows, UNPICKED,
+        BlockOrder, DotOrder, ExpandBlocks as _, HeadSum, IndexScores, MaskBlocks as _, PickBest,
+        PickParams, PooledIndex, ScoreParams, ScoredRows, Span, UNPICKED,
     },
     base::{RowBlockMax as _, load},
 };
@@ -292,8 +292,9 @@ fn picked<B: PickBest + ReadBack>(
     }))
 }
 
-/// Picks with and without a mask, as the CPU picks: masks of none, some and all, bytes other than 1, ties masked out and ties across
-/// the block's tiles at the cut, counts under and over, none and fewer eligible than kept, NaN, -∞ and subnormals beside zeros.
+/// Picks with and without a mask, by place and by score, as the CPU picks: masks of none, some and all, bytes other than 1, ties masked
+/// out and ties across the block's tiles at the cut, counts under and over, none and fewer eligible than kept, NaN, -∞ and subnormals
+/// beside zeros.
 #[test]
 #[ignore = "needs a CUDA device"]
 fn masked_picks_are_the_cpus() {
@@ -349,14 +350,20 @@ fn masked_picks_are_the_cpus() {
                 (0..rows * places).map(|i| u8::from(i % 97 < 3)).collect(),
             ),
         ];
-        let params = PickParams { places, keep };
-        for (name, mask) in
-            iter::once(("unmasked", None)).chain(masks.iter().map(|(n, m)| (*n, Some(&m[..]))))
-        {
-            let want = picked(&cpu, params, &scores, &counts, mask);
-            assert!(want.iter().any(|&p| p != 0));
-            let got = picked(&device, params, &scores, &counts, mask);
-            assert_eq!(got, want, "{params:?} {name}");
+        let masks =
+            iter::once(("unmasked", None)).chain(masks.iter().map(|(n, m)| (*n, Some(&m[..]))));
+        for (name, mask) in masks {
+            for order in [BlockOrder::ByPlace, BlockOrder::ByScore] {
+                let params = PickParams {
+                    places,
+                    keep,
+                    order,
+                };
+                let want = picked(&cpu, params, &scores, &counts, mask);
+                assert!(want.iter().any(|&p| p != 0));
+                let got = picked(&device, params, &scores, &counts, mask);
+                assert_eq!(got, want, "{params:?} {name}");
+            }
         }
     }
 }
@@ -367,7 +374,11 @@ fn masked_picks_are_the_cpus() {
 fn the_best_of_a_million_places_are_the_cpus() {
     let (device, cpu) = (device(), Cpu::new());
     let places = 1 << 20;
-    let params = PickParams { places, keep: 512 };
+    let params = PickParams {
+        places,
+        keep: 512,
+        order: BlockOrder::ByPlace,
+    };
     #[expect(clippy::cast_precision_loss, reason = "small values")]
     let scores: Vec<f32> = (0..places)
         .map(|i| match i % 4099 {
@@ -444,7 +455,11 @@ fn masks_of_blocks_are_the_cpus() {
             [blocks + 5, 1, 0, UNPICKED, 3, 1],
         ]
         .concat();
-        let params = PickParams { places, keep };
+        let params = PickParams {
+            places,
+            keep,
+            order: BlockOrder::ByPlace,
+        };
         let out = TensorDesc::new(DType::U8, [3, places]);
         let got = {
             let p = load::u32s(&device, &picks).unwrap();
@@ -461,4 +476,65 @@ fn masks_of_blocks_are_the_cpus() {
         assert!(want.contains(&1) && want.contains(&0));
         assert_eq!(got, want, "{places} places, blocks of {block}");
     }
+}
+
+/// The places of picked blocks, of rows that rank among rows that don't, by place and by score: ids up to the first unpicked or unseen,
+/// the first blocks of rows that don't rank, tails with and without, no unfinished block, and no ids at all: the CPU's bytes.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn blocks_expand_to_the_cpus_places() {
+    let (device, cpu) = (device(), Cpu::new());
+    let spans = [
+        Span { start: 6, rows: 1 },
+        Span { start: 9, rows: 1 },
+        Span { start: 13, rows: 2 },
+        Span { start: 23, rows: 1 },
+    ];
+    let cases = [
+        (BlockOrder::ByPlace, vec![0, 2, UNPICKED, UNPICKED, 1, 6]),
+        (BlockOrder::ByScore, vec![1, 0, 2, 0, UNPICKED, 1, 5, 2]),
+    ];
+    for tail in [true, false] {
+        let index = PooledIndex {
+            heads: 1,
+            dim: 1,
+            topk: 8,
+            block: 4,
+            tail,
+        };
+        let out = TensorDesc::new(DType::U32, [5, index.picks()]);
+        for (order, ids) in &cases {
+            let got = {
+                let ids = load::u32s(&device, ids).unwrap();
+                run(&device, &out, |batch, out| {
+                    device.expand_blocks(batch, &index, *order, &spans, Some(&ids), out)
+                })
+            };
+            let want = {
+                let ids = load::u32s(&cpu, ids).unwrap();
+                run(&cpu, &out, |batch, out| {
+                    cpu.expand_blocks(batch, &index, *order, &spans, Some(&ids), out)
+                })
+            };
+            assert_eq!(words(&got), words(&want), "{order:?}, tail {tail}");
+        }
+    }
+
+    // Rows that don't rank, without ids.
+    let index = PooledIndex {
+        heads: 1,
+        dim: 1,
+        topk: 8,
+        block: 4,
+        tail: true,
+    };
+    let spans = [Span { start: 0, rows: 8 }];
+    let out = TensorDesc::new(DType::U32, [8, index.picks()]);
+    let got = run(&device, &out, |batch, out| {
+        device.expand_blocks(batch, &index, BlockOrder::ByScore, &spans, None, out)
+    });
+    let want = run(&cpu, &out, |batch, out| {
+        cpu.expand_blocks(batch, &index, BlockOrder::ByScore, &spans, None, out)
+    });
+    assert_eq!(words(&got), words(&want));
 }

@@ -13,7 +13,7 @@ use rheon_core::{
     CacheRows, Completion as _, DType, Dense, Profile, Queue as _, ReadBack, TensorDesc,
 };
 use rheon_layers::{
-    attn::{DotOrder, HeadSum, PickParams, ScoreParams, ScoredRows},
+    attn::{BlockOrder, DotOrder, HeadSum, PickParams, ScoreParams, ScoredRows},
     base::load,
 };
 use rheon_states::Place;
@@ -328,7 +328,11 @@ fn candidates_of<B: IndexOps<Dense> + ReadBack>(backend: &B, made: bool) -> (Vec
     let mut picks = backend
         .alloc(&TensorDesc::new(DType::U32, [rows, keep]))
         .unwrap();
-    let pick = PickParams { places, keep };
+    let pick = PickParams {
+        places,
+        keep,
+        order: BlockOrder::ByPlace,
+    };
     (backend.pick_best(
         &mut batch,
         &pick,

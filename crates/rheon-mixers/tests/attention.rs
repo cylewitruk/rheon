@@ -358,11 +358,11 @@ fn the_index_picks_what_the_authors_index_picks() {
                 start: 0,
                 rows: ROWS,
             },
-            pooled: vec![CacheRows {
+            pooled: vec![vec![CacheRows {
                 buffer: &pooled,
                 start: 0,
                 rows: blocks,
-            }],
+            }]],
         }];
         let picks = pick_places(&b, &mut batch, dt, i, &asked, &sequences).unwrap();
         queue.commit(batch).wait_host().unwrap();

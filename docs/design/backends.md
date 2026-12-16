@@ -236,7 +236,8 @@ same arithmetic, which give each row the same bytes.
 - An index's best places are found by counting where there are few and by a threshold past 768 (past 1,024 for a call of
   up to 16 rows), the same picks: over a million
   rows' blocks the whole scan took 0.48 ms of GPU time with a threshold and 1.11 by counting
-  ([measured](../../crates/rheon-arch-qwen4/docs/parts-on-metal.md#the-scan)).
+  ([measured](../../crates/rheon-arch-qwen4/docs/parts-on-metal.md#the-scan)). Picks best first are ranked in chunks of 1,024
+  places, by the same keys, and the chunks' lists merged in pairs; latent attention ranks its blocks so.
 - With GLM-5's sizes and made-up weights, a layer takes 1.4 ms with delta attention and 1.9 to 2.2 ms with latent attention, before
   what follows. Nothing to compare with yet.
 - `ExactLinear<Dense>`, `ExactGroupedLinear<Dense>` and `ExactMoe` for `Dense` and `Affine` are claimed. `ExactLinear<Affine>`
