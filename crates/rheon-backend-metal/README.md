@@ -57,6 +57,7 @@ let mut ready = Engine::for_model::<Glm5>()
   `Dense` alone. `testing` implements `CaptureLatent`, for tests.
 - **Tests**, as the crate, are `#![cfg(target_os = "macos")]`; five, measurements and one that needs a checkpoint, are
   `#[ignore]`d. On CI a test that reaches Metal is tried again, as hosted GPUs fail launches under load (`.config/nextest.toml`).
+  Under Metal's shader validation, two limits are known ([backends](../../docs/design/backends.md#kernels)).
 - **Refused** when the command is recorded, never swapped for another kernel: arithmetic the backend can't do, and for blocks of
   small floats, transposed and biased products, embeddings, rounded weights and inputs that aren't rounded.
 - **MLX's MIT notice** is part of every kernel source compiled, so it ships in binaries; MLX 0.32.4's headers are vendored

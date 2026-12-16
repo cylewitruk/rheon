@@ -23,8 +23,8 @@ mod resolve;
 
 pub use build::{Described, build};
 pub use load::{
-    LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, LoadedDeclaration, LoadedSpec,
-    StateParamsOf, load,
+    LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadRotation, LoadShortcut, LoadedDeclaration,
+    LoadedSpec, StateParamsOf, load,
 };
 pub use resolve::Resolved;
 

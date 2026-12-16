@@ -144,14 +144,19 @@ pub trait LoadEnds<B: Backend, Q: QuantFormat, E: Ends<B, Q>>: Named {
 }
 
 /// A rotation's description, which makes rotation `R` for heads of keys `key` wide.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't load rotation `{R}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadRotation<{B}, {Q}, {R}>`"
+)]
 pub trait LoadRotation<B: Backend, Q: QuantFormat, R: Rotation<B>>: Named {
     /// Fails unless it turns keys `key` wide.
     fn check(&self, key: usize) -> Result<()>;
 
-    /// Its settings and weights.
+    /// Its settings and weights, its tensors named under `name`, its attention's.
     fn load<T: TensorSource>(
         &self,
         cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
     ) -> Result<(R::Params, R::Weights)>;
 }
 
@@ -399,7 +404,7 @@ where
             keyed,
             output: product(&named.output, [hidden, widths.read])?,
         };
-        let (rotation, turned) = self.rotation.load(cx)?;
+        let (rotation, turned) = self.rotation.load(cx, name)?;
         let params = AttentionParams {
             hidden,
             attend,
@@ -518,7 +523,11 @@ where
         }
     }
 
-    fn load<T: TensorSource>(&self, cx: &mut LoadCx<'_, B, Q, T>) -> Result<((), Arc<B::Buffer>)> {
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        _: &str,
+    ) -> Result<((), Arc<B::Buffer>)> {
         Ok(((), cx.table(self)?))
     }
 }
@@ -529,7 +538,7 @@ impl<B: Backend, Q: QuantFormat> LoadRotation<B, Q, NoRotation> for () {
         Ok(())
     }
 
-    fn load<T: TensorSource>(&self, _: &mut LoadCx<'_, B, Q, T>) -> Result<((), ())> {
+    fn load<T: TensorSource>(&self, _: &mut LoadCx<'_, B, Q, T>, _: &str) -> Result<((), ())> {
         Ok(((), ()))
     }
 }

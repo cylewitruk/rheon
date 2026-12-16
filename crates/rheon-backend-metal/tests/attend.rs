@@ -1437,6 +1437,31 @@ fn reads_by_blocks_agree_with_the_cpus_definition() {
     }
 }
 
+/// `attend_blocks` of `bf16` with 32 channels, read `Wide` with a sink. Under Metal's shader validation on macOS 27.2.1 (an Apple M4
+/// Max), and only there, its answers are wrong: deterministic, with no fault reported, and right once any one of the global memory,
+/// threadgroup memory or resource usage instrumentations is off, so we take it for the instrumentation's. A read is never by head
+/// when `Wide` unless asked for.
+#[test]
+fn a_wide_read_by_head_with_a_sink_is_the_cpus() {
+    let (cpu, metal) = (Cpu::new(), metal());
+    let p = attention(DType::BF16, [4, 1, 32, 32]);
+    let w = p.widths().unwrap();
+    let queries = values(7 * w.queries, 3, 2.0);
+    let sources = sources(&p, false, 40);
+    let sink = [0.5, -1.0, 2.0, f32::NEG_INFINITY];
+    let how = (Weighting::Wide, ReadForm::ByHead { splits: 1 });
+
+    let got = read_sources(&metal, &p, &sources, &queries, Some(&sink), how).unwrap();
+    let want = read_sources(&cpu, &p, &sources, &queries, Some(&sink), how).unwrap();
+
+    near(
+        "wide by head, sink",
+        &floats(DType::BF16, &got),
+        &floats(DType::BF16, &want),
+        tolerance(DType::BF16),
+    );
+}
+
 #[test]
 fn a_rows_read_by_blocks_is_the_same_alone() {
     let metal = metal();
