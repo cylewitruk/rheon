@@ -3,18 +3,6 @@
 // Each row reads a list of keys: every key up to its own, or, where the index chooses, the blocks it picked, best first, then its
 // unfinished block. A row's key `j` is found by `key_of`.
 
-// `x` as `[a, b, width]`, into `out` as `[b, a, width]`.
-#define PERMUTE(T)                                                                                                                \
-    extern "C" __global__ void permute_##T(const void* x, void* out, u64 a, u64 b, u64 width) {                                  \
-        u64 i = index();                                                                                                          \
-        if (i >= a * b * width) return;                                                                                           \
-        u64 c = i % width, j = (i / width) % b, k = i / (width * b);                                                              \
-        store_##T(out, (j * a + k) * width + c, load_##T(x, i));                                                                  \
-    }
-
-PERMUTE(f32)
-PERMUTE(bf16)
-
 // A pooled block's logit of position `p`, channel `c`: its gate plus its offset, or +0 without offsets.
 __device__ __forceinline__ float pool_logit(const void* gates, u32 kind, const float* offsets, u64 first, u64 p, u64 dim, u64 c) {
     return load_kind(gates, (first + p) * dim + c, kind) + (offsets ? offsets[p * dim + c] : 0.0f);

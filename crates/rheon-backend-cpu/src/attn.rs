@@ -20,7 +20,7 @@ use rheon_layers::{
 
 use crate::{
     Backend, Batch, Buffer, Command, attend,
-    base::Matrix,
+    base::{Matrix, grouped_row},
     element::Element,
     math::{self, dot, layer_norm, rms_norm, softmax},
 };
@@ -83,9 +83,9 @@ struct Index {
     next_pooled: Option<Buffer>,
 }
 
-/// One row's queries: latent ones per head, and the index's with its head weights before they are scaled.
+/// One row's queries: latent ones, `[heads, latent]`, and the index's with its head weights before they are scaled.
 struct Query {
-    latent: Vec<Vec<f32>>,
+    latent: Vec<f32>,
     index: Vec<f32>,
     projected: Vec<f32>,
 }
@@ -175,7 +175,7 @@ impl Op {
         let blocks = blocks.map(|&block| u32::try_from(block).expect("a block id"));
 
         let mut capture = capture.lock().expect("a test's capture");
-        capture.queries.extend(query.latent.iter().flatten());
+        capture.queries.extend(&query.latent);
         capture.index_queries.extend(&query.index);
         capture.weights.extend(&query.projected);
         capture.scores.push(scores.unwrap_or_default());
@@ -241,13 +241,8 @@ impl Op {
         let (t, p, w) = (self.t, &self.params, &self.weights);
         let choices = &self.arithmetic;
         let low = rms_norm(t, &w.q_a.product(t, choices.q_a, x), q_norm, p.norm_eps);
-        let latent = w
-            .q_b
-            .product(t, choices.q_b, &low)
-            .chunks_exact(p.query)
-            .zip(&w.keys)
-            .map(|(q, key)| key.transposed_product(t, choices.keys, q))
-            .collect();
+        let queries = w.q_b.product(t, choices.q_b, &low);
+        let latent = grouped_row(t, choices.keys, true, &w.keys, &queries);
         let (index, projected) = match &w.index {
             Some(index) => (
                 index.query.product(t, choices.query, &low),
@@ -330,11 +325,12 @@ impl Op {
         chosen: &[usize],
         rounding: Rounding,
     ) -> Vec<f32> {
-        let reads = self.reads(query, latents, chosen, rounding);
-        reads
-            .zip(&self.weights.values)
-            .flat_map(|(read, value)| value.product(self.t, self.arithmetic.values, &read))
-            .collect()
+        let reads: Vec<f32> = self
+            .reads(query, latents, chosen, rounding)
+            .flatten()
+            .collect();
+        let (t, values) = (self.t, &self.weights.values);
+        grouped_row(t, self.arithmetic.values, false, values, &reads)
     }
 
     /// What each head of a row reads of keys `chosen`, a head at a time.
@@ -355,7 +351,7 @@ impl Op {
             .iter()
             .map(|key| &latents[key * p.latent..][..p.latent])
             .collect();
-        query.latent.iter().map(move |q| {
+        query.latent.chunks_exact(p.latent).map(move |q| {
             let inner = |v: f32| match rounding {
                 Rounding::Once => v,
                 Rounding::Staged => t.round(v),

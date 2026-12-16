@@ -148,7 +148,22 @@ pub trait GroupedLinear<Q: QuantFormat>: Linear<Q> {
         x: &Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<()>;
+
+    /// Encodes `T(x · matrices[g])` for each group `g`: `x` is `[rows, groups, outputs]` and `out` `[rows, groups, inputs]`. Each
+    /// group's rows have the bytes [`Linear::matmul_transposed`] gives them alone.
+    fn matmul_grouped_transposed(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        matrices: &[Self::Matrix],
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
 }
+
+/// Grouped products whose rows don't depend on the other rows of the call, as exact mode requires.
+pub trait ExactGroupedLinear<Q: QuantFormat>: GroupedLinear<Q> {}
 
 /// A matrix, and what is added to its products, if anything.
 #[derive(Debug)]

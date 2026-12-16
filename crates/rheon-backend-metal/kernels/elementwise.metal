@@ -132,6 +132,18 @@ template <typename T>
   }
 }
 
+// `[a, b, width]` values as `[b, a, width]`.
+template <typename T>
+[[kernel]] void swap_rows(
+    const device T* x [[buffer(0)]],
+    device T* out [[buffer(1)]],
+    const constant int& width [[buffer(2)]],
+    uint3 at [[thread_position_in_grid]],
+    uint3 size [[threads_per_grid]]) {
+  const size_t from = (size_t(at.z) * size.y + at.y) * width + at.x;
+  out[(size_t(at.y) * size.z + at.z) * width + at.x] = x[from];
+}
+
 // Values as another type.
 template <typename T, typename U>
 [[kernel]] void convert(

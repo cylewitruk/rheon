@@ -296,30 +296,45 @@ fn a_row_is_the_same_alone_and_with_others() {
     }
 }
 
-/// The products of `x`'s groups, `[rows, groups, cols]`, with the matrices of `hosts`, one a group: `[rows, groups, outputs]`.
-fn grouped<B: Families>(backend: &B, hosts: &[Host], dtype: DType, x: &[f32]) -> Vec<u8> {
+/// The products of `x`'s groups, `[rows, groups, cols]`, with the matrices of `hosts`, one a group: `[rows, groups, outputs]`; or
+/// if `transposed`, `[rows, groups, outputs]` into `[rows, groups, cols]`.
+fn grouped<B: Families>(
+    backend: &B,
+    hosts: &[Host],
+    dtype: DType,
+    transposed: bool,
+    x: &[f32],
+) -> Vec<u8> {
     let matrices: Vec<_> = (hosts.iter())
         .map(|host| Linear::<Affine>::matrix(backend, &host.tensors()).unwrap())
         .collect();
-    let rows = x.len() / (hosts.len() * hosts[0].cols);
+    let [from, to] = ends(&hosts[0], transposed);
+    let rows = x.len() / (hosts.len() * from);
     let input = upload(backend, dtype, x);
-    let desc = TensorDesc::new(dtype, [rows, hosts.len() * hosts[0].rows]);
+    let desc = TensorDesc::new(dtype, [rows, hosts.len() * to]);
     output(backend, &desc, |batch, out| {
-        GroupedLinear::<Affine>::matmul_grouped(
-            backend,
-            batch,
-            dtype,
-            WeightArithmetic::Stored,
-            &matrices,
-            &input,
-            out,
-        )
+        let grouped = if transposed {
+            GroupedLinear::<Affine>::matmul_grouped_transposed
+        } else {
+            GroupedLinear::<Affine>::matmul_grouped
+        };
+        let stored = WeightArithmetic::Stored;
+        grouped(backend, batch, dtype, stored, &matrices, &input, out)
     })
     .unwrap()
 }
 
-/// Groups of several rows, each of its own matrix, whose kernel takes rows one after another: the CPU's bytes, and each group's rows
-/// those of its own matrix's product.
+/// The widths of a product's rows with `host`'s matrix, `[inputs, outputs]`, or of a transposed one's.
+const fn ends(host: &Host, transposed: bool) -> [usize; 2] {
+    if transposed {
+        [host.rows, host.cols]
+    } else {
+        [host.cols, host.rows]
+    }
+}
+
+/// Groups of one row and of several, each of its own matrix, whose kernel takes rows one after another, forward and transposed: the
+/// CPU's bytes, and each group's rows those of its own matrix's product.
 #[test]
 #[ignore = "needs a CUDA device"]
 fn grouped_products_are_each_groups_own() {
@@ -330,33 +345,39 @@ fn grouped_products_are_each_groups_own() {
         .collect();
     assert_ne!(hosts[0].weight, hosts[1].weight);
     let groups = hosts.len();
-    for dtype in [DType::F32, DType::BF16] {
-        let width = outputs * dtype.size_bytes();
-        for rows in [2, 5] {
-            let name = format!("{dtype:?}, {rows} rows");
-            let x = floats(rows * groups * cols, 17, 2.0);
-            let want = grouped(&cpu, &hosts, dtype, &x);
+    for (dtype, transposed) in [DType::F32, DType::BF16]
+        .into_iter()
+        .flat_map(|dtype| [(dtype, false), (dtype, true)])
+    {
+        let [from, to] = ends(&hosts[0], transposed);
+        let width = to * dtype.size_bytes();
+        for rows in [1, 2, 5] {
+            let name = format!("{dtype:?}, {transposed}, {rows} rows");
+            let x = floats(rows * groups * from, 17, 2.0);
+            let want = grouped(&cpu, &hosts, dtype, transposed, &x);
             assert!(want.iter().any(|b| *b != 0), "{name}: zeros");
-            let got = grouped(&cuda, &hosts, dtype, &x);
+            let got = grouped(&cuda, &hosts, dtype, transposed, &x);
             assert_eq!(got, want, "{name}");
             for (group, host) in hosts.iter().enumerate() {
                 let matrix = Linear::<Affine>::matrix(&cuda, &host.tensors()).unwrap();
-                let own = upload(&cuda, dtype, &group_of(&x, cols, groups, group));
-                let own = output(
-                    &cuda,
-                    &TensorDesc::new(dtype, [rows, outputs]),
-                    |batch, out| {
-                        Linear::<Affine>::matmul(
-                            &cuda,
-                            batch,
-                            dtype,
-                            WeightArithmetic::Stored,
-                            &matrix,
-                            &own,
-                            out,
-                        )
-                    },
-                )
+                let own = upload(&cuda, dtype, &group_of(&x, from, groups, group));
+                let desc = TensorDesc::new(dtype, [rows, to]);
+                let own = output(&cuda, &desc, |batch, out| {
+                    let alone = if transposed {
+                        Linear::<Affine>::matmul_transposed
+                    } else {
+                        Linear::<Affine>::matmul
+                    };
+                    alone(
+                        &cuda,
+                        batch,
+                        dtype,
+                        WeightArithmetic::Stored,
+                        &matrix,
+                        &own,
+                        out,
+                    )
+                })
                 .unwrap();
                 assert_eq!(
                     group_of(&got, width, groups, group),

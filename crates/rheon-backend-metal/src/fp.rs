@@ -787,3 +787,92 @@ impl Format for BlockFloat {
 }
 
 matrix_families!(BlockFloat, |backend, tensors| matrix(backend, tensors));
+
+#[cfg(test)]
+mod tests {
+    use rheon_core::{
+        BlockEncoding, DType, Minifloat, ScaleRule, TensorDesc, TensorView,
+        WeightArithmetic::Stored,
+    };
+    use rheon_layers::base::{GroupedLinear, Linear};
+    use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
+    use rheon_testing::{
+        device::{output, shaped as upload},
+        values::mixed,
+    };
+
+    use crate::Backend;
+
+    /// Without reads by address no kernel takes the groups at once: one row's groups take a launch each, and several rows' are swapped
+    /// to follow each other and back. Each group's rows are its own product's bytes.
+    #[test]
+    fn grouped_products_without_reads_by_address_are_each_groups_own() {
+        let metal = Backend::new().unwrap().without_addresses();
+        let (groups, outputs, cols) = (3, 37, 4 * 32);
+        let inputs = BlockEncoding::new(
+            Minifloat::E4M3,
+            32,
+            Minifloat::E8M0,
+            1e-4,
+            ScaleRule::PowerUp,
+        )
+        .unwrap();
+        let layout = BlockLayout::Fp8 {
+            block: [1, 32],
+            offset: 0,
+            inputs: Some(inputs),
+        };
+        let matrices: Vec<_> = (0..groups)
+            .map(|group| {
+                let codes: Vec<u8> = (0..outputs * cols)
+                    .map(|i| u8::try_from((i * 37 + group * 101) % 256).unwrap())
+                    .map(|c| if c & 0x7f == 0x7f { c ^ 1 } else { c })
+                    .collect();
+                let scales: Vec<u8> = (0..outputs * cols / 32)
+                    .map(|i| u8::try_from(117 + (i + group) % 7).unwrap())
+                    .collect();
+                let parts = [
+                    TensorView::new(TensorDesc::new(DType::U8, [outputs, cols]), &codes).unwrap(),
+                    TensorView::new(TensorDesc::new(DType::U8, [outputs, cols / 32]), &scales)
+                        .unwrap(),
+                ];
+                let tensors = BlockTensors::new(layout, [outputs, cols], &parts).unwrap();
+                Linear::<BlockFloat>::matrix(&metal, &tensors).unwrap()
+            })
+            .collect();
+
+        for (dtype, rows) in [DType::BF16, DType::F32]
+            .into_iter()
+            .flat_map(|dtype| [1, 4].map(|rows| (dtype, rows)))
+        {
+            let x = mixed(DType::BF16, rows * groups * cols, 13);
+            let input = upload(&metal, dtype, &[rows * groups, cols], &x);
+            let desc = TensorDesc::new(dtype, [rows, groups * outputs]);
+            let got = output(&metal, &desc, |batch, out| {
+                GroupedLinear::<BlockFloat>::matmul_grouped(
+                    &metal, batch, dtype, Stored, &matrices, &input, out,
+                )
+            })
+            .unwrap();
+
+            let width = outputs * dtype.size_bytes();
+            for (group, matrix) in matrices.iter().enumerate() {
+                let own: Vec<f32> = (x.chunks_exact(cols).skip(group).step_by(groups))
+                    .flatten()
+                    .copied()
+                    .collect();
+                let own = upload(&metal, dtype, &[rows, cols], &own);
+                let desc = TensorDesc::new(dtype, [rows, outputs]);
+                let want = output(&metal, &desc, |batch, out| {
+                    Linear::<BlockFloat>::matmul(&metal, batch, dtype, Stored, matrix, &own, out)
+                })
+                .unwrap();
+                let got: Vec<u8> = (got.chunks_exact(width).skip(group).step_by(groups))
+                    .flatten()
+                    .copied()
+                    .collect();
+                assert_eq!(got, want, "{dtype:?}, {rows} rows, group {group}");
+            }
+        }
+    }
+}

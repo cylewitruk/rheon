@@ -8,8 +8,8 @@ use rheon_core::{
     TensorView, WeightArithmetic,
 };
 use rheon_layers::base::{
-    Add, BiasedLinear, Binary, Elementwise, Embedding, LayerNorm, Linear, NormParams, RmsNorm,
-    RmsNormOnce, Unary,
+    Add, BiasedLinear, Binary, Elementwise, Embedding, ExactGroupedLinear, GroupedLinear,
+    LayerNorm, Linear, NormParams, RmsNorm, RmsNormOnce, Unary,
 };
 use rheon_testing::{
     device::upload,
@@ -25,6 +25,7 @@ trait Families:
     + ReadBack
     + Linear<Dense>
     + BiasedLinear<Dense>
+    + GroupedLinear<Dense>
     + Embedding<Dense>
     + Add
     + Elementwise
@@ -39,6 +40,7 @@ impl<B> Families for B where
         + ReadBack
         + Linear<Dense>
         + BiasedLinear<Dense>
+        + GroupedLinear<Dense>
         + Embedding<Dense>
         + Add
         + Elementwise
@@ -126,6 +128,44 @@ fn products_equal_the_cpus_bytes() {
                     "{dtype:?} {kind:?} {rows} {shape:?}"
                 );
             }
+        }
+    }
+}
+
+/// Transposed products of `rows` rows of 3 groups, `[rows, groups, shape[0]]`, each with a matrix of its own, into `[rows, groups,
+/// shape[1]]`.
+fn grouped_transposed<B: Families>(
+    backend: &B,
+    dtype: DType,
+    rows: usize,
+    shape: [usize; 2],
+) -> Vec<u8> {
+    let matrices: Vec<_> = (0..3).map(|g| matrix(backend, shape, 7 + g)).collect();
+    let groups = matrices.len();
+    let x = upload(backend, dtype, &pattern(rows * groups * shape[0], 11));
+    let out = zeros(backend, dtype, rows * groups * shape[1]);
+    run(backend, out, |batch, out| {
+        let stored = WeightArithmetic::Stored;
+        backend
+            .matmul_grouped_transposed(batch, dtype, stored, &matrices, &x, out)
+            .unwrap();
+    })
+}
+
+/// One row, whose groups are read in place, and several, whose groups' rows are swapped to follow each other and back.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn grouped_transposed_products_equal_the_cpus_bytes() {
+    fn exact<B: ExactGroupedLinear<Dense>>(_: &B) {}
+    let cuda = Cuda::new().unwrap();
+    exact(&cuda);
+    for dtype in TYPES {
+        for (rows, shape) in [(1, [5, 7]), (3, [64, 33]), (2, [1, 300])] {
+            assert_eq!(
+                grouped_transposed(&cuda, dtype, rows, shape),
+                grouped_transposed(&Cpu::new(), dtype, rows, shape),
+                "{dtype:?} {rows} {shape:?}"
+            );
         }
     }
 }

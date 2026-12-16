@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    DType, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
+    DType, Error, QuantFormat, Result, TensorDesc,
     backend::{Backend as _, Batch as _},
 };
 use rheon_layers::{
@@ -20,8 +20,8 @@ use crate::{
     Backend, Batch, Buffer,
     attn::{Part, gather, last, parts, spans, too_many},
     base::{
-        Element, Family, kernel, launch_over, native, product_launch, project, record, record_norm,
-        u64_of,
+        self, Element, Family, kernel, launch_over, native, product_launch, project, record,
+        record_norm, u64_of,
     },
     kernels::{Arg, Launch},
     matrix::Matrix,
@@ -29,7 +29,6 @@ use crate::{
     tables::table,
 };
 
-const PERMUTE: Family = Family::new("permute_f32", "permute_bf16");
 const POOL: Family = Family::new("pool_f32", "pool_bf16");
 const BLOCK_SCORES: Family = Family::new("block_scores_f32", "block_scores_bf16");
 const LATENT_WEIGHTS: Family = Family::new("latent_weights_f32", "latent_weights_bf16");
@@ -44,53 +43,6 @@ fn chosen_blocks(index: &PooledIndex) -> Result<u32> {
         .ok()
         .filter(|&n| n != ALL)
         .ok_or_else(|| Error::Shape("too many blocks to choose".into()))
-}
-
-impl Backend {
-    /// Records `x`, as `[a, b, width]`, into a new buffer as `[b, a, width]`.
-    fn permuted(
-        &self,
-        batch: &mut Batch,
-        t: Element,
-        x: &Buffer,
-        [a, b, width]: [usize; 3],
-    ) -> Result<Buffer> {
-        let out = self.alloc_unset(&TensorDesc::new(t.dtype(), [b, a, width]))?;
-        let mut args = vec![Arg::In(Arc::clone(&x.0)), Arg::Out(Arc::clone(&out.0))];
-        args.extend([a, b, width].map(|n| Arg::U64(u64_of(n))));
-        record(batch, launch_over(self, t, PERMUTE, a * b * width, args)?);
-        Ok(out)
-    }
-
-    /// Records each head's product, `T(x · matrix)` if `transposed`, else `T(x · matrixᵀ)`, into a new buffer: `x` is
-    /// `[heads, rows, from]`, and so is the result, with `to` for `from`.
-    fn per_head(
-        &self,
-        batch: &mut Batch,
-        t: Element,
-        (arithmetic, transposed): (WeightArithmetic, bool),
-        matrices: &[Matrix],
-        x: &Buffer,
-        rows: usize,
-    ) -> Result<Buffer> {
-        let [from, to] = match (&matrices[0], transposed) {
-            (m, true) => [m.rows(), m.cols()],
-            (m, false) => [m.cols(), m.rows()],
-        };
-        let size = t.dtype().size_bytes();
-        let out = self.alloc_unset(&TensorDesc::new(t.dtype(), [matrices.len() * rows, to]))?;
-        for (head, matrix) in matrices.iter().enumerate() {
-            let args = [
-                Arg::At(Arc::clone(&x.0), head * rows * from * size),
-                Arg::OutAt(Arc::clone(&out.0), head * rows * to * size),
-            ];
-            let launch = product_launch(
-                self, batch, t, arithmetic, transposed, matrix, None, args, rows,
-            )?;
-            record(batch, launch);
-        }
-        Ok(out)
-    }
 }
 
 /// Checks every matrix's shape.
@@ -557,8 +509,19 @@ where
                 true,
             )?;
             let queries = project(self, batch, t, a.q_b, &w.q_b, &normed, rows)?;
-            let queries = self.permuted(batch, t, &queries, [rows, p.heads, p.query])?;
-            let queries = self.per_head(batch, t, (a.keys, true), &w.keys, &queries, rows)?;
+            let mut latent =
+                self.alloc_unset(&TensorDesc::new(p.dtype, [rows, p.heads * p.latent]))?;
+            base::grouped(
+                self,
+                batch,
+                (p.dtype, a.keys),
+                true,
+                &w.keys,
+                &queries,
+                &mut latent,
+            )?;
+            // Attention reads them head by head.
+            let queries = base::permuted(self, batch, t, &latent, [rows, p.heads, p.latent])?;
 
             let indexed = p.index.zip(w.index.as_ref());
             let pooled = match indexed {
@@ -597,8 +560,19 @@ where
                 [places, picks],
                 chosen,
             )?;
-            let values = self.per_head(batch, t, (a.values, false), &w.values, &attended, rows)?;
-            let values = self.permuted(batch, t, &values, [p.heads, rows, p.value])?;
+            // Back to rows of heads, as the value products take them.
+            let attended = base::permuted(self, batch, t, &attended, [p.heads, rows, p.latent])?;
+            let mut values =
+                self.alloc_unset(&TensorDesc::new(p.dtype, [rows, p.heads * p.value]))?;
+            base::grouped(
+                self,
+                batch,
+                (p.dtype, a.values),
+                false,
+                &w.values,
+                &attended,
+                &mut values,
+            )?;
             let args = [Arg::In(values.0), Arg::Out(Arc::clone(&out.0))];
             let launch = product_launch(self, batch, t, a.o, false, &w.o, None, args, rows)?;
             record(batch, launch);

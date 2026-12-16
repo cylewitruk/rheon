@@ -472,7 +472,7 @@ fn reads_refuse_plain_weights_that_arent_floats() {
     backend.reads(usage, &fp8).unwrap();
 }
 
-/// Groups that take turns, `[rows, groups, inputs]`: each group's rows the bytes of its own matrix's product.
+/// Groups that take turns, `[rows, groups, inputs]`: each group's rows the bytes of its own matrix's product, forward and transposed.
 #[test]
 fn grouped_products_are_each_groups_own() {
     let (groups, outputs, cols, rows) = (3, 5, 64, 4);
@@ -502,31 +502,44 @@ fn grouped_products_are_each_groups_own() {
             Linear::<BlockFloat>::matrix(&Backend::new(), &tensors).unwrap()
         })
         .collect();
-    let x = common::values(DType::BF16, rows * groups * cols, 3);
-    let xs = buffer(DType::BF16, &x);
-    let mut out = empty(&TensorDesc::new(DType::BF16, [rows, groups * outputs]));
-    run(|backend, batch| {
-        GroupedLinear::<BlockFloat>::matmul_grouped(
-            backend,
-            batch,
-            DType::BF16,
-            WeightArithmetic::Stored,
-            &matrices,
-            &xs,
-            &mut out,
-        )
-    });
-    let got = read(DType::BF16, &out);
-    for (group, matrix) in matrices.iter().enumerate() {
-        let own: Vec<f32> = (x.chunks_exact(cols).skip(group).step_by(groups))
-            .flatten()
-            .copied()
-            .collect();
-        let want = product(matrix, DType::BF16, false, &own);
-        let got: Vec<f32> = (got.chunks_exact(outputs).skip(group).step_by(groups))
-            .flatten()
-            .copied()
-            .collect();
-        assert_eq!(bits(&got), bits(&want), "group {group}");
+    for transposed in [false, true] {
+        let [from, to] = if transposed {
+            [outputs, cols]
+        } else {
+            [cols, outputs]
+        };
+        let x = common::values(DType::BF16, rows * groups * from, 3);
+        let xs = buffer(DType::BF16, &x);
+        let mut out = empty(&TensorDesc::new(DType::BF16, [rows, groups * to]));
+        run(|backend, batch| {
+            let grouped = if transposed {
+                GroupedLinear::<BlockFloat>::matmul_grouped_transposed
+            } else {
+                GroupedLinear::<BlockFloat>::matmul_grouped
+            };
+            let stored = WeightArithmetic::Stored;
+            grouped(
+                backend,
+                batch,
+                DType::BF16,
+                stored,
+                &matrices,
+                &xs,
+                &mut out,
+            )
+        });
+        let got = read(DType::BF16, &out);
+        for (group, matrix) in matrices.iter().enumerate() {
+            let own: Vec<f32> = (x.chunks_exact(from).skip(group).step_by(groups))
+                .flatten()
+                .copied()
+                .collect();
+            let want = product(matrix, DType::BF16, transposed, &own);
+            let got: Vec<f32> = (got.chunks_exact(to).skip(group).step_by(groups))
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(bits(&got), bits(&want), "{transposed}, group {group}");
+        }
     }
 }
