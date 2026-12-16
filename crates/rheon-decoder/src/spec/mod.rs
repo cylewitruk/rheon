@@ -12,10 +12,14 @@ use rheon_layers::{
     attn::{Frequencies, Softmax, sources::All},
     ffn::SwigluArithmetic,
     residual::{NormRounding, Plain},
+    ssm::{GatedDeltaArithmetic, OutputGate},
 };
-use rheon_mixers::{Attention, Grouped, NoNorms, NoRotation, Rotary};
+use rheon_mixers::{
+    Attention, Either, GatedDelta, GatedGrouped, Grouped, NoNorms, NoRotation, Or, PartialRotary,
+    RmsHeads, Rotary,
+};
 
-use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Table};
+use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, Table};
 
 mod build;
 mod load;
@@ -23,8 +27,8 @@ mod resolve;
 
 pub use build::{Described, build};
 pub use load::{
-    LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadRotation, LoadShortcut, LoadedDeclaration,
-    LoadedSpec, StateParamsOf, load,
+    LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadKeys, LoadMixer, LoadRotation, LoadShortcut,
+    LoadedDeclaration, LoadedSpec, StateParamsOf, load,
 };
 pub use resolve::Resolved;
 
@@ -128,6 +132,11 @@ impl Describe for NoExperts {
     type Description = Never;
 }
 
+/// The description of the kind a mixer is.
+impl<A: Describe, C: Describe> Describe for Either<A, C> {
+    type Description = Or<Desc<A>, Desc<C>>;
+}
+
 /// The sizes of attention's heads, and what scores are scaled by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeadSizes {
@@ -220,6 +229,108 @@ impl Describe for Rotary {
     type Description = Frequencies;
 }
 
+/// Its frequencies, of which loading makes the table that layers share: it turns as many channels of a head as they are wide.
+impl Describe for PartialRotary {
+    type Description = Frequencies;
+}
+
+/// [`GatedGrouped`]'s description: [`Grouped`]'s, each head's gates stored in the queries' matrix, a head's queries and then its gates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GatedGroupedSpec {
+    /// Its products, the queries' holding the gates too.
+    pub grouped: GroupedSpec,
+}
+
+impl Describe for GatedGrouped {
+    type Description = GatedGroupedSpec;
+}
+
+/// [`RmsHeads`]' description.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RmsHeadsSpec {
+    /// The norms' epsilon.
+    pub eps: f32,
+    /// The queries' norm's name and the keys', under the attention's.
+    pub names: [String; 2],
+}
+
+impl RmsHeadsSpec {
+    /// Of epsilon `eps`, its norms `q_norm` and `k_norm`.
+    pub fn new(eps: f32) -> Self {
+        Self {
+            eps,
+            names: ["q_norm", "k_norm"].map(String::from),
+        }
+    }
+}
+
+impl Describe for RmsHeads {
+    type Description = RmsHeadsSpec;
+}
+
+/// [`GatedDelta`]'s description: its sizes but its rows', which are the spec's, where it rounds, and its tensors' names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GatedDeltaSpec {
+    /// Heads of `q` and `k`.
+    pub key_heads: usize,
+    /// Heads of `v`, a whole multiple of the key heads.
+    pub value_heads: usize,
+    /// Width of a key head.
+    pub key_dim: usize,
+    /// Width of a value head.
+    pub value_dim: usize,
+    /// Taps of the convolution.
+    pub taps: usize,
+    /// Epsilon of the output norm.
+    pub norm_eps: f32,
+    /// The activation of the output's gate.
+    pub gate: OutputGate,
+    /// Where it rounds, and which weights its products use.
+    pub arithmetic: GatedDeltaArithmetic,
+    /// Its tensors' names, under the layer's.
+    pub names: GatedDeltaNames,
+}
+
+/// [`GatedDeltaSpec`]'s tensors: matrices, a norm's weight and the convolution's among them, named as a format names them, and tensors
+/// of a value a head, named in full.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatedDeltaNames {
+    /// The products': `q | k | v`'s, the output gate's, the strengths', the decay inputs' and the output's.
+    pub products: [String; 5],
+    /// The convolution's, stored `[channels, taps]`, with dimensions of one beside.
+    pub conv: String,
+    /// The output norm's.
+    pub norm: String,
+    /// The decay's, stored as `A_log`.
+    pub decay: String,
+    /// The bias of the decay's input.
+    pub bias: String,
+}
+
+impl Default for GatedDeltaNames {
+    /// `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a` and `out_proj`; `conv1d`, `norm`, `A_log` and `dt_bias`.
+    fn default() -> Self {
+        Self {
+            products: [
+                "in_proj_qkv",
+                "in_proj_z",
+                "in_proj_b",
+                "in_proj_a",
+                "out_proj",
+            ]
+            .map(String::from),
+            conv: "conv1d".into(),
+            norm: "norm".into(),
+            decay: "A_log".into(),
+            bias: "dt_bias".into(),
+        }
+    }
+}
+
+impl Describe for GatedDelta {
+    type Description = GatedDeltaSpec;
+}
+
 /// [`Gated`]'s description.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GatedSpec {
@@ -254,6 +365,21 @@ impl GatedSpec {
 
 impl Describe for Gated {
     type Description = GatedSpec;
+}
+
+/// [`Scaled`]'s description: its feed's, under a name of its own, and its gate's name, both under the part's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScaledSpec<D> {
+    /// Of the feed.
+    pub feed: D,
+    /// The feed's name, under the part's.
+    pub under: String,
+    /// The gate's, a matrix `[1, hidden]`, under the part's.
+    pub gate: String,
+}
+
+impl<F: Describe> Describe for Scaled<F> {
+    type Description = ScaledSpec<Desc<F>>;
 }
 
 /// [`Plain`]'s settings, the model's for every part. Each part's norm is named where the part is declared.

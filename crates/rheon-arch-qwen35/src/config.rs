@@ -81,6 +81,9 @@ impl Config {
         if self.delta.hidden != self.hidden || self.delta.dtype != self.dtype {
             return refused(format!("delta attention of {:?}", self.delta));
         }
+        if self.attend.dtype != self.dtype {
+            return refused(format!("attention of {:?}", self.attend));
+        }
         Ok(())
     }
 }

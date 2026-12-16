@@ -2,7 +2,7 @@
 //!
 //! Each slot has a trait that a piece's description implements for the running piece it makes.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
     Backend, DType, Error, HostMatrix as _, QuantFormat, Result, TensorSource,
@@ -11,25 +11,27 @@ use rheon_core::{
 use rheon_layers::{
     attn::{AttendParams, Frequencies, Softmax, sources::All},
     base::{
-        Embedding, Linear,
+        Elementwise, Embedding, Linear, Product, RmsNormOnce,
         load::{Loader, check_matrix, row_type},
     },
     ffn::{SwigluParams, SwigluWeights},
     residual::{Plain, PlainParams, PlainWeights, ResidualKind},
+    ssm::{GatedDeltaParams, GatedDeltaWeights},
 };
 use rheon_mixers::{
-    Attention, AttentionParams, AttentionWeights, Grouped, GroupedWeights, Mixer, NoNorms,
-    NoRotation, Rotary, Rotation,
+    Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer,
+    GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, HeadNorms, Keys, Mixer, NoNorms,
+    NoRotation, Or, PartialRotary, RmsHeads, RmsHeadsWeights, Rotary, Rotation, one_use,
 };
-use rheon_states::State;
+use rheon_states::{Recurrent, RecurrentParams, Rows, RowsParams, State};
 
 use super::{
-    AttentionSpec, Choices, Declaration, Desc, Describe, GatedSpec, GroupedSpec, Name, Named,
-    PlainSpec, Resolved, TableSpec,
+    AttentionSpec, Choices, Declaration, Desc, GatedDeltaSpec, GatedGroupedSpec, GatedSpec,
+    GroupedSpec, Name, Named, PlainSpec, Resolved, RmsHeadsSpec, ScaledSpec, TableSpec,
 };
 use crate::{
-    Ends, Feed, Gated, GatedWeights, Never, NoFeed, Picking, Table, TableParams, TableWeights,
-    ends::check_logits,
+    Ends, Feed, Gated, GatedWeights, Never, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights,
+    Table, TableParams, TableWeights, ends::check_logits,
 };
 
 /// What loading has at hand: what reads tensors onto the backend, the model's row type and width, and the rotation tables made so
@@ -42,6 +44,18 @@ pub struct LoadCx<'a, B: Backend, Q, T> {
     /// The rows' width.
     pub hidden: usize,
     tables: Vec<(Frequencies, Arc<B::Buffer>)>,
+}
+
+impl<'a, B: Backend, Q, T> LoadCx<'a, B, Q, T> {
+    /// What reads tensors by `loader` for rows of `dtype`, `hidden` wide, no rotation table made yet.
+    pub const fn new(loader: Loader<'a, B, Q, T>, dtype: DType, hidden: usize) -> Self {
+        Self {
+            loader,
+            dtype,
+            hidden,
+            tables: Vec::new(),
+        }
+    }
 }
 
 impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> LoadCx<'_, B, Q, T> {
@@ -160,6 +174,39 @@ pub trait LoadRotation<B: Backend, Q: QuantFormat, R: Rotation<B>>: Named {
     ) -> Result<(R::Params, R::Weights)>;
 }
 
+/// How attention's keys' description loads keys `K`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't load keys `{K}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadKeys<{B}, {Q}, {K}>`"
+)]
+pub trait LoadKeys<B: Backend, Q: QuantFormat, K: Keys<B, Q>>: Named {
+    /// Whether a layer makes keys and values of its own, or only reads another layer's.
+    fn keyed(&self) -> bool;
+
+    /// Its weights, for heads `attend`, its tensors named under `name`, its attention's.
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        attend: &AttendParams,
+        name: &str,
+    ) -> Result<K::Weights>;
+}
+
+/// How the description of attention's norms of heads loads norms `N`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't load norms of heads `{N}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadHeadNorms<{B}, {Q}, {N}>`"
+)]
+pub trait LoadHeadNorms<B: Backend, Q: QuantFormat, N: HeadNorms<B>>: Named {
+    /// Its settings and weights, for heads `attend`, its tensors named under `name`, its attention's.
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        attend: &AttendParams,
+        name: &str,
+    ) -> Result<(N::Params, N::Weights)>;
+}
+
 /// The settings and weights of ends `E`.
 pub type EndsOf<E, B, Q> = (<E as Ends<B, Q>>::Params, <E as Ends<B, Q>>::Weights);
 
@@ -238,16 +285,12 @@ where
         )));
     }
     resolved.ends().check(dtype)?;
-    let mut cx = LoadCx {
-        loader: Loader {
-            backend,
-            format,
-            source,
-        },
-        dtype,
-        hidden,
-        tables: Vec::new(),
+    let reads = Loader {
+        backend,
+        format,
+        source,
     };
+    let mut cx = LoadCx::new(reads, dtype, hidden);
 
     // Each state's settings, as the part that writes it says.
     let mut states: Vec<Option<StateParamsOf<C::Mixer, B, Q>>> = Vec::new();
@@ -340,36 +383,42 @@ where
 
 // ---- the pieces there are ----
 
-impl<B, Q, R> LoadMixer<B, Q, Attention<Grouped, All, Softmax, NoNorms, R>>
-    for AttentionSpec<GroupedSpec, (), (), (), Desc<R>>
+/// Attention over all rows, of keys, norms and a rotation that have descriptions.
+impl<B, Q, K, N, R, DK, DN, DR> LoadMixer<B, Q, Attention<K, All, Softmax, N, R>>
+    for AttentionSpec<DK, (), (), DN, DR>
 where
     B: Linear<Q>,
     Q: QuantFormat,
-    R: Rotation<B> + Describe,
-    Attention<Grouped, All, Softmax, NoNorms, R>: Mixer<
+    K: Keys<B, Q>,
+    N: HeadNorms<B>,
+    R: Rotation<B>,
+    Attention<K, All, Softmax, N, R>: Mixer<
             B,
             Q,
-            Params = AttentionParams<(), (), (), R::Params>,
-            Weights = AttentionWeights<GroupedWeights<B::Matrix, B>, (), (), R::Weights>,
-            State = rheon_states::Rows,
+            Params = AttentionParams<(), (), N::Params, R::Params>,
+            Weights = AttentionWeights<K::Weights, (), N::Weights, R::Weights>,
+            State = Rows,
         >,
-    Desc<R>: LoadRotation<B, Q, R>,
+    DK: LoadKeys<B, Q, K>,
+    DN: LoadHeadNorms<B, Q, N>,
+    DR: LoadRotation<B, Q, R>,
 {
     /// Keys and values of its own, if it is keyed; none if it reads another layer's.
     fn states<T: TensorSource>(
         &self,
         cx: &LoadCx<'_, B, Q, T>,
         uses: &[StateUse],
-    ) -> Result<Vec<rheon_states::RowsParams>> {
+    ) -> Result<Vec<RowsParams>> {
         let writes = uses
             .iter()
             .filter(|used| used.effect == Effect::Writes)
             .count();
         // A keyed layer writes its keys, or reads them where another run of it wrote them; one without keys only reads.
-        if writes > usize::from(self.keys.keyed) {
+        let keyed = self.keys.keyed();
+        if writes > usize::from(keyed) {
             return Err(Error::InvalidConfig(format!(
                 "attention that {} keys of its own, run writing {writes} states",
-                if self.keys.keyed { "makes" } else { "makes no" }
+                if keyed { "makes" } else { "makes no" }
             )));
         }
         let attend = attend(self, cx.dtype);
@@ -382,16 +431,70 @@ where
         cx: &mut LoadCx<'_, B, Q, T>,
         name: &str,
     ) -> Result<(
-        AttentionParams<(), (), (), R::Params>,
-        AttentionWeights<GroupedWeights<B::Matrix, B>, (), (), R::Weights>,
+        AttentionParams<(), (), N::Params, R::Params>,
+        AttentionWeights<K::Weights, (), N::Weights, R::Weights>,
     )> {
-        let (heads, hidden) = (&self.heads, cx.hidden);
         let attend = attend(self, cx.dtype);
-        let widths = attend.widths()?;
-        self.rotation.check(heads.key)?;
+        attend.widths()?;
+        self.rotation.check(self.heads.key)?;
 
-        let product = |name: &str, shape| cx.loader.product(name, shape, self.keys.biased);
-        let named = self.keys.named(Some(name));
+        let keys = self.keys.load(cx, &attend, name)?;
+        let (norms, normed) = self.norms.load(cx, &attend, name)?;
+        let (rotation, turned) = self.rotation.load(cx, name)?;
+        let params = AttentionParams {
+            hidden: cx.hidden,
+            attend,
+            reading: (),
+            combine: (),
+            norms,
+            rotation,
+            shift: self.shift,
+        };
+        let weights = AttentionWeights {
+            keys,
+            reading: (),
+            combine: (),
+            norms: normed,
+            rotation: turned,
+        };
+        Ok((params, weights))
+    }
+}
+
+impl<B, Q> LoadKeys<B, Q, Grouped> for GroupedSpec
+where
+    B: Linear<Q>,
+    Q: QuantFormat,
+    Grouped: Keys<B, Q, Weights = GroupedWeights<B::Matrix, B>>,
+{
+    fn keyed(&self) -> bool {
+        self.keyed
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        attend: &AttendParams,
+        name: &str,
+    ) -> Result<GroupedWeights<B::Matrix, B>> {
+        let named = self.named(Some(name));
+        let shape = [attend.widths()?.queries, cx.hidden];
+        let queries = cx.loader.product(&named.queries, shape, self.biased)?;
+        self.weights(cx, attend, &named, queries)
+    }
+}
+
+impl GroupedSpec {
+    /// Its weights, for heads `attend`, its products named `named`, of `queries` and the other products.
+    fn weights<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+        attend: &AttendParams,
+        named: &GroupedNames,
+        queries: Product<B::Matrix, B>,
+    ) -> Result<GroupedWeights<B::Matrix, B>> {
+        let (widths, hidden) = (attend.widths()?, cx.hidden);
+        let product = |name: &str, shape| cx.loader.product(name, shape, self.biased);
         let keyed = match &named.keyed {
             Some([k, v]) => Some([
                 product(k, [widths.keys, hidden])?,
@@ -399,29 +502,124 @@ where
             ]),
             None => None,
         };
-        let weights = GroupedWeights {
-            queries: product(&named.queries, [widths.queries, hidden])?,
+        Ok(GroupedWeights {
+            queries,
             keyed,
             output: product(&named.output, [hidden, widths.read])?,
+        })
+    }
+}
+
+/// [`Grouped`]'s, the queries' matrix `[heads · (key + value), hidden]`: each head's queries, then its gates.
+impl<B, Q> LoadKeys<B, Q, GatedGrouped> for GatedGroupedSpec
+where
+    B: Linear<Q>,
+    Q: QuantFormat,
+    GatedGrouped: Keys<B, Q, Weights = GatedGroupedWeights<B::Matrix, B>>,
+{
+    fn keyed(&self) -> bool {
+        self.grouped.keyed
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        attend: &AttendParams,
+        name: &str,
+    ) -> Result<GatedGroupedWeights<B::Matrix, B>> {
+        let (heads, key, value, hidden) = (attend.heads, attend.key, attend.value, cx.hidden);
+        let (grouped, loader) = (&self.grouped, &cx.loader);
+        let named = grouped.named(Some(name));
+
+        // Each head's rows: its queries, then its gates.
+        let head = key.checked_add(value);
+        let rows = head.and_then(|head| heads.checked_mul(head));
+        let (Some(head), Some(rows)) = (head, rows) else {
+            return Err(Error::Shape(format!("gated attention of {attend:?}")));
         };
-        let (rotation, turned) = self.rotation.load(cx, name)?;
-        let params = AttentionParams {
-            hidden,
-            attend,
-            reading: (),
-            combine: (),
-            norms: (),
-            rotation,
-            shift: self.shift,
+        let of = |start: usize, width: usize| -> Vec<_> {
+            (0..heads)
+                .map(|h| h * head + start..h * head + start + width)
+                .collect()
         };
-        let weights = AttentionWeights {
-            keys: weights,
-            reading: (),
-            combine: (),
-            norms: (),
-            rotation: turned,
+        let (query_rows, gate_rows) = (of(0, key), of(key, value));
+
+        // The bias of both, read once.
+        let stored = &named.queries;
+        let bias = (grouped.biased)
+            .then(|| loader.values(&format!("{stored}.bias"), &[rows]))
+            .transpose()?;
+        let product = |ranges: &[Range<usize>]| {
+            let picked = |all: &Vec<f32>| {
+                let picked: Vec<f32> = (ranges.iter())
+                    .flat_map(|range| all[range.clone()].iter().copied())
+                    .collect();
+                loader.f32s(&picked)
+            };
+            Ok::<_, Error>(Product {
+                matrix: loader.rows(stored, [rows, hidden], ranges)?,
+                bias: bias.as_ref().map(picked).transpose()?,
+            })
         };
-        Ok((params, weights))
+        let (queries, gates) = (product(&query_rows)?, product(&gate_rows)?);
+        Ok(GatedGroupedWeights {
+            grouped: grouped.weights(cx, attend, &named, queries)?,
+            gates,
+        })
+    }
+}
+
+/// [`GroupedSpec`]'s: the queries' matrix holds the gates.
+impl Named for GatedGroupedSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.grouped.names(under)
+    }
+}
+
+/// None.
+impl<B: Backend, Q: QuantFormat> LoadHeadNorms<B, Q, NoNorms> for () {
+    fn load<T: TensorSource>(
+        &self,
+        _: &mut LoadCx<'_, B, Q, T>,
+        _: &AttendParams,
+        _: &str,
+    ) -> Result<((), ())> {
+        Ok(((), ()))
+    }
+}
+
+/// Each norm's weight is a tensor of a head's width, `{name}.weight`, as it is applied.
+impl<B, Q> LoadHeadNorms<B, Q, RmsHeads> for RmsHeadsSpec
+where
+    B: Linear<Q> + RmsNormOnce,
+    Q: QuantFormat,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        attend: &AttendParams,
+        name: &str,
+    ) -> Result<(f32, RmsHeadsWeights<B>)> {
+        let [queries, keys] = self.named(Some(name));
+        let norm = |name: &str| cx.loader.tensor(&format!("{name}.weight"), &[attend.key]);
+        let weights = RmsHeadsWeights {
+            queries: norm(&queries)?,
+            keys: norm(&keys)?,
+        };
+        Ok((self.eps, weights))
+    }
+}
+
+impl RmsHeadsSpec {
+    /// The queries' norm's name and the keys', under `under`.
+    fn named(&self, under: Option<&str>) -> [String; 2] {
+        self.names.each_ref().map(|norm| joined(under, norm))
+    }
+}
+
+impl Named for RmsHeadsSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.named(under).into()
     }
 }
 
@@ -532,6 +730,31 @@ where
     }
 }
 
+/// A rotation of the first channels of each head, as many as its frequencies are wide, an even number.
+impl<B: Linear<Q>, Q: QuantFormat> LoadRotation<B, Q, PartialRotary> for Frequencies
+where
+    PartialRotary: Rotation<B, Params = usize, Weights = Arc<B::Buffer>>,
+{
+    fn check(&self, key: usize) -> Result<()> {
+        let dim = self.dim;
+        if dim > 0 && dim.is_multiple_of(2) && dim <= key {
+            Ok(())
+        } else {
+            Err(Error::InvalidConfig(format!(
+                "heads of width {key} of which {dim} turn"
+            )))
+        }
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        _: &str,
+    ) -> Result<(usize, Arc<B::Buffer>)> {
+        Ok((self.dim, cx.table(self)?))
+    }
+}
+
 /// None.
 impl<B: Backend, Q: QuantFormat> LoadRotation<B, Q, NoRotation> for () {
     fn check(&self, _: usize) -> Result<()> {
@@ -598,6 +821,199 @@ impl GatedSpec {
 impl Named for GatedSpec {
     fn names(&self, under: Option<&str>) -> Vec<String> {
         self.named(under).into()
+    }
+}
+
+/// The feed's, under its own name, and the gate's.
+impl<B, Q, F, D> LoadFeed<B, Q, Scaled<F>> for ScaledSpec<D>
+where
+    B: Linear<Q> + Elementwise,
+    Q: QuantFormat,
+    F: Feed<B, Q>,
+    D: LoadFeed<B, Q, F>,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(
+        ScaledParams<F::Params>,
+        ScaledWeights<F::Weights, B::Matrix>,
+    )> {
+        let (feed, weights) = self.feed.load(cx, &joined(Some(name), &self.under))?;
+        let gate = (cx.loader).matrix(&joined(Some(name), &self.gate), 1, cx.hidden)?;
+        let params = ScaledParams {
+            feed,
+            dtype: cx.dtype,
+            hidden: cx.hidden,
+        };
+        Ok((
+            params,
+            ScaledWeights {
+                feed: weights,
+                gate,
+            },
+        ))
+    }
+}
+
+impl<D: Named> Named for ScaledSpec<D> {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        let mut names = self.feed.names(Some(&joined(under, &self.under)));
+        names.push(joined(under, &self.gate));
+        names
+    }
+}
+
+/// The kind's own.
+impl<B, Q, A, C, DA, DC> LoadMixer<B, Q, Either<A, C>> for Or<DA, DC>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: Mixer<B, Q>,
+    C: Mixer<B, Q>,
+    DA: LoadMixer<B, Q, A>,
+    DC: LoadMixer<B, Q, C>,
+{
+    fn states<T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+        uses: &[StateUse],
+    ) -> Result<Vec<StateParamsOf<Either<A, C>, B, Q>>> {
+        Ok(match self {
+            Self::First(own) => (own.states(cx, uses)?.into_iter()).map(Or::First).collect(),
+            Self::Second(own) => (own.states(cx, uses)?.into_iter())
+                .map(Or::Second)
+                .collect(),
+        })
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(Or<A::Params, C::Params>, Or<A::Weights, C::Weights>)> {
+        Ok(match self {
+            Self::First(own) => {
+                let (params, weights) = own.load(cx, name)?;
+                (Or::First(params), Or::First(weights))
+            }
+            Self::Second(own) => {
+                let (params, weights) = own.load(cx, name)?;
+                (Or::Second(params), Or::Second(weights))
+            }
+        })
+    }
+}
+
+/// The kind's own.
+impl<A: Named, C: Named> Named for Or<A, C> {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        match self {
+            Self::First(own) => own.names(under),
+            Self::Second(own) => own.names(under),
+        }
+    }
+}
+
+/// The convolution is turned to be read tap by tap.
+impl<B, Q> LoadMixer<B, Q, GatedDelta> for GatedDeltaSpec
+where
+    B: Linear<Q>,
+    Q: QuantFormat,
+    GatedDelta: Mixer<
+            B,
+            Q,
+            Params = GatedDeltaLayer,
+            Weights = GatedDeltaWeights<B::Matrix, B>,
+            State = Recurrent,
+        >,
+{
+    /// Its own, which it writes.
+    fn states<T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+        uses: &[StateUse],
+    ) -> Result<Vec<RecurrentParams>> {
+        if one_use(uses)?.effect != Effect::Writes {
+            return Err(Error::InvalidConfig(
+                "gated delta attention that doesn't write its own state".into(),
+            ));
+        }
+        Ok(vec![self.layer(cx.dtype, cx.hidden).state()?])
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(GatedDeltaLayer, GatedDeltaWeights<B::Matrix, B>)> {
+        let layer = self.layer(cx.dtype, cx.hidden);
+        let p = &layer.params;
+        p.checked()?;
+
+        let (channels, taps, hidden) = (p.channels(), p.taps, p.hidden);
+        let [qkv, gate, strengths, decays, output] =
+            (self.names.products.each_ref()).map(|part| joined(Some(name), part));
+        let [conv, norm, decay, bias] = [
+            &self.names.conv,
+            &self.names.norm,
+            &self.names.decay,
+            &self.names.bias,
+        ]
+        .map(|part| joined(Some(name), part));
+        let loader = &cx.loader;
+
+        // Stored channel by channel; read tap by tap.
+        let conv = loader.values(&format!("{conv}.weight"), &[channels, taps])?;
+        let conv: Vec<f32> = (0..taps)
+            .flat_map(|tap| conv.iter().skip(tap).step_by(taps).copied())
+            .collect();
+
+        let heads = [p.value_heads];
+        let weights = GatedDeltaWeights {
+            qkv: loader.matrix(&qkv, channels, hidden)?,
+            z: loader.matrix(&gate, p.values(), hidden)?,
+            b: loader.matrix(&strengths, p.value_heads, hidden)?,
+            a: loader.matrix(&decays, p.value_heads, hidden)?,
+            o: loader.matrix(&output, hidden, p.values())?,
+            conv: loader.f32s(&conv)?,
+            decay: loader.tensor(&decay, &heads)?,
+            bias: loader.tensor(&bias, &heads)?,
+            norm: loader.tensor(&format!("{norm}.weight"), &[p.value_dim])?,
+        };
+        Ok((layer, weights))
+    }
+}
+
+impl GatedDeltaSpec {
+    /// The layer's settings, of rows of `dtype`, `hidden` wide.
+    const fn layer(&self, dtype: DType, hidden: usize) -> GatedDeltaLayer {
+        GatedDeltaLayer {
+            params: GatedDeltaParams {
+                dtype,
+                hidden,
+                key_heads: self.key_heads,
+                value_heads: self.value_heads,
+                key_dim: self.key_dim,
+                value_dim: self.value_dim,
+                taps: self.taps,
+                norm_eps: self.norm_eps,
+                gate: self.gate,
+            },
+            arithmetic: self.arithmetic,
+        }
+    }
+}
+
+/// Its products', its convolution's and its norm's: its tensors of a value a head aren't matrices.
+impl Named for GatedDeltaSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        let names = &self.names;
+        (names.products.iter())
+            .chain([&names.conv, &names.norm])
+            .map(|part| joined(under, part))
+            .collect()
     }
 }
 

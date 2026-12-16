@@ -3,33 +3,31 @@
 use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
-    Activations, Backend, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore,
+    Activations, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore,
     HostMatrix as _, LayerNames, Profile, QuantFormat, Result, Set, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
-    Copied, Decoder, Gated, GatedWeights, Layout, Loaded, Model, NoTokens, Part, Routed, Scaled,
-    ScaledParams, ScaledWeights, Table, TableParams, TableWeights, Work,
+    Copied, Decoder, Gated, Layout, Loaded, Model, NoTokens, Part, Routed, Scaled, Table,
+    TableParams, TableWeights, Work,
+    spec::{
+        AttentionSpec, GatedDeltaNames, GatedDeltaSpec, GatedGroupedSpec, GatedSpec, HeadSizes,
+        LoadCx, LoadFeed, LoadMixer, RmsHeadsSpec, ScaledSpec,
+    },
 };
 use rheon_experts::{Home, Stacks};
 use rheon_layers::{
-    attn::{Attend, AttendParams, Rotate, sources::All},
-    base::{
-        Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
-    },
-    ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
+    attn::{Attend, Frequencies, Rotate, sources::All},
+    base::{Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, RmsNormOnce},
+    ffn::{FeedForward, SwigluArithmetic, SwigluParams},
     moe::{
         Best, MoeBlock, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
         PartedWeights, RouteSteps, Swiglu,
     },
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
-    ssm::{GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights},
+    ssm::{GatedDeltaArithmetic, GatedDeltaParams},
 };
-use rheon_mixers::{
-    Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer,
-    GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, Or, PartialRotary, RmsHeads,
-    RmsHeadsWeights,
-};
+use rheon_mixers::{Attention, Either, GatedDelta, GatedGrouped, Or, PartialRotary, RmsHeads};
 
 use crate::{Config, LayerKind};
 
@@ -40,6 +38,9 @@ pub struct Qwen35Model<Q>(PhantomData<fn() -> Q>);
 /// Attention over all rows: a gate on its output, norms of query and key heads, and heads that turn in part.
 pub type FullAttention =
     Attention<GatedGrouped, All, rheon_layers::attn::Softmax, RmsHeads, PartialRotary>;
+
+/// What reads the past: gated delta attention, or attention over all rows.
+pub type Mixer = Either<GatedDelta, FullAttention>;
 
 /// The routed experts of a layer, in format `Q`.
 pub type Experts<Q> = Set<Swiglu, Q, Own>;
@@ -54,7 +55,7 @@ pub type Qwen35<B, Q, S, D = OnHost> =
 impl<Q: QuantFormat> Model for Qwen35Model<Q> {
     type Config = Config;
     type Quant = Q;
-    type Mixer = Either<GatedDelta, FullAttention>;
+    type Mixer = Mixer;
     type Feed = Scaled<Gated>;
     type Tokens = NoTokens;
     type Shortcut = Plain;
@@ -90,20 +91,6 @@ impl<Q: QuantFormat> Model for Qwen35Model<Q> {
         &config.ends
     }
 }
-
-/// Weights of attention over all rows.
-type FullWeights<M, B> = AttentionWeights<
-    GatedGroupedWeights<M, B>,
-    (),
-    RmsHeadsWeights<B>,
-    Arc<<B as Backend>::Buffer>,
->;
-
-/// Settings and weights of the shared expert, scaled by its gate.
-pub type Shared<M, B> = (
-    ScaledParams<SwigluParams>,
-    ScaledWeights<GatedWeights<M, B>, M>,
-);
 
 /// Where `source` keeps the text model's tensors and its head, of those that a Qwen of this family may ([`Home::USUAL`]): where its
 /// embedding is, as format `Q` stores it.
@@ -261,7 +248,11 @@ where
         format,
         source,
     };
-    let table = Arc::new(loader.f32s(&c.frequencies.table())?);
+    let mut cx = LoadCx::new(loader, c.dtype, c.hidden);
+    // Each kind of mixer's description, and the shared expert's: the same for every layer.
+    let (recurrent, attending) = (Or::First(delta(&c.delta)), Or::Second(attention(c)));
+    let shared_feed = shared(c.shared);
+
     let mut parts = Vec::with_capacity(2 * c.layers.len());
     let mut states = Vec::with_capacity(c.layers.len());
     let mut routers = BTreeMap::new();
@@ -273,32 +264,13 @@ where
             state: at,
             effect: Effect::Writes,
         };
-        let (state, params, weights) = match kind {
-            LayerKind::Delta => {
-                let layer = delta_layer(c.delta);
-                let weights = delta(&loader, &c.delta, &format!("{name}.linear_attn"))?;
-                (
-                    Or::First(layer.state()?),
-                    Or::First(layer),
-                    Or::First(weights),
-                )
-            }
-            LayerKind::Full => {
-                let weights = attention(&loader, c, &format!("{name}.self_attn"), &table)?;
-                let params = AttentionParams {
-                    hidden: c.hidden,
-                    attend: c.attend,
-                    reading: (),
-                    combine: (),
-                    norms: c.norm_eps,
-                    rotation: c.frequencies.dim,
-                    shift: 0,
-                };
-                let state = Grouped::state(&c.attend, None)?;
-                (Or::Second(state), Or::Second(params), Or::Second(weights))
-            }
+        let (mixer, under) = match kind {
+            LayerKind::Delta => (&recurrent, "linear_attn"),
+            LayerKind::Full => (&attending, "self_attn"),
         };
-        states.push(state);
+        states.extend(LoadMixer::<_, _, Mixer>::states(mixer, &cx, &[used])?);
+        let (params, weights) =
+            LoadMixer::<_, _, Mixer>::load(mixer, &mut cx, &format!("{name}.{under}"))?;
         let norm = |which: &str| loader.tensor(&format!("{name}.{which}.weight"), &[c.hidden]);
         parts.push(Part::mixer(
             used.into(),
@@ -308,12 +280,14 @@ where
                 norm: norm("input_layernorm")?,
             },
         ));
+
         let mlp = format!("{name}.mlp");
         let gate = format!("{mlp}.gate");
         routers.insert(at, router(&loader, c.dtype, [c.experts, c.hidden], &gate)?);
+        let shared = LoadFeed::<_, _, Scaled<Gated>>::load(&shared_feed, &mut cx, &mlp)?;
         parts.push(Part::experts(
             at,
-            Some(shared(&loader, c.dtype, [c.hidden, c.shared], &mlp)?),
+            Some(shared),
             PlainWeights {
                 norm: norm("post_attention_layernorm")?,
             },
@@ -355,102 +329,42 @@ where
     Decoder::with_experts(backend, config, model, experts)
 }
 
-/// A gated delta layer of settings `params`, as the authors' code rounds it.
-pub fn delta_layer(params: GatedDeltaParams) -> GatedDeltaLayer {
-    GatedDeltaLayer {
-        params,
+/// Gated delta attention of the sizes of `params`, as the authors' code rounds it, its tensors named as theirs.
+pub fn delta(params: &GatedDeltaParams) -> GatedDeltaSpec {
+    GatedDeltaSpec {
+        key_heads: params.key_heads,
+        value_heads: params.value_heads,
+        key_dim: params.key_dim,
+        value_dim: params.value_dim,
+        taps: params.taps,
+        norm_eps: params.norm_eps,
+        gate: params.gate,
         arithmetic: GatedDeltaArithmetic {
             profile: Profile::Native,
             ..GatedDeltaArithmetic::default()
         },
+        names: GatedDeltaNames::default(),
     }
 }
 
-/// Gated delta attention's weights, of a layer of settings `p`. The convolution is stored `[channels, taps, 1]`; the output norm's
-/// weight as it is applied.
-pub fn delta<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
-    loader: &Loader<'_, B, Q, T>,
-    p: &GatedDeltaParams,
-    name: &str,
-) -> Result<GatedDeltaWeights<B::Matrix, B>> {
-    let (channels, taps) = (p.channels(), p.taps);
-    let matrix = |part: &str, rows| loader.matrix(&format!("{name}.{part}"), rows, p.hidden);
-    let conv = loader.values(&format!("{name}.conv1d.weight"), &[channels, taps])?;
-    let conv: Vec<f32> = (0..taps)
-        .flat_map(|tap| conv.iter().skip(tap).step_by(taps).copied())
-        .collect();
-    let heads = [p.value_heads];
-    Ok(GatedDeltaWeights {
-        qkv: matrix("in_proj_qkv", channels)?,
-        z: matrix("in_proj_z", p.values())?,
-        b: matrix("in_proj_b", p.value_heads)?,
-        a: matrix("in_proj_a", p.value_heads)?,
-        o: loader.matrix(&format!("{name}.out_proj"), p.hidden, p.values())?,
-        conv: loader.f32s(&conv)?,
-        decay: loader.tensor(&format!("{name}.A_log"), &heads)?,
-        bias: loader.tensor(&format!("{name}.dt_bias"), &heads)?,
-        norm: loader.tensor(&format!("{name}.norm.weight"), &[p.value_dim])?,
-    })
-}
-
-/// Attention's weights. The query projection gives each head its queries, then its gates.
-fn attention<B, Q: QuantFormat, T: TensorSource>(
-    loader: &Loader<'_, B, Q, T>,
-    c: &Config,
-    name: &str,
-    table: &Arc<B::Buffer>,
-) -> Result<FullWeights<B::Matrix, B>>
-where
-    B: Linear<Q>,
-{
-    let width = c.attend.key;
-    let norm = |which: &str| loader.tensor(&format!("{name}.{which}_norm.weight"), &[width]);
-    Ok(AttentionWeights {
-        keys: gated_attention(loader, &c.attend, c.hidden, name)?,
+/// Attention over all rows: gated keys, norms of query and key heads, and heads that turn in part.
+fn attention(c: &Config) -> AttentionSpec<GatedGroupedSpec, (), (), RmsHeadsSpec, Frequencies> {
+    let a = &c.attend;
+    AttentionSpec {
+        heads: HeadSizes {
+            heads: a.heads,
+            key_heads: a.key_heads,
+            key: a.key,
+            value: a.value,
+            scale: a.scale,
+        },
+        shift: 0,
+        keys: GatedGroupedSpec::default(),
         reading: (),
         combine: (),
-        norms: RmsHeadsWeights {
-            queries: norm("q")?,
-            keys: norm("k")?,
-        },
-        rotation: Arc::clone(table),
-    })
-}
-
-/// The projections of a Qwen's gated attention of heads `a`, rows `hidden` wide. The query projection gives each head its queries,
-/// then its gates.
-pub fn gated_attention<B, Q: QuantFormat, T: TensorSource>(
-    loader: &Loader<'_, B, Q, T>,
-    a: &AttendParams,
-    hidden: usize,
-    name: &str,
-) -> Result<GatedGroupedWeights<B::Matrix, B>>
-where
-    B: Linear<Q>,
-{
-    let (heads, width) = (a.heads, a.key);
-    let plain = |matrix| Product { matrix, bias: None };
-    let product = |part: &str, rows, cols| {
-        loader
-            .matrix(&format!("{name}.{part}_proj"), rows, cols)
-            .map(plain)
-    };
-    let query = format!("{name}.q_proj");
-    let halves = |half: usize| -> Vec<_> {
-        (0..heads)
-            .map(|h| (2 * h + half) * width..(2 * h + half + 1) * width)
-            .collect()
-    };
-    let rows = |half| loader.rows(&query, [2 * heads * width, hidden], &halves(half));
-    let keyed = a.key_heads * width;
-    Ok(GatedGroupedWeights {
-        grouped: GroupedWeights {
-            queries: plain(rows(0)?),
-            keyed: Some([product("k", keyed, hidden)?, product("v", keyed, hidden)?]),
-            output: product("o", hidden, heads * width)?,
-        },
-        gates: plain(rows(1)?),
-    })
+        norms: RmsHeadsSpec::new(c.norm_eps),
+        rotation: c.frequencies,
+    }
 }
 
 /// A layer's router, `[experts, hidden]`, its matrix widened to `f32`: each weight as the model holds it, in its activations' type
@@ -489,37 +403,13 @@ pub fn router_values<Q: QuantFormat>(
     Ok(values.map(|w| dtype.round(w)).collect())
 }
 
-/// The shared expert of rows of type `dtype`, `hidden` wide, `inner` inside, scaled by its gate.
-pub fn shared<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
-    loader: &Loader<'_, B, Q, T>,
-    dtype: DType,
-    [hidden, inner]: [usize; 2],
-    name: &str,
-) -> Result<Shared<B::Matrix, B>> {
-    let matrix = |part: &str, rows, cols| {
-        loader.matrix(&format!("{name}.shared_expert.{part}_proj"), rows, cols)
-    };
-    let params = ScaledParams {
-        feed: SwigluParams {
-            dtype,
-            hidden,
-            intermediate: inner,
-            clamp: None,
-            stacked: false,
-            arithmetic: SwigluArithmetic::DEFAULT,
-        },
-        dtype,
-        hidden,
-    };
-    let weights = ScaledWeights {
-        feed: GatedWeights::Plain(SwigluWeights {
-            gate: matrix("gate", inner, hidden)?,
-            up: matrix("up", inner, hidden)?,
-            down: matrix("down", hidden, inner)?,
-        }),
-        gate: loader.matrix(&format!("{name}.shared_expert_gate"), 1, hidden)?,
-    };
-    Ok((params, weights))
+/// The shared expert, `inner` wide inside, scaled by its gate: `shared_expert` and `shared_expert_gate` under a layer's feed.
+pub fn shared(inner: usize) -> ScaledSpec<GatedSpec> {
+    ScaledSpec {
+        feed: GatedSpec::new(inner, SwigluArithmetic::DEFAULT),
+        under: "shared_expert".into(),
+        gate: "shared_expert_gate".into(),
+    }
 }
 
 /// The type a checkpoint's activations are in, if its settings don't say: that of its last norm.

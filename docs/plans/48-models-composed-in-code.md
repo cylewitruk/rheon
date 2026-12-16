@@ -24,16 +24,17 @@ differ.
 | Family | Built of these | Its loader |
 | ---- | ---- | ---- |
 | Llama | Yes | None: it is its spec |
-| Qwen3.5 | Yes: two kinds of mixers, routed experts | Repeats the layout's order. Rows of two products interleaved in one matrix, a convolution turned, routers rounded |
-| Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | The same, with Qwen3.5's helpers. Tables in shards or on disk, an optional layer with a state of pairs |
+| Qwen3.5 | Yes: two kinds of mixers, routed experts | Repeats the layout's order, loading its mixers and shared feed by their descriptions. Routers rounded |
+| Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | The same, with the descriptions and Qwen3.5's routers. Tables in shards or on disk, an optional layer with a state of pairs |
 | DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | Shares the numbering of states and values with its layout. Outputs in slices, a token map, scaled rows on disk |
 | GLM-5 | Yes: two kinds of mixers, routed experts, a layer that guesses with a residual of its own | Repeats the layout's order, by layer kind; the layer that guesses may come from a checkpoint of its own |
 
-A dense model of attention, a gated feed, plain residuals and table ends, or of pieces of one's own, is written in code today
+A dense model of the pieces that have descriptions (two kinds of mixers, attention with gated keys, gated delta, a feed scaled by a
+gate among them), or of pieces of one's own, is written in code today
 ([composition](../design/composition.md#models-composed-in-code)). What still keeps others from it:
 
-- **Pieces without descriptions:** two kinds of mixers (`Either`, `Same`), gated delta, a feed with a gate, streams, n-grams, a layer
-  that guesses. Families load them by hand.
+- **Pieces without descriptions:** two kinds of mixers that share a state (`Same`), streams, n-grams, a layer that guesses. Families
+  load them by hand.
 - **A family's config is given by a file alone:** the builder reads `Family::Config` from `config.json`, and a routed family's model
   still runs with it.
 - **A routed model needs a family's loading contract** in the builder: names, a catalog, routers, what a record may run with.

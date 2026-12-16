@@ -10,7 +10,7 @@ use rheon_core::{
 use crate::base::{Linear, Product};
 
 /// Reads a checkpoint's tensors onto a backend.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Loader<'a, B, Q, T> {
     /// Where they go.
     pub backend: &'a B,
@@ -19,6 +19,15 @@ pub struct Loader<'a, B, Q, T> {
     /// Where they are.
     pub source: &'a T,
 }
+
+/// Its references, whatever they are to.
+impl<B, Q, T> Clone for Loader<'_, B, Q, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B, Q, T> Copy for Loader<'_, B, Q, T> {}
 
 impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
     /// Matrix `name`, which must be `[rows, cols]`.
