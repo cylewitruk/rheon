@@ -3,7 +3,7 @@
 //! delta attention and one of indexed attention, past its budget.
 
 use std::{
-    fs,
+    assert_matches, fs,
     sync::{Arc, Mutex},
 };
 
@@ -794,6 +794,13 @@ fn sequences_that_decode_together_guess_as_each_alone() {
         &mut PlanCtx::new(&backend),
     )
     .unwrap();
+    // Each router reads its experts' own rows, of the type its model says: a guesser is shown them with no operand of their own,
+    // so no value lives longer for it.
+    for moe in (plan.stages().iter()).filter(|s| matches!(s.block, Block::Moe { .. })) {
+        let router = &plan.stages()[plan.producer(moe.inputs[1]).unwrap()];
+        assert_matches!(router.block, Block::Router { rows: Some(_), .. });
+        assert_eq!(router.inputs[0], moe.inputs[0]);
+    }
     let Some(Draft::Decided { after, .. }) = model.draft(&plan, false) else {
         panic!("a guess")
     };

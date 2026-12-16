@@ -27,7 +27,8 @@ use std::{
 };
 
 use crate::{
-    Backend, Completion as _, DType, DeviceBuffer, Error, Result, Routing, Signal as _, TensorDesc,
+    Activations, Backend, Completion as _, DType, DeviceBuffer, Error, Result, Routing,
+    Signal as _, TensorDesc,
 };
 
 /// Identifies one expert of one MoE layer.
@@ -39,7 +40,74 @@ pub struct ExpertKey {
     pub expert: u16,
 }
 
-/// What a lowering tells a guesser of experts: which layer asked for its own, and what its router saw. `()` tells nothing.
+/// Whether a guesser takes an observation: not at all, if it is there, or only if it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Need {
+    /// It doesn't take it.
+    #[default]
+    No,
+    /// It takes it where it is there, and guesses without it elsewhere.
+    Optional,
+    /// It can't guess without it.
+    Required,
+}
+
+/// What a guesser, as made, observes of each layer beside which asked for its experts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Observing {
+    /// Whether it needs the rows each layer's router read. Required or not at all: nothing tells a rank when it would have them.
+    pub router_input: bool,
+    /// Each layer's whole route, which only the rank that routes has.
+    pub picks: Need,
+}
+
+impl Observing {
+    /// Observes nothing.
+    pub const NOTHING: Self = Self {
+        router_input: false,
+        picks: Need::No,
+    };
+
+    /// Whether it observes anything.
+    pub fn any(self) -> bool {
+        self != Self::NOTHING
+    }
+
+    /// As a byte: the router's rows its first bit, the picks its next two (none, optional, required).
+    pub fn to_byte(self) -> u8 {
+        let picks = match self.picks {
+            Need::No => 0,
+            Need::Optional => 1,
+            Need::Required => 2,
+        };
+        u8::from(self.router_input) | (picks << 1)
+    }
+
+    /// Of `byte`, as [`to_byte`](Self::to_byte) writes it; none for bits it doesn't write.
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        let picks = match (byte >> 1) & 0b11 {
+            0 => Need::No,
+            1 => Need::Optional,
+            2 => Need::Required,
+            _ => return None,
+        };
+        (byte >> 3 == 0).then_some(Self {
+            router_input: byte & 1 == 1,
+            picks,
+        })
+    }
+}
+
+/// What `guesses` observes where it guesses at all, and nothing where it doesn't ([`Guesses::on`]): what it is shown, and held to.
+pub fn observed_by(guesses: &(impl Guesses + ?Sized)) -> Observing {
+    if guesses.on() {
+        guesses.observing()
+    } else {
+        Observing::NOTHING
+    }
+}
+
+/// What a lowering tells a guesser of experts: which layer asked for its own, and what its router read. `()` tells nothing.
 pub trait Guesses: Send + Sync {
     /// Whether it may guess at all: a lowering for one that can't need not split, or read rows, for it.
     const ON: bool = true;
@@ -57,7 +125,17 @@ pub trait Guesses: Send + Sync {
         let _ = layer;
     }
 
-    /// `layer`'s router saw `x`: `rows` rows of `dtype`, which are done. Called after the layer asked for its own.
+    /// What it observes, as made: what it must be shown to guess, and what it takes if it is there.
+    fn observing(&self) -> Observing;
+
+    /// Fails unless it can score the gates it would apply to rows of type `rows` that `layer`'s router read. By default it can.
+    fn accepts(&self, layer: u16, rows: Activations) -> Result<()> {
+        let _ = (layer, rows);
+        Ok(())
+    }
+
+    /// `layer`'s router read `x`: `rows` rows of `dtype`, which are done. Called after the layer asked for its own, and only where
+    /// the guesser observes the router's rows.
     fn saw(&self, layer: u16, x: &[u8], dtype: DType, rows: usize) {
         let _ = (layer, x, dtype, rows);
     }
@@ -68,7 +146,8 @@ pub trait Guesses: Send + Sync {
         false
     }
 
-    /// What each row of `layer` picked, on the rank that routes, before the layer asks: for measuring guesses.
+    /// What each row of `layer` picked, on the rank that routes, before the layer asks: for measuring guesses. Called only where the
+    /// guesser observes picks.
     fn picked(&self, layer: u16, route: &Routing) {
         let _ = (layer, route);
     }
@@ -76,6 +155,10 @@ pub trait Guesses: Send + Sync {
 
 impl Guesses for () {
     const ON: bool = false;
+
+    fn observing(&self) -> Observing {
+        Observing::NOTHING
+    }
 }
 
 /// A guesser that may be there.
@@ -84,6 +167,15 @@ impl<G: Guesses> Guesses for Option<G> {
 
     fn on(&self) -> bool {
         self.as_ref().is_some_and(G::on)
+    }
+
+    fn observing(&self) -> Observing {
+        self.as_ref().map_or(Observing::NOTHING, G::observing)
+    }
+
+    fn accepts(&self, layer: u16, rows: Activations) -> Result<()> {
+        self.as_ref()
+            .map_or(Ok(()), |guesses| guesses.accepts(layer, rows))
     }
 
     fn let_go(&self) {
@@ -121,6 +213,14 @@ impl<G: Guesses + ?Sized> Guesses for Arc<G> {
 
     fn on(&self) -> bool {
         (**self).on()
+    }
+
+    fn observing(&self) -> Observing {
+        (**self).observing()
+    }
+
+    fn accepts(&self, layer: u16, rows: Activations) -> Result<()> {
+        (**self).accepts(layer, rows)
     }
 
     fn let_go(&self) {

@@ -13,10 +13,11 @@ use std::{
 use half::bf16;
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
-    Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense, DenseMatrix,
-    Drive as _, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertParams, RecordArithmetic,
-    Records, Result, Sequence, Set, Step, TensorDesc, TensorFile, TensorSource as _, TensorView,
-    ir::{Bindings, Bound, PlanCtx, StepShape},
+    Activations, Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense,
+    DenseMatrix, Drive as _, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertParams,
+    RecordArithmetic, Records, Result, Sequence, Set, Step, TensorDesc, TensorFile,
+    TensorSource as _, TensorView,
+    ir::{self, Bindings, Bound, PlanCtx, StepShape},
     lower::Arch,
     sequence::Cut,
 };
@@ -273,20 +274,33 @@ fn toy_of(f: &Fixture, experts: Routed<Backend, Experts, Route, Resident<Backend
 
 /// The scores of `tokens`, read as one step, cut after the router, whose route lands on the host.
 fn step(toy: &Toy, sequence: &mut Seq, tokens: &[u32]) -> Vec<u8> {
+    step_saying(toy, sequence, tokens, None).unwrap()
+}
+
+/// The same, the router said to read rows of `rows`, or nothing said.
+fn step_saying(
+    toy: &Toy,
+    sequence: &mut Seq,
+    tokens: &[u32],
+    said: Option<Activations>,
+) -> Result<Vec<u8>> {
     let shape = StepShape::Prefill {
         tokens: tokens.len(),
     };
-    let plan = Toy::plan(toy.config(), shape, &mut PlanCtx::new(&Backend::new())).unwrap();
+    let mut plan = Toy::plan(toy.config(), shape, &mut PlanCtx::new(&Backend::new()))?;
+    for stage in plan.stages_mut() {
+        if let ir::Block::Router { rows, .. } = &mut stage.block {
+            *rows = said;
+        }
+    }
     let (cuts, lands) = toy.cuts(&plan);
     assert_matches!(cuts[..], [Cut::Land(_)]);
-    let queue = Backend::new().new_queue().unwrap();
+    let queue = Backend::new().new_queue()?;
     let mut step = Step::new(&queue);
-    step.stage(sequence, tokens.len()).unwrap();
+    step.stage(sequence, tokens.len())?;
     let mut values = Bindings::new(&plan);
     let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-    values
-        .bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))
-        .unwrap();
+    values.bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))?;
     let mut lands = lands.iter();
     step.encode_segmented(
         &queue,
@@ -296,13 +310,13 @@ fn step(toy: &Toy, sequence: &mut Seq, tokens: &[u32]) -> Vec<u8> {
         &[&*sequence],
         &cuts,
         |at, values| toy.land(at, lands.next().unwrap(), values),
-    )
-    .unwrap();
-    let done = step.submit(&queue).unwrap();
-    done.done().wait_host().unwrap();
-    done.finish(&mut [sequence], &[tokens.len()]).unwrap();
-    let last = plan.stages().last().unwrap().outputs[0];
-    values.buffer(last).unwrap().to_bytes()
+    )?;
+    let done = step.submit(&queue)?;
+    done.done().wait_host()?;
+    done.finish(&mut [sequence], &[tokens.len()])?;
+    let last = plan.stages().last().map(|stage| stage.outputs[0]);
+    let last = last.ok_or_else(|| Error::InvalidConfig("an empty plan".into()))?;
+    Ok(values.buffer(last)?.to_bytes())
 }
 
 /// Within 1/512 of `want`, and nearly all the same: the products' sums run in other orders.
@@ -341,6 +355,26 @@ fn a_block_of_experts_is_the_authors() {
     let first = step(&toy, &mut pieces, &tokens[..4]);
     let rest = step(&toy, &mut pieces, &tokens[4..]);
     assert_eq!([first, rest].concat(), scores);
+}
+
+#[test]
+fn a_router_said_to_read_rows_of_another_type_than_it_does_is_refused() {
+    let f = Fixture::read();
+    let toy = toy(&f);
+    let tokens = [1, 2, 3];
+    let run = |said| {
+        let mut sequence = Sequence::new(toy.state().unwrap());
+        step_saying(&toy, &mut sequence, &tokens, said)
+    };
+    let rows = |dtype| Activations {
+        dtype,
+        width: HIDDEN,
+    };
+    // Said as it reads them: the same bytes as said of none.
+    assert_eq!(run(Some(rows(T))).unwrap(), run(None).unwrap());
+    // Of `f16`, as many bytes as its `bf16`: refused, by their type.
+    let why = run(Some(rows(DType::F16))).unwrap_err().to_string();
+    assert!(why.contains("not the"), "{why}");
 }
 
 #[test]

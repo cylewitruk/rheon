@@ -14,8 +14,8 @@ use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture, Backend as _, CombineOrder, Completion as _, Cut, DType, Dense, DenseLayout,
     Described, DeviceBuffer as _, Error, Expert, ExpertCatalog, ExpertKey, Experts, Guesses,
-    Layered, Picks, Priority, Queue as _, RecordArithmetic, RecordLayout, Result, RouteRow,
-    Routing, Sequence, Set, Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
+    Layered, Observing, Picks, Priority, Queue as _, RecordArithmetic, RecordLayout, Result,
+    RouteRow, Routing, Sequence, Set, Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
     lower::{Arch, Lower, LowerCx},
@@ -500,7 +500,11 @@ fn the_pass_over_ranks_gives_one_ranks_rows_of_experts_that_weigh_their_picks() 
 /// A guesser that is on and guesses nothing: the pass splits every layer for it, a peer or not.
 struct On;
 
-impl Guesses for On {}
+impl Guesses for On {
+    fn observing(&self) -> Observing {
+        Observing::NOTHING
+    }
+}
 
 #[test]
 fn rows_beyond_the_routes_are_refused_as_the_block_refuses_them() {
@@ -1243,6 +1247,7 @@ mod quantized {
                         Block::MoeLocal {
                             layer: 1,
                             arithmetic,
+                            ..
                         }
                         | Block::Exchange {
                             layer: 1,

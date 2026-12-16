@@ -7,6 +7,7 @@
 #![cfg(unix)]
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::Path,
     sync::{Arc, atomic::Ordering},
@@ -14,7 +15,7 @@ use std::{
 };
 
 use rheon::{
-    Backend as _, Dense, Engine, ExpertKey, Result,
+    Architecture, Backend as _, Dense, Engine, ExpertKey, Guesses, Need, Observing, Result,
     builder::{Ready, Served, sections::RoutedSettings},
     chat::{
         Choosing, Content, Conversation, Finish, Format as _, Message, Request,
@@ -24,6 +25,9 @@ use rheon::{
     experts_ssd::contiguous::{self, Writing},
     experts_store::{Resident, SourceReader, Ways},
     family::Tensors,
+    ir::{Block, Observed, PlanCtx, StepPlan, StepShape},
+    parallel_expert::{ExpertParallel, Placement},
+    pass::Pass as _,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
@@ -742,4 +746,68 @@ fn what_a_rank_built_reports_and_ends_as_any_does() {
     let (outcome, link) = Ready::finish(ready, Ok(5)).unwrap();
     assert_eq!(outcome, 5);
     assert_eq!(link, json!({"exchanges": {"copied_by_policy": 0}}));
+}
+
+/// A guesser shown the rows each layer's router read.
+struct Shown;
+
+impl Guesses for Shown {
+    fn observing(&self) -> Observing {
+        Observing {
+            router_input: true,
+            picks: Need::No,
+        }
+    }
+}
+
+/// The made-up model's routers read its experts' own rows: a guesser shown them adds no operand, so each step's values live as long
+/// as with no guesser.
+#[test]
+fn a_guesser_is_shown_the_made_up_models_router_rows_with_no_operand_of_their_own() {
+    let (backend, config) = (Backend::new(), Config::routed());
+    let layers = (0..u16::try_from(config.layers).unwrap()).map(|layer| (layer, config.experts));
+    let placement = Placement::by_rule(0, layers, |key| key.expert % 2);
+    for shape in [
+        StepShape::Decode { sequences: 1 },
+        StepShape::Prefill { tokens: 5 },
+    ] {
+        let plan = || {
+            let mut cx = PlanCtx::new(&backend);
+            <testing::RoutedModel<Backend, Arc<Resident<Backend>>> as Architecture<Backend>>::plan(
+                &config, shape, &mut cx,
+            )
+            .unwrap()
+        };
+        let split = |plan: &mut StepPlan<Backend>, shown: bool| {
+            let links = BTreeMap::from([(1, inproc::link().0)]);
+            let pass = ExpertParallel::<Backend, testing::Experts, _, ()>::new(
+                Arc::new(Backend::new()),
+                placement.clone(),
+                links,
+                (),
+            );
+            if shown {
+                pass.guessing(Shown).run(plan).unwrap();
+            } else {
+                pass.run(plan).unwrap();
+            }
+        };
+        let (mut shown, mut without) = (plan(), plan());
+        split(&mut shown, true);
+        split(&mut without, false);
+
+        let locals = (shown.stages().iter()).filter_map(|stage| match stage.block {
+            Block::MoeLocal { observed, .. } => Some(observed),
+            _ => None,
+        });
+        let observed: Vec<_> = locals.collect();
+        assert_eq!(observed.len(), config.layers, "{shape:?}");
+        assert!(
+            observed.iter().all(|o| matches!(o, Observed::X(_))),
+            "{shape:?}"
+        );
+        for (with, other) in shown.stages().iter().zip(without.stages()) {
+            assert_eq!(with.inputs, other.inputs, "{shape:?}");
+        }
+    }
 }

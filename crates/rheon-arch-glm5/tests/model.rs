@@ -311,6 +311,13 @@ fn the_plan_is_valid_and_ends_a_segment_after_each_router() {
         let routed = plan.producer(add.inputs[0]).unwrap();
         assert_matches!(plan.stages()[routed].block, Block::Moe { .. });
     }
+    // Each router reads its experts' own rows, of the type its model says: a guesser is shown them with no operand of their own,
+    // so no value lives longer for it.
+    for moe in (plan.stages().iter()).filter(|s| matches!(s.block, Block::Moe { .. })) {
+        let router = &plan.stages()[plan.producer(moe.inputs[1]).unwrap()];
+        assert_matches!(router.block, Block::Router { rows: Some(_), .. });
+        assert_eq!(router.inputs[0], moe.inputs[0]);
+    }
 }
 
 #[test]

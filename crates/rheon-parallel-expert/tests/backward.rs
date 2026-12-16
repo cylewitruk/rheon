@@ -4,10 +4,11 @@ use std::{assert_matches, collections::BTreeMap, sync::Arc};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    Activations, DType, Dense, Error, Expert, ParamUse, RecordArithmetic, Result, Set,
+    Activations, DType, Dense, Error, Expert, Guesses, Need, Observing, ParamUse, RecordArithmetic,
+    Result, Set,
     ir::{
-        Block, Effect, FragmentOutput, Lane, Seeds, StateUse, StepPlan, StepShape, ValueId,
-        ValueKind, backward,
+        Block, Effect, FragmentOutput, Lane, Observed, Seeds, Stage, StateUse, StepPlan, StepShape,
+        ValueId, ValueKind, backward,
     },
     pass::Pass as _,
 };
@@ -33,6 +34,11 @@ type Split = ExpertParallel<Backend, Set<Kind, Dense, ()>, Requester, ()>;
 /// A routed layer whose rows come from a feed that trains: embed, feed, router, experts, shared expert, add, head, statistics.
 /// Returns the plan, and its statistics.
 fn routed() -> (StepPlan<Backend>, ValueId) {
+    routed_reading(false)
+}
+
+/// The same, its router reading the embedding's rows, which it says are of `f32`, if `apart`, else the experts' rows.
+fn routed_reading(apart: bool) -> (StepPlan<Backend>, ValueId) {
     use ValueKind::{Activation, Route, Tokens};
     let arithmetic = RecordArithmetic::default;
     let mut plan = StepPlan::new(StepShape::Prefill { tokens: 4 });
@@ -50,8 +56,17 @@ fn routed() -> (StepPlan<Backend>, ValueId) {
     let router_block = Block::Router {
         layer: 0,
         tokens: false,
+        rows: apart.then_some(Activations {
+            dtype: DType::F32,
+            width: 8,
+        }),
     };
-    plan.push(router_block, Lane::Gpu, [x], [route]);
+    plan.push(
+        router_block,
+        Lane::Gpu,
+        [if apart { h } else { x }],
+        [route],
+    );
     let moe = Block::Moe {
         layer: 0,
         arithmetic: arithmetic(),
@@ -81,11 +96,28 @@ fn split(mut plan: StepPlan<Backend>, ranks: u16) -> StepPlan<Backend> {
 
 /// Splits `plan`'s layer 0 over `ranks` ranks, rank 0 routing, if the pass can.
 fn try_split(plan: &mut StepPlan<Backend>, ranks: u16) -> Result<()> {
+    try_split_for(plan, ranks, ())
+}
+
+/// The same, for a guesser `guesses` on rank 0.
+fn try_split_for(plan: &mut StepPlan<Backend>, ranks: u16, guesses: impl Guesses) -> Result<()> {
     let owners = BTreeMap::from([(0, (0..8).map(|expert| expert % ranks).collect())]);
     let placement = Placement::new(0, owners);
     let links = (1..ranks).map(|rank| (rank, inproc::link().0)).collect();
     let pass: Split = ExpertParallel::new(Arc::new(Backend::new()), placement, links, ());
-    pass.run(plan)
+    pass.guessing(guesses).run(plan)
+}
+
+/// A guesser shown the rows each layer's router read.
+struct Shown;
+
+impl Guesses for Shown {
+    fn observing(&self) -> Observing {
+        Observing {
+            router_input: true,
+            picks: Need::No,
+        }
+    }
 }
 
 /// The places of the contributions to the gradient of the trained feed's output, in the order they are added.
@@ -216,6 +248,64 @@ fn every_gradient_sums_the_same_contributions_on_any_count_of_ranks() {
         let plan = split(plan, ranks);
         // Values the pass added (pick sets, per-pick outputs) have no gradient of their own.
         assert_eq!(all_sums(&plan, stats), one, "{ranks} ranks");
+    }
+}
+
+#[test]
+fn rows_a_guesser_is_shown_apart_from_the_experts_change_no_gradient_and_keep_nothing_more() {
+    // A block as it computes: this rank's part, and a backward of it, the same whatever its guesser is shown.
+    let unshown = |block: &Block| match block {
+        Block::MoeLocal {
+            layer, arithmetic, ..
+        } => Block::MoeLocal {
+            layer: *layer,
+            arithmetic: arithmetic.clone(),
+            observed: Observed::No,
+        },
+        Block::Back(back) => {
+            let mut back = back.clone();
+            if let Block::MoeLocal { observed, .. } = &mut back.of {
+                *observed = Observed::No;
+            }
+            Block::Back(back)
+        }
+        other => other.clone(),
+    };
+    // Every stage of the backward of `plan` from `stats`, whatever its blocks' guesser was shown, and the forward values it keeps,
+    // takes and gives.
+    let derived = |plan: &StepPlan<Backend>, stats| {
+        let seeds = Seeds {
+            values: vec![stats],
+            ..Seeds::default()
+        };
+        let derived = backward(plan, &seeds).unwrap();
+        let stages: Vec<Stage> = (derived.plan.stages().iter())
+            .map(|stage| Stage {
+                block: unshown(&stage.block),
+                ..stage.clone()
+            })
+            .collect();
+        (stages, derived.saved, derived.seeds, derived.gradients)
+    };
+    for ranks in [2, 3] {
+        let (plain, stats) = routed_reading(true);
+        let plain = split(plain, ranks);
+
+        let (mut shown, _) = routed_reading(true);
+        try_split_for(&mut shown, ranks, Shown).unwrap();
+        shown.validate().unwrap();
+        // The router's rows are this rank's part's last operand.
+        let local = (shown.stages().iter())
+            .find(|stage| matches!(stage.block, Block::MoeLocal { .. }))
+            .unwrap();
+        assert_eq!(local.inputs.len(), 3, "{ranks} ranks");
+
+        // The same backward, stage for stage, of the same values, keeping no value more.
+        assert_eq!(
+            derived(&shown, stats),
+            derived(&plain, stats),
+            "{ranks} ranks"
+        );
     }
 }
 

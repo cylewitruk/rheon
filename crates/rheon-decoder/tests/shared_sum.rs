@@ -550,7 +550,9 @@ fn weights(plan: &StepPlan<Backend>) -> Vec<(ProductsOf, RecordArithmetic)> {
         Block::Moe {
             layer, arithmetic, ..
         }
-        | Block::MoeLocal { layer, arithmetic }
+        | Block::MoeLocal {
+            layer, arithmetic, ..
+        }
         | Block::Exchange {
             layer, arithmetic, ..
         } => vec![(ProductsOf::Experts(*layer), arithmetic.clone())],

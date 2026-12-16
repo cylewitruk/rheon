@@ -28,10 +28,10 @@ use std::{
 
 use rheon_chat::testing as made;
 use rheon_core::{
-    Backend, CombineOrder, DType, Dense as Stored, Error, Expert as _, ExpertArithmetic,
-    ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore, Experts as ExpertSet, FromFiles,
-    LayerNames, QuantFormat, ReadBack, RecordArithmetic, Result, Set, TensorDesc, TensorFile,
-    TensorSource, TensorView,
+    Activations, Backend, CombineOrder, DType, Dense as Stored, Error, Expert as _,
+    ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore, Experts as ExpertSet,
+    FromFiles, LayerNames, QuantFormat, ReadBack, RecordArithmetic, Result, Set, TensorDesc,
+    TensorFile, TensorSource, TensorView,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -219,6 +219,14 @@ impl<Q: QuantFormat> Model for Choices<Q> {
     type Shortcut = Plain;
     type Ends = Table;
     type Join = NoDraft;
+
+    /// Its routers read the trunk's rows.
+    fn rows(config: &Config) -> Option<Activations> {
+        Some(Activations {
+            dtype: DTYPE,
+            width: config.hidden,
+        })
+    }
 
     /// Each layer: attention, with a state of its own, then its feed or its experts.
     fn layout(config: &Config) -> Result<Layout> {

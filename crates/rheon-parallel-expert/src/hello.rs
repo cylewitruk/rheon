@@ -13,7 +13,7 @@ use std::{
 
 use rheon_core::{
     DType, Described, Error, ExpertCatalog, ExpertKey, Experts, LayerNames, Layout as _, Numbers,
-    Result, TensorDesc,
+    Observing, Result, TensorDesc,
 };
 use rheon_transport::{Request as _, Requests, Serves};
 
@@ -164,6 +164,56 @@ pub struct Told {
     pub placement: Placement,
 }
 
+/// What a serving rank acknowledges once it is ready: what its guesser, as made, observes, and the layers the placement gives it whose
+/// router's rows its guesser can't score, if it were shown them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Acknowledged {
+    /// What its guesser observes; nothing if it has none.
+    pub observing: Observing,
+    /// The layers whose rows its guesser can't score.
+    pub refused: BTreeSet<u16>,
+}
+
+impl Acknowledged {
+    /// As bytes: what it observes, then a bit for each of `placed`, the layers the placement gives the rank in order, set where it
+    /// refuses.
+    fn to_bytes(&self, placed: &[u16]) -> Vec<u8> {
+        let mut bytes = vec![0; acknowledged_len(placed.len())];
+        bytes[0] = self.observing.to_byte();
+        for (at, layer) in placed.iter().enumerate() {
+            if self.refused.contains(layer) {
+                bytes[1 + at / 8] |= 1 << (at % 8);
+            }
+        }
+        bytes
+    }
+
+    /// Of `bytes`, as [`to_bytes`](Self::to_bytes) writes them for `placed`; none for any other length or a bit it doesn't write.
+    fn from_bytes(bytes: &[u8], placed: &[u16]) -> Option<Self> {
+        let (&first, bits) = bytes.split_first()?;
+        if bytes.len() != acknowledged_len(placed.len()) {
+            return None;
+        }
+        let set = |at: usize| bits[at / 8] & (1 << (at % 8)) != 0;
+        // No bit past the placed layers.
+        if (placed.len()..8 * bits.len()).any(set) {
+            return None;
+        }
+        let refused = (placed.iter().enumerate())
+            .filter(|&(at, _)| set(at))
+            .map(|(_, &layer)| layer);
+        Some(Self {
+            observing: Observing::from_byte(first)?,
+            refused: refused.collect(),
+        })
+    }
+}
+
+/// Bytes of an acknowledgement of a rank that the placement gives `placed` layers.
+const fn acknowledged_len(placed: usize) -> usize {
+    1 + placed.div_ceil(8)
+}
+
 /// What a serving rank answers before it serves.
 pub trait Answers {
     /// Checks what the rank that routes says both must share, `agreed`, against its own. Fails, naming the first part that differs.
@@ -175,8 +225,9 @@ pub trait Answers {
     /// The tensors of experts `experts` of layer `layer`, in that order. Fails for an expert that it doesn't describe.
     fn ask(&self, layer: u16, experts: &[u16]) -> Result<Vec<ExpertTensors>>;
 
-    /// Makes itself ready to serve the experts that it is `told` it runs. Fails, naming the first it can't serve.
-    fn ready(&mut self, told: &Told) -> Result<()>;
+    /// Makes itself ready to serve the experts that it is `told` it runs, and says what its guesser observes. Fails, naming the first
+    /// it can't serve.
+    fn ready(&mut self, told: &Told) -> Result<Acknowledged>;
 }
 
 /// The time by which the next message must come.
@@ -325,7 +376,7 @@ pub fn described<L: Requests>(
 }
 
 /// A serving rank's answers from its catalog: what both must share checked by `agree`, and readiness for what it
-/// is told by `ready`.
+/// is told by `ready`. It has no guesser.
 pub struct FromCatalog<'a, X: Experts, A, R> {
     /// The experts that its folder describes.
     pub catalog: &'a ExpertCatalog<X>,
@@ -390,16 +441,19 @@ where
             .collect()
     }
 
-    fn ready(&mut self, told: &Told) -> Result<()> {
-        (self.ready)(told)
+    fn ready(&mut self, told: &Told) -> Result<Acknowledged> {
+        (self.ready)(told).map(|()| Acknowledged::default())
     }
 }
 
 /// Tells the ranks at the other ends of `links` their numbers, each its own, and the placement, all at once, then waits until each is
-/// ready to serve. At the first failure there is, of a rank that can't be told or can't get ready, every link is
+/// ready to serve, and returns what each acknowledged. At the first failure there is, of a rank that can't be told or can't get ready, every link is
 /// [stopped](Requests::stop); it is returned, naming the rank, once each rank has answered or failed, so one that is getting ready ends
 /// that first.
-pub fn tell<L: Requests>(links: &BTreeMap<u16, L>, placement: &Placement) -> Result<()> {
+pub fn tell<L: Requests>(
+    links: &BTreeMap<u16, L>,
+    placement: &Placement,
+) -> Result<BTreeMap<u16, Acknowledged>> {
     tell_by(links, placement, until())
 }
 
@@ -408,12 +462,21 @@ fn tell_by<L: Requests>(
     links: &BTreeMap<u16, L>,
     placement: &Placement,
     until: Instant,
-) -> Result<()> {
-    let (placement, until) = (&placement.to_bytes(), Some(until));
+) -> Result<BTreeMap<u16, Acknowledged>> {
+    let (bytes, until) = (&placement.to_bytes(), Some(until));
+    // Read where it is sent, so that one that can't be read stops every rank as a failure does.
     let told = |rank: u16, link: &L| {
-        let told = [&rank.to_le_bytes()[..], placement].concat();
-        let ticket = link.submit(PLACE, &told, 0, until)?;
-        link.wait(ticket, &mut [], until).map(drop)
+        let told = [&rank.to_le_bytes()[..], bytes].concat();
+        let placed: Vec<u16> = placement.layers_of(rank).collect();
+        let mut reply = vec![0; acknowledged_len(placed.len())];
+        let ticket = link.submit(PLACE, &told, reply.len(), until)?;
+        let got = link.wait(ticket, &mut reply, until)?;
+        reply.truncate(got);
+        Acknowledged::from_bytes(&reply, &placed).ok_or_else(|| {
+            Error::Shape(format!(
+                "an acknowledgement of {got} bytes that can't be read"
+            ))
+        })
     };
     thread::scope(|scope| {
         let (ended, ends) = mpsc::channel();
@@ -426,14 +489,20 @@ fn tell_by<L: Requests>(
             }
         }
         drop(ended);
-        let mut outcome = Ok(());
+        let mut outcome = Ok(BTreeMap::new());
         for (rank, end) in ends {
-            if let (Ok(()), Err(error)) = (&outcome, end) {
-                outcome = Err(of_rank(rank, error));
-                for link in links.values() {
-                    // One that can't be told to stop has gone.
-                    drop(link.stop());
+            match (&mut outcome, end) {
+                (Ok(acknowledged), Ok(one)) => {
+                    acknowledged.insert(rank, one);
                 }
+                (Ok(_), Err(error)) => {
+                    outcome = Err(of_rank(rank, error));
+                    for link in links.values() {
+                        // One that can't be told to stop has gone.
+                        drop(link.stop());
+                    }
+                }
+                (Err(_), _) => {}
             }
         }
         outcome
@@ -480,8 +549,9 @@ pub fn hear<V: Serves>(link: &V, answers: &mut impl Answers) -> Result<Option<To
             FETCH if let Some(answer) = &answer => piece(answer, bytes),
             PLACE if agreed => match told(bytes) {
                 Some(told) => match answers.ready(&told) {
-                    Ok(()) => {
-                        link.reply(request, &[])?;
+                    Ok(acknowledged) => {
+                        let placed: Vec<u16> = told.placement.layers_of(told.rank).collect();
+                        link.reply(request, &acknowledged.to_bytes(&placed))?;
                         return Ok(Some(told));
                     }
                     Err(error) => Err(error),
@@ -740,6 +810,7 @@ mod tests {
         },
     };
 
+    use rheon_core::Need;
     use rheon_transport::inproc;
 
     use super::*;
@@ -838,8 +909,8 @@ mod tests {
             }]])
         }
 
-        fn ready(&mut self, _: &Told) -> Result<()> {
-            Ok(())
+        fn ready(&mut self, _: &Told) -> Result<Acknowledged> {
+            Ok(Acknowledged::default())
         }
     }
 
@@ -858,6 +929,8 @@ mod tests {
         Silent,
         /// Can't be sent to until it is stopped, or for so long, and fails then.
         Blocks(Duration),
+        /// Acknowledges with a byte too few.
+        Garbles,
     }
 
     /// A link to such a rank: the tickets out, and how often it was stopped.
@@ -908,7 +981,8 @@ mod tests {
             Ok(())
         }
 
-        fn wait(&self, (): (), _: &mut [u8], until: Option<Instant>) -> Result<usize> {
+        /// Its acknowledgement: of a rank without a guesser, all zeros.
+        fn wait(&self, (): (), into: &mut [u8], until: Option<Instant>) -> Result<usize> {
             self.out.fetch_sub(1, Ordering::Relaxed);
             match self.does {
                 Does::Fails => return Err(Error::Backend("not ready".into())),
@@ -917,9 +991,11 @@ mod tests {
                     thread::sleep(until.unwrap().saturating_duration_since(Instant::now()));
                     return Err(Error::Backend("too late".into()));
                 }
+                Does::Garbles => return Ok(into.len() - 1),
                 Does::Ready | Does::Refuses | Does::Blocks(_) => {}
             }
-            Ok(0)
+            into.fill(0);
+            Ok(into.len())
         }
 
         fn stop(&self) -> Result<()> {
@@ -938,9 +1014,10 @@ mod tests {
             let links = BTreeMap::from([(1, gone), (2, there)]);
             let until = Instant::now() + Duration::from_secs(20);
             thread::scope(|scope| {
+                // Acknowledges as a rank of no layers and no guesser does.
                 scope.spawn(|| {
                     while let Some(request) = serves.next(None).unwrap() {
-                        serves.reply(request, &[]).unwrap();
+                        serves.reply(request, &[0]).unwrap();
                     }
                 });
                 let got = tell_by(&links, &Placement::default(), until);
@@ -989,6 +1066,11 @@ mod tests {
             ([Does::Fails, blocks, ready], "rank 1: not ready"),
             ([blocks, ready, Does::Fails], "rank 3: not ready"),
             ([blocks, Does::Refuses, loads], "rank 2: not sent"),
+            // One whose acknowledgement can't be read fails as one that isn't ready.
+            (
+                [Does::Garbles, blocks, ready],
+                "rank 1: an acknowledgement of 0 bytes",
+            ),
         ] {
             let links: BTreeMap<u16, To> = (1..).zip(ranks.map(To::new)).collect();
             let begun = Instant::now();
@@ -1009,8 +1091,46 @@ mod tests {
         assert!(begun.elapsed() < PROMPT);
         // None fails: none is stopped.
         let links = BTreeMap::from([(1, To::new(Does::Ready)), (2, To::new(Does::Ready))]);
-        tell(&links, &placement).unwrap();
+        let acknowledged = tell(&links, &placement).unwrap();
         assert!(links.values().all(|link| *link.stops() == 0));
+        // Zeros: no guesser, nothing refused.
+        assert_eq!(acknowledged.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        assert!(
+            acknowledged
+                .values()
+                .all(|ack| *ack == Acknowledged::default())
+        );
+    }
+
+    #[test]
+    fn an_acknowledgement_says_each_placed_layer_it_refuses_and_nothing_past_them() {
+        let placed = [2, 5, 7, 9, 11, 12, 13, 14, 20];
+        let acknowledged = Acknowledged {
+            observing: Observing {
+                router_input: true,
+                picks: Need::Optional,
+            },
+            refused: BTreeSet::from([5, 20]),
+        };
+        let bytes = acknowledged.to_bytes(&placed);
+        assert_eq!(bytes.len(), 3);
+        assert_eq!(
+            Acknowledged::from_bytes(&bytes, &placed),
+            Some(acknowledged)
+        );
+
+        // A bit past the placed layers, a byte too few or too many, or a bit of what it observes that isn't written: unread.
+        let mut past = bytes.clone();
+        past[2] |= 0b10;
+        assert_eq!(Acknowledged::from_bytes(&past, &placed), None);
+        assert_eq!(Acknowledged::from_bytes(&bytes[..2], &placed), None);
+        let long = [&bytes[..], &[0]].concat();
+        assert_eq!(Acknowledged::from_bytes(&long, &placed), None);
+        assert_eq!(Acknowledged::from_bytes(&[0b1000, 0, 0], &placed), None);
+
+        // Of a rank without a guesser: zeros.
+        let zeros = Acknowledged::from_bytes(&[0; 3], &placed);
+        assert_eq!(zeros, Some(Acknowledged::default()));
     }
 
     /// Fetches bytes `at..at + len` of the answer on `link`.

@@ -116,6 +116,7 @@ fn backbone() -> (StepPlan<Backend>, ValueId) {
     let route = b.sublayer(Block::Router {
         layer: 0,
         tokens: false,
+        rows: None,
     });
     let input = b.input;
     let [routed] = push(

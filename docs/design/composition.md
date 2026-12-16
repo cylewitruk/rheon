@@ -185,15 +185,28 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
 | Part | Contract (`rheon::builder`) | Unless told otherwise | Its settings |
 | ---- | ---- | ---- | ---- |
 | The store of experts | `store::MakeStore<B, X>` | `OnDemand`, over a reader (`MakeReader`: `Disks`) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
-| What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
+| What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
 | The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | None: a rank alone. `inproc`'s two ends make themselves; `AppleRdma` (`builder::metal`) makes either end, from JACCL's environment or from a device and the routing end's address | `link` |
 | Who runs which expert | `placement::AssignExperts`, on the rank that routes | `HelperShare` | `placement` |
 
 A store is made in two phases. Its sources are opened first, which says what experts the rank holds. Once the placement is known, the
 store is made for the experts the rank runs: those to be loaded first are, and whether they stay is told to the guesser. So a store that
 must know its experts up front, such as `Resident`, can be one. A rank that serves makes its store and its guesser when it hears its
-number and the placement, before it answers. What assigns experts is given the catalog and what each rank's disks hold, and gives each expert an owner;
+number and the placement, before it answers, and acknowledges what its guesser, as made, observes (below). What assigns experts is given the catalog and what each rank's disks hold, and gives each expert an owner;
 the builder refuses a placement that leaves an expert out, names a rank that isn't there, or gives a rank one it lacks.
+
+**What a guesser observes** is its own (`Guesses::observing`), as made: none for one that isn't, as when guessing is off or a rank's
+experts stay. It may need the rows each layer's router read, and take or need each layer's whole route, which only the rank that
+routes has. The rows are shown by what they are: the router's input, of the type its model says (`rheon_decoder::Model::rows`), which
+the router's lowering holds to what it reads, and not the experts' rows when those differ, as latent experts' do. Where they are the
+experts' own, a guesser is shown them with no operand of their own; where they aren't, as a last operand of this rank's experts, which
+carries no gradient. A serving rank, sent only its experts' rows, acknowledges with what its guesser observes and, by a bit for each
+layer it is placed in, the layers whose rows of its experts its guesser's gates can't score (`Guesses::accepts`). Each plan's layers
+are checked against these on the routing rank, first that each guesser can be shown what it needs, then that it can score it; once
+when the engine is built, as a step that decodes a token plans its layers, and again as each step is planned. For the decoder's models
+a decoded step plans every routed layer that any step does, a draft's included; another architecture's layers that only other steps
+plan are checked when those are. One that can't is refused, naming the rank and the layer. A guesser that doesn't guess (`on`) observes
+nothing and is shown nothing; one is shown only what it observes, and told of each layer that asks either way.
 
 The builder knows no family: its models live in the family's crate, in its `family` module (`rheon_arch_glm5::family::Glm5`), and
 that crate depends on `rheon`. The builder takes any backend it can prepare (`Prepare`: the CPU's, Metal's and CUDA's, each under its

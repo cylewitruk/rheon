@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 
 use rheon_core::{
-    Error, RecordArithmetic, Result,
+    Activations, Error, RecordArithmetic, Result,
     ir::{Effect, StateUse, StepShape},
 };
 use rheon_decoder::{
@@ -55,6 +55,14 @@ impl<P: Parts, L: 'static> Model for Glm<P, L> {
     type Shortcut = HyperConnections;
     type Ends = Table<Copied>;
     type Join = ConcatJoin;
+
+    /// Its routers read the trunk's rows.
+    fn rows(config: &Config) -> Option<Activations> {
+        Some(Activations {
+            dtype: config.dtype,
+            width: config.hidden,
+        })
+    }
 
     fn layout(config: &Config) -> Result<Layout> {
         config.validate()?;

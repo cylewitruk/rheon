@@ -13,7 +13,9 @@ pub use backward::{
 
 use std::{collections::HashSet, marker::PhantomData, num::NonZeroUsize};
 
-use crate::{Backend, Error, Lease, ParamUse, Picks, RecordArithmetic, Result, Routing};
+use crate::{
+    Activations, Backend, Error, Lease, ParamUse, Picks, RecordArithmetic, Result, Routing,
+};
 
 /// The shape a plan is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -115,6 +117,28 @@ impl ValueKind {
     }
 }
 
+/// The rows that a layer's router read, as a rank's own experts of the layer are shown them for a guesser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Observed {
+    /// None: no guesser is shown them.
+    #[default]
+    No,
+    /// The experts' own rows, of this type: no other operand.
+    X(Activations),
+    /// Rows apart from the experts', of this type: a last operand.
+    Apart(Activations),
+}
+
+impl Observed {
+    /// Their type, if they are shown.
+    pub const fn rows(self) -> Option<Activations> {
+        match self {
+            Self::No => None,
+            Self::X(rows) | Self::Apart(rows) => Some(rows),
+        }
+    }
+}
+
 /// A coarse block of work.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Block {
@@ -184,6 +208,8 @@ pub enum Block {
         layer: u16,
         /// Whether it reads the rows' tokens as well.
         tokens: bool,
+        /// The type of the rows it reads, where its model says: what a guesser of them is shown.
+        rows: Option<Activations>,
     },
     /// Routed experts and combine, on one rank.
     Moe {
@@ -207,6 +233,8 @@ pub enum Block {
         layer: u16,
         /// As in the block it was split from.
         arithmetic: RecordArithmetic,
+        /// The rows the layer's router read, which its guesser is shown.
+        observed: Observed,
     },
     /// Sends picks to a peer and receives its per-pick outputs.
     Exchange {
@@ -354,6 +382,10 @@ impl Block {
             ),
             Self::MoeShared { .. } => (vec![Activation, Route], vec![Activation]),
             Self::Dispatch { parts, .. } => (vec![Route], vec![Picks; usize::from(parts)]),
+            Self::MoeLocal {
+                observed: Observed::Apart(_),
+                ..
+            } => (vec![Activation, Picks, Activation], vec![Partial]),
             Self::MoeLocal { .. } | Self::Exchange { .. } => {
                 (vec![Activation, Picks], vec![Partial])
             }
@@ -432,6 +464,11 @@ impl Block {
                 let inputs = differentiable.len();
                 (differentiable, all(inputs), none(1))
             }
+            // The router's rows, beside the experts', are only shown to a guesser: no gradient, and the backward doesn't read them.
+            Self::MoeLocal {
+                observed: Observed::Apart(_),
+                ..
+            } => (vec![true, false, false], vec![true, true, false], none(1)),
             Self::TokenStreams { .. }
             | Self::DraftInput
             | Self::MoeLocal { .. }

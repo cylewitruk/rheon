@@ -8,7 +8,7 @@ use std::{
 };
 
 use rheon_core::{
-    DType, ExpertKey, Guesses, Routing, TensorDesc, TensorView,
+    DType, ExpertKey, Guesses, Need, Observing, Routing, TensorDesc, TensorView,
     ir::{Scored, StepShape},
 };
 use rheon_predict::{Far, Lookahead};
@@ -191,6 +191,13 @@ struct Heard {
 }
 
 impl Guesses for Heard {
+    fn observing(&self) -> Observing {
+        Observing {
+            router_input: true,
+            picks: Need::Required,
+        }
+    }
+
     fn saw(&self, layer: u16, x: &[u8], dtype: DType, rows: usize) {
         let picked = self.picked.lock().unwrap().remove(&layer).unwrap();
         let width = x.len() / dtype.size_bytes() / rows;

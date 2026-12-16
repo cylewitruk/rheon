@@ -190,7 +190,18 @@ where
     ) -> Result<()> {
         let parts = self.parts(backend);
         match &stage.block {
-            Block::Router { layer, .. } => {
+            Block::Router {
+                layer,
+                rows: declared,
+                ..
+            } => {
+                // What its model says the router reads, as a guesser is told, is what it reads: by type, not bytes alone.
+                let read = R::rows(&self.route);
+                if declared.is_some_and(|declared| declared != read) {
+                    return Err(Error::InvalidConfig(format!(
+                        "layer {layer}'s router reads rows of {read:?}, not the {declared:?} its model says"
+                    )));
+                }
                 let count = rows.shape.first().copied().unwrap_or(0);
                 parts.router(self.router_of(*layer)?, count, stage, cx)
             }
