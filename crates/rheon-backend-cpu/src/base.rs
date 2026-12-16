@@ -9,9 +9,9 @@ use rheon_core::{
 };
 use rheon_layers::base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, Elementwise,
-    Embedding, ExactLinear, GroupedLinear, LayerNorm, Linear, NormParams, Outcome, Reads, RmsNorm,
-    RmsNormOnce, RoundBlocks, RowBlockMax, Unary, Usage, check_layer_norm, check_pack_blocks,
-    check_round_blocks, check_row_block_max,
+    Embedding, ExactGroupedLinear, ExactLinear, GroupedLinear, LayerNorm, Linear, NormParams,
+    Outcome, Reads, RmsNorm, RmsNormOnce, RoundBlocks, RowBlockMax, Unary, Usage, check_layer_norm,
+    check_pack_blocks, check_round_blocks, check_row_block_max,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -168,6 +168,30 @@ impl Matrix {
         out.into_iter().map(|v| t.round(v)).collect()
     }
 
+    /// [`transposed_product`](Self::transposed_product) if `transposed`, else [`product`](Self::product).
+    pub fn oriented_product(
+        &self,
+        t: Element,
+        arithmetic: WeightArithmetic,
+        transposed: bool,
+        x: &[f32],
+    ) -> Vec<f32> {
+        if transposed {
+            self.transposed_product(t, arithmetic, x)
+        } else {
+            self.product(t, arithmetic, x)
+        }
+    }
+
+    /// The widths of a product's rows, `[inputs, outputs]`, or of a transposed one's.
+    const fn ends(&self, transposed: bool) -> [usize; 2] {
+        if transposed {
+            [self.rows, self.cols]
+        } else {
+            [self.cols, self.rows]
+        }
+    }
+
     /// `x · matrix`, not rounded, with the weights a product with `arithmetic` uses: each output sums its column over the rows, in
     /// order, in `f32`. With [`Rounded`](WeightArithmetic::Rounded) weights, `x` may hold values its type can't. A matrix whose products
     /// round their input in blocks doesn't round `x`.
@@ -270,6 +294,21 @@ fn blocks_product(split: &Split, inputs: &BlockEncoding, x: &[f32]) -> Vec<f32> 
     .collect()
 }
 
+/// One row of grouped products: each of `x`'s groups times its own of `matrices`, as [`Matrix::oriented_product`] gives it.
+pub fn grouped_row(
+    t: Element,
+    arithmetic: WeightArithmetic,
+    transposed: bool,
+    matrices: &[Matrix],
+    x: &[f32],
+) -> Vec<f32> {
+    let width = matrices.first().map_or(1, |m| m.ends(transposed)[0]);
+    x.chunks_exact(width)
+        .zip(matrices)
+        .flat_map(|(x, matrix)| matrix.oriented_product(t, arithmetic, transposed, x))
+        .collect()
+}
+
 /// `x · rows`, rows of `cols` columns: each output sums its column over the rows, in order, in `f32`.
 fn transposed<R: AsRef<[f32]>>(rows: impl Iterator<Item = R>, cols: usize, x: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0_f32; cols];
@@ -320,6 +359,7 @@ pub enum Op {
     Grouped {
         t: Element,
         arithmetic: WeightArithmetic,
+        transposed: bool,
         matrices: Vec<Matrix>,
         x: Buffer,
         out: Buffer,
@@ -434,33 +474,31 @@ impl Op {
                 x,
                 out,
             } => {
-                let width = if transposed { matrix.rows } else { matrix.cols };
+                let [width, _] = matrix.ends(transposed);
                 let x = t.read(&x);
                 let rows: Vec<_> = x.chunks_exact(width).collect();
                 let values = cores::flat_map(&rows, matrix.work(), |x| {
-                    if transposed {
-                        matrix.transposed_product(t, arithmetic, x)
-                    } else {
-                        matrix.product(t, arithmetic, x)
-                    }
+                    matrix.oriented_product(t, arithmetic, transposed, x)
                 });
                 t.write(&out, &values)
             }
             Self::Grouped {
                 t,
                 arithmetic,
+                transposed,
                 matrices,
                 x,
                 out,
             } => {
-                let width = matrices.first().map_or(1, |matrix| matrix.cols);
+                let width = matrices.first().map_or(1, |m| m.ends(transposed)[0]);
                 let x = t.read(&x);
                 let rows: Vec<_> = (x.chunks_exact(width))
                     .zip(matrices.iter().cycle())
                     .collect();
                 let work = matrices.first().map_or(0, Matrix::work);
-                let values =
-                    cores::flat_map(&rows, work, |(x, matrix)| matrix.product(t, arithmetic, x));
+                let values = cores::flat_map(&rows, work, |(x, matrix)| {
+                    matrix.oriented_product(t, arithmetic, transposed, x)
+                });
                 t.write(&out, &values)
             }
             Self::Biased {
@@ -901,9 +939,25 @@ macro_rules! matrix_families {
                 x: &Buffer,
                 out: &mut Buffer,
             ) -> Result<()> {
-                grouped(batch, dtype, arithmetic, matrices, x, out)
+                grouped(batch, (dtype, arithmetic), false, matrices, x, out)
+            }
+
+            fn matmul_grouped_transposed(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrices: &[Matrix],
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                grouped(batch, (dtype, arithmetic), true, matrices, x, out)
             }
         }
+
+        /// Every group's row is computed on its own, in a fixed order.
+        $(#[$cfg])*
+        impl ExactGroupedLinear<$format> for Backend {}
 
         $(#[$cfg])*
         impl BiasedLinear<$format> for Backend {
@@ -1012,11 +1066,7 @@ fn product(
     out: &mut Buffer,
 ) -> Result<()> {
     let t = Element::new(dtype)?;
-    let (from, to) = if transposed {
-        (matrix.rows, matrix.cols)
-    } else {
-        (matrix.cols, matrix.rows)
-    };
+    let [from, to] = matrix.ends(transposed);
     let rows = t.rows(x, from)?;
     TensorDesc::new(dtype, [rows, to]).check_bytes(out.byte_len())?;
     matrix.check_arithmetic(t, arithmetic)?;
@@ -1033,8 +1083,8 @@ fn product(
 
 fn grouped(
     batch: &mut Batch,
-    dtype: DType,
-    arithmetic: WeightArithmetic,
+    (dtype, arithmetic): (DType, WeightArithmetic),
+    transposed: bool,
     matrices: &[Matrix],
     x: &Buffer,
     out: &Buffer,
@@ -1049,15 +1099,16 @@ fn grouped(
     {
         return Err(Error::Shape("groups' matrices of unlike shapes".into()));
     }
-    let groups = matrices.len();
-    let rows = t.rows(x, first.cols * groups)?;
-    TensorDesc::new(dtype, [rows, groups * first.rows]).check_bytes(out.byte_len())?;
+    let (groups, [from, to]) = (matrices.len(), first.ends(transposed));
+    let rows = t.rows(x, groups * from)?;
+    TensorDesc::new(dtype, [rows, groups * to]).check_bytes(out.byte_len())?;
     for matrix in matrices {
         matrix.check_arithmetic(t, arithmetic)?;
     }
     batch.run(Command::Base(Op::Grouped {
         t,
         arithmetic,
+        transposed,
         matrices: matrices.to_vec(),
         x: x.alias(),
         out: out.alias(),

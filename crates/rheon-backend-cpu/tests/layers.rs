@@ -13,7 +13,10 @@ use rheon_core::{
     ir::Mix,
 };
 use rheon_layers::{
-    base::{Embedding, LayerNorm as _, Linear, NormParams, RmsNorm as _},
+    base::{
+        Embedding, ExactGroupedLinear, GroupedLinear, LayerNorm as _, Linear, NormParams,
+        RmsNorm as _,
+    },
     ffn::{ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
     residual::{
         ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, NormRounding,
@@ -59,6 +62,110 @@ fn a_product_rounds_each_output_once() {
             .collect();
         assert_eq!(bits(&read(t, &back)), bits(&want));
     }
+}
+
+/// `x · matrix` of a row, `matrix` `[rows, cols]`, in `f64`.
+fn transposed_product(matrix: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
+    (0..cols)
+        .map(|c| {
+            let terms = x.iter().enumerate();
+            let sum: f64 = terms
+                .map(|(r, &x)| f64::from(x) * f64::from(matrix[r * cols + c]))
+                .sum();
+            #[expect(clippy::cast_possible_truncation, reason = "compared in f32")]
+            let sum = sum as f32;
+            sum
+        })
+        .collect()
+}
+
+/// Groups that take turns, `[rows, groups, outputs]`, each times its own matrix into `[rows, groups, inputs]`: the definition, and
+/// the bytes of each group's own transposed product.
+#[test]
+fn grouped_transposed_products_are_each_groups_own() {
+    fn exact<B: ExactGroupedLinear<Dense>>(_: &B) {}
+    exact(&Backend::new());
+
+    let [outputs, inputs] = [5, 7];
+    let weights = [4, 5, 6].map(|seed| values(DType::F32, outputs * inputs, seed));
+    let groups = weights.len();
+    let matrices: Vec<_> = weights.iter().map(|w| matrix(outputs, inputs, w)).collect();
+    for t in TYPES {
+        for rows in [1, 4] {
+            let x = values(t, rows * groups * outputs, 9);
+            let mut out = empty(&TensorDesc::new(t, [rows, groups * inputs]));
+            run(|b, batch| {
+                GroupedLinear::<Dense>::matmul_grouped_transposed(
+                    b,
+                    batch,
+                    t,
+                    WeightArithmetic::Stored,
+                    &matrices,
+                    &buffer(t, &x),
+                    &mut out,
+                )
+            });
+            let got = read(t, &out);
+
+            // Group `g` of each row times matrix `g`, then rounded once: within what `f32` sums keep, or a step of `bf16`.
+            let want: Vec<f32> = (x.chunks_exact(outputs).zip(weights.iter().cycle()))
+                .flat_map(|(x, w)| transposed_product(w, inputs, x))
+                .collect();
+            let tolerance = if t == DType::F32 { 1e-6 } else { 1.0 / 128.0 };
+            near(&got, &want, tolerance, &format!("{t:?}, {rows} rows"));
+
+            for (group, matrix) in matrices.iter().enumerate() {
+                let own: Vec<f32> = (x.chunks_exact(outputs).skip(group).step_by(groups))
+                    .flatten()
+                    .copied()
+                    .collect();
+                let mut alone = empty(&TensorDesc::new(t, [rows, inputs]));
+                run(|b, batch| {
+                    Linear::<Dense>::matmul_transposed(
+                        b,
+                        batch,
+                        t,
+                        WeightArithmetic::Stored,
+                        matrix,
+                        &buffer(t, &own),
+                        &mut alone,
+                    )
+                });
+                let got: Vec<f32> = (got.chunks_exact(inputs).skip(group).step_by(groups))
+                    .flatten()
+                    .copied()
+                    .collect();
+                assert_eq!(
+                    bits(&got),
+                    bits(&read(t, &alone)),
+                    "{t:?}, {rows} rows, group {group}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_transposed_products_check_their_sizes() {
+    let matrices = [
+        matrix(5, 7, &values(DType::F32, 35, 1)),
+        matrix(5, 7, &values(DType::F32, 35, 2)),
+    ];
+    let backend = Backend::new();
+    let queue = backend.new_queue().unwrap();
+    let mut batch = queue.batch();
+    // Rows of the inputs a forward product takes, and outputs as wide as its.
+    let (x, mut out) = (f32s(2 * 7), f32s(2 * 5));
+    let got = GroupedLinear::<Dense>::matmul_grouped_transposed(
+        &backend,
+        &mut batch,
+        DType::F32,
+        WeightArithmetic::Stored,
+        &matrices,
+        &x,
+        &mut out,
+    );
+    assert_matches!(got, Err(Error::Shape(_)));
 }
 
 #[test]

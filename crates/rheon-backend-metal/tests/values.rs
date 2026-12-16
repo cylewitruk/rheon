@@ -10,7 +10,7 @@ use rheon_core::{
     DType, Dense, DenseMatrix, TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
 };
 use rheon_layers::base::{
-    Binary, Elementwise, GroupedLinear, Linear, NormParams, RmsNormOnce, Unary,
+    Binary, Elementwise, ExactGroupedLinear, GroupedLinear, Linear, NormParams, RmsNormOnce, Unary,
 };
 use rheon_testing::{
     device::{output, shaped as upload},
@@ -391,10 +391,12 @@ fn f32_products_keep_apart_what_ties_in_bf16() {
 }
 
 /// Groups of several rows of dense matrices, which no kernel takes at once, and of widths that aren't whole words: each group's rows
-/// are its own product's bytes.
+/// are its own product's bytes, forward and transposed.
 #[test]
 fn grouped_products_of_several_rows_are_each_groups_own() {
+    fn exact<B: ExactGroupedLinear<Dense>>(_: &B) {}
     let metal = metal();
+    exact(&metal);
     let (groups, [outputs, inputs]) = (3, [37, 33]);
     let matrices: Vec<_> = (0..groups)
         .map(|g| {
@@ -404,50 +406,51 @@ fn grouped_products_of_several_rows_are_each_groups_own() {
             Linear::<Dense>::matrix(&metal, &DenseMatrix::new(view).unwrap().into()).unwrap()
         })
         .collect();
-    for rows in [1, 4, 9] {
-        let x = values(rows * groups * inputs, 5, 2.0);
-        let input = upload(&metal, DType::BF16, &[rows * groups, inputs], &x);
-        let desc = TensorDesc::new(DType::BF16, [rows, groups * outputs]);
+    let stored = WeightArithmetic::Stored;
+    for (transposed, rows) in [false, true]
+        .into_iter()
+        .flat_map(|t| [1, 4, 9].map(|rows| (t, rows)))
+    {
+        let [from, to] = if transposed {
+            [outputs, inputs]
+        } else {
+            [inputs, outputs]
+        };
+        let x = values(rows * groups * from, 5, 2.0);
+        let input = upload(&metal, DType::BF16, &[rows * groups, from], &x);
+        let desc = TensorDesc::new(DType::BF16, [rows, groups * to]);
         let got = output(&metal, &desc, |batch, out| {
-            GroupedLinear::<Dense>::matmul_grouped(
-                &metal,
-                batch,
-                DType::BF16,
-                WeightArithmetic::Stored,
-                &matrices,
-                &input,
-                out,
-            )
+            let grouped = if transposed {
+                GroupedLinear::<Dense>::matmul_grouped_transposed
+            } else {
+                GroupedLinear::<Dense>::matmul_grouped
+            };
+            grouped(&metal, batch, DType::BF16, stored, &matrices, &input, out)
         })
         .unwrap();
-        let width = outputs * 2;
+
+        let width = to * 2;
         for (group, matrix) in matrices.iter().enumerate() {
-            let own: Vec<f32> = (x.chunks_exact(inputs).skip(group).step_by(groups))
+            let own: Vec<f32> = (x.chunks_exact(from).skip(group).step_by(groups))
                 .flatten()
                 .copied()
                 .collect();
-            let own = upload(&metal, DType::BF16, &[rows, inputs], &own);
-            let want = output(
-                &metal,
-                &TensorDesc::new(DType::BF16, [rows, outputs]),
-                |batch, out| {
-                    Linear::<Dense>::matmul(
-                        &metal,
-                        batch,
-                        DType::BF16,
-                        WeightArithmetic::Stored,
-                        matrix,
-                        &own,
-                        out,
-                    )
-                },
-            )
+            let own = upload(&metal, DType::BF16, &[rows, from], &own);
+            let desc = TensorDesc::new(DType::BF16, [rows, to]);
+            let want = output(&metal, &desc, |batch, out| {
+                let alone = if transposed {
+                    Linear::<Dense>::matmul_transposed
+                } else {
+                    Linear::<Dense>::matmul
+                };
+                alone(&metal, batch, DType::BF16, stored, matrix, &own, out)
+            })
             .unwrap();
             let got: Vec<u8> = (got.chunks_exact(width).skip(group).step_by(groups))
                 .flatten()
                 .copied()
                 .collect();
-            assert_eq!(got, want, "{rows} rows, group {group}");
+            assert_eq!(got, want, "{transposed}, {rows} rows, group {group}");
         }
     }
 }

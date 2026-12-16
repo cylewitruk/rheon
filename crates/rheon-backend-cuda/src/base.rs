@@ -9,9 +9,9 @@ use rheon_core::{
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
 use rheon_layers::base::{
-    Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, Elementwise, Embedding, ExactLinear,
-    GroupedLinear, LayerNorm, Linear, LowRankProduct, NormParams, Operation, RmsNorm, RmsNormOnce,
-    Unary, Usage, check_layer_norm,
+    Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, Elementwise, Embedding,
+    ExactGroupedLinear, ExactLinear, GroupedLinear, LayerNorm, Linear, LowRankProduct, NormParams,
+    Operation, Read, RmsNorm, RmsNormOnce, Unary, Usage, check_layer_norm,
 };
 use rheon_queue::worker::HostCheck;
 
@@ -97,6 +97,7 @@ const UNARY: Family = family!("unary");
 const SCALE_ROWS: Family = family!("scale_rows");
 const RMS_NORM: Family = family!("rms_norm");
 const LAYER_NORM: Family = family!("layer_norm");
+const PERMUTE: Family = family!("permute");
 const BEST: Family = family!("best");
 const LOW_RANK_DOWN: Family = family!("low_rank_down");
 const LOW_RANK_UP: Family = Family::new("low_rank_up", "low_rank_up");
@@ -184,65 +185,6 @@ impl Backend {
             args.extend([rows, matrix.cols(), matrix.rows()].map(|n| Arg::U64(u64_of(n))));
             let launch = launch_over(self, t, MATMUL_WIDE, rows * matrix.rows(), args)?;
             record(batch, launch);
-            Ok(())
-        })
-    }
-
-    /// Encodes the products of `x`'s groups, `[rows, groups, inputs]`, with `matrices`, one a group, into `out`, `[rows, groups,
-    /// outputs]`: a launch a group, on its slice of each row, or a launch a row of it for a format whose kernel takes rows only one
-    /// after another.
-    fn grouped(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        arithmetic: WeightArithmetic,
-        matrices: &[Matrix],
-        [x, out]: [&Buffer; 2],
-    ) -> Result<()> {
-        let t = Element::new(dtype)?;
-        let Some(first) = matrices.first() else {
-            return Err(Error::Shape("grouped products of no groups".into()));
-        };
-        let [outputs, inputs] = [first.rows(), first.cols()];
-        if matrices
-            .iter()
-            .any(|m| [m.rows(), m.cols()] != [outputs, inputs])
-        {
-            return Err(Error::Shape("groups' matrices of unlike shapes".into()));
-        }
-        let groups = matrices.len();
-        let rows = t.rows(x, groups * inputs)?;
-        TensorDesc::new(dtype, [rows, groups * outputs]).check_bytes(out.byte_len())?;
-        let (size, strides) = (dtype.size_bytes(), [groups * inputs, groups * outputs]);
-        let usage = Usage::new(Operation::Turns, dtype, arithmetic);
-        // Decodes the products read, with them or not at all.
-        batch.atomically(|batch| {
-            for (group, matrix) in matrices.iter().enumerate() {
-                let matrix = matrix::read(self, batch, usage, matrix)?;
-                let (launches, each) = if takes_strides(matrix.values()) {
-                    (1, rows)
-                } else {
-                    (rows, 1)
-                };
-                for row in 0..launches {
-                    let at = |stride: usize, width: usize| (row * stride + group * width) * size;
-                    let [x_at, out_at] = [at(strides[0], inputs), at(strides[1], outputs)];
-                    let args = [
-                        Arg::At(Arc::clone(&x.0), x_at),
-                        Arg::OutAt(Arc::clone(&out.0), out_at),
-                    ];
-                    let launch = launch_of(
-                        self,
-                        batch,
-                        (t, arithmetic),
-                        (false, None),
-                        &matrix,
-                        args,
-                        (each, strides),
-                    )?;
-                    record(batch, launch);
-                }
-            }
             Ok(())
         })
     }
@@ -370,9 +312,25 @@ macro_rules! matrix_families {
                 x: &Buffer,
                 out: &mut Buffer,
             ) -> Result<()> {
-                self.grouped(batch, dtype, arithmetic, matrices, [x, out])
+                grouped(self, batch, (dtype, arithmetic), false, matrices, x, out)
+            }
+
+            fn matmul_grouped_transposed(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrices: &[Matrix],
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                grouped(self, batch, (dtype, arithmetic), true, matrices, x, out)
             }
         }
+
+        /// Every output is computed by one thread, in a fixed order.
+        $(#[$cfg])*
+        impl ExactGroupedLinear<$format> for Backend {}
 
         $(#[$cfg])*
         impl BiasedLinear<$format> for Backend {
@@ -817,6 +775,153 @@ pub fn project(
         record(batch, launch);
         Ok(())
     })?;
+    Ok(out)
+}
+
+/// Encodes the products of `x`'s groups, `[rows, groups, inputs]`, with `matrices`, one a group, into `out`, `[rows, groups,
+/// outputs]`, `T(x · matrixᵀ)` or, if `transposed`, `T(x · matrix)`: a launch a group, on its slice of each row. Products of
+/// several rows whose kernels take rows only one after another (every transposed one, and forward ones of some formats) are
+/// multiplied [`apart`].
+pub fn grouped(
+    backend: &Backend,
+    batch: &mut Batch,
+    (dtype, arithmetic): (DType, WeightArithmetic),
+    transposed: bool,
+    matrices: &[Matrix],
+    x: &Buffer,
+    out: &mut Buffer,
+) -> Result<()> {
+    let t = Element::new(dtype)?;
+    let Some(first) = matrices.first() else {
+        return Err(Error::Shape("grouped products of no groups".into()));
+    };
+    let shape = [first.rows(), first.cols()];
+    if matrices.iter().any(|m| [m.rows(), m.cols()] != shape) {
+        return Err(Error::Shape("groups' matrices of unlike shapes".into()));
+    }
+    let ends @ [inputs, outputs] = if transposed {
+        shape
+    } else {
+        [shape[1], shape[0]]
+    };
+    let groups = matrices.len();
+    let rows = t.rows(x, groups * inputs)?;
+    TensorDesc::new(dtype, [rows, groups * outputs]).check_bytes(out.byte_len())?;
+    let operation = if transposed {
+        Operation::Transposed
+    } else {
+        Operation::Turns
+    };
+    let usage = Usage::new(operation, dtype, arithmetic);
+
+    // Decodes the products read, with them or not at all.
+    batch.atomically(|batch| {
+        // Each matrix as its product reads it, those decoded decoded together.
+        let read = matrix::read_all(backend, batch, matrices.iter().map(|m| (m, usage)))?;
+        let read = Groups {
+            stored: matrices,
+            read: read.as_deref(),
+        };
+        let in_place = !transposed && (0..groups).all(|g| takes_strides(read.at(g).values()));
+        if rows > 1 && !in_place {
+            let operands = ((t, arithmetic), transposed, read);
+            return apart(backend, batch, operands, [x, out], (rows, ends));
+        }
+
+        let (size, strides) = (dtype.size_bytes(), [groups * inputs, groups * outputs]);
+        for group in 0..groups {
+            let matrix = read.at(group);
+            let args = [
+                Arg::At(Arc::clone(&x.0), group * inputs * size),
+                Arg::OutAt(Arc::clone(&out.0), group * outputs * size),
+            ];
+            let launch = launch_of(
+                backend,
+                batch,
+                (t, arithmetic),
+                (transposed, None),
+                matrix,
+                args,
+                (rows, strides),
+            )?;
+            record(batch, launch);
+        }
+        Ok(())
+    })
+}
+
+/// The groups' matrices as their products read them: as stored, unless some are decoded.
+#[derive(Clone, Copy)]
+struct Groups<'a, 'm> {
+    stored: &'a [Matrix],
+    read: Option<&'a [Read<'m, Matrix>]>,
+}
+
+impl Groups<'_, '_> {
+    /// Group `group`'s matrix.
+    fn at(&self, group: usize) -> &Matrix {
+        self.read.map_or(&self.stored[group], |read| &*read[group])
+    }
+}
+
+/// Records grouped products of `rows` rows apart: each group's rows swapped to follow each other, multiplied in a launch a group, and
+/// swapped back into `out`. The matrices are read as their products read them.
+fn apart(
+    backend: &Backend,
+    batch: &mut Batch,
+    ((t, arithmetic), transposed, matrices): ((Element, WeightArithmetic), bool, Groups<'_, '_>),
+    [x, out]: [&Buffer; 2],
+    (rows, [inputs, outputs]): (usize, [usize; 2]),
+) -> Result<()> {
+    let (groups, size) = (matrices.stored.len(), t.dtype().size_bytes());
+    let by_group = permuted(backend, batch, t, x, [rows, groups, inputs])?;
+    let products = rheon_core::Backend::alloc_unset(
+        backend,
+        &TensorDesc::new(t.dtype(), [groups * rows, outputs]),
+    )?;
+    for group in 0..groups {
+        let matrix = matrices.at(group);
+        let args = [
+            Arg::At(Arc::clone(&by_group.0), group * rows * inputs * size),
+            Arg::OutAt(Arc::clone(&products.0), group * rows * outputs * size),
+        ];
+        let launch = read_launch(
+            backend, batch, t, arithmetic, transposed, matrix, None, args, rows,
+        )?;
+        record(batch, launch);
+    }
+    permute(backend, batch, t, &products, [groups, rows, outputs], out)
+}
+
+/// Records `x`, as `[a, b, width]`, into `out` as `[b, a, width]`.
+fn permute(
+    backend: &Backend,
+    batch: &mut Batch,
+    t: Element,
+    x: &Buffer,
+    [a, b, width]: [usize; 3],
+    out: &Buffer,
+) -> Result<()> {
+    let mut args = vec![Arg::In(Arc::clone(&x.0)), Arg::Out(Arc::clone(&out.0))];
+    args.extend([a, b, width].map(|n| Arg::U64(u64_of(n))));
+    record(
+        batch,
+        launch_over(backend, t, PERMUTE, a * b * width, args)?,
+    );
+    Ok(())
+}
+
+/// Records `x`, as `[a, b, width]`, into a new buffer as `[b, a, width]`.
+pub fn permuted(
+    backend: &Backend,
+    batch: &mut Batch,
+    t: Element,
+    x: &Buffer,
+    [a, b, width]: [usize; 3],
+) -> Result<Buffer> {
+    let out =
+        rheon_core::Backend::alloc_unset(backend, &TensorDesc::new(t.dtype(), [b, a, width]))?;
+    permute(backend, batch, t, x, [a, b, width], &out)?;
     Ok(out)
 }
 

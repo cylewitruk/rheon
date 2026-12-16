@@ -8,8 +8,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use rheon_core::{
-    Batch as _, DType, Dense, Error, Profile, Result, TensorDesc, WeightArithmetic,
-    backend::Backend as _,
+    Batch as _, DType, Dense, Error, Profile, Result, TensorDesc, backend::Backend as _,
 };
 use rheon_layers::{
     attn::{
@@ -23,7 +22,7 @@ use rheon_layers::{
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
-    base::{self, Format, Launch, Matrix, Scalar, Size, constant, view},
+    base::{self, Format, Launch, Matrix, Scalar, constant, view},
     dispatch::{Arguments, Grid},
     gemm::Gemm,
     kernels::{Family, Kernel},
@@ -202,29 +201,6 @@ impl Layer<'_> {
         unsafe { base::together(self.backend, batch, dtype, width, &parts) }
     }
 
-    /// Records `[a, b, width]` values as `[b, a, width]`.
-    ///
-    /// # Safety
-    ///
-    /// Both views must hold them.
-    unsafe fn swap(
-        &self,
-        batch: &mut Batch,
-        [a, b, width]: [usize; 3],
-        from: View,
-        to: View,
-    ) -> Result<()> {
-        let launch = Launch {
-            kernel: self.kernel("swap_rows"),
-            grid: Grid::Threads([width, b, a]),
-            group: [width.min(32), 1, 1],
-        };
-        let buffers = [(from, Use::Read), (to, Use::Write)];
-        let arguments = Arguments::in_order(buffers, [constant(width)?]);
-        // SAFETY: as for this function.
-        unsafe { base::launch(self.backend, batch, &launch, arguments) }
-    }
-
     /// Records `values` values of `x` times a scale, both rounded to type `to`.
     ///
     /// # Safety
@@ -250,70 +226,6 @@ impl Layer<'_> {
             .constant(2, scale.to_ne_bytes());
         // SAFETY: as for this function.
         unsafe { base::launch(self.backend, batch, &launch, arguments) }
-    }
-
-    /// Records each head's product with a matrix of its own, for `rows` rows of heads, `[rows, heads, …]` both in `x` and in `out`.
-    ///
-    /// # Safety
-    ///
-    /// Both buffers must hold them, and the matrices must not be records'.
-    unsafe fn maps(
-        &self,
-        batch: &mut Batch,
-        arithmetic: WeightArithmetic,
-        transposed: bool,
-        matrices: &[Matrix],
-        rows: usize,
-        [x, out]: [&Buffer; 2],
-    ) -> Result<()> {
-        let (backend, dtype, heads) = (self.backend, self.params.dtype, matrices.len());
-        let [from, to] = matrices.first().map_or([0; 2], Matrix::shape);
-        let [inputs, outputs] = if transposed { [from, to] } else { [to, from] };
-        let size = |rows| Size {
-            rows,
-            inputs,
-            outputs,
-            together: outputs,
-        };
-        let all = size(rows * heads);
-        // SAFETY: as for this function.
-        let done = unsafe {
-            let views = [view(x), view(out)];
-            base::turns(
-                backend, batch, dtype, arithmetic, transposed, matrices, views, all,
-            )
-        }?;
-        if done {
-            return Ok(());
-        }
-        // A head's rows follow each other.
-        let (by_head, mapped) = if rows == 1 {
-            (view(x), view(out))
-        } else {
-            let by_head = self.scratch(all.rows * inputs)?;
-            // SAFETY: both hold `rows` rows of heads.
-            unsafe { self.swap(batch, [rows, heads, inputs], view(x), by_head.clone()) }?;
-            (by_head, self.scratch(all.rows * outputs)?)
-        };
-        for (head, matrix) in matrices.iter().enumerate() {
-            let part = |of: &View, width: usize| {
-                let values = rows * width;
-                of.clone().part(dtype, head * values, values)
-            };
-            let (x, out) = (part(&by_head, inputs), part(&mapped, outputs));
-            let size = size(rows);
-            // SAFETY: the views hold the head's rows, and the matrix isn't a record's.
-            unsafe {
-                base::product(
-                    backend, batch, dtype, arithmetic, transposed, matrix, x, out, size,
-                )
-            }?;
-        }
-        if rows > 1 {
-            // SAFETY: both hold `rows` rows of heads.
-            unsafe { self.swap(batch, [heads, rows, outputs], mapped, view(out)) }?;
-        }
-        Ok(())
     }
 
     /// Records the pooled keys of `blocks` whole blocks.
@@ -940,11 +852,16 @@ impl Backend {
             ] {
                 matrices.iter().try_for_each(|m| m.check_shape(shape))?;
             }
-            // SAFETY: the buffers hold `total` rows of `heads` heads, and the matrices aren't records'.
-            unsafe {
-                let buffers = [&query, &rows.queries];
-                layer.maps(batch, a.keys, true, &w.keys, total, buffers)?;
-            }
+            base::grouped(
+                self,
+                batch,
+                dtype,
+                a.keys,
+                true,
+                &w.keys,
+                &query,
+                &rows.queries,
+            )?;
 
             let mut index_rows = None;
             if let (Some(index), Some(i)) = (&p.index, &w.index) {
@@ -1024,11 +941,16 @@ impl Backend {
                 let projected = index_rows.as_ref().map(|(.., projected)| projected);
                 capture.borrow_mut().keep(p, sequences, &rows, projected);
             }
-            // SAFETY: as above.
-            unsafe {
-                let buffers = [&rows.attended, &values];
-                layer.maps(batch, a.values, false, &w.values, total, buffers)?;
-            }
+            base::grouped(
+                self,
+                batch,
+                dtype,
+                a.values,
+                false,
+                &w.values,
+                &rows.attended,
+                &values,
+            )?;
             product(batch, &w.o, [hidden, outputs], a.o, &values, out)
         })?;
         Ok(scratch)

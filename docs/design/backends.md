@@ -234,8 +234,8 @@ same arithmetic, which give each row the same bytes.
   ([measured](../../crates/rheon-arch-qwen4/docs/parts-on-metal.md#the-scan)).
 - With GLM-5's sizes and made-up weights, a layer takes 1.4 ms with delta attention and 1.9 to 2.2 ms with latent attention, before
   what follows. Nothing to compare with yet.
-- `ExactLinear<Dense>` and `ExactMoe` for `Dense` and `Affine` are claimed. `ExactLinear<Affine>` isn't: a rounded product's parts
-  depend on the number of rows.
+- `ExactLinear<Dense>`, `ExactGroupedLinear<Dense>` and `ExactMoe` for `Dense` and `Affine` are claimed. `ExactLinear<Affine>`
+  isn't: a rounded product's parts depend on the number of rows.
 
 ### Replay on Metal
 
@@ -266,7 +266,7 @@ same arithmetic, which give each row the same bytes.
   weights are supported where scales and activations are `bf16`.
 - **Kernels.** CUDA C in `kernels/*.cu`, compiled together by NVRTC for the device's compute capability: no fast math, no flushing to
   zero, precise division and square root, and no contraction to fused multiply-adds, so kernels compute what they say in the order they
-  say it. A product's order doesn't depend on its rows, so `ExactLinear` is claimed for every format.
+  say it. A product's order doesn't depend on its rows, so `ExactLinear` and `ExactGroupedLinear` are claimed for every format.
 - **Memory.** Device memory, zeroed unless `alloc_unset`; the host never addresses it. `read` and `write` transfer directly between
   device memory and the caller's bytes; `write_with` fills a pinned staging buffer (`keep_staging` keeps some) and copies. `keep_ready` does nothing. Rows in place are views of
   one allocation, in whole words, as on Metal. `traffic` counts copies and host transfers, for measurements.

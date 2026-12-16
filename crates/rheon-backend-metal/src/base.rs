@@ -10,8 +10,8 @@ use rheon_core::{
     backend::{Backend as _, Batch as _, Completion as _, DeviceBuffer as _, Queue as _},
 };
 use rheon_layers::base::{
-    Add, BestTokens, CopyRows, ExactLinear, LayerNorm, NormParams, Operation, Read, Reads, RmsNorm,
-    RmsNormOnce, Usage, check_layer_norm,
+    Add, BestTokens, CopyRows, ExactGroupedLinear, ExactLinear, LayerNorm, NormParams, Operation,
+    Read, Reads, RmsNorm, RmsNormOnce, Usage, check_layer_norm,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -860,14 +860,16 @@ pub fn whole_product(
     }
 }
 
-/// Products of groups that take turns, a matrix a group, as [`GroupedLinear`](rheon_layers::base::GroupedLinear) says: in one launch
-/// where a kernel does that, else a launch a group of a row's groups, and for several rows each group's rows taken out, multiplied,
-/// and put back.
+/// Products of groups that take turns, a matrix a group, as [`GroupedLinear`](rheon_layers::base::GroupedLinear) says, `T(x ·
+/// matrixᵀ)` or, if `transposed`, `T(x · matrix)`: in one launch where a kernel does that, else a launch a group, of the group's rows,
+/// which for several rows are swapped to follow each other first, and their products swapped back.
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub fn grouped(
     backend: &Backend,
     batch: &mut Batch,
     dtype: DType,
     arithmetic: WeightArithmetic,
+    transposed: bool,
     matrices: &[Matrix],
     x: &Buffer,
     out: &Buffer,
@@ -875,11 +877,17 @@ pub fn grouped(
     let Some(first) = matrices.first() else {
         return Err(Error::Shape("grouped products of no groups".into()));
     };
-    let [outputs, inputs] = first.shape();
-    if matrices.iter().any(|m| m.shape() != [outputs, inputs]) {
+    let [rows, cols] = first.shape();
+    if matrices.iter().any(|m| m.shape() != [rows, cols]) {
         return Err(Error::Shape("groups' matrices of unlike shapes".into()));
     }
+    let [inputs, outputs] = if transposed {
+        [rows, cols]
+    } else {
+        [cols, rows]
+    };
     let groups = matrices.len();
+
     // A row of each group is a row here.
     let size = Size::new(dtype, [inputs, outputs], x, out)?;
     if !size.rows.is_multiple_of(groups) {
@@ -896,7 +904,7 @@ pub fn grouped(
             batch,
             dtype,
             arithmetic,
-            false,
+            transposed,
             matrices,
             views.clone(),
             size,
@@ -904,90 +912,88 @@ pub fn grouped(
     }? {
         return Ok(());
     }
-    if size.rows != groups {
-        return batch.atomically(|batch| {
-            apart(
-                backend,
-                batch,
-                (dtype, arithmetic),
-                matrices,
-                [x, out],
-                Size {
-                    rows: size.rows / groups,
-                    ..size
-                },
-            )
-        });
-    }
+
     let [x, out] = views;
-    for (group, matrix) in matrices.iter().enumerate() {
-        let x = x.clone().part(dtype, group * inputs, inputs);
-        let out = out.clone().part(dtype, group * outputs, outputs);
-        let size = Size { rows: 1, ..size };
-        // SAFETY: the views hold the group's row, and the matrix isn't a record's.
-        unsafe {
-            product(
-                backend, batch, dtype, arithmetic, false, matrix, x, out, size,
-            )
-        }?;
-    }
-    Ok(())
+    let rows = size.rows / groups;
+    let scratch = |width| {
+        Ok::<_, Error>(view(
+            &backend.alloc_unset(&TensorDesc::new(dtype, [size.rows, width]))?,
+        ))
+    };
+    batch.atomically(|batch| {
+        // A group's rows follow each other.
+        let (by_group, products) = if rows == 1 {
+            (x, out.clone())
+        } else {
+            let by_group = scratch(inputs)?;
+            // SAFETY: both hold `rows` rows of groups.
+            unsafe {
+                swap(
+                    backend,
+                    batch,
+                    dtype,
+                    [rows, groups, inputs],
+                    x,
+                    by_group.clone(),
+                )
+            }?;
+            (by_group, scratch(outputs)?)
+        };
+
+        let size = Size { rows, ..size };
+        for (group, matrix) in matrices.iter().enumerate() {
+            let part = |of: &View, width: usize| {
+                of.clone().part(dtype, group * rows * width, rows * width)
+            };
+            let (x, products) = (part(&by_group, inputs), part(&products, outputs));
+            // SAFETY: the views hold the group's rows, and the matrix isn't a record's.
+            unsafe {
+                product(
+                    backend, batch, dtype, arithmetic, transposed, matrix, x, products, size,
+                )
+            }?;
+        }
+
+        if rows > 1 {
+            // SAFETY: both hold `rows` rows of groups.
+            unsafe {
+                swap(
+                    backend,
+                    batch,
+                    dtype,
+                    [groups, rows, outputs],
+                    products,
+                    out,
+                )
+            }?;
+        }
+        Ok(())
+    })
 }
 
-/// Grouped products of `size`'s rows, each group's apart: its rows taken out of `x` and multiplied, then every group's products taken
-/// into their places in `out`.
-fn apart(
+/// Records `[a, b, width]` values as `[b, a, width]`.
+///
+/// # Safety
+///
+/// Both views must hold them.
+unsafe fn swap(
     backend: &Backend,
     batch: &mut Batch,
-    (dtype, arithmetic): (DType, WeightArithmetic),
-    matrices: &[Matrix],
-    [x, out]: [&Buffer; 2],
-    size: Size,
+    dtype: DType,
+    [a, b, width]: [usize; 3],
+    from: View,
+    to: View,
 ) -> Result<()> {
-    let (scalar, groups, rows) = (Scalar::new(dtype)?, matrices.len(), size.rows);
-    let products = backend.alloc_unset(&TensorDesc::new(dtype, [groups * rows, size.outputs]))?;
-    for (group, matrix) in matrices.iter().enumerate() {
-        let own = backend.alloc_unset(&TensorDesc::new(dtype, [rows, size.inputs]))?;
-        let taken: Vec<_> = (0..rows).map(|row| row * groups + group).collect();
-        let into = view(&products).part(dtype, group * rows * size.outputs, rows * size.outputs);
-        // SAFETY: `x` holds each group's rows, `own` and the group's part of `products` its `rows` rows, and the matrix isn't a
-        // record's.
-        unsafe {
-            take_rows(
-                backend,
-                batch,
-                scalar,
-                size.inputs,
-                (view(x), &taken),
-                view(&own),
-            )?;
-            product(
-                backend,
-                batch,
-                dtype,
-                arithmetic,
-                false,
-                matrix,
-                view(&own),
-                into,
-                size,
-            )?;
-        }
-    }
-    let placed: Vec<_> = (0..rows)
-        .flat_map(|row| (0..groups).map(move |group| group * rows + row))
-        .collect();
-    // SAFETY: `products` holds every group's rows, and `out` a row of each group for each row.
-    unsafe {
-        take_rows(
-            backend,
-            batch,
-            scalar,
-            size.outputs,
-            (view(&products), &placed),
-            view(out),
-        )
-    }
+    let scalar = Scalar::new(dtype)?;
+    let launched = Launch {
+        kernel: Kernel::new(Family::Elementwise, "swap_rows", &[scalar.to_string()]),
+        grid: Grid::Threads([width, b, a]),
+        group: [width.min(32), 1, 1],
+    };
+    let buffers = [(from, Use::Read), (to, Use::Write)];
+    let arguments = Arguments::in_order(buffers, [constant(width)?]);
+    // SAFETY: as for this function.
+    unsafe { launch(backend, batch, &launched, arguments) }
 }
 
 /// Records `to`'s rows of `width` values: row `rows[r]` of `from` for each `r`.
@@ -2045,7 +2051,22 @@ macro_rules! matrix_families {
                 for matrix in matrices {
                     <$format as $crate::base::Format>::check(matrix)?;
                 }
-                $crate::base::grouped(self, batch, dtype, arithmetic, matrices, x, out)
+                $crate::base::grouped(self, batch, dtype, arithmetic, false, matrices, x, out)
+            }
+
+            fn matmul_grouped_transposed(
+                &self,
+                batch: &mut $crate::Batch,
+                dtype: rheon_core::DType,
+                arithmetic: rheon_core::WeightArithmetic,
+                matrices: &[$crate::base::Matrix],
+                x: &$crate::Buffer,
+                out: &mut $crate::Buffer,
+            ) -> rheon_core::Result<()> {
+                for matrix in matrices {
+                    <$format as $crate::base::Format>::check(matrix)?;
+                }
+                $crate::base::grouped(self, batch, dtype, arithmetic, true, matrices, x, out)
             }
         }
 
@@ -2102,6 +2123,9 @@ impl Format for Dense {
 
 /// Every row is a batch of its own.
 impl ExactLinear<Dense> for Backend {}
+
+/// Each group's products are those of [`ExactLinear<Dense>`].
+impl ExactGroupedLinear<Dense> for Backend {}
 
 impl BestTokens for Backend {
     fn best_tokens(

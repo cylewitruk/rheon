@@ -346,7 +346,7 @@ fn grouped_products_are_each_groups_own() {
                 &mut out,
             )
         });
-        // Without reading by address, a row's groups take a launch each, and several rows' groups are copied out and back.
+        // Without reading by address, a row's groups take a launch each, and several rows' groups are swapped out and back.
         done.unwrap();
         let got = floats(dtype, &Backend::read(&out));
         for (group, matrix) in matrices.iter().enumerate() {

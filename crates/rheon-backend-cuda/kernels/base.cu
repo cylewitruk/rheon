@@ -275,6 +275,18 @@ FAMILIES(bf16)
 LAYER_NORM(f32)
 LAYER_NORM(bf16)
 
+// `x` as `[a, b, width]`, into `out` as `[b, a, width]`.
+#define PERMUTE(T)                                                                                                                \
+    extern "C" __global__ void permute_##T(const void* x, void* out, u64 a, u64 b, u64 width) {                                  \
+        u64 i = index();                                                                                                          \
+        if (i >= a * b * width) return;                                                                                           \
+        u64 c = i % width, j = (i / width) % b, k = i / (width * b);                                                              \
+        store_##T(out, (j * a + k) * width + c, load_##T(x, i));                                                                  \
+    }
+
+PERMUTE(f32)
+PERMUTE(bf16)
+
 // Whether (a, ia) comes before (b, ib) among a router's choices: the higher value first, NaN last, the lower id of equals.
 __device__ __forceinline__ bool before(float a, u32 ia, float b, u32 ib) {
     bool na = isnan(a), nb = isnan(b);

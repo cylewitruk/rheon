@@ -36,8 +36,9 @@ let mut ready = Engine::for_model::<Glm5>()
   MLX's affine format and blocks of small floats; both arithmetic profiles, *Replay* (MLX's or the reference prototype's bytes, on
   the GPU class they were recorded on) and *Native*; routes that stay on the device; paletted matrices read in place, escaped ones
   read in place or decoded first. No backward families: LoRA terms on products, forward only.
-- **Exact:** `ExactLinear<Dense>`, `ExactMoe` and `ExactMoeRouted` for `Dense` and `Affine`, the residuals, and the attention and
-  recurrent families for `Dense`. `ExactLinear<Affine>` isn't claimed: a rounded product's parts depend on the number of rows.
+- **Exact:** `ExactLinear<Dense>`, `ExactGroupedLinear<Dense>`, `ExactMoe` and `ExactMoeRouted` for `Dense` and `Affine`, the
+  residuals, and the attention and recurrent families for `Dense`. `ExactLinear<Affine>` isn't claimed: a rounded product's parts
+  depend on the number of rows.
 - **Tested** on Apple silicon hosts and on CI's hosted Macs: against MLX's outputs (`tests/fixtures`), against the CPU within its
   tolerance, against bytes recorded on one GPU class (`tests/fixtures/recorded`, checked only there). The families' crates run their made-up
   models on it (`tests/devices.rs` in each); it dev-depends on none. Real checkpoints run on it: GLM-5.3-Flash and Qwen4-35B-A3B on one host or two, and

@@ -36,7 +36,7 @@ let mut ready = Engine::for_model::<Glm5>()
 - **Written:** the families that GLM-5, Llama, Qwen3.5 and DeepSeek-V4.1 ask for, for `Dense` and, by feature, MLX's affine format
   and blocks of small floats; experts written as steps (`ExpertSteps`); LoRA terms on products, forward only. *Native* is its
   profile: latent attention and the recurrent layers answer `Unsupported` to *Replay*, and index scores are the CPU's bytes in
-  either. `ExactLinear` is claimed for every format, as a product's order doesn't depend on its rows.
+  either. `ExactLinear` and `ExactGroupedLinear` are claimed for every format, as a product's order doesn't depend on its rows.
 - **Not written:** Qwen4's pieces (`PoolKeys`, `RectifiedScores`, `ExpandBlocks`, `ShortConv`, `StreamGate`, `GatedStreams`
   residuals), routes that stay on the device (`PackedRoutes`, `MoeRouted`, `MoeEarly`), a combine that reads another device's
   outputs from pinned memory (`MoeCombinePlaced`), and backward families. Nor are picked reads weighed in blocks, which
