@@ -18,7 +18,7 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 
 | Shared op | Choice it gains (default keeps today's bytes) |
 | ---- | ---- |
-| `LayerNorm` (new, beside `RmsNorm`) | Weight, optional bias, eps (GLM-5's `1e-6`); an indexer's key norm is `Rms` or `Layer` |
+| `LayerNorm` (new, beside `RmsNorm`) | Weight, optional bias, eps (GLM-5's `1e-6`) |
 | `Linear` | `matmul_by_inputs`: terms added as for a matrix stored by inputs; `matmul` where a backend has one order |
 | `GroupedLinearTransposed` (new, beside `GroupedLinear`) | The transposed form, for the keys' map |
 | `CopyRows` | Any whole-element width: 2-byte elements copied bit for bit into `out` on Metal |
@@ -38,7 +38,7 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 | 0 | Captures, on the CPU and Metal, of each whole op's intermediates: latent queries, cached latents, index queries, head weights before scaling, gates, keys, pooled keys, scores (Replay's widened exactly from `T` to `f32`), ids in order, reading. Captures of DeepSeek-V4.1's index and read outputs, its fallback shapes included. The CPU recordings run anywhere. Then the zero | GLM-5's recordings |
 | 1–4, 6 | One part at a time moves out of the whole ops into the shared op they then call: `LayerNorm`; grouped maps; `matmul_by_inputs` and `CopyRows`; `IndexScores`; `AttendPicked` | The captures, every byte; each other family's tests and DeepSeek-V4.1's captures |
 | 5 | `BlockOrder` and the scorer: the whole ops' ranking moves into `PickBest` and `ExpandBlocks` by score, and `best_blocks` takes a scorer and a selector | The captures, every byte, and their picks by `best_blocks`, `PickBest` and `ExpandBlocks` from their inputs; a test's own scorer (a block key's sum) and selector (a row's latest blocks), each plugged into `best_blocks` beside the other's shared part, against picks worked out by hand; each other family's tests and DeepSeek-V4.1's captures |
-| 7 | The composition, and a test-only model of it, with the indexer's key-norm choice (`Rms` or `Layer`) | GLM-5's recordings, every byte |
+| 7 | The composition, and a test-only model of it | GLM-5's recordings, every byte, on the CPU and Metal; the whole op's outputs and caches of every captured case; the state a sequence goes on from, and rows however split, the same as whole |
 | 8 | The Metal measurement | [The bar](#speed) |
 | 9 | GLM-5 on the composition; the whole ops, the captures and the whole-op bench arm removed | Recordings; independent checks of scores and choices; a few boundary fixtures |
 

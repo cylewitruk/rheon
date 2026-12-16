@@ -4,7 +4,7 @@
 //!
 //! The routing rank's experts are those its disks hold; every other, the extra layer's included, runs on the rank that serves.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, marker::PhantomData, path::Path, sync::Arc};
 
 use rheon::{
     Backend, DType, Dense, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles,
@@ -20,7 +20,10 @@ use rheon::{
         self, ExpertParts, Family, Form, LoadRouted, Loaded, Migrate, Names, Opened, OpenedExperts,
         Reads, Release, Routed, Size, Sizes, Tensors, cataloged, tagged_as,
     },
-    layers::moe::{Best, MoeBlock, MoeRouter, Sigmoid, Swiglu},
+    layers::{
+        base::NoTerm,
+        moe::{Best, MoeBlock, MoeRouter, OnHost, Sigmoid, Swiglu},
+    },
     predict::Gate,
     settings::Section,
     tokens::Tokens,
@@ -30,7 +33,10 @@ use serde_json::Value;
 
 pub use rheon::migrate::MigrateSettings;
 
-use crate::{Checkpoint, Config, Coverage, FeedForwardKind, Glm5Ops, Parts, Preset, chat};
+use crate::{
+    Checkpoint, Config, Coverage, FeedForwardKind, Glm5Ops, LatentMixer, Parts, Preset, chat,
+    mixers::Latent, model::load_routed_with,
+};
 
 /// The reference's tuning of GLM-5.3-Flash on two Apple hosts, in TOML: the first of the settings' layers.
 pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
@@ -104,10 +110,13 @@ impl Family for Glm5Family {
     }
 }
 
-/// GLM-5, of any size.
-pub struct Glm5;
+/// GLM-5, of any size, its latent attention `L`'s.
+pub struct Glm5Of<L = Latent>(PhantomData<fn() -> L>);
 
-impl family::Model for Glm5 {
+/// GLM-5, of any size.
+pub type Glm5 = Glm5Of;
+
+impl<L: 'static> family::Model for Glm5Of<L> {
     type Family = Glm5Family;
     type Kind = Routed;
 
@@ -172,13 +181,14 @@ fn rounding(read: Config, options: &ModelSettings) -> Config {
 }
 
 /// On any backend that has its layers, its matrices in any format that they read.
-impl<B, Q> LoadRouted<B, Q> for Glm5
+impl<B, Q, L> LoadRouted<B, Q> for Glm5Of<L>
 where
     B: Glm5Ops<Q> + MoeBlock<Swiglu, Q> + MoeRouter + ReadBack,
     Q: FromFiles,
+    L: LatentMixer<B, Q>,
 {
     type Experts = Experts<Q>;
-    type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
+    type Model<S: ExpertStore<B> + 'static> = crate::Glm5<B, Preset<Q>, Arc<S>, OnHost, NoTerm, L>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
     type Score = Sigmoid;
     type Pick = Best;
@@ -258,7 +268,10 @@ where
         };
         let mut config = prepared.config.clone();
         config.guessing = prepared.drafts;
-        let model = crate::load(backend, config, source, (catalog, store))?;
+        let experts = (catalog, store);
+        let model = load_routed_with(backend, config, (source, source), experts, |_, _, _| {
+            Ok(OnHost)
+        })?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded::new(model, config, state))
     }

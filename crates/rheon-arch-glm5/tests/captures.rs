@@ -6,8 +6,9 @@
 //! that cross 128 blocks. The CPU's hold anywhere; Metal's on the kind of GPU they were recorded on. Shared parts fed the captured inputs
 //! give the captured outputs: scores, picks and reads.
 
-use std::{collections::BTreeMap, iter};
+use std::{collections::BTreeMap, iter, slice};
 
+use rheon_arch_glm5::mixers::{LatentParts, latent_by_parts};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     Backend, CacheRows, Completion as _, DType, DenseMatrix,
@@ -31,10 +32,21 @@ use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_testing::{device, recorded::same_tensors, values};
 use rheon_weights_safetensors::{Safetensors, write};
 
-/// What runs the layer, keeping what it computes on its way, and reads its buffers back.
-trait Runs: CaptureLatent<Affine> + ReadBack {}
+/// What runs the layer, whole and keeping what it computes on its way, or by parts, and reads its buffers back.
+trait Runs: CaptureLatent<Affine> + LatentParts<Affine> + ReadBack {}
 
-impl<B: CaptureLatent<Affine> + ReadBack> Runs for B {}
+impl<B: CaptureLatent<Affine> + LatentParts<Affine> + ReadBack> Runs for B {}
+
+/// How a step runs the layer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// The whole op.
+    Whole,
+    /// The whole op, keeping what it computes on its way.
+    Captured,
+    /// By parts.
+    ByParts,
+}
 
 /// Widths of every case's layer: its rows, the query's rank, a head's query and value, and a latent; and its heads.
 const HIDDEN: usize = 32;
@@ -457,9 +469,38 @@ impl<B: Runs> Step<'_, B> {
         counts.collect()
     }
 
-    /// Runs the step on `b`, each sequence's cache in segments, and returns what it wrote, and what it computed on its way if
-    /// `capture`.
-    fn run(&self, b: &B, capture: bool) -> (Wrote, Option<LatentCapture>) {
+    /// Encodes the layer on `x` as `how` says, and returns what keeps what it computes on its way if captured.
+    fn encode(
+        &self,
+        b: &B,
+        how: How,
+        batch: &mut B::Batch,
+        x: &B::Buffer,
+        states: &mut [LatentState<'_, B>],
+        out: &mut B::Buffer,
+    ) -> Option<<B as CaptureLatent<Affine>>::Capturing> {
+        let (params, weights, arithmetic) =
+            (&self.layer.params, &self.layer.weights, &self.arithmetic);
+        match how {
+            How::Captured => {
+                let capturing =
+                    b.capture_latent_attention(batch, params, weights, arithmetic, x, states, out);
+                return Some(capturing.unwrap());
+            }
+            How::Whole => LatentAttention::<Affine>::latent_attention(
+                b, batch, params, weights, arithmetic, x, states, out,
+            ),
+            How::ByParts => {
+                latent_by_parts::<_, Affine>(b, batch, params, weights, arithmetic, x, states, out)
+            }
+        }
+        .unwrap();
+        None
+    }
+
+    /// Runs the step on `b` as `how` says, each sequence's cache in segments, and returns what it wrote, and what it computed on its way
+    /// if captured.
+    fn run(&self, b: &B, how: How) -> (Wrote, Option<LatentCapture>) {
         let (case, params) = (self.case, &self.layer.params);
         let (dtype, index) = (case.dtype, case.index);
         let size = dtype.size_bytes();
@@ -516,32 +557,7 @@ impl<B: Runs> Step<'_, B> {
 
         let queue = b.new_queue().unwrap();
         let mut batch = queue.batch();
-        let (weights, arithmetic) = (&self.layer.weights, &self.arithmetic);
-        let capturing = if capture {
-            let capturing = b.capture_latent_attention(
-                &mut batch,
-                params,
-                weights,
-                arithmetic,
-                &x,
-                &mut states,
-                &mut out,
-            );
-            Some(capturing.unwrap())
-        } else {
-            LatentAttention::<Affine>::latent_attention(
-                b,
-                &mut batch,
-                params,
-                weights,
-                arithmetic,
-                &x,
-                &mut states,
-                &mut out,
-            )
-            .unwrap();
-            None
-        };
+        let capturing = self.encode(b, how, &mut batch, &x, &mut states, &mut out);
         queue.commit(batch).wait_host().unwrap();
         drop(states);
 
@@ -598,10 +614,10 @@ fn run<B: Runs>(b: &B, case: &Case, profile: Profile, tensors: &mut Tensors) {
             chunks: &chunks,
             x: &case.values(total * HIDDEN, 2000 + at as u64, 2.0),
         };
-        let (wrote, captured) = step.run(b, true);
+        let (wrote, captured) = step.run(b, How::Captured);
         let captured = captured.unwrap();
         // Capturing changes nothing.
-        assert!(step.run(b, false).0 == wrote, "{}", name(""));
+        assert!(step.run(b, How::Whole).0 == wrote, "{}", name(""));
 
         // What the step computed on its way, its rows one after another; values of `T` as `T`.
         let mut add = |part: String, dtype: DType, shape: Vec<usize>, bytes: Vec<u8>| {
@@ -1109,6 +1125,166 @@ fn calls(chunks: &[Vec<Chunk>], profile: Profile) -> Vec<(Vec<[usize; 3]>, Round
     calls
 }
 
+/// Every step of every case in `profile`, by [`latent_by_parts`] on `b` from the case's made-up caches and what its steps before wrote,
+/// against what the whole op wrote, as captured in the file `recorded`: the output, and each sequence's latents, index keys, gates and
+/// pooled keys, which it goes on from. Returns how many steps were compared.
+fn by_parts_from_captures<B: Runs>(b: &B, profile: Profile, recorded: &[u8]) -> usize {
+    let recorded = Safetensors::parse(recorded).unwrap();
+    let mut compared = 0;
+    for case in cases()
+        .iter()
+        .filter(|case| case.profiles().contains(&profile))
+    {
+        let layer = Layer::new(b, case);
+        let mut caches: Vec<Cache> = (case.held.iter().enumerate())
+            .map(|(sequence, &n)| Cache::made(case, sequence, n))
+            .collect();
+        for (at, rows) in case.steps.iter().enumerate() {
+            let name = |part: &str| format!("{}.{profile:?}.{at}.{part}", case.name);
+            let chunks = chunks(rows, profile);
+            let total: usize = chunks.iter().flatten().map(|chunk| chunk.rows).sum();
+            let step = Step {
+                case,
+                layer: &layer,
+                arithmetic: case.arithmetic(profile, total),
+                caches: &caches,
+                chunks: &chunks,
+                x: &case.values(total * HIDDEN, 2000 + at as u64, 2.0),
+            };
+            let (wrote, _) = step.run(b, How::ByParts);
+
+            let want = recorded.get(&name("out")).unwrap();
+            assert!(wrote.out == want.bytes(), "{}: the output", name(""));
+            let parts = ["latents", "keys", "gates", "pooled"];
+            for (sequence, (cache, next)) in caches.iter_mut().zip(wrote.next).enumerate() {
+                for (part, (held, bytes)) in cache.0.iter_mut().zip(next).enumerate() {
+                    // Parts of no rows aren't recorded.
+                    let part = format!("{sequence}.{}", parts[part]);
+                    let want = recorded.get(&name(&part)).map(|want| want.bytes().to_vec());
+                    assert!(bytes == want.unwrap_or_default(), "{}", name(&part));
+                    held.extend(bytes);
+                }
+            }
+            compared += 1;
+        }
+    }
+    compared
+}
+
+/// By [`latent_by_parts`] on `b`, one sequence of `case` from its made-up cache: its rows of `x`, a step up to each of `ends`, all
+/// rounding once in `profile`. Returns the outputs, one after another, and the cache after them.
+fn split_by_parts<B: Runs>(
+    b: &B,
+    (case, layer): (&Case, &Layer<B>),
+    profile: Profile,
+    x: &[f32],
+    ends: &[usize],
+) -> (Vec<u8>, Cache) {
+    let mut cache = Cache::made(case, 0, case.held[0]);
+    let mut out = Vec::new();
+    let starts = iter::once(0).chain(ends.iter().copied());
+    for range in starts.zip(ends).map(|(start, &end)| start..end) {
+        let rows = range.len();
+        let chunks = [vec![Chunk {
+            rows,
+            rounding: Once,
+        }]];
+        let step = Step {
+            case,
+            layer,
+            arithmetic: case.arithmetic(profile, rows),
+            caches: slice::from_ref(&cache),
+            chunks: &chunks,
+            x: &x[range.start * HIDDEN..range.end * HIDDEN],
+        };
+        let (wrote, _) = step.run(b, How::ByParts);
+        out.extend(wrote.out);
+        for (held, bytes) in cache.0.iter_mut().zip(&wrote.next[0]) {
+            held.extend(bytes);
+        }
+    }
+    (out, cache)
+}
+
+/// A sequence's rows by parts are the same however they are cut into steps that round alike, past `topk` and across blocks, and the
+/// same alone as beside other sequences in a step: their outputs and caches, in both profiles, on `b`.
+fn by_parts_rows_are_their_own<B: Runs>(b: &B) {
+    let cases = cases();
+    let named = |name| cases.iter().find(|case| case.name == name).unwrap();
+    for profile in [Native, Replay] {
+        // Splits inside a block, at a block's end, about `topk`, and over many blocks.
+        let case = named("ranked_65");
+        let layer = Layer::new(b, case);
+        let x = case.values(73 * HIDDEN, 3000, 2.0);
+        let whole = split_by_parts(b, (case, &layer), profile, &x, &[73]);
+        let split = split_by_parts(b, (case, &layer), profile, &x, &[1, 4, 9, 10, 40, 73]);
+        assert!(split.0 == whole.0, "{profile:?}: the outputs");
+        assert!(split.1.0 == whole.1.0, "{profile:?}: the caches");
+
+        // Three sequences of a step, each alone.
+        let case = named("sequences");
+        let layer = Layer::new(b, case);
+        let caches: Vec<Cache> = (case.held.iter().enumerate())
+            .map(|(sequence, &n)| Cache::made(case, sequence, n))
+            .collect();
+        let rows = [2, 5, 1];
+        let chunks: Vec<Vec<Chunk>> = (rows.iter())
+            .map(|&rows| {
+                vec![Chunk {
+                    rows,
+                    rounding: Once,
+                }]
+            })
+            .collect();
+        let x = case.values(8 * HIDDEN, 3001, 2.0);
+        let step = Step {
+            case,
+            layer: &layer,
+            arithmetic: case.arithmetic(profile, 8),
+            caches: &caches,
+            chunks: &chunks,
+            x: &x,
+        };
+        let (together, _) = step.run(b, How::ByParts);
+        let mut first = 0;
+        let row = HIDDEN * case.dtype.size_bytes();
+        for (sequence, &rows) in rows.iter().enumerate() {
+            let alone = Step {
+                caches: slice::from_ref(&caches[sequence]),
+                chunks: slice::from_ref(&chunks[sequence]),
+                x: &x[first * HIDDEN..(first + rows) * HIDDEN],
+                ..step
+            };
+            let (wrote, _) = alone.run(b, How::ByParts);
+            let out = &together.out[first * row..(first + rows) * row];
+            assert!(
+                wrote.out == out,
+                "{profile:?}, sequence {sequence}: the output"
+            );
+            assert!(
+                wrote.next[0] == together.next[sequence],
+                "{profile:?}, sequence {sequence}"
+            );
+            first += rows;
+        }
+    }
+}
+
+/// What the whole op wrote, by [`latent_by_parts`], on the CPU.
+#[test]
+fn by_parts_writes_the_cpus_captures() {
+    for profile in [Native, Replay] {
+        let recorded = recorded_captures(profile, "cpu");
+        assert!(by_parts_from_captures(&Cpu::new(), profile, &recorded) > 0);
+    }
+}
+
+/// On the CPU.
+#[test]
+fn by_parts_rows_are_their_own_on_the_cpu() {
+    by_parts_rows_are_their_own(&Cpu::new());
+}
+
 /// The captures of `backend`'s name in `profile`, as recorded.
 fn recorded_captures(profile: Profile, backend: &str) -> Vec<u8> {
     let path = rheon_testing::fixtures!().path(&format!(
@@ -1168,7 +1344,8 @@ mod metal {
     use rheon_core::Profile::{Native, Replay};
 
     use super::{
-        captures, picks_from_captures, reads_from_captures, recorded_captures, scores_from_captures,
+        by_parts_from_captures, by_parts_rows_are_their_own, captures, picks_from_captures,
+        reads_from_captures, recorded_captures, scores_from_captures,
     };
 
     /// Whether this GPU is of the kind that Metal's captures were recorded on; says so if not.
@@ -1217,6 +1394,24 @@ mod metal {
             let recorded = recorded_captures(profile, "metal");
             assert!(reads_from_captures(&Backend::new().unwrap(), profile, &recorded) > 0);
         }
+    }
+
+    /// What the whole op wrote, by [`latent_by_parts`](super::latent_by_parts), on Metal, where it was recorded.
+    #[test]
+    fn by_parts_writes_metals_captures() {
+        if !on_recorded_gpu() {
+            return;
+        }
+        for profile in [Native, Replay] {
+            let recorded = recorded_captures(profile, "metal");
+            assert!(by_parts_from_captures(&Backend::new().unwrap(), profile, &recorded) > 0);
+        }
+    }
+
+    /// On Metal.
+    #[test]
+    fn by_parts_rows_are_their_own_on_metal() {
+        by_parts_rows_are_their_own(&Backend::new().unwrap());
     }
 
     /// Metal's captures of each profile, as recorded.

@@ -21,7 +21,7 @@ pub use config::{AttentionKind, Config, FeedForwardKind};
 pub use glm::{Glm, Kept, LayerState, State, StateCheckpoint, StateParams};
 pub use limits::{Choices, Coverage, ExpertLimits, ProductLimits};
 pub use model::{
-    Checkpoint, Glm5, Glm5Ops, GlmExperts, GlmRoute, GlmRouted, HOME, HostRouter, Parts, Preset,
-    catalog, expert_names, load, load_routed, routers,
+    Checkpoint, Glm5, Glm5Ops, GlmExperts, GlmRoute, GlmRouted, HOME, HostRouter, LatentMixer,
+    Parts, Preset, catalog, expert_names, load, load_routed, routers,
 };
 pub use rheon_layers::moe::{RouteBoundary, RoutedBlock};

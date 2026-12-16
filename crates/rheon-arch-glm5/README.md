@@ -95,4 +95,5 @@ The headline numbers are in [status](../../docs/status.md#latest-numbers).
 - **Sublayers are numbered** `2 · layer` for attention and `2 · layer + 1` for the feed-forward layer or experts.
 - **Three types are named `Glm5`:** the model (`rheon_arch_glm5::Glm5`), the builder's (`family::Glm5`) and the chat format
   (`chat::Glm5`).
-- **`testing`** adds made-up models with their weights and folders, for tests of what runs a model.
+- **`testing`** adds made-up models with their weights and folders, for tests of what runs a model; and latent attention by shared
+  parts (`mixers::latent_by_parts`), with a model of it (`testing::Composed`), which give the whole op's bytes until it moves onto them.
