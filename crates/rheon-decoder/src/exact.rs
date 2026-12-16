@@ -20,7 +20,7 @@ pub trait ExactModel<B: Backend>: Model {}
 
 /// A decoder of routed experts is exact where its model claims it, its residuals and terms are, and its experts run, are routed and
 /// are run from routes on the device each row alone.
-impl<M, B, X, R, S, D, T> ExactOn<B> for Decoder<M, B, Routed<B, X, R, S, D>, T>
+impl<M, B, X, R, S, D, T, O> ExactOn<B> for Decoder<M, B, Routed<B, X, R, S, D>, T, O>
 where
     M: ExactModel<B>,
     Self: Architecture<B>,

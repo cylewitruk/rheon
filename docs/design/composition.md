@@ -89,7 +89,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   change for it.
 - **A spec** (`Spec<C>`) is the model's settings, its declarations and its runs, in order. A declaration is a part's weights, named
   once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
-  copyable handle and may run any number of times, its runs sharing its weights by `Arc`. A mixer's run writes a state of its own
+  copyable handle and may run any number of times, its runs sharing its weights by `Arc`, and terms on them if they are given to the
+  declaration ([terms](training.md#terms)). A mixer's run writes a state of its own
   unless it is given others (`States`); a mixer's run may read and write values of the step (`Passed`), a feed's passes none.
 - **Resolved once** (`Resolved`), knowing no backend: the decoder's layout, each part's declaration, each state's writer, and the
   matrices it loads (`Resolved::names`). It refuses a declaration without its entry; a state that no part writes, or that two write;

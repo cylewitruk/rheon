@@ -419,7 +419,7 @@ where
     }
 }
 
-/// A [`Feed`] that names its terms' slots, for term files.
+/// A [`Feed`] that names its terms' slots, for term files, in one order for a layer ([`SlotVisit`]).
 pub trait FeedSlots<B: Backend, Q: QuantFormat>: Feed<B, Q> {
     /// Visits each of `terms`' slots that a layer of `params` and `weights` has, by name.
     fn slots<R: Send + Sync>(

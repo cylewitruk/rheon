@@ -128,11 +128,21 @@ join; `Glm5` on its dense layers, shared experts, head and join. Whole kernels (
 
 - `with_terms` checks every record against its product's shape and gives a model of its own: a sequence of the model without them is
   refused.
+- **Terms on a declaration.** Where a model runs a declaration more than once (`Model::declared`), a term attaches to the declaration,
+  `declared.D.<slot>`, and every part that runs it reads that one record; or to one part, `parts.N.<slot>`, as on any model. Either is
+  chosen per product: one with both is refused. A model without repeated declarations has no `declared` slots. Such terms are installed
+  by address (`with_term_records`), which checks each against every part that runs its declaration (a product one of them doesn't run
+  is refused) and gives a decoder that reads each part's terms over its declaration's (`Overlaid`): matched by name once, when they're
+  installed, and by place in a step's two walks, which allocate nothing for up to eight slots taken and paths of fewer than eight
+  segments. A piece walks its slots in one order for a layer and its effects (`SlotVisit`), which a step relies on; one whose walk
+  of its declaration's terms and of its own differ is refused when they're installed. `with_terms` gives one that reads a part's own alone (`Own`),
+  which asks nothing of a part beyond running. A backward makes a part's forward again with the frozen terms of its declaration; those
+  terms don't train yet.
 - A model asks for `ExactTerm`: each row's bytes are its own whatever the call's width, as a decoder picks rows and scores in blocks on
   that. `LowRank` and `NoTerm` claim it.
 
 **Term files.** One safetensors file holds a model's terms, each record's tensors under its product's address (`ProductKey`:
-`parts.4.keys.queries`, `ends.head`, `join`), with where it is added, the kind's own metadata, and the model it is for: the base's name
+`parts.4.keys.queries`, `declared.0.keys.queries`, `ends.head`, `join`), with where it is added, the kind's own metadata, and the model it is for: the base's name
 and revision, and the term set's (`Adapted`). Two term sets on one base are two models, and a file that is renamed is the same one. A
 file of another kind or base, with a tensor that no slot takes, or a record that lacks a field, is refused.
 
@@ -213,7 +223,8 @@ State and caches depend on the model that made them. Today that is checked by `A
 - Saved state of another identity is refused, and expert stores keep identities apart. Copies such as repacked records name
   the identity they were made from, and are rebuilt when it doesn't match.
 - Built of this: a model's terms carry a name and revision, its base's and their own (`Adapted`), and an update gives the model a new
-  identity within the process.
+  identity within the process. Which parts run which declaration is the base's: a model rewired from a spec is another base revision,
+  as the addresses of its terms (`declared.0.…`) may be those of the first.
 - A version never changes; a training update makes a new one. A forward pass, its recomputation and its backward pass hold one
   version. A trainer's working file isn't a version: what it changes in place is private to an update until the update publishes it.
 

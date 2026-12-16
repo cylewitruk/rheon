@@ -1,7 +1,9 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
-    fmt, mem, ptr,
+    fmt,
+    marker::PhantomData,
+    mem, ptr,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -30,7 +32,11 @@ use crate::{
 };
 
 mod draft;
+mod shared;
 mod train;
+
+pub use shared::{Overlaid, Overlay, Own, TermsOf};
+use shared::{Runs, Shared};
 
 /// What a model's layers keep of a sequence.
 pub type StateOf<M, B> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>::State;
@@ -175,16 +181,21 @@ where
         let mut terms = Self::empty(loaded);
         let mut fill = Fill::new(records);
         let (parts, ends, join) = (&mut terms.parts, &mut terms.ends, &mut terms.join);
-        visit_slots::<M, B, T::Record>(loaded, parts, ends, join, &mut fill)?;
+        visit_slots::<M, B, T::Record>(loaded, parts, None, ends, join, &mut fill)?;
         fill.finish()?;
         Ok(terms)
     }
 }
 
-/// Visits the slots of the products of `loaded`'s parts, its head and its join, by address, in `terms`.
+/// The terms of each declaration run more than once, of records `R`, and which parts run it.
+type DeclaredOf<'a, M, B, R> = Option<(&'a Runs, &'a mut BTreeMap<u32, PartTerms<M, B, R>>)>;
+
+/// Visits the slots of the products of `loaded`'s parts, those of the declarations that its parts run more than once if they are
+/// given, as their first part walks them, its head and its join, by address, in `terms`.
 fn visit_slots<M: Model, B: Backend, R: Send + Sync>(
     loaded: &Loaded<M, B>,
     parts: &mut [PartTerms<M, B, R>],
+    declared: DeclaredOf<'_, M, B, R>,
     ends: &mut EndTerms<M, B, R>,
     join: &mut Option<JoinTerms<M, B, R>>,
     visit: &mut impl SlotVisit<R>,
@@ -225,12 +236,53 @@ where
             }
         }
     }
+    if let Some((runs, declared)) = declared {
+        let mut all = within("declared", visit);
+        for (declaration, at) in runs.declarations() {
+            let Some(terms) = declared.get_mut(&declaration) else {
+                continue;
+            };
+            let name = declaration.to_string();
+            let mut visit = within(&name, &mut all);
+            match (&loaded.parts[usize::from(at[0])].work, terms) {
+                (Work::Mixer((_, params, weights)), Work::Mixer(terms)) => {
+                    let effects = runs.effects(at[0]);
+                    M::Mixer::slots((params, weights), terms, effects, &mut visit)?;
+                }
+                (Work::Feed((params, weights)), Work::Feed(terms)) => {
+                    M::Feed::slots((params, weights), terms, &mut visit)?;
+                }
+                _ => {
+                    return Err(Error::InvalidConfig(format!(
+                        "terms of another kind of part for declaration {declaration}"
+                    )));
+                }
+            }
+        }
+    }
     M::Ends::slots(&loaded.ends.1, ends, &mut within("ends", visit))?;
     if let Some(draft) = &loaded.draft {
         let join = join.get_or_insert_with(Default::default);
         M::Join::slots(&draft.join.1, join, &mut within("join", visit))?;
     }
     Ok(())
+}
+
+/// `terms`, their records borrowed.
+fn borrow_part<M: Model, B: Backend, R: Send + Sync>(
+    terms: &PartTerms<M, B, R>,
+) -> PartTerms<M, B, &R>
+where
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+{
+    match terms {
+        Work::Mixer(terms) => Work::Mixer(M::Mixer::borrow(terms)),
+        Work::Feed(terms) => Work::Feed(M::Feed::borrow(terms)),
+        Work::Experts(layer, terms) => Work::Experts(*layer, terms.as_ref().map(M::Feed::borrow)),
+        Work::Tokens(terms) => Work::Tokens(M::Tokens::borrow(terms)),
+    }
 }
 
 /// Settings and weights of what a part does: a mixer's or a feed's weights shared with the other parts that run them.
@@ -365,8 +417,9 @@ where
     pub last: <DraftShortcut<M, B> as ResidualKind>::Last<B>,
 }
 
-/// A decoder with the choices of `M`, routed experts `E` if it has any, and terms `T` on its products, which give each row alone.
-pub struct Decoder<M: Model, B: Backend, E = NoExperts, T: Term<B> = NoTerm>
+/// A decoder with the choices of `M`, routed experts `E` if it has any, and terms `T` on its products, which give each row alone,
+/// each part reading its terms as `S` does: its own, or, installed by address, its own over its declaration's.
+pub struct Decoder<M: Model, B: Backend, E = NoExperts, T: Term<B> = NoTerm, S = Own>
 where
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
@@ -383,8 +436,12 @@ where
     /// The layer that guesses, if it has one: the number of its first part, and its layout.
     guessing: Option<(u16, DraftLayout)>,
     terms: DecoderTerms<M, B, T>,
+    /// Terms on the declarations that its parts run more than once.
+    shared: Shared<PartTerms<M, B, T::Record>>,
     /// How its head's statistics take a chunk's rows where they can: a wanted blocking, and a budget of bytes for them.
     head: (Blocking, usize),
+    /// How each part reads its terms.
+    strategy: PhantomData<fn() -> S>,
 }
 
 impl<M: Model, B: Backend> Decoder<M, B>
@@ -505,15 +562,18 @@ where
         check_parts(&loaded, &states, &experts, |layer| {
             M::shared_in_sum(&config, layer)
         })?;
+        let runs = Runs::new(M::declared(&config), &loaded.parts)?;
         Ok(Self {
             backend,
             config,
             states: states.into(),
             terms: DecoderTerms::empty(&loaded),
+            shared: Shared::new(runs),
             loaded,
             experts,
             guessing: first.zip(guessing),
             head: (Blocking::Whole, usize::MAX),
+            strategy: PhantomData,
         })
     }
 
@@ -532,12 +592,60 @@ where
             experts: self.experts,
             guessing: self.guessing,
             terms,
+            shared: self.shared.rebind(),
             head: self.head,
+            strategy: PhantomData,
+        })
+    }
+
+    /// The model with `records` on its products, each at its address: `parts.4.keys.queries` on part 4's alone,
+    /// `declared.2.keys.queries` on every part that runs declaration 2, which its model runs more than once ([`Model::declared`]).
+    /// A model of its own, so that a sequence of this one is refused by it. Fails on a record that no slot takes, or that doesn't
+    /// fit its product in every part that runs it, and on a product with a term of its own part's and one of its declaration's.
+    pub fn with_term_records<T: ExactTerm<B>>(
+        self,
+        records: TermRecords<T::Record>,
+    ) -> Result<Decoder<M, B, E, T, Overlaid>>
+    where
+        M::Mixer: MixerSlots<B, M::Quant>,
+        M::Feed: FeedSlots<B, M::Quant>,
+        M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+        M::Ends: EndsSlots<B, M::Quant>,
+        M::Join: JoinSlots<B, M::Quant>,
+    {
+        let mut terms = DecoderTerms::<M, B, T>::empty(&self.loaded);
+        let mut shared = self.shared.rebind::<PartTerms<M, B, T::Record>>();
+        let mut declared = empty_declared(&self.loaded, shared.runs());
+        let mut fill = Fill::new(records);
+        let (parts, ends, join) = (&mut terms.parts, &mut terms.ends, &mut terms.join);
+        let declarations = Some((shared.runs(), &mut declared));
+        visit_slots::<M, B, T::Record>(&self.loaded, parts, declarations, ends, join, &mut fill)?;
+        fill.finish()?;
+        terms.check(&self.backend, &self.loaded)?;
+        let (parts, runs) = (&self.loaded.parts, shared.runs());
+        let taken =
+            shared::resolve::<M, B, T>(&self.backend, parts, &terms.parts, runs, &declared)?;
+        shared.install(declared, taken);
+        Ok(Decoder {
+            states: self.states.to_vec().into(),
+            backend: self.backend,
+            config: self.config,
+            loaded: self.loaded,
+            experts: self.experts,
+            guessing: self.guessing,
+            terms,
+            shared,
+            head: self.head,
+            strategy: PhantomData,
         })
     }
 }
 
-impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Decoder<M, B, E, T>
+/// Each declaration of `runs`' terms, none yet, of its parts' kind.
+fn empty_declared<M: Model, B: Backend, R: Send + Sync>(
+    loaded: &Loaded<M, B>,
+    runs: &Runs,
+) -> BTreeMap<u32, PartTerms<M, B, R>>
 where
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
@@ -545,7 +653,23 @@ where
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
 {
-    /// The terms on its products.
+    let kind = |at: &[u16]| match &loaded.parts[usize::from(at[0])].work {
+        Work::Mixer(_) => Work::Mixer(Default::default()),
+        _ => Work::Feed(Default::default()),
+    };
+    runs.declarations().map(|(d, at)| (d, kind(at))).collect()
+}
+
+impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>
+    Decoder<M, B, E, T, S>
+where
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Ends: Ends<B, M::Quant>,
+    M::Join: DraftJoin<B, M::Quant>,
+{
+    /// The terms on its products, each part's own: those on its declarations are among [`term_records`](Self::term_records).
     pub const fn terms(&self) -> &DecoderTerms<M, B, T> {
         &self.terms
     }
@@ -563,7 +687,8 @@ where
         (self.terms.join.as_ref()).map_or_else(Default::default, M::Join::borrow)
     }
 
-    /// Each of its terms' records with where it is added, by its product's address, as [`DecoderTerms::from_records`] takes them.
+    /// Each of its terms' records with where it is added, by its product's address, those on its declarations among them, as
+    /// [`with_term_records`](Decoder::with_term_records) takes them.
     pub fn term_records(&self) -> Result<TermRecords<&T::Record>>
     where
         M::Mixer: MixerSlots<B, M::Quant>,
@@ -574,21 +699,20 @@ where
     {
         let terms = &self.terms;
         let mut parts: Vec<PartTerms<M, B, &T::Record>> = (terms.parts.iter())
-            .map(|part| match part {
-                Work::Mixer(terms) => Work::Mixer(M::Mixer::borrow(terms)),
-                Work::Feed(terms) => Work::Feed(M::Feed::borrow(terms)),
-                Work::Experts(layer, terms) => {
-                    Work::Experts(*layer, terms.as_ref().map(M::Feed::borrow))
-                }
-                Work::Tokens(terms) => Work::Tokens(M::Tokens::borrow(terms)),
-            })
+            .map(borrow_part::<M, B, T::Record>)
             .collect();
         let mut ends = M::Ends::borrow(&terms.ends);
         let mut join = terms.join.as_ref().map(M::Join::borrow);
+        let mut declared: BTreeMap<u32, PartTerms<M, B, &T::Record>> = (self.shared.declared())
+            .iter()
+            .map(|(&d, terms)| (d, borrow_part::<M, B, T::Record>(terms)))
+            .collect();
+        let declared = Some((self.shared.runs(), &mut declared));
         let mut gather = Gather::new();
         visit_slots::<M, B, &T::Record>(
             &self.loaded,
             &mut parts,
+            declared,
             &mut ends,
             &mut join,
             &mut gather,
@@ -600,6 +724,43 @@ where
     fn part_terms(&self, at: u16) -> Result<&PartTerms<M, B, T::Record>> {
         (self.terms.parts.get(usize::from(at)))
             .ok_or_else(|| Error::InvalidConfig(format!("no part {at}")))
+    }
+
+    /// The terms that mixer part `at`, of `layer`, runs with: its own, and its declaration's where it reads them.
+    fn mixer_terms(
+        &self,
+        at: u16,
+        layer: (&MixerParams<M, B>, &MixerWeights<M, B>),
+    ) -> Result<MixerTerms<M, B, &T::Record>> {
+        let Work::Mixer(own) = self.part_terms(at)? else {
+            return Err(other_kind(at));
+        };
+        let overlay = match self.shared.overlay(at) {
+            None => None,
+            Some((Work::Mixer(terms), taken, effects)) => Some(Overlay::new(terms, taken, effects)),
+            Some(_) => return Err(other_kind(at)),
+        };
+        S::mixer(layer, own, overlay)
+    }
+
+    /// The terms that feed part `at`, of `layer`, runs with, the feed beside routed experts among them: its own, and its
+    /// declaration's where it reads them.
+    fn feed_terms(
+        &self,
+        at: u16,
+        layer: (&FeedParams<M, B>, &FeedWeights<M, B>),
+    ) -> Result<FeedTerms<M, B, &T::Record>> {
+        let own = match self.part_terms(at)? {
+            Work::Feed(terms) | Work::Experts(_, Some(terms)) => terms,
+            Work::Experts(_, None) => return Ok(Default::default()),
+            _ => return Err(other_kind(at)),
+        };
+        let overlay = match self.shared.overlay(at) {
+            None => None,
+            Some((Work::Feed(terms), taken, effects)) => Some(Overlay::new(terms, taken, effects)),
+            Some(_) => return Err(other_kind(at)),
+        };
+        S::feed(layer, own, overlay)
     }
 
     /// The model's routed experts.
@@ -766,8 +927,8 @@ where
     }
 }
 
-impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Architecture<B>
-    for Decoder<M, B, E, T>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>> Architecture<B>
+    for Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>>,
     M::Mixer: Mixer<B, M::Quant>,
@@ -964,13 +1125,7 @@ where
                 else {
                     return Err(other_kind(*sublayer));
                 };
-                let none = Default::default();
-                let terms = match self.part_terms(*sublayer)? {
-                    Work::Feed(terms) | Work::Experts(_, Some(terms)) => terms,
-                    Work::Experts(_, None) => &none,
-                    _ => return Err(other_kind(*sublayer)),
-                };
-                let terms = M::Feed::borrow(terms);
+                let terms = self.feed_terms(*sublayer, (params, weights))?;
                 let mut out = b.alloc(&self.input_rows(stage, cx)?)?;
                 let mut keep = keep_of(cx, *sublayer);
                 let x = cx.values.buffer(stage.inputs[0])?;
@@ -1029,7 +1184,8 @@ where
     }
 }
 
-impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Decoder<M, B, E, T>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>
+    Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>>,
     M::Mixer: Mixer<B, M::Quant>,
@@ -1061,10 +1217,7 @@ where
         let Work::Mixer((uses, params, weights)) = self.work(sublayer)? else {
             return Err(other_kind(sublayer));
         };
-        let Work::Mixer(terms) = self.part_terms(sublayer)? else {
-            return Err(other_kind(sublayer));
-        };
-        let terms = M::Mixer::borrow(terms);
+        let terms = self.mixer_terms(sublayer, (params, weights))?;
         if let Some((first, guessing)) = &self.guessing
             && sublayer == *first
             && let Some(used) = uses.states.first()
@@ -1455,7 +1608,8 @@ fn layers<B: Backend, S: State<B>>(
 }
 
 /// Its steps are cut after each router whose route lands on the host.
-impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Drive<B> for Decoder<M, B, E, T>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>> Drive<B>
+    for Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>> + ReadBack,
     M::Mixer: Mixer<B, M::Quant>,

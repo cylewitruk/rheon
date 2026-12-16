@@ -71,8 +71,11 @@ fn saved_terms_serve_as_the_trained_model() {
     let file = run.read(OWNER, TERMS).unwrap();
     let (model, config) = base();
     let (_, records) = decode::<Backend, LowRank>(&Backend::new(), &file, &version()).unwrap();
-    let terms = DecoderTerms::from_records(model.loaded(), records).unwrap();
-    let served = trainer((model.with_terms(terms).unwrap(), config), &all, adam());
+    let served = trainer(
+        (model.with_term_records(records).unwrap(), config),
+        &all,
+        adam(),
+    );
     assert_eq!(snapshot(served.model()), snapshot(trained.model()));
     let loss = |t: &Lora| t.gradients(&update()).unwrap().unwrap().loss.to_bits();
     assert_eq!(loss(&served), loss(&trained));
