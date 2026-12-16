@@ -486,10 +486,12 @@ fn attended_as<B: Read + Attend<All> + AttendPicked>(
     let mut out = backend.alloc(&TensorDesc::new(p.dtype, [rows, w.read]))?;
     run(backend, |batch| match &picks {
         Some((picks, width)) => {
-            let sources = [PickedSource {
-                sequences: &keyed,
-                picks: (picks, *width),
-            }];
+            let sources = [PickedSource::ascending(&keyed, (picks, *width))];
+            let queries = CacheRows {
+                buffer: &queries,
+                start: 0,
+                rows,
+            };
             backend.attend_picked(batch, p, &combining, &queries, &sources, &mut out)
         }
         None => Attend::<All>::attend(
@@ -1079,10 +1081,7 @@ fn read_sources_in<B: Reads>(
         .map(|source| upload_u32s(backend, &source.picks, [rows, source.width]))
         .collect();
     let picked: Vec<PickedSource<'_, B>> = (keyed.iter().zip(&picks).zip(sources))
-        .map(|((keyed, picks), source)| PickedSource {
-            sequences: keyed,
-            picks: (picks, source.width),
-        })
+        .map(|((keyed, picks), source)| PickedSource::ascending(keyed, (picks, source.width)))
         .collect();
     let queries = upload(backend, p.dtype, &[rows, w.queries], queries);
     let sink = sink.map(|sink| upload(backend, DType::F32, &[p.heads], sink));
@@ -1092,6 +1091,11 @@ fn read_sources_in<B: Reads>(
         weighting,
     };
     let mut out = backend.alloc(&TensorDesc::new(p.dtype, [rows, w.read]))?;
+    let queries = CacheRows {
+        buffer: &queries,
+        start: 0,
+        rows,
+    };
     run(backend, |batch| {
         backend.read_in(batch, form, p, &combining, &queries, &picked, &mut out)
     })?;
@@ -1110,7 +1114,7 @@ trait Reads: Read + AttendPicked {
         form: Option<ReadForm>,
         params: &AttendParams,
         combining: &Combining<'_, Self>,
-        queries: &Self::Buffer,
+        queries: &CacheRows<'_, Self>,
         sources: &[PickedSource<'_, Self>],
         out: &mut Self::Buffer,
     ) -> rheon_core::Result<()>;
@@ -1123,7 +1127,7 @@ impl Reads for Cpu {
         _: Option<ReadForm>,
         params: &AttendParams,
         combining: &Combining<'_, Self>,
-        queries: &Self::Buffer,
+        queries: &CacheRows<'_, Self>,
         sources: &[PickedSource<'_, Self>],
         out: &mut Self::Buffer,
     ) -> rheon_core::Result<()> {
@@ -1138,7 +1142,7 @@ impl Reads for Metal {
         form: Option<ReadForm>,
         params: &AttendParams,
         combining: &Combining<'_, Self>,
-        queries: &Self::Buffer,
+        queries: &CacheRows<'_, Self>,
         sources: &[PickedSource<'_, Self>],
         out: &mut Self::Buffer,
     ) -> rheon_core::Result<()> {
@@ -1348,8 +1352,8 @@ fn together_here() -> bool {
 /// What a read in a form gives where heads can't be read together: the read of its fallback, by head for `Blocks`, the tree for `Wide`.
 const fn fallback(weighting: Weighting) -> ReadForm {
     match weighting {
-        Weighting::Wide => ReadForm::Tree,
         Weighting::Blocks { .. } => ReadForm::ByHead { splits: 1 },
+        _ => ReadForm::Tree,
     }
 }
 

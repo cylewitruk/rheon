@@ -3,16 +3,6 @@
 // Products are added after they are rounded, except where `fma` says otherwise.
 #pragma METAL fp contract(off)
 
-// Values times a scale, both rounded to `U`.
-template <typename T, typename U>
-[[kernel]] void scaled(
-    const device T* x [[buffer(0)]],
-    device U* out [[buffer(1)]],
-    const constant float& scale [[buffer(2)]],
-    uint at [[thread_position_in_grid]]) {
-  out[at] = static_cast<U>(float(x[at]) * float(static_cast<U>(scale)));
-}
-
 // Each block's pooled row: a softmax over its rows of gates `I`, each channel on its own, plus row `j`'s offset if `OFFSET`; the
 // weighted sum from `+0` if `POSITIVE`, else from the first term (as from `-0`), rounded to `T`.
 template <typename T, typename I, bool OFFSET, bool POSITIVE>
@@ -477,8 +467,8 @@ template <typename S>
 }
 
 // What a row at `place` reads: its `kept` blocks, `block` places each, from `ids` by place, up to the first it doesn't see, if `listed`,
-// or else the first ones; the rest of its unfinished block if `tail`; then `UNPICKED`. A threadgroup per row, which holds up to 4,096
-// ids.
+// or else the first ones; the rest of its unfinished block if `tail`; then `UNPICKED`. A threadgroup per row, which holds up to 2,048
+// ids, and reads more where they are.
 template <typename I>
 [[kernel]] void place_picks(
     const device I* ids [[buffer(0)]],
@@ -491,10 +481,10 @@ template <typename I>
     const constant int& listed [[buffer(7)]],
     uint at [[thread_position_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
-  threadgroup I held[4096];
+  threadgroup I held[2048];
   // Unsigned and wide: the host checks `place + 1` and `picks`, but a stride past `kept` may not fit.
   const uint size = uint(block), all = uint(picks);
-  const bool fits = uint(kept) <= 4096;
+  const bool fits = uint(kept) <= 2048;
   if (listed && fits) {
     for (uint i = at; i < uint(kept); i += threads) {
       held[i] = ids[i];
@@ -524,95 +514,6 @@ template <typename I>
   const uint from = count * size, rest = tail ? uint(place + 1) - seen * size : 0;
   for (uint i = at; i < all - from; i += threads) {
     out[from + i] = i < rest ? seen * size + i : 0xFFFFFFFFu;
-  }
-}
-
-// What a row reads: its best blocks, then what follows `rest`.
-struct Choice {
-  // Keys in all.
-  int keys;
-  // Blocks, and positions in each.
-  int blocks;
-  int block;
-  // Position of the first key after the blocks'.
-  int rest;
-};
-
-inline uint chosen(const constant Choice& choice, const device uint* ids, uint at) {
-  const uint listed = choice.blocks * choice.block;
-  return at < listed ? ids[at / choice.block] * choice.block + at % choice.block : choice.rest + (at - listed);
-}
-
-// The keys that a row reads, next to each other.
-template <typename T>
-[[kernel]] void gather_keys(
-    const device T* keys [[buffer(0)]],
-    const device uint* ids [[buffer(1)]],
-    device T* out [[buffer(2)]],
-    const constant Choice& choice [[buffer(3)]],
-    const constant int& width [[buffer(4)]],
-    uint2 at [[thread_position_in_grid]]) {
-  out[at.y * size_t(width) + at.x] = keys[chosen(choice, ids, at.y) * size_t(width) + at.x];
-}
-
-// Attention in `f32` over the keys that a row reads, after MLX's one-pass vector attention. A threadgroup of 32 SIMD groups per
-// head: a lane has the next values of a latent, and a SIMD group every 32nd key.
-template <typename T, int D>
-[[kernel, max_total_threads_per_threadgroup(1024)]] void attend_once(
-    const device T* queries [[buffer(0)]],
-    const device T* keys [[buffer(1)]],
-    const device uint* ids [[buffer(2)]],
-    device T* out [[buffer(3)]],
-    const constant Choice& choice [[buffer(4)]],
-    const constant float& scale [[buffer(5)]],
-    uint head [[threadgroup_position_in_grid]],
-    uint group [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  constexpr int PART = (D + 31) / 32;
-  threadgroup float outputs[32 * 32];
-  threadgroup float maxima[32];
-  threadgroup float totals[32];
-
-  const int first = PART * int(lane);
-  float q[PART], k[PART], o[PART];
-  for (int i = 0; i < PART; i++) {
-    q[i] = first + i < D ? scale * float(queries[head * size_t(D) + first + i]) : 0;
-    o[i] = 0;
-  }
-  float most = -FLT_MAX, total = 0;
-  for (int at = int(group); at < choice.keys; at += 32) {
-    const device T* key = keys + chosen(choice, ids, at) * size_t(D);
-    float score = 0;
-    for (int i = 0; i < PART; i++) {
-      k[i] = first + i < D ? float(key[first + i]) : 0;
-      score = fma(q[i], k[i], score);
-    }
-    score = simd_sum(score);
-    const float next = max(most, score);
-    const float factor = fast::exp(most - next), weight = fast::exp(score - next);
-    most = next;
-    total = fma(total, factor, weight);
-    for (int i = 0; i < PART; i++) {
-      o[i] = fma(o[i], factor, weight * k[i]);
-    }
-  }
-  if (lane == 0) {
-    maxima[group] = most;
-    totals[group] = total;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  most = maxima[lane];
-  const float factor = fast::exp(most - simd_max(most));
-  total = simd_sum(totals[lane] * factor);
-  for (int i = 0; i < PART; i++) {
-    outputs[lane * 32 + group] = o[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float sum = simd_sum(outputs[group * 32 + lane] * factor);
-    const int channel = PART * int(group) + i;
-    if (lane == 0 && channel < D) {
-      out[head * size_t(D) + channel] = static_cast<T>(total == 0 ? 0 : sum / total);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

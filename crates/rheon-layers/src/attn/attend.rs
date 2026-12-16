@@ -2,7 +2,7 @@
 
 use std::{fmt, ops::Range};
 
-use rheon_core::{Backend, DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_core::{Backend, DType, Error, Profile, Result, TensorDesc, backend::DeviceBuffer as _};
 
 use crate::{
     attn::{CacheRows, Sources, check_rows},
@@ -97,15 +97,34 @@ pub enum Weighting {
         /// What each weight is rounded to for its product with a value: a float.
         rounded: DType,
     },
+    /// Of each head of a row, in `f32`: each query channel times the scale, scores, their softmax, and its products with the values,
+    /// summed from `+0`; then rounded once. Sums go over the row's reads in their order, in partial sums that a backend may keep and
+    /// combine (such as a SIMD group's), as the row's reads alone decide. `profile` is the arithmetic it stands for. Read only by
+    /// [`AttendPicked`], of a [latent read](AttendPicked#latent-reads).
+    Once {
+        /// Whose arithmetic it stands for.
+        profile: Profile,
+    },
+    /// As [`Once`](Self::Once), rounded to `T` at each stage, as a replay of products at each row's own count of reads: query channels
+    /// `T(T(scale) · q)`, scores `T(q · k)`, weights `T(softmax)`, then `T(Σ weight · value)`. Read only by [`AttendPicked`], of a
+    /// [latent read](AttendPicked#latent-reads) that gives each row's read length.
+    Staged,
+}
+
+impl Weighting {
+    /// Whether it is one of a latent read's.
+    const fn latent(self) -> bool {
+        matches!(self, Self::Once { .. } | Self::Staged)
+    }
 }
 
 /// Fails unless `combining` reads `Wide`, for a read that has no other way.
 fn wide_only<B: Backend>(combining: &Combining<'_, B>) -> Result<()> {
     match combining.weighting {
         Weighting::Wide => Ok(()),
-        Weighting::Blocks { .. } => Err(Error::Unsupported(
-            "weights in blocks of a read other than by picks",
-        )),
+        Weighting::Blocks { .. } | Weighting::Once { .. } | Weighting::Staged => Err(
+            Error::Unsupported("weights other than wide, of a read other than by picks"),
+        ),
     }
 }
 
@@ -201,7 +220,8 @@ pub fn check_attend<S: Sources, B: Backend>(
     out: &B::Buffer,
 ) -> Result<Vec<Vec<Range<usize>>>> {
     wide_only(combining)?;
-    let (rows, held) = check_read(params, combining, queries, sequences)?;
+    let rows = TensorDesc::count_rows(params.dtype, params.widths()?.queries, queries.byte_len())?;
+    let held = check_read(params, combining, rows, sequences)?;
     TensorDesc::new(params.dtype, [rows, params.widths()?.read]).check_bytes(out.byte_len())?;
     reads::<S, B>(sources, sequences, &held)
 }
@@ -236,17 +256,15 @@ fn reads<S: Sources, B: Backend>(
     Ok(all)
 }
 
-/// Checks the sizes of a read, its queries, steps and each sequence's keys and values. Returns how many rows it has, and how many keys
-/// each sequence has.
+/// Checks the sizes of a read of `rows` rows, its steps and each sequence's keys and values. Returns how many keys each sequence has.
 fn check_read<B: Backend>(
     params: &AttendParams,
     combining: &Combining<'_, B>,
-    queries: &B::Buffer,
+    rows: usize,
     sequences: &[KeyedRows<'_, B>],
-) -> Result<(usize, Vec<usize>)> {
+) -> Result<Vec<usize>> {
     let p = params;
     let w = p.widths()?;
-    let rows = TensorDesc::count_rows(p.dtype, w.queries, queries.byte_len())?;
     let per_head = combining.steps.iter().filter_map(|step| match step {
         ScoreStep::Each(_) => None,
         ScoreStep::Offset(buffer) | ScoreStep::Distance(buffer) => Some(*buffer),
@@ -271,7 +289,7 @@ fn check_read<B: Backend>(
             Err(Error::Shape("keys and values of other rows".into()))
         }
     });
-    Ok((rows, held.collect::<Result<_>>()?))
+    held.collect()
 }
 
 /// The gradients of one sequence's keys and values that are asked for, `f32`: a row for each key [`KeyedRows`] holds, in its order.
@@ -354,8 +372,9 @@ pub fn check_attend_back<S: Sources, B: Backend>(
     layout: impl FnOnce(usize) -> TensorDesc,
 ) -> Result<Vec<Vec<Range<usize>>>> {
     wide_only(combining)?;
-    let (rows, held) = check_read(params, combining, queries, sequences)?;
     let w = params.widths()?;
+    let rows = TensorDesc::count_rows(params.dtype, w.queries, queries.byte_len())?;
+    let held = check_read(params, combining, rows, sequences)?;
     layout(rows).check_bytes(norms.byte_len())?;
     let f32s = |shape: [usize; 2], buffer: Option<&Contribution<'_, B>>| {
         let len = buffer.map(|c| c.out.byte_len());
@@ -382,40 +401,107 @@ pub fn check_attend_back<S: Sources, B: Backend>(
 /// A place that a row of picks doesn't name: what follows its last pick. So the last place that a pick can name is `u32::MAX - 1`.
 pub const UNPICKED: u32 = u32::MAX;
 
+/// The order of a row's picks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickOrder {
+    /// Ascending places.
+    #[default]
+    Ascending,
+    /// Whole blocks of `block` places, each the run from a multiple of `block`, in any order and each once; then places of the row's
+    /// unfinished block, ascending.
+    Blocks {
+        /// Places of a block, above 0.
+        block: usize,
+    },
+}
+
+impl PickOrder {
+    /// Whether `places`, a row's picks before its first [`UNPICKED`], none after the row's `place`, are in this order, each once. Blocks'
+    /// ids are compared pairwise.
+    pub fn holds(self, places: &[usize], place: usize) -> bool {
+        let block = match self {
+            Self::Ascending => return places.is_sorted_by(|a, b| a < b),
+            Self::Blocks { block: 0 } => return false,
+            Self::Blocks { block } => block,
+        };
+        let (blocks, tail) = places.split_at(places.len() / block * block);
+        let firsts = || blocks.iter().step_by(block);
+        let whole = blocks.chunks_exact(block).all(|run| {
+            let first = run[0];
+            first.is_multiple_of(block) && run.iter().zip(first..).all(|(&p, want)| p == want)
+        });
+        let once = firsts()
+            .enumerate()
+            .all(|(i, first)| firsts().take(i).all(|other| other != first));
+        // The rest is of the row's unfinished block.
+        let unfinished = (place + 1) / block * block;
+        let rest = tail.iter().all(|&p| p >= unfinished) && tail.is_sorted_by(|a, b| a < b);
+        whole && once && rest
+    }
+}
+
 /// One source that a step's rows read by picks: each sequence's keys and values in it, and each row's picks there.
 #[derive(Debug)]
 pub struct PickedSource<'a, B: Backend> {
     /// Each sequence's rows of the step, as every source has them, and its keys and values in this source.
     pub sequences: &'a [KeyedRows<'a, B>],
-    /// Each row's picks, `width` of them, little-endian `u32`: ascending places of this source, from its first key through the row's
-    /// own place, then [`UNPICKED`] to the end of the row. Which places a row may see is for what makes the picks to say: such as
-    /// entries that stand for blocks of rows, of which a row sees those whose blocks it has passed. A read checks only that a pick
-    /// is held and not after the row.
+    /// Each row's picks, `width` of them, little-endian `u32`: places of this source, from its first key through the row's own place,
+    /// in `order`, then [`UNPICKED`] to the end of the row. Which places a row may see is for what makes the picks to say: such as
+    /// entries that stand for blocks of rows, of which a row sees those whose blocks it has passed. A read checks only that each pick is
+    /// held, not after the row and named once, and that the picks are in `order`.
     pub picks: (&'a B::Buffer, usize),
+    /// The order of each row's picks.
+    pub order: PickOrder,
+    /// Each of the call's rows' count of picks before its first [`UNPICKED`], given by the host: only and always of a
+    /// [`Weighting::Staged`] read, whose products are as wide. A row whose count differs fails the batch before it reads.
+    pub lengths: Option<&'a [usize]>,
+}
+
+impl<'a, B: Backend> PickedSource<'a, B> {
+    /// A source whose rows of picks are ascending, without read lengths.
+    pub const fn ascending(
+        sequences: &'a [KeyedRows<'a, B>],
+        picks: (&'a B::Buffer, usize),
+    ) -> Self {
+        Self {
+            sequences,
+            picks,
+            order: PickOrder::Ascending,
+            lengths: None,
+        }
+    }
 }
 
 /// Reading the rows that each row of a step picks, as an index on the device chose them.
+///
+/// # Latent reads
+///
+/// [`Weighting::Once`] and [`Weighting::Staged`] read one source of one key head, whose keys are its values: each sequence's keys and
+/// values are the same rows of the same buffers, as wide, from its first place. They have no sink and no steps. Any other read of them
+/// is refused.
 pub trait AttendPicked: Backend {
     /// As [`Attend::attend`], where each row reads the places that its row of picks names in each of `sources`: those of the first
-    /// source, then the second's, and so on, in one softmax, its weights as `combining`'s [`Weighting`] says. A row that reads nothing
-    /// gives zeros. A row of picks that names another place fails the batch.
+    /// source, then the second's, and so on, in one softmax, its weights as `combining`'s [`Weighting`] says. The call's rows are
+    /// `queries`' rows, rows `queries.start..` of the step's: of `queries`, of each source's picks and of `out`, which hold as many, so
+    /// that a call reads and writes its part of buffers of all of them. A row that reads nothing gives zeros. A row of picks that names
+    /// another place, or not in its order, fails the batch.
     fn attend_picked(
         &self,
         batch: &mut Self::Batch,
         params: &AttendParams,
         combining: &Combining<'_, Self>,
-        queries: &Self::Buffer,
+        queries: &CacheRows<'_, Self>,
         sources: &[PickedSource<'_, Self>],
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }
 
 /// Checks the sizes of an [`AttendPicked::attend_picked`] call, before anything is encoded: at least one source, each of the same rows
-/// of the same sequences. Returns the number of rows.
+/// of the same sequences, and a [latent read](AttendPicked#latent-reads)'s limits. Returns the number of the call's rows.
 pub fn check_attend_picked<B: Backend>(
     params: &AttendParams,
     combining: &Combining<'_, B>,
-    queries: &B::Buffer,
+    queries: &CacheRows<'_, B>,
     sources: &[PickedSource<'_, B>],
     out: &B::Buffer,
 ) -> Result<usize> {
@@ -430,23 +516,135 @@ pub fn check_attend_picked<B: Backend>(
     let first = sources
         .first()
         .ok_or_else(|| Error::Shape("a read of no sources".into()))?;
+    if combining.weighting.latent() {
+        check_latent_read(params, combining, sources)?;
+    }
+
+    // The call's rows, of buffers of the step's.
+    let w = params.widths()?;
+    let rows = queries.rows;
+    let all = TensorDesc::count_rows(params.dtype, w.queries, queries.buffer.byte_len())?;
+    if queries.start.checked_add(rows).is_none_or(|end| end > all) {
+        return Err(Error::Shape(format!(
+            "rows {} + {rows} of {all} queries",
+            queries.start
+        )));
+    }
+    TensorDesc::new(params.dtype, [all, w.read]).check_bytes(out.byte_len())?;
+
     let spans = |source: &PickedSource<'_, B>| -> Vec<(usize, usize)> {
         source.sequences.iter().map(|s| (s.start, s.rows)).collect()
     };
-    let mut rows = 0;
     for source in sources {
         if spans(source) != spans(first) {
             return Err(Error::Shape(
                 "sources of a read with other rows of the step".into(),
             ));
         }
-        (rows, _) = check_read(params, combining, queries, source.sequences)?;
+        check_read(params, combining, rows, source.sequences)?;
         let (picks, width) = source.picks;
         if width == 0 {
             return Err(Error::Shape("rows that pick nothing".into()));
         }
-        TensorDesc::new(DType::U32, [rows, width]).check_bytes(picks.byte_len())?;
+        TensorDesc::new(DType::U32, [all, width]).check_bytes(picks.byte_len())?;
+        if source.order == (PickOrder::Blocks { block: 0 }) {
+            return Err(Error::InvalidConfig("picks in blocks of no places".into()));
+        }
+        check_lengths(combining.weighting, source, rows)?;
     }
-    TensorDesc::new(params.dtype, [rows, params.widths()?.read]).check_bytes(out.byte_len())?;
     Ok(rows)
+}
+
+/// Fails unless `sources` are a [latent read](AttendPicked#latent-reads)'s.
+fn check_latent_read<B: Backend>(
+    params: &AttendParams,
+    combining: &Combining<'_, B>,
+    sources: &[PickedSource<'_, B>],
+) -> Result<()> {
+    let refused = |what| Err(Error::Unsupported(what));
+    if sources.len() != 1 {
+        return refused("a latent read of several sources");
+    }
+    if params.key_heads != 1 || params.key != params.value {
+        return refused("a latent read of other than one key head as wide as its values");
+    }
+    if combining.sink.is_some() || !combining.steps.is_empty() {
+        return refused("a latent read with a sink or steps");
+    }
+    for s in sources[0].sequences {
+        if s.first != 0 {
+            return refused("a latent read of keys from other than the first place");
+        }
+        let same = |a: &CacheRows<'_, B>, b: &CacheRows<'_, B>| {
+            a.buffer.id() == b.buffer.id() && (a.start, a.rows) == (b.start, b.rows)
+        };
+        let keyed =
+            s.keys.len() == s.values.len() && s.keys.iter().zip(&s.values).all(|(k, v)| same(k, v));
+        if !keyed {
+            return refused("a latent read of keys other than its values");
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless `source` gives a read length for each of `rows` rows, each at most its width, if and only if it is weighed `Staged`.
+fn check_lengths<B: Backend>(
+    weighting: Weighting,
+    source: &PickedSource<'_, B>,
+    rows: usize,
+) -> Result<()> {
+    match (weighting, source.lengths) {
+        (Weighting::Staged, Some(lengths)) => {
+            let width = source.picks.1;
+            if lengths.len() != rows || lengths.iter().any(|&length| length > width) {
+                return Err(Error::Shape(format!(
+                    "read lengths {lengths:?} of {rows} rows of {width} picks"
+                )));
+            }
+            Ok(())
+        }
+        (Weighting::Staged, None) => Err(Error::InvalidConfig(
+            "a staged read without its rows' lengths".into(),
+        )),
+        (_, Some(_)) => Err(Error::InvalidConfig(
+            "read lengths of a read other than staged".into(),
+        )),
+        (_, None) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PickOrder;
+
+    #[test]
+    fn picks_hold_their_order_each_once() {
+        let ascending = PickOrder::Ascending;
+        assert!(ascending.holds(&[], 0));
+        assert!(ascending.holds(&[0, 2, 5], 5));
+        assert!(!ascending.holds(&[0, 2, 2], 5));
+        assert!(!ascending.holds(&[2, 0], 5));
+
+        // Of a row at 9 or 11, in blocks of 4: blocks 1 and 0, then the row's unfinished block; every place in order; blocks 2 and 0,
+        // the row's own block complete.
+        let blocks = PickOrder::Blocks { block: 4 };
+        assert!(blocks.holds(&[4, 5, 6, 7, 0, 1, 2, 3, 8, 9], 9));
+        assert!(blocks.holds(&(0..10).collect::<Vec<_>>(), 9));
+        assert!(blocks.holds(&[8, 9, 10, 11, 0, 1, 2, 3], 11));
+
+        // A block twice; one from other than a multiple of 4; a block's places out of order; the rest out of order, twice, or before
+        // the row's unfinished block.
+        let wrong: [&[usize]; 6] = [
+            &[4, 5, 6, 7, 4, 5, 6, 7],
+            &[5, 6, 7, 8],
+            &[4, 6, 5, 7],
+            &[0, 1, 2, 3, 9, 8],
+            &[0, 1, 2, 3, 8, 8],
+            &[0, 1, 2, 3, 7],
+        ];
+        for places in wrong {
+            assert!(!blocks.holds(places, 9), "{places:?}");
+        }
+        assert!(!PickOrder::Blocks { block: 0 }.holds(&[], 0));
+    }
 }

@@ -3,16 +3,20 @@
 use std::assert_matches;
 
 use rheon_core::{
-    Backend, CacheRows, Completion as _, DType, Error, Queue as _, ReadBack, TensorDesc, TensorView,
+    Backend, CacheRows, Completion as _, DType, Error, Profile, Queue as _, ReadBack, TensorDesc,
+    TensorView,
 };
 use rheon_layers::{
     attn::{
-        AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, ScoreStep, UNPICKED,
-        Weighting,
+        AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedSource, ScoreStep,
+        UNPICKED, Weighting,
     },
     base::CopyRows,
 };
-use rheon_testing::values::{bytes, function_limit, pattern, within_steps as same};
+use rheon_testing::{
+    device::upload_bytes,
+    values::{bytes, function_limit, pattern, within_steps as same},
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Device = rheon_backend_cuda::Backend;
@@ -151,6 +155,10 @@ fn read<B: AttendPicked + CopyRows + ReadBack>(
 
 /// The same, the picks of each source copied over by `written`'s in the same batch, before the read if given: the batch's outcome,
 /// and the bytes of the output, which starts as `0xee`s.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a read's operands, and picks written over in its batch"
+)]
 fn read_written<B: AttendPicked + CopyRows + ReadBack>(
     backend: &B,
     p: &AttendParams,
@@ -233,12 +241,14 @@ fn read_written<B: AttendPicked + CopyRows + ReadBack>(
             .unwrap();
     }
     let picked: Vec<PickedSource<'_, B>> = (keyed.iter().zip(&picks).zip(sources))
-        .map(|((keyed, picks), source)| PickedSource {
-            sequences: keyed,
-            picks: (picks, source.width),
-        })
+        .map(|((keyed, picks), source)| PickedSource::ascending(keyed, (picks, source.width)))
         .collect();
     let queries = upload(p.dtype, &pattern(rows * w.queries, 99));
+    let all_rows = CacheRows {
+        buffer: &queries,
+        start: 0,
+        rows,
+    };
     let by = upload(DType::F32, &[0.05, -0.1, 0.0, 0.2]);
     let sink = sink.map(|sink| upload(DType::F32, sink));
     let combining = Combining {
@@ -255,7 +265,7 @@ fn read_written<B: AttendPicked + CopyRows + ReadBack>(
         .upload(&TensorView::new(TensorDesc::new(DType::U8, [len]), &vec![0xee; len]).unwrap())
         .unwrap();
     backend
-        .attend_picked(&mut batch, p, &combining, &queries, &picked, &mut out)
+        .attend_picked(&mut batch, p, &combining, &all_rows, &picked, &mut out)
         .unwrap();
     let done = queue.commit(batch).wait_host();
     (done, backend.read_back(&out).unwrap())
@@ -353,5 +363,91 @@ fn a_wrong_pick_fails_its_batch() {
             errors.push(error.to_string());
         }
         assert_eq!(errors[0], errors[1], "{what}");
+    }
+}
+
+rheon_testing::tests_on! {
+    [#[ignore = "needs a CUDA device"]] device(), [rheon_testing::contract::picked]:
+    wrong_picks_fail_their_batch,
+    a_call_reads_its_rows_of_buffers_of_all,
+    latent_rows_that_pick_nothing_read_zeros,
+    latent_reads_refuse_what_they_cant_read,
+    calls_past_their_buffers_are_refused,
+}
+
+/// Reads that replay another engine's rounding, a latent read staged or once in *Replay*, are refused, as are weights in blocks.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn reads_that_replay_or_weigh_in_blocks_are_refused() {
+    let device = device();
+    let p = AttendParams {
+        key_heads: 1,
+        value: PARAMS.key,
+        ..PARAMS
+    };
+    let keys = upload_bytes(&device, &[0; 4 * 8 * 4]);
+    let cached = || {
+        vec![CacheRows {
+            buffer: &keys,
+            start: 0,
+            rows: 4,
+        }]
+    };
+    let sequences = [KeyedRows {
+        start: 3,
+        rows: 1,
+        first: 0,
+        keys: cached(),
+        values: cached(),
+    }];
+    let words: Vec<u8> = [0_u32, 1, 2, 3]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let picks = upload_bytes(&device, &words);
+    let queries = device
+        .alloc(&TensorDesc::new(DType::F32, [1, p.heads * p.key]))
+        .unwrap();
+    let queries = CacheRows {
+        buffer: &queries,
+        start: 0,
+        rows: 1,
+    };
+    let mut out = device
+        .alloc(&TensorDesc::new(DType::F32, [1, p.heads * p.value]))
+        .unwrap();
+    let lengths = [4];
+    let refused = [
+        (Weighting::Staged, Some(&lengths[..])),
+        (
+            Weighting::Once {
+                profile: Profile::Replay,
+            },
+            None,
+        ),
+        (
+            Weighting::Blocks {
+                slots: 64,
+                rounded: DType::BF16,
+            },
+            None,
+        ),
+    ];
+    for (weighting, lengths) in refused {
+        let combining = Combining {
+            steps: Vec::new(),
+            sink: None,
+            weighting,
+        };
+        let sources = [PickedSource {
+            sequences: &sequences,
+            picks: (&picks, 4),
+            order: PickOrder::Ascending,
+            lengths,
+        }];
+        let queue = device.new_queue().unwrap();
+        let mut batch = queue.batch();
+        let result = device.attend_picked(&mut batch, &p, &combining, &queries, &sources, &mut out);
+        assert_matches!(result, Err(Error::Unsupported(_)), "{weighting:?}");
     }
 }

@@ -359,11 +359,13 @@ fn attend_picked(
         cuts,
         |b, batch, p, sequence, queries, out| {
             let sequences = [sequence];
-            let sources = [PickedSource {
-                sequences: &sequences,
-                picks: (&picks, width),
-            }];
-            b.attend_picked(batch, p, &softmax(), queries, &sources, out)
+            let sources = [PickedSource::ascending(&sequences, (&picks, width))];
+            let queries = CacheRows {
+                buffer: queries,
+                start: 0,
+                rows: NEW,
+            };
+            b.attend_picked(batch, p, &softmax(), &queries, &sources, out)
         },
     )
 }
@@ -1184,11 +1186,14 @@ fn picks_in_runs_apart_of_unlike_sequences_read_those_rows_alone() {
             [&buffers[0], &buffers[1]],
             out.unwrap().unwrap(),
             |b, batch, queries, sequences, out| {
-                let sources = [PickedSource {
-                    sequences,
-                    picks: (&picks, 4),
-                }];
-                b.attend_picked(batch, &SMALL, &combining, queries, &sources, out)
+                let sources = [PickedSource::ascending(sequences, (&picks, 4))];
+                let rows = sequences.iter().map(|s| s.rows).sum();
+                let queries = CacheRows {
+                    buffer: queries,
+                    start: 0,
+                    rows,
+                };
+                b.attend_picked(batch, &SMALL, &combining, &queries, &sources, out)
             },
         );
         sent.send(got).unwrap();

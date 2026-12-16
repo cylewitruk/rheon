@@ -41,6 +41,15 @@ fn ints(file: &Safetensors<Vec<u8>>, name: &str) -> Vec<i32> {
         .collect()
 }
 
+/// The first `rows` rows of `buffer`.
+const fn whole(buffer: &Buffer, rows: usize) -> CacheRows<'_, Backend> {
+    CacheRows {
+        buffer,
+        start: 0,
+        rows,
+    }
+}
+
 fn u32s(values: impl IntoIterator<Item = u32>) -> Buffer {
     Buffer::from_bytes(values.into_iter().flat_map(u32::to_le_bytes).collect())
 }
@@ -330,21 +339,12 @@ fn a_window_and_compressed_entries_read_in_one_softmax_with_a_sink() {
     let read_with = |sources: &[usize], sink: bool| {
         let (w, e) = (keyed(&window_buffer, 6), keyed(&entry_buffer, 5));
         let all = [
-            PickedSource {
-                sequences: &w,
-                picks: (&window_picks, window_width),
-            },
-            PickedSource {
-                sequences: &e,
-                picks: (&entry_picks, entry_width),
-            },
+            PickedSource::ascending(&w, (&window_picks, window_width)),
+            PickedSource::ascending(&e, (&entry_picks, entry_width)),
         ];
         let chosen: Vec<PickedSource<'_, _>> = sources
             .iter()
-            .map(|&i| PickedSource {
-                sequences: all[i].sequences,
-                picks: all[i].picks,
-            })
+            .map(|&i| PickedSource::ascending(all[i].sequences, all[i].picks))
             .collect();
         let combining = Combining {
             steps: Vec::new(),
@@ -353,6 +353,7 @@ fn a_window_and_compressed_entries_read_in_one_softmax_with_a_sink() {
         };
         let q = buffer(DType::BF16, &queries);
         let mut out = empty(&TensorDesc::new(DType::BF16, [4, heads * d]));
+        let q = whole(&q, 4);
         run(|b, batch| b.attend_picked(batch, &params, &combining, &q, &chosen, &mut out));
         read(DType::BF16, &out)
     };
@@ -856,14 +857,8 @@ fn sequences_whose_sources_start_elsewhere_read_as_each_alone() {
         let wp = words(&|s| picks[s].concat());
         let ep = words(&|s| entry_picks[s].concat());
         let sources = [
-            PickedSource {
-                sequences: &w,
-                picks: (&wp, 3),
-            },
-            PickedSource {
-                sequences: &e,
-                picks: (&ep, 2),
-            },
+            PickedSource::ascending(&w, (&wp, 3)),
+            PickedSource::ascending(&e, (&ep, 2)),
         ];
         let rows: usize = which.iter().map(|&s| all[s][0].1).sum();
         let first: usize = which.first().map_or(0, |&s| if s == 0 { 0 } else { 2 });
@@ -877,6 +872,7 @@ fn sequences_whose_sources_start_elsewhere_read_as_each_alone() {
             weighting: Weighting::Wide,
         };
         let mut out = empty(&TensorDesc::new(DType::F32, [rows, heads * d]));
+        let q = whole(&q, rows);
         run(|b, batch| b.attend_picked(batch, &params, &combining, &q, &sources, &mut out));
         read(DType::F32, &out)
     };
@@ -950,14 +946,8 @@ mod blocks {
         let (ws, es) = (rows(&w, PLACE + 1 - 80, 80), rows(&e, 0, 40));
         let (wp, ep) = (row(window, widths.0), row(entries, widths.1));
         let sources = [
-            PickedSource {
-                sequences: &ws,
-                picks: (&wp, widths.0),
-            },
-            PickedSource {
-                sequences: &es,
-                picks: (&ep, widths.1),
-            },
+            PickedSource::ascending(&ws, (&wp, widths.0)),
+            PickedSource::ascending(&es, (&ep, widths.1)),
         ];
         let sinks = sink.map(|s| buffer(DType::F32, &s));
         let combining = Combining {
@@ -966,6 +956,7 @@ mod blocks {
             weighting,
         };
         let mut out = empty(&TensorDesc::new(t, [1, 2 * D]));
+        let q = whole(&q, 1);
         run(|b, batch| b.attend_picked(batch, &params(), &combining, &q, &sources, &mut out));
         super::read(t, &out)
     }
@@ -1136,15 +1127,12 @@ fn weights_in_blocks_are_refused_by_other_reads_and_of_no_slots_or_types_not_flo
             values: cache(),
         }];
         let picks = u32s([200]);
-        let sources = [PickedSource {
-            sequences: &rows,
-            picks: (&picks, 1),
-        }];
+        let sources = [PickedSource::ascending(&rows, (&picks, 1))];
         let out = empty(&TensorDesc::new(DType::BF16, [1, 2 * blocks::D]));
         let checked = rheon_layers::attn::check_attend_picked(
             &blocks::params(),
             &combining,
-            &queries,
+            &whole(&queries, 1),
             &sources,
             &out,
         );
@@ -1174,19 +1162,20 @@ fn a_decoded_row_whose_window_isnt_full_reads_its_entries_from_after_the_windows
 }
 
 #[test]
-fn a_dense_read_and_its_backward_refuse_weights_in_blocks() {
+fn a_dense_read_and_its_backward_refuse_weights_other_than_wide() {
     use rheon_core::{Backend as _, Queue as _};
     use rheon_layers::attn::{Attend, AttendBack, AttendGradients, sources::All};
     let b = Backend::new();
-    let blocked = Weighting::Blocks {
-        slots: 64,
-        rounded: DType::BF16,
-    };
-    let combining: Combining<'_, Backend> = Combining {
-        steps: Vec::new(),
-        sink: None,
-        weighting: blocked,
-    };
+    let weighings = [
+        Weighting::Blocks {
+            slots: 64,
+            rounded: DType::BF16,
+        },
+        Weighting::Once {
+            profile: Profile::Native,
+        },
+        Weighting::Staged,
+    ];
     let (wk, _, q) = blocks::caches();
     let (keys, queries) = (buffer(DType::BF16, &wk), buffer(DType::BF16, &q));
     let cache = || {
@@ -1213,41 +1202,48 @@ fn a_dense_read_and_its_backward_refuse_weights_in_blocks() {
     let refused = |r: rheon_core::Result<()>| {
         assert_matches!(r, Err(rheon_core::Error::Unsupported(_)));
     };
-    refused(Attend::<All>::attend(
-        &b,
-        &mut batch,
-        &params,
-        &(),
-        &combining,
-        &queries,
-        &rows,
-        &mut out,
-    ));
-    refused(AttendBack::<All>::attend_normalized(
-        &b,
-        &mut batch,
-        &params,
-        &(),
-        &combining,
-        &queries,
-        &rows,
-        &mut out,
-        &mut norms,
-    ));
-    let gradients = AttendGradients {
-        queries: None,
-        sequences: Vec::new(),
-    };
     let dy = empty(&TensorDesc::new(DType::F32, [1, 2 * blocks::D]));
-    refused(AttendBack::<All>::attend_back(
-        &b,
-        &mut batch,
-        &params,
-        &(),
-        &combining,
-        [&queries, &norms],
-        &rows,
-        &dy,
-        gradients,
-    ));
+    for weighting in weighings {
+        let combining: Combining<'_, Backend> = Combining {
+            steps: Vec::new(),
+            sink: None,
+            weighting,
+        };
+        refused(Attend::<All>::attend(
+            &b,
+            &mut batch,
+            &params,
+            &(),
+            &combining,
+            &queries,
+            &rows,
+            &mut out,
+        ));
+        refused(AttendBack::<All>::attend_normalized(
+            &b,
+            &mut batch,
+            &params,
+            &(),
+            &combining,
+            &queries,
+            &rows,
+            &mut out,
+            &mut norms,
+        ));
+        let gradients = AttendGradients {
+            queries: None,
+            sequences: Vec::new(),
+        };
+        refused(AttendBack::<All>::attend_back(
+            &b,
+            &mut batch,
+            &params,
+            &(),
+            &combining,
+            [&queries, &norms],
+            &rows,
+            &dy,
+            gradients,
+        ));
+    }
 }

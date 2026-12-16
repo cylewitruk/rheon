@@ -21,10 +21,10 @@ use crate::{
     Backend, Batch, Buffer,
     attn::{Part, gather, last, parts, spans, too_many},
     base::{
-        self, Element, Family, launch_over, native, product_launch, project, record, record_norm,
-        u64_of,
+        self, Element, Family, kernel, launch_over, native, product_launch, project, record,
+        record_norm, u64_of,
     },
-    kernels::Arg,
+    kernels::{Arg, Launch},
     matrix::Matrix,
     queue::copy,
     tables::table,
@@ -33,6 +33,46 @@ use crate::{
 const POOL: Family = Family::new("pool_f32", "pool_bf16");
 const LATENT_WEIGHTS: Family = Family::new("latent_weights_f32", "latent_weights_bf16");
 const LATENT_VALUES: Family = Family::new("latent_values_f32", "latent_values_bf16");
+
+/// The launches of a latent read of `rows` rows in Native arithmetic, as [`Weighting::Once`](rheon_layers::attn::Weighting::Once)
+/// says, its weights then its values: `queries` and `out` are rows of `heads` heads `width` wide, and of `tables`, each row's sequence's
+/// latents' address, its count of picks, and where its weights start, of `weights` in all; `picks` are rows of `picked`, the places
+/// it reads. `held` is what is read through the tables.
+#[expect(clippy::too_many_arguments, reason = "the operands of a read")]
+pub fn launches(
+    backend: &Backend,
+    t: Element,
+    (heads, width, scale): (usize, usize, f32),
+    [queries, out]: [Arg; 2],
+    ([spans, counts, at], picks, picked): ([Buffer; 3], Arg, usize),
+    weights: usize,
+    held: &[Arg],
+    rows: usize,
+) -> Result<[Launch; 2]> {
+    let scratch = backend.alloc_unset(&TensorDesc::new(DType::F32, [weights.max(1)]))?;
+    let reading = [
+        Arg::In(spans.0),
+        picks,
+        Arg::U64(u64_of(picked)),
+        Arg::In(counts.0),
+        Arg::In(at.0),
+    ];
+    let shape = [rows, heads, width].map(|n| Arg::U64(u64_of(n)));
+    let mut args = vec![queries];
+    args.extend(reading.iter().cloned());
+    args.push(Arg::Out(Arc::clone(&scratch.0)));
+    args.extend(shape.iter().cloned());
+    args.push(Arg::F32(scale));
+    args.extend(held.iter().cloned());
+    let weighed = launch_over(backend, t, LATENT_WEIGHTS, rows * heads, args)?;
+
+    let mut args = Vec::from(reading);
+    args.extend([Arg::In(scratch.0), out]);
+    args.extend(shape);
+    args.extend(held.iter().cloned());
+    let read = launch_over(backend, t, LATENT_VALUES, rows * heads * width, args)?;
+    Ok([weighed, read])
+}
 
 /// A row that reads every key up to its own.
 const ALL: u32 = u32::MAX;
@@ -396,8 +436,9 @@ impl Backend {
         Ok((spans, held))
     }
 
-    /// Records what each head of each row reads, into a new buffer as `[heads, rows, latent]`: `queries` are as that, `latents` what
-    /// the rows' spans read, and `chosen` each choosing row's blocks, how many, and their size.
+    /// Records what each head of each row reads, into a new buffer of rows of heads: `queries` are as that, `latents` what the rows'
+    /// spans read, and `chosen` each choosing row's blocks, how many, and their size. Each row's places are written first, as a read by
+    /// picks takes them.
     #[expect(clippy::too_many_arguments, reason = "the operands of attention")]
     fn attended(
         &self,
@@ -413,42 +454,45 @@ impl Backend {
         let (chosen, most, block) = chosen.map_or((Arg::Null, 0, 1), |(chosen, most, block)| {
             (Arg::In(chosen.0), most, block)
         });
-        let reading = vec![
+        let counts = table(self, &reads.counts)?;
+        let width = reads.counts.iter().copied().max().unwrap_or(0);
+        let width = usize::try_from(width).map_err(|_| too_many())?.max(1);
+        let listed = self.alloc_unset(&TensorDesc::new(DType::U32, [rows, width]))?;
+        let args = vec![
             Arg::In(places.0),
             Arg::In(picks.0),
             chosen,
             Arg::U32(most),
             Arg::U64(u64_of(block)),
-            Arg::In(table(self, &reads.counts)?.0),
-            Arg::In(table(self, &reads.at)?.0),
+            Arg::In(Arc::clone(&counts.0)),
+            Arg::Out(Arc::clone(&listed.0)),
+            Arg::U64(u64_of(rows)),
+            Arg::U64(u64_of(width)),
         ];
-        let shape = [rows, p.heads, p.latent].map(|n| Arg::U64(u64_of(n)));
-        let scratch = self.alloc_unset(&TensorDesc::new(DType::F32, [reads.weights]))?;
-        let spans = table(self, &reads.spans)?;
-        let mut args = vec![
-            Arg::In(Arc::clone(&queries.0)),
-            Arg::In(Arc::clone(&spans.0)),
-        ];
-        args.extend(reading.iter().cloned());
-        args.push(Arg::Out(Arc::clone(&scratch.0)));
-        args.extend(shape.iter().cloned());
-        args.push(Arg::F32(p.scale()));
-        args.extend(latents.iter().cloned());
+        let function = kernel(self, "latent_picks")?;
         record(
             batch,
-            launch_over(self, t, LATENT_WEIGHTS, rows * p.heads, args)?,
+            Launch::over(&self.device, function, u64_of(rows * width), args)?,
         );
 
-        let attended = self.alloc_unset(&TensorDesc::new(t.dtype(), [p.heads * rows, p.latent]))?;
-        let mut args = vec![Arg::In(spans.0)];
-        args.extend(reading);
-        args.extend([Arg::In(scratch.0), Arg::Out(Arc::clone(&attended.0))]);
-        args.extend(shape);
-        args.extend(latents.iter().cloned());
-        record(
-            batch,
-            launch_over(self, t, LATENT_VALUES, rows * p.heads * p.latent, args)?,
-        );
+        let attended = self.alloc_unset(&TensorDesc::new(t.dtype(), [rows, p.heads * p.latent]))?;
+        let tables = [table(self, &reads.spans)?, counts, table(self, &reads.at)?];
+        let launches = launches(
+            self,
+            t,
+            (p.heads, p.latent, p.scale()),
+            [
+                Arg::In(Arc::clone(&queries.0)),
+                Arg::Out(Arc::clone(&attended.0)),
+            ],
+            (tables, Arg::In(listed.0), width),
+            reads.weights,
+            latents,
+            rows,
+        )?;
+        for launch in launches {
+            record(batch, launch);
+        }
         Ok(attended)
     }
 }
@@ -510,8 +554,6 @@ where
                 &queries,
                 &mut latent,
             )?;
-            // Attention reads them head by head.
-            let queries = base::permuted(self, batch, t, &latent, [rows, p.heads, p.latent])?;
 
             let indexed = p.index.zip(w.index.as_ref());
             let pooled = match indexed {
@@ -541,13 +583,11 @@ where
                 batch,
                 t,
                 p,
-                (&queries, &latents),
+                (&latent, &latents),
                 &reads,
                 [places, picks],
                 chosen,
             )?;
-            // Back to rows of heads, as the value products take them.
-            let attended = base::permuted(self, batch, t, &attended, [p.heads, rows, p.latent])?;
             let mut values =
                 self.alloc_unset(&TensorDesc::new(p.dtype, [rows, p.heads * p.value]))?;
             base::grouped(

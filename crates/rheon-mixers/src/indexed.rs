@@ -199,10 +199,12 @@ where
         index.keep(batch, &mut pooled, &raw, blocks.as_ref())?;
         let picks = index.pick(batch, &asked, &pooled)?;
         let keyed = K::keyed(&keyed)?;
-        let sources = [PickedSource {
-            sequences: &keyed,
-            picks: (&picks, i.picks()),
-        }];
+        let sources = [PickedSource::ascending(&keyed, (&picks, i.picks()))];
+        let queries = CacheRows {
+            buffer: &queries,
+            start: 0,
+            rows: cx.rows,
+        };
         cx.backend
             .attend_picked(batch, cx.params, combining, &queries, &sources, out)?;
         Ok(carried)

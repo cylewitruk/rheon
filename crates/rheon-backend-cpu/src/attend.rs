@@ -5,11 +5,11 @@ use std::ops::Range;
 use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers::{
     attn::{
-        Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, Combining, KeyedRows,
-        MaskBlocks, PickBest, PickParams, PickedSource, PoolGated, PoolParams, Rotate, RotateBack,
-        RotateParams, ScoreStep, Sources, Span, UNPICKED, Unrotate, Weighting, best_blocks,
-        check_attend, check_attend_back, check_attend_picked, check_mask_blocks, check_pick_best,
-        check_pool_gated, check_rotate,
+        Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, CacheRows, Combining,
+        KeyedRows, MaskBlocks, PickBest, PickOrder, PickParams, PickedSource, PoolGated,
+        PoolParams, Rotate, RotateBack, RotateParams, Rounding, ScoreStep, Sources, Span, UNPICKED,
+        Unrotate, Weighting, best_blocks, check_attend, check_attend_back, check_attend_picked,
+        check_mask_blocks, check_pick_best, check_pool_gated, check_rotate,
     },
     base::{Contribution, Unary},
 };
@@ -20,7 +20,7 @@ use crate::{
     back::{Out, slope},
     cores,
     element::{Element, decode},
-    math::{dot, maximum, unary},
+    math::{self, dot, maximum, unary},
 };
 
 pub enum Op {
@@ -73,6 +73,8 @@ pub enum Op {
         /// What each row reads, if another op wrote it: of each source, its sequences, and `u32` places of them, so many a row; else
         /// each of `sequences`' `reads`.
         picks: Vec<Picked>,
+        /// The first row of the call, of `queries`, `out` and each source's picks.
+        at: usize,
         out: Buffer,
         /// Where each row's and head's normalization goes, if anywhere.
         norms: Option<Buffer>,
@@ -88,14 +90,26 @@ pub enum Step {
     Distance(Buffer),
 }
 
-/// One sequence's keys and values, and what each of its rows reads of them.
-/// One source that rows read by picks: its sequences, and each row's picks in them, `width` a row.
+/// How a read by picks weighs: [`Weighting`] with what it needs.
+#[derive(Clone, Copy)]
+enum Read {
+    Wide,
+    /// Slots of a block, and what weights are rounded to.
+    Blocks(usize, Element),
+    Latent(Rounding),
+}
+
+/// One source that rows read by picks: its sequences, and each row's picks in them, `width` a row, in `order`; and each of the call's
+/// rows' count of them, if given.
 pub struct Picked {
     sequences: Vec<Keyed>,
     picks: Buffer,
     width: usize,
+    order: PickOrder,
+    lengths: Option<Vec<usize>>,
 }
 
+/// One sequence's keys and values, and what each of its rows reads of them.
 pub struct Keyed {
     start: usize,
     rows: usize,
@@ -145,13 +159,17 @@ impl Op {
                 queries,
                 sequences,
                 picks,
+                at,
                 out,
                 norms,
                 weighting,
             } => {
                 let combining = loaded(&steps, sink.as_ref());
-                let queries = t.read(&queries);
-                let mut rows = queries.chunks_exact(params.heads * params.key);
+                // The call's rows of the step's.
+                let query = params.heads * params.key;
+                let count = sequences.iter().map(|s| s.rows).sum::<usize>();
+                let queries = t.read_part(&queries, at * query..(at + count) * query);
+                let mut rows = queries.chunks_exact(query);
                 let widths = (
                     params.key_heads * params.key,
                     params.key_heads * params.value,
@@ -160,21 +178,37 @@ impl Op {
                 let picked = (picks.iter())
                     .map(|source| {
                         let words = source.picks.lock();
-                        let mut rows = words.chunks_exact(source.width * 4);
+                        let mut rows = words.chunks_exact(source.width * 4).skip(at);
+                        let mut lengths = source.lengths.iter().flatten();
                         (source.sequences.iter())
                             .map(|s| {
                                 let places = s.start..s.start + s.rows;
                                 // Places first: `zip` takes a row of picks before it finds the places ended.
                                 let rows = places.zip(rows.by_ref());
-                                rows.map(|(place, words)| row_picks(words, place, s))
-                                    .collect::<Result<Vec<_>>>()
+                                rows.map(|(place, words)| {
+                                    let at = row_picks(words, place, s, source.order)?;
+                                    match lengths.next() {
+                                        Some(&length) if length != at.len() => {
+                                            Err(Error::Shape(format!(
+                                                "row {place} reads {length} of {} picks",
+                                                at.len()
+                                            )))
+                                        }
+                                        _ => Ok(at),
+                                    }
+                                })
+                                .collect::<Result<Vec<_>>>()
                             })
                             .collect::<Result<Vec<_>>>()
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let rounded = match weighting {
-                    Weighting::Wide => None,
-                    Weighting::Blocks { slots, rounded } => Some((slots, Element::new(rounded)?)),
+                let read = match weighting {
+                    Weighting::Wide => Read::Wide,
+                    Weighting::Blocks { slots, rounded } => {
+                        Read::Blocks(slots, Element::new(rounded)?)
+                    }
+                    Weighting::Once { .. } => Read::Latent(Rounding::Once),
+                    Weighting::Staged => Read::Latent(Rounding::Staged),
                 };
                 // Multiplications of a row that reads so many keys.
                 let width = params.heads.saturating_mul(params.key + params.value);
@@ -225,22 +259,45 @@ impl Op {
                         let (mut keys, mut held, mut places) = (Vec::new(), Vec::new(), Vec::new());
                         // Each pick's slot: the widths of the sources before its own, and its rank there.
                         let (mut slots, mut before) = (Vec::new(), 0);
+                        let latent = matches!(read, Read::Latent(_));
                         for (source, picked) in picks.iter().zip(&picked) {
                             let (s, at) = (&source.sequences[i], &picked[i][r]);
-                            keys.extend(attn::read_rows(t, &s.keys, widths.0, at));
-                            held.extend(attn::read_rows(t, &s.values, widths.1, at));
+                            keys.extend(attn::read_picked(t, &s.keys, widths.0, at));
+                            // A latent read's values are its keys.
+                            if !latent {
+                                held.extend(attn::read_picked(t, &s.values, widths.1, at));
+                            }
                             places.extend(at.iter().map(|&at| s.first + at));
                             slots.extend((0..at.len()).map(|rank| before + rank));
                             before += source.width;
                         }
-                        let read = (&keys[..], &held[..], place);
+                        let reading = (&keys[..], &held[..], place);
                         let mut own = norms.is_some().then(Vec::new);
-                        let row = if let Some(weighting) = rounded {
-                            let at = (&places[..], &slots[..]);
-                            blocked(t, &params, &combining, row, read, at, weighting)
-                        } else {
-                            let places = places.iter().copied().enumerate();
-                            attended(t, &params, &combining, row, read, &places, own.as_mut())
+                        let row = match read {
+                            Read::Blocks(block, rounded) => {
+                                let at = (&places[..], &slots[..]);
+                                blocked(t, &params, &combining, row, reading, at, (block, rounded))
+                            }
+                            Read::Latent(rounding) => {
+                                let keys: Vec<&[f32]> = keys.chunks_exact(params.key).collect();
+                                let heads = row.chunks_exact(params.key);
+                                let heads = heads.flat_map(|query| {
+                                    latent_head(t, params.scale, rounding, query, &keys)
+                                });
+                                heads.collect()
+                            }
+                            Read::Wide => {
+                                let places = places.iter().copied().enumerate();
+                                attended(
+                                    t,
+                                    &params,
+                                    &combining,
+                                    row,
+                                    reading,
+                                    &places,
+                                    own.as_mut(),
+                                )
+                            }
                         };
                         [(row, own)]
                     }));
@@ -249,7 +306,8 @@ impl Op {
                     let bytes: Vec<u8> = normalized.iter().flat_map(|v| v.to_le_bytes()).collect();
                     norms.overwrite(&bytes)?;
                 }
-                t.write(&out, &values)
+                let row = params.heads * params.value;
+                t.write_part(&out, at * row, &values)
             }
             Self::AttendBack(back) => back.run(),
             Self::PoolGated {
@@ -622,6 +680,32 @@ fn blocked(
     out
 }
 
+/// What one head of a latent read reads of `keys`, which are its values, with `query`, as [`Weighting::Once`] or, if `rounding` is
+/// staged, [`Weighting::Staged`] says.
+pub fn latent_head(
+    t: Element,
+    scale: f32,
+    rounding: Rounding,
+    query: &[f32],
+    keys: &[&[f32]],
+) -> Vec<f32> {
+    let inner = |v: f32| match rounding {
+        Rounding::Once => v,
+        Rounding::Staged => t.round(v),
+    };
+    let scale = inner(scale);
+    let q: Vec<f32> = query.iter().map(|q| inner(scale * q)).collect();
+    let scores: Vec<f32> = keys.iter().map(|key| inner(dot(&q, key))).collect();
+    let weights: Vec<f32> = math::softmax(&scores).into_iter().map(inner).collect();
+    let mut out = vec![0.0_f32; query.len()];
+    for (weight, key) in weights.iter().zip(keys) {
+        for (o, k) in out.iter_mut().zip(*key) {
+            *o += weight * k;
+        }
+    }
+    out.iter().map(|&v| t.round(v)).collect()
+}
+
 /// How many places `key` is before `row`, or less than zero after it.
 #[expect(clippy::cast_precision_loss, reason = "rounded once")]
 fn distance(row: usize, key: usize) -> f32 {
@@ -804,6 +888,7 @@ impl<S: Sources> Attend<S> for Backend {
             queries: queries.alias(),
             sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
             picks: Vec::new(),
+            at: 0,
             out: out.alias(),
             norms: None,
             weighting: Weighting::Wide,
@@ -842,6 +927,7 @@ impl<S: Sources> AttendBack<S> for Backend {
             queries: queries.alias(),
             sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
             picks: Vec::new(),
+            at: 0,
             out: out.alias(),
             norms: Some(norms.alias()),
             weighting: Weighting::Wide,
@@ -924,7 +1010,7 @@ impl AttendPicked for Backend {
         batch: &mut Batch,
         params: &AttendParams,
         combining: &Combining<'_, Self>,
-        queries: &Buffer,
+        queries: &CacheRows<'_, Self>,
         sources: &[PickedSource<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
@@ -935,6 +1021,8 @@ impl AttendPicked for Backend {
                 sequences: keyed(source.sequences, |_| Vec::new()),
                 picks: source.picks.0.alias(),
                 width: source.picks.1,
+                order: source.order,
+                lengths: source.lengths.map(<[usize]>::to_vec),
             })
             .collect();
         let first = sources.first().map_or(&[][..], |source| source.sequences);
@@ -943,9 +1031,10 @@ impl AttendPicked for Backend {
             params: *params,
             steps: steps(combining),
             sink: combining.sink.map(Buffer::alias),
-            queries: queries.alias(),
+            queries: queries.buffer.alias(),
             sequences: keyed(first, |_| Vec::new()),
             picks,
+            at: queries.start,
             out: out.alias(),
             norms: None,
             weighting: combining.weighting,
@@ -984,25 +1073,27 @@ fn steps(combining: &Combining<'_, Backend>) -> Vec<Step> {
 }
 
 /// The keys that a row at `place` of `s` reads, from its row of picks, `u32` places: their indices among the sequence's keys, from its first
-/// key through the row's own place, ascending, then [`UNPICKED`]. Fails if it names another place.
-fn row_picks(words: &[u8], place: usize, s: &Keyed) -> Result<Vec<usize>> {
+/// key through the row's own place, in `order`, then [`UNPICKED`]. Fails if it names another place, or isn't in `order`.
+fn row_picks(words: &[u8], place: usize, s: &Keyed, order: PickOrder) -> Result<Vec<usize>> {
     let mut words = words.as_chunks().0.iter().map(|&w| u32::from_le_bytes(w));
-    let mut at: Vec<usize> = Vec::new();
+    let mut places: Vec<usize> = Vec::new();
     for pick in words.by_ref().take_while(|&p| p != UNPICKED) {
-        let index = usize::try_from(pick)
-            .ok()
-            .and_then(|p| p.checked_sub(s.first));
-        let fits =
-            |i: usize| i < s.held && s.first + i <= place && at.last().is_none_or(|&l| i > l);
-        let Some(index) = index.filter(|&i| fits(i)) else {
+        let at = usize::try_from(pick).ok();
+        let fits = |p: &usize| p.checked_sub(s.first).is_some_and(|i| i < s.held) && *p <= place;
+        let Some(at) = at.filter(fits) else {
             return Err(Error::Shape(format!("row {place} picks {pick}")));
         };
-        at.push(index);
+        places.push(at);
     }
     if words.any(|p| p != UNPICKED) {
         return Err(Error::Shape(format!("row {place} picks after its last")));
     }
-    Ok(at)
+    if !order.holds(&places, place) {
+        return Err(Error::Shape(format!(
+            "row {place} picks {places:?}, not each once in {order:?}"
+        )));
+    }
+    Ok(places.into_iter().map(|p| p - s.first).collect())
 }
 
 impl PoolGated for Backend {

@@ -13,6 +13,8 @@ constant bool attend_sinks [[function_constant(351)]];
 constant bool sunk = is_function_constant_defined(attend_sinks) && attend_sinks;
 constant bool attend_steps [[function_constant(352)]];
 constant bool stepped = is_function_constant_defined(attend_steps) && attend_steps;
+constant bool attend_ordered [[function_constant(358)]];
+constant bool ordered = is_function_constant_defined(attend_ordered) && attend_ordered;
 
 // Sources that a call reads by picks at most.
 constant constexpr uint SOURCES = 4;
@@ -44,14 +46,16 @@ struct AttendSizes {
 
 static_assert(sizeof(AttendSizes) == 48, "as the host writes it");
 
-// A source that rows read by picks: the place of its first key and value, how many it holds, and its picks of a row.
+// A source that rows read by picks: the place of its first key and value, how many it holds, its picks of a row, and their order:
+// ascending if `block` is 0, else in whole blocks of `block` places.
 struct AttendSource {
   ulong first;
   uint held;
   uint width;
+  uint block;
 };
 
-static_assert(sizeof(AttendSource) == 16, "as the host writes it");
+static_assert(sizeof(AttendSource) == 24, "as the host writes it");
 
 // The sources' buffers of picks, keys and values, those past the call's bound to the first's.
 template <typename T>
@@ -158,9 +162,9 @@ inline uint2 runs_of(uint count) {
   return uint2(uint(leaves), uint((leaves + RUN - 1) / RUN));
 }
 
-// Whether pick `i` of a row at `place` of a source is wrong, given the one before it: not ascending, before the source's first key,
-// past its keys or the row, or after the row's first `UNPICKED`.
-inline bool wrong_pick(const device uint* own, ulong i, ulong place, const constant AttendSource& source) {
+// Whether pick `i` of a row at `place` of a source read ascending is wrong, given the one before it: not ascending, before the source's
+// first key, past its keys or the row, or after the row's first `UNPICKED`.
+inline bool wrong_ascending(const device uint* own, ulong i, ulong place, const constant AttendSource& source) {
   const uint pick = own[i], before = i > 0 ? own[i - 1] : 0;
   if (pick == 0xFFFFFFFFu) {
     return false;
@@ -170,38 +174,87 @@ inline bool wrong_pick(const device uint* own, ulong i, ulong place, const const
   return after_end || wrong_place || (i > 0 && before >= pick);
 }
 
+// Whether pick `i` of a row at `place` of a source read in blocks of `block` is wrong, given the `count` before its first `UNPICKED`:
+// after those and not `UNPICKED`; before the source's first key, past its keys or the row; before the last whole block's end, not of a
+// whole block from a multiple of `block`; after it, not of the row's unfinished block, ascending. That each block is named once is
+// `repeated_block`'s.
+inline bool wrong_in_blocks(const device uint* own, ulong i, uint count, ulong place, const constant AttendSource& source) {
+  const uint pick = own[i];
+  if (i >= count) {
+    return pick != 0xFFFFFFFFu;
+  }
+  if (ulong(pick) < source.first || ulong(pick) - source.first >= source.held || ulong(pick) > place) {
+    return true;
+  }
+  const uint block = source.block, whole = count / block * block;
+  if (i >= whole) {
+    return ulong(pick) < (place + 1) / block * block || (i > whole && own[i - 1] >= pick);
+  }
+  const uint start = own[i - i % block];
+  return start % block != 0 || ulong(pick) != ulong(start) + i % block;
+}
+
+// Whether pick `i`, of `count` before its row's first `UNPICKED`, is the first of a whole block of `block` that an earlier block's first
+// names: the blocks' firsts compared pairwise.
+inline bool repeated_block(const device uint* own, ulong i, uint count, uint block) {
+  if (i % block != 0 || i >= count / block * block) {
+    return false;
+  }
+  for (ulong j = 0; j < i; j += block) {
+    if (own[j] == own[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Checks a row's picks of every source of the call, `threads` threads from `tid`, before anything is loaded by them, and finds how many
-// each source has before its first `UNPICKED`. A wrong pick raises `wrong`, and gives false.
+// each source has before its first `UNPICKED`. Ascending picks are checked as they are scanned; if `blocks`, which a kernel knows when
+// it is compiled, picks in blocks after, once their count is known, and their blocks compared pairwise if `pairwise`. A wrong pick
+// raises `wrong`, and gives false.
 inline bool checked_row(
     const device uint* const (&picks)[SOURCES], ulong place, const constant AttendSource* table, uint sources, uint tid,
     uint threads, threadgroup atomic_uint& bad, threadgroup atomic_uint (&ends)[SOURCES], device atomic_uint* wrong,
-    thread uint (&counts)[SOURCES]) {
+    thread uint (&counts)[SOURCES], bool blocks, bool pairwise) {
   if (tid == 0) {
     atomic_store_explicit(&bad, 0, memory_order_relaxed);
     for (uint s = 0; s < SOURCES; s++) {
-      atomic_store_explicit(&ends[s], table[s].width, memory_order_relaxed);
+      atomic_store_explicit(&ends[s], s < sources ? table[s].width : 0, memory_order_relaxed);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint s = 0; s < sources; s++) {
+    const bool ascending = table[s].block == 0;
     for (ulong i = tid; i < table[s].width; i += threads) {
       if (picks[s][i] == 0xFFFFFFFFu) {
         atomic_fetch_min_explicit(&ends[s], uint(i), memory_order_relaxed);
       }
-      if (wrong_pick(picks[s], i, place, table[s])) {
+      if (ascending && wrong_ascending(picks[s], i, place, table[s])) {
         atomic_store_explicit(&bad, 1, memory_order_relaxed);
       }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = 0; s < SOURCES; s++) {
+    counts[s] = atomic_load_explicit(&ends[s], memory_order_relaxed);
+  }
+  if (blocks) {
+    for (uint s = 0; s < sources; s++) {
+      const uint block = table[s].block;
+      for (ulong i = tid; block != 0 && i < table[s].width; i += threads) {
+        const bool repeated = pairwise && repeated_block(picks[s], i, counts[s], block);
+        if (repeated || wrong_in_blocks(picks[s], i, counts[s], place, table[s])) {
+          atomic_store_explicit(&bad, 1, memory_order_relaxed);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   if (atomic_load_explicit(&bad, memory_order_relaxed) != 0) {
     if (tid == 0) {
       atomic_store_explicit(wrong, 1, memory_order_relaxed);
     }
     return false;
-  }
-  for (uint s = 0; s < SOURCES; s++) {
-    counts[s] = atomic_load_explicit(&ends[s], memory_order_relaxed);
   }
   return true;
 }
@@ -304,7 +357,7 @@ template <typename T, int DK, int DV>
       by.picks[s] += size_t(row) * table[s].width;
     }
     uint counts[SOURCES];
-    if (!checked_row(by.picks, place, table, sizes.sources, tid, GROUPS * 32, bad, first_unpicked, wrong, counts)) {
+    if (!checked_row(by.picks, place, table, sizes.sources, tid, GROUPS * 32, bad, first_unpicked, wrong, counts, ordered, false)) {
       return;
     }
     ranks = ranks_of(counts, sizes.sources);
@@ -649,7 +702,7 @@ template <typename T, int DK, int DV>
     by.picks[s] += size_t(row) * table[s].width;
   }
   uint counts[SOURCES];
-  if (!checked_row(by.picks, place, table, sizes.sources, tid, THREADS, bad, ends, wrong, counts)) {
+  if (!checked_row(by.picks, place, table, sizes.sources, tid, THREADS, bad, ends, wrong, counts, ordered, false)) {
     return;
   }
   const Ranks ranks = ranks_of(counts, sizes.sources);
@@ -859,7 +912,7 @@ template <typename T, int DK, int DV>
     by.picks[s] += size_t(row) * table[s].width;
   }
   uint counts[SOURCES];
-  if (!checked_row(by.picks, place, table, sizes.sources, tid, THREADS, bad, ends, wrong, counts)) {
+  if (!checked_row(by.picks, place, table, sizes.sources, tid, THREADS, bad, ends, wrong, counts, ordered, false)) {
     return;
   }
   const Ranks ranks = ranks_of(counts, sizes.sources);
@@ -1069,5 +1122,155 @@ template <typename T, int DK, int DV>
       }
       answers[fm * DV + tile * 8 + fn + e] = static_cast<T>(value);
     }
+  }
+}
+
+// A latent read: one source of one key head whose keys are its values, read by its picks, which `check_picks` checks once a row, or
+// by its first keys.
+
+// Products are added after they are rounded, except where `fma` says otherwise.
+#pragma METAL fp contract(off)
+
+// A row's count that says its picks are wrong.
+constant constexpr uint WRONG_ROW = 0xFFFFFFFFu;
+
+// Whether a latent read reads by picks, or its first keys.
+constant bool latent_picks [[function_constant(357)]];
+constant bool listed = is_function_constant_defined(latent_picks) && latent_picks;
+
+// Each row's picks of a source checked once, their blocks pairwise, a threadgroup a row at `start + row`: its count of picks, or
+// `WRONG_ROW` if a pick is wrong or, if `lengthed`, its count isn't its length. A wrong row raises `wrong`.
+template <typename I>
+[[kernel, max_total_threads_per_threadgroup(256)]] void check_picks(
+    const device I* picks [[buffer(0)]],
+    device uint* counts [[buffer(1)]],
+    const constant AttendSource& source [[buffer(2)]],
+    const constant ulong& start [[buffer(3)]],
+    const device uint* lengths [[buffer(4)]],
+    const constant uint& lengthed [[buffer(5)]],
+    device atomic_uint* wrong [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]]) {
+  threadgroup atomic_uint bad;
+  threadgroup atomic_uint ends[SOURCES];
+  const device uint* own = picks + size_t(row) * source.width;
+  const device uint* const all[SOURCES] = {own, own, own, own};
+  uint found[SOURCES];
+  const bool checked = checked_row(all, start + row, &source, 1, tid, threads, bad, ends, wrong, found, true, true);
+  if (tid == 0) {
+    const bool fits = checked && (lengthed == 0 || found[0] == lengths[row]);
+    if (checked && !fits) {
+      atomic_store_explicit(wrong, 1, memory_order_relaxed);
+    }
+    counts[row] = fits ? found[0] : WRONG_ROW;
+  }
+}
+
+// Values times a scale, both rounded to `U`.
+template <typename T, typename U>
+[[kernel]] void scaled(
+    const device T* x [[buffer(0)]],
+    device U* out [[buffer(1)]],
+    const constant float& scale [[buffer(2)]],
+    uint at [[thread_position_in_grid]]) {
+  out[at] = static_cast<U>(float(x[at]) * float(static_cast<U>(scale)));
+}
+
+// Keys a threadgroup of `gather_picked` copies.
+constant constexpr uint GATHERED = 32;
+
+// The `length` keys that a row reads, in the order of its picks, next to each other, `GATHERED` a threadgroup; nothing if its `count`
+// says its picks are wrong.
+template <typename T>
+[[kernel]] void gather_picked(
+    const device T* keys [[buffer(0)]],
+    const device uint* picks [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const device uint* count [[buffer(3)]],
+    const constant uint& length [[buffer(4)]],
+    const constant uint& width [[buffer(5)]],
+    uint part [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]]) {
+  if (count[0] == WRONG_ROW) {
+    return;
+  }
+  const uint first = part * GATHERED;
+  for (uint i = tid; i < GATHERED * width; i += threads) {
+    const uint at = first + i / width, channel = i % width;
+    if (at < length) {
+      out[size_t(at) * width + channel] = keys[size_t(picks[at]) * width + channel];
+    }
+  }
+}
+
+// Attention in `f32` over the keys that a row reads, after MLX's one-pass vector attention: a threadgroup of 32 SIMD groups per head
+// `at.x` of row `at.y`; a lane has the next values of a latent, and a SIMD group every 32nd key. A row reads `counts[at.y]` keys: by its
+// picks, `width` a row, if `listed`, else its sequence's first ones; none, writing nothing, if its count says its picks are wrong.
+template <typename T, int D>
+[[kernel, max_total_threads_per_threadgroup(1024)]] void attend_once(
+    const device T* queries [[buffer(0)]],
+    const device T* keys [[buffer(1)]],
+    const device uint* picks [[buffer(2), function_constant(listed)]],
+    device T* out [[buffer(3)]],
+    const device uint* counts [[buffer(4)]],
+    const constant float& scale [[buffer(5)]],
+    const constant uint& width [[buffer(6)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint2 grid [[threadgroups_per_grid]],
+    uint group [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int PART = (D + 31) / 32;
+  threadgroup float outputs[32 * 32];
+  threadgroup float maxima[32];
+  threadgroup float totals[32];
+
+  const uint head = at.x, row = at.y, count = counts[row];
+  if (count == WRONG_ROW) {
+    return;
+  }
+  const device uint* own = listed ? picks + size_t(row) * width : nullptr;
+  const size_t first_value = (size_t(row) * grid.x + head) * D;
+  const int first = PART * int(lane);
+  float q[PART], k[PART], o[PART];
+  for (int i = 0; i < PART; i++) {
+    q[i] = first + i < D ? scale * float(queries[first_value + first + i]) : 0;
+    o[i] = 0;
+  }
+  float most = -FLT_MAX, total = 0;
+  for (uint read = group; read < count; read += 32) {
+    const device T* key = keys + size_t(listed ? own[read] : read) * D;
+    float score = 0;
+    for (int i = 0; i < PART; i++) {
+      k[i] = first + i < D ? float(key[first + i]) : 0;
+      score = fma(q[i], k[i], score);
+    }
+    score = simd_sum(score);
+    const float next = max(most, score);
+    const float factor = fast::exp(most - next), weight = fast::exp(score - next);
+    most = next;
+    total = fma(total, factor, weight);
+    for (int i = 0; i < PART; i++) {
+      o[i] = fma(o[i], factor, weight * k[i]);
+    }
+  }
+  if (lane == 0) {
+    maxima[group] = most;
+    totals[group] = total;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  most = maxima[lane];
+  const float factor = fast::exp(most - simd_max(most));
+  total = simd_sum(totals[lane] * factor);
+  for (int i = 0; i < PART; i++) {
+    outputs[lane * 32 + group] = o[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sum = simd_sum(outputs[group * 32 + lane] * factor);
+    const int channel = PART * int(group) + i;
+    if (lane == 0 && channel < D) {
+      out[first_value + channel] = static_cast<T>(total == 0 ? 0 : sum / total);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
