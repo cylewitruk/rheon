@@ -14,7 +14,7 @@ use rheon_core::{
 };
 use rheon_layers::{
     base::{
-        Embedding, ExactGroupedLinear, GroupedLinear, LayerNorm as _, Linear, NormParams,
+        Embedding, ExactGroupedLinear, GroupedLinearTransposed, LayerNorm as _, Linear, NormParams,
         RmsNorm as _,
     },
     ffn::{ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
@@ -117,7 +117,7 @@ fn grouped_transposed_products_are_each_groups_own() {
             let x = values(t, rows * groups * outputs, 9);
             let mut out = empty(&TensorDesc::new(t, [rows, groups * inputs]));
             run(|b, batch| {
-                GroupedLinear::<Dense>::matmul_grouped_transposed(
+                GroupedLinearTransposed::<Dense>::matmul_grouped_transposed(
                     b,
                     batch,
                     t,
@@ -178,7 +178,7 @@ fn grouped_transposed_products_check_their_sizes() {
     let mut batch = queue.batch();
     // Rows of the inputs a forward product takes, and outputs as wide as its.
     let (x, mut out) = (f32s(2 * 7), f32s(2 * 5));
-    let got = GroupedLinear::<Dense>::matmul_grouped_transposed(
+    let got = GroupedLinearTransposed::<Dense>::matmul_grouped_transposed(
         &backend,
         &mut batch,
         DType::F32,

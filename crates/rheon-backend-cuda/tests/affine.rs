@@ -3,7 +3,7 @@
 use rheon_core::{
     Backend, Completion as _, DType, Queue as _, ReadBack, TensorDesc, TensorView, WeightArithmetic,
 };
-use rheon_layers::base::{BiasedLinear, Embedding, GroupedLinear, Linear};
+use rheon_layers::base::{BiasedLinear, Embedding, GroupedLinear, GroupedLinearTransposed, Linear};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_testing::{
     device::{output, upload},
@@ -19,7 +19,7 @@ trait Families:
     + Linear<Affine>
     + BiasedLinear<Affine>
     + Embedding<Affine>
-    + GroupedLinear<Affine>
+    + GroupedLinearTransposed<Affine>
 {
 }
 
@@ -29,7 +29,7 @@ impl<B> Families for B where
         + Linear<Affine>
         + BiasedLinear<Affine>
         + Embedding<Affine>
-        + GroupedLinear<Affine>
+        + GroupedLinearTransposed<Affine>
 {
 }
 
@@ -314,7 +314,7 @@ fn grouped<B: Families>(
     let desc = TensorDesc::new(dtype, [rows, hosts.len() * to]);
     output(backend, &desc, |batch, out| {
         let grouped = if transposed {
-            GroupedLinear::<Affine>::matmul_grouped_transposed
+            GroupedLinearTransposed::<Affine>::matmul_grouped_transposed
         } else {
             GroupedLinear::<Affine>::matmul_grouped
         };

@@ -12,7 +12,9 @@ use rheon_core::{
     BlockEncoding, DType, Dense, DenseMatrix, Error, HostMatrix as _, Minifloat, QuantFormat as _,
     ScaleRule, TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
 };
-use rheon_layers::base::{GroupedLinear, Linear, Loader, RoundBlocks as _};
+use rheon_layers::base::{
+    GroupedLinear, GroupedLinearTransposed, Linear, Loader, RoundBlocks as _,
+};
 use rheon_quant_fp::BlockFloat;
 use rheon_weights_safetensors::Safetensors;
 
@@ -513,7 +515,7 @@ fn grouped_products_are_each_groups_own() {
         let mut out = empty(&TensorDesc::new(DType::BF16, [rows, groups * to]));
         run(|backend, batch| {
             let grouped = if transposed {
-                GroupedLinear::<BlockFloat>::matmul_grouped_transposed
+                GroupedLinearTransposed::<BlockFloat>::matmul_grouped_transposed
             } else {
                 GroupedLinear::<BlockFloat>::matmul_grouped
             };

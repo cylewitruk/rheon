@@ -20,7 +20,7 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 | ---- | ---- |
 | `LayerNorm` (new, beside `RmsNorm`) | Weight, optional bias, eps (GLM-5's `1e-6`); an indexer's key norm is `Rms` or `Layer` |
 | `Linear` | `matmul_by_inputs`: terms added as for a matrix stored by inputs; `matmul` where a backend has one order |
-| `GroupedLinear` | A transposed form, for the keys' map |
+| `GroupedLinearTransposed` (new, beside `GroupedLinear`) | The transposed form, for the keys' map |
 | `CopyRows` | Any whole-element width: 2-byte elements copied bit for bit into `out` on Metal |
 | `IndexScores` | A scale inside the `relu`. `head_sum` in order or interleaved: Replay's rule: head `h` added to lane `h mod lanes`, each addition rounded, with eight lanes under 32 heads and 32 from 32 on; only the last reduction differs, eight lanes added one after another and rounded each time, 32 added neighbours first in `f32` and rounded once. `DotOrder` (`Sequential`, `Split`, `Blocked`, `Product`), named by how it adds, `Blocked` with today's fallback by default. Each row's block count and offset rows, so a row keeps its own width |
 | `PickBest`, `ExpandBlocks` | `BlockOrder`. One predicate for which rows rank, shared by grouping, expansion and checks: `ByScore` when `keep > 0` and `n > topk`, `ByPlace` when `keep > 0` and `(p + 1) / block > keep` |

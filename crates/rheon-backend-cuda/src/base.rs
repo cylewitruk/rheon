@@ -10,8 +10,9 @@ use rheon_core::{
 };
 use rheon_layers::base::{
     Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, Elementwise, Embedding,
-    ExactGroupedLinear, ExactLinear, GroupedLinear, LayerNorm, Linear, LowRankProduct, NormParams,
-    Operation, Read, RmsNorm, RmsNormOnce, Unary, Usage, check_layer_norm,
+    ExactGroupedLinear, ExactLinear, GroupedLinear, GroupedLinearTransposed, LayerNorm, Linear,
+    LowRankProduct, NormParams, Operation, Read, RmsNorm, RmsNormOnce, Unary, Usage,
+    check_layer_norm,
 };
 use rheon_queue::worker::HostCheck;
 
@@ -314,7 +315,10 @@ macro_rules! matrix_families {
             ) -> Result<()> {
                 grouped(self, batch, (dtype, arithmetic), false, matrices, x, out)
             }
+        }
 
+        $(#[$cfg])*
+        impl GroupedLinearTransposed<$format> for Backend {
             fn matmul_grouped_transposed(
                 &self,
                 batch: &mut Batch,
