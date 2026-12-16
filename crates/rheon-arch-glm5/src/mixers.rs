@@ -1,5 +1,5 @@
 //! What GLM-5's layers read the past by: delta attention, and latent attention with its index, each lowered whole, its products'
-//! weights and its rounding chosen by the step's shape.
+//! weights and its rounding chosen by the step's shape. With `testing`, latent attention also by shared parts (`latent_by_parts`).
 
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -8,7 +8,10 @@ use rheon_core::{
     ir::{Effect, Passing, StepShape},
 };
 use rheon_layers::{
-    attn::{Chunk, IndexState, LatentAttention, LatentState, LatentWeights, PooledIndex, Rounding},
+    attn::{
+        Chunk, IndexState, LatentArithmetic, LatentAttention, LatentState, LatentWeights,
+        PooledIndex, Rounding,
+    },
     base::{CopyRows, SlotVisit, Term},
     ssm::{DeltaAttention, DeltaWeights},
 };
@@ -22,6 +25,12 @@ use rheon_states::{
 };
 
 use crate::{Choices, Config, limits::DECODE_ROWS};
+
+#[cfg(any(test, feature = "testing"))]
+mod parts;
+
+#[cfg(any(test, feature = "testing"))]
+pub use parts::{ByParts, LatentParts, latent_by_parts};
 
 /// GLM-5's delta attention, over a [`Recurrent`] state of its window and its recurrence.
 #[derive(Clone, Copy, Debug)]
@@ -216,22 +225,11 @@ where
         _: &mut Passed<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()> {
-        let c = &*params.config;
-        let arithmetic = Choices::new(c, shape).latent(params.rank);
-        let mut sequences = Vec::new();
-        for held in one_use_mut(states)? {
-            let chunks = |at: Place| chunks(c, shape, at.start, at.rows);
-            sequences.push(latent_cache(held.reborrow(), (backend, batch), chunks)?);
-        }
-        backend.latent_attention(
-            batch,
-            &c.latent,
-            weights,
-            &arithmetic,
-            x,
-            &mut sequences,
-            out,
-        )
+        let step = (backend, batch, params, shape);
+        latent_step(step, states, |batch, arithmetic, sequences| {
+            let latent = &params.config.latent;
+            backend.latent_attention(batch, latent, weights, arithmetic, x, sequences, out)
+        })
     }
 }
 
@@ -249,6 +247,23 @@ where
     ) -> Result<()> {
         Ok(())
     }
+}
+
+/// Runs a [`Latent`] layer's step of `shape` by `run`, given the layer's arithmetic for the step and each sequence's caches, as
+/// [`latent_cache`] holds them.
+fn latent_step<B: CopyRows>(
+    (backend, batch, params, shape): (&B, &mut B::Batch, &LatentLayer, StepShape),
+    states: UsedStates<'_, '_, B, Both<Rows, Pooled>>,
+    run: impl FnOnce(&mut B::Batch, &LatentArithmetic, &mut [LatentState<'_, B>]) -> Result<()>,
+) -> Result<()> {
+    let c = &*params.config;
+    let arithmetic = Choices::new(c, shape).latent(params.rank);
+    let mut sequences = Vec::new();
+    for held in one_use_mut(states)? {
+        let chunks = |at: Place| chunks(c, shape, at.start, at.rows);
+        sequences.push(latent_cache(held.reborrow(), (backend, batch), chunks)?);
+    }
+    run(batch, &arithmetic, &mut sequences)
 }
 
 /// Latent attention's caches of a sequence, as the stage that writes them holds them: its latents, and its index's keys and gates of
