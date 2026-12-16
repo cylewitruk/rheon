@@ -54,7 +54,8 @@ rheon migrate --model DIR --experts EXPERTS --to COPY --set store.gib=1
 `serve` listens on `127.0.0.1:8000` unless told, and answers `/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
 `/v1/models` and `/health`. On two hosts, the serving host runs `rheon run --role helper` and the routing host `run` or `serve`
 with `--role lead`; on macOS they link over Thunderbolt RDMA as JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`,
-`JACCL_COORDINATOR`).
+`JACCL_COORDINATOR`). A model's roles are built for one backend together, so the program offers a model only on a backend that runs
+all of it, even for a helper, which the builder asks for its experts' ops alone.
 
 ## State
 

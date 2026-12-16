@@ -33,8 +33,8 @@ use serde_json::Value;
 
 use super::{
     family::{
-        ConfigOf, ExpertParts, Form, LoadDense, LoadRouted, Loaded, Migrate, Model, Opened,
-        OptionsOf, Tensors,
+        ConfigOf, ExpertParts, ExpertSource, Form, LoadDense, LoadRouted, Loaded, Migrate, Model,
+        Opened, OptionsOf, Tensors,
     },
     text::{HasText, HasTokenizer},
 };
@@ -176,12 +176,11 @@ impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadDense<B, Q>>> LoadDense<B, Q>
     }
 }
 
-impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadRouted<B, Q>>> LoadRouted<B, Q> for Release<S> {
-    type Experts = <S::Model as LoadRouted<B, Q>>::Experts;
-    type Model<E: ExpertStore<B> + 'static> = <S::Model as LoadRouted<B, Q>>::Model<E>;
-    type Prepared<'a, T: TensorSource + 'a> = <S::Model as LoadRouted<B, Q>>::Prepared<'a, T>;
-    type Score = <S::Model as LoadRouted<B, Q>>::Score;
-    type Pick = <S::Model as LoadRouted<B, Q>>::Pick;
+impl<Q: FromFiles, S: Sizes<Model: ExpertSource<Q>>> ExpertSource<Q> for Release<S> {
+    type Experts = <S::Model as ExpertSource<Q>>::Experts;
+    type Prepared<'a, T: TensorSource + 'a> = <S::Model as ExpertSource<Q>>::Prepared<'a, T>;
+    type Score = <S::Model as ExpertSource<Q>>::Score;
+    type Pick = <S::Model as ExpertSource<Q>>::Pick;
 
     fn prepare<'a, T: TensorSource + 'a>(
         tensors: Opened<'a, T, Q>,
@@ -227,6 +226,10 @@ impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadRouted<B, Q>>> LoadRouted<B, 
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>> {
         S::Model::routers(prepared)
     }
+}
+
+impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadRouted<B, Q>>> LoadRouted<B, Q> for Release<S> {
+    type Model<E: ExpertStore<B> + 'static> = <S::Model as LoadRouted<B, Q>>::Model<E>;
 
     fn load<'a, T: TensorSource + 'a, E: ExpertStore<B> + 'static>(
         backend: Arc<B>,

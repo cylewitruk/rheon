@@ -17,8 +17,8 @@ use rheon::{
     chat::Result as ChatResult,
     experts_store::{Home, Stacks},
     family::{
-        self, ExpertParts, Family, Form, LoadRouted, Loaded, Migrate, Names, Opened, OpenedExperts,
-        Reads, Release, Routed, Size, Sizes, Tensors, cataloged, tagged_as,
+        self, ExpertParts, ExpertSource, Family, Form, LoadRouted, Loaded, Migrate, Names, Opened,
+        OpenedExperts, Reads, Release, Routed, Size, Sizes, Tensors, cataloged, tagged_as,
     },
     layers::{
         base::NoTerm,
@@ -180,15 +180,9 @@ fn rounding(read: Config, options: &ModelSettings) -> Config {
     })
 }
 
-/// On any backend that has its layers, its matrices in any format that they read.
-impl<B, Q, L> LoadRouted<B, Q> for Glm5Of<L>
-where
-    B: Glm5Ops<Q> + MoeBlock<Swiglu, Q> + MoeRouter + ReadBack,
-    Q: FromFiles,
-    L: LatentMixer<B, Q>,
-{
+/// Its matrices in any format, whatever its latent attention.
+impl<Q: FromFiles, L: 'static> ExpertSource<Q> for Glm5Of<L> {
     type Experts = Experts<Q>;
-    type Model<S: ExpertStore<B> + 'static> = crate::Glm5<B, Preset<Q>, Arc<S>, OnHost, NoTerm, L>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
     type Score = Sigmoid;
     type Pick = Best;
@@ -253,6 +247,16 @@ where
             })
             .collect()
     }
+}
+
+/// On any backend that has its layers, its matrices in any format that they read.
+impl<B, Q, L> LoadRouted<B, Q> for Glm5Of<L>
+where
+    B: Glm5Ops<Q> + MoeBlock<Swiglu, Q> + MoeRouter + ReadBack,
+    Q: FromFiles,
+    L: LatentMixer<B, Q>,
+{
+    type Model<S: ExpertStore<B> + 'static> = crate::Glm5<B, Preset<Q>, Arc<S>, OnHost, NoTerm, L>;
 
     /// With its extra layer if the options say.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(

@@ -168,8 +168,8 @@ use crate::{
     timed::Timing,
 };
 use family::{
-    ConfigOf, Family as _, Form, LoadDense, LoadRouted, Loaded, Model, Opened, OptionsOf, Tables,
-    Tensors,
+    ConfigOf, ExpertSource, Family as _, Form, LoadDense, LoadRouted, Loaded, Model, Opened,
+    OptionsOf, Tables, Tensors,
 };
 use guesser::{GuessFor, Lookahead, MakeGuesser, NoGuesses};
 use link::MakeLink;
@@ -522,7 +522,7 @@ where
 impl<M, T, F, B, L, S, G>
     Builder<OfFamily<M>, Tensors<'_, T, F>, Backed<B>, ServingOver<L>, NoText, ExpertChoices<S, G>>
 where
-    M: LoadRouted<B, F::Quant>,
+    M: ExpertSource<F::Quant>,
     T: Listed,
     F: Form,
     B: Prepare,
@@ -534,7 +534,7 @@ where
         L: MakeServing<B>,
         S: MakeStore<B, M::Experts>,
         G: MakeGuesser<B, S::Store>,
-        B: RoutedBackend<M::Experts>,
+        B: ExpertBackend<M::Experts>,
         <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     {
         let ServingOver(link) = self.role;
@@ -557,18 +557,28 @@ pub trait Prepare: Backend + Sized {
     fn prepare(self, settings: &Self::Settings) -> Result<(Arc<Self>, Self::Hold)>;
 }
 
-/// What a backend must do to run a model with routed experts `X`.
-pub trait RoutedBackend<X: Experts>:
-    Prepare + BestTokens + ReadBack + MoeCombine + Reads<ExpertLayout<X>>
+/// What a backend must do to run routed experts `X` for another rank: read their layout, combine their outputs and read them back. What
+/// runs the experts themselves is their runner's bound (`X::By: RunsExperts`).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't serve the experts `{X}`",
+    note = "a backend that serves experts reads their layout (`Reads`), combines their outputs (`MoeCombine`) and reads them back (`ReadBack`)"
+)]
+pub trait ExpertBackend<X: Experts>:
+    Prepare + ReadBack + MoeCombine + Reads<ExpertLayout<X>>
 {
 }
 
-impl<B, X> RoutedBackend<X> for B
+impl<B, X> ExpertBackend<X> for B
 where
     X: Experts,
-    B: Prepare + BestTokens + ReadBack + MoeCombine + Reads<ExpertLayout<X>>,
+    B: Prepare + ReadBack + MoeCombine + Reads<ExpertLayout<X>>,
 {
 }
+
+/// What a backend must do to run a model with routed experts `X`: run them, and choose tokens.
+pub trait RoutedBackend<X: Experts>: ExpertBackend<X> + BestTokens {}
+
+impl<B: ExpertBackend<X> + BestTokens, X: Experts> RoutedBackend<X> for B {}
 
 /// A role a builder builds an engine for, on backend `B` for the model `M` of the tensors `T`.
 #[diagnostic::on_unimplemented(
@@ -756,7 +766,7 @@ impl<B: Prepare, A: Drive<B>, X> ReadyOn<B, A, X> {
 }
 
 /// The store that `S` makes of model `M`'s experts, its matrices stored in format `Q`, on backend `B`.
-type StoreOf<B, M, Q, S> = <S as MakeStore<B, <M as LoadRouted<B, Q>>::Experts>>::Store;
+type StoreOf<B, M, Q, S> = <S as MakeStore<B, <M as ExpertSource<Q>>::Experts>>::Store;
 
 /// The guesser that `G` makes over that store, if there is something to guess: shared by the engine and whoever reports of it.
 type GuesserOf<B, M, Q, S, G> = Option<Arc<<G as MakeGuesser<B, StoreOf<B, M, Q, S>>>::Guesses>>;
@@ -961,16 +971,16 @@ where
         let settings = RoutedSettings::<B, M, (S::Settings, G::Settings)>::read(&mut settings)?;
         let (stored, guessing) = &settings.parts;
         tensors.read_by::<M>()?;
-        let folder = Folder::<B, M, F::Quant, T>::of(&tensors, &settings.options)?;
+        let folder = Folder::<M, F::Quant, T>::of(&tensors, &settings.options)?;
         let text = text.read(tensors.dir)?;
         let (backend, hold) = backend.prepare(&settings.backend)?;
         let catalog = Arc::new(folder.own()?);
         catalog.whole()?;
-        let opened = folder.open(&catalog, experts.store, stored)?;
+        let opened = folder.open::<B, _>(&catalog, experts.store, stored)?;
         let placement = parts::alone(&catalog);
         let runs = (&placement, 0);
-        let made = folder.store::<S>((&backend, &catalog), opened, runs, stored)?;
-        let guesses = folder.guesser(&made, experts.guesser, runs, guessing)?;
+        let made = folder.store::<B, S>((&backend, &catalog), opened, runs, stored)?;
+        let guesses = folder.guesser::<B, _, _>(&made, experts.guesser, runs, guessing)?;
         let host = Host {
             backend,
             _hold: hold,
@@ -1061,7 +1071,7 @@ type RoutingSettings<B, M, Q, S, G, L, P> = RoutedSettings<
     B,
     M,
     (
-        <S as MakeStore<B, <M as LoadRouted<B, Q>>::Experts>>::Settings,
+        <S as MakeStore<B, <M as ExpertSource<Q>>::Experts>>::Settings,
         <G as MakeGuesser<B, StoreOf<B, M, Q, S>>>::Settings,
         <L as MakeLink>::Settings,
         <P as AssignExperts>::Settings,
@@ -1073,13 +1083,13 @@ type Merged<X> = (ExpertCatalog<X>, BTreeMap<u16, Has>);
 
 /// A folder of a model with routed experts, read once: its `config.json`, as its family reads it and as it is, which ranks must
 /// share, and what the model prepared of it.
-struct Folder<'a, B: Backend, M: LoadRouted<B, Q>, Q: FromFiles, T: TensorSource + 'a> {
+struct Folder<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> {
     config: ConfigOf<M>,
     whole: Value,
     prepared: M::Prepared<'a, T>,
 }
 
-impl<'a, B: Prepare, M: LoadRouted<B, Q>, Q: FromFiles, T: Listed + 'a> Folder<'a, B, M, Q, T> {
+impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: Listed + 'a> Folder<'a, M, Q, T> {
     /// That of `tensors`, prepared as `options` say.
     fn of(tensors: &Tensors<'a, T, impl Form<Quant = Q>>, options: &OptionsOf<M>) -> Result<Self> {
         let (config, whole) = tensors.config::<M>()?;
@@ -1162,7 +1172,7 @@ impl<'a, B: Prepare, M: LoadRouted<B, Q>, Q: FromFiles, T: Listed + 'a> Folder<'
     }
 
     /// Opens what the experts of `catalog` are read from, for the store that `make` makes.
-    fn open<S: MakeStore<B, M::Experts>>(
+    fn open<B: Backend, S: MakeStore<B, M::Experts>>(
         &self,
         catalog: &Arc<ExpertCatalog<M::Experts>>,
         make: S,
@@ -1179,16 +1189,13 @@ impl<'a, B: Prepare, M: LoadRouted<B, Q>, Q: FromFiles, T: Listed + 'a> Folder<'
 
     /// Makes the store of the experts that `rank` runs by `placement`, of what was `opened`: fails unless it holds each of them, and the
     /// backend reads those that the model runs.
-    fn store<S: MakeStore<B, M::Experts>>(
+    fn store<B: Backend + Reads<ExpertLayout<M::Experts>>, S: MakeStore<B, M::Experts>>(
         &self,
         (backend, catalog): (&Arc<B>, &ExpertCatalog<M::Experts>),
         opened: S::Opened,
         (placement, rank): (&Placement, u16),
         settings: &S::Settings,
-    ) -> Result<Made<S::Store>>
-    where
-        B: Reads<ExpertLayout<M::Experts>>,
-    {
+    ) -> Result<Made<S::Store>> {
         parts::holds(placement, rank, |key| S::has(&opened, key))?;
         let owned: Vec<ExpertKey> = placement.keys_of(rank).collect();
         let runs = owned.iter().copied();
@@ -1198,7 +1205,7 @@ impl<'a, B: Prepare, M: LoadRouted<B, Q>, Q: FromFiles, T: Listed + 'a> Folder<'
     }
 
     /// What `guesser` makes over the store `made`, of the experts that `rank` runs by `placement`.
-    fn guesser<S: ExpertStore<B> + 'static, G: MakeGuesser<B, S>>(
+    fn guesser<B: Backend, S: ExpertStore<B> + 'static, G: MakeGuesser<B, S>>(
         &self,
         made: &Made<S>,
         guesser: G,
@@ -1248,11 +1255,11 @@ where
 {
     let (stored, guessing, _, placing) = &settings.parts;
     tensors.read_by::<M>()?;
-    let folder = Folder::<B, M, F::Quant, T>::of(tensors, &settings.options)?;
+    let folder = Folder::<M, F::Quant, T>::of(tensors, &settings.options)?;
     let text = text.read(tensors.dir)?;
     let (catalog, others) = folder.merged(links)?;
     let catalog = Arc::new(catalog);
-    let opened = folder.open(&catalog, experts.store, stored)?;
+    let opened = folder.open::<B, _>(&catalog, experts.store, stored)?;
     // What each rank's disks hold, this one's first.
     let here = catalog.keys().filter(|&key| S::has(&opened, key));
     let ranks: Vec<Held> = iter::once(here.collect())
@@ -1261,8 +1268,8 @@ where
     let owners = placed.assign(&catalog, &ranks, placing)?;
     let placement = placement::placed(&catalog, owners, &ranks)?;
     let runs = (&placement, 0);
-    let made = folder.store::<S>((&backend, &catalog), opened, runs, stored)?;
-    let guesses = folder.guesser(&made, experts.guesser, runs, guessing)?;
+    let made = folder.store::<B, S>((&backend, &catalog), opened, runs, stored)?;
+    let guesses = folder.guesser::<B, _, _>(&made, experts.guesser, runs, guessing)?;
     let host = Host {
         backend,
         _hold: hold,
@@ -1371,8 +1378,8 @@ fn serve<'a, B, M, T, F, L, S, G>(
     experts: ExpertChoices<S, G>,
 ) -> Result<Served>
 where
-    B: RoutedBackend<M::Experts>,
-    M: LoadRouted<B, F::Quant>,
+    B: ExpertBackend<M::Experts>,
+    M: ExpertSource<F::Quant>,
     T: Listed + 'a,
     F: Form,
     L: MakeServing<B>,
@@ -1384,10 +1391,10 @@ where
         RoutedSettings::<B, M, (S::Settings, G::Settings, L::Settings)>::read(&mut settings)?;
     let (stored, guessing, linking) = &settings.parts;
     tensors.read_by::<M>()?;
-    let folder = Folder::<B, M, F::Quant, T>::of(tensors, &settings.options)?;
+    let folder = Folder::<M, F::Quant, T>::of(tensors, &settings.options)?;
     let (backend, _hold) = backend.prepare(&settings.backend)?;
     let catalog = Arc::new(folder.own()?);
-    let opened = folder.open(&catalog, experts.store, stored)?;
+    let opened = folder.open::<B, _>(&catalog, experts.store, stored)?;
     let has = Has::of(&catalog, |key| S::has(&opened, key))?;
     let quantized = parallel::quantized(&catalog)?;
     let queue = backend.new_queue()?;
@@ -1413,8 +1420,8 @@ where
     let mut kept = None;
     let make = |told: &Told| {
         let runs = (&told.placement, told.rank);
-        let made = folder.store::<S>((&backend, &catalog), opened, runs, stored)?;
-        let guesses = folder.guesser(&made, experts.guesser, runs, guessing)?;
+        let made = folder.store::<B, S>((&backend, &catalog), opened, runs, stored)?;
+        let guesses = folder.guesser::<B, _, _>(&made, experts.guesser, runs, guessing)?;
         let store = Arc::clone(&made.store);
         kept = Some(made);
         Ok((store, guesses))

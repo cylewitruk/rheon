@@ -29,9 +29,9 @@ use std::{
 use rheon_chat::testing as made;
 use rheon_core::{
     Backend, CombineOrder, DType, Dense as Stored, Error, Expert as _, ExpertArithmetic,
-    ExpertCatalog, ExpertKey, ExpertStore, Experts as ExpertSet, FromFiles, LayerNames,
-    QuantFormat, ReadBack, RecordArithmetic, Result, Set, TensorDesc, TensorFile, TensorSource,
-    TensorView,
+    ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore, Experts as ExpertSet, FromFiles,
+    LayerNames, QuantFormat, ReadBack, RecordArithmetic, Result, Set, TensorDesc, TensorFile,
+    TensorSource, TensorView,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -41,12 +41,12 @@ use rheon_decoder::{
 use rheon_experts::Home;
 use rheon_layers::{
     attn::{Attend, AttendParams, Softmax as SoftmaxOfScores, sources::All},
-    base::{Add, BiasedLinear, CopyRows, Embedding, Loader, load},
+    base::{Add, BiasedLinear, CopyRows, Embedding, Loader, Reads as ReadsLayout, load},
     ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
     moe::{
         Best, Lists, MoeBlock, MoeRouted, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
-        PackedRoutes, Parted, PartedParams, PartedWeights, RouteSteps, Routes, RunsRouted, Softmax,
-        Swiglu,
+        PackedRoutes, Parted, PartedParams, PartedWeights, RouteSteps, Routes, RunsExperts,
+        RunsRouted, Softmax, Swiglu,
     },
     residual::{NormRounding, Plain, PlainParams, PlainWeights, Residual},
 };
@@ -65,10 +65,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::builder::{
-    Dense, MakeRequesting, Requesting, Routed,
+    Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
     family::{
-        self, ExpertParts, Family, LoadDense, LoadRouted, Loaded, Opened, Reads, Release, Size,
-        Sizes, tagged_as,
+        self, ExpertParts, ExpertSource, Family, LoadDense, LoadRouted, Loaded, Opened, Reads,
+        Release, Size, Sizes, tagged_as,
     },
     link::MakeLink,
     parts::failed,
@@ -335,6 +335,64 @@ pub trait RoutedOps<Q: QuantFormat = Stored>:
 }
 
 impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedOps<Q> for B {}
+
+/// What a backend runs the made-up model's experts with for another rank, in format `Q`: nothing else of the model. A backend of these
+/// alone serves them:
+///
+/// ```
+/// # use rheon::{Dense, Engine, Result, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{testing::{ExpertOps, MadeUpRouted}, transport::inproc::Server};
+/// # fn serving<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) -> Result<()>
+/// # where
+/// #     B: Prepare + ExpertOps,
+/// # {
+/// Engine::for_model::<MadeUpRouted>()
+///     .with_tensors(tensors.stored_as::<Dense>())
+///     .using_backend(backend)
+///     .serving_over(link)
+///     .serve_experts()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// and builds no model, which asks for the ops of every layer:
+///
+/// ```compile_fail,E0277
+/// # use rheon::{Dense, Engine, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::testing::{ExpertOps, MadeUpRouted};
+/// # fn alone<B: Prepare + ExpertOps>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
+/// let ready = Engine::for_model::<MadeUpRouted>()
+///     .with_tensors(tensors.stored_as::<Dense>())
+///     .using_backend(backend)
+///     .build();
+/// # }
+/// ```
+///
+/// A backend that doesn't run the experts themselves serves none, though it combines and reads them:
+///
+/// ```compile_fail,E0277
+/// # use rheon::{Dense, DenseLayout, Engine, ReadBack, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{layers::{base::Reads, moe::MoeCombine}, testing::MadeUpRouted, transport::inproc::Server};
+/// # fn serving<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server)
+/// # where
+/// #     B: Prepare + ReadBack + MoeCombine + Reads<DenseLayout>,
+/// # {
+/// let served = Engine::for_model::<MadeUpRouted>()
+///     .with_tensors(tensors.stored_as::<Dense>())
+///     .using_backend(backend)
+///     .serving_over(link)
+///     .serve_experts();
+/// # }
+/// ```
+pub trait ExpertOps<Q: QuantFormat = Stored>:
+    MoeBlock<Swiglu, Q> + ReadBack + ReadsLayout<ExpertLayout<Experts<Q>>>
+{
+}
+
+impl<Q: QuantFormat, B> ExpertOps<Q> for B where
+    B: MoeBlock<Swiglu, Q> + ReadBack + ReadsLayout<ExpertLayout<Experts<Q>>>
+{
+}
 
 /// The name of layer `layer`'s tensors' prefix.
 fn layer_name(layer: usize) -> String {
@@ -712,6 +770,16 @@ pub const fn loads_dense<B: Backend, M: LoadDense<B, Q>, Q: FromFiles>() {}
 /// Compiles where the model with routed experts `M`, stored in format `Q`, loads on backend `B`.
 pub const fn loads_routed<B: Backend, M: LoadRouted<B, Q>, Q: FromFiles>() {}
 
+/// Compiles where backend `B` serves the experts of model `M`, stored in format `Q`, to another rank.
+pub const fn serves_experts<B, M, Q>()
+where
+    B: ExpertBackend<M::Experts>,
+    M: ExpertSource<Q>,
+    Q: FromFiles,
+    <M::Experts as ExpertSet>::By: RunsExperts<B, M::Experts>,
+{
+}
+
 /// The made-up models' family.
 pub struct MadeUpFamily;
 
@@ -883,9 +951,8 @@ pub struct Prepared<'a, T, Q> {
     shared: Value,
 }
 
-impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeUpWith<W> {
+impl<Q: FromFiles, W: 'static> ExpertSource<Q> for MadeUpWith<W> {
     type Experts = Experts<Q>;
-    type Model<S: ExpertStore<B> + 'static> = RoutedModel<B, Arc<S>, W, Q>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
     type Score = Softmax;
     type Pick = Best;
@@ -943,6 +1010,10 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
             .map(|(layer, weight)| Ok((layer, Gate::new(weight, experts, DTYPE, Vec::new())?)))
             .collect()
     }
+}
+
+impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeUpWith<W> {
+    type Model<S: ExpertStore<B> + 'static> = RoutedModel<B, Arc<S>, W, Q>;
 
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,

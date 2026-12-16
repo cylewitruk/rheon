@@ -96,6 +96,10 @@ name = "engine"
 required-features = ["testing", "backend-cpu"]
 
 [[test]]
+name = "experts_only"
+required-features = ["testing", "backend-cpu"]
+
+[[test]]
 name = "foreign"
 required-features = ["testing", "backend-cpu", "quant-mlx"]
 

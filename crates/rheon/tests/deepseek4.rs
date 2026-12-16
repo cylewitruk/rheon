@@ -634,6 +634,51 @@ macro_rules! two_ranks {
     }};
 }
 
+/// A rank that serves experts reads neither the tokenizer nor the n-gram tables, which are the model's: over a folder without a
+/// `tokenizer.json`, with `tables.on_disk=false`, it serves the rank that routes, which gives the tokens of one rank alone.
+#[test]
+fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
+    let made = made_up();
+    let want = built!(
+        rheon::cpu::Backend::new(),
+        &made.0,
+        settings(&["store.slots=40"])
+    );
+    let bare = made_up();
+    fs::remove_file(bare.0.join("tokenizer.json")).unwrap();
+    let (tensors, theirs) = (
+        Checkpoint::read(&made.0).unwrap(),
+        Checkpoint::read(&bare.0).unwrap(),
+    );
+
+    let (asks, answers) = inproc::link();
+    let (got, served) = thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::for_model::<DeepSeek4>()
+                .with_tensors(Tensors::new(&bare.0, &theirs).stored_as::<BlockFloat>())
+                .using_backend(rheon::cpu::Backend::new())
+                .with_settings(settings(&["store.slots=40", "tables.on_disk=false"]))
+                .serving_over(answers)
+                .serve_experts()
+        });
+        let routed = Engine::for_model::<DeepSeek4>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
+            .using_backend(rheon::cpu::Backend::new())
+            .with_settings(settings(&["store.slots=40"]))
+            .routing_over(asks, |ranks| ranks)
+            .build()
+            .and_then(|mut ready| {
+                let got = picks(ready.engine());
+                ready.finish(Ok(got))
+            });
+        (routed, serving.join().unwrap())
+    });
+
+    assert_eq!(got.unwrap(), want);
+    let served = served.unwrap();
+    assert!(served.answered > 0, "{served:?}");
+}
+
 /// A copy of the made-up model's folder whose `config.json` is as `change` makes it.
 fn changed(change: impl FnOnce(&mut Value)) -> Made {
     let made = made_up();
