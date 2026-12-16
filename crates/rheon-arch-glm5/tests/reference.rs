@@ -4,11 +4,13 @@
 
 use std::{cell::RefCell, collections::HashMap, path::Path, sync::Arc};
 
-use rheon_arch_glm5::{AttentionKind, Config, Coverage, Glm5, Parts, Preset, State, catalog};
+use rheon_arch_glm5::{
+    AttentionKind, Checkpoint, Config, Coverage, Glm5, Parts, Preset, State, catalog,
+};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Architecture as _, Backend as _, Cut, DType, Dense, ExpertCatalog, Profile, Result, RouteRow,
-    Routing, Sequence, Step, TensorDesc, TensorSource, TensorView,
+    Architecture as _, Backend as _, DType, Dense, Drive as _, ExpertCatalog, Profile, Result,
+    RouteRow, Routing, Sequence, Step, TensorDesc, TensorSource, TensorView,
     ir::{Bindings, Block, Bound, Mix, PlanCtx, Stage, StateUse, StepPlan, StepShape, ValueId},
     lower::{Lower, LowerCx},
 };
@@ -17,14 +19,14 @@ use rheon_weights_safetensors::Safetensors;
 
 type File = Safetensors<Vec<u8>>;
 type Routed = <Preset<Dense> as Parts>::Experts;
-type Store = OnDemand<Backend, SourceReader<Routed, Checkpoint>>;
+type Store = OnDemand<Backend, SourceReader<Routed, Recorded>>;
 type Model = Glm5<Backend, Preset<Dense>, Store>;
 
 /// The checkpoint in a recorded file.
 #[derive(Clone)]
-struct Checkpoint(Arc<File>);
+struct Recorded(Arc<File>);
 
-impl TensorSource for Checkpoint {
+impl TensorSource for Recorded {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
         self.0.get(&format!("w.{name}"))
     }
@@ -100,20 +102,22 @@ impl Run {
     }
 
     fn model(&self) -> Model {
-        let checkpoint = Checkpoint(Arc::clone(&self.file));
+        let checkpoint = Recorded(Arc::clone(&self.file));
         let catalog: Arc<ExpertCatalog<Routed>> =
             Arc::new(catalog(&self.config, &Dense, &checkpoint).unwrap());
         let reader = SourceReader::new(Arc::clone(&catalog), checkpoint.clone());
         let slots = u32::try_from(self.config.router.experts).unwrap();
         let store = OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap();
-        Glm5::load(
+        let source = Checkpoint {
+            format: &Dense,
+            tensors: &checkpoint,
+            coverage: &Coverage::default(),
+        };
+        rheon_arch_glm5::load(
             Arc::new(Backend::new()),
             self.config.clone(),
-            &Dense,
-            &checkpoint,
-            catalog,
-            store,
-            &Coverage::default(),
+            source,
+            (catalog, store),
         )
         .unwrap()
     }
@@ -228,9 +232,8 @@ fn steps(run: &Run, force: bool) -> Vec<HashMap<String, Bound<Backend>>> {
             let mut values = Bindings::new(&plan);
             let tokens = Bound::Buffer(run.buffer(step, "tokens"));
             values.bind(plan.inputs()[0], tokens).unwrap();
-            let boundaries = Model::boundaries(&plan);
-            let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
-            let mut routes = boundaries.iter();
+            let (stages, landings) = model.cuts(&plan);
+            let mut routes = landings.iter();
             let mut pass = Step::new(&queue);
             pass.stage(&mut sequence, rows).unwrap();
             pass.encode_segmented(

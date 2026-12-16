@@ -18,62 +18,20 @@ use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     Commit, DType, Error, ExpertKey,
     Profile::{self, Native},
-    ReadBack, TensorView,
+    TensorView,
     ir::{Block, StepShape},
 };
 use rheon_experts::Resident;
-use rheon_layers::{
-    attn::LatentAttention,
-    base::{Add, CopyRows, Embedding, Linear, RmsNorm},
-    ffn::FeedForward,
-    moe::{MoeBlock, MoeCombine, MoeRouter, OnHost, Swiglu},
-    residual::{HyperConnections, Plain, Residual},
-    ssm::DeltaAttention,
-};
-use rheon_quant_mlx::Affine;
+use rheon_layers::moe::OnHost;
 use rheon_testing::values::{floats, near_largest as near};
 
 #[cfg(target_os = "macos")]
 mod recorded;
 
 /// What the model asks of a backend, which the tests read from.
-trait Runs:
-    Debug
-    + Add
-    + CopyRows
-    + DeltaAttention<Affine>
-    + Embedding<Affine>
-    + FeedForward<Affine>
-    + LatentAttention<Affine>
-    + Linear<Affine>
-    + MoeBlock<Swiglu, Affine>
-    + MoeCombine
-    + MoeRouter
-    + ReadBack
-    + Residual<HyperConnections>
-    + Residual<Plain>
-    + RmsNorm
-{
-}
+trait Runs: Debug + made::Runs {}
 
-impl<B> Runs for B where
-    B: Debug
-        + Add
-        + CopyRows
-        + DeltaAttention<Affine>
-        + Embedding<Affine>
-        + FeedForward<Affine>
-        + LatentAttention<Affine>
-        + Linear<Affine>
-        + MoeBlock<Swiglu, Affine>
-        + MoeCombine
-        + MoeRouter
-        + ReadBack
-        + Residual<HyperConnections>
-        + Residual<Plain>
-        + RmsNorm
-{
-}
+impl<B: Debug + made::Runs> Runs for B {}
 
 /// A device backend, and what its own methods do that the tests use.
 struct Device<B> {
@@ -196,9 +154,8 @@ fn guesses_agree_with_the_cpus<B: Runs>(device: &Device<B>) {
         for &profile in device.profiles {
             let made = Made::new(dtype, format);
             let config = || made::drafting(dtype).with_profile(profile);
-            let model = Engine::on_demand(device.backend(), config(), &made, 12).with_drafts(&made);
-            let cpu = Engine::on_demand(Arc::new(Cpu::new()), config(), &made, 12);
-            let cpu = cpu.with_drafts(&made);
+            let model = Engine::on_demand(device.backend(), made::guessing(config()), &made, 12);
+            let cpu = Engine::on_demand(Arc::new(Cpu::new()), made::guessing(config()), &made, 12);
             let tokens = tokens(24);
             let (mut got, mut want) = (model.start(), cpu.start());
             for (at, (piece, kept, next)) in guessing_steps(&tokens).into_iter().enumerate() {
@@ -941,17 +898,14 @@ mod metal {
         // With it: the join's product is rounded in the long chunk too, which only the check after it reads.
         let steps = || [(&tokens[..21], 21, None), (&tokens[21..24], 2, Some(5))];
         let on_metal = guessed(
-            &engine(metal(), limited(drafting()), &made).with_drafts(&made),
+            &engine(metal(), made::guessing(limited(drafting())), &made),
             steps(),
         );
         let on_cpu = guessed(
-            &engine(cpu(), limited(drafting()), &made).with_drafts(&made),
+            &engine(cpu(), made::guessing(limited(drafting())), &made),
             steps(),
         );
-        let unlimited = guessed(
-            &engine(cpu(), drafting(), &made).with_drafts(&made),
-            steps(),
-        );
+        let unlimited = guessed(&engine(cpu(), made::guessing(drafting()), &made), steps());
         assert_ne!(on_cpu, unlimited, "limits that round nothing pin nothing");
         recorded::check_gpu("glm5_limits_guesses_BF16_FourBit_Replay_metal", &on_metal);
         recorded::check("glm5_limits_guesses_BF16_FourBit_Replay_cpu", &on_cpu);
@@ -966,8 +920,8 @@ mod metal {
             for profile in [Replay, Native] {
                 let made = Made::new(dtype, format);
                 let config = || made::drafting(dtype).with_profile(profile);
-                let metal = engine(metal().backend(), config(), &made).with_drafts(&made);
-                let cpu = engine(Arc::new(Cpu::new()), config(), &made).with_drafts(&made);
+                let metal = engine(metal().backend(), made::guessing(config()), &made);
+                let cpu = engine(Arc::new(Cpu::new()), made::guessing(config()), &made);
                 let (got, want) = (
                     guessed(&metal, guessing_steps(&tokens)),
                     guessed(&cpu, guessing_steps(&tokens)),

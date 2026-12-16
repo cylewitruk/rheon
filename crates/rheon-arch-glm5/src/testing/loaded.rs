@@ -2,26 +2,34 @@
 
 use std::sync::Arc;
 
-use crate::{Config, Coverage, Glm5, Parts, Preset, State};
+use crate::{
+    Checkpoint, Config, Coverage, Glm5, Glm5Ops, Kept, Parts, Preset, State, mixers::latent_cache,
+};
 use rheon_core::{
-    Architecture, Backend, Commit, Cut, DType, Dense, ExpertCatalog, Profile, ReadBack, Result,
-    Sequence, Step, TensorFile,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape},
+    Architecture, Backend, Commit, DType, Dense, Drive as _, Error, ExpertCatalog, ExpertLayout,
+    ExpertStore, Experts, Profile, ReadBack, Result, Sequence, Step, TensorFile,
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape, ValueId},
     lower::{Arch, Lower},
 };
+use rheon_decoder::Work;
 use rheon_experts::{OnDemand, Recording, SourceReader};
 use rheon_layers::{
-    base::{ExactTerm, Linear, NoTerm, Picker, load},
-    moe::{MoeRouter, OnHost},
+    attn::{Chunk, LatentState},
+    base::{CopyRows, ExactTerm, NoTerm, Picker, load},
+    ffn::SwigluParams,
+    moe::{MoeBlock, MoeRouter, OnHost, Routes, RunsExperts, RunsRouted, Swiglu},
+    ssm::DeltaState,
 };
+use rheon_mixers::{Or, delta_state};
+use rheon_states::{Held, Place};
 
 use super::{EXPERTS, document, weights};
 
 /// A backend the model loads on. Each helper makes its own with `Default`, so any instance must do for another's buffers, as the
 /// CPU's do. One that has to be handed over, as a device's, has the model of [`steps`](super::steps).
-pub trait Loads: Linear<Dense> + MoeRouter + Default {}
+pub trait Loads: Glm5Ops<Dense> + MoeBlock<Swiglu, Dense> + MoeRouter + ReadBack + Default {}
 
-impl<B: Linear<Dense> + MoeRouter + Default> Loads for B {}
+impl<B: Glm5Ops<Dense> + MoeBlock<Swiglu, Dense> + MoeRouter + ReadBack + Default> Loads for B {}
 
 /// The model's routed experts.
 pub type Routed = <Preset<Dense> as Parts>::Experts;
@@ -100,11 +108,43 @@ where
     let (dense, weights) = (Dense, weights());
     let experts = store(Arc::clone(&catalog), weights.clone(), SLOTS);
     let coverage = Coverage::default();
-    let backend = Arc::new(B::default());
-    Glm5::load(
-        backend, config, &dense, &weights, catalog, experts, &coverage,
+    let source = Checkpoint {
+        format: &dense,
+        tensors: &weights,
+        coverage: &coverage,
+    };
+    crate::load(Arc::new(B::default()), config, source, (catalog, experts)).unwrap()
+}
+
+/// The model of `config` with guessing on, its own layers from the made-up weights and its layer that guesses from `drafts`,
+/// whose limits cover `coverage`.
+pub fn guessing_with<B>(
+    mut config: Config,
+    drafts: &TensorFile,
+    coverage: &Coverage<ExpertLayout<Routed>>,
+) -> Result<Model<B>>
+where
+    B: Loads,
+{
+    config.guessing = true;
+    let weights = weights();
+    let catalog = Arc::new(crate::catalog(&config, &Dense, &weights)?);
+    let store = store(Arc::clone(&catalog), weights.clone(), SLOTS);
+    let own = Coverage::default();
+    let checkpoint = |tensors, coverage| Checkpoint {
+        format: &Dense,
+        tensors,
+        coverage,
+    };
+    let sources = (checkpoint(&weights, &own), checkpoint(drafts, coverage));
+    let routed = |_: &B, _: &ExpertCatalog<Routed>, _: &Store<B>| Ok(OnHost);
+    crate::load_routed(
+        Arc::new(B::default()),
+        config,
+        sources,
+        (catalog, store),
+        routed,
     )
-    .unwrap()
 }
 
 /// A model whose layer 3 guesses further ahead, with guessing on. In the native profile, how steps are cut changes nothing.
@@ -140,19 +180,20 @@ pub fn guessing_model_recorded<B>(
 where
     B: Loads,
 {
-    let config = drafting(DType::F32).with_profile(Profile::Native);
+    let mut config = drafting(DType::F32).with_profile(Profile::Native);
+    config.guessing = true;
     let catalog = catalog_of(&config);
     let mut store = store(Arc::clone(&catalog), weights.clone(), slots);
     if let Some(recording) = recording {
         store = store.with_recording(recording);
     }
     let coverage = Coverage::default();
-    let backend = Arc::new(B::default());
-    let model = Glm5::load(backend, config, &Dense, weights, catalog, store, &coverage);
-    model
-        .unwrap()
-        .with_drafts(&Dense, weights, &coverage)
-        .unwrap()
+    let source = Checkpoint {
+        format: &Dense,
+        tensors: weights,
+        coverage: &coverage,
+    };
+    crate::load(Arc::new(B::default()), config, source, (catalog, store)).unwrap()
 }
 
 /// The plan of a step of `shape`, every row scored.
@@ -226,9 +267,8 @@ where
             step.stage(sequence, tokens)?;
         }
     }
-    let boundaries = Model::<B>::boundaries(plan);
-    let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
-    let mut routes = boundaries.iter();
+    let (cuts, landings) = model.cuts(plan);
+    let mut landings = landings.iter();
     let members: Vec<&Seq<B>> = sequences.iter().map(|s| &**s).collect();
     let picker = Picker {
         backend: &backend,
@@ -241,10 +281,10 @@ where
         &(Arch(model), picker),
         &mut values,
         &members,
-        &stages,
+        &cuts,
         |done, values| {
-            let route = routes.next().expect("a boundary per route");
-            model.land(done, route, values)
+            let landing = landings.next().expect("a landing per cut");
+            model.land(done, landing, values)
         },
     )?;
     drop(members);
@@ -282,4 +322,54 @@ where
     T: ExactTerm<B>,
 {
     Sequence::new(model.state().unwrap())
+}
+
+/// Delta attention's state of a sequence, of the model's states, as the stage that writes it holds it.
+pub fn delta_of<B: Backend>(held: Held<'_, B, Kept>) -> Result<DeltaState<'_, B>> {
+    match held.inner()?.split() {
+        Or::First(held) => delta_state(held),
+        Or::Second(_) => Err(Error::InvalidConfig("latent attention's state".into())),
+    }
+}
+
+/// Latent attention's caches of a sequence, of the model's states, as [`latent_cache`] gives them.
+pub fn latent_of<'a, B: CopyRows>(
+    held: Held<'a, B, Kept>,
+    to: (&B, &mut B::Batch),
+    chunks: impl FnOnce(Place) -> Vec<Chunk>,
+) -> Result<LatentState<'a, B>> {
+    match held.inner()?.split() {
+        Or::Second(held) => latent_cache(held, to, chunks),
+        Or::First(_) => Err(Error::InvalidConfig("delta attention's state".into())),
+    }
+}
+
+/// The settings of `model`'s dense layer or shared experts of layer `layer`, of its own or its layer that guesses, if it has either.
+pub fn feed_forward<B, P, S, D, T>(model: &Glm5<B, P, S, D, T>, layer: u16) -> Option<SwigluParams>
+where
+    P: Parts<Route: Routes<B, Params: Send + Sync, Weights: Send + Sync>>,
+    B: Glm5Ops<<P::Experts as Experts>::Quant>,
+    S: ExpertStore<B> + Send + Sync + 'static,
+    D: RunsRouted<B, P::Experts, P::Route>,
+    <P::Experts as Experts>::By: RunsExperts<B, P::Experts>,
+    T: ExactTerm<B>,
+{
+    let loaded = model.loaded();
+    let at = usize::from(layer) * 2 + 1;
+    let draft = (at.checked_sub(loaded.parts.len()))
+        .and_then(|own| loaded.draft.as_ref()?.parts.get(own))
+        .map(|part| &part.work);
+    let work = loaded.parts.get(at).map(|part| &part.work).or(draft)?;
+    match work {
+        Work::Feed((params, _)) | Work::Experts(_, Some((params, _))) => Some(*params),
+        _ => None,
+    }
+}
+
+/// Where the layer that guesses begins in `plan`, if it does, and the tokens after its rows.
+pub fn draft_input<B: Backend>(plan: &StepPlan<B>) -> Option<(usize, ValueId)> {
+    let mut stages = plan.stages().iter().enumerate();
+    stages.find_map(|(at, stage)| {
+        (stage.block == Block::DraftInput).then(|| Some((at, *stage.inputs.get(1)?)))?
+    })
 }

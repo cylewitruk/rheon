@@ -32,7 +32,7 @@ own.
 
 Not built.
 
-- **Layers may have different numbers of experts.** A mask hides experts; a pruned checkpoint leaves them out. `Glm5::load`
+- **Layers may have different numbers of experts.** A mask hides experts; a pruned checkpoint leaves them out. GLM-5's loader
   refuses a layer whose expert count isn't the config's (`check_experts` in `rheon-arch-glm5`); that check must give way to a
   count per layer.
 - **An expert has an id and an index.** The id is the one it had before pruning; the index is where the checkpoint keeps it.
@@ -132,7 +132,7 @@ join; `Glm5` on its dense layers, shared experts, head and join. Whole kernels (
   that. `LowRank` and `NoTerm` claim it.
 
 **Term files.** One safetensors file holds a model's terms, each record's tensors under its product's address (`ProductKey`:
-`parts.4.keys.queries`, `layers.2.feed.up`), with where it is added, the kind's own metadata, and the model it is for: the base's name
+`parts.4.keys.queries`, `ends.head`, `join`), with where it is added, the kind's own metadata, and the model it is for: the base's name
 and revision, and the term set's (`Adapted`). Two term sets on one base are two models, and a file that is renamed is the same one. A
 file of another kind or base, with a tensor that no slot takes, or a record that lacks a field, is refused.
 

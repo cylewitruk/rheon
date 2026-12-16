@@ -15,5 +15,6 @@ rheon-layers = { path = "../../crates/rheon-layers" }
 
 [dev-dependencies]
 rheon-backend-cpu = { path = "../../crates/rheon-backend-cpu" }
+rheon-decoder = { path = "../../crates/rheon-decoder" }
 rheon-experts = { path = "../../crates/rheon-experts" }
 serde_json = "1"

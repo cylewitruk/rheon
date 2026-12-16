@@ -10,17 +10,18 @@ pub mod chat;
 mod config;
 #[cfg(unix)]
 pub mod family;
+mod glm;
 mod limits;
+pub mod mixers;
 mod model;
-pub mod state;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 pub use config::{AttentionKind, Config, FeedForwardKind};
+pub use glm::{Glm, Kept, LayerState, State, StateCheckpoint, StateParams};
 pub use limits::{Choices, Coverage, ExpertLimits, ProductLimits};
 pub use model::{
-    Glm5, Glm5Terms, GlmExperts, GlmRoute, HOME, HostRouter, Parts, Preset, catalog, expert_names,
-    routers,
+    Checkpoint, Glm5, Glm5Ops, GlmExperts, GlmRoute, GlmRouted, HOME, HostRouter, Parts, Preset,
+    catalog, expert_names, load, load_routed, routers,
 };
 pub use rheon_layers::moe::{RouteBoundary, RoutedBlock};
-pub use state::{Kept, LayerState, State, StateCheckpoint, StateParams};

@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use rheon_arch_glm5::{
-    Config, Coverage, Glm5, Preset, routers,
+    Checkpoint, Config, Coverage, Glm5, Preset, routers,
     testing::{
         self as made, HIDDEN, VOCAB,
         loaded::{
@@ -93,23 +93,16 @@ fn shared(config: &Config, drafts: bool) -> Sharing<Tiny> {
     let reader = SourceReader::new(catalog_of(config), made::weights());
     let store = Arc::new(OnDemand::new(Arc::new(Backend::new()), SLOTS, reader).unwrap());
     let weights = made::weights();
-    let model: Glm5<Backend, Preset<Dense>, Arc<Store<Backend>>> = Glm5::load(
-        Arc::clone(&backend),
-        config.clone(),
-        &Dense,
-        &weights,
-        catalog_of(config),
-        Arc::clone(&store),
-        &Coverage::default(),
-    )
-    .unwrap();
-    let model = if drafts {
-        model
-            .with_drafts(&Dense, &weights, &Coverage::default())
-            .unwrap()
-    } else {
-        model
+    let checkpoint = Checkpoint {
+        format: &Dense,
+        tensors: &weights,
+        coverage: &Coverage::default(),
     };
+    let mut config = config.clone();
+    config.guessing = drafts;
+    let experts = (catalog_of(&config), Arc::clone(&store));
+    let model: Glm5<Backend, Preset<Dense>, Arc<Store<Backend>>> =
+        rheon_arch_glm5::load(Arc::clone(&backend), config, checkpoint, experts).unwrap();
     let (config, state) = (model.config().clone(), model.state().unwrap());
     let loaded = Loaded {
         backend,

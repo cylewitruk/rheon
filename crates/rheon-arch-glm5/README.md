@@ -1,8 +1,9 @@
 # rheon-arch-glm5
 
 GLM-5 for rheon: hyper-connected layers of delta attention or sparse latent attention, then a dense feed-forward layer or routed
-experts, and an extra layer that guesses the next token. Its config, weights, sequence state, step plans and their lowering, its
-chat format, and its family and models for the builder. Use it to run GLM-5.3-Flash, in memory or with its experts read from disk,
+experts, and an extra layer that guesses the next token: a `rheon-decoder` model (`Glm`) of its own mixers, the decoder's feed,
+hyper-connections, ends and `ConcatJoin`. Its config, its loading, its arithmetic by a step's shape, its chat format, and its family
+and models for the builder. Use it to run GLM-5.3-Flash, in memory or with its experts read from disk,
 on one host or split over several.
 
 ## Where it fits
@@ -10,10 +11,9 @@ on one host or split over several.
 - **For the builder** (`family`, on Unix): `Glm5`, a routed model of any size, and `Glm53Flash`, a `Release` held to
   GLM-5.3-Flash's sizes; `REFERENCE` is the preset (`presets/glm5-flash.toml`). They implement the facade's
   [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasText`.
-- **Depends on** [`rheon`](../rheon) for its adapters, `rheon-layers` for its op families, and `rheon-chat` and `rheon-tokens` for
-  its text; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family glm5`). Its tests run its made-up model on Metal and
+- **Depends on** [`rheon`](../rheon) for its adapters, `rheon-decoder` for what runs it, `rheon-mixers` and `rheon-layers` for its
+  op families, and `rheon-chat` and `rheon-tokens` for its text; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family glm5`). Its tests run its made-up model on Metal and
   CUDA (`tests/devices.rs`), and so dev-depend on those backends.
-- GLM-5 isn't yet composed on `rheon-decoder` as the other families are ([plan 49](../../docs/plans/49-glm5-on-the-decoder.md)).
 
 [Model families](../../docs/design/families.md) and [Composition](../../docs/design/composition.md#builder) own the subject; the
 rest is in [the crate's documentation](src/lib.rs).

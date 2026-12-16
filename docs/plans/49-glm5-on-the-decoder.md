@@ -1,58 +1,14 @@
 # GLM-5 on the decoder
 
-GLM-5 is the one family that isn't a `Decoder`. Its crate plans and lowers its own layers and keeps its own state, where Qwen4,
-DeepSeek-V4.1 and Llama compose `rheon-decoder`, `rheon-mixers` and `rheon-states`. What the decoder gains doesn't reach GLM-5. What
-GLM-5 had of its own (its draft's own residual, arithmetic by shape, tokens picked on the device) the decoder now has too. This plan
-makes GLM-5 a `Decoder`, then tries its attention by parts.
-
-## Its bytes don't change
-
-At every step, in both profiles, on the CPU and Metal. Test plumbing may change; assertions and fixtures don't.
-
-- **What pins them:** the recorded logits (`tests/devices.rs`, Metal's checked only on the GPU that recorded them): each kind and
-  profile, with the guessing layer and without, and four-bit replays under product limits; Metal against the CPU; the recorded
-  picks, guessing too (`tests/ready.rs`); the authors' fixtures (`tests/reference.rs`, within tolerances); the model's CPU tests
-  (`tests/model.rs`); cuts and ranks (`tests/engine.rs`); the builder's and the program's tests.
-- **The real checkpoint:** GLM-5.3-Flash's tokens on one host and two, as
-  [#130](https://github.com/cylewitruk/rheon/issues/130) opens its folder again, recorded before step 3 and compared after it.
-
-CUDA's suite is written as if it ran, and only compiles.
-
-## What GLM-5 does itself
-
-| Its own | The shared piece | What differs |
-| ---- | ---- | ---- |
-| Layout: two sublayers a layer, `Either` delta or latent attention, then dense or routed | `Layout`, `Either`, `NoTokens` | A part's number isn't its expert layer's |
-| Embedding and head: separate matrices, the head's arithmetic stored | `Table<Copied>` | Its bounds (`BiasedLinear`, `ReadBack`) to check |
-| Hyper-connections | `Shortcut = HyperConnections` | GLM-5's own rounding (DeepSeek-V4.1 carries `pre` and merges by it): a choice of the shortcut |
-| Routed and shared experts, cuts, landing | `Routed` over the same `RoutedParts` | GLM-5's catalog checks, interchangeable `Parts`, optional draft experts, the arithmetic it tells serving ranks (`Routed::check` checks less) |
-| Feed-forward, experts and the join's arithmetic, by the step's shape (`limits.rs`: `Fused` in Native, limits and coverage in Replay), refusing others after expert parallelism rewrites a plan | `Model::arithmetic`, checked by the decoder's `accepts` | Its `Choices` given through it, in step 3 |
-| Delta attention (`DeltaAttention`) | `Recurrent` for its state | No mixer over the op (`GatedDelta` is another op) |
-| Latent attention with its index (`LatentAttention`, one op per backend), rounding once in Native; in Replay, in stages for a prompt chunk past 16 rows, and otherwise once for a row whose keys the index picks and in stages for the rest | Its parts, in [step 4](#4-its-sparse-attention-by-parts) | No mixer over the op |
-| The draft: its own plain residual and weights, fed every trunk row merged | `ConcatJoin`: its residual `Plain`, fed every trunk row merged | Its join's bytes against GLM-5's, in step 3 |
-| Picks on the device (`Best` after both heads), which the scheduler uses with the host deciding | The decoder's `Best` after each head when a plan picks | None |
-| Its exactness (`ExactOn`, with its negative doctest), adapters' terms and their addresses (`with_terms`) | A `Decoder` impl of each, which a GLM-5 alias can't add | Step 3 |
+GLM-5 is a `Decoder`: its crate is a `Model` of its own mixers (delta attention and latent attention with its index, each one op),
+the decoder's feed, hyper-connections, ends and `ConcatJoin`, and its loading. What is left is to try its sparse attention by parts.
 
 ## Steps
 
 | | What | Done when |
 | ---- | ---- | ---- |
-| 3 | [GLM-5 as a `Decoder`](#3-glm-5-as-a-decoder) | GLM-5's crate implements `Model`, not its own architecture |
 | 4 | [Its sparse attention by parts](#4-its-sparse-attention-by-parts) | Each part's result against the whole op's, in Native, equal or its cause recorded |
 | 5 | [Latent keys](#5-latent-keys), a sketch | Designed only if step 4 keeps the parts |
-
-Order: 3; 4 is independent.
-
-### 3. GLM-5 as a `Decoder`
-
-- **Its mixers stay in its crate,** as DeepSeek-V4.1's `Sparse` does: `Latent` over `LatentAttention` and `Delta` over
-  `DeltaAttention`, each lowered whole with today's rounding by the step's shape and place. They move to
-  `rheon-mixers` when a second family uses them. Its join is the decoder's `ConcatJoin`, its bytes unchanged.
-- **Its `Model`:** the layout from `config.json`'s kinds, `HyperConnections` with its rounding, `Gated`, `Routed` with its checks,
-  its draft (`ConcatJoin`) and its arithmetic (`Model::arithmetic`). Its loader keeps the checkpoint's names.
-- **Its contracts:** `ExactOn` as a conditional impl on `Decoder`, given by evidence the model supplies, its negative doctest kept;
-  adapters' terms on feeds, the head and the join at the same addresses, or renamed by a decision in this step.
-- **Gone:** its `Architecture` impl, plan, lowering and `Drive`; `state.rs`; the testing helpers' own types.
 
 ### 4. Its sparse attention by parts
 
@@ -79,12 +35,6 @@ A sketch until step 4 keeps the parts. A `Keys` choice would carry one latent ro
 latent space and its output out (step 4's maps). GLM-5's index needs a reading of its own: `Keys::Carried` is opaque to
 `Reading::read`, and `Indexed` projects its query from `x`, averages keys, rotates and scores without weights. Positions wait for the
 first model that has them.
-
-## Not decided
-
-| Question | For now |
-| ---- | ---- |
-| Do adapters' terms keep their addresses? | Kept |
 
 ## Not in this plan
 

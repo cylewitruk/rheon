@@ -7,6 +7,7 @@
 mod decoder;
 mod draft;
 mod ends;
+mod exact;
 mod experts;
 mod feed;
 mod stats;
@@ -15,14 +16,15 @@ mod tokens;
 pub mod spec;
 
 pub use decoder::{
-    Decoder, DecoderTerms, DraftShortcut, KeptOf, Loaded, LoadedDraft, Part, PartTerms, StateOf,
-    WorkOf, experts_arithmetic,
+    Decoder, DecoderTerms, DraftShortcut, KeptOf, Landing, Loaded, LoadedDraft, Part, PartTerms,
+    Slot, StateOf, WorkOf, experts_arithmetic,
 };
 pub use draft::{
     ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, DraftLayout, Fed, JoinSlots,
     NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms, StreamJoinWeights,
 };
 pub use ends::{Copied, Ends, EndsSlots, Picking, Table, TableParams, TableWeights, Whole};
+pub use exact::ExactModel;
 pub use experts::{ExpertPart, NoExperts, Routed};
 pub use feed::{
     Feed, FeedBack, FeedSlots, Gated, GatedWeights, NoFeed, Scaled, ScaledParams, ScaledWeights,

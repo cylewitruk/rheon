@@ -3,15 +3,17 @@
 use std::{collections::HashMap, sync::Arc};
 
 use foreign_expert::{Mine, MyParts, Squared, SquaredParams, experts_of};
-use rheon_arch_glm5::{Config, Coverage, Glm5};
+use rheon_arch_glm5::{Checkpoint, Config, Coverage, Glm5};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Activations, Architecture as _, Backend as _, CombineOrder, Completion as _, Cut, DType, Dense,
-    Expert as _, ExpertCatalog, ExpertKey, Picks, Priority, Queue as _, RecordArithmetic,
-    Records as _, RouteRow, Routing, Sequence, Step, TensorDesc, TensorSource, TensorView,
+    Activations, Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense,
+    Drive as _, Expert as _, ExpertCatalog, ExpertKey, Picks, Priority, Queue as _,
+    RecordArithmetic, Records as _, RouteRow, Routing, Sequence, Step, TensorDesc, TensorSource,
+    TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, StepShape, ValueKind},
     lower::Arch,
 };
+use rheon_decoder::Landing;
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers::moe::{
     ByParts, MoeCombine as _, PickRows, RunsExperts, Sum, pick_order, request,
@@ -292,14 +294,16 @@ fn a_whole_model_runs_with_the_crates_own_parts() {
         Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &weights).unwrap());
     let reader = SourceReader::new(Arc::clone(&catalog), weights.clone());
     let store = OnDemand::new(Arc::new(Backend::new()), SLOTS, reader).unwrap();
-    let model: Model = Glm5::load(
+    let checkpoint = Checkpoint {
+        format: &Dense,
+        tensors: &weights,
+        coverage: &Coverage::default(),
+    };
+    let model: Model = rheon_arch_glm5::load(
         Arc::new(Backend::new()),
         config,
-        &Dense,
-        &weights,
-        catalog,
-        store,
-        &Coverage::default(),
+        checkpoint,
+        (catalog, store),
     )
     .unwrap();
 
@@ -331,9 +335,8 @@ fn a_whole_model_runs_with_the_crates_own_parts() {
             step.stage(sequence, each).unwrap();
         }
         let views: Vec<_> = sequences.iter().map(|s| &**s).collect();
-        let boundaries = Model::boundaries(&plan);
-        let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
-        let mut routes = boundaries.iter();
+        let (stages, landings) = model.cuts(&plan);
+        let mut landings = landings.iter();
         let mut picked = Vec::new();
         step.encode_segmented(
             &queue,
@@ -343,8 +346,11 @@ fn a_whole_model_runs_with_the_crates_own_parts() {
             &views,
             &stages,
             |done, values| {
-                let boundary = routes.next().unwrap();
-                model.land(done, boundary, values)?;
+                let landing = landings.next().unwrap();
+                model.land(done, landing, values)?;
+                let Landing::Route(boundary) = landing else {
+                    unreachable!("only routes land");
+                };
                 let route = values.route(boundary.route)?;
                 picked.extend(route.rows.iter().map(|r| r.ids.clone()));
                 Ok(())

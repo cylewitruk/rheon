@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use rheon::{
     Backend, DType, Dense, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles,
-    LayerNames, Listed, Profile, Result, TensorSource,
+    LayerNames, Listed, Profile, ReadBack, Result, TensorSource,
     builder::{
         parts::failed,
         store::{ExpertFiles, MakeStore, Saved},
@@ -20,14 +20,7 @@ use rheon::{
         self, ExpertParts, Family, Form, LoadRouted, Loaded, Migrate, Names, Opened, OpenedExperts,
         Reads, Release, Routed, Size, Sizes, Tensors, cataloged, tagged_as,
     },
-    layers::{
-        attn::LatentAttention,
-        base::{Add, CopyRows, Embedding, RmsNorm},
-        ffn::FeedForward,
-        moe::{Best, MoeBlock, MoeRouter, Sigmoid, Swiglu},
-        residual::{HyperConnections, Plain, Residual},
-        ssm::DeltaAttention,
-    },
+    layers::moe::{Best, MoeBlock, MoeRouter, Sigmoid, Swiglu},
     predict::Gate,
     settings::Section,
     tokens::Tokens,
@@ -37,7 +30,7 @@ use serde_json::Value;
 
 pub use rheon::migrate::MigrateSettings;
 
-use crate::{Config, Coverage, FeedForwardKind, Parts, Preset, chat};
+use crate::{Checkpoint, Config, Coverage, FeedForwardKind, Glm5Ops, Parts, Preset, chat};
 
 /// The reference's tuning of GLM-5.3-Flash on two Apple hosts, in TOML: the first of the settings' layers.
 pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
@@ -181,17 +174,7 @@ fn rounding(read: Config, options: &ModelSettings) -> Config {
 /// On any backend that has its layers, its matrices in any format that they read.
 impl<B, Q> LoadRouted<B, Q> for Glm5
 where
-    B: Add
-        + CopyRows
-        + DeltaAttention<Q>
-        + Embedding<Q>
-        + FeedForward<Q>
-        + LatentAttention<Q>
-        + MoeBlock<Swiglu, Q>
-        + MoeRouter
-        + Residual<HyperConnections>
-        + Residual<Plain>
-        + RmsNorm,
+    B: Glm5Ops<Q> + MoeBlock<Swiglu, Q> + MoeRouter + ReadBack,
     Q: FromFiles,
 {
     type Experts = Experts<Q>;
@@ -268,14 +251,14 @@ where
         (catalog, store): ExpertParts<Experts<Q>, S>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let coverage = Coverage::default();
-        let (format, tensors) = (&prepared.folder.format, &prepared.folder.tensors);
-        let config = prepared.config.clone();
-        let model = Model::load(backend, config, format, tensors, catalog, store, &coverage)?;
-        let model = if prepared.drafts {
-            model.with_drafts(format, tensors, &coverage)?
-        } else {
-            model
+        let source = Checkpoint {
+            format: &prepared.folder.format,
+            tensors: &prepared.folder.tensors,
+            coverage: &coverage,
         };
+        let mut config = prepared.config.clone();
+        config.guessing = prepared.drafts;
+        let model = crate::load(backend, config, source, (catalog, store))?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded::new(model, config, state))
     }

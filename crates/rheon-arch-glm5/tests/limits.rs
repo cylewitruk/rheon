@@ -105,7 +105,6 @@ fn native_products_are_fused() {
         assert_eq!([delta.f_a, delta.f_b, delta.g_a, delta.g_b], [Fused; 4]);
         assert_eq!(choices.feed_forward(1), swiglu([Fused; 3]));
         assert_eq!(choices.experts(), swiglu([Fused; 3]));
-        assert_eq!(choices.head(), Stored);
     }
 }
 
@@ -170,7 +169,6 @@ fn every_row_of_a_short_step_keeps_its_own_arithmetic() {
             assert_eq!(choices.feed_forward(layer), SwigluWeights::default());
         }
         assert_eq!(choices.experts(), SwigluWeights::default());
-        assert_eq!(choices.head(), Stored);
     }
     let long = Choices::new(&config, prompt(17));
     assert_eq!(long.latent(1536).keys, Rounded);
@@ -178,7 +176,7 @@ fn every_row_of_a_short_step_keeps_its_own_arithmetic() {
 }
 
 #[test]
-fn a_long_chunk_rounds_everything_but_the_head_and_few_picks() {
+fn a_long_chunk_rounds_everything_but_few_picks() {
     let config = config(limits());
     let choices = Choices::new(&config, prompt(17));
     assert_eq!(
@@ -215,7 +213,6 @@ fn a_long_chunk_rounds_everything_but_the_head_and_few_picks() {
     // A dense layer, then shared experts.
     assert_eq!(choices.feed_forward(0), swiglu([Rounded; 3]));
     assert_eq!(choices.feed_forward(1), swiglu([Rounded; 3]));
-    assert_eq!(choices.head(), Stored);
     // Eight picks a row: 1,152 of them from 144 rows.
     for (rows, choice) in [(17, Stored), (143, Stored), (144, Rounded)] {
         let experts = Choices::new(&config, prompt(rows)).experts();

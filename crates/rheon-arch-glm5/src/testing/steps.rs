@@ -15,18 +15,21 @@ use std::{
 };
 
 use crate::{
-    AttentionKind, Config, Coverage, FeedForwardKind, Glm5, Parts, Preset, State, catalog,
+    AttentionKind, Checkpoint, Config, Coverage, FeedForwardKind, Glm5, Glm5Ops, Parts, Preset,
+    State, catalog,
 };
 use rheon_core::{
-    Architecture, Backend, CacheRows, Commit, Cut, DType, Error, ExpertCatalog, ExpertKey,
-    ExpertStore, Priority, ReadBack, Result, Sequence, Step, TensorDesc, TensorFile, TensorView,
+    Architecture, Backend, CacheRows, Commit, Cut, DType, Drive as _, Error, ExpertCatalog,
+    ExpertKey, ExpertStore, Priority, ReadBack, Result, Sequence, Step, TensorDesc, TensorFile,
+    TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
+use rheon_decoder::Landing;
 use rheon_experts::{Keep, OnDemand, Reader, SourceReader};
 use rheon_layers::{
-    base::{CopyRows, Linear, load},
-    moe::{Fused, MoeRouter, OnHost, RunsRouted},
+    base::{CopyRows, load},
+    moe::{Fused, MoeBlock, MoeRouter, OnHost, RunsRouted, Swiglu},
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams};
 use rheon_states::Or;
@@ -122,6 +125,40 @@ const HIDDEN: usize = 64;
 const EXPERTS: u16 = 6;
 const GROUP: usize = 32;
 const PREFIX: &str = "model.language_model.";
+
+/// Loads the model of `config` from `made`: the limits of its own layers covering `made`'s layouts, those of its layer that guesses
+/// covering `drafts`.
+pub fn load_covered<B: Runs>(
+    backend: Arc<B>,
+    config: Config,
+    made: &Made,
+    drafts: &Coverage<AffineLayout>,
+) -> Result<()> {
+    let catalog = made.catalog(&config);
+    let store = OnDemand::new(Arc::clone(&backend), 12, made.reader(&config))?;
+    let (format, own) = (made.format.affine(), made.coverage());
+    let checkpoint = |coverage| Checkpoint {
+        format: &format,
+        tensors: &made.tensors,
+        coverage,
+    };
+    let sources = (checkpoint(&own), checkpoint(drafts));
+    let routed = |_: &B, _: &ExpertCatalog<Packed>, _: &OnDemandStore<B>| Ok(OnHost);
+    let model = crate::load_routed::<_, Preset<Affine>, _, _>(
+        backend,
+        config,
+        sources,
+        (catalog, store),
+        routed,
+    );
+    model.map(|_| ())
+}
+
+/// `config`, guessing further ahead with its first layer that guesses.
+pub fn guessing(mut config: Config) -> Config {
+    config.guessing = true;
+    config
+}
 
 /// Delta attention and a dense layer, then both kinds of attention with experts.
 pub fn config(dtype: DType) -> Config {
@@ -491,11 +528,20 @@ pub const fn shape(tokens: usize) -> StepShape {
 }
 
 type Model<B, S, D> = Glm5<B, Preset<Affine>, S, D>;
+
+/// A backend that runs the model, its matrices four-bit.
+pub trait Runs: Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + ReadBack {}
+
+impl<B: Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + ReadBack> Runs for B {}
 /// One of the model's sequences.
 pub type Seq<B> = Sequence<State<B>, B>;
 
 /// A model, and a queue that its steps run on.
-pub struct Engine<B: Linear<Affine> + MoeRouter, S, D> {
+pub struct Engine<
+    B: Runs,
+    S: ExpertStore<B> + Send + Sync + 'static,
+    D: RunsRouted<B, Packed, Fused>,
+> {
     backend: Arc<B>,
     queue: B::Queue,
     model: Model<B, S, D>,
@@ -513,7 +559,7 @@ pub struct Ran {
     pub segments: usize,
 }
 
-impl<B: Linear<Affine> + MoeRouter> Engine<B, OnDemandStore<B>, OnHost> {
+impl<B: Runs> Engine<B, OnDemandStore<B>, OnHost> {
     /// The model with a store of `slots` experts.
     pub fn on_demand(backend: Arc<B>, config: Config, made: &Made, slots: u32) -> Self {
         let reader = made.reader(&config);
@@ -522,8 +568,13 @@ impl<B: Linear<Affine> + MoeRouter> Engine<B, OnDemandStore<B>, OnHost> {
     }
 }
 
-impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
-    /// The model with `store`, its routed experts run as `routed` gives.
+impl<B, S, D> Engine<B, S, D>
+where
+    B: Runs,
+    S: ExpertStore<B> + Send + Sync + 'static,
+    D: RunsRouted<B, Packed, Fused>,
+{
+    /// The model with `store`, its routed experts run as `routed` gives; with its layer that guesses if `config` turns guessing on.
     pub fn new(
         backend: Arc<B>,
         config: Config,
@@ -532,18 +583,22 @@ impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
         routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
     ) -> Self {
         let catalog = made.catalog(&config);
-        let model = Glm5::load(
+        let (format, coverage) = (made.format.affine(), made.coverage());
+        let source = Checkpoint {
+            format: &format,
+            tensors: &made.tensors,
+            coverage: &coverage,
+        };
+        let model = crate::load_routed(
             Arc::clone(&backend),
             config,
-            &made.format.affine(),
-            &made.tensors,
-            catalog,
-            store,
-            &made.coverage(),
+            (source, source),
+            (catalog, store),
+            routed,
         );
         Self {
             queue: backend.new_queue().unwrap(),
-            model: model.unwrap().with_routed(routed).unwrap(),
+            model: model.unwrap(),
             backend,
         }
     }
@@ -553,25 +608,6 @@ impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
         Sequence::new(self.model.state().unwrap())
     }
 
-    /// The same, guessing further ahead.
-    #[must_use]
-    pub fn with_drafts(mut self, made: &Made) -> Self {
-        let format = made.format.affine();
-        self.model = self
-            .model
-            .with_drafts(&format, &made.tensors, &made.coverage())
-            .unwrap();
-        self
-    }
-}
-
-impl<B, S, D> Engine<B, S, D>
-where
-    B: Linear<Affine> + MoeRouter + ReadBack,
-    S: ExpertStore<B>,
-    D: RunsRouted<B, Packed, Fused>,
-    Model<B, S, D>: Architecture<B, Config = Config, State = State<B>>,
-{
     fn plan(&self, shape: StepShape) -> StepPlan<B> {
         let mut cx = PlanCtx::new(&*self.backend);
         Model::<B, S, D>::plan(self.model.config(), shape, &mut cx).unwrap()
@@ -580,7 +616,11 @@ where
     /// Where a plan is cut, and the layers whose routes come to the host.
     pub fn cuts(&self, shape: StepShape) -> (Vec<Cut>, Vec<u16>) {
         let (cuts, lands) = self.model.cuts(&self.plan(shape));
-        (cuts, lands.iter().map(|land| land.layer).collect())
+        let layer = |land: &Landing<_>| match land {
+            Landing::Route(route) => Some(route.layer),
+            _ => None,
+        };
+        (cuts, lands.iter().filter_map(layer).collect())
     }
 
     /// The blocks of a step of `shape`, in order.
@@ -613,9 +653,7 @@ where
             (Some(_), 1) => StepShape::Decode { sequences: 1 },
             (Some(_), rows) => StepShape::Verify { draft: rows - 1 },
         };
-        let after = self
-            .model
-            .successors(sequence.state(), tokens, kept, next)?;
+        let after = super::successors(self.model.config(), sequence.state(), tokens, kept, next)?;
         self.step_after(shape, &mut [sequence], &[tokens], &[kept], Some(&after))
     }
 
@@ -674,7 +712,12 @@ where
             plan.inputs()[0],
             Bound::Buffer(load::u32s(&*self.backend, &tokens.concat())?),
         )?;
-        if let (Some(after), Some((_, input))) = (after, Model::<B, S, D>::draft_input(&plan)) {
+        let input = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.block == Block::DraftInput);
+        if let (Some(after), Some(input)) = (after, input.and_then(|stage| stage.inputs.get(1))) {
+            let input = *input;
             values.bind(input, Bound::Buffer(load::u32s(&*self.backend, after)?))?;
         }
         let mut step = Step::new(&self.queue);

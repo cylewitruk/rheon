@@ -217,9 +217,4 @@ impl<'a> Choices<'a> {
     pub fn join(&self) -> WeightArithmetic {
         self.forward(self.config.hidden, 2 * self.config.hidden)
     }
-
-    /// That of the output head. The reference projects the last row of a prompt, and at most a few rows at once after that.
-    pub const fn head(&self) -> WeightArithmetic {
-        Stored
-    }
 }
