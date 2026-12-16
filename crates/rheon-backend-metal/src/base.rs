@@ -1268,51 +1268,36 @@ pub unsafe fn convert(
 }
 
 /// The rows of `parts`, `width` values of `dtype` each, next to each other: the one part there is, two that follow each other in memory,
-/// or else a copy of all.
+/// or else their copies into a new buffer.
 ///
 /// # Safety
 ///
-/// Each view must hold its rows.
+/// Each part's buffer must hold its rows.
 pub unsafe fn together(
     backend: &Backend,
     batch: &mut Batch,
     dtype: DType,
     width: usize,
-    parts: &[(View, usize)],
+    parts: &[CacheRows<'_, Backend>],
 ) -> Result<View> {
-    let scalar = Scalar::new(dtype)?;
-    let parts: Vec<_> = parts.iter().filter(|(_, rows)| *rows > 0).collect();
-    match &parts[..] {
-        [(only, _)] => return Ok(only.clone()),
-        [(first, rows), (second, more)] => {
-            let [bytes, more] = [rows, more].map(|rows| rows * width * dtype.size_bytes());
-            if let Some(both) = first.joined(bytes, second, more) {
+    let bytes = width * dtype.size_bytes();
+    let rows =
+        |part: &CacheRows<'_, Backend>| view(part.buffer).skip(DType::U8, part.start * bytes);
+    let held: Vec<_> = parts.iter().filter(|part| part.rows > 0).collect();
+    match &held[..] {
+        [only] => return Ok(rows(only)),
+        [first, second] => {
+            let [len, more] = [first, second].map(|part| part.rows * bytes);
+            if let Some(both) = rows(first).joined(len, &rows(second), more) {
                 return Ok(both);
             }
         }
         _ => {}
     }
-    let total: usize = parts.iter().map(|(_, rows)| rows).sum();
-    let bytes = total * width * dtype.size_bytes();
-    let all = View::from(Arc::new(Allocation::new(backend, bytes)?));
-    let mut at = 0;
-    for (part, rows) in parts {
-        if *rows * width > 0 {
-            let to = all.clone().skip(dtype, at * width);
-            // SAFETY: both hold the rows.
-            unsafe {
-                convert(
-                    backend,
-                    batch,
-                    [scalar; 2],
-                    rows * width,
-                    [part.clone(), to],
-                )
-            }?;
-        }
-        at += rows;
-    }
-    Ok(all)
+    let total: usize = held.iter().map(|part| part.rows).sum();
+    let all = Buffer(Arc::new(Allocation::new(backend, total * bytes)?));
+    copy_rows_by_kernel(backend, batch, bytes, parts, &all)?;
+    Ok(view(&all))
 }
 
 /// Records a copy of `count` values as another type, from those of `x` that start at the index that the first 32-bit word of `place`
@@ -1459,10 +1444,71 @@ pub fn embed_rows(
     }
 }
 
-/// Of rows of whole words.
+/// Bytes of the narrowest element whose rows are copied.
+const ELEMENT: usize = 2;
+
+/// Each part of `from`, rows `width` bytes wide, that has rows: its buffer, where its bytes start there and in `out`, and how many
+/// there are. They must fill the `out` bytes they are copied to.
+fn copied_parts<'a>(
+    width: usize,
+    from: &[CacheRows<'a, Backend>],
+    out: usize,
+) -> Result<Vec<(&'a Buffer, usize, usize, usize)>> {
+    if !width.is_multiple_of(ELEMENT) {
+        return Err(Error::Unsupported("copies of rows of odd sizes on Metal"));
+    }
+    let mut parts = Vec::with_capacity(from.len());
+    let mut at = 0_usize;
+    for rows in from.iter().filter(|rows| rows.rows > 0) {
+        let held = rows.buffer.byte_len();
+        let range = rows
+            .start
+            .checked_mul(width)
+            .zip(rows.rows.checked_mul(width));
+        let range =
+            range.filter(|(start, len)| start.checked_add(*len).is_some_and(|end| end <= held));
+        let (start, len) = range.ok_or_else(|| {
+            Error::Shape(format!("rows {} + {} of a buffer", rows.start, rows.rows))
+        })?;
+        parts.push((rows.buffer, start, at, len));
+        at = at.saturating_add(len);
+    }
+    if at != out {
+        return Err(Error::Shape(format!("{at} bytes into {out}")));
+    }
+    Ok(parts)
+}
+
+/// Records [`CopyRows::copy_rows`] by a kernel, which stays in the compute encoder where a blit would end it: whole words a thread
+/// where rows have them, 2-byte elements otherwise.
+pub fn copy_rows_by_kernel(
+    backend: &Backend,
+    batch: &mut Batch,
+    width: usize,
+    from: &[CacheRows<'_, Backend>],
+    out: &Buffer,
+) -> Result<()> {
+    let parts = copied_parts(width, from, out.byte_len())?;
+    let (kind, size) = if width.is_multiple_of(WORD) {
+        ("uint", WORD)
+    } else {
+        ("ushort", ELEMENT)
+    };
+    let kernel = Kernel::new(Family::Elementwise, "convert", &[kind.into(), kind.into()]);
+    for (buffer, from_at, to_at, len) in parts {
+        let from = view(buffer).skip(DType::U8, from_at);
+        let to = view(out).skip(DType::U8, to_at);
+        let arguments = Arguments::in_order([(from, Use::Read), (to, Use::Write)], []);
+        // SAFETY: both hold `len` bytes from there, which are checked, and the kernel copies one element a thread, as they are.
+        unsafe { values(backend, batch, kernel.clone(), [len / size, 1], arguments) }?;
+    }
+    Ok(())
+}
+
+/// Of rows of whole 2-byte elements: rows of whole words by blits, others by [`copy_rows_by_kernel`].
 impl CopyRows for Backend {
     fn copies(&self, width: usize) -> bool {
-        width.is_multiple_of(WORD)
+        width.is_multiple_of(ELEMENT)
     }
 
     fn copy_rows(
@@ -1472,34 +1518,20 @@ impl CopyRows for Backend {
         from: &[CacheRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
+        // Metal's blits copy whole words.
         if !width.is_multiple_of(WORD) {
-            return Err(Error::Unsupported("copies of rows of odd sizes on Metal"));
+            return copy_rows_by_kernel(self, batch, width, from, out);
         }
-        let mut copies = Vec::with_capacity(from.len());
-        let mut at = 0_usize;
-        for rows in from.iter().filter(|rows| rows.rows > 0) {
-            let held = rows.buffer.byte_len();
-            let range = rows
-                .start
-                .checked_mul(width)
-                .zip(rows.rows.checked_mul(width));
-            let range =
-                range.filter(|(start, len)| start.checked_add(*len).is_some_and(|end| end <= held));
-            let (start, len) = range.ok_or_else(|| {
-                Error::Shape(format!("rows {} + {} of a buffer", rows.start, rows.rows))
-            })?;
-            copies.push(Step::Run(Command::Copy {
-                from: Arc::clone(&rows.buffer.0),
-                from_at: start,
+        let parts = copied_parts(width, from, out.byte_len())?;
+        let copies = parts.into_iter().map(|(buffer, from_at, to_at, len)| {
+            Step::Run(Command::Copy {
+                from: Arc::clone(&buffer.0),
+                from_at,
                 to: Arc::clone(&out.0),
-                to_at: at,
+                to_at,
                 len,
-            }));
-            at = at.saturating_add(len);
-        }
-        if at != out.byte_len() {
-            return Err(Error::Shape(format!("{at} bytes into {}", out.byte_len())));
-        }
+            })
+        });
         batch.steps.extend(copies);
         Ok(())
     }
@@ -2010,6 +2042,19 @@ macro_rules! matrix_families {
                 $crate::base::whole_product(self, batch, dtype, arithmetic, false, matrix, x, out)
             }
 
+            fn matmul_by_inputs(
+                &self,
+                batch: &mut $crate::Batch,
+                dtype: rheon_core::DType,
+                arithmetic: rheon_core::WeightArithmetic,
+                matrix: &$crate::base::Matrix,
+                x: &$crate::Buffer,
+                out: &mut $crate::Buffer,
+            ) -> rheon_core::Result<()> {
+                <$format as $crate::base::Format>::check(matrix)?;
+                $crate::base::exchanged(self, batch, dtype, arithmetic, matrix, x, out)
+            }
+
             fn matmul_transposed(
                 &self,
                 batch: &mut $crate::Batch,
@@ -2363,15 +2408,18 @@ mod tests {
     use rheon_core::{
         Backend as _, Batch as _, Completion as _, Dense, Queue as _, WeightArithmetic::Stored,
     };
-    use rheon_layers::base::{Add as _, Embedding, Linear, NormParams, RmsNorm as _};
+    use rheon_layers::base::{
+        Add as _, CopyRows as _, Embedding, Linear, NormParams, RmsNorm as _,
+    };
     use rheon_queue::worker::HostCheck as _;
 
     use crate::buffer;
 
     use super::Matrix;
     use super::{
-        Backend, Batch, Buffer, DType, Error, Family, Grid, Kind, Result, Scalar, Shape, Size,
-        Step, TensorDesc, TensorView, Unquantized, Use, View, dense_product, norm,
+        Backend, Batch, Buffer, CacheRows, Command, DType, Error, Family, Grid, Kind, Result,
+        Scalar, Shape, Size, Step, TensorDesc, TensorView, Unquantized, Use, View,
+        copy_rows_by_kernel, dense_product, norm,
     };
     use rheon_core::DenseMatrix;
 
@@ -2635,6 +2683,41 @@ mod tests {
         ids.overwrite(&[2, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         queue.commit(batch).wait_host().unwrap();
         assert_eq!(out.to_bytes(), [&values[12..], &values[4..8]].concat());
+    }
+
+    /// Copies by a kernel are launches, of whole words or 2-byte elements, with the bytes of `CopyRows`' blits and of its own kernel.
+    #[test]
+    fn rows_copied_by_a_kernel_are_copied_rows() {
+        let backend = Backend::new().unwrap();
+        let queue = backend.new_queue().unwrap();
+        let bytes: Vec<u8> = (0..96_u8).map(|i| i.wrapping_mul(37)).collect();
+        let mut held = buffer(&backend, DType::U8, [96]);
+        held.overwrite(&bytes).unwrap();
+        for width in [2, 4, 8, 10] {
+            let from = [(5, 2), (0, 0), (1, 3)].map(|(start, rows)| CacheRows {
+                buffer: &held,
+                start,
+                rows,
+            });
+            let [by_kernel, mut copied] =
+                [(); 2].map(|()| buffer(&backend, DType::U8, [5 * width]));
+            let mut batch = queue.batch();
+            copy_rows_by_kernel(&backend, &mut batch, width, &from, &by_kernel).unwrap();
+            assert!(
+                batch
+                    .steps
+                    .iter()
+                    .all(|step| matches!(step, Step::Run(Command::Dispatch(_))))
+            );
+            backend
+                .copy_rows(&mut batch, width, &from, &mut copied)
+                .unwrap();
+            queue.commit(batch).wait_host().unwrap();
+
+            let want = [&bytes[5 * width..7 * width], &bytes[width..4 * width]].concat();
+            assert_eq!(by_kernel.to_bytes(), want, "{width}");
+            assert_eq!(copied.to_bytes(), want, "{width}");
+        }
     }
 
     /// Values of `dtype`, about 1, from a fixed sequence.

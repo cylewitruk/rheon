@@ -64,6 +64,28 @@ fn a_product_rounds_each_output_once() {
     }
 }
 
+/// The CPU adds a product's terms in one order, so its products by inputs are its products.
+#[test]
+fn products_by_inputs_are_products() {
+    for t in TYPES {
+        let (w, x) = (values(DType::F32, 35, 1), values(t, 21, 2));
+        let (m, x) = (matrix(5, 7, &w), buffer(t, &x));
+        let product = |by_inputs| {
+            let mut out = empty(&TensorDesc::new(t, [3, 5]));
+            run(|b, batch| {
+                let stored = WeightArithmetic::Stored;
+                if by_inputs {
+                    Linear::<Dense>::matmul_by_inputs(b, batch, t, stored, &m, &x, &mut out)
+                } else {
+                    Linear::<Dense>::matmul(b, batch, t, stored, &m, &x, &mut out)
+                }
+            });
+            read(t, &out)
+        };
+        assert_eq!(bits(&product(true)), bits(&product(false)), "{t:?}");
+    }
+}
+
 /// `x · matrix` of a row, `matrix` `[rows, cols]`, in `f64`.
 fn transposed_product(matrix: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
     (0..cols)

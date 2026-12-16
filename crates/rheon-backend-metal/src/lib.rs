@@ -297,6 +297,21 @@ impl Batch {
         }
         launches
     }
+
+    /// The allocations that each command uses, launches and copies, and how.
+    fn commands(&self) -> Vec<Vec<(u64, access::Use)>> {
+        let uses = |step: &Step| match step {
+            Step::Run(command) => Some(
+                command
+                    .uses()
+                    .into_iter()
+                    .map(|(a, mode)| (a.id(), mode))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        self.steps.iter().filter_map(uses).collect()
+    }
 }
 
 /// A buffer of values, for a test.

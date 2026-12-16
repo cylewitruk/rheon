@@ -364,12 +364,8 @@ impl Reading<'_> {
         parts: &[CacheRows<'_, Backend>],
         width: usize,
     ) -> Result<View> {
-        let dtype = self.params.dtype;
-        let parts: Vec<(View, usize)> = (parts.iter())
-            .map(|part| (view(part.buffer).skip(dtype, part.start * width), part.rows))
-            .collect();
         // SAFETY: as for this function.
-        unsafe { base::together(self.backend, batch, dtype, width, &parts) }
+        unsafe { base::together(self.backend, batch, self.params.dtype, width, parts) }
     }
 
     /// Launches the blocks' read of `rows` rows with `arguments`, its value channels split `splits` ways.

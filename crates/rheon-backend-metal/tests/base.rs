@@ -2,18 +2,18 @@
 
 #![cfg(target_os = "macos")]
 
-use std::assert_matches;
+use std::{assert_matches, ops::Range};
 
 use half::bf16;
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, Batch as _, Completion as _, DType, Dense, DenseMatrix, DeviceBuffer as _, Error,
-    Queue as _, ReadBack, TensorView,
+    Backend as _, Batch as _, CacheRows, Completion as _, DType, Dense, DenseMatrix,
+    DeviceBuffer as _, Error, Queue as _, ReadBack, TensorDesc, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
 use rheon_layers::base::{
-    Add as _, BestTokens as _, Embedding, LayerNorm, Linear, NormParams, RmsNorm as _,
+    Add as _, BestTokens as _, CopyRows, Embedding, LayerNorm, Linear, NormParams, RmsNorm as _,
 };
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 use rheon_testing::{
@@ -43,10 +43,23 @@ fn cases(file: &File, prefix: &str, part: &str) -> Vec<String> {
     cases
 }
 
+/// Which product of a matrix of `[outputs, inputs]` a test takes.
+#[derive(Clone, Copy, Debug)]
+enum Product {
+    /// `matmul`.
+    Forward,
+    /// `matmul_transposed`.
+    Transposed,
+    /// `matmul_by_inputs`.
+    ByInputs,
+}
+
+use Product::{ByInputs, Forward, Transposed};
+
 fn dense_product(
     backend: &Backend,
     weight: &TensorView<'_>,
-    transposed: bool,
+    product: Product,
     arithmetic: WeightArithmetic,
     x: &TensorView<'_>,
 ) -> Vec<u8> {
@@ -57,15 +70,42 @@ fn dense_product(
     };
     let (dtype, rows) = (x.desc().dtype, x.desc().shape[0]);
     let input = backend.upload(x).unwrap();
-    let width = if transposed { inputs } else { outputs };
+    let width = match product {
+        Forward | ByInputs => outputs,
+        Transposed => inputs,
+    };
     run(backend, &desc(dtype, rows, width), 0xee, |batch, out| {
-        if transposed {
-            let (m, x) = (&matrix, &input);
-            Linear::<Dense>::matmul_transposed(backend, batch, dtype, arithmetic, m, x, out)
-        } else {
-            Linear::<Dense>::matmul(backend, batch, dtype, arithmetic, &matrix, &input, out)
+        let (m, x) = (&matrix, &input);
+        match product {
+            Forward => Linear::<Dense>::matmul(backend, batch, dtype, arithmetic, m, x, out),
+            Transposed => {
+                Linear::<Dense>::matmul_transposed(backend, batch, dtype, arithmetic, m, x, out)
+            }
+            ByInputs => {
+                Linear::<Dense>::matmul_by_inputs(backend, batch, dtype, arithmetic, m, x, out)
+            }
         }
     })
+}
+
+/// The bytes of a matrix with its rows and columns exchanged.
+fn exchanged(weight: &TensorView<'_>) -> Vec<u8> {
+    let [rows, cols] = weight.desc().shape[..] else {
+        panic!("not a matrix")
+    };
+    let size = weight.desc().dtype.size_bytes();
+    let value = |row: usize, col: usize| &weight.bytes()[(row * cols + col) * size..][..size];
+    (0..cols)
+        .flat_map(|col| (0..rows).flat_map(move |row| value(row, col)))
+        .copied()
+        .collect()
+}
+
+/// A product by inputs of the stored matrix exchanged, the transposed product of the stored one: the same terms in the same order.
+fn by_inputs(backend: &Backend, weight: &TensorView<'_>, y: &TensorView<'_>) -> Vec<u8> {
+    let bytes = exchanged(weight);
+    let exchanged = view(weight.desc().dtype, weight.desc().shape[1], &bytes);
+    dense_product(backend, &exchanged, ByInputs, Stored, y)
 }
 
 fn sizes(case: &str) -> [usize; 2] {
@@ -86,16 +126,23 @@ fn dense_products_equal_mlxs_for_each_row_alone() {
         let dtype = weight.desc().dtype;
         // A matrix that isn't quantized has the same product with either kind of weight.
         for arithmetic in [Stored, Rounded] {
-            let got = dense_product(&backend, &weight, false, arithmetic, &get("x"));
+            let got = dense_product(&backend, &weight, Forward, arithmetic, &get("x"));
             same(
                 &format!("{case}, forward"),
                 &got,
                 get("forward").bytes(),
                 dtype,
             );
-            let got = dense_product(&backend, &weight, true, arithmetic, &get("y"));
+            let got = dense_product(&backend, &weight, Transposed, arithmetic, &get("y"));
             same(&format!("{case}, back"), &got, get("back").bytes(), dtype);
         }
+        let got = by_inputs(&backend, &weight, &get("y"));
+        same(
+            &format!("{case}, by inputs"),
+            &got,
+            get("back").bytes(),
+            dtype,
+        );
     }
 }
 
@@ -110,18 +157,21 @@ fn large_dense_products_equal_mlxs() {
         let [outputs, inputs] = sizes(&case);
         let bytes = pattern(get("table").bytes(), 2, outputs, inputs);
         let weight = view(DType::BF16, outputs, &bytes);
-        let got = dense_product(&backend, &weight, false, Stored, &get("x"));
+        let got = dense_product(&backend, &weight, Forward, Stored, &get("x"));
         same(
             &format!("{case}, forward"),
             &got,
             get("forward").bytes(),
             DType::BF16,
         );
-        let got = dense_product(&backend, &weight, true, Stored, &get("y"));
+        let back = get("back");
+        let got = dense_product(&backend, &weight, Transposed, Stored, &get("y"));
+        same(&format!("{case}, back"), &got, back.bytes(), DType::BF16);
+        let got = by_inputs(&backend, &weight, &get("y"));
         same(
-            &format!("{case}, back"),
+            &format!("{case}, by inputs"),
             &got,
-            get("back").bytes(),
+            back.bytes(),
             DType::BF16,
         );
     }
@@ -143,7 +193,7 @@ fn dense_rows_are_independent() {
             panic!("not a matrix")
         };
         let dtype = weight.desc().dtype;
-        for (transposed, width) in [(false, inputs), (true, outputs)] {
+        for (product, width) in [(Forward, inputs), (Transposed, outputs), (ByInputs, inputs)] {
             let bytes: Vec<u8> = (0..3 * width)
                 .flat_map(|i| {
                     let value = f32::from(u16::try_from(i * 37 % 101).unwrap()) / 16.0 - 3.0;
@@ -154,14 +204,14 @@ fn dense_rows_are_independent() {
                 })
                 .collect();
             let x = view(dtype, 3, &bytes);
-            let all = dense_product(&backend, &weight, transposed, Stored, &x);
+            let all = dense_product(&backend, &weight, product, Stored, &x);
             let rows: Vec<u8> = (0..3)
                 .flat_map(|row| {
                     let x = x.slice(row..row + 1).unwrap();
-                    dense_product(&backend, &weight, transposed, Stored, &x)
+                    dense_product(&backend, &weight, product, Stored, &x)
                 })
                 .collect();
-            assert_eq!(all, rows, "[{outputs}, {inputs}], {transposed}");
+            assert_eq!(all, rows, "[{outputs}, {inputs}], {product:?}");
         }
     }
 }
@@ -186,7 +236,7 @@ fn dense_products_and_norms_agree_with_their_definitions() {
         let get = |part: &str| file.get(&format!("{case}.{part}")).unwrap();
         let (weight, x) = (get("weight"), get("x"));
         let dtype = x.desc().dtype;
-        let got = dense_product(&backend, &weight, false, Stored, &x);
+        let got = dense_product(&backend, &weight, Forward, Stored, &x);
         let (weight, x) = (weight.to_f32s().unwrap(), x.to_f32s().unwrap());
         let [_, inputs] = sizes(&case);
         let dot = |x: &[f32], w: &[f32]| x.iter().zip(w).map(|(x, w)| x * w).sum::<f32>();
@@ -435,6 +485,15 @@ fn quantized_matrices_are_not_dense_ones() {
             &wide,
             &mut narrow,
         ),
+        Linear::<Dense>::matmul_by_inputs(
+            &backend,
+            &mut batch,
+            dtype,
+            Stored,
+            &matrix,
+            &wide,
+            &mut narrow,
+        ),
         Linear::<Dense>::matmul_transposed(
             &backend, &mut batch, dtype, Stored, &matrix, &narrow, &mut wide,
         ),
@@ -444,6 +503,108 @@ fn quantized_matrices_are_not_dense_ones() {
         assert_matches!(got, Err(Error::Unsupported(_)));
     }
     assert!(!wide.in_use() && !narrow.in_use() && !ids.in_use());
+}
+
+/// A quantized matrix's products have one order, so its products by inputs are its products.
+#[test]
+fn quantized_products_by_inputs_are_its_products() {
+    let backend = Backend::new().unwrap();
+    let file = open();
+    let matrix = quantized(&file, "embed.4.64.bf16", 4, 64);
+    let matrix = Linear::<Affine>::matrix(&backend, &matrix).unwrap();
+    let [outputs, inputs] = Linear::<Affine>::shape(&backend, &matrix);
+    let (dtype, rows) = (DType::BF16, 3);
+    let bytes: Vec<u8> = (0..rows * inputs)
+        .flat_map(|i| {
+            bf16::from_f32(f32::from(u16::try_from(i % 61).unwrap()) / 8.0 - 3.0).to_le_bytes()
+        })
+        .collect();
+    let x = backend.upload(&view(dtype, rows, &bytes)).unwrap();
+    for arithmetic in [Stored, Rounded] {
+        let product = |by_inputs| {
+            run(&backend, &desc(dtype, rows, outputs), 0xee, |batch, out| {
+                let (m, x) = (&matrix, &x);
+                if by_inputs {
+                    Linear::<Affine>::matmul_by_inputs(
+                        &backend, batch, dtype, arithmetic, m, x, out,
+                    )
+                } else {
+                    Linear::<Affine>::matmul(&backend, batch, dtype, arithmetic, m, x, out)
+                }
+            })
+        };
+        assert_eq!(product(true), product(false), "{arithmetic:?}");
+    }
+}
+
+/// Bytes of `rows` of a buffer of rows `width` bytes wide, of 2-byte elements: `bf16` NaNs with payloads (a signalling one and a
+/// negative quiet one), `-0`, and others that differ from their neighbours, in turn from `seed` on.
+fn row_bytes(seed: usize, width: usize, rows: Range<usize>) -> Vec<u8> {
+    let element = |i: usize| -> u16 {
+        match (i + seed) % 4 {
+            0 => 0x7f81,
+            1 => 0xffc5,
+            2 => 0x8000,
+            _ => u16::try_from(i % 4096).unwrap().wrapping_mul(37),
+        }
+    };
+    (rows.start * width / 2..rows.end * width / 2)
+        .flat_map(|i| element(i).to_le_bytes())
+        .collect()
+}
+
+/// Rows `width` bytes wide of two buffers, in an order of their own, copied by `backend`.
+fn copied_rows<B: CopyRows + ReadBack>(backend: &B, width: usize) -> Vec<u8> {
+    let upload = |seed| {
+        let bytes = row_bytes(seed, width, 0..7);
+        let desc = TensorDesc::new(DType::U8, [bytes.len()]);
+        backend
+            .upload(&TensorView::new(desc, &bytes).unwrap())
+            .unwrap()
+    };
+    let [a, b] = [0, 1].map(upload);
+    let from =
+        [(&b, 3, 3), (&a, 0, 0), (&a, 1, 2), (&b, 6, 1)].map(|(buffer, start, rows)| CacheRows {
+            buffer,
+            start,
+            rows,
+        });
+    let out = TensorDesc::new(DType::U8, [6 * width]);
+    run(backend, &out, 0xee, |batch, out| {
+        backend.copy_rows(batch, width, &from, out)
+    })
+}
+
+/// Rows of whole 2-byte elements are copied bit for bit, as on the CPU, whether or not they are whole words; other widths are refused.
+#[test]
+fn rows_of_2_byte_elements_are_copied_bit_for_bit() {
+    let (metal, cpu) = (Backend::new().unwrap(), Cpu::new());
+    // `bf16` rows of 5 and 1 values, and of 2 and 4.
+    for width in [10, 2, 4, 8] {
+        let got = copied_rows(&metal, width);
+        let want = [
+            row_bytes(1, width, 3..6),
+            row_bytes(0, width, 1..3),
+            row_bytes(1, width, 6..7),
+        ]
+        .concat();
+        assert_eq!(got, want, "{width}");
+        assert_eq!(got, copied_rows(&cpu, width), "{width}");
+    }
+
+    let queue = metal.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let [from, mut out] = [(); 2].map(|()| metal.alloc(&TensorDesc::new(DType::U8, [3])).unwrap());
+    let rows = [CacheRows {
+        buffer: &from,
+        start: 0,
+        rows: 1,
+    }];
+    assert!(!metal.copies(3) && metal.copies(2));
+    assert_matches!(
+        metal.copy_rows(&mut batch, 3, &rows, &mut out),
+        Err(Error::Unsupported(_))
+    );
 }
 
 #[test]

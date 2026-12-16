@@ -1041,6 +1041,28 @@ fn rows_are_copied_in_order_and_only_those_that_are_there() {
     }
 }
 
+/// Rows of 5 and 1 `bf16` values, whole elements but not whole words, are copied bit for bit, `-0` included.
+#[test]
+fn rows_of_odd_bf16_counts_are_copied_bit_for_bit() {
+    let t = DType::BF16;
+    for width in [5, 1] {
+        let held: Vec<f32> = (0..4 * width)
+            .map(|v| f32::from(u16::try_from(v).unwrap()) * -0.75)
+            .collect();
+        let held = read(t, &buffer(t, &held));
+        let from = buffer(t, &held);
+        let mut out = empty(&TensorDesc::new(t, [3, width]));
+        let rows = |start, rows| CacheRows {
+            buffer: &from,
+            start,
+            rows,
+        };
+        run(|b, batch| b.copy_rows(batch, 2 * width, &[rows(2, 2), rows(0, 1)], &mut out));
+        let want = [&held[2 * width..], &held[..width]].concat();
+        assert_eq!(bits(&read(t, &out)), bits(&want), "{width}");
+    }
+}
+
 /// The places that sources `S` read from a row at `place`, as picks.
 fn picks_of<S: Sources>(sources: &S::Params, place: usize) -> Vec<u32> {
     let mut reads = Vec::new();
