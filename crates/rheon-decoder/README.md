@@ -25,26 +25,18 @@ DeepSeek-V4.1 and GLM-5 are decoders. The facade re-exports it as `rheon::decode
 
 ## How it is used
 
-As Llama is one (`rheon-arch-llama/src/model.rs`):
+As Llama is one (`rheon-arch-llama/src/spec.rs`), described in code and built of its spec:
 
 ```rust,ignore
-impl<Q: QuantFormat> Model for LlamaModel<Q> {
-    type Config = Config;
-    type Quant = Q;
-    type Mixer = Attention;
-    type Feed = Gated;
-    type Tokens = NoTokens;
-    type Shortcut = Plain;
-    type Ends = Table;
-    type Join = rheon_decoder::NoDraft;
+pub type LlamaChoices = Composed<Attention>;
+pub type Llama<B, Q> = Decoder<Described<LlamaChoices, Q>, B>;
 
-    fn layout(config: &Config) -> Result<Layout> { … }
-}
-
-pub type Llama<B, Q> = Decoder<LlamaModel<Q>, B>;
+let resolved = spec(&config)?.resolve()?;
+let llama: Llama<B, Q> = spec::build(resolved, backend, &format, &source)?;
 ```
 
-A family's loader reads the weights into a `Loaded`, each part made by `Part::mixer`, `Part::feed`, `Part::experts` or
+A family that isn't described so implements `Model` itself: its choices as associated types, and `layout(config)`, its parts in
+order. A family's loader reads the weights into a `Loaded`, each part made by `Part::mixer`, `Part::feed`, `Part::experts` or
 `Part::tokens`, and calls `Decoder::new(backend, config, loaded)`. A mixer's or feed's part holds its weights and its entry into
 the streams by `Arc`, so parts may share them; a token part's weights are its own.
 
@@ -64,11 +56,11 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
   naming its declaration and each state its writer (`Resolved`), and loads each declaration once onto a backend (`load`): grouped
   attention with or without rotation, a gated feed, plain residuals and table ends. `build` makes the resolved spec a decoder of
   `Described` choices, whose settings are the resolved spec and whose layout each step borrows; the parts that run one declaration
-  share its weights by `Arc`, and the engine shares the resolved spec with it. Llama described so gives its own bytes, and layers
-  run twice give those of their copies. `Resolved::names` lists the tensors a spec reads, which the builder
+  share its weights by `Arc`, and the engine shares the resolved spec with it. Llama is its spec, and layers
+  run twice give the bytes of their copies. `Resolved::names` lists the tensors a spec reads, which the builder
   (`rheon::Engine::composed`) holds against the format before it builds one, over tensors with or without a folder. A crate outside
   the workspace composes models so, one with a mixer of its own ([`examples/composed`](../../examples/composed/README.md)).
-- **Open:** terms on shared parameters, two kinds of mixers, routed experts, and families as specs
+- **Open:** terms on shared parameters, two kinds of mixers, routed experts, and the other families as specs
   ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know

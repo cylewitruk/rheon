@@ -12,14 +12,17 @@ use rheon_core::{
     Backend, Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, Experts,
     FromFiles, LayerNames, Listed, Result, TensorSource,
 };
+use rheon_decoder::{self as decoder, Decoder, DraftJoin, Ends, Feed, KeptOf, StateOf, TokenPart};
 use rheon_experts::Home;
 use rheon_experts_ssd::{
     DiskRows, RowReads,
     contiguous::{self, Manifest, Progress},
 };
 use rheon_layers::moe::{Pick, Score};
+use rheon_mixers::Mixer;
 use rheon_predict::Gate;
 use rheon_settings::{self as settings, Sections, Settings};
+use rheon_states::States;
 use serde::{Deserialize as _, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -225,6 +228,24 @@ impl<B: Backend, M: Drive<B>> Loaded<B, M> {
     }
 }
 
+impl<B, M> Loaded<B, Decoder<M, B>>
+where
+    B: Backend,
+    M: decoder::Model<Config: Clone>,
+    Decoder<M, B>: Drive<B, Config = M::Config, State = States<B, KeptOf<M, B>>>,
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Ends: Ends<B, M::Quant>,
+    M::Join: DraftJoin<B, M::Quant>,
+{
+    /// `decoder`, of the config it holds, whose conversations begin in its empty states.
+    pub fn of_decoder(decoder: Decoder<M, B>) -> Result<Self> {
+        let (config, state) = (decoder.config().clone(), decoder.state()?);
+        Ok(Self::new(decoder, config, state))
+    }
+}
+
 /// N-gram tables read from disk, as a model opened them.
 #[derive(Clone, Default)]
 pub struct Tables(Arc<Mutex<Vec<DiskRows>>>);
@@ -256,8 +277,9 @@ pub type ExpertParts<X, S> = (Arc<ExpertCatalog<X>>, Arc<S>);
 
 /// How a dense model, its matrices stored in format `Q`, loads on backend `B`: from its tensors alone.
 pub trait LoadDense<B: Backend, Q: FromFiles>: Model {
-    /// The model, on `B`.
-    type Model: Drive<B, Config = ConfigOf<Self>>;
+    /// The model, on `B`. The config it runs with is its own: a composed model's is its resolved spec, not the config its folder's
+    /// `config.json` is read as.
+    type Model: Drive<B>;
 
     /// Loads it from `tensors`, whose folder's config is `config`, on `backend`, as `options` say.
     fn load<T: TensorSource>(

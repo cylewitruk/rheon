@@ -6,6 +6,7 @@ use rheon::{
     FromFiles, LayerNames, ReadBack, Result, TensorSource,
     builder::text::{HasTokenizer, tokenizer_json},
     chat,
+    decoder::spec,
     experts_store::Home,
     family::{self, Dense, Family, LoadDense, Loaded, Names, Opened, Reads, tagged_as},
     layers::{
@@ -18,7 +19,7 @@ use rheon::{
 };
 use serde_json::Value;
 
-use crate::{Config, load};
+use crate::Config;
 
 /// Llama's family, without options.
 pub struct LlamaFamily;
@@ -36,6 +37,9 @@ impl Family for LlamaFamily {
         Ok(Vec::new())
     }
 
+    /// Every tensor of its layers, and its embedding, last norm and head, as a matrix. This is wider than the names its spec loads
+    /// (`Resolved::names`), which `Engine::composed` holds a folder to: a tensor it doesn't load under a layer's name, quantized,
+    /// still says how the folder is stored.
     fn reads(config: &Config, (): &()) -> impl Fn(&str) -> Reads {
         let (names, layers) = (Self::names(), config.layers);
         move |name| {
@@ -76,15 +80,16 @@ where
 {
     type Model = crate::Llama<B, Q>;
 
+    /// Its spec of `config`, which it runs with.
     fn load<T: TensorSource>(
         backend: Arc<B>,
         tensors: &Opened<'_, T, Q>,
         config: Config,
         (): &(),
     ) -> Result<Loaded<B, Self::Model>> {
-        let model = load(backend, config, &tensors.format, &tensors.tensors)?;
-        let (config, state) = (model.config().clone(), model.state()?);
-        Ok(Loaded::new(model, config, state))
+        let resolved = crate::spec(&config)?.resolve()?;
+        let model = spec::build(resolved, backend, &tensors.format, &tensors.tensors)?;
+        Loaded::of_decoder(model)
     }
 }
 

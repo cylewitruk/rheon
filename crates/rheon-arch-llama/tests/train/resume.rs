@@ -11,7 +11,7 @@ use super::*;
 type Lora<P = Adam> = Trainer<Backend, Adapted, Queue, CrossEntropy, P>;
 
 /// The model with each term at its identity: `B` zero.
-fn identity() -> (Adapted, Config) {
+fn identity() -> (Adapted, Running) {
     adapted(|_, a, b| (a, vec![0.0; b.len()]))
 }
 

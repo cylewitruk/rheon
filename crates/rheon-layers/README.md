@@ -27,11 +27,11 @@ on `rheon-core` and `rheon-sample` (for choosing tokens), holds no kernels and n
 As a model's bounds, and through a family's methods on a batch:
 
 ```rust,ignore
-// rheon-arch-llama/src/model.rs: what Llama asks of a backend.
-pub fn load<B, Q>(backend: Arc<B>, config: Config, format: &Q, source: &impl TensorSource) -> Result<Llama<B, Q>>
+// rheon-arch-llama/src/family.rs: what Llama asks of a backend.
+impl<B, Q> LoadDense<B, Q> for Llama
 where
-    B: Attend<All> + Rotate + BiasedLinear<Q> + CopyRows + Embedding<Q> + FeedForward<Q>,
-    Q: QuantFormat,
+    B: Attend<All> + Rotate + BiasedLinear<Q> + CopyRows + Embedding<Q> + FeedForward<Q> + Residual<Plain> + ReadBack,
+    Q: FromFiles,
 { … }
 
 // rheon-backend-cpu/tests/layers.rs: a product, recorded into a batch.

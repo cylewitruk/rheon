@@ -91,7 +91,8 @@ let mut ready = Engine::composed(spec)
 - **Tested** over the made-up family on the CPU: an engine through the builder gives the bytes of one made by hand, alone and
   on two to four ranks in one process; a store, a link over TCP, a family and a format written in tests with only what another
   crate could use are taken as the builder's own; every form a folder is read in, and what is refused; a model composed in code
-  gives the logits and tokens of the same spec built by hand, and Llama described so gives Llama's tokens. On Metal (Apple
+  gives the logits and tokens of the same spec built by hand, and Llama's spec, composed, its family's tokens up to the ends that
+  its folder gives in place of the model's. On Metal (Apple
   silicon): the arena store on two ranks, and DeepSeek-V4.1's made-up model. The engine's suites (`tests/engine.rs`) run over the
   made-up models made by hand: the scheduler's, ranks over in-process links and, with `transport-apple-rdma`, JACCL's links in one
   process (copied and landing), backwards on ranks, and the guesser's own over a routed model of four layers. On CUDA, `tests/backends.rs` only compiles each

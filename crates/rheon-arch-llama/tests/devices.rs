@@ -4,13 +4,14 @@
 
 use std::{fmt::Debug, sync::Arc};
 
-use rheon_arch_llama::{Config, Llama, load};
+use rheon_arch_llama::{self as llama, Config, Llama};
 use rheon_core::{
     Architecture, Commit, DType, Dense, ReadBack, Sequence, Step, TensorDesc, TensorSource,
     TensorView,
     ir::{Bindings, Bound, PlanCtx, StepShape},
     lower::Arch,
 };
+use rheon_decoder::spec;
 use rheon_layers::{
     attn::{Attend, Rotate, sources::All},
     base::{BiasedLinear, CopyRows, Embedding},
@@ -101,7 +102,8 @@ impl Run {
 
     /// The model, on `backend`.
     fn model<B: Runs>(&self, backend: &Arc<B>) -> Model<B> {
-        load(Arc::clone(backend), self.1.clone(), &Dense, &Weights(self)).unwrap()
+        let resolved = llama::spec(&self.1).unwrap().resolve().unwrap();
+        spec::build(resolved, Arc::clone(backend), &Dense, &Weights(self)).unwrap()
     }
 }
 

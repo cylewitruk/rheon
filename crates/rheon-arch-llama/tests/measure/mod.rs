@@ -2,12 +2,15 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use rheon_arch_llama::{Config, LlamaModel, load};
+use rheon_arch_llama::{self as llama, Config, LlamaChoices};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as Device, DType, Dense, ParamKey, ProductKey, TensorDesc, TensorSource, TensorView,
 };
-use rheon_decoder::{Decoder, DecoderTerms, NoExperts};
+use rheon_decoder::{
+    Decoder, DecoderTerms, NoExperts,
+    spec::{self, Described},
+};
 use rheon_layers::base::{AddAt, ExactTerm, LowRank, LowRankRecord, Stacked, TermRecords};
 use rheon_train::{Adam, CrossEntropy, Example, Trainer};
 
@@ -122,9 +125,9 @@ pub fn products() -> Vec<(String, [usize; 2])> {
 }
 
 /// The made-up model with terms of kind `T` on every product.
-pub fn model<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>()
--> Decoder<LlamaModel<Dense>, Backend, NoExperts, T> {
-    let model = load(Arc::new(Backend::new()), config(), &Dense, &Weights::new()).unwrap();
+pub fn model<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>() -> Model<T> {
+    let resolved = llama::spec(&config()).unwrap().resolve().unwrap();
+    let model = spec::build(resolved, Arc::new(Backend::new()), &Dense, &Weights::new()).unwrap();
     let mut records: TermRecords<LowRankRecord<Backend>> = BTreeMap::new();
     for (n, (product, [outputs, inputs])) in products().into_iter().enumerate() {
         let record = LowRankRecord {
@@ -143,7 +146,7 @@ pub fn model<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>()
 }
 
 /// The made-up model with terms of kind `T`.
-pub type Model<T> = Decoder<LlamaModel<Dense>, Backend, NoExperts, T>;
+pub type Model<T> = Decoder<Described<LlamaChoices, Dense>, Backend, NoExperts, T>;
 /// A trainer of model `A`.
 pub type Train<A> = Trainer<Backend, A, Queue, CrossEntropy, Adam>;
 pub type Queue = <Backend as Device>::Queue;
@@ -155,9 +158,11 @@ pub fn trainer<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>() -> Trai
         .into_iter()
         .map(|(p, _)| ParamKey::Term(ProductKey::parse(&p).unwrap()))
         .collect();
+    let model = model::<T>();
+    let running = Arc::clone(model.config());
     Trainer::new(
         (backend, queue),
-        (model::<T>(), config()),
+        (model, running),
         keys,
         (CrossEntropy, Adam::default()),
     )

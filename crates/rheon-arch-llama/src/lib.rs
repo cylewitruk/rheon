@@ -5,7 +5,7 @@
 mod config;
 #[cfg(unix)]
 pub mod family;
-mod model;
+mod spec;
 
 pub use config::Config;
-pub use model::{Llama, LlamaModel, load};
+pub use spec::{Llama, LlamaChoices, spec};
