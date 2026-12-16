@@ -16,8 +16,8 @@ mod tokens;
 pub mod spec;
 
 pub use decoder::{
-    Decoder, DecoderTerms, DraftShortcut, KeptOf, Landing, Loaded, LoadedDraft, Part, PartTerms,
-    Slot, StateOf, WorkOf, experts_arithmetic,
+    Decoder, DecoderTerms, DraftShortcut, KeptOf, Landing, Loaded, LoadedDraft, Overlaid, Overlay,
+    Own, Part, PartTerms, Slot, StateOf, TermsOf, WorkOf, experts_arithmetic,
 };
 pub use draft::{
     ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, DraftLayout, Fed, JoinSlots,
@@ -109,6 +109,13 @@ pub trait Model: Send + Sync + 'static {
     fn rows_from_host(config: &Self::Config, part: u16) -> bool {
         let _ = (config, part);
         false
+    }
+
+    /// The declaration each part of its trunk runs, by number, as its layout numbers them: the parts of one declaration share its
+    /// weights, and may share terms on them. By default empty: every part is its own.
+    fn declared(config: &Self::Config) -> &[u32] {
+        let _ = config;
+        &[]
     }
 }
 

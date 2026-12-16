@@ -306,7 +306,7 @@ where
 /// The terms of a layer of one of two kinds, `A` or `C`.
 type ArmTerms<B, Q, A, C, R> = Or<<A as Mixer<B, Q>>::Terms<R>, <C as Mixer<B, Q>>::Terms<R>>;
 
-/// A [`Mixer`] that names its terms' slots, for term files.
+/// A [`Mixer`] that names its terms' slots, for term files, in one order for a layer and its effects ([`SlotVisit`]).
 pub trait MixerSlots<B: Backend, Q: QuantFormat>: Mixer<B, Q> {
     /// Visits each of `terms`' slots that a layer of `params` and `weights`, using its states as `effects` say, runs a product for, by
     /// name.

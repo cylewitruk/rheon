@@ -10,7 +10,7 @@ use rheon_layers::{base::ExactTerm, residual::Streams as _};
 use rheon_mixers::Mixer;
 use rheon_states::{Decided, Held, Paired, State, States, successors as after_pairs};
 
-use super::{Decoder, KeptOf, StateOf, map_mix};
+use super::{Decoder, KeptOf, StateOf, TermsOf, map_mix};
 use crate::{DraftJoin, Ends, ExpertPart, Feed, Model, ProductsOf, TokenPart};
 
 type Cx<'a, 'b, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
@@ -18,8 +18,8 @@ type Cx<'a, 'b, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
 /// The input of the layer that guesses: for each sequence, the row that waited, if one did, and the step's rows, what it's fed of each,
 /// joined with the embedding of the token after it into its own streams. Decides how many pairs there are, and keeps the row that waits after the step, if one does. The
 /// room's pairs after them are joined with an embedding of zeros: what they give isn't kept.
-pub fn input<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
-    d: &Decoder<M, B, E, T>,
+pub fn input<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>(
+    d: &Decoder<M, B, E, T, S>,
     stage: &Stage,
     cx: &mut Cx<'_, '_, M, B>,
 ) -> Result<()>
@@ -186,8 +186,8 @@ type Picked<B> = (<B as Backend>::Buffer, <B as Backend>::Buffer, Mix<B>);
 
 /// The streams, output and mix of the first part of the layer that guesses, of each sequence's last kept pair alone: copied, or none if
 /// they are all the rows already.
-pub fn picked<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
-    d: &Decoder<M, B, E, T>,
+pub fn picked<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>(
+    d: &Decoder<M, B, E, T, S>,
     stage: &Stage,
     cx: &mut Cx<'_, '_, M, B>,
 ) -> Result<Option<Picked<B>>>
@@ -212,8 +212,8 @@ where
 
 /// The streams that the layer that guesses' last mix reads, when its first part is its only one: each sequence's last kept pair's alone,
 /// copied, or none if they are all the rows already.
-pub fn picked_streams<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
-    d: &Decoder<M, B, E, T>,
+pub fn picked_streams<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>(
+    d: &Decoder<M, B, E, T, S>,
     stage: &Stage,
     cx: &mut Cx<'_, '_, M, B>,
 ) -> Result<Option<B::Buffer>>
@@ -278,8 +278,8 @@ fn gather<B: Backend, Q: QuantFormat, J: DraftJoin<B, Q>>(
 
 /// The tokens after the pairs' rows of a step of `tokens` that keeps its first `kept`, after which `next` is read; without `next`,
 /// its last kept row waits.
-pub fn successors<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
-    d: &Decoder<M, B, E, T>,
+pub fn successors<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>(
+    d: &Decoder<M, B, E, T, S>,
     state: &States<B, KeptOf<M, B>>,
     tokens: &[u32],
     kept: usize,

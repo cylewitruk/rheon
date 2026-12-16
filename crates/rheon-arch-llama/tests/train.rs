@@ -3,6 +3,8 @@
 
 #[path = "train/resume.rs"]
 mod resume;
+#[path = "sequences/mod.rs"]
+mod sequences;
 #[path = "train/stacked.rs"]
 mod stacked;
 
@@ -24,7 +26,7 @@ use rheon_core::{
     lower::{self, Arch, ArchBack, ArchStats, Lower},
 };
 use rheon_decoder::{
-    Decoder, DecoderTerms, NoExperts,
+    Decoder, NoExperts, Overlaid,
     spec::{self, Described, Resolved},
 };
 use rheon_layers::base::{
@@ -36,6 +38,7 @@ use rheon_testing::{
 };
 use rheon_train::{Adam, CrossEntropy, Example, Folds, Optimizer, Run, SavesState, Trainer};
 use rheon_weights_safetensors::Safetensors;
+use sequences::update;
 
 /// Tensor `name` of fixture `file`, as `f32`s.
 fn fixture(file: &str, name: &str) -> Vec<f32> {
@@ -43,7 +46,7 @@ fn fixture(file: &str, name: &str) -> Vec<f32> {
 }
 
 /// The model with terms of kind `T`.
-type Of<T> = Decoder<Described<LlamaChoices, Dense>, Backend, NoExperts, T>;
+type Of<T> = Decoder<Described<LlamaChoices, Dense>, Backend, NoExperts, T, Overlaid>;
 type Adapted = Of<LowRank>;
 /// The settings it runs with.
 type Running = Arc<Resolved<LlamaChoices>>;
@@ -110,8 +113,8 @@ where
     T: ExactTerm<Backend, Record = LowRankRecord<Backend>>,
 {
     let (model, config) = base();
-    let terms = DecoderTerms::from_records(model.loaded(), fixture_records(factors)).unwrap();
-    (model.with_terms(terms).unwrap(), config)
+    let model = model.with_term_records(fixture_records(factors)).unwrap();
+    (model, config)
 }
 
 /// The fixture's terms, each made by `factors` of the fixture's `a` and `b`.
@@ -142,26 +145,6 @@ fn fixture_records(
 /// The model with the fixture's terms as they are.
 fn fixture_model() -> (Adapted, Running) {
     adapted(|_, a, b| (a, b))
-}
-
-/// The fixture's update.
-fn update() -> Vec<Example> {
-    (0..2)
-        .map(|n| {
-            let floats = |name: &str| fixture(FILE, &format!("seq{n}.{name}"));
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "token ids the fixture keeps as floats"
-            )]
-            let ids = |values: Vec<f32>| values.into_iter().map(|v| v as u32).collect();
-            Example {
-                tokens: ids(floats("tokens")),
-                targets: ids(floats("targets")),
-                mask: floats("mask").into_iter().map(|m| m != 0.0).collect(),
-            }
-        })
-        .collect()
 }
 
 /// A trainer of `model` that trains `keys` with Adam at the fixture's rate, by `optimizer`.

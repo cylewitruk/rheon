@@ -45,6 +45,10 @@ where
     fn ends(config: &Arc<Resolved<C>>) -> &[u32] {
         config.stops()
     }
+
+    fn declared(config: &Arc<Resolved<C>>) -> &[u32] {
+        config.declared()
+    }
 }
 
 /// The decoder that `resolved` describes, on `backend`, its weights read from `source` in `format`: each declaration loaded once,

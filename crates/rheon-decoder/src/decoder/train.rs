@@ -25,7 +25,7 @@ use rheon_layers::{
 use rheon_mixers::{Mixer, MixerBack, MixerSlots, StatesBack};
 use rheon_states::{StateBack, States};
 
-use super::{Decoder, DraftShortcut, KeptOf, StateOf, layers};
+use super::{Decoder, DraftShortcut, KeptOf, StateOf, TermsOf, layers};
 use crate::{
     Asked, Blocking, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart, Feed, FeedBack,
     FeedSlots, JoinSlots, Model, TokenPart, TokenSlots, Work,
@@ -48,7 +48,8 @@ const fn blocking(block: Option<NonZeroUsize>) -> Blocking {
 }
 
 /// Its head's statistics, of its training plans.
-impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Stats<B> for Decoder<M, B, E, T>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>> Stats<B>
+    for Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>> + TokenStats + CopyRows,
     M::Mixer: Mixer<B, M::Quant>,
@@ -120,6 +121,9 @@ fn used(product: &ProductKey) -> Result<ParamUse> {
             .map(ParamUse::Part)
             .map_err(|_| Error::InvalidConfig(format!("a term of no part, at {product}"))),
         [ends, ..] if ends == "ends" => Ok(ParamUse::Ends),
+        [declared, ..] if declared == "declared" => Err(Error::Unsupported(
+            "training a term of a declaration that several parts run",
+        )),
         _ => Err(Error::Unsupported(
             "training a term of the layer that guesses' join",
         )),
@@ -167,7 +171,8 @@ fn needed(value: Option<ValueId>, what: &str) -> Result<ValueId> {
     value.ok_or_else(|| Error::InvalidConfig(format!("a backward without its {what}")))
 }
 
-impl<M: Model, B, E: ExpertPart<B, M::Quant>, T> Trains<B> for Decoder<M, B, E, T>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Trains<B>
+    for Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut>
         + Residual<DraftShortcut<M, B>>
@@ -323,7 +328,7 @@ where
 }
 
 /// A decoder's terms, replaced and saved.
-impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>, T> Decoder<M, B, E, T>
+impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Decoder<M, B, E, T, S>
 where
     T: ExactTerm<B> + TermBack<B>,
     M::Mixer: MixerSlots<B, M::Quant>,
@@ -355,12 +360,13 @@ where
         })
     }
 
-    /// Visits the slots of the model's own terms with `visit`.
+    /// Visits the slots of the model's own terms, its declarations' among them, with `visit`.
     fn visit_records(&mut self, visit: &mut impl SlotVisit<T::Record>) -> Result<()> {
         let terms = &mut self.terms;
         super::visit_slots::<M, B, T::Record>(
             &self.loaded,
             &mut terms.parts,
+            Some(self.shared.split_mut()),
             &mut terms.ends,
             &mut terms.join,
             visit,
@@ -368,7 +374,8 @@ where
     }
 }
 
-impl<M: Model, B: ReadBack, E: ExpertPart<B, M::Quant>, T> SavesTerms<B> for Decoder<M, B, E, T>
+impl<M: Model, B: ReadBack, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> SavesTerms<B>
+    for Decoder<M, B, E, T, S>
 where
     T: ExactTerm<B> + TermBack<B> + TermFile<B>,
     M::Mixer: MixerSlots<B, M::Quant>,
@@ -416,7 +423,7 @@ where
 /// The context a decoder's stages lower in.
 type Cx<'a, 'c, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
 
-impl<M: Model, B, E: ExpertPart<B, M::Quant>, T> Decoder<M, B, E, T>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut>
         + Residual<DraftShortcut<M, B>>
@@ -489,7 +496,8 @@ where
             &mut within(&at, &mut within("parts", &mut records)),
         )?;
         let records = records.records();
-        let terms = M::Mixer::borrow(terms);
+        // What the forward ran with, frozen terms of its declaration's among them; only its own train.
+        let terms = self.mixer_terms(sublayer, layer)?;
         // The places of what the step wrote, where this stage adds there or takes them.
         let given = (back.states.iter())
             .any(|g: &GradientUse| g.state == used.state && (g.reads || g.adds_step));
@@ -580,7 +588,8 @@ where
             &mut within(&at, &mut within("parts", &mut records)),
         )?;
         let records = records.records();
-        let terms = M::Feed::borrow(terms);
+        // What the forward ran with, frozen terms of its declaration's among them; only its own train.
+        let terms = self.feed_terms(sublayer, layer)?;
         // Whatever lending or encoding gives, every loan goes back.
         let mut grads = <M::Feed as Feed<B, M::Quant>>::Terms::<T::Grads>::default();
         let encoded = M::Feed::slots(

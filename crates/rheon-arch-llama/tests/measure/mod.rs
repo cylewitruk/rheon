@@ -8,7 +8,7 @@ use rheon_core::{
     Backend as Device, DType, Dense, ParamKey, ProductKey, TensorDesc, TensorSource, TensorView,
 };
 use rheon_decoder::{
-    Decoder, DecoderTerms, NoExperts,
+    Decoder, NoExperts, Overlaid,
     spec::{self, Described},
 };
 use rheon_layers::base::{AddAt, ExactTerm, LowRank, LowRankRecord, Stacked, TermRecords};
@@ -141,12 +141,11 @@ pub fn model<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>() -> Model<
             (record, AddAt::Rounded),
         );
     }
-    let terms = DecoderTerms::from_records(model.loaded(), records).unwrap();
-    model.with_terms(terms).unwrap()
+    model.with_term_records(records).unwrap()
 }
 
 /// The made-up model with terms of kind `T`.
-pub type Model<T> = Decoder<Described<LlamaChoices, Dense>, Backend, NoExperts, T>;
+pub type Model<T> = Decoder<Described<LlamaChoices, Dense>, Backend, NoExperts, T, Overlaid>;
 /// A trainer of model `A`.
 pub type Train<A> = Trainer<Backend, A, Queue, CrossEntropy, Adam>;
 pub type Queue = <Backend as Device>::Queue;

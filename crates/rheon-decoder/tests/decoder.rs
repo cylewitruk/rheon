@@ -1,6 +1,6 @@
 //! A made-up model of two kinds of attention, which share a state or don't, and a part of one's own.
 
-use std::{assert_matches, cell::RefCell, num::NonZeroUsize, sync::Arc};
+use std::{assert_matches, cell::RefCell, marker::PhantomData, num::NonZeroUsize, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
@@ -10,12 +10,15 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_decoder::{
-    Copied, Decoder, DecoderTerms, Feed, Layout, Loaded, Model, NoTokens, Part, Table, TableParams,
-    TableWeights, Work, WorkOf,
+    Copied, Decoder, DecoderTerms, Feed, FeedSlots, Layout, Loaded, Model, NoTokens, Part, Table,
+    TableParams, TableWeights, Work, WorkOf,
 };
 use rheon_layers::{
     attn::{AttendParams, Frequencies, Scaling, Softmax, sources::Window},
-    base::{AddAt, Keep, Linear, LowRank, LowRankRecord, Product, Term},
+    base::{
+        AddAt, CopyRows as _, Keep, Linear, LowRank, LowRankRecord, Product, SlotVisit, Term,
+        TermSlot,
+    },
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
 };
 use rheon_mixers::{
@@ -196,13 +199,29 @@ fn decoder(config: Config, states: usize, works: Vec<Tied>) -> Result<Toy> {
 }
 
 fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Result<Toy> {
+    Decoder::new(Arc::new(Backend::new()), config, loaded(states, works))
+}
+
+/// Tiny's parts of `works`, with feeds of `M`'s, keeping `states`.
+fn loaded<M>(states: Vec<RowsParams>, works: Vec<WorkOf<M, Backend>>) -> Loaded<M, Backend>
+where
+    M: Model<
+            Quant = Dense,
+            Mixer = <Tiny as Model>::Mixer,
+            Tokens = NoTokens,
+            Shortcut = Plain,
+            Ends = Table<Copied>,
+            Join = rheon_decoder::NoDraft,
+        >,
+    M::Feed: Feed<Backend, Dense>,
+{
     let ones = || Buffer::from_f32s(&[1.0; HIDDEN]);
     let parts = works.into_iter().map(|work| Part {
         work,
         shortcut: Some(Arc::new(PlainWeights { norm: ones() })),
     });
     let embedding = Arc::new(matrix(VOCAB, HIDDEN, &values(VOCAB * HIDDEN, 7)));
-    let model = Loaded {
+    Loaded {
         states,
         parts: parts.collect(),
         shortcut: PlainParams {
@@ -224,8 +243,7 @@ fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Res
             },
         ),
         draft: None,
-    };
-    Decoder::new(Arc::new(Backend::new()), config, model)
+    }
 }
 
 /// The scores of `tokens`, in one step or row by row.
@@ -836,4 +854,145 @@ fn each_sequence_keeps_its_last_row() {
     let (picked, every) = (run(true), run(false));
     assert_eq!(picked.len(), 4 * VOCAB);
     assert_eq!(picked, every);
+}
+
+/// Tiny's pieces with feed `F`, each part running the declaration that its settings name beside it.
+struct Declared<F>(PhantomData<fn() -> F>);
+
+impl<F: 'static> Model for Declared<F> {
+    type Config = (Config, Vec<u32>);
+    type Quant = Dense;
+    type Mixer = <Tiny as Model>::Mixer;
+    type Feed = F;
+    type Tokens = NoTokens;
+    type Shortcut = Plain;
+    type Ends = Table<Copied>;
+    type Join = rheon_decoder::NoDraft;
+
+    fn layout((config, _): &(Config, Vec<u32>)) -> Result<Layout> {
+        Tiny::layout(config)
+    }
+
+    fn declared((_, declared): &(Config, Vec<u32>)) -> &[u32] {
+        declared
+    }
+}
+
+/// A feed that gives its input, with terms on two products, `a` and `b`, that it walks in their order, or, if `REORDERS`, the full
+/// ones first: an order that its terms decide, which a walk mustn't have.
+struct Slotted<const REORDERS: bool>;
+
+impl<const REORDERS: bool> Feed<Backend, Dense> for Slotted<REORDERS> {
+    type Params = ();
+    type Weights = ();
+    type Terms<R: Send + Sync> = [TermSlot<R>; 2];
+
+    fn borrow<R: Send + Sync>(terms: &[TermSlot<R>; 2]) -> [TermSlot<&R>; 2] {
+        terms
+            .each_ref()
+            .map(|slot| slot.as_ref().map(|(r, at)| (r, *at)))
+    }
+
+    fn check_terms<T: Term<Backend>>(
+        _: &Backend,
+        (): &(),
+        (): &(),
+        _: &[TermSlot<T::Record>; 2],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn encode<T: Term<Backend>>(
+        b: &Backend,
+        batch: &mut Batch,
+        (): &(),
+        (): &(),
+        _: &[TermSlot<&T::Record>; 2],
+        _: &RecordArithmetic,
+        x: &Buffer,
+        (out, _): (&mut Buffer, Option<&mut Keep<Backend>>),
+    ) -> Result<()> {
+        let rows = rheon_core::CacheRows {
+            buffer: x,
+            start: 0,
+            rows: rheon_core::DeviceBuffer::byte_len(x) / 4,
+        };
+        b.copy_rows(batch, 4, &[rows], out)
+    }
+}
+
+impl<const REORDERS: bool> FeedSlots<Backend, Dense> for Slotted<REORDERS> {
+    fn slots<R: Send + Sync>(
+        _: (&(), &()),
+        terms: &mut [TermSlot<R>; 2],
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        let order = if REORDERS && terms[0].is_none() && terms[1].is_some() {
+            [1, 0]
+        } else {
+            [0, 1]
+        };
+        for at in order {
+            visit.slot(&[["a", "b"][at]], &mut terms[at])?;
+        }
+        Ok(())
+    }
+}
+
+/// A decoder of feeds `F`, its parts running the declarations `declared` names: a writer of state 0, a feed, a writer of state 1, a
+/// feed.
+fn declared<F>(declared: Vec<u32>) -> Result<Decoder<Declared<F>, Backend>>
+where
+    F: Feed<Backend, Dense, Params = (), Weights = ()>,
+{
+    let config = vec![Some((0, true)), None, Some((1, true)), None];
+    let state = Grouped::state(&ATTEND, None)?;
+    let feed = || Work::Feed(((), Arc::new(())));
+    let works = vec![
+        full(used(0, true), keys(1, true, None)),
+        feed(),
+        full(used(1, true), keys(2, true, None)),
+        feed(),
+    ];
+    let loaded = loaded(vec![state; 2], works);
+    Decoder::new(Arc::new(Backend::new()), (config, declared), loaded)
+}
+
+#[test]
+fn declarations_that_dont_fit_the_layout_are_refused() {
+    assert!(declared::<Echo>(vec![0, 1, 0, 1]).is_ok());
+    assert!(declared::<Echo>(Vec::new()).is_ok());
+
+    // One for each part, and those of one declaration of one kind.
+    let short = declared::<Echo>(vec![0, 1, 0]).map(drop);
+    assert_matches!(short, Err(Error::InvalidConfig(why)) if why.contains("3 parts"));
+    let spanning = declared::<Echo>(vec![0, 0, 1, 1]).map(drop);
+    assert_matches!(spanning, Err(Error::InvalidConfig(why)) if why.contains("other kinds"));
+}
+
+#[test]
+fn a_walk_whose_order_its_terms_decide_is_refused_when_shared_terms_are_installed() {
+    let record = || LowRankRecord {
+        a: Buffer::from_f32s(&[0.0; 2]),
+        b: Buffer::from_f32s(&[0.0; 2]),
+        rank: 1,
+        scale: 1.0,
+    };
+    let records = || {
+        [("declared.1.b", record()), ("parts.1.a", record())]
+            .map(|(at, record)| {
+                (
+                    rheon_core::ProductKey::parse(at).unwrap(),
+                    (record, AddAt::Rounded),
+                )
+            })
+            .into()
+    };
+    let ordered = declared::<Slotted<false>>(vec![0, 1, 2, 1]).unwrap();
+    assert!(ordered.with_term_records::<LowRank>(records()).is_ok());
+
+    // Part 1 walks its declaration's terms `b` first and its own `a` first.
+    let reordering = declared::<Slotted<true>>(vec![0, 1, 2, 1]).unwrap();
+    let refused = reordering.with_term_records::<LowRank>(records()).map(drop);
+    assert_matches!(refused, Err(Error::InvalidConfig(why)) if why.contains("walks the slots"));
 }

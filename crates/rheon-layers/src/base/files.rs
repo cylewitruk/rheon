@@ -252,7 +252,8 @@ fn at_of(name: &str) -> Result<AddAt> {
 }
 
 /// A visit of term slots by their place in what is visited, for writing or reading them. A layer's visit of terms of its own kind
-/// fails only when this fails, and visits the same addresses whatever this puts in its slots.
+/// fails only when this fails, and visits the same addresses in the same order whatever its terms hold and whatever this puts in its
+/// slots: for one layer and its effects, a slot's place in the visit is its own, and two visits are matched by it.
 pub trait SlotVisit<R> {
     /// Visits the slot at `path`.
     fn slot(&mut self, path: &[&str], slot: &mut TermSlot<R>) -> Result<()>;
@@ -348,13 +349,23 @@ fn once(seen: &mut BTreeSet<ProductKey>, path: &[&str]) -> Result<ProductKey> {
     }
 }
 
-/// `visit`, with `segment` before each path.
+/// `visit`, with `segment` before each path. A path of fewer than eight segments is joined on the stack, so its visit allocates nothing.
 pub fn within<'v, R>(segment: &'v str, visit: &'v mut impl SlotVisit<R>) -> impl SlotVisit<R> + 'v {
     move |path: &[&str], slot: &mut TermSlot<R>| {
-        let path: Vec<&str> = [segment].into_iter().chain(path.iter().copied()).collect();
-        visit.slot(&path, slot)
+        if path.len() < ROOM {
+            let mut joined = [""; ROOM];
+            joined[0] = segment;
+            joined[1..=path.len()].copy_from_slice(path);
+            visit.slot(&joined[..=path.len()], slot)
+        } else {
+            let joined: Vec<&str> = [segment].into_iter().chain(path.iter().copied()).collect();
+            visit.slot(&joined, slot)
+        }
     }
 }
+
+/// The segments of a path that [`within`] joins without allocating.
+const ROOM: usize = 8;
 
 impl<B: LowRankProduct + AddTerm> TermFile<B> for LowRank {
     const KIND: &'static str = "low_rank";
