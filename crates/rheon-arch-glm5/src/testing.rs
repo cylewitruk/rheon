@@ -7,7 +7,9 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
-use rheon_core::{DType, TensorDesc, TensorFile, TensorView};
+use rheon_core::{Backend, DType, Result, TensorDesc, TensorFile, TensorView};
+
+use crate::{Config, State};
 use rheon_weights_safetensors::write;
 use serde_json::{Value, json};
 
@@ -15,6 +17,26 @@ use rheon_testing::{fixtures::Fixtures, folder::Folder};
 
 pub mod loaded;
 pub mod steps;
+
+/// The tokens after the rows that a step of `tokens` pairs, for `state`, a sequence of a model of `config`, which keeps the first
+/// `kept` and after which `next` is read; without `next`, its last kept row waits. Fails unless it keeps at least one and at most all.
+pub fn successors<B: Backend>(
+    config: &Config,
+    state: &State<B>,
+    tokens: &[u32],
+    kept: usize,
+    next: Option<u32>,
+) -> Result<Vec<u32>> {
+    rheon_states::successors(waits(config, state)?, tokens, kept, next)
+}
+
+/// Whether a row of `state`, a sequence of a model of `config`, waits for the token after it.
+pub fn waits<B: Backend>(config: &Config, state: &State<B>) -> Result<bool> {
+    if !config.guessing {
+        return Ok(false);
+    }
+    state.waits(config.layers.len() + 1)
+}
 
 /// The model's width.
 pub const HIDDEN: usize = 8;

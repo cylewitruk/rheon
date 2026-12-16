@@ -327,7 +327,7 @@ rheon declares the first; the second is matched within the CPU's tolerance, so e
   `Lower::accepts` and `Architecture::accepts` refuse a plan whose choices differ from the model's before anything is encoded.
 
 The limits are the architecture's: GLM-5's are `ProductLimits` in `rheon-arch-glm5`, outside its checkpoint config (`None`: stored
-weights everywhere). `Glm5::load` checks that every quantized matrix has a layout measured for each kind of product it is used in, with
+weights everywhere). GLM-5's loader checks that every quantized matrix has a layout measured for each kind of product it is used in, with
 `bf16` activations, and that stacked products share a layout. Decode, verify and chunks of up to 16 rows are stored; longer chunks ask
 the limits with their rows. A model on the decoder gives its choices for a step's shape (`rheon_decoder::Model::arithmetic`): each
 feed-forward part's, each layer of routed experts', and the join's of the layer that guesses, as stored by default. The decoder plans

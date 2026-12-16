@@ -25,8 +25,7 @@ row, and is as good as the others.
 ## What a model is
 
 Replacing one makes another model. A model built from these is a `Model` of `rheon-decoder`: a mixer, a feed, token parts, a
-residual, ends and a layer that guesses, with the order of parts as data (a `Layout`). GLM-5 is an architecture of its own that uses
-the same op families.
+residual, ends and a layer that guesses, with the order of parts as data (a `Layout`). Every family is one.
 
 ### Reading the past
 
@@ -144,7 +143,7 @@ inside GLM-5's index.
 | Scaled embedding; squashed scores | | Gemma | Not built |
 | Inputs for every layer | | Gemma 3n | Not built |
 | Parts that add what they make of the step's tokens | `TokenPart`: `NGrams`, n-grams hashed into tables in memory or on disk; `arch-deepseek4`'s own `NGrams`, of compressed ids, its tables with scales | Qwen4; DeepSeek-V4.1 | Qwen4's: CPU, Metal. DeepSeek-V4.1's: built |
-| A layer that guesses the next token (MTP) | `DraftJoin`: `StreamJoin`, fed the trunk's streams; `ConcatJoin`, fed its rows merged, its own residual plain; GLM-5's own | DeepSeek-V3, GLM-5, Qwen4 | Built |
+| A layer that guesses the next token (MTP) | `DraftJoin`: `StreamJoin`, fed the trunk's streams; `ConcatJoin` (GLM-5's), fed its rows merged, its own residual plain | DeepSeek-V3, GLM-5, Qwen4 | Built |
 | One's own | `Ends`, `TokenPart`, `DraftJoin` | | Built |
 
 ## How it is run

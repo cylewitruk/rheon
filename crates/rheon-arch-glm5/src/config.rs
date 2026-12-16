@@ -47,8 +47,7 @@ pub struct Config {
     /// Layers after these that guess tokens further ahead, which a checkpoint may have. The document doesn't list their kinds:
     /// GLM's have latent attention and experts.
     pub drafts: Vec<(AttentionKind, FeedForwardKind)>,
-    /// Whether steps run the first of them, and sequences keep what it needs. [`Glm5::with_drafts`](crate::Glm5::with_drafts)
-    /// turns it on.
+    /// Whether steps run the first of them, and sequences keep what it needs. [`load`](crate::load) loads it then.
     pub guessing: bool,
     /// Epsilon of the norms.
     pub norm_eps: f32,

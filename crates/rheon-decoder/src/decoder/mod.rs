@@ -810,22 +810,23 @@ where
             }
             _ => true,
         };
-        let accepted = |(at, stage): (usize, &Stage)| {
+        for (at, stage) in plan.stages().iter().enumerate() {
             let fed = stage.block != Block::DraftInput || self.fed_whole(plan, at, &made);
-            ours(stage) && fed && self.weighs_as_chosen(stage, plan.shape(), &made)
-        };
-        match plan
-            .stages()
-            .iter()
-            .enumerate()
-            .position(|at| !accepted(at))
-        {
-            None => Ok(()),
-            Some(at) => Err(Error::InvalidConfig(format!(
-                "plan stage {at} ({:?}) isn't of this model's settings",
-                plan.stages()[at].block
-            ))),
+            if !(ours(stage) && fed) {
+                return Err(Error::InvalidConfig(format!(
+                    "plan stage {at} ({:?}) isn't of this model's settings",
+                    stage.block
+                )));
+            }
+            if !self.weighs_as_chosen(stage, plan.shape(), &made) {
+                return Err(Error::InvalidConfig(format!(
+                    "plan stage {at} ({:?}) uses weights other than those the model's limits choose for a step of {:?}",
+                    stage.block,
+                    plan.shape()
+                )));
+            }
         }
+        Ok(())
     }
 
     fn owns(&self, block: &Block) -> bool {
@@ -1569,14 +1570,20 @@ pub enum Landing<P> {
     Route(RouteBoundary),
     /// It reads part `sublayer`'s ids, made in `ids`, and starts gathering their rows into `gather`.
     Ids {
+        /// The token part.
         sublayer: u16,
+        /// Its ids.
         ids: ValueId,
+        /// The gather.
         gather: Slot<P>,
     },
     /// It waits for the rows in `gather`, and binds them to `rows`.
     Rows {
+        /// The token part.
         sublayer: u16,
+        /// Where the rows go.
         rows: ValueId,
+        /// The gather.
         gather: Slot<P>,
     },
 }
