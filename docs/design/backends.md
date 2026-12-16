@@ -125,7 +125,7 @@ encoders don't, and stay on the queue's worker.
 
 - **Shared storage**, addressed by host and GPU, zeroed unless `alloc_unset`. Metal has no empty buffers and copies whole words, so an
   allocation is padded to whole words; `byte_len` is the tensor's. An allocation is a range of a memory: rows in place are parts of one
-  memory, cut at whole words.
+  memory, cut at whole words. `CopyRows` copies rows of whole words by blits, and rows of other whole 2-byte elements with a kernel; ops that join rows among their launches copy with that kernel, which keeps them in the compute encoder.
 - **Access is by byte range** of a memory, so a queue writing one part doesn't hold readers of another.
 - **Another device's memory.** `Buffer::pin` keeps a memory in place for another driver (a network card's), and `Writer::reserve` holds
   write access for a writer the host can't call back into. rheon doesn't order its work against what the other device does.
@@ -148,7 +148,7 @@ encoders don't, and stay on the queue's worker.
   launches that wait for earlier ones), with a header that joins it to a store's recording; `with_launches_apart` commits each
   launch alone, for diagnostics.
 - Consecutive launches share one compute encoder over tracked resources. Where launches use parts of a memory, the encoder is concurrent,
-  with a barrier only before a launch whose byte ranges conflict with one still running. Copies are blits.
+  with a barrier only before a launch whose byte ranges conflict with one still running. Copies of whole words on their own are blits; those among an op's launches are kernels.
 - Metal reports an error for a whole command buffer, and what it wrote stays written. A batch with a failed part fails, and later parts
   aren't committed.
 - One layer per submission. Several layers in one submission were slower.
@@ -196,6 +196,7 @@ same arithmetic, which give each row the same bytes.
 | Quantized, transposed | `qvm` for stored or fused weights, `qmm_n` for rounded ones |
 | Dense, forward, a matrix stored by outputs | From three rows, rheon's `gemv_rows`, a port of MLX's `gemv` with the one-row arithmetic its logical shape picks; rows share a read of the weights, in tiles of up to 8. One and two rows: `gemv` itself, a batch for each row, as fast there. One output keeps `gemv`'s arithmetic, not MLX's `dot` ([measured](../benchmarks/backends/shared-reads.md)) |
 | Dense, transposed | MLX's `gemv_t`, chosen as for one row; several rows are the kernel's batch |
+| Dense, by inputs (`matmul_by_inputs`) | MLX's `gemv_t` of the matrix with its rows and columns exchanged: the order of a matrix stored by inputs. Quantized matrices' are their forward products |
 | Small floats in blocks (`quant-fp`), forward | rheon's, over the input packed by a pass of its own (`RoundBlocks`), in one order of additions for any number of rows: a SIMD group's lanes up to 8 rows, tiles of its 8 × 8 matrices past that ([measured](../../crates/rheon-arch-deepseek4/docs/products-on-metal.md)). Experts' are read from their records and listed in one launch a form, gate and up on one packing; so are the groups of a `GroupedLinear` |
 | A matrix that is computed (attention) | MLX's selector for the measured GPU class: `gemv`, `steel_gemm_splitk` or `steel_gemm_fused` |
 | Per-head maps | One launch for all heads, each with its own matrix |

@@ -83,7 +83,7 @@ impl Command {
     }
 
     /// The allocations that the command uses.
-    fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
+    pub fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
         match self {
             Self::Dispatch(dispatch) => dispatch.uses(),
             Self::Copy { from, to, .. } => vec![(from, Use::Read), (to, Use::Write)],

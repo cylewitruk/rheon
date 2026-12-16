@@ -72,6 +72,20 @@ pub trait Linear<Q: QuantFormat>: Backend {
         out: &mut Self::Buffer,
     ) -> Result<()>;
 
+    /// Encodes `out = T(x · matrixᵀ)` as [`matmul`](Self::matmul) does, each output's terms added in the order of a product with the
+    /// matrix stored by inputs, `[inputs, outputs]`, where the backend has such an order. By default `matmul`.
+    fn matmul_by_inputs(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        matrix: &Self::Matrix,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()> {
+        self.matmul(batch, dtype, arithmetic, matrix, x, out)
+    }
+
     /// Encodes `out = T(x · matrix)`: each row of outputs to a row of inputs, accumulated in `f32`.
     fn matmul_transposed(
         &self,
@@ -292,7 +306,7 @@ pub trait Embedding<Q: QuantFormat>: Linear<Q> {
 
 /// Copies of rows.
 pub trait CopyRows: Backend {
-    /// Encodes the rows of `from`, each `width` bytes wide, one after another into `out`, which they fill.
+    /// Encodes the rows of `from`, each `width` bytes wide, one after another into `out`, which they fill, bit for bit.
     fn copy_rows(
         &self,
         batch: &mut Self::Batch,

@@ -79,6 +79,7 @@ fn matrix<B: Families>(backend: &B, [rows, cols]: [usize; 2], seed: u32) -> B::M
 #[derive(Clone, Copy, Debug)]
 enum Product {
     Plain,
+    ByInputs,
     Transposed,
     Biased,
 }
@@ -93,7 +94,7 @@ fn product<B: Families>(
     let matrix = matrix(backend, shape, 7);
     let (from, to) = match kind {
         Product::Transposed => (shape[0], shape[1]),
-        Product::Plain | Product::Biased => (shape[1], shape[0]),
+        Product::Plain | Product::ByInputs | Product::Biased => (shape[1], shape[0]),
     };
     let x = upload(backend, dtype, &pattern(rows * from, 11));
     let bias = upload(backend, DType::F32, &pattern(shape[0], 13));
@@ -102,6 +103,9 @@ fn product<B: Families>(
     run(backend, out, |batch, out| {
         match kind {
             Product::Plain => backend.matmul(batch, dtype, arithmetic, &matrix, &x, out),
+            Product::ByInputs => {
+                backend.matmul_by_inputs(batch, dtype, arithmetic, &matrix, &x, out)
+            }
             Product::Transposed => {
                 backend.matmul_transposed(batch, dtype, arithmetic, &matrix, &x, out)
             }
@@ -115,19 +119,44 @@ fn product<B: Families>(
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 
+/// Rows and shapes of products.
+const PRODUCTS: [(usize, [usize; 2]); 3] = [(1, [5, 7]), (3, [64, 33]), (2, [1, 300])];
+
 #[test]
 #[ignore = "needs a CUDA device"]
 fn products_equal_the_cpus_bytes() {
     let cuda = Cuda::new().unwrap();
     for dtype in TYPES {
-        for kind in [Product::Plain, Product::Transposed, Product::Biased] {
-            for (rows, shape) in [(1, [5, 7]), (3, [64, 33]), (2, [1, 300])] {
+        let kinds = [
+            Product::Plain,
+            Product::ByInputs,
+            Product::Transposed,
+            Product::Biased,
+        ];
+        for kind in kinds {
+            for (rows, shape) in PRODUCTS {
                 assert_eq!(
                     product(&cuda, dtype, kind, rows, shape),
                     product(&Cpu::new(), dtype, kind, rows, shape),
                     "{dtype:?} {kind:?} {rows} {shape:?}"
                 );
             }
+        }
+    }
+}
+
+/// CUDA adds a product's terms in one order, so its products by inputs are its products.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn products_by_inputs_are_products() {
+    let cuda = Cuda::new().unwrap();
+    for dtype in TYPES {
+        for (rows, shape) in PRODUCTS {
+            assert_eq!(
+                product(&cuda, dtype, Product::ByInputs, rows, shape),
+                product(&cuda, dtype, Product::Plain, rows, shape),
+                "{dtype:?} {rows} {shape:?}"
+            );
         }
     }
 }

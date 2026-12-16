@@ -148,10 +148,6 @@ impl Layer<'_> {
             .alloc(&TensorDesc::new(self.params.dtype, [rows, width]))
     }
 
-    fn scratch(&self, values: usize) -> Result<View> {
-        Ok(view(&self.values(values, 1)?))
-    }
-
     fn kernel(&self, template: &'static str) -> Kernel {
         Kernel::new(Family::Attn, template, &[self.scalar.to_string()])
     }
@@ -164,41 +160,37 @@ impl Layer<'_> {
         }
     }
 
-    /// Records a copy of `[rows, width]` values to the start of `to`.
-    ///
-    /// # Safety
-    ///
-    /// Both views must hold them.
-    unsafe fn copy(&self, batch: &mut Batch, values: usize, from: View, to: View) -> Result<()> {
-        if values == 0 {
-            return Ok(());
-        }
-        let kinds = [self.scalar; 2];
-        // SAFETY: as for this function.
-        unsafe { base::convert(self.backend, batch, kinds, values, [from, to]) }
+    /// Records a copy of `rows`, `width` values each, into `out`, which they fill.
+    fn copy(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        rows: CacheRows<'_, Backend>,
+        out: &Buffer,
+    ) -> Result<()> {
+        let bytes = width * self.params.dtype.size_bytes();
+        base::copy_rows_by_kernel(self.backend, batch, bytes, &[rows], out)
     }
 
-    /// Cached rows next to each other, and then `rows` rows of `next`.
+    /// Cached rows next to each other, and then those of `next`.
     ///
     /// # Safety
     ///
-    /// The cached rows must have been checked, and `next` hold the rows.
+    /// The cached rows must have been checked, and `next`'s buffer hold its rows.
     unsafe fn together(
         &self,
         batch: &mut Batch,
         cached: &[CacheRows<'_, Backend>],
-        next: View,
-        rows: usize,
+        next: Option<CacheRows<'_, Backend>>,
         width: usize,
     ) -> Result<View> {
-        let dtype = self.params.dtype;
         let parts: Vec<_> = cached
             .iter()
-            .map(|part| (view(part.buffer).skip(dtype, part.start * width), part.rows))
-            .chain([(next, rows)])
+            .map(|part| CacheRows { ..*part })
+            .chain(next)
             .collect();
         // SAFETY: as for this function.
-        unsafe { base::together(self.backend, batch, dtype, width, &parts) }
+        unsafe { base::together(self.backend, batch, self.params.dtype, width, &parts) }
     }
 
     /// Records `values` values of `x` times a scale, both rounded to type `to`.
@@ -274,27 +266,32 @@ impl Layer<'_> {
         offsets: &Buffer,
         state: &IndexState<'_, Backend>,
         [start, rows]: [usize; 2],
-        [keys, gates]: [View; 2],
+        [keys, gates]: [CacheRows<'_, Backend>; 2],
     ) -> Result<View> {
         let dim = index.dim;
         let completed = index.completed(start, rows);
         let Some(out) = state.next_pooled.as_deref().filter(|_| completed > 0) else {
             // SAFETY: as for this function.
-            return unsafe { self.together(batch, &state.pooled, self.scratch(0)?, 0, dim) };
+            return unsafe { self.together(batch, &state.pooled, None, dim) };
         };
         let begun = start % index.block;
         // SAFETY: as for this function; the last rows of checked segments.
         let (keys, gates) = unsafe {
             (
-                self.together(batch, &last(&state.keys, begun), keys, rows, dim)?,
-                self.together(batch, &last(&state.gates, begun), gates, rows, dim)?,
+                self.together(batch, &last(&state.keys, begun), Some(keys), dim)?,
+                self.together(batch, &last(&state.gates, begun), Some(gates), dim)?,
             )
         };
         let views = [keys, gates, view(offsets), view(out)];
+        let pooled = CacheRows {
+            buffer: out,
+            start: 0,
+            rows: completed,
+        };
         // SAFETY: as for this function: `completed` blocks of rows are there, and room for as many pooled keys.
         unsafe {
             self.pool_blocks(batch, index, completed, views)?;
-            self.together(batch, &state.pooled, view(out), completed, dim)
+            self.together(batch, &state.pooled, Some(pooled), dim)
         }
     }
 
@@ -789,7 +786,10 @@ impl Backend {
         sequences: &[LatentState<'_, Self>],
         out: &Buffer,
         tap: fn(&mut Scratch),
-    ) -> Result<Scratch> {
+    ) -> Result<Scratch>
+    where
+        Self: Linear<Q, Matrix = Matrix>,
+    {
         let p = params;
         let (w, a) = (weights, arithmetic);
         let (dtype, hidden) = (p.dtype, p.hidden);
@@ -876,7 +876,7 @@ impl Backend {
                     Profile::Replay => index.scale(),
                 };
                 let [raw, keys, gates] = [(); 3].map(|()| layer.values(total, index.dim));
-                let (raw, mut keys, gates) = (raw?, keys?, gates?);
+                let (raw, mut keys, mut gates) = (raw?, keys?, gates?);
                 let shape = [index.heads * index.dim, rank];
                 product(batch, &i.query, shape, a.query, &normed, &queries)?;
                 product(
@@ -889,7 +889,7 @@ impl Backend {
                 )?;
                 product(batch, &i.key, [index.dim, hidden], a.key, x, &raw)?;
                 i.gate.check_shape([index.dim, hidden])?;
-                base::exchanged(self, batch, dtype, a.gate, &i.gate, x, &gates)?;
+                self.matmul_by_inputs(batch, dtype, a.gate, &i.gate, x, &mut gates)?;
                 let count = total * index.heads;
                 let [from, to] = [view(&projected), view(&head_weights)];
                 // SAFETY: the buffers hold a weight per head and row.
@@ -901,28 +901,32 @@ impl Backend {
             }
 
             let mut first = 0;
-            for state in &*sequences {
+            for state in sequences {
                 let count: usize = state.chunks.iter().map(|chunk| chunk.rows).sum();
                 if count == 0 {
                     continue;
                 }
                 let start = state.latents.iter().map(|part| part.rows).sum();
-                let part = |buffer: &Buffer, width| view(buffer).skip(dtype, first * width);
-                let next = view(state.next_latents);
+                let step = |buffer| CacheRows {
+                    buffer,
+                    start: first,
+                    rows: count,
+                };
+                layer.copy(batch, p.latent, step(&latents), state.next_latents)?;
+                let next = CacheRows {
+                    buffer: &*state.next_latents,
+                    start: 0,
+                    rows: count,
+                };
                 // SAFETY: the call is checked, and the buffers hold the sequence's rows from `first` on.
                 unsafe {
-                    let from = part(&latents, p.latent);
-                    layer.copy(batch, count * p.latent, from, next.clone())?;
-                    let kept = layer.together(batch, &state.latents, next, count, p.latent)?;
+                    let kept = layer.together(batch, &state.latents, Some(next), p.latent)?;
                     let pooled = match (&index_rows, &state.index) {
                         (Some((index, i, keys, gates, _)), Some(held)) => {
-                            let (key, gate) = (part(keys, index.dim), part(gates, index.dim));
-                            let values = count * index.dim;
-                            layer.copy(batch, values, key.clone(), view(held.next_keys))?;
-                            layer.copy(batch, values, gate.clone(), view(held.next_gates))?;
-                            let step = [start, count];
-                            let next = [key, gate];
-                            Some(layer.pool(batch, index, &i.offsets, held, step, next)?)
+                            layer.copy(batch, index.dim, step(keys), held.next_keys)?;
+                            layer.copy(batch, index.dim, step(gates), held.next_gates)?;
+                            let (place, next) = ([start, count], [step(keys), step(gates)]);
+                            Some(layer.pool(batch, index, &i.offsets, held, place, next)?)
                         }
                         _ => None,
                     };
@@ -1353,16 +1357,16 @@ mod tests {
         (done, batch, ids, out_id)
     }
 
-    /// Every cache before the step is read, everything after it is written, and nothing before it is.
+    /// Every cache before the step is read, everything after it is written, and nothing before it is. All are launches: copies
+    /// stay among them.
     #[test]
-    fn launches_say_what_they_read_and_write() {
+    fn commands_say_what_they_read_and_write() {
         let (done, batch, [held, next], out) = call([4, 6]);
         done.unwrap();
-        let launches = batch.launches();
+        let commands = batch.commands();
+        assert_eq!(commands.len(), batch.launches().len());
         let uses = |id, mode| {
-            let uses = launches
-                .iter()
-                .filter(|(_, uses)| uses.contains(&(id, mode)));
+            let uses = commands.iter().filter(|uses| uses.contains(&(id, mode)));
             uses.count()
         };
         for id in held {
@@ -1373,11 +1377,11 @@ mod tests {
             assert_eq!(uses(id, Use::Write), 1);
         }
         assert_eq!(uses(out, Use::Write), 1);
-        let last = launches.last().unwrap();
-        assert!(last.1.contains(&(out, Use::Write)));
+        let last = commands.last().unwrap();
+        assert!(last.contains(&(out, Use::Write)));
         // What is read was written before, or is a weight, a cache or the input.
         let mut written = Vec::new();
-        for (_, uses) in &launches {
+        for uses in &commands {
             for (id, mode) in uses {
                 if *mode == Use::Read && next.contains(id) {
                     assert!(written.contains(id));

@@ -577,12 +577,15 @@ impl PoolKeys for Backend {
         {
             // The rows of its complete blocks.
             let mut left = blocks * block;
-            let parts: Vec<(View, usize)> = rows
+            let parts: Vec<_> = rows
                 .iter()
                 .map(|part| {
                     let taken = part.rows.min(left);
                     left -= taken;
-                    (view(part.buffer).skip(dtype, part.start * dim), taken)
+                    CacheRows {
+                        rows: taken,
+                        ..*part
+                    }
                 })
                 .collect();
             // SAFETY: the rows are checked.
