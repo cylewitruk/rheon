@@ -7,22 +7,28 @@
 REPLAYED(f32)
 REPLAYED(bf16)
 
-// Scores of `rows` rows, from row `row`, of keys `first..first + count` of their sequence, which `keys` holds: `Σ_h w_h · max(q_h · k,
-// 0)`, `w_h = weight_h · scale`, each `q_h · k` a sum from -0 in channel order, the heads' terms from +0 in order, all in f32; each
-// product, weight, term and the sum rounded to `T` if `replay`. Row `r`'s scores are at `out + r · stride`. A thread a row and key.
+// Scores of `rows` rows, from row `row`, of keys `first..first + count` of their sequence, which `keys` holds: `Σ_h w_h · max(s · (q_h
+// · k), 0)`, `w_h = weight_h · scale`, `s` the `inner` scale, each `q_h · k` a sum from -0 in channel order, the heads' terms from +0
+// in order, all in f32; each product, scaled product, weight, term and the sum rounded to `T` if `replay`. Row `r` scores keys up to
+// `counts[r]`, and -inf past them. Row `r`'s scores are at `out + r · stride`. A thread a row and key.
 #define INDEX_SCORES(T)                                                                                                           \
-    extern "C" __global__ void index_scores_##T(const void* queries, const void* weights, const void* keys, float* out, u64 row,  \
-                                                u64 rows, u64 count, u64 heads, u64 dim, u64 stride, u64 first, float scale,      \
-                                                u32 replay) {                                                                     \
+    extern "C" __global__ void index_scores_##T(const void* queries, const void* weights, const void* keys, float* out,          \
+                                                const u64* counts, u64 row, u64 rows, u64 count, u64 heads, u64 dim, u64 stride, \
+                                                u64 first, float scale, float inner, u32 replay) {                                \
         u64 i = index();                                                                                                          \
         if (i >= rows * count) return;                                                                                            \
         u64 r = row + i / count, k = i % count;                                                                                   \
+        if (first + k >= counts[r]) {                                                                                             \
+            out[r * stride + first + k] = -INFINITY;                                                                              \
+            return;                                                                                                               \
+        }                                                                                                                         \
         float total = 0.0f;                                                                                                       \
         for (u64 h = 0; h < heads; ++h) {                                                                                         \
             float dot = -0.0f;                                                                                                    \
             for (u64 c = 0; c < dim; ++c) dot += load_##T(queries, (r * heads + h) * dim + c) * load_##T(keys, k * dim + c);      \
             float w = replayed_##T(load_##T(weights, r * heads + h) * scale, replay);                                             \
-            total += replayed_##T(w * maximum(replayed_##T(dot, replay), 0.0f), replay);                                          \
+            float product = replayed_##T(replayed_##T(dot, replay) * inner, replay);                                              \
+            total += replayed_##T(w * maximum(product, 0.0f), replay);                                                            \
         }                                                                                                                         \
         out[r * stride + first + k] = replayed_##T(total, replay);                                                                \
     }

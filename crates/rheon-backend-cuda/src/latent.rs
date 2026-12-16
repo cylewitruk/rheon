@@ -4,14 +4,14 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    DType, Error, QuantFormat, Result, TensorDesc,
+    CacheRows, DType, Error, Profile, QuantFormat, Result, TensorDesc,
     backend::{Backend as _, Batch as _},
 };
 use rheon_layers::{
     attn::{
-        ExactLatentAttention, IndexWeights, LatentArithmetic, LatentAttention, LatentParams,
-        LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, SumFrom, check_latent,
-        check_pool_gated, check_rounding,
+        ExactLatentAttention, IndexScores as _, IndexWeights, LatentArithmetic, LatentAttention,
+        LatentParams, LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, ScoredRows,
+        SumFrom, check_latent, check_pool_gated, check_rounding,
     },
     base::{LayerNorm as _, Linear, NormParams},
 };
@@ -30,7 +30,6 @@ use crate::{
 };
 
 const POOL: Family = Family::new("pool_f32", "pool_bf16");
-const BLOCK_SCORES: Family = Family::new("block_scores_f32", "block_scores_bf16");
 const LATENT_WEIGHTS: Family = Family::new("latent_weights_f32", "latent_weights_bf16");
 const LATENT_VALUES: Family = Family::new("latent_values_f32", "latent_values_bf16");
 
@@ -98,12 +97,12 @@ struct Reads {
     places: Vec<u64>,
     /// Where the device has each row's sequence's latents.
     spans: Vec<u64>,
-    /// Where the device has each row's sequence's pooled keys.
-    pooled: Vec<u64>,
     /// How many blocks each row chooses, or [`ALL`].
     picks: Vec<u32>,
     /// The rows that choose.
     choosers: Vec<u64>,
+    /// How many complete blocks each row scores: none unless it chooses.
+    scored: Vec<usize>,
     /// Each row's place among them, if it is one.
     slots: Vec<u64>,
     /// How many keys each row reads.
@@ -117,18 +116,15 @@ struct Reads {
 }
 
 impl Reads {
-    fn new(
-        p: &LatentParams,
-        sequences: &[Sequence],
-        spans: &[u64],
-        pooled: &[u64],
-    ) -> Result<Self> {
+    fn new(p: &LatentParams, sequences: &[Sequence], spans: &[u64]) -> Result<Self> {
         let mut all = Self::default();
-        for ((s, &span), &pooled) in sequences.iter().zip(spans).zip(pooled) {
+        for (s, &span) in sequences.iter().zip(spans) {
             for place in s.start..s.start + s.rows {
                 let n = place + 1;
                 all.slots.push(u64_of(all.choosers.len()));
-                let (picks, count) = match p.index.filter(|i| n > i.topk) {
+                let ranked = p.index.filter(|i| n > i.topk);
+                all.scored.push(ranked.map_or(0, |i| n / i.block));
+                let (picks, count) = match ranked {
                     Some(i) => {
                         all.choosers.push(u64_of(all.places.len()));
                         all.most_blocks = all.most_blocks.max(n / i.block);
@@ -141,7 +137,6 @@ impl Reads {
                 };
                 all.places.push(u64_of(place));
                 all.spans.push(span);
-                all.pooled.push(pooled);
                 all.picks.push(picks);
                 all.counts.push(u64_of(count));
                 all.at.push(u64_of(all.weights));
@@ -200,9 +195,9 @@ impl PoolGated for Backend {
 
 impl Backend {
     /// Records the step's index keys and gates, and the pooled keys of the blocks it completes, into each sequence's buffers.
-    /// Returns where the device has each sequence's pooled keys, and what is read there.
+    /// Returns each sequence's pooled keys.
     #[expect(clippy::too_many_arguments, reason = "the operands of an index")]
-    fn extend_index(
+    fn extend_index<'s>(
         &self,
         batch: &mut Batch,
         t: Element,
@@ -214,8 +209,8 @@ impl Backend {
         x: &Buffer,
         rows: usize,
         sequences: &[Sequence],
-        states: &[LatentState<'_, Self>],
-    ) -> Result<(Vec<u64>, Vec<Arg>)> {
+        states: &'s [LatentState<'_, Self>],
+    ) -> Result<Vec<Vec<Part<'s>>>> {
         let (dim, width) = (index.dim, index.dim * t.dtype().size_bytes());
         let projected = project(self, batch, t, arithmetic.key, &weights.key, x, rows)?;
         let mut keys = self.alloc_unset(&index.keys(t.dtype(), rows))?;
@@ -280,12 +275,11 @@ impl Backend {
             }
             pooled.push(held);
         }
-        let mut held = Vec::new();
-        let spans = spans(self, &pooled, width, &mut batch.steps, &mut held)?;
-        Ok((spans, held))
+        Ok(pooled)
     }
 
-    /// Records each choosing row's best blocks into a new buffer of `picks` per row.
+    /// Records each choosing row's best blocks, of the `pooled` keys of its sequence among `sequences`, into a new buffer of `picks`
+    /// per row.
     fn choose(
         &self,
         batch: &mut Batch,
@@ -296,37 +290,44 @@ impl Backend {
             &LatentArithmetic,
         ),
         [x, low]: [&Buffer; 2],
-        (reads, pooled): (&Reads, &[Arg]),
+        (sequences, reads, pooled): (&[Sequence], &Reads, &[Vec<Part<'_>>]),
         places: &Buffer,
     ) -> Result<Buffer> {
         let (rows, count) = (reads.places.len(), reads.choosers.len());
         let queries = project(self, batch, t, arithmetic.query, &weights.query, low, rows)?;
         let head_weights = project(self, batch, t, arithmetic.weight, &weights.weight, x, rows)?;
         let choosers = table(self, &reads.choosers)?;
-        let scores_len = count.checked_mul(reads.most_blocks).ok_or_else(too_many)?;
-        let scores = self.alloc_unset(&TensorDesc::new(DType::F32, [scores_len]))?;
-        let [head_scale, scale] = index.scales();
-        let mut args = vec![
-            Arg::In(queries.0),
-            Arg::In(head_weights.0),
-            Arg::In(table(self, &reads.pooled)?.0),
-            Arg::In(Arc::clone(&places.0)),
-            Arg::In(Arc::clone(&choosers.0)),
-            Arg::Out(Arc::clone(&scores.0)),
-        ];
-        args.extend(
-            [
-                count,
-                reads.most_blocks,
-                index.heads,
-                index.dim,
-                index.block,
-            ]
-            .map(|n| Arg::U64(u64_of(n))),
-        );
-        args.extend([Arg::F32(head_scale), Arg::F32(scale)]);
-        args.extend(pooled.iter().cloned());
-        record(batch, launch_over(self, t, BLOCK_SCORES, scores_len, args)?);
+
+        // Every row's scores of its complete blocks, if it chooses.
+        let params = index.score_params(t.dtype(), Profile::Native, reads.most_blocks);
+        let keyed: Vec<ScoredRows<'_, Self>> = (sequences.iter().zip(pooled))
+            .map(|(s, parts)| ScoredRows {
+                rows: s.rows,
+                keys: (parts.iter())
+                    .map(|part| CacheRows {
+                        buffer: part.buffer,
+                        start: part.start,
+                        rows: part.rows,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let [queries, head_weights] = [&queries, &head_weights].map(|buffer| CacheRows {
+            buffer,
+            start: 0,
+            rows,
+        });
+        let mut scores =
+            self.alloc_unset(&TensorDesc::new(DType::F32, [rows, reads.most_blocks]))?;
+        self.index_scores(
+            batch,
+            &params,
+            &queries,
+            &head_weights,
+            &keyed,
+            &reads.scored,
+            &mut scores,
+        )?;
 
         let most = chosen_blocks(index)?;
         let picked = count.checked_mul(most as usize).ok_or_else(too_many)?;
@@ -536,15 +537,12 @@ where
                 )?),
                 None => None,
             };
-            let pooled_spans = pooled
-                .as_ref()
-                .map_or_else(|| vec![0; steps.len()], |(spans, _)| spans.clone());
-            let reads = Reads::new(p, &steps, &spans, &pooled_spans)?;
+            let reads = Reads::new(p, &steps, &spans)?;
             let places = table(self, &reads.places)?;
             let picks = table(self, &reads.picks)?;
             let chosen = match (indexed, &pooled) {
-                (Some((index, iw)), Some((_, pooled))) if !reads.choosers.is_empty() => {
-                    let read = (&reads, &pooled[..]);
+                (Some((index, iw)), Some(pooled)) if !reads.choosers.is_empty() => {
+                    let read = (&steps[..], &reads, &pooled[..]);
                     let chosen =
                         self.choose(batch, t, (&index, iw, a), [x, &normed], read, &places)?;
                     Some((chosen, chosen_blocks(&index)?, index.block))

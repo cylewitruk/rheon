@@ -10,7 +10,8 @@ use rheon_core::{
     DType, Dense, DenseMatrix, TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
 };
 use rheon_layers::base::{
-    Binary, Elementwise, ExactGroupedLinear, GroupedLinear, Linear, NormParams, RmsNormOnce, Unary,
+    Binary, Elementwise, ExactGroupedLinear, GroupedLinear, GroupedLinearTransposed, Linear,
+    NormParams, RmsNormOnce, Unary,
 };
 use rheon_testing::{
     device::{output, shaped as upload},
@@ -421,7 +422,7 @@ fn grouped_products_of_several_rows_are_each_groups_own() {
         let desc = TensorDesc::new(DType::BF16, [rows, groups * to]);
         let got = output(&metal, &desc, |batch, out| {
             let grouped = if transposed {
-                GroupedLinear::<Dense>::matmul_grouped_transposed
+                GroupedLinearTransposed::<Dense>::matmul_grouped_transposed
             } else {
                 GroupedLinear::<Dense>::matmul_grouped
             };

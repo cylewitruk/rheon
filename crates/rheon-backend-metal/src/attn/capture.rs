@@ -62,7 +62,7 @@ impl Capturing {
         for (([blocks, keep], lane), ids) in rows.iter().zip(ids) {
             let scores = view(&backend.alloc(&TensorDesc::new(DType::F32, [*blocks]))?);
             let picks = view(&backend.alloc(&TensorDesc::new(DType::U32, [*keep]))?);
-            let kinds = [layer.scores().1, Scalar::F32];
+            let kinds = [Scalar::F32; 2];
             let views = [lane.scores.clone(), scores.clone()];
             let arguments =
                 Arguments::in_order([(ids.clone(), Use::Read), (picks.clone(), Use::Write)], []);
@@ -76,13 +76,12 @@ impl Capturing {
         Ok(())
     }
 
-    /// Keeps the buffers of the call's `rows`, and the head weights of the index before they are scaled, `projected`.
+    /// Keeps the buffers of the call's `rows`.
     pub fn keep(
         &mut self,
         params: &LatentParams,
         sequences: &[LatentState<'_, Backend>],
         rows: &Rows,
-        projected: Option<&Buffer>,
     ) {
         self.dtype = Some(params.dtype);
         for state in sequences {
@@ -94,8 +93,8 @@ impl Capturing {
         }
         self.queries = Some(view(&rows.queries));
         self.read = Some(view(&rows.attended));
-        let index = rows.index.as_ref().zip(projected);
-        self.index = index.map(|((queries, _), projected)| [view(queries), view(projected)]);
+        let index = rows.index.as_ref();
+        self.index = index.map(|(queries, projected)| [view(queries), view(projected)]);
     }
 
     /// What the call computed, once it has run.

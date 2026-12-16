@@ -4,9 +4,9 @@ use rheon_core::{
     Batch as _, CacheRows, DType, Error, Profile, Result, TensorDesc, backend::Backend as _,
 };
 use rheon_layers::attn::{
-    ExpandBlocks, IndexScores, MaskBlocks, PickBest, PickParams, PoolKeys, PooledIndex,
-    RectifiedParams, RectifiedScores, ScoreParams, ScoredRows, Span, check_expand_blocks,
-    check_index_scores, check_mask_blocks, check_pick_best, check_pool_keys,
+    DotOrder, ExpandBlocks, HeadSum, IndexScores, MaskBlocks, PickBest, PickParams, PoolKeys,
+    PooledIndex, RectifiedParams, RectifiedScores, ScoreParams, ScoredRows, Span,
+    check_expand_blocks, check_index_scores, check_mask_blocks, check_pick_best, check_pool_keys,
     check_rectified_scores,
 };
 
@@ -15,6 +15,7 @@ use crate::{
     access::Use,
     base::{self, Launch, Scalar, constant, view},
     dispatch::{Arguments, Grid},
+    gemm::Gemm,
     kernels::{Family, Kernel},
     memory::View,
 };
@@ -179,98 +180,314 @@ const KEYED: usize = 32;
 /// The widest heads whose keys `index_scores` holds in its lanes.
 const HELD: usize = 256;
 
-/// Records [`IndexScores::index_scores`]: a threadgroup scores 32 keys of a row, a launch a run of a sequence's keys for all its rows.
-fn scores_of(
+/// How a call adds each head's product with a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// A thread a key and row, the channels in order.
+    Lanes,
+    /// A threadgroup 32 keys of a row, products of 8 keys by 8 heads.
+    Tiles,
+    /// A SIMD group a key and row, the channels in 32 lanes.
+    Split,
+    /// A matrix product of a row's heads by its keys, then a SIMD group a key.
+    Product,
+}
+
+impl Form {
+    /// The form of [`DotOrder`] `dots` for the sizes of `params`.
+    fn of(backend: &Backend, params: &ScoreParams) -> Result<Self> {
+        // Products of `f32` values aren't exact, so only the lanes add them as the CPU does.
+        let tiled = || -> Result<bool> {
+            Ok(params.dtype != DType::F32
+                && params.heads.is_multiple_of(8)
+                && params.dim.is_multiple_of(8)
+                && params.dim <= HELD
+                && base::tiles(backend)?)
+        };
+        // A product writes `T`, which only a replay rounds to.
+        let product = params.profile == Profile::Replay || params.dtype == DType::F32;
+        Ok(match params.dots {
+            DotOrder::Blocked if tiled()? => Self::Tiles,
+            DotOrder::Split => Self::Split,
+            DotOrder::Product if product => Self::Product,
+            DotOrder::Sequential | DotOrder::Blocked | DotOrder::Product => Self::Lanes,
+        })
+    }
+}
+
+/// The product of a row's heads by `keys` keys, of [`DotOrder::Product`].
+pub fn product(params: &ScoreParams, keys: usize) -> Result<Gemm> {
+    Ok(Gemm {
+        scalar: Scalar::new(params.dtype)?,
+        rows: params.heads,
+        inputs: params.dim,
+        outputs: keys,
+        by_outputs: true,
+    })
+}
+
+/// What [`DotOrder::Product`] keeps between its launches: a row's products of each head with its keys, `[heads, keys]` of `T`, and
+/// the [partial sums](Gemm::partial_values) of the product.
+pub struct Products {
+    pub heads: View,
+    pub sums: View,
+}
+
+impl Products {
+    /// Room for rows that score `counts` keys each; those of none have no product.
+    fn new(
+        backend: &Backend,
+        params: &ScoreParams,
+        counts: impl Iterator<Item = usize>,
+    ) -> Result<Self> {
+        let (mut keys, mut sums) = (0, 0);
+        for count in counts.filter(|&count| count > 0) {
+            keys = keys.max(count);
+            // A product of fewer keys may be split where one of more isn't.
+            sums = sums.max(product(params, count)?.partial_values());
+        }
+        let room = |dtype, values| -> Result<View> {
+            Ok(view(&backend.alloc(&TensorDesc::new(dtype, [values]))?))
+        };
+        Ok(Self {
+            heads: room(params.dtype, params.heads * keys)?,
+            sums: room(DType::F32, sums)?,
+        })
+    }
+}
+
+/// Records [`IndexScores::index_scores`] of one sequence's rows, one for each of `counts`, from the first of `queries` and `weights`
+/// into `out`, `places` apart, of the keys of `runs` (each a view of keys, the first key it holds, and how many). Rows of the same
+/// count go together: a launch a run, or a product a row. A [`DotOrder::Product`] takes one run from the first key, and `products`
+/// if given.
+///
+/// # Safety
+///
+/// The views must hold the rows, their scores and the runs' keys, and `products` the rows' products.
+pub unsafe fn record_scores(
     backend: &Backend,
     batch: &mut Batch,
     params: &ScoreParams,
-    [queries, weights]: [&Buffer; 2],
-    sequences: &[ScoredRows<'_, Backend>],
-    out: &mut Buffer,
+    [queries, weights, out]: [View; 3],
+    runs: &[(View, usize, usize)],
+    counts: &[usize],
+    products: Option<&Products>,
 ) -> Result<()> {
-    check_index_scores::<Backend>(params, queries, weights, sequences, out)?;
-    let scalar = Scalar::new(params.dtype)?;
-    let (heads, dim, places) = (params.heads, params.dim, params.places);
-    let replay = (params.profile == Profile::Replay).to_string();
-    // Products of `f32` values aren't exact, so only the lanes add them as the CPU does.
-    let tiled = params.dtype != DType::F32
-        && heads.is_multiple_of(8)
-        && dim.is_multiple_of(8)
-        && dim <= HELD
-        && base::tiles(backend)?;
-    let scale = params.scale.to_ne_bytes();
-    let width = heads * dim;
-    batch.atomically(|batch| {
-        let mut at = 0;
-        for s in sequences {
-            let runs = runs(&s.keys, params.dtype, dim, usize::MAX);
-            let held: usize = runs.iter().map(|(_, _, n)| n).sum();
-            // A launch a run, of all the sequence's rows.
-            let (rows, row) = (s.rows, at);
-            let asked = view(queries).part(params.dtype, row * width, rows * width);
-            let weighed = view(weights).part(params.dtype, row * heads, rows * heads);
-            let scores = view(out).part(DType::F32, row * places, rows * places);
-            for (keys, first, count) in runs.iter().filter(|_| rows > 0) {
-                let buffers = [
-                    (asked.clone(), Use::Read),
-                    (weighed.clone(), Use::Read),
-                    (keys.clone(), Use::Read),
-                    (scores.clone(), Use::Write),
-                ];
-                let (launch, arguments) = if tiled {
-                    let kernel = Kernel::new(
-                        Family::Attn,
-                        "index_scores",
-                        &[scalar.to_string(), dim.to_string(), replay.clone()],
-                    );
-                    let launch = Launch {
-                        kernel,
-                        grid: Grid::Groups([count.div_ceil(KEYED), rows, 1]),
-                        group: [4 * 32, 1, 1],
+    let form = Form::of(backend, params)?;
+    let (dtype, heads, places) = (params.dtype, params.heads, params.places);
+    let held: usize = runs.iter().map(|(_, _, count)| count).sum();
+    let owned;
+    let products = match (form, products) {
+        (Form::Product, None) => {
+            let counts = counts.iter().map(|&count| count.min(held));
+            owned = Products::new(backend, params, counts)?;
+            Some(&owned)
+        }
+        (_, products) => products,
+    };
+
+    let mut first = 0;
+    for group in counts.chunk_by(|a, b| a.min(&held) == b.min(&held)) {
+        let (rows, count) = (group.len(), group[0].min(held));
+        let part =
+            |view: &View, dtype, values| view.clone().part(dtype, first * values, rows * values);
+        let views = [
+            part(&queries, dtype, heads * params.dim),
+            part(&weights, dtype, heads),
+            part(&out, DType::F32, places),
+        ];
+        first += rows;
+
+        // SAFETY: as for this function, for the group's rows.
+        unsafe {
+            match (form, products) {
+                (Form::Product, Some(products)) if count > 0 => {
+                    let [(keys, 0, _)] = runs else {
+                        return Err(Error::Shape("a product of keys of one run".into()));
                     };
-                    let sizes = [heads, places, *first, *count].map(constant);
-                    let [heads, stride, first, count] = sizes;
-                    let arguments = Arguments::in_order(buffers, [heads?, stride?, first?, count?])
-                        .constant(8, scale);
-                    (launch, arguments)
-                } else {
-                    let kernel = Kernel::new(
-                        Family::Attn,
-                        "index_scores_lanes",
-                        &[scalar.to_string(), replay.clone()],
-                    );
-                    let launch = Launch {
-                        kernel,
-                        grid: Grid::Threads([*count, rows, 1]),
-                        group: [(*count).min(256), 1, 1],
-                    };
-                    let sizes = [heads, dim, places, *first].map(constant);
-                    let [heads, dim, stride, first] = sizes;
-                    let arguments = Arguments::in_order(buffers, [heads?, dim?, stride?, first?])
-                        .constant(8, scale);
-                    (launch, arguments)
-                };
-                // SAFETY: the checked sizes say that the views hold the rows, their scores and the run's keys.
-                unsafe { base::launch(backend, batch, &launch, arguments) }?;
+                    let keys = keys.clone().part(dtype, 0, count * params.dim);
+                    multiply(
+                        backend,
+                        batch,
+                        params,
+                        (rows, count),
+                        &views,
+                        &keys,
+                        products,
+                    )?;
+                }
+                (Form::Product, _) => {}
+                _ => score_runs(backend, batch, params, form, (rows, count), &views, runs)?,
             }
-            if held < places && s.rows > 0 {
+            if count < places {
                 let launch = Launch {
                     kernel: Kernel::new(Family::Attn, "scores_past", &["float".into()]),
-                    grid: Grid::Threads([places - held, s.rows, 1]),
-                    group: [(places - held).min(256), 1, 1],
+                    grid: Grid::Threads([places - count, rows, 1]),
+                    group: [(places - count).min(256), 1, 1],
                 };
-                let scores = view(out).part(DType::F32, at * places, s.rows * places);
-                let arguments = Arguments::in_order(
-                    [(scores, Use::Write)],
-                    [constant(places)?, constant(held)?],
-                );
-                // SAFETY: as above; the places past the sequence's keys of its rows.
-                unsafe { base::launch(backend, batch, &launch, arguments) }?;
+                let buffers = [(views[2].clone(), Use::Write)];
+                let arguments = Arguments::in_order(buffers, [constant(places)?, constant(count)?]);
+                base::launch(backend, batch, &launch, arguments)?;
             }
-            at += s.rows;
         }
-        Ok(())
-    })
+    }
+    Ok(())
+}
+
+/// Records the scores of `rows` rows, `[queries, weights, out]`, of each of their first `count` keys of `runs`, a launch a run, in
+/// `form`.
+///
+/// # Safety
+///
+/// As for [`record_scores`].
+unsafe fn score_runs(
+    backend: &Backend,
+    batch: &mut Batch,
+    params: &ScoreParams,
+    form: Form,
+    (rows, count): (usize, usize),
+    [queries, weights, out]: &[View; 3],
+    runs: &[(View, usize, usize)],
+) -> Result<()> {
+    let (heads, dim, places) = (params.heads, params.dim, params.places);
+    let mut kinds = vec![Scalar::new(params.dtype)?.to_string()];
+    if form == Form::Tiles {
+        kinds.push(dim.to_string());
+    }
+    kinds.extend(flags(params));
+    let [scale, inner] = scales(params);
+    // Each run's keys that the rows score.
+    let taken = runs.iter().filter(|(_, start, _)| *start < count);
+    for (keys, start, n) in taken.map(|(keys, start, n)| (keys, *start, (*n).min(count - start))) {
+        let (template, grid, group, sizes) = match form {
+            Form::Tiles => (
+                "index_scores",
+                Grid::Groups([n.div_ceil(KEYED), rows, 1]),
+                [4 * 32, 1, 1],
+                [heads, places, start, n],
+            ),
+            Form::Split => (
+                "split_scores",
+                Grid::Groups([n, rows, 1]),
+                [32, 1, 1],
+                [heads, dim, places, start],
+            ),
+            Form::Lanes | Form::Product => (
+                "index_scores_lanes",
+                Grid::Threads([n, rows, 1]),
+                [n.min(256), 1, 1],
+                [heads, dim, places, start],
+            ),
+        };
+        let launch = Launch {
+            kernel: Kernel::new(Family::Attn, template, &kinds),
+            grid,
+            group,
+        };
+        let buffers = [
+            (queries.clone(), Use::Read),
+            (weights.clone(), Use::Read),
+            (keys.clone(), Use::Read),
+            (out.clone(), Use::Write),
+        ];
+        let [a, b, c, d] = sizes.map(constant);
+        let arguments = Arguments::in_order(buffers, [a?, b?, c?, d?])
+            .constant(8, scale)
+            .constant(9, inner);
+        // SAFETY: as for this function.
+        unsafe { base::launch(backend, batch, &launch, arguments) }?;
+    }
+    Ok(())
+}
+
+/// Records the scores of `rows` rows, `[queries, weights, out]`, of their first `count` `keys`: a product and its heads' sum a row.
+///
+/// # Safety
+///
+/// As for [`record_scores`].
+unsafe fn multiply(
+    backend: &Backend,
+    batch: &mut Batch,
+    params: &ScoreParams,
+    (rows, count): (usize, usize),
+    [queries, weights, out]: &[View; 3],
+    keys: &View,
+    products: &Products,
+) -> Result<()> {
+    let (dtype, heads) = (params.dtype, params.heads);
+    let width = heads * params.dim;
+    let gemm = product(params, count)?;
+    for row in 0..rows {
+        let query = queries.clone().part(dtype, row * width, width);
+        let weight = weights.clone().part(dtype, row * heads, heads);
+        let row_out = out.clone().part(DType::F32, row * params.places, count);
+        // SAFETY: as for this function: the products hold a row's.
+        unsafe {
+            let views = [query, keys.clone(), products.heads.clone()];
+            gemm.record(backend, batch, views, &products.sums)?;
+            let views = [products.heads.clone(), weight, row_out];
+            sum_heads(backend, batch, params, count, views)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `params` replays and adds heads in lanes, as kernels take them.
+fn flags(params: &ScoreParams) -> [String; 2] {
+    let flags = [
+        params.profile == Profile::Replay,
+        params.head_sum == HeadSum::Interleaved,
+    ];
+    flags.map(|flag| flag.to_string())
+}
+
+/// The scale of head weights and the one inside, as kernels take them: 1 for none.
+fn scales(params: &ScoreParams) -> [[u8; 4]; 2] {
+    [params.scale, params.inner.unwrap_or(1.0)].map(f32::to_ne_bytes)
+}
+
+/// The first `count` rows of `parts`, which hold at least as many.
+fn first_rows<'a>(parts: &[CacheRows<'a, Backend>], count: usize) -> Vec<CacheRows<'a, Backend>> {
+    let mut left = count;
+    let parts = parts.iter().filter(|part| part.rows > 0).map_while(|part| {
+        let rows = part.rows.min(left);
+        left -= rows;
+        (rows > 0).then_some(CacheRows { rows, ..*part })
+    });
+    parts.collect()
+}
+
+/// Records a row's scores of `count` keys from its heads' `products` with them, `[heads, count]` of `T`, and its `weights`, into `out`,
+/// as [`DotOrder::Product`] adds them.
+///
+/// # Safety
+///
+/// The views must hold them.
+pub unsafe fn sum_heads(
+    backend: &Backend,
+    batch: &mut Batch,
+    params: &ScoreParams,
+    count: usize,
+    [products, weights, out]: [View; 3],
+) -> Result<()> {
+    let mut kinds = vec![Scalar::new(params.dtype)?.to_string()];
+    kinds.extend(flags(params));
+    let launch = Launch {
+        kernel: Kernel::new(Family::Attn, "head_scores", &kinds),
+        grid: Grid::Groups([count, 1, 1]),
+        group: [32, 1, 1],
+    };
+    let buffers = [
+        (products, Use::Read),
+        (weights, Use::Read),
+        (out, Use::Write),
+    ];
+    let [scale, inner] = scales(params);
+    let arguments = Arguments::in_order(buffers, [constant(params.heads)?, constant(count)?])
+        .constant(5, scale)
+        .constant(6, inner);
+    // SAFETY: as for this function.
+    unsafe { base::launch(backend, batch, &launch, arguments) }
 }
 
 impl IndexScores for Backend {
@@ -278,12 +495,45 @@ impl IndexScores for Backend {
         &self,
         batch: &mut Batch,
         params: &ScoreParams,
-        queries: &Buffer,
-        weights: &Buffer,
+        queries: &CacheRows<'_, Self>,
+        weights: &CacheRows<'_, Self>,
         sequences: &[ScoredRows<'_, Self>],
+        counts: &[usize],
         out: &mut Buffer,
     ) -> Result<()> {
-        scores_of(self, batch, params, [queries, weights], sequences, out)
+        check_index_scores::<Self>(params, queries, weights, sequences, counts, out)?;
+        let (dtype, heads, dim, places) = (params.dtype, params.heads, params.dim, params.places);
+        let product = Form::of(self, params)? == Form::Product;
+        batch.atomically(|batch| {
+            let mut at = 0;
+            for s in sequences.iter().filter(|s| s.rows > 0) {
+                let rows = |of: &CacheRows<'_, Self>, width| {
+                    view(of.buffer).part(dtype, (of.start + at) * width, s.rows * width)
+                };
+                let views = [
+                    rows(queries, heads * dim),
+                    rows(weights, heads),
+                    view(out).part(DType::F32, at * places, s.rows * places),
+                ];
+                let counts = &counts[at..at + s.rows];
+                let held: usize = s.keys.iter().map(|k| k.rows).sum();
+                let most = counts.iter().map(|&count| count.min(held)).max();
+                // A product reads the keys its rows score next to each other.
+                let runs = match most {
+                    Some(most) if product && most > 0 => {
+                        let scored = first_rows(&s.keys, most);
+                        // SAFETY: the checked sizes say that the buffers hold the keys.
+                        let keys = unsafe { base::together(self, batch, dtype, dim, &scored) }?;
+                        vec![(keys, 0, most)]
+                    }
+                    _ => runs(&s.keys, dtype, dim, usize::MAX),
+                };
+                // SAFETY: as above, for the sequence's rows.
+                unsafe { record_scores(self, batch, params, views, &runs, counts, None) }?;
+                at += s.rows;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -610,10 +860,28 @@ impl PoolKeys for Backend {
 
 #[cfg(test)]
 mod tests {
-    use rheon_core::{Backend as _, Completion as _, DType, Queue as _, TensorDesc, TensorView};
-    use rheon_layers::attn::{BlockOrder, PickParams, UNPICKED, best_blocks};
+    use rheon_core::{
+        Backend as _, Completion as _, DType, Profile, Queue as _, TensorDesc, TensorView,
+    };
+    use rheon_layers::attn::{BlockOrder, PickParams, PooledIndex, UNPICKED, best_blocks};
 
-    use super::{Backend, select};
+    use super::{Backend, product, select};
+
+    /// A row of 128 blocks of 32 heads of 128 has its product split, and one of 129 doesn't.
+    #[test]
+    fn products_of_128_and_129_keys_add_otherwise() {
+        let index = PooledIndex {
+            heads: 32,
+            dim: 128,
+            topk: 16,
+            block: 16,
+            tail: true,
+        };
+        let params = index.score_params(DType::BF16, Profile::Replay, 129);
+        let sums = |keys| product(&params, keys).unwrap().partial_values();
+        assert!(sums(128) > 0);
+        assert_eq!(sums(129), 0);
+    }
 
     /// Each row's best `keep` blocks by place, as `select` picks them from `rows` of scores, then unpicked.
     fn selected(backend: &Backend, rows: &[Vec<f32>], keep: usize) -> Vec<Vec<u32>> {

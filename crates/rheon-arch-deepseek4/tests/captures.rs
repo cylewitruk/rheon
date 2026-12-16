@@ -15,7 +15,7 @@ use rheon_core::{
     ReadBack, TensorDesc, TensorView,
 };
 use rheon_layers::{
-    attn::{IndexScores, PickBest, PickParams, ScoreParams, ScoredRows},
+    attn::{DotOrder, HeadSum, IndexScores, PickBest, PickParams, ScoreParams, ScoredRows},
     base::load,
 };
 use rheon_testing::{device, values};
@@ -91,6 +91,9 @@ fn the_index<B: Runs>(b: &B, profile: Profile, tensors: &mut Tensors) {
             heads,
             dim,
             scale: 0.25,
+            inner: None,
+            head_sum: HeadSum::InOrder,
+            dots: DotOrder::Blocked,
             profile,
             places,
         };
@@ -123,7 +126,20 @@ fn the_index<B: Runs>(b: &B, profile: Profile, tensors: &mut Tensors) {
             .unwrap();
         let mut picks = b.alloc(&TensorDesc::new(DType::U32, [all, keep])).unwrap();
         device::run(b, |batch| {
-            b.index_scores(batch, &params, &q, &w, &sequences, &mut scores)?;
+            let [q, w] = [&q, &w].map(|buffer| CacheRows {
+                buffer,
+                start: 0,
+                rows: all,
+            });
+            b.index_scores(
+                batch,
+                &params,
+                &q,
+                &w,
+                &sequences,
+                &[usize::MAX; 6],
+                &mut scores,
+            )?;
             let pick = PickParams { places, keep };
             b.pick_best(batch, &pick, &scores, &counts, None, &mut picks)
         })

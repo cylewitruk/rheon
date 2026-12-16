@@ -13,10 +13,10 @@ use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{CacheRows, DType, DeviceBuffer as _, Profile, TensorDesc, TensorSource as _};
 use rheon_layers::{
     attn::{
-        AttendParams, AttendPicked as _, Channels, Combining, Frequencies, IndexScores as _,
-        KeyedRows, MaskBlocks as _, Pairs, PickBest as _, PickParams, PickedSource, PoolGated as _,
-        PoolParams, Rotate as _, RotateParams, Scaling, ScoreParams, ScoredRows, Span, SumFrom,
-        UNPICKED, Unrotate as _, Weighting,
+        AttendParams, AttendPicked as _, Channels, Combining, DotOrder, Frequencies, HeadSum,
+        IndexScores as _, KeyedRows, MaskBlocks as _, Pairs, PickBest as _, PickParams,
+        PickedSource, PoolGated as _, PoolParams, Rotate as _, RotateParams, Scaling, ScoreParams,
+        ScoredRows, Span, SumFrom, UNPICKED, Unrotate as _, Weighting,
     },
     base::RowBlockMax as _,
 };
@@ -479,10 +479,19 @@ fn index_scores(
         heads: 2,
         dim: 2,
         scale: 0.75,
+        inner: None,
+        head_sum: HeadSum::default(),
+        dots: DotOrder::default(),
         profile,
         places,
     };
     let (q, w) = (buffer(DType::BF16, queries), buffer(DType::BF16, weights));
+    let all = rows.iter().sum();
+    let [q, w] = [&q, &w].map(|buffer| CacheRows {
+        buffer,
+        start: 0,
+        rows: all,
+    });
     let keys = keys.map(|k| buffer(DType::BF16, k));
     let sequences: Vec<_> = (keys.iter().zip(rows))
         .map(|(k, rows)| ScoredRows {
@@ -494,8 +503,9 @@ fn index_scores(
             }],
         })
         .collect();
-    let mut out = empty(&TensorDesc::new(DType::F32, [rows.iter().sum(), places]));
-    run(|b, batch| b.index_scores(batch, &params, &q, &w, &sequences, &mut out));
+    let counts = rows.map(|rows| vec![usize::MAX; rows]).concat();
+    let mut out = empty(&TensorDesc::new(DType::F32, [all, places]));
+    run(|b, batch| b.index_scores(batch, &params, &q, &w, &sequences, &counts, &mut out));
     read(DType::F32, &out)
 }
 
@@ -547,6 +557,147 @@ fn index_scores_weigh_each_heads_rectified_product_rounding_as_their_profile_say
         assert_eq!(got[7..], [f32::NEG_INFINITY; 2]);
     }
     assert_ne!(replay, native);
+}
+
+/// The sum of `lanes`, a power of two of them, as a balanced tree.
+fn tree(lanes: &[f32]) -> f32 {
+    if let [one] = lanes {
+        return *one;
+    }
+    let (first, second) = lanes.split_at(lanes.len() / 2);
+    tree(first) + tree(second)
+}
+
+/// A score as [`IndexScores`] defines it, written out: each product from `-0` in order, scaled inside if `inner`, and the heads' terms
+/// added in order or, if `interleaved`, in lanes of every 8th or 32nd head, then over the lanes one after another or as a balanced
+/// tree.
+fn defined(
+    round: &dyn Fn(f32) -> f32,
+    (queries, weights): (&[f32], &[f32]),
+    key: &[f32],
+    (scale, inner): (f32, Option<f32>),
+    interleaved: bool,
+) -> f32 {
+    let dim = key.len();
+    let terms: Vec<f32> = (weights.iter().enumerate())
+        .map(|(h, w)| {
+            let q = &queries[h * dim..][..dim];
+            let product = round(q.iter().zip(key).fold(-0.0, |sum, (a, b)| sum + a * b));
+            let product = inner.map_or(product, |s| round(product * s));
+            round(round(w * scale) * if product > 0.0 { product } else { 0.0 })
+        })
+        .collect();
+    if !interleaved {
+        return round(terms.iter().fold(0.0, |sum, term| sum + term));
+    }
+    let width = if terms.len() < 32 {
+        terms.len().min(8)
+    } else {
+        32
+    };
+    let mut lanes = vec![0.0_f32; width];
+    for (h, term) in terms.iter().enumerate() {
+        lanes[h % width] = round(term + lanes[h % width]);
+    }
+    if width < 32 {
+        return lanes[1..]
+            .iter()
+            .fold(lanes[0], |sum, lane| round(lane + sum));
+    }
+    round(tree(&lanes))
+}
+
+/// Heads about 8 and 32, in lanes or in order, with a scale inside and without; queries and weights from their buffers' second row; rows
+/// of all keys, of fewer, and of none: each score as defined, -∞ past a row's keys.
+#[test]
+fn index_scores_add_heads_and_scale_inside_as_their_settings_say() {
+    let t = |v: f32| bf16::from_f32(v).to_f32();
+    let made = |count: usize, step: usize| -> Vec<f32> {
+        let values = (0..count).map(|i| f32::from(u8::try_from((i * step + i / 7) % 23).unwrap()));
+        values.map(|v| t((v - 9.0) / 8.0)).collect()
+    };
+    let (dim, keys, places) = (4, 5, 6);
+    let counts = [usize::MAX, 2, 0];
+    let mut differs = false;
+    for heads in [8, 9, 31, 32, 33] {
+        let (queries, weights, key_values) = (
+            made(4 * heads * dim, 7),
+            made(4 * heads, 5),
+            made(keys * dim, 3),
+        );
+        let [q, w, k] = [&queries, &weights, &key_values].map(|v| buffer(DType::BF16, v));
+        let [q, w] = [&q, &w].map(|buffer| CacheRows {
+            buffer,
+            start: 1,
+            rows: 3,
+        });
+        let sequences = [ScoredRows {
+            rows: 3,
+            keys: vec![CacheRows {
+                buffer: &k,
+                start: 0,
+                rows: keys,
+            }],
+        }];
+        for (profile, round) in [
+            (Profile::Replay, &t as &dyn Fn(f32) -> f32),
+            (Profile::Native, &|v| v),
+        ] {
+            let mut sums = Vec::new();
+            for (head_sum, inner) in [
+                (HeadSum::InOrder, None),
+                (HeadSum::Interleaved, None),
+                (HeadSum::Interleaved, Some(0.375)),
+            ] {
+                let params = ScoreParams {
+                    dtype: DType::BF16,
+                    heads,
+                    dim,
+                    scale: 0.75,
+                    inner,
+                    head_sum,
+                    dots: DotOrder::Sequential,
+                    profile,
+                    places,
+                };
+                let mut out = empty(&TensorDesc::new(DType::F32, [3, places]));
+                run(|b, batch| {
+                    b.index_scores(batch, &params, &q, &w, &sequences, &counts, &mut out)
+                });
+                let got = read(DType::F32, &out);
+                for (row, &count) in counts.iter().enumerate() {
+                    let at = row + 1;
+                    let inputs = (
+                        &queries[at * heads * dim..][..heads * dim],
+                        &weights[at * heads..][..heads],
+                    );
+                    let scored = count.min(keys);
+                    for key in 0..scored {
+                        let want = defined(
+                            round,
+                            inputs,
+                            &key_values[key * dim..][..dim],
+                            (0.75, inner),
+                            head_sum == HeadSum::Interleaved,
+                        );
+                        let name = format!(
+                            "{heads} heads, {profile:?}, {head_sum:?}, {inner:?}, row {row}, key {key}"
+                        );
+                        assert_eq!(got[row * places + key].to_bits(), want.to_bits(), "{name}");
+                    }
+                    assert!(
+                        got[row * places + scored..(row + 1) * places]
+                            .iter()
+                            .all(|&v| v == f32::NEG_INFINITY)
+                    );
+                }
+                sums.push(got);
+            }
+            differs |= sums[0] != sums[1];
+        }
+    }
+    // The cases tell the two sums apart.
+    assert!(differs);
 }
 
 fn read_u32s(buffer: &Buffer) -> Vec<u32> {

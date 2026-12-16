@@ -4,9 +4,9 @@ use std::slice;
 
 use rheon_core::{DType, Profile, Result};
 use rheon_layers::attn::{
-    CacheRows, ExpandBlocks, IndexScores, PoolKeys, PooledIndex, RectifiedParams, RectifiedScores,
-    ScoreParams, ScoredRows, Span, UNPICKED, check_expand_blocks, check_index_scores,
-    check_pool_keys, check_rectified_scores,
+    CacheRows, ExpandBlocks, HeadSum, IndexScores, PoolKeys, PooledIndex, RectifiedParams,
+    RectifiedScores, ScoreParams, ScoredRows, Span, UNPICKED, check_expand_blocks,
+    check_index_scores, check_pool_keys, check_rectified_scores,
 };
 
 use crate::{
@@ -41,10 +41,11 @@ pub enum Op {
     Scores {
         t: Element,
         params: ScoreParams,
-        queries: Buffer,
-        weights: Buffer,
+        queries: Vec<Segment>,
+        weights: Vec<Segment>,
         /// Each sequence's rows and keys.
         sequences: Vec<(usize, Vec<Segment>)>,
+        counts: Vec<usize>,
         out: Buffer,
     },
 }
@@ -82,16 +83,28 @@ impl Op {
                 queries,
                 weights,
                 sequences,
+                counts,
                 out,
             } => {
-                let (queries, weights) = (t.read(&queries), t.read(&weights));
-                let mut rows = (queries.chunks_exact(params.heads * params.dim))
-                    .zip(weights.chunks_exact(params.heads));
+                let width = params.heads * params.dim;
+                let queries = attn::read(t, &queries, width);
+                let weights = attn::read(t, &weights, params.heads);
+                let mut rows = (queries.chunks_exact(width))
+                    .zip(weights.chunks_exact(params.heads))
+                    .zip(&counts);
                 let mut scored = Vec::new();
+                let mut first = 0;
                 for (count, keys) in sequences {
-                    let keys = attn::read_first(t, &keys, params.dim, usize::MAX);
-                    for row in rows.by_ref().take(count) {
-                        scored.extend(scores(t, &params, row, &keys));
+                    // As many keys as its rows score.
+                    let most = counts[first..first + count].iter().max().copied();
+                    first += count;
+                    let keys = attn::read_first(t, &keys, params.dim, most.unwrap_or(0));
+                    for ((queries, weights), &count) in rows.by_ref().take(count) {
+                        let at = scored.len();
+                        let row = RowScores::new(t, params, queries, weights);
+                        let keys = keys.chunks_exact(params.dim).take(count);
+                        scored.extend(keys.map(|key| row.score(key)));
+                        scored.resize(at + params.places, f32::NEG_INFINITY);
                     }
                 }
                 Element::new(DType::F32)?.write(&out, &scored)
@@ -199,28 +212,76 @@ impl PoolKeys for Backend {
     }
 }
 
-/// A row's scores of `keys`, `places` of them, from its heads' queries and weights, as [`IndexScores`] says.
-fn scores(
+/// A row's scores of keys, as [`IndexScores`] says: every product is added in order.
+pub struct RowScores<'a> {
     t: Element,
-    params: &ScoreParams,
-    (queries, weights): (&[f32], &[f32]),
-    keys: &[f32],
-) -> Vec<f32> {
-    let replay = params.profile == Profile::Replay;
-    let round = |v: f32| if replay { t.round(v) } else { v };
-    let weights: Vec<f32> = weights.iter().map(|w| round(w * params.scale)).collect();
-    let mut row: Vec<f32> = keys
-        .chunks_exact(params.dim)
-        .map(|key| {
-            let terms = queries.chunks_exact(params.dim).zip(&weights);
-            let sum = terms.fold(0.0, |sum, (q, w)| {
-                sum + round(w * maximum(round(dot(q, key)), 0.0))
-            });
-            round(sum)
-        })
+    params: ScoreParams,
+    queries: &'a [f32],
+    /// Scaled head weights.
+    weights: Vec<f32>,
+}
+
+impl<'a> RowScores<'a> {
+    /// The scores of a row of `queries`, `[heads, dim]`, and `weights`, `[heads]`.
+    pub fn new(t: Element, params: ScoreParams, queries: &'a [f32], weights: &[f32]) -> Self {
+        let mut row = Self {
+            t,
+            params,
+            queries,
+            weights: Vec::new(),
+        };
+        row.weights = weights
+            .iter()
+            .map(|w| row.round(w * params.scale))
+            .collect();
+        row
+    }
+
+    /// `v` rounded to `T` if the profile rounds.
+    fn round(&self, v: f32) -> f32 {
+        match self.params.profile {
+            Profile::Native => v,
+            Profile::Replay => self.t.round(v),
+        }
+    }
+
+    /// The row's score of `key`.
+    pub fn score(&self, key: &[f32]) -> f32 {
+        let heads = self
+            .queries
+            .chunks_exact(self.params.dim)
+            .zip(&self.weights);
+        let terms = heads.map(|(q, w)| {
+            let product = self.round(dot(q, key));
+            let product = (self.params.inner).map_or(product, |s| self.round(product * s));
+            self.round(w * maximum(product, 0.0))
+        });
+        match self.params.head_sum {
+            HeadSum::InOrder => self.round(terms.fold(0.0, |sum, term| sum + term)),
+            HeadSum::Interleaved => {
+                let terms: Vec<f32> = terms.collect();
+                interleaved(|v| self.round(v), &terms)
+            }
+        }
+    }
+}
+
+/// The heads' `terms` added in lanes, as [`HeadSum::Interleaved`] says, rounded by `round`.
+fn interleaved(round: impl Fn(f32) -> f32, terms: &[f32]) -> f32 {
+    let lanes = if terms.len() < 32 { 8 } else { 32 };
+    let sum = |terms: &mut dyn Iterator<Item = f32>| terms.fold(0.0, |all, v| round(v + all));
+    let lanes: Vec<f32> = (0..lanes.min(terms.len()))
+        .map(|lane| sum(&mut terms.iter().skip(lane).step_by(lanes).copied()))
         .collect();
-    row.resize(params.places, f32::NEG_INFINITY);
-    row
+    if lanes.len() < 32 {
+        return sum(&mut lanes.into_iter());
+    }
+    // Neighbours first.
+    let mut lanes = lanes;
+    while lanes.len() > 1 {
+        lanes = lanes.chunks(2).map(|pair| pair[0] + pair[1]).collect();
+    }
+    round(lanes[0])
 }
 
 impl IndexScores for Backend {
@@ -228,21 +289,23 @@ impl IndexScores for Backend {
         &self,
         batch: &mut Batch,
         params: &ScoreParams,
-        queries: &Buffer,
-        weights: &Buffer,
+        queries: &CacheRows<'_, Self>,
+        weights: &CacheRows<'_, Self>,
         sequences: &[ScoredRows<'_, Self>],
+        counts: &[usize],
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        check_index_scores::<Self>(params, queries, weights, sequences, out)?;
+        check_index_scores::<Self>(params, queries, weights, sequences, counts, out)?;
         batch.run(Command::Index(Op::Scores {
             t,
             params: *params,
-            queries: queries.alias(),
-            weights: weights.alias(),
+            queries: attn::alias(slice::from_ref(queries)),
+            weights: attn::alias(slice::from_ref(weights)),
             sequences: (sequences.iter())
                 .map(|s| (s.rows, attn::alias(&s.keys)))
                 .collect(),
+            counts: counts.to_vec(),
             out: out.alias(),
         }));
         Ok(())
@@ -292,5 +355,75 @@ impl ExpandBlocks for Backend {
             out: out.alias(),
         }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rheon_core::{DType, Profile};
+    use rheon_layers::attn::PooledIndex;
+
+    use super::{Element, RowScores, interleaved};
+
+    /// What the GPU gives for the same lanes.
+    #[test]
+    fn lanes_are_added_neighbours_first() {
+        let sum = |t: Element, terms: &[f32]| interleaved(|v| t.round(v), terms).to_bits();
+        let mut terms = vec![0.0; 32];
+        terms[..4].copy_from_slice(&[1e8, 1.0, -1e8, 1.0]);
+        assert_eq!(sum(Element::F32, &terms), 0.0_f32.to_bits());
+
+        // Further apart, they don't cancel.
+        terms[..4].copy_from_slice(&[1e8, -1e8, 1.0, 1.0]);
+        assert_eq!(sum(Element::F32, &terms), 2.0_f32.to_bits());
+
+        // Under 32 heads, every eighth first, one after another.
+        let mut terms = vec![0.0; 9];
+        (terms[0], terms[1], terms[8]) = (256.0, 1.0, -256.0);
+        assert_eq!(sum(Element::Bf16, &terms), 1.0_f32.to_bits());
+    }
+
+    /// Without roundings, and with each of the two scales where the public code has it.
+    #[test]
+    fn native_scores_and_weights_are_not_rounded() {
+        let index = PooledIndex {
+            heads: 3,
+            dim: 5,
+            topk: 4,
+            block: 2,
+            tail: true,
+        };
+        let params = index.score_params(DType::BF16, Profile::Native, 1);
+        let queries = [
+            [1.25, 0.5, 1.0, 0.0, 0.001_953_125],
+            [0.0, 1.0, 0.0, 0.0, 1.0],
+            // Below zero, so it counts for nothing.
+            [-1.0, 0.0, 0.0, 0.0, 0.0],
+        ]
+        .concat();
+        let row = RowScores::new(Element::Bf16, params, &queries, &[143.0 / 128.0, -0.5, 2.0]);
+        let scale = 3.0_f32.sqrt().recip();
+        let weights = [143.0 / 128.0 * scale, -0.5 * scale, 2.0 * scale];
+        assert_eq!(row.weights, weights);
+
+        let key = [1.0, 0.25, -0.5, 0.125, 3.0];
+        let scale = 5.0_f32.sqrt().recip();
+        let want = weights[0] * (0.880_859_4 * scale) + weights[1] * (3.25 * scale);
+        assert_eq!(row.score(&key).to_bits(), want.to_bits());
+    }
+
+    #[test]
+    fn replayed_head_weights_use_a_rounded_scale() {
+        let index = PooledIndex {
+            heads: 2,
+            dim: 3,
+            topk: 4,
+            block: 2,
+            tail: true,
+        };
+        let params = index.score_params(DType::BF16, Profile::Replay, 1);
+        let row = RowScores::new(Element::Bf16, params, &[0.0; 6], &[143.0 / 128.0]);
+        // Rounding only the product would give 117/256.
+        assert_eq!(row.weights, [233.0 / 512.0]);
     }
 }

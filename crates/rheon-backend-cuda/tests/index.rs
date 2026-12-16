@@ -8,7 +8,10 @@ use rheon_core::{
     TensorView,
 };
 use rheon_layers::{
-    attn::{IndexScores, MaskBlocks as _, PickBest, PickParams, ScoreParams, ScoredRows, UNPICKED},
+    attn::{
+        DotOrder, HeadSum, IndexScores, MaskBlocks as _, PickBest, PickParams, ScoreParams,
+        ScoredRows, UNPICKED,
+    },
     base::{RowBlockMax as _, load},
 };
 use rheon_testing::{device::shaped as upload, values::hashed as values};
@@ -85,18 +88,30 @@ impl Sequence {
     }
 }
 
-/// Scores of `sequences`' rows by `backend`, with `queries`, `weights` and each sequence's `keys`.
+/// Scores of `sequences`' rows by `backend`, with `queries` and `weights`, each from its buffer's second row, and each sequence's
+/// `keys`, each row of its first `counts` keys.
 fn scored<B: IndexScores + ReadBack>(
     backend: &B,
     params: &ScoreParams,
     (queries, weights): (&[f32], &[f32]),
-    sequences: &[Sequence],
-    keys: &[Vec<f32>],
+    (sequences, keys): (&[Sequence], &[Vec<f32>]),
+    counts: &[usize],
 ) -> Vec<f32> {
     let rows: usize = sequences.iter().map(|s| s.rows).sum();
     let (t, width, dim) = (params.dtype, params.heads * params.dim, params.dim);
-    let q = upload(backend, t, &[rows, width], queries);
-    let w = upload(backend, t, &[rows, params.heads], weights);
+    let before = |values: &[f32], width| [&vec![0.5; width][..], values].concat();
+    let q = upload(backend, t, &[rows + 1, width], &before(queries, width));
+    let w = upload(
+        backend,
+        t,
+        &[rows + 1, params.heads],
+        &before(weights, params.heads),
+    );
+    let [q, w] = [&q, &w].map(|buffer| CacheRows {
+        buffer,
+        start: 1,
+        rows,
+    });
     // A buffer a segment, or one a sequence; a segment of no keys still has a buffer, of one key it doesn't hold.
     let buffers: Vec<Vec<B::Buffer>> = (sequences.iter().zip(keys))
         .map(|(s, keys)| {
@@ -139,13 +154,13 @@ fn scored<B: IndexScores + ReadBack>(
         .collect();
     let out = TensorDesc::new(DType::F32, [rows, params.places]);
     floats(&run(backend, &out, |batch, out| {
-        backend.index_scores(batch, params, &q, &w, &scored, out)
+        backend.index_scores(batch, params, &q, &w, &scored, counts, out)
     }))
 }
 
 /// Scores of rows and keys with NaN, `-0` and `±∞` among them, in both profiles, alone and in a batch, keys in segments of their own
-/// buffers and adjacent ones of one, a sequence of no keys, a segment of none, unequal sequences, weights other than one and a scale:
-/// the CPU's bytes, NaN as NaN.
+/// buffers and adjacent ones of one, a sequence of no keys, a segment of none, unequal sequences and counts, weights other than one,
+/// a scale and one inside: the CPU's bytes, NaN as NaN.
 #[test]
 #[ignore = "needs a CUDA device"]
 fn scores_are_the_cpus() {
@@ -163,6 +178,8 @@ fn scores_are_the_cpus() {
             Sequence::new(4, &[12, 8, 20], true),
         ];
         let rows: usize = sequences.iter().map(|s| s.rows).sum();
+        // All of their keys, and fewer.
+        let counts: Vec<usize> = (0..rows).map(|r| [usize::MAX, 3 * r, 0][r % 3]).collect();
         let width = heads * dim;
         let mut queries = values(rows * width, 1);
         let mut weights = values(rows * heads, 2);
@@ -181,16 +198,19 @@ fn scores_are_the_cpus() {
                 heads,
                 dim,
                 scale: 1.0 / f32::from(u16::try_from(width).unwrap()).sqrt(),
+                inner: Some(0.625),
+                head_sum: HeadSum::InOrder,
+                dots: DotOrder::default(),
                 profile,
                 places: 80,
             };
             let inputs = (&queries[..], &weights[..]);
-            let want = scored(&cpu, &params, inputs, &sequences, &keys);
+            let want = scored(&cpu, &params, inputs, (&sequences, &keys), &counts);
             assert!(want.iter().any(|v| v.is_finite() && *v != 0.0));
             let name = format!("{dtype:?} {heads}x{dim} {profile:?}");
             same_scores(
                 &name,
-                &scored(&device, &params, inputs, &sequences, &keys),
+                &scored(&device, &params, inputs, (&sequences, &keys), &counts),
                 &want,
             );
             // Each sequence alone.
@@ -201,7 +221,8 @@ fn scores_are_the_cpus() {
                     &queries[at * width..(at + s.rows) * width],
                     &weights[at * heads..(at + s.rows) * heads],
                 );
-                let got = scored(&device, &params, part, &alone, std::slice::from_ref(keys));
+                let alone = (&alone[..], std::slice::from_ref(keys));
+                let got = scored(&device, &params, part, alone, &counts[at..at + s.rows]);
                 same_scores(
                     &format!("{name} alone"),
                     &got,
@@ -210,6 +231,41 @@ fn scores_are_the_cpus() {
                 at += s.rows;
             }
         }
+    }
+}
+
+/// Rows of fewer places than their sequence's keys, held in segments of their own buffers and adjacent ones of one, scoring some, none
+/// and as many keys as they have places: the CPU's bytes, and nothing written past a row's places.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn rows_of_fewer_places_than_keys_are_the_cpus() {
+    let (device, cpu) = (device(), Cpu::new());
+    let (dtype, heads, dim, places) = (DType::BF16, 8, 24, 3);
+    let sequences = [
+        Sequence::new(3, &[2, 3, 4], false),
+        Sequence::new(2, &[5, 1], true),
+    ];
+    let counts = [3, 0, 1, 0, 2];
+    let keys: Vec<Vec<f32>> = (sequences.iter().enumerate())
+        .map(|(i, s)| values(s.cuts.iter().sum::<usize>() * dim, 3 + i as u64))
+        .collect();
+    let inputs = (&values(5 * heads * dim, 1)[..], &values(5 * heads, 2)[..]);
+    for profile in [Profile::Replay, Profile::Native] {
+        let params = ScoreParams {
+            dtype,
+            heads,
+            dim,
+            scale: 0.125,
+            inner: None,
+            head_sum: HeadSum::InOrder,
+            dots: DotOrder::default(),
+            profile,
+            places,
+        };
+        let held = (&sequences[..], &keys[..]);
+        let want = scored(&cpu, &params, inputs, held, &counts);
+        let got = scored(&device, &params, inputs, held, &counts);
+        same_scores(&format!("{profile:?}"), &got, &want);
     }
 }
 
