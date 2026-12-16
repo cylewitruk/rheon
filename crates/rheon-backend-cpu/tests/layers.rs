@@ -4,14 +4,16 @@ mod common;
 
 use std::assert_matches;
 
-use common::{TYPES, bits, buffer, close, dot, empty, matrix, read, round, run, sigmoid, values};
+use common::{
+    TYPES, bits, buffer, close, dot, empty, f32s, matrix, near, read, round, run, sigmoid, values,
+};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, Queue as _, TensorDesc, WeightArithmetic,
     ir::Mix,
 };
 use rheon_layers::{
-    base::{Embedding, Linear, NormParams, RmsNorm as _},
+    base::{Embedding, LayerNorm as _, Linear, NormParams, RmsNorm as _},
     ffn::{ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
     residual::{
         ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, NormRounding,
@@ -128,6 +130,115 @@ fn a_norm_rounds_before_and_after_its_weight() {
             assert_ne!(want, once);
         }
     }
+}
+
+/// `weight · (x − mean) · (variance + eps)^-1/2 + bias` of a row, in `f64`.
+fn layer_norm(x: &[f32], weight: &[f32], bias: Option<&[f32]>, eps: f32) -> Vec<f32> {
+    let x: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+    let n = f64::from(u32::try_from(x.len()).unwrap());
+    let mean = x.iter().sum::<f64>() / n;
+    let variance = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
+    let inverse = (variance + f64::from(eps)).sqrt().recip();
+    let channels = x.iter().zip(weight).enumerate();
+    channels
+        .map(|(c, (v, &w))| {
+            let bias = bias.map_or(0.0, |bias| f64::from(bias[c]));
+            #[expect(clippy::cast_possible_truncation, reason = "compared in f32")]
+            let out = (f64::from(w) * (v - mean) * inverse + bias) as f32;
+            out
+        })
+        .collect()
+}
+
+#[test]
+fn a_layer_norm_is_its_definition() {
+    let width = 33;
+    let (weight, bias) = (values(DType::F32, width, 3), values(DType::F32, width, 4));
+    let (w, b) = (buffer(DType::F32, &weight), buffer(DType::F32, &bias));
+    for t in TYPES {
+        let x = values(t, 3 * width, 2);
+        // A large epsilon too, so that it shows.
+        for (eps, biased) in [(1e-6, true), (1e-6, false), (0.5, true)] {
+            let params = NormParams {
+                dtype: t,
+                width,
+                eps,
+            };
+            let mut out = empty(&params.rows(3));
+            let given = biased.then_some(&b);
+            run(|backend, batch| {
+                backend.layer_norm(batch, &params, &w, given, &buffer(t, &x), &mut out)
+            });
+
+            let bias = biased.then_some(&bias[..]);
+            let want: Vec<f32> = (x.chunks(width))
+                .flat_map(|x| layer_norm(x, &weight, bias, eps))
+                .collect();
+            // Within what `f32` sums keep, or a step of `bf16`.
+            let tolerance = if t == DType::F32 { 1e-5 } else { 1.0 / 128.0 };
+            let case = format!("{t:?}, eps {eps}, biased {biased}");
+            near(&read(t, &out), &want, tolerance, &case);
+        }
+    }
+}
+
+/// A row of one value is its own mean, so it normalizes to `+0`: with a bias, that is the bias; without one nothing is added, and a
+/// negative weight leaves `-0`.
+#[test]
+fn a_layer_norm_without_a_bias_adds_nothing() {
+    let (weight, bias) = (buffer(DType::F32, &[-1.5]), buffer(DType::F32, &[0.25]));
+    for t in TYPES {
+        let params = NormParams {
+            dtype: t,
+            width: 1,
+            eps: 1e-6,
+        };
+        let x = buffer(t, &[0.75, -2.0]);
+        for (given, want) in [(Some(&bias), [0.25; 2]), (None, [-0.0; 2])] {
+            let mut out = empty(&params.rows(2));
+            run(|backend, batch| backend.layer_norm(batch, &params, &weight, given, &x, &mut out));
+            assert_eq!(bits(&read(t, &out)), bits(&want), "{t:?}, {given:?}");
+        }
+    }
+}
+
+/// `[0, 2]` has mean 1 and population variance 1, so with epsilon 8 it normalizes to `±1/3`, then `±5/12` with weight 1.25. Rounding
+/// `±1/3` to `bf16` before the weight would give `±0.41796875`.
+#[test]
+fn a_layer_norm_takes_its_epsilon_and_rounds_once() {
+    let params = NormParams {
+        dtype: DType::BF16,
+        width: 2,
+        eps: 8.0,
+    };
+    let (x, weight) = (
+        buffer(DType::BF16, &[0.0, 2.0]),
+        buffer(DType::F32, &[1.25; 2]),
+    );
+    let mut out = empty(&params.rows(1));
+    run(|backend, batch| backend.layer_norm(batch, &params, &weight, None, &x, &mut out));
+    assert_eq!(read(DType::BF16, &out), [-0.416_015_63, 0.416_015_63]);
+}
+
+#[test]
+fn a_layer_norm_checks_its_sizes() {
+    let params = NormParams {
+        dtype: DType::BF16,
+        width: 4,
+        eps: 1e-6,
+    };
+    let (x, mut out) = (empty(&params.rows(2)), empty(&params.rows(2)));
+    let (good, short) = (f32s(4), f32s(3));
+    let backend = Backend::new();
+    let queue = backend.new_queue().unwrap();
+    let mut batch = queue.batch();
+    for (weight, bias) in [(&short, None), (&good, Some(&short))] {
+        let got = backend.layer_norm(&mut batch, &params, weight, bias, &x, &mut out);
+        assert_matches!(got, Err(Error::Shape(_)));
+    }
+    let mut wide = empty(&params.rows(3));
+    let got = backend.layer_norm(&mut batch, &params, &good, None, &x, &mut wide);
+    assert_matches!(got, Err(Error::Shape(_)));
 }
 
 #[test]

@@ -9,9 +9,9 @@ use rheon_core::{
 };
 use rheon_layers::base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, Elementwise,
-    Embedding, ExactLinear, GroupedLinear, Linear, NormParams, Outcome, Reads, RmsNorm,
-    RmsNormOnce, RoundBlocks, RowBlockMax, Unary, Usage, check_pack_blocks, check_round_blocks,
-    check_row_block_max,
+    Embedding, ExactLinear, GroupedLinear, LayerNorm, Linear, NormParams, Outcome, Reads, RmsNorm,
+    RmsNormOnce, RoundBlocks, RowBlockMax, Unary, Usage, check_layer_norm, check_pack_blocks,
+    check_round_blocks, check_row_block_max,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -25,7 +25,7 @@ use rheon_sample::{Chooser, Limit, choose_counted};
 use crate::{
     Backend, Batch, Buffer, Command, cores,
     element::{Element, decode},
-    math::{dot, inverse_rms, rms_norm, unary},
+    math::{dot, inverse_rms, layer_norm, rms_norm, unary},
 };
 
 /// A matrix in host memory, in any format this backend reads.
@@ -393,6 +393,14 @@ pub enum Op {
         x: Buffer,
         out: Buffer,
     },
+    LayerNorm {
+        t: Element,
+        params: NormParams,
+        weight: Buffer,
+        bias: Option<Buffer>,
+        x: Buffer,
+        out: Buffer,
+    },
     RowBlockMax {
         width: usize,
         block: usize,
@@ -562,6 +570,23 @@ impl Op {
                         let inverse = inverse_rms(x, params.eps);
                         x.iter().zip(weight).map(move |(x, w)| x * inverse * w)
                     })
+                    .collect();
+                t.write(&out, &values)
+            }
+            Self::LayerNorm {
+                t,
+                params,
+                weight,
+                bias,
+                x,
+                out,
+            } => {
+                let weight = weight.to_f32s();
+                let bias = bias.map(|bias| bias.to_f32s());
+                let values: Vec<f32> = t
+                    .read(&x)
+                    .chunks_exact(params.width)
+                    .flat_map(|x| layer_norm(t, x, &weight, bias.as_deref(), params.eps))
                     .collect();
                 t.write(&out, &values)
             }
@@ -1504,6 +1529,30 @@ impl RmsNormOnce for Backend {
             t,
             params: *params,
             weight: weight.map(Buffer::alias),
+            x: x.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+impl LayerNorm for Backend {
+    fn layer_norm(
+        &self,
+        batch: &mut Batch,
+        params: &NormParams,
+        weight: &Buffer,
+        bias: Option<&Buffer>,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        check_layer_norm::<Self>(params, weight, bias, x, out)?;
+        batch.run(Command::Base(Op::LayerNorm {
+            t,
+            params: *params,
+            weight: weight.alias(),
+            bias: bias.map(Buffer::alias),
             x: x.alias(),
             out: out.alias(),
         }));

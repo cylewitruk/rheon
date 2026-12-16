@@ -13,7 +13,7 @@ use rheon_layers::{
         LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, SumFrom, check_latent,
         check_pool_gated, check_rounding,
     },
-    base::{Linear, NormParams},
+    base::{LayerNorm as _, Linear, NormParams},
 };
 
 use crate::{
@@ -30,7 +30,6 @@ use crate::{
 };
 
 const PERMUTE: Family = Family::new("permute_f32", "permute_bf16");
-const LAYER_NORM: Family = Family::new("layer_norm_f32", "layer_norm_bf16");
 const POOL: Family = Family::new("pool_f32", "pool_bf16");
 const BLOCK_SCORES: Family = Family::new("block_scores_f32", "block_scores_bf16");
 const LATENT_WEIGHTS: Family = Family::new("latent_weights_f32", "latent_weights_bf16");
@@ -267,15 +266,10 @@ impl Backend {
     ) -> Result<(Vec<u64>, Vec<Arg>)> {
         let (dim, width) = (index.dim, index.dim * t.dtype().size_bytes());
         let projected = project(self, batch, t, arithmetic.key, &weights.key, x, rows)?;
-        let keys = self.alloc_unset(&index.keys(t.dtype(), rows))?;
-        let mut args = vec![
-            Arg::In(projected.0),
-            Arg::In(Arc::clone(&weights.key_norm.0)),
-            Arg::In(Arc::clone(&weights.key_bias.0)),
-            Arg::Out(Arc::clone(&keys.0)),
-        ];
-        args.extend([rows, dim].map(|n| Arg::U64(u64_of(n))));
-        record(batch, launch_over(self, t, LAYER_NORM, rows, args)?);
+        let mut keys = self.alloc_unset(&index.keys(t.dtype(), rows))?;
+        let norm = index.key_norm(t.dtype());
+        let bias = Some(&weights.key_bias);
+        self.layer_norm(batch, &norm, &weights.key_norm, bias, &projected, &mut keys)?;
         let gates = project(self, batch, t, arithmetic.gate, &weights.gate, x, rows)?;
 
         let mut pooled = Vec::with_capacity(states.len());

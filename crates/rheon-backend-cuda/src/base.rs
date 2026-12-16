@@ -10,8 +10,8 @@ use rheon_core::{
 };
 use rheon_layers::base::{
     Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, Elementwise, Embedding, ExactLinear,
-    GroupedLinear, Linear, LowRankProduct, NormParams, Operation, RmsNorm, RmsNormOnce, Unary,
-    Usage,
+    GroupedLinear, LayerNorm, Linear, LowRankProduct, NormParams, Operation, RmsNorm, RmsNormOnce,
+    Unary, Usage, check_layer_norm,
 };
 use rheon_queue::worker::HostCheck;
 
@@ -96,6 +96,7 @@ const BINARY: Family = family!("binary");
 const UNARY: Family = family!("unary");
 const SCALE_ROWS: Family = family!("scale_rows");
 const RMS_NORM: Family = family!("rms_norm");
+const LAYER_NORM: Family = family!("layer_norm");
 const BEST: Family = family!("best");
 const LOW_RANK_DOWN: Family = family!("low_rank_down");
 const LOW_RANK_UP: Family = Family::new("low_rank_up", "low_rank_up");
@@ -628,6 +629,33 @@ impl RmsNormOnce for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         record_norm(self, batch, params, weight, [x, out], false)
+    }
+}
+
+impl LayerNorm for Backend {
+    fn layer_norm(
+        &self,
+        batch: &mut Batch,
+        params: &NormParams,
+        weight: &Buffer,
+        bias: Option<&Buffer>,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        let rows = check_layer_norm::<Self>(params, weight, bias, x, out)?;
+        let bias = bias.map_or(Arg::Null, |bias| Arg::In(Arc::clone(&bias.0)));
+        let args = vec![
+            Arg::In(Arc::clone(&x.0)),
+            Arg::In(Arc::clone(&weight.0)),
+            bias,
+            Arg::Out(Arc::clone(&out.0)),
+            Arg::U64(u64_of(rows)),
+            Arg::U64(u64_of(params.width)),
+            Arg::F32(params.eps),
+        ];
+        record(batch, launch_over(self, t, LAYER_NORM, rows, args)?);
+        Ok(())
     }
 }
 

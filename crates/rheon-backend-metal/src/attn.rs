@@ -17,7 +17,7 @@ use rheon_layers::{
         LatentParams, LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, Rounding,
         SumFrom, check_latent, check_pool_gated, check_rounding,
     },
-    base::{Linear, NormParams, RmsNorm as _},
+    base::{LayerNorm as _, Linear, NormParams, RmsNorm as _},
 };
 
 use crate::{
@@ -314,34 +314,6 @@ impl Layer<'_> {
             unsafe { self.swap(batch, [heads, rows, outputs], mapped, view(out)) }?;
         }
         Ok(())
-    }
-
-    /// Records the layer norm of `rows` rows of `width` values.
-    ///
-    /// # Safety
-    ///
-    /// `x` and `out` must hold the rows, and `weight` and `bias` a value per channel.
-    unsafe fn layer_norm(
-        &self,
-        batch: &mut Batch,
-        [rows, width]: [usize; 2],
-        [x, weight, bias, out]: [&Buffer; 4],
-    ) -> Result<()> {
-        let threads = width.div_ceil(8).next_multiple_of(32).min(CHUNK);
-        let launch = Launch {
-            kernel: self.kernel("layer_norm"),
-            grid: Grid::Groups([rows, 1, 1]),
-            group: [threads, 1, 1],
-        };
-        let arguments = Arguments::default()
-            .buffer(0, view(x), Use::Read)
-            .buffer(1, view(weight), Use::Read)
-            .buffer(2, view(bias), Use::Read)
-            .buffer(3, view(out), Use::Write)
-            .constant(4, constant(width)?.to_ne_bytes())
-            .constant(5, 1e-6_f32.to_ne_bytes());
-        // SAFETY: as for this function.
-        unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }
 
     /// Records the pooled keys of `blocks` whole blocks.
@@ -987,7 +959,7 @@ impl Backend {
                     Profile::Replay => index.scale(),
                 };
                 let [raw, keys, gates] = [(); 3].map(|()| layer.values(total, index.dim));
-                let (raw, keys, gates) = (raw?, keys?, gates?);
+                let (raw, mut keys, gates) = (raw?, keys?, gates?);
                 let shape = [index.heads * index.dim, rank];
                 product(batch, &i.query, shape, a.query, &normed, &queries)?;
                 product(
@@ -1002,14 +974,11 @@ impl Backend {
                 i.gate.check_shape([index.dim, hidden])?;
                 base::exchanged(self, batch, dtype, a.gate, &i.gate, x, &gates)?;
                 let count = total * index.heads;
-                let views = [view(&projected), view(&head_weights)];
-                // SAFETY: the buffers hold a weight per head and row, and an index key per row.
-                unsafe {
-                    let [from, to] = views;
-                    layer.scaled(batch, count, (scale, scalar), from, to)?;
-                    let buffers = [&raw, &i.key_norm, &i.key_bias, &keys];
-                    layer.layer_norm(batch, [total, index.dim], buffers)?;
-                }
+                let [from, to] = [view(&projected), view(&head_weights)];
+                // SAFETY: the buffers hold a weight per head and row.
+                unsafe { layer.scaled(batch, count, (scale, scalar), from, to) }?;
+                let (norm, bias) = (index.key_norm(dtype), Some(&i.key_bias));
+                self.layer_norm(batch, &norm, &i.key_norm, bias, &raw, &mut keys)?;
                 rows.index = Some((queries, head_weights));
                 index_rows = Some((index, i, keys, gates, projected));
             }
@@ -1195,14 +1164,6 @@ mod tests {
         out.to_bytes()
     }
 
-    #[track_caller]
-    fn same(name: &str, got: &[u8], want: &TensorView<'_>) {
-        let size = want.desc().dtype.size_bytes();
-        let pairs = got.chunks(size).zip(want.bytes().chunks(size));
-        let wrong = pairs.filter(|(got, want)| got != want).count();
-        assert_eq!((got.len(), wrong), (want.bytes().len(), 0), "{name}");
-    }
-
     /// `rows × cols` values that repeat a table.
     fn pattern(backend: &Backend, table: &TensorView<'_>, rows: usize, cols: usize) -> Buffer {
         let dtype = table.desc().dtype;
@@ -1232,22 +1193,6 @@ mod tests {
                 unsafe { base::launch(layer.backend, batch, &launch, arguments) }
             });
             gpu::like_mlx(&name, &got, want.bytes(), params.dtype);
-        }
-    }
-
-    #[test]
-    fn layer_norms_equal_mlxs() {
-        let file = open();
-        for (name, numbers) in cases(&file, "norm.") {
-            let get = |part: &str| file.get(&format!("{name}.{part}")).unwrap();
-            let params = params(get("out").desc().dtype, 1, 1, 1);
-            let got = run(&params, 2 * numbers[0], |layer, batch, out| {
-                let [x, weight, bias] =
-                    ["x", "weight", "bias"].map(|part| layer.backend.upload(&get(part)).unwrap());
-                // SAFETY: the buffers hold two rows, and what a row needs.
-                unsafe { layer.layer_norm(batch, [2, numbers[0]], [&x, &weight, &bias, out]) }
-            });
-            same(&name, &got, &get("out"));
         }
     }
 

@@ -37,7 +37,7 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 | ---- | ---- | ---- |
 | 0 | Captures, on the CPU and Metal, of each whole op's intermediates: latent queries, cached latents, index queries, head weights before scaling, gates, keys, pooled keys, scores (Replay's widened exactly from `T` to `f32`), ids in order, reading. Captures of DeepSeek-V4.1's index and read outputs, its fallback shapes included. The CPU recordings run anywhere. Then the zero | GLM-5's recordings |
 | 1–6 | One part at a time moves out of the whole ops into the shared op they then call: `LayerNorm`; grouped maps; `matmul_by_inputs` and `CopyRows`; `IndexScores`; `BlockOrder` and the scorer; `AttendPicked` | The captures, every byte; each other family's tests and DeepSeek-V4.1's captures |
-| 7 | The composition, and a test-only model of it | GLM-5's recordings, every byte |
+| 7 | The composition, and a test-only model of it, with the indexer's key-norm choice (`Rms` or `Layer`) | GLM-5's recordings, every byte |
 | 8 | The Metal measurement | [The bar](#speed) |
 | 9 | GLM-5 on the composition; the whole ops, the captures and the whole-op bench arm removed | Recordings; independent checks of scores and choices; a few boundary fixtures |
 

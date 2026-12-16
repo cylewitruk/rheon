@@ -15,31 +15,6 @@
 PERMUTE(f32)
 PERMUTE(bf16)
 
-// `T(weight · ((x - mean) · r) + bias)` of each row, `r = (variance + 1e-6)^-1/2`; the mean and variance are sums from -0 in order,
-// divided by the width.
-#define LAYER_NORM(T)                                                                                                             \
-    extern "C" __global__ void layer_norm_##T(const void* x, const float* weight, const float* bias, void* out, u64 rows,       \
-                                              u64 width) {                                                                        \
-        u64 r = index();                                                                                                          \
-        if (r >= rows) return;                                                                                                    \
-        const u64 at = r * width;                                                                                                 \
-        float sum = -0.0f;                                                                                                        \
-        for (u64 c = 0; c < width; ++c) sum += load_##T(x, at + c);                                                               \
-        float mean = sum / (float)width;                                                                                          \
-        float squares = -0.0f;                                                                                                    \
-        for (u64 c = 0; c < width; ++c) {                                                                                         \
-            float d = load_##T(x, at + c) - mean;                                                                                 \
-            squares += d * d;                                                                                                     \
-        }                                                                                                                         \
-        float inverse = 1.0f / sqrtf(squares / (float)width + 1e-6f);                                                             \
-        for (u64 c = 0; c < width; ++c) {                                                                                         \
-            store_##T(out, at + c, weight[c] * ((load_##T(x, at + c) - mean) * inverse) + bias[c]);                               \
-        }                                                                                                                         \
-    }
-
-LAYER_NORM(f32)
-LAYER_NORM(bf16)
-
 // A pooled block's logit of position `p`, channel `c`: its gate plus its offset, or +0 without offsets.
 __device__ __forceinline__ float pool_logit(const void* gates, u32 kind, const float* offsets, u64 first, u64 p, u64 dim, u64 c) {
     return load_kind(gates, (first + p) * dim + c, kind) + (offsets ? offsets[p * dim + c] : 0.0f);

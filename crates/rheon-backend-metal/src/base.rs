@@ -10,8 +10,8 @@ use rheon_core::{
     backend::{Backend as _, Batch as _, Completion as _, DeviceBuffer as _, Queue as _},
 };
 use rheon_layers::base::{
-    Add, BestTokens, CopyRows, ExactLinear, NormParams, Operation, Read, Reads, RmsNorm,
-    RmsNormOnce, Usage,
+    Add, BestTokens, CopyRows, ExactLinear, LayerNorm, NormParams, Operation, Read, Reads, RmsNorm,
+    RmsNormOnce, Usage, check_layer_norm,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -2266,6 +2266,43 @@ impl RmsNormOnce for Backend {
         let arguments = norm_arguments(params, view(weight.unwrap_or(x)), groups, x, out)?;
         // SAFETY: `x` and `out` hold `rows` rows of `width` values, the weight `groups` rows that divide them, or isn't read, and the
         // kernel writes `out` alone.
+        unsafe { launch(self, batch, &launched, arguments) }
+    }
+}
+
+/// The index of the function constant that says a layer norm has no bias.
+const NORM_UNBIASED: usize = 322;
+
+impl LayerNorm for Backend {
+    fn layer_norm(
+        &self,
+        batch: &mut Batch,
+        params: &NormParams,
+        weight: &Buffer,
+        bias: Option<&Buffer>,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let scalar = Scalar::new(params.dtype)?;
+        let rows = check_layer_norm::<Self>(params, weight, bias, x, out)?;
+
+        let threads = params.width.div_ceil(8).next_multiple_of(32);
+        let launched = Launch {
+            kernel: Kernel::new(Family::LayerNorm, "layer_norm", &[scalar.to_string()])
+                .with_constants(&[(NORM_UNBIASED, bias.is_none())]),
+            grid: Grid::Groups([rows, 1, 1]),
+            group: [threads.min(LOOPED_GROUP), 1, 1],
+        };
+        // A norm without a bias reads none; it binds the weight in its place.
+        let arguments = Arguments::default()
+            .buffer(0, view(x), Use::Read)
+            .buffer(1, view(weight), Use::Read)
+            .buffer(2, view(bias.unwrap_or(weight)), Use::Read)
+            .buffer(3, view(out), Use::Write)
+            .constant(4, constant(params.width)?.to_ne_bytes())
+            .constant(5, params.eps.to_ne_bytes());
+        // SAFETY: `x` and `out` hold `rows` rows of `width` values, the weight and the bias a value per channel, or the bias isn't
+        // read, and the kernel writes `out` alone.
         unsafe { launch(self, batch, &launched, arguments) }
     }
 }

@@ -22,7 +22,7 @@ use crate::{
     Backend, Batch, Buffer, Command, attend,
     base::Matrix,
     element::Element,
-    math::{self, dot, rms_norm, softmax},
+    math::{self, dot, layer_norm, rms_norm, softmax},
 };
 
 pub struct Op {
@@ -195,15 +195,12 @@ impl Op {
     ) -> Result<Vec<f32>> {
         let t = self.t;
         let (norm, bias) = (weights.key_norm.to_f32s(), weights.key_bias.to_f32s());
+        let eps = params.key_norm(t.dtype()).eps;
         let mut next_keys = Vec::new();
         let mut next_gates = Vec::new();
         for x in rows {
-            let key = layer_norm(
-                &weights.key.product(t, self.arithmetic.key, x),
-                &norm,
-                &bias,
-            );
-            next_keys.extend(key.into_iter().map(|v| t.round(v)));
+            let key = weights.key.product(t, self.arithmetic.key, x);
+            next_keys.extend(layer_norm(t, &key, &norm, Some(&bias), eps));
             next_gates.extend(weights.gate.product(t, self.arithmetic.gate, x));
         }
         t.write(&index.next_keys, &next_keys)?;
@@ -414,20 +411,6 @@ fn head_weights(t: Element, profile: Profile, index: &PooledIndex, projected: &[
         Profile::Replay => (t.round(index.scale()), Element::round),
     };
     projected.iter().map(|w| round(t, w * scale)).collect()
-}
-
-/// Layer normalization, in `f32`, with epsilon `1e-6`.
-fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32]) -> Vec<f32> {
-    #[expect(clippy::cast_precision_loss, reason = "head sizes are far below 2^24")]
-    let n = x.len() as f32;
-    let mean = x.iter().sum::<f32>() / n;
-    let variance = x.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n;
-    let inverse = (variance + 1e-6).sqrt().recip();
-    x.iter()
-        .zip(weight)
-        .zip(bias)
-        .map(|((x, w), b)| w * ((x - mean) * inverse) + b)
-        .collect()
 }
 
 /// The values of cached rows, in order.
