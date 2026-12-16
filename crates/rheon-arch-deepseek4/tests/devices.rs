@@ -13,7 +13,7 @@ use rheon_core::{
     CacheRows, Completion as _, DType, Dense, Profile, Queue as _, ReadBack, TensorDesc,
 };
 use rheon_layers::{
-    attn::{PickParams, ScoreParams, ScoredRows},
+    attn::{DotOrder, HeadSum, PickParams, ScoreParams, ScoredRows},
     base::load,
 };
 use rheon_states::Place;
@@ -217,6 +217,9 @@ fn made_scores<B: IndexOps<Dense>>(
         heads,
         dim,
         scale: 0.25,
+        inner: None,
+        head_sum: HeadSum::InOrder,
+        dots: DotOrder::Blocked,
         profile: Profile::Replay,
         places,
     };
@@ -255,8 +258,21 @@ fn made_scores<B: IndexOps<Dense>>(
     let mut out = backend
         .alloc(&TensorDesc::new(DType::F32, [rows, places]))
         .unwrap();
+    let [q, w] = [&q, &w].map(|buffer| CacheRows {
+        buffer,
+        start: 0,
+        rows,
+    });
     backend
-        .index_scores(batch, &params, &q, &w, &sequences, &mut out)
+        .index_scores(
+            batch,
+            &params,
+            &q,
+            &w,
+            &sequences,
+            &vec![usize::MAX; rows],
+            &mut out,
+        )
         .unwrap();
     out
 }

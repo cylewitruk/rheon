@@ -21,6 +21,8 @@
 //!   lanes, 8 (or all, if fewer) under 32 heads and 32 from there: lane `l` adds every 8th (or 32nd) head from `l` on, each sum rounded to `T`.
 //!   Then 8 lanes are added one after another, rounded each time, and 32 as one sum in `f32`, neighbours first, rounded once.
 //!
+//! Both are [`IndexScores`] with [`PooledIndex::score_params`].
+//!
 //! The row reads its best `topk / p` complete blocks, best first and each block's positions in order, then the positions of
 //! its unfinished block if the index says so. A better block has a higher score, or the same score and a lower position; NaN is worst.
 
@@ -49,9 +51,9 @@ pub use attend::{
 #[cfg(feature = "testing")]
 pub use capture::{CaptureLatent, LatentCapture};
 pub use index::{
-    BlockOrder, ExpandBlocks, IndexScores, PoolKeys, RectifiedParams, RectifiedScores, ScoreParams,
-    ScoredRows, best_blocks, check_expand_blocks, check_index_scores, check_pool_keys,
-    check_rectified_scores,
+    BlockOrder, DotOrder, ExpandBlocks, HeadSum, IndexScores, PoolKeys, RectifiedParams,
+    RectifiedScores, ScoreParams, ScoredRows, best_blocks, check_expand_blocks, check_index_scores,
+    check_pool_keys, check_rectified_scores,
 };
 pub use pool::{
     MaskBlocks, PickBest, PickParams, PoolGated, PoolParams, SumFrom, check_mask_blocks,
@@ -139,6 +141,35 @@ impl PooledIndex {
     /// What [`Profile::Replay`] scales head weights by, `(heads · dim)^-1/2`, before it is rounded to `T`.
     pub fn scale(&self) -> f32 {
         reciprocal_root(&[self.heads, self.dim])
+    }
+
+    /// Settings of the [`IndexScores`] of its blocks, `places` a row, in `T`, `dtype`. [`Profile::Native`] scales head weights and
+    /// products by [`scales`](Self::scales), adds heads in order and products in split sums; [`Profile::Replay`] scales head weights by
+    /// [`scale`](Self::scale) rounded to `T`, interleaves the heads and adds products as a matrix product.
+    pub fn score_params(&self, dtype: DType, profile: Profile, places: usize) -> ScoreParams {
+        let (scale, inner, head_sum, dots) = match profile {
+            Profile::Native => {
+                let [weights, products] = self.scales();
+                (weights, Some(products), HeadSum::InOrder, DotOrder::Split)
+            }
+            Profile::Replay => (
+                dtype.round(self.scale()),
+                None,
+                HeadSum::Interleaved,
+                DotOrder::Product,
+            ),
+        };
+        ScoreParams {
+            dtype,
+            heads: self.heads,
+            dim: self.dim,
+            scale,
+            inner,
+            head_sum,
+            dots,
+            profile,
+            places,
+        }
     }
 
     /// Whether the sizes fit each other and `usize`: nothing is empty, `topk` is a number of blocks, and a block's keys, a row's heads

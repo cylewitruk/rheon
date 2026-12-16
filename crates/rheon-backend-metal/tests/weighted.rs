@@ -12,8 +12,8 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        IndexScores as _, MaskBlocks as _, PickBest as _, PickParams, ScoreParams, ScoredRows,
-        UNPICKED,
+        DotOrder, HeadSum, IndexScores, MaskBlocks as _, PickBest as _, PickParams, ScoreParams,
+        ScoredRows, UNPICKED,
     },
     base::{RowBlockMax as _, load},
 };
@@ -99,27 +99,34 @@ struct Sequence {
     cuts: Vec<usize>,
 }
 
-/// Scores of `sequences`' rows, with `queries`, `weights` and each sequence's `keys`, by `record`.
-fn scored<B: BackendTrait>(
+/// [`IndexScores`] on `backend` of `sequences`' rows, with `queries`, `weights` (each from its buffer's second row) and each sequence's
+/// `keys`, each row of its first `counts` keys, or of all if none are given.
+fn counted_scores<B: IndexScores>(
     backend: &B,
     params: &ScoreParams,
     (queries, weights): (&[f32], &[f32]),
-    sequences: &[Sequence],
-    keys: &[Vec<f32>],
-    record: impl FnOnce(
-        &mut B::Batch,
-        [&B::Buffer; 2],
-        &[ScoredRows<'_, B>],
-        &mut B::Buffer,
-    ) -> rheon_core::Result<()>,
+    (sequences, keys): (&[Sequence], &[Vec<f32>]),
+    counts: Option<&[usize]>,
 ) -> Vec<f32>
 where
     B::Buffer: Readable,
 {
     let rows: usize = sequences.iter().map(|s| s.rows).sum();
     let (t, width) = (params.dtype, params.heads * params.dim);
-    let q = upload(backend, t, &[rows, width], queries);
-    let w = upload(backend, t, &[rows, params.heads], weights);
+    // A row of other values before each.
+    let before = |values: &[f32], width| [&vec![0.5; width][..], values].concat();
+    let q = upload(backend, t, &[rows + 1, width], &before(queries, width));
+    let w = upload(
+        backend,
+        t,
+        &[rows + 1, params.heads],
+        &before(weights, params.heads),
+    );
+    let [q, w] = [&q, &w].map(|buffer| CacheRows {
+        buffer,
+        start: 1,
+        rows,
+    });
     let segments: Vec<Vec<B::Buffer>> = (sequences.iter().zip(keys))
         .map(|(s, keys)| {
             let mut at = 0;
@@ -151,9 +158,11 @@ where
                 .collect(),
         })
         .collect();
+    let all = vec![usize::MAX; rows];
+    let counts = counts.unwrap_or(&all);
     let out = TensorDesc::new(DType::F32, [rows, params.places]);
     floats(&run(backend, &out, |batch, out| {
-        record(batch, [&q, &w], &scored, out)
+        backend.index_scores(batch, params, &q, &w, &scored, counts, out)
     }))
 }
 
@@ -163,15 +172,7 @@ fn cpu_scores(
     sequences: &[Sequence],
     keys: &[Vec<f32>],
 ) -> Vec<f32> {
-    let cpu = Cpu::new();
-    scored(
-        &cpu,
-        params,
-        inputs,
-        sequences,
-        keys,
-        |batch, [q, w], s, out| cpu.index_scores(batch, params, q, w, s, out),
-    )
+    counted_scores(&Cpu::new(), params, inputs, (sequences, keys), None)
 }
 
 fn metal_scores(
@@ -180,14 +181,12 @@ fn metal_scores(
     sequences: &[Sequence],
     keys: &[Vec<f32>],
 ) -> Vec<f32> {
-    let metal = Backend::new().unwrap();
-    scored(
-        &metal,
+    counted_scores(
+        &Backend::new().unwrap(),
         params,
         inputs,
-        sequences,
-        keys,
-        |batch, [q, w], s, out| metal.index_scores(batch, params, q, w, s, out),
+        (sequences, keys),
+        None,
     )
 }
 
@@ -236,6 +235,9 @@ fn scores_are_the_cpus() {
                 heads,
                 dim,
                 scale: 1.0 / f32::from(u16::try_from(heads * dim).unwrap()).sqrt(),
+                inner: None,
+                head_sum: HeadSum::default(),
+                dots: DotOrder::default(),
                 profile,
                 places: 80,
             };
@@ -271,6 +273,152 @@ fn scores_are_the_cpus() {
     }
 }
 
+/// Heads about 8 and 32, added in lanes or in order, with a scale inside, rows of all, fewer and no keys, products in order and in
+/// blocks (tiled where they can be): the CPU's bytes, NaN as NaN.
+#[test]
+fn heads_in_lanes_and_counted_rows_are_the_cpus() {
+    let metal = Backend::new().unwrap();
+    for (dtype, heads, dim) in [
+        (DType::BF16, 8, 16),
+        (DType::BF16, 9, 16),
+        (DType::BF16, 31, 16),
+        (DType::BF16, 32, 16),
+        (DType::BF16, 33, 16),
+        (DType::F32, 32, 12),
+    ] {
+        let sequences = [
+            Sequence {
+                rows: 4,
+                cuts: vec![30, 11],
+            },
+            Sequence {
+                rows: 3,
+                cuts: vec![70],
+            },
+        ];
+        let keys: Vec<Vec<f32>> = (sequences.iter().enumerate())
+            .map(|(i, s)| values(s.cuts.iter().sum::<usize>() * dim, 3 + i as u64))
+            .collect();
+        let rows = 7;
+        let inputs = (
+            &values(rows * heads * dim, 1)[..],
+            &values(rows * heads, 2)[..],
+        );
+        let counts = [usize::MAX, 35, 0, 7, 70, 64, 1];
+        for (profile, dots, head_sum, inner) in [
+            (
+                Profile::Replay,
+                DotOrder::Sequential,
+                HeadSum::Interleaved,
+                None,
+            ),
+            (
+                Profile::Replay,
+                DotOrder::Blocked,
+                HeadSum::Interleaved,
+                Some(0.375),
+            ),
+            (
+                Profile::Native,
+                DotOrder::Sequential,
+                HeadSum::Interleaved,
+                Some(0.375),
+            ),
+            (
+                Profile::Native,
+                DotOrder::Blocked,
+                HeadSum::InOrder,
+                Some(0.375),
+            ),
+        ] {
+            let params = ScoreParams {
+                dtype,
+                heads,
+                dim,
+                scale: 0.125,
+                inner,
+                head_sum,
+                dots,
+                profile,
+                places: 72,
+            };
+            let scored = (&sequences[..], &keys[..]);
+            let want = counted_scores(&Cpu::new(), &params, inputs, scored, Some(&counts));
+            let got = counted_scores(&metal, &params, inputs, scored, Some(&counts));
+            same_scores(&format!("{params:?}"), &got, &want);
+        }
+    }
+}
+
+/// Rows of one call, of none, 5, 128 and 129 of 135 keys held in two segments, each keep the product of their own count of keys, which is
+/// split for 128 and not for 129: each row's scores are those it has alone with as many keys, -∞ past them. Rows of a sequence of no
+/// keys score -∞ everywhere.
+#[test]
+fn products_keep_each_rows_count() {
+    let metal = Backend::new().unwrap();
+    // More keys than any row scores, so that the join stops inside the second segment.
+    let (heads, dim, held) = (32, 128, 135);
+    let index = rheon_layers::attn::PooledIndex {
+        heads,
+        dim,
+        topk: 16,
+        block: 16,
+        tail: true,
+    };
+    let params = index.score_params(DType::BF16, Profile::Replay, held);
+    let counts = [0, 5, 128, 129];
+    let rows = counts.len();
+    let inputs = (
+        &values(rows * heads * dim, 1)[..],
+        &values(rows * heads, 2)[..],
+    );
+    let keys = [values(held * dim, 3)];
+    let all = [Sequence {
+        rows,
+        cuts: vec![100, held - 100],
+    }];
+    let got = counted_scores(&metal, &params, inputs, (&all, &keys), Some(&counts));
+
+    for (row, &count) in counts.iter().enumerate() {
+        let scored = &got[row * held..(row + 1) * held];
+        assert!(
+            scored[count..].iter().all(|&v| v == f32::NEG_INFINITY),
+            "row {row}"
+        );
+        if count == 0 {
+            continue;
+        }
+        let alone = [Sequence {
+            rows: 1,
+            cuts: vec![count],
+        }];
+        let keys = [keys[0][..count * dim].to_vec()];
+        let row_inputs = (
+            &inputs.0[row * heads * dim..][..heads * dim],
+            &inputs.1[row * heads..][..heads],
+        );
+        let params = ScoreParams {
+            places: count,
+            ..params
+        };
+        let want = counted_scores(&metal, &params, row_inputs, (&alone, &keys), None);
+        same_scores(&format!("row {row}"), &scored[..count], &want);
+    }
+
+    // No keys.
+    let none = [Sequence {
+        rows: 2,
+        cuts: vec![],
+    }];
+    let params = ScoreParams {
+        places: 3,
+        ..params
+    };
+    let two = (&inputs.0[..2 * heads * dim], &inputs.1[..2 * heads]);
+    let got = counted_scores(&metal, &params, two, (&none, &[Vec::new()]), None);
+    assert_eq!(got, [f32::NEG_INFINITY; 6]);
+}
+
 /// One head's scores of one key, `q` and `k` 8 wide (zeros past those given), weight `w`, scale 1, `Native`, in `dtype`.
 fn one_score(dtype: DType, q: &[f32], k: &[f32], w: f32) -> [f32; 2] {
     let (heads, dim) = (8, 8);
@@ -285,6 +433,9 @@ fn one_score(dtype: DType, q: &[f32], k: &[f32], w: f32) -> [f32; 2] {
         heads,
         dim,
         scale: 1.0,
+        inner: None,
+        head_sum: HeadSum::default(),
+        dots: DotOrder::default(),
         profile: Profile::Native,
         places: 1,
     };
