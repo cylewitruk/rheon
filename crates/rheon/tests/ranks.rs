@@ -1,4 +1,4 @@
-//! Three and four ranks through the builder, in one process on the CPU, over the made-up family: whatever each rank's disks hold, its
+//! Three and four ranks through the builder, in one process on the CPU, over the made-up family: whatever each rank holds, its
 //! budget and who runs what, they give one rank's tokens and log probabilities; what can't run is refused, naming what is missing or
 //! differs; and whichever rank fails, and when, every other ends soon.
 
@@ -23,6 +23,7 @@ use rheon::{
         link::MakeLink,
         placement::{AssignExperts, Held, HelperShare, Owners},
         sections::PlacementSettings,
+        store::{Faded, Given, OnDemand},
     },
     cpu,
     experts_ssd::contiguous::{self, Writing},
@@ -34,7 +35,7 @@ use rheon::{
     settings::{Layers, Settings},
     testing::{
         self, Config, MadeUpRouted, ROUTED, ROUTED_PRESET, Seen, Watched, folder_of,
-        forms::{Said, copies, folder, in_groups, paletted, said},
+        forms::{Said, copies, folder, in_groups, paletted, said, stacked},
         weights,
     },
     transport::{Requests, inproc},
@@ -82,20 +83,34 @@ macro_rules! alone {
 
 /// Runs the routing rank `$lead` and the serving ranks `$helpers`, their tensors in the form `$form`, each expert run where `$place` says,
 /// over the links that `$link` makes of the requesting ends, in the ranks' order: what the routing rank says,
-/// and what each serving rank did, or why each failed.
+/// and what each serving rank did, or why each failed. Each rank's tensors are as `$open` opens its folder, what holds its experts is as
+/// `$choose` chooses, and what the routing rank gives is what `$gives` takes of it ready; by default, what it says.
 macro_rules! over_ranks {
-    ($form:ty, $lead:expr, $helpers:expr, $place:expr, $link:expr) => {{
+    ($form:ty, $lead:expr, $helpers:expr, $place:expr, $link:expr) => {
+        over_ranks!(
+            $form,
+            $lead,
+            $helpers,
+            $place,
+            $link,
+            |dir: &Path| Checkpoint::read(dir).unwrap(),
+            |experts| experts,
+            |ready| said(ready.engine(), &PROMPT, NEW)
+        )
+    };
+    ($form:ty, $lead:expr, $helpers:expr, $place:expr, $link:expr, $open:expr, $choose:expr, |$ready:ident| $gives:expr) => {{
         let (lead, helpers): (Rank<'_>, &[Rank<'_>]) = ($lead, $helpers);
-        let tensors = Checkpoint::read(lead.0).unwrap();
+        let tensors = $open(lead.0);
         let (asks, answers): (Vec<_>, Vec<_>) = helpers.iter().map(|_| inproc::link()).unzip();
         thread::scope(|scope| {
             let serving: Vec<_> = (helpers.iter().zip(answers))
                 .map(|(&Rank(dir, changes), link)| {
                     scope.spawn(move || {
-                        let tensors = Checkpoint::read(dir).unwrap();
+                        let tensors = $open(dir);
                         Engine::for_model::<MadeUpRouted>()
                             .with_tensors(Tensors::new(dir, &tensors).stored_as::<$form>())
                             .using_backend(cpu::Backend::new())
+                            .with_experts($choose)
                             .serving_over(link)
                             .with_settings(settings(changes))
                             .serve_experts()
@@ -105,12 +120,13 @@ macro_rules! over_ranks {
             let routing = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(lead.0, &tensors).stored_as::<$form>())
                 .using_backend(cpu::Backend::new())
+                .with_experts($choose)
                 .routing_over($link(asks), $place)
                 .with_settings(settings(lead.1))
                 .build()
-                .and_then(|mut ready| {
-                    let got = said(ready.engine(), &PROMPT, NEW);
-                    ready.finish(Ok(got))
+                .and_then(|mut $ready| {
+                    let got = $gives;
+                    $ready.finish(Ok(got))
                 });
             let served: Vec<Result<Served>> = serving
                 .into_iter()
@@ -502,6 +518,74 @@ fn refused<T>(
     assert!(took < SOON, "{took:?}");
 }
 
+/// The model with each layer's experts stacked as MLX stacks them, of the products that `parts` names, where `held` says, and none of
+/// them where it doesn't, in a folder with the rest of the model.
+fn stacked_holding(held: [bool; 2], parts: &[&str]) -> Folder {
+    let mut file = stacked(&weights(&Config::routed()));
+    file.tensors.retain(|name, _| {
+        let Some((layer, product)) = name.split_once(".switch_mlp.") else {
+            return true;
+        };
+        let layer: usize = layer.trim_start_matches("layers.").parse().unwrap();
+        held[layer] && parts.iter().any(|part| product.starts_with(part))
+    });
+    let mut document = serde_json::to_value(Config::routed()).unwrap();
+    document["model_type"] = ROUTED.into();
+    folder("stacked", &document.to_string(), &file)
+}
+
+/// Every product of an expert.
+const PRODUCTS: &[&str] = &["gate.", "up.", "down."];
+
+/// What the routing rank says, and its store's room.
+type SaidIn = (Said, [usize; 2]);
+
+/// What ranks over plain links come to, placed as the builder does, each reading its experts from the tensors it is given, which it
+/// holds in an `Arc`.
+fn given_ranks(lead: Rank<'_>, helpers: &[Rank<'_>]) -> (Result<SaidIn>, Vec<Result<Served>>) {
+    over_ranks!(
+        Dense,
+        lead,
+        helpers,
+        |ranks| ranks,
+        |asks: Vec<inproc::Requester>| asks,
+        |dir: &Path| Arc::new(Checkpoint::read(dir).unwrap()),
+        |experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)),
+        |ready| (said(ready.engine(), &PROMPT, NEW), ready.room())
+    )
+}
+
+#[test]
+fn ranks_reading_experts_from_the_tensors_given_run_what_their_stacks_hold() {
+    let whole = MadeUpRouted::folder();
+    let want = alone!(Dense, &whole.0);
+    assert_eq!(alone!(Dense, &stacked_holding([true; 2], PRODUCTS).0), want);
+    // Each layer's stacks on a serving rank of their own, of uneven budgets; the routing rank holds none of them, then the first's.
+    let [none, first, second] =
+        [[false, false], [true, false], [false, true]].map(|held| stacked_holding(held, PRODUCTS));
+    let leads = ["store.slots=7", "placement.helper_share=0.5"];
+    let helpers = [
+        Rank(&first.0, &["store.slots=8"]),
+        Rank(&second.0, &["store.slots=6"]),
+    ];
+    // A store's slots are as large as the largest record its rank holds, or of no bytes if it holds none.
+    let record = usize::try_from(RECORD).unwrap();
+    for (lead, room) in [(&none, [7, 0]), (&first, [7, record])] {
+        let (got, served) = given_ranks(Rank(&lead.0, &leads), &helpers);
+        assert_eq!(got.unwrap(), (want.clone(), room));
+        let served: Vec<Served> = served.into_iter().map(Result::unwrap).collect();
+        let rooms: Vec<[usize; 2]> = served.iter().map(|served| served.room).collect();
+        assert_eq!(rooms, [[8, record], [6, record]]);
+        // The second layer's experts are the second serving rank's alone.
+        assert!(served[1].answered > 0, "{served:?}");
+    }
+    // A rank whose stacks hold only some of a record's matrices is refused, naming one of them.
+    let part = stacked_holding([true, false], &["gate.", "up."]);
+    refused(&["layer 0's expert 0", "layers.0.experts.0."], &[], || {
+        given_ranks(Rank(&part.0, &[]), &helpers)
+    });
+}
+
 #[test]
 fn what_ranks_hold_must_agree_and_be_everything() {
     let whole = MadeUpRouted::folder();
@@ -530,7 +614,7 @@ fn what_ranks_hold_must_agree_and_be_everything() {
         ),
         (
             written([0, 1, 0, 2, 2, 0], &[0; 6]),
-            "ExpertKey { layer: 0, expert: 4 } isn't on rank 2's disks",
+            "ExpertKey { layer: 0, expert: 4 } isn't among what rank 2 holds",
         ),
         (written([0; 6], &[1; 4]), "layer 1's expert 4 to no rank"),
     ] {

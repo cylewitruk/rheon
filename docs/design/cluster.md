@@ -6,7 +6,7 @@
   an unlisted expert runs where the routing is. It is given explicitly (`Placement::new`, or `by_rule` from a function
   of the expert key).
 - **What assigns experts is a part** the builder takes (`rheon::builder::placement::AssignExperts`): given the catalog and what
-  each rank's disks hold, as that rank says, it names an owner for every expert. `HelperShare` keeps on the routing rank what it holds
+  each rank holds, as that rank says, it names an owner for every expert. `HelperShare` keeps on the routing rank what it holds
   but for a share, and spreads the rest over the ranks that hold it. An expert given to a rank that lacks it is refused on the routing
   rank, and a serving rank checks what it is given too.
 - **The builder links any number of ranks.** `routing_over` takes what makes one link, or a list of them, whose ranks are numbered in
@@ -38,7 +38,7 @@
 - **Start-up handshake.** Before any request, the routing rank and each serving rank agree on the parsed model configuration, shared
   settings, the arithmetic that the experts' format carries (`QuantFormat::arithmetic`, such as rounding a product's input) and how the
   experts that both have are quantized (`agree`; weight bytes aren't compared). Each serving rank says which
-  experts its folder describes, how they are quantized, and which its disks hold (`has`), in runs of numbers. The routing rank learns
+  experts its folder describes, how they are quantized, and which it holds (`has`), in runs of numbers. The routing rank learns
   the tensors of those it lacks from the first rank that describes them (`described`), with their types and their quantization's
   numbers, and no names, as each rank's folder may have its own; it takes one only if its own config, or its call, doesn't say otherwise
   of it. Last it tells each rank its number and the placement (`tell`, `hear`); the serving ranks make their stores and their guessers

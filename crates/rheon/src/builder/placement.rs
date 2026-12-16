@@ -9,7 +9,7 @@ use rheon_settings::Sections;
 
 use super::{parts::holds, sections::PlacementSettings};
 
-/// The experts that a rank's disks hold.
+/// The experts that a rank holds, in what its store reads from.
 pub type Held = HashSet<ExpertKey>;
 
 /// The rank that runs each expert, by layer and number.
@@ -25,7 +25,7 @@ pub trait AssignExperts {
     /// What it reads of the settings.
     type Settings: Sections;
 
-    /// An owner for every expert of `catalog`, one of the ranks that `held` lists by their number, each with what its disks hold, as it
+    /// An owner for every expert of `catalog`, one of the ranks that `held` lists by their number, each with what it holds, as it
     /// says; rank 0 is the one that routes. Building fails if an expert has no owner or one that isn't there, or a rank lacks one it is given.
     fn assign<X: Experts>(
         self,
@@ -88,8 +88,8 @@ fn in_share(key: ExpertKey, share: f64) -> bool {
     at < share
 }
 
-/// The placement of the experts of `catalog` that `owners` say, over the ranks of `held`, each with what its disks hold, of which rank 0
-/// routes. Fails, naming the first, if an expert has no owner, or one that isn't there, or whose disks lack it.
+/// The placement of the experts of `catalog` that `owners` say, over the ranks of `held`, each with what it holds, of which rank 0
+/// routes. Fails, naming the first, if an expert has no owner, or one that isn't there, or that doesn't hold it.
 pub fn placed<X: Experts>(
     catalog: &ExpertCatalog<X>,
     owners: Owners,
@@ -188,7 +188,7 @@ mod tests {
                 vec![(0, vec![1, 2])],
                 "layer 0's expert 1 to rank 2, of 2 ranks",
             ),
-            (vec![(0, vec![0, 1])], "isn't on rank 1's disks"),
+            (vec![(0, vec![0, 1])], "isn't among what rank 1 holds"),
         ] {
             assert_matches!(of(&owners), Err(Error::InvalidConfig(m)) if m.contains(why));
         }

@@ -163,11 +163,11 @@ fn a_store_keeps_by_the_rule_it_is_given() {
 /// Keeps so many bytes of records in host memory, between the store and the disks.
 struct InMemory(usize);
 
-impl<X: Experts> MakeReader<X> for InMemory {
+impl<X: Experts, T> MakeReader<X, T> for InMemory {
     type Settings = SourceSettings;
     type Reader = Hosted<ssd::Disks<X>>;
 
-    fn open(self, files: ExpertFiles<'_, X>, settings: &SourceSettings) -> Result<Self::Reader> {
+    fn open(self, files: ExpertFiles<'_, X, T>, settings: &SourceSettings) -> Result<Self::Reader> {
         let disks = Disks.open(files, settings)?;
         Ok(Hosted::new(disks, self.0))
     }
@@ -208,12 +208,12 @@ impl<B: Backend> ExpertStore<B> for EveryStore<B> {
     }
 }
 
-impl<B: Backend, X: Experts> MakeStore<B, X> for Every {
+impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for Every {
     type Settings = EverySettings;
     type Opened = ssd::Disks<X>;
     type Store = EveryStore<B>;
 
-    fn open(self, files: ExpertFiles<'_, X>, _: &EverySettings) -> Result<ssd::Disks<X>> {
+    fn open(self, files: ExpertFiles<'_, X, T>, _: &EverySettings) -> Result<ssd::Disks<X>> {
         Disks.open(files, &SourceSettings::default())
     }
 
@@ -641,7 +641,11 @@ fn experts_run_where_a_placement_written_out_says() {
             [vec![0; 6], vec![1; 5]],
             "layer 1's expert 5 to no rank",
         ),
-        (&part.0, [vec![0; 6], vec![1; 6]], "isn't on rank 0's disks"),
+        (
+            &part.0,
+            [vec![0; 6], vec![1; 6]],
+            "isn't among what rank 0 holds",
+        ),
     ] {
         let placed = written(owners);
         let (got, served) =

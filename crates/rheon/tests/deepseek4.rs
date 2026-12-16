@@ -440,22 +440,22 @@ fn stored_as(source: &impl TensorSource, name: &str, block: [usize; 2]) -> (Stri
 /// asked the experts' tensors alone, which the catalog names, and forgets what checking asked of every matrix.
 struct FromHere(Arc<Mutex<BTreeSet<String>>>);
 
-impl<B: Backend, X: Experts> MakeStore<B, X> for FromHere {
-    type Settings = <OnDemand as MakeStore<B, X>>::Settings;
-    type Opened = <OnDemand as MakeStore<B, X>>::Opened;
-    type Store = <OnDemand as MakeStore<B, X>>::Store;
+impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for FromHere {
+    type Settings = <OnDemand as MakeStore<B, X, T>>::Settings;
+    type Opened = <OnDemand as MakeStore<B, X, T>>::Opened;
+    type Store = <OnDemand as MakeStore<B, X, T>>::Store;
 
-    fn open(self, files: ExpertFiles<'_, X>, settings: &Self::Settings) -> Result<Self::Opened> {
+    fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Opened> {
         let mut named = BTreeSet::new();
         for key in files.catalog.keys() {
             named.extend(files.catalog.tensors(key)?.iter().cloned());
         }
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = named;
-        MakeStore::<B, X>::open(OnDemand::default(), files, settings)
+        MakeStore::<B, X, T>::open(OnDemand::default(), files, settings)
     }
 
     fn has(opened: &Self::Opened, key: ExpertKey) -> bool {
-        <OnDemand as MakeStore<B, X>>::has(opened, key)
+        <OnDemand as MakeStore<B, X, T>>::has(opened, key)
     }
 
     fn make(
@@ -464,11 +464,11 @@ impl<B: Backend, X: Experts> MakeStore<B, X> for FromHere {
         owned: &[ExpertKey],
         settings: &Self::Settings,
     ) -> Result<store::Made<Self::Store>> {
-        <OnDemand as MakeStore<B, X>>::make(opened, backend, owned, settings)
+        <OnDemand as MakeStore<B, X, T>>::make(opened, backend, owned, settings)
     }
 
     fn room(store: &Self::Store) -> [usize; 2] {
-        <OnDemand as MakeStore<B, X>>::room(store)
+        <OnDemand as MakeStore<B, X, T>>::room(store)
     }
 }
 

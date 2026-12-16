@@ -257,7 +257,8 @@ impl Listed for TensorFile {
     }
 }
 
-/// A source that another holds: shared, e.g. one mapped checkpoint that both a model and an expert reader use, or borrowed.
+/// A source that another holds: shared, e.g. one mapped checkpoint that both a model and an expert reader use, or borrowed; listed as
+/// what it holds is.
 macro_rules! forward {
     ($holder:ty) => {
         impl<T: TensorSource + ?Sized> TensorSource for $holder {
@@ -279,6 +280,16 @@ macro_rules! forward {
 
             fn numbers(&self, name: &str) -> Option<&Numbers> {
                 (**self).numbers(name)
+            }
+        }
+
+        impl<T: Listed + ?Sized> Listed for $holder {
+            fn names(&self) -> impl Iterator<Item = &str> {
+                (**self).names()
+            }
+
+            fn metadata(&self) -> impl Iterator<Item = &BTreeMap<String, String>> {
+                (**self).metadata()
             }
         }
     };

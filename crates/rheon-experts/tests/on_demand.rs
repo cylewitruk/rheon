@@ -1063,6 +1063,64 @@ fn a_tensor_that_changed_since_the_catalog_is_a_failed_read() {
     }
 }
 
+/// One matrix of as many rows as its settings say, and three columns.
+struct Tall;
+
+impl Expert for Tall {
+    type Params = usize;
+
+    fn shapes(&rows: &usize) -> Vec<[usize; 2]> {
+        vec![[rows, 3]]
+    }
+
+    fn activations(_: &usize) -> Activations {
+        Activations {
+            dtype: DType::U8,
+            width: 3,
+        }
+    }
+}
+
+#[test]
+fn a_source_reader_has_the_records_its_source_holds_and_is_as_large_as_the_largest() {
+    // Two experts in each of two layers, of two rows and of four: records of 6 and 12 bytes.
+    let layers = [(0, 2), (1, 4)];
+    let file = |layers: &[(u16, usize)]| {
+        let tensors = layers.iter().flat_map(|&(layer, rows)| {
+            let tensor = (TensorDesc::new(DType::U8, [rows, 3]), vec![1; rows * 3]);
+            (0..2).map(move |expert| (format!("{layer}.{expert}.weight"), tensor.clone()))
+        });
+        TensorFile {
+            tensors: tensors.collect(),
+            ..TensorFile::default()
+        }
+    };
+    let mut catalog = ExpertCatalog::<Set<Tall, Dense, ()>>::default();
+    for (layer, rows) in layers {
+        let names = [0, 1].map(|expert| vec![format!("{layer}.{expert}")]);
+        catalog
+            .add(&Dense, &file(&layers), layer, rows, &names)
+            .unwrap();
+    }
+    let catalog = Arc::new(catalog);
+
+    // Every record; the first layer's alone; none. The catalog describes them all the same.
+    for (source, has, size) in [
+        (file(&layers), [true; 4], 12),
+        (file(&layers[..1]), [true, true, false, false], 6),
+        (TensorFile::default(), [false; 4], 0),
+    ] {
+        let reader = SourceReader::new(Arc::clone(&catalog), source);
+        let keys =
+            [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(layer, expert)| ExpertKey { layer, expert });
+        assert_eq!(
+            (keys.map(|key| reader.has(key)), reader.size()),
+            (has, size)
+        );
+        assert!(keys.iter().all(|&key| reader.parts(key).is_ok()));
+    }
+}
+
 #[test]
 fn records_in_memory_must_be_whole() {
     let layout = RecordLayout::new([

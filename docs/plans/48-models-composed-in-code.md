@@ -238,8 +238,8 @@ layouts where their arithmetic is the same may differ.
 
 - **The model isn't read from a `config.json`.** What one in the folder says of how weights are quantized still is, as a format may need it
   and it may contradict the call.
-- **Tensors need no folder** unless something reads files: experts or tables from disk, text. Experts come from a source in
-  memory through the readers there are, once what makes a store takes a source that owns its tensors and not only a folder.
+- **Tensors need no folder** unless something reads files: experts or tables from disk, text. Experts come from the tensors given
+  through `Given` ([composition](../design/composition.md#builder)), once a routed model is built without a folder.
 - **The tokens that end a reply** are the spec's. Text comes from a folder that the call names.
 
 ## Held against the families
