@@ -69,4 +69,4 @@ family differ. "All backends" is CPU, Metal and CUDA; CUDA's kernels haven't run
 | Metal runs only SwiGLU experts | Metal's steps for experts written in steps, as the CPU and CUDA have |
 | Latent attention has no positions, and isn't a choice of `Attention` | Latent keys as a `Keys` choice, with a rotated part |
 | A residual has one norm, before | A second, optional one, with the first model that has it |
-| GLM-5's attention of both kinds is its crate's own mixers, each one op | Its attention in parts ([plan 49](../plans/49-glm5-on-the-decoder.md)), shared once a second family has it |
+| GLM-5's attention of both kinds is its crate's own mixers, each one op | Build GLM-5's sparse attention from parts shared with DeepSeek-V4.1 and Qwen4, preserving its bytes ([plan 49](../plans/49-glm5-on-the-decoder.md)) |

@@ -125,7 +125,7 @@ layout and facade, and its tests' exception), and the readmes of `rheon`, `rheon
   (`NGramHash`'s `stop`).
 - **Other block encodings:** NVFP4 (E4M3 scales per 16 values and a scale per tensor) is one of the same kind. DeepSeek-V3's
   blocks of 128 × 128 are the same layout as FP8's here, which Metal's kernels don't read.
-- **Latent attention as a `Keys` choice,** and [GLM-5 on the decoder](49-glm5-on-the-decoder.md): the pieces built here make
-  them possible. This model's attention is one mixer of its own; its parts become choices of `rheon-mixers` when a second family
-  uses them. Latent attention would need matrices for each head around the shared one, which is unproven.
+- **Latent attention as a `Keys` choice,** and [GLM-5's sparse attention of shared parts](49-glm5-on-the-decoder.md), which this
+  model's index and read pieces serve. This model's attention is one mixer of its own; its parts become choices of `rheon-mixers` when
+  a second family uses them. Latent attention would need matrices for each head around the shared one, which is unproven.
 - **Other engines:** none is compared with.
