@@ -58,8 +58,10 @@ A family's loader reads the weights into a `Loaded` and calls `Decoder::new(back
   [DeepSeek-V4.1](../rheon-arch-deepseek4/README.md#measured)).
 - **Described in code** (`spec`): pieces' descriptions apart from backend and format (`Describe`), a model's choices
   (`Choices`, `Composed`), and a `Spec` of declarations, each a part's weights named once, and the parts that run them, a
-  declaration as often as asked, each mixer's run with its own state.
-- **Open:** laying out, loading and running a model from its `Spec`, so that a model can be written in code alone
+  declaration as often as asked, each mixer's run with its own state. A spec resolves once into the decoder's layout, each part
+  naming its declaration and each state its writer (`Resolved`), and loads each declaration once onto a backend (`load`): grouped
+  attention with or without rotation, a gated feed, plain residuals and table ends; Llama described so gives its own bytes.
+- **Open:** running a model from its `Spec`, so that a model can be written in code alone
   ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know

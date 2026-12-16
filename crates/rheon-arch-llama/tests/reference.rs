@@ -19,7 +19,15 @@ use rheon_core::{
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape, ValueId},
     lower::{Arch, Lower, LowerCx},
 };
-use rheon_mixers::{Grouped, Keys};
+use rheon_decoder::{
+    Decoder, Loaded, Part, Work,
+    spec::{
+        self, AttentionSpec, Composed, GatedSpec, GroupedSpec, HeadSizes, LoadedDeclaration, Name,
+        PlainSpec, Spec, TableSpec,
+    },
+};
+use rheon_layers::{ffn::SwigluArithmetic, residual::NormRounding};
+use rheon_mixers::{Attention, Grouped, Keys};
 use rheon_states::{Paired, States};
 use rheon_weights_safetensors::Safetensors;
 
@@ -462,6 +470,16 @@ fn tied_ends_are_one_matrix_that_is_read_once() {
 
 #[test]
 fn ends_are_tied_under_either_name_unless_they_differ() {
+    ends_tied_as(changed);
+}
+
+#[test]
+fn ends_described_in_code_are_tied_as_llamas_are() {
+    ends_tied_as(|config, checkpoint| from_spec(config, checkpoint));
+}
+
+/// Ends tied under either name unless they differ, as `changed` loads a model of a changed checkpoint.
+fn ends_tied_as(changed: impl Fn(&Config, &Changed<'_>) -> Result<Model>) {
     let run = Run::read("biased_f32");
     let tensor = run.file.get(&format!("w.{EMBEDDING}")).unwrap();
     let held = || (tensor.desc().clone(), tensor.bytes().to_vec());
@@ -607,4 +625,123 @@ fn a_model_without_layers_scores_embeddings() {
         got.iter().all(|v| v.is_finite())
             && iter::zip(&got, &got[1..]).any(|(a, b)| a.to_bits() != b.to_bits())
     );
+}
+
+/// Llama of `config` described in code: its layers' attention and feed, under the names its checkpoints give them.
+fn spec_of(c: &Config) -> Spec<Composed<Attention>> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "rounded to f32"
+    )]
+    let scale = (c.head as f64).sqrt().recip() as f32;
+    let attention = AttentionSpec {
+        heads: HeadSizes {
+            heads: c.heads,
+            key_heads: c.key_heads,
+            key: c.head,
+            value: c.head,
+            scale,
+        },
+        shift: 0,
+        keys: GroupedSpec {
+            biased: c.attention_bias,
+            ..GroupedSpec::default()
+        },
+        reading: (),
+        combine: (),
+        norms: (),
+        rotation: c.frequencies,
+    };
+    let feed = GatedSpec {
+        biased: c.feed_bias,
+        ..GatedSpec::new(c.intermediate, SwigluArithmetic::DEFAULT)
+    };
+    let spec = Spec::new(c.hidden)
+        .joins(PlainSpec {
+            eps: c.norm_eps,
+            rounding: NormRounding::Twice,
+        })
+        .ends(TableSpec {
+            vocab: c.vocab,
+            logits: None,
+            embedding: Name::under("embed_tokens"),
+            head: Name::root("lm_head"),
+            tied: c.tied,
+        })
+        .layers(c.layers, |layer| {
+            layer
+                .mixer(attention.clone(), "self_attn")
+                .after("input_layernorm");
+            layer
+                .feed(feed.clone(), "mlp")
+                .after("post_attention_layernorm");
+        })
+        .last("norm")
+        .within("model");
+    match c.dtype {
+        Some(dtype) => spec.rows(dtype),
+        None => spec,
+    }
+}
+
+/// Llama of `config` with the weights that its spec loads from `source`, each part the declaration that its spec runs.
+fn from_spec(config: &Config, source: &impl TensorSource) -> Result<Model> {
+    let backend = Backend::new();
+    let resolved = spec_of(config).resolve()?;
+    let loaded = spec::load(&resolved, &backend, &Dense, source)?;
+    let mut declarations: Vec<_> = loaded.declarations.into_iter().map(Some).collect();
+    let mut parts = Vec::new();
+    for (work, &at) in resolved.layout().iter().zip(resolved.declared()) {
+        let declaration = declarations[at as usize]
+            .take()
+            .expect("a declaration a part");
+        let (work, shortcut) = match (work, declaration) {
+            (Work::Mixer(uses), LoadedDeclaration::Mixer(params, weights, entry)) => {
+                (Work::Mixer((uses.clone(), params, weights)), entry)
+            }
+            (Work::Feed(()), LoadedDeclaration::Feed(params, weights, entry)) => {
+                (Work::Feed((params, weights)), entry)
+            }
+            _ => unreachable!("parts of their declarations' kinds"),
+        };
+        parts.push(Part {
+            work,
+            shortcut: Some(shortcut),
+        });
+    }
+    let model = Loaded {
+        states: loaded.states,
+        parts,
+        shortcut: loaded.shortcut,
+        last: loaded.last,
+        ends: loaded.ends,
+        draft: None,
+    };
+    Decoder::new(Arc::new(backend), config.clone(), model)
+}
+
+#[test]
+fn llama_described_in_code_loads_its_weights_and_gives_its_bytes() {
+    for case in CASES {
+        let run = Run::read(case);
+        let scores = |model: &Model| {
+            let mut sequence = Sequence::new(model.state().unwrap());
+            bits(&prompt(model, &mut sequence, &run.tokens(0)))
+        };
+        let want = scores(&run.model());
+
+        // Its row type said, or read from the embedding.
+        let mut unsaid = run.config.clone();
+        unsaid.dtype = None;
+        for config in [&run.config, &unsaid] {
+            let model = from_spec(config, &Checkpoint(&run, Cell::new(0))).unwrap();
+            assert_eq!(
+                model.loaded().shortcut,
+                run.model().loaded().shortcut,
+                "{case}"
+            );
+            assert_eq!(scores(&model), want, "{case}");
+        }
+    }
 }

@@ -17,6 +17,15 @@ use rheon_mixers::{Attention, Grouped, NoNorms, NoRotation, Rotary};
 
 use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Table};
 
+mod load;
+mod resolve;
+
+pub use load::{
+    LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, LoadedDeclaration, LoadedSpec,
+    StateParamsOf, load,
+};
+pub use resolve::Resolved;
+
 /// What a piece is, apart from any backend or format: plain data that a spec holds. The model's width and the type of its rows
 /// aren't a piece's; they are the spec's.
 #[diagnostic::on_unimplemented(
@@ -499,6 +508,7 @@ impl LayerParts {
 pub struct Spec<C: Choices> {
     id: SpecId,
     hidden: usize,
+    rows: Option<DType>,
     shortcut: Option<Desc<C::Shortcut>>,
     ends: Option<Desc<C::Ends>>,
     last: Option<String>,
@@ -515,6 +525,7 @@ impl<C: Choices> Spec<C> {
         Self {
             id: SpecId::next(),
             hidden,
+            rows: None,
             shortcut: None,
             ends: None,
             last: None,
@@ -523,6 +534,13 @@ impl<C: Choices> Spec<C> {
             runs: Vec::new(),
             layers: 0,
         }
+    }
+
+    /// The type of its rows; by default, the one its embedding is stored in.
+    #[must_use]
+    pub const fn rows(mut self, dtype: DType) -> Self {
+        self.rows = Some(dtype);
+        self
     }
 
     /// How parts join the streams, the same for every part.
@@ -701,6 +719,7 @@ impl<C: Choices> fmt::Debug for Spec<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Spec")
             .field("hidden", &self.hidden)
+            .field("rows", &self.rows)
             .field("shortcut", &self.shortcut)
             .field("ends", &self.ends)
             .field("last", &self.last)
