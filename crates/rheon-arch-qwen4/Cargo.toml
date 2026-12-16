@@ -28,7 +28,7 @@ rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
-rheon = { workspace = true, features = ["backend-cpu", "quant-mlx", "testing"] }
+rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-mlx", "testing"] }
 rheon-arch-qwen4 = { path = ".", features = ["testing"] }
 rheon-chat = { workspace = true, features = ["testing"] }
 rheon-tokens.workspace = true

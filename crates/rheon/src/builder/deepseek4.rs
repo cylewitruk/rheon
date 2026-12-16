@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 
 use super::{
     family::{
-        self, ExpertParts, Family, LoadRouted, Loaded, Opened, OptionsOf, Reads, Routed, Tables,
-        tagged_as,
+        self, ExpertParts, ExpertSource, Family, LoadRouted, Loaded, Opened, OptionsOf, Reads,
+        Routed, Tables, tagged_as,
     },
     parts::failed,
     sections::TableSettings,
@@ -83,51 +83,51 @@ pub struct Prepared<'a, T, Q> {
     folder: Opened<'a, T, Q>,
     /// Its config, as `config.json` has it, under [`Profile::Replay`].
     config: Config,
-    /// Each token id's compressed id, and how many there are, of the folder's `tokenizer.json`.
-    map: (Vec<u32>, u32),
     /// What both ranks must share, but the config.
     shared: Value,
     tables: TableSettings,
 }
 
 /// The model in `folder`, whose `config.json` is `config`, as read and as it is, its tables read as `tables` say: its config, pinned
-/// to the arithmetic its reference is replayed from; its token map, which its n-grams hash, read whether or not the engine takes text.
-/// Ranks share the config's `quantization_config`, which says how products round their inputs.
+/// to the arithmetic its reference is replayed from. Ranks share the config's `quantization_config`, which says how products round
+/// their inputs.
 fn prepared<'a, T, Q>(
     folder: Opened<'a, T, Q>,
     (read, whole): (Config, &Value),
     tables: &TableSettings,
-) -> Result<Prepared<'a, T, Q>> {
+) -> Prepared<'a, T, Q> {
+    let config = Config {
+        profile: Profile::Replay,
+        ..read
+    };
+    let shared = json!({"quantization_config": whole["quantization_config"]});
+    Prepared {
+        folder,
+        config,
+        shared,
+        tables: tables.clone(),
+    }
+}
+
+/// Each token id's compressed id, and how many there are, of the `tokenizer.json` in `folder`, which the model's n-grams hash, read
+/// whether or not the engine takes text; once its tables, read as `tables` say, are known to be read from disk.
+fn token_map_in<T, Q>(
+    folder: &Opened<'_, T, Q>,
+    tables: &TableSettings,
+) -> Result<(Vec<u32>, u32)> {
     if !tables.on_disk {
         return Err(Error::InvalidConfig(
             "DeepSeek-V4.1's n-gram tables are read from disk: tables.on_disk can't be false"
                 .into(),
         ));
     }
-    let config = Config {
-        profile: Profile::Replay,
-        ..read
-    };
     let tokens = Tokens::from_tokenizer_json(folder.dir.join("tokenizer.json")).map_err(failed)?;
-    let map = token_map(&tokens)?;
-    let shared = json!({"quantization_config": whole["quantization_config"]});
-    Ok(Prepared {
-        folder,
-        config,
-        map,
-        shared,
-        tables: tables.clone(),
-    })
+    token_map(&tokens)
 }
 
-/// On any backend that has its layers, its matrices in any format that they read.
-impl<B, Q> LoadRouted<B, Q> for DeepSeek4
-where
-    B: DeepSeekOps<Q> + RouteSteps + MoeBlock<Swiglu, Q> + ReadBack,
-    Q: FromFiles,
-{
+/// Its matrices in any format.
+impl<Q: FromFiles> ExpertSource<Q> for DeepSeek4 {
     type Experts = Experts<Q>;
-    type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
     type Score = SqrtSoftplus;
     type Pick = Best;
@@ -137,7 +137,7 @@ where
         config: (Config, &Value),
         options: &OptionsOf<Self>,
     ) -> Result<Prepared<'a, T, Q>> {
-        prepared(tensors, config, options)
+        Ok(prepared(tensors, config, options))
     }
 
     fn opened<'p, 'a, T: TensorSource + 'a>(
@@ -185,14 +185,25 @@ where
             })
             .collect()
     }
+}
 
-    /// Each n-gram table's values and scales read from the checkpoint's files, kept for the run's report.
+/// On any backend that has its layers, its matrices in any format that they read.
+impl<B, Q> LoadRouted<B, Q> for DeepSeek4
+where
+    B: DeepSeekOps<Q> + RouteSteps + MoeBlock<Swiglu, Q> + ReadBack,
+    Q: FromFiles,
+{
+    type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
+
+    /// Each n-gram table's values and scales read from the checkpoint's files, kept for the run's report; the tokens' map they hash
+    /// read of the folder's `tokenizer.json`.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Prepared<'a, T, Q>,
         parts: ExpertParts<Experts<Q>, S>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let (settings, folder) = (&prepared.tables, &prepared.folder);
+        let (map, count) = token_map_in(folder, settings)?;
         let tables = Tables::default();
         let plane = |name: &String| settings.open(folder.dir, slice::from_ref(name), &tables);
         let open = |names: &[String]| match names {
@@ -201,14 +212,13 @@ where
                 "an n-gram table of {names:?}"
             ))),
         };
-        let (map, count) = &prepared.map;
         let model = rheon_arch_deepseek4::load(
             backend,
             &prepared.config,
             (&folder.format, &folder.tensors),
             parts,
             |_, _, _| Ok(OnHost),
-            ((map, *count), &open),
+            ((&map, count), &open),
         )?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded {
@@ -268,7 +278,7 @@ mod tests {
         let none = TensorFile::default();
         let folder = Tensors::new(Path::new("nowhere"), &none).stored_as::<BlockFloat>();
         let opened = Opened::of::<DeepSeek4>(&folder, (&config, &whole), &tables, true).unwrap();
-        let got = prepared(opened, (config, &whole), &tables).map(|_| ());
+        let got = token_map_in(&opened, &tables).map(|_| ());
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("on_disk"));
     }
 }

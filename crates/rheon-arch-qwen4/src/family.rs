@@ -18,8 +18,8 @@ use rheon::{
     experts_ssd::DiskRows,
     experts_store::Home,
     family::{
-        self, Dense, ExpertParts, Family, LoadDense, LoadRouted, Loaded, Migrate, Names, Opened,
-        Reads, Release, Routed, Size, Sizes, Tables, tagged_as,
+        self, Dense, ExpertParts, ExpertSource, Family, LoadDense, LoadRouted, Loaded, Migrate,
+        Names, Opened, Reads, Release, Routed, Size, Sizes, Tables, tagged_as,
     },
     layers::{
         base::Add,
@@ -267,23 +267,9 @@ pub struct Prepared<'a, T, Q> {
     tables: TableSettings,
 }
 
-/// On any backend that has its layers, routes on the device and runs a layer's experts from the route there, its matrices in any
-/// format that they read.
-impl<B, Q> LoadRouted<B, Q> for Qwen4Moe
-where
-    B: Qwen4Ops<Q>
-        + Add
-        + MoeBlock<Swiglu, Q>
-        + MoeRouted<Swiglu, Q>
-        + NGramIds
-        + PackedRoutes<Softmax, OfScores>
-        + ReadBack
-        + ShortConv
-        + StreamGate,
-    Q: FromFiles,
-{
+/// Its matrices in any format.
+impl<Q: FromFiles> ExpertSource<Q> for Qwen4Moe {
     type Experts = Experts<Q>;
-    type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
     type Score = Softmax;
     type Pick = Best;
@@ -359,6 +345,24 @@ where
             })
             .collect()
     }
+}
+
+/// On any backend that has its layers, routes on the device and runs a layer's experts from the route there, its matrices in any
+/// format that they read.
+impl<B, Q> LoadRouted<B, Q> for Qwen4Moe
+where
+    B: Qwen4Ops<Q>
+        + Add
+        + MoeBlock<Swiglu, Q>
+        + MoeRouted<Swiglu, Q>
+        + NGramIds
+        + PackedRoutes<Softmax, OfScores>
+        + ReadBack
+        + ShortConv
+        + StreamGate,
+    Q: FromFiles,
+{
+    type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
 
     /// Its n-gram tables' rows read from the checkpoint's files if the options say so.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(

@@ -127,8 +127,12 @@ let mut ready = Engine::for_model::<Glm53Flash>()
 **Families and models** (`rheon::family`). A `Family` is an architecture: its name, its config and its options. A `Model` is a type
 that names its family and says what a checkpoint of it can't be without: whether it routes to experts (`Dense` or `Routed`), the tags
 of its config, whether a config fits, and whether its experts may have a folder of their own. `LoadDense` or `LoadRouted` is how it
-loads on a backend from tensors in a format, and `HasText` or `HasTokenizer` what its text files hold. A `Release` is a model held to the sizes it was released
-in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is refused when the engine is built, naming the first that differs.
+loads on a backend from tensors in a format, and `HasText` or `HasTokenizer` what its text files hold. A model with routed experts
+is an `ExpertSource` first, on no backend: its folder read once, its experts' catalog, what ranks share and what records run with.
+A rank that serves experts asks for that alone, and of its backend only what runs experts (`ExpertBackend`); `LoadRouted`, the model
+on a backend, and `RoutedBackend`, which also chooses tokens, are the routing rank's and a rank alone's. A `Release` is a model held
+to the sizes it was released in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is refused when the engine is built, naming the
+first that differs.
 
 **The config that is read and the one that runs.** A family's `Config` is what its crate reads of a `config.json`, and only it is
 `DeserializeOwned`. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family whose model is
@@ -195,8 +199,8 @@ The builder knows no family: its models live in the family's crate, in its `fami
 that crate depends on `rheon`. The builder takes any backend it can prepare (`Prepare`: the CPU's, Metal's and CUDA's, each under its
 feature of `rheon`), and a model loads on any that has the ops it is bounded by, written once for all of them: `rheon`'s tests compile
 its made-up family's models (`rheon::testing`), dense and with routed experts, through the builder on all three, and each family's
-crate its own on those whose ops they ask for (GLM-5's and Llama's on all three, Qwen4's on the CPU's and Metal's), which for CUDA's is
-all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`);
+crate its own on those whose ops they ask for (GLM-5's and Llama's on all three, Qwen4's on the CPU's and Metal's, and a rank serving
+its experts on CUDA's too), which for CUDA's is all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`);
 `rheon::ranks::{routing, serving}` put a rank together for any architecture, backend, store and link, and the builder over them.
 
 **Settings** are layers merged into one document (`rheon::settings`), of which each part reads its own section, strictly, with its

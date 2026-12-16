@@ -1,6 +1,7 @@
 //! A family and its models: what turns a model's folder into a model. [`Family`] is an architecture, and [`Model`] a model of one,
 //! both apart from any backend and any format of weights; [`LoadDense`] and [`LoadRouted`] are how a model loads on a backend from
-//! tensors in a format, without experts and with them. A [`Release`] is a model of the sizes it was released in.
+//! tensors in a format, without experts and with them, and [`ExpertSource`] what a model with experts is on any rank, on no backend.
+//! A [`Release`] is a model of the sizes it was released in.
 
 use std::{
     collections::BTreeMap,
@@ -290,13 +291,15 @@ pub trait LoadDense<B: Backend, Q: FromFiles>: Model {
     ) -> Result<Loaded<B, Self::Model>>;
 }
 
-/// How a model with routed experts, its matrices stored in format `Q`, loads on backend `B`: what it takes to make their catalog, then
-/// the model over any store of them.
-pub trait LoadRouted<B: Backend, Q: FromFiles>: Model {
+/// What a model with routed experts, its matrices stored in format `Q`, is on every rank, on no backend: its folder read once, the
+/// catalog of its experts, what ranks share, and what its experts run with. A rank that serves experts asks for this alone.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no routed experts stored as `{Q}`",
+    note = "a family's model with routed experts implements `rheon::family::ExpertSource`, and `LoadRouted` to run on a backend"
+)]
+pub trait ExpertSource<Q: FromFiles>: Model {
     /// Its routed experts.
     type Experts: Experts<Quant = Q>;
-    /// The model, on `B`, over the store `S` of them.
-    type Model<S: ExpertStore<B> + 'static>: Drive<B, Config = ConfigOf<Self>, Experts = Self::Experts>;
     /// Its folder read once.
     type Prepared<'a, T: TensorSource + 'a>;
     /// How its routers score, for a guesser.
@@ -345,6 +348,13 @@ pub trait LoadRouted<B: Backend, Q: FromFiles>: Model {
     fn routers<'a, T: TensorSource + 'a>(
         prepared: &Self::Prepared<'a, T>,
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>>;
+}
+
+/// How a model with routed experts, its matrices stored in format `Q`, loads on backend `B`: the model over any store of its experts,
+/// on the rank that routes or one alone.
+pub trait LoadRouted<B: Backend, Q: FromFiles>: ExpertSource<Q> {
+    /// The model, on `B`, over the store `S` of its experts.
+    type Model<S: ExpertStore<B> + 'static>: Drive<B, Config = ConfigOf<Self>, Experts = Self::Experts>;
 
     /// Its model over `parts`, a catalog and the store of its experts.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(

@@ -27,7 +27,10 @@ use rheon::{
     },
     chat::{Defaults, Format as _},
     cpu,
-    family::{self, Family, LoadDense, LoadRouted, Migrate as MigrateExperts, Model as _, Tensors},
+    family::{
+        self, ExpertSource, Family, LoadDense, LoadRouted, Migrate as MigrateExperts, Model as _,
+        Tensors,
+    },
     layers::{
         base::{BestTokens, ChoosingOn},
         moe::RunsExperts,
@@ -477,13 +480,13 @@ macro_rules! routed {
 
         impl<B, Q> Commands<B, Q> for $model
         where
-            B: Platform + RoutedBackend<<Self as LoadRouted<B, Q>>::Experts>,
+            B: Platform + RoutedBackend<<Self as ExpertSource<Q>>::Experts>,
             Q: FromFiles,
             Self: LoadRouted<B, Q> + MigrateExperts<Q>,
             <RoutedModel<B, Self, Q> as Architecture<B>>::State: SequenceState,
             <<RoutedModel<B, Self, Q> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
-            <<Self as LoadRouted<B, Q>>::Experts as Experts>::By:
-                RunsExperts<B, <Self as LoadRouted<B, Q>>::Experts>,
+            <<Self as ExpertSource<Q>>::Experts as Experts>::By:
+                RunsExperts<B, <Self as ExpertSource<Q>>::Experts>,
             Slot: ChoosingOn<B>,
             RoutedEngine<B, Self, Q, Unlinked>: Timing,
             RoutedEngine<B, Self, Q, <B::Link as MakeRequesting<B>>::Link>: Timing,

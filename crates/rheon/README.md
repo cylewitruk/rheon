@@ -9,8 +9,9 @@ backend feature, and on the family's crate unless it composes the model in code.
 - **Re-exports.** `rheon-core` at the root; the other crates as modules (`layers`, `decoder`, `experts_store`, `experts_ssd`,
   `sample`, `chat`, `tokens`, `settings`, `transport`, …). A backend, a format and the link between Apple hosts are features.
 - **The builder** (`rheon::builder`, on Unix). `Engine::for_model::<M>()` takes any `M` that implements the contracts in
-  `rheon::family` (`Family`, `Model`, `LoadDense` or `LoadRouted`); text, if asked for, needs `rheon::builder::text`'s
-  `HasText` (`with_text`) or `HasTokenizer` (`with_tokenizer`). A family's crate implements them and depends on this one:
+  `rheon::family` (`Family`, `Model`, `LoadDense`, or `ExpertSource` and `LoadRouted`; a rank that serves experts asks for
+  `ExpertSource` alone); text, if asked for, needs `rheon::builder::text`'s `HasText` (`with_text`) or `HasTokenizer`
+  (`with_tokenizer`). A family's crate implements them and depends on this one:
   [`rheon-arch-glm5`](../rheon-arch-glm5), [`rheon-arch-qwen4`](../rheon-arch-qwen4), [`rheon-arch-llama`](../rheon-arch-llama).
   `builder::detect` tells which model of a list a folder is. `Engine::composed(spec)` takes a model composed in code
   (`rheon::decoder::spec`), dense and alone, over tensors with a folder or without one (`Tensors::of`). What makes each part of an engine
