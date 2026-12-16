@@ -15,11 +15,12 @@ how results are checked and how engines are compared.
 | What | Holds |
 | ---- | ---- |
 | `experts` | The kind `routed-experts` (one layer's experts): `experts generate <case> <folder>`, `experts check <limit> <case> <outputs>` |
-| `parts` | The kinds of single parts, the same two commands: `fp-product`, `gated-mix`, `index-scan`, `picked-read`, `table-rows`, `weighted-index` |
-| `engine` | rheon's engines: `cpu`, `cpu-steps` and `metal` for experts; `mix`, `scan`, `fp`, `read`, `index` and `reads` for single parts, with flags for device times, keeping the GPU awake and reusing freed memory |
+| `parts` | The kinds of single parts, the same two commands: `fp-product`, `gated-mix`, `index-scan`, `latent-layer`, `picked-read`, `table-rows`, `weighted-index` |
+| `engine` | rheon's engines: `cpu`, `cpu-steps` and `metal` for experts; `mix`, `scan`, `fp`, `read`, `index`, `latent` and `reads` for single parts, with flags for device times, keeping the GPU awake and reusing freed memory |
 | `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv` |
 | `experts.toml`, `mix.toml`, `scan.toml`, `table.toml` | The cases and comparisons that were run: experts against MLX, Qwen4's gated mix and index scan on Metal, table rows read from disk |
 | `fp.toml`, `fp-grouped.toml`, `read-wide.toml`, `read-blocks.toml`, `index.toml`, `index-picks.toml` | The same for DeepSeek-V4.1's device work on Metal: products in blocks of floats, the read and the index |
+| `glm5-latent.toml` | A step of GLM-5's latent attention layer on Metal by shared parts, against the whole op built here and at an earlier revision |
 | `reads` | Replays a recording of GLM-5's store on a store built as the engine builds it, or asks it for random experts; `--check true` checks every load |
 | `paletted` | A paletted GLM-5 copy's experts against the same experts plain, through Metal's dispatch: every expert (`sweep`), or recorded steps timed (`timing`) |
 | [`prompts`](prompts/README.md) | The `reference` and `mixed` prompt sets, with the ids kept for each family |
@@ -59,9 +60,12 @@ Measured with it, among others ([the records' index](../docs/benchmarks/README.m
 - DeepSeek-V4.1, on Metal: [products](../crates/rheon-arch-deepseek4/docs/products-on-metal.md),
   [reads](../crates/rheon-arch-deepseek4/docs/read-on-metal.md) and
   [its index](../crates/rheon-arch-deepseek4/docs/index-on-metal.md).
+- GLM-5, on Metal: [latent attention by shared parts](../docs/benchmarks/backends/latent-attention-by-parts.md).
 
 ## To know
 
+- `latent`'s `parts` arm needs the feature `parts` (on by default), which GLM-5's crate has only from its composition on; without it, the
+  engine builds at earlier revisions, as `glm5-latent.toml` says.
 - The cases are made-up sizes and settings that name no model; `table.toml`'s `checkpoint` case reads a real checkpoint's tables
   from `with.tables.dir`.
 - Runs use the GPU or the disk alone: nothing else should run, and the display should be off. `experts.toml` makes 3.8 GiB of

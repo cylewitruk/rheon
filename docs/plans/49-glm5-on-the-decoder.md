@@ -39,8 +39,8 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 | 1–4, 6 | One part at a time moves out of the whole ops into the shared op they then call: `LayerNorm`; grouped maps; `matmul_by_inputs` and `CopyRows`; `IndexScores`; `AttendPicked` | The captures, every byte; each other family's tests and DeepSeek-V4.1's captures |
 | 5 | `BlockOrder` and the scorer: the whole ops' ranking moves into `PickBest` and `ExpandBlocks` by score, and `best_blocks` takes a scorer and a selector | The captures, every byte, and their picks by `best_blocks`, `PickBest` and `ExpandBlocks` from their inputs; a test's own scorer (a block key's sum) and selector (a row's latest blocks), each plugged into `best_blocks` beside the other's shared part, against picks worked out by hand; each other family's tests and DeepSeek-V4.1's captures |
 | 7 | The composition, and a test-only model of it | GLM-5's recordings, every byte, on the CPU and Metal; the whole op's outputs and caches of every captured case; the state a sequence goes on from, and rows however split, the same as whole |
-| 8 | The Metal measurement | [The bar](#speed) |
-| 9 | GLM-5 on the composition; the whole ops, the captures and the whole-op bench arm removed | Recordings; independent checks of scores and choices; a few boundary fixtures |
+| 8 | The Metal measurement | [The bar](#speed), not met yet |
+| 9 | Waits for PR 8's bar. GLM-5 on the composition; the whole ops, the captures and the whole-op bench arm removed | Recordings; independent checks of scores and choices; a few boundary fixtures |
 
 - **Harness.**
   - Rows: `k−1`, `k`, `k+1` and `k+block` rows, a block completed over two steps, and 64 and 65 rows that rank.
@@ -53,15 +53,21 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 #### Speed
 
 - **Arms:** the parts against the whole op at the original revision, `cbca65f`, and the whole op after PRs 1–6.
-- **Sizes:** GLM-5's on made-up weights: latent 512, 64 heads, index 32 × 128, `topk` 2,048, blocks of 16. Dense and 4-bit, in both
-  profiles.
+- **Sizes:** GLM-5.3-Flash's (its config at its pinned revision) on made-up weights: hidden 4,096, 64 heads, query and value 256,
+  latent 512, query rank 1,536, index 32 × 128, `topk` 2,048, blocks of 4. Dense and 4-bit, in both profiles.
 - **Decode:**
   - one row at histories 2,047, 2,049, 4,096, 32,768 and 128,000, the cache in segments;
+  - one row at 32,768 and 128,000, each cache in one memory with the step's rows behind it, as Metal's growing caches are;
   - four sequences of one row.
 - **Prompts:** 16, 17 and 512 rows, at histories 0 and 32,768.
-- **Bar:** in every one of these cases, against both baselines, the upper 95% bound of the slowdown is under 5%. Paired blocks, as
+- **Bar:** in every one of these cases, against both baselines, the upper 95% bound of the slowdown, unrounded, is under 5%. Paired blocks, as
   [measuring](../../.agents/skills/bench-protocol/SKILL.md) says.
 - **Timed, not a gate:** token-level picking (blocks of 1, 2,048 picks) at 32,768.
+- **Measured** ([record](../benchmarks/backends/latent-attention-by-parts.md)): not met, 52 of 112 comparisons over the bar. Before
+  the next run, in review: the whole op's ranking and reads a group at a time again, not a row at a time, and a range form of the
+  shared picked read, so that in a step where no row ranks nothing writes or gathers picks. Still open: why `parts` decodes slower
+  at histories 2,047 to 4,096, and than the whole op after PRs 1–6 at long histories, where decode's times fall on steps about 0.5
+  ms apart: first, a control without the GPU kept awake, whose launches are about 500 µs.
 
 Picks per group or head, other poolers and scorers, forced blocks, softcap and an FP8 index cache stay out of scope; the choices above
 don't preclude them.

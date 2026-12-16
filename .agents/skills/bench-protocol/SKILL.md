@@ -78,7 +78,7 @@ layout itself:
 
 | File | Holds |
 | ---- | ---- |
-| `run.json` | Everything but the times, and the format version of the whole set: the settings, and any that nothing read; the source commit ("dirty" if uncommitted); the host at the start and the end (best effort: class, OS, versions, load, memory, power, thermal state); the cases; whether every block was tried |
+| `run.json` | Everything but the times, and the format version of the whole set: the settings, and any that nothing read; the source commit ("dirty" if uncommitted); the SHA-256 of each program named by its path; the host at the start and the end (best effort: class, OS, versions, load, memory, power, thermal state); the cases; whether every block was tried |
 | `blocks.jsonl` | One line per side of a paired block, in the order they ran: which case and side, whether it went first, what it ran, its samples or why it failed, and the host's state before it |
 | `outputs/` | Samples kept from a separate correctness pass, when a checker is configured |
 | `report.md` | The comparison, made from the files above; it can be made again |

@@ -1,0 +1,220 @@
+# GLM-5's latent attention layer on Metal, a step by shared parts (`parts`) against the backend's one op: built at `cbca65f`, before
+# the op moved onto those parts (`original`), and built here (`whole`). Made-up weights of GLM-5.3-Flash's sizes (its `config.json`
+# at revision `46a050b`): hidden 4,096, 64 heads, query and value 256, latent 512, query rank 1,536, index 32 × 128, `topk` 2,048
+# in blocks of 4; `bf16` and MLX's 4 bits; both profiles. Decode one row at histories 2,047 to 128,000 and four sequences of one
+# row; prompt chunks of 16, 17 and 512 rows at histories 0 and 32,768; held caches in segments of 4,096 rows, the step's rows apart;
+# and `decode1-adjacent`, decode at 32,768 and 128,000 with each cache in one memory and the step's rows right behind, as Metal's
+# growing caches are, so that no arm copies the history. Timed, not gates:
+# `tokens-decode1` (blocks of 1), and `mixed-prompt16`, a replay's chunk of 16 rows whose first 8 read every place and round in
+# stages and the rest once.
+#
+# This checkout's engine, then the original op's, built from `cbca65f` with the bench of this checkout's commit beside it, but for
+# the files that don't build there (OLD: any new folder):
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     git worktree add --detach OLD cbca65f
+#     git -C OLD checkout "$(git rev-parse HEAD)" -- bench ':!bench/src/single.rs' ':!bench/Cargo.lock'
+#     CARGO_TARGET_DIR="$PWD/bench/target/original" cargo build --release --manifest-path OLD/bench/Cargo.toml --no-default-features --bin engine
+#     cargo run --release -p rheon-bench -- run bench/glm5-latent.toml --to <folder>
+#
+# The bar: in every case but `tokens-` and `mixed-`, `parts` against `original` and against `whole`, the upper end of the 95%
+# interval of the ratio of times, unrounded, is under 1.05. The report's verdicts judge the same unrounded interval by another
+# threshold, 1/0.95, and it shows the interval rounded:
+#
+#     cargo run --release -p rheon-bench -- ratios <folder> | jq -r 'select(.second == "parts" and .first != "parts"
+#       and (.case | test("^(tokens|mixed)") | not)) | [if (.ratio.high // 9) < 1.05 then "pass" else "FAIL" end,
+#       .case, .first, (.ratio.high // .barred // "no interval")] | @tsv'
+#
+# It uses the GPU. Nothing else should use the machine. An engine's words after its arm are flags: `awake` keeps the GPU awake
+# (two launches of about 500 µs always under way on a queue of their own), `kept` keeps 1 GiB of freed memory, as a decoder may, and
+# `times` adds the GPU's times and the host's phases around them (`encode`, `queued`, `completion`); an engine with it needs
+# `diagnostic = true` in its table, as it measures more than time. Every engine here has `awake` and `kept`; one without `awake` is the control without it. The check before
+# timing asks every engine for the bytes of the one checked first, `original`. Inputs are made once, in `bench/target/latent-inputs`
+# (about 2.6 GiB). The run records this checkout's commit (`code`) and each program's SHA-256 (`programs`).
+
+compare = [
+    ["original", "original"],
+    ["whole", "whole"],
+    ["parts", "parts"],
+    ["original", "parts"],
+    ["whole", "parts"],
+]
+
+[engine.original]
+command = ["bench/target/original/release/engine", "latent", "whole", "awake", "kept"]
+
+[engine.whole]
+command = ["bench/target/release/engine", "latent", "whole", "awake", "kept"]
+
+[engine.parts]
+command = ["bench/target/release/engine", "latent", "parts", "awake", "kept"]
+
+[kind.latent-layer]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "0"]
+# Every set of rows.
+keep = [0, 1, 2, 3, 4, 5, 6, 7]
+
+[run]
+blocks = 6
+settle_ms = 1000
+inputs = "bench/target/latent-inputs"
+
+[[case]]
+name = "decode1"
+kind = "latent-layer"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+hidden = 4096
+heads = 64
+query = 256
+value = 256
+latent = 512
+rank = 1536
+index = { heads = 32, dim = 128, topk = 2048, block = 4 }
+weights = "dense"
+profile = "native"
+history = 2047
+rows = 1
+sequences = 1
+layout = "segments"
+segment = 4096
+seed = 1
+
+[case.sweep]
+"with.weights" = ["dense", "affine4"]
+"with.profile" = ["native", "replay"]
+"with.history" = [2047, 2049, 4096, 32768, 128000]
+
+[[case]]
+name = "decode4"
+kind = "latent-layer"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+hidden = 4096
+heads = 64
+query = 256
+value = 256
+latent = 512
+rank = 1536
+index = { heads = 32, dim = 128, topk = 2048, block = 4 }
+weights = "dense"
+profile = "native"
+history = 32768
+rows = 1
+sequences = 4
+layout = "segments"
+segment = 4096
+seed = 2
+
+[case.sweep]
+"with.weights" = ["dense", "affine4"]
+"with.profile" = ["native", "replay"]
+
+[[case]]
+name = "prompt"
+kind = "latent-layer"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+hidden = 4096
+heads = 64
+query = 256
+value = 256
+latent = 512
+rank = 1536
+index = { heads = 32, dim = 128, topk = 2048, block = 4 }
+weights = "dense"
+profile = "native"
+history = 0
+rows = 16
+sequences = 1
+layout = "segments"
+segment = 4096
+seed = 3
+
+[case.sweep]
+"with.weights" = ["dense", "affine4"]
+"with.profile" = ["native", "replay"]
+"with.rows" = [16, 17, 512]
+"with.history" = [0, 32768]
+
+[[case]]
+name = "tokens-decode1"
+kind = "latent-layer"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+hidden = 4096
+heads = 64
+query = 256
+value = 256
+latent = 512
+rank = 1536
+index = { heads = 32, dim = 128, topk = 2048, block = 1 }
+weights = "dense"
+profile = "native"
+history = 32768
+rows = 1
+sequences = 1
+layout = "segments"
+segment = 4096
+seed = 4
+
+[case.sweep]
+"with.weights" = ["dense", "affine4"]
+"with.profile" = ["native", "replay"]
+
+[[case]]
+name = "mixed-prompt16"
+kind = "latent-layer"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+hidden = 4096
+heads = 64
+query = 256
+value = 256
+latent = 512
+rank = 1536
+index = { heads = 32, dim = 128, topk = 2048, block = 4 }
+weights = "dense"
+profile = "replay"
+history = 2040
+rows = 16
+sequences = 1
+layout = "segments"
+segment = 4096
+seed = 5
+
+[case.sweep]
+"with.weights" = ["dense", "affine4"]
+
+[[case]]
+name = "decode1-adjacent"
+kind = "latent-layer"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+hidden = 4096
+heads = 64
+query = 256
+value = 256
+latent = 512
+rank = 1536
+index = { heads = 32, dim = 128, topk = 2048, block = 4 }
+weights = "dense"
+profile = "native"
+history = 32768
+rows = 1
+sequences = 1
+layout = "adjacent"
+segment = 0
+seed = 6
+
+[case.sweep]
+"with.weights" = ["dense", "affine4"]
+"with.profile" = ["native", "replay"]
+"with.history" = [32768, 128000]

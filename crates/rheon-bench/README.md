@@ -22,10 +22,12 @@ cargo build --release --manifest-path bench/Cargo.toml
 cargo run --release -p rheon-bench -- run bench/experts.toml --to <folder>
 cargo run --release -p rheon-bench -- run bench/experts.toml --to <folder> --set run.blocks=4
 cargo run --release -p rheon-bench -- report <folder>
+cargo run --release -p rheon-bench -- ratios <folder>
 ```
 
 `run` takes settings files (a later one wins) and `--set path=value` changes, writes a run's folder, which mustn't exist, and prints
-its report; `--busy` runs on a busy host too. `report` makes a run's report again. An engine in Rust, as `bench/src/bin/engine.rs`
+its report; `--busy` runs on a busy host too. `report` makes a run's report again; `ratios` writes each comparison's interval
+unrounded, a JSON document a line, for bars the report's verdicts don't draw. An engine in Rust, as `bench/src/bin/engine.rs`
 serves one:
 
 ```rust,ignore
