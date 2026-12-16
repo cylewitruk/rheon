@@ -9,7 +9,8 @@
 //! rows reading by picks in the form chosen for each sequence (`chosen`), or in form `tree`, `head<splits>` (by head), `heads<splits>` (8 heads together) or
 //! `once<splits>` (their scores once), with the same flags; `engine index <form>`, a piece of an index of weighted heads in the form
 //! chosen (`chosen`), or picks by `counting` or a `threshold`,
-//! with the same flags; `engine reads <bytes> <threads>`.
+//! with the same flags; `engine reads <bytes> <threads>`; `engine latent <arm>`, a step of a latent-attention layer by the backend's
+//! one op (`whole`) or by shared parts (`parts`, with the feature of that name), with `awake` and `kept`.
 
 use std::{
     env,
@@ -20,6 +21,7 @@ use std::{
 #[cfg(target_os = "macos")]
 use bench_experts::{
     Flags, Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan,
+    latent::{Arm, RheonLatent},
 };
 use bench_experts::{RheonExperts, RheonRows};
 use rheon_bench::{Error, Result, serve};
@@ -147,6 +149,11 @@ fn run(which: Option<&str>, keeps: Option<&str>, more: Option<&str>, flags: &[&s
                 input,
                 output,
             )
+        }
+        #[cfg(target_os = "macos")]
+        Some("latent") => {
+            let engine = RheonLatent::new(Arm::new(keeps)?, Flags::new(flags)?);
+            serve(&mut engine?, input, output)
         }
         Some("reads") => {
             let number = |arg: Option<&str>| {

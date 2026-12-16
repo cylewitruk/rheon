@@ -25,7 +25,7 @@ pub use driver::{Options, drive};
 pub use engine::{Engine, Times, serve};
 pub use error::{Error, Result};
 pub use process::stop;
-pub use report::{VERSION, report};
+pub use report::{Ratio, VERSION, ratios, report};
 pub use settings::{
     CaseSettings, EngineSettings, HostSettings, KindSettings, RunSettings, Settings,
 };

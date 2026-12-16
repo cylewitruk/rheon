@@ -8,7 +8,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use rheon_bench::{Error, Options, Result, Settings, drive, report, stop};
+use rheon_bench::{Error, Options, Result, Settings, drive, ratios, report, stop};
 
 #[derive(Parser)]
 #[command(about = "Times parts of models on any engine that takes part, and compares them.")]
@@ -36,6 +36,11 @@ enum What {
     },
     /// Writes the report of a run again.
     Report {
+        /// The folder with its results.
+        run: PathBuf,
+    },
+    /// Writes each comparison of a run, unrounded, as a JSON document a line.
+    Ratios {
         /// The folder with its results.
         run: PathBuf,
     },
@@ -69,6 +74,11 @@ fn run() -> Result<()> {
             print!("{}", report(&to)?);
         }
         What::Report { run } => print!("{}", report(&run)?),
+        What::Ratios { run } => {
+            for ratio in ratios(&run)? {
+                println!("{}", serde_json::to_string(&ratio)?);
+            }
+        }
     }
     Ok(())
 }

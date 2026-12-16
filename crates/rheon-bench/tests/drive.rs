@@ -13,7 +13,7 @@ use std::{
 use rheon_bench::{
     Engine, Error, Options, Result, Settings, Times, drive,
     protocol::{Case, Device, Hello, NotRun, Output, Prepared, Ran, Reply, Request, Samples},
-    report, serve,
+    ratios, report, serve,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -119,6 +119,34 @@ fn a_gain_is_found_and_an_engine_equals_itself() {
         line(&report, "| old against old").ends_with("| No difference that is worth anything |")
     );
     assert!(line(&report, "| old | none, python 3").contains("Right"));
+
+    // The same comparisons, unrounded.
+    let ratios = ratios(&bench.path("run")).unwrap();
+    let pairs: Vec<_> = (ratios.iter())
+        .map(|r| {
+            (
+                r.first.as_str(),
+                r.second.as_str(),
+                r.blocks,
+                r.barred.is_none(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("old", "new", 6, true),
+            ("new", "old", 6, true),
+            ("old", "old", 6, true)
+        ]
+    );
+    let gain = ratios[0].ratio.unwrap();
+    assert!(gain.low <= gain.estimate && gain.estimate <= gain.high && gain.high < 1.0);
+    let shown = format!(
+        "**{:.3}** ({:.3} to {:.3})",
+        gain.estimate, gain.low, gain.high
+    );
+    assert!(line(&report, "| new against old").contains(&shown));
 
     // Every block has both halves, one after the other, and both orders are equally frequent.
     let halves = bench.halves();
@@ -279,6 +307,29 @@ fn inputs_are_made_once_from_their_seed() {
     };
     let error = drive(&settings, &[], &options).unwrap_err().to_string();
     assert!(error.contains("have changed"), "{error}");
+}
+
+#[test]
+fn programs_named_by_a_path_are_recorded_by_their_hash() {
+    let bench = Bench::new();
+    let engines = [("a", "good", 1.0), ("b", "good", 1.0)];
+    let mut settings = bench.settings(&engines, &[["a", "b"]]);
+    settings.run.blocks = 2;
+
+    // Engine `a` names Python by its path; `b` and the kind find it on the path.
+    let python = Command::new("python3")
+        .args(["-I", "-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
+    let python = String::from_utf8(python.stdout).unwrap().trim().to_owned();
+    settings.engines.get_mut("a").unwrap().command[0].clone_from(&python);
+    bench.drive(&settings);
+
+    let run: Value =
+        serde_json::from_slice(&fs::read(bench.path("run/run.json")).unwrap()).unwrap();
+    let programs = run["programs"].as_object().unwrap();
+    assert_eq!(programs.keys().collect::<Vec<_>>(), [&python]);
+    assert_eq!(programs[&python].as_str().unwrap().len(), 64);
 }
 
 /// Slow samples that warm up count for nothing, and each engine's gaps are its own.
