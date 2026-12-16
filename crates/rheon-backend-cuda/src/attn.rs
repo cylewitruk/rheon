@@ -8,15 +8,16 @@ use rheon_core::{
     backend::{Backend as _, DeviceBuffer as _},
 };
 use rheon_layers::attn::{
-    Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource,
-    Rotate, RotateParams, ScoreStep, Sources, Span, UNPICKED, Unrotate, Weighting, check_attend,
-    check_attend_picked, check_rotate,
+    Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickOrder,
+    PickedSource, Rotate, RotateParams, ScoreStep, Sources, Span, UNPICKED, Unrotate, Weighting,
+    check_attend, check_attend_picked, check_rotate,
 };
 
 use crate::{
     Backend, Batch, Buffer,
-    base::{Check, Element, Family, launch_over, record, u64_of, unary_args},
+    base::{Check, Element, Family, launch_over, native, record, u64_of, unary_args},
     kernels::{Arg, Launch},
+    latent,
     memory::Allocation,
     queue::{Step, copy},
     tables::{Word, table},
@@ -269,7 +270,7 @@ fn read_launches(
     combining: &Combining<'_, Backend>,
     tables: Tables,
     rows: usize,
-    [queries, out]: [&Buffer; 2],
+    [queries, out]: [Arg; 2],
     held: &[Arg],
     steps: &mut Vec<Step>,
 ) -> Result<[Launch; 2]> {
@@ -284,7 +285,7 @@ fn read_launches(
     let [keys, values] = tables.spans;
 
     let mut args = vec![
-        Arg::In(Arc::clone(&queries.0)),
+        queries,
         Arg::In(keys.0),
         Arg::In(Arc::clone(&tables.starts.0)),
         Arg::In(Arc::clone(&tables.ranges.0)),
@@ -307,7 +308,7 @@ fn read_launches(
         Arg::In(tables.ranges.0),
         Arg::In(scratch.0),
         Arg::In(tables.at.0),
-        Arg::Out(Arc::clone(&out.0)),
+        out,
     ];
     args.extend(shared(params.value));
     args.extend(held.iter().cloned());
@@ -363,7 +364,10 @@ impl<S: Sources> Attend<S> for Backend {
             combining,
             tables,
             rows,
-            [queries, out],
+            [
+                Arg::In(Arc::clone(&queries.0)),
+                Arg::Out(Arc::clone(&out.0)),
+            ],
             &held,
             &mut steps,
         )?;
@@ -375,24 +379,29 @@ impl<S: Sources> Attend<S> for Backend {
     }
 }
 
-/// Reads by picks weigh `Wide`: the softmax over all of a row's picks, in one launch of weights and one of values, whose tables a host
-/// check makes from the picks once the work before it is done.
-impl AttendPicked for Backend {
-    fn attend_picked(
+/// What a read by picks takes of its sources: each one's picks and where its sequences' keys and values are, each sequence's first
+/// place and rows; each row's place and where its weights start, the reads that rows have at most in all, and their weights; what the
+/// launches read through tables, and the copies before them.
+struct Gathered {
+    picked: Vec<PickedRows>,
+    sequences: Vec<(usize, usize)>,
+    places: Vec<u64>,
+    at: Vec<u64>,
+    most: usize,
+    weights: usize,
+    held: Vec<Arg>,
+    steps: Vec<Step>,
+}
+
+impl Backend {
+    /// What a read of `rows` rows by picks of `sources` takes; a `latent` one's values are its keys.
+    fn gathered(
         &self,
-        batch: &mut Batch,
         params: &AttendParams,
-        combining: &Combining<'_, Self>,
-        queries: &Buffer,
         sources: &[PickedSource<'_, Self>],
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let rows = check_attend_picked(params, combining, queries, sources, out)?;
-        if combining.weighting != Weighting::Wide {
-            return Err(Error::Unsupported(
-                "reads by picks other than Wide, on CUDA",
-            ));
-        }
+        rows: usize,
+        latent: bool,
+    ) -> Result<Gathered> {
         let widths = params.widths()?;
         let size = params.dtype.size_bytes();
         let mut steps = Vec::new();
@@ -401,8 +410,12 @@ impl AttendPicked for Backend {
         for source in sources {
             let keys: Vec<_> = source.sequences.iter().map(|s| parts(&s.keys)).collect();
             let keys = spans(self, &keys, widths.keys * size, &mut steps, &mut held)?;
-            let values: Vec<_> = source.sequences.iter().map(|s| parts(&s.values)).collect();
-            let values = spans(self, &values, widths.values * size, &mut steps, &mut held)?;
+            let values = if latent {
+                keys.clone()
+            } else {
+                let values: Vec<_> = source.sequences.iter().map(|s| parts(&s.values)).collect();
+                spans(self, &values, widths.values * size, &mut steps, &mut held)?
+            };
             let sequences = (source.sequences.iter().zip(keys).zip(values))
                 .map(|((s, keys), values)| Held {
                     spans: [keys, values],
@@ -414,6 +427,7 @@ impl AttendPicked for Backend {
             picked.push(PickedRows {
                 picks: Arc::clone(&picks.0),
                 width,
+                order: source.order,
                 sequences,
             });
         }
@@ -440,6 +454,130 @@ impl AttendPicked for Backend {
             }
         }
         let weights = most.checked_mul(params.heads).ok_or_else(too_many)?;
+        Ok(Gathered {
+            picked,
+            sequences,
+            places,
+            at,
+            most,
+            weights,
+            held,
+            steps,
+        })
+    }
+
+    /// Records a latent read [`Weighting::Once`] of `rows` rows of `source`, the first the call's `first` of the step's, as `gathered`
+    /// says, into `rows_of` queries and output: a host check of the picks that writes each row's count, then latent attention's
+    /// kernels.
+    fn read_latent(
+        &self,
+        batch: &mut Batch,
+        params: &AttendParams,
+        gathered: Gathered,
+        rows_of: [Arg; 2],
+        (source, first): (&PickedSource<'_, Self>, usize),
+        rows: usize,
+    ) -> Result<()> {
+        let Gathered {
+            picked,
+            sequences,
+            at,
+            weights,
+            held,
+            steps,
+            ..
+        } = gathered;
+        // Each row's count of picks, two words a `u64`, which the check writes; and its sequence's latents.
+        let counts = self.alloc_unset(&TensorDesc::new(
+            DType::U32,
+            [rows.checked_mul(2).ok_or_else(too_many)?.max(1)],
+        ))?;
+        let row_spans: Vec<u64> = (picked[0].sequences.iter().zip(&sequences))
+            .flat_map(|(s, &(_, rows))| std::iter::repeat_n(s.spans[0], rows))
+            .collect();
+        let tables = [table(self, &row_spans)?, counts, table(self, &at)?];
+        let check = Picked {
+            sources: picked,
+            sequences,
+            at: first,
+            tables: None,
+            counts: Some(Arc::clone(&tables[1].0)),
+        };
+        let (picks, width) = source.picks;
+        let picks = Arg::At(Arc::clone(&picks.0), first * width * size_of::<u32>());
+        let launches = latent::launches(
+            self,
+            Element::new(params.dtype)?,
+            (params.heads, params.key, params.scale),
+            rows_of,
+            (tables, picks, width),
+            weights,
+            &held,
+            rows,
+        )?;
+        // The check first: a wrong pick fails the batch before anything is read by it.
+        batch.steps.push(Step::Check(Check::Picked(check)));
+        batch.steps.extend(steps);
+        for launch in launches {
+            record(batch, launch);
+        }
+        Ok(())
+    }
+}
+
+/// Reads by picks weigh `Wide`, or `Once` in Native arithmetic: the softmax over all of a row's picks, in one launch of weights and one
+/// of values, whose tables a host check makes from the picks once the work before it is done.
+impl AttendPicked for Backend {
+    fn attend_picked(
+        &self,
+        batch: &mut Batch,
+        params: &AttendParams,
+        combining: &Combining<'_, Self>,
+        queries: &CacheRows<'_, Self>,
+        sources: &[PickedSource<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let rows = check_attend_picked(params, combining, queries, sources, out)?;
+        let latent = match combining.weighting {
+            Weighting::Wide => false,
+            Weighting::Once { profile } => {
+                native(
+                    profile,
+                    "a latent read that replays another engine's rounding",
+                )?;
+                true
+            }
+            Weighting::Staged => {
+                return Err(Error::Unsupported(
+                    "a staged latent read, which replays another engine's rounding, on CUDA",
+                ));
+            }
+            Weighting::Blocks { .. } => {
+                return Err(Error::Unsupported("reads by picks in blocks, on CUDA"));
+            }
+        };
+        let widths = params.widths()?;
+        let size = params.dtype.size_bytes();
+        // The call's rows of the step's.
+        let first = queries.start;
+        let rows_of = [
+            Arg::At(Arc::clone(&queries.buffer.0), first * widths.queries * size),
+            Arg::OutAt(Arc::clone(&out.0), first * widths.read * size),
+        ];
+        let gathered = self.gathered(params, sources, rows, latent)?;
+        if latent {
+            return self.read_latent(batch, params, gathered, rows_of, (&sources[0], first), rows);
+        }
+        let Gathered {
+            picked,
+            sequences,
+            places,
+            at,
+            most,
+            weights,
+            held,
+            mut steps,
+        } = gathered;
         // Tables of `n` words, two a `u64`.
         let made = |n: usize| self.alloc_unset(&TensorDesc::new(DType::U32, [n.max(1)]));
         let words = most.checked_mul(2).ok_or_else(too_many)?;
@@ -455,24 +593,21 @@ impl AttendPicked for Backend {
         let check = Picked {
             sources: picked,
             sequences,
-            tables: [
-                &tables.starts,
-                &tables.ranges,
-                &tables.spans[0],
-                &tables.spans[1],
-                &tables.firsts,
-            ]
-            .map(|table| Arc::clone(&table.0)),
+            at: first,
+            tables: Some(
+                [
+                    &tables.starts,
+                    &tables.ranges,
+                    &tables.spans[0],
+                    &tables.spans[1],
+                    &tables.firsts,
+                ]
+                .map(|table| Arc::clone(&table.0)),
+            ),
+            counts: None,
         };
         let launches = read_launches(
-            self,
-            params,
-            combining,
-            tables,
-            rows,
-            [queries, out],
-            &held,
-            &mut steps,
+            self, params, combining, tables, rows, rows_of, &held, &mut steps,
         )?;
         // The check first: a wrong pick fails the batch before anything is read by it.
         batch.steps.push(Step::Check(Check::Picked(check)));
@@ -485,21 +620,27 @@ impl AttendPicked for Backend {
 }
 
 /// Checks each row's picks of each source on the host, as the CPU does, and writes the tables of the read's kernels from them: each
-/// row's ranges, a run of adjacent picks of one source each, with their keys' and values' addresses and their first key's place.
+/// row's ranges, a run of adjacent picks of one source each, with their keys' and values' addresses and their first key's place; or
+/// each row's count of picks.
 #[derive(Debug)]
 pub struct Picked {
     sources: Vec<PickedRows>,
     /// Each sequence's first row's place, and rows.
     sequences: Vec<(usize, usize)>,
-    /// Starts, ranges, keys' and values' addresses, and first places, as [`Reads`] has them.
-    tables: [Arc<Allocation>; 5],
+    /// The first row of the call, of the picks' rows.
+    at: usize,
+    /// Starts, ranges, keys' and values' addresses, and first places, as [`Reads`] has them, if they are read.
+    tables: Option<[Arc<Allocation>; 5]>,
+    /// Each row's count of picks, a `u64`, if they are read.
+    counts: Option<Arc<Allocation>>,
 }
 
-/// A source's picks, `width` a row, and of each sequence, its keys.
+/// A source's picks, `width` a row in `order`, and of each sequence, its keys.
 #[derive(Debug)]
 struct PickedRows {
     picks: Arc<Allocation>,
     width: usize,
+    order: PickOrder,
     sequences: Vec<Held>,
 }
 
@@ -512,8 +653,8 @@ struct Held {
 }
 
 impl Picked {
-    /// Fails the batch if a row of picks names a place that isn't held, is after the row, or isn't after the one before, or names one
-    /// after [`UNPICKED`].
+    /// Fails the batch if a row of picks names a place that isn't held or is after the row, isn't in its source's order or names a
+    /// place twice, or names one after [`UNPICKED`].
     pub fn run(&self) -> Result<()> {
         let words = (self.sources.iter())
             .map(|source| {
@@ -530,19 +671,27 @@ impl Picked {
             starts: vec![0],
             ..Reads::default()
         };
-        let mut row = 0;
+        let mut row = self.at;
+        let mut counts = Vec::new();
         for (index, &(start, rows)) in self.sequences.iter().enumerate() {
             for place in start..start + rows {
+                let mut count: u64 = 0;
                 for (source, words) in self.sources.iter().zip(&words) {
                     let s = &source.sequences[index];
                     let picks = &words[row * source.width..][..source.width];
-                    reads.add_picks(picks, place, s)?;
+                    count += u64_of(reads.add_picks(picks, place, s, source.order)?);
                 }
                 reads.starts.push(u32_of(reads.ranges.len() / 2)?);
+                counts.push(count);
                 row += 1;
             }
         }
-        let [starts, ranges, keys, values, firsts] = &self.tables;
+        if let Some(out) = &self.counts {
+            out.write(0, &le_bytes(&counts))?;
+        }
+        let Some([starts, ranges, keys, values, firsts]) = &self.tables else {
+            return Ok(());
+        };
         starts.write(0, &le_bytes(&reads.starts))?;
         ranges.write(0, &le_bytes(&reads.ranges))?;
         keys.write(0, &le_bytes(&reads.spans[0]))?;
@@ -561,19 +710,37 @@ fn le_bytes<V: Word>(values: &[V]) -> Vec<u8> {
 }
 
 impl Reads {
-    /// Adds a row's `picks` of sequence `s` to its ranges, a run of adjacent ones a range, the row at `place`: ascending places of the
-    /// sequence's held keys, none after the row, then [`UNPICKED`].
-    fn add_picks(&mut self, picks: &[u32], place: usize, s: &Held) -> Result<()> {
+    /// Adds a row's `picks` of sequence `s` to its ranges, a run of adjacent ones a range, the row at `place`: places of the sequence's
+    /// held keys in `order`, none after the row, then [`UNPICKED`]. Returns how many there are.
+    fn add_picks(
+        &mut self,
+        picks: &[u32],
+        place: usize,
+        s: &Held,
+        order: PickOrder,
+    ) -> Result<usize> {
         let mut picks = picks.iter().copied();
-        let mut last: Option<usize> = None;
+        let mut places = Vec::new();
         for pick in picks.by_ref().take_while(|&p| p != UNPICKED) {
-            let index = usize::try_from(pick)
-                .ok()
-                .and_then(|p| p.checked_sub(s.first));
-            let fits = |i: usize| i < s.keys && s.first + i <= place && last.is_none_or(|l| i > l);
-            let Some(index) = index.filter(|&i| fits(i)) else {
+            let at = usize::try_from(pick).ok();
+            let fits =
+                |p: &usize| p.checked_sub(s.first).is_some_and(|i| i < s.keys) && *p <= place;
+            let Some(at) = at.filter(fits) else {
                 return Err(Error::Shape(format!("row {place} picks {pick}")));
             };
+            places.push(at);
+        }
+        if picks.any(|p| p != UNPICKED) {
+            return Err(Error::Shape(format!("row {place} picks after its last")));
+        }
+        if !order.holds(&places, place) {
+            return Err(Error::Shape(format!(
+                "row {place} picks {places:?}, not each once in {order:?}"
+            )));
+        }
+        let mut last: Option<usize> = None;
+        for &at in &places {
+            let index = at - s.first;
             let begin = u32_of(index)?;
             // A run of adjacent picks is one range.
             if last.is_some_and(|l| l + 1 == index) {
@@ -587,10 +754,7 @@ impl Reads {
             }
             last = Some(index);
         }
-        if picks.any(|p| p != UNPICKED) {
-            return Err(Error::Shape(format!("row {place} picks after its last")));
-        }
-        Ok(())
+        Ok(places.len())
     }
 }
 

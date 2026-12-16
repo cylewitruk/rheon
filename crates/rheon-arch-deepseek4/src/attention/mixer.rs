@@ -365,6 +365,11 @@ impl Sparse {
             .collect::<Result<_>>()?;
         let heads = TensorDesc::new(t, [rows, params.heads * params.write.head]);
         let mut values = b.alloc_unset(&heads)?;
+        let rows_of_queries = CacheRows {
+            buffer: &queries,
+            start: 0,
+            rows,
+        };
         if params.reads_entries() {
             let uses = rest
                 .first_mut()
@@ -385,25 +390,33 @@ impl Sparse {
                     .ok_or_else(|| Error::InvalidConfig("an attention without picks".into()))?,
             };
             let sources = [
-                PickedSource {
-                    sequences: &window_sources,
-                    picks: (&window_picks, params.window),
-                },
-                PickedSource {
-                    sequences: &entry_sources,
-                    picks: (read_picks, params.topk),
-                },
+                PickedSource::ascending(&window_sources, (&window_picks, params.window)),
+                PickedSource::ascending(&entry_sources, (read_picks, params.topk)),
             ];
-            b.attend_picked(batch, &attend, &combining, &queries, &sources, &mut values)?;
+            b.attend_picked(
+                batch,
+                &attend,
+                &combining,
+                &rows_of_queries,
+                &sources,
+                &mut values,
+            )?;
             if let Some(own) = picked.filter(|_| params.passes_picks) {
                 passed.writes.insert(0, own);
             }
         } else {
-            let sources = [PickedSource {
-                sequences: &window_sources,
-                picks: (&window_picks, params.window),
-            }];
-            b.attend_picked(batch, &attend, &combining, &queries, &sources, &mut values)?;
+            let sources = [PickedSource::ascending(
+                &window_sources,
+                (&window_picks, params.window),
+            )];
+            b.attend_picked(
+                batch,
+                &attend,
+                &combining,
+                &rows_of_queries,
+                &sources,
+                &mut values,
+            )?;
         }
         Ok((values, spans))
     }

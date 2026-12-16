@@ -88,6 +88,15 @@ impl Element {
         buffer.overwrite(&bytes)
     }
 
+    /// Overwrites `values` of those in `buffer` from the `first`, with `values`, rounded to this type.
+    pub fn write_part(self, buffer: &Buffer, first: usize, values: &[f32]) -> Result<()> {
+        let bytes = match self {
+            Self::F32 => encode(values, f32::to_le_bytes),
+            Self::Bf16 => encode(values, |v| bf16::from_f32(v).to_le_bytes()),
+        };
+        buffer.overwrite_at(first * self.dtype().size_bytes(), &bytes)
+    }
+
     /// Rows of `width` values in `buffer`. Fails unless they fill it and there is at least one.
     pub fn rows(self, buffer: &Buffer, width: usize) -> Result<usize> {
         TensorDesc::count_rows(self.dtype(), width, buffer.byte_len())

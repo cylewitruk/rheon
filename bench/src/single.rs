@@ -838,15 +838,12 @@ mod metal {
             let [queries, window_picks, entry_picks] = &ready.sets[id % BATCHES];
             let window = keyed(case, &ready.windows, case.first());
             let entries = keyed(case, &ready.entries, 0);
-            let mut sources = vec![PickedSource {
-                sequences: &window,
-                picks: (window_picks, case.window),
-            }];
+            let mut sources = vec![PickedSource::ascending(
+                &window,
+                (window_picks, case.window),
+            )];
             if case.entries > 0 {
-                sources.push(PickedSource {
-                    sequences: &entries,
-                    picks: (entry_picks, case.topk),
-                });
+                sources.push(PickedSource::ascending(&entries, (entry_picks, case.topk)));
             }
             let combining = Combining {
                 steps: Vec::new(),
@@ -855,8 +852,13 @@ mod metal {
             };
             let backend = &self.device.backend;
             self.device.run(&ready.queue, times, |batch| {
+                let queries = CacheRows {
+                    buffer: queries,
+                    start: 0,
+                    rows: case.rows,
+                };
                 attend_picked_in(
-                    backend, batch, self.form, p, &combining, queries, &sources, &mut out,
+                    backend, batch, self.form, p, &combining, &queries, &sources, &mut out,
                 )
             })?;
             if let Some(ready) = &mut self.ready {

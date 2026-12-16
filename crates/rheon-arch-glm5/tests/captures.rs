@@ -3,7 +3,8 @@
 //! keys, gates, pooled keys, each row's block scores and picks in order, what each head reads, and the output). Its cases are where
 //! the parts' arithmetic changes: rows about `topk`, a block completed over two steps, index heads about 8 and 32, 64 and 65 ranked
 //! rows, segmented caches of several sequences, a replay's mixed rounding with rounded products, narrow `bf16` index keys, and rows
-//! that cross 128 blocks. The CPU's hold anywhere; Metal's on the kind of GPU they were recorded on.
+//! that cross 128 blocks. The CPU's hold anywhere; Metal's on the kind of GPU they were recorded on. Shared parts fed the captured inputs
+//! give the captured outputs: scores, picks and reads.
 
 use std::{collections::BTreeMap, iter};
 
@@ -16,11 +17,12 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        BlockOrder, CaptureLatent, Chunk, ExpandBlocks, IndexScores, IndexState, IndexWeights,
-        LatentArithmetic, LatentAttention, LatentCapture, LatentParams, LatentState, LatentWeights,
-        PickBest, PooledIndex,
+        AttendParams, AttendPicked, BlockOrder, CaptureLatent, Chunk, Combining, ExpandBlocks,
+        IndexScores, IndexState, IndexWeights, KeyedRows, LatentArithmetic, LatentAttention,
+        LatentCapture, LatentParams, LatentState, LatentWeights, PickBest, PickOrder, PickedSource,
+        PooledIndex,
         Rounding::{self, Once, Staged},
-        ScoredRows, Span, UNPICKED,
+        ScoredRows, Span, UNPICKED, Weighting,
     },
     base::CopyRows,
 };
@@ -564,6 +566,17 @@ impl<B: Runs> Step<'_, B> {
     }
 }
 
+/// Each sequence's chunks of a step's `rows` in `profile`: all once in *Native*.
+fn chunks(rows: &[Rows], profile: Profile) -> Vec<Vec<Chunk>> {
+    let chunk = |&(rows, rounding): &(usize, Rounding)| Chunk {
+        rows,
+        rounding: if profile == Native { Once } else { rounding },
+    };
+    rows.iter()
+        .map(|rows| rows.iter().map(chunk).collect())
+        .collect()
+}
+
 /// Runs each step of `case` in `profile` on `b`, and adds what each captured and wrote to `tensors`.
 fn run<B: Runs>(b: &B, case: &Case, profile: Profile, tensors: &mut Tensors) {
     let layer = Layer::new(b, case);
@@ -575,15 +588,7 @@ fn run<B: Runs>(b: &B, case: &Case, profile: Profile, tensors: &mut Tensors) {
     let mut ranked = 0;
     for (at, rows) in case.steps.iter().enumerate() {
         let name = |part: &str| format!("{}.{profile:?}.{at}.{part}", case.name);
-        let chunks: Vec<Vec<Chunk>> = (rows.iter())
-            .map(|rows| {
-                let chunk = |&(rows, rounding): &(usize, Rounding)| Chunk {
-                    rows,
-                    rounding: if profile == Native { Once } else { rounding },
-                };
-                rows.iter().map(chunk).collect()
-            })
-            .collect();
+        let chunks = chunks(rows, profile);
         let total: usize = chunks.iter().flatten().map(|chunk| chunk.rows).sum();
         let step = Step {
             case,
@@ -709,14 +714,16 @@ fn same(name: &str, got: &[u8], want: &[u8], zero: bool) -> usize {
     aligned
 }
 
-/// A step's captured inputs to its index, as the whole op captured them: each sequence's places before the step, its rows, and its
-/// pooled keys through those the step completes; the step's index queries and head weights.
+/// A step's captured inputs to its index and its read, as the whole op captured them: each sequence's places before the step, its
+/// chunks of rows, and its pooled keys and latents through those the step writes; the step's index queries and head weights.
 struct Captured {
     /// The case's name, profile and step, before a part's name.
     name: String,
     starts: Vec<usize>,
     rows: Vec<usize>,
+    chunks: Vec<Vec<Chunk>>,
     pooled: Vec<Vec<u8>>,
+    latents: Vec<Vec<u8>>,
     queries: Vec<u8>,
     weights: Vec<u8>,
 }
@@ -773,9 +780,11 @@ fn each_step(
         .iter()
         .filter(|case| case.profiles().contains(&profile))
     {
-        let mut pooled: Vec<Vec<u8>> = (case.held.iter().enumerate())
-            .map(|(sequence, &n)| Cache::made(case, sequence, n).0[3].clone())
+        let made: Vec<Cache> = (case.held.iter().enumerate())
+            .map(|(sequence, &n)| Cache::made(case, sequence, n))
             .collect();
+        let mut pooled: Vec<Vec<u8>> = made.iter().map(|cache| cache.0[3].clone()).collect();
+        let mut latents: Vec<Vec<u8>> = made.iter().map(|cache| cache.0[0].clone()).collect();
         let mut starts = case.held.to_vec();
         for (at, steps) in case.steps.iter().enumerate() {
             let name = format!("{}.{profile:?}.{at}.", case.name);
@@ -789,15 +798,20 @@ fn each_step(
             let rows: Vec<usize> = (steps.iter())
                 .map(|chunks| chunks.iter().map(|&(rows, _)| rows).sum())
                 .collect();
-            for (sequence, held) in pooled.iter_mut().enumerate() {
-                if let Some(step) = recorded.get(&format!("{name}{sequence}.pooled")) {
-                    held.extend(step.bytes());
+            for (part, kept) in [("pooled", &mut pooled), ("latents", &mut latents)] {
+                for (sequence, held) in kept.iter_mut().enumerate() {
+                    if let Some(step) = recorded.get(&format!("{name}{sequence}.{part}")) {
+                        held.extend(step.bytes());
+                    }
                 }
             }
+            let chunks = chunks(steps, profile);
             let captured = Captured {
                 starts: starts.clone(),
                 rows: rows.clone(),
+                chunks,
                 pooled: pooled.clone(),
+                latents: latents.clone(),
                 queries: get("index_queries"),
                 weights: get("weights"),
                 name,
@@ -939,20 +953,13 @@ fn picks_from_captures<B: IndexScores + PickBest + ExpandBlocks + CopyRows + Rea
             .zip(places.chunks_exact(index.picks()))
             .enumerate()
         {
-            let read: Vec<u32> = match recorded.get(&format!("{}blocks.{row}", step.name)) {
-                Some(want) => {
-                    let got = listed.next().unwrap();
-                    assert_eq!(got, words(want.bytes()), "{}, row {row}", step.name);
-                    ranked += 1;
-                    let blocks = got.iter().flat_map(|&id| {
-                        let block = u32::try_from(index.block).unwrap();
-                        id * block..(id + 1) * block
-                    });
-                    let first = u32::try_from(n - n % index.block).unwrap();
-                    blocks.chain(first..u32::try_from(n).unwrap()).collect()
-                }
-                None => (0..u32::try_from(n).unwrap()).collect(),
-            };
+            let ids = recorded.get(&format!("{}blocks.{row}", step.name));
+            if let Some(want) = &ids {
+                let got = listed.next().unwrap();
+                assert_eq!(got, words(want.bytes()), "{}, row {row}", step.name);
+                ranked += 1;
+            }
+            let read = read_places(&index, n, ids.map(|ids| words(ids.bytes())).as_deref());
             let unpicked = iter::repeat_n(UNPICKED, index.picks() - read.len());
             let want: Vec<u32> = read.into_iter().chain(unpicked).collect();
             assert_eq!(places, want, "{}, row {row}", step.name);
@@ -960,6 +967,146 @@ fn picks_from_captures<B: IndexScores + PickBest + ExpandBlocks + CopyRows + Rea
         assert!(listed.next().is_none(), "{}", step.name);
     });
     ranked
+}
+
+/// The places that the whole op reads of a row with `n` positions, in order: those of its blocks `ids`, best first, and of its unfinished
+/// block, if it ranks; else all.
+fn read_places(index: &PooledIndex, n: usize, ids: Option<&[u32]>) -> Vec<u32> {
+    let place = |p: usize| u32::try_from(p).unwrap();
+    let Some(ids) = ids else {
+        return (0..place(n)).collect();
+    };
+    let block = place(index.block);
+    let blocks = ids.iter().flat_map(|&id| id * block..(id + 1) * block);
+    blocks.chain(place(n - n % index.block)..place(n)).collect()
+}
+
+/// What each head read, by [`AttendPicked`] alone from the whole op's captured latent queries, latents and blocks, in segments: each
+/// row's places in the whole op's order, best blocks first ([`PickOrder::Blocks`]), weighed [`Weighting::Once`] or, where the row's
+/// chunk is staged, [`Weighting::Staged`] with its count of places. A call for each run of a sequence's rows that round alike, or one
+/// for a step in *Native*. Every step of every case in `profile`, against what was captured in the file `recorded`. Returns how many
+/// rows were compared.
+fn reads_from_captures<B: AttendPicked + ReadBack>(
+    b: &B,
+    profile: Profile,
+    recorded: &[u8],
+) -> usize {
+    let mut compared = 0;
+    each_step(profile, recorded, |case, step, recorded| {
+        let (dtype, index) = (case.dtype, case.index);
+        let get = |part: &str| recorded.get(&format!("{}{part}", step.name));
+        let params = AttendParams {
+            dtype,
+            heads: HEADS,
+            key_heads: 1,
+            key: LATENT,
+            value: LATENT,
+            scale: case.params().scale(),
+        };
+        let total: usize = step.rows.iter().sum();
+
+        // Each row's places, as many as the widest's, and how many it has.
+        let positions = (step.starts.iter().zip(&step.rows))
+            .flat_map(|(&start, &rows)| start + 1..=start + rows);
+        let rows: Vec<Vec<u32>> = (positions.enumerate())
+            .map(|(row, n)| {
+                let ids = get(&format!("blocks.{row}")).map(|ids| words(ids.bytes()));
+                read_places(&index, n, ids.as_deref())
+            })
+            .collect();
+        let lengths: Vec<usize> = rows.iter().map(Vec::len).collect();
+        let width = lengths.iter().copied().max().unwrap();
+        let picks: Vec<u8> = (rows.iter())
+            .flat_map(|row| {
+                row.iter()
+                    .copied()
+                    .chain(iter::repeat(UNPICKED))
+                    .take(width)
+            })
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let picks = device::upload_bytes(b, &picks);
+        let queries = device::upload_bytes(b, get("queries").unwrap().bytes());
+        let latents: Vec<Segments<B>> = (step.latents.iter())
+            .map(|held| segmented(b, held, LATENT * dtype.size_bytes(), case.segments))
+            .collect();
+        let mut out = b
+            .alloc(&TensorDesc::new(dtype, [total, HEADS * LATENT]))
+            .unwrap();
+
+        let calls = calls(&step.chunks, profile);
+        device::run(b, |batch| {
+            for (runs, rounding, first) in &calls {
+                let sequences: Vec<KeyedRows<'_, B>> = (runs.iter())
+                    .map(|&[sequence, row, rows]| KeyedRows {
+                        start: step.starts[sequence] + row,
+                        rows,
+                        first: 0,
+                        keys: rows_of(&latents[sequence]),
+                        values: rows_of(&latents[sequence]),
+                    })
+                    .collect();
+                let rows: usize = runs.iter().map(|run| run[2]).sum();
+                let (weighting, lengths) = match rounding {
+                    Once => (Weighting::Once { profile }, None),
+                    Staged => (Weighting::Staged, Some(&lengths[*first..first + rows])),
+                };
+                let combining = Combining {
+                    steps: Vec::new(),
+                    sink: None,
+                    weighting,
+                };
+                let sources = [PickedSource {
+                    sequences: &sequences,
+                    picks: (&picks, width),
+                    order: PickOrder::Blocks { block: index.block },
+                    lengths,
+                }];
+                let queries = CacheRows {
+                    buffer: &queries,
+                    start: *first,
+                    rows,
+                };
+                b.attend_picked(batch, &params, &combining, &queries, &sources, &mut out)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let got = b.read_back(&out).unwrap();
+        let want = get("read").unwrap();
+        assert!(
+            got == want.bytes(),
+            "{}: what each head read isn't the bytes captured",
+            step.name
+        );
+        compared += total;
+    });
+    compared
+}
+
+/// A read's calls of a step's rows, chunks of each sequence's: each call's runs of rows, as each one's sequence, its first row and its
+/// rows; how they round; and the call's first row of the step's. A call for each run of a sequence's chunks that round alike; in
+/// *Native*, one for all.
+fn calls(chunks: &[Vec<Chunk>], profile: Profile) -> Vec<(Vec<[usize; 3]>, Rounding, usize)> {
+    let mut calls: Vec<(Vec<[usize; 3]>, Rounding, usize)> = Vec::new();
+    let mut at = 0;
+    for (sequence, chunks) in chunks.iter().enumerate() {
+        let mut row = 0;
+        for chunk in chunks.iter().filter(|chunk| chunk.rows > 0) {
+            let run = [sequence, row, chunk.rows];
+            match calls.last_mut() {
+                Some((runs, rounding, _)) if *rounding == chunk.rounding => match runs.last_mut() {
+                    Some(last) if last[0] == sequence => last[2] += chunk.rows,
+                    _ if profile == Native => runs.push(run),
+                    _ => calls.push((vec![run], chunk.rounding, at)),
+                },
+                _ => calls.push((vec![run], chunk.rounding, at)),
+            }
+            row += chunk.rows;
+            at += chunk.rows;
+        }
+    }
+    calls
 }
 
 /// The captures of `backend`'s name in `profile`, as recorded.
@@ -988,6 +1135,15 @@ fn picks_by_parts_are_the_cpus_captures() {
     }
 }
 
+/// What the whole op read, from its captured inputs by [`AttendPicked`] alone, on the CPU.
+#[test]
+fn reads_alone_are_the_cpus_captures() {
+    for profile in [Native, Replay] {
+        let recorded = recorded_captures(profile, "cpu");
+        assert!(reads_from_captures(&Cpu::new(), profile, &recorded) > 0);
+    }
+}
+
 /// The CPU's captures of each profile, as recorded. They were recorded while the *Native* sum of a block's heads started from `-0`;
 /// it starts from `+0` now, as Metal's does, so every score of `-0` there is `+0` here, and nothing else changed.
 #[test]
@@ -1011,7 +1167,9 @@ mod metal {
     use rheon_backend_metal::Backend;
     use rheon_core::Profile::{Native, Replay};
 
-    use super::{captures, picks_from_captures, recorded_captures, scores_from_captures};
+    use super::{
+        captures, picks_from_captures, reads_from_captures, recorded_captures, scores_from_captures,
+    };
 
     /// Whether this GPU is of the kind that Metal's captures were recorded on; says so if not.
     fn on_recorded_gpu() -> bool {
@@ -1046,6 +1204,18 @@ mod metal {
         for profile in [Native, Replay] {
             let recorded = recorded_captures(profile, "metal");
             assert!(picks_from_captures(&Backend::new().unwrap(), profile, &recorded) > 0);
+        }
+    }
+
+    /// What the whole op read, from its captured inputs by `AttendPicked` alone, on Metal, where it was recorded.
+    #[test]
+    fn reads_alone_are_metals_captures() {
+        if !on_recorded_gpu() {
+            return;
+        }
+        for profile in [Native, Replay] {
+            let recorded = recorded_captures(profile, "metal");
+            assert!(reads_from_captures(&Backend::new().unwrap(), profile, &recorded) > 0);
         }
     }
 

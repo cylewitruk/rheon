@@ -5,16 +5,16 @@ mod capture;
 
 #[cfg(feature = "testing")]
 use std::cell::RefCell;
-use std::sync::Arc;
 
 use rheon_core::{
     Batch as _, DType, Dense, Error, Profile, Result, TensorDesc, backend::Backend as _,
 };
 use rheon_layers::{
     attn::{
-        BlockOrder, CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention,
-        LatentParams, LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, Rounding,
-        ScoreParams, SumFrom, check_latent, check_pool_gated, check_rounding,
+        AttendParams, BlockOrder, CacheRows, ExactLatentAttention, IndexState, LatentArithmetic,
+        LatentAttention, LatentParams, LatentState, LatentWeights, PoolGated, PoolParams,
+        PooledIndex, Rounding, ScoreParams, SumFrom, check_latent, check_pool_gated,
+        check_rounding,
     },
     base::{LayerNorm as _, Linear, NormParams, RmsNorm as _, load},
 };
@@ -22,22 +22,16 @@ use rheon_layers::{
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
+    attend::latent::{self, Staging},
     base::{self, Format, Launch, Matrix, Scalar, constant, view},
     dispatch::{Arguments, Grid},
-    gemm::Gemm,
     index::{self, Products},
     kernels::{Family, Kernel},
-    memory::{Allocation, View},
+    memory::View,
 };
-
-/// Threads of a threadgroup of attention in `f32`, and of MLX's softmax in passes.
-const CHUNK: usize = 1024;
 
 /// Rows whose blocks are ranked at the same time.
 const LANES: usize = 16;
-
-/// Keys that MLX's softmax takes in one pass.
-const ONE_PASS: usize = 4096;
 
 /// Records one layer.
 struct Layer<'a> {
@@ -47,57 +41,32 @@ struct Layer<'a> {
     scalar: Scalar,
 }
 
-/// What a row reads, as kernels take it.
+/// What a row reads: how many keys, and of how many best blocks.
 #[derive(Clone, Copy)]
 struct Choice {
     keys: usize,
     blocks: usize,
-    block: usize,
-    rest: usize,
 }
 
 impl Choice {
     /// The keys that a row with `n` positions reads.
     fn new(index: Option<&PooledIndex>, n: usize) -> Self {
         let Some(index) = index.filter(|index| index.ranks(n - 1, BlockOrder::ByScore)) else {
-            return Self {
-                keys: n,
-                blocks: 0,
-                block: 1,
-                rest: 0,
-            };
+            return Self { keys: n, blocks: 0 };
         };
         let (complete, tail) = (n / index.block, n % index.block);
         let blocks = complete.min(index.topk / index.block);
         Self {
             keys: blocks * index.block + if index.tail { tail } else { 0 },
             blocks,
-            block: index.block,
-            rest: n - tail,
         }
-    }
-
-    fn bytes(&self) -> Result<[u8; 16]> {
-        let values = [self.keys, self.blocks, self.block, self.rest].map(constant);
-        let mut bytes = [0; 16];
-        for (bytes, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-            *bytes = value?.to_ne_bytes();
-        }
-        Ok(bytes)
     }
 }
 
 /// What launches leave to the ones after them. All but the lanes is of one row at a time.
 struct Scratch {
-    /// Scaled queries, `[heads, latent]`.
-    scaled: View,
-    /// Scores and weights of keys, `[heads, keys]`.
-    scores: View,
-    weights: View,
-    /// The keys that a row reads, `[keys, latent]`.
-    gathered: View,
-    /// Partial sums of products, in `f32`.
-    sums: View,
+    /// Of a row's staged read; its partial sums also of an index's products.
+    staging: Staging,
     /// Products of each index head with the blocks' pooled keys, `[index heads, blocks]` in *Replay*.
     heads: View,
     /// For rows that are ranked at the same time, one each.
@@ -115,6 +84,8 @@ struct Lane {
     lists: [View; 2],
     /// The blocks it keeps, best first.
     ids: View,
+    /// The places that a ranked row reads, in order.
+    picks: View,
 }
 
 /// What a row's blocks are ranked by.
@@ -151,8 +122,17 @@ impl Layer<'_> {
             .alloc(&TensorDesc::new(self.params.dtype, [rows, width]))
     }
 
-    fn kernel(&self, template: &'static str) -> Kernel {
-        Kernel::new(Family::Attn, template, &[self.scalar.to_string()])
+    /// Its reads, as [`AttendPicked`](rheon_layers::attn::AttendPicked) takes them: one key head whose keys are its values.
+    fn attend_params(&self) -> AttendParams {
+        let p = self.params;
+        AttendParams {
+            dtype: p.dtype,
+            heads: p.heads,
+            key_heads: 1,
+            key: p.latent,
+            value: p.latent,
+            scale: p.scale(),
+        }
     }
 
     /// Records a copy of `rows`, `width` values each, into `out`, which they fill.
@@ -186,33 +166,6 @@ impl Layer<'_> {
             .collect();
         // SAFETY: as for this function.
         unsafe { base::together(self.backend, batch, self.params.dtype, width, &parts) }
-    }
-
-    /// Records `values` values of `x` times a scale, both rounded to type `to`.
-    ///
-    /// # Safety
-    ///
-    /// Both views must hold them.
-    unsafe fn scaled(
-        &self,
-        batch: &mut Batch,
-        values: usize,
-        (scale, to): (f32, Scalar),
-        x: View,
-        out: View,
-    ) -> Result<()> {
-        let kinds = [self.scalar, to].map(|kind| kind.to_string());
-        let launch = Launch {
-            kernel: Kernel::new(Family::Attn, "scaled", &kinds),
-            grid: Grid::Threads([values, 1, 1]),
-            group: [values.min(32), 1, 1],
-        };
-        let arguments = Arguments::default()
-            .buffer(0, x, Use::Read)
-            .buffer(1, out, Use::Write)
-            .constant(2, scale.to_ne_bytes());
-        // SAFETY: as for this function.
-        unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }
 
     /// Records the pooled keys of `blocks` whole blocks.
@@ -308,7 +261,7 @@ impl Layer<'_> {
         }
         let products = Products {
             heads: scratch.heads.clone(),
-            sums: scratch.sums.clone(),
+            sums: scratch.staging.sums.clone(),
         };
         for (row, lane) in rows.iter().zip(&scratch.lanes) {
             let blocks = row.blocks;
@@ -367,113 +320,13 @@ impl Layer<'_> {
         Ok(ids)
     }
 
-    /// Records attention in `f32`.
-    ///
-    /// # Safety
-    ///
-    /// `queries` and `out` must hold a latent per head, `keys` every key that `choice` and `ids` name.
-    unsafe fn once(
-        &self,
-        batch: &mut Batch,
-        choice: &Choice,
-        [queries, keys, ids, out]: [View; 4],
-    ) -> Result<()> {
-        let (heads, latent) = (self.params.heads, self.params.latent);
-        let launch = Launch {
-            kernel: Kernel::new(
-                Family::Attn,
-                "attend_once",
-                &[self.scalar.to_string(), latent.to_string()],
-            ),
-            grid: Grid::Groups([heads, 1, 1]),
-            group: [CHUNK, 1, 1],
-        };
-        let arguments = Arguments::default()
-            .buffer(0, queries, Use::Read)
-            .buffer(1, keys, Use::Read)
-            .buffer(2, ids, Use::Read)
-            .buffer(3, out, Use::Write)
-            .constant(4, choice.bytes()?)
-            .constant(5, self.params.scale().to_ne_bytes());
-        // SAFETY: as for this function.
-        unsafe { base::launch(self.backend, batch, &launch, arguments) }
-    }
-
-    /// Records attention with rounded scores and weights.
-    ///
-    /// # Safety
-    ///
-    /// As for [`once`](Self::once).
-    unsafe fn staged(
-        &self,
-        batch: &mut Batch,
-        scratch: &Scratch,
-        choice: &Choice,
-        [queries, keys, ids, out]: [View; 4],
-    ) -> Result<()> {
-        let (heads, latent, read) = (self.params.heads, self.params.latent, choice.keys);
-        let keys = if choice.blocks == 0 {
-            keys
-        } else {
-            let gathered = scratch.gathered.clone();
-            let launch = Launch {
-                kernel: self.kernel("gather_keys"),
-                grid: Grid::Threads([latent, read, 1]),
-                group: [latent.min(32), 1, 1],
-            };
-            let arguments = Arguments::default()
-                .buffer(0, keys, Use::Read)
-                .buffer(1, ids, Use::Read)
-                .buffer(2, gathered.clone(), Use::Write)
-                .constant(3, choice.bytes()?)
-                .constant(4, constant(latent)?.to_ne_bytes());
-            // SAFETY: as for this function, and `gathered` holds the keys.
-            unsafe { base::launch(self.backend, batch, &launch, arguments) }?;
-            gathered
-        };
-        let [scaled, scores, weights] =
-            [&scratch.scaled, &scratch.scores, &scratch.weights].map(View::clone);
-        let [product, sum] = self.staged_products(read);
-        let sums = &scratch.sums;
-        let softmax = self.softmax(heads, read);
-        let arguments = Arguments::in_order(
-            [(scores.clone(), Use::Read), (weights.clone(), Use::Write)],
-            [constant(read)?],
-        );
-        let scale = (self.params.scale(), self.scalar);
-        // SAFETY: as for this function: the scratch holds a latent per head, or a value per head and key.
-        unsafe {
-            self.scaled(batch, heads * latent, scale, queries, scaled.clone())?;
-            let views = [scaled, keys.clone(), scores];
-            product.record(self.backend, batch, views, sums)?;
-            base::launch(self.backend, batch, &softmax, arguments)?;
-            sum.record(self.backend, batch, [weights, keys, out], sums)
-        }
-    }
-
-    /// The products of a row's queries, and then of its weights, with `keys` keys.
-    const fn staged_products(&self, keys: usize) -> [Gemm; 2] {
-        let product = Gemm {
-            scalar: self.scalar,
-            rows: self.params.heads,
-            inputs: self.params.latent,
-            outputs: keys,
-            by_outputs: true,
-        };
-        let sum = Gemm {
-            inputs: keys,
-            outputs: self.params.latent,
-            by_outputs: false,
-            ..product
-        };
-        [product, sum]
-    }
-
     /// Scratch for every row of a call, one after another but for their rankings.
     fn reserve(&self, sequences: &[LatentState<'_, Backend>]) -> Result<Scratch> {
         let p = self.params;
-        // The most keys and gathered keys of a staged row, the most blocks of a sparse one and that it keeps, and the most partial sums.
+        let attend = self.attend_params();
+        // The most keys of a staged row and of any, the most blocks of a sparse one and that it keeps, and the most partial sums.
         let (mut keys, mut gathered, mut blocks, mut kept, mut sums) = (0, 0, 0, 0, 0);
+        let mut reads = 0;
         let mut ranked = 0;
         for state in sequences {
             let start: usize = state.latents.iter().map(|part| part.rows).sum();
@@ -483,6 +336,7 @@ impl Layer<'_> {
                     n += 1;
                     let choice = Choice::new(p.index.as_ref(), n);
                     if let (Some(index), true) = (&p.index, choice.blocks > 0) {
+                        reads = reads.max(choice.keys);
                         let complete = n / index.block;
                         blocks = blocks.max(complete);
                         kept = kept.max(choice.blocks);
@@ -497,7 +351,7 @@ impl Layer<'_> {
                         if choice.blocks > 0 {
                             gathered = gathered.max(choice.keys);
                         }
-                        let products = self.staged_products(choice.keys);
+                        let products = latent::products(self.scalar, &attend, choice.keys);
                         let most = products.map(|product| product.partial_values());
                         sums = sums.max(most[0]).max(most[1]);
                     }
@@ -520,11 +374,13 @@ impl Layer<'_> {
         };
         let staged = if keys > 0 { p.heads } else { 0 };
         Ok(Scratch {
-            scaled: wide(p.dtype, [staged, p.latent])?,
-            scores: wide(p.dtype, [staged, keys])?,
-            weights: wide(p.dtype, [staged, keys])?,
-            gathered: wide(p.dtype, [gathered, p.latent])?,
-            sums: wide(DType::F32, [sums, 1])?,
+            staging: Staging {
+                scaled: wide(p.dtype, [staged, p.latent])?,
+                scores: wide(p.dtype, [staged, keys])?,
+                weights: wide(p.dtype, [staged, keys])?,
+                gathered: wide(p.dtype, [gathered, p.latent])?,
+                sums: wide(DType::F32, [sums, 1])?,
+            },
             heads: wide(p.dtype, [heads, blocks])?,
             lanes: (0..lanes)
                 .map(|_| {
@@ -532,28 +388,13 @@ impl Layer<'_> {
                         scores: wide(DType::F32, [blocks, 1])?,
                         lists: [ids()?, ids()?],
                         ids: wide(DType::U32, [kept, 1])?,
+                        picks: wide(DType::U32, [reads, 1])?,
                     })
                 })
                 .collect::<Result<_>>()?,
             #[cfg(feature = "testing")]
             capture: None,
         })
-    }
-
-    /// MLX's softmax of `rows` rows of `width` values.
-    fn softmax(&self, rows: usize, width: usize) -> Launch {
-        let (template, group) = if width <= ONE_PASS {
-            let threads = width.div_ceil(4).next_multiple_of(32);
-            ("softmax_single_row", threads)
-        } else {
-            ("softmax_looped", CHUNK)
-        };
-        let kinds = [self.scalar, Scalar::F32].map(|scalar| scalar.to_string());
-        Launch {
-            kernel: Kernel::new(Family::Softmax, template, &kinds),
-            grid: Grid::Groups([rows, 1, 1]),
-            group: [group, 1, 1],
-        }
     }
 
     /// Records the attention of one sequence's rows, which are `first` and after in the step.
@@ -572,14 +413,23 @@ impl Layer<'_> {
     ) -> Result<()> {
         let (p, dtype) = (self.params, self.params.dtype);
         let width = p.heads * p.latent;
+        let attend = self.attend_params();
         let roundings = state
             .chunks
             .iter()
             .flat_map(|chunk| std::iter::repeat_n(chunk.rounding, chunk.rows));
-        let none = View::from(Arc::new(Allocation::new(self.backend, 4)?));
         let all: Vec<_> = roundings.enumerate().collect();
+        let chosen = |row: usize| Choice::new(p.index.as_ref(), sequence.start + row + 1);
+        // Each row's count of keys.
+        let counts = (0..all.len()).map(|row| {
+            let keys = chosen(row).keys;
+            u32::try_from(keys).map_err(|_| Error::Unsupported("reads past 2^32, on Metal"))
+        });
+        let counts = view(&load::u32s(
+            self.backend,
+            &counts.collect::<Result<Vec<_>>>()?,
+        )?);
         for group in all.chunks(scratch.lanes.len()) {
-            let chosen = |row: usize| Choice::new(p.index.as_ref(), sequence.start + row + 1);
             let mut ids = Vec::new().into_iter();
             if let (Some(index), Some((query, weights)), Some(pooled)) =
                 (&p.index, &rows.index, &sequence.pooled)
@@ -603,21 +453,51 @@ impl Layer<'_> {
                 // SAFETY: as for this function; there are no more rows than lanes.
                 ids = unsafe { self.choose(batch, scratch, &params, &ranked) }?.into_iter();
             }
-            for &(row, rounding) in group {
-                let choice = chosen(row);
+            for (&(row, rounding), lane) in group.iter().zip(&scratch.lanes) {
+                let (choice, place) = (chosen(row), sequence.start + row);
                 let ids = if choice.blocks > 0 { ids.next() } else { None };
                 let part = |buffer| view(buffer).part(dtype, (first + row) * width, width);
                 let views = [
                     part(&rows.queries),
                     sequence.latents.clone(),
-                    ids.unwrap_or_else(|| none.clone()),
                     part(&rows.attended),
                 ];
-                // SAFETY: as for this function; every key chosen is one of the row's.
+                let count = counts.clone().part(DType::U32, row, 1);
+                // SAFETY: as for this function; the lane holds the row's picks, and every key read is one of the row's.
                 unsafe {
+                    // A ranked row's places, its blocks' and then its unfinished block's, as `ExpandBlocks` places them; any other row
+                    // reads its first keys.
+                    let listed = match (&p.index, ids) {
+                        (Some(index), Some(ids)) => {
+                            let picks = lane.picks.clone().part(DType::U32, 0, choice.keys);
+                            let sizes = [place, choice.blocks, index.block, choice.keys];
+                            index::place_picks(
+                                self.backend,
+                                batch,
+                                sizes,
+                                index.tail,
+                                Some(ids),
+                                picks.clone(),
+                            )?;
+                            Some((picks, choice.keys))
+                        }
+                        _ => None,
+                    };
                     match rounding {
-                        Rounding::Once => self.once(batch, &choice, views),
-                        Rounding::Staged => self.staged(batch, scratch, &choice, views),
+                        Rounding::Once => {
+                            latent::once(self.backend, batch, &attend, views, listed, count, 1)
+                        }
+                        Rounding::Staged => {
+                            let read = (&attend, &scratch.staging);
+                            latent::staged(
+                                self.backend,
+                                batch,
+                                read,
+                                views,
+                                listed,
+                                (count, choice.keys),
+                            )
+                        }
                     }
                 }?;
             }
@@ -933,10 +813,10 @@ mod tests {
     use crate::{buffer, gpu};
 
     use super::{
-        Arguments, Backend, Batch, Buffer, CHUNK, CacheRows, Choice, DType, Dense, Error,
-        IndexState, Lane, LatentArithmetic, LatentAttention, LatentParams, LatentState,
-        LatentWeights, Launch, Layer, Linear, Matrix, PooledIndex, Profile, Ranked, Result,
-        Rounding, Scalar, ScoreParams, TensorDesc, Use, View, base, constant, index, load, view,
+        Arguments, Backend, Batch, Buffer, CacheRows, Choice, DType, Dense, Error, IndexState,
+        Lane, LatentArithmetic, LatentAttention, LatentParams, LatentState, LatentWeights, Launch,
+        Layer, Linear, Matrix, PooledIndex, Profile, Ranked, Result, Rounding, Scalar, ScoreParams,
+        TensorDesc, Use, View, base, constant, index, latent, load, view,
     };
 
     type File = Safetensors<&'static [u8]>;
@@ -1018,7 +898,7 @@ mod tests {
             let got = run(&params, rows * width, |layer, batch, out| {
                 let table = file.get(&format!("{name}.x")).unwrap();
                 let x = pattern(layer.backend, &table, rows, width);
-                let launch: Launch = layer.softmax(rows, width);
+                let launch: Launch = latent::softmax(layer.scalar, rows, width);
                 let buffers = [(view(&x), Use::Read), (view(out), Use::Write)];
                 let arguments = Arguments::in_order(buffers, [constant(width)?]);
                 // SAFETY: both hold the rows.
@@ -1139,10 +1019,11 @@ mod tests {
             let got = run(&params, heads * latent, |layer, batch, out| {
                 let q = pattern(layer.backend, &get("q"), heads, latent);
                 let held = pattern(layer.backend, &get("keys"), keys, latent);
-                let none = View::from(buffer(layer.backend, DType::U32, [1]).0);
-                let views = [view(&q), view(&held), none, view(out)];
+                let count = view(&load::u32s(layer.backend, &[u32::try_from(keys).unwrap()])?);
+                let views = [view(&q), view(&held), view(out)];
+                let attend = layer.attend_params();
                 // SAFETY: the buffers hold the heads and every key.
-                unsafe { layer.once(batch, &Choice::new(None, keys), views) }
+                unsafe { latent::once(layer.backend, batch, &attend, views, None, count, 1) }
             });
             gpu::like_mlx(&name, &got, get("out").bytes(), params.dtype);
         }
@@ -1159,20 +1040,20 @@ mod tests {
         };
         let choice = |index: Option<&PooledIndex>, n| {
             let choice = Choice::new(index, n);
-            (choice.keys, choice.blocks, choice.rest)
+            (choice.keys, choice.blocks)
         };
-        assert_eq!(choice(None, 9), (9, 0, 0));
-        assert_eq!(choice(Some(&index), 8), (8, 0, 0));
-        assert_eq!(choice(Some(&index), 9), (9, 2, 8));
-        assert_eq!(choice(Some(&index), 11), (11, 2, 8));
-        assert_eq!(choice(Some(&index), 12), (8, 2, 12));
-        assert_eq!(choice(Some(&index), 21), (9, 2, 20));
+        assert_eq!(choice(None, 9), (9, 0));
+        assert_eq!(choice(Some(&index), 8), (8, 0));
+        assert_eq!(choice(Some(&index), 9), (9, 2));
+        assert_eq!(choice(Some(&index), 11), (11, 2));
+        assert_eq!(choice(Some(&index), 12), (8, 2));
+        assert_eq!(choice(Some(&index), 21), (9, 2));
         let index = PooledIndex {
             tail: false,
             ..index
         };
-        assert_eq!(choice(Some(&index), 21), (8, 2, 20));
-        assert!(CHUNK.is_multiple_of(32));
+        assert_eq!(choice(Some(&index), 21), (8, 2));
+        assert!(latent::CHUNK.is_multiple_of(32));
     }
 
     fn matrix(backend: &Backend, shape: [usize; 2]) -> Matrix {
@@ -1581,34 +1462,24 @@ mod tests {
             };
             let [first, second] = lane.lists;
             let views = [
-                s.scaled,
-                s.scores,
-                s.weights,
-                s.gathered,
+                s.staging.scaled,
+                s.staging.scores,
+                s.staging.weights,
+                s.staging.gathered,
                 s.heads,
                 lane.scores,
                 first,
                 second,
                 lane.ids,
-                s.sums,
+                lane.picks,
+                s.staging.sums,
             ];
             views.map(|view| view.allocation().len())
         };
         // Four keys in two blocks, and one more where a block is unfinished; fifty blocks, two of them kept; eight parts of a split
         // product.
-        let parts = 8 * 3 * 5 * 4;
-        let staged = [
-            3 * 128 * 4,
-            60,
-            60,
-            5 * 128 * 4,
-            400,
-            200,
-            200,
-            200,
-            8,
-            parts,
-        ];
+        let (parts, scaled, gathered) = (8 * 3 * 5 * 4, 3 * 128 * 4, 5 * 128 * 4);
+        let staged = [scaled, 60, 60, gathered, 400, 200, 200, 200, 8, 20, parts];
         assert_eq!(sizes(2, Rounding::Staged), staged);
         assert_eq!(sizes(90, Rounding::Staged), staged);
         // As launches use it.
@@ -1632,12 +1503,13 @@ mod tests {
         let (queries, keys, out) = (values(384), values(4 * 128), values(384));
         for n in [3, 4] {
             let choice = Choice::new(params.index.as_ref(), n);
-            let ids = view(&values(1));
-            let views = [view(&queries), view(&keys), ids, view(&out)];
+            let views = [view(&queries), view(&keys), view(&out)];
+            let (attend, count) = (layer.attend_params(), (view(&values(1)), choice.keys));
+            let read = (&attend, &scratch.staging);
             // SAFETY: nothing is committed.
-            unsafe { layer.staged(&mut batch, &scratch, &choice, views) }.unwrap();
+            unsafe { latent::staged(&backend, &mut batch, read, views, None, count) }.unwrap();
         }
-        let sums = scratch.sums.allocation().id();
+        let sums = scratch.staging.sums.allocation().id();
         let writes = batch.launches().into_iter();
         let writes = writes.filter(|(_, uses)| uses.contains(&(sums, Use::Write)));
         assert_eq!(writes.count(), 2);

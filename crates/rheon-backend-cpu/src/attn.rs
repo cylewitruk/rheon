@@ -23,7 +23,7 @@ use crate::{
     base::{Matrix, grouped_row},
     element::Element,
     index::{RowScores, row_places},
-    math::{dot, layer_norm, rms_norm, softmax},
+    math::{layer_norm, rms_norm},
 };
 
 pub struct Op {
@@ -315,7 +315,8 @@ impl Op {
         grouped_row(t, self.arithmetic.values, false, values, &reads)
     }
 
-    /// What each head of a row reads of keys `chosen`, a head at a time.
+    /// What each head of a row reads of keys `chosen`, a head at a time, as [`AttendPicked`](rheon_layers::attn::AttendPicked)
+    /// reads them.
     fn reads<'a>(
         &'a self,
         query: &'a Query,
@@ -324,31 +325,13 @@ impl Op {
         rounding: Rounding,
     ) -> impl Iterator<Item = Vec<f32>> + 'a {
         let (t, p) = (self.t, &self.params);
-        let scale = p.scale();
-        let scale = match rounding {
-            Rounding::Once => scale,
-            Rounding::Staged => t.round(scale),
-        };
         let keys: Vec<&[f32]> = chosen
             .iter()
             .map(|key| &latents[key * p.latent..][..p.latent])
             .collect();
-        query.latent.chunks_exact(p.latent).map(move |q| {
-            let inner = |v: f32| match rounding {
-                Rounding::Once => v,
-                Rounding::Staged => t.round(v),
-            };
-            let q: Vec<f32> = q.iter().map(|q| inner(scale * q)).collect();
-            let scores: Vec<f32> = keys.iter().map(|key| inner(dot(&q, key))).collect();
-            let weights: Vec<f32> = softmax(&scores).into_iter().map(inner).collect();
-            let mut out = vec![0.0_f32; p.latent];
-            for (weight, key) in weights.iter().zip(&keys) {
-                for (o, k) in out.iter_mut().zip(*key) {
-                    *o += weight * k;
-                }
-            }
-            out.iter().map(|&v| t.round(v)).collect()
-        })
+        let scale = p.scale();
+        (query.latent.chunks_exact(p.latent))
+            .map(move |q| attend::latent_head(t, scale, rounding, q, &keys))
     }
 }
 
@@ -371,6 +354,22 @@ pub fn read_first(t: Element, rows: &[Segment], width: usize, mut count: usize) 
             &mut out,
         );
         count -= n;
+    }
+    out
+}
+
+/// Rows `at` of `rows`, indices among all of them, in their order, each `width` values: ascending ones as [`read_rows`] reads them.
+pub fn read_picked(t: Element, rows: &[Segment], width: usize, at: &[usize]) -> Vec<f32> {
+    if at.is_sorted() {
+        return read_rows(t, rows, width, at);
+    }
+    let mut order: Vec<usize> = (0..at.len()).collect();
+    order.sort_unstable_by_key(|&i| at[i]);
+    let sorted: Vec<usize> = order.iter().map(|&i| at[i]).collect();
+    let read = read_rows(t, rows, width, &sorted);
+    let mut out = vec![0.0; read.len()];
+    for (row, &i) in read.chunks_exact(width).zip(&order) {
+        out[i * width..(i + 1) * width].copy_from_slice(row);
     }
     out
 }

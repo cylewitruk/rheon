@@ -7,6 +7,7 @@ pub mod behind;
 pub mod blocks;
 pub mod completions;
 pub mod memory;
+pub mod picked;
 
 /// Encodes a copy of a buffer to another of its size.
 pub type Copy<B> = fn(
@@ -115,6 +116,27 @@ macro_rules! memory_contract {
             queues_that_share_buffers_neither_deadlock_nor_overlap,
             two_writers_do_not_tear,
             a_batch_keeps_values_until_it_resolves,
+        }
+    };
+}
+
+/// Declares the tests of [`contract::picked`]($crate::contract::picked) on the backend an expression gives, each with the attributes
+/// after it.
+#[macro_export]
+macro_rules! picked_contract {
+    ($backend:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::tests_on! {
+            [$(#[$attr])*] $backend, [$crate::contract::picked]:
+            wrong_picks_fail_their_batch,
+            wrong_staged_picks_fail_their_batch,
+            a_call_reads_its_rows_of_buffers_of_all,
+            a_staged_call_reads_its_rows_of_buffers_of_all,
+            latent_rows_that_pick_nothing_read_zeros,
+            staged_rows_that_pick_nothing_read_zeros,
+            latent_reads_refuse_what_they_cant_read,
+            staged_reads_refuse_what_they_cant_read,
+            calls_past_their_buffers_are_refused,
+            staged_rows_of_any_lengths_read_as_alone,
         }
     };
 }

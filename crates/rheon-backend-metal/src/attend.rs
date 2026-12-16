@@ -1,11 +1,13 @@
 //! Reading keys and values: by a range of places for each row, or by the places that its rows of picks name, of one source or more.
 
+pub mod latent;
+
 use std::{ptr, sync::Arc};
 
 use rheon_core::{CacheRows, DType, Error, Result};
 use rheon_layers::attn::{
-    Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, ScoreStep, Sources,
-    Weighting, check_attend, check_attend_picked,
+    Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedSource, ScoreStep,
+    Sources, Weighting, check_attend, check_attend_picked,
 };
 
 use crate::{
@@ -29,6 +31,9 @@ const THREADS: usize = 256;
 const PICKS: usize = 350;
 const SINKS: usize = 351;
 const STEPS: usize = 352;
+
+/// The function constant that says a call's picks may be in blocks.
+const ORDERED: usize = 358;
 
 /// The function constant that says a read by blocks is read `Wide`.
 const WIDE: usize = 354;
@@ -67,6 +72,74 @@ fn read(begin: usize, count: usize) -> Result<[u32; 3]> {
     };
     Ok([word(begin)?, word(count)?, k])
 }
+
+/// Bytes of a source's entry of the table that the kernels check picks by.
+const SOURCE: usize = 24;
+
+/// Adds a source's entry to `table`, as `attend.metal`'s `AttendSource`: the place of its first key, the keys it holds, its picks of a
+/// row, and their order.
+fn source(
+    table: &mut Vec<u8>,
+    first: usize,
+    held: usize,
+    (width, order): (usize, PickOrder),
+) -> Result<()> {
+    let word =
+        |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("sizes past 2^32, on Metal"));
+    let block = match order {
+        PickOrder::Ascending => 0,
+        PickOrder::Blocks { block } => block,
+    };
+    let first = u64::try_from(first).map_err(|_| Error::Unsupported("places past 2^64"))?;
+    table.extend(first.to_ne_bytes());
+    for v in [held, width, block, 0] {
+        table.extend(word(v)?.to_ne_bytes());
+    }
+    Ok(())
+}
+
+/// Records `attend.metal`'s `check_picks`, a check of `rows` rows of picks of a source, at places from `start`, each once and its blocks
+/// pairwise, against each row's length if given: `counts` gets each row's count, or a word that says it's wrong. A wrong row fails the
+/// batch.
+///
+/// # Safety
+///
+/// `picks` must hold the rows, and `lengths` and `counts` a word each.
+unsafe fn check_picks(
+    backend: &Backend,
+    batch: &mut Batch,
+    (picks, table): (View, Vec<u8>),
+    [start, rows]: [usize; 2],
+    lengths: Option<View>,
+    counts: View,
+) -> Result<()> {
+    let launch = Launch {
+        kernel: Kernel::new(Family::Attend, "check_picks", &["uint".into()]),
+        grid: Grid::Groups([rows, 1, 1]),
+        group: [CHECKING, 1, 1],
+    };
+    let start = u64::try_from(start).map_err(|_| Error::Unsupported("places past 2^64"))?;
+    let lengthed = u32::from(lengths.is_some());
+    // Without lengths, the kernel reads none: the counts stand in for them.
+    let lengths = lengths.unwrap_or_else(|| counts.clone());
+    let arguments = Arguments::default()
+        .buffer(0, picks, Use::Read)
+        .buffer(1, counts, Use::Write)
+        .bytes(2, table)
+        .constant(3, start.to_ne_bytes())
+        .buffer(4, lengths, Use::Read)
+        .constant(5, lengthed.to_ne_bytes())
+        .flag(
+            backend,
+            6,
+            "a pick that its row can't read, or a read length other than its picks",
+        )?;
+    // SAFETY: as for this function.
+    unsafe { base::launch(backend, batch, &launch, arguments) }
+}
+
+/// Threads of a threadgroup of [`check_picks`].
+const CHECKING: usize = 256;
 
 /// Runs of a row that reads `count` places.
 const fn runs(count: usize) -> usize {
@@ -240,6 +313,8 @@ struct Reading<'a> {
     combining: &'a Combining<'a, Backend>,
     scalar: Scalar,
     form: ReadForm,
+    /// Whether picks of a source may be in blocks.
+    ordered: bool,
 }
 
 impl Reading<'_> {
@@ -281,7 +356,7 @@ impl Reading<'_> {
         sources: &[&KeyedRows<'_, Backend>],
         out: &Buffer,
         at: usize,
-        (reads, widths): (&[[u32; 3]], &[usize]),
+        (reads, widths): (&[[u32; 3]], &[(usize, PickOrder)]),
     ) -> Result<Prepared> {
         let p = self.params;
         let (dtype, w) = (p.dtype, p.widths()?);
@@ -321,21 +396,19 @@ impl Reading<'_> {
         sizes.extend(place(s.start)?.to_ne_bytes());
         sizes.extend(place(s.first)?.to_ne_bytes());
         let steps = self.combining.steps.len();
-        let width = widths.iter().sum();
+        let width = widths.iter().map(|&(width, _)| width).sum();
         for v in [p.heads, p.key_heads, most, held(s), width, steps] {
             sizes.extend(word(v)?.to_ne_bytes());
         }
         sizes.extend(p.scale.to_ne_bytes());
         sizes.extend(word(widths.len())?.to_ne_bytes());
-        let mut sources_table = Vec::new();
+        let mut sources_table = Vec::with_capacity(MOST_SOURCES * SOURCE);
         for at in 0..MOST_SOURCES {
             let (first, held, width) = match (sources.get(at), widths.get(at)) {
                 (Some(source), Some(&width)) => (source.first, held(source), width),
-                _ => (0, 0, 0),
+                _ => (0, 0, (0, PickOrder::Ascending)),
             };
-            sources_table.extend(place(first)?.to_ne_bytes());
-            sources_table.extend(word(held)?.to_ne_bytes());
-            sources_table.extend(word(width)?.to_ne_bytes());
+            source(&mut sources_table, first, held, width)?;
         }
         let table = reads
             .iter()
@@ -403,6 +476,7 @@ impl Reading<'_> {
             (SINKS, self.combining.sink.is_some()),
             (STEPS, !self.combining.steps.is_empty()),
             (WIDE, self.combining.weighting == Weighting::Wide),
+            (ORDERED, self.ordered),
         ];
         let heads = self.params.heads;
         let launch = |name, grid, group, more: &[(usize, bool)]| Launch {
@@ -478,15 +552,18 @@ impl Reading<'_> {
         [queries, out]: [&Buffer; 2],
         at: usize,
         reads: &[[u32; 3]],
-        picks: Option<&[(&Buffer, usize)]>,
+        picks: Option<&[(&Buffer, usize, PickOrder)]>,
     ) -> Result<()> {
         let (p, rows) = (self.params, sources[0].rows);
         if rows == 0 {
             return Ok(());
         }
         let (dtype, w) = (p.dtype, p.widths()?);
-        let widths: Vec<usize> = picks.map_or_else(Vec::new, |picks| {
-            picks.iter().map(|&(_, width)| width).collect()
+        let widths: Vec<(usize, PickOrder)> = picks.map_or_else(Vec::new, |picks| {
+            picks
+                .iter()
+                .map(|&(_, width, order)| (width, order))
+                .collect()
         });
         // SAFETY: as for this function.
         let prepared = unsafe { self.prepare(batch, sources, out, at, (reads, &widths)) }?;
@@ -499,7 +576,7 @@ impl Reading<'_> {
             .buffer(2, values, Use::Read);
         let own: Option<Vec<View>> = picks.map(|picks| {
             (picks.iter())
-                .map(|&(picks, width)| view(picks).part(DType::U32, at * width, rows * width))
+                .map(|&(picks, width, _)| view(picks).part(DType::U32, at * width, rows * width))
                 .collect()
         });
         if let Some(own) = &own {
@@ -531,7 +608,7 @@ impl Reading<'_> {
         | ReadForm::Heads { splits }
         | ReadForm::ScoresOnce { splits } = self.form
         {
-            let room = widths.iter().sum();
+            let room = widths.iter().map(|&(width, _)| width).sum();
             // SAFETY: as for this function.
             return unsafe { self.blocks(batch, arguments, &template, rows, splits, room) };
         }
@@ -539,6 +616,7 @@ impl Reading<'_> {
             (PICKS, picks.is_some()),
             (SINKS, sunk),
             (STEPS, !self.combining.steps.is_empty()),
+            (ORDERED, self.ordered),
         ];
         let launch = Launch {
             kernel: Kernel::new(Family::Attend, "attend", &template).with_constants(&constants),
@@ -641,6 +719,7 @@ impl<S: Sources> Attend<S> for Backend {
             combining,
             scalar,
             form: ReadForm::Tree,
+            ordered: false,
         };
         let mut at = 0;
         for s in sequences {
@@ -667,7 +746,7 @@ impl AttendPicked for Backend {
         batch: &mut Batch,
         params: &AttendParams,
         combining: &Combining<'_, Self>,
-        queries: &Buffer,
+        queries: &CacheRows<'_, Self>,
         sources: &[PickedSource<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
@@ -675,7 +754,8 @@ impl AttendPicked for Backend {
     }
 }
 
-/// [`AttendPicked::attend_picked`] in a given form, or each sequence's [chosen](ReadForm::chosen) one.
+/// [`AttendPicked::attend_picked`] in a given form, or each sequence's [chosen](ReadForm::chosen) one. A read weighed
+/// [`Weighting::Once`] or [`Weighting::Staged`] has one form, and fails in another.
 ///
 /// # Errors
 ///
@@ -691,12 +771,18 @@ pub fn attend_picked_in(
     form: Option<ReadForm>,
     params: &AttendParams,
     combining: &Combining<'_, Backend>,
-    queries: &Buffer,
+    queries: &CacheRows<'_, Backend>,
     sources: &[PickedSource<'_, Backend>],
     out: &mut Buffer,
 ) -> Result<()> {
     let scalar = Scalar::new(params.dtype)?;
     let rows = check_attend_picked(params, combining, queries, sources, out)?;
+    if let weighting @ (Weighting::Once { .. } | Weighting::Staged) = combining.weighting {
+        if form.is_some() {
+            return Err(Error::Unsupported("a latent read in another form"));
+        }
+        return latent::read(backend, batch, params, weighting, queries, &sources[0], out);
+    }
     let gpu = Gpu::of(backend)?;
     let forms: Vec<ReadForm> = (sources[0].sequences.iter())
         .map(|s| {
@@ -715,8 +801,13 @@ pub fn attend_picked_in(
     }
     let width: usize = sources.iter().map(|source| source.picks.1).sum();
     let reads = vec![read(0, width)?; rows];
-    let picks: Vec<(&Buffer, usize)> = sources.iter().map(|source| source.picks).collect();
-    let mut at = 0;
+    let picks: Vec<(&Buffer, usize, PickOrder)> = (sources.iter())
+        .map(|source| (source.picks.0, source.picks.1, source.order))
+        .collect();
+    let ordered = sources
+        .iter()
+        .any(|source| source.order != PickOrder::Ascending);
+    let mut at = queries.start;
     for ((index, s), form) in sources[0].sequences.iter().enumerate().zip(forms) {
         let reading = Reading {
             backend,
@@ -724,15 +815,40 @@ pub fn attend_picked_in(
             combining,
             scalar,
             form,
+            ordered,
         };
         let own: Vec<&KeyedRows<'_, Backend>> = sources
             .iter()
             .map(|source| &source.sequences[index])
             .collect();
-        let reads = &reads[at..at + s.rows];
+        let reads = &reads[at - queries.start..at - queries.start + s.rows];
+        // Picks in blocks are checked once a row, their blocks pairwise, before the read's own checks.
+        let ordered = own.iter().zip(sources);
+        for (keyed, picked) in
+            ordered.filter(|(_, p)| s.rows > 0 && p.order != PickOrder::Ascending)
+        {
+            let (picks, width) = picked.picks;
+            let mut table = Vec::with_capacity(SOURCE);
+            let held = keyed.keys.iter().map(|part| part.rows).sum();
+            source(&mut table, keyed.first, held, (width, picked.order))?;
+            let rows_of = view(picks).part(DType::U32, at * width, s.rows * width);
+            let counts = View::from(Arc::new(Allocation::new(backend, s.rows * 4)?));
+            // SAFETY: the call is checked: the picks hold the rows', and the counts a word each.
+            unsafe {
+                check_picks(
+                    backend,
+                    batch,
+                    (rows_of, table),
+                    [s.start, s.rows],
+                    None,
+                    counts,
+                )
+            }?;
+        }
+        let buffers = [queries.buffer, &*out];
         // SAFETY: the call is checked; each row reads at most each source's width of places, which the kernel checks before it loads
         // by them.
-        unsafe { reading.sequence(batch, &own, [queries, out], at, reads, Some(&picks)) }?;
+        unsafe { reading.sequence(batch, &own, buffers, at, reads, Some(&picks)) }?;
         at += s.rows;
     }
     Ok(())

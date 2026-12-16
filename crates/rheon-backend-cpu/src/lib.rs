@@ -450,6 +450,13 @@ impl Buffer {
         Ok(())
     }
 
+    /// Overwrites the bytes from `offset` with `bytes`, which must fit.
+    fn overwrite_at(&self, offset: usize, bytes: &[u8]) -> Result<()> {
+        let range = self.0.within(offset, bytes.len())?;
+        self.0.change_at(&range, |to| to.copy_from_slice(bytes));
+        Ok(())
+    }
+
     fn alias(&self) -> Self {
         Self(Arc::clone(&self.0), self.1)
     }

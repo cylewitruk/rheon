@@ -862,32 +862,52 @@ impl ExpandBlocks for Backend {
                 let listed = (ids.filter(|_| ranks))
                     .map(|ids| view(ids).part(DType::U32, ranked * keep, keep));
                 ranked += usize::from(ranks);
-                let launch = Launch {
-                    kernel: Kernel::new(Family::Attn, "place_picks", &["uint".into()]),
-                    grid: Grid::Groups([1, 1, 1]),
-                    group: [WRITERS, 1, 1],
-                };
                 let row = view(out).part(DType::U32, r * picks, picks);
-                // Without ids, the output is bound in their place, and not read.
-                let bound = listed.clone().unwrap_or_else(|| row.clone());
-                let buffers = [(bound, Use::Read), (row, Use::Write)];
-                let sizes = [
-                    place,
-                    kept,
-                    index.block,
-                    picks,
-                    usize::from(index.tail),
-                    usize::from(listed.is_some()),
-                ];
-                let [place, kept, block, picks, tail, listed] = sizes.map(constant);
-                let arguments =
-                    Arguments::in_order(buffers, [place?, kept?, block?, picks?, tail?, listed?]);
+                let sizes = [place, kept, index.block, picks];
                 // SAFETY: the checked sizes say that the ids hold the row's, and the output its places.
-                unsafe { base::launch(self, batch, &launch, arguments) }?;
+                unsafe { place_picks(self, batch, sizes, index.tail, listed, row) }?;
             }
             Ok(())
         })
     }
+}
+
+/// Records the row of picks of a row at `place`, as [`ExpandBlocks`] writes it: its `kept` blocks of `block` places, from `ids` up to
+/// the first it doesn't see if listed, else the first ones; the rest of its unfinished block if `tail`; then [`UNPICKED`](
+/// rheon_layers::attn::UNPICKED) to `picks` of them.
+///
+/// # Safety
+///
+/// `ids` must hold `kept` ids if listed, and `out` the row's picks.
+pub unsafe fn place_picks(
+    backend: &Backend,
+    batch: &mut Batch,
+    [place, kept, block, picks]: [usize; 4],
+    tail: bool,
+    ids: Option<View>,
+    out: View,
+) -> Result<()> {
+    let launch = Launch {
+        kernel: Kernel::new(Family::Attn, "place_picks", &["uint".into()]),
+        grid: Grid::Groups([1, 1, 1]),
+        group: [WRITERS, 1, 1],
+    };
+    // Without ids, the output is bound in their place, and not read.
+    let listed = ids.is_some();
+    let bound = ids.unwrap_or_else(|| out.clone());
+    let buffers = [(bound, Use::Read), (out, Use::Write)];
+    let sizes = [
+        place,
+        kept,
+        block,
+        picks,
+        usize::from(tail),
+        usize::from(listed),
+    ];
+    let [place, kept, block, picks, tail, listed] = sizes.map(constant);
+    let arguments = Arguments::in_order(buffers, [place?, kept?, block?, picks?, tail?, listed?]);
+    // SAFETY: as for this function.
+    unsafe { base::launch(backend, batch, &launch, arguments) }
 }
 
 impl PoolKeys for Backend {
