@@ -84,22 +84,24 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 - **A piece describes itself** without `B` or `Q` (`Describe`): plain data, its sizes and the names of its tensors under its own,
   which it lists (`Named`). A piece without a description isn't held by a spec.
 - **A description loads its piece,** by a trait of its slot over `B` and `Q`: `LoadMixer<B, Q, M>` (its states' settings, its own
-  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`. It is handed a `LoadCx`: the loader, the rows' type and width, and the
-  rotation tables made so far. The running traits (`Mixer`, `Feed`, …) don't change for it.
+  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`; and attention's rotation, `LoadRotation<B, Q, R>`. It is handed a
+  `LoadCx`: the loader, the rows' type and width, and the rotation tables made so far. The running traits (`Mixer`, `Feed`, …) don't
+  change for it.
 - **A spec** (`Spec<C>`) is the model's settings, its declarations and its runs, in order. A declaration is a part's weights, named
   once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
   copyable handle and may run any number of times, its runs sharing its weights by `Arc`. A mixer's run writes a state of its own
   unless it is given others (`States`); a mixer's run may read and write values of the step (`Passed`), a feed's passes none.
 - **Resolved once** (`Resolved`), knowing no backend: the decoder's layout, each part's declaration, each state's writer, and the
-  matrices it loads (`Resolved::names`). It refuses a declaration without its entry; a state that no part writes, or that two
-  write; a part that uses a state twice, or reads its rows of the step (`ReadsStep`) before their writer runs, while what earlier
-  steps kept (`ReadsKept`) may be read anywhere; a value read before a part writes it, or written twice; and a feed that passes
-  values. A run of another spec's declaration is refused when it is added. `load` reads each declaration once, and `build` makes the
-  decoder, `Decoder<Described<C, Q>, B>`, whose settings are the resolved spec; the builder does both (`Engine::composed`, [below](#builder)).
+  matrices it loads (`Resolved::names`). It refuses a declaration without its entry; a state that no part writes, or that two write;
+  a part that uses a state twice, or reads its rows of the step (`ReadsStep`) before their writer runs, while what earlier steps
+  kept (`ReadsKept`) may be read anywhere; a value read before a part writes it, or written twice; a feed that passes values; and
+  more parts than the decoder numbers, by the decoder's own rule. A run of another spec's declaration is refused when it is added.
+  `load` reads each declaration once, and `build` makes the decoder, `Decoder<Described<C, Q>, B>`, whose settings are the resolved
+  spec; the builder does both (`Engine::composed`, [below](#builder)).
 - **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
-  `examples/composed` composes a mixer of its own so, outside the workspace. Where its running trait asks for an op the backend
-  lacks, the model isn't built, which a compile-fail doctest there holds. Two kinds of mixers in one model (`Either`) and routed
-  experts aren't composed yet.
+  `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. Where its
+  running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds. Two kinds of
+  mixers in one model (`Either`) and routed experts aren't composed yet.
 
 ## Builder
 

@@ -1,6 +1,6 @@
 //! A mixer that rheon doesn't have, [`Shift`], which a model composed in code runs as it runs rheon's own. Nothing of rheon is
 //! changed for it: it describes itself ([`Describe`], [`Named`]), loads itself ([`LoadMixer`]) and runs ([`Mixer`]) with ops that
-//! backends have.
+//! backends have. [`Interleaved`] replaces one piece of rheon's attention so: its rotation.
 //!
 //! # A piece the backend lacks
 //!
@@ -32,6 +32,10 @@
 //! ```
 
 #![forbid(unsafe_code)]
+
+mod interleaved;
+
+pub use interleaved::{Interleaved, InterleavedSpec};
 
 use std::num::NonZeroUsize;
 
