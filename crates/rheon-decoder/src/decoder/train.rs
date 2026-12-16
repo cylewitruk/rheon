@@ -25,7 +25,7 @@ use rheon_layers::{
 use rheon_mixers::{Mixer, MixerBack, MixerSlots, StatesBack};
 use rheon_states::{StateBack, States};
 
-use super::{Decoder, KeptOf, StateOf, layers};
+use super::{Decoder, DraftShortcut, KeptOf, StateOf, layers};
 use crate::{
     Asked, Blocking, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart, Feed, FeedBack,
     FeedSlots, JoinSlots, Model, TokenPart, TokenSlots, Work,
@@ -50,7 +50,7 @@ const fn blocking(block: Option<NonZeroUsize>) -> Blocking {
 /// Its head's statistics, of its training plans.
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Stats<B> for Decoder<M, B, E, T>
 where
-    B: Residual<M::Shortcut> + TokenStats + CopyRows,
+    B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>> + TokenStats + CopyRows,
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
@@ -170,6 +170,7 @@ fn needed(value: Option<ValueId>, what: &str) -> Result<ValueId> {
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T> Trains<B> for Decoder<M, B, E, T>
 where
     B: Residual<M::Shortcut>
+        + Residual<DraftShortcut<M, B>>
         + ResidualBack<M::Shortcut>
         + TokenStatsBack
         + CopyRows
@@ -270,8 +271,8 @@ where
             Block::Attention {
                 sublayer,
                 passing: Passing::NONE,
-            } => self.part(sublayer).is_ok_and(|part| {
-                matches!(&part.work, Work::Mixer((uses, ..)) if uses.states.len() == 1 && uses.passing() == Passing::NONE)
+            } => self.work(sublayer).is_ok_and(|work| {
+                matches!(work, Work::Mixer((uses, ..)) if uses.states.len() == 1 && uses.passing() == Passing::NONE)
             }),
             Block::FeedForward { .. }
             | Block::ResidualEnter {
@@ -418,6 +419,7 @@ type Cx<'a, 'c, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T> Decoder<M, B, E, T>
 where
     B: Residual<M::Shortcut>
+        + Residual<DraftShortcut<M, B>>
         + ResidualBack<M::Shortcut>
         + TokenStatsBack
         + CopyRows
@@ -448,7 +450,7 @@ where
         cx: &mut Cx<'_, '_, M, B>,
     ) -> Result<()> {
         let b = &*self.backend;
-        let Work::Mixer((mixer, params, weights)) = &self.part(sublayer)?.work else {
+        let Work::Mixer((mixer, params, weights)) = self.work(sublayer)? else {
             return Err(super::other_kind(sublayer));
         };
         let ([used], Passing::NONE) = (&mixer.states[..], mixer.passing()) else {
@@ -544,7 +546,7 @@ where
     ) -> Result<()> {
         let b = &*self.backend;
         let (Work::Feed((params, weights)) | Work::Experts(_, Some((params, weights)))) =
-            &self.part(sublayer)?.work
+            self.work(sublayer)?
         else {
             return Err(super::other_kind(sublayer));
         };

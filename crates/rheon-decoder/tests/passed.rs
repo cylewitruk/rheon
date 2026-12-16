@@ -209,12 +209,7 @@ fn loaded(config: Config) -> Loaded<Relay, Backend> {
     Loaded {
         states,
         parts: parts.collect(),
-        shortcut: PlainParams {
-            dtype: T,
-            hidden: HIDDEN,
-            norm_eps: 1e-6,
-            rounding: NormRounding::Once,
-        },
+        shortcut: plain(),
         last: Buffer::from_f32s(&norm(0)),
         ends: (
             TableParams {
@@ -231,6 +226,16 @@ fn loaded(config: Config) -> Loaded<Relay, Backend> {
     }
 }
 
+/// How the parts join the streams, of the trunk and the layer that guesses alike.
+fn plain() -> PlainParams {
+    PlainParams {
+        dtype: T,
+        hidden: HIDDEN,
+        norm_eps: 1e-6,
+        rounding: NormRounding::Once,
+    }
+}
+
 /// The layer that guesses of `config`, if it has one: a probe over pairs.
 fn guessing(config: Config) -> Option<LoadedDraft<Relay, Backend>> {
     let Work::Mixer(uses) = Relay::draft(&config).unwrap()?.parts.remove(0) else {
@@ -244,6 +249,7 @@ fn guessing(config: Config) -> Option<LoadedDraft<Relay, Backend>> {
                 norm: Buffer::from_f32s(&norm(7)),
             }),
         }],
+        shortcut: plain(),
         join: (
             StreamJoinParams {
                 dtype: T,

@@ -6,10 +6,7 @@ use rheon_core::{
     lower::LowerCx,
     sequence::StepSequence,
 };
-use rheon_layers::{
-    base::ExactTerm,
-    residual::{Residual, Streams as _},
-};
+use rheon_layers::{base::ExactTerm, residual::Streams as _};
 use rheon_mixers::Mixer;
 use rheon_states::{Decided, Held, Paired, State, States, successors as after_pairs};
 
@@ -18,8 +15,8 @@ use crate::{DraftJoin, Ends, ExpertPart, Feed, Model, ProductsOf, TokenPart};
 
 type Cx<'a, 'b, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
 
-/// The input of the layer that guesses: for each sequence, the row that waited, if one did, and the step's rows, each joined with the
-/// embedding of the token after it. Decides how many pairs there are, and keeps the row that waits after the step, if one does. The
+/// The input of the layer that guesses: for each sequence, the row that waited, if one did, and the step's rows, what it's fed of each,
+/// joined with the embedding of the token after it into its own streams. Decides how many pairs there are, and keeps the row that waits after the step, if one does. The
 /// room's pairs after them are joined with an embedding of zeros: what they give isn't kept.
 pub fn input<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
     d: &Decoder<M, B, E, T>,
@@ -27,7 +24,7 @@ pub fn input<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
     cx: &mut Cx<'_, '_, M, B>,
 ) -> Result<()>
 where
-    B: Residual<M::Shortcut>,
+    B: Backend,
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
@@ -46,7 +43,8 @@ where
         0 => 0,
         len => TensorDesc::count_rows(DType::U32, 1, len)?,
     };
-    let width = shortcut.streams(1).byte_len();
+    // What it's fed of a row of the trunk, and the embedding of a token.
+    let width = d.fed(1).byte_len();
     let (t, hidden) = (shortcut.dtype(), shortcut.hidden());
     let mut held = cx.sequences.held(guessing.waiting)?;
     let waited = held.iter().map(Held::waiting).collect::<Result<Vec<_>>>()?;
@@ -104,7 +102,7 @@ where
             });
             start += own;
         }
-        copied = b.alloc_unset(&shortcut.streams(room))?;
+        copied = b.alloc_unset(&d.fed(room))?;
         M::Join::copy_rows(b, cx.batch, width, &from, &mut copied)?;
         &copied
     };
@@ -123,7 +121,7 @@ where
         spread = spread_out::<B, M::Quant, M::Join>(b, cx.batch, row, &embedded, (&rooms, &pairs))?;
         &spread
     };
-    let mut joined = b.alloc_unset(&shortcut.streams(room))?;
+    let mut joined = b.alloc_unset(&draft.shortcut.streams(room))?;
     let ((params, weights), terms) = (&draft.join, d.join_terms());
     let arithmetic = M::arithmetic(&d.config, cx.shape(), ProductsOf::Join);
     M::Join::encode::<T>(
@@ -194,7 +192,7 @@ pub fn picked<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
     cx: &mut Cx<'_, '_, M, B>,
 ) -> Result<Option<Picked<B>>>
 where
-    B: Residual<M::Shortcut>,
+    B: Backend,
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
@@ -220,7 +218,7 @@ pub fn picked_streams<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
     cx: &mut Cx<'_, '_, M, B>,
 ) -> Result<Option<B::Buffer>>
 where
-    B: Residual<M::Shortcut>,
+    B: Backend,
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,

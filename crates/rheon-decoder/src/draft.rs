@@ -6,10 +6,10 @@ use rheon_core::{
 };
 use rheon_layers::{
     base::{
-        Binary, CopyRows, Elementwise, Linear, NormParams, RmsNormOnce, SlotVisit, Term, TermSlot,
-        borrow_slot, check_slot, product_with,
+        Binary, CopyRows, Elementwise, Linear, NormParams, RmsNorm, RmsNormOnce, SlotVisit, Term,
+        TermSlot, borrow_slot, check_slot, product_with,
     },
-    residual::Streams,
+    residual::{Plain, ResidualKind, Streams},
 };
 
 use crate::Layout;
@@ -27,13 +27,26 @@ pub struct DraftLayout {
     pub waiting: u16,
 }
 
-/// How a layer that guesses joins the trunk's streams of a row and the embedding of the token after it into its own streams, with
-/// weights in format `Q`.
+/// What a layer that guesses is fed of each row of the trunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fed {
+    /// Its streams.
+    Streams,
+    /// Its streams merged, as the head reads them.
+    Merged,
+}
+
+/// How a layer that guesses joins what it's fed of a row of the trunk and the embedding of the token after it into its own streams,
+/// with weights in format `Q`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't join a guess on `{B}` with weights in format `{Q}`",
     label = "this doesn't implement `DraftJoin<{B}, {Q}>`"
 )]
 pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
+    /// How the layer that guesses' parts join its streams, over a trunk whose parts join theirs as `Trunk` does.
+    type Shortcut<Trunk: ResidualKind>: ResidualKind;
+    /// What it's fed of each row of the trunk.
+    const FED: Fed;
     /// Sizes and settings.
     type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
     /// What a model keeps.
@@ -52,8 +65,15 @@ pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
         terms: &Self::Terms<T::Record>,
     ) -> Result<()>;
 
-    /// Whether a join fits streams `streams`. Asked when a model is made.
-    fn check(params: &Self::Params, weights: &Self::Weights, streams: &impl Streams) -> Result<()>;
+    /// Whether a join fits a trunk of streams `trunk` and the layer that guesses' own, `own`, its matrices as `backend` holds them.
+    /// Asked when a model is made.
+    fn check(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        trunk: &impl Streams,
+        own: &impl Streams,
+    ) -> Result<()>;
 
     /// Encodes the rows of `from`, each `width` bytes wide, one after another into `out`, which they fill: the copies that the layer
     /// that guesses' input and its last kept pairs need.
@@ -65,9 +85,9 @@ pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
         out: &mut B::Buffer,
     ) -> Result<()>;
 
-    /// Encodes the join, of weights and terms `join`, of each row of `rows`, the trunk's streams, and of `embedded`, the embedding of
-    /// the token after it, into `out`, streams of the same size. Its products use the weights that `arithmetic` names, a choice for
-    /// each in their record's order.
+    /// Encodes the join, of weights and terms `join`, of each row of `rows`, what it's fed of the trunk's, and of `embedded`, the
+    /// embedding of the token after it, into `out`, the layer that guesses' streams of as many rows. Its products use the weights that
+    /// `arithmetic` names, a choice for each in their record's order.
     #[expect(clippy::too_many_arguments, reason = "the operands of a join")]
     fn encode<T: Term<B>>(
         backend: &B,
@@ -86,6 +106,8 @@ pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
 pub struct NoDraft;
 
 impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
+    type Shortcut<Trunk: ResidualKind> = Trunk;
+    const FED: Fed = Fed::Streams;
     type Params = ();
     type Weights = ();
     type Terms<R: Send + Sync> = ();
@@ -96,7 +118,7 @@ impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
         Ok(())
     }
 
-    fn check((): &(), (): &(), _: &impl Streams) -> Result<()> {
+    fn check(_: &B, (): &(), (): &(), _: &impl Streams, _: &impl Streams) -> Result<()> {
         Err(Error::Unsupported("a layer that guesses"))
     }
 
@@ -169,6 +191,8 @@ where
     B: Linear<Q> + RmsNormOnce + CopyRows + Elementwise,
     Q: QuantFormat,
 {
+    type Shortcut<Trunk: ResidualKind> = Trunk;
+    const FED: Fed = Fed::Streams;
     type Params = StreamJoinParams;
     type Weights = StreamJoinWeights<B::Matrix, B>;
     type Terms<R: Send + Sync> = StreamJoinTerms<TermSlot<R>>;
@@ -190,18 +214,22 @@ where
         check_slot::<B, Q, T>(backend, &weights.stream, &terms.stream)
     }
 
-    fn check(params: &Self::Params, weights: &Self::Weights, streams: &impl Streams) -> Result<()> {
-        let fits = params.dtype == streams.dtype()
-            && params.hidden == streams.hidden()
-            && params.streams == streams.count();
-        if !fits {
+    /// Its own streams are the trunk's.
+    fn check(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        trunk: &impl Streams,
+        own: &impl Streams,
+    ) -> Result<()> {
+        if !(fits(params, trunk) && fits(params, own)) {
             return Err(Error::InvalidConfig(format!(
-                "a join of {params:?} of streams of {} × {} {:?}",
-                streams.count(),
-                streams.hidden(),
-                streams.dtype()
+                "a join of {params:?} of streams of {trunk:?}, into {own:?}"
             )));
         }
+        let square = [params.hidden; 2];
+        check_matrix(backend, &weights.embed, square)?;
+        check_matrix(backend, &weights.stream, square)?;
         TensorDesc::new(DType::F32, [params.hidden]).check_bytes(weights.embed_norm.byte_len())?;
         let norms = TensorDesc::new(DType::F32, [params.streams, params.hidden]);
         norms.check_bytes(weights.stream_norm.byte_len())
@@ -272,6 +300,157 @@ where
     }
 }
 
+/// The embedding and the row, each normed, side by side, times one matrix: `T(W · [norm_e(e), norm_h(h)])`, as GLM-5's layer that
+/// guesses joins them, fed each row of the trunk merged, its own parts [`Plain`]. Norms round as [`RmsNorm`] does. Its one product is
+/// at the join's address.
+#[derive(Clone, Copy, Debug)]
+pub struct ConcatJoin;
+
+/// Sizes of a [`ConcatJoin`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConcatJoinParams {
+    /// Activation type, `T`.
+    pub dtype: DType,
+    /// Width of a row, and of an embedding.
+    pub hidden: usize,
+    /// Added to the mean square of the norms.
+    pub eps: f32,
+}
+
+/// Weights of a [`ConcatJoin`].
+#[derive(Debug)]
+pub struct ConcatJoinWeights<M, B: Backend> {
+    /// The embedding's norm, `f32`, `[hidden]`.
+    pub embed_norm: B::Buffer,
+    /// The row's norm, `f32`, `[hidden]`.
+    pub row_norm: B::Buffer,
+    /// `W`, `[hidden, 2 · hidden]`.
+    pub join: M,
+}
+
+impl<B, Q> DraftJoin<B, Q> for ConcatJoin
+where
+    B: Linear<Q> + RmsNorm + CopyRows,
+    Q: QuantFormat,
+{
+    type Shortcut<Trunk: ResidualKind> = Plain;
+    const FED: Fed = Fed::Merged;
+    type Params = ConcatJoinParams;
+    type Weights = ConcatJoinWeights<B::Matrix, B>;
+    type Terms<R: Send + Sync> = TermSlot<R>;
+
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        borrow_slot(terms)
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        _: &Self::Params,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()> {
+        check_slot::<B, Q, T>(backend, &weights.join, terms)
+    }
+
+    /// The trunk's rows, merged, and its own are as wide as the embedding.
+    fn check(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        trunk: &impl Streams,
+        own: &impl Streams,
+    ) -> Result<()> {
+        let rows = (params.dtype, params.hidden);
+        if !(of_rows(rows, trunk) && of_rows(rows, own) && own.count() == 1) {
+            return Err(Error::InvalidConfig(format!(
+                "a join of {params:?} of rows of {trunk:?}, into {own:?}"
+            )));
+        }
+        let norm = TensorDesc::new(DType::F32, [params.hidden]);
+        norm.check_bytes(weights.embed_norm.byte_len())?;
+        norm.check_bytes(weights.row_norm.byte_len())?;
+        check_matrix(backend, &weights.join, [params.hidden, 2 * params.hidden])
+    }
+
+    fn copy_rows(
+        backend: &B,
+        batch: &mut B::Batch,
+        width: usize,
+        from: &[CacheRows<'_, B>],
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        backend.copy_rows(batch, width, from, out)
+    }
+
+    fn encode<T: Term<B>>(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        (weights, term): (&Self::Weights, &Self::Terms<&T::Record>),
+        arithmetic: &RecordArithmetic,
+        rows: &B::Buffer,
+        embedded: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        let (b, t, hidden) = (backend, params.dtype, params.hidden);
+        let count = TensorDesc::count_rows(t, hidden, embedded.byte_len())?;
+        let desc = |n, width| TensorDesc::new(t, [n, width]);
+        desc(count, hidden).check_bytes(rows.byte_len())?;
+        desc(count, hidden).check_bytes(out.byte_len())?;
+        let norm = NormParams {
+            dtype: t,
+            width: hidden,
+            eps: params.eps,
+        };
+        let mut normed = [
+            b.alloc_unset(&desc(count, hidden))?,
+            b.alloc_unset(&desc(count, hidden))?,
+        ];
+        let [embeddings, own] = &mut normed;
+        b.rms_norm(batch, &norm, &weights.embed_norm, embedded, embeddings)?;
+        b.rms_norm(batch, &norm, &weights.row_norm, rows, own)?;
+        // Each row's embedding, then the row.
+        let beside: Vec<_> = (0..count)
+            .flat_map(|row| {
+                normed.each_ref().map(|buffer| CacheRows {
+                    buffer,
+                    start: row,
+                    rows: 1,
+                })
+            })
+            .collect();
+        let mut sides = b.alloc_unset(&desc(count, 2 * hidden))?;
+        b.copy_rows(batch, hidden * t.size_bytes(), &beside, &mut sides)?;
+        let exact = (t, arithmetic.at(0));
+        product_with::<B, Q, T>(b, batch, exact, &weights.join, *term, &sides, out)
+    }
+}
+
+/// Whether a [`StreamJoin`] of `params` fits `streams`.
+fn fits(params: &StreamJoinParams, streams: &impl Streams) -> bool {
+    of_rows((params.dtype, params.hidden), streams) && params.streams == streams.count()
+}
+
+/// Fails unless `matrix`, as `backend` holds it, is of `shape`.
+fn check_matrix<B: Linear<Q>, Q: QuantFormat>(
+    backend: &B,
+    matrix: &B::Matrix,
+    shape: [usize; 2],
+) -> Result<()> {
+    let own = backend.shape(matrix);
+    if own != shape {
+        return Err(Error::Shape(format!(
+            "a join's matrix of {own:?}, not {shape:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `streams` are of rows of `dtype` and `hidden`.
+fn of_rows((dtype, hidden): (DType, usize), streams: &impl Streams) -> bool {
+    dtype == streams.dtype() && hidden == streams.hidden()
+}
+
 /// A [`DraftJoin`] that names its terms' slots, for term files.
 pub trait JoinSlots<B: Backend, Q: QuantFormat>: DraftJoin<B, Q> {
     /// Visits each of `terms`' slots that a join of `weights` has, by name.
@@ -285,6 +464,21 @@ pub trait JoinSlots<B: Backend, Q: QuantFormat>: DraftJoin<B, Q> {
 impl<B: Backend, Q: QuantFormat> JoinSlots<B, Q> for NoDraft {
     fn slots<R: Send + Sync>((): &(), (): &mut (), _: &mut impl SlotVisit<R>) -> Result<()> {
         Ok(())
+    }
+}
+
+impl<B, Q> JoinSlots<B, Q> for ConcatJoin
+where
+    B: Linear<Q> + RmsNorm + CopyRows,
+    Q: QuantFormat,
+{
+    /// Its one product, at the join's own address.
+    fn slots<R: Send + Sync>(
+        _: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        visit.slot(&[], terms)
     }
 }
 
