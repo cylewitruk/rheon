@@ -632,17 +632,23 @@ fn settings_that_cant_be_loaded_are_refused_before_their_weights() {
 
 #[test]
 fn more_parts_than_the_decoder_numbers_or_a_declaration_without_its_entry_are_refused() {
-    let mut many = spec::<Llamalike>();
-    let handle = many.declare_mixer(
-        attention(),
-        "layers.0.self_attn",
-        "layers.0.input_layernorm",
-    );
-    for _ in 0..=usize::from(u16::MAX) {
-        many.run_part(handle, Some(States::Given(Vec::new())), Passed::default())
-            .unwrap();
-    }
-    assert_matches!(many.resolve().map(|_| ()), Err(Error::InvalidConfig(_)));
+    // As many parts as a `u16` numbers, the decoder's bound, resolve; one more doesn't.
+    let many = |parts| {
+        let mut many = spec::<Llamalike>();
+        let handle = many.declare_mixer(
+            attention(),
+            "layers.0.self_attn",
+            "layers.0.input_layernorm",
+        );
+        for _ in 0..parts {
+            many.run_part(handle, Some(States::Given(Vec::new())), Passed::default())
+                .unwrap();
+        }
+        many.resolve().map(|_| ())
+    };
+    let most = usize::from(u16::MAX) + 1;
+    assert!(many(most).is_ok());
+    assert_matches!(many(most + 1), Err(Error::InvalidConfig(_)));
 
     // Declared without its entry, and run nowhere.
     let mut unused = spec::<Llamalike>().layers(1, layer);

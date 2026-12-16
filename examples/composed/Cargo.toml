@@ -1,6 +1,6 @@
 [package]
 name = "composed"
-description = "A crate outside rheon's workspace that composes models in code, one of them with a mixer of its own."
+description = "A crate outside rheon's workspace that composes models in code, with pieces of its own: a mixer, and an attention's rotation."
 version = "0.1.0"
 edition = "2024"
 publish = false
