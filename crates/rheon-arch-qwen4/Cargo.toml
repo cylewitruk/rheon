@@ -45,7 +45,6 @@ serde_json.workspace = true
 rheon-experts-ssd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2-metal = { workspace = true, features = ["MTLDevice", "MTLAllocation"] }
 rheon = { workspace = true, features = ["backend-metal"] }
 rheon-backend-metal = { workspace = true, features = ["quant-mlx"] }
 

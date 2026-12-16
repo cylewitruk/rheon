@@ -1793,7 +1793,6 @@ name = "rheon-arch-glm5"
 version = "0.1.0"
 dependencies = [
  "half",
- "objc2-metal",
  "rheon",
  "rheon-arch-glm5",
  "rheon-backend-cpu",
@@ -1873,7 +1872,6 @@ dependencies = [
 name = "rheon-arch-qwen4"
 version = "0.1.0"
 dependencies = [
- "objc2-metal",
  "regex",
  "rheon",
  "rheon-arch-qwen35",

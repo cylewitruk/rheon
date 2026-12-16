@@ -1,5 +1,10 @@
 //! Latent attention.
 
+#[cfg(feature = "testing")]
+mod capture;
+
+#[cfg(feature = "testing")]
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use rheon_core::{
@@ -97,6 +102,9 @@ struct Scratch {
     heads: View,
     /// For rows that are ranked at the same time, one each.
     lanes: Vec<Lane>,
+    /// Where a test keeps what the layer computes.
+    #[cfg(feature = "testing")]
+    capture: Option<RefCell<capture::Capturing>>,
 }
 
 /// The ranking of a row's blocks.
@@ -443,7 +451,13 @@ impl Layer<'_> {
         let rows = rows.iter().map(|row| [row.blocks, row.keep]);
         let rows: Vec<_> = rows.zip(&scratch.lanes).collect();
         // SAFETY: as above.
-        unsafe { best(self.backend, batch, self.scores().1, &rows) }
+        let ids = unsafe { best(self.backend, batch, self.scores().1, &rows) }?;
+        #[cfg(feature = "testing")]
+        if let Some(capture) = &scratch.capture {
+            // SAFETY: as above.
+            unsafe { capture.borrow_mut().ranked(self, batch, &rows, &ids) }?;
+        }
+        Ok(ids)
     }
 
     /// Records the scores of blocks in `f32`.
@@ -675,6 +689,8 @@ impl Layer<'_> {
                     })
                 })
                 .collect::<Result<_>>()?,
+            #[cfg(feature = "testing")]
+            capture: None,
         })
     }
 
@@ -847,11 +863,6 @@ impl<Q: Format> LatentAttention<Q> for Backend
 where
     Self: Linear<Q, Matrix = Matrix>,
 {
-    #[expect(
-        clippy::many_single_char_names,
-        clippy::too_many_lines,
-        reason = "a layer's parts in order"
-    )]
     fn latent_attention(
         &self,
         batch: &mut Batch,
@@ -862,6 +873,39 @@ where
         sequences: &mut [LatentState<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
+        self.latent::<Q>(
+            batch,
+            params,
+            weights,
+            arithmetic,
+            x,
+            sequences,
+            out,
+            |_| {},
+        )
+        .map(drop)
+    }
+}
+
+impl Backend {
+    /// Records [`LatentAttention::latent_attention`], once `tap` has seen its scratch, and returns the scratch.
+    #[expect(
+        clippy::many_single_char_names,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "a layer's parts in order"
+    )]
+    fn latent<Q: Format>(
+        &self,
+        batch: &mut Batch,
+        params: &LatentParams,
+        weights: &LatentWeights<Matrix, Self>,
+        arithmetic: &LatentArithmetic,
+        x: &Buffer,
+        sequences: &[LatentState<'_, Self>],
+        out: &Buffer,
+        tap: fn(&mut Scratch),
+    ) -> Result<Scratch> {
         let p = params;
         let (w, a) = (weights, arithmetic);
         let (dtype, hidden) = (p.dtype, p.hidden);
@@ -905,7 +949,8 @@ where
         let outputs = heads * p.value;
         let values = layer.values(total, outputs)?;
 
-        let scratch = layer.reserve(sequences)?;
+        let mut scratch = layer.reserve(sequences)?;
+        tap(&mut scratch);
         let product =
             |batch: &mut Batch, matrix: &Matrix, shape, choice, x: &Buffer, out: &Buffer| {
                 matrix.check_shape(shape)?;
@@ -966,7 +1011,7 @@ where
                     layer.layer_norm(batch, [total, index.dim], buffers)?;
                 }
                 rows.index = Some((queries, head_weights));
-                index_rows = Some((index, i, keys, gates));
+                index_rows = Some((index, i, keys, gates, projected));
             }
 
             let mut first = 0;
@@ -984,7 +1029,7 @@ where
                     layer.copy(batch, count * p.latent, from, next.clone())?;
                     let kept = layer.together(batch, &state.latents, next, count, p.latent)?;
                     let pooled = match (&index_rows, &state.index) {
-                        (Some((index, i, keys, gates)), Some(held)) => {
+                        (Some((index, i, keys, gates, _)), Some(held)) => {
                             let (key, gate) = (part(keys, index.dim), part(gates, index.dim));
                             let values = count * index.dim;
                             layer.copy(batch, values, key.clone(), view(held.next_keys))?;
@@ -1005,13 +1050,19 @@ where
                 first += count;
             }
 
+            #[cfg(feature = "testing")]
+            if let Some(capture) = &scratch.capture {
+                let projected = index_rows.as_ref().map(|(.., projected)| projected);
+                capture.borrow_mut().keep(p, sequences, &rows, projected);
+            }
             // SAFETY: as above.
             unsafe {
                 let buffers = [&rows.attended, &values];
                 layer.maps(batch, a.values, false, &w.values, total, buffers)?;
             }
-            product(batch, &w.o, [hidden, outputs], a.o, &values, &*out)
-        })
+            product(batch, &w.o, [hidden, outputs], a.o, &values, out)
+        })?;
+        Ok(scratch)
     }
 }
 

@@ -6,14 +6,14 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{HEAD, WINDOW, layers, whole};
+use common::{HEAD, WINDOW, layers, weighting, whole};
 use rheon_arch_deepseek4::{CandidateParams, IndexOps, Picked, candidates};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     CacheRows, Completion as _, DType, Dense, Profile, Queue as _, ReadBack, TensorDesc,
 };
 use rheon_layers::{
-    attn::{PickParams, ScoreParams, ScoredRows, Weighting},
+    attn::{PickParams, ScoreParams, ScoredRows},
     base::load,
 };
 use rheon_states::Place;
@@ -32,17 +32,6 @@ struct Device<B> {
     /// states' raw rows near; or the raw rows, `f32` products of the same inputs summed in the CPU's order from its zero, are its
     /// bytes, and the kept rows near.
     kept_exactly: bool,
-}
-
-/// How a profile's read weighs its picks.
-fn weighting(profile: Profile) -> Weighting {
-    match profile {
-        Profile::Replay => Weighting::Blocks {
-            slots: 64,
-            rounded: DType::BF16,
-        },
-        Profile::Native => Weighting::Wide,
-    }
 }
 
 /// Each layer from the same inputs: its writes, its heads' values before the grouped output, and its output, near the CPU's; and

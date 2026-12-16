@@ -63,6 +63,8 @@ pub fn outputs<B: Runs>(
 pub struct Ran {
     /// Each layer's heads' values before the grouped output, and its outputs.
     pub outputs: Vec<(Vec<f32>, Vec<f32>)>,
+    /// Each layer's heads' values as its read gives them, before they are turned back.
+    pub reads: Vec<Vec<f32>>,
     /// The bytes of each value that layers pass on (picks, candidates), by its number, each step's after the last's.
     pub passed: BTreeMap<u16, Vec<u8>>,
     /// The bytes of each state's rows kept after each step (window rows; entries and index keys), by its number: each tensor's,
@@ -88,6 +90,7 @@ pub fn run_layers<B: Runs>(
     let mut kept: BTreeMap<u16, (Params<B>, Kept<B>)> = BTreeMap::new();
     let mut ran = Ran {
         outputs: vec![(Vec::new(), Vec::new()); c.layers.len()],
+        reads: vec![Vec::new(); c.layers.len()],
         passed: BTreeMap::new(),
         kept: BTreeMap::new(),
         raw: BTreeMap::new(),
@@ -143,7 +146,7 @@ pub fn run_layers<B: Runs>(
                 reads,
                 writes: Vec::new(),
             };
-            let heads = Sparse::heads::<B, BlockFloat>(
+            let [read, heads] = Sparse::read_and_heads::<B, BlockFloat>(
                 b,
                 &mut batch,
                 (params, weights),
@@ -170,7 +173,7 @@ pub fn run_layers<B: Runs>(
             for (value, buffer) in used.writes.iter().zip(written) {
                 values.insert(*value, buffer);
             }
-            outs.push((heads, out));
+            outs.push((read, heads, out));
         }
         queue.commit(batch).wait_host().unwrap();
         keep_steps(b, steps, &mut kept, at, &mut ran);
@@ -200,11 +203,15 @@ fn keep_steps<B: Runs>(
     }
 }
 
-/// A layer's heads' values and its output.
-type Heads<B> = (<B as Backend>::Buffer, <B as Backend>::Buffer);
+/// A layer's heads' values as its read gives them and turned back, and its output.
+type Heads<B> = (
+    <B as Backend>::Buffer,
+    <B as Backend>::Buffer,
+    <B as Backend>::Buffer,
+);
 
 impl Ran {
-    /// Adds a step's passed `values`, and each layer's heads and `rows` rows of output of `outs`.
+    /// Adds a step's passed `values`, and each layer's read, heads and `rows` rows of output of `outs`.
     fn add_step<B: Runs>(
         &mut self,
         b: &B,
@@ -216,7 +223,8 @@ impl Ran {
             let bytes = b.read_back(buffer).unwrap();
             self.passed.entry(*value).or_default().extend(bytes);
         }
-        for (layer, (heads, out)) in outs.iter().enumerate() {
+        for (layer, (read, heads, out)) in outs.iter().enumerate() {
+            self.reads[layer].extend(device::read(b, T, read));
             self.outputs[layer].0.extend(device::read(b, T, heads));
             let out = device::read(b, T, out);
             self.outputs[layer].1.extend(&out[..rows * HIDDEN]);

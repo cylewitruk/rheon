@@ -49,8 +49,6 @@ use rheon_testing::{
 };
 use rheon_weights_safetensors::{Safetensors, write};
 
-mod recorded;
-
 /// What the models ask of a backend in `Q`, which the tests read from.
 trait Runs<Q: QuantFormat>:
     Debug
@@ -687,7 +685,7 @@ mod metal {
     use rheon_backend_cpu::Backend as Cpu;
     use rheon_backend_metal::Backend;
 
-    use super::{common::tokens, config, read_kind, recorded, source};
+    use super::{common::tokens, config, read_kind, source};
 
     /// The backend the tests run on.
     fn metal() -> Backend {
@@ -719,8 +717,12 @@ mod metal {
             let cuts = [n - 2, 1, 1];
             let [on_cpu] = read_kind(&cpu, kind, &config, &[&cuts]).try_into().unwrap();
             let [on_metal] = read_kind(&gpu, kind, &config, &[&cuts]).try_into().unwrap();
-            recorded::check(&format!("qwen4_{kind}_cpu"), &bytes(on_cpu));
-            recorded::check_gpu(&format!("qwen4_{kind}_metal"), &bytes(on_metal));
+            rheon_testing::recorded!().check(&format!("qwen4_{kind}_cpu"), &bytes(on_cpu));
+            rheon_testing::recorded!().check_gpu(
+                &rheon_backend_metal::architecture().unwrap(),
+                &format!("qwen4_{kind}_metal"),
+                &bytes(on_metal),
+            );
         }
     }
 }

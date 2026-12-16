@@ -25,9 +25,6 @@ use rheon_experts::Resident;
 use rheon_layers::moe::OnHost;
 use rheon_testing::values::{floats, near_largest as near};
 
-#[cfg(target_os = "macos")]
-mod recorded;
-
 /// What the model asks of a backend, which the tests read from.
 trait Runs: Debug + made::Runs {}
 
@@ -725,69 +722,99 @@ macro_rules! on_each_device {
     };
 }
 
-#[cfg(target_os = "macos")]
-mod metal {
+/// The made-up model's runs that are recorded, and the CPU's, which hold anywhere.
+mod recordings {
     use std::{ops::Range, sync::Arc};
 
     use rheon_arch_glm5::{
         Config, ExpertLimits, ProductLimits,
-        testing::steps::{self as made, Engine, Format, Made, OnDemandStore, config},
+        testing::steps::{self as made, Engine, Made, OnDemandStore, config},
     };
     use rheon_backend_cpu::Backend as Cpu;
-    use rheon_backend_metal::Backend;
     use rheon_core::{
         DType,
         Profile::{Native, Replay},
     };
     use rheon_layers::moe::OnHost;
 
-    use super::{Device, KINDS, Runs, VOCAB, guessing_steps, pieces, recorded, shape, tokens};
+    use super::{Format, KINDS, Runs, VOCAB, guessing_steps, pieces, shape, tokens};
 
-    /// Metal, in both profiles.
-    fn metal() -> Device<Backend> {
-        Device {
-            open: || Backend::new().unwrap(),
-            profiles: &[Replay, Native],
-            keep_freed: Backend::keep_freed,
-            kept_bytes: Backend::kept_bytes,
-        }
-    }
-
-    on_each_device!(metal());
-
-    rheon_testing::tests_on! {
-        [] metal(), [super::listed]:
-        a_replays_short_prompts_equal_decoding,
-        every_way_to_run_experts_gives_the_same,
-    }
-
-    /// Each kind's logits on Metal and the CPU in both profiles, over a prompt in pieces, a draft and decoded tokens, as recorded.
+    /// Each kind's logits on the CPU in both profiles, over a prompt in pieces, a draft and decoded tokens, as recorded.
     #[test]
     fn logits_are_those_recorded() {
         let tokens = tokens(40);
         for (dtype, format) in KINDS {
             for profile in [Replay, Native] {
                 let made = Made::new(dtype, format);
-                let config = || config(dtype).with_profile(profile);
+                let config = config(dtype).with_profile(profile);
                 let got = over(
-                    &engine(metal().backend(), config(), &made),
+                    &engine(Arc::new(Cpu::new()), config, &made),
                     &tokens,
                     pieces(),
                 );
-                let want = over(
-                    &engine(Arc::new(Cpu::new()), config(), &made),
-                    &tokens,
-                    pieces(),
-                );
-                let name = format!("glm5_{dtype:?}_{format:?}_{profile:?}");
-                recorded::check_gpu(&format!("{name}_metal"), &got);
-                recorded::check(&format!("{name}_cpu"), &want);
+                rheon_testing::recorded!()
+                    .check(&format!("glm5_{dtype:?}_{format:?}_{profile:?}_cpu"), &got);
+            }
+        }
+    }
+
+    /// Four-bit logits and guesses of a replay with product limits on the CPU, as recorded. Their long chunks round some products'
+    /// weights, the join's among them, so they aren't those of a replay without limits.
+    #[test]
+    fn limited_logits_are_those_recorded() {
+        let (dtype, format) = (DType::BF16, Format::FourBit);
+        let tokens = tokens(60);
+        let made = Made::new(dtype, format);
+        let replay = || config(dtype).with_profile(Replay);
+        let drafting = || made::drafting(dtype).with_profile(Replay);
+        let cpu = || Arc::new(Cpu::new());
+
+        // Without the layer that guesses.
+        let on_cpu = over(
+            &engine(cpu(), limited(replay()), &made),
+            &tokens,
+            limited_pieces(),
+        );
+        let unlimited = over(&engine(cpu(), replay(), &made), &tokens, limited_pieces());
+        // A 16-row chunk keeps a decode step's weights; one of 17 rows rounds the experts', and one of 21 more.
+        let rows = |range: Range<usize>| range.start * VOCAB * 2..range.end * VOCAB * 2;
+        assert_eq!(on_cpu[rows(0..16)], unlimited[rows(0..16)]);
+        assert_ne!(on_cpu[rows(16..33)], unlimited[rows(16..33)]);
+        assert_ne!(on_cpu[rows(33..54)], unlimited[rows(33..54)]);
+        rheon_testing::recorded!().check("glm5_limits_BF16_FourBit_Replay_cpu", &on_cpu);
+
+        // With it: the join's product is rounded in the long chunk too, which only the check after it reads.
+        let on_cpu = guessed(
+            &engine(cpu(), made::guessing(limited(drafting())), &made),
+            limited_steps(&tokens),
+        );
+        let unlimited = guessed(
+            &engine(cpu(), made::guessing(drafting()), &made),
+            limited_steps(&tokens),
+        );
+        assert_ne!(on_cpu, unlimited, "limits that round nothing pin nothing");
+        rheon_testing::recorded!().check("glm5_limits_guesses_BF16_FourBit_Replay_cpu", &on_cpu);
+    }
+
+    /// Each kind's logits and guesses with the layer that guesses, on the CPU in both profiles, over [`guessing_steps`], as
+    /// recorded.
+    #[test]
+    fn guesses_are_those_recorded() {
+        let tokens = tokens(24);
+        for (dtype, format) in KINDS {
+            for profile in [Replay, Native] {
+                let made = Made::new(dtype, format);
+                let config = made::guessing(made::drafting(dtype).with_profile(profile));
+                let cpu = engine(Arc::new(Cpu::new()), config, &made);
+                let got = guessed(&cpu, guessing_steps(&tokens));
+                let name = format!("glm5_guesses_{dtype:?}_{format:?}_{profile:?}_cpu");
+                rheon_testing::recorded!().check(&name, &got);
             }
         }
     }
 
     /// The model of `made` with `config` on `backend`.
-    fn engine<B: Runs>(
+    pub fn engine<B: Runs>(
         backend: Arc<B>,
         config: Config,
         made: &Made,
@@ -796,7 +823,7 @@ mod metal {
     }
 
     /// The logits of each step over `tokens`: the rows of each range, a check if it says so.
-    fn over<B: Runs>(
+    pub fn over<B: Runs>(
         engine: &Engine<B, OnDemandStore<B>, OnHost>,
         tokens: &[u32],
         steps: impl IntoIterator<Item = (Range<usize>, bool)>,
@@ -811,7 +838,7 @@ mod metal {
     }
 
     /// Each step's logits, then its guess's, one after another: steps of tokens, the rows they keep and the token after them.
-    fn guessed<'a, B: Runs>(
+    pub fn guessed<'a, B: Runs>(
         engine: &Engine<B, OnDemandStore<B>, OnHost>,
         steps: impl IntoIterator<Item = (&'a [u32], usize, Option<u32>)>,
     ) -> Vec<u8> {
@@ -846,13 +873,13 @@ mod metal {
     }
 
     /// `config` with [`limits`].
-    fn limited(mut config: Config) -> Config {
+    pub fn limited(mut config: Config) -> Config {
         config.limits = Some(limits());
         config
     }
 
     /// Chunks of 16, 17 and 21 rows, a draft, and two decoded tokens: which of 60 tokens each step reads, and whether it is a draft.
-    fn limited_pieces() -> impl Iterator<Item = (Range<usize>, bool)> {
+    pub fn limited_pieces() -> impl Iterator<Item = (Range<usize>, bool)> {
         let pieces = [
             (0..16, false),
             (16..33, false),
@@ -864,72 +891,112 @@ mod metal {
             .chain((58..60).map(|at| (at..at + 1, false)))
     }
 
-    /// Four-bit logits and guesses of a replay with product limits, on Metal and the CPU, as recorded. Their long chunks round
-    /// some products' weights, the join's among them, so they aren't those of a replay without limits.
+    /// With the layer that guesses: a 21-row chunk of `tokens` and a check, as [`guessed`] takes them.
+    pub fn limited_steps(tokens: &[u32]) -> [(&[u32], usize, Option<u32>); 2] {
+        [(&tokens[..21], 21, None), (&tokens[21..24], 2, Some(5))]
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod metal {
+    use rheon_arch_glm5::testing::steps::{self as made, Format, Made, config};
+    use rheon_backend_metal::Backend;
+    use rheon_core::{
+        DType,
+        Profile::{Native, Replay},
+    };
+
+    use super::{
+        Device, KINDS, guessing_steps, pieces,
+        recordings::{engine, guessed, limited, limited_pieces, limited_steps, over},
+        tokens,
+    };
+
+    /// Metal, in both profiles.
+    fn metal() -> Device<Backend> {
+        Device {
+            open: || Backend::new().unwrap(),
+            profiles: &[Replay, Native],
+            keep_freed: Backend::keep_freed,
+            kept_bytes: Backend::kept_bytes,
+        }
+    }
+
+    on_each_device!(metal());
+
+    rheon_testing::tests_on! {
+        [] metal(), [super::listed]:
+        a_replays_short_prompts_equal_decoding,
+        every_way_to_run_experts_gives_the_same,
+    }
+
+    /// Each kind's logits on Metal in both profiles, over a prompt in pieces, a draft and decoded tokens, as recorded.
+    #[test]
+    fn logits_are_those_recorded() {
+        let tokens = tokens(40);
+        for (dtype, format) in KINDS {
+            for profile in [Replay, Native] {
+                let made = Made::new(dtype, format);
+                let config = config(dtype).with_profile(profile);
+                let got = over(&engine(metal().backend(), config, &made), &tokens, pieces());
+                rheon_testing::recorded!().check_gpu(
+                    &rheon_backend_metal::architecture().unwrap(),
+                    &format!("glm5_{dtype:?}_{format:?}_{profile:?}_metal"),
+                    &got,
+                );
+            }
+        }
+    }
+
+    /// Four-bit logits and guesses of a replay with product limits on Metal, as recorded.
     #[test]
     fn limited_logits_are_those_recorded() {
         let (dtype, format) = (DType::BF16, Format::FourBit);
         let tokens = tokens(60);
         let made = Made::new(dtype, format);
-        let replay = || config(dtype).with_profile(Replay);
-        let drafting = || made::drafting(dtype).with_profile(Replay);
-        let (metal, cpu) = (|| metal().backend(), || Arc::new(Cpu::new()));
-
-        // Without the layer that guesses.
+        let replay = limited(config(dtype).with_profile(Replay));
         let on_metal = over(
-            &engine(metal(), limited(replay()), &made),
+            &engine(metal().backend(), replay, &made),
             &tokens,
             limited_pieces(),
         );
-        let on_cpu = over(
-            &engine(cpu(), limited(replay()), &made),
-            &tokens,
-            limited_pieces(),
+        rheon_testing::recorded!().check_gpu(
+            &rheon_backend_metal::architecture().unwrap(),
+            "glm5_limits_BF16_FourBit_Replay_metal",
+            &on_metal,
         );
-        let unlimited = over(&engine(cpu(), replay(), &made), &tokens, limited_pieces());
-        // A 16-row chunk keeps a decode step's weights; one of 17 rows rounds the experts', and one of 21 more.
-        let rows = |range: Range<usize>| range.start * VOCAB * 2..range.end * VOCAB * 2;
-        assert_eq!(on_cpu[rows(0..16)], unlimited[rows(0..16)]);
-        assert_ne!(on_cpu[rows(16..33)], unlimited[rows(16..33)]);
-        assert_ne!(on_cpu[rows(33..54)], unlimited[rows(33..54)]);
-        recorded::check_gpu("glm5_limits_BF16_FourBit_Replay_metal", &on_metal);
-        recorded::check("glm5_limits_BF16_FourBit_Replay_cpu", &on_cpu);
 
-        // With it: the join's product is rounded in the long chunk too, which only the check after it reads.
-        let steps = || [(&tokens[..21], 21, None), (&tokens[21..24], 2, Some(5))];
+        let drafting = made::guessing(limited(made::drafting(dtype).with_profile(Replay)));
         let on_metal = guessed(
-            &engine(metal(), made::guessing(limited(drafting())), &made),
-            steps(),
+            &engine(metal().backend(), drafting, &made),
+            limited_steps(&tokens),
         );
-        let on_cpu = guessed(
-            &engine(cpu(), made::guessing(limited(drafting())), &made),
-            steps(),
+        rheon_testing::recorded!().check_gpu(
+            &rheon_backend_metal::architecture().unwrap(),
+            "glm5_limits_guesses_BF16_FourBit_Replay_metal",
+            &on_metal,
         );
-        let unlimited = guessed(&engine(cpu(), made::guessing(drafting()), &made), steps());
-        assert_ne!(on_cpu, unlimited, "limits that round nothing pin nothing");
-        recorded::check_gpu("glm5_limits_guesses_BF16_FourBit_Replay_metal", &on_metal);
-        recorded::check("glm5_limits_guesses_BF16_FourBit_Replay_cpu", &on_cpu);
     }
 
-    /// Each kind's logits and guesses with the layer that guesses, on Metal and the CPU in both profiles, over
-    /// [`guessing_steps`], as recorded.
+    /// Each kind's logits and guesses with the layer that guesses, on Metal in both profiles, over [`guessing_steps`], as
+    /// recorded.
     #[test]
     fn guesses_are_those_recorded() {
         let tokens = tokens(24);
         for (dtype, format) in KINDS {
             for profile in [Replay, Native] {
                 let made = Made::new(dtype, format);
-                let config = || made::drafting(dtype).with_profile(profile);
-                let metal = engine(metal().backend(), made::guessing(config()), &made);
-                let cpu = engine(Arc::new(Cpu::new()), made::guessing(config()), &made);
-                let (got, want) = (
-                    guessed(&metal, guessing_steps(&tokens)),
-                    guessed(&cpu, guessing_steps(&tokens)),
+                let config = made::guessing(made::drafting(dtype).with_profile(profile));
+                let got = guessed(
+                    &engine(metal().backend(), config, &made),
+                    guessing_steps(&tokens),
                 );
-
-                let name = format!("glm5_guesses_{dtype:?}_{format:?}_{profile:?}");
-                recorded::check_gpu(&format!("{name}_metal"), &got);
-                recorded::check(&format!("{name}_cpu"), &want);
+                let name = format!("glm5_guesses_{dtype:?}_{format:?}_{profile:?}_metal");
+                rheon_testing::recorded!().check_gpu(
+                    &rheon_backend_metal::architecture().unwrap(),
+                    &name,
+                    &got,
+                );
             }
         }
     }

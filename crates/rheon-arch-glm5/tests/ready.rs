@@ -18,8 +18,6 @@ use rheon_arch_glm5::{
     testing as glm5,
 };
 
-mod recorded;
-
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
 /// The prompt of runs that guess: longer than a chunk ([`CHUNK`]) whose rows a replay rounds in stages.
@@ -138,14 +136,22 @@ fn glm5_picks(prompt: &[u32], changes: &[&str], guessing: bool) -> (Vec<u8>, Gue
 /// Every expert, and guesses of those of the next layers.
 #[test]
 fn glm5_alone_with_every_expert() {
-    recorded::check_gpu("glm5_alone_metal", &glm5_alone(&[]));
+    rheon_testing::recorded!().check_gpu(
+        &rheon_backend_metal::architecture().unwrap(),
+        "glm5_alone_metal",
+        &glm5_alone(&[]),
+    );
 }
 
 /// Room for a few experts.
 #[test]
 fn glm5_alone_with_room_for_a_few() {
     let changes = ["store.slots=4"];
-    recorded::check_gpu("glm5_alone_metal", &glm5_alone(&changes));
+    rheon_testing::recorded!().check_gpu(
+        &rheon_backend_metal::architecture().unwrap(),
+        "glm5_alone_metal",
+        &glm5_alone(&changes),
+    );
 }
 
 /// With its layer that guesses and the device picking, as the reference runs, in each profile: a prompt in chunks of [`CHUNK`]
@@ -163,6 +169,10 @@ fn glm5_guessing() {
         // Guesses were made and checked. The made-up layer that guesses is wrong on this prompt, so every check keeps part of its
         // rows; checks that keep all are among the device tests' recordings.
         assert!(guesses.checked > 0, "{profile}: {guesses:?}");
-        recorded::check_gpu(&format!("glm5_guessing_{profile}_metal"), &bytes);
+        rheon_testing::recorded!().check_gpu(
+            &rheon_backend_metal::architecture().unwrap(),
+            &format!("glm5_guessing_{profile}_metal"),
+            &bytes,
+        );
     }
 }

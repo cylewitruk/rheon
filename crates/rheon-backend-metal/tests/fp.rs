@@ -22,7 +22,6 @@ use rheon_weights_safetensors::Safetensors;
 use both::{Read as _, metal};
 
 mod both;
-mod recorded;
 
 const FORMS: [Form; 1] = [Form::Packed];
 
@@ -429,7 +428,7 @@ fn codes_of_no_number_are_alike_in_both_forms() {
 #[test]
 fn the_recorded_gpu_takes_tiles() {
     let tiles = tiles(&metal()).unwrap();
-    if recorded::on_recorded_gpu() {
+    if rheon_testing::recorded!().on_recorded_gpu(&rheon_backend_metal::architecture().unwrap()) {
         assert!(tiles);
     }
 }

@@ -25,6 +25,8 @@
 //! its unfinished block if the index says so. A better block has a higher score, or the same score and a lower position; NaN is worst.
 
 mod attend;
+#[cfg(feature = "testing")]
+mod capture;
 mod index;
 mod pool;
 mod rotate;
@@ -44,6 +46,8 @@ pub use attend::{
     HeadWidths, KeyedGradients, KeyedRows, PickedSource, ScoreStep, Sink, Softmax, UNPICKED,
     Weighting, check_attend, check_attend_back, check_attend_picked,
 };
+#[cfg(feature = "testing")]
+pub use capture::{CaptureLatent, LatentCapture};
 pub use index::{
     BlockOrder, ExpandBlocks, IndexScores, PoolKeys, RectifiedParams, RectifiedScores, ScoreParams,
     ScoredRows, best_blocks, check_expand_blocks, check_index_scores, check_pool_keys,

@@ -300,6 +300,34 @@ impl Sparse {
         states: UsedStates<'_, '_, B, SparseState>,
         passed: &mut Passed<'_, B>,
     ) -> Result<B::Buffer> {
+        let (values, spans) = Self::read::<B, Q>(b, batch, (params, weights), x, states, passed)?;
+        Self::turned_back(b, batch, (params, weights), &spans, &values)
+    }
+
+    /// As [`heads`](Self::heads), and what the read gave before it was turned back, for tests: `[read, heads]`.
+    #[cfg(feature = "testing")]
+    pub fn read_and_heads<B: SparseOps<Q>, Q: QuantFormat>(
+        b: &B,
+        batch: &mut B::Batch,
+        (params, weights): (&SparseParams, &SparseWeights<B::Matrix, B>),
+        x: &B::Buffer,
+        states: UsedStates<'_, '_, B, SparseState>,
+        passed: &mut Passed<'_, B>,
+    ) -> Result<[B::Buffer; 2]> {
+        let (values, spans) = Self::read::<B, Q>(b, batch, (params, weights), x, states, passed)?;
+        let turned = Self::turned_back(b, batch, (params, weights), &spans, &values)?;
+        Ok([values, turned])
+    }
+
+    /// The heads' values that the read gives, before they are turned back, and each sequence's rows.
+    fn read<B: SparseOps<Q>, Q: QuantFormat>(
+        b: &B,
+        batch: &mut B::Batch,
+        (params, weights): (&SparseParams, &SparseWeights<B::Matrix, B>),
+        x: &B::Buffer,
+        states: UsedStates<'_, '_, B, SparseState>,
+        passed: &mut Passed<'_, B>,
+    ) -> Result<(B::Buffer, Vec<Span>)> {
         let t = params.write.dtype;
         let (window_uses, rest) = states
             .split_first_mut()
@@ -377,13 +405,26 @@ impl Sparse {
             }];
             b.attend_picked(batch, &attend, &combining, &queries, &sources, &mut values)?;
         }
+        Ok((values, spans))
+    }
+
+    /// The heads' `values` of rows `spans`, turned back.
+    fn turned_back<B: SparseOps<Q>, Q: QuantFormat>(
+        b: &B,
+        batch: &mut B::Batch,
+        (params, weights): (&SparseParams, &SparseWeights<B::Matrix, B>),
+        spans: &[Span],
+        values: &B::Buffer,
+    ) -> Result<B::Buffer> {
+        let rows: usize = spans.iter().map(|s| s.rows).sum();
+        let heads = TensorDesc::new(params.write.dtype, [rows, params.heads * params.write.head]);
         let mut turned = b.alloc_unset(&heads)?;
         b.unrotate(
             batch,
             &params.turn(),
             &weights.frequencies,
-            &spans,
-            &values,
+            spans,
+            values,
             &mut turned,
         )?;
         Ok(turned)
