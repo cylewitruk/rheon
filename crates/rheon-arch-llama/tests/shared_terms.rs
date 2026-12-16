@@ -33,6 +33,8 @@ use sequences::update;
 
 #[path = "sequences/mod.rs"]
 mod sequences;
+#[path = "shared_terms/train.rs"]
+mod train;
 
 /// A Llama with terms installed by address.
 type Shared = Decoder<Described<LlamaChoices, Dense>, Backend, NoExperts, LowRank, Overlaid>;
@@ -335,14 +337,6 @@ fn terms_that_cant_be_read_together_are_refused() {
         .map(ToString::to_string)
         .collect();
     assert_eq!(addresses, ["parts.0.keys.queries"]);
-}
-
-#[test]
-fn a_declarations_term_doesnt_train_yet() {
-    let shared = with(looped(), &[("declared.0.keys.queries", 1, QUERIES)]);
-    let config = Arc::clone(shared.config());
-    let trainer = trainer((shared, config), &["declared.0.keys.queries"]);
-    assert_matches!(trainer.gradients(&update()), Err(Error::Unsupported(_)));
 }
 
 #[test]

@@ -41,3 +41,16 @@ fn a_key_lent_and_not_given_back_is_refused() {
     };
     assert!(why.contains("not given back"), "{why}");
 }
+
+#[test]
+fn a_key_lent_again_after_it_is_given_back_goes_on_from_what_was_given() {
+    // Two stages of one parameter, one after the other, as two parts that run one declaration are.
+    let shared = key("declared.0.keys.queries");
+    let folds: Folds<Vec<i32>, ()> = Folds::new(BTreeMap::from([(shared.clone(), Vec::new())]));
+    for stage in [2, 1] {
+        let mut lent = folds.take(&shared).unwrap();
+        lent.push(stage);
+        folds.give(&shared, lent);
+    }
+    assert_matches!(folds.into_grads(), Ok(grads) if grads[&shared] == [2, 1]);
+}

@@ -51,8 +51,7 @@ were taken to be one:
 
 | Kept apart | Where they are one today | Shown by |
 | ---- | ---- | ---- |
-| What is learned and stored, and what runs | A part owns its weights by value, and terms and gradients are keyed by the part's number (`parts.N`, read back out of a product's path in training) | Ouro: two passes over one set of weights give a copied model's bytes only through wrappers of one's own |
-| What runs, and the file | Weights are loaded by names a part's place gives | Ouro, tied ends, models without a checkpoint |
+| What runs, and the file | Families other than Llama load weights by names a part's place gives | Ouro, tied ends, models without a checkpoint |
 | What a part reads, and what persists | Passed values are mixers' alone, and carry no gradient | Gemma: a per-layer input made of a token's table and a learned projection, read by later parts. Its miniature passed one between two mixers; a token part can't write one, nor a feed read one |
 | What routes, and what experts read | The router and the experts read one row; the guesser is shown the experts' input as what the router saw | Latent experts: the decoder refuses them, and over ranks the guesser guesses nothing while every output stays right |
 | The stream, and the rows a part reads | One type for both | Mamba-2's `f32` residual |
@@ -156,10 +155,8 @@ Names of methods are for review. What isn't is how the types meet:
    gives their prefix; one referenced from several places loads once, under those names. The loader resolves each declaration to
    tensors (a name is a detail of the file) or to made weights, and the parts that run one hold its loaded weights by `Arc`, which
    cost no time against weights of their own on Llama's made-up model ([measured](../benchmarks/decoder/shared-weights.md)). What is shared is a declaration's weights whole; sharing one
-   product of a piece and not its others, as tied ends do, stays the piece's own. Terms and gradients attach to a parameter or to one part, by choice. A shared parameter that
-   trains takes every part's contribution, then one update; an adapter for one part is a parameter of its own. What a part's forward
-   keeps for its backward stays the part's, at its stage, though the parts' gradients go to one record. `ParamUse`, `ParamKey` and `ProductKey`
-   carry this, generalized, not a second scheme.
+   product of a piece and not its others, as tied ends do, stays the piece's own. Terms on a declaration's weights, and how they
+   train, are [training's](../design/training.md#terms).
 6. **What a part reads and writes is every part's description's,** not a mixer's: states, values read and values written, empty by
    default. What a value is (rows that carry a gradient, picks, indices) is said apart from who reads it. The running traits don't
    change for it: a feed that reads passed values, a token part that writes one, and their backward come with the first model that
@@ -189,7 +186,7 @@ implements them in its crate. Who wants another way to load a piece that isn't t
 **One description, several uses.** The layout, the loading and the experts' names come of one walk each over the same list. A spec holds
 no buffer, no opened table and no store: what a piece needs beside tensors, as what opens tables on disk, is handed to the loading. It
 doesn't list matrices a second time: a folder is held against its format by its tensors, as now. Terms for training keep their slots and
-numbers, which are the running pieces'.
+numbers, which are the running pieces' (`parts.N`), or a declaration's (`declared.D`) where several parts run it.
 
 **States.** A part that reads the past writes a state of its own unless it says otherwise: one that reads another part's names it, and so
 for values passed on. `Decoder` checks these as today. A state is a part's that runs, not a parameter's: two passes over one set of
@@ -262,7 +259,6 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 1b | **Shared terms that train:** a declaration's terms, which every part that runs it reads ([terms](../design/training.md#terms)), train; `ParamUse` keyed by parameter | Numerical gradients over both passes; what each pass kept for its backward kept apart, and what each contributes summed in one record, in backward's order, and one update; saved and resumed. The term on one pass trains apart. Two declarations of the same bytes, shapes and settings stay apart: training one leaves the other as it was, while one declaration run twice takes both passes' update |
 | 3 | **Routed experts:** the choice, the loading contract once, ranks comparing specs, a store over a source in memory; mixers of two kinds, gated delta, a feed with a gate. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
 | 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |

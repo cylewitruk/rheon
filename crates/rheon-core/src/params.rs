@@ -9,6 +9,9 @@ use crate::{Error, Result};
 pub enum ParamUse {
     /// Those of part `0`: its products' terms, and its base tensors that train.
     Part(u16),
+    /// Those of declaration `0`, which the model runs more than once: its products' terms, which every part that runs it reads and
+    /// adds gradients to.
+    Declared(u32),
     /// Those of layer `0`'s routed experts: their terms, and their base matrices that train.
     Experts(u16),
     /// Rows of table `0` that the step's tokens name.
@@ -49,8 +52,9 @@ impl fmt::Display for ParamKey {
     }
 }
 
-/// A product's address in its model: a path of segments, the model's own first (the decoder's `parts.4`, GLM-5's `layers.2`), its
-/// part kind's after (`keys.queries`), rendered with dots. A segment is not empty and holds no dot.
+/// A product's address in its model: a path of segments, the model's own first (the decoder's `parts.4`, or `declared.0` for a
+/// declaration's that several parts run), its part kind's after (`keys.queries`), rendered with dots. A segment is not empty and holds
+/// no dot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProductKey(Vec<String>);
 
