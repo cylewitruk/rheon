@@ -1,8 +1,6 @@
 //! Model architectures and per-sequence state. The submission boundary around state lives in
 //! [`sequence`](crate::sequence).
 
-use serde::de::DeserializeOwned;
-
 use crate::{
     Backend, BufferId, Error, ExpertCatalog, Experts, Result,
     ir::{Block, PlanCtx, Stage, StateUse, StepPlan, StepShape},
@@ -16,8 +14,8 @@ use crate::{
 /// (dispatch, exchange, combine) are lowered by the crates that own those passes; see
 /// [`Lower`](crate::lower::Lower) and [`Arch`](crate::lower::Arch).
 pub trait Architecture<B: Backend>: Sized + Send + Sync {
-    /// Model configuration, as found in the model directory.
-    type Config: DeserializeOwned;
+    /// Model configuration: as read from a model's folder, or made in code.
+    type Config;
     /// Per-sequence KV and recurrent state.
     type State: SequenceState;
     /// The model's experts: their kind, how they are stored, and how they are run. Passes that lower expert blocks use the same.

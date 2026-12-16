@@ -96,8 +96,9 @@ fn terms<'m>(model: &'m Moe, slot: &mut impl FnMut(&'m Matrix) -> Slot) -> Terms
     let mut parts = Vec::new();
     for part in loaded.parts.iter().chain(draft) {
         parts.push(match &part.work {
-            Work::Mixer((_, _, Or::First(_))) => Work::Mixer(None),
-            Work::Mixer((_, _, Or::Second(w))) => {
+            Work::Mixer((_, _, w)) if matches!(**w, Or::First(_)) => Work::Mixer(None),
+            Work::Mixer((_, _, w)) => {
+                let Or::Second(w) = &**w else { unreachable!() };
                 let (grouped, index) = (&w.keys.grouped, &w.reading);
                 let queries = slot(&grouped.queries.matrix);
                 let [keys, values] = grouped
@@ -617,16 +618,19 @@ fn a_file_of_some_slots_reaches_those_slots() {
     let plain = moe(&source, &config);
     let loaded = plain.loaded();
     let attention = (loaded.parts.iter())
-        .position(|part| matches!(part.work, Work::Mixer((_, _, Or::Second(_)))))
+        .position(
+            |part| matches!(&part.work, Work::Mixer((_, _, w)) if matches!(**w, Or::Second(_))),
+        )
         .unwrap();
     let experts = (loaded.parts.iter())
         .position(|part| matches!(part.work, Work::Experts(_, Some(_))))
         .unwrap();
-    let (Work::Mixer((_, _, Or::Second(w))), Work::Experts(layer, Some((_, feed)))) =
+    let (Work::Mixer((_, _, w)), Work::Experts(layer, Some((_, feed)))) =
         (&loaded.parts[attention].work, &loaded.parts[experts].work)
     else {
         unreachable!()
     };
+    let Or::Second(w) = &**w else { unreachable!() };
     let GatedWeights::Plain(feed_weights) = &feed.feed else {
         panic!("a plain feed beside experts")
     };

@@ -8,6 +8,7 @@ subject here. A plan's measured sections move into one of these, whole, in the c
 | ---- | ---- |
 | [Experts](experts/README.md) | Reading experts from disk, what a store keeps, guesses of experts, copies and their encodings |
 | [Backends](backends/README.md) | Kernels, launches and products, measured alone |
+| [The decoder](decoder/README.md) | How the decoder holds and runs a model's parts |
 | [Two hosts](two-hosts/README.md) | One exchange, the engine split over two hosts, and the trial it replaced |
 | [GLM-5](../../crates/rheon-arch-glm5/README.md#measured) | Its family's crate: against the authors' code, and what was measured on GLM-5.3-Flash |
 | [Qwen4](../../crates/rheon-arch-qwen4/README.md#measured) | Its family's crate: its checkpoint on one host and two, its parts alone, against the authors' code |

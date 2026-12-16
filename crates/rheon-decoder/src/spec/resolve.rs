@@ -22,6 +22,7 @@ pub struct Resolved<C: Choices> {
     ends: Desc<C::Ends>,
     last: String,
     within: Option<String>,
+    stops: Vec<u32>,
     declarations: Vec<Declaration<C>>,
     layout: Layout,
     declared: Vec<u32>,
@@ -69,6 +70,11 @@ impl<C: Choices> Resolved<C> {
         &self.ends
     }
 
+    /// The tokens that end a reply.
+    pub fn stops(&self) -> &[u32] {
+        &self.stops
+    }
+
     /// The prefix of names, if it has one.
     pub fn within(&self) -> Option<&str> {
         self.within.as_deref()
@@ -93,6 +99,7 @@ impl<C: Choices> fmt::Debug for Resolved<C> {
         f.debug_struct("Resolved")
             .field("hidden", &self.hidden)
             .field("rows", &self.rows)
+            .field("stops", &self.stops)
             .field("layout", &self.layout)
             .field("declared", &self.declared)
             .field("writers", &self.writers)
@@ -184,6 +191,7 @@ impl<C: Choices> Spec<C> {
             ends,
             last,
             within: self.within,
+            stops: self.stops,
             declarations: self.declared,
             layout,
             declared,

@@ -463,7 +463,7 @@ where
         };
         let kept = super::kept_of(cx, back.forward, sublayer)?;
         let at = sublayer.to_string();
-        let layer = (params, weights);
+        let layer = (params, &**weights);
         let x = cx.values.buffer(needed(wiring.inputs[0], "input")?)?;
         let dy = wiring.gradients[0]
             .map(|dy| cx.values.buffer(dy))
@@ -558,7 +558,7 @@ where
         };
         let kept = super::kept_of(cx, forward, sublayer)?;
         let at = sublayer.to_string();
-        let layer = (params, weights);
+        let layer = (params, &**weights);
         let x = cx.values.buffer(needed(wiring.inputs[0], "input")?)?;
         let dy = cx
             .values

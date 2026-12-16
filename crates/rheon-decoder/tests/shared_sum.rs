@@ -167,12 +167,13 @@ fn toy(config: Config) -> Result<Toy> {
                     down: matrix(HIDDEN, SHARED, 62 + 3 * at),
                 });
                 let shared = (at == 0 || !config[3]).then(|| (swiglu(SHARED, false), shared));
-                Part {
-                    work: Work::Experts(0, shared),
-                    shortcut: Some(PlainWeights {
+                Part::experts(
+                    0,
+                    shared,
+                    PlainWeights {
                         norm: Buffer::from_f32s(&[1.0; HIDDEN]),
-                    }),
-                }
+                    },
+                )
             })
             .collect(),
         shortcut: PlainParams {

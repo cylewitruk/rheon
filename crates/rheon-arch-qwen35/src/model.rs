@@ -292,24 +292,24 @@ where
         };
         states.push(state);
         let norm = |which: &str| loader.tensor(&format!("{name}.{which}.weight"), &[c.hidden]);
-        parts.push(Part {
-            work: Work::Mixer((used.into(), params, weights)),
-            shortcut: Some(PlainWeights {
+        parts.push(Part::mixer(
+            used.into(),
+            params,
+            weights,
+            PlainWeights {
                 norm: norm("input_layernorm")?,
-            }),
-        });
+            },
+        ));
         let mlp = format!("{name}.mlp");
         let gate = format!("{mlp}.gate");
         routers.insert(at, router(&loader, c.dtype, [c.experts, c.hidden], &gate)?);
-        parts.push(Part {
-            work: Work::Experts(
-                at,
-                Some(shared(&loader, c.dtype, [c.hidden, c.shared], &mlp)?),
-            ),
-            shortcut: Some(PlainWeights {
+        parts.push(Part::experts(
+            at,
+            Some(shared(&loader, c.dtype, [c.hidden, c.shared], &mlp)?),
+            PlainWeights {
                 norm: norm("post_attention_layernorm")?,
-            }),
-        });
+            },
+        ));
     }
     let embedding = Arc::new(loader.matrix(&format!("{prefix}embed_tokens"), c.vocab, c.hidden)?);
     let head = if c.tied {

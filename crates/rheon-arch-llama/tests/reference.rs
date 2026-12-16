@@ -14,24 +14,56 @@ use std::{
 use rheon_arch_llama::{Config, Llama, load};
 use rheon_backend_cpu::{Backend, Buffer, Queue};
 use rheon_core::{
-    Architecture as _, Backend as _, Commit, DType, Dense, Error, Result, Step, TensorDesc,
-    TensorSource, TensorView,
+    Architecture as _, Backend as _, Commit, DType, Dense, Drive as _, Error, ProductKey, Result,
+    Step, TensorDesc, TensorSource, TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape, ValueId},
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_decoder::{
-    Decoder, Loaded, Part, Work,
+    Decoder, DecoderTerms, Gated, NoDraft, NoExperts, NoTokens, Table,
     spec::{
-        self, AttentionSpec, Composed, GatedSpec, GroupedSpec, HeadSizes, LoadedDeclaration, Name,
+        self, AttentionSpec, Composed, Described, GatedSpec, GroupedSpec, HeadSizes, Name,
         PlainSpec, Spec, TableSpec,
     },
 };
-use rheon_layers::{ffn::SwigluArithmetic, residual::NormRounding};
+use rheon_layers::{
+    base::{AddAt, ExactTerm, LowRank, LowRankRecord},
+    ffn::SwigluArithmetic,
+    residual::{NormRounding, Plain},
+};
 use rheon_mixers::{Attention, Grouped, Keys};
 use rheon_states::{Paired, States};
 use rheon_weights_safetensors::Safetensors;
 
 type Model = Llama<Backend, Dense>;
+type FromSpec = Decoder<Described<Composed<Attention>, Dense>, Backend>;
+
+/// A model of Llama's choices, whatever settings it has: Llama's own, or one described in code.
+trait Llamas:
+    rheon_decoder::Model<
+        Quant = Dense,
+        Mixer = Attention,
+        Feed = Gated,
+        Tokens = NoTokens,
+        Shortcut = Plain,
+        Ends = Table,
+        Join = NoDraft,
+    >
+{
+}
+
+impl<M> Llamas for M where
+    M: rheon_decoder::Model<
+            Quant = Dense,
+            Mixer = Attention,
+            Feed = Gated,
+            Tokens = NoTokens,
+            Shortcut = Plain,
+            Ends = Table,
+            Join = NoDraft,
+        >
+{
+}
 type State = States<Backend, Paired<<Grouped as Keys<Backend, Dense>>::State>>;
 type Sequence = rheon_core::Sequence<State, Backend>;
 
@@ -172,8 +204,13 @@ fn queue() -> Queue {
     Backend::new().new_queue().unwrap()
 }
 
-fn plan(model: &Model, shape: StepShape) -> StepPlan<Backend> {
-    Model::plan(model.config(), shape, &mut PlanCtx::new(&Backend::new())).unwrap()
+fn plan<M: Llamas, T: ExactTerm<Backend>>(
+    model: &Decoder<M, Backend, NoExperts, T>,
+    shape: StepShape,
+) -> StepPlan<Backend> {
+    let backend = Backend::new();
+    let cx = &mut PlanCtx::new(&backend);
+    Decoder::<M, Backend, NoExperts, T>::plan(model.config(), shape, cx).unwrap()
 }
 
 fn shape(rows: usize) -> StepShape {
@@ -307,8 +344,8 @@ fn parts_are_closer_to_the_exact_answer_than_the_authors_code() {
 }
 
 /// Runs `tokens` for `sequences`, as many of each, and returns the scores and what was kept.
-fn go(
-    model: &Model,
+fn go<M: Llamas, T: ExactTerm<Backend>>(
+    model: &Decoder<M, Backend, NoExperts, T>,
     sequences: &mut [&mut Sequence],
     tokens: &[u32],
     shape: StepShape,
@@ -339,7 +376,11 @@ fn go(
     (floats(model.loaded().shortcut.dtype, scores), commits)
 }
 
-fn prompt(model: &Model, sequence: &mut Sequence, tokens: &[u32]) -> Vec<f32> {
+fn prompt<M: Llamas, T: ExactTerm<Backend>>(
+    model: &Decoder<M, Backend, NoExperts, T>,
+    sequence: &mut Sequence,
+    tokens: &[u32],
+) -> Vec<f32> {
     let shape = StepShape::Prefill {
         tokens: tokens.len(),
     };
@@ -479,17 +520,19 @@ fn ends_described_in_code_are_tied_as_llamas_are() {
 }
 
 /// Ends tied under either name unless they differ, as `changed` loads a model of a changed checkpoint.
-fn ends_tied_as(changed: impl Fn(&Config, &Changed<'_>) -> Result<Model>) {
+fn ends_tied_as<M: Llamas>(changed: impl Fn(&Config, &Changed<'_>) -> Result<Decoder<M, Backend>>) {
     let run = Run::read("biased_f32");
     let tensor = run.file.get(&format!("w.{EMBEDDING}")).unwrap();
     let held = || (tensor.desc().clone(), tensor.bytes().to_vec());
     let mut other = held();
     other.1[2] ^= 0x40;
-    let score = |model: &Model| {
+    let score = |model: &Decoder<M, Backend>| {
         let mut sequence = Sequence::new(model.state().unwrap());
         bits(&prompt(model, &mut sequence, &run.tokens(0)))
     };
-    let whole = score(&run.model());
+    let llama = run.model();
+    let mut sequence = Sequence::new(llama.state().unwrap());
+    let whole = bits(&prompt(&llama, &mut sequence, &run.tokens(0)));
     for (checkpoint, tied, same) in [
         // Only the other name, both alike, and both unlike.
         (vec![(EMBEDDING, None), (HEAD, Some(held()))], true, true),
@@ -678,70 +721,86 @@ fn spec_of(c: &Config) -> Spec<Composed<Attention>> {
                 .after("post_attention_layernorm");
         })
         .last("norm")
-        .within("model");
+        .within("model")
+        .stops(&c.ends);
     match c.dtype {
         Some(dtype) => spec.rows(dtype),
         None => spec,
     }
 }
 
-/// Llama of `config` with the weights that its spec loads from `source`, each part the declaration that its spec runs.
-fn from_spec(config: &Config, source: &impl TensorSource) -> Result<Model> {
-    let backend = Backend::new();
+/// Llama of `config` described in code, built from `source`: each part sharing its declaration's weights.
+fn from_spec(config: &Config, source: &impl TensorSource) -> Result<FromSpec> {
     let resolved = spec_of(config).resolve()?;
-    let loaded = spec::load(&resolved, &backend, &Dense, source)?;
-    let mut declarations: Vec<_> = loaded.declarations.into_iter().map(Some).collect();
-    let mut parts = Vec::new();
-    for (work, &at) in resolved.layout().iter().zip(resolved.declared()) {
-        let declaration = declarations[at as usize]
-            .take()
-            .expect("a declaration a part");
-        let (work, shortcut) = match (work, declaration) {
-            (Work::Mixer(uses), LoadedDeclaration::Mixer(params, weights, entry)) => {
-                (Work::Mixer((uses.clone(), params, weights)), entry)
-            }
-            (Work::Feed(()), LoadedDeclaration::Feed(params, weights, entry)) => {
-                (Work::Feed((params, weights)), entry)
-            }
-            _ => unreachable!("parts of their declarations' kinds"),
-        };
-        parts.push(Part {
-            work,
-            shortcut: Some(shortcut),
-        });
-    }
-    let model = Loaded {
-        states: loaded.states,
-        parts,
-        shortcut: loaded.shortcut,
-        last: loaded.last,
-        ends: loaded.ends,
-        draft: None,
-    };
-    Decoder::new(Arc::new(backend), config.clone(), model)
+    spec::build(resolved, Arc::new(Backend::new()), &Dense, source)
 }
 
 #[test]
 fn llama_described_in_code_loads_its_weights_and_gives_its_bytes() {
     for case in CASES {
         let run = Run::read(case);
-        let scores = |model: &Model| {
-            let mut sequence = Sequence::new(model.state().unwrap());
-            bits(&prompt(model, &mut sequence, &run.tokens(0)))
-        };
-        let want = scores(&run.model());
+        let llama = run.model();
+        let mut sequence = Sequence::new(llama.state().unwrap());
+        let want = bits(&prompt(&llama, &mut sequence, &run.tokens(0)));
 
         // Its row type said, or read from the embedding.
         let mut unsaid = run.config.clone();
         unsaid.dtype = None;
         for config in [&run.config, &unsaid] {
             let model = from_spec(config, &Checkpoint(&run, Cell::new(0))).unwrap();
-            assert_eq!(
-                model.loaded().shortcut,
-                run.model().loaded().shortcut,
-                "{case}"
-            );
-            assert_eq!(scores(&model), want, "{case}");
+            assert_eq!(model.loaded().shortcut, llama.loaded().shortcut, "{case}");
+            assert_eq!(model.ends(), llama.ends(), "{case}");
+            let mut sequence = Sequence::new(model.state().unwrap());
+            let got = bits(&prompt(&model, &mut sequence, &run.tokens(0)));
+            assert_eq!(got, want, "{case}");
         }
     }
+}
+
+/// `model` with a made-up low-rank term on the first feed's up product, as the plan addresses it.
+fn adapted<M: Llamas>(
+    model: Decoder<M, Backend>,
+    c: &Config,
+) -> Decoder<M, Backend, NoExperts, LowRank> {
+    const RANK: usize = 2;
+    let made = |n: usize, seed: f32| -> Vec<f32> {
+        let mut at = seed;
+        let mut next = || {
+            at += 0.37;
+            at.sin() * 0.3
+        };
+        (0..n).map(|_| next()).collect()
+    };
+    let record = LowRankRecord {
+        a: Buffer::from_f32s(&made(RANK * c.hidden, 1.0)),
+        b: Buffer::from_f32s(&made(c.intermediate * RANK, 2.0)),
+        rank: RANK,
+        scale: 0.5,
+    };
+    let product = ProductKey::parse("parts.1.up").unwrap();
+    let records = [(product, (record, AddAt::Rounded))].into();
+    let terms = DecoderTerms::from_records(model.loaded(), records).unwrap();
+    model.with_terms(terms).unwrap()
+}
+
+#[test]
+fn a_term_on_a_part_of_llama_described_in_code_is_one_on_llamas() {
+    let run = Run::read("plain_f32");
+    let tokens = run.tokens(0);
+    let llama = adapted(run.model(), &run.config);
+    let described = from_spec(&run.config, &Checkpoint(&run, Cell::new(0))).unwrap();
+    let described = adapted(described, &run.config);
+    assert_eq!(scored(&described, &tokens), scored(&llama, &tokens));
+
+    // The term changes the scores.
+    assert_ne!(scored(&run.model(), &tokens), scored(&llama, &tokens));
+}
+
+/// The bits of `model`'s scores of `tokens` as a prompt.
+fn scored<M: Llamas, T: ExactTerm<Backend>>(
+    model: &Decoder<M, Backend, NoExperts, T>,
+    tokens: &[u32],
+) -> Vec<u32> {
+    let mut sequence = Sequence::new(model.state().unwrap());
+    bits(&prompt(model, &mut sequence, tokens))
 }

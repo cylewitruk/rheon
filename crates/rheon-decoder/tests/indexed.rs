@@ -157,11 +157,11 @@ fn toy_with(layers: u16, index: PooledIndex, state: &PooledParams) -> Result<Toy
             norms: (),
             rotation: (),
         };
-        Work::Mixer((used.into(), params, weights))
+        (used.into(), params, weights)
     };
-    let parts = (0..layers).map(|l| Part {
-        work: work(l),
-        shortcut: Some(PlainWeights { norm: ones() }),
+    let parts = (0..layers).map(|l| {
+        let (uses, params, weights) = work(l);
+        Part::mixer(uses, params, weights, PlainWeights { norm: ones() })
     });
     let state = |_| (Grouped::state(&ATTEND, None).unwrap(), state.clone());
     let embedding = Arc::new(matrix(VOCAB, HIDDEN, 7));

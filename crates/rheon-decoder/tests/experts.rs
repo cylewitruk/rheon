@@ -241,12 +241,13 @@ fn toy_of(f: &Fixture, experts: Routed<Backend, Experts, Route, Resident<Backend
     };
     let model = Loaded {
         states: Vec::new(),
-        parts: vec![Part {
-            work: Work::Experts(0, Some((params, shared))),
-            shortcut: Some(PlainWeights {
+        parts: vec![Part::experts(
+            0,
+            Some((params, shared)),
+            PlainWeights {
                 norm: f.f32s("decoder.norm"),
-            }),
-        }],
+            },
+        )],
         shortcut: PlainParams {
             dtype: T,
             hidden: HIDDEN,

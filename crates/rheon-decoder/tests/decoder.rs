@@ -146,7 +146,11 @@ fn full(used: StateUse, keys: GroupedWeights<Matrix, Backend>) -> Tied {
         norms: (),
         rotation: table(),
     };
-    Work::Mixer((used.into(), Or::First(params(())), Or::First(weights)))
+    Work::Mixer((
+        used.into(),
+        Or::First(params(())),
+        Arc::new(Or::First(weights)),
+    ))
 }
 
 /// Attention over the last `window` rows, which rotates or doesn't.
@@ -168,7 +172,7 @@ fn sliding(
         return Work::Mixer((
             used.into(),
             Or::Second(Or::First(params)),
-            Or::Second(Or::First(weights)),
+            Arc::new(Or::Second(Or::First(weights))),
         ));
     }
     let weights = AttentionWeights {
@@ -181,7 +185,7 @@ fn sliding(
     Work::Mixer((
         used.into(),
         Or::Second(Or::Second(params)),
-        Or::Second(Or::Second(weights)),
+        Arc::new(Or::Second(Or::Second(weights))),
     ))
 }
 
@@ -195,7 +199,7 @@ fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Res
     let ones = || Buffer::from_f32s(&[1.0; HIDDEN]);
     let parts = works.into_iter().map(|work| Part {
         work,
-        shortcut: Some(PlainWeights { norm: ones() }),
+        shortcut: Some(Arc::new(PlainWeights { norm: ones() })),
     });
     let embedding = Arc::new(matrix(VOCAB, HIDDEN, &values(VOCAB * HIDDEN, 7)));
     let model = Loaded {
@@ -357,7 +361,7 @@ fn choices_of_attention_matter() {
 fn a_part_of_ones_own_is_run() {
     let toy = |works, config| decoder(config, 0, works).unwrap();
     let none = toy(Vec::new(), Vec::new());
-    let one = toy(vec![Work::Feed(((), ()))], vec![None]);
+    let one = toy(vec![Work::Feed(((), Arc::new(())))], vec![None]);
     let [none, one] = [none, one].map(|toy| scores(&toy, &TOKENS, false).unwrap());
     assert_ne!(bits(&none), bits(&one));
     // A stream and its norm point the same way, so what is merged does as well, up to its scale's eps.
@@ -368,7 +372,7 @@ fn a_part_of_ones_own_is_run() {
 #[test]
 fn parts_that_arent_those_of_the_settings_are_refused() {
     let writer = || full(used(0, true), keys(1, true, None));
-    let feed = || Work::Feed(((), ()));
+    let feed = || Work::Feed(((), Arc::new(())));
     let mixer = Some((0, true));
     assert!(decoder(vec![mixer, None], 1, vec![writer(), feed()]).is_ok());
     for (config, states, works) in [
@@ -563,7 +567,7 @@ fn a_window_is_the_same_whether_the_state_keeps_more() {
 
 #[test]
 fn a_plans_choice_of_weights_is_used() {
-    let toy = decoder(vec![None], 0, vec![Work::Feed(((), ()))]).unwrap();
+    let toy = decoder(vec![None], 0, vec![Work::Feed(((), Arc::new(())))]).unwrap();
     let shape = StepShape::Prefill { tokens: 1 };
     let mut plan = Toy::plan(toy.config(), shape, &mut PlanCtx::new(&Backend::new())).unwrap();
     for rounded in [false, true] {
@@ -679,14 +683,16 @@ mod either {
                 norms: (),
                 rotation: table(),
             };
-            let work = if attends {
-                Work::Mixer((used.into(), Or::Second(params(())), Or::Second(weights)))
+            let shortcut = PlainWeights { norm: ones() };
+            if attends {
+                Part::mixer(
+                    used.into(),
+                    Or::Second(params(())),
+                    Or::Second(weights),
+                    shortcut,
+                )
             } else {
-                Work::Mixer((used.into(), Or::First(()), Or::First(())))
-            };
-            Part {
-                work,
-                shortcut: Some(PlainWeights { norm: ones() }),
+                Part::mixer(used.into(), Or::First(()), Or::First(()), shortcut)
             }
         });
         let model = Loaded {

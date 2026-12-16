@@ -107,11 +107,11 @@ fn toy(layers: u16) -> Toy {
             10 * usize::from(l),
         );
         if l.is_multiple_of(2) {
-            return Work::Mixer((
+            return (
                 used.into(),
                 Or::First(LAYER),
                 Or::First(made::delta(&LAYER.params, seed)),
-            ));
+            );
         }
         let params = AttentionParams {
             hidden: HIDDEN,
@@ -133,11 +133,11 @@ fn toy(layers: u16) -> Toy {
             norms: (),
             rotation: (),
         };
-        Work::Mixer((used.into(), Or::Second(params), Or::Second(weights)))
+        (used.into(), Or::Second(params), Or::Second(weights))
     };
-    let parts = (0..layers).map(|l| Part {
-        work: work(l),
-        shortcut: Some(PlainWeights { norm: ones() }),
+    let parts = (0..layers).map(|l| {
+        let (uses, params, weights) = work(l);
+        Part::mixer(uses, params, weights, PlainWeights { norm: ones() })
     });
     let state = |l: u16| {
         if l.is_multiple_of(2) {

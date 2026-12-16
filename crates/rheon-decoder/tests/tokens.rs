@@ -117,10 +117,7 @@ fn loaded(from_host: bool) -> Loaded<Lexical, Backend> {
                 conv_norm: Buffer::from_f32s(&values(HIDDEN, seed + 5)),
                 conv: Buffer::from_f32s(&values(HIDDEN * p.taps, seed + 6)),
             };
-            return Part {
-                work: Work::Tokens((used, p.clone(), weights)),
-                shortcut: None,
-            };
+            return Part::tokens(used, p.clone(), weights);
         }
         let params = AttentionParams {
             hidden: HIDDEN,
@@ -145,12 +142,14 @@ fn loaded(from_host: bool) -> Loaded<Lexical, Backend> {
             norms: (),
             rotation: (),
         };
-        Part {
-            work: Work::Mixer((used.into(), Or::Second(params), Or::Second(weights))),
-            shortcut: Some(PlainWeights {
+        Part::mixer(
+            used.into(),
+            Or::Second(params),
+            Or::Second(weights),
+            PlainWeights {
                 norm: Buffer::from_f32s(&[1.0; HIDDEN]),
-            }),
-        }
+            },
+        )
     };
     let state = |&tokens: &bool| {
         if tokens {
@@ -372,7 +371,7 @@ fn parts_join_the_streams_with_weights_unless_they_are_of_tokens() {
         norm: Buffer::from_f32s(&[1.0; HIDDEN]),
     };
     let mut tokens = loaded(false);
-    tokens.parts[0].shortcut = Some(ones());
+    tokens.parts[0].shortcut = Some(Arc::new(ones()));
     assert!(Decoder::new(Arc::new(Backend::new()), false, tokens).is_err());
     let mut mixer = loaded(false);
     mixer.parts[1].shortcut = None;

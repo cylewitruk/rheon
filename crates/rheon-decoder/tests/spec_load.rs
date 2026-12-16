@@ -1,18 +1,30 @@
-//! Models described in code, resolved and loaded: their parts' states numbered and checked, each declaration loaded once however
-//! many parts run it, rotation tables made once each, and what can't be resolved or loaded refused.
+//! Models described in code, resolved, loaded and built: their parts' states numbered and checked, each declaration loaded once
+//! however many parts run it and its weights shared by them, rotation tables made once each, and what can't be resolved or loaded
+//! refused.
 
-use std::{assert_matches, cell::RefCell, collections::BTreeMap, sync::Arc};
+use std::{
+    alloc::{self, GlobalAlloc, System},
+    assert_matches,
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ptr,
+    sync::Arc,
+};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    DType, Dense, Error, TensorDesc, TensorFile, TensorSource, TensorView,
-    ir::{Effect, StateUse},
+    Architecture as _, DType, Dense, Drive as _, Error, Sequence, TensorDesc, TensorFile,
+    TensorSource, TensorView,
+    ir::{Effect, PlanCtx, StateUse, StepShape},
+    lower::Arch,
 };
 use rheon_decoder::{
-    NoFeed, Table, Work,
+    Decoder, KeptOf, Model as _, NoFeed, Table, Work,
     spec::{
-        AttentionSpec, Composed, Describe, GatedSpec, GroupedSpec, HeadSizes, LoadCx, LoadMixer,
-        LoadedDeclaration, Name, Passed, PlainSpec, Resolved, Spec, States, TableSpec, load,
+        self, AttentionSpec, Composed, Describe, GatedSpec, GroupedSpec, HeadSizes, LoadCx,
+        LoadMixer, LoadedDeclaration, Name, Passed, PlainSpec, Resolved, Spec, States, TableSpec,
+        build, load,
     },
 };
 use rheon_layers::{
@@ -21,12 +33,18 @@ use rheon_layers::{
     residual::NormRounding,
 };
 use rheon_mixers::{Attention, Grouped, NoNorms, NoRotation};
-use rheon_states::{RowTensor, RowsParams};
+use rheon_states::{self, KeptPaired, RowTensor, RowsParams};
 
 mod made;
 
 /// Attention and a gated feed, as Llama is.
 type Llamalike = Composed<Attention>;
+
+/// A model of Llama's choices, described in code.
+type Described = Decoder<spec::Described<Llamalike, Dense>, Backend>;
+
+/// What a sequence of it keeps.
+type KeptStates = rheon_states::States<Backend, KeptOf<spec::Described<Llamalike, Dense>, Backend>>;
 
 /// Attention without a rotation, alone.
 type Unturned = Composed<Attention<Grouped, All, Softmax, NoNorms, NoRotation>, NoFeed>;
@@ -625,4 +643,196 @@ fn more_parts_than_the_decoder_numbers_or_a_declaration_without_its_entry_are_re
         declaring.mixer(attention(), "self_attn");
     });
     assert_matches!(unused.resolve().map(|_| ()), Err(Error::InvalidConfig(_)));
+}
+
+/// `weights(layers)`, then layers `layers..2 * layers` copying them in order.
+fn copied(layers: usize) -> TensorFile {
+    let mut file = weights(layers);
+    let copies: Vec<_> = (file.tensors.iter())
+        .filter_map(|(name, tensor)| {
+            let rest = name.strip_prefix("model.layers.")?;
+            let (layer, rest) = rest.split_once('.')?;
+            let layer: usize = layer.parse().ok()?;
+            Some((
+                format!("model.layers.{}.{rest}", layer + layers),
+                tensor.clone(),
+            ))
+        })
+        .collect();
+    file.tensors.extend(copies);
+    file
+}
+
+/// What a sequence of `model` keeps after a step: each state's rows of keys, then of values, with their places.
+type Kept = Vec<[Vec<(usize, usize, Vec<u8>)>; 2]>;
+
+/// What `sequence` keeps in each of `states` states, and that it keeps no more.
+fn kept(sequence: &Sequence<KeptStates, Backend>, states: usize) -> Kept {
+    assert!(sequence.state().kept(states).is_none());
+    (0..states)
+        .map(|state| {
+            let Some(KeptPaired::Plain(rows)) = sequence.state().kept(state) else {
+                unreachable!("a trunk's rows")
+            };
+            [0, 1].map(|tensor| {
+                (rows.tensor(tensor))
+                    .map(|cached| (cached.start, cached.rows, cached.buffer.to_bytes()))
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+/// The bits of `model`'s scores and what its sequence keeps, at each step of a sequence: a prompt in two pieces, then decodes.
+fn steps(model: &Described, states: usize) -> Vec<(Vec<u32>, Kept)> {
+    let mut sequence = Sequence::new(model.state().unwrap());
+    let mut scores = Vec::new();
+    let decode = StepShape::Decode { sequences: 1 };
+    let prefill = |tokens| StepShape::Prefill { tokens };
+    for (tokens, shape) in [
+        (&[1, 4, 7][..], prefill(3)),
+        (&[2, 9], prefill(2)),
+        (&[5], decode),
+        (&[3], decode),
+    ] {
+        let plan =
+            Described::plan(model.config(), shape, &mut PlanCtx::new(&Backend::new())).unwrap();
+        let ran = made::run(
+            model,
+            &Arch(model),
+            plan,
+            (&mut [&mut sequence], tokens),
+            &made::How::default(),
+        );
+        scores.push((ran.scores(), kept(&sequence, states)));
+    }
+    scores
+}
+
+#[test]
+fn layers_run_twice_share_their_weights_and_give_the_bytes_of_their_copies() {
+    let mut passes = spec::<Llamalike>();
+    let layers = passes.declare_layers(2, layer);
+    passes.run(&layers).unwrap();
+    passes.run(&layers).unwrap();
+    let twice = passes.resolve().unwrap();
+    let twice = build(twice, Arc::new(Backend::new()), &Dense, &weights(2)).unwrap();
+    let copies = spec::<Llamalike>().layers(4, layer).resolve().unwrap();
+    let copies = build(copies, Arc::new(Backend::new()), &Dense, &copied(2)).unwrap();
+
+    // The same scores and kept rows at every step, prompts and decodes, with a state a run.
+    let ran = steps(&twice, 4);
+    // Keys and values of every state, at every step.
+    let tensors: Vec<_> = ran
+        .iter()
+        .flat_map(|(_, kept)| kept.iter().flatten())
+        .collect();
+    assert_eq!(tensors.len(), 4 * 4 * 2);
+    assert!(tensors.iter().all(|rows| !rows.is_empty()));
+    assert_eq!(ran, steps(&copies, 4));
+
+    // One copy of each declaration's weights and entry, shared by its two runs; none between declarations or in the copies.
+    let shared = |model: &Described, a: usize, b: usize| {
+        let (a, b) = (&model.loaded().parts[a], &model.loaded().parts[b]);
+        let entries = Arc::ptr_eq(a.shortcut.as_ref().unwrap(), b.shortcut.as_ref().unwrap());
+        let weights = match (&a.work, &b.work) {
+            (Work::Mixer((_, _, a)), Work::Mixer((_, _, b))) => Arc::ptr_eq(a, b),
+            (Work::Feed((_, a)), Work::Feed((_, b))) => Arc::ptr_eq(a, b),
+            _ => unreachable!("parts of one kind"),
+        };
+        assert_eq!(weights, entries);
+        weights
+    };
+    for part in 0..4 {
+        assert!(shared(&twice, part, part + 4));
+        assert!(!shared(&copies, part, part + 4));
+    }
+    assert!(!shared(&twice, 0, 2));
+    let Work::Mixer((_, _, weights)) = &twice.loaded().parts[0].work else {
+        unreachable!()
+    };
+    assert_eq!(Arc::strong_count(weights), 2);
+}
+
+/// Counts the allocations of the thread that asks it to.
+struct Counting;
+
+thread_local! {
+    static COUNTED: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+// SAFETY: it only counts, and leaves every allocation to the system's allocator.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: alloc::Layout) -> *mut u8 {
+        COUNTED.with(|counted| counted.set(counted.get().map(|n| n + 1)));
+        // SAFETY: as the caller promises.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: alloc::Layout) {
+        // SAFETY: as the caller promises.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// How many allocations `f` makes on this thread.
+fn allocations(f: impl FnOnce()) -> usize {
+    COUNTED.with(|counted| counted.set(Some(0)));
+    f();
+    COUNTED.with(|counted| counted.take().unwrap())
+}
+
+/// Llama's choices, with the settings of a described model, but a layout that each step copies.
+struct Copied;
+
+impl rheon_decoder::Model for Copied {
+    type Config = Resolved<Llamalike>;
+    type Quant = Dense;
+    type Mixer = Attention;
+    type Feed = rheon_decoder::Gated;
+    type Tokens = rheon_decoder::NoTokens;
+    type Shortcut = rheon_layers::residual::Plain;
+    type Ends = Table;
+    type Join = rheon_decoder::NoDraft;
+
+    fn layout(config: &Resolved<Llamalike>) -> rheon_core::Result<rheon_decoder::Layout> {
+        Ok(config.layout().clone())
+    }
+}
+
+#[test]
+fn a_described_models_plan_borrows_its_layout() {
+    let resolved = spec::<Llamalike>().layers(4, layer).resolve().unwrap();
+    let backend = Backend::new();
+    for shape in [
+        StepShape::Decode { sequences: 1 },
+        StepShape::Prefill { tokens: 5 },
+    ] {
+        let borrowed = allocations(|| {
+            Described::plan(&resolved, shape, &mut PlanCtx::new(&backend)).unwrap();
+        });
+        let copied = allocations(|| {
+            Decoder::<Copied, Backend>::plan(&resolved, shape, &mut PlanCtx::new(&backend))
+                .unwrap();
+        });
+        assert!(borrowed < copied, "{borrowed} {copied}");
+    }
+}
+
+#[test]
+fn a_described_model_borrows_its_layout_and_ends_with_its_stops() {
+    let resolved = spec::<Llamalike>().layers(1, layer).stops(&[3, 8]);
+    let model = build(
+        resolved.resolve().unwrap(),
+        Arc::new(Backend::new()),
+        &Dense,
+        &weights(1),
+    );
+    let model = model.unwrap();
+    let layout = spec::Described::<Llamalike, Dense>::layout_ref(model.config()).unwrap();
+    assert_matches!(layout, Cow::Borrowed(layout) if ptr::eq(layout, model.config().layout()));
+    assert_eq!(model.ends(), [3, 8]);
 }

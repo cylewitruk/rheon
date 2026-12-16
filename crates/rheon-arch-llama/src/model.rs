@@ -87,7 +87,11 @@ where
     let mut parts = Vec::new();
     for (layer, work) in LlamaModel::<Q>::layout(c)?.into_iter().enumerate() {
         let name = format!("model.layers.{}", layer / 2);
-        let (norm, work) = match work {
+        let norm = |norm: &str| -> Result<_> {
+            let norm = loader.tensor(&format!("{name}.{norm}.weight"), &[c.hidden])?;
+            Ok(PlainWeights { norm })
+        };
+        let part = match work {
             Work::Mixer(used) => {
                 let weights = attention(&loader, c, &format!("{name}.self_attn"), &table)?;
                 let params = AttentionParams {
@@ -99,22 +103,16 @@ where
                     rotation: (),
                     shift: 0,
                 };
-                ("input_layernorm", Work::Mixer((used, params, weights)))
+                Part::mixer(used, params, weights, norm("input_layernorm")?)
             }
             Work::Feed(()) => {
-                let work = Work::Feed(feed(&loader, c, dtype, &format!("{name}.mlp"))?);
-                ("post_attention_layernorm", work)
+                let (params, weights) = feed(&loader, c, dtype, &format!("{name}.mlp"))?;
+                Part::feed(params, weights, norm("post_attention_layernorm")?)
             }
             Work::Experts(..) => return Err(Error::Unsupported("a Llama with experts")),
             Work::Tokens(_) => return Err(Error::Unsupported("a Llama with parts of tokens")),
         };
-        let shortcut = PlainWeights {
-            norm: loader.tensor(&format!("{name}.{norm}.weight"), &[c.hidden])?,
-        };
-        parts.push(Part {
-            work,
-            shortcut: Some(shortcut),
-        });
+        parts.push(part);
     }
     let ends = ends(&loader, c)?;
     let model = Loaded {
