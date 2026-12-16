@@ -13,7 +13,7 @@ use std::{
 };
 
 use rheon::{
-    Backend as _, DType, Engine, ExpertKey, Result, TensorDesc, TensorView,
+    Backend as _, DType, Drive as _, Engine, ExpertKey, Result, TensorDesc, TensorView,
     builder::Served,
     cpu::Backend,
     experts_ssd::DiskRows,
@@ -22,7 +22,7 @@ use rheon::{
     layers::{base::OnDevice, moe::Lists},
     quant_mlx::Affine,
     safetensors::{Checkpoint, Safetensors, write},
-    sample::checkpoint_ends,
+    sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
     settings::{Layers, Settings},
     testing::{Seen, Watched, picks},
@@ -462,4 +462,47 @@ fn three_qwen4_ranks_that_hold_parts_are_one() {
             "{served:?}"
         );
     }
+}
+
+/// Greedy picks of `new` tokens after `prompt`, with no log probabilities, so that the device may pick them.
+fn greedy(engine: &mut impl TokenEngine, prompt: &[u32], new: usize) -> Vec<u32> {
+    let chooser = Chooser::greedy();
+    engine.read(prompt, &chooser, &Limit::None).unwrap();
+    let mut tokens = Vec::new();
+    for _ in 0..new {
+        let token = engine.decode(&chooser, &Limit::None).unwrap().token;
+        tokens.push(token);
+        if engine.ends().contains(&token) {
+            break;
+        }
+    }
+    tokens
+}
+
+#[test]
+fn a_qwen4_whose_device_picks_its_heads_best_tokens_reads_what_the_host_picks() {
+    let made = qwen4_folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    // With its layer that guesses: the trunk's head and the guess's are picked alike.
+    let run = |picks: &str| {
+        let changes = [
+            picks,
+            "engine.choose_on_device=false",
+            "model.guessing=true",
+        ];
+        let mut ready = Engine::for_model::<Qwen4Moe>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+            .using_backend(Backend::new())
+            .with_settings(qwen4_settings(&changes))
+            .build()
+            .unwrap();
+        // The model's plans can pick: else both runs would be the host's.
+        assert!(ready.engine().model().scoring().picks);
+        let got = greedy(ready.engine(), &PROMPT, NEW);
+        ready.finish(Ok(())).unwrap();
+        got
+    };
+    let on_host = run("engine.picks_on_device=false");
+    assert!(on_host.len() > 4, "{on_host:?}");
+    assert_eq!(run("engine.picks_on_device=true"), on_host);
 }

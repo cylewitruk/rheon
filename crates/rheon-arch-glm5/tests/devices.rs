@@ -770,14 +770,21 @@ macro_rules! on_each_device {
 
 #[cfg(target_os = "macos")]
 mod metal {
-    use std::sync::Arc;
+    use std::{ops::Range, sync::Arc};
 
-    use rheon_arch_glm5::testing::steps::{self as made, Engine, Made, config};
+    use rheon_arch_glm5::{
+        Config, ExpertLimits, ProductLimits,
+        testing::steps::{self as made, Engine, Format, Made, OnDemandStore, config},
+    };
     use rheon_backend_cpu::Backend as Cpu;
     use rheon_backend_metal::Backend;
-    use rheon_core::Profile::{Native, Replay};
+    use rheon_core::{
+        DType,
+        Profile::{Native, Replay},
+    };
+    use rheon_layers::moe::OnHost;
 
-    use super::{Device, KINDS, guessing_steps, pieces, recorded, shape, tokens};
+    use super::{Device, KINDS, Runs, VOCAB, guessing_steps, pieces, recorded, shape, tokens};
 
     /// Metal, in both profiles.
     fn metal() -> Device<Backend> {
@@ -805,20 +812,149 @@ mod metal {
             for profile in [Replay, Native] {
                 let made = Made::new(dtype, format);
                 let config = || config(dtype).with_profile(profile);
-                let metal = super::on(&metal(), dtype, format, profile);
-                let cpu = Engine::on_demand(Arc::new(Cpu::new()), config(), &made, 12);
-                let (mut on_metal, mut on_cpu) = (metal.start(), cpu.start());
-                let (mut got, mut want) = (Vec::new(), Vec::new());
-                for (range, draft) in pieces() {
-                    let (piece, shape) = (&tokens[range.clone()], shape(&range, draft));
-                    got.extend(metal.run(shape, &mut on_metal, piece).unwrap());
-                    want.extend(cpu.run(shape, &mut on_cpu, piece).unwrap());
-                }
+                let got = over(
+                    &engine(metal().backend(), config(), &made),
+                    &tokens,
+                    pieces(),
+                );
+                let want = over(
+                    &engine(Arc::new(Cpu::new()), config(), &made),
+                    &tokens,
+                    pieces(),
+                );
                 let name = format!("glm5_{dtype:?}_{format:?}_{profile:?}");
                 recorded::check_gpu(&format!("{name}_metal"), &got);
                 recorded::check(&format!("{name}_cpu"), &want);
             }
         }
+    }
+
+    /// The model of `made` with `config` on `backend`.
+    fn engine<B: Runs>(
+        backend: Arc<B>,
+        config: Config,
+        made: &Made,
+    ) -> Engine<B, OnDemandStore<B>, OnHost> {
+        Engine::on_demand(backend, config, made, 12)
+    }
+
+    /// The logits of each step over `tokens`: the rows of each range, a check if it says so.
+    fn over<B: Runs>(
+        engine: &Engine<B, OnDemandStore<B>, OnHost>,
+        tokens: &[u32],
+        steps: impl IntoIterator<Item = (Range<usize>, bool)>,
+    ) -> Vec<u8> {
+        let mut sequence = engine.start();
+        let mut logits = Vec::new();
+        for (range, draft) in steps {
+            let (piece, shape) = (&tokens[range.clone()], shape(&range, draft));
+            logits.extend(engine.run(shape, &mut sequence, piece).unwrap());
+        }
+        logits
+    }
+
+    /// Each step's logits, then its guess's, one after another: steps of tokens, the rows they keep and the token after them.
+    fn guessed<'a, B: Runs>(
+        engine: &Engine<B, OnDemandStore<B>, OnHost>,
+        steps: impl IntoIterator<Item = (&'a [u32], usize, Option<u32>)>,
+    ) -> Vec<u8> {
+        let mut sequence = engine.start();
+        let mut logits = Vec::new();
+        for (piece, kept, next) in steps {
+            let ran = engine.guess(&mut sequence, piece, kept, next).unwrap();
+            logits.extend(
+                ran.logits
+                    .into_iter()
+                    .chain(ran.guess.into_iter().flatten()),
+            );
+        }
+        logits
+    }
+
+    /// Limits under which, in the made-up model, a 16-row chunk keeps a decode step's weights; a 17-row one rounds routed
+    /// experts' (34 picks among 6) and stores every other product's; and a 21-row one rounds the weights of products 128 wide or
+    /// narrower (the join's among them), of the keys and of routed experts, and stores those of wider ones (delta's stacked
+    /// inputs).
+    fn limits() -> ProductLimits {
+        ProductLimits {
+            forward: vec![(128, 18)],
+            wide: 1 << 20,
+            transposed: 18,
+            experts: ExpertLimits {
+                sorted: 32,
+                picks: 32,
+                per_expert: 4,
+            },
+        }
+    }
+
+    /// `config` with [`limits`].
+    fn limited(mut config: Config) -> Config {
+        config.limits = Some(limits());
+        config
+    }
+
+    /// Chunks of 16, 17 and 21 rows, a draft, and two decoded tokens: which of 60 tokens each step reads, and whether it is a draft.
+    fn limited_pieces() -> impl Iterator<Item = (Range<usize>, bool)> {
+        let pieces = [
+            (0..16, false),
+            (16..33, false),
+            (33..54, false),
+            (54..58, true),
+        ];
+        pieces
+            .into_iter()
+            .chain((58..60).map(|at| (at..at + 1, false)))
+    }
+
+    /// Four-bit logits and guesses of a replay with product limits, on Metal and the CPU, as recorded. Their long chunks round
+    /// some products' weights, the join's among them, so they aren't those of a replay without limits.
+    #[test]
+    fn limited_logits_are_those_recorded() {
+        let (dtype, format) = (DType::BF16, Format::FourBit);
+        let tokens = tokens(60);
+        let made = Made::new(dtype, format);
+        let replay = || config(dtype).with_profile(Replay);
+        let drafting = || made::drafting(dtype).with_profile(Replay);
+        let (metal, cpu) = (|| metal().backend(), || Arc::new(Cpu::new()));
+
+        // Without the layer that guesses.
+        let on_metal = over(
+            &engine(metal(), limited(replay()), &made),
+            &tokens,
+            limited_pieces(),
+        );
+        let on_cpu = over(
+            &engine(cpu(), limited(replay()), &made),
+            &tokens,
+            limited_pieces(),
+        );
+        let unlimited = over(&engine(cpu(), replay(), &made), &tokens, limited_pieces());
+        // A 16-row chunk keeps a decode step's weights; one of 17 rows rounds the experts', and one of 21 more.
+        let rows = |range: Range<usize>| range.start * VOCAB * 2..range.end * VOCAB * 2;
+        assert_eq!(on_cpu[rows(0..16)], unlimited[rows(0..16)]);
+        assert_ne!(on_cpu[rows(16..33)], unlimited[rows(16..33)]);
+        assert_ne!(on_cpu[rows(33..54)], unlimited[rows(33..54)]);
+        recorded::check_gpu("glm5_limits_BF16_FourBit_Replay_metal", &on_metal);
+        recorded::check("glm5_limits_BF16_FourBit_Replay_cpu", &on_cpu);
+
+        // With it: the join's product is rounded in the long chunk too, which only the check after it reads.
+        let steps = || [(&tokens[..21], 21, None), (&tokens[21..24], 2, Some(5))];
+        let on_metal = guessed(
+            &engine(metal(), limited(drafting()), &made).with_drafts(&made),
+            steps(),
+        );
+        let on_cpu = guessed(
+            &engine(cpu(), limited(drafting()), &made).with_drafts(&made),
+            steps(),
+        );
+        let unlimited = guessed(
+            &engine(cpu(), drafting(), &made).with_drafts(&made),
+            steps(),
+        );
+        assert_ne!(on_cpu, unlimited, "limits that round nothing pin nothing");
+        recorded::check_gpu("glm5_limits_guesses_BF16_FourBit_Replay_metal", &on_metal);
+        recorded::check("glm5_limits_guesses_BF16_FourBit_Replay_cpu", &on_cpu);
     }
 
     /// Each kind's logits and guesses with the layer that guesses, on Metal and the CPU in both profiles, over
@@ -830,28 +966,12 @@ mod metal {
             for profile in [Replay, Native] {
                 let made = Made::new(dtype, format);
                 let config = || made::drafting(dtype).with_profile(profile);
-                let metal = Engine::on_demand(metal().backend(), config(), &made, 12);
-                let metal = metal.with_drafts(&made);
-                let cpu = Engine::on_demand(Arc::new(Cpu::new()), config(), &made, 12);
-                let cpu = cpu.with_drafts(&made);
-                let (mut on_metal, mut on_cpu) = (metal.start(), cpu.start());
-
-                // Each step's logits, then its guess's, one after another.
-                let (mut got, mut want) = (Vec::new(), Vec::new());
-                for (piece, kept, next) in guessing_steps(&tokens) {
-                    let ran = metal.guess(&mut on_metal, piece, kept, next).unwrap();
-                    got.extend(
-                        ran.logits
-                            .into_iter()
-                            .chain(ran.guess.into_iter().flatten()),
-                    );
-                    let ran = cpu.guess(&mut on_cpu, piece, kept, next).unwrap();
-                    want.extend(
-                        ran.logits
-                            .into_iter()
-                            .chain(ran.guess.into_iter().flatten()),
-                    );
-                }
+                let metal = engine(metal().backend(), config(), &made).with_drafts(&made);
+                let cpu = engine(Arc::new(Cpu::new()), config(), &made).with_drafts(&made);
+                let (got, want) = (
+                    guessed(&metal, guessing_steps(&tokens)),
+                    guessed(&cpu, guessing_steps(&tokens)),
+                );
 
                 let name = format!("glm5_guesses_{dtype:?}_{format:?}_{profile:?}");
                 recorded::check_gpu(&format!("{name}_metal"), &got);

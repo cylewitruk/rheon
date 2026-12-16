@@ -17,6 +17,8 @@ struct Builder {
     streams: ValueId,
     input: ValueId,
     mix: ValueId,
+    /// The sublayer entered last.
+    sublayer: u16,
 }
 
 impl Builder {
@@ -34,6 +36,7 @@ impl Builder {
             streams,
             input,
             mix,
+            sublayer: first,
         }
     }
 
@@ -48,12 +51,16 @@ impl Builder {
         let inputs = [self.streams, output, self.mix];
         [self.streams, self.input, self.mix] =
             push(&mut self.plan, Block::ResidualStep { next }, &inputs);
+        self.sublayer = next;
     }
 
     /// Writes `output` back, merges the streams with norm `norm` and ends in the head. Returns the merged row.
     fn finish(mut self, output: ValueId, norm: u16) -> (StepPlan<Backend>, ValueId) {
         let inputs = [self.streams, output, self.mix];
-        let [streams] = push(&mut self.plan, Block::ResidualExit, &inputs);
+        let exit = Block::ResidualExit {
+            sublayer: self.sublayer,
+        };
+        let [streams] = push(&mut self.plan, exit, &inputs);
         let [row] = push(
             &mut self.plan,
             Block::ResidualMerge {
@@ -212,7 +219,11 @@ fn fused_shared_experts_take_the_place_of_the_routed_block() {
 #[test]
 fn a_mix_cannot_stand_in_for_an_activation() {
     let (mut plan, _) = backbone();
-    let at = index(&plan, &Block::ResidualExit);
+    let at = plan
+        .stages()
+        .iter()
+        .position(|s| matches!(s.block, Block::ResidualExit { .. }))
+        .unwrap();
     plan.stages_mut()[at].inputs.swap(1, 2);
     assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
 }

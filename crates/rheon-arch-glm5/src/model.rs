@@ -1159,7 +1159,7 @@ where
         let tokens = plan.input(ValueKind::Tokens);
         let [mut streams] = push(&mut plan, own, Block::Embed, &[tokens]);
         // The sublayer before: its output and mix.
-        let mut pending: Option<(ValueId, ValueId)> = None;
+        let mut pending: Option<(u16, ValueId, ValueId)> = None;
         for layer in 0..config.layers.len() {
             let layer =
                 u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
@@ -1181,7 +1181,7 @@ where
                             &[streams],
                         );
                     }
-                    Some((output, before)) => {
+                    Some((_, output, before)) => {
                         let step = Block::ResidualStep { next: sublayer };
                         [streams, input, mix] =
                             push(&mut plan, own, step, &[streams, output, before]);
@@ -1202,11 +1202,12 @@ where
                         Self::feed_forward_stages(&mut plan, config, &choices, own, at)
                     }
                 };
-                pending = Some((output, mix));
+                pending = Some((sublayer, output, mix));
             }
         }
-        if let Some((output, mix)) = pending {
-            [streams] = push(&mut plan, own, Block::ResidualExit, &[streams, output, mix]);
+        if let Some((left, output, mix)) = pending {
+            let exit = Block::ResidualExit { sublayer: left };
+            [streams] = push(&mut plan, own, exit, &[streams, output, mix]);
         }
         let scored = match shape {
             StepShape::Prefill { .. } => cx.scored(),
@@ -1257,7 +1258,7 @@ where
                     ..
                 }
                 | Block::ResidualStep { .. }
-                | Block::ResidualExit
+                | Block::ResidualExit { .. }
                 | Block::ResidualMerge {
                     norm: 0 | 1,
                     previous: false
@@ -1353,7 +1354,7 @@ where
             }
             Block::ResidualEnter { .. }
             | Block::ResidualStep { .. }
-            | Block::ResidualExit
+            | Block::ResidualExit { .. }
             | Block::ResidualMerge { .. } => self.residual(rows, stage, cx),
             Block::Attention { sublayer, .. } => {
                 let rows = read(cx)?;
@@ -1674,7 +1675,7 @@ where
                 cx.values.bind(output(1), Bound::Buffer(entered))?;
                 cx.values.bind(output(2), Bound::Mix(mix))
             }
-            Block::ResidualExit => {
+            Block::ResidualExit { .. } => {
                 let mut streams = b.alloc(&hyper.streams(rows))?;
                 let v = &*cx.values;
                 let (old, out, mix) = (v.buffer(input(0))?, v.buffer(input(1))?, v.mix(input(2))?);
