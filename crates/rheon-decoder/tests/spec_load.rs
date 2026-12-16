@@ -23,8 +23,8 @@ use rheon_decoder::{
     Decoder, KeptOf, Model as _, NoFeed, Table, Work,
     spec::{
         self, AttentionSpec, Composed, Describe, GatedSpec, GroupedSpec, HeadSizes, LoadCx,
-        LoadMixer, LoadedDeclaration, Name, Passed, PlainSpec, Resolved, Spec, States, TableSpec,
-        build, load,
+        LoadMixer, LoadedDeclaration, Name, Named, Passed, PlainSpec, Resolved, Spec, States,
+        TableSpec, build, load,
     },
 };
 use rheon_layers::{
@@ -526,6 +526,13 @@ impl Describe for made::Probe {
     type Description = Keeping;
 }
 
+/// It reads no weights.
+impl Named for Keeping {
+    fn names(&self, _: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 impl LoadMixer<Backend, Dense, made::Probe> for Keeping {
     fn states<T: TensorSource>(
         &self,
@@ -789,7 +796,7 @@ fn allocations(f: impl FnOnce()) -> usize {
 struct Copied;
 
 impl rheon_decoder::Model for Copied {
-    type Config = Resolved<Llamalike>;
+    type Config = Arc<Resolved<Llamalike>>;
     type Quant = Dense;
     type Mixer = Attention;
     type Feed = rheon_decoder::Gated;
@@ -798,14 +805,14 @@ impl rheon_decoder::Model for Copied {
     type Ends = Table;
     type Join = rheon_decoder::NoDraft;
 
-    fn layout(config: &Resolved<Llamalike>) -> rheon_core::Result<rheon_decoder::Layout> {
+    fn layout(config: &Arc<Resolved<Llamalike>>) -> rheon_core::Result<rheon_decoder::Layout> {
         Ok(config.layout().clone())
     }
 }
 
 #[test]
 fn a_described_models_plan_borrows_its_layout() {
-    let resolved = spec::<Llamalike>().layers(4, layer).resolve().unwrap();
+    let resolved = Arc::new(spec::<Llamalike>().layers(4, layer).resolve().unwrap());
     let backend = Backend::new();
     for shape in [
         StepShape::Decode { sequences: 1 },
@@ -835,4 +842,33 @@ fn a_described_model_borrows_its_layout_and_ends_with_its_stops() {
     let layout = spec::Described::<Llamalike, Dense>::layout_ref(model.config()).unwrap();
     assert_matches!(layout, Cow::Borrowed(layout) if ptr::eq(layout, model.config().layout()));
     assert_eq!(model.ends(), [3, 8]);
+}
+
+#[test]
+fn a_spec_names_exactly_the_matrices_it_loads() {
+    // A keyed layer, then one that reads its keys and makes none.
+    let readers = [None, Some(vec![used(0, Effect::ReadsStep)])];
+    let resolved = runs(&readers, &[true, false]).resolve().unwrap();
+    let names: Vec<_> = resolved.names().into_iter().collect();
+    let mut want = ["lm_head", "model.embed_tokens", "model.norm"]
+        .map(String::from)
+        .to_vec();
+    for (layer, products) in [(0, &["q", "k", "v", "o"][..]), (1, &["q", "o"])] {
+        want.push(format!("model.layers.{layer}.input_layernorm"));
+        let products = products.iter();
+        want.extend(products.map(|p| format!("model.layers.{layer}.self_attn.{p}_proj")));
+    }
+    want.sort();
+    assert_eq!(names, want);
+
+    // With a feed, its products and its entry too.
+    let names = resolved_of(spec::<Llamalike>().layers(1, layer)).names();
+    for name in [
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+        "post_attention_layernorm",
+    ] {
+        assert!(names.contains(&format!("model.layers.0.{name}")), "{name}");
+    }
 }

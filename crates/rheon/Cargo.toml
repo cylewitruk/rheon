@@ -84,6 +84,10 @@ name = "choices"
 required-features = ["testing", "backend-cpu"]
 
 [[test]]
+name = "composed"
+required-features = ["testing", "backend-cpu", "quant-mlx"]
+
+[[test]]
 name = "detect"
 required-features = ["testing"]
 

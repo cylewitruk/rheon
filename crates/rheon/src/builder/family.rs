@@ -26,7 +26,9 @@ use serde_json::Value;
 pub use super::{
     Dense, Routed,
     release::{Release, Size, Sizes},
-    tensors::{Form, Names, Opened, OpenedExperts, Reads, StoredAs, Tensors, Unsaid},
+    tensors::{
+        Dir, Form, Names, NoFolder, Opened, OpenedExperts, Reads, StoredAs, Tensors, Unsaid,
+    },
 };
 use crate::migrate::MigrateSettings;
 
