@@ -204,6 +204,23 @@ impl PooledIndex {
         (start + rows) / self.block - start / self.block
     }
 
+    /// How many places the row at `place` reads, as [`ExpandBlocks`] places them: those of its first or best `min((place + 1) / block,
+    /// topk / block)` complete blocks, then, if it reads its unfinished block, those of it through `place`.
+    pub const fn reads(&self, place: usize) -> usize {
+        let seen = (place + 1) / self.block;
+        let blocks = if seen < self.topk / self.block {
+            seen
+        } else {
+            self.topk / self.block
+        };
+        let unfinished = if self.tail {
+            place + 1 - seen * self.block
+        } else {
+            0
+        };
+        blocks * self.block + unfinished
+    }
+
     /// Whether the row at `place` ranks its blocks, and reads those it keeps in `order`, if it keeps any (`topk ≥ block`):
     /// [`ByScore`](BlockOrder::ByScore) once it sees more than `topk` places, [`ByPlace`](BlockOrder::ByPlace) once it sees more
     /// complete blocks than it keeps. Any other row reads its first blocks.
@@ -379,6 +396,30 @@ pub fn first_rows<'a, B: Backend>(
     parts.collect()
 }
 
+/// The last `count` rows of `parts`, or all if there are fewer, leaving out parts of none.
+pub fn last_rows<'a, B: Backend>(
+    parts: &[CacheRows<'a, B>],
+    count: usize,
+) -> Vec<CacheRows<'a, B>> {
+    let mut left = count;
+    let parts = parts
+        .iter()
+        .rev()
+        .filter(|part| part.rows > 0)
+        .map_while(|part| {
+            let rows = part.rows.min(left);
+            left -= rows;
+            (rows > 0).then_some(CacheRows {
+                start: part.start + part.rows - rows,
+                rows,
+                ..*part
+            })
+        });
+    let mut parts: Vec<_> = parts.collect();
+    parts.reverse();
+    parts
+}
+
 /// Checks one sequence's index against its position and rows.
 fn check_index<B: Backend>(
     p: &LatentParams,
@@ -527,3 +568,31 @@ pub trait LatentAttention<Q: QuantFormat>: Linear<Q> {
 /// [`LatentAttention`] whose sequences don't depend on each other, nor on how a sequence's rows are split into steps
 /// (with the same rounding), as exact mode requires.
 pub trait ExactLatentAttention<Q: QuantFormat>: LatentAttention<Q> {}
+
+#[cfg(test)]
+mod tests {
+    use super::PooledIndex;
+
+    #[test]
+    fn rows_read_their_kept_blocks_and_their_unfinished_one() {
+        let index = PooledIndex {
+            heads: 1,
+            dim: 1,
+            topk: 8,
+            block: 4,
+            tail: true,
+        };
+        // Every place up to `topk`; then two blocks and the unfinished one's places.
+        let reads: Vec<usize> = [0, 3, 7, 8, 10, 11, 12, 21].map(|p| index.reads(p)).into();
+        assert_eq!(reads, [1, 4, 8, 9, 11, 8, 9, 10]);
+
+        // Without its tail, complete blocks alone; and none kept, the unfinished block alone.
+        let without = PooledIndex {
+            tail: false,
+            ..index
+        };
+        assert_eq!([2, 21].map(|p| without.reads(p)), [0, 8]);
+        let none = PooledIndex { topk: 0, ..index };
+        assert_eq!([2, 21].map(|p| none.reads(p)), [3, 2]);
+    }
+}

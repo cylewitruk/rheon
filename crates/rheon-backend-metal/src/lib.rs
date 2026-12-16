@@ -53,6 +53,8 @@ mod routed;
 mod ssm;
 mod steps;
 mod term;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 use std::{ops::Range, path::Path, sync::Arc};
 

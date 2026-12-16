@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::ProductLimits;
 
-const NO_TAIL: &str = "an index that leaves out the unfinished block";
+pub const NO_TAIL: &str = "an index that leaves out the unfinished block";
 
 /// A layer's attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
