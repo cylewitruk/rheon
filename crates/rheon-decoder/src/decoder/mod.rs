@@ -549,6 +549,7 @@ where
             arithmetic: |of| M::arithmetic(&config, shape, of),
             picks: false,
             fed: M::Join::FED,
+            declared: M::declared(&config),
         };
         let scoring = (Scored::Every, None);
         let plan = plan::<B>(&layout, guessing.as_ref(), shape, &settings, scoring)?;
@@ -724,6 +725,62 @@ where
     fn part_terms(&self, at: u16) -> Result<&PartTerms<M, B, T::Record>> {
         (self.terms.parts.get(usize::from(at)))
             .ok_or_else(|| Error::InvalidConfig(format!("no part {at}")))
+    }
+
+    /// Notes in `marked` the part of `stage`, at `at`, under each declaration whose terms it is marked as training. Fails unless the
+    /// part runs that declaration, as this model runs them.
+    fn mark_declarations(
+        &self,
+        (at, stage): (usize, &Stage),
+        marked: &mut BTreeMap<u32, Vec<u16>>,
+    ) -> Result<()> {
+        for &used in &stage.params {
+            let ParamUse::Declared(declaration) = used else {
+                continue;
+            };
+            let part = match stage.block {
+                Block::Attention { sublayer, .. } | Block::FeedForward { sublayer, .. } => {
+                    Some(sublayer)
+                }
+                _ => None,
+            };
+            let runs = |part: u16| self.shared.runs().declaration(part) == Some(declaration);
+            let Some(part) = part.filter(|&part| runs(part)) else {
+                return Err(Error::InvalidConfig(format!(
+                    "plan stage {at} ({:?}) trains declaration {declaration}, which its part doesn't run",
+                    stage.block
+                )));
+            };
+            marked.entry(declaration).or_default().push(part);
+        }
+        Ok(())
+    }
+
+    /// Fails unless every part that runs a declaration in `marked`, as this model runs them, is marked so: whatever settings planned
+    /// it, none of a declaration's gradient is lost.
+    fn every_run_marked(&self, marked: &BTreeMap<u32, Vec<u16>>) -> Result<()> {
+        for (&declaration, parts) in marked {
+            let all = self.shared.runs().runs_of(declaration).unwrap_or_default();
+            if let Some(part) = all.iter().find(|part| !parts.contains(part)) {
+                return Err(Error::InvalidConfig(format!(
+                    "part {part} runs declaration {declaration}, which trains, and no stage of it is marked so"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whose terms part `at` reads.
+    fn owner(&self, at: u16) -> Owner {
+        Owner {
+            part: at,
+            declaration: self.shared.runs().declaration(at),
+        }
+    }
+
+    /// The terms of declaration `declaration`, if it is run more than once.
+    fn declared_terms(&self, declaration: u32) -> Option<&PartTerms<M, B, T::Record>> {
+        self.shared.declared().get(&declaration)
     }
 
     /// The terms that mixer part `at`, of `layer`, runs with: its own, and its declaration's where it reads them.
@@ -955,6 +1012,7 @@ where
             arithmetic: |of| M::arithmetic(config, shape, of),
             picks: cx.picked(),
             fed: M::Join::FED,
+            declared: M::declared(config),
         };
         let layout = M::layout_ref(config)?;
         plan(
@@ -1025,7 +1083,10 @@ where
             }
             _ => true,
         };
+        // The parts marked as training each declaration's terms: none in a plan that doesn't train one.
+        let mut marked = BTreeMap::new();
         for (at, stage) in plan.stages().iter().enumerate() {
+            self.mark_declarations((at, stage), &mut marked)?;
             let fed = stage.block != Block::DraftInput || self.fed_whole(plan, at, &made);
             if !(ours(stage) && fed) {
                 return Err(Error::InvalidConfig(format!(
@@ -1041,7 +1102,7 @@ where
                 )));
             }
         }
-        Ok(())
+        self.every_run_marked(&marked)
     }
 
     fn owns(&self, block: &Block) -> bool {
@@ -1127,12 +1188,13 @@ where
                 };
                 let terms = self.feed_terms(*sublayer, (params, weights))?;
                 let mut out = b.alloc(&self.input_rows(stage, cx)?)?;
-                let mut keep = keep_of(cx, *sublayer);
+                let owner = self.owner(*sublayer);
+                let mut keep = keep_of(cx, owner);
                 let x = cx.values.buffer(stage.inputs[0])?;
                 let feed = (params, weights, &terms);
-                let into = (&mut out, keep.as_mut());
+                let into = (&mut out, keep.as_mut().map(|(keep, _)| keep));
                 M::Feed::encode::<T>(b, cx.batch, feed.0, feed.1, feed.2, arithmetic, x, into)?;
-                capture(cx, *sublayer, keep)?;
+                capture(cx, owner, keep)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))
             }
             block if self.experts.owns(block) => {
@@ -1232,7 +1294,8 @@ where
             reads: reads.collect::<Result<_>>()?,
             writes: Vec::new(),
         };
-        let keep = keep_of(cx, sublayer).map(RefCell::new);
+        let owner = self.owner(sublayer);
+        let keep = keep_of(cx, owner).map(|(keep, keys)| (RefCell::new(keep), keys));
         let ids: Vec<_> = uses.states.iter().map(|used| used.state).collect();
         let held = cx.sequences.held_each(&ids)?;
         let mut states = held.into_iter().map(layers).collect::<Result<Vec<_>>>()?;
@@ -1240,7 +1303,7 @@ where
             b,
             cx.batch,
             params,
-            (weights, &terms, keep.as_ref()),
+            (weights, &terms, keep.as_ref().map(|(keep, _)| keep)),
             shape,
             x,
             &mut states,
@@ -1256,7 +1319,11 @@ where
                 stage.outputs.len() - 1
             )));
         }
-        capture(cx, sublayer, keep.map(RefCell::into_inner))?;
+        capture(
+            cx,
+            owner,
+            keep.map(|(keep, keys)| (keep.into_inner(), keys)),
+        )?;
         cx.values.bind(stage.outputs[0], Bound::Buffer(out))?;
         for (&value, buffer) in stage.outputs[1..].iter().zip(written) {
             cx.values.bind(value, Bound::Buffer(buffer))?;
@@ -1892,7 +1959,7 @@ fn other_kind(part: u16) -> Error {
 }
 
 /// What a model's settings, and the step planned, say of its plans beyond its layout.
-struct Settings<H, S, A> {
+struct Settings<'d, H, S, A> {
     /// Whether its routers read the rows' tokens.
     tokens: bool,
     /// Whether the host gathers the rows of a token part's tables, by part.
@@ -1907,6 +1974,8 @@ struct Settings<H, S, A> {
     picks: bool,
     /// What its layer that guesses, if it has one, is fed of the trunk's rows ([`DraftJoin::FED`]).
     fed: Fed,
+    /// The declaration each part of its trunk runs ([`Model::declared`]).
+    declared: &'d [u32],
 }
 
 /// The plan of a model that is made of `layout`, and of `guessing` after it if it guesses, as `settings` say. A prompt chunk scores
@@ -1916,6 +1985,7 @@ fn plan<B: Backend>(
     guessing: Option<&DraftLayout>,
     shape: StepShape,
     settings: &Settings<
+        '_,
         impl Fn(u16) -> bool,
         impl Fn(u16) -> bool,
         impl Fn(ProductsOf) -> RecordArithmetic,
@@ -1981,7 +2051,7 @@ fn plan<B: Backend>(
     // The mix that the merge reads, if it reads one.
     let last = parts.last.filter(|_| reads.merge);
     if let Some(training) = training {
-        return statistics(plan, (streams, last), training);
+        return statistics(plan, (streams, last), training, settings.declared);
     }
     let draft = match guessing {
         Some(guessing) => Some((first_draft_part(layout)?, guessing)),
@@ -2284,6 +2354,7 @@ fn statistics<B: Backend>(
     mut plan: StepPlan<B>,
     streams: (ValueId, Option<ValueId>),
     training: &Training,
+    declared: &[u32],
 ) -> Result<StepPlan<B>> {
     let [row] = merge(&mut plan, 0, streams, &[]);
     let targets = plan.input(ValueKind::Tokens);
@@ -2292,33 +2363,40 @@ fn statistics<B: Backend>(
         block: training.head,
     };
     push::<B, 1>(&mut plan, head, &[row, targets], &[]);
-    train(&mut plan, &training.uses)?;
+    train(&mut plan, &training.uses, declared)?;
     plan.for_training();
     Ok(plan)
 }
 
-/// Marks the stages of `plan` that run the products `uses` names as using them: a part's mixer or feed, and the head's statistics.
-fn train<B: Backend>(plan: &mut StepPlan<B>, uses: &[ParamUse]) -> Result<()> {
-    let marked: Vec<(usize, ParamUse)> = (plan.stages().iter().enumerate())
+/// Marks the stages of `plan` that run the products `uses` names as using them: a part's mixer or feed, its own terms' and those
+/// of the declaration it runs (`declared`, by part), and the head's statistics.
+fn train<B: Backend>(plan: &mut StepPlan<B>, uses: &[ParamUse], declared: &[u32]) -> Result<()> {
+    let marked: Vec<(usize, Vec<ParamUse>)> = (plan.stages().iter().enumerate())
         .filter_map(|(at, stage)| {
-            let param = match stage.block {
+            let params = match stage.block {
                 Block::Attention { sublayer, .. } | Block::FeedForward { sublayer, .. } => {
-                    ParamUse::Part(sublayer)
+                    let declaration = declared.get(usize::from(sublayer));
+                    let declaration = declaration.map(|&d| ParamUse::Declared(d));
+                    [Some(ParamUse::Part(sublayer)), declaration]
                 }
-                Block::HeadStats { .. } => ParamUse::Ends,
+                Block::HeadStats { .. } => [Some(ParamUse::Ends), None],
                 _ => return None,
             };
-            uses.contains(&param).then_some((at, param))
+            let params: Vec<ParamUse> = (params.into_iter().flatten())
+                .filter(|param| uses.contains(param))
+                .collect();
+            (!params.is_empty()).then_some((at, params))
         })
         .collect();
-    if let Some(unused) = (uses.iter()).find(|&used| !marked.iter().any(|(_, param)| param == used))
-    {
+    let marks = |used: &ParamUse| marked.iter().any(|(_, params)| params.contains(used));
+    if let Some(unused) = uses.iter().find(|used| !marks(used)) {
         return Err(Error::InvalidConfig(format!(
             "{unused:?}, which no stage of the plan runs"
         )));
     }
-    for (at, used) in marked {
-        plan.train(at, [used])?;
+    // A stage's uses are set at once: setting them replaces those before.
+    for (at, params) in marked {
+        plan.train(at, params)?;
     }
     Ok(())
 }
@@ -2409,6 +2487,7 @@ fn draft_stages<B: Backend>(
     guessing: &DraftLayout,
     fed: ValueId,
     settings: &Settings<
+        '_,
         impl Fn(u16) -> bool,
         impl Fn(u16) -> bool,
         impl Fn(ProductsOf) -> RecordArithmetic,
@@ -2531,58 +2610,114 @@ fn part_of(part: u16) -> [String; 2] {
     ["parts".into(), part.to_string()]
 }
 
-/// What part `part`'s terms keep in the stage `cx` lowers: the names in the part of the trained keys its captures want there;
-/// none if they want nothing.
-fn keep_of<B: Backend, S: SequenceState>(cx: &LowerCx<'_, B, S>, part: u16) -> Option<Keep<B>> {
-    let captures = cx.captures.as_deref()?;
-    let prefix = part_of(part);
-    let wanted: Vec<String> = (captures.wanted(cx.at))
-        .filter_map(|ParamKey::Term(product)| {
-            let rest = product.segments().strip_prefix(&prefix[..])?;
-            Some(rest.join("."))
-        })
-        .collect();
-    (!wanted.is_empty()).then(|| Keep::wanting(wanted))
+/// Whose terms part `part` reads: its own, and those of the declaration it runs more than once, if it does.
+#[derive(Clone, Copy, Debug)]
+struct Owner {
+    part: u16,
+    declaration: Option<u32>,
 }
 
-/// Gives what part `part`'s terms kept in `keep` to the captures of the stage `cx` lowers.
+impl Owner {
+    /// The segments before the names of the part's slots in the addresses of its own terms and of its declaration's.
+    fn prefixes(self) -> Prefixes {
+        let declared = (self.declaration).map(|d| ["declared".to_owned(), d.to_string()]);
+        Prefixes(part_of(self.part), declared)
+    }
+}
+
+/// The segments before the names of a part's slots in the addresses of its own terms, and of its declaration's if it has one.
+struct Prefixes([String; 2], Option<[String; 2]>);
+
+impl Prefixes {
+    /// The name in the part of the slot of `product`, if it is the part's or its declaration's.
+    fn name(&self, product: &ProductKey) -> Option<String> {
+        let segments = product.segments();
+        let rest = (segments.strip_prefix(&self.0[..]))
+            .or_else(|| segments.strip_prefix(&self.1.as_ref()?[..]))?;
+        Some(rest.join("."))
+    }
+}
+
+/// What a part's terms keep in a stage, and, for a part that runs a declaration more than once, the trained key that each name it
+/// keeps goes under.
+type Kept<K> = (K, Option<Vec<ParamKey>>);
+
+/// What a part's terms keep in the stage `cx` lowers: the names in the part of the trained keys its captures want there, its own
+/// or its declaration's, and for a part that runs a declaration, those keys; none if they want nothing.
+fn keep_of<B: Backend, S: SequenceState>(
+    cx: &LowerCx<'_, B, S>,
+    owner: Owner,
+) -> Option<Kept<Keep<B>>> {
+    let captures = cx.captures.as_deref()?;
+    let prefixes = owner.prefixes();
+    let name_of = |ParamKey::Term(product): &ParamKey| prefixes.name(product);
+    let wanted = captures.wanted(cx.at);
+    // A part's own alone: a kept name's key is the part's, made when it is captured.
+    let (names, keys): (Vec<String>, _) = if owner.declaration.is_none() {
+        (wanted.filter_map(name_of).collect(), None)
+    } else {
+        let (names, keys) = (wanted.filter_map(|key| Some((name_of(key)?, key.clone())))).unzip();
+        (names, Some(keys))
+    };
+    (!names.is_empty()).then(|| (Keep::wanting(names), keys))
+}
+
+/// Gives what a part's terms kept in `keep` to the captures of the stage `cx` lowers, each under the key it was wanted for.
 fn capture<B: Backend, S: SequenceState>(
     cx: &mut LowerCx<'_, B, S>,
-    part: u16,
-    keep: Option<Keep<B>>,
+    owner: Owner,
+    keep: Option<Kept<Keep<B>>>,
 ) -> Result<()> {
-    let (Some(keep), Some(captures)) = (keep, cx.captures.as_deref_mut()) else {
+    let (Some((keep, mut keys)), Some(captures)) = (keep, cx.captures.as_deref_mut()) else {
         return Ok(());
     };
     for (name, buffer) in keep.into_kept() {
-        let path = part_of(part)
-            .into_iter()
-            .chain(name.split('.').map(str::to_owned));
-        let key = ParamKey::Term(ProductKey::new(path)?);
+        let key = match keys.as_mut() {
+            None => {
+                let path = part_of(owner.part)
+                    .into_iter()
+                    .chain(name.split('.').map(str::to_owned));
+                ParamKey::Term(ProductKey::new(path)?)
+            }
+            // The key whose segments after its owner's are the name's, moved out.
+            Some(keys) => {
+                let named = |ParamKey::Term(product): &ParamKey| {
+                    let rest = product.segments().get(2..).unwrap_or_default();
+                    rest.iter().map(String::as_str).eq(name.split('.'))
+                };
+                let at = keys.iter().position(named).ok_or_else(|| {
+                    Error::InvalidConfig(format!(
+                        "a capture of {name} at part {}, which no key wants",
+                        owner.part
+                    ))
+                })?;
+                keys.swap_remove(at)
+            }
+        };
         captures.put(cx.at, key, buffer)?;
     }
     Ok(())
 }
 
-/// What part `part`'s forward stage, at `forward`, kept for its backward, taken from the captures of the step `cx` lowers.
+/// What a part's forward stage, at `forward`, kept for its backward, taken from the captures of the step `cx` lowers.
 fn kept_of<B: Backend, S: SequenceState>(
     cx: &mut LowerCx<'_, B, S>,
     forward: Option<usize>,
-    part: u16,
+    owner: Owner,
 ) -> Result<Option<Keep<B>>> {
     let (Some(at), Some(captures)) = (forward, cx.captures.as_deref_mut()) else {
         return Ok(None);
     };
-    let prefix = part_of(part);
+    let prefixes = owner.prefixes();
     let mut kept = BTreeMap::new();
     for (ParamKey::Term(product), buffer) in captures.take(at) {
-        let rest = product
-            .segments()
-            .strip_prefix(&prefix[..])
-            .ok_or_else(|| {
-                Error::InvalidConfig(format!("a capture of {product} at part {part}'s stage"))
-            })?;
-        kept.insert(rest.join("."), buffer);
+        let name = prefixes.name(&product).ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "a capture of {product} at part {}'s stage",
+                owner.part
+            ))
+        })?;
+        kept.insert(name, buffer);
     }
     Ok((!kept.is_empty()).then(|| Keep::kept(kept)))
 }

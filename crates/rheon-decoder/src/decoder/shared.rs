@@ -256,6 +256,8 @@ fn walked(at: usize, taken: &[bool]) -> Result<()> {
 pub struct Runs {
     /// Each such declaration's parts, in order.
     by_declaration: BTreeMap<u32, Box<[u16]>>,
+    /// Each part's such declaration, if it runs one.
+    of_part: Box<[Option<u32>]>,
     /// Each part's effects, if it runs such a mixer's declaration; none for others.
     effects: Box<[Box<[Effect]>]>,
 }
@@ -285,6 +287,7 @@ impl Runs {
             runs.entry(declaration).or_default().push(at);
         }
         let mut effects = vec![Box::default(); parts.len()];
+        let mut of_part = vec![None; parts.len()];
         let mut by_declaration = BTreeMap::new();
         for (declaration, at) in runs {
             let first = &parts[usize::from(at[0])].work;
@@ -301,6 +304,7 @@ impl Runs {
                 continue;
             }
             for &n in &at {
+                of_part[usize::from(n)] = Some(declaration);
                 if let Work::Mixer((uses, ..)) = &parts[usize::from(n)].work {
                     effects[usize::from(n)] = uses.effects().into_boxed_slice();
                 }
@@ -309,6 +313,7 @@ impl Runs {
         }
         Ok(Self {
             by_declaration,
+            of_part: of_part.into_boxed_slice(),
             effects: effects.into_boxed_slice(),
         })
     }
@@ -316,6 +321,16 @@ impl Runs {
     /// Each declaration run more than once, of a mixer or a feed, and its parts.
     pub fn declarations(&self) -> impl Iterator<Item = (u32, &[u16])> {
         self.by_declaration.iter().map(|(&d, at)| (d, &at[..]))
+    }
+
+    /// The parts that run declaration `declaration`, if it is run more than once, of a mixer or a feed.
+    pub fn runs_of(&self, declaration: u32) -> Option<&[u16]> {
+        self.by_declaration.get(&declaration).map(|at| &at[..])
+    }
+
+    /// The declaration that part `at` runs, if it runs one more than once, of a mixer or a feed.
+    pub fn declaration(&self, at: u16) -> Option<u32> {
+        self.of_part.get(usize::from(at)).copied().flatten()
     }
 
     /// The effects of part `at`, which runs a mixer's declaration run more than once.
