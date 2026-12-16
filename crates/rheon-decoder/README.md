@@ -56,8 +56,11 @@ A family's loader reads the weights into a `Loaded` and calls `Decoder::new(back
   built there, not shown by a test); on CUDA, Llama, Qwen3.5 and DeepSeek-V4.1 with the CPU in the device's place only.
 - **Measured:** through the families built on it ([Qwen4](../rheon-arch-qwen4/README.md#measured),
   [DeepSeek-V4.1](../rheon-arch-deepseek4/README.md#measured)).
-- **Open:** one description of a model that lays it out, loads it and runs it, so a model can be written in code alone
- .
+- **Described in code** (`spec`): pieces' descriptions apart from backend and format (`Describe`), a model's choices
+  (`Choices`, `Composed`), and a `Spec` of declarations, each a part's weights named once, and the parts that run them, a
+  declaration as often as asked, each mixer's run with its own state.
+- **Open:** laying out, loading and running a model from its `Spec`, so that a model can be written in code alone
+  ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know
 

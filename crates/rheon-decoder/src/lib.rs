@@ -12,6 +12,8 @@ mod feed;
 mod stats;
 mod tokens;
 
+pub mod spec;
+
 pub use decoder::{
     Decoder, DecoderTerms, DraftShortcut, KeptOf, Loaded, LoadedDraft, Part, PartTerms, StateOf,
     WorkOf, experts_arithmetic,
