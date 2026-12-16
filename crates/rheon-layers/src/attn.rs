@@ -11,7 +11,7 @@
 //! - Scores are scaled by `N^-1/2`. [`Rounding`] says where the attention rounds.
 //! - The result goes through each head's value matrix, then the output projection.
 //!
-//! With a pooled index, each position also stores an index key `T(LayerNorm(index key · x))` and a gate
+//! With a pooled index, each position also stores an index key `T(LayerNorm(index key · x))` ([`PooledIndex::key_norm`]) and a gate
 //! `T(gate · x)`. When a block of `p` positions completes, its pooled key is the softmax over the block (gate plus a
 //! learned offset per position, each channel on its own) of its index keys, rounded to `T`. A block's score for a row
 //! is the sum over its heads of a weight times `relu(q_h · pooled)`, and `relu` keeps NaN:
@@ -37,7 +37,7 @@ use rheon_core::{
     WeightArithmetic,
 };
 
-use crate::base::Linear;
+use crate::base::{Linear, NormParams};
 
 pub use rheon_core::CacheRows;
 
@@ -125,6 +125,15 @@ impl PooledIndex {
     /// Descriptor of `n` index keys, gates or pooled keys.
     pub fn keys(&self, dtype: DType, n: usize) -> TensorDesc {
         TensorDesc::new(dtype, [n, self.dim])
+    }
+
+    /// Settings of the index keys' [`LayerNorm`](crate::base::LayerNorm), of type `dtype`: epsilon `1e-6`.
+    pub const fn key_norm(&self, dtype: DType) -> NormParams {
+        NormParams {
+            dtype,
+            width: self.dim,
+            eps: 1e-6,
+        }
     }
 
     /// What [`Profile::Replay`] scales head weights by, `(heads · dim)^-1/2`, before it is rounded to `T`.

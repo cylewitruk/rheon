@@ -8,8 +8,8 @@ use rheon_core::{
     TensorView, WeightArithmetic,
 };
 use rheon_layers::base::{
-    Add, BiasedLinear, Binary, Elementwise, Embedding, Linear, NormParams, RmsNorm, RmsNormOnce,
-    Unary,
+    Add, BiasedLinear, Binary, Elementwise, Embedding, LayerNorm, Linear, NormParams, RmsNorm,
+    RmsNormOnce, Unary,
 };
 use rheon_testing::{
     device::upload,
@@ -30,6 +30,7 @@ trait Families:
     + Elementwise
     + RmsNorm
     + RmsNormOnce
+    + LayerNorm
 {
 }
 
@@ -43,6 +44,7 @@ impl<B> Families for B where
         + Elementwise
         + RmsNorm
         + RmsNormOnce
+        + LayerNorm
 {
 }
 
@@ -301,6 +303,63 @@ fn norms_equal_the_cpus_bytes() {
             }
         }
     }
+}
+
+/// A layer norm of 3 rows, with a bias if `biased`.
+fn layer_norm<B: Families>(backend: &B, dtype: DType, biased: bool, width: usize) -> Vec<u8> {
+    let rows = 3;
+    let params = NormParams {
+        dtype,
+        width,
+        eps: 1e-6,
+    };
+    let x = upload(backend, dtype, &pattern(rows * width, 6));
+    let weight = upload(backend, DType::F32, &pattern(width, 8));
+    let bias = upload(backend, DType::F32, &pattern(width, 9));
+    let out = zeros(backend, dtype, rows * width);
+    run(backend, out, |batch, out| {
+        let bias = biased.then_some(&bias);
+        backend
+            .layer_norm(batch, &params, &weight, bias, &x, out)
+            .unwrap();
+    })
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn layer_norms_equal_the_cpus_bytes() {
+    let cuda = Cuda::new().unwrap();
+    for dtype in TYPES {
+        for biased in [true, false] {
+            for width in [1, 64, 1000] {
+                assert_eq!(
+                    layer_norm(&cuda, dtype, biased, width),
+                    layer_norm(&Cpu::new(), dtype, biased, width),
+                    "{dtype:?} {biased} {width}"
+                );
+            }
+        }
+    }
+}
+
+/// Mean 1 and population variance 1, so epsilon 8 gives `±1/3`, then `±5/12` rounded once to `bf16`; rounding `±1/3` before the
+/// weight would give `±0.41796875`.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn a_layer_norm_takes_its_epsilon_and_rounds_once() {
+    let cuda = Cuda::new().unwrap();
+    let params = NormParams {
+        dtype: DType::BF16,
+        width: 2,
+        eps: 8.0,
+    };
+    let x = upload(&cuda, DType::BF16, &[0.0, 2.0]);
+    let weight = upload(&cuda, DType::F32, &[1.25; 2]);
+    let got = run(&cuda, zeros(&cuda, DType::BF16, 2), |batch, out| {
+        cuda.layer_norm(batch, &params, &weight, None, &x, out)
+            .unwrap();
+    });
+    assert_eq!(floats(DType::BF16, &got), [-0.416_015_63, 0.416_015_63]);
 }
 
 #[test]

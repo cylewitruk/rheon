@@ -5,17 +5,23 @@
 use std::assert_matches;
 
 use half::bf16;
+use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Batch as _, Completion as _, DType, Dense, DenseMatrix, DeviceBuffer as _, Error,
-    Queue as _, TensorView,
+    Queue as _, ReadBack, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
-use rheon_layers::base::{Add as _, BestTokens as _, Embedding, Linear, NormParams, RmsNorm as _};
+use rheon_layers::base::{
+    Add as _, BestTokens as _, Embedding, LayerNorm, Linear, NormParams, RmsNorm as _,
+};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 use rheon_testing::{
     device::output_over as run,
-    values::{floats, repeated as pattern, rows_desc as desc, rows_view as view, same},
+    values::{
+        bits, bytes as as_bytes, close_to_largest, floats, repeated as pattern, rows_desc as desc,
+        rows_view as view, same,
+    },
 };
 use rheon_weights_safetensors::Safetensors;
 
@@ -507,6 +513,85 @@ fn norm_rows_are_independent() {
     }
 }
 
+/// The layer norm of `x`'s rows on `backend`, with a bias if one is given.
+fn layer_norm<B: LayerNorm + ReadBack>(
+    backend: &B,
+    x: &TensorView<'_>,
+    weight: &TensorView<'_>,
+    bias: Option<&TensorView<'_>>,
+    eps: f32,
+) -> Vec<u8> {
+    let params = NormParams {
+        dtype: x.desc().dtype,
+        width: weight.desc().numel(),
+        eps,
+    };
+    let [x_, weight] = [x, weight].map(|tensor| backend.upload(tensor).unwrap());
+    let bias = bias.map(|bias| backend.upload(bias).unwrap());
+    run(backend, x.desc(), 0xee, |batch, out| {
+        backend.layer_norm(batch, &params, &weight, bias.as_ref(), &x_, out)
+    })
+}
+
+/// The cases of `mx.fast.layer_norm` with a bias, in `fixtures/generate_attn.py`.
+fn layer_norm_cases() -> (File, Vec<String>) {
+    let file = include_bytes!("fixtures/mlx_attn.safetensors");
+    let file = Safetensors::parse(file.as_slice()).unwrap();
+    let cases = cases(&file, "norm.", "out");
+    assert_eq!(cases.len(), 12);
+    (file, cases)
+}
+
+#[test]
+fn layer_norms_equal_mlxs() {
+    let backend = Backend::new().unwrap();
+    let (file, cases) = layer_norm_cases();
+    for case in cases {
+        let get = |part: &str| file.get(&format!("{case}.{part}")).unwrap();
+        let (x, bias) = (get("x"), get("bias"));
+        let got = layer_norm(&backend, &x, &get("weight"), Some(&bias), 1e-6);
+        same(&case, &got, get("out").bytes(), x.desc().dtype);
+    }
+}
+
+/// With a bias and without, within a 32nd of the largest value: the GPU adds a row's values in SIMD groups and its squares by `fma`,
+/// the CPU in order. A row that is its own mean gives the bias, or without one `-0`, the same bytes.
+#[test]
+fn layer_norms_agree_with_the_cpus() {
+    let (backend, cpu) = (Backend::new().unwrap(), Cpu::new());
+    let (file, cases) = layer_norm_cases();
+    for case in cases {
+        let get = |part: &str| file.get(&format!("{case}.{part}")).unwrap();
+        let (x, weight, bias) = (get("x"), get("weight"), get("bias"));
+        for bias in [Some(&bias), None] {
+            let got = layer_norm(&backend, &x, &weight, bias, 1e-6);
+            let want = layer_norm(&cpu, &x, &weight, bias, 1e-6);
+            let what = format!("{case}, biased {}", bias.is_some());
+            close_to_largest(&what, x.desc().dtype, &got, &want);
+        }
+    }
+
+    let [weight, bias] = [-1.5, 0.25].map(|v| as_bytes(DType::F32, &[v]));
+    let [weight, bias] = [&weight, &bias].map(|v| view(DType::F32, 1, v));
+    for dtype in [DType::F32, DType::BF16] {
+        let x = as_bytes(dtype, &[0.75, -2.0]);
+        let x = view(dtype, 2, &x);
+        for (given, want) in [(Some(&bias), [0.25; 2]), (None, [-0.0; 2])] {
+            let got = layer_norm(&backend, &x, &weight, given, 1e-6);
+            assert_eq!(got, layer_norm(&cpu, &x, &weight, given, 1e-6), "{dtype:?}");
+            assert_eq!(bits(&floats(dtype, &got)), bits(&want), "{dtype:?}");
+        }
+    }
+
+    // Mean 1 and population variance 1, so epsilon 8 gives `±1/3`, then `±5/12` rounded once to `bf16`; rounding `±1/3` before the
+    // weight would give `±0.41796875`.
+    let x = as_bytes(DType::BF16, &[0.0, 2.0]);
+    let weight = as_bytes(DType::F32, &[1.25; 2]);
+    let (x, weight) = (view(DType::BF16, 1, &x), view(DType::F32, 1, &weight));
+    let got = layer_norm(&backend, &x, &weight, None, 8.0);
+    assert_eq!(floats(DType::BF16, &got), [-0.416_015_63, 0.416_015_63]);
+}
+
 #[test]
 fn operations_check_their_types_and_sizes() {
     let backend = Backend::new().unwrap();
@@ -531,6 +616,8 @@ fn operations_check_their_types_and_sizes() {
     let got = backend.rms_norm(&mut batch, &params, &short, &a, &mut out);
     assert_matches!(got, Err(Error::Shape(_)));
     let got = backend.rms_norm(&mut batch, &params, &good, &b, &mut out);
+    assert_matches!(got, Err(Error::Shape(_)));
+    let got = backend.layer_norm(&mut batch, &params, &good, Some(&short), &a, &mut out);
     assert_matches!(got, Err(Error::Shape(_)));
 
     let bytes = [0; 16];

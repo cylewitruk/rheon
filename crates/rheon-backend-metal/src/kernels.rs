@@ -512,6 +512,8 @@ pub enum Family {
     Elementwise,
     /// rheon's norms, after MLX's.
     Norm,
+    /// rheon's layer norms.
+    LayerNorm,
     /// Dense products as [`Vector`](Self::Vector) has them, of a matrix whose rows and columns are exchanged.
     Exchanged,
     /// rheon's activations.
@@ -551,6 +553,7 @@ impl Family {
             Self::Vector | Self::Exchanged | Self::Rows => &["gemv.h"],
             Self::Elementwise
             | Self::Norm
+            | Self::LayerNorm
             | Self::Ffn
             | Self::Moe
             | Self::Attn
@@ -606,6 +609,7 @@ impl Family {
         match self {
             Self::Elementwise => own!("elementwise"),
             Self::Norm => include_str!("../kernels/rms_norm.metal"),
+            Self::LayerNorm => own!("layer_norm"),
             Self::Ffn => own!("ffn"),
             Self::Moe => own!("moe"),
             Self::Residual => own!("residual"),
@@ -651,6 +655,7 @@ impl Family {
             | Self::Rows
             | Self::Exchanged
             | Self::Norm
+            | Self::LayerNorm
             | Self::Moe
             | Self::Matrix
             | Self::Softmax

@@ -347,14 +347,14 @@ pub trait Add: Backend {
     ) -> Result<()>;
 }
 
-/// Settings of an [`RmsNorm`].
+/// Settings of a norm: an [`RmsNorm`], [`RmsNormOnce`] or [`LayerNorm`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NormParams {
     /// Activation type.
     pub dtype: DType,
     /// Width of a row.
     pub width: usize,
-    /// Added to the mean square.
+    /// Added to the mean square, or to a [`LayerNorm`]'s variance.
     pub eps: f32,
 }
 
@@ -441,6 +441,39 @@ pub trait RmsNormOnce: Backend {
         x: &Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<()>;
+}
+
+/// Layer normalization, with a weight and perhaps a bias.
+pub trait LayerNorm: Backend {
+    /// Encodes `T(weight · ((x − mean) · inverse) + bias)` for each row of `x`, `inverse = (variance + eps)^-1/2`, rounded once: the
+    /// row's mean and population variance (divided by the width) in `f32`. `weight` and `bias` are `f32`, a value per channel; without a
+    /// bias nothing is added.
+    fn layer_norm(
+        &self,
+        batch: &mut Self::Batch,
+        params: &NormParams,
+        weight: &Self::Buffer,
+        bias: Option<&Self::Buffer>,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks the sizes of a [`LayerNorm::layer_norm`] call, before anything is encoded: whole rows of `params` in `x`, as many in `out`, and
+/// a weight, and a bias if there is one, of an `f32` per channel. Returns the number of rows.
+pub fn check_layer_norm<B: Backend>(
+    params: &NormParams,
+    weight: &B::Buffer,
+    bias: Option<&B::Buffer>,
+    x: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<usize> {
+    let rows = TensorDesc::count_rows(params.dtype, params.width, x.byte_len())?;
+    params.rows(rows).check_bytes(out.byte_len())?;
+    let channels = TensorDesc::new(DType::F32, [params.width]);
+    channels.check_bytes(weight.byte_len())?;
+    bias.map_or(Ok(()), |bias| channels.check_bytes(bias.byte_len()))?;
+    Ok(rows)
 }
 
 /// Softmax in `f32`, scaled by the largest value.

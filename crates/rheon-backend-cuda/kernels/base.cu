@@ -249,6 +249,32 @@ __device__ __forceinline__ float wide_bf16(double v) { return round_bf16(to_odd(
 FAMILIES(f32)
 FAMILIES(bf16)
 
+// `T(weight · ((x - mean) · r) + bias)` of each row, `r = (variance + eps)^-1/2`, without the bias if there is none; the mean and
+// variance are sums from -0 in order, divided by the width.
+#define LAYER_NORM(T)                                                                                                             \
+    extern "C" __global__ void layer_norm_##T(const void* x, const float* weight, const float* bias, void* out, u64 rows,       \
+                                              u64 width, float eps) {                                                             \
+        u64 r = index();                                                                                                          \
+        if (r >= rows) return;                                                                                                    \
+        const u64 at = r * width;                                                                                                 \
+        float sum = -0.0f;                                                                                                        \
+        for (u64 c = 0; c < width; ++c) sum += load_##T(x, at + c);                                                               \
+        float mean = sum / (float)width;                                                                                          \
+        float squares = -0.0f;                                                                                                    \
+        for (u64 c = 0; c < width; ++c) {                                                                                         \
+            float d = load_##T(x, at + c) - mean;                                                                                 \
+            squares += d * d;                                                                                                     \
+        }                                                                                                                         \
+        float inverse = 1.0f / sqrtf(squares / (float)width + eps);                                                               \
+        for (u64 c = 0; c < width; ++c) {                                                                                         \
+            float value = weight[c] * ((load_##T(x, at + c) - mean) * inverse);                                                   \
+            store_##T(out, at + c, bias ? value + bias[c] : value);                                                               \
+        }                                                                                                                         \
+    }
+
+LAYER_NORM(f32)
+LAYER_NORM(bf16)
+
 // Whether (a, ia) comes before (b, ib) among a router's choices: the higher value first, NaN last, the lower id of equals.
 __device__ __forceinline__ bool before(float a, u32 ia, float b, u32 ib) {
     bool na = isnan(a), nb = isnan(b);

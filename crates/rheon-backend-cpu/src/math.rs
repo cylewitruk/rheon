@@ -46,6 +46,31 @@ pub fn rms_norm_once(t: Element, x: &[f32], weight: &[f32], eps: f32) -> Vec<f32
         .collect()
 }
 
+/// `T(weight · (x − mean) · inverse deviation + bias)`, rounded once; without a bias nothing is added. The mean and variance are
+/// sums in order.
+pub fn layer_norm(
+    t: Element,
+    x: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    eps: f32,
+) -> Vec<f32> {
+    #[expect(clippy::cast_precision_loss, reason = "row widths are far below 2^24")]
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let variance = x.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n;
+    let inverse = (variance + eps).sqrt().recip();
+
+    let weighted = x
+        .iter()
+        .zip(weight)
+        .map(|(x, w)| w * ((x - mean) * inverse));
+    match bias {
+        Some(bias) => weighted.zip(bias).map(|(v, b)| t.round(v + b)).collect(),
+        None => weighted.map(|v| t.round(v)).collect(),
+    }
+}
+
 /// [`rheon_layers::base::softmax`] of a copy.
 pub fn softmax(x: &[f32]) -> Vec<f32> {
     let mut x = x.to_vec();
