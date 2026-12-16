@@ -1,24 +1,25 @@
 //! Hyper-connections whose sublayers mix the streams by the previous sublayer's `pre`, and whose head reads them by the last: the mix of
 //! the sublayer before is carried past n-grams between sublayers, and to the merge, also of the last rows alone.
 
-use std::{assert_matches, sync::Arc};
+use std::{assert_matches, cell::RefCell, sync::Arc};
 
-use rheon_backend_cpu::{Backend, Buffer};
+use rheon_backend_cpu::{Backend, Batch, Buffer};
 use rheon_core::{
-    Architecture as _, Backend as _, Completion as _, Dense, Drive as _, Error, Queue as _, Result,
-    Sequence,
+    Architecture as _, Backend as _, CacheRows, Completion as _, Dense, Drive as _, Error,
+    Queue as _, RecordArithmetic, Result, Sequence, WeightArithmetic,
     capability::Stats as _,
     ir::{Block, Effect, Mix, PlanCtx, Scored, StateUse, StepPlan, StepShape},
     lower::{Arch, ArchStats},
 };
 use rheon_decoder::{
-    Copied, Decoder, DraftLayout, KeptOf, Layout, Loaded, LoadedDraft, Model, NGrams,
-    NGramsWeights, Part, StreamJoin, StreamJoinParams, StreamJoinWeights, Table, TableParams,
-    TableWeights, Tables, Work,
+    Copied, Decoder, DraftJoin, DraftLayout, JoinSlots, KeptOf, Layout, Loaded, LoadedDraft, Model,
+    NGrams, NGramsWeights, Part, ProductsOf, StreamJoin, StreamJoinParams, StreamJoinWeights,
+    Table, TableParams, TableWeights, Tables, Work,
 };
+use rheon_layers::base::{SlotVisit, Term};
 use rheon_layers::residual::{
     HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixReads, MixesFrom,
-    NormRounding, PreFrom, Residual, Streams as _, WriteBack,
+    NormRounding, PreFrom, Residual, Streams, WriteBack,
 };
 use rheon_mixers::{Either, GatedDelta, Or};
 use rheon_states::{RecurrentParams, RowTensor, RowsParams, States};
@@ -56,7 +57,7 @@ impl Model for Carried {
     type Tokens = NGrams<HostRows>;
     type Shortcut = HyperConnections;
     type Ends = Table<Copied>;
-    type Join = StreamJoin;
+    type Join = Seen;
 
     fn layout(_: &Config) -> Result<Layout> {
         let writes = |state| StateUse {
@@ -76,6 +77,16 @@ impl Model for Carried {
         hyper(reads).mix_reads()
     }
 
+    /// Qwen4's join's two products with weights of their own in prompt chunks past [`LONG`] rows, which show only in what the join
+    /// is given: they are dense.
+    fn arithmetic(_: &Config, shape: StepShape, of: ProductsOf) -> RecordArithmetic {
+        let long = matches!(shape, StepShape::Prefill { tokens } if tokens > LONG);
+        match of {
+            ProductsOf::Join if long => JOIN.into(),
+            _ => RecordArithmetic::default(),
+        }
+    }
+
     /// A probe over pairs.
     fn draft(&[.., guesses]: &Config) -> Result<Option<DraftLayout>> {
         let pairs = StateUse {
@@ -86,6 +97,79 @@ impl Model for Carried {
             parts: vec![Work::Mixer(pairs.into())],
             waiting: PAIRS + 1,
         }))
+    }
+}
+
+/// Rows of a prompt chunk past which the join's products have weights of their own.
+const LONG: usize = 4;
+
+/// Those weights: the embedding's stored, the streams' rounded.
+const JOIN: [WeightArithmetic; 2] = [WeightArithmetic::Stored, WeightArithmetic::Rounded];
+
+thread_local! {
+    /// The weights each join encoded on this thread was given.
+    static JOINED: RefCell<Vec<RecordArithmetic>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Qwen4's join, recording the weights it is given in [`JOINED`].
+struct Seen;
+
+impl DraftJoin<Backend, Dense> for Seen {
+    type Params = StreamJoinParams;
+    type Weights = <StreamJoin as DraftJoin<Backend, Dense>>::Weights;
+    type Terms<R: Send + Sync> = <StreamJoin as DraftJoin<Backend, Dense>>::Terms<R>;
+
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        <StreamJoin as DraftJoin<Backend, Dense>>::borrow(terms)
+    }
+
+    fn check_terms<T: Term<Backend>>(
+        backend: &Backend,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()> {
+        <StreamJoin as DraftJoin<Backend, Dense>>::check_terms::<T>(backend, params, weights, terms)
+    }
+
+    fn check(params: &Self::Params, weights: &Self::Weights, streams: &impl Streams) -> Result<()> {
+        <StreamJoin as DraftJoin<Backend, Dense>>::check(params, weights, streams)
+    }
+
+    fn copy_rows(
+        backend: &Backend,
+        batch: &mut Batch,
+        width: usize,
+        from: &[CacheRows<'_, Backend>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        <StreamJoin as DraftJoin<Backend, Dense>>::copy_rows(backend, batch, width, from, out)
+    }
+
+    fn encode<T: Term<Backend>>(
+        backend: &Backend,
+        batch: &mut Batch,
+        params: &Self::Params,
+        join: (&Self::Weights, &Self::Terms<&T::Record>),
+        arithmetic: &RecordArithmetic,
+        rows: &Buffer,
+        embedded: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        JOINED.with_borrow_mut(|joined| joined.push(arithmetic.clone()));
+        <StreamJoin as DraftJoin<Backend, Dense>>::encode::<T>(
+            backend, batch, params, join, arithmetic, rows, embedded, out,
+        )
+    }
+}
+
+impl JoinSlots<Backend, Dense> for Seen {
+    fn slots<R: Send + Sync>(
+        weights: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        <StreamJoin as JoinSlots<Backend, Dense>>::slots(weights, terms, visit)
     }
 }
 
@@ -440,7 +524,7 @@ fn a_model_whose_settings_and_residual_read_mixes_otherwise_is_refused() {
 
 #[test]
 fn without_carried_mixes_no_entry_or_merge_reads_one() {
-    let plan = plan_of([NONE, NONE, 0], Scored::Last);
+    let plan = plan_of([NONE, NONE, 0], Scored::Last, PROMPT.len());
     assert!(plan.stages().iter().all(|stage| !matches!(
         stage.block,
         Block::ResidualEnter { previous: true, .. }
@@ -449,11 +533,11 @@ fn without_carried_mixes_no_entry_or_merge_reads_one() {
     )));
 }
 
-/// The plan of a prompt of a model of `config`, its rows scored as `scored` says.
-fn plan_of(config: Config, scored: Scored) -> StepPlan<Backend> {
+/// The plan of a prompt chunk of `tokens` of a model of `config`, its rows scored as `scored` says.
+fn plan_of(config: Config, scored: Scored, tokens: usize) -> StepPlan<Backend> {
     let backend = Backend::new();
     let mut cx = PlanCtx::new(&backend).scoring(scored);
-    Toy::plan(&config, shape(1, PROMPT.len(), false), &mut cx).unwrap()
+    Toy::plan(&config, shape(1, tokens, false), &mut cx).unwrap()
 }
 
 #[test]
@@ -461,8 +545,8 @@ fn a_plan_of_settings_that_read_mixes_otherwise_is_refused() {
     let [toy, unmixed] = [BOTH, NONE].map(|reads| made([reads, reads, 0]).unwrap());
     for scored in [Scored::Every, Scored::Last] {
         let (own, other) = (
-            plan_of([BOTH, BOTH, 0], scored),
-            plan_of([NONE, NONE, 0], scored),
+            plan_of([BOTH, BOTH, 0], scored, PROMPT.len()),
+            plan_of([NONE, NONE, 0], scored, PROMPT.len()),
         );
         assert!(toy.accepts(&own).is_ok());
         assert_matches!(toy.accepts(&other), Err(Error::InvalidConfig(_)));
@@ -475,7 +559,7 @@ fn a_plan_of_settings_that_read_mixes_otherwise_is_refused() {
 fn a_plan_that_reads_the_mix_of_another_part_is_refused() {
     let toy = toy();
     for scored in [Scored::Every, Scored::Last] {
-        let own = plan_of([BOTH, BOTH, 0], scored);
+        let own = plan_of([BOTH, BOTH, 0], scored, PROMPT.len());
         // The mix that part `part` enters with, or that the step into it makes.
         let mix_of = |part: u16| {
             let stage = own.stages().iter().find(|stage| match stage.block {
@@ -497,7 +581,7 @@ fn a_plan_that_reads_the_mix_of_another_part_is_refused() {
         let readers: Vec<usize> = readers.map(|(at, _)| at).collect();
         assert_eq!(readers.len(), if scored == Scored::Last { 3 } else { 2 });
         for at in readers {
-            let mut other = plan_of([BOTH, BOTH, 0], scored);
+            let mut other = plan_of([BOTH, BOTH, 0], scored, PROMPT.len());
             let wrong = if at == readers_first(&own) {
                 mix_of(0)
             } else {
@@ -509,7 +593,7 @@ fn a_plan_that_reads_the_mix_of_another_part_is_refused() {
         }
         // The merge of the last rows' streams, given the last part's mix of every row.
         if scored == Scored::Last {
-            let mut other = plan_of([BOTH, BOTH, 0], scored);
+            let mut other = plan_of([BOTH, BOTH, 0], scored, PROMPT.len());
             let merge = (other.stages().iter())
                 .position(|stage| matches!(stage.block, Block::ResidualMerge { .. }))
                 .unwrap();
@@ -562,4 +646,34 @@ fn a_layer_that_guesses_beside_carried_entries_guesses_alike_after_a_prompt_in_p
         run(&toy, &Arch(&toy), plan, (&mut [&mut sequence], &[6]), &how).scores()
     };
     assert_eq!(guess(&[&PROMPT[..2], &PROMPT[2..]]), guess(&[&PROMPT]));
+}
+
+#[test]
+fn the_join_is_given_the_weights_the_model_chooses_by_shape() {
+    // A merge that reads no mix, as a layer that guesses needs.
+    let toy = made([ENTRIES, ENTRIES, 1]).unwrap();
+
+    // A prompt chunk, which the layer that guesses joins to the tokens after its rows.
+    let joined = |tokens: &[u32]| {
+        JOINED.take();
+        let mut sequence = fresh(&toy);
+        let plan = plan_of(*toy.config(), Scored::Every, tokens.len());
+        let after = toy.known_after(sequence.state(), tokens).unwrap();
+        let how = How {
+            targets: Some(&after),
+            ..How::default()
+        };
+        run(
+            &toy,
+            &Arch(&toy),
+            plan,
+            (&mut [&mut sequence], tokens),
+            &how,
+        );
+        JOINED.take()
+    };
+
+    // A chunk past the limit gives each product its own; one of the limit, the stored ones.
+    assert_eq!(joined(&PROMPT), vec![RecordArithmetic::from(JOIN)]);
+    assert_eq!(joined(&PROMPT[..LONG]), vec![RecordArithmetic::default()]);
 }

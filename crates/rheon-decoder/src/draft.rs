@@ -1,8 +1,8 @@
 use std::fmt;
 
 use rheon_core::{
-    Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
-    WeightArithmetic,
+    Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, RecordArithmetic, Result,
+    TensorDesc,
 };
 use rheon_layers::{
     base::{
@@ -66,12 +66,15 @@ pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
     ) -> Result<()>;
 
     /// Encodes the join, of weights and terms `join`, of each row of `rows`, the trunk's streams, and of `embedded`, the embedding of
-    /// the token after it, into `out`, streams of the same size.
+    /// the token after it, into `out`, streams of the same size. Its products use the weights that `arithmetic` names, a choice for
+    /// each in their record's order.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a join")]
     fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
         join: (&Self::Weights, &Self::Terms<&T::Record>),
+        arithmetic: &RecordArithmetic,
         rows: &B::Buffer,
         embedded: &B::Buffer,
         out: &mut B::Buffer,
@@ -112,6 +115,7 @@ impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
         _: &mut B::Batch,
         (): &(),
         _: (&(), &()),
+        _: &RecordArithmetic,
         _: &B::Buffer,
         _: &B::Buffer,
         _: &mut B::Buffer,
@@ -121,7 +125,7 @@ impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
 }
 
 /// Each stream `s` of a row normed on its own, and the embedding normed: `T(T(h · h_sᵀ) + T(e · enorm(x)ᵀ))`, as Qwen4's layer that
-/// guesses joins them. Norms round once ([`RmsNormOnce`]).
+/// guesses joins them. Norms round once ([`RmsNormOnce`]). Its products, in their record's order: the embedding's, then the streams'.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamJoin;
 
@@ -218,6 +222,7 @@ where
         batch: &mut B::Batch,
         params: &Self::Params,
         (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
+        arithmetic: &RecordArithmetic,
         rows: &B::Buffer,
         embedded: &B::Buffer,
         out: &mut B::Buffer,
@@ -235,7 +240,6 @@ where
             width: hidden,
             eps: params.eps,
         };
-        let exact = (t, WeightArithmetic::default());
         let mut normed = b.alloc_unset(&desc(count))?;
         b.rms_norm_once(
             batch,
@@ -246,11 +250,13 @@ where
         )?;
         let mut joined = b.alloc_unset(&desc(count))?;
         let embed = &weights.embed;
+        let exact = (t, arithmetic.at(0));
         product_with::<B, Q, T>(b, batch, exact, embed, terms.embed, &normed, &mut joined)?;
         let mut normed = b.alloc_unset(&desc(wide))?;
         b.rms_norm_once(batch, &norm, Some(&weights.stream_norm), rows, &mut normed)?;
         let mut turned = b.alloc_unset(&desc(wide))?;
         let stream = &weights.stream;
+        let exact = (t, arithmetic.at(1));
         product_with::<B, Q, T>(b, batch, exact, stream, terms.stream, &normed, &mut turned)?;
         // The embedding beside each stream.
         let beside: Vec<_> = (0..wide)

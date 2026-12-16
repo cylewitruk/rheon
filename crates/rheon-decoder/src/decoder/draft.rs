@@ -14,7 +14,7 @@ use rheon_mixers::Mixer;
 use rheon_states::{Decided, Held, Paired, State, States, successors as after_pairs};
 
 use super::{Decoder, KeptOf, StateOf, map_mix};
-use crate::{DraftJoin, Ends, ExpertPart, Feed, Model, TokenPart};
+use crate::{DraftJoin, Ends, ExpertPart, Feed, Model, ProductsOf, TokenPart};
 
 type Cx<'a, 'b, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
 
@@ -125,11 +125,13 @@ where
     };
     let mut joined = b.alloc_unset(&shortcut.streams(room))?;
     let ((params, weights), terms) = (&draft.join, d.join_terms());
+    let arithmetic = M::arithmetic(&d.config, cx.shape(), ProductsOf::Join);
     M::Join::encode::<T>(
         b,
         cx.batch,
         params,
         (weights, &terms),
+        &arithmetic,
         paired,
         embedded,
         &mut joined,

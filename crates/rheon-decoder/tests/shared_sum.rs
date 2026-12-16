@@ -1,19 +1,20 @@
 //! A shared expert beside routed experts that weigh their own picks: a term of their `f32` sum before it rounds, as DeepSeek-V4.1's
 //! is. On one rank, and with the experts split over two ranks through the real pass.
 
-use std::{assert_matches, collections::BTreeMap, sync::Arc, thread};
+use std::{assert_matches, collections::BTreeMap, mem, sync::Arc, thread};
 
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
     Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense, DenseMatrix,
-    Error, Picks, Priority, Queue as _, Result, Sequence, TensorDesc, TensorView,
-    ir::{Block, PlanCtx, StepPlan},
+    Error, Picks, Priority, Queue as _, RecordArithmetic, Result, Sequence, TensorDesc, TensorView,
+    WeightArithmetic,
+    ir::{Block, PlanCtx, StepPlan, StepShape},
     lower::{Arch, Lower},
     pass::{self, Pass as _},
 };
 use rheon_decoder::{
-    Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NoTokens, Part, Routed, Table,
-    TableParams, TableWeights, Work,
+    Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NoTokens, Part, ProductsOf,
+    Routed, Table, TableParams, TableWeights, Work,
 };
 use rheon_experts::Resident;
 use rheon_layers::{
@@ -66,6 +67,34 @@ impl Model for Summed {
 
     fn shared_in_sum(&[in_sum, ..]: &Config, _: u16) -> bool {
         in_sum
+    }
+
+    /// [`chosen`]'s in prompt chunks of more than [`ROUNDED_FROM`] rows, stored otherwise: the same bytes, as weights are `bf16`
+    /// already, so that every plan and split here carries a choice by shape.
+    fn arithmetic(_: &Config, shape: StepShape, of: ProductsOf) -> RecordArithmetic {
+        let long = matches!(shape, StepShape::Prefill { tokens } if tokens > ROUNDED_FROM);
+        if long {
+            chosen(of)
+        } else {
+            RecordArithmetic::default()
+        }
+    }
+}
+
+/// Rows of a prompt chunk past which the model rounds weights.
+const ROUNDED_FROM: usize = 4;
+
+/// The weights of a long chunk: each part's shared expert's its own, and the routed experts' others still, so that one taken for
+/// another shows.
+fn chosen(of: ProductsOf) -> RecordArithmetic {
+    use WeightArithmetic::{Rounded, Stored};
+    match of {
+        ProductsOf::Feed(part) if part % 2 == 0 => {
+            RecordArithmetic::from([Rounded, Stored, Rounded])
+        }
+        ProductsOf::Feed(_) => RecordArithmetic::from([Stored, Rounded, Rounded]),
+        ProductsOf::Experts(_) => RecordArithmetic::from([Rounded, Rounded, Stored]),
+        ProductsOf::Join => RecordArithmetic::default(),
     }
 }
 
@@ -507,4 +536,203 @@ fn a_shared_term_of_other_rows_than_its_experts_is_refused_whole_and_split() {
     let split = split(&toy, plan(&toy));
     toy.accepts(&split).unwrap();
     assert_matches!(toy.accepts(&miswired(split)), Err(Error::InvalidConfig(_)));
+}
+
+/// The weights each of `plan`'s stages uses that the model chooses: for a feed of a part, or experts of a layer.
+fn weights(plan: &StepPlan<Backend>) -> Vec<(ProductsOf, RecordArithmetic)> {
+    let stages = plan.stages().iter();
+    let each = stages.flat_map(|stage| match &stage.block {
+        Block::FeedForward {
+            sublayer,
+            arithmetic,
+        } => vec![(ProductsOf::Feed(*sublayer), arithmetic.clone())],
+        Block::Moe {
+            layer, arithmetic, ..
+        }
+        | Block::MoeLocal { layer, arithmetic }
+        | Block::Exchange {
+            layer, arithmetic, ..
+        } => vec![(ProductsOf::Experts(*layer), arithmetic.clone())],
+        _ => Vec::new(),
+    });
+    each.collect()
+}
+
+/// `plan`, its `nth` experts' sum and the shared expert added after it fused into one stage.
+fn fused(mut plan: StepPlan<Backend>, nth: usize) -> StepPlan<Backend> {
+    let moes = plan.stages().iter().enumerate();
+    let moe = moes
+        .filter(|(_, s)| matches!(s.block, Block::Moe { .. }))
+        .nth(nth)
+        .unwrap()
+        .0;
+    let (feed, add) = (moe + 1, moe + 2);
+    let stages = plan.stages_mut();
+    let (
+        Block::Moe {
+            layer,
+            arithmetic: routed,
+            ..
+        },
+        Block::FeedForward {
+            arithmetic: shared, ..
+        },
+    ) = (stages[moe].block.clone(), stages[feed].block.clone())
+    else {
+        panic!("the experts' sum, then the shared expert beside it");
+    };
+    assert_matches!(stages[add].block, Block::Add);
+    stages[moe].block = Block::MoeShared {
+        layer,
+        routed,
+        shared,
+    };
+    // The fused stage gives what the add gave, which goes with the stages it replaces.
+    stages[moe].outputs = mem::take(&mut stages[add].outputs);
+    stages.drain(feed..=add);
+    plan
+}
+
+/// `plan`, its first shared expert, a term of its experts' sum, and that sum fused into one stage, as if it were added after.
+fn fused_in_sum(mut plan: StepPlan<Backend>) -> StepPlan<Backend> {
+    let stages = plan.stages_mut();
+    let moe = stages
+        .iter()
+        .position(|s| matches!(s.block, Block::Moe { shared: true, .. }))
+        .unwrap();
+    let feed = moe - 1;
+    let (
+        Block::Moe {
+            layer,
+            arithmetic: routed,
+            ..
+        },
+        Block::FeedForward {
+            arithmetic: shared, ..
+        },
+    ) = (stages[moe].block.clone(), stages[feed].block.clone())
+    else {
+        panic!("the shared expert, then the experts' sum that takes it");
+    };
+    stages[moe].block = Block::MoeShared {
+        layer,
+        routed,
+        shared,
+    };
+    stages[moe].inputs.truncate(2);
+    stages.remove(feed);
+    plan
+}
+
+/// `plan` with the weights of its `at`th stage that has a choice replaced by stored ones.
+fn changed(mut plan: StepPlan<Backend>, at: usize) -> StepPlan<Backend> {
+    let stages = plan.stages_mut().iter_mut();
+    let mut chosen = stages.filter_map(|s| match &mut s.block {
+        Block::FeedForward { arithmetic, .. }
+        | Block::Moe { arithmetic, .. }
+        | Block::MoeLocal { arithmetic, .. }
+        | Block::Exchange { arithmetic, .. } => Some(arithmetic),
+        _ => None,
+    });
+    *chosen.nth(at).unwrap() = RecordArithmetic::default();
+    plan
+}
+
+#[test]
+fn products_use_the_weights_the_model_chooses_by_shape_whole_and_split() {
+    let toy = toy([true, true, false, false]).unwrap();
+    let backend = Backend::new();
+    let as_chosen = |plan: &StepPlan<Backend>| {
+        let weights = weights(plan);
+        !weights.is_empty()
+            && weights
+                .iter()
+                .all(|(of, arithmetic)| *arithmetic == chosen(*of))
+    };
+
+    // A prompt chunk past the limit takes them, whole and split; chunks of one row and of the limit are stored.
+    assert!(as_chosen(&plan(&toy)));
+    let whole_split = split(&toy, plan(&toy));
+    assert!(as_chosen(&whole_split));
+    toy.accepts(&whole_split).unwrap();
+    for shape in [shape(1, 1, false), shape(1, ROUNDED_FROM, false)] {
+        let short = Toy::plan(toy.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+        assert!(
+            weights(&short)
+                .iter()
+                .all(|(_, a)| *a == RecordArithmetic::default())
+        );
+        toy.accepts(&short).unwrap();
+    }
+
+    // Any stage with other weights than the model's is refused, after the split too.
+    for splits in [false, true] {
+        let made = || {
+            if splits {
+                split(&toy, plan(&toy))
+            } else {
+                plan(&toy)
+            }
+        };
+        for at in 0..weights(&made()).len() {
+            let changed = changed(made(), at);
+            assert_matches!(
+                toy.accepts(&changed),
+                Err(Error::InvalidConfig(_)),
+                "stage {at}, split {splits}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fused_sum_and_shared_expert_take_their_parts_weights_each() {
+    // A layer of experts used twice, by parts 0 and 1, each with its shared expert added after the sum; one use fused at a time.
+    let twice = toy([false, false, true, false]).unwrap();
+    let fused = |nth| fused(plan(&twice), nth);
+    for (nth, own, other) in [(0, 0, 1), (1, 1, 0)] {
+        twice.accepts(&fused(nth)).unwrap();
+
+        // Other weights for its routed experts, or for its shared expert, are refused.
+        let with_other = |routed: bool, weights: RecordArithmetic| {
+            let mut plan = fused(nth);
+            let stage = (plan.stages_mut().iter_mut())
+                .find(|s| matches!(s.block, Block::MoeShared { .. }))
+                .unwrap();
+            if let Block::MoeShared {
+                routed: r,
+                shared: sh,
+                ..
+            } = &mut stage.block
+            {
+                *(if routed { r } else { sh }) = weights;
+            }
+            plan
+        };
+        let stored = RecordArithmetic::default();
+        assert_matches!(
+            twice.accepts(&with_other(true, stored.clone())),
+            Err(Error::InvalidConfig(_))
+        );
+        assert_matches!(
+            twice.accepts(&with_other(false, stored)),
+            Err(Error::InvalidConfig(_))
+        );
+
+        // Its shared weights are its own part's, never the other use's.
+        twice
+            .accepts(&with_other(false, chosen(ProductsOf::Feed(own))))
+            .unwrap();
+        let swapped = with_other(false, chosen(ProductsOf::Feed(other)));
+        assert_matches!(
+            twice.accepts(&swapped),
+            Err(Error::InvalidConfig(_)),
+            "use {nth}"
+        );
+    }
+
+    // A shared expert in the sum isn't one added after it.
+    let in_sum = toy([true, true, true, false]).unwrap();
+    let summed = fused_in_sum(plan(&in_sum));
+    assert_matches!(in_sum.accepts(&summed), Err(Error::InvalidConfig(_)));
 }
