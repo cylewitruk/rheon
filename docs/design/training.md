@@ -136,8 +136,12 @@ join; `Glm5` on its dense layers, shared experts, head and join. Whole kernels (
   installed, and by place in a step's two walks, which allocate nothing for up to eight slots taken and paths of fewer than eight
   segments. A piece walks its slots in one order for a layer and its effects (`SlotVisit`), which a step relies on; one whose walk
   of its declaration's terms and of its own differ is refused when they're installed. `with_terms` gives one that reads a part's own alone (`Own`),
-  which asks nothing of a part beyond running. A backward makes a part's forward again with the frozen terms of its declaration; those
-  terms don't train yet.
+  which asks nothing of a part beyond running. A backward makes a part's forward again with its declaration's terms too, trained or
+  frozen.
+- **A declaration's term trains as one parameter** (`ParamUse::Declared`, which marks the stages of every part that runs it, beside
+  `ParamUse::Part` where the part trains its own). What each part's forward keeps for its backward stays its own, at its stage; each
+  part's backward adds to the one gradient in progress, which is lent to them in turn, in backward's order (the latest part first),
+  as a matrix's gradient goes on over rows. Then one update, one optimizer's state, and one record in term files and saved runs.
 - A model asks for `ExactTerm`: each row's bytes are its own whatever the call's width, as a decoder picks rows and scores in blocks on
   that. `LowRank` and `NoTerm` claim it.
 

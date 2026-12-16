@@ -10,14 +10,17 @@ use rheon_core::{
     Backend, DType, DeviceBuffer as _, Error, ParamKey, ParamUse, ProductKey, ReadBack,
     RecordArithmetic, Result, TensorDesc, TensorFile,
     capability::{Stats, Trains},
-    ir::{Back, Block, Bound, GradientUse, Passing, Stage, Training, ValueId, ValueKind, Wiring},
+    ir::{
+        Back, Block, Bound, Effect, GradientUse, Passing, Stage, Training, ValueId, ValueKind,
+        Wiring,
+    },
     lower::LowerCx,
     params::Lent,
 };
 use rheon_layers::{
     base::{
-        Adapted, AddGradient, Contribution, CopyRows, ExactTerm, Gather, LinearGrad, ProductGrads,
-        SavesTerms, SlotVisit, TermBack, TermFile, TermRecords, TermSlot, TokenStats,
+        Adapted, AddAt, AddGradient, Contribution, CopyRows, ExactTerm, Gather, LinearGrad,
+        ProductGrads, SavesTerms, SlotVisit, TermBack, TermFile, TermRecords, TermSlot, TokenStats,
         TokenStatsBack, Version, decode, encode, within,
     },
     residual::{Residual, ResidualBack, Streams as _},
@@ -25,7 +28,10 @@ use rheon_layers::{
 use rheon_mixers::{Mixer, MixerBack, MixerSlots, StatesBack};
 use rheon_states::{StateBack, States};
 
-use super::{Decoder, DraftShortcut, KeptOf, StateOf, TermsOf, layers};
+use super::{
+    Decoder, DraftShortcut, FeedParams, FeedTerms, FeedWeights, KeptOf, MixerParams, MixerTerms,
+    MixerWeights, StateOf, TermsOf, layers,
+};
 use crate::{
     Asked, Blocking, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart, Feed, FeedBack,
     FeedSlots, JoinSlots, Model, TokenPart, TokenSlots, Work,
@@ -113,7 +119,7 @@ where
     }
 }
 
-/// Where a trained term's product is used: its part's, or the head's.
+/// Where a trained term's product is used: its part's, its declaration's, or the head's.
 fn used(product: &ProductKey) -> Result<ParamUse> {
     match product.segments() {
         [parts, at, ..] if parts == "parts" => at
@@ -121,39 +127,138 @@ fn used(product: &ProductKey) -> Result<ParamUse> {
             .map(ParamUse::Part)
             .map_err(|_| Error::InvalidConfig(format!("a term of no part, at {product}"))),
         [ends, ..] if ends == "ends" => Ok(ParamUse::Ends),
-        [declared, ..] if declared == "declared" => Err(Error::Unsupported(
-            "training a term of a declaration that several parts run",
-        )),
+        [declared, at, ..] if declared == "declared" => at
+            .parse()
+            .map(ParamUse::Declared)
+            .map_err(|_| Error::InvalidConfig(format!("a term of no declaration, at {product}"))),
         _ => Err(Error::Unsupported(
             "training a term of the layer that guesses' join",
         )),
     }
 }
 
-/// A visit that puts in each slot whose term `records` has the gradient in progress that `lent` lends for its address.
+/// The records that a part's slots with terms read, by the slots' addresses: the part's own, and those of the declaration it runs,
+/// by its number, if it reads any; or the head's.
+struct Owners<'r, R> {
+    own: TermRecords<&'r R>,
+    declared: Option<(String, TermRecords<&'r R>)>,
+}
+
+impl<'r, R> Owners<'r, R> {
+    /// Of `own` records alone.
+    const fn own(own: TermRecords<&'r R>) -> Self {
+        Self {
+            own,
+            declared: None,
+        }
+    }
+
+    /// The same, beside `records` of declaration `declaration`'s.
+    fn and_declared(self, declaration: u32, records: TermRecords<&'r R>) -> Self {
+        Self {
+            declared: Some((declaration.to_string(), records)),
+            ..self
+        }
+    }
+
+    /// The key of the record that the slot at `key` reads, and where it is added, if it has a term.
+    fn of(&self, key: ProductKey) -> Result<Option<(ParamKey, AddAt)>> {
+        if let Some((_, at)) = self.own.get(&key) {
+            return Ok(Some((ParamKey::Term(key), *at)));
+        }
+        let Some((name, records)) = &self.declared else {
+            return Ok(None);
+        };
+        let Some((_, at)) = records.get(&key) else {
+            return Ok(None);
+        };
+        let rest = key.segments().get(2..).unwrap_or_default();
+        let owner = ["declared", name.as_str()]
+            .into_iter()
+            .chain(rest.iter().map(String::as_str));
+        Ok(Some((ParamKey::Term(ProductKey::new(owner)?), *at)))
+    }
+}
+
+/// A visit that puts in each slot that has a term in `owners` the gradient in progress that `lent` lends for its record's key.
 fn lend<'a, R, G, W>(
     lent: &'a impl Lent<G, W>,
-    records: &'a TermRecords<&R>,
+    owners: &'a Owners<'_, R>,
 ) -> impl SlotVisit<G> + 'a {
     move |path: &[&str], slot: &mut TermSlot<G>| {
-        let key = ProductKey::new(path)?;
-        if let Some((_, at)) = records.get(&key)
-            && let Some(grads) = lent.take(&ParamKey::Term(key))
+        if let Some((key, at)) = owners.of(ProductKey::new(path)?)?
+            && let Some(grads) = lent.take(&key)
         {
-            *slot = Some((grads, *at));
+            *slot = Some((grads, at));
         }
         Ok(())
     }
 }
 
-/// A visit that gives each slot's gradient in progress back to `lent`.
-fn give_back<G, W>(lent: &impl Lent<G, W>) -> impl SlotVisit<G> + '_ {
+/// A visit that gives each slot's gradient in progress back to `lent`, under its record's key in `owners`.
+fn give_back<'a, R, G, W>(
+    lent: &'a impl Lent<G, W>,
+    owners: &'a Owners<'_, R>,
+) -> impl SlotVisit<G> + 'a {
     move |path: &[&str], slot: &mut TermSlot<G>| {
         if let Some((grads, _)) = slot.take() {
-            lent.give(&ParamKey::Term(ProductKey::new(path)?), grads);
+            let key = ProductKey::new(path)?;
+            // Of a slot with no declaration's terms beside it, its own.
+            let owner = if owners.declared.is_none() {
+                ParamKey::Term(key)
+            } else {
+                let (owner, _) = owners.of(key)?.ok_or_else(|| {
+                    Error::InvalidConfig(format!(
+                        "a gradient lent for {}, which no term has",
+                        path.join(".")
+                    ))
+                })?;
+                owner
+            };
+            lent.give(&owner, grads);
         }
         Ok(())
     }
+}
+
+/// The records of a mixer of `layer`'s `terms`, walked with `effects`, by their addresses in part `at`.
+fn mixer_records<'t, M: Model, B: Backend, R: Send + Sync>(
+    layer: (&MixerParams<M, B>, &MixerWeights<M, B>),
+    effects: &[Effect],
+    at: &str,
+    terms: &'t MixerTerms<M, B, R>,
+) -> Result<TermRecords<&'t R>>
+where
+    M::Mixer: MixerSlots<B, M::Quant>,
+{
+    let mut records = Gather::new();
+    let mut borrowed = M::Mixer::borrow(terms);
+    M::Mixer::slots(
+        layer,
+        &mut borrowed,
+        effects,
+        &mut within(at, &mut within("parts", &mut records)),
+    )?;
+    Ok(records.records())
+}
+
+/// The records of a feed of `layer`'s `terms`, by their addresses in part `at`.
+fn feed_records<'t, M: Model, B: Backend, R: Send + Sync>(
+    layer: (&FeedParams<M, B>, &FeedWeights<M, B>),
+    at: &str,
+    terms: &'t FeedTerms<M, B, R>,
+) -> Result<TermRecords<&'t R>>
+where
+    M::Feed: FeedSlots<B, M::Quant>,
+{
+    let mut records = Gather::new();
+    let mut borrowed = M::Feed::borrow(terms);
+    M::Feed::slots(
+        layer,
+        &mut borrowed,
+        &mut within(at, &mut within("parts", &mut records)),
+    )?;
+    Ok(records.records())
 }
 
 /// An `f32` gradient of `rows` rows of `width` values, to be written.
@@ -216,7 +321,7 @@ where
         let asked = Asked {
             dx: uses
                 .iter()
-                .any(|used| matches!(used, ParamUse::Part(_)))
+                .any(|used| matches!(used, ParamUse::Part(_) | ParamUse::Declared(_)))
                 .then_some(false),
             head: false,
             terms: uses.contains(&ParamUse::Ends),
@@ -468,7 +573,7 @@ where
         let Work::Mixer(terms) = self.part_terms(sublayer)? else {
             return Err(super::other_kind(sublayer));
         };
-        let kept = super::kept_of(cx, back.forward, sublayer)?;
+        let kept = super::kept_of(cx, back.forward, self.owner(sublayer))?;
         let at = sublayer.to_string();
         let layer = (params, &**weights);
         let x = cx.values.buffer(needed(wiring.inputs[0], "input")?)?;
@@ -487,16 +592,18 @@ where
         let shape = cx.shape();
         let sequences = cx.sequences.iter().len();
         let mut states = layers(cx.sequences.read(used.state)?)?;
-        let mut records = Gather::new();
-        let mut borrowed = M::Mixer::borrow(terms);
-        M::Mixer::slots(
-            layer,
-            &mut borrowed,
-            &[used.effect],
-            &mut within(&at, &mut within("parts", &mut records)),
-        )?;
-        let records = records.records();
-        // What the forward ran with, frozen terms of its declaration's among them; only its own train.
+        // Each slot's owner: the part, or the declaration it runs.
+        let effects = [used.effect];
+        let mut owners = Owners::own(mixer_records::<M, B, T::Record>(
+            layer, &effects, &at, terms,
+        )?);
+        if let Some(declaration) = self.owner(sublayer).declaration
+            && let Some(Work::Mixer(shared)) = self.declared_terms(declaration)
+        {
+            let records = mixer_records::<M, B, T::Record>(layer, &effects, &at, shared)?;
+            owners = owners.and_declared(declaration, records);
+        }
+        // What the forward ran with, its declaration's terms among them.
         let terms = self.mixer_terms(sublayer, layer)?;
         // The places of what the step wrote, where this stage adds there or takes them.
         let given = (back.states.iter())
@@ -508,7 +615,7 @@ where
             layer,
             &mut grads,
             &[used.effect],
-            &mut within(&at, &mut within("parts", &mut lend(lent, &records))),
+            &mut within(&at, &mut within("parts", &mut lend(lent, &owners))),
         )
         .and_then(|()| {
             let states = StatesBack {
@@ -534,7 +641,7 @@ where
             layer,
             &mut grads,
             &[used.effect],
-            &mut within(&at, &mut within("parts", &mut give_back(lent))),
+            &mut within(&at, &mut within("parts", &mut give_back(lent, &owners))),
         );
         encoded?;
         returned?;
@@ -564,7 +671,7 @@ where
             Work::Experts(_, None) => &none,
             _ => return Err(super::other_kind(sublayer)),
         };
-        let kept = super::kept_of(cx, forward, sublayer)?;
+        let kept = super::kept_of(cx, forward, self.owner(sublayer))?;
         let at = sublayer.to_string();
         let layer = (params, &**weights);
         let x = cx.values.buffer(needed(wiring.inputs[0], "input")?)?;
@@ -580,22 +687,22 @@ where
             Some(_) => Some(gradient(b, [rows, self.loaded.shortcut.hidden()])?),
             None => None,
         };
-        let mut records = Gather::new();
-        let mut borrowed = M::Feed::borrow(terms);
-        M::Feed::slots(
-            layer,
-            &mut borrowed,
-            &mut within(&at, &mut within("parts", &mut records)),
-        )?;
-        let records = records.records();
-        // What the forward ran with, frozen terms of its declaration's among them; only its own train.
+        // Each slot's owner: the part, or the declaration it runs.
+        let mut owners = Owners::own(feed_records::<M, B, T::Record>(layer, &at, terms)?);
+        if let Some(declaration) = self.owner(sublayer).declaration
+            && let Some(Work::Feed(shared)) = self.declared_terms(declaration)
+        {
+            let records = feed_records::<M, B, T::Record>(layer, &at, shared)?;
+            owners = owners.and_declared(declaration, records);
+        }
+        // What the forward ran with, its declaration's terms among them.
         let terms = self.feed_terms(sublayer, layer)?;
         // Whatever lending or encoding gives, every loan goes back.
         let mut grads = <M::Feed as Feed<B, M::Quant>>::Terms::<T::Grads>::default();
         let encoded = M::Feed::slots(
             layer,
             &mut grads,
-            &mut within(&at, &mut within("parts", &mut lend(lent, &records))),
+            &mut within(&at, &mut within("parts", &mut lend(lent, &owners))),
         )
         .and_then(|()| {
             M::Feed::encode_back::<T>(
@@ -612,7 +719,7 @@ where
         let returned = M::Feed::slots(
             layer,
             &mut grads,
-            &mut within(&at, &mut within("parts", &mut give_back(lent))),
+            &mut within(&at, &mut within("parts", &mut give_back(lent, &owners))),
         );
         encoded?;
         returned?;
@@ -644,14 +751,14 @@ where
         let mut records = Gather::new();
         let mut borrowed = M::Ends::borrow(&self.terms.ends);
         M::Ends::slots(&ends.1, &mut borrowed, &mut within("ends", &mut records))?;
-        let records = records.records();
+        let owners = Owners::own(records.records());
         let head = M::Ends::borrow(&self.terms.ends);
         // Whatever lending or encoding gives, every loan goes back.
         let mut grads = <M::Ends as Ends<B, M::Quant>>::Terms::<T::Grads>::default();
         let encoded = M::Ends::slots(
             &ends.1,
             &mut grads,
-            &mut within("ends", &mut lend(lent, &records)),
+            &mut within("ends", &mut lend(lent, &owners)),
         )
         .and_then(|()| {
             let asked = ProductGrads::input(dx.as_mut().map(Contribution::written));
@@ -669,7 +776,7 @@ where
         let returned = M::Ends::slots(
             &ends.1,
             &mut grads,
-            &mut within("ends", &mut give_back(lent)),
+            &mut within("ends", &mut give_back(lent, &owners)),
         );
         encoded?;
         returned?;
