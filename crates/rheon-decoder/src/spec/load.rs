@@ -24,8 +24,8 @@ use rheon_mixers::{
 use rheon_states::State;
 
 use super::{
-    AttentionSpec, Choices, Declaration, Desc, Describe, GatedSpec, GroupedSpec, Name, PlainSpec,
-    Resolved, TableSpec,
+    AttentionSpec, Choices, Declaration, Desc, Describe, GatedSpec, GroupedSpec, Name, Named,
+    PlainSpec, Resolved, TableSpec,
 };
 use crate::{
     Ends, Feed, Gated, GatedWeights, Never, NoFeed, Picking, Table, TableParams, TableWeights,
@@ -64,7 +64,7 @@ pub type StateParamsOf<M, B, Q> = <<M as Mixer<B, Q>>::State as State<B>>::Param
     message = "`{Self}` can't load `{M}` on `{B}` with weights in format `{Q}`",
     label = "this doesn't implement `LoadMixer<{B}, {Q}, {M}>`"
 )]
-pub trait LoadMixer<B: Backend, Q: QuantFormat, M: Mixer<B, Q>> {
+pub trait LoadMixer<B: Backend, Q: QuantFormat, M: Mixer<B, Q>>: Named {
     /// The settings of each state that a run of it writes, in the order of `uses`, its states: none, one or several. Fails unless it
     /// writes as many as it keeps.
     fn states<T: TensorSource>(
@@ -86,7 +86,7 @@ pub trait LoadMixer<B: Backend, Q: QuantFormat, M: Mixer<B, Q>> {
     message = "`{Self}` can't load `{F}` on `{B}` with weights in format `{Q}`",
     label = "this doesn't implement `LoadFeed<{B}, {Q}, {F}>`"
 )]
-pub trait LoadFeed<B: Backend, Q: QuantFormat, F: Feed<B, Q>> {
+pub trait LoadFeed<B: Backend, Q: QuantFormat, F: Feed<B, Q>>: Named {
     /// Its settings and weights, its tensors named under `name`.
     fn load<T: TensorSource>(
         &self,
@@ -100,7 +100,7 @@ pub trait LoadFeed<B: Backend, Q: QuantFormat, F: Feed<B, Q>> {
     message = "`{Self}` can't load residuals of kind `{K}` on `{B}`",
     label = "this doesn't implement `LoadShortcut<{B}, {Q}, {K}>`"
 )]
-pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind> {
+pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind>: Named {
     /// Its settings, for rows of `dtype` and `hidden`.
     fn params(&self, dtype: DType, hidden: usize) -> K::Params;
 
@@ -121,7 +121,7 @@ pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind> {
     message = "`{Self}` can't load `{E}` on `{B}` with weights in format `{Q}`",
     label = "this doesn't implement `LoadEnds<{B}, {Q}, {E}>`"
 )]
-pub trait LoadEnds<B: Backend, Q: QuantFormat, E: Ends<B, Q>> {
+pub trait LoadEnds<B: Backend, Q: QuantFormat, E: Ends<B, Q>>: Named {
     /// Fails unless its settings fit rows of `dtype`: asked before anything is loaded.
     fn check(&self, dtype: DType) -> Result<()>;
 
@@ -144,7 +144,7 @@ pub trait LoadEnds<B: Backend, Q: QuantFormat, E: Ends<B, Q>> {
 }
 
 /// A rotation's description, which makes rotation `R` for heads of keys `key` wide.
-pub trait LoadRotation<B: Backend, Q: QuantFormat, R: Rotation<B>> {
+pub trait LoadRotation<B: Backend, Q: QuantFormat, R: Rotation<B>>: Named {
     /// Fails unless it turns keys `key` wide.
     fn check(&self, key: usize) -> Result<()>;
 
@@ -385,24 +385,19 @@ where
         let widths = attend.widths()?;
         self.rotation.check(heads.key)?;
 
-        let keys = &self.keys;
-        let product = |part: &str, shape| {
-            cx.loader
-                .product(&format!("{name}.{part}"), shape, keys.biased)
-        };
-        let [q, k, v, o] = &keys.names;
-        let keyed = if keys.keyed {
-            Some([
+        let product = |name: &str, shape| cx.loader.product(name, shape, self.keys.biased);
+        let named = self.keys.named(Some(name));
+        let keyed = match &named.keyed {
+            Some([k, v]) => Some([
                 product(k, [widths.keys, hidden])?,
                 product(v, [widths.values, hidden])?,
-            ])
-        } else {
-            None
+            ]),
+            None => None,
         };
         let weights = GroupedWeights {
-            queries: product(q, [widths.queries, hidden])?,
+            queries: product(&named.queries, [widths.queries, hidden])?,
             keyed,
-            output: product(o, [hidden, widths.read])?,
+            output: product(&named.output, [hidden, widths.read])?,
         };
         let (rotation, turned) = self.rotation.load(cx)?;
         let params = AttentionParams {
@@ -422,6 +417,75 @@ where
             rotation: turned,
         };
         Ok((params, weights))
+    }
+}
+
+/// Its pieces'.
+impl<K: Named, A: Named, C: Named, N: Named, R: Named> Named for AttentionSpec<K, A, C, N, R> {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        let mut names = self.keys.names(under);
+        names.extend(self.reading.names(under));
+        names.extend(self.combine.names(under));
+        names.extend(self.norms.names(under));
+        names.extend(self.rotation.names(under));
+        names
+    }
+}
+
+/// [`GroupedSpec`]'s products, named in full.
+struct GroupedNames {
+    queries: String,
+    /// The keys' and the values', if the layer makes its own.
+    keyed: Option<[String; 2]>,
+    output: String,
+}
+
+impl GroupedSpec {
+    /// Its products' names, under `under`.
+    fn named(&self, under: Option<&str>) -> GroupedNames {
+        let [q, k, v, o] = &self.names;
+        GroupedNames {
+            queries: joined(under, q),
+            keyed: self.keyed.then(|| [joined(under, k), joined(under, v)]),
+            output: joined(under, o),
+        }
+    }
+}
+
+/// Its queries' and output's, and its keys' and values' if it makes its own.
+impl Named for GroupedSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        let GroupedNames {
+            queries,
+            keyed,
+            output,
+        } = self.named(under);
+        [queries, output]
+            .into_iter()
+            .chain(keyed.into_iter().flatten())
+            .collect()
+    }
+}
+
+/// None: a piece of no weights.
+impl Named for () {
+    fn names(&self, _: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// None: its table is made, not read.
+impl Named for Frequencies {
+    fn names(&self, _: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// `part`, under `under` if it is given.
+fn joined(under: Option<&str>, part: &str) -> String {
+    match under {
+        Some(under) => format!("{under}.{part}"),
+        None => part.into(),
     }
 }
 
@@ -487,15 +551,12 @@ where
                 "a feed of no width between its products".into(),
             ));
         }
-        let [gate, up, down] = &self.names;
-        let product = |part: &str, shape| {
-            cx.loader
-                .product(&format!("{name}.{part}"), shape, self.biased)
-        };
+        let [gate, up, down] = self.named(Some(name));
+        let product = |name: &str, shape| cx.loader.product(name, shape, self.biased);
         let weights = SwigluWeights {
-            gate: product(gate, [inner, hidden])?,
-            up: product(up, [inner, hidden])?,
-            down: product(down, [hidden, inner])?,
+            gate: product(&gate, [inner, hidden])?,
+            up: product(&up, [inner, hidden])?,
+            down: product(&down, [hidden, inner])?,
         };
         let params = SwigluParams {
             dtype: cx.dtype,
@@ -518,6 +579,26 @@ where
     }
 }
 
+impl GatedSpec {
+    /// Gate's, up's and down's names, under `under`.
+    fn named(&self, under: Option<&str>) -> [String; 3] {
+        self.names.each_ref().map(|part| joined(under, part))
+    }
+}
+
+impl Named for GatedSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.named(under).into()
+    }
+}
+
+/// None: no piece is described so.
+impl Named for Never {
+    fn names(&self, _: Option<&str>) -> Vec<String> {
+        match *self {}
+    }
+}
+
 /// None to load: a model without a feed declares none.
 impl<B: Backend, Q: QuantFormat> LoadFeed<B, Q, NoFeed> for Never
 where
@@ -532,6 +613,13 @@ where
         <NoFeed as Feed<B, Q>>::Weights,
     )> {
         match *self {}
+    }
+}
+
+/// An entry's or the last merge's norm, the matrix that its name names.
+impl Named for PlainSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        under.map(String::from).into_iter().collect()
     }
 }
 
@@ -567,6 +655,15 @@ impl Name {
             Some(prefix) => format!("{prefix}.{}", self.path),
             None => self.path.clone(),
         }
+    }
+}
+
+/// Its embedding's and its head's, the same name or two.
+impl Named for TableSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        let mut names = vec![self.embedding.full(under), self.head.full(under)];
+        names.dedup();
+        names
     }
 }
 

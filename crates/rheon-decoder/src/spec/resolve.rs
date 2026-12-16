@@ -10,7 +10,7 @@ use rheon_core::{
     ir::{Effect, StateUse},
 };
 
-use super::{Choices, Declaration, Desc, PartKind, Spec, States};
+use super::{Choices, Declaration, Desc, Named, PartKind, Spec, States};
 use crate::{Layout, Uses, Work};
 
 /// A spec, resolved: the parts it runs as the decoder's layout, the declaration each runs, which part writes each state, and its
@@ -91,6 +91,37 @@ impl<C: Choices> Resolved<C> {
             Some(prefix) => format!("{prefix}.{name}"),
             None => name.into(),
         }
+    }
+
+    /// The names of every matrix that loading it reads, a norm's weight among them, in full ([`Named`]): each declaration's piece's
+    /// and its entry's, the last merge's and the ends'.
+    pub fn names(&self) -> BTreeSet<String>
+    where
+        Desc<C::Mixer>: Named,
+        Desc<C::Feed>: Named,
+        Desc<C::Shortcut>: Named,
+        Desc<C::Ends>: Named,
+    {
+        let mut names = BTreeSet::new();
+        for declaration in &self.declarations {
+            let (pieces, entry) = match declaration {
+                Declaration::Mixer(declared) => {
+                    let name = self.under(&declared.name);
+                    (declared.piece.names(Some(&name)), &declared.entry)
+                }
+                Declaration::Feed(declared) => {
+                    let name = self.under(&declared.name);
+                    (declared.piece.names(Some(&name)), &declared.entry)
+                }
+            };
+            names.extend(pieces);
+            if let Some(entry) = entry {
+                names.extend(self.shortcut.names(Some(&self.under(entry))));
+            }
+        }
+        names.extend(self.shortcut.names(Some(&self.last())));
+        names.extend(self.ends.names(self.within()));
+        names
     }
 }
 

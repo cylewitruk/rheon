@@ -26,17 +26,18 @@ pub fn bytes(count: usize, unit: usize) -> Result<usize> {
         .ok_or_else(|| Error::InvalidConfig(format!("{count} of {unit} bytes")))
 }
 
-/// The engine's settings: `settings`, eight saved points, and the end tokens of the checkpoint in `dir`; and whether it chooses on the
-/// device.
+/// The engine's settings: `settings`, eight saved points, and the end tokens of the checkpoint in `dir`, if a model's own are
+/// replaced by its folder's; none for a model whose own are its only ones.
 pub fn engine_settings(
     settings: &EngineSettings,
-    dir: &Path,
+    dir: Option<&Path>,
 ) -> Result<rheon_sched_single::Settings> {
+    let ends = dir.map(rheon_sample::checkpoint_ends).transpose()?;
     Ok(rheon_sched_single::Settings {
         chunk: settings.chunk,
         picks_on_device: settings.picks_on_device,
         points: 8,
-        ends: rheon_sample::checkpoint_ends(dir)?,
+        ends: ends.flatten(),
     })
 }
 

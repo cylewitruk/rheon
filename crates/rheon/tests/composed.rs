@@ -1,0 +1,603 @@
+//! A model composed in code through the builder on the CPU: over tensors in memory or a folder's, it gives the logits and the tokens
+//! of the same spec built and run by hand; it reads the engine's settings, ends at the spec's stops alone, and reads no more of a
+//! folder than what its `config.json` says of quantization; every matrix the spec names is held against the format, and tensors it
+//! doesn't name are left alone.
+
+#![cfg(unix)]
+
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, fs, iter, sync::Arc};
+
+use rheon::{
+    Backend as _, DType, Dense, Engine, Listed, Sequence, TensorDesc, TensorFile, TensorSource,
+    TensorView,
+    builder::composed::ComposedModel,
+    cpu::Backend,
+    decoder::spec::{
+        self, AttentionSpec, Composed, GatedSpec, GroupedSpec, HeadSizes, Name, Passed, PlainSpec,
+        Spec, States, TableSpec,
+    },
+    family::Tensors,
+    ir::{Effect, StateUse},
+    layers::{
+        attn::{Frequencies, Scaling},
+        ffn::SwigluArithmetic,
+        residual::NormRounding,
+    },
+    mixers::Attention,
+    quant_mlx::{Affine, AffineParams},
+    safetensors::Checkpoint,
+    sample::checkpoint_ends,
+    sched_single::{self, Settings as EngineSettings},
+    settings::{Layers, Settings},
+    testing::{
+        forms::{copies, folder, in_groups, save},
+        picks,
+    },
+};
+use rheon_testing::{folder::Folder as Made, steps::step, values};
+
+/// Attention and a gated feed, as Llama is.
+type Llamalike = Composed<Attention>;
+
+const HIDDEN: usize = 32;
+const INNER: usize = 64;
+const VOCAB: usize = 40;
+const LAYERS: usize = 2;
+
+/// The prompt every run reads.
+const PROMPT: [u32; 8] = [1, 7, 3, 20, 8, 34, 6, 1];
+/// Tokens decoded after it, at most.
+const NEW: usize = 10;
+
+/// Attention with keys and values of its own if `keyed`, its products under Llama's names.
+fn attention(keyed: bool) -> AttentionSpec<GroupedSpec, (), (), (), Frequencies> {
+    AttentionSpec {
+        heads: HeadSizes {
+            heads: 4,
+            key_heads: 2,
+            key: 8,
+            value: 8,
+            scale: 8f32.sqrt().recip(),
+        },
+        shift: 0,
+        keys: GroupedSpec {
+            keyed,
+            ..GroupedSpec::default()
+        },
+        reading: (),
+        combine: (),
+        norms: (),
+        rotation: Frequencies {
+            dim: 8,
+            theta: 10_000.0,
+            scaling: Scaling::None,
+        },
+    }
+}
+
+/// A model's settings, its ends, its last merge and its prefix, as a small Llama's, ending at `stops`; nothing declared yet.
+fn bare(stops: &[u32]) -> Spec<Llamalike> {
+    Spec::new(HIDDEN)
+        .joins(PlainSpec {
+            eps: 1e-5,
+            rounding: NormRounding::Twice,
+        })
+        .ends(TableSpec {
+            vocab: VOCAB,
+            logits: None,
+            embedding: Name::under("embed_tokens"),
+            head: Name::root("lm_head"),
+            tied: false,
+        })
+        .last("norm")
+        .within("model")
+        .stops(stops)
+}
+
+/// A small Llama of [`LAYERS`] layers, described in code under the names its checkpoints give it, ending at `stops`.
+fn spec(stops: &[u32]) -> Spec<Llamalike> {
+    let feed = GatedSpec::new(INNER, SwigluArithmetic::DEFAULT);
+    bare(stops).layers(LAYERS, |layer| {
+        layer
+            .mixer(attention(true), "self_attn")
+            .after("input_layernorm");
+        layer
+            .feed(feed.clone(), "mlp")
+            .after("post_attention_layernorm");
+    })
+}
+
+/// [`spec`]'s model, but its layers after the first make no keys and values, and read the first's.
+fn sharing() -> Spec<Llamalike> {
+    let mut spec = bare(&[]);
+    let firsts = vec![StateUse {
+        state: 0,
+        effect: Effect::ReadsStep,
+    }];
+    for n in 0..LAYERS {
+        let keyed = n == 0;
+        let (mixer, entry) = (
+            format!("layers.{n}.self_attn"),
+            format!("layers.{n}.input_layernorm"),
+        );
+        let mixer = spec.declare_mixer(attention(keyed), &mixer, &entry);
+        let states = (!keyed).then(|| States::Given(firsts.clone()));
+        spec.run_part(mixer, states, Passed::default()).unwrap();
+
+        let feed = GatedSpec::new(INNER, SwigluArithmetic::DEFAULT);
+        let (name, entry) = (
+            format!("layers.{n}.mlp"),
+            format!("layers.{n}.post_attention_layernorm"),
+        );
+        let feed = spec.declare_feed(feed, &name, &entry);
+        spec.run_part(feed, None, Passed::default()).unwrap();
+    }
+    spec
+}
+
+/// Made-up `f32` weights of [`spec`]'s model.
+fn weights() -> TensorFile {
+    let mut file = TensorFile::default();
+    let mut add = |name: &str, shape: &[usize]| {
+        let seed = name
+            .bytes()
+            .fold(7, |seed, b| (seed * 31 + usize::from(b)) % 9973);
+        let made = values::around(shape.iter().product(), seed, 0.5);
+        let desc = TensorDesc::new(DType::F32, shape);
+        let bytes = values::bytes(DType::F32, &made);
+        file.insert(format!("{name}.weight"), desc, bytes).unwrap();
+    };
+    add("model.embed_tokens", &[VOCAB, HIDDEN]);
+    add("lm_head", &[VOCAB, HIDDEN]);
+    add("model.norm", &[HIDDEN]);
+    for layer in 0..LAYERS {
+        let name = |part: &str| format!("model.layers.{layer}.{part}");
+        for norm in ["input_layernorm", "post_attention_layernorm"] {
+            add(&name(norm), &[HIDDEN]);
+        }
+        for (part, shape) in [
+            ("self_attn.q_proj", [32, HIDDEN]),
+            ("self_attn.k_proj", [16, HIDDEN]),
+            ("self_attn.v_proj", [16, HIDDEN]),
+            ("self_attn.o_proj", [HIDDEN, 32]),
+            ("mlp.gate_proj", [INNER, HIDDEN]),
+            ("mlp.up_proj", [INNER, HIDDEN]),
+            ("mlp.down_proj", [HIDDEN, INNER]),
+        ] {
+            add(&name(part), &shape);
+        }
+    }
+    file
+}
+
+/// The settings of `changes`.
+fn settings(changes: &[&str]) -> Settings {
+    let layers = (changes.iter()).try_fold(Layers::new(), |layers, change| layers.change(change));
+    layers.unwrap().settings().unwrap()
+}
+
+/// The model of `$spec` through the builder over `$tensors`, with `$settings`.
+macro_rules! built {
+    ($spec:expr, $tensors:expr, $settings:expr) => {
+        Engine::composed($spec)
+            .with_tensors($tensors)
+            .using_backend(Backend::new())
+            .with_settings($settings)
+            .build()
+    };
+}
+
+/// Why the builder refuses [`spec`]'s model, or `$spec`'s, over `$tensors`.
+macro_rules! refused {
+    ($tensors:expr) => {
+        refused!(spec(&[]), $tensors)
+    };
+    ($spec:expr, $tensors:expr) => {{
+        let got = built!($spec, $tensors, Settings::default());
+        got.err().expect("refused").to_string()
+    }};
+}
+
+/// The picks of `spec`'s model, built by hand from `file` and run by an engine that reads `chunk` tokens a step.
+fn by_hand(spec: Spec<Llamalike>, file: &TensorFile, chunk: usize) -> Vec<u8> {
+    let backend = Arc::new(Backend::new());
+    let resolved = spec.resolve().unwrap();
+    let model = spec::build(resolved, Arc::clone(&backend), &Dense, file).unwrap();
+    let (config, state) = (Arc::clone(model.config()), model.state().unwrap());
+    let queue = backend.new_queue().unwrap();
+    // As the builder makes them of the `engine` section, with no folder's ends.
+    let settings = EngineSettings {
+        chunk,
+        picks_on_device: false,
+        points: 8,
+        ends: None,
+    };
+    let mut engine =
+        sched_single::Engine::new(backend, model, config, state, queue, (), settings, ()).unwrap();
+    picks(&mut engine, &PROMPT, NEW)
+}
+
+/// The bits of `model`'s logits of each row of [`PROMPT`], read as one step.
+fn logits(model: &ComposedModel<Backend, Llamalike, Dense>) -> Vec<u32> {
+    let mut sequence = Sequence::new(model.state().unwrap());
+    let model = (model, model.config());
+    let logits = step(&Backend::new(), model, &mut sequence, &PROMPT, None);
+    logits.into_iter().map(f32::to_bits).collect()
+}
+
+#[test]
+fn a_model_composed_over_tensors_in_memory_is_the_one_built_by_hand() {
+    let file = weights();
+    let mut ready = built!(
+        spec(&[]),
+        Tensors::of(&file).stored_as::<Dense>(),
+        Settings::default()
+    )
+    .unwrap();
+
+    // The model's logits, stepped by hand.
+    let resolved = spec(&[]).resolve().unwrap();
+    let want = spec::build(resolved, Arc::new(Backend::new()), &Dense, &file).unwrap();
+    assert_eq!(logits(ready.engine().model()), logits(&want));
+
+    // Its tokens, through the engine.
+    let want = by_hand(spec(&[]), &file, 512);
+    assert!(want.len() > 4 * 40, "{} bytes", want.len());
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    ready.finish(Ok(())).unwrap();
+}
+
+#[test]
+fn the_engine_reads_its_settings() {
+    let file = weights();
+    let tensors = Tensors::of(&file).stored_as::<Dense>();
+
+    // Read in chunks of three, as an engine made by hand that reads as many.
+    let mut ready = built!(spec(&[]), tensors, settings(&["engine.chunk=3"])).unwrap();
+    assert_eq!(
+        picks(ready.engine(), &PROMPT, NEW),
+        by_hand(spec(&[]), &file, 3)
+    );
+
+    // Chunks of no tokens are the engine's to refuse.
+    let got = built!(spec(&[]), tensors, settings(&["engine.chunk=0"]));
+    let error = got.err().expect("refused").to_string();
+    assert!(error.contains("chunks of no tokens"), "{error}");
+}
+
+#[test]
+fn a_reply_ends_at_the_specs_stops_alone() {
+    let made = Made::new("composed-ends");
+    save(&made.0, &weights());
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    // The folder's end tokens, which a family's model would end at.
+    let generation = r#"{"eos_token_id": [5, 9]}"#;
+    fs::write(made.0.join("generation_config.json"), generation).unwrap();
+    assert_eq!(checkpoint_ends(&made.0).unwrap(), Some(vec![5, 9]));
+
+    for stops in [&[3, 30][..], &[]] {
+        let folder = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
+        let mut ready = built!(spec(stops), folder, Settings::default()).unwrap();
+        assert_eq!(ready.engine().ends(), stops);
+    }
+}
+
+#[test]
+fn a_folders_config_is_read_for_quantization_alone() {
+    let file = weights();
+    let want = by_hand(spec(&[]), &file, 512);
+
+    // Without a config, or with one of another model's sizes, the model is the spec's.
+    let absent = Made::new("composed-no-config");
+    save(&absent.0, &file);
+    let other = folder(
+        "composed-other-config",
+        r#"{"hidden_size": 7, "num_hidden_layers": 9}"#,
+        &file,
+    );
+    for made in [&absent, &other] {
+        let tensors = Checkpoint::read(&made.0).unwrap();
+        let folder = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
+        let mut ready = built!(spec(&[]), folder, Settings::default()).unwrap();
+        assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    }
+
+    // One that isn't JSON is refused.
+    let made = folder("composed-bad-config", "{not json", &file);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let error = refused!(Tensors::new(&made.0, &tensors).stored_as::<Dense>());
+    assert!(error.contains("config.json"), "{error}");
+}
+
+#[test]
+fn a_folder_of_experts_is_refused() {
+    let (file, made) = (weights(), Made::new("composed-experts"));
+    let tensors = Tensors::of(&file).experts_from(&made.0, &file);
+    let error = refused!(tensors.stored_as::<Dense>());
+    assert!(error.contains("no folder of experts"), "{error}");
+}
+
+/// `file` with a tensor of words, which no format here holds as a matrix, named `name`.
+fn with_words(file: &TensorFile, name: &str) -> TensorFile {
+    let mut file = file.clone();
+    let desc = TensorDesc::new(DType::U32, [4, 4]);
+    file.insert(name.into(), desc, vec![0; 64]).unwrap();
+    file
+}
+
+#[test]
+fn tensors_it_doesnt_load_are_left_alone() {
+    let file = weights();
+    let want = by_hand(spec(&[]), &file, 512);
+
+    // Of a tower it doesn't read, and beside a part's products, under its name.
+    let file = with_words(&file, "vision.patch.weight");
+    let file = with_words(&file, "model.layers.0.self_attn.extra.weight");
+    let tensors = Tensors::of(&file).stored_as::<Dense>();
+    let mut ready = built!(spec(&[]), tensors, Settings::default()).unwrap();
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+}
+
+#[test]
+fn a_quantized_matrix_it_doesnt_load_doesnt_make_the_model_quantized() {
+    // Every matrix it loads plain, and one beside them quantized, under a config that says it is.
+    let extra = "model.layers.0.self_attn.extra";
+    let mut file = weights();
+    let floats = values::around(32 * HIDDEN, 3, 0.5);
+    let desc = TensorDesc::new(DType::F32, [32, HIDDEN]);
+    let bytes = values::bytes(DType::F32, &floats);
+    file.insert(format!("{extra}.weight"), desc, bytes).unwrap();
+    let [file, _] = copies(&file, params(), DType::F32, |name| name == extra);
+    assert!(file.tensors.contains_key(&format!("{extra}.scales")));
+
+    let made = folder("composed-extra-quantized", &config(""), &file);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let error = refused!(Tensors::new(&made.0, &tensors).stored_as::<Affine>());
+    assert!(
+        error.contains("isn't quantized, nor any other matrix"),
+        "{error}"
+    );
+}
+
+#[test]
+fn attention_without_keys_of_its_own_holds_none_against_the_format() {
+    let file = weights();
+    let want = by_hand(sharing(), &file, 512);
+
+    // The later layers' keys and values, which they don't load, in words.
+    let later = |part: &str| format!("model.layers.1.self_attn.{part}.weight");
+    let mut words = file.clone();
+    for part in ["k_proj", "v_proj"] {
+        words.tensors.remove(&later(part)).unwrap();
+        words = with_words(&words, &later(part));
+    }
+    let tensors = Tensors::of(&words).stored_as::<Dense>();
+    let mut ready = built!(sharing(), tensors, Settings::default()).unwrap();
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+
+    // A layer that makes its own holds them against it.
+    let error = refused!(Tensors::of(&words).stored_as::<Dense>());
+    assert!(
+        error.contains("model.layers.1.self_attn.k_proj is stored as weight of U32"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_missing_tensor_or_a_format_the_files_contradict_is_refused() {
+    let mut file = weights();
+    file.tensors.remove("model.layers.1.mlp.up_proj.weight");
+    let error = refused!(Tensors::of(&file).stored_as::<Dense>());
+    assert!(error.contains("model.layers.1.mlp.up_proj"), "{error}");
+
+    // Quantized matrices, said to be plain.
+    let file = weights();
+    let [quantized, _] = copies(&file, params(), DType::F32, |name| in_groups(&file, name));
+    let error = refused!(Tensors::of(&quantized).stored_as::<Dense>());
+    assert!(error.contains("which isn't dense"), "{error}");
+}
+
+/// How [`quantized`]'s matrices are.
+fn params() -> AffineParams {
+    AffineParams::new(4, 32).unwrap()
+}
+
+/// [`weights`] with every matrix that `picks` names quantized as [`params`] say.
+fn quantized(picks: impl Fn(&str) -> bool) -> TensorFile {
+    let file = weights();
+    let [quantized, _] = copies(&file, params(), DType::F32, |name| {
+        in_groups(&file, name) && picks(name)
+    });
+    quantized
+}
+
+/// What a `config.json` says of [`params`], and of `more` matrices.
+fn config(more: &str) -> String {
+    format!(r#"{{"quantization": {{"bits": 4, "group_size": 32{more}}}}}"#)
+}
+
+/// `file`, its metadata saying that its matrices are of `bits` in groups of 32.
+fn numbered(file: &TensorFile, bits: &str) -> TensorFile {
+    let numbers = [("bits", bits), ("group_size", "32")];
+    TensorFile {
+        metadata: numbers
+            .map(|(key, value)| (key.into(), value.into()))
+            .into(),
+        ..file.clone()
+    }
+}
+
+#[test]
+fn quantization_is_read_of_a_folders_config_the_files_metadata_or_the_call() {
+    let quantized = quantized(|_| true);
+    assert!(
+        quantized
+            .tensors
+            .contains_key("model.layers.0.mlp.up_proj.scales")
+    );
+
+    // Said by a folder's config, by the files' metadata alone, or by the call: one model.
+    let made = folder("composed-affine", &config(""), &quantized);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut ready = built!(
+        spec(&[]),
+        Tensors::new(&made.0, &tensors).stored_as::<Affine>(),
+        Settings::default()
+    )
+    .unwrap();
+    let want = picks(ready.engine(), &PROMPT, NEW);
+
+    let described = numbered(&quantized, "4");
+    let mut ready = built!(
+        spec(&[]),
+        Tensors::of(&described).stored_as::<Affine>(),
+        Settings::default()
+    )
+    .unwrap();
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+
+    let said = Tensors::of(&quantized).stored_with(Affine::from(params()));
+    let mut ready = built!(spec(&[]), said, Settings::default()).unwrap();
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+
+    // Metadata of other numbers than the matrices', and a call that the metadata contradicts, are refused.
+    let eights = numbered(&quantized, "8");
+    let error = refused!(Tensors::of(&eights).stored_as::<Affine>());
+    assert!(error.contains("said to have 8 bits"), "{error}");
+    let eight = AffineParams::new(8, 32).unwrap();
+    let error = refused!(Tensors::of(&described).stored_with(Affine::from(eight)));
+    assert!(error.contains("the call"), "{error}");
+}
+
+#[test]
+fn a_config_that_says_more_is_quantized_than_is_is_refused() {
+    // A quantization over plain matrices alone.
+    let made = folder("composed-plain-said-quantized", &config(""), &weights());
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let error = refused!(Tensors::new(&made.0, &tensors).stored_as::<Affine>());
+    assert!(
+        error.contains("isn't quantized, nor any other matrix"),
+        "{error}"
+    );
+
+    // A plain matrix that it names quantized.
+    let q = "model.layers.0.self_attn.q_proj";
+    let file = quantized(|name| name != q);
+    let more = format!(r#", "{q}": {{"bits": 4, "group_size": 32}}"#);
+    let made = folder("composed-named-quantized", &config(&more), &file);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let error = refused!(Tensors::new(&made.0, &tensors).stored_as::<Affine>());
+    assert!(error.contains(&format!("{q} isn't quantized")), "{error}");
+}
+
+/// `source`, whose settings may also call a matrix by the name `alias` gives it, if any, as a checkpoint of its own names may.
+struct Aliased<'a, T, A> {
+    source: &'a T,
+    alias: A,
+}
+
+impl<T: TensorSource, A: Fn(&str) -> Option<String>> TensorSource for Aliased<'_, T, A> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        self.source.tensor(name)
+    }
+
+    fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
+        let alias = (self.alias)(name).map(Cow::Owned);
+        iter::once(Cow::Borrowed(name)).chain(alias).collect()
+    }
+}
+
+impl<T: Listed, A: Fn(&str) -> Option<String>> Listed for Aliased<'_, T, A> {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.source.names()
+    }
+
+    fn metadata(&self) -> impl Iterator<Item = &BTreeMap<String, String>> {
+        self.source.metadata()
+    }
+}
+
+#[test]
+fn a_matrix_is_held_against_what_the_files_say_of_it_by_any_name_the_source_calls_it() {
+    let q = "model.layers.0.self_attn.q_proj";
+    let plain_q = quantized(|name| name != q);
+
+    // The files' metadata says the matrix is quantized, by the name the source also calls it.
+    let block = |more: &str| {
+        let numbers = format!(r#"{{"bits": 4, "group_size": 32{more}}}"#);
+        TensorFile {
+            metadata: [("quantization".into(), numbers)].into(),
+            ..plain_q.clone()
+        }
+    };
+    let (said, unsaid) = (block(r#", "q": {"bits": 4, "group_size": 32}"#), block(""));
+    let aliased = |source| Aliased {
+        source,
+        alias: |name: &str| (name == q).then(|| "q".to_owned()),
+    };
+
+    let mut ready = built!(
+        spec(&[]),
+        Tensors::of(&aliased(&unsaid)).stored_as::<Affine>(),
+        Settings::default()
+    )
+    .unwrap();
+    picks(ready.engine(), &PROMPT, NEW);
+    let error = refused!(Tensors::of(&aliased(&said)).stored_as::<Affine>());
+    assert!(error.contains(&format!("{q} isn't quantized")), "{error}");
+}
+
+/// A matrix that lacks a part is refused before any weight is read: here the head, which is read last, of tensors that lack the first
+/// matrix read too, the first layer's keys.
+#[test]
+fn a_quantized_matrix_without_all_its_parts_is_refused_first() {
+    let first = "model.layers.0.self_attn.k_proj";
+    let mut file = quantized(|_| true);
+    file.tensors
+        .retain(|name, _| !name.starts_with(&format!("{first}.")));
+
+    for (part, why) in [
+        ("weight", "isn't affine"),
+        ("scales", "isn't affine"),
+        ("biases", "lm_head is quantized, and has no biases"),
+    ] {
+        let mut lacking = file.clone();
+        lacking.tensors.remove(&format!("lm_head.{part}")).unwrap();
+        let error = refused!(Tensors::of(&lacking).stored_as::<Affine>());
+        assert!(error.contains("lm_head") && error.contains(why), "{error}");
+    }
+
+    // With all of them, the first is missed once weights are read.
+    let error = refused!(Tensors::of(&file).stored_as::<Affine>());
+    assert!(error.contains(first), "{error}");
+}
+
+#[test]
+fn a_config_exempts_plain_matrices_by_any_name_the_source_calls_them() {
+    let file = weights();
+    let matrices = (file.tensors.iter())
+        .filter(|(_, (desc, _))| desc.shape.len() > 1)
+        .filter_map(|(name, _)| name.strip_suffix(".weight"));
+    let matrices: Vec<&str> = matrices.collect();
+    let want = by_hand(spec(&[]), &file, 512);
+
+    // A quantization that says each matrix it loads isn't quantized: by its own name, or by another the source calls it.
+    for named in [
+        |name: &str| name.to_owned(),
+        |name: &str| format!("alias.{name}"),
+    ] {
+        let exempt = (matrices.iter()).fold(String::new(), |mut exempt, name| {
+            write!(exempt, r#", "{}": false"#, named(name)).unwrap();
+            exempt
+        });
+        let made = folder("composed-exempt", &config(&exempt), &file);
+        let checkpoint = Checkpoint::read(&made.0).unwrap();
+        let aliased = Aliased {
+            source: &checkpoint,
+            alias: |name: &str| Some(format!("alias.{name}")),
+        };
+        let tensors = Tensors::new(&made.0, &aliased).stored_as::<Affine>();
+        let mut ready = built!(spec(&[]), tensors, Settings::default()).unwrap();
+        assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    }
+}

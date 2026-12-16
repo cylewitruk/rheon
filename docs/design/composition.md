@@ -95,6 +95,13 @@ of its config, whether a config fits, and whether its experts may have a folder 
 loads on a backend from tensors in a format, and `HasText` or `HasTokenizer` what its text files hold. A `Release` is a model held to the sizes it was released
 in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is refused when the engine is built, naming the first that differs.
 
+**A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
+(`rheon::decoder::spec`): the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, and the steps that need
+a family (`with_experts`, `routing_over`, `serving_over`, text) are a family's alone. Its tensors need no folder (`Tensors::of`), which a
+family's model can't be built without. A folder's `config.json`, if it has one, is read only for what it says of quantization. The
+matrices that are held against the format are exactly those the spec loads (`Resolved::names`, of each description's `Named`), as
+the source holds them; a reply ends at its stops alone. Dense and alone today.
+
 **The form tensors are stored in** (`rheon::builder::tensors`). A call names the format's type, as kernels are chosen by it:
 `stored_as::<Q>()`, with `Dense` for unquantized weights, or `stored_with(numbers)`. The format makes itself from the folder's files
 (`FromFiles`): `Affine` from the config's `quantization` or its twin `quantization_config`, or the files' metadata, or a matrix's

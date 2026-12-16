@@ -42,6 +42,13 @@ pub trait Describe: 'static {
 /// A piece's description.
 pub type Desc<P> = <P as Describe>::Description;
 
+/// A description that names the matrices its piece loads, a norm's weight among them: each name in full, as a format names the
+/// matrix that a tensor is a part of ([`QuantFormat::matrix_of`](rheon_core::QuantFormat::matrix_of)).
+pub trait Named {
+    /// Their names, under `under`: a piece's own name, or the ends' prefix (which names from the root ignore).
+    fn names(&self, under: Option<&str>) -> Vec<String>;
+}
+
 /// A model's pieces, one a slot, apart from backend and format.
 pub trait Choices: 'static {
     /// What reads the past.

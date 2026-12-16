@@ -1,10 +1,12 @@
-//! Llama through the builder on the CPU: a made-up folder through it gives the bytes of its engine made by hand; a quantized one says
-//! what the same values plain do, and an escaped one's bytes are the plain one's; a folder of experts is refused.
+//! Llama through the builder on the CPU: a made-up folder through it gives the bytes of its engine made by hand, and so does Llama
+//! described in code; a quantized one says what the same values plain do, and an escaped one's bytes are the plain one's; a folder of
+//! experts is refused.
 
 #![cfg(unix)]
 
 use std::{collections::BTreeMap, fs, sync::Arc};
 
+use described::spec_of;
 use rheon::{
     Backend as _, DType, Dense, Engine, TensorDesc, TensorFile,
     cpu::Backend,
@@ -18,9 +20,12 @@ use rheon::{
         picks,
     },
 };
-use rheon_arch_llama::{family::Llama, load};
+use rheon_arch_llama::{Config, family::Llama, load};
 use rheon_testing::{fixtures, folder::Folder as Made, values};
 use serde_json::json;
+
+#[path = "described/mod.rs"]
+mod described;
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -66,6 +71,31 @@ fn a_llama_through_the_builder_is_the_llama_made_by_hand() {
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
     assert_eq!(picks(built.engine(), &PROMPT, NEW), want);
     built.finish(Ok(())).unwrap();
+}
+
+#[test]
+fn llama_described_in_code_through_the_builder_gives_llamas_tokens() {
+    let made = llama_folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let folder = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
+    let config: Config =
+        serde_json::from_str(&fs::read_to_string(made.0.join("config.json")).unwrap()).unwrap();
+
+    let mut llama = Engine::for_model::<Llama>()
+        .with_tensors(folder)
+        .using_backend(Backend::new())
+        .build()
+        .unwrap();
+    let mut described = Engine::composed(spec_of(&config))
+        .with_tensors(folder)
+        .using_backend(Backend::new())
+        .build()
+        .unwrap();
+
+    // Its stops are the end tokens that Llama's folder gives.
+    assert_eq!(described.engine().ends(), llama.engine().ends());
+    let want = picks(llama.engine(), &PROMPT, NEW);
+    assert_eq!(picks(described.engine(), &PROMPT, NEW), want);
 }
 
 #[test]

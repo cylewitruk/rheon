@@ -11,6 +11,7 @@ use std::{
     sync::Arc,
 };
 
+use described::spec_of;
 use rheon_arch_llama::{Config, Llama, load};
 use rheon_backend_cpu::{Backend, Buffer, Queue};
 use rheon_core::{
@@ -21,19 +22,18 @@ use rheon_core::{
 };
 use rheon_decoder::{
     Decoder, DecoderTerms, Gated, NoDraft, NoExperts, NoTokens, Table,
-    spec::{
-        self, AttentionSpec, Composed, Described, GatedSpec, GroupedSpec, HeadSizes, Name,
-        PlainSpec, Spec, TableSpec,
-    },
+    spec::{self, Composed, Described},
 };
 use rheon_layers::{
     base::{AddAt, ExactTerm, LowRank, LowRankRecord},
-    ffn::SwigluArithmetic,
-    residual::{NormRounding, Plain},
+    residual::Plain,
 };
 use rheon_mixers::{Attention, Grouped, Keys};
 use rheon_states::{Paired, States};
 use rheon_weights_safetensors::Safetensors;
+
+#[path = "described/mod.rs"]
+mod described;
 
 type Model = Llama<Backend, Dense>;
 type FromSpec = Decoder<Described<Composed<Attention>, Dense>, Backend>;
@@ -668,65 +668,6 @@ fn a_model_without_layers_scores_embeddings() {
         got.iter().all(|v| v.is_finite())
             && iter::zip(&got, &got[1..]).any(|(a, b)| a.to_bits() != b.to_bits())
     );
-}
-
-/// Llama of `config` described in code: its layers' attention and feed, under the names its checkpoints give them.
-fn spec_of(c: &Config) -> Spec<Composed<Attention>> {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        reason = "rounded to f32"
-    )]
-    let scale = (c.head as f64).sqrt().recip() as f32;
-    let attention = AttentionSpec {
-        heads: HeadSizes {
-            heads: c.heads,
-            key_heads: c.key_heads,
-            key: c.head,
-            value: c.head,
-            scale,
-        },
-        shift: 0,
-        keys: GroupedSpec {
-            biased: c.attention_bias,
-            ..GroupedSpec::default()
-        },
-        reading: (),
-        combine: (),
-        norms: (),
-        rotation: c.frequencies,
-    };
-    let feed = GatedSpec {
-        biased: c.feed_bias,
-        ..GatedSpec::new(c.intermediate, SwigluArithmetic::DEFAULT)
-    };
-    let spec = Spec::new(c.hidden)
-        .joins(PlainSpec {
-            eps: c.norm_eps,
-            rounding: NormRounding::Twice,
-        })
-        .ends(TableSpec {
-            vocab: c.vocab,
-            logits: None,
-            embedding: Name::under("embed_tokens"),
-            head: Name::root("lm_head"),
-            tied: c.tied,
-        })
-        .layers(c.layers, |layer| {
-            layer
-                .mixer(attention.clone(), "self_attn")
-                .after("input_layernorm");
-            layer
-                .feed(feed.clone(), "mlp")
-                .after("post_attention_layernorm");
-        })
-        .last("norm")
-        .within("model")
-        .stops(&c.ends);
-    match c.dtype {
-        Some(dtype) => spec.rows(dtype),
-        None => spec,
-    }
 }
 
 /// Llama of `config` described in code, built from `source`: each part sharing its declaration's weights.

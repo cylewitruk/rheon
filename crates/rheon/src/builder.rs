@@ -1,7 +1,8 @@
 //! The builder: [`Engine::for_model`] starts one for a model, whose steps collect its tensors, a backend, settings, text files and a
 //! rank's role among several; `build` (or `serve_experts`, for a rank that serves) does the work, in the order it must happen. A model
 //! is a type that implements the contracts in [`family`] and [`text`], in a crate of its family; [`detect`] tells which of a list of
-//! them a folder is; the ranks it puts together are in [`ranks`](crate::ranks). On Unix.
+//! them a folder is; the ranks it puts together are in [`ranks`](crate::ranks). [`Engine::composed`] starts one for a model composed
+//! in code, alone and without experts or text, from tensors with or without a folder ([`composed`]). On Unix.
 //!
 //! With `M` a model, from its family's crate:
 //!
@@ -117,6 +118,7 @@
 //! # }
 //! ```
 
+pub mod composed;
 #[cfg(feature = "deepseek4")]
 pub mod deepseek4;
 pub mod detect;
@@ -143,10 +145,11 @@ use std::{
 
 use rheon_chat::{Choosing, Completion, Event, Format, Report, Request};
 use rheon_core::{
-    Architecture, Backend, Drive as _, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore,
+    Architecture, Backend, Drive, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore,
     Experts, FromFiles, Layered, Listed, Numbers, ReadBack, Result, SequenceState, TensorSource,
     ir::{Scored, StepShape},
 };
+use rheon_decoder::spec::{Choices, Spec};
 use rheon_experts::Recording;
 use rheon_experts_ssd::{Reads as SourceReads, RowReads};
 use rheon_layers::{
@@ -175,22 +178,31 @@ use placement::{AssignExperts, Held, HelperShare};
 use sections::{DenseSettings, EngineSettings, RoutedSettings};
 pub use store::Store;
 use store::{BySource, ExpertFiles, Made, MakeStore, OnDemand, Saved};
+use tensors::Dir;
 use text::{Answer, Chat, FromText, FromTokenizer, HasText, HasTokenizer, Raw};
 
-/// The engine a builder makes: [`Engine::for_model`].
+/// The engine a builder makes: [`Engine::for_model`] for a family's model, [`Engine::composed`] for one composed in code.
 pub struct Engine;
 
 impl Engine {
     /// A builder of an engine for the model `M`, with no step taken.
-    pub fn for_model<M: Model>() -> Builder<M, Unset, Unset, Alone> {
+    pub fn for_model<M: Model>() -> Builder<OfFamily<M>, Unset, Unset, Alone> {
+        Self::building(OfFamily(PhantomData))
+    }
+
+    /// A builder of an engine for the model that `spec` describes, with no step taken.
+    pub fn composed<C: Choices>(spec: Spec<C>) -> Builder<Spec<C>, Unset, Unset, Alone> {
+        Self::building(spec)
+    }
+
+    fn building<M>(model: M) -> Builder<M, Unset, Unset, Alone> {
         Builder {
-            model: PhantomData,
+            model,
             tensors: Unset,
             backend: Unset,
             role: Alone,
             text: NoText,
             experts: ExpertChoices {
-                model: PhantomData,
                 store: OnDemand::default(),
                 guesser: Lookahead,
             },
@@ -199,10 +211,13 @@ impl Engine {
     }
 }
 
-/// A builder for the model `M`, with its tensors `T`, its backend `Bk`, its rank's role `R`, its text files `X` and what is chosen about
-/// its experts, `E`, each collected but not yet used. A dense model has no use for the last.
-pub struct Builder<M, T, Bk, R, X = NoText, E = ExpertChoices<M>> {
-    model: PhantomData<fn() -> M>,
+/// A family's model `M`, which its folder's `config.json` describes: what [`Engine::for_model`] builds.
+pub struct OfFamily<M>(PhantomData<fn() -> M>);
+
+/// A builder for the model `M` ([`OfFamily`] or a [`Spec`]), with its tensors `T`, its backend `Bk`, its rank's role `R`, its text files
+/// `X` and what is chosen about its experts, `E`, each collected but not yet used. A dense model has no use for the last.
+pub struct Builder<M, T, Bk, R, X = NoText, E = ExpertChoices> {
+    model: M,
     tensors: T,
     backend: Bk,
     role: R,
@@ -211,34 +226,31 @@ pub struct Builder<M, T, Bk, R, X = NoText, E = ExpertChoices<M>> {
     settings: Settings,
 }
 
-/// What is chosen about model `M`'s experts, on any rank ([`Builder::with_experts`]): `S` makes their store, and `G` the guesser.
-pub struct ExpertChoices<M, S = OnDemand, G = Lookahead> {
-    model: PhantomData<fn() -> M>,
+/// What is chosen about a model's experts, on any rank ([`Builder::with_experts`]): `S` makes their store, and `G` the guesser.
+pub struct ExpertChoices<S = OnDemand, G = Lookahead> {
     store: S,
     guesser: G,
 }
 
-impl<M, S, G> ExpertChoices<M, S, G> {
+impl<S, G> ExpertChoices<S, G> {
     /// Holds the rank's experts in the store that `store` makes ([`MakeStore`]).
-    pub fn cached_in<N>(self, store: N) -> ExpertChoices<M, N, G> {
+    pub fn cached_in<N>(self, store: N) -> ExpertChoices<N, G> {
         ExpertChoices {
-            model: self.model,
             store,
             guesser: self.guesser,
         }
     }
 
     /// Guesses which experts later layers will ask for with what `guesser` makes ([`MakeGuesser`]).
-    pub fn guessed_by<N>(self, guesser: N) -> ExpertChoices<M, S, N> {
+    pub fn guessed_by<N>(self, guesser: N) -> ExpertChoices<S, N> {
         ExpertChoices {
-            model: self.model,
             store: self.store,
             guesser,
         }
     }
 
     /// Guesses no experts.
-    pub fn without_guesses(self) -> ExpertChoices<M, S, NoGuesses> {
+    pub fn without_guesses(self) -> ExpertChoices<S, NoGuesses> {
         self.guessed_by(NoGuesses)
     }
 }
@@ -338,7 +350,7 @@ impl<B> Given<step::Backend> for Backed<B> {
     }
 }
 
-impl<T, F> Given<step::Tensors> for Tensors<'_, T, F> {
+impl<T, F, D> Given<step::Tensors> for Tensors<'_, T, F, D> {
     type Value = Self;
 
     fn given(self) -> Self {
@@ -347,11 +359,12 @@ impl<T, F> Given<step::Tensors> for Tensors<'_, T, F> {
 }
 
 impl<M, Bk, R, X, E> Builder<M, Unset, Bk, R, X, E> {
-    /// Reads the model from `tensors`, which say the format they are stored in ([`Tensors::stored_as`]).
-    pub fn with_tensors<T: Listed, F: Form>(
+    /// Reads the model from `tensors`, which say the format they are stored in ([`Tensors::stored_as`]): a family's of its folder
+    /// ([`Tensors::new`]), a composed model's of a folder or without one ([`Tensors::of`]).
+    pub fn with_tensors<T: Listed, F: Form, D: Dir>(
         self,
-        tensors: Tensors<'_, T, F>,
-    ) -> Builder<M, Tensors<'_, T, F>, Bk, R, X, E> {
+        tensors: Tensors<'_, T, F, D>,
+    ) -> Builder<M, Tensors<'_, T, F, D>, Bk, R, X, E> {
         Builder {
             model: self.model,
             tensors,
@@ -389,12 +402,12 @@ pub trait HasExperts {}
 
 impl HasExperts for Routed {}
 
-impl<M: Model, T, Bk, R, X> Builder<M, T, Bk, R, X> {
+impl<M: Model, T, Bk, R, X> Builder<OfFamily<M>, T, Bk, R, X> {
     /// Chooses what holds the model's experts on this rank and what guesses them: `choose` is given the builder's own choices.
     pub fn with_experts<S, G>(
         self,
-        choose: impl FnOnce(ExpertChoices<M>) -> ExpertChoices<M, S, G>,
-    ) -> Builder<M, T, Bk, R, X, ExpertChoices<M, S, G>>
+        choose: impl FnOnce(ExpertChoices) -> ExpertChoices<S, G>,
+    ) -> Builder<OfFamily<M>, T, Bk, R, X, ExpertChoices<S, G>>
     where
         M::Kind: HasExperts,
     {
@@ -410,15 +423,19 @@ impl<M: Model, T, Bk, R, X> Builder<M, T, Bk, R, X> {
     }
 }
 
-impl<M: Model, T, Bk, X, E> Builder<M, T, Bk, Alone, X, E> {
+impl<M: Model, T, Bk, X, E> Builder<OfFamily<M>, T, Bk, Alone, X, E> {
     /// This rank routes, over a link to each rank that serves experts: `links` is what makes one once the backend is prepared
     /// ([`MakeRequesting`]), or an array or a [`Vec`] of such, whose ranks are numbered in its order from 1. `choose` says what only this
     /// rank does, given the builder's own choices.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the builder, with the role it takes"
+    )]
     pub fn routing_over<L: MakeLinks, P>(
         self,
         links: L,
         choose: impl FnOnce(RankChoices) -> RankChoices<P>,
-    ) -> Builder<M, T, Bk, RoutingOver<L::Each, P>, X, E>
+    ) -> Builder<OfFamily<M>, T, Bk, RoutingOver<L::Each, P>, X, E>
     where
         M::Kind: HasExperts,
     {
@@ -440,10 +457,10 @@ impl<M: Model, T, Bk, X, E> Builder<M, T, Bk, Alone, X, E> {
     }
 }
 
-impl<M: Model, T, Bk, E> Builder<M, T, Bk, Alone, NoText, E> {
+impl<M: Model, T, Bk, E> Builder<OfFamily<M>, T, Bk, Alone, NoText, E> {
     /// This rank serves experts to the rank that routes, over the link that `link` makes once the backend is prepared
     /// ([`MakeServing`]).
-    pub fn serving_over<L>(self, link: L) -> Builder<M, T, Bk, ServingOver<L>, NoText, E>
+    pub fn serving_over<L>(self, link: L) -> Builder<OfFamily<M>, T, Bk, ServingOver<L>, NoText, E>
     where
         M::Kind: HasExperts,
     {
@@ -473,7 +490,8 @@ impl<M, T, Bk, R, X, E> Builder<M, T, Bk, R, X, E> {
     /// checks that the engine's end ids are the chat format's; makes the engine. A dense model's config is read once the backend is
     /// prepared, so its text files are read first. The rank that routes prepares the backend and links to the others first, then
     /// reads its folder, agrees with each, hears which experts each has and takes the descriptions of those it lacks, and once its
-    /// engine is made tells each its number and the placement; any failure once it is linked lets every other rank go.
+    /// engine is made tells each its number and the placement; any failure once it is linked lets every other rank go. A model
+    /// composed in code is built as [`composed`] says.
     pub fn build<Ready>(self) -> Result<Ready>
     where
         Self: Builds<Ready>,
@@ -496,12 +514,13 @@ where
 {
     fn build(self) -> Result<R::Ready> {
         let (backend, tensors) = (self.backend.given(), self.tensors.given());
-        (self.role).build(backend, tensors, self.settings, self.text, self.experts)
+        let (settings, text, experts) = (self.settings, self.text, self.experts);
+        (self.role).build(self.model, backend, tensors, settings, text, experts)
     }
 }
 
 impl<M, T, F, B, L, S, G>
-    Builder<M, Tensors<'_, T, F>, Backed<B>, ServingOver<L>, NoText, ExpertChoices<M, S, G>>
+    Builder<OfFamily<M>, Tensors<'_, T, F>, Backed<B>, ServingOver<L>, NoText, ExpertChoices<S, G>>
 where
     M: LoadRouted<B, F::Quant>,
     T: Listed,
@@ -554,15 +573,16 @@ where
 /// A role a builder builds an engine for, on backend `B` for the model `M` of the tensors `T`.
 #[diagnostic::on_unimplemented(
     message = "a builder whose rank is `{Self}` doesn't build an engine of this model on this backend",
-    note = "a rank that serves experts ends with `serve_experts()`; `routing_over` needs a model with routed experts; the model must load on the backend"
+    note = "a rank that serves experts ends with `serve_experts()`; `routing_over` needs a model with routed experts; a family's model reads its folder (`Tensors::new`); the model must load on the backend"
 )]
 pub trait Build<B, M, T, X, E> {
     /// What it builds.
     type Ready;
 
-    /// Builds it, each part reading its `settings`, the text files as `text` says, and the parts of `experts` as chosen.
+    /// Builds `model`, each part reading its `settings`, the text files as `text` says, and the parts of `experts` as chosen.
     fn build(
         self,
+        model: M,
         backend: B,
         tensors: T,
         settings: Settings,
@@ -593,7 +613,7 @@ pub struct Dense;
 /// A model with routed experts.
 pub struct Routed;
 
-impl<'a, B, M, T, F, X, E> Build<B, M, Tensors<'a, T, F>, X, E> for Alone
+impl<'a, B, M, T, F, X, E> Build<B, OfFamily<M>, Tensors<'a, T, F>, X, E> for Alone
 where
     M: Model,
     M::Kind: Kind<'a, B, M, T, F, X, E>,
@@ -602,6 +622,7 @@ where
 
     fn build(
         self,
+        _: OfFamily<M>,
         backend: B,
         tensors: Tensors<'a, T, F>,
         settings: Settings,
@@ -618,16 +639,63 @@ pub type Slot = Option<OnDevice>;
 /// A dense model, on its backend.
 type DenseModel<B, M, Q> = <M as LoadDense<B, Q>>::Model;
 
-/// The engine of a dense model alone, its matrices stored in format `Q`.
-pub type DenseEngine<B, M, Q> =
-    rheon_sched_single::Engine<B, DenseModel<B, M, Q>, (), <B as Backend>::Queue, (), Slot>;
+/// The engine of model `A` alone on backend `B`, without experts.
+pub type EngineOn<B, A> = rheon_sched_single::Engine<B, A, (), <B as Backend>::Queue, (), Slot>;
 
-/// A dense model's engine, ready, with what it read of its text files.
-pub struct ReadyDense<B: Prepare, M: LoadDense<B, Q>, Q: FromFiles, X = ()> {
-    engine: DenseEngine<B, M, Q>,
+/// The engine of a dense model alone, its matrices stored in format `Q`.
+pub type DenseEngine<B, M, Q> = EngineOn<B, DenseModel<B, M, Q>>;
+
+/// The engine of model `A` alone on backend `B`, without experts, ready, with what it read of its text files.
+pub struct ReadyOn<B: Prepare, A: Drive<B>, X = ()> {
+    engine: EngineOn<B, A>,
     tables: Tables,
     text: X,
     _hold: B::Hold,
+}
+
+/// A dense model's engine, ready, with what it read of its text files.
+pub type ReadyDense<B, M, Q, X = ()> = ReadyOn<B, DenseModel<B, M, Q>, X>;
+
+impl<B, A, X> ReadyOn<B, A, X>
+where
+    B: Prepare + BestTokens + ReadBack,
+    A: Drive<B>,
+    A::State: SequenceState,
+    <A::State as SequenceState>::Checkpoint: Clone,
+    Slot: ChoosingOn<B>,
+{
+    /// The engine of `loaded` on `backend`, kept as `hold`, with `settings`, choosing on the device if `on_device`; with `text`.
+    fn new(
+        (backend, hold): (Arc<B>, B::Hold),
+        loaded: Loaded<B, A>,
+        (settings, on_device): (rheon_sched_single::Settings, bool),
+        text: X,
+    ) -> Result<Self> {
+        let Loaded {
+            model,
+            config,
+            state,
+            tables,
+        } = loaded;
+
+        let queue = backend.new_queue()?;
+        let engine = rheon_sched_single::Engine::new(
+            backend,
+            model,
+            config,
+            state,
+            queue,
+            (),
+            settings,
+            (),
+        )?;
+        Ok(Self {
+            engine: engine.choosing(on_device.then_some(OnDevice)),
+            tables,
+            text,
+            _hold: hold,
+        })
+    }
 }
 
 impl<'a, B, M, T, F, X, E> Kind<'a, B, M, T, F, X, E> for Dense
@@ -656,39 +724,17 @@ where
         let (backend, hold) = backend.prepare(&settings.backend)?;
         let (config, whole) = tensors.config::<M>()?;
         let opened = Opened::of::<M>(&tensors, (&config, &whole), &settings.options, false)?;
-        let Loaded {
-            model: loaded,
-            config,
-            state,
-            tables,
-        } = M::load(Arc::clone(&backend), &opened, config, &settings.options)?;
-        let engine_settings = parts::engine_settings(&settings.engine, tensors.dir)?;
-        X::agrees(&text, engine_settings.ends_for(loaded.ends()))?;
-        let queue = backend.new_queue()?;
-        let slot = settings.engine.choose_on_device.then_some(OnDevice);
-        let engine = rheon_sched_single::Engine::new(
-            backend,
-            loaded,
-            config,
-            state,
-            queue,
-            (),
-            engine_settings,
-            (),
-        )?
-        .choosing(slot);
-        Ok(ReadyDense {
-            engine,
-            tables,
-            text,
-            _hold: hold,
-        })
+        let loaded = M::load(Arc::clone(&backend), &opened, config, &settings.options)?;
+        let engine_settings = parts::engine_settings(&settings.engine, Some(tensors.dir))?;
+        X::agrees(&text, engine_settings.ends_for(loaded.model.ends()))?;
+        let on_device = settings.engine.choose_on_device;
+        ReadyOn::new((backend, hold), loaded, (engine_settings, on_device), text)
     }
 }
 
-impl<B: Prepare, M: LoadDense<B, Q>, Q: FromFiles, X> ReadyDense<B, M, Q, X> {
+impl<B: Prepare, A: Drive<B>, X> ReadyOn<B, A, X> {
     /// The engine.
-    pub const fn engine(&mut self) -> &mut DenseEngine<B, M, Q> {
+    pub const fn engine(&mut self) -> &mut EngineOn<B, A> {
         &mut self.engine
     }
 
@@ -888,7 +934,7 @@ where
     }
 }
 
-impl<'a, B, M, T, F, X, S, G> Kind<'a, B, M, T, F, X, ExpertChoices<M, S, G>> for Routed
+impl<'a, B, M, T, F, X, S, G> Kind<'a, B, M, T, F, X, ExpertChoices<S, G>> for Routed
 where
     B: RoutedBackend<M::Experts>,
     M: LoadRouted<B, F::Quant>,
@@ -910,7 +956,7 @@ where
         tensors: Tensors<'a, T, F>,
         mut settings: Settings,
         text: X,
-        experts: ExpertChoices<M, S, G>,
+        experts: ExpertChoices<S, G>,
     ) -> Result<Self::Ready> {
         let settings = RoutedSettings::<B, M, (S::Settings, G::Settings)>::read(&mut settings)?;
         let (stored, guessing) = &settings.parts;
@@ -951,7 +997,7 @@ where
     }
 }
 
-impl<'a, B, M, T, F, L, P, X, S, G> Build<B, M, Tensors<'a, T, F>, X, ExpertChoices<M, S, G>>
+impl<'a, B, M, T, F, L, P, X, S, G> Build<B, OfFamily<M>, Tensors<'a, T, F>, X, ExpertChoices<S, G>>
     for RoutingOver<L, P>
 where
     B: RoutedBackend<M::Experts>,
@@ -973,11 +1019,12 @@ where
 
     fn build(
         self,
+        _: OfFamily<M>,
         backend: B,
         tensors: Tensors<'a, T, F>,
         mut settings: Settings,
         text: X,
-        experts: ExpertChoices<M, S, G>,
+        experts: ExpertChoices<S, G>,
     ) -> Result<Self::Ready> {
         if self.links.is_empty() {
             return Err(Error::InvalidConfig(
@@ -1181,7 +1228,7 @@ fn routing<'a, B, M, T, F, L, P, X, S, G>(
     (backend, hold): (Arc<B>, B::Hold),
     links: &BTreeMap<u16, Arc<L::Link>>,
     text: X,
-    (experts, placed): (ExpertChoices<M, S, G>, P),
+    (experts, placed): (ExpertChoices<S, G>, P),
 ) -> Result<ReadyRouted<B, M, F::Quant, L::Link, X::Text, S, G>>
 where
     B: RoutedBackend<M::Experts>,
@@ -1276,7 +1323,7 @@ where
         state,
         tables,
     } = M::load(Arc::clone(&host.backend), prepared, parts)?;
-    let engine_settings = parts::engine_settings(settings, dir)?;
+    let engine_settings = parts::engine_settings(settings, Some(dir))?;
     agrees(engine_settings.ends_for(model.ends()))?;
     let queue = host.backend.new_queue()?;
     let slot = settings.choose_on_device.then_some(OnDevice);
@@ -1321,7 +1368,7 @@ fn serve<'a, B, M, T, F, L, S, G>(
     tensors: &Tensors<'a, T, F>,
     mut settings: Settings,
     link: L,
-    experts: ExpertChoices<M, S, G>,
+    experts: ExpertChoices<S, G>,
 ) -> Result<Served>
 where
     B: RoutedBackend<M::Experts>,
@@ -1401,9 +1448,9 @@ where
     })
 }
 
-impl<M: Model, T, Bk, R: TakesText, E> Builder<M, T, Bk, R, NoText, E> {
+impl<M: Model, T, Bk, R: TakesText, E> Builder<OfFamily<M>, T, Bk, R, NoText, E> {
     /// Text in and out through the model's chat format, read from its folder.
-    pub fn with_text(self) -> Builder<M, T, Bk, R, FromText, E>
+    pub fn with_text(self) -> Builder<OfFamily<M>, T, Bk, R, FromText, E>
     where
         M: HasText,
     {
@@ -1411,7 +1458,10 @@ impl<M: Model, T, Bk, R: TakesText, E> Builder<M, T, Bk, R, NoText, E> {
     }
 
     /// Text in and out through the model's chat format, read from `dir`.
-    pub fn with_text_from(self, dir: impl Into<PathBuf>) -> Builder<M, T, Bk, R, FromText, E>
+    pub fn with_text_from(
+        self,
+        dir: impl Into<PathBuf>,
+    ) -> Builder<OfFamily<M>, T, Bk, R, FromText, E>
     where
         M: HasText,
     {
@@ -1419,7 +1469,7 @@ impl<M: Model, T, Bk, R: TakesText, E> Builder<M, T, Bk, R, NoText, E> {
     }
 
     /// Raw text in and out through the model's tokenizer alone, read from its folder with the generation settings that choose.
-    pub fn with_tokenizer(self) -> Builder<M, T, Bk, R, FromTokenizer, E>
+    pub fn with_tokenizer(self) -> Builder<OfFamily<M>, T, Bk, R, FromTokenizer, E>
     where
         M: HasTokenizer,
     {
@@ -1430,14 +1480,14 @@ impl<M: Model, T, Bk, R: TakesText, E> Builder<M, T, Bk, R, NoText, E> {
     pub fn with_tokenizer_from(
         self,
         dir: impl Into<PathBuf>,
-    ) -> Builder<M, T, Bk, R, FromTokenizer, E>
+    ) -> Builder<OfFamily<M>, T, Bk, R, FromTokenizer, E>
     where
         M: HasTokenizer,
     {
         self.text(FromTokenizer(Some(dir.into())))
     }
 
-    fn text<Y>(self, text: Y) -> Builder<M, T, Bk, R, Y, E> {
+    fn text<Y>(self, text: Y) -> Builder<OfFamily<M>, T, Bk, R, Y, E> {
         Builder {
             model: self.model,
             tensors: self.tensors,
@@ -1450,13 +1500,12 @@ impl<M: Model, T, Bk, R: TakesText, E> Builder<M, T, Bk, R, NoText, E> {
     }
 }
 
-impl<B, M, Q, Fmt> ReadyDense<B, M, Q, Chat<Fmt>>
+impl<B, A, Fmt> ReadyOn<B, A, Chat<Fmt>>
 where
     B: Prepare,
-    M: LoadDense<B, Q>,
-    Q: FromFiles,
+    A: Drive<B>,
     Fmt: Format,
-    DenseEngine<B, M, Q>: TokenEngine,
+    EngineOn<B, A>: TokenEngine,
 {
     /// The reply to one user message, `prompt`, with the format's defaults.
     pub fn reply_to(&mut self, prompt: &str) -> rheon_chat::Result<Answer> {
@@ -1473,12 +1522,11 @@ where
     }
 }
 
-impl<B, M, Q> ReadyDense<B, M, Q, Raw>
+impl<B, A> ReadyOn<B, A, Raw>
 where
     B: Prepare,
-    M: LoadDense<B, Q>,
-    Q: FromFiles,
-    DenseEngine<B, M, Q>: TokenEngine,
+    A: Drive<B>,
+    EngineOn<B, A>: TokenEngine,
 {
     /// Continues `text`, choosing as `choosing` asks and the checkpoint's defaults say otherwise, until an end token or
     /// `max_tokens` ids.
@@ -1579,17 +1627,16 @@ fn table_report(reads: RowReads) -> Value {
         "waited_ms": reads.waited.as_secs_f64() * 1e3})
 }
 
-impl<B, M, Q, X> Ready for ReadyDense<B, M, Q, X>
+impl<B, A, X> Ready for ReadyOn<B, A, X>
 where
     B: Prepare,
-    M: LoadDense<B, Q>,
-    Q: FromFiles,
-    DenseEngine<B, M, Q>: Timing,
+    A: Drive<B>,
+    EngineOn<B, A>: Timing,
 {
-    type Engine = DenseEngine<B, M, Q>;
+    type Engine = EngineOn<B, A>;
     type Text = X;
 
-    fn engine(&mut self) -> &mut DenseEngine<B, M, Q> {
+    fn engine(&mut self) -> &mut EngineOn<B, A> {
         &mut self.engine
     }
 
@@ -1597,7 +1644,7 @@ where
         &self.text
     }
 
-    fn parts(&mut self) -> (&mut DenseEngine<B, M, Q>, &X) {
+    fn parts(&mut self) -> (&mut EngineOn<B, A>, &X) {
         (&mut self.engine, &self.text)
     }
 

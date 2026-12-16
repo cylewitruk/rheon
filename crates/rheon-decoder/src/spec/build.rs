@@ -16,8 +16,8 @@ use crate::{
     Decoder, Ends, Feed, Layout, Loaded, Model, Never, NoDraft, NoExperts, NoTokens, Part, Work,
 };
 
-/// The model that a spec of choices `C` describes, its weights stored in format `Q`. Its settings are the resolved spec, whose
-/// layout each step borrows.
+/// The model that a spec of choices `C` describes, its weights stored in format `Q`. Its settings are the resolved spec, shared with
+/// whoever runs it, whose layout each step borrows.
 pub struct Described<C, Q>(PhantomData<fn() -> (C, Q)>);
 
 impl<C, Q> Model for Described<C, Q>
@@ -25,7 +25,7 @@ where
     C: Choices<Shortcut: ResidualKind>,
     Q: QuantFormat,
 {
-    type Config = Resolved<C>;
+    type Config = Arc<Resolved<C>>;
     type Quant = Q;
     type Mixer = C::Mixer;
     type Feed = C::Feed;
@@ -34,21 +34,22 @@ where
     type Ends = C::Ends;
     type Join = C::Join;
 
-    fn layout(config: &Resolved<C>) -> Result<Layout> {
+    fn layout(config: &Arc<Resolved<C>>) -> Result<Layout> {
         Ok(config.layout().clone())
     }
 
-    fn layout_ref(config: &Resolved<C>) -> Result<Cow<'_, Layout>> {
+    fn layout_ref(config: &Arc<Resolved<C>>) -> Result<Cow<'_, Layout>> {
         Ok(Cow::Borrowed(config.layout()))
     }
 
-    fn ends(config: &Resolved<C>) -> &[u32] {
+    fn ends(config: &Arc<Resolved<C>>) -> &[u32] {
         config.stops()
     }
 }
 
 /// The decoder that `resolved` describes, on `backend`, its weights read from `source` in `format`: each declaration loaded once,
-/// and every part that runs it sharing its weights and those of its entry into the streams.
+/// and every part that runs it sharing its weights and those of its entry into the streams. The decoder's settings are `resolved`,
+/// held once by `Arc`.
 ///
 /// It builds a model without routed experts, parts of tokens or a layer that guesses; one with them is refused when the program
 /// is built:
@@ -140,5 +141,5 @@ where
         ends: spec.ends,
         draft: None,
     };
-    Decoder::new(backend, resolved, loaded)
+    Decoder::new(backend, Arc::new(resolved), loaded)
 }

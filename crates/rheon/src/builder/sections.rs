@@ -36,8 +36,35 @@ impl<B: Prepare, M: Model> DenseSettings<B, M> {
     /// Reads them, refusing settings that are gone, naming what replaced them.
     pub fn read(settings: &mut Settings) -> Result<Self> {
         migrate::check_replaced(settings)?;
+        let options = M::options(settings).map_err(failed)?;
+        let ComposedSettings { engine, backend } = ComposedSettings::<B>::sections(settings)?;
         Ok(Self {
-            options: M::options(settings).map_err(failed)?,
+            options,
+            engine,
+            backend,
+        })
+    }
+}
+
+/// What the build of a model without experts on backend `B` reads of the settings beside a family's options: all that a model
+/// composed in code reads.
+pub struct ComposedSettings<B: Prepare> {
+    /// The engine.
+    pub engine: EngineSettings,
+    /// The backend's.
+    pub backend: B::Settings,
+}
+
+impl<B: Prepare> ComposedSettings<B> {
+    /// Reads them, refusing settings that are gone, naming what replaced them.
+    pub fn read(settings: &mut Settings) -> Result<Self> {
+        migrate::check_replaced(settings)?;
+        Self::sections(settings)
+    }
+
+    /// Reads their sections alone.
+    fn sections(settings: &mut Settings) -> Result<Self> {
+        Ok(Self {
             engine: settings.section().map_err(failed)?,
             backend: B::settings(settings, false).map_err(failed)?,
         })

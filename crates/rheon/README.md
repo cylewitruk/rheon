@@ -1,8 +1,8 @@
 # rheon
 
-The engine's facade: rheon's pieces, re-exported, and the builder that puts an engine together for a model from its family's
-crate, a backend, its tensors in a format and settings. A program that runs a model from code depends on this crate, a backend
-feature and the family's crate.
+The engine's facade: rheon's pieces, re-exported, and the builder that puts an engine together for a model, of a family's crate or
+composed in code, from a backend, its tensors in a format and settings. A program that runs a model depends on this crate and a
+backend feature, and on the family's crate unless it composes the model in code.
 
 ## Where it fits
 
@@ -12,7 +12,8 @@ feature and the family's crate.
   `rheon::family` (`Family`, `Model`, `LoadDense` or `LoadRouted`); text, if asked for, needs `rheon::builder::text`'s
   `HasText` (`with_text`) or `HasTokenizer` (`with_tokenizer`). A family's crate implements them and depends on this one:
   [`rheon-arch-glm5`](../rheon-arch-glm5), [`rheon-arch-qwen4`](../rheon-arch-qwen4), [`rheon-arch-llama`](../rheon-arch-llama).
-  `builder::detect` tells which model of a list a folder is. What makes each part of an engine
+  `builder::detect` tells which model of a list a folder is. `Engine::composed(spec)` takes a model composed in code
+  (`rheon::decoder::spec`), dense and alone, over tensors with a folder or without one (`Tensors::of`). What makes each part of an engine
   (`builder::{store, guesser, link, placement}`) is a contract that a crate of one's own may implement.
 - **Ranks** (`rheon::ranks`, on every target): the rank that routes and the ranks that serve experts to it, which the builder
   puts together. `rheon::migrate` (Unix) is a migration's settings and checks; `rheon::timed` times decoding.
@@ -74,13 +75,23 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
 
 `with_text()` adds a model's chat format and `with_tokenizer()` raw text; without either the engine takes ids.
 
+A model composed in code, over tensors in memory (`tests/composed.rs`):
+
+```rust,ignore
+let mut ready = Engine::composed(spec)
+    .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+    .using_backend(Backend::new())
+    .build()?;
+```
+
 ## State
 
 - **Built:** the builder's steps, with choices of store, guesser, link and placement; detection; ranks of any number, of uneven
-  budgets, each holding any part of the experts.
+  budgets, each holding any part of the experts; a dense model composed in code, alone, from tensors with or without a folder.
 - **Tested** over the made-up family on the CPU: an engine through the builder gives the bytes of one made by hand, alone and
   on two to four ranks in one process; a store, a link over TCP, a family and a format written in tests with only what another
-  crate could use are taken as the builder's own; every form a folder is read in, and what is refused. On Metal (Apple
+  crate could use are taken as the builder's own; every form a folder is read in, and what is refused; a model composed in code
+  gives the logits and tokens of the same spec built by hand, and Llama described so gives Llama's tokens. On Metal (Apple
   silicon): the arena store on two ranks, and DeepSeek-V4.1's made-up model. The engine's suites (`tests/engine.rs`) run over the
   made-up models made by hand: the scheduler's, ranks over in-process links and, with `transport-apple-rdma`, JACCL's links in one
   process (copied and landing), backwards on ranks, and the guesser's own over a routed model of four layers. On CUDA, `tests/backends.rs` only compiles each
@@ -94,7 +105,8 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
   a backend's preparation out of the facade ([#136](https://github.com/cylewitruk/rheon/issues/136)); the RDMA link in its own
   crate ([#129](https://github.com/cylewitruk/rheon/issues/129)); [#104](https://github.com/cylewitruk/rheon/issues/104),
   [#105](https://github.com/cylewitruk/rheon/issues/105) and [#107](https://github.com/cylewitruk/rheon/issues/107); memory
-  budgets aren't built.
+  budgets aren't built; a composed model with routed experts, over ranks or with text waits
+  ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know
 
@@ -102,10 +114,13 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
   ([#108](https://github.com/cylewitruk/rheon/issues/108)).
 - **No feature turns a family on,** and a family turns on no format: add the family's crate, and the format the folder is in.
   DeepSeek-V4.1 is the exception, behind `deepseek4`.
-- **What can't work doesn't compile:** a builder without tensors or a backend, experts or ranks for a dense model, a chat format
-  for a model with only a tokenizer, text on a rank that serves. The doctests hold each as a compile-fail check.
+- **What can't work doesn't compile:** a builder without tensors or a backend, experts or ranks for a dense model or one
+  composed in code, a chat format for a model with only a tokenizer, text on a rank that serves, a family's model over tensors
+  without a folder. The doctests hold each as a compile-fail check.
 - **Every matrix is held against the format before a value is read** (`stored_as::<Dense>()`, `Affine`, `BlockFloat`); a folder
-  that contradicts itself or the call is refused, naming the matrix.
+  that contradicts itself or the call is refused, naming the matrix. A composed model's are exactly those its spec loads; other
+  tensors are left alone, and of a folder only what its `config.json` says of quantization is read. It ends a reply at its spec's
+  stops.
 - **Settings are layered** (`rheon::settings::Layers`: a preset, a host's file, changes) and read strictly: what nothing reads is
   reported. Without settings each part takes its defaults, but a routed model's store has none for its room (`store.gib`).
   `host.awake`, `host.gpu_times` and `host.escaped_decoded_from` are Metal's; the CPU and CUDA ignore them.
