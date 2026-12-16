@@ -8,7 +8,7 @@ use rheon_core::{
     TensorView, WeightArithmetic,
 };
 use rheon_layers::base::{
-    Add, BiasedLinear, Binary, Elementwise, Embedding, ExactGroupedLinear, GroupedLinear,
+    Add, BiasedLinear, Binary, Elementwise, Embedding, ExactGroupedLinear, GroupedLinearTransposed,
     LayerNorm, Linear, NormParams, RmsNorm, RmsNormOnce, Unary,
 };
 use rheon_testing::{
@@ -25,7 +25,7 @@ trait Families:
     + ReadBack
     + Linear<Dense>
     + BiasedLinear<Dense>
-    + GroupedLinear<Dense>
+    + GroupedLinearTransposed<Dense>
     + Embedding<Dense>
     + Add
     + Elementwise
@@ -40,7 +40,7 @@ impl<B> Families for B where
         + ReadBack
         + Linear<Dense>
         + BiasedLinear<Dense>
-        + GroupedLinear<Dense>
+        + GroupedLinearTransposed<Dense>
         + Embedding<Dense>
         + Add
         + Elementwise

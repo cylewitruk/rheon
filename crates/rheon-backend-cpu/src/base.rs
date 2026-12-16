@@ -9,9 +9,9 @@ use rheon_core::{
 };
 use rheon_layers::base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, Elementwise,
-    Embedding, ExactGroupedLinear, ExactLinear, GroupedLinear, LayerNorm, Linear, NormParams,
-    Outcome, Reads, RmsNorm, RmsNormOnce, RoundBlocks, RowBlockMax, Unary, Usage, check_layer_norm,
-    check_pack_blocks, check_round_blocks, check_row_block_max,
+    Embedding, ExactGroupedLinear, ExactLinear, GroupedLinear, GroupedLinearTransposed, LayerNorm,
+    Linear, NormParams, Outcome, Reads, RmsNorm, RmsNormOnce, RoundBlocks, RowBlockMax, Unary,
+    Usage, check_layer_norm, check_pack_blocks, check_round_blocks, check_row_block_max,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -941,7 +941,10 @@ macro_rules! matrix_families {
             ) -> Result<()> {
                 grouped(batch, (dtype, arithmetic), false, matrices, x, out)
             }
+        }
 
+        $(#[$cfg])*
+        impl GroupedLinearTransposed<$format> for Backend {
             fn matmul_grouped_transposed(
                 &self,
                 batch: &mut Batch,

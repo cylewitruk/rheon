@@ -861,8 +861,10 @@ pub fn whole_product(
 }
 
 /// Products of groups that take turns, a matrix a group, as [`GroupedLinear`](rheon_layers::base::GroupedLinear) says, `T(x ·
-/// matrixᵀ)` or, if `transposed`, `T(x · matrix)`: in one launch where a kernel does that, else a launch a group, of the group's rows,
-/// which for several rows are swapped to follow each other first, and their products swapped back.
+/// matrixᵀ)` or, if `transposed`, `T(x · matrix)`, as
+/// [`GroupedLinearTransposed`](rheon_layers::base::GroupedLinearTransposed) says: in one launch where a kernel does that, else a
+/// launch a group, of the group's rows, which for several rows are swapped to follow each other first, and their products swapped
+/// back.
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub fn grouped(
     backend: &Backend,
@@ -2098,7 +2100,9 @@ macro_rules! matrix_families {
                 }
                 $crate::base::grouped(self, batch, dtype, arithmetic, false, matrices, x, out)
             }
+        }
 
+        impl rheon_layers::base::GroupedLinearTransposed<$format> for $crate::Backend {
             fn matmul_grouped_transposed(
                 &self,
                 batch: &mut $crate::Batch,

@@ -71,7 +71,8 @@ every device's.
 - **CUDA** decodes before every product.
 
 **Exact traits.** `ExactLinear`, `ExactMoe` and the like are claimed per backend and format only once tests show that a row's bytes
-don't depend on the rows, picks or experts around it.
+don't depend on the rows, picks or experts around it. `ExactGroupedLinear` claims both grouped forms: the product and, where the
+backend has it (`GroupedLinearTransposed`), its transposed form.
 
 ## CPU backend
 
