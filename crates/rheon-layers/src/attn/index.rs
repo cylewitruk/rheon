@@ -173,25 +173,7 @@ pub fn check_rectified_scores<B: Backend>(
     let rows = check_rows(params.dtype, slice::from_ref(queries), width)?;
     TensorDesc::new(DType::F32, [rows, params.places]).check_bytes(out.byte_len())?;
     let keys = check_sequences(params.dtype, params.dim, sequences, rows)?;
-    if counts.len() != rows {
-        return Err(Error::Shape(format!(
-            "{} counts for {rows} rows",
-            counts.len()
-        )));
-    }
-    // Each row's scores fit its row of the output.
-    let mut counts = counts.iter();
-    for (s, keys) in sequences.iter().zip(keys) {
-        for &count in counts.by_ref().take(s.rows) {
-            if count.min(keys) > params.places {
-                return Err(Error::Shape(format!(
-                    "{} scores for {} places",
-                    count.min(keys),
-                    params.places
-                )));
-            }
-        }
-    }
+    check_counts(counts, sequences, &keys, params.places)?;
     Ok(rows)
 }
 
@@ -216,6 +198,42 @@ fn check_sequences<B: Backend>(
     Ok(keys)
 }
 
+/// How the heads' terms of a score are added.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeadSum {
+    /// One after another in `f32`, from `+0`; the sum is rounded once.
+    #[default]
+    InOrder,
+    /// Head `h` to lane `h mod lanes`, each lane from `+0` with each addition rounded: `min(heads, 8)` lanes under 32 heads, 32 from 32
+    /// on. Then fewer than 32 lanes are added one after another from the first, each addition rounded; 32 in `f32`, neighbours first
+    /// (lanes `2i` and `2i + 1`, then those sums' pairs, and so on), the sum rounded once.
+    Interleaved,
+}
+
+/// The order in which a head's product with a key adds its channels' products. It is a preference: a backend without a form for an
+/// order, or for a call's type and sizes, adds them in sequence, as [`Sequential`](Self::Sequential). Which backend honours which:
+///
+/// | Order | CPU | Metal | CUDA |
+/// | ---- | ---- | ---- | ---- |
+/// | `Sequential` | Yes | Yes | Yes |
+/// | `Split` | In sequence | Yes | In sequence |
+/// | `Blocked` | In sequence | `bf16` and `f16`, heads and width multiples of 8, width to 256, GPU tiles; else in sequence | In sequence |
+/// | `Product` | In sequence | In [`Profile::Replay`], or of `f32`; else in sequence | In sequence |
+///
+/// Heads [`Interleaved`](HeadSum::Interleaved) are added on the CPU and Metal; CUDA refuses them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DotOrder {
+    /// One after another, from `-0`.
+    Sequential,
+    /// In interleaved partial sums, then those combined.
+    Split,
+    /// Keys and heads multiplied together, in blocks of channels.
+    #[default]
+    Blocked,
+    /// As a matrix product of a row's heads by its keys adds them, at the row's own count of keys.
+    Product,
+}
+
 /// Sizes and arithmetic of [`IndexScores`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScoreParams {
@@ -227,6 +245,12 @@ pub struct ScoreParams {
     pub dim: usize,
     /// What the head weights are scaled by.
     pub scale: f32,
+    /// What each head's product with a key is scaled by inside the `max`, if anything.
+    pub inner: Option<f32>,
+    /// How the heads' terms are added.
+    pub head_sum: HeadSum,
+    /// How a head's product with a key is added.
+    pub dots: DotOrder,
     /// How it rounds.
     pub profile: Profile,
     /// Scores of a row.
@@ -244,18 +268,20 @@ pub struct ScoredRows<'a, B: Backend> {
 
 /// Scores of keys, each row's, by weighted heads.
 pub trait IndexScores: Backend {
-    /// Encodes `out`, `[rows, places]` `f32`: of each row of `queries` (`[rows, heads · dim]`, `T`) and `weights` (`[rows, heads]`,
-    /// `T`), the row of a sequence of `sequences` in their order, the score of each of that sequence's keys `k`: `Σ_h w_h · max(q_h ·
-    /// k, 0)`, `w = weights · scale`, `max` keeping NaN. [`Profile::Replay`] rounds each `q_h · k`, `w_h` and term to `T`, adds the
-    /// terms in `f32` from the first head and rounds the sum to `T`; [`Profile::Native`] keeps all in `f32`. Places past a sequence's
-    /// keys score -∞.
+    /// Encodes `out`, `[rows, places]` `f32`: of each row `r` of `queries` (rows of `heads · dim`, `T`) and `weights` (rows of `heads`,
+    /// `T`), the row of a sequence of `sequences` in their order, the score of each of that sequence's first `min(counts[r], keys)`
+    /// keys `k`: `Σ_h w_h · max(s · (q_h · k), 0)`, `w = weights · scale`, `s` the `inner` scale or 1, `max` keeping NaN; the products
+    /// `q_h · k` added as `dots` says and the heads' terms as `head_sum` says. [`Profile::Replay`] rounds each `q_h · k`, `s · (q_h ·
+    /// k)`, `w_h`, term and sum to `T`; [`Profile::Native`] keeps all in `f32`. Its other places score -∞.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a score")]
     fn index_scores(
         &self,
         batch: &mut Self::Batch,
         params: &ScoreParams,
-        queries: &Self::Buffer,
-        weights: &Self::Buffer,
+        queries: &CacheRows<'_, Self>,
+        weights: &CacheRows<'_, Self>,
         sequences: &[ScoredRows<'_, Self>],
+        counts: &[usize],
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }
@@ -263,22 +289,51 @@ pub trait IndexScores: Backend {
 /// Checks the sizes of an [`IndexScores::index_scores`] call, before anything is encoded. Returns the number of rows.
 pub fn check_index_scores<B: Backend>(
     params: &ScoreParams,
-    queries: &B::Buffer,
-    weights: &B::Buffer,
+    queries: &CacheRows<'_, B>,
+    weights: &CacheRows<'_, B>,
     sequences: &[ScoredRows<'_, B>],
+    counts: &[usize],
     out: &B::Buffer,
 ) -> Result<usize> {
     let width = params.heads.checked_mul(params.dim).filter(|&w| w > 0);
     let width = width.ok_or_else(|| Error::Shape(format!("{params:?}")))?;
-    let rows = TensorDesc::count_rows(params.dtype, width, queries.byte_len())?;
-    TensorDesc::new(params.dtype, [rows, params.heads]).check_bytes(weights.byte_len())?;
-    TensorDesc::new(DType::F32, [rows, params.places]).check_bytes(out.byte_len())?;
-    let keys = check_sequences(params.dtype, params.dim, sequences, rows)?;
-    if let Some(&most) = keys.iter().max().filter(|&&most| most > params.places) {
+    let rows = check_rows(params.dtype, slice::from_ref(queries), width)?;
+    let weighted = check_rows(params.dtype, slice::from_ref(weights), params.heads)?;
+    if weighted != rows {
         return Err(Error::Shape(format!(
-            "{most} keys for {} places",
-            params.places
+            "{weighted} rows of weights for {rows}"
         )));
     }
+    TensorDesc::new(DType::F32, [rows, params.places]).check_bytes(out.byte_len())?;
+    let keys = check_sequences(params.dtype, params.dim, sequences, rows)?;
+    check_counts(counts, sequences, &keys, params.places)?;
     Ok(rows)
+}
+
+/// Checks that there is a count for each row of `sequences`, each of which has `keys`, and that each row's scores fit its `places`.
+fn check_counts<B: Backend>(
+    counts: &[usize],
+    sequences: &[ScoredRows<'_, B>],
+    keys: &[usize],
+    places: usize,
+) -> Result<()> {
+    let rows: usize = sequences.iter().map(|s| s.rows).sum();
+    if counts.len() != rows {
+        return Err(Error::Shape(format!(
+            "{} counts for {rows} rows",
+            counts.len()
+        )));
+    }
+    let mut counts = counts.iter();
+    for (s, &keys) in sequences.iter().zip(keys) {
+        for &count in counts.by_ref().take(s.rows) {
+            if count.min(keys) > places {
+                return Err(Error::Shape(format!(
+                    "{} scores for {places} places",
+                    count.min(keys)
+                )));
+            }
+        }
+    }
+    Ok(())
 }

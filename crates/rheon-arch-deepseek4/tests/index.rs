@@ -23,8 +23,8 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        Channels, IndexScores as _, Pairs, Rotate as _, RotateParams, ScoreParams, ScoredRows,
-        Span, UNPICKED,
+        Channels, DotOrder, HeadSum, IndexScores as _, Pairs, Rotate as _, RotateParams,
+        ScoreParams, ScoredRows, Span, UNPICKED,
     },
     base::{Loader, NormParams, Product, RmsNormOnce as _, RoundBlocks as _},
 };
@@ -359,16 +359,26 @@ fn magnitudes(
         heads: HEADS,
         dim: KEY,
         scale: rheon_layers::attn::reciprocal_root(&[KEY, HEADS]),
+        inner: None,
+        head_sum: HeadSum::InOrder,
+        dots: DotOrder::Blocked,
         profile: Profile::Native,
         places: width,
     };
+    let absolute = bf16_buffer(&absolute);
+    let [queries, weights] = [&queries, &absolute].map(|buffer| CacheRows {
+        buffer,
+        start: 0,
+        rows,
+    });
     let mut out = b.alloc_unset(&TensorDesc::new(rheon_core::DType::F32, [rows, width]))?;
     b.index_scores(
         batch,
         &score,
         &queries,
-        &bf16_buffer(&absolute),
+        &weights,
         &sequences,
+        &vec![usize::MAX; rows],
         &mut out,
     )?;
     let _ = p;
@@ -505,6 +515,9 @@ fn native_allowance() -> f32 {
                 heads: HEADS,
                 dim: KEY,
                 scale: rheon_layers::attn::reciprocal_root(&[KEY, HEADS]),
+                inner: None,
+                head_sum: HeadSum::InOrder,
+                dots: DotOrder::Blocked,
                 profile,
                 places: 48,
             };
@@ -513,12 +526,19 @@ fn native_allowance() -> f32 {
                 .unwrap();
             let queue = b.new_queue().unwrap();
             let mut batch = queue.batch();
+            let [q, weights] = [bf16_buffer(&q), bf16_buffer(weights)];
+            let [q, weights] = [&q, &weights].map(|buffer| CacheRows {
+                buffer,
+                start: 0,
+                rows,
+            });
             b.index_scores(
                 &mut batch,
                 &params,
-                &bf16_buffer(&q),
-                &bf16_buffer(weights),
+                &q,
+                &weights,
                 &sequences,
+                &vec![usize::MAX; rows],
                 &mut out,
             )
             .unwrap();

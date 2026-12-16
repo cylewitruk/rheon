@@ -6,8 +6,8 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        Channels, IndexScores, MaskBlocks, Pairs, PickBest, PickParams, Rotate, RotateParams,
-        ScoreParams, ScoredRows, Span, reciprocal_root,
+        Channels, DotOrder, HeadSum, IndexScores, MaskBlocks, Pairs, PickBest, PickParams, Rotate,
+        RotateParams, ScoreParams, ScoredRows, Span, reciprocal_root,
     },
     base::{
         BiasedLinear, CopyRows, Product, RoundBlocks, RowBlockMax,
@@ -208,6 +208,9 @@ pub fn picks<B: IndexOps<Q>, Q: QuantFormat>(
         heads: params.heads,
         dim: params.dim,
         scale: reciprocal_root(&[params.dim, params.heads]),
+        inner: None,
+        head_sum: HeadSum::InOrder,
+        dots: DotOrder::Blocked,
         profile: params.profile,
         places: width,
     };
@@ -217,6 +220,13 @@ pub fn picks<B: IndexOps<Q>, Q: QuantFormat>(
             keys,
         })
         .collect();
+    let [queries, head_weights] = [&queries, &head_weights].map(|buffer| CacheRows {
+        buffer,
+        start: 0,
+        rows,
+    });
+    // Each row scores all its sequence's keys.
+    let all = vec![usize::MAX; rows];
     let mut scores = b.alloc_unset(&TensorDesc::new(DType::F32, [rows, width]))?;
     b.index_scores(
         batch,
@@ -224,6 +234,7 @@ pub fn picks<B: IndexOps<Q>, Q: QuantFormat>(
         &queries,
         &head_weights,
         &sequences,
+        &all,
         &mut scores,
     )?;
     let counts = counts(b, visible(places, params.ratio).into_iter())?;

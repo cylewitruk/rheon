@@ -57,31 +57,6 @@ __device__ __forceinline__ u64 key_of(const Rows* rows, u64 r, u64 j) {
     return n - n % rows->block + (j - picked);
 }
 
-// Block `b`'s score for chooser `c`, row `choosers[c]`, whose sequence's pooled keys are at `pooled_spans[r]`, if the block is
-// complete: over the index heads, from +0, of
-// `(weight · head_scale) · maximum(scale · (query · key), 0)`, each dot product from -0.
-#define BLOCK_SCORES(T)                                                                                                           \
-    extern "C" __global__ void block_scores_##T(const void* queries, const void* weights, const u64* pooled_spans,               \
-                                                const u64* places, const u64* choosers, float* scores, u64 count,                 \
-                                                u64 most_blocks, u64 heads, u64 dim, u64 block, float head_scale, float scale) {  \
-        u64 i = index();                                                                                                          \
-        if (i >= count * most_blocks) return;                                                                                     \
-        u64 r = choosers[i / most_blocks], b = i % most_blocks;                                                                   \
-        if (b >= (places[r] + 1) / block) return;                                                                                 \
-        const void* pooled = (const void*)pooled_spans[r];                                                                        \
-        const u64 key = b * dim;                                                                                                  \
-        float score = 0.0f;                                                                                                       \
-        for (u64 h = 0; h < heads; ++h) {                                                                                         \
-            float dot = -0.0f;                                                                                                    \
-            for (u64 c = 0; c < dim; ++c) dot += load_##T(queries, (r * heads + h) * dim + c) * load_##T(pooled, key + c);        \
-            score += (load_##T(weights, r * heads + h) * head_scale) * maximum(dot * scale, 0.0f);                                \
-        }                                                                                                                         \
-        scores[i] = score;                                                                                                        \
-    }
-
-BLOCK_SCORES(f32)
-BLOCK_SCORES(bf16)
-
 // Whether score `a` of block `x` comes before score `b` of block `y`: the higher first, NaN last, the lower block of two equal ones.
 __device__ __forceinline__ bool before_block(float a, u32 x, float b, u32 y) {
     if (isnan(a) != isnan(b)) return !isnan(a);
@@ -89,8 +64,8 @@ __device__ __forceinline__ bool before_block(float a, u32 x, float b, u32 y) {
     return x < y;
 }
 
-// The best `most` complete blocks of chooser `c`, row `choosers[c]`, in order, into `chosen` from `c · most`. Block numbers fit a
-// `u32`, as checked when recorded.
+// The best `most` complete blocks of chooser `c`, row `choosers[c]`, whose scores are at `scores + choosers[c] · most_blocks`, in
+// order, into `chosen` from `c · most`. Block numbers fit a `u32`, as checked when recorded.
 extern "C" __global__ void block_choice(const float* scores, const u64* places, const u64* choosers, u32* chosen, u64 count,
                                         u64 most_blocks, u32 most, u64 block) {
     u64 c = index();
@@ -98,7 +73,7 @@ extern "C" __global__ void block_choice(const float* scores, const u64* places, 
     u64 blocks = (places[choosers[c]] + 1) / block;
     u32 held = 0;
     u32* own = chosen + c * most;
-    const float* row = scores + c * most_blocks;
+    const float* row = scores + choosers[c] * most_blocks;
     for (u64 b = 0; b < blocks; ++b) {
         u32 at = held;
         while (at > 0 && before_block(row[b], (u32)b, row[own[at - 1]], own[at - 1])) --at;

@@ -226,9 +226,12 @@ same arithmetic, which give each row the same bytes.
   however its channels are split and whether its scores are made once, so only that follows the rows: scores once from 8 rows of a
   sequence, else more splits the fewer rows a call has ([measured](../../crates/rheon-arch-deepseek4/docs/read-on-metal.md)). A cache cut into
   segments is joined by a copy for each call.
-- **An index of weighted heads.** `IndexScores` gives the CPU's bytes in both profiles, unless a product or sum passes `f32`'s range or
-  is subnormal, which a GPU may flush; keys in segments take a launch a run. `PickBest` ranks keys made from the scores' bits, so no
-  flush changes a pick ([measured](../../crates/rheon-arch-deepseek4/docs/index-on-metal.md)).
+- **An index of weighted heads.** `IndexScores` adding products `Sequential` or `Blocked` gives the CPU's bytes in both profiles, with
+  either head sum, unless a product or sum passes `f32`'s range or is subnormal, which a GPU may flush; keys in segments take a launch a
+  run, and rows of the same count go together. `Split` adds a product in 32 lanes; `Product` is MLX's matrix product of a row's heads
+  by its own count of keys, then a SIMD group a key, and is `Sequential` where a product would round what `Native` keeps. CUDA adds
+  every order as the CPU does and refuses heads in lanes. `PickBest` ranks keys made from the scores' bits, so no flush changes a pick
+  ([measured](../../crates/rheon-arch-deepseek4/docs/index-on-metal.md)).
 - An index's best places are found by counting where there are few and by a threshold past 768 (past 1,024 for a call of
   up to 16 rows), the same picks: over a million
   rows' blocks the whole scan took 0.48 ms of GPU time with a threshold and 1.11 by counting

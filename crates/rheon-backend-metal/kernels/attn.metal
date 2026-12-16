@@ -48,72 +48,6 @@ template <typename T, typename I, bool OFFSET, bool POSITIVE>
   out[at.y * size_t(width) + at.x] = static_cast<T>(sum);
 }
 
-// A block's score: its heads' scores, weighted and added. Under 32 heads, 8 lanes are added one after another; from there, 32 lanes
-// as one sum in `f32`. A threadgroup of one SIMD group per block.
-template <typename T>
-[[kernel]] void block_scores(
-    const device T* scores [[buffer(0)]],
-    const device T* weights [[buffer(1)]],
-    device T* out [[buffer(2)]],
-    const constant int& heads [[buffer(3)]],
-    const constant int& blocks [[buffer(4)]],
-    uint block [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  const int lanes = heads < 32 ? min(heads, 8) : 32;
-  T total = T(0);
-  if (int(lane) < lanes) {
-    for (int head = int(lane); head < heads; head += lanes) {
-      const T score = scores[head * size_t(blocks) + block];
-      const T kept = isnan(float(score)) || score > T(0) ? score : T(0);
-      const T term = static_cast<T>(float(weights[head]) * float(kept));
-      total = static_cast<T>(float(term) + float(total));
-    }
-  }
-  if (lanes == 32) {
-    total = static_cast<T>(simd_sum(float(total)));
-  } else {
-    const float mine = total;
-    T sum = static_cast<T>(simd_shuffle(mine, ushort(0)));
-    for (int j = 1; j < lanes; j++) {
-      sum = static_cast<T>(simd_shuffle(mine, ushort(j)) + float(sum));
-    }
-    total = sum;
-  }
-  if (lane == 0) {
-    out[block] = total;
-  }
-}
-
-// A block's score in `f32`: its heads' products with the query, scaled, none below zero, weighted and added in order. A product's
-// terms are added by 32 lanes, and then over them. A threadgroup of one SIMD group per block.
-template <typename T>
-[[kernel]] void native_scores(
-    const device T* queries [[buffer(0)]],
-    const device T* pooled [[buffer(1)]],
-    const device float* weights [[buffer(2)]],
-    device float* out [[buffer(3)]],
-    const constant int& heads [[buffer(4)]],
-    const constant int& dim [[buffer(5)]],
-    const constant float& scale [[buffer(6)]],
-    uint block [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  const device T* key = pooled + block * size_t(dim);
-  float total = 0;
-  for (int head = 0; head < heads; head++) {
-    const device T* query = queries + head * size_t(dim);
-    float score = 0;
-    for (int i = int(lane); i < dim; i += 32) {
-      score = fma(float(query[i]), float(key[i]), score);
-    }
-    score = maximum(simd_sum(score) * scale, 0);
-    const float term = weights[head] * score;
-    total = total + term;
-  }
-  if (lane == 0) {
-    out[block] = total;
-  }
-}
-
 // The best `keep` blocks of every `chunk` blocks, best first, at the start of the chunk's place. A threadgroup per chunk, of at most
 // 1,024, which reads the chunk's scores once.
 template <typename T>
@@ -232,20 +166,63 @@ inline float rounded_to(float v) {
   return ROUND && !isnan(v) ? float(static_cast<T>(v)) : v;
 }
 
-// A key's term of head `h`: `w_h · max(q_h · k, 0)`, `w_h = weight · scale`, `dot` the head's product; rounded to `T` where `REPLAY`
-// rounds: the product, the weight and the term.
+// A key's term of head `h`: `w_h · max(s · (q_h · k), 0)`, `w_h = weight · scale`, `s` the `inner` scale, `dot` the head's product;
+// rounded to `T` where `REPLAY` rounds: the product, the scaled product, the weight and the term.
 template <typename T, bool REPLAY>
-inline float index_term(float dot, float weight, float scale) {
+inline float index_term(float dot, float weight, float scale, float inner) {
   const float w = rounded_to<T, REPLAY>(weight * scale);
-  return rounded_to<T, REPLAY>(w * maximum(rounded_to<T, REPLAY>(dot), 0));
+  const float product = rounded_to<T, REPLAY>(rounded_to<T, REPLAY>(dot) * inner);
+  return rounded_to<T, REPLAY>(w * maximum(product, 0));
 }
 
-// Index scores of rows of a sequence, of the keys `keys` holds, which are its keys `first..first + count`: `Σ_h w_h · max(q_h · k,
-// 0)`, the heads' terms (`index_term`) added in order from `+0`, the sum rounded to `T` if `REPLAY`. Row `r`'s queries, `heads · DIM`,
-// and weights, `heads`, follow its previous row's; its scores are at `out + r · stride`. Each `q_h · k` is a chain of the SIMD groups'
-// 8 × 8 products, keys by heads, over the channels in order from `+0`. A threadgroup of 4 SIMD groups scores 32 keys (`at.x`) of row
-// `at.y`, 8 keys a group.
-template <typename T, int DIM, bool REPLAY>
+// The heads' terms of a key's score, added one at a time in head order, as `HeadSum` says: in order from `+0`, the sum rounded to `T`
+// if `REPLAY`; or, if `INTERLEAVED`, head `h` to lane `h mod lanes` (`min(heads, 8)` lanes under 32 heads, else 32), each addition
+// rounded, then the lanes one after another from the first, each addition rounded, or 32 lanes neighbours first, rounded once.
+template <typename T, bool REPLAY, bool INTERLEAVED>
+struct HeadTerms {
+  float lanes[INTERLEAVED ? 32 : 1];
+  int width;
+
+  HeadTerms(int heads) : width(INTERLEAVED ? (heads < 32 ? min(heads, 8) : 32) : 1) {
+    for (int lane = 0; lane < (INTERLEAVED ? 32 : 1); lane++) {
+      lanes[lane] = 0;
+    }
+  }
+
+  void add(int head, float term) {
+    if (INTERLEAVED) {
+      const int lane = head % width;
+      lanes[lane] = rounded_to<T, REPLAY>(term + lanes[lane]);
+    } else {
+      lanes[0] = lanes[0] + term;
+    }
+  }
+
+  float total() {
+    if (!INTERLEAVED) {
+      return rounded_to<T, REPLAY>(lanes[0]);
+    }
+    if (width < 32) {
+      float sum = lanes[0];
+      for (int lane = 1; lane < width; lane++) {
+        sum = rounded_to<T, REPLAY>(lanes[lane] + sum);
+      }
+      return sum;
+    }
+    for (int span = 1; span < 32; span *= 2) {
+      for (int lane = 0; lane < 32; lane += 2 * span) {
+        lanes[lane] = lanes[lane] + lanes[lane + span];
+      }
+    }
+    return rounded_to<T, REPLAY>(lanes[0]);
+  }
+};
+
+// Index scores of rows of a sequence, of the keys `keys` holds, which are its keys `first..first + count`: `Σ_h w_h · max(s · (q_h ·
+// k), 0)`, the heads' terms (`index_term`) added as `HeadTerms` adds them. Row `r`'s queries, `heads · DIM`, and weights, `heads`,
+// follow its previous row's; its scores are at `out + r · stride`. Each `q_h · k` is a chain of the SIMD groups' 8 × 8 products, keys
+// by heads, over the channels in order from `+0`. A threadgroup of 4 SIMD groups scores 32 keys (`at.x`) of row `at.y`, 8 keys a group.
+template <typename T, int DIM, bool REPLAY, bool INTERLEAVED>
 [[kernel]] void index_scores(
     const device T* queries [[buffer(0)]],
     const device T* weights [[buffer(1)]],
@@ -256,6 +233,7 @@ template <typename T, int DIM, bool REPLAY>
     const constant int& first [[buffer(6)]],
     const constant int& count [[buffer(7)]],
     const constant float& scale [[buffer(8)]],
+    const constant float& inner [[buffer(9)]],
     uint2 at [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint group [[simdgroup_index_in_threadgroup]]) {
@@ -280,7 +258,7 @@ template <typename T, int DIM, bool REPLAY>
   const size_t r = at.y;
   const device T* query = queries + r * heads * DIM;
   const device T* weight = weights + r * heads;
-  float total = 0;
+  HeadTerms<T, REPLAY, INTERLEAVED> total(heads);
   for (int h = 0; h < heads; h += 8) {
     simdgroup_matrix<float, 8, 8> sum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     const device T* asked = query + size_t(h + fn) * DIM + fm;
@@ -297,19 +275,19 @@ template <typename T, int DIM, bool REPLAY>
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (lane < 8) {
       for (int e = 0; e < 8; e++) {
-        total = total + index_term<T, REPLAY>(dots[group][lane][e], float(weight[h + e]), scale);
+        total.add(h + e, index_term<T, REPLAY>(dots[group][lane][e], float(weight[h + e]), scale, inner));
       }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (lane < 8 && own + int(lane) < count) {
-    out[r * stride + first + own + lane] = rounded_to<T, REPLAY>(total);
+    out[r * stride + first + own + lane] = total.total();
   }
 }
 
 // `index_scores`' arithmetic, a thread a key and row (`at`), each `q_h · k` added from `-0` in order, a product then a sum, as the CPU
 // adds them.
-template <typename T, bool REPLAY>
+template <typename T, bool REPLAY, bool INTERLEAVED>
 [[kernel]] void index_scores_lanes(
     const device T* queries [[buffer(0)]],
     const device T* weights [[buffer(1)]],
@@ -320,19 +298,102 @@ template <typename T, bool REPLAY>
     const constant int& stride [[buffer(6)]],
     const constant int& first [[buffer(7)]],
     const constant float& scale [[buffer(8)]],
+    const constant float& inner [[buffer(9)]],
     uint2 at [[thread_position_in_grid]]) {
   const device T* query = queries + size_t(at.y) * heads * dim;
   const device T* key = keys + size_t(at.x) * dim;
-  float total = 0;
+  HeadTerms<T, REPLAY, INTERLEAVED> total(heads);
   for (int h = 0; h < heads; h++) {
     float dot = -0.0f;
     for (int i = 0; i < dim; i++) {
       const float product = float(query[size_t(h) * dim + i]) * float(key[i]);
       dot = dot + product;
     }
-    total = total + index_term<T, REPLAY>(dot, float(weights[size_t(at.y) * heads + size_t(h)]), scale);
+    total.add(h, index_term<T, REPLAY>(dot, float(weights[size_t(at.y) * heads + size_t(h)]), scale, inner));
   }
-  out[size_t(at.y) * stride + first + at.x] = rounded_to<T, REPLAY>(total);
+  out[size_t(at.y) * stride + first + at.x] = total.total();
+}
+
+// `index_scores`' arithmetic, each `q_h · k` added by 32 lanes, channel `i` to lane `i mod 32` by `fma`, then over the lanes. A
+// threadgroup of one SIMD group scores key `at.x` of row `at.y`.
+template <typename T, bool REPLAY, bool INTERLEAVED>
+[[kernel]] void split_scores(
+    const device T* queries [[buffer(0)]],
+    const device T* weights [[buffer(1)]],
+    const device T* keys [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    const constant int& heads [[buffer(4)]],
+    const constant int& dim [[buffer(5)]],
+    const constant int& stride [[buffer(6)]],
+    const constant int& first [[buffer(7)]],
+    const constant float& scale [[buffer(8)]],
+    const constant float& inner [[buffer(9)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const device T* key = keys + size_t(at.x) * dim;
+  const device T* row = queries + size_t(at.y) * heads * dim;
+  HeadTerms<T, REPLAY, INTERLEAVED> total(heads);
+  for (int head = 0; head < heads; head++) {
+    const device T* query = row + head * size_t(dim);
+    float score = 0;
+    for (int i = int(lane); i < dim; i += 32) {
+      score = fma(float(query[i]), float(key[i]), score);
+    }
+    const float weight = float(weights[size_t(at.y) * heads + size_t(head)]);
+    total.add(head, index_term<T, REPLAY>(simd_sum(score), weight, scale, inner));
+  }
+  if (lane == 0) {
+    out[size_t(at.y) * stride + first + at.x] = total.total();
+  }
+}
+
+// A row's scores of `count` keys from its heads' products with them, `products` (`[heads, count]`, as a matrix product gives them):
+// `index_scores`' terms, added in order, or if `INTERLEAVED` head `h` to SIMD lane `h mod lanes`, then over the lanes as `HeadTerms`
+// says. A threadgroup of one SIMD group per key.
+template <typename T, bool REPLAY, bool INTERLEAVED>
+[[kernel]] void head_scores(
+    const device T* products [[buffer(0)]],
+    const device T* weights [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    const constant int& heads [[buffer(3)]],
+    const constant int& count [[buffer(4)]],
+    const constant float& scale [[buffer(5)]],
+    const constant float& inner [[buffer(6)]],
+    uint key [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  auto term = [&](int head) {
+    const float product = float(products[head * size_t(count) + key]);
+    return index_term<T, REPLAY>(product, float(weights[head]), scale, inner);
+  };
+  if (!INTERLEAVED) {
+    if (lane == 0) {
+      HeadTerms<T, REPLAY, false> total(heads);
+      for (int head = 0; head < heads; head++) {
+        total.add(head, term(head));
+      }
+      out[key] = total.total();
+    }
+    return;
+  }
+  const int lanes = heads < 32 ? min(heads, 8) : 32;
+  float total = 0;
+  if (int(lane) < lanes) {
+    for (int head = int(lane); head < heads; head += lanes) {
+      total = rounded_to<T, REPLAY>(term(head) + total);
+    }
+  }
+  if (lanes == 32) {
+    total = rounded_to<T, REPLAY>(simd_sum(total));
+  } else {
+    float sum = simd_shuffle(total, ushort(0));
+    for (int j = 1; j < lanes; j++) {
+      sum = rounded_to<T, REPLAY>(simd_shuffle(total, ushort(j)) + sum);
+    }
+    total = sum;
+  }
+  if (lane == 0) {
+    out[key] = total;
+  }
 }
 
 // -∞ at places `from..` of each row `at.y`, `at.x` past `from`, rows `stride` apart.
