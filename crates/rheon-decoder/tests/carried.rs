@@ -5,21 +5,23 @@ use std::{assert_matches, cell::RefCell, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Batch, Buffer};
 use rheon_core::{
-    Architecture as _, Backend as _, CacheRows, Completion as _, Dense, Drive as _, Error,
-    Queue as _, RecordArithmetic, Result, Sequence, WeightArithmetic,
+    Architecture as _, Backend as _, CacheRows, Commit, Completion as _, Dense, Drive as _, Error,
+    Queue as _, RecordArithmetic, Result, Sequence, TensorDesc, WeightArithmetic,
     capability::Stats as _,
-    ir::{Block, Effect, Mix, PlanCtx, Scored, StateUse, StepPlan, StepShape},
+    ir::{Block, Effect, Lane, Mix, PlanCtx, Scored, StateUse, StepPlan, StepShape, ValueId},
     lower::{Arch, ArchStats},
 };
 use rheon_decoder::{
-    Copied, Decoder, DraftJoin, DraftLayout, JoinSlots, KeptOf, Layout, Loaded, LoadedDraft, Model,
-    NGrams, NGramsWeights, Part, ProductsOf, StreamJoin, StreamJoinParams, StreamJoinWeights,
-    Table, TableParams, TableWeights, Tables, Work,
+    ConcatJoin, ConcatJoinParams, ConcatJoinWeights, Copied, Decoder, DraftJoin, DraftLayout, Ends,
+    Fed, JoinSlots, KeptOf, Layout, Loaded, LoadedDraft, Model, NGrams, NGramsWeights, NoTokens,
+    Part, ProductsOf, StreamJoin, StreamJoinParams, StreamJoinWeights, Table, TableParams,
+    TableWeights, Tables, Work,
 };
-use rheon_layers::base::{SlotVisit, Term};
+use rheon_layers::base::{NoTerm, SlotVisit, Term};
 use rheon_layers::residual::{
     HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixReads, MixesFrom,
-    NormRounding, PreFrom, Residual, Streams, WriteBack,
+    NormRounding, Plain, PlainParams, PlainWeights, PreFrom, Residual, ResidualKind, Streams,
+    WriteBack,
 };
 use rheon_mixers::{Either, GatedDelta, Or};
 use rheon_states::{RecurrentParams, RowTensor, RowsParams, States};
@@ -115,6 +117,8 @@ thread_local! {
 struct Seen;
 
 impl DraftJoin<Backend, Dense> for Seen {
+    type Shortcut<Trunk: ResidualKind> = Trunk;
+    const FED: Fed = Fed::Streams;
     type Params = StreamJoinParams;
     type Weights = <StreamJoin as DraftJoin<Backend, Dense>>::Weights;
     type Terms<R: Send + Sync> = <StreamJoin as DraftJoin<Backend, Dense>>::Terms<R>;
@@ -132,8 +136,14 @@ impl DraftJoin<Backend, Dense> for Seen {
         <StreamJoin as DraftJoin<Backend, Dense>>::check_terms::<T>(backend, params, weights, terms)
     }
 
-    fn check(params: &Self::Params, weights: &Self::Weights, streams: &impl Streams) -> Result<()> {
-        <StreamJoin as DraftJoin<Backend, Dense>>::check(params, weights, streams)
+    fn check(
+        backend: &Backend,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        trunk: &impl Streams,
+        own: &impl Streams,
+    ) -> Result<()> {
+        <StreamJoin as DraftJoin<Backend, Dense>>::check(backend, params, weights, trunk, own)
     }
 
     fn copy_rows(
@@ -222,7 +232,27 @@ fn joins(seed: usize) -> HyperWeights<Backend> {
 }
 
 fn loaded(config: Config) -> Loaded<Carried, Backend> {
-    let layout = Carried::layout(&config).unwrap();
+    Loaded {
+        draft: guessing(config),
+        ..trunk(config)
+    }
+}
+
+/// Carried's trunk, of a model of its choices, without a layer that guesses.
+fn trunk<M>(config: Config) -> Loaded<M, Backend>
+where
+    M: Model<
+            Config = Config,
+            Quant = Dense,
+            Mixer = Either<GatedDelta, Probe>,
+            Feed = Echo,
+            Tokens = NGrams<HostRows>,
+            Shortcut = HyperConnections,
+            Ends = Table<Copied>,
+        >,
+    M::Join: DraftJoin<Backend, Dense>,
+{
+    let layout = M::layout(&config).unwrap();
     let p = ngrams(STREAMS, HIDDEN, END);
     let parts = layout.iter().enumerate().map(|(at, work)| {
         let shortcut = Some(joins(10 * at));
@@ -275,7 +305,7 @@ fn loaded(config: Config) -> Loaded<Carried, Backend> {
                 embedding,
             },
         ),
-        draft: guessing(config),
+        draft: None,
     }
 }
 
@@ -302,6 +332,7 @@ fn guessing(config: Config) -> Option<LoadedDraft<Carried, Backend>> {
             work: Work::Mixer((uses, Or::Second(0), Or::Second(()))),
             shortcut: Some(joins(90)),
         }],
+        shortcut: hyper(config[1]),
         join: (
             StreamJoinParams {
                 dtype: T,
@@ -676,4 +707,520 @@ fn the_join_is_given_the_weights_the_model_chooses_by_shape() {
     // A chunk past the limit gives each product its own; one of the limit, the stored ones.
     assert_eq!(joined(&PROMPT), vec![RecordArithmetic::from(JOIN)]);
     assert_eq!(joined(&PROMPT[..LONG]), vec![RecordArithmetic::default()]);
+}
+
+/// Carried's trunk and a layer that guesses of its own plain residual, fed each row of the trunk merged: a probe over pairs, then a
+/// feed if its settings ask for two parts.
+struct Merged;
+
+impl Model for Merged {
+    type Config = Config;
+    type Quant = Dense;
+    type Mixer = Either<GatedDelta, Probe>;
+    type Feed = Echo;
+    type Tokens = NGrams<HostRows>;
+    type Shortcut = HyperConnections;
+    type Ends = Table<Copied>;
+    type Join = ConcatJoin;
+
+    fn layout(config: &Config) -> Result<Layout> {
+        Carried::layout(config)
+    }
+
+    fn mix_reads(config: &Config) -> MixReads {
+        Carried::mix_reads(config)
+    }
+
+    /// Of as many parts as `parts` says, if any.
+    fn draft(&[.., parts]: &Config) -> Result<Option<DraftLayout>> {
+        let pairs = StateUse {
+            state: PAIRS,
+            effect: Effect::Writes,
+        };
+        let all = [Work::Mixer(pairs.into()), Work::Feed(())];
+        Ok((parts > 0).then(|| DraftLayout {
+            parts: all[..usize::from(parts)].to_vec(),
+            waiting: PAIRS + 1,
+        }))
+    }
+}
+
+type Guessing = Decoder<Merged, Backend>;
+type GuessingSeq = Sequence<States<Backend, KeptOf<Merged, Backend>>, Backend>;
+
+/// The parts that the trunk of [`Merged`] has.
+const TRUNK: u16 = 5;
+
+/// Made-up weights of a norm, `seed` its own, near one.
+fn norm(seed: usize) -> Buffer {
+    let weights: Vec<_> = values(HIDDEN, seed).iter().map(|v| v + 1.0).collect();
+    Buffer::from_f32s(&weights)
+}
+
+fn plain() -> PlainParams {
+    PlainParams {
+        dtype: T,
+        hidden: HIDDEN,
+        norm_eps: 1e-6,
+        rounding: NormRounding::Twice,
+    }
+}
+
+/// [`Merged`] of `config`, its trunk's residual and its own each with weights of their own.
+fn merged_loaded(config: Config) -> Loaded<Merged, Backend> {
+    let draft = Merged::draft(&config).unwrap().map(|layout| {
+        let parts = (layout.parts.into_iter().enumerate()).map(|(at, work)| Part {
+            work: match work {
+                Work::Mixer(uses) => Work::Mixer((uses, Or::Second(0), Or::Second(()))),
+                _ => Work::Feed(((), ())),
+            },
+            shortcut: Some(PlainWeights {
+                norm: norm(91 + at),
+            }),
+        });
+        LoadedDraft {
+            states: vec![rows()],
+            parts: parts.collect(),
+            shortcut: plain(),
+            join: (
+                ConcatJoinParams {
+                    dtype: T,
+                    hidden: HIDDEN,
+                    eps: 1e-6,
+                },
+                ConcatJoinWeights {
+                    embed_norm: norm(85),
+                    row_norm: norm(86),
+                    join: matrix(HIDDEN, 2 * HIDDEN, 87),
+                },
+            ),
+            last: norm(88),
+        }
+    });
+    Loaded {
+        draft,
+        ..trunk(config)
+    }
+}
+
+/// [`Merged`] whose trunk reads the mixes it enters by, with a layer that guesses of `parts` parts.
+fn guessing_model(parts: u8) -> Guessing {
+    let config = [ENTRIES, ENTRIES, parts];
+    Decoder::new(Arc::new(Backend::new()), config, merged_loaded(config)).unwrap()
+}
+
+fn fresh_guessing(toy: &Guessing) -> GuessingSeq {
+    Sequence::new(toy.state().unwrap())
+}
+
+/// A step of `shape` of `tokens`, accepted by the model and keeping each value it writes, its rows scored as `scored` says; the host
+/// gives the tokens after its rows, of which it keeps `kept` and then reads `next`, or, without `next`, all.
+fn guessed(
+    toy: &Guessing,
+    sequence: &mut GuessingSeq,
+    (shape, scored): (StepShape, Scored),
+    tokens: &[u32],
+    (kept, next): (usize, Option<u32>),
+) -> Ran {
+    let backend = Backend::new();
+    let mut cx = PlanCtx::new(&backend).scoring(scored);
+    let plan = Guessing::plan(toy.config(), shape, &mut cx).unwrap();
+    toy.accepts(&plan).unwrap();
+    let after = match next {
+        Some(next) => toy.decided_after(sequence.state(), tokens, kept, next),
+        None => toy.known_after(sequence.state(), tokens),
+    };
+    let how = How {
+        checked: matches!(shape, StepShape::Verify { .. }),
+        pinned: true,
+        accepted: Some(kept),
+        targets: Some(&after.unwrap()),
+        ..How::default()
+    };
+    run(toy, &Arch(toy), plan, (&mut [sequence], tokens), &how)
+}
+
+/// A prompt chunk of `tokens`, its rows scored as `scored` says.
+fn prompted(toy: &Guessing, sequence: &mut GuessingSeq, tokens: &[u32], scored: Scored) -> Ran {
+    let step = (shape(1, tokens.len(), false), scored);
+    guessed(toy, sequence, step, tokens, (tokens.len(), None))
+}
+
+/// A decode of `token`, after which the trunk reads `next`: the layer that guesses scores the token after that.
+fn decoded(toy: &Guessing, sequence: &mut GuessingSeq, token: u32, next: u32) -> Ran {
+    let step = (StepShape::Decode { sequences: 1 }, Scored::Every);
+    guessed(toy, sequence, step, &[token], (1, Some(next)))
+}
+
+#[test]
+fn a_plain_layer_that_guesses_is_fed_every_row_merged_whatever_the_head_scores() {
+    let toy = guessing_model(2);
+    let every = prompted(&toy, &mut fresh_guessing(&toy), &PROMPT, Scored::Every);
+    let mut guesses = Vec::new();
+    for (scored, rows) in [
+        (Scored::Nothing, 0),
+        (Scored::Last, 1),
+        (Scored::Every, PROMPT.len()),
+    ] {
+        let mut sequence = fresh_guessing(&toy);
+        let ran = prompted(&toy, &mut sequence, &PROMPT, scored);
+
+        // One merge of every row, which the layer that guesses is fed.
+        let stages = ran.plan.stages();
+        let merges: Vec<_> = (stages.iter())
+            .filter(|stage| matches!(stage.block, Block::ResidualMerge { .. }))
+            .collect();
+        assert_eq!(merges.len(), 1, "{scored:?}");
+        let fed = ran.stage(|block| *block == Block::DraftInput).inputs[0];
+        assert_eq!(fed, merges[0].outputs[0]);
+        assert_eq!(ran.bits(fed), merged(&every));
+
+        // The head scores the rows that `scored` says, of those.
+        let head = stages.iter().find(|stage| stage.block == Block::Head);
+        let scores = head.map_or(0, |head| ran.bits(head.outputs[0]).len());
+        assert_eq!(scores, rows * VOCAB, "{scored:?}");
+
+        guesses.push(decoded(&toy, &mut sequence, 6, 2).scores());
+    }
+    // The guesses after are alike.
+    assert!(guesses.iter().all(|guess| *guess == guesses[0]));
+}
+
+#[test]
+fn a_plain_layer_that_guesses_guesses_alike_after_a_prompt_in_pieces_and_a_check() {
+    let toy = guessing_model(2);
+    let guesses = |pieces: &[&[u32]]| {
+        let mut sequence = fresh_guessing(&toy);
+        for piece in pieces {
+            prompted(&toy, &mut sequence, piece, Scored::Every);
+        }
+        let decode = decoded(&toy, &mut sequence, 6, 2).scores();
+
+        // A check of the token read and two guessed, keeping one of them, after which the trunk reads 9.
+        let step = (shape(1, 3, true), Scored::Every);
+        let check = guessed(&toy, &mut sequence, step, &[2, 7, 8], (2, Some(9)));
+        assert_eq!(check.commit, Commit::Truncated);
+
+        let after = decoded(&toy, &mut sequence, 9, 1).scores();
+        (decode, check.scores(), after)
+    };
+    let whole = guesses(&[&PROMPT]);
+    // A first chunk of one token has no token after its rows.
+    assert_eq!(guesses(&[&PROMPT[..1], &PROMPT[1..]]), whole);
+    assert_eq!(guesses(&[&PROMPT[..2], &PROMPT[2..4], &PROMPT[4..]]), whole);
+}
+
+#[test]
+fn a_decode_joins_the_row_that_waited_and_its_own_to_the_tokens_after_them() {
+    let toy = guessing_model(2);
+    let mut sequence = fresh_guessing(&toy);
+    let prompt = prompted(&toy, &mut sequence, &PROMPT, Scored::Every);
+    let ran = decoded(&toy, &mut sequence, 6, 2);
+
+    // The prompt's last row merged, which waited for 6, and the decoded row merged, which the trunk followed by 2.
+    let merge = |block: &Block| matches!(block, Block::ResidualMerge { norm: 0, .. });
+    let waited = prompt.bits(made_by(&prompt.plan, merge))[(PROMPT.len() - 1) * HIDDEN..].to_vec();
+    let rows: Vec<f32> = (waited
+        .into_iter()
+        .chain(ran.bits(made_by(&ran.plan, merge))))
+    .map(f32::from_bits)
+    .collect();
+
+    let b = Backend::new();
+    let queue = b.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let desc = TensorDesc::new(T, [2, HIDDEN]);
+    let tokens = Buffer::from_bytes([6_u32, 2].iter().flat_map(|t| t.to_le_bytes()).collect());
+    let (params, weights) = &toy.loaded().ends;
+    let mut embedded = b.alloc(&desc).unwrap();
+    <Table<Copied> as Ends<Backend, Dense>>::embed(
+        &b,
+        &mut batch,
+        params,
+        weights,
+        &tokens,
+        &mut embedded,
+    )
+    .unwrap();
+    let ((params, weights), mut joined) = (
+        &toy.loaded().draft.as_ref().unwrap().join,
+        b.alloc(&desc).unwrap(),
+    );
+    <ConcatJoin as DraftJoin<Backend, Dense>>::encode::<NoTerm>(
+        &b,
+        &mut batch,
+        params,
+        (weights, &None),
+        &RecordArithmetic::default(),
+        &Buffer::from_f32s(&rows),
+        &embedded,
+        &mut joined,
+    )
+    .unwrap();
+    queue.commit(batch).wait_host().unwrap();
+
+    let joined: Vec<u32> = joined.to_f32s().iter().map(|v| v.to_bits()).collect();
+    assert_eq!(
+        ran.bits(made_by(&ran.plan, |block| *block == Block::DraftInput)),
+        joined
+    );
+}
+
+#[test]
+fn a_layer_that_guesses_joins_its_own_streams_as_its_own_kind_does() {
+    let toy = guessing_model(2);
+    let mut sequence = fresh_guessing(&toy);
+    prompted(&toy, &mut sequence, &PROMPT, Scored::Every);
+    let ran = decoded(&toy, &mut sequence, 6, 2);
+
+    let draft = toy.loaded().draft.as_ref().unwrap();
+    let p = &draft.shortcut;
+    let joins = |part: usize| draft.parts[part].shortcut.as_ref().unwrap();
+    let buffer = |value| ran.values.buffer(value).unwrap();
+    let joined = buffer(ran.stage(|block| *block == Block::DraftInput).outputs[0]);
+    let mixed = buffer(ran.mixer(TRUNK).outputs[0]);
+    let rows = p.stream_rows(joined).unwrap();
+    let bits =
+        |buffer: &Buffer| -> Vec<u32> { buffer.to_f32s().iter().map(|v| v.to_bits()).collect() };
+
+    // Its first part enters every pair; the last pair goes on, into its second part by `next`'s weights, then to the head.
+    let by_hand = |next: usize| {
+        let b = Backend::new();
+        let queue = b.new_queue().unwrap();
+        let mut batch = queue.batch();
+        let alloc = |desc| b.alloc(&desc).unwrap();
+        let mut entered = alloc(p.rows(rows));
+        let mix = Residual::<Plain>::enter(&b, &mut batch, p, joins(0), joined, None, &mut entered);
+        assert_matches!(mix, Ok(Mix::Unit));
+        let last = |buffer: &Buffer| Buffer::from_f32s(&buffer.to_f32s()[(rows - 1) * HIDDEN..]);
+        let (streams, out) = (last(joined), last(mixed));
+        let (mut s1, mut x1) = (alloc(p.streams(1)), alloc(p.rows(1)));
+        Residual::<Plain>::step(
+            &b,
+            &mut batch,
+            p,
+            joins(next),
+            &streams,
+            &out,
+            &Mix::Unit,
+            &mut s1,
+            &mut x1,
+        )
+        .unwrap();
+        // The feed gives its input.
+        let mut s2 = alloc(p.streams(1));
+        Residual::<Plain>::exit(&b, &mut batch, p, &s1, &x1, &Mix::Unit, &mut s2).unwrap();
+        let mut row = alloc(p.rows(1));
+        Residual::<Plain>::merge(&b, &mut batch, p, &draft.last, &s2, None, &mut row).unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        (bits(&entered), bits(&row))
+    };
+
+    let entry = ran.stage(
+        |block| matches!(block, Block::ResidualEnter { sublayer, .. } if *sublayer == TRUNK),
+    );
+    assert_eq!(
+        entry.block,
+        Block::ResidualEnter {
+            sublayer: TRUNK,
+            previous: false
+        }
+    );
+    let merge = ran.stage(|block| matches!(block, Block::ResidualMerge { norm: 1, .. }));
+    let (entered, row) = by_hand(1);
+    assert_eq!(ran.bits(entry.outputs[0]), entered);
+    assert_eq!(ran.bits(merge.outputs[0]), row);
+    // Its first part's weights in the second's place give another row.
+    assert_ne!(ran.bits(merge.outputs[0]), by_hand(0).1);
+}
+
+#[test]
+fn a_layer_that_guesses_of_one_part_guesses_from_it() {
+    let toy = guessing_model(1);
+    let mut sequence = fresh_guessing(&toy);
+    prompted(&toy, &mut sequence, &PROMPT, Scored::Last);
+    let ran = decoded(&toy, &mut sequence, 6, 2);
+    let merge = ran.stage(|block| matches!(block, Block::ResidualMerge { norm: 1, .. }));
+    assert_eq!(
+        merge.inputs[0],
+        ran.stage(|block| *block == Block::ResidualExit { sublayer: TRUNK })
+            .outputs[0]
+    );
+    assert_eq!(ran.scores().len(), VOCAB);
+}
+
+/// `plan`, its layer that guesses fed the value that `fed` picks of it instead.
+fn refed<B: rheon_core::Backend>(
+    mut plan: StepPlan<B>,
+    fed: impl Fn(&mut StepPlan<B>) -> ValueId,
+) -> StepPlan<B> {
+    let value = fed(&mut plan);
+    let input = (plan.stages().iter()).position(|stage| stage.block == Block::DraftInput);
+    plan.stages_mut()[input.unwrap()].inputs[0] = value;
+    plan
+}
+
+/// The first output of `plan`'s first stage of `block`.
+fn made_by<B: rheon_core::Backend>(plan: &StepPlan<B>, block: impl Fn(&Block) -> bool) -> ValueId {
+    let stage = plan.stages().iter().find(|stage| block(&stage.block));
+    stage.unwrap().outputs[0]
+}
+
+/// `block` on `inputs`, its outputs new, put into `plan` before its layer that guesses' input.
+fn before_draft<B: rheon_core::Backend>(
+    plan: &mut StepPlan<B>,
+    block: Block,
+    inputs: &[ValueId],
+) -> Vec<ValueId> {
+    let kinds = block.signature().outputs;
+    let outputs: Vec<_> = kinds.into_iter().map(|kind| plan.value(kind)).collect();
+    plan.push_stateful(block, Lane::Gpu, inputs, outputs.as_slice(), []);
+    let stages = plan.stages_mut();
+    let input = stages
+        .iter()
+        .position(|stage| stage.block == Block::DraftInput)
+        .unwrap();
+    stages[input..].rotate_right(1);
+    outputs
+}
+
+/// Fails unless `plan` is a valid plan that `toy` refuses.
+fn refused<B: rheon_core::Backend, A: rheon_core::Architecture<B>>(toy: &A, plan: &StepPlan<B>) {
+    plan.validate().unwrap();
+    assert_matches!(toy.accepts(plan), Err(Error::InvalidConfig(_)));
+}
+
+#[test]
+fn a_layer_that_guesses_fed_other_than_every_row_as_its_join_says_is_refused() {
+    let backend = Backend::new();
+    let exit = |part| move |block: &Block| *block == Block::ResidualExit { sublayer: part };
+    let merge = |block: &Block| matches!(block, Block::ResidualMerge { norm: 0, .. });
+
+    // Where its join is fed the trunk's rows merged: fed their streams, or a merge of earlier streams, or of the last rows alone.
+    let toy = guessing_model(2);
+    let plan = || {
+        let shape = shape(1, PROMPT.len(), false);
+        let mut cx = PlanCtx::new(&backend).scoring(Scored::Every);
+        Guessing::plan(toy.config(), shape, &mut cx).unwrap()
+    };
+    assert!(toy.accepts(&plan()).is_ok());
+    refused(&toy, &refed(plan(), |plan| made_by(plan, exit(TRUNK - 1))));
+    let mut earlier = plan();
+    let rows = made_by(&earlier, exit(1));
+    let at = (earlier.stages().iter()).position(|stage| merge(&stage.block));
+    earlier.stages_mut()[at.unwrap()].inputs[0] = rows;
+    refused(&toy, &earlier);
+    let last = refed(plan(), |plan| {
+        let streams = made_by(plan, exit(TRUNK - 1));
+        let [rows] = before_draft(plan, Block::LastRows { mix: false }, &[streams])[..] else {
+            unreachable!("one output");
+        };
+        let block = Block::ResidualMerge {
+            norm: 0,
+            previous: false,
+        };
+        before_draft(plan, block, &[rows])[0]
+    });
+    refused(&toy, &last);
+
+    // Where its join is fed the trunk's streams: fed them merged, or streams an earlier part left, or the embedding.
+    let toy = made([ENTRIES, ENTRIES, 1]).unwrap();
+    let plan = || plan_of(*toy.config(), Scored::Every, PROMPT.len());
+    assert!(toy.accepts(&plan()).is_ok());
+    refused(&toy, &refed(plan(), |plan| made_by(plan, merge)));
+    refused(&toy, &refed(plan(), |plan| made_by(plan, exit(1))));
+    refused(
+        &toy,
+        &refed(plan(), |plan| made_by(plan, |block| *block == Block::Embed)),
+    );
+
+    // Moved before the trunk's last exit, and fed the streams before its last part.
+    let mut skipped = plan();
+    let stages = skipped.stages_mut();
+    let at = |block: &dyn Fn(&Block) -> bool| {
+        stages.iter().position(|stage| block(&stage.block)).unwrap()
+    };
+    let (last, input) = (
+        at(&exit(TRUNK - 1)),
+        at(&|block| *block == Block::DraftInput),
+    );
+    let before = at(&|block| *block == Block::ResidualStep { next: TRUNK - 1 });
+    stages[input].inputs[0] = stages[before].outputs[0];
+    stages[last..=input].rotate_right(1);
+    refused(&toy, &skipped);
+}
+
+#[test]
+fn a_layer_that_guesses_of_other_rows_or_another_join_is_refused() {
+    let config = [ENTRIES, ENTRIES, 2];
+    let refused = |change: fn(&mut LoadedDraft<Merged, Backend>)| {
+        let mut loaded = merged_loaded(config);
+        change(loaded.draft.as_mut().unwrap());
+        Decoder::new(Arc::new(Backend::new()), config, loaded).map(|_| ())
+    };
+    assert!(refused(|_| {}).is_ok());
+
+    // Its streams' rows, or its join's, of another width than the trunk's.
+    assert_matches!(
+        refused(|draft| draft.shortcut.hidden *= 2),
+        Err(Error::InvalidConfig(_))
+    );
+    assert_matches!(
+        refused(|draft| draft.join.0.hidden *= 2),
+        Err(Error::InvalidConfig(_))
+    );
+    // Its join's matrix of as many values in another shape.
+    assert_matches!(
+        refused(|draft| draft.join.1.join = matrix(2 * HIDDEN, HIDDEN, 87)),
+        Err(Error::Shape(_))
+    );
+
+    // Its own merge reading its last mix.
+    let config = [ENTRIES, ENTRIES, 1];
+    let mut loaded = loaded(config);
+    loaded.draft.as_mut().unwrap().shortcut = hyper(BOTH);
+    let refused = Decoder::new(Arc::new(Backend::new()), config, loaded).map(|_| ());
+    assert_matches!(refused, Err(Error::Unsupported(_)));
+}
+
+/// Feeds alone, as many as its settings say, and a probe over pairs after them that guesses if they ask for it.
+struct Long;
+
+impl Model for Long {
+    type Config = (usize, bool);
+    type Quant = Dense;
+    type Mixer = Probe;
+    type Feed = Echo;
+    type Tokens = NoTokens;
+    type Shortcut = Plain;
+    type Ends = Table<Copied>;
+    type Join = ConcatJoin;
+
+    fn layout(&(parts, _): &(usize, bool)) -> Result<Layout> {
+        Ok(vec![Work::Feed(()); parts])
+    }
+
+    fn draft(&(_, guesses): &(usize, bool)) -> Result<Option<DraftLayout>> {
+        let pairs = StateUse {
+            state: 0,
+            effect: Effect::Writes,
+        };
+        Ok(guesses.then(|| DraftLayout {
+            parts: vec![Work::Mixer(pairs.into())],
+            waiting: 1,
+        }))
+    }
+}
+
+#[test]
+fn a_trunk_of_more_parts_than_a_layer_that_guesses_can_follow_plans_without_one() {
+    let backend = Backend::new();
+    let plan = |config| {
+        let shape = StepShape::Decode { sequences: 1 };
+        Decoder::<Long, Backend>::plan(&config, shape, &mut PlanCtx::new(&backend)).map(|_| ())
+    };
+    let most = usize::from(u16::MAX) + 1;
+    assert!(plan((most, false)).is_ok());
+    assert_matches!(plan((most, true)), Err(Error::InvalidConfig(_)));
+    assert!(plan((most - 1, true)).is_ok());
 }

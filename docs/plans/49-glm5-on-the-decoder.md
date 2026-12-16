@@ -1,10 +1,9 @@
 # GLM-5 on the decoder
 
-GLM-5 is the one family that isn't a `Decoder`. Its crate plans and lowers its own layers (`model.rs`, 2,348 lines) and keeps its own
-state (`state.rs`, 761 lines), where Qwen4, DeepSeek-V4.1 and Llama compose `rheon-decoder`, `rheon-mixers` and `rheon-states`. What
-the decoder gains doesn't reach GLM-5, and what GLM-5 has (its draft's own residual, arithmetic by shape, tokens picked on the
-device) isn't the decoder's. This plan makes GLM-5 a `Decoder`, retiring its decision on the device, then tries its attention by
-parts.
+GLM-5 is the one family that isn't a `Decoder`. Its crate plans and lowers its own layers and keeps its own state, where Qwen4,
+DeepSeek-V4.1 and Llama compose `rheon-decoder`, `rheon-mixers` and `rheon-states`. What the decoder gains doesn't reach GLM-5. What
+GLM-5 had of its own (its draft's own residual, arithmetic by shape, tokens picked on the device) the decoder now has too. This plan
+makes GLM-5 a `Decoder`, then tries its attention by parts.
 
 ## Its bytes don't change
 
@@ -30,7 +29,7 @@ CUDA's suite is written as if it ran, and only compiles.
 | Feed-forward, experts and the join's arithmetic, by the step's shape (`limits.rs`: `Fused` in Native, limits and coverage in Replay), refusing others after expert parallelism rewrites a plan | `Model::arithmetic`, checked by the decoder's `accepts` | Its `Choices` given through it, in step 3 |
 | Delta attention (`DeltaAttention`) | `Recurrent` for its state | No mixer over the op (`GatedDelta` is another op) |
 | Latent attention with its index (`LatentAttention`, one op per backend), rounding once in Native; in Replay, in stages for a prompt chunk past 16 rows, and otherwise once for a row whose keys the index picks and in stages for the rest | Its parts, in [step 4](#4-its-sparse-attention-by-parts) | No mixer over the op |
-| The draft: its own plain residual and weights, fed every trunk row merged | `DraftJoin`, one `Shortcut` for trunk and draft, fed every trunk row's streams | Step 2b |
+| The draft: its own plain residual and weights, fed every trunk row merged | `ConcatJoin`: its residual `Plain`, fed every trunk row merged | Its join's bytes against GLM-5's, in step 3 |
 | Picks on the device (`Best` after both heads), which the scheduler uses with the host deciding | The decoder's `Best` after each head when a plan picks | None |
 | Its exactness (`ExactOn`, with its negative doctest), adapters' terms and their addresses (`with_terms`) | A `Decoder` impl of each, which a GLM-5 alias can't add | Step 3 |
 
@@ -38,36 +37,23 @@ CUDA's suite is written as if it ran, and only compiles.
 
 | | What | Done when |
 | ---- | ---- | ---- |
-| 2b | [A draft's own residual](#2b-a-drafts-own-residual) | A draft with its own residual, fed merged rows, runs on a made-up model |
 | 3 | [GLM-5 as a `Decoder`](#3-glm-5-as-a-decoder) | GLM-5's crate implements `Model`, not its own architecture |
 | 4 | [Its sparse attention by parts](#4-its-sparse-attention-by-parts) | Each part's result against the whole op's, in Native, equal or its cause recorded |
 | 5 | [Latent keys](#5-latent-keys), a sketch | Designed only if step 4 keeps the parts |
 
-Order: 2b, then 3. 4 is independent. 2b is adopted alone, its default today's behaviour, and held against Llama (dense, plain residuals), Qwen4 (indexed attention, streams, a guessing layer) and
-DeepSeek-V4.1 (hyper-connections carrying `pre`, a sparse mixer, a shared expert in the sum): their plans and bytes unchanged, and
-each new choice tested on a made-up model that isn't GLM-5.
-
-### 2b. A draft's own residual
-
-- **Its own shortcut,** settings and weights, apart from the trunk's: the join's output, the final norm, `ResidualExit` and
-  `ResidualMerge` take the draft's kind where they serve it.
-- **What it's fed:** every trunk row's streams (Qwen4's), or every trunk row merged (GLM-5's), whatever the head scores. The
-  waiting row's width follows what it's fed. A join reads either, by a choice that keeps Qwen4's stream join. DeepSeek-V4.1, which
-  has no draft and refuses guessing with its carried merge, is a control: its plans unchanged.
-- **The draft's first part,** numbered past the trunk's, is narrowed to the decoder's part numbers only when there is a draft, so a
-  model of 32,768 layers without one (GLM-5's limit) still builds.
-- **Tested** with nothing, the last row and every row scored, the guessing layer on.
+Order: 3; 4 is independent.
 
 ### 3. GLM-5 as a `Decoder`
 
 - **Its mixers stay in its crate,** as DeepSeek-V4.1's `Sparse` does: `Latent` over `LatentAttention` and `Delta` over
-  `DeltaAttention`, each lowered whole with today's rounding by the step's shape and place. So does its join. They move to
-  `rheon-mixers` when a second family uses them.
+  `DeltaAttention`, each lowered whole with today's rounding by the step's shape and place. They move to
+  `rheon-mixers` when a second family uses them. Its join is the decoder's `ConcatJoin`, its bytes unchanged.
 - **Its `Model`:** the layout from `config.json`'s kinds, `HyperConnections` with its rounding, `Gated`, `Routed` with its checks,
-  its draft (2b) and its arithmetic (`Model::arithmetic`). Its loader keeps the checkpoint's names.
+  its draft (`ConcatJoin`) and its arithmetic (`Model::arithmetic`). Its loader keeps the checkpoint's names.
 - **Its contracts:** `ExactOn` as a conditional impl on `Decoder`, given by evidence the model supplies, its negative doctest kept;
   adapters' terms on feeds, the head and the join at the same addresses, or renamed by a decision in this step.
 - **Gone:** its `Architecture` impl, plan, lowering and `Drive`; `state.rs`; the testing helpers' own types.
+
 ### 4. Its sparse attention by parts
 
 In Native, against the whole op, each part's result and the whole:

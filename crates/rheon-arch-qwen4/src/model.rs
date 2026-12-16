@@ -583,6 +583,7 @@ where
         Some(LoadedDraft {
             states: vec![state],
             parts: layer_parts(reader, &name, (used, params, weights), follows)?.into(),
+            shortcut: c.streams,
             join: reader.join()?,
             last: reader.streams(&format!("{GUESSES}hyper_connection_mixer"), false)?,
         })

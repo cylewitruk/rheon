@@ -20,7 +20,7 @@ DeepSeek-V4.1 are decoders, GLM-5 is an architecture of its own. The facade re-e
 | `Tokens` | `NoTokens`, `NGrams` (n-gram embeddings, from tables in memory or rows the host gathers) |
 | `Shortcut` | A residual kind of `rheon-layers`: `Plain`, `HyperConnections`, `GatedStreams` |
 | `Ends` | `Table`: a matrix with a row for each token at either end, which may be one |
-| `Join` | `NoDraft`, `StreamJoin` (Qwen4's): how a layer that guesses joins the trunk's rows and the next tokens |
+| `Join` | `NoDraft`, `StreamJoin` (Qwen4's), `ConcatJoin` (GLM-5's, its own residual plain): how a layer that guesses joins what it's fed of the trunk's rows and the next tokens, and how its parts join its streams |
 | Experts, beside the model | `NoExperts`, `Routed` |
 
 ## How it is used

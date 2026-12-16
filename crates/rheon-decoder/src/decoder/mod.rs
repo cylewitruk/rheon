@@ -19,13 +19,13 @@ use rheon_core::{
 use rheon_layers::{
     base::{ExactTerm, Fill, Gather, Keep, NoTerm, SlotVisit, Term, TermRecords, within},
     moe::RouteBoundary,
-    residual::{MixReads, Residual, ResidualKind, Streams as _},
+    residual::{MixReads, Residual, ResidualKind, Streams},
 };
 use rheon_mixers::{Mixer, MixerSlots, Passed};
 use rheon_states::{Held, Paired, Pairing, RowTensor, State, States, pair};
 
 use crate::{
-    Blocking, DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Feed, FeedSlots, JoinSlots,
+    Blocking, DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Fed, Feed, FeedSlots, JoinSlots,
     Layout, Model, NoExperts, ProductsOf, TokenPart, TokenSlots, Uses, Work,
 };
 
@@ -37,6 +37,10 @@ pub type StateOf<M, B> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>:
 
 /// What a model keeps of a sequence: its layers' states, and those of its layer that guesses, if it has one.
 pub type KeptOf<M, B> = Paired<StateOf<M, B>>;
+
+/// How a model's layer that guesses joins its streams.
+pub type DraftShortcut<M, B> =
+    <<M as Model>::Join as DraftJoin<B, <M as Model>::Quant>>::Shortcut<<M as Model>::Shortcut>;
 
 type StateParams<M, B> = <StateOf<M, B> as State<B>>::Params;
 type JoinParams<M, B> = <<M as Model>::Join as DraftJoin<B, <M as Model>::Quant>>::Params;
@@ -92,9 +96,8 @@ where
 {
     /// None, for the parts of `loaded`.
     pub fn empty(loaded: &Loaded<M, B>) -> Self {
-        let draft = loaded.draft.iter().flat_map(|draft| &draft.parts);
-        let parts = (loaded.parts.iter().chain(draft))
-            .map(|part| match &part.work {
+        let parts = (loaded.works())
+            .map(|work| match work {
                 Work::Mixer(_) => Work::Mixer(Default::default()),
                 Work::Feed(_) => Work::Feed(Default::default()),
                 Work::Experts(layer, _) => Work::Experts(*layer, None),
@@ -110,8 +113,7 @@ where
 
     /// Fails unless they are one for each part of `loaded`, of its kind, and each fits its product.
     fn check(&self, backend: &B, loaded: &Loaded<M, B>) -> Result<()> {
-        let draft = loaded.draft.iter().flat_map(|draft| &draft.parts);
-        let parts: Vec<_> = loaded.parts.iter().chain(draft).collect();
+        let parts: Vec<_> = loaded.works().collect();
         if parts.len() != self.parts.len() {
             return Err(Error::InvalidConfig(format!(
                 "terms of {} parts for a model of {}",
@@ -119,8 +121,8 @@ where
                 parts.len()
             )));
         }
-        for (at, (part, terms)) in parts.into_iter().zip(&self.parts).enumerate() {
-            match (&part.work, terms) {
+        for (at, (work, terms)) in parts.into_iter().zip(&self.parts).enumerate() {
+            match (work, terms) {
                 (Work::Mixer((uses, params, weights)), Work::Mixer(terms)) => {
                     let layer = (params, weights);
                     M::Mixer::check_terms::<T>(backend, layer, terms, &uses.effects())?;
@@ -194,13 +196,12 @@ where
     M::Ends: EndsSlots<B, M::Quant>,
     M::Join: JoinSlots<B, M::Quant>,
 {
-    let draft = loaded.draft.iter().flat_map(|draft| &draft.parts);
     {
         let mut all = within("parts", visit);
-        for (at, (part, terms)) in loaded.parts.iter().chain(draft).zip(parts).enumerate() {
+        for (at, (work, terms)) in loaded.works().zip(parts).enumerate() {
             let at = at.to_string();
             let mut visit = within(&at, &mut all);
-            match (&part.work, terms) {
+            match (work, terms) {
                 (Work::Mixer((uses, params, weights)), Work::Mixer(terms)) => {
                     M::Mixer::slots((params, weights), terms, &uses.effects(), &mut visit)?;
                 }
@@ -239,8 +240,8 @@ pub type WorkOf<M, B> = Work<
     (StateUse, TokenParams<M, B>, TokenWeights<M, B>),
 >;
 
-/// A part of a model.
-pub struct Part<M: Model, B: Backend>
+/// A part of a model, which joins the streams as `R` does: the trunk's, by default.
+pub struct Part<M: Model, B: Backend, R: ResidualKind = <M as Model>::Shortcut>
 where
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
@@ -249,7 +250,7 @@ where
     /// What it does.
     pub work: WorkOf<M, B>,
     /// Weights of how it joins the stream: none for a [`Tokens`](Work::Tokens) part, which doesn't.
-    pub shortcut: Option<<M::Shortcut as ResidualKind>::Weights<B>>,
+    pub shortcut: Option<R::Weights<B>>,
 }
 
 /// A model's settings and weights, loaded.
@@ -275,6 +276,22 @@ where
     pub draft: Option<LoadedDraft<M, B>>,
 }
 
+impl<M: Model, B: Backend> Loaded<M, B>
+where
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Ends: Ends<B, M::Quant>,
+    M::Join: DraftJoin<B, M::Quant>,
+{
+    /// What each part does, as the model's parts are numbered: the layer that guesses' after the trunk's.
+    fn works(&self) -> impl Iterator<Item = &WorkOf<M, B>> {
+        let draft = self.draft.iter().flat_map(|draft| &draft.parts);
+        let draft = draft.map(|part| &part.work);
+        self.parts.iter().map(|part| &part.work).chain(draft)
+    }
+}
+
 /// A layer that guesses, loaded: as [`Model::draft`] lays it out.
 pub struct LoadedDraft<M: Model, B: Backend>
 where
@@ -286,11 +303,13 @@ where
     /// The states that it keeps of a sequence over pairs, numbered after the layers'.
     pub states: Vec<StateParams<M, B>>,
     /// Its parts, numbered after the layers'.
-    pub parts: Vec<Part<M, B>>,
-    /// How it joins the trunk's rows and the tokens after them.
+    pub parts: Vec<Part<M, B, DraftShortcut<M, B>>>,
+    /// Settings of how its parts join its streams, whose rows are the trunk's.
+    pub shortcut: <DraftShortcut<M, B> as ResidualKind>::Params,
+    /// How it joins what it's fed of the trunk's rows and the tokens after them.
     pub join: (JoinParams<M, B>, JoinWeights<M, B>),
     /// Weights of what joins its streams into the rows that the head reads.
-    pub last: <M::Shortcut as ResidualKind>::Last<B>,
+    pub last: <DraftShortcut<M, B> as ResidualKind>::Last<B>,
 }
 
 /// A decoder with the choices of `M`, routed experts `E` if it has any, and terms `T` on its products, which give each row alone.
@@ -347,15 +366,17 @@ where
     ) -> Result<Self> {
         let layout = M::layout(&config)?;
         let guessing = M::draft(&config)?;
-        let first = u16::try_from(layout.len())
-            .map_err(|_| Error::InvalidConfig("too many parts".into()))?;
         let mut states: Vec<_> = mem::take(&mut loaded.states)
             .into_iter()
             .map(Pairing::Plain)
             .collect();
+        // The number of the layer that guesses' first part, which only a model that guesses needs.
+        let mut first = None;
         match (&guessing, &mut loaded.draft) {
             (None, None) => {}
             (Some(guessing), Some(draft)) => {
+                let after = first_draft_part(&layout)?;
+                first = Some(after);
                 if !same_parts(&draft.parts, &guessing.parts) {
                     return Err(Error::InvalidConfig(
                         "a layer that guesses whose parts aren't those of its settings".into(),
@@ -370,13 +391,25 @@ where
                         states.len()
                     )));
                 }
-                let streams = loaded.shortcut.streams(1);
+                let fed = fed_rows(M::Join::FED, &loaded.shortcut, 1);
                 states.push(Pairing::Waiting(RowTensor {
-                    dtype: streams.dtype,
-                    width: streams.shape.iter().product(),
+                    dtype: fed.dtype,
+                    width: fed.shape.iter().product(),
                 }));
-                M::Join::check(&draft.join.0, &draft.join.1, &loaded.shortcut)?;
-                check_draft(first, guessing, &states)?;
+                let (trunk, own) = (&loaded.shortcut, &draft.shortcut);
+                M::Join::check(&backend, &draft.join.0, &draft.join.1, trunk, own)?;
+                // The head and the embedding of the tokens after are the trunk's.
+                if (own.dtype(), own.hidden()) != (trunk.dtype(), trunk.hidden()) {
+                    return Err(Error::InvalidConfig(format!(
+                        "a layer that guesses of streams of {own:?} after a trunk of {trunk:?}"
+                    )));
+                }
+                if own.mix_reads().merge {
+                    return Err(Error::Unsupported(
+                        "a layer that guesses whose merge reads its last mix",
+                    ));
+                }
+                check_draft(after, guessing, &states)?;
             }
             _ => {
                 return Err(Error::InvalidConfig(
@@ -405,6 +438,7 @@ where
             in_sum: |layer| M::shared_in_sum(&config, layer),
             arithmetic: |of| M::arithmetic(&config, shape, of),
             picks: false,
+            fed: M::Join::FED,
         };
         let scoring = (Scored::Every, None);
         let plan = plan::<B>(&layout, guessing.as_ref(), shape, &settings, scoring)?;
@@ -425,7 +459,7 @@ where
             terms: DecoderTerms::empty(&loaded),
             loaded,
             experts,
-            guessing: guessing.map(|layout| (first, layout)),
+            guessing: first.zip(guessing),
             head: (Blocking::Whole, usize::MAX),
         })
     }
@@ -535,13 +569,13 @@ where
         States::new(Arc::clone(&self.backend), Arc::clone(&self.states))
     }
 
-    fn part(&self, at: u16) -> Result<&Part<M, B>> {
+    /// What part `at` does, of the trunk or the layer that guesses.
+    fn work(&self, at: u16) -> Result<&WorkOf<M, B>> {
         let (parts, at) = (&self.loaded.parts, usize::from(at));
-        let draft = at
-            .checked_sub(parts.len())
-            .and_then(|own| self.loaded.draft.as_ref()?.parts.get(own));
-        parts
-            .get(at)
+        let draft = (at.checked_sub(parts.len()))
+            .and_then(|own| self.loaded.draft.as_ref()?.parts.get(own))
+            .map(|part| &part.work);
+        (parts.get(at).map(|part| &part.work))
             .or(draft)
             .ok_or_else(|| Error::InvalidConfig(format!("no part {at}")))
     }
@@ -551,7 +585,7 @@ where
     /// that the part whose rows the stage reads uses.
     fn weighs_as_chosen(&self, stage: &Stage, shape: StepShape, made: &Made<'_>) -> bool {
         let chosen = |of| M::arithmetic(&self.config, shape, of);
-        let work = |part| self.part(part).ok().map(|part| &part.work);
+        let work = |part| self.work(part).ok();
         let feed = |part| {
             let has = matches!(work(part), Some(Work::Feed(_) | Work::Experts(_, Some(_))));
             has.then(|| chosen(ProductsOf::Feed(part)))
@@ -606,7 +640,7 @@ where
     fn shared_term(&self, stage: &Stage, layer: u16, shared: bool, made: &Made<'_>) -> bool {
         let read = made.read_by_experts(stage, layer);
         let owner = read.and_then(|rows| made.entered(rows));
-        let beside = match owner.map(|owner| self.part(owner).map(|part| &part.work)) {
+        let beside = match owner.map(|owner| self.work(owner)) {
             Some(Ok(Work::Experts(own, feed))) if *own == layer => feed.is_some(),
             _ => return false,
         };
@@ -627,19 +661,62 @@ where
         in_sum && beside && of_owner && feed.inputs.first().copied() == read
     }
 
-    /// The weights of how part `at` joins the streams.
+    /// Whether the layer that guesses' input, stage `at` of `plan`, is fed what its join says of every row of the trunk: the streams
+    /// that the trunk's last part leaves (its embedding's, if it has none), or those merged, all of them.
+    fn fed_whole(&self, plan: &StepPlan<B>, at: usize, made: &Made<'_>) -> bool {
+        let last = self.loaded.parts.len().checked_sub(1);
+        let left = plan.stages().iter().find_map(|stage| {
+            let ends = match (&stage.block, last) {
+                (Block::Embed, None) => true,
+                (
+                    Block::ResidualExit { sublayer }
+                    | Block::TokenStreams { sublayer }
+                    | Block::TokenRows { sublayer },
+                    Some(last),
+                ) => usize::from(*sublayer) == last,
+                _ => false,
+            };
+            ends.then(|| stage.outputs.first().copied()).flatten()
+        });
+        let Some(fed) = plan.stages()[at].inputs.first() else {
+            return false;
+        };
+        match M::Join::FED {
+            Fed::Streams => Some(*fed) == left,
+            Fed::Merged => made.0.get(fed).is_some_and(|&(merge, out)| {
+                let whole = merge.inputs.first().copied() == left;
+                out == 0 && matches!(merge.block, Block::ResidualMerge { norm: 0, .. }) && whole
+            }),
+        }
+    }
+
+    /// The weights of how part `at` of the trunk joins the streams.
     fn joins(&self, at: u16) -> Result<&<M::Shortcut as ResidualKind>::Weights<B>> {
-        self.part(at)?
-            .shortcut
-            .as_ref()
-            .ok_or_else(|| other_kind(at))
+        let part = self.loaded.parts.get(usize::from(at));
+        let part =
+            part.ok_or_else(|| Error::InvalidConfig(format!("no part {at} of the trunk")))?;
+        part.shortcut.as_ref().ok_or_else(|| other_kind(at))
+    }
+
+    /// The weights of how part `at` of the layer that guesses joins its streams.
+    fn draft_joins(&self, at: u16) -> Result<&<DraftShortcut<M, B> as ResidualKind>::Weights<B>> {
+        let own = usize::from(at).checked_sub(self.loaded.parts.len());
+        let part = own.and_then(|own| self.loaded.draft.as_ref()?.parts.get(own));
+        let part =
+            part.ok_or_else(|| Error::InvalidConfig(format!("no part {at} that guesses")))?;
+        part.shortcut.as_ref().ok_or_else(|| other_kind(at))
+    }
+
+    /// What the layer that guesses is fed of `rows` of the trunk's rows.
+    fn fed(&self, rows: usize) -> TensorDesc {
+        fed_rows(M::Join::FED, &self.loaded.shortcut, rows)
     }
 }
 
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Architecture<B>
     for Decoder<M, B, E, T>
 where
-    B: Residual<M::Shortcut>,
+    B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>>,
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
@@ -663,6 +740,7 @@ where
             in_sum: |layer| M::shared_in_sum(config, layer),
             arithmetic: |of| M::arithmetic(config, shape, of),
             picks: cx.picked(),
+            fed: M::Join::FED,
         };
         plan(
             &M::layout(config)?,
@@ -699,13 +777,13 @@ where
         };
         let ours = |stage: &Stage| match stage.block {
             Block::Attention { sublayer, passing } => {
-                let Ok(Work::Mixer((uses, ..))) = self.part(sublayer).map(|part| &part.work) else {
+                let Ok(Work::Mixer((uses, ..))) = self.work(sublayer) else {
                     return false;
                 };
                 // The number of each value it reads, as the part that wrote it numbers it.
                 let number = |value| {
                     let (part, at) = made.written(value)?;
-                    let Ok(Work::Mixer((uses, ..))) = self.part(part).map(|part| &part.work) else {
+                    let Ok(Work::Mixer((uses, ..))) = self.work(part) else {
                         return None;
                     };
                     uses.writes.get(at).copied()
@@ -732,9 +810,16 @@ where
             }
             _ => true,
         };
-        let accepted =
-            |stage: &Stage| ours(stage) && self.weighs_as_chosen(stage, plan.shape(), &made);
-        match plan.stages().iter().position(|stage| !accepted(stage)) {
+        let accepted = |(at, stage): (usize, &Stage)| {
+            let fed = stage.block != Block::DraftInput || self.fed_whole(plan, at, &made);
+            ours(stage) && fed && self.weighs_as_chosen(stage, plan.shape(), &made)
+        };
+        match plan
+            .stages()
+            .iter()
+            .enumerate()
+            .position(|at| !accepted(at))
+        {
             None => Ok(()),
             Some(at) => Err(Error::InvalidConfig(format!(
                 "plan stage {at} ({:?}) isn't of this model's settings",
@@ -784,7 +869,7 @@ where
                 });
                 used
             }
-            Block::ResidualStep { next } if *next == first + 1 => picks(guessing),
+            Block::ResidualStep { next } if first.checked_add(1) == Some(*next) => picks(guessing),
             Block::ResidualMerge { norm: 1, .. } if guessing.parts.len() == 1 => picks(guessing),
             _ => self.layer_states(block),
         }
@@ -807,7 +892,7 @@ where
                 let tokens = cx.values.buffer(stage.inputs[0])?;
                 M::Ends::embed(b, cx.batch, &ends.0, &ends.1, tokens, &mut embedded)?;
                 let mut streams = b.alloc(&shortcut.streams(rows))?;
-                b.start(cx.batch, shortcut, &embedded, &mut streams)?;
+                Residual::<M::Shortcut>::start(b, cx.batch, shortcut, &embedded, &mut streams)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(streams))
             }
             Block::Attention { sublayer, .. } => self.attention(*sublayer, stage, cx),
@@ -820,7 +905,7 @@ where
                 arithmetic,
             } => {
                 let (Work::Feed((params, weights)) | Work::Experts(_, Some((params, weights)))) =
-                    &self.part(*sublayer)?.work
+                    self.work(*sublayer)?
                 else {
                     return Err(other_kind(*sublayer));
                 };
@@ -891,7 +976,7 @@ where
 
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Decoder<M, B, E, T>
 where
-    B: Residual<M::Shortcut>,
+    B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>>,
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
@@ -918,7 +1003,7 @@ where
         cx: &mut LowerCx<'_, B, States<B, KeptOf<M, B>>>,
     ) -> Result<()> {
         let b = &*self.backend;
-        let Work::Mixer((uses, params, weights)) = &self.part(sublayer)?.work else {
+        let Work::Mixer((uses, params, weights)) = self.work(sublayer)? else {
             return Err(other_kind(sublayer));
         };
         let Work::Mixer(terms) = self.part_terms(sublayer)? else {
@@ -996,7 +1081,7 @@ where
         stage: &Stage,
         cx: &mut LowerCx<'_, B, States<B, KeptOf<M, B>>>,
     ) -> Result<()> {
-        let Work::Tokens((used, params, weights)) = &self.part(sublayer)?.work else {
+        let Work::Tokens((used, params, weights)) = self.work(sublayer)? else {
             return Err(other_kind(sublayer));
         };
         let Work::Tokens(terms) = self.part_terms(sublayer)? else {
@@ -1033,7 +1118,7 @@ where
         stage: &Stage,
         cx: &mut LowerCx<'_, B, States<B, KeptOf<M, B>>>,
     ) -> Result<()> {
-        let Work::Tokens((used, params, weights)) = &self.part(sublayer)?.work else {
+        let Work::Tokens((used, params, weights)) = self.work(sublayer)? else {
             return Err(other_kind(sublayer));
         };
         let tokens = cx.values.buffer(stage.inputs[0])?;
@@ -1049,28 +1134,78 @@ where
         cx.values.bind(stage.outputs[0], Bound::Buffer(ids))
     }
 
+    /// Encodes a stage of a residual: of the trunk's kind, or of the layer that guesses' own for its parts and its merge.
     fn residual(
         &self,
         stage: &Stage,
         cx: &mut LowerCx<'_, B, States<B, KeptOf<M, B>>>,
     ) -> Result<()> {
-        let (b, shortcut) = (&*self.backend, &self.loaded.shortcut);
+        let draft = match stage.block {
+            Block::ResidualMerge { norm: 0, .. } => false,
+            Block::ResidualMerge { norm: 1, .. } => true,
+            Block::ResidualEnter { sublayer, .. }
+            | Block::ResidualExit { sublayer }
+            | Block::ResidualStep { next: sublayer } => {
+                (self.guessing.as_ref()).is_some_and(|(first, _)| sublayer >= *first)
+            }
+            _ => return Err(Error::Unsupported(stage.block.name())),
+        };
+        let loaded = &self.loaded;
+        match (draft, &loaded.draft) {
+            (false, _) => {
+                let joins = |at| self.joins(at);
+                let kind = (&loaded.shortcut, &loaded.last, joins);
+                self.residual_of::<M::Shortcut>(kind, stage, cx)
+            }
+            (true, Some(draft)) => {
+                let joins = |at| self.draft_joins(at);
+                let kind = (&draft.shortcut, &draft.last, joins);
+                self.residual_of::<DraftShortcut<M, B>>(kind, stage, cx)
+            }
+            (true, None) => Err(Error::Unsupported(stage.block.name())),
+        }
+    }
+
+    /// Encodes a stage of a residual of kind `K`, of settings `shortcut`, whose merge joins by `last`, and whose parts join by
+    /// `joins`.
+    fn residual_of<'a, K: ResidualKind>(
+        &'a self,
+        (shortcut, last, joins): (
+            &K::Params,
+            &K::Last<B>,
+            impl Fn(u16) -> Result<&'a K::Weights<B>>,
+        ),
+        stage: &Stage,
+        cx: &mut LowerCx<'_, B, States<B, KeptOf<M, B>>>,
+    ) -> Result<()>
+    where
+        B: Residual<K>,
+    {
+        let b = &*self.backend;
         let (input, output) = (&stage.inputs, &stage.outputs);
         let rows = shortcut.stream_rows(cx.values.buffer(input[0])?)?;
         let row = shortcut.rows(rows);
         match stage.block {
             Block::ResidualEnter { sublayer, previous } => {
-                let weights = self.joins(sublayer)?;
+                let weights = joins(sublayer)?;
                 let mut entered = b.alloc(&row)?;
                 let streams = cx.values.buffer(input[0])?;
                 let previous = previous.then(|| cx.values.mix(input[1])).transpose()?;
-                let mix = b.enter(cx.batch, shortcut, weights, streams, previous, &mut entered)?;
+                let mix = Residual::<K>::enter(
+                    b,
+                    cx.batch,
+                    shortcut,
+                    weights,
+                    streams,
+                    previous,
+                    &mut entered,
+                )?;
                 cx.values.bind(output[0], Bound::Buffer(entered))?;
                 cx.values.bind(output[1], Bound::Mix(mix))
             }
             // The step out of the layer that guesses' first part: each sequence's last kept pair goes on.
             Block::ResidualStep { next } if !stage.states.is_empty() => {
-                let weights = self.joins(next)?;
+                let weights = joins(next)?;
                 let picked = draft::picked(self, stage, cx)?;
                 let v = &*cx.values;
                 let (streams, out, mix) = match &picked {
@@ -1080,7 +1215,8 @@ where
                 let rows = shortcut.stream_rows(streams)?;
                 let mut next = b.alloc(&shortcut.streams(rows))?;
                 let mut entered = b.alloc(&shortcut.rows(rows))?;
-                let mix = b.step(
+                let mix = Residual::<K>::step(
+                    b,
                     cx.batch,
                     shortcut,
                     weights,
@@ -1095,11 +1231,12 @@ where
                 cx.values.bind(output[2], Bound::Mix(mix))
             }
             Block::ResidualStep { next } => {
-                let weights = self.joins(next)?;
+                let weights = joins(next)?;
                 let mut streams = b.alloc(&shortcut.streams(rows))?;
                 let mut entered = b.alloc(&row)?;
                 let v = &*cx.values;
-                let mix = b.step(
+                let mix = Residual::<K>::step(
+                    b,
                     cx.batch,
                     shortcut,
                     weights,
@@ -1116,11 +1253,11 @@ where
             Block::ResidualExit { .. } => {
                 let mut streams = b.alloc(&shortcut.streams(rows))?;
                 let v = &*cx.values;
-                let (old, out) = (v.buffer(input[0])?, v.buffer(input[1])?);
-                b.exit(cx.batch, shortcut, old, out, v.mix(input[2])?, &mut streams)?;
+                let (old, out, mix) = (v.buffer(input[0])?, v.buffer(input[1])?, v.mix(input[2])?);
+                Residual::<K>::exit(b, cx.batch, shortcut, old, out, mix, &mut streams)?;
                 cx.values.bind(output[0], Bound::Buffer(streams))
             }
-            Block::ResidualMerge { norm, previous } => {
+            Block::ResidualMerge { previous, .. } => {
                 // Of the layer that guesses, when its first part is its only one: its last kept pairs alone.
                 let picked = if stage.states.is_empty() {
                     None
@@ -1134,14 +1271,9 @@ where
                 };
                 let mix = previous.then(|| v.mix(input[1])).transpose()?;
                 let row = shortcut.rows(shortcut.stream_rows(streams)?);
-                // Every row's, or the last rows' that a prompt chunk scores; the layer that guesses has its own.
+                // Every row's, or the last rows' that a prompt chunk scores.
                 let mut merged = b.alloc(&row)?;
-                let last = match (norm, &self.loaded.draft) {
-                    (0, _) => &self.loaded.last,
-                    (1, Some(draft)) => &draft.last,
-                    _ => return Err(Error::Unsupported(stage.block.name())),
-                };
-                b.merge(cx.batch, shortcut, last, streams, mix, &mut merged)?;
+                Residual::<K>::merge(b, cx.batch, shortcut, last, streams, mix, &mut merged)?;
                 cx.values.bind(output[0], Bound::Buffer(merged))
             }
             _ => Err(Error::Unsupported(stage.block.name())),
@@ -1158,7 +1290,7 @@ where
             return Vec::new();
         };
         let reads = matches!(block, Block::TokenIds { .. });
-        match self.part(*sublayer).map(|part| &part.work) {
+        match self.work(*sublayer) {
             Ok(Work::Tokens((used, ..))) if reads => vec![StateUse {
                 effect: Effect::ReadsKept,
                 ..*used
@@ -1192,8 +1324,14 @@ where
     };
     // The trunk's parts use its states, and the layer that guesses' its pairs'.
     let trunk = loaded.parts.len();
-    let draft_parts = loaded.draft.iter().flat_map(|draft| &draft.parts);
-    for (at, part) in loaded.parts.iter().chain(draft_parts).enumerate() {
+    let joins = (loaded.parts.iter().map(|part| part.shortcut.is_some())).chain(
+        loaded
+            .draft
+            .iter()
+            .flat_map(|draft| &draft.parts)
+            .map(|part| part.shortcut.is_some()),
+    );
+    for (at, (work, joins)) in loaded.works().zip(joins).enumerate() {
         let state = |used: &StateUse| match (states.get(usize::from(used.state)), at < trunk) {
             (Some(Pairing::Plain(p)), true) | (Some(Pairing::Pairs(p)), false) => Ok(p),
             _ => Err(Error::InvalidConfig(format!(
@@ -1201,13 +1339,13 @@ where
                 used.state
             ))),
         };
-        let tokens = matches!(part.work, Work::Tokens(_));
-        if tokens == part.shortcut.is_some() {
+        let tokens = matches!(work, Work::Tokens(_));
+        if tokens == joins {
             return Err(Error::InvalidConfig(format!(
                 "part {at} with weights of joining the streams that it doesn't, or without those that it does"
             )));
         }
-        match &part.work {
+        match work {
             Work::Experts(layer, shared) => {
                 experts.check(*layer, rows)?;
                 let in_sum = in_sum(*layer);
@@ -1264,7 +1402,7 @@ fn layers<B: Backend, S: State<B>>(
 /// Its steps are cut after each router whose route lands on the host.
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Drive<B> for Decoder<M, B, E, T>
 where
-    B: Residual<M::Shortcut> + ReadBack,
+    B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>> + ReadBack,
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
@@ -1277,15 +1415,21 @@ where
         M::ends(&self.config)
     }
 
-    /// Rows are picked alone where the ends pick rows as wide as the streams', and as each buffer of a mix that the merge reads. Each
-    /// head's best tokens may be picked on the device, by a [`Picker`](rheon_layers::base::Picker) beside the model.
+    /// Rows are picked alone where the ends pick rows as wide as the streams', and as each buffer of a mix that the merge reads; or,
+    /// where the layer that guesses is fed the trunk's rows merged, as wide as those. Each head's best tokens may be picked on the
+    /// device, by a [`Picker`](rheon_layers::base::Picker) beside the model.
     fn scoring(&self) -> Scoring {
-        let shortcut = &self.loaded.shortcut;
-        let mut widths = [shortcut.streams(1).byte_len()]
-            .into_iter()
-            .chain(shortcut.mix_widths());
+        let (b, shortcut) = (&*self.backend, &self.loaded.shortcut);
+        let last_only = if self.guessing.is_some() && M::Join::FED == Fed::Merged {
+            M::Ends::picks(b, shortcut.rows(1).byte_len())
+        } else {
+            let mut widths = [shortcut.streams(1).byte_len()]
+                .into_iter()
+                .chain(shortcut.mix_widths());
+            widths.all(|width| M::Ends::picks(b, width))
+        };
         Scoring {
-            last_only: widths.all(|width| M::Ends::picks(&self.backend, width)),
+            last_only,
             picks: true,
         }
     }
@@ -1393,7 +1537,7 @@ where
                 gather,
             } => {
                 at.wait()?;
-                let Work::Tokens((_, params, weights)) = &self.part(*sublayer)?.work else {
+                let Work::Tokens((_, params, weights)) = self.work(*sublayer)? else {
                     return Err(other_kind(*sublayer));
                 };
                 let ids = self.backend.read_back(values.buffer(*ids)?)?;
@@ -1408,7 +1552,7 @@ where
                 let gather = gather.take().ok_or_else(|| {
                     Error::InvalidConfig(format!("no rows gathered for part {sublayer}"))
                 })?;
-                let Work::Tokens((_, params, _)) = &self.part(*sublayer)?.work else {
+                let Work::Tokens((_, params, _)) = self.work(*sublayer)? else {
                     return Err(other_kind(*sublayer));
                 };
                 let gathered = M::Tokens::finish(&self.backend, params, gather)?;
@@ -1486,7 +1630,10 @@ impl<L, I: Iterator<Item = (Cut, Option<L>)>> UnzipLandings<L> for I {
 }
 
 /// Whether `parts` are those that `layout` lays out.
-fn same_parts<M: Model, B: Backend>(parts: &[Part<M, B>], layout: &Layout) -> bool
+fn same_parts<M: Model, B: Backend, R: ResidualKind>(
+    parts: &[Part<M, B, R>],
+    layout: &Layout,
+) -> bool
 where
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
@@ -1543,6 +1690,8 @@ struct Settings<H, S, A> {
     arithmetic: A,
     /// Whether each head's scores are followed by each row's best token, picked on the device ([`Block::Best`]).
     picks: bool,
+    /// What its layer that guesses, if it has one, is fed of the trunk's rows ([`DraftJoin::FED`]).
+    fed: Fed,
 }
 
 /// The plan of a model that is made of `layout`, and of `guessing` after it if it guesses, as `settings` say. A prompt chunk scores
@@ -1619,39 +1768,72 @@ fn plan<B: Backend>(
     if let Some(training) = training {
         return statistics(plan, (streams, last), training);
     }
-    let first =
-        u16::try_from(layout.len()).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
-    let merged = match (shape, scored) {
-        (StepShape::Prefill { .. }, Scored::Nothing) => {
-            merge::<B>(&mut plan, 0, (streams, last), &[]);
-            if let Some(guessing) = guessing {
-                draft_stages(&mut plan, first, guessing, streams, settings)?;
-            }
-            // Nothing after each state's last writer is read.
-            plan.drop_unread();
-            return Ok(plan);
-        }
-        // Each sequence's last row of the streams, and of the mix that the merge reads, so that the last mix runs on those alone. A
-        // chunk of one row is its last.
-        (StepShape::Prefill { tokens }, Scored::Last) if tokens > 1 => {
-            let block = Block::LastRows {
-                mix: last.is_some(),
-            };
-            let inputs: Vec<_> = [streams].into_iter().chain(last).collect();
-            let picked = push_all(&mut plan, block, &inputs, &[]);
-            (picked[0], picked.get(1).copied())
-        }
-        _ => (streams, last),
+    let draft = match guessing {
+        Some(guessing) => Some((first_draft_part(layout)?, guessing)),
+        None => None,
     };
-    let [row] = merge::<B>(&mut plan, 0, merged, &[]);
-    let [logits] = push(&mut plan, Block::Head, &[row], &[]);
-    if settings.picks {
-        push::<B, 1>(&mut plan, Block::Best, &[logits], &[]);
+    // Where the layer that guesses is fed the trunk's rows merged, every row is merged once, and the head reads its rows of those.
+    let every = draft.is_some() && settings.fed == Fed::Merged;
+    let every = every.then(|| merge::<B>(&mut plan, 0, (streams, last), &[])[0]);
+    let scored = match (shape, scored) {
+        (StepShape::Prefill { .. }, Scored::Nothing) => None,
+        // A chunk of one row is its last.
+        (StepShape::Prefill { tokens }, Scored::Last) if tokens > 1 => {
+            Some(last_rows(&mut plan, every, (streams, last)))
+        }
+        _ => Some(every.unwrap_or_else(|| merge::<B>(&mut plan, 0, (streams, last), &[])[0])),
+    };
+    if let Some(row) = scored {
+        let [logits] = push(&mut plan, Block::Head, &[row], &[]);
+        if settings.picks {
+            push::<B, 1>(&mut plan, Block::Best, &[logits], &[]);
+        }
     }
-    if let Some(guessing) = guessing {
-        draft_stages(&mut plan, first, guessing, streams, settings)?;
+    if let Some((first, guessing)) = draft {
+        draft_stages(
+            &mut plan,
+            first,
+            guessing,
+            every.unwrap_or(streams),
+            settings,
+        )?;
+    }
+    if scored.is_none() {
+        // Nothing after each state's last writer is read.
+        plan.drop_unread();
     }
     Ok(plan)
+}
+
+/// Each sequence's last row, merged: of `merged`, every row merged already, or else of the streams, and of the mix that the merge
+/// reads, merged after they are picked, so that the merge runs on those alone.
+fn last_rows<B: Backend>(
+    plan: &mut StepPlan<B>,
+    merged: Option<ValueId>,
+    (streams, mix): (ValueId, Option<ValueId>),
+) -> ValueId {
+    if let Some(rows) = merged {
+        return push::<B, 1>(plan, Block::LastRows { mix: false }, &[rows], &[])[0];
+    }
+    let block = Block::LastRows { mix: mix.is_some() };
+    let inputs: Vec<_> = [streams].into_iter().chain(mix).collect();
+    let picked = push_all(plan, block, &inputs, &[]);
+    merge::<B>(plan, 0, (picked[0], picked.get(1).copied()), &[])[0]
+}
+
+/// The number of the first part of a layer that guesses after the trunk's parts, `layout`.
+fn first_draft_part(layout: &Layout) -> Result<u16> {
+    u16::try_from(layout.len()).map_err(|_| {
+        Error::InvalidConfig("too many parts for a layer that guesses after them".into())
+    })
+}
+
+/// What a layer that guesses is fed, as `fed` says, of `rows` rows of a trunk whose streams are `trunk`.
+fn fed_rows(fed: Fed, trunk: &impl Streams, rows: usize) -> TensorDesc {
+    match fed {
+        Fed::Streams => trunk.streams(rows),
+        Fed::Merged => trunk.rows(rows),
+    }
 }
 
 /// The rows that the host gathers for the token parts of `layout` that `hosted` says, by part, read by ids of the step's `tokens`. The
@@ -2003,14 +2185,14 @@ fn part_stages<B: Backend>(
     }
 }
 
-/// Appends the layer that guesses, `guessing`, whose first part is `first`, on the trunk's `streams` of every row, before the last
-/// mix. Every pair goes through its first part; in a check or a decode, each sequence's last kept pair goes on to the head. Its
-/// routers read the rows' tokens if `tokens`.
+/// Appends the layer that guesses, `guessing`, whose first part is `first`, on `fed`, what it's fed of every row of the trunk. Every pair
+/// goes through its first part; in a check or a decode, each sequence's last kept pair goes on to the head. Its routers read the rows'
+/// tokens if `tokens`.
 fn draft_stages<B: Backend>(
     plan: &mut StepPlan<B>,
     first: u16,
     guessing: &DraftLayout,
-    streams: ValueId,
+    fed: ValueId,
     settings: &Settings<
         impl Fn(u16) -> bool,
         impl Fn(u16) -> bool,
@@ -2026,7 +2208,7 @@ fn draft_stages<B: Backend>(
     };
     let after = plan.input(ValueKind::Tokens);
     let block = Block::DraftInput;
-    let [mut streams] = push(plan, block, &[streams, after], &[waiting(Effect::Writes)]);
+    let [mut streams] = push(plan, block, &[fed, after], &[waiting(Effect::Writes)]);
     let mut pending: Option<(u16, ValueId, ValueId)> = None;
     let mut passed = HashMap::new();
     for (at, work) in guessing.parts.iter().enumerate() {
