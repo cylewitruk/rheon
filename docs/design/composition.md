@@ -184,15 +184,18 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
 
 | Part | Contract (`rheon::builder`) | Unless told otherwise | Its settings |
 | ---- | ---- | ---- | ---- |
-| The store of experts | `store::MakeStore<B, X>` | `OnDemand`, over a reader (`MakeReader`: `Disks`) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
+| The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `OnDemand`, over a reader (`MakeReader`: `Disks`, or `Given`) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
 | What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
 | The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | None: a rank alone. `inproc`'s two ends make themselves; `AppleRdma` (`builder::metal`) makes either end, from JACCL's environment or from a device and the routing end's address | `link` |
 | Who runs which expert | `placement::AssignExperts`, on the rank that routes | `HelperShare` | `placement` |
 
 A store is made in two phases. Its sources are opened first, which says what experts the rank holds. Once the placement is known, the
 store is made for the experts the rank runs: those to be loaded first are, and whether they stay is told to the guesser. So a store that
-must know its experts up front, such as `Resident`, can be one. A rank that serves makes its store and its guesser when it hears its
-number and the placement, before it answers, and acknowledges what its guesser, as made, observes (below). What assigns experts is given the catalog and what each rank's disks hold, and gives each expert an owner;
+must know its experts up front, such as `Resident`, can be one. What a store reads from is opened of the experts' folder and of their
+tensors as the model reads them (`ExpertFiles`): `Disks` reads the folder's files, and `Given` the tensors the builder is given, slices of
+stacks among them, which it holds for as long as the store lives (an `Arc` of them shares them, where a bare `TensorFile` is copied whole); it has an
+expert if they hold its record, and its slots are as large as the largest of those. A rank that serves makes its store and its guesser when it hears its
+number and the placement, before it answers, and acknowledges what its guesser, as made, observes (below). What assigns experts is given the catalog and what each rank holds, and gives each expert an owner;
 the builder refuses a placement that leaves an expert out, names a rank that isn't there, or gives a rank one it lacks.
 
 **What a guesser observes** is its own (`Guesses::observing`), as made: none for one that isn't, as when guessing is off or a rank's

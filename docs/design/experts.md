@@ -60,7 +60,7 @@ any experts of a layer whatever their sizes, each in one piece:
 | ---- | ---- |
 | `Resident` | Every expert loaded once, and kept |
 | `OnDemand<B, R, K>` | A fixed number of slots, loaded when asked for, with rule `K` for what stays |
-| `Reader` | Where records come from: `SourceReader` over any `TensorSource` (which may be a mapped checkpoint), `MemoryReader` |
+| `Reader` | Where records come from: `SourceReader` over any `TensorSource` (which may be a mapped checkpoint), which has an expert if its source holds the record's tensors, and is sized by the largest of those; `MemoryReader` |
 | `Disks` (`rheon-experts-ssd`) | Reads records from a checkpoint's files (past the system's cache on macOS, as whole blocks on Apple silicon), from one copy or several, plain or contiguous |
 | `Hosted<R>` | A host-memory tier between a device store and a reader from disk, for devices with memory of their own |
 | `Stacked` | Experts whose tensors are slices of stacked tensors |
@@ -72,7 +72,8 @@ and how many of them use each expert, and names what to drop among what nothing 
 ready for the GPU).
 
 The builder takes what makes a rank's store (`rheon::builder::store::MakeStore`, [composition](composition.md#builder)): by default an
-`OnDemand` over `Disks` that keeps by `Faded`, its rule and its reader each replaceable (`OnDemand::keeping`, `reading`). It names what the
+`OnDemand` over `Disks` that keeps by `Faded`, its rule and its reader each replaceable (`OnDemand::keeping`, `reading`): `Given` reads
+the experts from the tensors the builder is given, through a `SourceReader` of their stacked view, in place of the folder's files. It names what the
 rank holds, makes the store for what the rank runs, and tells a report its room and what it read.
 
 ## Expert streaming

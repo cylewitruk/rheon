@@ -15,8 +15,13 @@ use std::{
 };
 
 use rheon::{
-    Architecture, Backend as _, Dense, Engine, ExpertKey, Guesses, Need, Observing, Result,
-    builder::{Ready, Served, sections::RoutedSettings},
+    Architecture, Backend as _, Dense, Engine, ExpertKey, ExpertStore, Guesses, Need, Observing,
+    Result, Sequence,
+    builder::{
+        Ready, Served,
+        sections::RoutedSettings,
+        store::{Faded, Given, OnDemand},
+    },
     chat::{
         Choosing, Content, Conversation, Finish, Format as _, Message, Request,
         testing::{self as made, Scripted},
@@ -32,13 +37,14 @@ use rheon::{
     sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
     settings::{Layers, Settings},
+    states::KeptPaired,
     testing::{
         self, Config, Lands, MadeUpRelease, MadeUpRouted, MadeUpStaying, ROUTED, ROUTED_PRESET,
         Routing, Seen, Stays, Watched, picks,
     },
     transport::inproc,
 };
-use rheon_testing::folder::Folder as Made;
+use rheon_testing::{folder::Folder as Made, steps::step};
 use serde_json::{Value, json};
 
 /// The prompt every run reads.
@@ -69,6 +75,56 @@ fn alone(dir: &Path, settings: Settings) -> Vec<u8> {
     let got = picks(ready.engine(), &PROMPT, NEW);
     ready.finish(Ok(())).unwrap();
     got
+}
+
+/// The model in `dir` through the builder alone, of `tensors`, with `settings`, its experts read from those tensors and not from the
+/// folder's files: its picks, and how many experts it guessed, if it guesses.
+fn given(
+    dir: &Path,
+    tensors: &Arc<Checkpoint<Vec<u8>>>,
+    settings: Settings,
+) -> (Vec<u8>, Option<u64>) {
+    let mut ready = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(dir, tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)))
+        .with_settings(settings)
+        .build()
+        .unwrap();
+    let got = picks(ready.engine(), &PROMPT, NEW);
+    let guessed = ready.guessed().map(|[guessed, _]| guessed);
+    ready.finish(Ok(())).unwrap();
+    (got, guessed)
+}
+
+/// The rows a sequence keeps, by where they start and how many they are, as bytes.
+type Kept = Vec<(usize, usize, Vec<u8>)>;
+
+/// The bits of the scores of every row of `model`, and what its sequence keeps, after each step: a prompt in two pieces, then
+/// decodes.
+fn steps<S: ExpertStore<Backend> + Send + Sync + 'static>(
+    model: &testing::RoutedModel<Backend, Arc<S>, Lands, Dense>,
+) -> Vec<(Vec<u32>, Kept)> {
+    let (backend, config) = (Backend::new(), model.config());
+    let mut sequence = Sequence::new(model.state().unwrap());
+    let mut steps = Vec::new();
+    for tokens in [&PROMPT[..6], &PROMPT[6..], &[44], &[7]] {
+        let scores = step(&backend, (model, config), &mut sequence, tokens, None);
+        let mut kept = Vec::new();
+        for layer in 0..Config::routed().layers {
+            let Some(KeptPaired::Plain(rows)) = sequence.state().kept(layer) else {
+                unreachable!("a layer's rows")
+            };
+            for tensor in [0, 1] {
+                let cached = rows.tensor(tensor);
+                kept.extend(
+                    cached.map(|cached| (cached.start, cached.rows, cached.buffer.to_bytes())),
+                );
+            }
+        }
+        steps.push((scores.into_iter().map(f32::to_bits).collect(), kept));
+    }
+    steps
 }
 
 /// The model in `dir` made by hand, routed as `W` says: every expert loaded, on one rank with no pass.
@@ -136,6 +192,58 @@ fn staying(dir: &Path, changes: &[&str]) -> (Vec<u8>, usize) {
 }
 
 #[test]
+fn experts_read_from_the_tensors_given_are_those_read_from_its_files() {
+    let made = MadeUpRouted::folder();
+    let want = alone(&made.0, settings(&[]));
+    let tensors = Arc::new(Checkpoint::read(&made.0).unwrap());
+
+    // The same scores, and the same rows kept, step by step, with room for a layer's experts and a half.
+    let room = || settings(&["store.slots=9"]);
+    let mut disks = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(room())
+        .build()
+        .unwrap();
+    let mut held = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)))
+        .with_settings(room())
+        .build()
+        .unwrap();
+    let stepped = steps(disks.engine().model());
+    assert!(stepped.iter().all(|(_, kept)| !kept.is_empty()));
+    assert_eq!(steps(held.engine().model()), stepped);
+    disks.finish(Ok(())).unwrap();
+    held.finish(Ok(())).unwrap();
+
+    // Its weights' file gone, the tensors read before it went are all there is: they are read, and the folder's files can't be.
+    fs::remove_file(made.0.join("model.safetensors")).unwrap();
+    let from_files = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(&[]))
+        .build();
+    assert!(from_files.is_err());
+    // Room for every expert, for a layer's and a half, all loaded first, and guessed.
+    for (changes, guesses) in [
+        (&[][..], false),
+        (&["store.slots=9"], false),
+        (&["load.preload=true"], false),
+        (&["store.slots=9", "guesses.ahead=[1]"], true),
+    ] {
+        let (got, guessed) = given(&made.0, &tensors, settings(changes));
+        assert_eq!(got, want, "{changes:?}");
+        assert_eq!(
+            guessed.is_some_and(|guessed| guessed > 0),
+            guesses,
+            "{changes:?}: {guessed:?}"
+        );
+    }
+}
+
+#[test]
 fn layers_whose_experts_stay_run_without_landing() {
     let made = MadeUpStaying::folder();
     let want = by_hand::<Stays>(&made.0);
@@ -199,7 +307,10 @@ fn the_store_is_as_its_settings_say() {
     let only = format!("store.sources=[{copy:?}]");
     let refused = built!(made, tensors, settings(&[&only])).map(drop);
     let refused = refused.unwrap_err().to_string();
-    assert!(refused.contains("isn't on rank 0's disks"), "{refused}");
+    assert!(
+        refused.contains("isn't among what rank 0 holds"),
+        "{refused}"
+    );
     // With the folder after it, each is read: layer 0's experts from the folder, which alone holds them, and layer 1's from the
     // copy, the first that holds them, one reader reading one at a time.
     let both = format!("store.sources=[{copy:?}, {:?}]", made.0);

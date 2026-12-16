@@ -1,15 +1,18 @@
 //! Qwen4 read in other forms and under other names than its authors', on the CPU: unquantized it says the bytes that affine does with
 //! nothing quantized; its tensors where MLX's converters or a model of text alone put them, its experts stacked as either stacks them,
 //! change none; quantized experts in a folder of their own say what their values say plain, as do their copies, read by themselves, and
-//! as they do for a rank that has none.
+//! as they do for a rank that has none; experts read from the tensors given say what their files do.
 
 #![cfg(unix)]
 
-use std::{fs, path::Path, thread};
+use std::{fs, path::Path, sync::Arc, thread};
 
 use rheon::{
     DType, Dense, Engine, Error, FromFiles, Result, TensorDesc, TensorFile, TensorSource as _,
-    builder::tensors::{VisitForm, find_form},
+    builder::{
+        store::{Faded, Given, OnDemand},
+        tensors::{VisitForm, find_form},
+    },
     cpu::Backend,
     family::{Migrate as _, Model as _, Release, Size, Sizes, Tensors},
     quant_mlx::{Affine, AffineParams},
@@ -74,6 +77,29 @@ macro_rules! run {
             let got = $with;
             ready.finish(Ok(got))
         })
+    }};
+}
+
+/// What the model with experts in `$dir`, stored as `$form`, of their own folder `$experts` if given, says with its experts read from the
+/// tensors it is given, which it holds in an `Arc`, and not from their files.
+macro_rules! given {
+    ($form:ty, $dir:expr, $experts:expr) => {{
+        let (dir, experts): (&Path, Option<&Path>) = ($dir, $experts);
+        let tensors = Arc::new(Checkpoint::read(dir).unwrap());
+        let apart = experts.map(|dir| Arc::new(Checkpoint::read(dir).unwrap()));
+        let opened = Tensors {
+            experts: experts.zip(apart.as_ref()),
+            ..Tensors::new(dir, &tensors).stored_as::<$form>()
+        };
+        let mut ready = Engine::for_model::<Qwen4Moe>()
+            .with_tensors(opened)
+            .using_backend(Backend::new())
+            .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)))
+            .with_settings(settings())
+            .build()
+            .unwrap();
+        let got = said(ready.engine(), &PROMPT, NEW);
+        ready.finish(Ok(got)).unwrap()
     }};
 }
 
@@ -371,6 +397,27 @@ fn an_escaped_copy_of_experts_alone_is_read_by_itself() {
         |engine| picks(engine, &PROMPT, NEW)
     );
     assert_eq!([dense.unwrap(), affine.unwrap()], [want.clone(), want]);
+}
+
+#[test]
+fn experts_read_from_the_tensors_given_say_what_their_files_say() {
+    // Each on their own, stacked as MLX stacks them, and as the authors do, a gate's rows and its up's in one tensor.
+    let (file, config) = made("moe");
+    for (tag, file) in [
+        ("qwen4-given", file.clone()),
+        ("qwen4-given-stacked", stacked(&file)),
+        ("qwen4-given-fused", fused(&file)),
+    ] {
+        let dir = folder(tag, &config, &file);
+        let want = run!(Qwen4Moe, Dense, &dir.0, None, settings(), |engine| said(
+            engine, &PROMPT, NEW
+        ));
+        assert_eq!(given!(Dense, &dir.0, None), want.unwrap(), "{tag}");
+    }
+    // Quantized, stacked and moved, in a folder of their own, while the model's folder holds other values.
+    let made = Apart::new();
+    let want = made.affine(&made.quantized.0).unwrap();
+    assert_eq!(given!(Affine, &made.model.0, Some(&made.quantized.0)), want);
 }
 
 /// Two ranks in one process, the routing one reading its experts from `lead` and the serving one from `helper`.

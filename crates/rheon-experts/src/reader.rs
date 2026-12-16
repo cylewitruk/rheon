@@ -55,10 +55,13 @@ pub trait Reader: Send + Sync {
     }
 }
 
-/// Reads experts' tensors from a checkpoint, as a catalog names them.
+/// Reads experts' tensors from a checkpoint, as a catalog names them. It has the experts whose records' tensors the checkpoint holds: a
+/// catalog may describe others, such as a peer's.
 pub struct SourceReader<X: Experts, T> {
     catalog: Arc<ExpertCatalog<X>>,
     source: T,
+    /// Bytes of the largest record that it has.
+    size: usize,
 }
 
 impl<X: Experts, T> fmt::Debug for SourceReader<X, T> {
@@ -71,19 +74,41 @@ impl<X: Experts, T> fmt::Debug for SourceReader<X, T> {
 
 impl<X: Experts, T: TensorSource> SourceReader<X, T> {
     /// Reads the experts of `catalog` from `source`.
-    pub const fn new(catalog: Arc<ExpertCatalog<X>>, source: T) -> Self {
-        Self { catalog, source }
+    pub fn new(catalog: Arc<ExpertCatalog<X>>, source: T) -> Self {
+        let held = catalog.keys().filter(|&key| holds(&catalog, &source, key));
+        let layouts = held.filter_map(|key| catalog.layout(key).ok());
+        let size = layouts.map(RecordLayout::size).max().unwrap_or(0);
+        Self {
+            catalog,
+            source,
+            size,
+        }
     }
 }
 
+/// Whether `source` holds every tensor of `key`'s record, as `catalog` names them.
+fn holds<X: Experts>(
+    catalog: &ExpertCatalog<X>,
+    source: &impl TensorSource,
+    key: ExpertKey,
+) -> bool {
+    let tensors = catalog.tensors(key);
+    tensors.is_ok_and(|names| names.iter().all(|name| source.any(name).is_some()))
+}
+
 impl<X: Experts, T: TensorSource + Send + Sync> Reader for SourceReader<X, T> {
+    /// The largest of the records it has; none if it has none.
     fn size(&self) -> usize {
-        self.catalog.size()
+        self.size
     }
 
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
         let layout = self.catalog.layout(key)?;
         Ok(layout.parts().map(|p| p.range.clone()).collect())
+    }
+
+    fn has(&self, key: ExpertKey) -> bool {
+        holds(&self.catalog, &self.source, key)
     }
 
     fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {

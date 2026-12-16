@@ -38,7 +38,7 @@ use rheon_decoder::{
     Decoder, Gated, GatedWeights, Layout, Loaded as LoadedParts, Model, NoDraft, NoTokens, Part,
     Routed as RoutedExperts, Table, TableParams, TableWeights, Work, experts_arithmetic,
 };
-use rheon_experts::Home;
+use rheon_experts::{Home, Stacks};
 use rheon_layers::{
     attn::{Attend, AttendParams, Softmax as SoftmaxOfScores, sources::All},
     base::{Add, BiasedLinear, CopyRows, Embedding, Loader, Reads as ReadsLayout, load},
@@ -67,8 +67,8 @@ use serde_json::{Value, json};
 use crate::builder::{
     Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
     family::{
-        self, ConfigOf, ExpertParts, ExpertSource, Family, LoadDense, LoadRouted, Loaded, Opened,
-        OptionsOf, Reads, Release, Size, Sizes, tagged_as,
+        self, ConfigOf, ExpertParts, ExpertSource, Family, LoadDense, LoadRouted, Loaded, Names,
+        Opened, OptionsOf, Reads, Release, Size, Sizes, tagged_as,
     },
     guesser::Routers,
     link::MakeLink,
@@ -819,6 +819,14 @@ impl Family for MadeUpFamily {
     type Config = Config;
     type Options = Options;
 
+    /// After nothing, an embedding `embed` and a head `head`; its experts each on their own, or stacked as MLX stacks them.
+    fn names() -> Names {
+        Names {
+            stacks: vec![Stacks::new("experts", "switch_mlp")],
+            ..Names::only(Home::new("", "head"), "embed")
+        }
+    }
+
     fn experts(config: &Config, _: &Options, _: Home) -> Result<Vec<LayerNames>> {
         if config.experts == 0 {
             return Ok(Vec::new());
@@ -828,7 +836,7 @@ impl Family for MadeUpFamily {
 
     fn reads(_: &Config, _: &Options) -> impl Fn(&str) -> Reads {
         |name: &str| {
-            if name.contains(".experts.") {
+            if name.contains(".experts.") || name.contains(".switch_mlp.") {
                 Reads::Expert
             } else {
                 Reads::Matrix
