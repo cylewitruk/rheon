@@ -173,8 +173,8 @@ row waited before it and `e` 1 if its last kept row waits after it, as a prompt 
 - **Published together:** the trunk's kept rows, the guessing layer's pairs and the new waiting row, all or none. A failure in the
   guessing layer, after the head, publishes nothing either.
 
-**Picked on the device.** A plan made with `PlanCtx::picking`, where the model plans picks (GLM-5's; the shared decoder refuses
-them), gives each scored row's best token (`Best`, `best_token`: the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row
+**Picked on the device.** A plan made with `PlanCtx::picking`, where the model plans picks (GLM-5's, and the shared decoder's after
+each head, its guessing layer's too), gives each scored row's best token (`Best`, `best_token`: the highest score, the lowest id of a tie, `NOT_A_NUMBER` for a row
 with a NaN) in place of its scores; the host reads those at the cut and decides what a check keeps. Deciding on the device as well,
 with no cut after the head, waits on two hosts ([#177](https://github.com/cylewitruk/rheon/issues/177)).
 
