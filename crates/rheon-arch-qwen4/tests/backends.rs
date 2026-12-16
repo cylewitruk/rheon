@@ -90,8 +90,7 @@ macro_rules! routed_builds_on {
     };
 }
 
-// Not CUDA's backend yet. It lacks, of the layers of either: `PoolKeys`, `RectifiedScores`, `ExpandBlocks` and
-// `Residual<GatedStreams>`; and of the one with experts besides: `ShortConv`, `StreamGate`, `MoeRouted<Swiglu, Affine>` and
+// Not CUDA's backend yet. It lacks, of the layers of either: `PoolKeys`, `RectifiedScores` and `Residual<GatedStreams>`; and of the one with experts besides: `ShortConv`, `StreamGate`, `MoeRouted<Swiglu, Affine>` and
 // `PackedRoutes<Softmax, OfScores>`.
 dense_builds_on!(rheon::cpu::Backend, Dense);
 dense_builds_on!(rheon::cpu::Backend, Affine);

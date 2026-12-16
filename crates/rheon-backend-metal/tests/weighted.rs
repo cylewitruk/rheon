@@ -12,8 +12,8 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        DotOrder, HeadSum, IndexScores, MaskBlocks as _, PickBest as _, PickParams, ScoreParams,
-        ScoredRows, UNPICKED,
+        BlockOrder, DotOrder, HeadSum, IndexScores, MaskBlocks as _, PickBest as _, PickParams,
+        ScoreParams, ScoredRows, UNPICKED,
     },
     base::{RowBlockMax as _, load},
 };
@@ -502,8 +502,10 @@ where
     }))
 }
 
-/// Picks with and without a mask, by counting and by a threshold at the same places, as the CPU picks: masks of none, some and all,
-/// bytes other than 1, ties masked out, counts under and over, none and fewer eligible than kept, NaN and -∞.
+/// Picks with and without a mask, by place (by counting and by a threshold at the same places) and by score (ranked and merged), as the
+/// CPU picks: masks of none, some and all, bytes other than 1, ties masked out, counts under and over, none and fewer eligible than
+/// kept, NaN and -∞; rows of one ranked chunk and of several, merged once and more, keeping fewer than a chunk, more, and more than
+/// they have.
 #[test]
 fn masked_picks_are_the_cpus() {
     let (metal, cpu) = (Backend::new().unwrap(), Cpu::new());
@@ -529,6 +531,8 @@ fn masked_picks_are_the_cpus() {
         (1024, 512),
         (5000, 64),
         (100, 128),
+        (2500, 1500),
+        (1500, 2048),
     ] {
         let counts = [
             0,
@@ -559,33 +563,41 @@ fn masked_picks_are_the_cpus() {
                 (0..rows * places).map(|i| u8::from(i % 97 < 3)).collect(),
             ),
         ];
-        let params = PickParams { places, keep };
-        for (name, mask) in
-            iter::once(("unmasked", None)).chain(masks.iter().map(|(n, m)| (*n, Some(&m[..]))))
-        {
-            let want = picked(
-                &cpu,
-                params,
-                &scores,
-                &counts,
-                mask,
-                |batch, [s, c], m, out| cpu.pick_best(batch, &params, s, c, m, out),
-            );
-            for form in [None, Some(PickForm::Counting), Some(PickForm::Threshold)] {
-                if form == Some(PickForm::Counting) && places > 1024 {
-                    continue;
-                }
-                let got = picked(
-                    &metal,
+        let masks =
+            iter::once(("unmasked", None)).chain(masks.iter().map(|(n, m)| (*n, Some(&m[..]))));
+        for (name, mask) in masks {
+            for order in [BlockOrder::ByPlace, BlockOrder::ByScore] {
+                let params = PickParams {
+                    places,
+                    keep,
+                    order,
+                };
+                let want = picked(
+                    &cpu,
                     params,
                     &scores,
                     &counts,
                     mask,
-                    |batch, [s, c], m, out| {
-                        pick_best_in(&metal, batch, form, &params, [s, c], m, out)
-                    },
+                    |batch, [s, c], m, out| cpu.pick_best(batch, &params, s, c, m, out),
                 );
-                assert_eq!(got, want, "{params:?} {name} {form:?}");
+                for form in [None, Some(PickForm::Counting), Some(PickForm::Threshold)] {
+                    // By score, every form ranks.
+                    let counted = form == Some(PickForm::Counting) && places > 1024;
+                    if counted || (order == BlockOrder::ByScore && form.is_some()) {
+                        continue;
+                    }
+                    let got = picked(
+                        &metal,
+                        params,
+                        &scores,
+                        &counts,
+                        mask,
+                        |batch, [s, c], m, out| {
+                            pick_best_in(&metal, batch, form, &params, [s, c], m, out)
+                        },
+                    );
+                    assert_eq!(got, want, "{params:?} {name} {form:?}");
+                }
             }
         }
     }
@@ -668,7 +680,11 @@ fn masks_of_blocks_are_the_cpus() {
             [blocks + 5, 1, 0, UNPICKED, 3, 1],
         ]
         .concat();
-        let params = PickParams { places, keep };
+        let params = PickParams {
+            places,
+            keep,
+            order: BlockOrder::ByPlace,
+        };
         let out = TensorDesc::new(DType::U8, [3, places]);
         let got = {
             let p = load::u32s(&metal, &picks).unwrap();

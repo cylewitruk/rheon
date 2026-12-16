@@ -12,11 +12,11 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention,
+        BlockOrder, CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention,
         LatentParams, LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, Rounding,
         ScoreParams, SumFrom, check_latent, check_pool_gated, check_rounding,
     },
-    base::{LayerNorm as _, Linear, NormParams, RmsNorm as _},
+    base::{LayerNorm as _, Linear, NormParams, RmsNorm as _, load},
 };
 
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
     memory::{Allocation, View},
 };
 
-/// Blocks that are ranked together.
+/// Threads of a threadgroup of attention in `f32`, and of MLX's softmax in passes.
 const CHUNK: usize = 1024;
 
 /// Rows whose blocks are ranked at the same time.
@@ -59,7 +59,7 @@ struct Choice {
 impl Choice {
     /// The keys that a row with `n` positions reads.
     fn new(index: Option<&PooledIndex>, n: usize) -> Self {
-        let Some(index) = index.filter(|index| n > index.topk) else {
+        let Some(index) = index.filter(|index| index.ranks(n - 1, BlockOrder::ByScore)) else {
             return Self {
                 keys: n,
                 blocks: 0,
@@ -111,8 +111,10 @@ struct Scratch {
 struct Lane {
     /// Their scores, in `f32`.
     scores: View,
-    /// Lists of blocks.
-    ids: [View; 2],
+    /// Lists of blocks, scratch of the ranking.
+    lists: [View; 2],
+    /// The blocks it keeps, best first.
+    ids: View,
 }
 
 /// What a row's blocks are ranked by.
@@ -301,6 +303,9 @@ impl Layer<'_> {
         params: &ScoreParams,
         rows: &[Ranked],
     ) -> Result<Vec<View>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
         let products = Products {
             heads: scratch.heads.clone(),
             sums: scratch.sums.clone(),
@@ -328,8 +333,32 @@ impl Layer<'_> {
         }
         let rows = rows.iter().map(|row| [row.blocks, row.keep]);
         let rows: Vec<_> = rows.zip(&scratch.lanes).collect();
-        // SAFETY: as above.
-        let ids = unsafe { best(self.backend, batch, Scalar::F32, &rows) }?;
+        // Each row's best, as `PickBest` ranks them: of all its blocks.
+        let counts: Vec<u32> = (rows.iter())
+            .map(|([blocks, _], _)| {
+                u32::try_from(*blocks).map_err(|_| Error::Shape(format!("{blocks} blocks")))
+            })
+            .collect::<Result<_>>()?;
+        let counts = view(&load::u32s(self.backend, &counts)?);
+        for (row, &([blocks, keep], lane)) in rows.iter().enumerate() {
+            let views = [
+                lane.scores.clone(),
+                counts.clone().part(DType::U32, row, 1),
+                lane.ids.clone(),
+            ];
+            // SAFETY: as above; the lists of scratch hold an entry per block, and the ids one per block a row keeps.
+            unsafe {
+                index::rank_picks(
+                    self.backend,
+                    batch,
+                    views,
+                    None,
+                    lane.lists.clone(),
+                    [1, blocks, keep],
+                )
+            }?;
+        }
+        let ids: Vec<View> = rows.iter().map(|(_, lane)| lane.ids.clone()).collect();
         #[cfg(feature = "testing")]
         if let Some(capture) = &scratch.capture {
             // SAFETY: as above.
@@ -443,8 +472,8 @@ impl Layer<'_> {
     /// Scratch for every row of a call, one after another but for their rankings.
     fn reserve(&self, sequences: &[LatentState<'_, Backend>]) -> Result<Scratch> {
         let p = self.params;
-        // The most keys and gathered keys of a staged row, the most blocks of a sparse one, and the most partial sums.
-        let (mut keys, mut gathered, mut blocks, mut sums) = (0, 0, 0, 0);
+        // The most keys and gathered keys of a staged row, the most blocks of a sparse one and that it keeps, and the most partial sums.
+        let (mut keys, mut gathered, mut blocks, mut kept, mut sums) = (0, 0, 0, 0, 0);
         let mut ranked = 0;
         for state in sequences {
             let start: usize = state.latents.iter().map(|part| part.rows).sum();
@@ -456,6 +485,7 @@ impl Layer<'_> {
                     if let (Some(index), true) = (&p.index, choice.blocks > 0) {
                         let complete = n / index.block;
                         blocks = blocks.max(complete);
+                        kept = kept.max(choice.blocks);
                         ranked += 1;
                         if self.profile == Profile::Replay {
                             let params = index.score_params(p.dtype, self.profile, complete);
@@ -500,7 +530,8 @@ impl Layer<'_> {
                 .map(|_| {
                     Ok(Lane {
                         scores: wide(DType::F32, [blocks, 1])?,
-                        ids: [ids()?, ids()?],
+                        lists: [ids()?, ids()?],
+                        ids: wide(DType::U32, [kept, 1])?,
                     })
                 })
                 .collect::<Result<_>>()?,
@@ -888,64 +919,15 @@ impl Backend {
 /// Rows are computed one at a time, over exactly the keys that each reads.
 impl ExactLatentAttention<Dense> for Backend {}
 
-/// Records the ids of the best of each row's blocks, best first, and returns them. A row has how many blocks there are, and how many
-/// of them are kept; its scores are of `scalar`.
-///
-/// # Safety
-///
-/// A row's lane must hold a score per block, and each of its lists an id.
-unsafe fn best(
-    backend: &Backend,
-    batch: &mut Batch,
-    scalar: Scalar,
-    rows: &[([usize; 2], &Lane)],
-) -> Result<Vec<View>> {
-    let launch = |template, blocks: usize, group: usize| Launch {
-        kernel: Kernel::new(Family::Attn, template, &[scalar.to_string()]),
-        grid: Grid::Threads([blocks, 1, 1]),
-        group: [blocks.min(group), 1, 1],
-    };
-    // Rows take each pass together, so that none waits for another.
-    for &([blocks, keep], Lane { scores, ids }) in rows {
-        let sizes = [blocks, keep, CHUNK].map(constant);
-        let [blocks_, keep_, chunk_] = sizes;
-        let buffers = [(scores.clone(), Use::Read), (ids[0].clone(), Use::Write)];
-        let arguments = Arguments::in_order(buffers, [blocks_?, keep_?, chunk_?]);
-        // A threadgroup per chunk.
-        let rank = launch("rank_blocks", blocks, CHUNK);
-        // SAFETY: both hold a value per block.
-        unsafe { base::launch(backend, batch, &rank, arguments) }?;
-    }
-    let mut lists: Vec<_> = rows.iter().map(|(_, lane)| lane.ids.clone()).collect();
-    let most = rows.iter().map(|([blocks, _], _)| *blocks).max();
-    let mut span = CHUNK;
-    while span < most.unwrap_or(0) {
-        let merging = rows.iter().zip(&mut lists);
-        for (&([blocks, keep], lane), lists) in merging.filter(|(row, _)| span < row.0[0]) {
-            let [blocks_, keep_, span_] = [blocks, keep, span].map(constant);
-            let buffers = [
-                (lane.scores.clone(), Use::Read),
-                (lists[0].clone(), Use::Read),
-                (lists[1].clone(), Use::Write),
-            ];
-            let arguments = Arguments::in_order(buffers, [blocks_?, keep_?, span_?]);
-            let merge = launch("merge_blocks", blocks, 32);
-            // SAFETY: as above; a thread reads ids only from lists that the launch before it filled.
-            unsafe { base::launch(backend, batch, &merge, arguments) }?;
-            lists.swap(0, 1);
-        }
-        span *= 2;
-    }
-    Ok(lists.into_iter().map(|[list, _]| list).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
 
     use half::bf16;
-    use rheon_core::{Backend as _, Completion as _, DenseMatrix, Queue as _, TensorView};
-    use rheon_layers::attn::{Chunk, IndexWeights};
+    use rheon_core::{
+        Backend as _, Completion as _, DenseMatrix, Queue as _, ReadBack as _, TensorView,
+    };
+    use rheon_layers::attn::{BlockOrder, Chunk, IndexWeights, PickBest as _, PickParams};
     use rheon_weights_safetensors::Safetensors;
 
     use crate::{buffer, gpu};
@@ -954,7 +936,7 @@ mod tests {
         Arguments, Backend, Batch, Buffer, CHUNK, CacheRows, Choice, DType, Dense, Error,
         IndexState, Lane, LatentArithmetic, LatentAttention, LatentParams, LatentState,
         LatentWeights, Launch, Layer, Linear, Matrix, PooledIndex, Profile, Ranked, Result,
-        Rounding, Scalar, ScoreParams, TensorDesc, Use, View, base, best, constant, index, view,
+        Rounding, Scalar, ScoreParams, TensorDesc, Use, View, base, constant, index, load, view,
     };
 
     type File = Safetensors<&'static [u8]>;
@@ -1108,6 +1090,7 @@ mod tests {
         }
     }
 
+    /// MLX's order of the best blocks, as `PickBest` ranks them best first, of scores of `bf16` widened to `f32`.
     #[test]
     fn blocks_are_in_mlxs_order() {
         let file = open();
@@ -1117,17 +1100,17 @@ mod tests {
             };
             let get = |part: &str| file.get(&format!("{name}.{part}")).unwrap();
             let backend = Backend::new().unwrap();
-            let scores = view(&backend.upload(&get("scores")).unwrap());
+            let scores = load::f32s(&backend, &get("scores").to_f32s().unwrap()).unwrap();
+            let counts = load::u32s(&backend, &[u32::try_from(blocks).unwrap()]).unwrap();
+            let mut ids = buffer(&backend, DType::U32, [keep]);
+            let params = PickParams {
+                places: blocks,
+                keep,
+                order: BlockOrder::ByScore,
+            };
             let queue = backend.new_queue().unwrap();
             let mut batch = queue.batch();
-            let lane = Lane {
-                scores,
-                ids: [(); 2].map(|()| view(&buffer(&backend, DType::U32, [blocks]))),
-            };
-            let rows = [([blocks, keep], &lane)];
-            // SAFETY: the buffers hold a score and an id per block.
-            let ids = unsafe { best(&backend, &mut batch, Scalar::Bf16, &rows) }.unwrap();
-            let [ids] = &ids[..] else { panic!() };
+            (backend.pick_best(&mut batch, &params, &scores, &counts, None, &mut ids)).unwrap();
             // No launch writes what it reads.
             for (_, uses) in batch.launches() {
                 let (read, written): (Vec<_>, Vec<_>) =
@@ -1139,9 +1122,8 @@ mod tests {
                 );
             }
             queue.commit(batch).wait_host().unwrap();
-            let got = ids.allocation().read();
-            let want = get("ids");
-            assert_eq!(got[..keep * 4], *want.bytes(), "{name}");
+            let got = backend.read_back(&ids).unwrap();
+            assert_eq!(got, *get("ids").bytes(), "{name}");
         }
     }
 
@@ -1597,7 +1579,7 @@ mod tests {
             let Ok([lane]) = <[Lane; 1]>::try_from(s.lanes) else {
                 panic!()
             };
-            let [first, second] = lane.ids;
+            let [first, second] = lane.lists;
             let views = [
                 s.scaled,
                 s.scores,
@@ -1607,13 +1589,26 @@ mod tests {
                 lane.scores,
                 first,
                 second,
+                lane.ids,
                 s.sums,
             ];
             views.map(|view| view.allocation().len())
         };
-        // Four keys in two blocks, and one more where a block is unfinished; fifty blocks; eight parts of a split product.
+        // Four keys in two blocks, and one more where a block is unfinished; fifty blocks, two of them kept; eight parts of a split
+        // product.
         let parts = 8 * 3 * 5 * 4;
-        let staged = [3 * 128 * 4, 60, 60, 5 * 128 * 4, 400, 200, 200, 200, parts];
+        let staged = [
+            3 * 128 * 4,
+            60,
+            60,
+            5 * 128 * 4,
+            400,
+            200,
+            200,
+            200,
+            8,
+            parts,
+        ];
         assert_eq!(sizes(2, Rounding::Staged), staged);
         assert_eq!(sizes(90, Rounding::Staged), staged);
         // As launches use it.

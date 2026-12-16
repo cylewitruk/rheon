@@ -203,6 +203,18 @@ impl PooledIndex {
     pub const fn completed(&self, start: usize, rows: usize) -> usize {
         (start + rows) / self.block - start / self.block
     }
+
+    /// Whether the row at `place` ranks its blocks, and reads those it keeps in `order`, if it keeps any (`topk ≥ block`):
+    /// [`ByScore`](BlockOrder::ByScore) once it sees more than `topk` places, [`ByPlace`](BlockOrder::ByPlace) once it sees more
+    /// complete blocks than it keeps. Any other row reads its first blocks.
+    pub const fn ranks(&self, place: usize, order: BlockOrder) -> bool {
+        let keep = self.topk / self.block;
+        keep > 0
+            && match order {
+                BlockOrder::ByScore => place + 1 > self.topk,
+                BlockOrder::ByPlace => (place + 1) / self.block > keep,
+            }
+    }
 }
 
 /// Weights of a latent-attention layer. Matrices are `M`, the rest `f32` buffers.
@@ -351,6 +363,20 @@ pub fn check_rows<B: Backend>(
         total = total.saturating_add(r.rows);
     }
     Ok(total)
+}
+
+/// The first `count` rows of `parts`, or all if there are fewer, leaving out parts of none.
+pub fn first_rows<'a, B: Backend>(
+    parts: &[CacheRows<'a, B>],
+    count: usize,
+) -> Vec<CacheRows<'a, B>> {
+    let mut left = count;
+    let parts = parts.iter().filter(|part| part.rows > 0).map_while(|part| {
+        let rows = part.rows.min(left);
+        left -= rows;
+        (rows > 0).then_some(CacheRows { rows, ..*part })
+    });
+    parts.collect()
 }
 
 /// Checks one sequence's index against its position and rows.

@@ -48,64 +48,134 @@ template <typename T, typename I, bool OFFSET, bool POSITIVE>
   out[at.y * size_t(width) + at.x] = static_cast<T>(sum);
 }
 
-// The best `keep` blocks of every `chunk` blocks, best first, at the start of the chunk's place. A threadgroup per chunk, of at most
-// 1,024, which reads the chunk's scores once.
-template <typename T>
-[[kernel, max_total_threads_per_threadgroup(1024)]] void rank_blocks(
-    const device T* scores [[buffer(0)]],
-    device uint* ids [[buffer(1)]],
-    const constant int& blocks [[buffer(2)]],
-    const constant int& keep [[buffer(3)]],
-    const constant int& chunk [[buffer(4)]],
-    uint at [[thread_position_in_grid]],
+// A score's key, from its bits alone, so that no comparison of floats flushes a subnormal: in an order that `rank` agrees with, `−0`
+// as `+0`, every NaN one key below `−∞`.
+inline uint ordered(float score) {
+  uint bits = as_type<uint>(score);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return 0;
+  }
+  bits = (bits & 0x7fffffffu) == 0 ? 0 : bits;
+  return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
+}
+
+// Whether place `a` of a row, eligible if `a_ok`, comes before its place `b`: eligible places first, the higher key (`ordered`) first,
+// the earlier of equal ones; then the others by place.
+inline bool precedes(bool a_ok, uint a, uint a_id, bool b_ok, uint b, uint b_id) {
+  if (a_ok != b_ok) {
+    return a_ok;
+  }
+  return a_ok && a != b ? a > b : a_id < b_id;
+}
+
+// Whether place `id` of a row is eligible: among its first `count`, and, if `MASKED`, its byte of `mask` isn't zero.
+template <bool MASKED>
+inline bool eligible_place(const device uchar* mask, size_t row_start, uint count, uint id) {
+  return id < count && (!MASKED || mask[row_start + id] != 0);
+}
+
+// Each row's places ranked best first, as `precedes` ranks their keys, its eligible places its first `min(counts[row], places)` and, if
+// `MASKED`, those whose byte of `mask` isn't zero. Of every `chunk` places of a row, the best `keep`, at the start of the chunk's place
+// in the row's list of `ids`, `places` wide; or, if `LAST` (a row is one chunk), the row's best `keep` in its row of `ids`, `keep` wide,
+// those that aren't eligible and those past its places `UNPICKED`. A threadgroup per chunk of a row, of at most 1,024, which reads the
+// chunk's scores once.
+template <bool MASKED, bool LAST>
+[[kernel, max_total_threads_per_threadgroup(1024)]] void rank_places(
+    const device float* scores [[buffer(0)]],
+    const device uint* counts [[buffer(1)]],
+    const device uchar* mask [[buffer(2)]],
+    device uint* ids [[buffer(3)]],
+    const constant uint& places [[buffer(4)]],
+    const constant uint& keep [[buffer(5)]],
+    const constant uint& chunk [[buffer(6)]],
+    uint2 at [[thread_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float held[1024];
-  const uint first = at / chunk * chunk, end = min(first + chunk, uint(blocks));
-  held[tid] = float(scores[at]);
+  threadgroup uint held[1024];
+  threadgroup bool eligible[1024];
+  const uint place = at.x;
+  const size_t row_start = size_t(at.y) * places;
+  const uint count = min(counts[at.y], places);
+  const uint first = place / chunk * chunk, end = min(first + chunk, places);
+  // The scores of places that aren't eligible aren't read: past a row's count they may be unwritten.
+  const bool own_ok = eligible_place<MASKED>(mask, row_start, count, place);
+  held[tid] = own_ok ? ordered(scores[row_start + place]) : 0;
+  eligible[tid] = own_ok;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float score = held[tid];
-  const uint base = at - tid;
+  const uint score = held[tid];
+  const bool mine = eligible[tid];
+  const uint base = place - tid;
   uint rank = 0;
   for (uint other = first; other < end; other++) {
-    rank += before(held[other - base], other, score, at);
+    rank += precedes(eligible[other - base], held[other - base], other, mine, score, place);
   }
-  if (rank < uint(keep)) {
-    ids[first + rank] = at;
+  if (!LAST) {
+    if (rank < keep) {
+      ids[row_start + first + rank] = place;
+    }
+    return;
+  }
+  device uint* own = ids + size_t(at.y) * keep;
+  if (rank < keep) {
+    own[rank] = mine ? place : 0xFFFFFFFFu;
+  }
+  for (uint i = places + place; i < keep; i += places) {
+    own[i] = 0xFFFFFFFFu;
   }
 }
 
-// Merges pairs of sorted lists, each at the start of a place of `span` blocks, keeping the best `keep` of both.
-template <typename T>
-[[kernel]] void merge_blocks(
-    const device T* scores [[buffer(0)]],
-    const device uint* ids [[buffer(1)]],
-    device uint* out [[buffer(2)]],
-    const constant int& blocks [[buffer(3)]],
-    const constant int& keep [[buffer(4)]],
-    const constant int& span [[buffer(5)]],
-    uint at [[thread_position_in_grid]]) {
-  const uint mine = at / span * span, position = at - mine;
-  const uint first = at / (2 * span) * (2 * span);
+// Merges pairs of a row's lists of places, ranked as `rank_places` ranks them, each at the start of a place of `span` in the row's list
+// of `lists`, `places` wide, keeping the best `keep` of both: into `out` likewise, or, if `LAST` (a pair is the row), as `rank_places`
+// writes its last.
+template <bool MASKED, bool LAST>
+[[kernel]] void merge_places(
+    const device float* scores [[buffer(0)]],
+    const device uint* counts [[buffer(1)]],
+    const device uchar* mask [[buffer(2)]],
+    const device uint* lists [[buffer(3)]],
+    device uint* out [[buffer(4)]],
+    const constant uint& places [[buffer(5)]],
+    const constant uint& keep [[buffer(6)]],
+    const constant uint& span [[buffer(7)]],
+    uint2 at [[thread_position_in_grid]]) {
+  const uint place = at.x;
+  const size_t row_start = size_t(at.y) * places;
+  const uint count = min(counts[at.y], places);
+  device uint* own = LAST ? out + size_t(at.y) * keep : out + row_start;
+  if (LAST) {
+    for (uint i = places + place; i < keep; i += places) {
+      own[i] = 0xFFFFFFFFu;
+    }
+  }
+  const uint mine = place / span * span, position = place - mine;
+  const uint first = place / (2 * span) * (2 * span);
   const uint theirs = mine == first ? first + span : first;
-  auto held = [&](uint start) { return start >= uint(blocks) ? 0u : min(min(uint(span), uint(keep)), uint(blocks) - start); };
+  auto held = [&](uint start) { return start >= places ? 0u : min(min(span, keep), places - start); };
   if (position >= held(mine)) {
     return;
   }
-  const uint id = ids[at];
-  const float score = scores[id];
-  // How many of the other list come before this block.
+  const device uint* listed = lists + row_start;
+  const uint id = listed[place];
+  const bool ok = eligible_place<MASKED>(mask, row_start, count, id);
+  const uint score = ok ? ordered(scores[row_start + id]) : 0;
+  // How many of the other list come before this place.
   uint low = 0, high = held(theirs);
   while (low < high) {
-    const uint middle = (low + high) / 2, other = ids[theirs + middle];
-    if (before(scores[other], other, score, id)) {
+    const uint middle = (low + high) / 2, other = listed[theirs + middle];
+    const bool other_ok = eligible_place<MASKED>(mask, row_start, count, other);
+    const uint key = other_ok ? ordered(scores[row_start + other]) : 0;
+    if (precedes(other_ok, key, other, ok, score, id)) {
       low = middle + 1;
     } else {
       high = middle;
     }
   }
   const uint rank = position + low;
-  if (rank < uint(keep)) {
-    out[first + rank] = id;
+  if (rank < keep) {
+    if (LAST) {
+      own[rank] = ok ? id : 0xFFFFFFFFu;
+    } else {
+      own[first + rank] = id;
+    }
   }
 }
 
@@ -596,17 +666,6 @@ template <typename T>
     sum = sum + float(keys[first + size_t(j) * dim]);
   }
   out[size_t(at.y) * dim + at.x] = static_cast<T>(sum / float(block));
-}
-
-// A score's key, from its bits alone, so that no comparison of floats flushes a subnormal: in an order that `rank` agrees with, `−0`
-// as `+0`, every NaN one key below `−∞`.
-inline uint ordered(float score) {
-  uint bits = as_type<uint>(score);
-  if ((bits & 0x7fffffffu) > 0x7f800000u) {
-    return 0;
-  }
-  bits = (bits & 0x7fffffffu) == 0 ? 0 : bits;
-  return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
 }
 
 // Each row's best `keep` of its eligible places, as their keys (`ordered`) rank them, the earlier of equal first, ascending by place, then `UNPICKED`: its first `min(counts[row],

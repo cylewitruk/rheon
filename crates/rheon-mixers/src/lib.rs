@@ -10,6 +10,7 @@ mod back;
 mod delta;
 mod indexed;
 mod keys;
+mod picks;
 mod reading;
 
 pub use attention::{
@@ -21,10 +22,13 @@ pub use back::{
     Remade, RotationBack, StatesBack, Turn, WrittenGrads,
 };
 pub use delta::{GatedDelta, GatedDeltaLayer, delta_state};
-pub use indexed::{Indexed, IndexedParams, IndexedRows, IndexedTerms, IndexedWeights, pick_places};
+pub use indexed::{Indexed, IndexedParams, IndexedTerms, IndexedWeights};
 pub use keys::{
     GatedGrouped, GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights,
     Keys, KeysCx, KeysSlots,
+};
+pub use picks::{
+    Best, BlockScorer, BlockSelector, IndexedRows, Rectified, Weighted, best_blocks, pick_places,
 };
 pub use reading::{Reading, ReadingSlots};
 pub use rheon_states::{Either, Or};

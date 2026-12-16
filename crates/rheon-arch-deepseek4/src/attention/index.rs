@@ -6,8 +6,8 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        Channels, DotOrder, HeadSum, IndexScores, MaskBlocks, Pairs, PickBest, PickParams, Rotate,
-        RotateParams, ScoreParams, ScoredRows, Span, reciprocal_root,
+        BlockOrder, Channels, DotOrder, HeadSum, IndexScores, MaskBlocks, Pairs, PickBest,
+        PickParams, Rotate, RotateParams, ScoreParams, ScoredRows, Span, reciprocal_root,
     },
     base::{
         BiasedLinear, CopyRows, Product, RoundBlocks, RowBlockMax,
@@ -241,6 +241,7 @@ pub fn picks<B: IndexOps<Q>, Q: QuantFormat>(
     let pick = PickParams {
         places: width,
         keep: params.topk,
+        order: BlockOrder::ByPlace,
     };
     let mut picks = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, params.topk]))?;
     b.pick_best(batch, &pick, &scores, &counts, candidates, &mut picks)?;
@@ -311,12 +312,14 @@ pub fn candidates<B: IndexOps<Q>, Q: QuantFormat>(
     let pick = PickParams {
         places: blocks,
         keep: params.keep,
+        order: BlockOrder::ByPlace,
     };
     let mut kept = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, params.keep]))?;
     b.pick_best(batch, &pick, &pinned, &holding, None, &mut kept)?;
     let mask = PickParams {
         places: picked.places,
         keep: params.keep,
+        order: BlockOrder::ByPlace,
     };
     let mut out = b.alloc_unset(&TensorDesc::new(DType::U8, [rows, picked.places]))?;
     b.mask_blocks(batch, &mask, params.block, &kept, &mut out)?;

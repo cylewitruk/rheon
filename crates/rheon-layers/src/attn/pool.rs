@@ -2,7 +2,7 @@
 
 use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Result, TensorDesc};
 
-use crate::attn::UNPICKED;
+use crate::attn::{BlockOrder, UNPICKED};
 
 /// Sizes and arithmetic of a [`PoolGated`] reduction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,15 +93,17 @@ pub struct PickParams {
     pub places: usize,
     /// Places a row keeps.
     pub keep: usize,
+    /// The order in which a row's places are written; [`MaskBlocks`] doesn't read it.
+    pub order: BlockOrder,
 }
 
 /// Keeping each row's best scores, on the device.
 pub trait PickBest: Backend {
     /// Encodes `out`, `[rows, keep]` little-endian `u32`: of each row's eligible places, its best `keep` by [`rheon_core::rank`]
-    /// (higher first, the earlier of equal scores, NaN last), written ascending by place, then [`UNPICKED`]. `scores` is `[rows,
+    /// (higher first, the earlier of equal scores, NaN last), written in `order` (best first, or ascending by place), then [`UNPICKED`]. `scores` is `[rows,
     /// places]` `f32`. Row `r`'s eligible places are its first `min(counts[r], places)` (`u32`, one per row), and of those, if
     /// `mask` is given (`[rows, places]` `u8`), the ones whose byte isn't zero. A row with fewer than `keep` eligible places keeps them
-    /// all. A score of -∞ is a score like any other.
+    /// all. A score of -∞ is a score like any other; what a row holds past its count, which may be unwritten, changes nothing.
     fn pick_best(
         &self,
         batch: &mut Self::Batch,

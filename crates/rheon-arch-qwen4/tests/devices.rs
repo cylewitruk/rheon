@@ -727,6 +727,5 @@ mod metal {
     }
 }
 
-// Not on CUDA: its backend lacks, of the layers of either model, `PoolKeys`, `RectifiedScores`, `ExpandBlocks` and
-// `Residual<GatedStreams>`; and of the one with experts besides, `ShortConv`, `StreamGate`, `MoeRouted<Swiglu, Affine>` and
+// Not on CUDA: its backend lacks, of the layers of either model, `PoolKeys`, `RectifiedScores` and `Residual<GatedStreams>`; and of the one with experts besides, `ShortConv`, `StreamGate`, `MoeRouted<Swiglu, Affine>` and
 // `PackedRoutes<Softmax, OfScores>`.

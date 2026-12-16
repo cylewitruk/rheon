@@ -82,6 +82,60 @@ extern "C" __global__ void mask_places(const u32* marks, unsigned char* out, u64
     out[i] = marks[(i / places) * blocks + (i % places) / block] != 0 ? 1 : 0;
 }
 
+// Whether score `a` of place `x` comes before score `b` of place `y`: the higher first, NaN last, the lower place of two equal ones.
+__device__ __forceinline__ bool before_place(float a, u32 x, float b, u32 y) {
+    if (isnan(a) != isnan(b)) return !isnan(a);
+    if (!isnan(a) && a != b) return a > b;
+    return x < y;
+}
+
+// Each row's best `keep` of its eligible places, best first (`before_place`), then none: its first `min(counts[row], places)` places,
+// and of those, if there is a mask, the ones whose byte isn't zero. A thread a row, which inserts each place into its list in order.
+extern "C" __global__ void pick_ranked(const float* scores, const u32* counts, const unsigned char* mask, u32* out, u64 rows,
+                                       u64 places, u64 keep) {
+    const u64 row = index();
+    if (row >= rows) return;
+    const float* own = scores + row * places;
+    const unsigned char* allowed = mask ? mask + row * places : 0;
+    u32* picks = out + row * keep;
+    const u64 seen = (u64)counts[row] < places ? (u64)counts[row] : places;
+    u64 held = 0;
+    for (u64 p = 0; p < seen; ++p) {
+        if (allowed && allowed[p] == 0) continue;
+        u64 at = held;
+        while (at > 0 && before_place(own[p], (u32)p, own[picks[at - 1]], picks[at - 1])) --at;
+        if (at >= keep) continue;
+        for (u64 k = held < keep ? held : keep - 1; k > at; --k) picks[k] = picks[k - 1];
+        picks[at] = (u32)p;
+        if (held < keep) ++held;
+    }
+    for (u64 j = held; j < keep; ++j) picks[j] = PICKED_NONE;
+}
+
+// What each row reads, at place `places[r]`: if `slots[r]` isn't ALL_ROWS, its row of `ids` (`keep` a row) from `slots[r]`, up to the
+// first id it doesn't see, else its first `min(seen, keep)` blocks; the places of each, in order; then its unfinished block's through
+// its own if `tail`; then none, `picks` places in all. A thread a row.
+#define ALL_ROWS 0xffffffffffffffffull
+
+extern "C" __global__ void expand_blocks(const u32* ids, const u64* places, const u64* slots, u32* out, u64 rows, u64 keep,
+                                         u64 block, u64 picks, u32 tail) {
+    const u64 r = index();
+    if (r >= rows) return;
+    const u64 place = places[r], seen = (place + 1) / block;
+    u32* own = out + r * picks;
+    u64 written = 0;
+    const u64 listed = slots[r] == ALL_ROWS ? (seen < keep ? seen : keep) : keep;
+    for (u64 i = 0; i < listed; ++i) {
+        const u64 id = slots[r] == ALL_ROWS ? i : (u64)ids[slots[r] * keep + i];
+        if (id >= seen) break;
+        for (u64 j = 0; j < block; ++j) own[written++] = (u32)(id * block + j);
+    }
+    if (tail) {
+        for (u64 p = seen * block; p <= place; ++p) own[written++] = (u32)p;
+    }
+    for (; written < picks; ++written) own[written] = PICKED_NONE;
+}
+
 // A score's key, from its bits alone: in the order of `rheon_core::rank`, higher first, `-0` as `+0`, every NaN one key below -inf.
 __device__ __forceinline__ u32 score_key(u32 bits) {
     if (not_a_number(bits)) return 0;
