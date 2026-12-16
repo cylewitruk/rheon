@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use rheon_core::{Backend, ExpertStore, FromFiles, Guesses, Result, TensorSource};
 use rheon_layers::moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
-use rheon_predict::{self as predict, Accuracy, Far, Gate};
+use rheon_predict::{self as predict, Accuracy, Far, Gate, Order};
 use rheon_settings::Sections;
 
 use super::{
@@ -36,6 +36,13 @@ pub trait Routers<Q: FromFiles>: ExpertSource<Q> {
     fn routers<'a, T: TensorSource + 'a>(
         prepared: &Self::Prepared<'a, T>,
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>>;
+
+    /// The order in which a step runs its layers of experts, by which a guesser counts how far ahead a layer is. By default, by
+    /// rising number, each number a place.
+    fn order<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Order {
+        let _ = prepared;
+        Order::numeric()
+    }
 }
 
 /// What a rank guesses for: its store, and what it runs.
@@ -124,7 +131,8 @@ where
             measure: (settings.measure && this == rank.placement.routing()).then_some(rank.top),
         };
         let owns = |key| rank.placement.owner(key) == this;
-        predict::Lookahead::new(Arc::clone(rank.store), M::routers(model)?, far, owns).map(Some)
+        let (store, routers) = (Arc::clone(rank.store), M::routers(model)?);
+        predict::Lookahead::in_order(store, routers, far, owns, M::order(model)).map(Some)
     }
 
     /// Once its thread has taken in what it was told.

@@ -22,13 +22,18 @@ use rheon_mixers::{
 use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, Table};
 
 mod build;
+mod experts;
 mod load;
 mod resolve;
 
-pub use build::{Described, build};
+pub use build::{Built, Described, build, build_with};
+pub use experts::{
+    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, OfScoresSpec, RouteChoice,
+    RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec, WeighChoice,
+};
 pub use load::{
     LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadKeys, LoadMixer, LoadRotation, LoadShortcut,
-    LoadedDeclaration, LoadedSpec, StateParamsOf, load,
+    LoadedDeclaration, LoadedSpec, RowType, StateParamsOf, load,
 };
 pub use resolve::Resolved;
 
@@ -67,8 +72,8 @@ pub trait Choices: 'static {
     type Ends: Describe;
     /// How a layer that guesses joins the trunk.
     type Join: Describe;
-    /// Routed experts: [`NoExperts`] for a dense model.
-    type Experts: Describe;
+    /// Routed experts: [`NoExperts`] for a dense model, or [`RoutedExperts`].
+    type Experts: ExpertsChoice;
 }
 
 /// The choices named, and the plain ones for the rest.
@@ -103,7 +108,7 @@ where
     E: Describe,
     T: Describe,
     J: Describe,
-    X: Describe,
+    X: ExpertsChoice,
 {
     type Mixer = M;
     type Feed = F;
@@ -460,6 +465,8 @@ pub enum Declaration<C: Choices> {
     Mixer(Declared<Desc<C::Mixer>>),
     /// What else a layer does.
     Feed(Declared<Desc<C::Feed>>),
+    /// Routed experts, and a feed beside them.
+    Experts(DeclaredExperts<Desc<C::Experts>, Desc<C::Feed>>),
 }
 
 impl<C: Choices> Clone for Declaration<C> {
@@ -467,6 +474,7 @@ impl<C: Choices> Clone for Declaration<C> {
         match self {
             Self::Mixer(declared) => Self::Mixer(declared.clone()),
             Self::Feed(declared) => Self::Feed(declared.clone()),
+            Self::Experts(declared) => Self::Experts(declared.clone()),
         }
     }
 }
@@ -476,6 +484,7 @@ impl<C: Choices> fmt::Debug for Declaration<C> {
         match self {
             Self::Mixer(declared) => f.debug_tuple("Mixer").field(declared).finish(),
             Self::Feed(declared) => f.debug_tuple("Feed").field(declared).finish(),
+            Self::Experts(declared) => f.debug_tuple("Experts").field(declared).finish(),
         }
     }
 }
@@ -485,6 +494,7 @@ impl<C: Choices> PartialEq for Declaration<C> {
         match (self, other) {
             (Self::Mixer(a), Self::Mixer(b)) => a == b,
             (Self::Feed(a), Self::Feed(b)) => a == b,
+            (Self::Experts(a), Self::Experts(b)) => a == b,
             _ => false,
         }
     }
@@ -501,7 +511,32 @@ pub struct Declared<D> {
     pub entry: Option<String>,
 }
 
-/// What a declaration is: [`MixerOf`] or [`FeedOf`].
+/// A part of routed experts declared: their description, the name of their tensors and of their entry into the streams, the number that
+/// names them in the store ([`ExpertKey`](rheon_core::ExpertKey)'s layer), and the feed beside them, if there is one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclaredExperts<D, F> {
+    /// The experts.
+    pub piece: D,
+    /// Their tensors' name, the prefix of their router's and their records'.
+    pub name: String,
+    /// The weights by which their part enters the streams, once named.
+    pub entry: Option<String>,
+    /// Their number in the store: the layer they are declared in, or the one given with them.
+    pub key: u16,
+    /// The feed beside them, on the same rows, whose output is added to theirs.
+    pub beside: Option<Beside<F>>,
+}
+
+/// A feed beside routed experts: its description and its tensors' name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Beside<F> {
+    /// The feed.
+    pub feed: F,
+    /// Its tensors' name.
+    pub name: String,
+}
+
+/// What a declaration is: [`MixerOf`], [`FeedOf`] or [`ExpertsOf`].
 pub trait Kind: 'static {
     /// As a part.
     const PART: PartKind;
@@ -515,12 +550,20 @@ pub enum MixerOf {}
 #[derive(Debug)]
 pub enum FeedOf {}
 
+/// A declaration of routed experts.
+#[derive(Debug)]
+pub enum ExpertsOf {}
+
 impl Kind for MixerOf {
     const PART: PartKind = PartKind::Mixer;
 }
 
 impl Kind for FeedOf {
     const PART: PartKind = PartKind::Feed;
+}
+
+impl Kind for ExpertsOf {
+    const PART: PartKind = PartKind::Experts;
 }
 
 /// Which slot a part fills.
@@ -530,6 +573,8 @@ pub enum PartKind {
     Mixer,
     /// The feed's.
     Feed,
+    /// Routed experts'.
+    Experts,
 }
 
 /// A handle to a declaration of `K` in one spec: cheap and `Copy`.
@@ -639,11 +684,15 @@ impl LayerParts {
     }
 }
 
+/// How the rows of a model of choices `C` are routed to its experts: their description.
+pub type RoutesOf<C> = RoutesSpec<Desc<<<C as Choices>::Experts as ExpertsChoice>::Route>>;
+
 /// A model described in code, of choices `C`: the model's settings, its declarations, and the parts it runs, in order.
 pub struct Spec<C: Choices> {
     id: SpecId,
     hidden: usize,
     rows: Option<DType>,
+    routes: Option<RoutesOf<C>>,
     shortcut: Option<Desc<C::Shortcut>>,
     ends: Option<Desc<C::Ends>>,
     last: Option<String>,
@@ -662,6 +711,7 @@ impl<C: Choices> Spec<C> {
             id: SpecId::next(),
             hidden,
             rows: None,
+            routes: None,
             shortcut: None,
             ends: None,
             last: None,
@@ -677,6 +727,14 @@ impl<C: Choices> Spec<C> {
     #[must_use]
     pub const fn rows(mut self, dtype: DType) -> Self {
         self.rows = Some(dtype);
+        self
+    }
+
+    /// How rows are routed to its experts, the same for every part of them: how many each part has, how many a row picks, and the
+    /// route's settings.
+    #[must_use]
+    pub fn routes(mut self, routes: RoutesOf<C>) -> Self {
+        self.routes = Some(routes);
         self
     }
 
@@ -735,6 +793,24 @@ impl<C: Choices> Spec<C> {
         self.declare(Declaration::Feed(declared(piece, name, Some(entry))))
     }
 
+    /// Declares routed experts `piece`, their tensors named `name`, their part entering the streams by `entry`, numbered `key` in the
+    /// store; runs them nowhere yet.
+    pub fn declare_experts(
+        &mut self,
+        piece: Desc<C::Experts>,
+        name: &str,
+        entry: &str,
+        key: u16,
+    ) -> Handle<ExpertsOf> {
+        self.declare(Declaration::Experts(DeclaredExperts {
+            piece,
+            name: name.into(),
+            entry: Some(entry.into()),
+            key,
+            beside: None,
+        }))
+    }
+
     fn declare<K>(&mut self, declaration: Declaration<C>) -> Handle<K> {
         let at = u32::try_from(self.declared.len()).expect("fewer than 2³² declarations");
         self.declared.push(declaration);
@@ -758,6 +834,7 @@ impl<C: Choices> Spec<C> {
             .map(|n| {
                 let mut declaring = Layer {
                     spec: self,
+                    number: n,
                     prefix: format!("layers.{n}"),
                     parts: Vec::new(),
                 };
@@ -791,7 +868,7 @@ impl<C: Choices> Spec<C> {
     }
 
     /// Runs `part` once: a mixer using `states`, or a state of its own if none are given, reading and writing values as `passed`
-    /// says. Fails for a part of another spec's, or a feed given states.
+    /// says. Fails for a part of another spec's, or a feed or experts given states.
     pub fn run_part(
         &mut self,
         part: impl Into<PartRef>,
@@ -800,8 +877,11 @@ impl<C: Choices> Spec<C> {
     ) -> Result<()> {
         let part = part.into();
         self.check(part)?;
-        if part.kind == PartKind::Feed && states.is_some() {
-            return Err(Error::InvalidConfig("a feed keeps no states".into()));
+        if part.kind != PartKind::Mixer && states.is_some() {
+            return Err(Error::InvalidConfig(format!(
+                "a part of kind {:?} keeps no states",
+                part.kind
+            )));
         }
         let states = states.or(fresh(part).states);
         self.runs.push(Run {
@@ -826,6 +906,11 @@ impl<C: Choices> Spec<C> {
     /// Its rows' width.
     pub const fn hidden(&self) -> usize {
         self.hidden
+    }
+
+    /// How rows are routed to its experts, once said.
+    pub const fn routes_of(&self) -> Option<&RoutesOf<C>> {
+        self.routes.as_ref()
     }
 
     /// How parts join the streams, once said.
@@ -864,6 +949,7 @@ impl<C: Choices> fmt::Debug for Spec<C> {
         f.debug_struct("Spec")
             .field("hidden", &self.hidden)
             .field("rows", &self.rows)
+            .field("routes", &self.routes)
             .field("shortcut", &self.shortcut)
             .field("ends", &self.ends)
             .field("last", &self.last)
@@ -872,6 +958,14 @@ impl<C: Choices> fmt::Debug for Spec<C> {
             .field("declared", &self.declared)
             .field("runs", &self.runs)
             .finish_non_exhaustive()
+    }
+}
+
+/// `part`, under `under` if it is given.
+fn joined(under: Option<&str>, part: &str) -> String {
+    match under {
+        Some(under) => format!("{under}.{part}"),
+        None => part.into(),
     }
 }
 
@@ -893,10 +987,12 @@ fn declared<D>(piece: D, name: &str, entry: Option<&str>) -> Declared<D> {
     }
 }
 
-/// A layer being declared: each piece named declares its weights under the layer's name; [`after`](Self::after) names its part's
-/// entry into the streams.
+/// A layer being declared: each piece named declares its weights under the layer's name, or as the layer's own if its name is empty;
+/// [`after`](Self::after) names its part's entry into the streams.
 pub struct Layer<'s, C: Choices> {
     spec: &'s mut Spec<C>,
+    /// Its number among the spec's layers.
+    number: usize,
     prefix: String,
     parts: Vec<PartRef>,
 }
@@ -904,7 +1000,7 @@ pub struct Layer<'s, C: Choices> {
 impl<C: Choices> Layer<'_, C> {
     /// Declares a mixer `piece`, its tensors named `name` under the layer's.
     pub fn mixer(&mut self, piece: Desc<C::Mixer>, name: &str) -> &mut Self {
-        let declared = declared(piece, &format!("{}.{name}", self.prefix), None);
+        let declared = declared(piece, &self.named(name), None);
         let handle: Handle<MixerOf> = self.spec.declare(Declaration::Mixer(declared));
         self.parts.push(handle.into());
         self
@@ -912,10 +1008,56 @@ impl<C: Choices> Layer<'_, C> {
 
     /// Declares a feed `piece`, its tensors named `name` under the layer's.
     pub fn feed(&mut self, piece: Desc<C::Feed>, name: &str) -> &mut Self {
-        let declared = declared(piece, &format!("{}.{name}", self.prefix), None);
+        let declared = declared(piece, &self.named(name), None);
         let handle: Handle<FeedOf> = self.spec.declare(Declaration::Feed(declared));
         self.parts.push(handle.into());
         self
+    }
+
+    /// Declares routed experts `piece`, their tensors named `name` under the layer's, numbered in the store as the layer is.
+    ///
+    /// # Panics
+    ///
+    /// For a layer numbered past what a `u16` numbers.
+    pub fn experts(&mut self, piece: Desc<C::Experts>, name: &str) -> &mut Self {
+        let key = u16::try_from(self.number).expect("fewer than 2¹⁶ layers");
+        let declared = DeclaredExperts {
+            piece,
+            name: self.named(name),
+            entry: None,
+            key,
+            beside: None,
+        };
+        let handle: Handle<ExpertsOf> = self.spec.declare(Declaration::Experts(declared));
+        self.parts.push(handle.into());
+        self
+    }
+
+    /// Declares a feed `feed` beside the experts declared last, on the same rows, its tensors named `name` under the layer's.
+    ///
+    /// # Panics
+    ///
+    /// If the part declared last isn't experts.
+    pub fn beside(&mut self, feed: Desc<C::Feed>, name: &str) -> &mut Self {
+        let name = self.named(name);
+        let last = self
+            .parts
+            .last()
+            .expect("experts declared before a feed beside them");
+        let Declaration::Experts(declared) = &mut self.spec.declared[last.at as usize] else {
+            panic!("a feed beside a part that isn't experts");
+        };
+        declared.beside = Some(Beside { feed, name });
+        self
+    }
+
+    /// `name` under the layer's name, or the layer's own if it is empty.
+    fn named(&self, name: &str) -> String {
+        if name.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}.{name}", self.prefix)
+        }
     }
 
     /// Names the weights by which the part declared last enters the streams, under the layer's name.
@@ -929,6 +1071,7 @@ impl<C: Choices> Layer<'_, C> {
         match &mut self.spec.declared[last.at as usize] {
             Declaration::Mixer(declared) => declared.entry = entry,
             Declaration::Feed(declared) => declared.entry = entry,
+            Declaration::Experts(declared) => declared.entry = entry,
         }
         self
     }

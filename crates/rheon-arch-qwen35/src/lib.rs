@@ -10,5 +10,5 @@ mod model;
 pub use config::{Config, LayerKind};
 pub use model::{
     Experts, FullAttention, Mixer, Qwen35, Qwen35Model, Route, catalog, catalog_of, delta, expert,
-    expert_names_of, load, names, route_of, router, router_values, shared, stacks, stored,
+    expert_names_of, load, names, route_of, router, shared, stacks, stored,
 };

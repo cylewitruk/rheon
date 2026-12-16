@@ -95,7 +95,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   no description holds them. Qwen3.5 and Qwen4 load their gated delta, gated keys and shared feeds by these descriptions.
 - **A spec** (`Spec<C>`) is the model's settings, its declarations and its runs, in order. A declaration is a part's weights, named
   once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
-  copyable handle and may run any number of times, its runs sharing its weights by `Arc`, and terms on them if they are given to the
+  copyable handle and may run any number of times (routed experts once, as experts run in several passes aren't built), its runs
+  sharing its weights by `Arc`, and terms on them if they are given to the
   declaration ([terms](training.md#terms)). A mixer's run writes a state of its own
   unless it is given others (`States`); a mixer's run may read and write values of the step (`Passed`), a feed's passes none.
 - **Resolved once** (`Resolved`), knowing no backend: the decoder's layout, each part's declaration, each state's writer, and the
@@ -111,7 +112,22 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 - **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
   `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model
-  of two kinds of mixers, rheon's and its own. Routed experts aren't composed yet.
+  of two kinds of mixers, rheon's and its own.
+- **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W>`,
+  their kind (`Swiglu`, described as a gated feed is, or one's own: `DescribesExpert`), their route and the way they run where routes
+  stay on the device (`MakeRouted`: `OnHost`, or `Listed`, which makes `Lists` of the backend, the catalog and the store). How rows are
+  routed is the spec's, for every part (`Spec::routes`: experts in each, how many a row picks, the route's settings, `RouteChoice`). A
+  part of them (`ExpertsSpec`) has each expert's description, the names of its records and its router (whose weights may be rounded to
+  the rows' type), and a feed beside it on the same rows if it has one (`Layer::beside`); a layer's experts are numbered in the store
+  as the layer is, or as their declaration says (`Spec::declare_experts`), and that number is `ExpertKey`'s layer. Resolving refuses
+  experts without the spec's routes, routes to none of the experts or to more than there are (or than a `u16` numbers), two parts of
+  one number, or one run twice. A route makes its router's weights by `RouteOn`: those that pick the best by score alone, until what
+  else a route picks by has a description. What is known of them before anything is loaded knows
+  no backend: the rows' type, said or that of the first of the ends' tables a source holds (`Resolved::typed`, `RowType`), and each
+  part's records' names and settings (`Resolved::experts`), of which a catalog is made. `build_with` makes the decoder of their catalog
+  and store (`ExpertsOn`), refused before anything is uploaded unless the catalog holds each part's experts, as many and of the
+  settings described, each part's router read and uploaded; `build` is the same for a model without them. The builder doesn't
+  build them yet.
 
 ## Builder
 

@@ -2,9 +2,7 @@
 
 use std::{collections::BTreeMap, convert::Infallible, marker::PhantomData, sync::Arc};
 
-use rheon_arch_qwen35::{
-    Experts, Route, delta, expert_names_of, names, route_of, router, router_values, shared,
-};
+use rheon_arch_qwen35::{Experts, Route, delta, expert_names_of, names, route_of, router, shared};
 use rheon_core::{
     Activations, Backend, DType, Error, Expert as _, ExpertCatalog, ExpertStore, LayerNames,
     QuantFormat, Result, TableRows, TensorSource,
@@ -27,7 +25,7 @@ use rheon_layers::{
     ffn::{FeedForward, SwigluArithmetic, SwigluParams},
     moe::{
         MoeBlock, Normalize, OfScoresParams, OnHost, PartedParams, PartedWeights, RouteSteps,
-        Routes, RunsRouted, Swiglu,
+        Routes, RunsRouted, Swiglu, router_values,
     },
     residual::{GatedStreams, GatedWeights as StreamWeights, Residual},
     ssm::{GatedDelta as DeltaOps, ShortConv},
@@ -804,7 +802,7 @@ pub fn routers<Q: QuantFormat>(
         let at =
             u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
         let name = format!("{prefix}layers.{layer}.mlp.gate");
-        let matrix = router_values(format, source, dtype, [experts, c.hidden], &name)?;
+        let matrix = router_values(format, source, &name, [experts, c.hidden], Some(dtype))?;
         Ok((at, matrix))
     });
     Ok((dtype, layers.collect::<Result<_>>()?))

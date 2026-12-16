@@ -6,11 +6,13 @@ use std::{
 };
 
 use rheon_core::{
-    DType, Error, Result,
+    Activations, DType, Error, QuantFormat, Result, TensorSource,
     ir::{Effect, StateUse},
 };
 
-use super::{Choices, Declaration, Desc, Named, PartKind, Spec, States};
+use rheon_layers::moe::check_route_sizes;
+
+use super::{Choices, Declaration, Desc, Named, PartKind, RoutesOf, RowType, Spec, States};
 use crate::{Layout, Uses, Work, part_number};
 
 /// A spec, resolved: the parts it runs as the decoder's layout, the declaration each runs, which part writes each state, and its
@@ -18,6 +20,7 @@ use crate::{Layout, Uses, Work, part_number};
 pub struct Resolved<C: Choices> {
     hidden: usize,
     rows: Option<DType>,
+    routes: Option<RoutesOf<C>>,
     shortcut: Desc<C::Shortcut>,
     ends: Desc<C::Ends>,
     last: String,
@@ -55,9 +58,60 @@ impl<C: Choices> Resolved<C> {
         self.hidden
     }
 
-    /// The type of its rows, if the spec said it.
+    /// The type of its rows, if the spec said it or it is [typed](Self::typed).
     pub const fn rows(&self) -> Option<DType> {
         self.rows
+    }
+
+    /// Its rows, once their type is known.
+    pub fn activations(&self) -> Result<Activations> {
+        let dtype = self.rows.ok_or_else(|| {
+            Error::InvalidConfig("a spec whose rows' type isn't known yet".into())
+        })?;
+        Ok(Activations {
+            dtype,
+            width: self.hidden,
+        })
+    }
+
+    /// How rows are routed to its experts. Fails for a spec that doesn't say.
+    pub fn routes(&self) -> Result<&RoutesOf<C>> {
+        (self.routes.as_ref())
+            .ok_or_else(|| Error::InvalidConfig("a spec of experts without their routes".into()))
+    }
+
+    /// The type of its rows: the one the spec says, or else the one `format` reads the first of its ends' tables that `source` holds
+    /// in. Fails if neither says it, as when a rank holds neither table, or for rows of no width or of a type that isn't of numbers
+    /// with fractions.
+    pub fn row_type<Q: QuantFormat>(&self, format: &Q, source: &impl TensorSource) -> Result<DType>
+    where
+        Desc<C::Ends>: RowType,
+    {
+        let (hidden, prefix) = (self.hidden, self.within());
+        let dtype = match self.rows {
+            Some(dtype) => dtype,
+            None => (self.ends.stored_rows(format, source, prefix, hidden)?).ok_or_else(|| {
+                Error::InvalidConfig(
+                    "the rows' type: the spec says none, and these tensors hold neither of its ends' tables; say it with `Spec::rows`"
+                        .into(),
+                )
+            })?,
+        };
+        if hidden == 0 || !dtype.is_float() {
+            return Err(Error::InvalidConfig(format!(
+                "rows of {hidden} values of {dtype:?}"
+            )));
+        }
+        Ok(dtype)
+    }
+
+    /// The same, its rows' type known ([`row_type`](Self::row_type)): what is known of the model before anything is loaded.
+    pub fn typed<Q: QuantFormat>(mut self, format: &Q, source: &impl TensorSource) -> Result<Self>
+    where
+        Desc<C::Ends>: RowType,
+    {
+        self.rows = Some(self.row_type(format, source)?);
+        Ok(self)
     }
 
     /// How parts join the streams.
@@ -101,6 +155,7 @@ impl<C: Choices> Resolved<C> {
         Desc<C::Feed>: Named,
         Desc<C::Shortcut>: Named,
         Desc<C::Ends>: Named,
+        Desc<C::Experts>: Named,
     {
         let mut names = BTreeSet::new();
         for declaration in &self.declarations {
@@ -112,6 +167,15 @@ impl<C: Choices> Resolved<C> {
                 Declaration::Feed(declared) => {
                     let name = self.under(&declared.name);
                     (declared.piece.names(Some(&name)), &declared.entry)
+                }
+                // Their router and the feed beside them: their records are the catalog's.
+                Declaration::Experts(declared) => {
+                    let name = self.under(&declared.name);
+                    let mut pieces = declared.piece.names(Some(&name));
+                    if let Some(beside) = &declared.beside {
+                        pieces.extend(beside.feed.names(Some(&self.under(&beside.name))));
+                    }
+                    (pieces, &declared.entry)
                 }
             };
             names.extend(pieces);
@@ -140,9 +204,11 @@ impl<C: Choices> fmt::Debug for Resolved<C> {
 
 impl<C: Choices> Spec<C> {
     /// The spec resolved, once: its runs as parts, their states numbered, what they pass checked. Fails without its ends, its
-    /// shortcut or its last merge's name; for a declaration without the name of its entry into the streams, or a feed that passes
-    /// values; for a state that no part writes, or two do, used twice by one part, or read in the step before its writer runs; for a
-    /// value read before it is written, or written twice; or for more parts than the decoder numbers, or states than a `u16` does.
+    /// shortcut or its last merge's name; for a declaration without the name of its entry into the streams, or a feed or experts that
+    /// pass values; for experts without the spec's routes, routes to none of the experts or to more than there are, or to more than a
+    /// `u16` numbers; for two declarations of experts numbered alike, or experts run twice; for a
+    /// state that no part writes, or two do, used twice by one part, or read in the step before its writer runs; for a value read
+    /// before it is written, or written twice; or for more parts than the decoder numbers, or states than a `u16` does.
     pub fn resolve(self) -> Result<Resolved<C>> {
         let missing = |what: &str| Error::InvalidConfig(format!("a spec without its {what}"));
         let shortcut = self.shortcut.ok_or_else(|| missing("shortcut"))?;
@@ -152,11 +218,16 @@ impl<C: Choices> Spec<C> {
         let entries = self.declared.iter().map(|declaration| match declaration {
             Declaration::Mixer(declared) => &declared.entry,
             Declaration::Feed(declared) => &declared.entry,
+            Declaration::Experts(declared) => &declared.entry,
         });
         if let Some(at) = entries.into_iter().position(Option::is_none) {
             return Err(Error::InvalidConfig(format!(
                 "declaration {at} without the name of its entry into the streams"
             )));
+        }
+        check_experts(&self.declared, self.routes.is_some())?;
+        if let Some(routes) = &self.routes {
+            check_route_sizes(routes.experts, routes.top)?;
         }
 
         // The states that runs name, which they write; fresh states take the lowest numbers free after them, in order of runs.
@@ -178,15 +249,20 @@ impl<C: Choices> Spec<C> {
         let mut free = (0..=u16::MAX).filter(|state| !named.contains(state));
         let mut layout = Layout::with_capacity(self.runs.len());
         let mut declared = Vec::with_capacity(self.runs.len());
+        let mut ran = BTreeSet::new();
         for (at, run) in self.runs.into_iter().enumerate() {
             let part = part_number(at)?;
             let work = match (run.part.kind, run.states) {
-                (PartKind::Feed, _) if run.passed != super::Passed::default() => {
+                (PartKind::Feed | PartKind::Experts, _)
+                    if run.passed != super::Passed::default() =>
+                {
                     return Err(Error::InvalidConfig(format!(
-                        "part {at}, a feed, passes values of the step"
+                        "part {at}, of kind {:?}, passes values of the step",
+                        run.part.kind
                     )));
                 }
                 (PartKind::Feed, _) => Work::Feed(()),
+                (PartKind::Experts, _) => experts_run(&self.declared, run.part.at, &mut ran)?,
                 (PartKind::Mixer, states) => {
                     let states = match states {
                         Some(States::Given(uses)) => uses,
@@ -216,6 +292,7 @@ impl<C: Choices> Spec<C> {
         Ok(Resolved {
             hidden: self.hidden,
             rows: self.rows,
+            routes: self.routes,
             shortcut,
             ends,
             last,
@@ -227,6 +304,51 @@ impl<C: Choices> Spec<C> {
             writers,
         })
     }
+}
+
+/// The part of experts that runs declaration `at` of `declared`, numbered in the store as declared; `ran`, those run so far. Fails for
+/// a declaration of another kind, or one that ran before: experts that run in several passes would need a number of each run apart.
+fn experts_run<C: Choices>(
+    declared: &[Declaration<C>],
+    at: u32,
+    ran: &mut BTreeSet<u32>,
+) -> Result<Work<Uses, (), StateUse>> {
+    let Some(Declaration::Experts(experts)) = declared.get(at as usize) else {
+        return Err(Error::InvalidConfig(format!(
+            "a part of experts that runs declaration {at}, of another kind"
+        )));
+    };
+    if !ran.insert(at) {
+        return Err(Error::InvalidConfig(format!(
+            "declaration {at} of experts runs twice; experts that run in several passes aren't built"
+        )));
+    }
+    Ok(Work::Experts(
+        experts.key,
+        experts.beside.as_ref().map(|_| ()),
+    ))
+}
+
+/// Fails for declarations of experts without the spec's routes, or two of them numbered alike in the store.
+fn check_experts<C: Choices>(declared: &[Declaration<C>], routed: bool) -> Result<()> {
+    let mut keys = BTreeSet::new();
+    for declaration in declared {
+        let Declaration::Experts(experts) = declaration else {
+            continue;
+        };
+        if !routed {
+            return Err(Error::InvalidConfig(
+                "a spec without its routes of its experts".into(),
+            ));
+        }
+        if !keys.insert(experts.key) {
+            return Err(Error::InvalidConfig(format!(
+                "two declarations of experts numbered {}",
+                experts.key
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Each state's writer, by number, if the states are numbered `0..n`.

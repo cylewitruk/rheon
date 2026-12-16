@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use rheon_core::{Backend, ExpertKey, ExpertStore};
 use rheon_layers::moe::{Pick, Score};
 
-use crate::{Far, Gate, Lookahead};
+use crate::{Far, Gate, Lookahead, Order};
 
 /// A model with routed experts that a guesser guesses for.
 pub trait Subject {
@@ -77,7 +77,24 @@ where
     R: Score,
     P: Pick,
 {
-    Arc::new(Lookahead::new(store, gates, far, owns).unwrap())
+    lookahead_in(store, gates, far, owns, Order::numeric())
+}
+
+/// The same, layers running in `order`.
+pub fn lookahead_in<B, S, R, P>(
+    store: Arc<S>,
+    gates: BTreeMap<u16, Gate<R, P>>,
+    far: Far,
+    owns: impl Fn(ExpertKey) -> bool,
+    order: Order,
+) -> Arc<Lookahead<B, S>>
+where
+    B: Backend,
+    S: ExpertStore<B> + Send + Sync + 'static,
+    R: Score,
+    P: Pick,
+{
+    Arc::new(Lookahead::in_order(store, gates, far, owns, order).unwrap())
 }
 
 /// The bytes of `rows` of the subject's row, of `f32`.
@@ -99,6 +116,8 @@ macro_rules! guesser_suite {
             a_prompt_reads_the_nearest_layer_with_a_router,
             routes_by_token_guess_nothing,
             a_nearer_guess_of_nothing_keeps_what_a_farther_one_holds,
+            layers_in_an_order_of_their_own_are_guessed_by_place,
+            a_guess_is_held_until_its_own_layer_asks_whatever_the_numbers,
         }
     };
 }

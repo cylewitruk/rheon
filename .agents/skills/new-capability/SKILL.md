@@ -24,8 +24,9 @@ first.
   `Describe` and `Named` for what it is and the tensors it names, and its slot's loading (`LoadMixer`, `LoadFeed`, `LoadShortcut`,
   `LoadEnds`; attention's pieces `LoadKeys`, `LoadHeadNorms`, `LoadRotation`), implemented by the description for the piece it makes
   ([composition](../../../docs/design/composition.md#models-composed-in-code)). A family that loads by hand loads a described piece
-  through a `LoadCx` of its own, rather than a helper of its own.
-  `examples/composed` shows one from outside the workspace.
+  through a `LoadCx` of its own, rather than a helper of its own. A kind of routed expert describes itself by `DescribesExpert`, a
+  route by `RouteChoice` and `RouteOn`, and a way to run experts from routes on the device by `MakeRouted`; what is known of them
+  before loading knows no backend. `examples/composed` shows one from outside the workspace.
 - **When it changes a shared contract** (core, plans, a `rheon-layers` trait), hold it against three unlike families (for example a plain
   one, one with unusual norms and inputs, one without attention): which would use it, which wouldn't, and why the contract still fits.
   Write that into the plan or design before building.

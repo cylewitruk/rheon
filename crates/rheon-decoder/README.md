@@ -64,7 +64,10 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
   one parameter from all of them. `Resolved::names` lists the tensors a spec reads, which the builder
   (`rheon::Engine::composed`) holds against the format before it builds one, over tensors with or without a folder. A crate outside
   the workspace composes models so, one with a mixer of its own ([`examples/composed`](../../examples/composed/README.md)).
-- **Open:** routed experts, and the other families as specs
+  Routed experts are composed too (`RoutedExperts`, `Spec::routes`, `Layer::experts`), numbered in the store as their layer or
+  declaration says; `build_with` makes them of their catalog and store, and the made-up model of them composed so gives the logits
+  and kept rows of the one made by hand ([`rheon/tests/routed_spec.rs`](../rheon/tests/routed_spec.rs)).
+- **Open:** routed experts through the builder, and the other families as specs
   ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know

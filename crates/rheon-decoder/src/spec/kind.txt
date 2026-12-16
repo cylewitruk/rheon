@@ -1,0 +1,55 @@
+use std::sync::Arc;
+
+use rheon_backend_cpu::Backend;
+use rheon_core::{Activations, DType, Dense, Expert, ExpertCatalog, Result, Set, TensorSource};
+use rheon_decoder::{
+    Gated, NoDraft, NoTokens, Table,
+    spec::{Composed, Describe, DescribesExpert, Named, Resolved, RoutedExperts, build_with},
+};
+use rheon_experts::Resident;
+use rheon_layers::{
+    moe::{Best, OfScores, Own, Parted, Softmax, Swiglu},
+    residual::Plain,
+};
+use rheon_mixers::Attention;
+
+/// An expert of a kind of one's own, which no backend runs.
+struct Mine;
+
+impl Expert for Mine {
+    type Params = usize;
+
+    fn shapes(&width: &usize) -> Vec<[usize; 2]> {
+        vec![[width, width]]
+    }
+
+    fn activations(&width: &usize) -> Activations {
+        Activations { dtype: DType::F32, width }
+    }
+}
+
+/// Its description: its one matrix, `w`.
+#[derive(Clone, Debug, PartialEq)]
+struct MineSpec;
+
+impl Describe for Mine {
+    type Description = MineSpec;
+}
+
+impl Named for MineSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        under.map(|under| format!("{under}.w")).into_iter().collect()
+    }
+}
+
+impl DescribesExpert<Mine> for MineSpec {
+    fn params(&self, rows: Activations) -> Result<usize> {
+        Ok(rows.width)
+    }
+}
+
+/// A model of experts of kind `K`, routed to by the best of a softmax.
+type Of<K> = Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<K, Parted<Softmax, Best, OfScores>>>;
+
+/// Their catalog and store.
+type Input<K> = (Arc<ExpertCatalog<Set<K, Dense, Own>>>, Resident<Backend>);
