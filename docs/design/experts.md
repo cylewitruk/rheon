@@ -112,8 +112,10 @@ rank holds, makes the store for what the rank runs, and tells a report its room 
   holds in one range, the whole record, which the store then cuts into pieces as it does parts (`store.whole_records`, off unless set:
   [measured slower](../benchmarks/experts/whole-records.md)). A piece of a whole record from a copy laid out
   otherwise reads each part it overlaps.
-- **Guesses.** `rheon-predict`'s `Lookahead` runs later layers' routers on the rows an earlier layer's router saw, and
-  asks the store for their experts as guesses, held until their layer asks. A lowering feeds it through `Guesses`.
+- **Guesses.** `rheon-predict`'s `Lookahead` runs later layers' routers on the rows an earlier layer's router read, and
+  asks the store for their experts as guesses, held until their layer asks. A lowering feeds it through `Guesses`, showing it the
+  router's rows by what they are ([composition](composition.md#builder)); a gate it would score on rows of another width is refused
+  when the engine is built.
   - Each router (`Gate`) rounds, scores and picks as the model's route does. Its sums may be added in another order than the
     device's, so a guess can part from the route where scores are close, which costs a load and changes no answer.
   - A layer without a router, or routed by token, is passed over; those after it are still guessed. A step of `guesses.many` rows

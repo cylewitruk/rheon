@@ -543,6 +543,7 @@ where
         let shape = StepShape::Decode { sequences: 1 };
         let settings = Settings {
             tokens: E::TOKENS,
+            rows: M::rows(&config),
             hosted: |part| M::rows_from_host(&config, part),
             reads,
             in_sum: |layer| M::shared_in_sum(&config, layer),
@@ -880,6 +881,7 @@ where
             | Block::MoeLocal {
                 layer,
                 ref arithmetic,
+                ..
             }
             | Block::Exchange {
                 layer,
@@ -1006,6 +1008,7 @@ where
         let guessing = M::draft(config)?;
         let settings = Settings {
             tokens: E::TOKENS,
+            rows: M::rows(config),
             hosted: |part| M::rows_from_host(config, part),
             reads: M::mix_reads(config),
             in_sum: |layer| M::shared_in_sum(config, layer),
@@ -1962,6 +1965,8 @@ fn other_kind(part: u16) -> Error {
 struct Settings<'d, H, S, A> {
     /// Whether its routers read the rows' tokens.
     tokens: bool,
+    /// The type of the rows its routers read, where the model says ([`Model::rows`]).
+    rows: Option<Activations>,
     /// Whether the host gathers the rows of a token part's tables, by part.
     hosted: H,
     /// Which mixes its residual reads once they are written back.
@@ -2037,7 +2042,12 @@ fn plan<B: Backend>(
         let output = part_stages(
             &mut plan,
             (part, work, entered),
-            (tokens, &settings.in_sum, &settings.arithmetic),
+            (
+                tokens,
+                settings.rows,
+                &settings.in_sum,
+                &settings.arithmetic,
+            ),
             &[],
             &mut parts.passed,
         )?;
@@ -2401,14 +2411,15 @@ fn train<B: Backend>(plan: &mut StepPlan<B>, uses: &[ParamUse], declared: &[u32]
     Ok(())
 }
 
-/// Appends the stages of part `part`, which does `work` on `entered`, its routers reading `tokens` if they do, its shared expert a
-/// term of its experts' sum where `in_sum` says, its products' weights as `arithmetic` chooses them, and returns its output. A part that reads the past also uses the `reading` states,
+/// Appends the stages of part `part`, which does `work` on `entered`, its routers reading `tokens` if they do and rows of type `rows`
+/// where the model says, its shared expert a term of its experts' sum where `in_sum` says, its products' weights as `arithmetic` chooses them, and returns its output. A part that reads the past also uses the `reading` states,
 /// and reads and writes values of the step in `passed`, by number.
 fn part_stages<B: Backend>(
     plan: &mut StepPlan<B>,
     (part, work, entered): (u16, &Work<Uses, (), StateUse>, ValueId),
-    (tokens, in_sum, arithmetic): (
+    (tokens, rows, in_sum, arithmetic): (
         Option<ValueId>,
+        Option<Activations>,
         &impl Fn(u16) -> bool,
         &impl Fn(ProductsOf) -> RecordArithmetic,
     ),
@@ -2455,6 +2466,7 @@ fn part_stages<B: Backend>(
             let picks = Block::Router {
                 layer: *layer,
                 tokens: tokens.is_some(),
+                rows,
             };
             let [route] = push(plan, picks, &reads, &[]);
             let term = shared.is_some() && in_sum(*layer);
@@ -2527,7 +2539,7 @@ fn draft_stages<B: Backend>(
         let output = part_stages(
             plan,
             (part, work, entered),
-            (None, &settings.in_sum, &settings.arithmetic),
+            (None, settings.rows, &settings.in_sum, &settings.arithmetic),
             &more,
             &mut passed,
         )?;

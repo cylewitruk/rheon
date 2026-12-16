@@ -63,6 +63,13 @@ impl Placement {
         })
     }
 
+    /// The layers in which `rank` runs some experts, in ascending order.
+    pub fn layers_of(&self, rank: u16) -> impl Iterator<Item = u16> + '_ {
+        (self.owners.iter())
+            .filter(move |(_, ranks)| ranks.contains(&rank))
+            .map(|(&layer, _)| layer)
+    }
+
     /// The other ranks that run any of `layer`'s experts, in order.
     pub fn peers(&self, layer: u16) -> &[u16] {
         self.peers.get(&layer).map_or(&[], Vec::as_slice)

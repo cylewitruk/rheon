@@ -25,6 +25,7 @@ impl<B: rheon_core::Backend> Pass<B> for AddRouter {
             Block::Router {
                 layer: self.0,
                 tokens: false,
+                rows: None,
             },
             Lane::Gpu,
             [x],

@@ -8,13 +8,16 @@ or another host's disks and GPU should share the work; the split changes no byte
 
 - **`ExpertParallel`** is a plan pass (core's `Pass`) on the routing rank. It rewrites each `Moe` block whose experts span ranks
   into this rank's part and an exchange with each peer, then a combine; a layer whose experts are all local stays one block. Model
-  crates know nothing of it.
+  crates know nothing of it. A guesser on any rank is shown the rows a layer's router read, by what they are; what the others
+  acknowledged of theirs (`Peers`, `ExpertParallel::told`) is checked as each plan's layers are split. A pass that is never told
+  checks no other rank's guesser: its caller owns that, as the builder does through the handshake.
 - **`serve`** (and `serve_with`, `serve_in_place`, `serve_by`) is a serving rank's loop: it answers requests with its own store.
 - **`Placement`** names the routing rank and, by layer, the rank that runs each expert (`new`, or `by_rule`). The builder makes it
   with what assigns experts (`rheon::builder::placement::AssignExperts`, by default `HelperShare`); to place otherwise, implement
   that, as [`choices.rs`](../rheon/tests/choices.rs)' and [`ranks.rs`](../rheon/tests/ranks.rs)' `Written` and `Fewest` do.
 - **The handshake** (`agree`, `has`, `described`, `tell`, `hear`) runs before any request: ranks agree on the model,
-  settings and quantization, say which experts they hold, and learn the placement.
+  settings and quantization, say which experts they hold, and learn the placement, which each acknowledges with what its guesser
+  observes and the layers it is placed in whose rows its guesser can't score (`Acknowledged`).
 - **`Copied`** and **`Landing`** say how replies come back: copied into the step's rows, or landed where the device reads them.
 
 It depends on `rheon-core`, `rheon-layers` and `rheon-transport` (any link that implements `Requests` and `Serves`); with `testing`,

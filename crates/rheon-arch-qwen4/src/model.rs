@@ -7,8 +7,8 @@ use rheon_arch_qwen35::{
     router_values, shared,
 };
 use rheon_core::{
-    Backend, DType, Error, Expert as _, ExpertCatalog, ExpertStore, LayerNames, QuantFormat,
-    Result, TableRows, TensorSource,
+    Activations, Backend, DType, Error, Expert as _, ExpertCatalog, ExpertStore, LayerNames,
+    QuantFormat, Result, TableRows, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -185,6 +185,14 @@ impl<Q: QuantFormat, H: TableRows> Model for Qwen4Moe<Q, H> {
     type Shortcut = GatedStreams;
     type Ends = Table<Copied>;
     type Join = StreamJoin;
+
+    /// Its routers read the trunk's rows, of the type its config says once it is known.
+    fn rows(config: &Config) -> Option<Activations> {
+        (config.dtype).map(|dtype| Activations {
+            dtype,
+            width: config.hidden,
+        })
+    }
 
     fn layout(config: &Config) -> Result<Layout> {
         layout(config, &Work::Experts(0, Some(())))

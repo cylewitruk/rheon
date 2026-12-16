@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, convert::Infallible, marker::PhantomData, ops::Range, sync::Arc};
 
 use rheon_core::{
-    Backend, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore, LayerNames,
-    Profile, QuantFormat, Result, TableRows, TensorSource,
+    Activations, Backend, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore,
+    LayerNames, Profile, QuantFormat, Result, TableRows, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -81,6 +81,14 @@ impl<Q: QuantFormat, H: TableRows> Model for DeepSeek4<Q, H> {
     type Shortcut = HyperConnections;
     type Ends = Table;
     type Join = NoDraft;
+
+    /// Its routers read the trunk's rows.
+    fn rows(config: &Config) -> Option<Activations> {
+        Some(Activations {
+            dtype: config.dtype,
+            width: config.hidden,
+        })
+    }
 
     fn layout(config: &Config) -> Result<Layout> {
         layout(config)

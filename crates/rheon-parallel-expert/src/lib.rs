@@ -16,12 +16,12 @@ mod serve;
 pub mod testing;
 
 pub use hello::{
-    Answers, ExpertTensors, FromCatalog, Has, MatrixTensors, Quantized, Runs, Told, agree, ask,
-    described, differing, has, hear, of_rank, quantized, tell,
+    Acknowledged, Answers, ExpertTensors, FromCatalog, Has, MatrixTensors, Quantized, Runs, Told,
+    agree, ask, described, differing, has, hear, of_rank, quantized, tell,
 };
 pub use landing::{Copied, Exchange, Landing, Never, Reads};
 pub use marks::{Mark, Marks};
-pub use pass::{ExpertParallel, Lowerer};
+pub use pass::{ExpertParallel, Lowerer, Peers};
 pub use placement::Placement;
 pub use request::{Asked, needed, pack, pack_into, packed_len, unpack};
 pub use serve::{serve, serve_by, serve_in_place, serve_with};

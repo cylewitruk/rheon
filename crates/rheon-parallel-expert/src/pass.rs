@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     marker::PhantomData,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -13,21 +13,22 @@ use std::{
 };
 
 use rheon_core::{
-    Backend, Batch as _, BufferWriter as _, DType, DeviceBuffer as _, Error, Expert as _,
-    ExpertCatalog, ExpertKey, ExpertStore, Experts, Guesses, LayerExperts, ParamUse, PickId, Picks,
-    ReadBack, Result, SequenceState, Signal as _, TensorDesc,
+    Activations, Backend, Batch as _, BufferWriter as _, DType, DeviceBuffer as _, Error,
+    Expert as _, ExpertCatalog, ExpertKey, ExpertStore, Experts, Guesses, LayerExperts, Need,
+    ParamUse, PickId, Picks, ReadBack, Result, SequenceState, Signal as _, TensorDesc,
     ir::{
-        Back, Block, Bound, Fragment, FragmentInput, FragmentOutput, FragmentStage, Lane, Operands,
-        Signature, Stage, StepPlan, ValueId, ValueKind,
+        Back, Block, Bound, Fragment, FragmentInput, FragmentOutput, FragmentStage, Lane, Observed,
+        Operands, Signature, Stage, StepPlan, ValueId, ValueKind,
     },
     lower::{Lower, LowerCx},
+    observed_by,
     pass::{Pass, Takes},
 };
 use rheon_layers::moe::{MoeCombine, PickRows, RunsExperts, Sum};
 use rheon_transport::{Lengths, Requests};
 
 use crate::{
-    Mark, Marks, Placement,
+    Acknowledged, Mark, Marks, Placement,
     landing::{Copied, Exchange},
     request::{counted, needed, pack, pack_into, packed_len},
 };
@@ -84,7 +85,19 @@ pub struct ExpertParallel<
     guesses: G,
     /// Exchanges that could have landed, but were copied as another peer's reply of the layer landed.
     policy: AtomicU64,
+    /// What the other ranks acknowledged of their guessers, once they are told the placement.
+    peers: OnceLock<Peers>,
     experts: PhantomData<fn() -> X>,
+}
+
+/// What the ranks that serve acknowledged of their guessers, by rank, and the rows each layer's experts read, by layer: what a plan's
+/// layers are checked against.
+#[derive(Clone, Debug, Default)]
+pub struct Peers {
+    /// Each rank's acknowledgement.
+    pub acknowledged: BTreeMap<u16, Acknowledged>,
+    /// The rows each layer's experts read.
+    pub rows: BTreeMap<u16, Activations>,
 }
 
 impl<B, X, L, S> ExpertParallel<B, X, L, S>
@@ -172,6 +185,7 @@ where
             marks,
             guesses: (),
             policy: AtomicU64::new(0),
+            peers: OnceLock::new(),
             experts: PhantomData,
         }
     }
@@ -195,8 +209,16 @@ where
             marks: self.marks,
             guesses,
             policy: self.policy,
+            peers: self.peers,
             experts: PhantomData,
         }
+    }
+
+    /// Keeps what the other ranks acknowledged of their guessers, and what each layer's experts read: each plan's layers are checked
+    /// against them from now on. Before, no other rank's guesser is checked. Only once.
+    pub fn told(&self, peers: Peers) -> Result<()> {
+        (self.peers.set(peers))
+            .map_err(|_| Error::InvalidConfig("the other ranks' guessers, told twice".into()))
     }
 
     /// Exchanges that could have landed, but were copied as another peer's reply of the same layer landed: one lands a combine.
@@ -250,6 +272,7 @@ where
                 continue;
             }
             let (x, route, term) = operands(&plan.stages()[at], in_sum, trains)?;
+            let (observed, apart) = self.observed(plan, (at, layer), (x, route))?;
             let moe = plan.stages_mut().remove(at);
             let parts = 1 + peers.len();
             let picks: Vec<_> = (0..parts).map(|_| plan.value(ValueKind::Picks)).collect();
@@ -293,10 +316,15 @@ where
             if shared {
                 stages.push(plan.stages_mut().remove(at));
             }
+            let local = [x, picks[0]].into_iter().chain(apart).collect();
             stages.push(stage(
-                Block::MoeLocal { layer, arithmetic },
+                Block::MoeLocal {
+                    layer,
+                    arithmetic,
+                    observed,
+                },
                 Lane::Gpu,
-                vec![x, picks[0]],
+                local,
                 vec![outs[0]],
             ));
             let mut inputs = vec![route];
@@ -335,6 +363,122 @@ where
             landed: Mutex::default(),
         }
     }
+}
+
+impl<B, X, L, S, G, M> ExpertParallel<B, X, L, S, G, M>
+where
+    B: Backend,
+    X: Experts,
+    L: Requests,
+    G: Guesses,
+    M: Exchange<B, L>,
+{
+    /// What this rank's experts of `layer`, the block at `at` in `plan`, which read `x` and are routed by `route`, show its guesser of
+    /// the router's rows, and those rows where they aren't `x`; failing unless every guesser that is to be shown them can be, and can
+    /// score them. Of each guesser, whether it can be shown them is checked first, then whether its gates fit them; of the other
+    /// ranks', only those that the placement gives the layer and that observe anything, as they acknowledged.
+    fn observed(
+        &self,
+        plan: &StepPlan<B>,
+        (at, layer): (usize, u16),
+        (x, route): (ValueId, ValueId),
+    ) -> Result<(Observed, Option<ValueId>)> {
+        let own = observed_by(&self.guesses);
+        let others = || {
+            let peers = self.peers.get().into_iter();
+            peers.flat_map(move |peers| {
+                self.placement.peers(layer).iter().filter_map(move |peer| {
+                    let acknowledged = peers.acknowledged.get(peer)?;
+                    acknowledged
+                        .observing
+                        .any()
+                        .then_some((*peer, acknowledged, peers))
+                })
+            })
+        };
+
+        // Whole routes, which only the rank that routes has.
+        if let Some((peer, ..)) = others().find(|(_, a, _)| a.observing.picks == Need::Required) {
+            return Err(Error::InvalidConfig(format!(
+                "rank {peer}'s guesser needs each layer's whole route, which a rank that serves isn't sent"
+            )));
+        }
+
+        // The router's rows, looked for only where a guesser needs them.
+        let reading = |(_, a, _): &(u16, &Acknowledged, &Peers)| a.observing.router_input;
+        if !own.router_input && !others().any(|other| reading(&other)) {
+            return Ok((Observed::No, None));
+        }
+        let router = router_rows(plan, at, route);
+        let observed = match router {
+            Some((input, rows)) if input == x => Observed::X(rows),
+            Some((_, rows)) => Observed::Apart(rows),
+            None => Observed::No,
+        };
+
+        // This rank's guesser.
+        let shown = if own.router_input {
+            let rows = observed.rows().ok_or_else(|| undescribed(layer))?;
+            self.guesses.accepts(layer, rows)?;
+            observed
+        } else {
+            Observed::No
+        };
+
+        // The others': their requests carry the experts' rows, the router's only where they are the same.
+        for (peer, acknowledged, peers) in others().filter(reading) {
+            let Observed::X(rows) = observed else {
+                return Err(Error::InvalidConfig(format!(
+                    "rank {peer}'s guesser needs layer {layer}'s router rows, which its requests don't carry"
+                )));
+            };
+            if peers.rows.get(&layer) != Some(&rows) {
+                return Err(Error::InvalidConfig(format!(
+                    "layer {layer}'s router reads rows of {rows:?}, which aren't its experts' {:?}",
+                    peers.rows.get(&layer)
+                )));
+            }
+            if acknowledged.refused.contains(&layer) {
+                return Err(Error::InvalidConfig(format!(
+                    "rank {peer}'s guesser can't score layer {layer}'s router rows, {} wide, of {:?}",
+                    rows.width, rows.dtype
+                )));
+            }
+        }
+
+        let apart = match shown {
+            Observed::Apart(_) => router.map(|(input, _)| input),
+            Observed::No | Observed::X(_) => None,
+        };
+        Ok((shown, apart))
+    }
+}
+
+/// The rows that the router of `route` reads, of the stages of `plan` before `at`, and their type, where a router of described rows
+/// makes it: the nearest before, as a router mostly is.
+fn router_rows<B: Backend>(
+    plan: &StepPlan<B>,
+    at: usize,
+    route: ValueId,
+) -> Option<(ValueId, Activations)> {
+    let before = plan.stages().get(..at)?;
+    let router = before
+        .iter()
+        .rev()
+        .find(|stage| stage.outputs.contains(&route))?;
+    match router.block {
+        Block::Router {
+            rows: Some(rows), ..
+        } => Some((router.inputs[0], rows)),
+        _ => None,
+    }
+}
+
+/// Why a guesser can't be shown `layer`'s router rows: no router that says what it reads routes it.
+fn undescribed(layer: u16) -> Error {
+    Error::InvalidConfig(format!(
+        "layer {layer}'s route comes from no router whose model says what rows it reads, which its guesser must be shown"
+    ))
 }
 
 /// The rows, the route, and the shared expert's outputs if they are a term of the sum (`in_sum`), of block of experts `moe`. Refuses,
@@ -556,7 +700,10 @@ where
     ) -> Result<()> {
         let route = cx.values.route(stage.inputs[0])?;
         route.validate()?;
-        self.pass.guesses.picked(layer, route);
+        let guesses = &self.pass.guesses;
+        if observed_by(guesses).picks != Need::No {
+            guesses.picked(layer, route);
+        }
         let placement = &self.pass.placement;
         let peers = placement.peers(layer);
         if 1 + peers.len() != stage.outputs.len() {
@@ -590,13 +737,15 @@ where
 
     fn local<T: SequenceState>(
         &self,
-        layer: u16,
+        (layer, observed): (u16, Observed),
         arithmetic: &rheon_core::RecordArithmetic,
         stage: &Stage,
         cx: &mut LowerCx<'_, B, T>,
     ) -> Result<()> {
-        let [x, picks] = stage.inputs[..] else {
-            return Err(Error::InvalidConfig("a rank's own experts".into()));
+        let (x, picks, apart) = match (&stage.inputs[..], observed) {
+            (&[x, picks], Observed::No | Observed::X(_)) => (x, picks, None),
+            (&[x, picks, apart], Observed::Apart(rows)) => (x, picks, Some((apart, rows))),
+            _ => return Err(Error::InvalidConfig("a rank's own experts".into())),
         };
         let records = self.layer(layer)?;
         let params = records.params();
@@ -605,6 +754,22 @@ where
         let x = cx.values.buffer(x)?;
         // One row a row of the route, as the block it replaces checks.
         activations.rows(picks.rows).check_bytes(x.byte_len())?;
+        // The rows the router read, which its guesser is shown: the experts' own, of the type the router said, or rows apart, as
+        // many.
+        let shown = match (observed, apart) {
+            (Observed::X(rows), _) if rows != activations => {
+                return Err(Error::InvalidConfig(format!(
+                    "layer {layer}'s router reads rows of {rows:?}, which aren't its experts' {activations:?}"
+                )));
+            }
+            (Observed::X(rows), _) => Some((x, rows)),
+            (_, Some((apart, rows))) => {
+                let apart = cx.values.buffer(apart)?;
+                rows.rows(picks.rows).check_bytes(apart.byte_len())?;
+                Some((apart, rows))
+            }
+            (Observed::No | Observed::Apart(_), None) => None,
+        };
         let mut rows = self
             .pass
             .backend
@@ -616,12 +781,14 @@ where
         if let Some(experts) = &asked {
             (self.pass.marks).experts(layer, picks.rows, || counted(experts, guesses));
         }
-        // What is needed is asked for first; then the guesser hears of it, and of what the router saw, which is done: the route
-        // landed.
+        // What is needed is asked for first; then the guesser hears of it, and of the rows the router read, which are done: the
+        // route landed.
         if guesses.on() {
             guesses.asked(layer);
-            let saw = |x: &[u8]| guesses.saw(layer, x, activations.dtype, picks.rows);
-            self.pass.backend.read_with(x, saw)?;
+            if let Some((shown, rows)) = shown {
+                let saw = |x: &[u8]| guesses.saw(layer, x, rows.dtype, picks.rows);
+                self.pass.backend.read_with(shown, saw)?;
+            }
         }
         if let Some(experts) = asked {
             Y::By::experts(
@@ -878,7 +1045,11 @@ where
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, T>) -> Result<()> {
         match &stage.block {
             Block::Dispatch { layer, .. } => self.dispatch(*layer, stage, cx),
-            Block::MoeLocal { layer, arithmetic } => self.local(*layer, arithmetic, stage, cx),
+            Block::MoeLocal {
+                layer,
+                arithmetic,
+                observed,
+            } => self.local((*layer, *observed), arithmetic, stage, cx),
             Block::Exchange {
                 layer,
                 peer,

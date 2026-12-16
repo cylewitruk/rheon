@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use rheon_core::{
     Completion as _, Error, Expert as _, ExpertCatalog, ExpertStore, Experts, Frozen, Guesses,
-    Pins, Queue as _, ReadBack, Result, TensorView,
+    Pins, Queue as _, ReadBack, Result, TensorView, observed_by,
 };
 use rheon_layers::moe::{MoeCombine, RunsExperts};
 use rheon_transport::{Request as _, Serves, ServesInPlace};
@@ -166,10 +166,13 @@ where
     if let Some(marks) = marks {
         marks.experts(asked.layer, asked.picks.rows, || counted(&experts, guesses));
     }
-    // What is needed is asked for first; then the guesser hears of it, and of the rows the request carries.
+    // What is needed is asked for first; then the guesser hears of it, and, where it observes them, of the rows the request carries,
+    // which are the router's where the rank that routes let it observe them.
     if guesses.on() {
         guesses.asked(asked.layer);
-        guesses.saw(asked.layer, asked.x, activations.dtype, asked.picks.rows);
+        if observed_by(guesses).router_input {
+            guesses.saw(asked.layer, asked.x, activations.dtype, asked.picks.rows);
+        }
     }
     let loads: Vec<_> = (marks.iter())
         .flat_map(|_| experts.iter().map(|rows| rows.lease.loaded().clone()))

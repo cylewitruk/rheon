@@ -19,7 +19,7 @@ launch's cost) have no record to check against; the [benchmarks](benchmarks/READ
 
 | Capability | State |
 | ---- | ---- |
-| Experts read from disk on demand, with rules of what to keep and guesses ahead | Built; guesses on one host or two, each model's router ranking as its route does |
+| Experts read from disk on demand, with rules of what to keep and guesses ahead | Built; guesses on one host or two, each model's router ranking as its route does, shown the rows each router read by what they are, and refused when the engine is built where it can't be shown them or score them; a rank that serves experts asks of its backend only what runs them |
 | Two hosts: a routing rank and a serving rank, experts split by a placement | Built, over Thunderbolt, decoded rows' replies landing where the GPU reads them; more ranks through the builder, each holding any part of the experts, tested in one process on the CPU |
 | The model's own guesses (an extra layer), checked in the step | Built, for GLM-5 and Qwen4; the decoder's of its own residual, fed the trunk's streams or its rows merged |
 | From text to text: prompt, choosing a token, stopping | Built ([text and serving](design/text-and-serving.md)): the authors' encodings and readers for GLM-5.3-Flash, Qwen3.5 and Qwen4, greedy or sampled choosing with penalties and tool-choice limits, and a conversation runner; GLM-5.3-Flash and Qwen4 run conversations on their real checkpoints ([three turns](benchmarks/text/three-turns.md), through a program that `rheon run --conversation` has since replaced). Sampled and penalized picks chosen on the device on Metal, the host's picks (CUDA's kernel not run on a GPU yet) |

@@ -3,22 +3,25 @@
 //! There may be any number of these.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use rheon_core::{
-    Architecture, Backend, Drive, Error, ExpertCatalog, ExpertStore, Experts, Guesses, ReadBack,
-    Result, SequenceState,
+    Architecture, Backend, Drive, Error, Expert as _, ExpertCatalog, ExpertStore, Experts, Guesses,
+    ReadBack, Result, SequenceState,
+    ir::{Scored, StepShape},
+    observed_by,
 };
 use rheon_layers::{
     base::{BestTokens, ChoosingOn, OnHost},
     moe::{MoeCombine, RunsExperts},
 };
 use rheon_parallel_expert::{
-    Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Has, Marks, Placement, Reads, Told,
+    Acknowledged, Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Has, Marks, Peers,
+    Placement, Reads, Told,
 };
 use rheon_sched_single::{Engine, Settings};
 use rheon_transport::{Requests, Serves};
@@ -111,9 +114,23 @@ where
     .guessing(guesses);
     let marks = pass.marks();
     let engine = Engine::new(backend, model, config, state, queue, pass, settings, ())?;
-    rheon_parallel_expert::tell(&links, &told)?;
+    let acknowledged = rheon_parallel_expert::tell(&links, &told)?;
+    let engine = engine.choosing(on);
+
+    // Each plan's layers are checked against what the others' guessers observe and the rows each layer's experts read: once now,
+    // as a step that decodes a token plans them, then as each step does.
+    let rows = (engine.model().experts().into_iter())
+        .flat_map(ExpertCatalog::layers)
+        .map(|(layer, experts)| {
+            let rows = <A::Experts as Experts>::Kind::activations(experts.params());
+            (layer, rows)
+        })
+        .collect();
+    engine.passes().told(Peers { acknowledged, rows })?;
+    engine.landings(StepShape::Decode { sequences: 1 }, Scored::Every)?;
+
     Ok(Routing {
-        engine: engine.choosing(on),
+        engine,
         links,
         marks,
     })
@@ -211,7 +228,11 @@ where
 {
     let mut ready = Making {
         answers,
-        make: Some(make),
+        make: Some(|told: &Told| {
+            let (store, guesses) = make(told)?;
+            let acknowledged = acknowledged(&guesses, catalog, told)?;
+            Ok(((store, guesses), acknowledged))
+        }),
         made: None,
     };
     rheon_parallel_expert::hear(link, &mut ready)?
@@ -227,14 +248,35 @@ where
     Ok((served, guesses))
 }
 
-/// `answers`, which makes what the rank runs experts with, `T`, with `make` once ready for what it is told.
+/// What `guesses`, made for the experts that `told` gives this rank of `catalog`, acknowledges: what it observes, and where it observes
+/// the router's rows, the layers whose experts' rows it can't score, which are what the requests carry.
+fn acknowledged<X: Experts>(
+    guesses: &impl Guesses,
+    catalog: &ExpertCatalog<X>,
+    told: &Told,
+) -> Result<Acknowledged> {
+    let observing = observed_by(guesses);
+    let mut refused = BTreeSet::new();
+    if observing.router_input {
+        for layer in told.placement.layers_of(told.rank) {
+            let rows = X::Kind::activations(catalog.layer(layer)?.params());
+            if guesses.accepts(layer, rows).is_err() {
+                refused.insert(layer);
+            }
+        }
+    }
+    Ok(Acknowledged { observing, refused })
+}
+
+/// `answers`, which makes what the rank runs experts with, `T`, with `make` once ready for what it is told, and acknowledges what that
+/// makes.
 struct Making<A, F, T> {
     answers: A,
     make: Option<F>,
     made: Option<T>,
 }
 
-impl<A: Answers, F: FnOnce(&Told) -> Result<T>, T> Answers for Making<A, F, T> {
+impl<A: Answers, F: FnOnce(&Told) -> Result<(T, Acknowledged)>, T> Answers for Making<A, F, T> {
     fn agree(&self, agreed: &[u8]) -> Result<()> {
         self.answers.agree(agreed)
     }
@@ -247,10 +289,11 @@ impl<A: Answers, F: FnOnce(&Told) -> Result<T>, T> Answers for Making<A, F, T> {
         self.answers.ask(layer, experts)
     }
 
-    fn ready(&mut self, told: &Told) -> Result<()> {
+    fn ready(&mut self, told: &Told) -> Result<Acknowledged> {
         self.answers.ready(told)?;
         let make = (self.make.take()).ok_or_else(|| Error::InvalidConfig("told twice".into()))?;
-        self.made = Some(make(told)?);
-        Ok(())
+        let (parts, acknowledged) = make(told)?;
+        self.made = Some(parts);
+        Ok(acknowledged)
     }
 }

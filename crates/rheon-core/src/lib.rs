@@ -47,8 +47,8 @@ pub use dtype::DType;
 pub use engine::{EngineApi, TokenId, token_ids};
 pub use error::{Error, Result};
 pub use experts::{
-    ExpertKey, ExpertStore, Fill, Guesses, Lease, LeaseTag, Priority, Released, RequestScope, Slot,
-    SlotStatus,
+    ExpertKey, ExpertStore, Fill, Guesses, Lease, LeaseTag, Need, Observing, Priority, Released,
+    RequestScope, Slot, SlotStatus, observed_by,
 };
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing, check_weights};
 pub use params::{ParamKey, ParamUse, ProductKey};

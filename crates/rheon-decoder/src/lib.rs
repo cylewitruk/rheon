@@ -38,7 +38,7 @@ pub use tokens::{
 use std::borrow::Cow;
 
 use rheon_core::{
-    Error, QuantFormat, RecordArithmetic, Result,
+    Activations, Error, QuantFormat, RecordArithmetic, Result,
     ir::{Effect, Passing, StateUse, StepShape},
 };
 use rheon_layers::residual::{MixReads, ResidualKind};
@@ -102,6 +102,13 @@ pub trait Model: Send + Sync + 'static {
     fn arithmetic(config: &Self::Config, shape: StepShape, of: ProductsOf) -> RecordArithmetic {
         let _ = (config, shape, of);
         RecordArithmetic::default()
+    }
+
+    /// The type of the rows its routers read, as its running `config` knows it: what a guesser of those rows is shown. By default
+    /// unknown, and a guesser that must be shown them is refused.
+    fn rows(config: &Self::Config) -> Option<Activations> {
+        let _ = config;
+        None
     }
 
     /// Whether the [`Tokens`](Work::Tokens) part `part` reads rows of its tables that the host gathers, as tables kept on disk are:

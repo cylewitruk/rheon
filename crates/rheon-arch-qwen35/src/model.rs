@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
-    Backend, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore, HostMatrix as _,
-    LayerNames, Profile, QuantFormat, Result, Set, TensorSource,
+    Activations, Backend, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore,
+    HostMatrix as _, LayerNames, Profile, QuantFormat, Result, Set, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -60,6 +60,14 @@ impl<Q: QuantFormat> Model for Qwen35Model<Q> {
     type Shortcut = Plain;
     type Ends = Table<Copied>;
     type Join = rheon_decoder::NoDraft;
+
+    /// Its routers read the trunk's rows.
+    fn rows(config: &Config) -> Option<Activations> {
+        Some(Activations {
+            dtype: config.dtype,
+            width: config.hidden,
+        })
+    }
 
     /// Each layer: what reads the past, with a state of its own, then its experts.
     fn layout(config: &Config) -> Result<Layout> {

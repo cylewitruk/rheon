@@ -14,10 +14,10 @@ use std::{
 };
 
 use rheon::{
-    Backend, Dense, Engine, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, FromFiles,
-    Guesses, Lease, Priority, Result, TensorSource,
+    Activations, Backend, DType, Dense, Engine, Error, ExpertCatalog, ExpertKey, ExpertStore,
+    Experts, FromFiles, Guesses, Lease, Need, Observing, Priority, Result, Routing, TensorSource,
     builder::{
-        guesser::{GuessFor, MakeGuesser},
+        guesser::{GuessFor, MakeGuesser, NoGuesses},
         placement::{AssignExperts, Held, Owners},
         sections::SourceSettings,
         store::{Disks, ExpertFiles, Faded, Made, MakeReader, MakeStore, OnDemand},
@@ -300,7 +300,12 @@ struct Watch;
 #[derive(Default)]
 struct Watching(AtomicU64);
 
+/// It reads nothing.
 impl Guesses for Watching {
+    fn observing(&self) -> Observing {
+        Observing::NOTHING
+    }
+
     fn asked(&self, _: u16) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
@@ -385,6 +390,214 @@ fn a_guesser_that_reads_no_router_guesses_for_a_model_without_routers() {
         asked, served.answered as u64,
         "a request asks for a layer's"
     );
+}
+
+/// Makes a guesser that guesses if `on`, observes as it says, counts the routes it is shown and the layers that ask, and, if it
+/// refuses, can't score any layer's router rows. It fails a run that shows it what it doesn't observe.
+#[derive(Clone, Copy)]
+struct Observe {
+    on: bool,
+    observing: Observing,
+    refuses: bool,
+}
+
+/// What such a guesser does.
+struct Observer {
+    made: Observe,
+    picked: AtomicU64,
+    asked: AtomicU64,
+}
+
+impl Guesses for Observer {
+    fn on(&self) -> bool {
+        self.made.on
+    }
+
+    fn observing(&self) -> Observing {
+        self.made.observing
+    }
+
+    fn asked(&self, _: u16) {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn saw(&self, layer: u16, _: &[u8], _: DType, _: usize) {
+        assert!(
+            self.made.on && self.made.observing.router_input,
+            "shown layer {layer}'s router rows unasked"
+        );
+    }
+
+    fn accepts(&self, layer: u16, _: Activations) -> Result<()> {
+        if self.made.refuses {
+            return Err(Error::InvalidConfig(format!(
+                "no gate fits layer {layer}'s rows"
+            )));
+        }
+        Ok(())
+    }
+
+    fn picked(&self, layer: u16, _: &Routing) {
+        assert!(
+            self.made.on && self.made.observing.picks != Need::No,
+            "shown layer {layer}'s route unasked"
+        );
+        self.picked.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl<B, S, M, Q> MakeGuesser<B, S, M, Q> for Observe
+where
+    B: Backend,
+    S: ExpertStore<B> + 'static,
+    M: ExpertSource<Q>,
+    Q: FromFiles,
+{
+    type Settings = ();
+    type Guesses = Observer;
+
+    fn guesser<'a, T: TensorSource + 'a>(
+        self,
+        _: &GuessFor<'_, S>,
+        _: &M::Prepared<'a, T>,
+        (): &(),
+    ) -> Result<Option<Observer>> {
+        Ok(Some(Observer {
+            made: self,
+            picked: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
+        }))
+    }
+
+    /// The routes it was shown, and the layers that asked.
+    fn counts(guesses: &Observer) -> [u64; 2] {
+        let count = |counted: &AtomicU64| counted.load(Ordering::Relaxed);
+        [count(&guesses.picked), count(&guesses.asked)]
+    }
+}
+
+/// The router's rows, of which it can score none.
+const REFUSING: Observe = Observe {
+    on: true,
+    observing: Observing {
+        router_input: true,
+        picks: Need::No,
+    },
+    refuses: true,
+};
+
+/// The same, guessing nothing.
+const OFF: Observe = Observe {
+    on: false,
+    ..REFUSING
+};
+
+/// Each layer's whole route, as `picks` says.
+const fn routes(picks: Need) -> Observe {
+    Observe {
+        on: true,
+        observing: Observing {
+            router_input: false,
+            picks,
+        },
+        refuses: false,
+    }
+}
+
+/// Two ranks over the made-up model's folder, the rank that routes guessing as `$lead` makes it and the one that serves as `$helper`
+/// does: what the rank that routes was shown, or why it failed, and what the one that serves did.
+macro_rules! guessed_on_two {
+    ($lead:expr, $helper:expr) => {{
+        let made = MadeUpRouted::folder();
+        let (asks, answers) = inproc::link();
+        let tensors = Checkpoint::read(&made.0).unwrap();
+        let folder = || Tensors::new(&made.0, &tensors).stored_as::<Dense>();
+        thread::scope(|scope| {
+            let serving = scope.spawn(|| {
+                Engine::for_model::<MadeUpRouted>()
+                    .with_tensors(folder())
+                    .using_backend(cpu::Backend::new())
+                    .with_experts(|experts| experts.guessed_by($helper))
+                    .serving_over(answers)
+                    .with_settings(settings(&[]))
+                    .serve_experts()
+            });
+            let routing = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(folder())
+                .using_backend(cpu::Backend::new())
+                .with_experts(|experts| experts.guessed_by($lead))
+                .routing_over(asks, |ranks| ranks)
+                .with_settings(settings(&[]))
+                .build()
+                .and_then(|mut ready| {
+                    picks(ready.engine(), &PROMPT, NEW);
+                    let shown = ready.guessed();
+                    ready.finish(Ok(shown))
+                });
+            (routing, serving.join().unwrap())
+        })
+    }};
+}
+
+#[test]
+fn a_guesser_whose_gates_dont_fit_the_routers_rows_is_refused_when_built_unless_it_guesses_nothing()
+{
+    // On the rank that routes, alone.
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let built = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(cpu::Backend::new())
+        .with_experts(|experts| experts.guessed_by(REFUSING))
+        .with_settings(settings(&[]))
+        .build();
+    let why = built.map(drop).unwrap_err().to_string();
+    assert!(why.contains("no gate fits layer 0's rows"), "{why}");
+
+    // On the rank that serves: the rank that routes is refused, naming it and the layer.
+    let (routing, _) = guessed_on_two!(NoGuesses, REFUSING);
+    let why = routing.unwrap_err().to_string();
+    assert!(
+        why.contains("rank 1's guesser can't score layer 0's"),
+        "{why}"
+    );
+
+    // One that guesses nothing is held to nothing, on either rank.
+    let (routing, served) = guessed_on_two!(OFF, OFF);
+    assert_eq!(routing.unwrap(), Some([0, 0]));
+    assert_eq!(served.unwrap().guessed, Some([0, 0]));
+}
+
+#[test]
+fn whole_routes_are_shown_on_the_rank_that_routes_and_optional_elsewhere() {
+    // Required on the rank that routes: shown each layer's, and no rows.
+    let (routing, served) = guessed_on_two!(routes(Need::Required), NoGuesses);
+    let [shown, asked] = routing.unwrap().expect("a guesser");
+    assert!(shown > 0 && asked > 0);
+    assert!(served.unwrap().answered > 0);
+
+    // Observing nothing on either: told which layers ask, and shown nothing.
+    let (routing, served) = guessed_on_two!(routes(Need::No), routes(Need::No));
+    let [shown, asked] = routing.unwrap().expect("a guesser");
+    assert_eq!(shown, 0);
+    assert!(asked > 0);
+    let [shown, asked] = served.unwrap().guessed.expect("a guesser");
+    assert_eq!(shown, 0);
+    assert!(asked > 0);
+
+    // Optional on the rank that serves: it serves, and is shown no route and no rows.
+    let (routing, served) = guessed_on_two!(NoGuesses, routes(Need::Optional));
+    routing.unwrap();
+    let served = served.unwrap();
+    assert!(served.answered > 0, "{served:?}");
+    let [shown, asked] = served.guessed.expect("a guesser");
+    assert_eq!(shown, 0);
+    assert_eq!(asked, served.answered as u64);
+
+    // Required there: refused.
+    let (routing, _) = guessed_on_two!(NoGuesses, routes(Need::Required));
+    let why = routing.unwrap_err().to_string();
+    assert!(why.contains("whole route"), "{why}");
 }
 
 /// A placement written out.

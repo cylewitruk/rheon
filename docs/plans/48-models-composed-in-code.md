@@ -215,8 +215,9 @@ is what guessing reads to know a step's end and the layers ahead (which reads ri
 names beside the experts' key, and what their use (picks, guesses, loads) is counted by. No such model is
 built; step 3 is held against it. Experts narrower
 than the trunk are held, not built: a part of experts may later say their width and projections, which are stages of the plan before and
-after `Moe`, with the router and a shared feed reading the trunk, and the shared feed added after the projection up. What a guesser
-observes is its own requirement, resolved against what the model has ([#182](https://github.com/cylewitruk/rheon/issues/182)). How they
+after `Moe`, with the router and a shared feed reading the trunk, and the shared feed added after the projection up. A guesser is shown
+the rows a router reads, by what they are, of the type the model says ([composition](../design/composition.md#builder)): a composed
+model says it of its resolved spec (`Model::rows`). How they
 are run is a way and not a runner: with the backend and the format bound, it makes the runner from the backend, the catalog and
 the store, as Qwen4's lists that stay on the device are made. A part of experts has their sizes, how records are named, and
 the feed beside them if there is one. The builder's loading contract is then implemented once, for every composed model: names,
@@ -269,7 +270,7 @@ on is what a family's crate lost in lines, how much a next family would write, a
 on `main` before the step, measured the same way, beyond the spread of repeated runs and the bytes of its resolved spec.
 
 What the design holds and what a step builds differ. What a value is, leaving by replacing, new ways to pass values, a stream of
-another type, latent experts and a guesser's observations are held by the design and built with the first model that needs each.
+another type and latent experts are held by the design and built with the first model that needs each.
 
 ## Not in this plan
 
