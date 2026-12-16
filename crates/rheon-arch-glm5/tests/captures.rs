@@ -5,7 +5,7 @@
 //! rows, segmented caches of several sequences, a replay's mixed rounding with rounded products, narrow `bf16` index keys, and rows
 //! that cross 128 blocks. The CPU's hold anywhere; Metal's on the kind of GPU they were recorded on.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, iter};
 
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
@@ -14,12 +14,17 @@ use rheon_core::{
     Queue as _, ReadBack, TensorDesc, TensorView,
     WeightArithmetic::Rounded,
 };
-use rheon_layers::attn::{
-    CaptureLatent, Chunk, IndexScores, IndexState, IndexWeights, LatentArithmetic, LatentAttention,
-    LatentCapture, LatentParams, LatentState, LatentWeights, PooledIndex,
-    Rounding::{self, Once, Staged},
-    ScoredRows,
+use rheon_layers::{
+    attn::{
+        BlockOrder, CaptureLatent, Chunk, ExpandBlocks, IndexScores, IndexState, IndexWeights,
+        LatentArithmetic, LatentAttention, LatentCapture, LatentParams, LatentState, LatentWeights,
+        PickBest, PooledIndex,
+        Rounding::{self, Once, Staged},
+        ScoredRows, Span, UNPICKED,
+    },
+    base::CopyRows,
 };
+use rheon_mixers::{Best, IndexedRows, Weighted, best_blocks};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_testing::{device, recorded::same_tensors, values};
 use rheon_weights_safetensors::{Safetensors, write};
@@ -704,6 +709,107 @@ fn same(name: &str, got: &[u8], want: &[u8], zero: bool) -> usize {
     aligned
 }
 
+/// A step's captured inputs to its index, as the whole op captured them: each sequence's places before the step, its rows, and its
+/// pooled keys through those the step completes; the step's index queries and head weights.
+struct Captured {
+    /// The case's name, profile and step, before a part's name.
+    name: String,
+    starts: Vec<usize>,
+    rows: Vec<usize>,
+    pooled: Vec<Vec<u8>>,
+    queries: Vec<u8>,
+    weights: Vec<u8>,
+}
+
+impl Captured {
+    /// Each row's complete blocks, if it ranks them.
+    fn seen(&self, index: &PooledIndex) -> Vec<usize> {
+        let places = (self.starts.iter().zip(&self.rows))
+            .flat_map(|(&start, &rows)| start + 1..=start + rows);
+        places
+            .map(|n| if n > index.topk { n / index.block } else { 0 })
+            .collect()
+    }
+
+    /// Each sequence's pooled keys, a row more, so that no buffer is empty.
+    fn keys<B: Backend>(&self, b: &B, index: &PooledIndex, dtype: DType) -> Vec<B::Buffer> {
+        let row = vec![0; index.dim * dtype.size_bytes()];
+        (self.pooled.iter())
+            .map(|held| device::upload_bytes(b, &[&held[..], &row].concat()))
+            .collect()
+    }
+
+    /// The rows of each sequence's `keys`, as [`Self::keys`] made them.
+    fn held<'a, B: Backend>(
+        &self,
+        index: &PooledIndex,
+        dtype: DType,
+        keys: &'a [B::Buffer],
+    ) -> Vec<CacheRows<'a, B>> {
+        (keys.iter().zip(&self.pooled))
+            .map(|(buffer, held)| CacheRows {
+                buffer,
+                start: 0,
+                rows: held.len() / (index.dim * dtype.size_bytes()),
+            })
+            .collect()
+    }
+}
+
+/// Little-endian `u32`s.
+fn words(bytes: &[u8]) -> Vec<u32> {
+    let words = bytes.as_chunks::<4>().0.iter();
+    words.map(|w| u32::from_le_bytes(*w)).collect()
+}
+
+/// Visits every step of every case in `profile`, with its captured inputs, and the file `recorded`'s tensors.
+fn each_step(
+    profile: Profile,
+    recorded: &[u8],
+    mut visit: impl FnMut(&Case, &Captured, &Safetensors<&[u8]>),
+) {
+    let recorded = Safetensors::parse(recorded).unwrap();
+    for case in cases()
+        .iter()
+        .filter(|case| case.profiles().contains(&profile))
+    {
+        let mut pooled: Vec<Vec<u8>> = (case.held.iter().enumerate())
+            .map(|(sequence, &n)| Cache::made(case, sequence, n).0[3].clone())
+            .collect();
+        let mut starts = case.held.to_vec();
+        for (at, steps) in case.steps.iter().enumerate() {
+            let name = format!("{}.{profile:?}.{at}.", case.name);
+            let get = |part: &str| {
+                recorded
+                    .get(&format!("{name}{part}"))
+                    .unwrap()
+                    .bytes()
+                    .to_vec()
+            };
+            let rows: Vec<usize> = (steps.iter())
+                .map(|chunks| chunks.iter().map(|&(rows, _)| rows).sum())
+                .collect();
+            for (sequence, held) in pooled.iter_mut().enumerate() {
+                if let Some(step) = recorded.get(&format!("{name}{sequence}.pooled")) {
+                    held.extend(step.bytes());
+                }
+            }
+            let captured = Captured {
+                starts: starts.clone(),
+                rows: rows.clone(),
+                pooled: pooled.clone(),
+                queries: get("index_queries"),
+                weights: get("weights"),
+                name,
+            };
+            visit(case, &captured, &recorded);
+            for (start, rows) in starts.iter_mut().zip(rows) {
+                *start += rows;
+            }
+        }
+    }
+}
+
 /// Each ranked row's block scores by [`IndexScores`] alone, as [`PooledIndex::score_params`] sets it, from the captured index queries,
 /// head weights and pooled keys of every step of every case in `profile`, all of a step's rows in one call, against those captured
 /// in the file `recorded`; if `zero`, each captured score of `-0` is taken as `+0`. Returns how many scores were compared.
@@ -713,103 +819,172 @@ fn scores_from_captures<B: IndexScores + ReadBack>(
     recorded: &[u8],
     zero: bool,
 ) -> usize {
-    let recorded = Safetensors::parse(recorded).unwrap();
     let mut compared = 0;
-    for case in cases()
-        .iter()
-        .filter(|case| case.profiles().contains(&profile))
-    {
+    each_step(profile, recorded, |case, step, recorded| {
         let (dtype, index) = (case.dtype, case.index);
-        let mut pooled: Vec<Vec<u8>> = (case.held.iter().enumerate())
-            .map(|(sequence, &n)| Cache::made(case, sequence, n).0[3].clone())
-            .collect();
-        let mut starts = case.held.to_vec();
-        for (at, steps) in case.steps.iter().enumerate() {
-            let name = |part: &str| format!("{}.{profile:?}.{at}.{part}", case.name);
-            let get = |part: &str| recorded.get(&name(part)).unwrap().bytes().to_vec();
-            let rows: Vec<usize> = (steps.iter())
-                .map(|chunks| chunks.iter().map(|&(rows, _)| rows).sum())
-                .collect();
-            for (sequence, held) in pooled.iter_mut().enumerate() {
-                if let Some(step) = recorded.get(&name(&format!("{sequence}.pooled"))) {
-                    held.extend(step.bytes());
-                }
-            }
-
-            // Each row's complete blocks, if it ranks them.
-            let seen: Vec<usize> = (starts.iter().zip(&rows))
-                .flat_map(|(&start, &rows)| start + 1..=start + rows)
-                .map(|n| if n > index.topk { n / index.block } else { 0 })
-                .collect();
-            let places = seen.iter().copied().max().unwrap_or(0).max(1);
-            let total = seen.len();
-            let [queries, weights] =
-                ["index_queries", "weights"].map(|part| device::upload_bytes(b, &get(part)));
-            let [queries, weights] = [&queries, &weights].map(|buffer| CacheRows {
-                buffer,
-                start: 0,
-                rows: total,
-            });
-            // A row more, so that no buffer is empty.
-            let row = vec![0; index.dim * dtype.size_bytes()];
-            let keys: Vec<B::Buffer> = (pooled.iter())
-                .map(|held| device::upload_bytes(b, &[&held[..], &row].concat()))
-                .collect();
-            let sequences: Vec<ScoredRows<'_, B>> = (rows.iter().zip(&keys).zip(&pooled))
-                .map(|((&rows, buffer), held)| ScoredRows {
-                    rows,
-                    keys: vec![CacheRows {
-                        buffer,
-                        start: 0,
-                        rows: held.len() / (index.dim * dtype.size_bytes()),
-                    }],
-                })
-                .collect();
-            let params = index.score_params(dtype, profile, places);
-            let mut out = b
-                .alloc(&TensorDesc::new(DType::F32, [total, places]))
-                .unwrap();
-            device::run(b, |batch| {
-                b.index_scores(
-                    batch, &params, &queries, &weights, &sequences, &seen, &mut out,
-                )
+        let get = |part: &str| {
+            recorded
+                .get(&format!("{}{part}", step.name))
+                .unwrap()
+                .bytes()
+                .to_vec()
+        };
+        let seen = step.seen(&index);
+        let places = seen.iter().copied().max().unwrap_or(0).max(1);
+        let total = seen.len();
+        let [queries, weights] =
+            [&step.queries, &step.weights].map(|bytes| device::upload_bytes(b, bytes));
+        let [queries, weights] = [&queries, &weights].map(|buffer| CacheRows {
+            buffer,
+            start: 0,
+            rows: total,
+        });
+        let keys = step.keys(b, &index, dtype);
+        let sequences: Vec<ScoredRows<'_, B>> = (step.rows.iter())
+            .zip(step.held(&index, dtype, &keys))
+            .map(|(&rows, held)| ScoredRows {
+                rows,
+                keys: vec![held],
             })
+            .collect();
+        let params = index.score_params(dtype, profile, places);
+        let mut out = b
+            .alloc(&TensorDesc::new(DType::F32, [total, places]))
             .unwrap();
-            let got = values::floats(DType::F32, &b.read_back(&out).unwrap());
+        device::run(b, |batch| {
+            b.index_scores(
+                batch, &params, &queries, &weights, &sequences, &seen, &mut out,
+            )
+        })
+        .unwrap();
+        let got = values::floats(DType::F32, &b.read_back(&out).unwrap());
 
-            for (row, &seen) in seen.iter().enumerate().filter(|(_, seen)| **seen > 0) {
-                let want = values::floats(DType::F32, &get(&format!("scores.{row}")));
-                let want = want.iter().map(|&w| if zero && w == 0.0 { 0.0 } else { w });
-                let scored = &got[row * places..][..seen];
-                for (place, (got, want)) in scored.iter().zip(want).enumerate() {
-                    let same = got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan();
-                    assert!(
-                        same,
-                        "{}, row {row}, block {place}: {got} for {want}",
-                        name("")
-                    );
-                }
-                // Past its blocks.
-                let past = &got[row * places + seen..(row + 1) * places];
-                assert!(past.iter().all(|&v| v == f32::NEG_INFINITY));
-                compared += seen;
+        for (row, &seen) in seen.iter().enumerate().filter(|(_, seen)| **seen > 0) {
+            let want = values::floats(DType::F32, &get(&format!("scores.{row}")));
+            let want = want.iter().map(|&w| if zero && w == 0.0 { 0.0 } else { w });
+            let scored = &got[row * places..][..seen];
+            for (place, (got, want)) in scored.iter().zip(want).enumerate() {
+                let same = got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan();
+                assert!(
+                    same,
+                    "{}, row {row}, block {place}: {got} for {want}",
+                    step.name
+                );
             }
-            for (start, rows) in starts.iter_mut().zip(rows) {
-                *start += rows;
-            }
+            // Past its blocks.
+            let past = &got[row * places + seen..(row + 1) * places];
+            assert!(past.iter().all(|&v| v == f32::NEG_INFINITY));
+            compared += seen;
         }
-    }
+    });
     compared
+}
+
+/// What the whole op picked, by shared parts from its captured inputs: each ranked row's blocks, best first, by `rheon-mixers`'
+/// [`best_blocks`] with [`Weighted`] scores as [`PooledIndex::score_params`] sets them and [`Best`] by score; then the places each row
+/// reads, by [`ExpandBlocks`] in that order, against the whole op's rule: a ranked row's blocks in order, then its unfinished one; any
+/// other row's every place. Every step of every case in `profile`, a step's rows in one call, against the ids captured in the file
+/// `recorded`. Returns how many rows ranked.
+fn picks_from_captures<B: IndexScores + PickBest + ExpandBlocks + CopyRows + ReadBack>(
+    b: &B,
+    profile: Profile,
+    recorded: &[u8],
+) -> usize {
+    let mut ranked = 0;
+    each_step(profile, recorded, |case, step, recorded| {
+        let (dtype, index) = (case.dtype, case.index);
+        let total: usize = step.rows.iter().sum();
+        let [queries, weights] =
+            [&step.queries, &step.weights].map(|bytes| device::upload_bytes(b, bytes));
+        let keys = step.keys(b, &index, dtype);
+        let held = step.held(&index, dtype, &keys);
+        let sequences: Vec<IndexedRows<'_, B>> = (step.starts.iter().zip(&step.rows).zip(held))
+            .map(|((&start, &rows), held)| IndexedRows {
+                span: Span { start, rows },
+                pooled: vec![vec![held]],
+            })
+            .collect();
+        let spans: Vec<Span> = sequences.iter().map(|s| s.span).collect();
+        let scorer = Weighted {
+            params: index.score_params(dtype, profile, 0),
+            queries: &queries,
+            weights: &weights,
+        };
+        let selector = Best(BlockOrder::ByScore);
+        let mut places = b
+            .alloc(&TensorDesc::new(DType::U32, [total, index.picks()]))
+            .unwrap();
+        let mut ids = None;
+        device::run(b, |batch| {
+            ids = best_blocks(b, batch, &index, (&scorer, &selector), &sequences)?;
+            b.expand_blocks(
+                batch,
+                &index,
+                BlockOrder::ByScore,
+                &spans,
+                ids.as_ref(),
+                &mut places,
+            )
+        })
+        .unwrap();
+        let ids = ids.map(|ids| words(&b.read_back(&ids).unwrap()));
+        let places = words(&b.read_back(&places).unwrap());
+
+        // Each ranked row's ids, in order, and each row's places.
+        let keep = index.topk / index.block;
+        let mut listed = ids.iter().flat_map(|ids| ids.chunks_exact(keep));
+        let positions = (step.starts.iter().zip(&step.rows))
+            .flat_map(|(&start, &rows)| start + 1..=start + rows);
+        for (row, (n, places)) in positions
+            .zip(places.chunks_exact(index.picks()))
+            .enumerate()
+        {
+            let read: Vec<u32> = match recorded.get(&format!("{}blocks.{row}", step.name)) {
+                Some(want) => {
+                    let got = listed.next().unwrap();
+                    assert_eq!(got, words(want.bytes()), "{}, row {row}", step.name);
+                    ranked += 1;
+                    let blocks = got.iter().flat_map(|&id| {
+                        let block = u32::try_from(index.block).unwrap();
+                        id * block..(id + 1) * block
+                    });
+                    let first = u32::try_from(n - n % index.block).unwrap();
+                    blocks.chain(first..u32::try_from(n).unwrap()).collect()
+                }
+                None => (0..u32::try_from(n).unwrap()).collect(),
+            };
+            let unpicked = iter::repeat_n(UNPICKED, index.picks() - read.len());
+            let want: Vec<u32> = read.into_iter().chain(unpicked).collect();
+            assert_eq!(places, want, "{}, row {row}", step.name);
+        }
+        assert!(listed.next().is_none(), "{}", step.name);
+    });
+    ranked
+}
+
+/// The captures of `backend`'s name in `profile`, as recorded.
+fn recorded_captures(profile: Profile, backend: &str) -> Vec<u8> {
+    let path = rheon_testing::fixtures!().path(&format!(
+        "recorded/latent_captures_{profile:?}_{backend}.bin"
+    ));
+    std::fs::read(path).unwrap()
 }
 
 /// The scores that the whole op captured, from its captured inputs, on the CPU.
 #[test]
 fn index_scores_alone_are_the_cpus_captures() {
     for profile in [Native, Replay] {
-        let path = rheon_testing::fixtures!()
-            .path(&format!("recorded/latent_captures_{profile:?}_cpu.bin"));
-        let recorded = std::fs::read(path).unwrap();
+        let recorded = recorded_captures(profile, "cpu");
         assert!(scores_from_captures(&Cpu::new(), profile, &recorded, profile == Native) > 0);
+    }
+}
+
+/// The blocks that the whole op picked, and the places it read, from its captured inputs by shared parts, on the CPU.
+#[test]
+fn picks_by_parts_are_the_cpus_captures() {
+    for profile in [Native, Replay] {
+        let recorded = recorded_captures(profile, "cpu");
+        assert!(picks_from_captures(&Cpu::new(), profile, &recorded) > 0);
     }
 }
 
@@ -836,23 +1011,41 @@ mod metal {
     use rheon_backend_metal::Backend;
     use rheon_core::Profile::{Native, Replay};
 
-    use super::{captures, scores_from_captures};
+    use super::{captures, picks_from_captures, recorded_captures, scores_from_captures};
+
+    /// Whether this GPU is of the kind that Metal's captures were recorded on; says so if not.
+    fn on_recorded_gpu() -> bool {
+        let gpu = rheon_backend_metal::architecture().unwrap();
+        let on = rheon_testing::recorded!().on_recorded_gpu(&gpu);
+        if !on {
+            eprintln!("skipped: Metal's captures were made on another kind of GPU than {gpu}");
+        }
+        on
+    }
 
     /// The scores that the whole op captured, from its captured inputs, on Metal, where they were recorded.
     #[test]
     fn index_scores_alone_are_metals_captures() {
-        let recorded = rheon_testing::recorded!();
-        let gpu = rheon_backend_metal::architecture().unwrap();
-        if !recorded.on_recorded_gpu(&gpu) {
-            eprintln!("skipped: Metal's captures were made on another kind of GPU than {gpu}");
+        if !on_recorded_gpu() {
             return;
         }
         for profile in [Native, Replay] {
-            let path = rheon_testing::fixtures!()
-                .path(&format!("recorded/latent_captures_{profile:?}_metal.bin"));
-            let recorded = std::fs::read(path).unwrap();
+            let recorded = recorded_captures(profile, "metal");
             let backend = Backend::new().unwrap();
             assert!(scores_from_captures(&backend, profile, &recorded, false) > 0);
+        }
+    }
+
+    /// The blocks that the whole op picked, and the places it read, from its captured inputs by shared parts, on Metal, where they were
+    /// recorded.
+    #[test]
+    fn picks_by_parts_are_metals_captures() {
+        if !on_recorded_gpu() {
+            return;
+        }
+        for profile in [Native, Replay] {
+            let recorded = recorded_captures(profile, "metal");
+            assert!(picks_from_captures(&Backend::new().unwrap(), profile, &recorded) > 0);
         }
     }
 

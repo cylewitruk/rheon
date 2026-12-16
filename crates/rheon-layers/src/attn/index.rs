@@ -6,12 +6,13 @@ use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Profile, Result, Tens
 
 use crate::attn::{CacheRows, PooledIndex, Span, UNPICKED, check_rows};
 
-/// The order in which a row reads the blocks it keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The order in which a row reads the blocks it keeps; it also says which rows rank ([`PooledIndex::ranks`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlockOrder {
     /// The best first, as [`rank`] ranks them.
     ByScore,
     /// The earliest first.
+    #[default]
     ByPlace,
 }
 
@@ -84,13 +85,14 @@ pub fn check_pool_keys<B: Backend>(
 pub trait ExpandBlocks: Backend {
     /// Encodes `out`, `[rows, `[`picks`](PooledIndex::picks)`]` little-endian `u32`: for each row, at place `p` of its sequence
     /// (`spans`, in order), the places of each block it reads, in order, then, if `index.tail`, those of its unfinished block through
-    /// `p`, then [`UNPICKED`]. A row that sees more of its `(p + 1) / block` complete blocks than `keep = topk / block > 0` reads its row of
-    /// `ids` up to its first [`UNPICKED`] or id of a block it doesn't see; `ids` has a row of `keep` `u32` for each such row, in order,
-    /// and is given if there is one. Any other row reads its first `min((p + 1) / block, keep)`.
+    /// `p`, then [`UNPICKED`]. A row that [ranks](PooledIndex::ranks) in `order` reads its row of `ids` up to its first [`UNPICKED`] or
+    /// id of a block it doesn't see; `ids` has a row of `keep = topk / block` `u32` for each such row, in order, and is given if there is
+    /// one. Any other row reads its first `min((p + 1) / block, keep)`.
     fn expand_blocks(
         &self,
         batch: &mut Self::Batch,
         index: &PooledIndex,
+        order: BlockOrder,
         spans: &[Span],
         ids: Option<&Self::Buffer>,
         out: &mut Self::Buffer,
@@ -100,6 +102,7 @@ pub trait ExpandBlocks: Backend {
 /// Checks the sizes of an [`ExpandBlocks::expand_blocks`] call, before anything is encoded. Returns the number of rows.
 pub fn check_expand_blocks<B: Backend>(
     index: &PooledIndex,
+    order: BlockOrder,
     spans: &[Span],
     ids: Option<&B::Buffer>,
     out: &B::Buffer,
@@ -115,7 +118,7 @@ pub fn check_expand_blocks<B: Backend>(
         }
         rows = rows.saturating_add(span.rows);
         ranked += (span.start..span.start + span.rows)
-            .filter(|p| keep > 0 && (p + 1) / index.block > keep)
+            .filter(|&p| index.ranks(p, order))
             .count();
     }
     match ids {

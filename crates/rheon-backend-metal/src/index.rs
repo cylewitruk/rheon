@@ -4,10 +4,10 @@ use rheon_core::{
     Batch as _, CacheRows, DType, Error, Profile, Result, TensorDesc, backend::Backend as _,
 };
 use rheon_layers::attn::{
-    DotOrder, ExpandBlocks, HeadSum, IndexScores, MaskBlocks, PickBest, PickParams, PoolKeys,
-    PooledIndex, RectifiedParams, RectifiedScores, ScoreParams, ScoredRows, Span,
+    BlockOrder, DotOrder, ExpandBlocks, HeadSum, IndexScores, MaskBlocks, PickBest, PickParams,
+    PoolKeys, PooledIndex, RectifiedParams, RectifiedScores, ScoreParams, ScoredRows, Span,
     check_expand_blocks, check_index_scores, check_mask_blocks, check_pick_best, check_pool_keys,
-    check_rectified_scores,
+    check_rectified_scores, first_rows,
 };
 
 use crate::{
@@ -40,6 +40,9 @@ const BY_THRESHOLD: usize = 768;
 
 /// Rows of a call up to which its rows count up to a threadgroup's places, [`WRITERS`].
 const FEW_ROWS: usize = 16;
+
+/// Places of a row that are ranked together, best first, before lists of them are merged.
+const RANKED: usize = 1024;
 
 /// The keys `..count` of `keys`, each run of adjacent segments as one view, with the key it starts at.
 fn runs(
@@ -446,17 +449,6 @@ fn scales(params: &ScoreParams) -> [[u8; 4]; 2] {
     [params.scale, params.inner.unwrap_or(1.0)].map(f32::to_ne_bytes)
 }
 
-/// The first `count` rows of `parts`, which hold at least as many.
-fn first_rows<'a>(parts: &[CacheRows<'a, Backend>], count: usize) -> Vec<CacheRows<'a, Backend>> {
-    let mut left = count;
-    let parts = parts.iter().filter(|part| part.rows > 0).map_while(|part| {
-        let rows = part.rows.min(left);
-        left -= rows;
-        (rows > 0).then_some(CacheRows { rows, ..*part })
-    });
-    parts.collect()
-}
-
 /// Records a row's scores of `count` keys from its heads' `products` with them, `[heads, count]` of `T`, and its `weights`, into `out`,
 /// as [`DotOrder::Product`] adds them.
 ///
@@ -549,7 +541,7 @@ unsafe fn select(
     [scores, counts, out]: [&Buffer; 3],
     mask: Option<&Buffer>,
     rows: usize,
-    PickParams { places, keep }: PickParams,
+    PickParams { places, keep, .. }: PickParams,
 ) -> Result<()> {
     let masked = mask.is_some().to_string();
     let kernel = |name, kind: &str| Kernel::new(Family::Attn, name, &[kind.into(), masked.clone()]);
@@ -644,7 +636,8 @@ impl PickForm {
     }
 }
 
-/// Records [`PickBest::pick_best`] in `form`, or in the chosen one if none is given.
+/// Records [`PickBest::pick_best`] in `form`, or in the chosen one if none is given. The form is of a choice [`BlockOrder::ByPlace`]; one
+/// [`BlockOrder::ByScore`] is [ranked](rank_picks), whatever the form.
 ///
 /// # Errors
 ///
@@ -659,6 +652,24 @@ pub fn pick_best_in(
     out: &mut Buffer,
 ) -> Result<()> {
     let rows = check_pick_best::<Backend>(params, scores, counts, mask, out)?;
+    if params.order == BlockOrder::ByScore {
+        if rows == 0 {
+            return Ok(());
+        }
+        // Lists of every place of each row, if it has more than are ranked together.
+        let lists = if params.places > RANKED {
+            let list = || backend.alloc_unset(&TensorDesc::new(DType::U32, [rows, params.places]));
+            [list()?, list()?].map(|list| view(&list))
+        } else {
+            [view(out), view(out)]
+        };
+        let views = [scores, counts, &*out].map(view);
+        let sizes = [rows, params.places, params.keep];
+        // SAFETY: the checked sizes say that the buffers hold the rows, and the lists, if a row has more than are ranked together.
+        return batch.atomically(|batch| unsafe {
+            rank_picks(backend, batch, views, mask.map(view), lists, sizes)
+        });
+    }
     let form = form.unwrap_or(PickForm::chosen(*params, rows));
     if form == PickForm::Counting && params.places > WRITERS {
         return Err(Error::Unsupported(
@@ -692,6 +703,78 @@ pub fn pick_best_in(
     .buffer(5, view(mask.unwrap_or(scores)), Use::Read);
     // SAFETY: the checked sizes say that the buffers hold the rows, and a row's places fit a threadgroup.
     unsafe { base::launch(backend, batch, &launch, arguments) }
+}
+
+/// Records each row's best `keep` of its eligible places, best first, as [`PickBest`] writes them in [`BlockOrder::ByScore`]: the places
+/// of each chunk of [`RANKED`] ranked against each other, then lists of them merged in pairs. `rows` rows of `places` scores, `counts`
+/// and an optional `mask` are as [`PickBest::pick_best`] takes them; `lists` hold `[rows, places]` `u32` each, if a row has more than
+/// [`RANKED`] places, and are scratch.
+///
+/// # Safety
+///
+/// The views must hold them.
+pub unsafe fn rank_picks(
+    backend: &Backend,
+    batch: &mut Batch,
+    [scores, counts, out]: [View; 3],
+    mask: Option<View>,
+    mut lists: [View; 2],
+    [rows, places, keep]: [usize; 3],
+) -> Result<()> {
+    let masked = mask.is_some();
+    let kernel =
+        |name, last: bool| Kernel::new(Family::Attn, name, &[masked.to_string(), last.to_string()]);
+    // Without a mask, the kernels read none: the scores stand in for it.
+    let mask = mask.unwrap_or_else(|| scores.clone());
+    let [places_, keep_] = [places, keep].map(constant);
+    let (places_, keep_) = (places_?, keep_?);
+
+    // Each chunk's best, into the first list, or the row's best if it is one chunk.
+    let last = places <= RANKED;
+    let rank = Launch {
+        kernel: kernel("rank_places", last),
+        grid: Grid::Threads([places, rows, 1]),
+        group: [places.min(RANKED), 1, 1],
+    };
+    let buffers = [
+        (scores.clone(), Use::Read),
+        (counts.clone(), Use::Read),
+        (mask.clone(), Use::Read),
+        (
+            if last { out.clone() } else { lists[0].clone() },
+            Use::Write,
+        ),
+    ];
+    let arguments = Arguments::in_order(buffers, [places_, keep_, constant(RANKED)?]);
+    // SAFETY: as for this function.
+    unsafe { base::launch(backend, batch, &rank, arguments) }?;
+
+    // Pairs of lists merged, until one is the row's.
+    let mut span = RANKED;
+    while span < places {
+        let last = 2 * span >= places;
+        let merge = Launch {
+            kernel: kernel("merge_places", last),
+            grid: Grid::Threads([places, rows, 1]),
+            group: [places.min(32), 1, 1],
+        };
+        let buffers = [
+            (scores.clone(), Use::Read),
+            (counts.clone(), Use::Read),
+            (mask.clone(), Use::Read),
+            (lists[0].clone(), Use::Read),
+            (
+                if last { out.clone() } else { lists[1].clone() },
+                Use::Write,
+            ),
+        ];
+        let arguments = Arguments::in_order(buffers, [places_, keep_, constant(span)?]);
+        // SAFETY: as above; a thread reads ids only from lists that the launch before it filled.
+        unsafe { base::launch(backend, batch, &merge, arguments) }?;
+        lists.swap(0, 1);
+        span *= 2;
+    }
+    Ok(())
 }
 
 impl PickBest for Backend {
@@ -755,11 +838,12 @@ impl ExpandBlocks for Backend {
         &self,
         batch: &mut Batch,
         index: &PooledIndex,
+        order: BlockOrder,
         spans: &[Span],
         ids: Option<&Buffer>,
         out: &mut Buffer,
     ) -> Result<()> {
-        check_expand_blocks::<Self>(index, spans, ids, out)?;
+        check_expand_blocks::<Self>(index, order, spans, ids, out)?;
         let (keep, picks) = (index.topk / index.block, index.picks());
         // Kernels count through the place after each row's.
         let end = (spans.iter().filter(|s| s.rows > 0))
@@ -773,9 +857,8 @@ impl ExpandBlocks for Backend {
             let places = spans.iter().flat_map(|s| s.start..s.start + s.rows);
             let mut ranked = 0;
             for (r, place) in places.enumerate() {
-                let seen = (place + 1) / index.block;
-                let kept = seen.min(keep);
-                let ranks = keep > 0 && seen > keep;
+                let kept = ((place + 1) / index.block).min(keep);
+                let ranks = index.ranks(place, order);
                 let listed = (ids.filter(|_| ranks))
                     .map(|ids| view(ids).part(DType::U32, ranked * keep, keep));
                 ranked += usize::from(ranks);
@@ -905,7 +988,11 @@ mod tests {
         let ids = backend
             .alloc(&TensorDesc::new(DType::U32, [rows.len(), keep]))
             .unwrap();
-        let params = PickParams { places: most, keep };
+        let params = PickParams {
+            places: most,
+            keep,
+            order: BlockOrder::ByPlace,
+        };
         let queue = backend.new_queue().unwrap();
         let mut batch = queue.batch();
         // SAFETY: the buffers hold the rows' scores, counts and picks.

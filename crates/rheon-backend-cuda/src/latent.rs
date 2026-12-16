@@ -9,9 +9,10 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        ExactLatentAttention, IndexScores as _, IndexWeights, LatentArithmetic, LatentAttention,
-        LatentParams, LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, ScoredRows,
-        SumFrom, check_latent, check_pool_gated, check_rounding,
+        BlockOrder, ExactLatentAttention, IndexScores as _, IndexWeights, LatentArithmetic,
+        LatentAttention, LatentParams, LatentState, LatentWeights, PickBest as _, PickParams,
+        PoolGated, PoolParams, PooledIndex, ScoredRows, SumFrom, check_latent, check_pool_gated,
+        check_rounding,
     },
     base::{LayerNorm as _, Linear, NormParams},
 };
@@ -20,10 +21,10 @@ use crate::{
     Backend, Batch, Buffer,
     attn::{Part, gather, last, parts, spans, too_many},
     base::{
-        self, Element, Family, kernel, launch_over, native, product_launch, project, record,
-        record_norm, u64_of,
+        self, Element, Family, launch_over, native, product_launch, project, record, record_norm,
+        u64_of,
     },
-    kernels::{Arg, Launch},
+    kernels::Arg,
     matrix::Matrix,
     queue::copy,
     tables::table,
@@ -99,12 +100,10 @@ struct Reads {
     spans: Vec<u64>,
     /// How many blocks each row chooses, or [`ALL`].
     picks: Vec<u32>,
-    /// The rows that choose.
-    choosers: Vec<u64>,
+    /// How many rows choose.
+    choosers: usize,
     /// How many complete blocks each row scores: none unless it chooses.
     scored: Vec<usize>,
-    /// Each row's place among them, if it is one.
-    slots: Vec<u64>,
     /// How many keys each row reads.
     counts: Vec<u64>,
     /// Where each row's weights start.
@@ -121,12 +120,11 @@ impl Reads {
         for (s, &span) in sequences.iter().zip(spans) {
             for place in s.start..s.start + s.rows {
                 let n = place + 1;
-                all.slots.push(u64_of(all.choosers.len()));
-                let ranked = p.index.filter(|i| n > i.topk);
+                let ranked = p.index.filter(|i| i.ranks(place, BlockOrder::ByScore));
                 all.scored.push(ranked.map_or(0, |i| n / i.block));
                 let (picks, count) = match ranked {
                     Some(i) => {
-                        all.choosers.push(u64_of(all.places.len()));
+                        all.choosers += 1;
                         all.most_blocks = all.most_blocks.max(n / i.block);
                         (
                             chosen_blocks(&i)?,
@@ -278,8 +276,8 @@ impl Backend {
         Ok(pooled)
     }
 
-    /// Records each choosing row's best blocks, of the `pooled` keys of its sequence among `sequences`, into a new buffer of `picks`
-    /// per row.
+    /// Records each choosing row's best blocks, of the `pooled` keys of its sequence among `sequences`, into a new buffer of `topk /
+    /// block` a row, as [`PickBest`] keeps them best first.
     fn choose(
         &self,
         batch: &mut Batch,
@@ -291,12 +289,10 @@ impl Backend {
         ),
         [x, low]: [&Buffer; 2],
         (sequences, reads, pooled): (&[Sequence], &Reads, &[Vec<Part<'_>>]),
-        places: &Buffer,
     ) -> Result<Buffer> {
-        let (rows, count) = (reads.places.len(), reads.choosers.len());
+        let rows = reads.places.len();
         let queries = project(self, batch, t, arithmetic.query, &weights.query, low, rows)?;
         let head_weights = project(self, batch, t, arithmetic.weight, &weights.weight, x, rows)?;
-        let choosers = table(self, &reads.choosers)?;
 
         // Every row's scores of its complete blocks, if it chooses.
         let params = index.score_params(t.dtype(), Profile::Native, reads.most_blocks);
@@ -329,28 +325,22 @@ impl Backend {
             &mut scores,
         )?;
 
-        let most = chosen_blocks(index)?;
-        let picked = count.checked_mul(most as usize).ok_or_else(too_many)?;
-        let chosen = self.alloc_unset(&TensorDesc::new(DType::U32, [picked]))?;
-        let args = vec![
-            Arg::In(scores.0),
-            Arg::In(Arc::clone(&places.0)),
-            Arg::In(choosers.0),
-            Arg::Out(Arc::clone(&chosen.0)),
-            Arg::U64(u64_of(count)),
-            Arg::U64(u64_of(reads.most_blocks)),
-            Arg::U32(most),
-            Arg::U64(u64_of(index.block)),
-        ];
-        record(
-            batch,
-            Launch::over(
-                &self.device,
-                kernel(self, "block_choice")?,
-                u64_of(count),
-                args,
-            )?,
-        );
+        // Each row's best, best first, of the blocks it scores: none if it doesn't choose.
+        chosen_blocks(index)?;
+        let keep = index.topk / index.block;
+        let mut chosen = self.alloc_unset(&TensorDesc::new(DType::U32, [rows, keep]))?;
+        if keep > 0 {
+            let counts: Vec<u32> = (reads.scored.iter())
+                .map(|&n| u32::try_from(n).map_err(|_| too_many()))
+                .collect::<Result<_>>()?;
+            let pick = PickParams {
+                places: reads.most_blocks,
+                keep,
+                order: BlockOrder::ByScore,
+            };
+            let counts = table(self, &counts)?;
+            self.pick_best(batch, &pick, &scores, &counts, None, &mut chosen)?;
+        }
         Ok(chosen)
     }
 }
@@ -426,7 +416,6 @@ impl Backend {
         let reading = vec![
             Arg::In(places.0),
             Arg::In(picks.0),
-            Arg::In(table(self, &reads.slots)?.0),
             chosen,
             Arg::U32(most),
             Arg::U64(u64_of(block)),
@@ -541,10 +530,9 @@ where
             let places = table(self, &reads.places)?;
             let picks = table(self, &reads.picks)?;
             let chosen = match (indexed, &pooled) {
-                (Some((index, iw)), Some(pooled)) if !reads.choosers.is_empty() => {
+                (Some((index, iw)), Some(pooled)) if reads.choosers > 0 => {
                     let read = (&steps[..], &reads, &pooled[..]);
-                    let chosen =
-                        self.choose(batch, t, (&index, iw, a), [x, &normed], read, &places)?;
+                    let chosen = self.choose(batch, t, (&index, iw, a), [x, &normed], read)?;
                     Some((chosen, chosen_blocks(&index)?, index.block))
                 }
                 _ => None,

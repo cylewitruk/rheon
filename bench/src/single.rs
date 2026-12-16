@@ -87,9 +87,9 @@ mod metal {
     };
     use rheon_layers::{
         attn::{
-            AttendParams, Combining, DotOrder, HeadSum, IndexScores as _, KeyedRows, PickParams,
-            PickedSource, PoolGated as _, PoolParams, PooledIndex, ScoreParams, ScoredRows, Span,
-            SumFrom, Weighting,
+            AttendParams, BlockOrder, Combining, DotOrder, HeadSum, IndexScores as _, KeyedRows,
+            PickParams, PickedSource, PoolGated as _, PoolParams, PooledIndex, ScoreParams,
+            ScoredRows, Span, SumFrom, Weighting,
         },
         base::{CopyRows as _, GroupedLinear, Linear},
         residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _},
@@ -1018,6 +1018,7 @@ mod metal {
                     PickParams {
                         places,
                         keep: case.keep,
+                        order: BlockOrder::ByPlace,
                     },
                     rows,
                 );
@@ -1189,6 +1190,7 @@ mod metal {
                         let params = PickParams {
                             places: case.entries,
                             keep: case.keep,
+                            order: BlockOrder::ByPlace,
                         };
                         let form = match arm {
                             IndexArm::Pick(form) => Some(form),
@@ -1421,7 +1423,7 @@ mod metal {
             let sequences: Vec<_> = (case.sequences().into_iter())
                 .map(|[start, rows]| IndexedRows {
                     span: Span { start, rows },
-                    pooled: pooled(),
+                    pooled: vec![pooled()],
                 })
                 .collect();
             let queries = &ready.sets[id % BATCHES];

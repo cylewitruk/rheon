@@ -37,7 +37,7 @@ let mut ready = Engine::for_model::<Glm5>()
   and blocks of small floats; experts written as steps (`ExpertSteps`); LoRA terms on products, forward only. *Native* is its
   profile: latent attention and the recurrent layers answer `Unsupported` to *Replay*, and index scores are the CPU's bytes in
   either. `ExactLinear` and `ExactGroupedLinear` are claimed for every format, as a product's order doesn't depend on its rows.
-- **Not written:** Qwen4's pieces (`PoolKeys`, `RectifiedScores`, `ExpandBlocks`, `ShortConv`, `StreamGate`, `GatedStreams`
+- **Not written:** Qwen4's pieces (`PoolKeys`, `RectifiedScores`, `ShortConv`, `StreamGate`, `GatedStreams`
   residuals), routes that stay on the device (`PackedRoutes`, `MoeRouted`, `MoeEarly`), a combine that reads another device's
   outputs from pinned memory (`MoeCombinePlaced`), and backward families. Nor are picked reads weighed in blocks, which
   DeepSeek-V4.1's config asks for, so its model [can't run](https://github.com/cylewitruk/rheon/issues/122) as configured.
