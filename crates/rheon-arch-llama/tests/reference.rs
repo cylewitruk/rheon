@@ -11,59 +11,21 @@ use std::{
     sync::Arc,
 };
 
-use described::spec_of;
-use rheon_arch_llama::{Config, Llama, load};
+use rheon_arch_llama::{self as llama, Config, Llama};
 use rheon_backend_cpu::{Backend, Buffer, Queue};
 use rheon_core::{
-    Architecture as _, Backend as _, Commit, DType, Dense, Drive as _, Error, ProductKey, Result,
-    Step, TensorDesc, TensorSource, TensorView,
+    Architecture as _, Backend as _, Commit, DType, Dense, Error, Result, Step, TensorDesc,
+    TensorSource, TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape, ValueId},
     lower::{Arch, Lower, LowerCx},
 };
-use rheon_decoder::{
-    Decoder, DecoderTerms, Gated, NoDraft, NoExperts, NoTokens, Table,
-    spec::{self, Composed, Described},
-};
-use rheon_layers::{
-    base::{AddAt, ExactTerm, LowRank, LowRankRecord},
-    residual::Plain,
-};
-use rheon_mixers::{Attention, Grouped, Keys};
+use rheon_decoder::spec;
+use rheon_mixers::{Grouped, Keys};
 use rheon_states::{Paired, States};
 use rheon_weights_safetensors::Safetensors;
 
-#[path = "described/mod.rs"]
-mod described;
-
 type Model = Llama<Backend, Dense>;
-type FromSpec = Decoder<Described<Composed<Attention>, Dense>, Backend>;
 
-/// A model of Llama's choices, whatever settings it has: Llama's own, or one described in code.
-trait Llamas:
-    rheon_decoder::Model<
-        Quant = Dense,
-        Mixer = Attention,
-        Feed = Gated,
-        Tokens = NoTokens,
-        Shortcut = Plain,
-        Ends = Table,
-        Join = NoDraft,
-    >
-{
-}
-
-impl<M> Llamas for M where
-    M: rheon_decoder::Model<
-            Quant = Dense,
-            Mixer = Attention,
-            Feed = Gated,
-            Tokens = NoTokens,
-            Shortcut = Plain,
-            Ends = Table,
-            Join = NoDraft,
-        >
-{
-}
 type State = States<Backend, Paired<<Grouped as Keys<Backend, Dense>>::State>>;
 type Sequence = rheon_core::Sequence<State, Backend>;
 
@@ -122,13 +84,7 @@ impl Run {
     }
 
     fn model(&self) -> Model {
-        load(
-            Arc::new(Backend::new()),
-            self.config.clone(),
-            &Dense,
-            &Checkpoint(self, Cell::new(0)),
-        )
-        .unwrap()
+        built(&self.config, &Checkpoint(self, Cell::new(0))).unwrap()
     }
 }
 
@@ -204,13 +160,15 @@ fn queue() -> Queue {
     Backend::new().new_queue().unwrap()
 }
 
-fn plan<M: Llamas, T: ExactTerm<Backend>>(
-    model: &Decoder<M, Backend, NoExperts, T>,
-    shape: StepShape,
-) -> StepPlan<Backend> {
+/// Llama of `config`, its weights read from `source`.
+fn built(config: &Config, source: &impl TensorSource) -> Result<Model> {
+    let resolved = llama::spec(config)?.resolve()?;
+    spec::build(resolved, Arc::new(Backend::new()), &Dense, source)
+}
+
+fn plan(model: &Model, shape: StepShape) -> StepPlan<Backend> {
     let backend = Backend::new();
-    let cx = &mut PlanCtx::new(&backend);
-    Decoder::<M, Backend, NoExperts, T>::plan(model.config(), shape, cx).unwrap()
+    Model::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap()
 }
 
 fn shape(rows: usize) -> StepShape {
@@ -344,8 +302,8 @@ fn parts_are_closer_to_the_exact_answer_than_the_authors_code() {
 }
 
 /// Runs `tokens` for `sequences`, as many of each, and returns the scores and what was kept.
-fn go<M: Llamas, T: ExactTerm<Backend>>(
-    model: &Decoder<M, Backend, NoExperts, T>,
+fn go(
+    model: &Model,
     sequences: &mut [&mut Sequence],
     tokens: &[u32],
     shape: StepShape,
@@ -376,11 +334,7 @@ fn go<M: Llamas, T: ExactTerm<Backend>>(
     (floats(model.loaded().shortcut.dtype, scores), commits)
 }
 
-fn prompt<M: Llamas, T: ExactTerm<Backend>>(
-    model: &Decoder<M, Backend, NoExperts, T>,
-    sequence: &mut Sequence,
-    tokens: &[u32],
-) -> Vec<f32> {
+fn prompt(model: &Model, sequence: &mut Sequence, tokens: &[u32]) -> Vec<f32> {
     let shape = StepShape::Prefill {
         tokens: tokens.len(),
     };
@@ -486,22 +440,12 @@ impl TensorSource for Changed<'_> {
 const EMBEDDING: &str = "model.embed_tokens.weight";
 const HEAD: &str = "lm_head.weight";
 
-fn changed(config: &Config, checkpoint: &Changed<'_>) -> Result<Model> {
-    load(Arc::new(Backend::new()), config.clone(), &Dense, checkpoint)
-}
-
 #[test]
 fn tied_ends_are_one_matrix_that_is_read_once() {
     for (case, tied) in [("biased_f32", true), ("plain_f32", false)] {
         let run = Run::read(case);
         let checkpoint = Checkpoint(&run, Cell::new(0));
-        let model = load(
-            Arc::new(Backend::new()),
-            run.config.clone(),
-            &Dense,
-            &checkpoint,
-        )
-        .unwrap();
+        let model = built(&run.config, &checkpoint).unwrap();
         let ends = &model.loaded().ends.1;
         assert_eq!(Arc::ptr_eq(&ends.embedding, &ends.head), tied);
         assert!(checkpoint.1.get() <= 2);
@@ -511,22 +455,12 @@ fn tied_ends_are_one_matrix_that_is_read_once() {
 
 #[test]
 fn ends_are_tied_under_either_name_unless_they_differ() {
-    ends_tied_as(changed);
-}
-
-#[test]
-fn ends_described_in_code_are_tied_as_llamas_are() {
-    ends_tied_as(|config, checkpoint| from_spec(config, checkpoint));
-}
-
-/// Ends tied under either name unless they differ, as `changed` loads a model of a changed checkpoint.
-fn ends_tied_as<M: Llamas>(changed: impl Fn(&Config, &Changed<'_>) -> Result<Decoder<M, Backend>>) {
     let run = Run::read("biased_f32");
     let tensor = run.file.get(&format!("w.{EMBEDDING}")).unwrap();
     let held = || (tensor.desc().clone(), tensor.bytes().to_vec());
     let mut other = held();
     other.1[2] ^= 0x40;
-    let score = |model: &Decoder<M, Backend>| {
+    let score = |model: &Model| {
         let mut sequence = Sequence::new(model.state().unwrap());
         bits(&prompt(model, &mut sequence, &run.tokens(0)))
     };
@@ -539,7 +473,7 @@ fn ends_tied_as<M: Llamas>(changed: impl Fn(&Config, &Changed<'_>) -> Result<Dec
         (vec![(HEAD, Some(held()))], true, true),
         (vec![(HEAD, Some(other))], false, false),
     ] {
-        let model = changed(&run.config, &Changed(&run, checkpoint)).unwrap();
+        let model = built(&run.config, &Changed(&run, checkpoint)).unwrap();
         let ends = &model.loaded().ends.1;
         assert_eq!(Arc::ptr_eq(&ends.embedding, &ends.head), tied);
         assert_eq!(score(&model) == whole, same);
@@ -547,7 +481,7 @@ fn ends_tied_as<M: Llamas>(changed: impl Fn(&Config, &Changed<'_>) -> Result<Dec
         let mut config = run.config.clone();
         config.dtype = None;
         let checkpoint = Changed(&run, vec![(EMBEDDING, None), (HEAD, Some(held()))]);
-        let model = changed(&config, &checkpoint).unwrap();
+        let model = built(&config, &checkpoint).unwrap();
         assert_eq!(model.loaded().shortcut.dtype, DType::F32);
         assert_eq!(score(&model), whole);
     }
@@ -555,16 +489,16 @@ fn ends_tied_as<M: Llamas>(changed: impl Fn(&Config, &Changed<'_>) -> Result<Dec
     let mut turned = held();
     turned.0 = TensorDesc::new(DType::F32, [run.config.hidden, run.config.vocab]);
     let checkpoint = Changed(&run, vec![(HEAD, Some(turned))]);
-    assert!(changed(&run.config, &checkpoint).is_err());
+    assert!(built(&run.config, &checkpoint).is_err());
     let none = Changed(&run, vec![(EMBEDDING, None)]);
-    assert!(changed(&run.config, &none).is_err());
+    assert!(built(&run.config, &none).is_err());
     // Not tied, they are two matrices, also if they are alike.
     let mut config = run.config.clone();
     config.tied = false;
-    let model = changed(&config, &Changed(&run, vec![(HEAD, Some(held()))])).unwrap();
+    let model = built(&config, &Changed(&run, vec![(HEAD, Some(held()))])).unwrap();
     let ends = &model.loaded().ends.1;
     assert!(!Arc::ptr_eq(&ends.embedding, &ends.head));
-    assert!(changed(&config, &Changed(&run, Vec::new())).is_err());
+    assert!(built(&config, &Changed(&run, Vec::new())).is_err());
 }
 
 #[test]
@@ -600,7 +534,7 @@ fn without_a_type_activations_are_as_the_weights() {
     let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let wide = (TensorDesc::new(DType::F32, [values.len()]), bytes);
     let checkpoint = Changed(&run, vec![("model.norm.weight", Some(wide))]);
-    let model = changed(&run.config, &checkpoint).unwrap();
+    let model = built(&run.config, &checkpoint).unwrap();
     assert_eq!(model.loaded().shortcut.dtype, DType::BF16);
     let of = |model: &Model| {
         let mut sequence = Sequence::new(model.state().unwrap());
@@ -636,7 +570,7 @@ fn weights_that_dont_fit_or_arent_there_are_refused() {
         let mut config = run.config.clone();
         change(&mut config);
         let checkpoint = Checkpoint(&run, Cell::new(0));
-        load(Arc::new(Backend::new()), config, &Dense, &checkpoint).is_err()
+        built(&config, &checkpoint).is_err()
     };
     assert!(!refused(&|_| {}));
     let changes: [&dyn Fn(&mut Config); 9] = [
@@ -668,80 +602,4 @@ fn a_model_without_layers_scores_embeddings() {
         got.iter().all(|v| v.is_finite())
             && iter::zip(&got, &got[1..]).any(|(a, b)| a.to_bits() != b.to_bits())
     );
-}
-
-/// Llama of `config` described in code, built from `source`: each part sharing its declaration's weights.
-fn from_spec(config: &Config, source: &impl TensorSource) -> Result<FromSpec> {
-    let resolved = spec_of(config).resolve()?;
-    spec::build(resolved, Arc::new(Backend::new()), &Dense, source)
-}
-
-#[test]
-fn llama_described_in_code_loads_its_weights_and_gives_its_bytes() {
-    for case in CASES {
-        let run = Run::read(case);
-        let llama = run.model();
-        let mut sequence = Sequence::new(llama.state().unwrap());
-        let want = bits(&prompt(&llama, &mut sequence, &run.tokens(0)));
-
-        // Its row type said, or read from the embedding.
-        let mut unsaid = run.config.clone();
-        unsaid.dtype = None;
-        for config in [&run.config, &unsaid] {
-            let model = from_spec(config, &Checkpoint(&run, Cell::new(0))).unwrap();
-            assert_eq!(model.loaded().shortcut, llama.loaded().shortcut, "{case}");
-            assert_eq!(model.ends(), llama.ends(), "{case}");
-            let mut sequence = Sequence::new(model.state().unwrap());
-            let got = bits(&prompt(&model, &mut sequence, &run.tokens(0)));
-            assert_eq!(got, want, "{case}");
-        }
-    }
-}
-
-/// `model` with a made-up low-rank term on the first feed's up product, as the plan addresses it.
-fn adapted<M: Llamas>(
-    model: Decoder<M, Backend>,
-    c: &Config,
-) -> Decoder<M, Backend, NoExperts, LowRank> {
-    const RANK: usize = 2;
-    let made = |n: usize, seed: f32| -> Vec<f32> {
-        let mut at = seed;
-        let mut next = || {
-            at += 0.37;
-            at.sin() * 0.3
-        };
-        (0..n).map(|_| next()).collect()
-    };
-    let record = LowRankRecord {
-        a: Buffer::from_f32s(&made(RANK * c.hidden, 1.0)),
-        b: Buffer::from_f32s(&made(c.intermediate * RANK, 2.0)),
-        rank: RANK,
-        scale: 0.5,
-    };
-    let product = ProductKey::parse("parts.1.up").unwrap();
-    let records = [(product, (record, AddAt::Rounded))].into();
-    let terms = DecoderTerms::from_records(model.loaded(), records).unwrap();
-    model.with_terms(terms).unwrap()
-}
-
-#[test]
-fn a_term_on_a_part_of_llama_described_in_code_is_one_on_llamas() {
-    let run = Run::read("plain_f32");
-    let tokens = run.tokens(0);
-    let llama = adapted(run.model(), &run.config);
-    let described = from_spec(&run.config, &Checkpoint(&run, Cell::new(0))).unwrap();
-    let described = adapted(described, &run.config);
-    assert_eq!(scored(&described, &tokens), scored(&llama, &tokens));
-
-    // The term changes the scores.
-    assert_ne!(scored(&run.model(), &tokens), scored(&llama, &tokens));
-}
-
-/// The bits of `model`'s scores of `tokens` as a prompt.
-fn scored<M: Llamas, T: ExactTerm<Backend>>(
-    model: &Decoder<M, Backend, NoExperts, T>,
-    tokens: &[u32],
-) -> Vec<u32> {
-    let mut sequence = Sequence::new(model.state().unwrap());
-    bits(&prompt(model, &mut sequence, tokens))
 }

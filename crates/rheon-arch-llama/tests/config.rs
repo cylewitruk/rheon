@@ -1,8 +1,8 @@
-//! Settings against the model authors' code.
+//! Settings against the model authors' code, and what its spec refuses of settings changed after they were read.
 
 use std::{collections::BTreeSet, fs, path::Path};
 
-use rheon_arch_llama::Config;
+use rheon_arch_llama::{Config, spec};
 use rheon_core::DType;
 use rheon_layers::attn::{Frequencies, Scaling};
 use rheon_settings::{Read, Result, strictly};
@@ -317,6 +317,26 @@ fn settings_that_dont_fit_each_other_are_refused() {
         json!({"hidden_size": 65, "head_dim": 16}),
     ] {
         read(&with(&more)).unwrap();
+    }
+}
+
+#[test]
+fn a_spec_refuses_settings_that_dont_fit_before_it_makes_its_layers() {
+    let read = read(&with(&json!({"num_hidden_layers": 2}))).unwrap();
+    spec(&read).unwrap();
+
+    // Without layers, sizes are still checked.
+    let mut empty = read.clone();
+    (empty.layers, empty.vocab) = (0, 0);
+    assert!(spec(&empty).is_err());
+
+    // As many layers as the decoder numbers parts for, two a layer, and one more.
+    let mut many = read.clone();
+    many.layers = 1 << 15;
+    assert!(spec(&many).is_ok());
+    for layers in [(1 << 15) + 1, usize::MAX] {
+        many.layers = layers;
+        assert!(spec(&many).is_err(), "{layers}");
     }
 }
 

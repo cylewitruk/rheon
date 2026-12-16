@@ -1,13 +1,16 @@
 # rheon-arch-llama
 
 Llama for rheon, as in its authors' public code: a dense decoder of attention over all earlier rows and a gated feed-forward
-layer. Its settings, tensor names and choices, a `Decoder` of `rheon-decoder`, and its family and model for the builder. The
+layer. Its settings as a checkpoint's `config.json` has them, its spec of them (`spec`: the model described in code, under the
+names its checkpoints give its tensors), which `rheon-decoder` builds into a `Decoder`, and its family and model for the builder. The
 smallest family: use it to run a Llama from a folder by raw text or ids, or as the model that training is checked on.
 
 ## Where it fits
 
 - **For the builder** (`family`, on Unix): `Llama`, dense, of any size. It implements the facade's
-  [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasTokenizer`; it has no chat format and no preset.
+  [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasTokenizer`; it has no chat format and no preset. It loads as
+  its spec of the folder's config, which it then runs with; the same spec composed in code (`Engine::composed`) gives the same model,
+  but ends at its config's end tokens, where the family's takes the folder's.
 - **Depends on** [`rheon`](../rheon) for its adapter, `rheon-core`, `rheon-layers`, `rheon-mixers` and `rheon-decoder`; on no
   backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family llama`). Its tests drive [`rheon-train`](../rheon-train), and run
   its made-up models on Metal and CUDA (`tests/devices.rs`).
@@ -41,7 +44,7 @@ From a folder: `rheon run --model DIR --prompt prompt.txt --raw`, or `--input-to
 ## State
 
 - **Made-up Llamas:** on the CPU, every stage against the authors' code, plain and with biases, in `f32` and `bf16`; through the
-  builder, the bytes of the engine made by hand, a quantized folder what its plain values say, and an escaped one the plain one's
+  builder, the bytes of the engine made by hand, and its spec composed in code the same tokens, a quantized folder what its plain values say, and an escaped one the plain one's
   bytes. On Metal (Apple silicon) and CUDA, whole runs against the authors' code, and rows however a prompt is cut and beside
   others (`tests/devices.rs`); the builder's and `rheon`'s path on them is built and compiled (`tests/backends.rs`). CUDA's tests wait
   for a GPU, as CUDA's kernels have run on none. The engine's suites run over a made-up Llama on the CPU (`tests/engine.rs`): the

@@ -98,6 +98,9 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   more parts than the decoder numbers, by the decoder's own rule. A run of another spec's declaration is refused when it is added.
   `load` reads each declaration once, and `build` makes the decoder, `Decoder<Described<C, Q>, B>`, whose settings are the resolved
   spec; the builder does both (`Engine::composed`, [below](#builder)).
+- **A family may be its spec.** Llama's crate is its config, read of a `config.json`, and its spec of it (`rheon_arch_llama::spec`),
+  which checks the config and that the decoder numbers its parts before it makes its layers; it writes no loader. Its terms' addresses
+  are the spec's parts', as they were its own.
 - **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
   `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds. Two kinds of
@@ -126,12 +129,19 @@ of its config, whether a config fits, and whether its experts may have a folder 
 loads on a backend from tensors in a format, and `HasText` or `HasTokenizer` what its text files hold. A `Release` is a model held to the sizes it was released
 in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is refused when the engine is built, naming the first that differs.
 
+**The config that is read and the one that runs.** A family's `Config` is what its crate reads of a `config.json`, and only it is
+`DeserializeOwned`. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family whose model is
+its spec, as Llama's is, makes the spec of the config it read, and runs with the resolved spec (`Loaded::of_decoder`), as
+`Engine::composed` does; nothing of the read config stays. A routed model still runs with the config it read.
+
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
 ([above](#models-composed-in-code)): the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, and the steps that need
 a family (`with_experts`, `routing_over`, `serving_over`, text) are a family's alone. Its tensors need no folder (`Tensors::of`), which a
 family's model can't be built without. A folder's `config.json`, if it has one, is read only for what it says of quantization. The
 matrices that are held against the format are exactly those the spec loads (`Resolved::names`, of each description's `Named`), as
-the source holds them; a reply ends at its stops alone. Dense and alone today.
+the source holds them; a reply ends at its stops alone, where a family's takes the end tokens its folder gives in their place. A family
+holds a folder to what it reads (`Family::reads`), which may be wider than its spec's names: Llama's reads every tensor under a layer's
+name. Dense and alone today.
 
 **The form tensors are stored in** (`rheon::builder::tensors`). A call names the format's type, as kernels are chosen by it:
 `stored_as::<Q>()`, with `Dense` for unquantized weights, or `stored_with(numbers)`. The format makes itself from the folder's files

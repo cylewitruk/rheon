@@ -6,10 +6,10 @@ use rheon_layers::base::Stacked;
 
 use super::*;
 
-type Stacking = Decoder<LlamaModel<Dense>, Backend, NoExperts, Stacked<LowRank>>;
+type Stacking = Of<Stacked<LowRank>>;
 
 /// The model with the fixture's terms, stacked.
-fn stacked_model() -> (Stacking, Config) {
+fn stacked_model() -> (Stacking, Running) {
     adapted_as::<Stacked<LowRank>>(|_, a, b| (a, b))
 }
 

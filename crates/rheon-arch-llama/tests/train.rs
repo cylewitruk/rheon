@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-use rheon_arch_llama::{Config, Llama, LlamaModel, load};
+use rheon_arch_llama::{self as llama, Config, Llama, LlamaChoices};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture, Backend as Device, Completion as _, DType, Dense, Error, ParamKey, ParamUse,
@@ -23,7 +23,10 @@ use rheon_core::{
     ir::{Bindings, Block, Bound, PlanCtx, Seeds, StepPlan, StepShape, backward},
     lower::{self, Arch, ArchBack, ArchStats, Lower},
 };
-use rheon_decoder::{Decoder, DecoderTerms, NoExperts};
+use rheon_decoder::{
+    Decoder, DecoderTerms, NoExperts,
+    spec::{self, Described, Resolved},
+};
 use rheon_layers::base::{
     AddAt, ExactTerm, LowRank, LowRankRecord, SavesTerms, TermRecords, TokenStats as _, Version,
 };
@@ -39,7 +42,11 @@ fn fixture(file: &str, name: &str) -> Vec<f32> {
     fixtures!(file, name)
 }
 
-type Adapted = Decoder<LlamaModel<Dense>, Backend, NoExperts, LowRank>;
+/// The model with terms of kind `T`.
+type Of<T> = Decoder<Described<LlamaChoices, Dense>, Backend, NoExperts, T>;
+type Adapted = Of<LowRank>;
+/// The settings it runs with.
+type Running = Arc<Resolved<LlamaChoices>>;
 type Queue = <Backend as Device>::Queue;
 
 const FILE: &str = "train_plain_f32";
@@ -56,20 +63,16 @@ impl TensorSource for Weights {
     }
 }
 
-/// The `plain_f32` model and its settings.
-fn base() -> (Llama<Backend, Dense>, Config) {
+/// The `plain_f32` model and the settings it runs with.
+fn base() -> (Llama<Backend, Dense>, Running) {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_plain_f32.safetensors");
     let file = Safetensors::read(&path).unwrap();
     let config: Config = serde_json::from_str(&file.metadata()["config"]).unwrap();
-    let model = load(
-        Arc::new(Backend::new()),
-        config.clone(),
-        &Dense,
-        &Weights(file),
-    )
-    .unwrap();
-    (model, config)
+    let resolved = llama::spec(&config).unwrap().resolve().unwrap();
+    let model = spec::build(resolved, Arc::new(Backend::new()), &Dense, &Weights(file)).unwrap();
+    let running = Arc::clone(model.config());
+    (model, running)
 }
 
 /// Every product's address that the fixture gives a term.
@@ -95,19 +98,27 @@ fn key(product: &str) -> ParamKey {
 /// The model with the fixture's terms, each made by `factors` of the fixture's `a` and `b`.
 fn adapted(
     factors: impl Fn(&str, Vec<f32>, Vec<f32>) -> (Vec<f32>, Vec<f32>),
-) -> (Adapted, Config) {
+) -> (Adapted, Running) {
     adapted_as::<LowRank>(factors)
 }
 
 /// As [`adapted`], of term kind `T`.
 fn adapted_as<T>(
     factors: impl Fn(&str, Vec<f32>, Vec<f32>) -> (Vec<f32>, Vec<f32>),
-) -> (Decoder<LlamaModel<Dense>, Backend, NoExperts, T>, Config)
+) -> (Of<T>, Running)
 where
     T: ExactTerm<Backend, Record = LowRankRecord<Backend>>,
 {
     let (model, config) = base();
-    let mut records: TermRecords<LowRankRecord<Backend>> = BTreeMap::new();
+    let terms = DecoderTerms::from_records(model.loaded(), fixture_records(factors)).unwrap();
+    (model.with_terms(terms).unwrap(), config)
+}
+
+/// The fixture's terms, each made by `factors` of the fixture's `a` and `b`.
+fn fixture_records(
+    factors: impl Fn(&str, Vec<f32>, Vec<f32>) -> (Vec<f32>, Vec<f32>),
+) -> TermRecords<LowRankRecord<Backend>> {
+    let mut records = BTreeMap::new();
     for product in products() {
         let (a, b) = factors(
             &product,
@@ -125,12 +136,11 @@ where
             (record, AddAt::Rounded),
         );
     }
-    let terms = DecoderTerms::from_records(model.loaded(), records).unwrap();
-    (model.with_terms(terms).unwrap(), config)
+    records
 }
 
 /// The model with the fixture's terms as they are.
-fn fixture_model() -> (Adapted, Config) {
+fn fixture_model() -> (Adapted, Running) {
     adapted(|_, a, b| (a, b))
 }
 

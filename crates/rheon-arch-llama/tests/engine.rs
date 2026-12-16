@@ -3,9 +3,10 @@
 
 use std::{path::Path, sync::Arc};
 
-use rheon_arch_llama::{Config, Llama, load};
+use rheon_arch_llama::{self as llama, Config, Llama};
 use rheon_backend_cpu::Backend;
 use rheon_core::{Dense, Drive as _, TensorSource, TensorView};
+use rheon_decoder::spec;
 use rheon_parallel_expert::{backward_suite, testing::Trained};
 use rheon_sched_single::{
     scheduler_suite,
@@ -45,9 +46,10 @@ impl Subject for Tiny {
 
     fn model(&self) -> Loaded<Backend, Model> {
         let file = fixture();
-        let config = config(&file);
-        let model = load(Arc::new(Backend::new()), config, &Dense, &Weights(file)).unwrap();
-        let (config, state) = (model.config().clone(), model.state().unwrap());
+        let resolved = llama::spec(&config(&file)).unwrap().resolve().unwrap();
+        let model = spec::build(resolved, Arc::new(Backend::new()), &Dense, &Weights(file));
+        let model = model.unwrap();
+        let (config, state) = (Arc::clone(model.config()), model.state().unwrap());
         Loaded {
             backend: Arc::new(Backend::new()),
             model,

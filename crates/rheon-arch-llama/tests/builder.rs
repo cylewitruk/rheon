@@ -1,15 +1,15 @@
-//! Llama through the builder on the CPU: a made-up folder through it gives the bytes of its engine made by hand, and so does Llama
-//! described in code; a quantized one says what the same values plain do, and an escaped one's bytes are the plain one's; a folder of
-//! experts is refused.
+//! Llama through the builder on the CPU: a made-up folder through it gives the bytes of its engine made by hand, and its spec
+//! composed in code the same tokens, ending at its own ends where the folder's replace them; a quantized one says what the same values
+//! plain do, and an escaped one's bytes are the plain one's; a folder of experts is refused.
 
 #![cfg(unix)]
 
 use std::{collections::BTreeMap, fs, sync::Arc};
 
-use described::spec_of;
 use rheon::{
     Backend as _, DType, Dense, Engine, TensorDesc, TensorFile,
     cpu::Backend,
+    decoder::spec,
     family::Tensors,
     quant_mlx::{Affine, AffineParams},
     safetensors::{Checkpoint, Safetensors, write},
@@ -20,12 +20,9 @@ use rheon::{
         picks,
     },
 };
-use rheon_arch_llama::{Config, family::Llama, load};
+use rheon_arch_llama::{self as llama, Config, family::Llama};
 use rheon_testing::{fixtures, folder::Folder as Made, values};
 use serde_json::json;
-
-#[path = "described/mod.rs"]
-mod described;
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -55,8 +52,9 @@ fn a_llama_through_the_builder_is_the_llama_made_by_hand() {
         .unwrap();
     let config = serde_json::from_str(&fs::read_to_string(made.0.join("config.json")).unwrap());
     let backend = Arc::new(Backend::new());
-    let model = load(Arc::clone(&backend), config.unwrap(), &Dense, &tensors).unwrap();
-    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let resolved = llama::spec(&config.unwrap()).unwrap().resolve().unwrap();
+    let model = spec::build(resolved, Arc::clone(&backend), &Dense, &tensors).unwrap();
+    let (config, state) = (Arc::clone(model.config()), model.state().unwrap());
     let queue = backend.new_queue().unwrap();
     // The engine's settings as the builder makes them of the `engine` section's defaults, with the checkpoint's ends.
     let settings = EngineSettings {
@@ -74,28 +72,48 @@ fn a_llama_through_the_builder_is_the_llama_made_by_hand() {
 }
 
 #[test]
-fn llama_described_in_code_through_the_builder_gives_llamas_tokens() {
+fn a_folders_generation_ends_replace_its_models_and_a_composed_one_keeps_its_stops() {
     let made = llama_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let folder = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
     let config: Config =
         serde_json::from_str(&fs::read_to_string(made.0.join("config.json")).unwrap()).unwrap();
+    let composed = || {
+        let spec = llama::spec(&config).unwrap();
+        let built = Engine::composed(spec).with_tensors(folder);
+        built.using_backend(Backend::new()).build().unwrap()
+    };
 
-    let mut llama = Engine::for_model::<Llama>()
+    // A pick's record is as wide as a run of one pick.
+    let record = picks(composed().engine(), &PROMPT, 1).len();
+
+    // The model's own ends, none of which it picks.
+    let mut alone = composed();
+    assert_eq!(alone.engine().ends(), &config.ends[..]);
+    let whole = picks(alone.engine(), &PROMPT, NEW);
+    let tokens: Vec<u32> = (whole.chunks(record))
+        .map(|pick| u32::from_le_bytes(pick[..4].try_into().unwrap()))
+        .collect();
+    assert_eq!(tokens.len(), NEW);
+
+    // The folder's generation settings end replies at the third pick, a token the model's own ends don't name.
+    let end = tokens[2];
+    assert!(!tokens[..2].contains(&end) && !config.ends.contains(&end));
+    let generation = json!({ "eos_token_id": [end] }).to_string();
+    fs::write(made.0.join("generation_config.json"), generation).unwrap();
+
+    let mut family = Engine::for_model::<Llama>()
         .with_tensors(folder)
         .using_backend(Backend::new())
         .build()
         .unwrap();
-    let mut described = Engine::composed(spec_of(&config))
-        .with_tensors(folder)
-        .using_backend(Backend::new())
-        .build()
-        .unwrap();
+    assert_eq!(family.engine().ends(), &[end]);
+    assert_eq!(picks(family.engine(), &PROMPT, NEW), whole[..3 * record]);
 
-    // Its stops are the end tokens that Llama's folder gives.
-    assert_eq!(described.engine().ends(), llama.engine().ends());
-    let want = picks(llama.engine(), &PROMPT, NEW);
-    assert_eq!(picks(described.engine(), &PROMPT, NEW), want);
+    // A model composed in code reads no ends of the folder.
+    let mut again = composed();
+    assert_eq!(again.engine().ends(), &config.ends[..]);
+    assert_eq!(picks(again.engine(), &PROMPT, NEW), whole);
 }
 
 #[test]

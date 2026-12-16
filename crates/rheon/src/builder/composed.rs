@@ -115,8 +115,7 @@ where
 
         let (backend, hold) = backend.prepare(&settings.backend)?;
         let model = spec::build(resolved, Arc::clone(&backend), &format, tensors.source)?;
-        let (config, state) = (Arc::clone(model.config()), model.state()?);
-        let loaded = Loaded::new(model, config, state);
+        let loaded = Loaded::of_decoder(model)?;
 
         // No folder's end tokens: the spec's alone.
         let engine = parts::engine_settings(&settings.engine, None)?;

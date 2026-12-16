@@ -2,8 +2,8 @@
 
 [Plan 15](15-composable-models.md) set the goal: a model is a list of choices, and a model's crate is a config, names of tensors and a
 preset. The choices are there, and a dense model of pieces with descriptions is made from its description alone, written in code without
-a family's crate, a `config.json` or a folder. The families still load their weights by hand, so for them a list of choices says what a
-model is and can't make one. This plan makes one description of each enough to lay it out, load it and run it.
+a family's crate, a `config.json` or a folder, and Llama is its spec. The other families still load their weights by hand, so for them a
+list of choices says what a model is and can't make one. This plan makes one description of each enough to lay it out, load it and run it.
 
 ## Asked for
 
@@ -23,7 +23,7 @@ differ.
 
 | Family | Built of these | Its loader |
 | ---- | ---- | ---- |
-| Llama | Yes | Walks its `layout`, with names, shapes and biases by hand; ends tied, under either name or both |
+| Llama | Yes | None: it is its spec |
 | Qwen3.5 | Yes: two kinds of mixers, routed experts | Repeats the layout's order. Rows of two products interleaved in one matrix, a convolution turned, routers rounded |
 | Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | The same, with Qwen3.5's helpers. Tables in shards or on disk, an optional layer with a state of pairs |
 | DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | Shares the numbering of states and values with its layout. Outputs in slices, a token map, scaled rows on disk |
@@ -34,8 +34,8 @@ A dense model of attention, a gated feed, plain residuals and table ends, or of 
 
 - **Pieces without descriptions:** two kinds of mixers (`Either`, `Same`), gated delta, a feed with a gate, streams, n-grams, a layer
   that guesses. Families load them by hand.
-- **A family's config must be one that a file can hold:** the builder's `Family::Config` is `DeserializeOwned`, and the builder takes it
-  from `config.json` alone.
+- **A family's config is given by a file alone:** the builder reads `Family::Config` from `config.json`, and a routed family's model
+  still runs with it.
 - **A routed model needs a family's loading contract** in the builder: names, a catalog, routers, what a record may run with.
 
 ## Held against unlike models
@@ -173,8 +173,9 @@ Names of methods are for review. What isn't is how the types meet:
    and its draft's, made once: `Architecture::plan` is handed the config, so each step's plan borrows them there, copying neither
    (a test counts the plan's allocations). How this engine runs the model, as whether the host gathers token tables, isn't the
    spec's: it is held beside the resolved spec in the running config, which no user writes; Qwen4's loader writes it into its
-   config today. A family's `Model::layout` and `draft` stay as they are, so no family moves for it. The builder's loaders ask today that a family's parsed `Config` be the running one; once its model is
-   a spec it isn't, so they stop asking, and only what is read of a file is `DeserializeOwned`. A config given in code that
+   config today. A family's `Model::layout` and `draft` stay as they are, so no family moves for it. Only what is read of a file is
+   `DeserializeOwned`; a dense model runs with its own config, as [composition](../design/composition.md#builder) has it, and a routed
+   one stops asking for its parsed `Config` with the first routed spec. A config given in code that
    contradicts the tensors (a shape, how weights are quantized) is refused, as one read from a file is; changing a setting the
    pieces support, how the model is run or the whole architecture over tensors that fit it is an override, said explicitly
    (`override_config`), and `with_config` stays strict. Both refuse shapes and quantization that the tensors don't have. A piece's description names its tensors by the most common names
@@ -262,7 +263,6 @@ sequence goes on from are compared, and not tokens alone.
 | | What | Shown by |
 | ---- | ---- | ---- |
 | 1b | **Shared terms that train:** `ParamUse`, `ParamKey` and `ProductKey` keyed by parameter; a term on a shared parameter, and one on a single pass | Numerical gradients over both passes; what each pass kept for its backward kept apart, and what each contributes summed in one record, in backward's order, and one update; saved and resumed. The term on one pass trains apart. Two declarations of the same bytes, shapes and settings stay apart: training one leaves the other as it was, while one declaration run twice takes both passes' update |
-| 2 | Llama is its spec, and its loader goes. The config that is read apart from the running one | Its tests |
 | 3 | **Routed experts:** the choice, the loading contract once, ranks comparing specs, a store over a source in memory; mixers of two kinds, gated delta, a feed with a gate. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
 | 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
