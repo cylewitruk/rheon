@@ -15,9 +15,9 @@ use objc2::{
 };
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLArgumentBuffersTier, MTLCompileOptions, MTLComputePipelineState, MTLDataType, MTLDevice,
-    MTLFunctionConstantValues, MTLLanguageVersion, MTLLibrary as _, MTLMathFloatingPointFunctions,
-    MTLMathMode,
+    MTLArgumentBuffersTier, MTLCompileOptions, MTLComputePipelineDescriptor,
+    MTLComputePipelineState, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLanguageVersion,
+    MTLLibrary as _, MTLMathFloatingPointFunctions, MTLMathMode, MTLPipelineOption,
 };
 use rheon_core::{Error, Result};
 
@@ -736,6 +736,19 @@ impl Kernel {
         .map_err(|e| Error::Backend(e.to_string()))?;
         Ok(source)
     }
+
+    /// Its pipeline's label: the instance and its function constants, as `attend_blocks<bfloat16_t;32;32>(351=1;352=0;354=1)`,
+    /// without the commas that `MTL_SHADER_VALIDATION_DISABLE_PIPELINES` separates labels by.
+    fn label(&self) -> String {
+        let instance = format!("{}<{}>", self.template, self.arguments.replace(", ", ";"));
+        if self.constants.is_empty() {
+            return instance;
+        }
+        let constants: Vec<String> = (self.constants.iter())
+            .map(|&(index, value)| format!("{index}={}", u8::from(value)))
+            .collect();
+        format!("{instance}({})", constants.join(";"))
+    }
 }
 
 impl fmt::Display for Kernel {
@@ -904,9 +917,16 @@ impl Kernels {
         let function = library
             .newFunctionWithName_constantValues_error(&NSString::from_str(NAME), &constants)
             .map_err(|e| failed(&e.localizedDescription()))?;
+        let descriptor = MTLComputePipelineDescriptor::new();
+        descriptor.setComputeFunction(Some(&function));
+        descriptor.setLabel(Some(&NSString::from_str(&kernel.label())));
         let pipeline = self
             .device
-            .newComputePipelineStateWithFunction_error(&function)
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &descriptor,
+                MTLPipelineOption::None,
+                None,
+            )
             .map_err(|e| failed(&e.localizedDescription()))?;
         if kernel.family.needs_simd() && pipeline.threadExecutionWidth() != SIMD {
             return Err(Error::Unsupported("GPUs whose SIMD groups aren't 32 wide"));
@@ -942,6 +962,23 @@ mod tests {
             .collect();
         let embedded: Vec<_> = HEADERS.iter().map(|(path, _)| *path).collect();
         assert_eq!(listed, embedded);
+    }
+
+    #[test]
+    fn labels_name_the_instance_and_its_constants_without_commas() {
+        let plain = Kernel::new(Family::Attend, "attend", &["float".into(), "64".into()]);
+        assert_eq!(plain.label(), "attend<float;64>");
+
+        let constants = Kernel::new(
+            Family::Attend,
+            "attend_blocks",
+            &["bfloat16_t".into(), "32".into(), "32".into()],
+        )
+        .with_constants(&[(351, true), (352, false), (354, true)]);
+        assert_eq!(
+            constants.label(),
+            "attend_blocks<bfloat16_t;32;32>(351=1;352=0;354=1)"
+        );
     }
 
     #[test]
