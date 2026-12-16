@@ -179,6 +179,17 @@ encoders don't, and stay on the queue's worker.
 - **Offsets.** rheon's kernels use 64-bit offsets; MLX's 32-bit ones are checked over every row of a call, and larger sizes are
   unsupported. Bounds that MLX's kernels read past (padding of scales and biases, whole tiles) are padded and tested directly, since
   Metal's shader validation didn't report them.
+- **Shader validation.** `MTL_SHADER_VALIDATION=1 MTL_DEBUG_LAYER=1` checks every launch's memory accesses;
+  `MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1` prints its reports, which otherwise go to the unified log. A pipeline's label is its
+  instance and function constants, as `attend_blocks<bfloat16_t;32;32>(351=1;352=0;354=1)`; `MTL_SHADER_VALIDATION_DISABLE_PIPELINES`
+  takes a comma-separated list of them. Two limits on macOS 27.2.1 (26B131), an Apple M4 Max, Metal 4:
+  - It appears to miscompile that pipeline, `attend_blocks` of `bf16` with 32 channels, the sink and `Wide` (a read by head): its answers are
+    wrong, the same each run, with no fault reported, and right once any one of `MTL_SHADER_VALIDATION_GLOBAL_MEMORY`,
+    `_THREADGROUP_MEMORY` or `_RESOURCE_USAGE` is `0`. Without validation they are right, and no read is by head when `Wide` unless
+    asked for. Skip the pipeline by its label, or run its tests (`a_wide_read_by_head_with_a_sink_is_the_cpus`,
+    `reads_by_blocks_agree_with_the_cpus_definition`) with `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0`.
+  - It about doubles a kernel's threadgroup memory, so kernels that use more than about 16 KiB, such as `attend_heads` over keys of 512 channels,
+    abort with `threadgroupMemoryLength(…) must be <= 32768` though they fit without it.
 - **Notices.** MLX's MIT notice is part of every source compiled, so it ships in binaries. Ported kernels keep their notices, checked
   per file; a modified Apache-2.0 file is marked as modified.
 - **No MLX runtime.** There is no `backend-mlx`: MLX's runtime isn't wanted, only its kernels. `mlx-native` is a source of ideas, not a
