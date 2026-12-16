@@ -22,6 +22,7 @@ use super::{
         self, ExpertParts, ExpertSource, Family, LoadRouted, Loaded, Opened, OptionsOf, Reads,
         Routed, Tables, tagged_as,
     },
+    guesser::Routers,
     parts::failed,
     sections::TableSettings,
 };
@@ -129,8 +130,6 @@ fn token_map_in<T, Q>(
 impl<Q: FromFiles> ExpertSource<Q> for DeepSeek4 {
     type Experts = Experts<Q>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
-    type Score = SqrtSoftplus;
-    type Pick = Best;
 
     fn prepare<'a, T: TensorSource + 'a>(
         tensors: Opened<'a, T, Q>,
@@ -171,6 +170,12 @@ impl<Q: FromFiles> ExpertSource<Q> for DeepSeek4 {
     fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
         prepared.config.experts.picked
     }
+}
+
+/// Its routers, for a guesser.
+impl<Q: FromFiles> Routers<Q> for DeepSeek4 {
+    type Score = SqrtSoftplus;
+    type Pick = Best;
 
     /// Its routers rank as the model's route does: the root of the softplus of `f32` logits, then the best with the bias.
     fn routers<'a, T: TensorSource + 'a>(

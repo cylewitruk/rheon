@@ -220,8 +220,8 @@ observes is its own requirement, resolved against what the model has ([#182](htt
 are run is a way and not a runner: with the backend and the format bound, it makes the runner from the backend, the catalog and
 the store, as Qwen4's lists that stay on the device are made. A part of experts has their sizes, how records are named, and
 the feed beside them if there is one. The builder's loading contract is then implemented once, for every composed model: names,
-the catalog (from this rank's tensors and other ranks' descriptions), the routers a guesser reads, when it asks, and the
-arithmetic a layer's records may run with. The store, who runs what and the links are the builder's, as
+the catalog (from this rank's tensors and other ranks' descriptions) and the arithmetic a layer's records may run with
+(`ExpertSource`), the model on a backend (`LoadRouted`), and the routers a guesser that reads them asks for (`guesser::Routers`). The store, who runs what and the links are the builder's, as
 [composition](../design/composition.md#builder) has them.
 
 **Ranks compare** what each was given, so that what differs is named. They compare parsed values, as the builder does today, not the

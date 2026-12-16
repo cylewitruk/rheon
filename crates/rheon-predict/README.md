@@ -11,9 +11,9 @@ any `ExpertStore` at `Priority::Prefetch` and holds the leases until their layer
 the host, scoring and picking as the model's route does (`Score` and `Pick` from `rheon-layers`' `moe` module).
 
 The builder makes one on each rank that reads experts (`rheon::builder::guesser::Lookahead`, by `guesses.ahead`, `guesses.rows`,
-`guesses.many`). To guess otherwise, implement `Guesses` and the builder's `MakeGuesser`, as
-[`choices.rs`](../rheon/tests/choices.rs)' `Watch` does; `without_guesses()` takes none. It depends on `rheon-core` and
-`rheon-layers`, and with `testing` on `rheon-testing`; the facade re-exports it as `rheon::predict`. [Experts](../../docs/design/experts.md#expert-streaming) owns the
+`guesses.many`), for a model whose routers it reads (`rheon::builder::guesser::Routers`). To guess otherwise, implement `Guesses` and
+the builder's `MakeGuesser`, as [`choices.rs`](../rheon/tests/choices.rs)' `Watch` does, which reads nothing of the model;
+`without_guesses()` takes none. It depends on `rheon-core` and `rheon-layers`, and with `testing` on `rheon-testing`; the facade re-exports it as `rheon::predict`. [Experts](../../docs/design/experts.md#expert-streaming) owns the
 subject (its "Guesses").
 
 ## How it is used

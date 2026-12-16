@@ -533,7 +533,7 @@ where
     where
         L: MakeServing<B>,
         S: MakeStore<B, M::Experts>,
-        G: MakeGuesser<B, S::Store>,
+        G: MakeGuesser<B, S::Store, M, F::Quant>,
         B: ExpertBackend<M::Experts>,
         <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     {
@@ -769,7 +769,8 @@ impl<B: Prepare, A: Drive<B>, X> ReadyOn<B, A, X> {
 type StoreOf<B, M, Q, S> = <S as MakeStore<B, <M as ExpertSource<Q>>::Experts>>::Store;
 
 /// The guesser that `G` makes over that store, if there is something to guess: shared by the engine and whoever reports of it.
-type GuesserOf<B, M, Q, S, G> = Option<Arc<<G as MakeGuesser<B, StoreOf<B, M, Q, S>>>::Guesses>>;
+type GuesserOf<B, M, Q, S, G> =
+    Option<Arc<<G as MakeGuesser<B, StoreOf<B, M, Q, S>, M, Q>>::Guesses>>;
 
 /// A model with routed experts, its matrices stored in format `Q`, on its backend, over the store that `S` makes.
 pub type RoutedModel<B, M, Q, S = OnDemand> = <M as LoadRouted<B, Q>>::Model<StoreOf<B, M, Q, S>>;
@@ -817,7 +818,7 @@ where
     Q: FromFiles,
     L: Requesting<B>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, Q>,
 {
     routing: RoutingRank<B, M, Q, L, S, G>,
     guesses: GuesserOf<B, M, Q, S, G>,
@@ -838,7 +839,7 @@ where
     Q: FromFiles,
     L: Requesting<B>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, Q>,
 {
     /// The engine.
     pub const fn engine(&mut self) -> &mut RoutedEngine<B, M, Q, L, S, G> {
@@ -918,7 +919,7 @@ where
     Q: FromFiles,
     L: Requesting<B>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, Q>,
     <RoutedModel<B, M, Q, S> as Architecture<B>>::State: SequenceState,
     <<RoutedModel<B, M, Q, S> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
@@ -952,7 +953,7 @@ where
     F: Form,
     X: TextFiles<M>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, F::Quant>,
     <RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State: SequenceState,
     <<RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State as SequenceState>::Checkpoint:
         Clone,
@@ -1018,7 +1019,7 @@ where
     P: AssignExperts,
     X: TextFiles<M>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, F::Quant>,
     <RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State: SequenceState,
     <<RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State as SequenceState>::Checkpoint:
         Clone,
@@ -1072,7 +1073,7 @@ type RoutingSettings<B, M, Q, S, G, L, P> = RoutedSettings<
     M,
     (
         <S as MakeStore<B, <M as ExpertSource<Q>>::Experts>>::Settings,
-        <G as MakeGuesser<B, StoreOf<B, M, Q, S>>>::Settings,
+        <G as MakeGuesser<B, StoreOf<B, M, Q, S>, M, Q>>::Settings,
         <L as MakeLink>::Settings,
         <P as AssignExperts>::Settings,
     ),
@@ -1205,7 +1206,7 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: Listed + 'a> Folder<'a, M, Q, T> {
     }
 
     /// What `guesser` makes over the store `made`, of the experts that `rank` runs by `placement`.
-    fn guesser<B: Backend, S: ExpertStore<B> + 'static, G: MakeGuesser<B, S>>(
+    fn guesser<B: Backend, S: ExpertStore<B> + 'static, G: MakeGuesser<B, S, M, Q>>(
         &self,
         made: &Made<S>,
         guesser: G,
@@ -1219,7 +1220,7 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: Listed + 'a> Folder<'a, M, Q, T> {
             stays: made.stays,
             top: M::top(&self.prepared),
         };
-        let made = guesser.guesser(&wanted, || M::routers(&self.prepared), settings)?;
+        let made = guesser.guesser(&wanted, &self.prepared, settings)?;
         Ok(made.map(Arc::new))
     }
 }
@@ -1246,7 +1247,7 @@ where
     P: AssignExperts,
     X: TextFiles<M>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, F::Quant>,
     <RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State: SequenceState,
     <<RoutedModel<B, M, F::Quant, S> as Architecture<B>>::State as SequenceState>::Checkpoint:
         Clone,
@@ -1316,7 +1317,7 @@ where
     T: TensorSource + 'a,
     L: Requesting<B>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, Q>,
     <RoutedModel<B, M, Q, S> as Architecture<B>>::State: SequenceState,
     <<RoutedModel<B, M, Q, S> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
@@ -1384,7 +1385,7 @@ where
     F: Form,
     L: MakeServing<B>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, F::Quant>,
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
 {
     let settings =
@@ -1556,7 +1557,7 @@ where
     L: Requesting<B>,
     Fmt: Format,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, Q>,
     RoutedEngine<B, M, Q, L, S, G>: TokenEngine,
 {
     /// The reply to one user message, `prompt`, with the format's defaults.
@@ -1581,7 +1582,7 @@ where
     Q: FromFiles,
     L: Requesting<B>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, Q>,
     RoutedEngine<B, M, Q, L, S, G>: TokenEngine,
 {
     /// Continues `text`, choosing as `choosing` asks and the checkpoint's defaults say otherwise, until an end token or
@@ -1671,7 +1672,7 @@ where
     Q: FromFiles,
     L: Requesting<B>,
     S: MakeStore<B, M::Experts>,
-    G: MakeGuesser<B, S::Store>,
+    G: MakeGuesser<B, S::Store, M, Q>,
     <RoutedModel<B, M, Q, S> as Architecture<B>>::State: SequenceState,
     <<RoutedModel<B, M, Q, S> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,

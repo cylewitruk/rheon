@@ -11,6 +11,7 @@ use rheon::{
     Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles, LayerNames,
     ReadBack, Result, TensorSource,
     builder::{
+        guesser::Routers,
         parts::failed,
         text::{HasText, HasTokenizer},
     },
@@ -271,8 +272,6 @@ pub struct Prepared<'a, T, Q> {
 impl<Q: FromFiles> ExpertSource<Q> for Qwen4Moe {
     type Experts = Experts<Q>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
-    type Score = Softmax;
-    type Pick = Best;
 
     fn prepare<'a, T: TensorSource + 'a>(
         folder: Opened<'a, T, Q>,
@@ -328,6 +327,12 @@ impl<Q: FromFiles> ExpertSource<Q> for Qwen4Moe {
             FeedKind::Dense { .. } => 0,
         }
     }
+}
+
+/// Its routers, for a guesser.
+impl<Q: FromFiles> Routers<Q> for Qwen4Moe {
+    type Score = Softmax;
+    type Pick = Best;
 
     /// Its routers rank as the model's route does: a softmax of logits of the activations' type, then the best, with no bias.
     fn routers<'a, T: TensorSource + 'a>(

@@ -5,7 +5,6 @@
 #![cfg(unix)]
 
 use std::{
-    collections::BTreeMap,
     path::Path,
     sync::{
         Arc,
@@ -15,8 +14,8 @@ use std::{
 };
 
 use rheon::{
-    Backend, Dense, Engine, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, Guesses, Lease,
-    Priority, Result,
+    Backend, Dense, Engine, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, FromFiles,
+    Guesses, Lease, Priority, Result, TensorSource,
     builder::{
         guesser::{GuessFor, MakeGuesser},
         placement::{AssignExperts, Held, Owners},
@@ -25,12 +24,13 @@ use rheon::{
     },
     cpu, experts_ssd as ssd,
     experts_store::{Fading, Hosted, Most, Popular, Popularity, Reader as _, Recent, Resident},
-    family::Tensors,
-    layers::moe::{Pick, Score},
-    predict::Gate,
+    family::{ExpertSource, Tensors},
     safetensors::Checkpoint,
     settings::{Layers, Section, Settings},
-    testing::{Config, MadeUpRouted, MadeUpStaying, ROUTED, ROUTED_PRESET, folder_of, picks},
+    testing::{
+        Config, MadeUpRouted, MadeUpStaying, ROUTED, ROUTED_PRESET, WithoutRouters, folder_of,
+        picks,
+    },
     transport::inproc,
 };
 use serde::{Deserialize, Serialize};
@@ -73,7 +73,10 @@ macro_rules! alone {
 /// Two ranks over the folders `$lead` and `$helper`, both with `$settings` and what `$choose` chooses, and who runs what as `$place`
 /// says: the routing rank's picks, and what the serving rank did, or why each failed.
 macro_rules! two_ranks {
-    (($lead:expr, $helper:expr), $settings:expr, $choose:expr, $place:expr) => {{
+    (($lead:expr, $helper:expr), $settings:expr, $choose:expr, $place:expr) => {
+        two_ranks!(MadeUpRouted: ($lead, $helper), $settings, $choose, $place)
+    };
+    ($model:ty: ($lead:expr, $helper:expr), $settings:expr, $choose:expr, $place:expr) => {{
         let (asks, answers) = inproc::link();
         let (lead, helper): (&Path, &Path) = ($lead, $helper);
         let (tensors, theirs) = (
@@ -82,7 +85,7 @@ macro_rules! two_ranks {
         );
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                Engine::for_model::<MadeUpRouted>()
+                Engine::for_model::<$model>()
                     .with_tensors(Tensors::new(helper, &theirs).stored_as::<Dense>())
                     .using_backend(cpu::Backend::new())
                     .with_experts($choose)
@@ -90,7 +93,7 @@ macro_rules! two_ranks {
                     .with_settings($settings)
                     .serve_experts()
             });
-            let routing = Engine::for_model::<MadeUpRouted>()
+            let routing = Engine::for_model::<$model>()
                 .with_tensors(Tensors::new(lead, &tensors).stored_as::<Dense>())
                 .using_backend(cpu::Backend::new())
                 .with_experts($choose)
@@ -303,14 +306,21 @@ impl Guesses for Watching {
     }
 }
 
-impl<B: Backend, S: ExpertStore<B> + 'static> MakeGuesser<B, S> for Watch {
+/// For any model: it reads nothing of it.
+impl<B, S, M, Q> MakeGuesser<B, S, M, Q> for Watch
+where
+    B: Backend,
+    S: ExpertStore<B> + 'static,
+    M: ExpertSource<Q>,
+    Q: FromFiles,
+{
     type Settings = ();
     type Guesses = Watching;
 
-    fn guesser<R: Score, P: Pick>(
+    fn guesser<'a, T: TensorSource + 'a>(
         self,
         _: &GuessFor<'_, S>,
-        _: impl FnOnce() -> Result<BTreeMap<u16, Gate<R, P>>>,
+        _: &M::Prepared<'a, T>,
         (): &(),
     ) -> Result<Option<Watching>> {
         Ok(Some(Watching::default()))
@@ -337,6 +347,44 @@ fn a_rank_guesses_with_what_it_is_given_or_not_at_all() {
     // It is told to guess ahead, and isn't asked to.
     let served = same_tokens!(guessing(), |experts| experts.without_guesses());
     assert_eq!(served.guessed, None);
+}
+
+#[test]
+fn a_guesser_that_reads_no_router_guesses_for_a_model_without_routers() {
+    let guessing = || settings(&["guesses.ahead=[3]", "guesses.many=1"]);
+    let made = MadeUpRouted::folder();
+    let want = by_default(&made.0);
+
+    // Alone: it is told of each layer that asks.
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(cpu::Backend::new())
+        .with_experts(|experts| experts.guessed_by(Watch))
+        .with_settings(guessing())
+        .build()
+        .unwrap();
+    let got = picks(ready.engine(), &PROMPT, NEW);
+    let [asked, _] = ready.guessed().expect("a guesser");
+    ready.finish(Ok(())).unwrap();
+    assert_eq!(got, want);
+    assert!(asked > 0, "no layer asked");
+
+    let (got, served) = two_ranks!(
+        WithoutRouters<MadeUpRouted>: (&made.0, &made.0),
+        guessing(),
+        |experts| experts.guessed_by(Watch),
+        |ranks| ranks
+    );
+    assert_eq!(got.unwrap(), want);
+    // Over two ranks: on the rank that serves, of each request.
+    let served = served.unwrap();
+    assert!(served.answered > 0, "{served:?}");
+    let [asked, _] = served.guessed.expect("a guesser");
+    assert_eq!(
+        asked, served.answered as u64,
+        "a request asks for a layer's"
+    );
 }
 
 /// A placement written out.

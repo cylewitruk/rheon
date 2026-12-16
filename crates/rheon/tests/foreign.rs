@@ -9,7 +9,10 @@ use rheon::{
     Backend, DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Engine, Error, ExpertArithmetic,
     ExpertCatalog, ExpertKey, ExpertStore, Files, FromFiles, LayerNames, Listed, QuantFormat,
     Result, TensorDesc, TensorFile, TensorSource, Unchanged,
-    builder::tensors::{VisitForm, find_form},
+    builder::{
+        guesser::Routers,
+        tensors::{VisitForm, find_form},
+    },
     cpu,
     experts_ssd::contiguous::{Manifest, Progress},
     experts_store::Home,
@@ -83,8 +86,6 @@ where
 {
     type Experts = <MadeUpRouted as ExpertSource<Q>>::Experts;
     type Prepared<'a, T: TensorSource + 'a> = <MadeUpRouted as ExpertSource<Q>>::Prepared<'a, T>;
-    type Score = <MadeUpRouted as ExpertSource<Q>>::Score;
-    type Pick = <MadeUpRouted as ExpertSource<Q>>::Pick;
 
     fn prepare<'a, T: TensorSource + 'a>(
         tensors: Opened<'a, T, Q>,
@@ -125,11 +126,19 @@ where
     fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
         <MadeUpRouted as ExpertSource<Q>>::top(prepared)
     }
+}
+
+impl<Q: FromFiles> Routers<Q> for NestedRouted
+where
+    MadeUpRouted: Routers<Q>,
+{
+    type Score = <MadeUpRouted as Routers<Q>>::Score;
+    type Pick = <MadeUpRouted as Routers<Q>>::Pick;
 
     fn routers<'a, T: TensorSource + 'a>(
         prepared: &Self::Prepared<'a, T>,
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>> {
-        <MadeUpRouted as ExpertSource<Q>>::routers(prepared)
+        <MadeUpRouted as Routers<Q>>::routers(prepared)
     }
 }
 
