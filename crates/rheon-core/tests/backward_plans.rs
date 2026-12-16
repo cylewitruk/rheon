@@ -68,7 +68,12 @@ fn layer() -> Layer {
     );
     let at = plan.push(feed(0), Lane::Gpu, [input], [out]);
     plan.train(at, [ParamUse::Part(0)]).unwrap();
-    plan.push(Block::ResidualExit, Lane::Gpu, [streams, out, mix], [after]);
+    plan.push(
+        Block::ResidualExit { sublayer: 0 },
+        Lane::Gpu,
+        [streams, out, mix],
+        [after],
+    );
     plan.push(
         Block::ResidualMerge {
             norm: 0,
@@ -106,7 +111,7 @@ fn a_backward_walks_back_from_the_seeds_and_stops_below_the_lowest_parameter() {
                 norm: 0,
                 previous: false
             },
-            Block::ResidualExit,
+            Block::ResidualExit { sublayer: 0 },
             feed(0),
         ]
     );
@@ -135,7 +140,9 @@ fn the_exit_gives_only_the_gradient_of_what_lies_below_a_parameter() {
     )
     .unwrap();
     let exit = derived.plan.stages().iter().find_map(|s| match &s.block {
-        Block::Back(back) if back.of == Block::ResidualExit => Some((**back).clone()),
+        Block::Back(back) if back.of == Block::ResidualExit { sublayer: 0 } => {
+            Some((**back).clone())
+        }
         _ => None,
     });
     let Some(Back {

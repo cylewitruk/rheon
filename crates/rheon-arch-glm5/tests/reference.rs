@@ -136,7 +136,7 @@ fn names(plan: &StepPlan<Backend>) -> Vec<Vec<String>> {
                 Block::Embed => vec!["0.0.streams".into()],
                 Block::ResidualEnter { .. } => vec![own("input"), own("mix")],
                 Block::ResidualStep { .. } => vec![own("streams"), own("input"), own("mix")],
-                Block::ResidualExit => vec![format!("{}.streams", sublayer / 2)],
+                Block::ResidualExit { .. } => vec![format!("{}.streams", sublayer / 2)],
                 Block::ResidualMerge { .. } => vec!["merge.row".into()],
                 Block::Attention { .. } | Block::Add => vec![own("output")],
                 Block::FeedForward { .. } => {

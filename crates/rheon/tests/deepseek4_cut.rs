@@ -399,8 +399,10 @@ fn roles<B: rheon::Backend>(plan: &StepPlan<B>, c: &Config) -> BTreeMap<ValueId,
         if let Block::Moe { layer, .. } = stage.block {
             let experts = stage.outputs[0];
             let back = stages.iter().find(|s| {
-                matches!(s.block, Block::ResidualStep { .. } | Block::ResidualExit)
-                    && s.inputs.contains(&experts)
+                matches!(
+                    s.block,
+                    Block::ResidualStep { .. } | Block::ResidualExit { .. }
+                ) && s.inputs.contains(&experts)
             });
             let streams = back.unwrap().outputs[0];
             roles.insert(streams, Role::Value(usize::from(layer), Value::Streams));

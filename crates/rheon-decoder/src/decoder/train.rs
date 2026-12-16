@@ -277,7 +277,7 @@ where
             | Block::ResidualEnter {
                 previous: false, ..
             }
-            | Block::ResidualExit
+            | Block::ResidualExit { .. }
             | Block::ResidualMerge {
                 norm: 0,
                 previous: false,
@@ -690,7 +690,7 @@ where
                 b.enter_back(cx.batch, shortcut, weights, streams, dinput, dmix, written)?;
                 cx.values.bind(at, Bound::Buffer(dstreams))
             }
-            Block::ResidualExit => {
+            Block::ResidualExit { .. } => {
                 let streams = v.buffer(needed(wiring.inputs[0], "streams")?)?;
                 let output = v.buffer(needed(wiring.inputs[1], "output")?)?;
                 let mix = v.mix(needed(wiring.inputs[2], "mix")?)?;

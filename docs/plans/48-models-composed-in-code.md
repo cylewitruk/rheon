@@ -193,7 +193,7 @@ every ready-made kind adds. Whether that is a residual that holds its entry, exi
 residual that replaces as one kind), or an entry and an exit chosen apart, is settled by a spike in step 1 against `Plain`,
 hyper-connections and Qwen4's gated streams; the way that leaves fewer special cases across the families wins. It is done when it
 shows how a part that leaves by replacing says so both through the fused step, which names the next part (`ResidualStep`), and through
-an exit alone, which names none (`ResidualExit`), with mixes carried on as today. Replacing is built with the first model that needs
+an exit alone, which names the part it leaves (`ResidualExit`), with mixes carried on as today. Replacing is built with the first model that needs
 it; Ouro's norm between passes is then a part like any other.
 
 **The stream's type** is a setting of the residual's description, the rows' type by default.

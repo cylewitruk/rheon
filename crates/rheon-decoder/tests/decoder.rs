@@ -312,6 +312,25 @@ fn a_prompt_scores_its_last_rows_or_none() {
 }
 
 #[test]
+fn an_exit_that_names_another_part_than_the_one_it_leaves_is_refused() {
+    // Two parts: the exit leaves part 1, and is made to name part 0.
+    let toy = second(full(used(1, true), keys(2, true, None)), Some((1, true)), 2);
+    let backend = Backend::new();
+    let shape = StepShape::Prefill { tokens: 3 };
+    let plan = || Toy::plan(toy.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+    toy.accepts(&plan()).unwrap();
+
+    let mut other = plan();
+    for stage in other.stages_mut() {
+        if let Block::ResidualExit { sublayer } = &mut stage.block {
+            assert_eq!(*sublayer, 1);
+            *sublayer = 0;
+        }
+    }
+    assert_matches!(toy.accepts(&other), Err(Error::InvalidConfig(_)));
+}
+
+#[test]
 fn choices_of_attention_matter() {
     let of = |work| {
         let toy = second(work, Some((1, true)), 2);

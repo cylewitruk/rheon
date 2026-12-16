@@ -722,6 +722,10 @@ where
                 mix(stage, previous, last.filter(|_| reads.merge)) && made.picked_alike(stage)
             }
             Block::LastRows { mix: previous } => mix(stage, previous, last.filter(|_| reads.merge)),
+            // It leaves the part whose mix it reads.
+            Block::ResidualExit { sublayer } => {
+                stage.inputs.get(2).and_then(|&mix| made.mix(mix)) == Some(sublayer)
+            }
             Block::ResidualMerge { previous, .. } => !previous,
             Block::Moe { layer, shared, .. } | Block::Combine { layer, shared, .. } => {
                 self.shared_term(stage, layer, shared, &made)
@@ -745,7 +749,7 @@ where
             Block::Embed
                 | Block::ResidualEnter { .. }
                 | Block::ResidualStep { .. }
-                | Block::ResidualExit
+                | Block::ResidualExit { .. }
                 | Block::ResidualMerge { norm: 0, .. }
                 | Block::Attention { .. }
                 | Block::TokenStreams { .. }
@@ -1109,7 +1113,7 @@ where
                 cx.values.bind(output[1], Bound::Buffer(entered))?;
                 cx.values.bind(output[2], Bound::Mix(mix))
             }
-            Block::ResidualExit => {
+            Block::ResidualExit { .. } => {
                 let mut streams = b.alloc(&shortcut.streams(rows))?;
                 let v = &*cx.values;
                 let (old, out) = (v.buffer(input[0])?, v.buffer(input[1])?);
@@ -1573,8 +1577,9 @@ fn plan<B: Backend>(
         let part = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
         if let Work::Tokens(used) = work {
             // The part before leaves the streams first; the next enters them after.
-            if let Some((output, mix)) = parts.pending.take() {
-                [streams] = push(&mut plan, Block::ResidualExit, &[streams, output, mix], &[]);
+            if let Some((left, output, mix)) = parts.pending.take() {
+                let exit = Block::ResidualExit { sublayer: left };
+                [streams] = push(&mut plan, exit, &[streams, output, mix], &[]);
             }
             [streams] = match gathered.get(&part) {
                 Some(&rows) => {
@@ -1602,11 +1607,12 @@ fn plan<B: Backend>(
             &[],
             &mut parts.passed,
         )?;
-        parts.pending = Some((output, mix));
+        parts.pending = Some((part, output, mix));
         parts.last = Some(mix);
     }
-    if let Some((output, mix)) = parts.pending {
-        [streams] = push(&mut plan, Block::ResidualExit, &[streams, output, mix], &[]);
+    if let Some((left, output, mix)) = parts.pending {
+        let exit = Block::ResidualExit { sublayer: left };
+        [streams] = push(&mut plan, exit, &[streams, output, mix], &[]);
     }
     // The mix that the merge reads, if it reads one.
     let last = parts.last.filter(|_| reads.merge);
@@ -1817,8 +1823,8 @@ impl<'p> Made<'p> {
 
 /// What a plan carries from its parts to those after them.
 struct Parts {
-    /// The output and mix of the part before, not written back yet.
-    pending: Option<(ValueId, ValueId)>,
+    /// The part before, its output and its mix, not written back yet.
+    pending: Option<(u16, ValueId, ValueId)>,
     /// The mix of the last part that joined the streams.
     last: Option<ValueId>,
     /// The values of the step that parts wrote, by number.
@@ -1846,7 +1852,7 @@ fn merge<B: Backend>(
 fn enter<B: Backend>(
     plan: &mut StepPlan<B>,
     part: u16,
-    (mut streams, before, previous): (ValueId, Option<(ValueId, ValueId)>, Option<ValueId>),
+    (mut streams, before, previous): (ValueId, Option<(u16, ValueId, ValueId)>, Option<ValueId>),
     training: bool,
 ) -> [ValueId; 3] {
     let enter = |plan: &mut StepPlan<B>, streams: ValueId| {
@@ -1862,12 +1868,13 @@ fn enter<B: Backend>(
             let [entered, mix] = enter(plan, streams);
             [streams, entered, mix]
         }
-        Some((output, mix)) if training => {
-            [streams] = push(plan, Block::ResidualExit, &[streams, output, mix], &[]);
+        Some((left, output, mix)) if training => {
+            let exit = Block::ResidualExit { sublayer: left };
+            [streams] = push(plan, exit, &[streams, output, mix], &[]);
             let [entered, mix] = enter(plan, streams);
             [streams, entered, mix]
         }
-        Some((output, mix)) => {
+        Some((_, output, mix)) => {
             let step = Block::ResidualStep { next: part };
             push(plan, step, &[streams, output, mix], &[])
         }
@@ -2020,7 +2027,7 @@ fn draft_stages<B: Backend>(
     let after = plan.input(ValueKind::Tokens);
     let block = Block::DraftInput;
     let [mut streams] = push(plan, block, &[streams, after], &[waiting(Effect::Writes)]);
-    let mut pending: Option<(ValueId, ValueId)> = None;
+    let mut pending: Option<(u16, ValueId, ValueId)> = None;
     let mut passed = HashMap::new();
     for (at, work) in guessing.parts.iter().enumerate() {
         let part = u16::try_from(at)
@@ -2036,7 +2043,7 @@ fn draft_stages<B: Backend>(
                 };
                 [entered, mix] = push(plan, enter, &[streams], &[]);
             }
-            Some((output, before)) => {
+            Some((_, output, before)) => {
                 // Out of the first part, which reads its own state's step to pick the pairs that go on.
                 let picks = if at == 1 { picks(guessing) } else { Vec::new() };
                 let step = Block::ResidualStep { next: part };
@@ -2054,10 +2061,11 @@ fn draft_stages<B: Backend>(
         if at == 0 && matches!(plan.shape(), StepShape::Prefill { .. }) {
             return Ok(());
         }
-        pending = Some((output, mix));
+        pending = Some((part, output, mix));
     }
-    if let Some((output, mix)) = pending {
-        [streams] = push(plan, Block::ResidualExit, &[streams, output, mix], &[]);
+    if let Some((left, output, mix)) = pending {
+        let exit = Block::ResidualExit { sublayer: left };
+        [streams] = push(plan, exit, &[streams, output, mix], &[]);
     }
     // With no part after the first, its last mix picks the pairs that go on.
     let picking = if guessing.parts.len() == 1 {
