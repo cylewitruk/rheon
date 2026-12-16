@@ -1,0 +1,539 @@
+//! Routed experts in a spec: the choice of them, a part of them, how rows are routed to them, what is known of them before anything is
+//! loaded, and the part of the decoder they make on a backend.
+
+use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
+
+use rheon_core::{
+    Activations, Backend, CombineOrder, DType, Error, Expert, ExpertCatalog, ExpertStore,
+    LayerNames, QuantFormat, Result, Set, TensorSource,
+};
+use rheon_layers::{
+    base::{Add, Linear},
+    ffn::SwigluParams,
+    moe::{
+        Best, MakeRouted, MoeCombine, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
+        PackedRoutes, Parted, PartedParams, PartedWeights, Pick, RouteSteps, Routes, RunsExperts,
+        Score, Swiglu, Weigh, router_values,
+    },
+};
+
+use super::{
+    Choices, Declaration, DeclaredExperts, Desc, Describe, GatedSpec, LoadCx, Named, Resolved,
+    joined,
+};
+use crate::{ExpertPart, NoExperts, Routed};
+
+/// What [`ExpertsChoice::Kind`] is for a model without routed experts.
+#[derive(Debug)]
+pub enum DenseKind {}
+
+/// What [`ExpertsChoice::Kind`] is for a model with routed experts.
+#[derive(Debug)]
+pub enum RoutedKind {}
+
+/// The slot of routed experts: whether a model has them, and how its rows are routed to them.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a choice of routed experts",
+    label = "this doesn't implement `ExpertsChoice`",
+    note = "`NoExperts` for a model without them, or `RoutedExperts<K, R, W>`: their kind, route and way to run"
+)]
+pub trait ExpertsChoice: Describe {
+    /// [`DenseKind`] or [`RoutedKind`].
+    type Kind;
+    /// How rows are routed, described by the spec ([`Spec::routes`](super::Spec::routes)); none for a model without experts.
+    type Route: Describe;
+}
+
+impl ExpertsChoice for NoExperts {
+    type Kind = DenseKind;
+    type Route = Self;
+}
+
+/// Routed experts of kind `K`, rows routed to them by `R`, run as `W` says where routes stay on the device: one choice for the model.
+pub struct RoutedExperts<K, R, W = OnHost>(PhantomData<Picked<K, R, W>>);
+
+/// [`RoutedExperts`]' choices, as a type.
+type Picked<K, R, W> = fn() -> (K, R, W);
+
+impl<K: Describe, R: Describe, W: 'static> Describe for RoutedExperts<K, R, W> {
+    type Description = ExpertsSpec<Desc<K>>;
+}
+
+impl<K: Describe, R: Describe, W: 'static> ExpertsChoice for RoutedExperts<K, R, W> {
+    type Kind = RoutedKind;
+    type Route = R;
+}
+
+/// A part of routed experts: each one's description, and how their records and their router are named under the part's name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpertsSpec<E> {
+    /// Each expert's sizes and settings, and its matrices' names under its own.
+    pub expert: E,
+    /// What expert `e`'s name is under, as `{records}.{e}`.
+    pub records: String,
+    /// Their router.
+    pub router: RouterSpec,
+    /// Whether a checkpoint may lack every one of them, as a layer that guesses may.
+    pub optional: bool,
+}
+
+impl<E> ExpertsSpec<E> {
+    /// Experts of description `expert`, named `experts.{e}`, routed by a router named `gate` that is read as stored; required.
+    pub fn new(expert: E) -> Self {
+        Self {
+            expert,
+            records: "experts".into(),
+            router: RouterSpec::default(),
+            optional: false,
+        }
+    }
+}
+
+/// Its router's matrix: the only one that loading reads; the experts' records are the catalog's.
+impl<E> Named for ExpertsSpec<E> {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        vec![joined(under, &self.router.name)]
+    }
+}
+
+/// A part's router: its matrix's name, `[experts, hidden]`, and how its weights are read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouterSpec {
+    /// Its name, under the part's.
+    pub name: String,
+    /// Whether each weight is rounded to the rows' type, as a checkpoint of activations of that type holds it.
+    pub rounded: bool,
+}
+
+impl Default for RouterSpec {
+    /// `gate`, read as stored.
+    fn default() -> Self {
+        Self {
+            name: "gate".into(),
+            rounded: false,
+        }
+    }
+}
+
+/// How a model's rows are routed to its experts: how many experts each part has, how many a row picks, and the route's own settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutesSpec<D> {
+    /// Experts in each part.
+    pub experts: usize,
+    /// Experts a row picks.
+    pub top: usize,
+    /// The route's description.
+    pub route: D,
+}
+
+/// A route apart from any backend: its settings for rows routed to `top` of `experts`, which [`Routes`] takes as they are.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no settings of a spec's description",
+    label = "this doesn't implement `RouteChoice`"
+)]
+pub trait RouteChoice: Describe {
+    /// Its settings.
+    type Settings: Clone + fmt::Debug + PartialEq + Send + Sync;
+
+    /// Its settings, as `desc` describes it, for rows `rows` routed to `top` of `experts` each.
+    fn settings(
+        desc: &Self::Description,
+        rows: Activations,
+        experts: usize,
+        top: usize,
+    ) -> Self::Settings;
+}
+
+/// How a route's weights are made on backend `B` of its router's matrix: for routes that pick by the scores alone, as no description
+/// of what else they pick by is there yet. The best by score have them:
+///
+/// ```
+/// use rheon_backend_cpu::Backend;
+/// use rheon_decoder::spec::RouteOn;
+/// use rheon_layers::moe::{Best, OfScores, Parted, Softmax};
+///
+/// fn weights<R: RouteOn<Backend>>() {}
+///
+/// weights::<Parted<Softmax, Best, OfScores>>();
+/// ```
+///
+/// A pick by a table of tokens, say, has none:
+///
+/// ```compile_fail,E0277
+/// use rheon_backend_cpu::Backend;
+/// use rheon_decoder::spec::RouteOn;
+/// use rheon_layers::moe::{OfScores, Parted, Softmax, Table};
+///
+/// fn weights<R: RouteOn<Backend>>() {}
+///
+/// weights::<Parted<Softmax, Table, OfScores>>();
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` makes no router's weights of a spec on `{B}`",
+    label = "this doesn't implement `RouteOn<{B}>`",
+    note = "`Parted` and `Packed` routes that pick the best by score do, on a backend that runs them"
+)]
+pub trait RouteOn<B: Backend>:
+    RouteChoice + Routes<B, Params = <Self as RouteChoice>::Settings>
+{
+    /// The weights of a router of `matrix`, `[experts, hidden]` in `f32`.
+    fn weights(matrix: B::Buffer) -> Self::Weights;
+}
+
+/// [`Parted`]'s and [`Packed`]'s description: where their logits round, the order in which a row's picks are added up, and how picks
+/// are weighed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteSpec<W> {
+    /// Whether logits are rounded to the rows' type; else they are `f32`.
+    pub rounded: bool,
+    /// The order in which a row's picks are added up.
+    pub order: CombineOrder,
+    /// How picks are weighed.
+    pub weigh: W,
+}
+
+impl<S: 'static, P: 'static, W: Describe> Describe for Parted<S, P, W> {
+    type Description = RouteSpec<Desc<W>>;
+}
+
+impl<S: 'static, P: 'static, W: Describe> Describe for Packed<S, P, W> {
+    type Description = RouteSpec<Desc<W>>;
+}
+
+/// How picks are weighed, of a description, for rows of a type.
+pub trait WeighChoice: Weigh + Describe {
+    /// Its settings, as `desc` describes them, for rows of `rows`.
+    fn params(desc: &Self::Description, rows: DType) -> Self::Params;
+}
+
+/// [`OfScores`]' description.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OfScoresSpec {
+    /// When weights are divided by their sum.
+    pub normalize: Normalize,
+    /// Added to the sum.
+    pub epsilon: f32,
+    /// Multiplies them.
+    pub scale: f32,
+    /// Whether they are rounded to the rows' type.
+    pub rounded: bool,
+}
+
+impl Describe for OfScores {
+    type Description = OfScoresSpec;
+}
+
+impl WeighChoice for OfScores {
+    fn params(desc: &OfScoresSpec, rows: DType) -> OfScoresParams {
+        OfScoresParams {
+            normalize: desc.normalize,
+            epsilon: desc.epsilon,
+            scale: desc.scale,
+            to: desc.rounded.then_some(rows),
+        }
+    }
+}
+
+/// The settings of a route that [`RouteSpec`] describes.
+fn parted<W: WeighChoice>(
+    desc: &RouteSpec<Desc<W>>,
+    rows: Activations,
+    [experts, top]: [usize; 2],
+) -> PartedParams<W::Params> {
+    PartedParams {
+        dtype: rows.dtype,
+        logits: if desc.rounded { rows.dtype } else { DType::F32 },
+        hidden: rows.width,
+        experts,
+        top,
+        weigh: W::params(&desc.weigh, rows.dtype),
+        order: desc.order,
+    }
+}
+
+impl<S: Score, P: Pick, W: WeighChoice> RouteChoice for Parted<S, P, W> {
+    type Settings = PartedParams<W::Params>;
+
+    fn settings(
+        desc: &RouteSpec<Desc<W>>,
+        rows: Activations,
+        experts: usize,
+        top: usize,
+    ) -> Self::Settings {
+        parted::<W>(desc, rows, [experts, top])
+    }
+}
+
+impl<S: Score, P: Pick, W: WeighChoice> RouteChoice for Packed<S, P, W> {
+    type Settings = PartedParams<W::Params>;
+
+    fn settings(
+        desc: &RouteSpec<Desc<W>>,
+        rows: Activations,
+        experts: usize,
+        top: usize,
+    ) -> Self::Settings {
+        parted::<W>(desc, rows, [experts, top])
+    }
+}
+
+/// Every expert eligible, and nothing to pick by but the scores.
+impl<B, S, W> RouteOn<B> for Parted<S, Best, W>
+where
+    B: RouteSteps,
+    S: Score,
+    W: WeighChoice,
+{
+    fn weights(matrix: B::Buffer) -> PartedWeights<B, Vec<f32>> {
+        PartedWeights {
+            matrix,
+            bias: None,
+            pick: Vec::new(),
+            eligible: Vec::new(),
+        }
+    }
+}
+
+/// Nothing to pick by but the scores, which a packed route can't have otherwise.
+impl<B, S, W> RouteOn<B> for Packed<S, Best, W>
+where
+    B: PackedRoutes<S, W>,
+    S: Score,
+    W: WeighChoice,
+{
+    fn weights(matrix: B::Buffer) -> PartedWeights<B, Vec<f32>> {
+        PartedWeights {
+            matrix,
+            bias: None,
+            pick: Vec::new(),
+            eligible: Vec::new(),
+        }
+    }
+}
+
+/// An expert's description: its settings for rows of a type and width, apart from any backend.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't describe experts of kind `{K}`",
+    label = "this doesn't implement `DescribesExpert<{K}>`"
+)]
+pub trait DescribesExpert<K: Expert>: Named {
+    /// Its settings, for rows `rows`. Fails for settings that an expert's record can't hold.
+    fn params(&self, rows: Activations) -> Result<K::Params>;
+}
+
+/// A SwiGLU expert is described as a gated feed is.
+impl Describe for Swiglu {
+    type Description = GatedSpec;
+}
+
+/// Without biases, which an expert's record doesn't hold.
+impl DescribesExpert<Swiglu> for GatedSpec {
+    fn params(&self, rows: Activations) -> Result<SwigluParams> {
+        if self.biased {
+            return Err(Error::InvalidConfig(
+                "experts have biased products, which an expert's record doesn't hold".into(),
+            ));
+        }
+        Ok(SwigluParams {
+            dtype: rows.dtype,
+            hidden: rows.width,
+            intermediate: self.intermediate,
+            clamp: self.clamp,
+            stacked: self.stacked,
+            arithmetic: self.arithmetic,
+        })
+    }
+}
+
+/// The experts of kind `K` of a part, as a catalog takes them: their records' names, and their settings.
+pub type ExpertsOfPart<K> = (LayerNames, <K as Expert>::Params);
+
+impl<C, K, R, W> Resolved<C>
+where
+    C: Choices<Experts = RoutedExperts<K, R, W>>,
+    K: Expert + Describe,
+    Desc<K>: DescribesExpert<K>,
+    R: Describe,
+    W: 'static,
+{
+    /// Each part of experts, by key: its records' names, under its name and the spec's prefix, and its settings; what a catalog of
+    /// them is made of. Fails for a spec whose rows' type isn't known yet ([`typed`](Self::typed)), or an expert's description that
+    /// its record can't hold.
+    pub fn experts(&self) -> Result<Vec<ExpertsOfPart<K>>> {
+        let rows = self.activations()?;
+        let routes = self.routes()?;
+        let mut parts = Vec::new();
+        for declaration in self.declarations() {
+            let Declaration::Experts(declared) = declaration else {
+                continue;
+            };
+            let piece = &declared.piece;
+            let params = params_of::<K, _>(declared, rows)?;
+            let under = self.under(&declared.name);
+            let names = (0..routes.experts).map(|expert| {
+                let record = format!("{under}.{}.{expert}", piece.records);
+                piece.expert.names(Some(&record))
+            });
+            let layer = LayerNames {
+                layer: declared.key,
+                experts: names.collect(),
+                shapes: K::shapes(&params),
+                optional: piece.optional,
+            };
+            parts.push((layer, params));
+        }
+        parts.sort_by_key(|(layer, _)| layer.layer);
+        Ok(parts)
+    }
+}
+
+/// The settings of the experts of `declared`, for rows `rows`: refused, naming their key, if their records can't hold them.
+fn params_of<K, F>(
+    declared: &DeclaredExperts<ExpertsSpec<Desc<K>>, F>,
+    rows: Activations,
+) -> Result<K::Params>
+where
+    K: Expert + Describe,
+    Desc<K>: DescribesExpert<K>,
+{
+    (declared.piece.expert.params(rows))
+        .map_err(|error| Error::InvalidConfig(format!("layer {}'s {error}", declared.key)))
+}
+
+/// How the experts of a spec of these choices are made on backend `B`, their matrices in format `Q`, of a store `S` of them: none for a
+/// model without them; else of their catalog and their store, routers read and uploaded, run as their way says. Experts of a kind that
+/// the backend runs are built:
+///
+/// ```
+#[doc = include_str!("kind.txt")]
+/// fn built(resolved: Resolved<Of<Swiglu>>, source: &impl TensorSource, experts: Input<Swiglu>) -> Result<()> {
+///     build_with(resolved, Arc::new(Backend::new()), &Dense, source, experts).map(drop)
+/// }
+/// ```
+///
+/// Those of a kind that it doesn't run aren't:
+///
+/// ```compile_fail,E0277
+#[doc = include_str!("kind.txt")]
+/// fn built(resolved: Resolved<Of<Mine>>, source: &impl TensorSource, experts: Input<Mine>) -> Result<()> {
+///     build_with(resolved, Arc::new(Backend::new()), &Dense, source, experts).map(drop)
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't be the experts of a decoder on `{B}` with weights in format `{Q}`, of a store `{S}`",
+    label = "this doesn't implement `ExpertsOn<{B}, {Q}, {S}>`",
+    note = "a model without experts is built of no store (`()`); one with them of their catalog and their store, which the backend must run"
+)]
+pub trait ExpertsOn<B: Backend, Q: QuantFormat, S>: ExpertsChoice {
+    /// What they are made of.
+    type Input;
+    /// The decoder's part they are.
+    type Part: ExpertPart<B, Q>;
+
+    /// Fails unless `input` is what `resolved` describes: asked before anything is uploaded.
+    fn check<C: Choices<Experts = Self>>(resolved: &Resolved<C>, input: &Self::Input)
+    -> Result<()>;
+
+    /// The part of `resolved`'s experts, of `input`, its routers read by `cx`.
+    fn part<C: Choices<Experts = Self>, T: TensorSource>(
+        resolved: &Resolved<C>,
+        input: Self::Input,
+        cx: &LoadCx<'_, B, Q, T>,
+    ) -> Result<Self::Part>;
+}
+
+impl<B: Backend, Q: QuantFormat> ExpertsOn<B, Q, ()> for NoExperts {
+    type Input = ();
+    type Part = Self;
+
+    fn check<C: Choices<Experts = Self>>(_: &Resolved<C>, (): &()) -> Result<()> {
+        Ok(())
+    }
+
+    fn part<C: Choices<Experts = Self>, T: TensorSource>(
+        _: &Resolved<C>,
+        (): (),
+        _: &LoadCx<'_, B, Q, T>,
+    ) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+impl<B, Q, S, K, R, W> ExpertsOn<B, Q, S> for RoutedExperts<K, R, W>
+where
+    B: Linear<Q> + MoeCombine + Add,
+    Q: QuantFormat,
+    S: ExpertStore<B> + Send + Sync + 'static,
+    K: Expert + Describe,
+    Desc<K>: DescribesExpert<K>,
+    Own: RunsExperts<B, Set<K, Q, Own>>,
+    R: RouteOn<B, Params: Send + Sync, Weights: Send + Sync>,
+    W: MakeRouted<B, Set<K, Q, Own>, R>,
+{
+    type Input = (Arc<ExpertCatalog<Set<K, Q, Own>>>, S);
+    type Part = Routed<B, Set<K, Q, Own>, R, S, W::Runner>;
+
+    /// Fails unless the catalog holds every expert of each part, as many as the spec routes to and of the settings it describes.
+    fn check<C: Choices<Experts = Self>>(
+        resolved: &Resolved<C>,
+        (catalog, _): &Self::Input,
+    ) -> Result<()> {
+        catalog.whole()?;
+        let (rows, experts) = (resolved.activations()?, resolved.routes()?.experts);
+        for declaration in resolved.declarations() {
+            let Declaration::Experts(declared) = declaration else {
+                continue;
+            };
+            let params = params_of::<K, _>(declared, rows)?;
+            let layer = catalog.layer(declared.key)?;
+            if layer.count() != experts || *layer.params() != params {
+                return Err(Error::InvalidConfig(format!(
+                    "layer {}'s experts in the catalog are {} of {:?}, not the {experts} of {params:?} that the spec describes",
+                    declared.key,
+                    layer.count(),
+                    layer.params(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Each part's router of `[experts, hidden]` read as its description says, by key; the route's settings for the rows `cx` loads;
+    /// and what runs the experts from routes on the device, of the catalog and the store.
+    fn part<C: Choices<Experts = Self>, T: TensorSource>(
+        resolved: &Resolved<C>,
+        (catalog, store): Self::Input,
+        cx: &LoadCx<'_, B, Q, T>,
+    ) -> Result<Self::Part> {
+        let spec = resolved.routes()?;
+
+        let rows = Activations {
+            dtype: cx.dtype,
+            width: cx.hidden,
+        };
+        let route = R::settings(&spec.route, rows, spec.experts, spec.top);
+
+        let loader = &cx.loader;
+        let mut gates = BTreeMap::new();
+        for declaration in resolved.declarations() {
+            let Declaration::Experts(declared) = declaration else {
+                continue;
+            };
+            let read = &declared.piece.router;
+            let name = joined(Some(&resolved.under(&declared.name)), &read.name);
+            let shape = [spec.experts, cx.hidden];
+            let rounded = read.rounded.then_some(cx.dtype);
+            let values = router_values(loader.format, loader.source, &name, shape, rounded)?;
+            gates.insert(declared.key, R::weights(loader.f32s(&values)?));
+        }
+
+        let way = W::runner(loader.backend, &catalog, &store)?;
+        Ok(Routed {
+            catalog,
+            store,
+            route,
+            routers: gates,
+            routed: way,
+        })
+    }
+}

@@ -314,6 +314,25 @@ pub trait RunsRouted<B: Backend, X: Experts, R: Routes<B>>: Send + Sync + 'stati
     ) -> Result<()>;
 }
 
+/// A way to run experts `X` from routes by `R` that stay on the device, apart from any backend: it makes what runs them on `B`, of
+/// their catalog and their store.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't run experts `{X}` routed by `{R}` on `{B}`",
+    label = "this doesn't implement `MakeRouted<{B}, {X}, {R}>`",
+    note = "`OnHost` runs them on any backend, from routes on the host; `Listed` from routes on the device, on a backend that routes there"
+)]
+pub trait MakeRouted<B: Backend, X: Experts, R: Routes<B>>: 'static {
+    /// What runs them.
+    type Runner: RunsRouted<B, X, R>;
+
+    /// It, for the experts of `catalog` in `store`.
+    fn runner(
+        backend: &B,
+        catalog: &ExpertCatalog<X>,
+        store: &impl ExpertStore<B>,
+    ) -> Result<Self::Runner>;
+}
+
 /// The claim that a way gives what [`RunsExperts::block`](crate::moe::RunsExperts::block) does, byte for byte, which
 /// [`ExactExperts`](crate::moe::ExactExperts) is about.
 pub trait ExactRouted<B: Backend, X: Experts, R: Routes<B>>: RunsRouted<B, X, R> {}
@@ -346,6 +365,15 @@ impl<B: Backend, X: Experts, R: Routes<B>> RunsRouted<B, X, R> for OnHost {
 }
 
 impl<B: Backend, X: Experts, R: Routes<B>> ExactRouted<B, X, R> for OnHost {}
+
+/// Itself.
+impl<B: Backend, X: Experts, R: Routes<B>> MakeRouted<B, X, R> for OnHost {
+    type Runner = Self;
+
+    fn runner(_: &B, _: &ExpertCatalog<X>, _: &impl ExpertStore<B>) -> Result<Self> {
+        Ok(Self)
+    }
+}
 
 /// Where a backend finds a layer's experts.
 type List<B, X> = <B as MoeRouted<<X as Experts>::Kind, <X as Experts>::Quant>>::List;
@@ -416,6 +444,27 @@ where
     X: Experts<By = Own>,
     R: DeviceRoutes<B>,
 {
+}
+
+/// Layers all of whose experts stay run from their route on the device ([`Lists`]); the others' routes land on the host.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Listed;
+
+impl<B, X, R> MakeRouted<B, X, R> for Listed
+where
+    B: MoeRouted<X::Kind, X::Quant>,
+    X: Experts<By = Own>,
+    R: DeviceRoutes<B>,
+{
+    type Runner = Lists<B, X>;
+
+    fn runner(
+        backend: &B,
+        catalog: &ExpertCatalog<X>,
+        store: &impl ExpertStore<B>,
+    ) -> Result<Lists<B, X>> {
+        Lists::new(backend, catalog, store)
+    }
 }
 
 /// What a backend knows of where a layer's experts are.

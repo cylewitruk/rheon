@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
-    Activations, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore,
-    HostMatrix as _, LayerNames, Profile, QuantFormat, Result, Set, TensorSource,
+    Activations, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore, LayerNames,
+    Profile, QuantFormat, Result, Set, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -22,7 +22,7 @@ use rheon_layers::{
     ffn::{FeedForward, SwigluArithmetic, SwigluParams},
     moe::{
         Best, MoeBlock, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
-        PartedWeights, RouteSteps, Swiglu,
+        PartedWeights, RouteSteps, Swiglu, router_values,
     },
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
     ssm::{GatedDeltaArithmetic, GatedDeltaParams},
@@ -379,28 +379,14 @@ pub fn router<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
         matrix: loader.f32s(&router_values(
             loader.format,
             loader.source,
-            dtype,
-            shape,
             name,
+            shape,
+            Some(dtype),
         )?)?,
         bias: None,
         pick: Vec::new(),
         eligible: Vec::new(),
     })
-}
-
-/// The matrix of [`router`] on the host.
-pub fn router_values<Q: QuantFormat>(
-    format: &Q,
-    source: &impl TensorSource,
-    dtype: DType,
-    shape: [usize; 2],
-    name: &str,
-) -> Result<Vec<f32>> {
-    let matrix = format.matrix(source, name, Some(shape[1]))?;
-    rheon_layers::base::load::check_matrix(name, matrix.shape(), shape)?;
-    let values = matrix.values()?.into_iter();
-    Ok(values.map(|w| dtype.round(w)).collect())
 }
 
 /// The shared expert, `inner` wide inside, scaled by its gate: `shared_expert` and `shared_expert_gate` under a layer's feed.

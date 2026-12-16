@@ -208,20 +208,14 @@ two products in one matrix, a norm kept less one, tables in shards.
 
 ### Routed experts
 
-The choice of experts is their kind (`Swiglu`, or one's own), route and how they are run, one for the model as today. An expert's
-identity is its declaration's, not the layer it runs in: `ExpertKey`'s layer is a declaration's, so experts run in several passes, as
-a looped model of experts would, are one entry of the store. Where a layer of experts runs is an identity of its own: numbered in the
-order a step runs them and carried with the step's own identity, as a peer may see executions 2 and then 5 with no other between, it
-is what guessing reads to know a step's end and the layers ahead (which reads rising layer numbers today), what a request to a peer
-names beside the experts' key, and what their use (picks, guesses, loads) is counted by. No such model is
-built; step 3 is held against it. Experts narrower
+The choice of experts, their numbers in the store and guessing in the order a step runs them are
+[composition](../design/composition.md#models-composed-in-code)'s. Experts run in several passes are refused: when a looped model of
+them comes, where a layer of experts runs gets a number of its own beside its key, in the order a step runs them, carried with the
+step's own identity, named by a request to a peer and counting their use (picks, guesses, loads). Experts narrower
 than the trunk are held, not built: a part of experts may later say their width and projections, which are stages of the plan before and
 after `Moe`, with the router and a shared feed reading the trunk, and the shared feed added after the projection up. A guesser is shown
 the rows a router reads, by what they are, of the type the model says ([composition](../design/composition.md#builder)): a composed
-model says it of its resolved spec (`Model::rows`). How they
-are run is a way and not a runner: with the backend and the format bound, it makes the runner from the backend, the catalog and
-the store, as Qwen4's lists that stay on the device are made. A part of experts has their sizes, how records are named, and
-the feed beside them if there is one. The builder's loading contract is then implemented once, for every composed model: names,
+model says it of its resolved spec (`Model::rows`). The builder's loading contract is then implemented once, for every composed model: names,
 the catalog (from this rank's tensors and other ranks' descriptions) and the arithmetic a layer's records may run with
 (`ExpertSource`), the model on a backend (`LoadRouted`), and the routers a guesser that reads them asks for (`guesser::Routers`). The store, who runs what and the links are the builder's, as
 [composition](../design/composition.md#builder) has them.
@@ -261,7 +255,7 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 3 | **Routed experts:** the choice, the loading contract once, ranks comparing specs; mixers of two kinds, gated delta, a feed with a gate. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
+| 3 | **Routed experts:** the loading contract once, ranks comparing specs. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
 | 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |

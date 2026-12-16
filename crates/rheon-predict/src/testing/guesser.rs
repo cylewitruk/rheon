@@ -1,14 +1,15 @@
 //! A guesser passes over a layer it can't guess, reads a prompt's rows at the nearest layer with a router, guesses nothing of
-//! routes by token, and keeps what a farther guess holds when a nearer one guesses nothing of it. Each test needs four layers with a
-//! router numbered one after another; a guesser counts its distances by layer number.
+//! routes by token, and keeps what a farther guess holds when a nearer one guesses nothing of it; layers run in an order of their own
+//! are guessed by their places in it, and their guesses held until they ask. Each test needs four layers with a router numbered one
+//! after another; a guesser counts its distances by layer number unless it is given an order.
 
 use std::collections::BTreeMap;
 
 use rheon_core::{DType, ExpertKey, Guesses as _};
 use rheon_layers::moe::{Raw, Table};
 
-use super::{Subject, every_expert, far, layers, lookahead, rows};
-use crate::Gate;
+use super::{Subject, every_expert, far, layers, lookahead, lookahead_in, rows};
+use crate::{Gate, Order};
 
 /// The subject's first four layers with a router numbered one after another, and the most experts one of them has: what a guess of
 /// any of them may take, as each takes at most its own.
@@ -102,4 +103,47 @@ pub fn a_nearer_guess_of_nothing_keeps_what_a_farther_one_holds<S: Subject>(subj
         assert!(held(third, mine), "{counts:?}");
         assert!(held(fourth, 0), "{counts:?}");
     }
+}
+
+/// Layers of experts every other number, as a model with experts in some layers has them, are guessed a place ahead in their order,
+/// where by number the next has none.
+pub fn layers_in_an_order_of_their_own_are_guessed_by_place<S: Subject>(subject: &S) {
+    let ([first, second, third, _], experts) = four(subject);
+    let held = |order: Order| {
+        let mut gates = subject.gates();
+        gates.retain(|&layer, _| layer == first || layer == third);
+        let far = far(vec![experts], 4, None);
+        let guesses = lookahead_in(every_expert(subject), gates, far, |_| true, order);
+        guesses.saw(first, &rows(subject, 1), DType::F32, 1);
+        guesses.accuracy();
+        guesses.holds(ExpertKey {
+            layer: third,
+            expert: 0,
+        })
+    };
+    assert!(!held(Order::numeric()), "layer {second} has no experts");
+    assert!(held(Order::listed(vec![first, third])));
+}
+
+/// In an order of falling numbers, a guess of the last layer made at the first is held while the one between asks, and let go once its
+/// own layer asks.
+pub fn a_guess_is_held_until_its_own_layer_asks_whatever_the_numbers<S: Subject>(subject: &S) {
+    let ([first, second, _, fourth], experts) = four(subject);
+    let order = Order::listed(vec![fourth, second, first]);
+    let far = far(vec![experts; 2], 4, None);
+    let guesses = lookahead_in(every_expert(subject), subject.gates(), far, |_| true, order);
+    let held = |layer| guesses.holds(ExpertKey { layer, expert: 0 });
+
+    // From the first to run, the two after it.
+    guesses.saw(fourth, &rows(subject, 1), DType::F32, 1);
+    guesses.accuracy();
+    assert_eq!([held(second), held(first)], [true, true]);
+
+    // The one between asks: its own are let go, the last's held, though its number is lower.
+    guesses.asked(second);
+    assert_eq!([held(second), held(first)], [false, true]);
+
+    // The last asks.
+    guesses.asked(first);
+    assert!(!held(first));
 }

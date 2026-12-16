@@ -22,11 +22,11 @@ pub use route::{
     Best, DeviceRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores, OfScoresParams,
     Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, Raw, RoundedSoftmax,
     RouteSteps, Routes, Score, Sigmoid, Softmax, SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
-    check_packed, packed_router, parted_rows,
+    check_packed, check_route_sizes, packed_router, parted_rows, router_values,
 };
 pub use routed::{
-    ExactMoeRouted, ExactRouted, Kept, Lists, MoeEarly, MoeRouted, OnHost, RunsRouted, Started,
-    check_early, check_list, check_rest, check_routed,
+    ExactMoeRouted, ExactRouted, Kept, Listed, Lists, MakeRouted, MoeEarly, MoeRouted, OnHost,
+    RunsRouted, Started, check_early, check_list, check_rest, check_routed,
 };
 
 use std::{collections::BTreeSet, ptr};

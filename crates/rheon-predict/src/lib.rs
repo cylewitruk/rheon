@@ -105,6 +105,59 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum::<f32>() + tail
 }
 
+/// The order in which a step runs layers of experts, by which a guesser counts how far ahead a layer is: by rising number unless it is
+/// listed ([`listed`](Self::listed)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Order(Places);
+
+/// Where each layer runs in an [`Order`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Places {
+    /// By rising number, each number a place, whether a layer of that number has experts or not.
+    #[default]
+    Numeric,
+    /// The layers in order, and each one's place among them.
+    Listed(Vec<u16>, BTreeMap<u16, usize>),
+}
+
+impl Order {
+    /// By rising number, each number a place.
+    pub const fn numeric() -> Self {
+        Self(Places::Numeric)
+    }
+
+    /// As `layers` lists them: each layer's place is its own in the list, whatever the numbers. A layer listed twice runs at its first
+    /// place.
+    pub fn listed(layers: Vec<u16>) -> Self {
+        let mut places = BTreeMap::new();
+        for (place, &layer) in layers.iter().enumerate() {
+            places.entry(layer).or_insert(place);
+        }
+        Self(Places::Listed(layers, places))
+    }
+
+    /// The place of `layer`, if it has one.
+    fn place(&self, layer: u16) -> Option<usize> {
+        match &self.0 {
+            Places::Numeric => Some(usize::from(layer)),
+            Places::Listed(_, places) => places.get(&layer).copied(),
+        }
+    }
+
+    /// The layer `n` places after `layer`, if there is one.
+    fn ahead(&self, layer: u16, n: usize) -> Option<u16> {
+        match &self.0 {
+            Places::Numeric => layer.checked_add(u16::try_from(n).ok()?),
+            Places::Listed(layers, _) => layers.get(self.place(layer)?.checked_add(n)?).copied(),
+        }
+    }
+
+    /// Whether `layer` runs after `other` in a step.
+    fn after(&self, layer: u16, other: u16) -> bool {
+        matches!((self.place(layer), self.place(other)), (Some(at), Some(before)) if at > before)
+    }
+}
+
 /// What to guess: for each later layer, how many experts (the next layer's first), and from which rows.
 #[derive(Clone, Debug)]
 pub struct Far {
@@ -204,14 +257,15 @@ enum Heard {
 /// measured best, and all of them; then the same over the step, without repeats.
 pub type Accuracy = BTreeMap<u16, [[u64; 4]; MEASURED]>;
 
-/// What guesses pin until their layers ask for their own, and how they went.
+/// What guesses pin until their layers ask for their own, how they went, and the order in which layers ask.
 struct Held<B: Backend> {
     pinned: Mutex<Pinned<B>>,
     /// Guessed, those that weren't loaded yet when asked for.
     counts: [AtomicU64; 2],
+    order: Order,
 }
 
-/// Guesses' leases by layer, and where the steps are: a layer that asks for no later one than the last begins a step.
+/// Guesses' leases by layer, and where the steps are: a layer that runs no later than the last that asked begins a step.
 struct Pinned<B: Backend> {
     leases: BTreeMap<u16, Vec<Lease<B>>>,
     step: u64,
@@ -221,9 +275,10 @@ struct Pinned<B: Backend> {
 }
 
 impl<B: Backend> Pinned<B> {
-    /// The step that `layer` asks in, if it asks next.
-    fn step_of(&self, layer: u16) -> u64 {
-        self.step + u64::from(self.asked.is_some_and(|asked| layer <= asked))
+    /// The step that `layer` asks in, if it asks next, steps running layers in `order`.
+    fn step_of(&self, order: &Order, layer: u16) -> u64 {
+        let begins = self.asked.is_some_and(|asked| !order.after(layer, asked));
+        self.step + u64::from(begins)
     }
 }
 
@@ -247,13 +302,24 @@ where
     B: Backend,
     S: ExpertStore<B> + Send + Sync + 'static,
 {
-    /// Guesses for `store` with `gates`, the routers of the layers that can be guessed, of the experts that `owns` says this rank runs.
-    /// Routers by token guess nothing, as a guesser knows no token.
+    /// Guesses for `store` with `gates`, the routers of the layers that can be guessed, of the experts that `owns` says this rank runs,
+    /// layers running by rising number. Routers by token guess nothing, as a guesser knows no token.
     pub fn new<R: Score, P: Pick>(
         store: Arc<S>,
         gates: BTreeMap<u16, Gate<R, P>>,
         far: Far,
         owns: impl Fn(ExpertKey) -> bool,
+    ) -> Result<Self> {
+        Self::in_order(store, gates, far, owns, Order::numeric())
+    }
+
+    /// The same, layers running in `order`: how far ahead a layer is, and where a step begins, go by it.
+    pub fn in_order<R: Score, P: Pick>(
+        store: Arc<S>,
+        gates: BTreeMap<u16, Gate<R, P>>,
+        far: Far,
+        owns: impl Fn(ExpertKey) -> bool,
+        order: Order,
     ) -> Result<Self> {
         let gates = if P::TOKENS { BTreeMap::new() } else { gates };
         let own: BTreeMap<u16, Vec<u16>> = (gates.iter())
@@ -281,6 +347,7 @@ where
                 paused: false,
             }),
             counts: Default::default(),
+            order,
         });
         let (saw, seen) = mpsc::channel::<Heard>();
         let (out, asked, mine, counts, keep, per_row, measure) = (
@@ -312,13 +379,12 @@ where
                         continue;
                     };
                     if let Some(each) = measure.filter(|_| saw.measured) {
-                        measured.guess((saw.layer, saw.step), &gates, (&rows, each));
+                        let guessed = (saw.layer, saw.step);
+                        measured.guess(&out.order, guessed, &gates, (&rows, each));
                     }
                     let rows = &rows[..saw.guessed.min(rows.len())];
-                    let Some(next) = saw.layer.checked_add(1) else {
-                        continue;
-                    };
-                    let later = (next..=u16::MAX).zip(&counts);
+                    let later = (1..).map_while(|n| out.order.ahead(saw.layer, n));
+                    let later = later.zip(&counts);
                     for (target, &count) in later {
                         // Nothing asked for: guesses held for that layer stay.
                         if count == 0 {
@@ -384,15 +450,16 @@ struct Measured(BTreeMap<(u16, u64), [Option<Best>; MEASURED]>);
 type Best = Vec<Vec<u16>>;
 
 impl Measured {
-    /// Each row's `each` best of the next layers' experts, from what `layer` saw in `step`.
+    /// Each row's `each` best of the next layers' experts, in `order`, from what `layer` saw in `step`.
     fn guess<R: Score, P: Pick>(
         &mut self,
+        order: &Order,
         (layer, step): (u16, u64),
         gates: &BTreeMap<u16, Gate<R, P>>,
         (rows, each): (&[Vec<f32>], usize),
     ) {
         for (at, ahead) in (1..=MEASURED).enumerate() {
-            let Some(target) = u16::try_from(ahead).ok().and_then(|n| layer.checked_add(n)) else {
+            let Some(target) = order.ahead(layer, ahead) else {
                 break;
             };
             let Some(gate) = gates.get(&target) else {
@@ -459,16 +526,23 @@ fn guess<B: Backend, S: ExpertStore<B>>(
     if pinned.paused {
         return;
     }
-    let late = pinned.step != step || pinned.asked.is_some_and(|asked| layer <= asked);
+    let asked = pinned.asked;
+    let late = pinned.step != step || asked.is_some_and(|asked| !held.order.after(layer, asked));
     if keep_late || !late {
         pinned.leases.insert(layer, leases);
     }
 }
 
-/// Fails unless gates of `widths`, by layer, that `far` scores on rows of `rows` that `layer`'s router read, can: rows of a type it
-/// reads, of their width.
-fn fits(far: &Far, widths: &BTreeMap<u16, usize>, layer: u16, rows: Activations) -> Result<()> {
-    let ahead = |n: usize| layer.checked_add(u16::try_from(n).ok()?);
+/// Fails unless gates of `widths`, by layer, that `far` scores on rows of `rows` that `layer`'s router read, layers running in `order`,
+/// can: rows of a type it reads, of their width.
+fn fits(
+    far: &Far,
+    order: &Order,
+    widths: &BTreeMap<u16, usize>,
+    layer: u16,
+    rows: Activations,
+) -> Result<()> {
+    let ahead = |n: usize| order.ahead(layer, n);
     let scored = (far.scored()).filter_map(|n| {
         let target = ahead(n)?;
         Some((target, *widths.get(&target)?))
@@ -537,15 +611,19 @@ where
     /// Fails unless the rows are of a type it reads and of the width of each gate it would score on them; gates it never scores on
     /// them, such as of a layer guessed for no experts and not measured, aren't held against them.
     fn accepts(&self, layer: u16, rows: Activations) -> Result<()> {
-        fits(&self.far, &self.widths, layer, rows)
+        fits(&self.far, &self.held.order, &self.widths, layer, rows)
     }
 
+    /// Lets go of its guesses of `layer` and of the layers that ran before it.
     fn asked(&self, layer: u16) {
+        let order = &self.held.order;
         let mut pinned = (self.held.pinned.lock()).unwrap_or_else(PoisonError::into_inner);
-        pinned.step = pinned.step_of(layer);
+        pinned.step = pinned.step_of(order, layer);
         pinned.asked = Some(layer);
         pinned.paused = false;
-        pinned.leases.retain(|&guessed, _| guessed > layer);
+        pinned
+            .leases
+            .retain(|&guessed, _| order.after(guessed, layer));
     }
 
     fn saw(&self, layer: u16, x: &[u8], dtype: DType, rows: usize) {
@@ -555,7 +633,7 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner))
         .step;
-        let ahead = |n: usize| layer.checked_add(u16::try_from(n).ok()?);
+        let ahead = |n: usize| self.held.order.ahead(layer, n);
         if rows >= self.far.many {
             // A prompt: the nearest later layer with a router, within reach, wants most of its experts. Not the extra layer's,
             // which has no router here.
@@ -611,7 +689,7 @@ where
         // The layer hasn't asked yet: the step it asks in.
         let step = (self.held.pinned.lock())
             .unwrap_or_else(PoisonError::into_inner)
-            .step_of(layer);
+            .step_of(&self.held.order, layer);
         let rows = route.rows.iter().map(|row| row.ids.clone()).collect();
         let sender = self.saw.lock().unwrap_or_else(PoisonError::into_inner);
         drop(
@@ -691,8 +769,8 @@ mod tests {
         let rows = [vec![1.0, 0.0], vec![0.0, 1.0]];
         let mut measured = Measured::default();
         // From an earlier step: forgotten once a later one is scored.
-        measured.guess((1, 4), &gates, (&rows, 1));
-        measured.guess((0, 5), &gates, (&rows, 1));
+        measured.guess(&Order::numeric(), (1, 4), &gates, (&rows, 1));
+        measured.guess(&Order::numeric(), (0, 5), &gates, (&rows, 1));
         let mut accuracy = Accuracy::new();
         // Each row's best one is 0 and 2: right in turn, then swapped between the rows.
         measured.score((1, 5), &[vec![0], vec![2]], &mut accuracy);
@@ -702,6 +780,42 @@ mod tests {
         // Swapped: no row is right, but over the step both are.
         assert_eq!(accuracy[&2], [none, [0, 2, 2, 2], none, none]);
         assert_eq!(measured.0, BTreeMap::new());
+    }
+
+    #[test]
+    fn measures_and_widths_go_by_the_order_layers_run_in() {
+        // Layers run 0, then 3, then 1: from layer 0, layer 3 is one ahead and layer 1 two.
+        let order = Order::listed(vec![0, 3, 1]);
+
+        // Measured from layer 0: layer 3's gate at one ahead, layer 1's at two.
+        let weight = vec![1.0, 0.0, 0.5, 0.5, 0.0, 1.0];
+        let gate =
+            || Gate::<Sigmoid, Best>::new(weight.clone(), 3, DType::F32, vec![0.0; 3]).unwrap();
+        let gates = BTreeMap::from([(1, gate()), (3, gate())]);
+        let rows = [vec![1.0, 0.0]];
+        let mut measured = Measured::default();
+        measured.guess(&order, (0, 0), &gates, (&rows, 1));
+        let at = |layer| measured.0[&(layer, 0)].each_ref().map(Option::is_some);
+        assert_eq!(at(3), [true, false, false, false]);
+        assert_eq!(at(1), [false, true, false, false]);
+
+        // The gate one ahead of layer 0 is layer 3's, of rows of 4; by number it would be layer 1's, of 8.
+        let far = Far {
+            counts: vec![2],
+            per_row: false,
+            every_row: true,
+            many: 64,
+            keep_late: false,
+            measure: None,
+        };
+        let widths = BTreeMap::from([(1, 8), (3, 4)]);
+        let of = |width| Activations {
+            dtype: DType::BF16,
+            width,
+        };
+        assert!(fits(&far, &order, &widths, 0, of(4)).is_ok());
+        assert!(fits(&far, &order, &widths, 0, of(8)).is_err());
+        assert!(fits(&far, &Order::numeric(), &widths, 0, of(8)).is_ok());
     }
 
     #[test]
@@ -723,30 +837,39 @@ mod tests {
 
         // Guessed a layer ahead: layer 1, of 8.
         let next = far(vec![2], None, 64);
-        assert!(fits(&next, &widths, 0, rows(8)).is_ok());
-        assert!(fits(&next, &widths, 0, rows(4)).is_err());
+        assert!(fits(&next, &Order::numeric(), &widths, 0, rows(8)).is_ok());
+        assert!(fits(&next, &Order::numeric(), &widths, 0, rows(4)).is_err());
 
         // Guessed for no experts two layers ahead, and not measured: that gate isn't held against them.
         let none_two_ahead = far(vec![2, 0], None, 64);
-        assert!(fits(&none_two_ahead, &widths, 1, rows(8)).is_ok());
+        assert!(fits(&none_two_ahead, &Order::numeric(), &widths, 1, rows(8)).is_ok());
 
         // Measured beyond what is guessed: layer 3, three ahead of 0, is.
         let measured = far(vec![1], Some(2), 64);
-        let got = fits(&measured, &widths, 0, rows(8))
+        let got = fits(&measured, &Order::numeric(), &widths, 0, rows(8))
             .unwrap_err()
             .to_string();
         assert!(got.contains("layer 3's gate scores rows of 4"), "{got}");
 
         // Every step a prompt, which scores no gate.
-        assert!(fits(&far(vec![2], Some(2), 1), &widths, 0, rows(4)).is_ok());
+        assert!(
+            fits(
+                &far(vec![2], Some(2), 1),
+                &Order::numeric(),
+                &widths,
+                0,
+                rows(4)
+            )
+            .is_ok()
+        );
 
         // A type it doesn't read, where a gate is scored; and none past the last layer.
         let wide = Activations {
             dtype: DType::U8,
             width: 8,
         };
-        assert!(fits(&next, &widths, 0, wide).is_err());
-        assert!(fits(&next, &widths, u16::MAX, rows(4)).is_ok());
+        assert!(fits(&next, &Order::numeric(), &widths, 0, wide).is_err());
+        assert!(fits(&next, &Order::numeric(), &widths, u16::MAX, rows(4)).is_ok());
     }
 
     #[test]

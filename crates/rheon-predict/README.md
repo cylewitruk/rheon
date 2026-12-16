@@ -32,6 +32,7 @@ let gates: BTreeMap<u16, Gate<Softmax, Best>> = routers.into_iter().map(|(layer,
 let far = Far { counts: vec![8, 6, 4, 2], per_row: true, every_row: true, many: 128, keep_late: true, measure: None };
 let owns = move |key| placement.owner(key) == rank;
 let guesses = Arc::new(Lookahead::new(Arc::clone(&store), gates, far, owns)?);
+// Or, layers run in an order of their own: `Lookahead::in_order(…, Order::listed(layers))`.
 ```
 
 The rest is in [the crate's documentation](src/lib.rs).
@@ -41,8 +42,9 @@ The rest is in [the crate's documentation](src/lib.rs).
 What a guesser must do for any model with routed experts is a suite behind `testing` ([`src/testing.rs`](src/testing.rs)): a
 model's tests implement `testing::Subject` (its routers as `Gate`s, of four layers numbered one after another; a store of its experts with room for as
 many as asked; a row of its width; `top`) and declare `guesser_suite!(subject)`: a layer that can't be guessed is passed over, a
-prompt reads the nearest layer with a router, routes by token guess nothing, and a nearer guess of nothing keeps what a farther one
-holds. `rheon-parallel-expert`'s `needed_suite!` runs over the same subject.
+prompt reads the nearest layer with a router, routes by token guess nothing, a nearer guess of nothing keeps what a farther one
+holds, layers in an order of their own (`Order::listed`) are guessed by their places in it, and a guess is held until its own layer
+asks, whatever the numbers. `rheon-parallel-expert`'s `needed_suite!` runs over the same subject.
 
 ## State
 

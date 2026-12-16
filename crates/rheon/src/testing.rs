@@ -44,9 +44,9 @@ use rheon_layers::{
     base::{Add, BiasedLinear, CopyRows, Embedding, Loader, Reads as ReadsLayout, load},
     ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
     moe::{
-        Best, Lists, MoeBlock, MoeRouted, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
-        PackedRoutes, Parted, PartedParams, PartedWeights, RouteSteps, Routes, RunsExperts,
-        RunsRouted, Softmax, Swiglu,
+        Best, Listed, MakeRouted, MoeBlock, MoeRouted, Normalize, OfScores, OfScoresParams, OnHost,
+        Own, Packed, PackedRoutes, Parted, PartedParams, PartedWeights, RouteSteps, Routes,
+        RunsExperts, Softmax, Swiglu,
     },
     residual::{NormRounding, Plain, PlainParams, PlainWeights, Residual},
 };
@@ -258,16 +258,13 @@ pub type Experts<Q = Stored> = Set<Swiglu, Q, Own>;
 pub trait Routing<B: Backend, Q: QuantFormat = Stored>: 'static {
     /// The route.
     type Route: Routes<B, Params = PartedParams<OfScoresParams>, Weights = PartedWeights<B, Vec<f32>>>;
-    /// What runs a layer's experts from a route on the device, where one does.
-    type Runs: RunsRouted<B, Experts<Q>, Self::Route>;
-
-    /// It, for the experts of `catalog` in `store`.
-    fn runs(
-        backend: &B,
-        catalog: &ExpertCatalog<Experts<Q>>,
-        store: &impl ExpertStore<B>,
-    ) -> Result<Self::Runs>;
+    /// The way a layer's experts run from a route on the device, where one does.
+    type Way: MakeRouted<B, Experts<Q>, Self::Route>;
 }
+
+/// What runs a made-up model's experts from a route on the device, routed as `W` says.
+type Runs<W, B, Q> =
+    <<W as Routing<B, Q>>::Way as MakeRouted<B, Experts<Q>, <W as Routing<B, Q>>::Route>>::Runner;
 
 /// Every route lands on the host: on any backend.
 #[derive(Debug)]
@@ -275,11 +272,7 @@ pub struct Lands;
 
 impl<B: RouteSteps, Q: QuantFormat> Routing<B, Q> for Lands {
     type Route = Parted<Softmax, Best, OfScores>;
-    type Runs = OnHost;
-
-    fn runs(_: &B, _: &ExpertCatalog<Experts<Q>>, _: &impl ExpertStore<B>) -> Result<OnHost> {
-        Ok(OnHost)
-    }
+    type Way = OnHost;
 }
 
 /// A layer whose experts all stay in the store runs from its route on the device, without landing; the others land. On a backend
@@ -293,15 +286,7 @@ where
     Q: QuantFormat,
 {
     type Route = Packed<Softmax, Best, OfScores>;
-    type Runs = Lists<B, Experts<Q>>;
-
-    fn runs(
-        backend: &B,
-        catalog: &ExpertCatalog<Experts<Q>>,
-        store: &impl ExpertStore<B>,
-    ) -> Result<Lists<B, Experts<Q>>> {
-        Lists::new(backend, catalog, store)
-    }
+    type Way = Listed;
 }
 
 /// The dense model on backend `B`.
@@ -311,7 +296,7 @@ pub type DenseModel<B, Q = Stored> = Decoder<Choices<Q>, B>;
 pub type RoutedModel<B, S, W = Lands, Q = Stored> = Decoder<
     Choices<Q>,
     B,
-    RoutedExperts<B, Experts<Q>, <W as Routing<B, Q>>::Route, S, <W as Routing<B, Q>>::Runs>,
+    RoutedExperts<B, Experts<Q>, <W as Routing<B, Q>>::Route, S, Runs<W, B, Q>>,
 >;
 
 /// What a backend runs a made-up model's layers with, its weights in format `Q`, its experts aside.
@@ -599,7 +584,7 @@ where
 {
     let (model, routers) = loaded(&*backend, &config, format, source)?;
     let experts = RoutedExperts {
-        routed: W::runs(&*backend, &catalog, &store)?,
+        routed: W::Way::runner(&*backend, &catalog, &store)?,
         catalog,
         store,
         route: config.route(),

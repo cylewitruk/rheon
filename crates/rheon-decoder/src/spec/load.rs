@@ -27,7 +27,7 @@ use rheon_states::{Recurrent, RecurrentParams, Rows, RowsParams, State};
 
 use super::{
     AttentionSpec, Choices, Declaration, Desc, GatedDeltaSpec, GatedGroupedSpec, GatedSpec,
-    GroupedSpec, Name, Named, PlainSpec, Resolved, RmsHeadsSpec, ScaledSpec, TableSpec,
+    GroupedSpec, Name, Named, PlainSpec, Resolved, RmsHeadsSpec, ScaledSpec, TableSpec, joined,
 };
 use crate::{
     Ends, Feed, Gated, GatedWeights, Never, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights,
@@ -130,24 +130,27 @@ pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind>: Named {
     -> Result<K::Last<B>>;
 }
 
-/// How an ends' description loads ends `E`.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` can't load `{E}` on `{B}` with weights in format `{Q}`",
-    label = "this doesn't implement `LoadEnds<{B}, {Q}, {E}>`"
-)]
-pub trait LoadEnds<B: Backend, Q: QuantFormat, E: Ends<B, Q>>: Named {
-    /// Fails unless its settings fit rows of `dtype`: asked before anything is loaded.
-    fn check(&self, dtype: DType) -> Result<()>;
-
-    /// The type of rows where the spec doesn't say: the one `format` reads its embedding in from `source`, `hidden` wide, under
-    /// `prefix`.
-    fn row_type(
+/// An ends' description, which says the type of rows where the spec doesn't, as its tables are stored, apart from any backend.
+pub trait RowType {
+    /// The type that `format` reads the first of its tables that `source` holds in, `hidden` wide, under `prefix`; none if it holds
+    /// none of them.
+    fn stored_rows<Q: QuantFormat>(
         &self,
         format: &Q,
         source: &impl TensorSource,
         prefix: Option<&str>,
         hidden: usize,
-    ) -> Result<DType>;
+    ) -> Result<Option<DType>>;
+}
+
+/// How an ends' description loads ends `E`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't load `{E}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadEnds<{B}, {Q}, {E}>`"
+)]
+pub trait LoadEnds<B: Backend, Q: QuantFormat, E: Ends<B, Q>>: Named + RowType {
+    /// Fails unless its settings fit rows of `dtype`: asked before anything is loaded.
+    fn check(&self, dtype: DType) -> Result<()>;
 
     /// Its settings and weights, its names under `prefix`.
     fn load<T: TensorSource>(
@@ -229,7 +232,15 @@ where
         <C::Feed as Feed<B, Q>>::Weights,
         <C::Shortcut as ResidualKind>::Weights<B>,
     ),
+    /// Routed experts': the feed beside them, if they have one; their routers and records are their part's.
+    Experts(
+        Option<FeedOf<C::Feed, B, Q>>,
+        <C::Shortcut as ResidualKind>::Weights<B>,
+    ),
 }
+
+/// The settings and weights of feed `F`.
+pub type FeedOf<F, B, Q> = (<F as Feed<B, Q>>::Params, <F as Feed<B, Q>>::Weights);
 
 /// A spec loaded: each declaration's weights once, each state's settings, the residual's, the ends and the last merge.
 pub struct LoadedSpec<C: Choices, B: Backend, Q: QuantFormat>
@@ -275,15 +286,7 @@ where
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
 {
     let (hidden, prefix) = (resolved.hidden(), resolved.within());
-    let dtype = match resolved.rows() {
-        Some(dtype) => dtype,
-        None => resolved.ends().row_type(format, source, prefix, hidden)?,
-    };
-    if hidden == 0 || !dtype.is_float() {
-        return Err(Error::InvalidConfig(format!(
-            "rows of {hidden} values of {dtype:?}"
-        )));
-    }
+    let dtype = resolved.row_type(format, source)?;
     resolved.ends().check(dtype)?;
     let reads = Loader {
         backend,
@@ -347,6 +350,15 @@ where
                 LoadedDeclaration::Feed(
                     params,
                     weights,
+                    entry(shortcut, &mut cx, resolved, declared.entry.as_deref())?,
+                )
+            }
+            Declaration::Experts(declared) => {
+                let beside = (declared.beside.as_ref())
+                    .map(|beside| beside.feed.load(&mut cx, &resolved.under(&beside.name)))
+                    .transpose()?;
+                LoadedDeclaration::Experts(
+                    beside,
                     entry(shortcut, &mut cx, resolved, declared.entry.as_deref())?,
                 )
             }
@@ -681,14 +693,6 @@ impl Named for () {
 impl Named for Frequencies {
     fn names(&self, _: Option<&str>) -> Vec<String> {
         Vec::new()
-    }
-}
-
-/// `part`, under `under` if it is given.
-fn joined(under: Option<&str>, part: &str) -> String {
-    match under {
-        Some(under) => format!("{under}.{part}"),
-        None => part.into(),
     }
 }
 
@@ -1092,6 +1096,25 @@ impl Named for TableSpec {
     }
 }
 
+/// The embedding's type, or the head's where a source holds no embedding.
+impl RowType for TableSpec {
+    fn stored_rows<Q: QuantFormat>(
+        &self,
+        format: &Q,
+        source: &impl TensorSource,
+        prefix: Option<&str>,
+        hidden: usize,
+    ) -> Result<Option<DType>> {
+        let (embedding, head) = (self.embedding.full(prefix), self.head.full(prefix));
+        let first = [&embedding, &head]
+            .into_iter()
+            .find(|name| Q::held(source, name).is_some());
+        first
+            .map(|name| row_type(format, source, name, hidden))
+            .transpose()
+    }
+}
+
 /// Tied ends are one matrix, under either name; if both names are there and their matrices differ in layout or in any stored part,
 /// they aren't tied, whatever the description says. Matrices of other shapes are refused.
 impl<B, Q, P, S> LoadEnds<B, Q, Table<P, S>> for TableSpec
@@ -1111,20 +1134,6 @@ where
             logits: self.logits,
         };
         check_logits(&params, false)
-    }
-
-    fn row_type(
-        &self,
-        format: &Q,
-        source: &impl TensorSource,
-        prefix: Option<&str>,
-        hidden: usize,
-    ) -> Result<DType> {
-        let (embedding, head) = (self.embedding.full(prefix), self.head.full(prefix));
-        let first = [&embedding, &head]
-            .into_iter()
-            .find(|name| Q::held(source, name).is_some());
-        row_type(format, source, first.unwrap_or(&embedding), hidden)
     }
 
     fn load<T: TensorSource>(

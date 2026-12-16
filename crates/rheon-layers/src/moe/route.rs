@@ -3,14 +3,32 @@
 use std::{cmp::Ordering, fmt, marker::PhantomData};
 
 use rheon_core::{
-    Activations, Backend, CombineOrder, DType, DeviceBuffer as _, Error, Result, RouteRow, Routing,
-    TensorDesc, TensorView,
+    Activations, Backend, CombineOrder, DType, DeviceBuffer as _, Error, HostMatrix as _,
+    QuantFormat, Result, RouteRow, Routing, TensorDesc, TensorSource, TensorView,
 };
 
 use crate::{
-    base::softmax,
+    base::{load::check_matrix, softmax},
     moe::{MoeRouter, Normalize, RouterParams, RouterWeights},
 };
+
+/// A router's matrix `name` of `source`, `[experts, hidden]` as `shape` says, stored in `format`, on the host in `f32`: each weight rounded
+/// to `rounded` first, if given, as a checkpoint of activations of that type holds it.
+pub fn router_values<Q: QuantFormat>(
+    format: &Q,
+    source: &impl TensorSource,
+    name: &str,
+    shape: [usize; 2],
+    rounded: Option<DType>,
+) -> Result<Vec<f32>> {
+    let matrix = format.matrix(source, name, Some(shape[1]))?;
+    check_matrix(name, matrix.shape(), shape)?;
+    let values = matrix.values()?.into_iter();
+    Ok(match rounded {
+        Some(dtype) => values.map(|w| dtype.round(w)).collect(),
+        None => values.collect(),
+    })
+}
 
 /// A way to route rows on backend `B`: what it records, and how its result is read on the host.
 #[diagnostic::on_unimplemented(
@@ -573,12 +591,20 @@ pub trait PackedRoutes<S: Score, W: Weigh>: RouteSteps {
     ) -> Result<()>;
 }
 
-/// Checks a [`Packed`] route's sizes: `1 <= top <= experts <= 65,536`.
-pub fn check_packed<W: fmt::Debug>(params: &PartedParams<W>) -> Result<()> {
-    if params.top == 0 || params.top > params.experts || params.experts > 1 << 16 {
-        return Err(Error::Shape(format!("a packed route of {params:?}")));
+/// Checks the sizes of a route of rows to `top` of `experts` each: `1 <= top <= experts <= 65,536`, as experts are numbered by a `u16`.
+pub fn check_route_sizes(experts: usize, top: usize) -> Result<()> {
+    if top == 0 || top > experts || experts > 1 << 16 {
+        return Err(Error::Shape(format!(
+            "a route of rows to {top} of {experts} experts"
+        )));
     }
     Ok(())
+}
+
+/// Checks a [`Packed`] route's sizes ([`check_route_sizes`]).
+pub fn check_packed<W: fmt::Debug>(params: &PartedParams<W>) -> Result<()> {
+    check_route_sizes(params.experts, params.top)
+        .map_err(|_| Error::Shape(format!("a packed route of {params:?}")))
 }
 
 /// The router's settings that a [`Packed`] route's packing has: its picks' weights are final.
