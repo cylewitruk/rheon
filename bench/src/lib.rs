@@ -14,6 +14,7 @@ mod engine;
 mod files;
 pub mod fp;
 mod inputs;
+pub mod latent;
 pub mod mix;
 mod parts;
 pub mod read;

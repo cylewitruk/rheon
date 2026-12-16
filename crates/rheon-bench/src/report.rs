@@ -7,13 +7,14 @@ use std::{
     path::Path,
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     Error, Result,
     driver::{Entered, Half, InCase, Run, Standing},
     protocol::Ran,
-    stats::{Answer, Block, Draws, answer, pooled, quantile, ratio},
+    stats::{Answer, Block, Draws, Interval, answer, pooled, quantile, ratio},
 };
 
 /// Version of a run's files.
@@ -194,22 +195,8 @@ fn compared(
     };
     let a = times(first, 0, &|b| b.0.clone());
     let b = times(second, 1, &|b| b.1.clone());
-    let engines = [first, second].map(|name| &run.settings.engines[name]);
-    let barred = if engines.iter().any(|e| e.diagnostic) {
-        Some("No comparison: one measures more than time".into())
-    } else if !run.finished {
-        Some("No verdict: the run isn't finished".into())
-    } else if lost > 0 {
-        let why: BTreeSet<&str> = halves.iter().filter_map(|h| h.failed.as_deref()).collect();
-        let why: Vec<_> = why.into_iter().collect();
-        Some(format!(
-            "No verdict: {lost} lost. {}",
-            cell(&why.join(". "))
-        ))
-    } else {
-        None
-    };
-    let ratio = ratio(&whole).filter(|_| barred.is_none());
+    let (ratio, barred) = verdict(run, [first, second], halves, (&whole, lost));
+    let barred = barred.map(|why| cell(&why));
     let share = ratio.map_or_else(
         || "–".into(),
         |r| format!("**{:.3}** ({:.3} to {:.3})", r.estimate, r.low, r.high),
@@ -223,6 +210,75 @@ fn compared(
         "| {names} | {share}<br>{b}<br>{a} | {} | {says} |",
         whole.len(),
     )
+}
+
+/// The second's time as a share of the first's over the `whole` blocks, unless something bars a verdict, and what does: a diagnostic
+/// engine, an unfinished run, or blocks `lost`.
+fn verdict(
+    run: &Run,
+    [first, second]: [&String; 2],
+    halves: &[&Half],
+    (whole, lost): (&[Block], usize),
+) -> (Option<Interval>, Option<String>) {
+    let engines = [first, second].map(|name| &run.settings.engines[name]);
+    let barred = if engines.iter().any(|e| e.diagnostic) {
+        Some("No comparison: one measures more than time".into())
+    } else if !run.finished {
+        Some("No verdict: the run isn't finished".into())
+    } else if lost > 0 {
+        let why: BTreeSet<&str> = halves.iter().filter_map(|h| h.failed.as_deref()).collect();
+        let why: Vec<_> = why.into_iter().collect();
+        Some(format!("No verdict: {lost} lost. {}", why.join(". ")))
+    } else {
+        None
+    };
+    (ratio(whole).filter(|_| barred.is_none()), barred)
+}
+
+/// A pair's comparison on a case, as the report has it but unrounded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ratio {
+    /// The case's name.
+    pub case: String,
+    /// The engine compared with.
+    pub first: String,
+    /// The engine compared.
+    pub second: String,
+    /// Blocks with both halves.
+    pub blocks: usize,
+    /// The second's time as a share of the first's, if there is a verdict.
+    pub ratio: Option<Interval>,
+    /// Why there is no comparison or verdict, if there isn't.
+    pub barred: Option<String>,
+}
+
+/// Every comparison of the run in `folder`, case by case, in the order of its settings.
+pub fn ratios(folder: &Path) -> Result<Vec<Ratio>> {
+    let (run, halves) = read(folder)?;
+    let mut all = Vec::new();
+    for (case, entry) in run.cases.iter().enumerate() {
+        for (pair, [first, second]) in run.settings.compare.iter().enumerate() {
+            let own: Vec<&Half> = (halves.iter())
+                .filter(|h| (h.case, h.pair) == (case, pair))
+                .collect();
+            let counts = [first, second].map(|name| entry.engines[name].standing.counts());
+            let (whole, lost) = blocks(entry, &own, run.settings.run.blocks);
+            let (ratio, barred) = if counts == [true; 2] {
+                verdict(&run, [first, second], &own, (&whole, lost))
+            } else {
+                (None, Some("No comparison".into()))
+            };
+            all.push(Ratio {
+                case: entry.case.name.clone(),
+                first: first.clone(),
+                second: second.clone(),
+                blocks: whole.len(),
+                ratio,
+                barred,
+            });
+        }
+    }
+    Ok(all)
 }
 
 /// The middle one of the gaps before an engine's timed samples, in milliseconds, as they really were.

@@ -103,6 +103,9 @@ pub struct Run {
     pub unread: Vec<String>,
     /// The commit of the code.
     pub code: Option<String>,
+    /// SHA-256 of each program that the settings run and name by a path, by that name; programs named alone, found on `PATH`, are left out.
+    #[serde(default)]
+    pub programs: BTreeMap<String, String>,
     /// The host, at the start and at the end.
     pub host: Vec<BTreeMap<String, String>>,
     /// The cases.
@@ -290,6 +293,27 @@ fn unexpected(reply: &Reply) -> Error {
     Error::new(format!("an unexpected answer: {reply:?}"))
 }
 
+/// SHA-256 of each program that `settings` run and name by a path (with a folder in it), by that name.
+fn programs(settings: &Settings) -> Result<BTreeMap<String, String>> {
+    let engines = settings.engines.values().map(|engine| &engine.command);
+    let kinds = (settings.kinds.values())
+        .flat_map(|kind| [&kind.generate, &kind.check].into_iter().flatten());
+    let named = engines.chain(kinds).filter_map(|command| command.first());
+
+    let mut programs = BTreeMap::new();
+    for name in named {
+        // A name without a folder is looked for on `PATH`, not here.
+        let file = Path::new(name);
+        let has_folder = file
+            .parent()
+            .is_some_and(|folder| !folder.as_os_str().is_empty());
+        if has_folder && file.is_file() && !programs.contains_key(name) {
+            programs.insert(name.clone(), hash(file)?);
+        }
+    }
+    Ok(programs)
+}
+
 /// SHA-256 of `file`'s bytes.
 fn hash(file: &Path) -> Result<String> {
     let mut file = File::open(file)?;
@@ -454,6 +478,7 @@ pub fn drive(settings: &Settings, unread: &[String], options: &Options) -> Resul
         settings: settings.clone(),
         unread: unread.into(),
         code: host::code(),
+        programs: programs(settings)?,
         host: vec![before],
         cases: Vec::new(),
         finished: false,
