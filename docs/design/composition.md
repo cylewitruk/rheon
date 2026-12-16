@@ -185,7 +185,7 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
 | Part | Contract (`rheon::builder`) | Unless told otherwise | Its settings |
 | ---- | ---- | ---- | ---- |
 | The store of experts | `store::MakeStore<B, X>` | `OnDemand`, over a reader (`MakeReader`: `Disks`) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
-| What guesses experts | `guesser::MakeGuesser<B, S>`, over any store | `Lookahead`; `without_guesses()` takes none | `guesses` |
+| What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
 | The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | None: a rank alone. `inproc`'s two ends make themselves; `AppleRdma` (`builder::metal`) makes either end, from JACCL's environment or from a device and the routing end's address | `link` |
 | Who runs which expert | `placement::AssignExperts`, on the rank that routes | `HelperShare` | `placement` |
 

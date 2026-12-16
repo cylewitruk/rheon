@@ -4,7 +4,6 @@
 //! A [`Release`] is a model of the sizes it was released in.
 
 use std::{
-    collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -19,9 +18,7 @@ use rheon_experts_ssd::{
     DiskRows, RowReads,
     contiguous::{self, Manifest, Progress},
 };
-use rheon_layers::moe::{Pick, Score};
 use rheon_mixers::Mixer;
-use rheon_predict::Gate;
 use rheon_settings::{self as settings, Sections, Settings};
 use rheon_states::States;
 use serde::{Deserialize as _, de::DeserializeOwned};
@@ -302,10 +299,6 @@ pub trait ExpertSource<Q: FromFiles>: Model {
     type Experts: Experts<Quant = Q>;
     /// Its folder read once.
     type Prepared<'a, T: TensorSource + 'a>;
-    /// How its routers score, for a guesser.
-    type Score: Score;
-    /// How they pick.
-    type Pick: Pick;
 
     /// Reads `tensors` once, whose folder's `config.json` is `config`, as read and as it is: its config as `options` change it.
     fn prepare<'a, T: TensorSource + 'a>(
@@ -339,15 +332,6 @@ pub trait ExpertSource<Q: FromFiles>: Model {
 
     /// Experts each token picks.
     fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize;
-
-    /// The routers a guesser reads, each layer's.
-    #[expect(
-        clippy::type_complexity,
-        reason = "the gates, as the guesser takes them"
-    )]
-    fn routers<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
-    ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>>;
 }
 
 /// How a model with routed experts, its matrices stored in format `Q`, loads on backend `B`: the model over any store of its experts,

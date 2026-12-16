@@ -36,6 +36,7 @@ use super::{
         ConfigOf, ExpertParts, ExpertSource, Form, LoadDense, LoadRouted, Loaded, Migrate, Model,
         Opened, OptionsOf, Tensors,
     },
+    guesser::Routers,
     text::{HasText, HasTokenizer},
 };
 use crate::migrate::MigrateSettings;
@@ -179,8 +180,6 @@ impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadDense<B, Q>>> LoadDense<B, Q>
 impl<Q: FromFiles, S: Sizes<Model: ExpertSource<Q>>> ExpertSource<Q> for Release<S> {
     type Experts = <S::Model as ExpertSource<Q>>::Experts;
     type Prepared<'a, T: TensorSource + 'a> = <S::Model as ExpertSource<Q>>::Prepared<'a, T>;
-    type Score = <S::Model as ExpertSource<Q>>::Score;
-    type Pick = <S::Model as ExpertSource<Q>>::Pick;
 
     fn prepare<'a, T: TensorSource + 'a>(
         tensors: Opened<'a, T, Q>,
@@ -220,6 +219,11 @@ impl<Q: FromFiles, S: Sizes<Model: ExpertSource<Q>>> ExpertSource<Q> for Release
     fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
         S::Model::top(prepared)
     }
+}
+
+impl<Q: FromFiles, S: Sizes<Model: Routers<Q>>> Routers<Q> for Release<S> {
+    type Score = <S::Model as Routers<Q>>::Score;
+    type Pick = <S::Model as Routers<Q>>::Pick;
 
     fn routers<'a, T: TensorSource + 'a>(
         prepared: &Self::Prepared<'a, T>,

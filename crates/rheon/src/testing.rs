@@ -56,7 +56,7 @@ use rheon_mixers::{
 use rheon_parallel_expert::Copied;
 use rheon_predict::Gate;
 use rheon_sample::{Chooser, Limit, TokenEngine};
-use rheon_settings::Section;
+use rheon_settings::{self as settings, Section, Settings};
 use rheon_testing::{fixtures::Fixtures, folder::Folder as Made, values};
 use rheon_tokens::Tokens;
 use rheon_transport::{Requests, inproc};
@@ -67,9 +67,10 @@ use serde_json::{Value, json};
 use crate::builder::{
     Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
     family::{
-        self, ExpertParts, ExpertSource, Family, LoadDense, LoadRouted, Loaded, Opened, Reads,
-        Release, Size, Sizes, tagged_as,
+        self, ConfigOf, ExpertParts, ExpertSource, Family, LoadDense, LoadRouted, Loaded, Opened,
+        OptionsOf, Reads, Release, Size, Sizes, tagged_as,
     },
+    guesser::Routers,
     link::MakeLink,
     parts::failed,
     text::{HasText, HasTokenizer},
@@ -954,8 +955,6 @@ pub struct Prepared<'a, T, Q> {
 impl<Q: FromFiles, W: 'static> ExpertSource<Q> for MadeUpWith<W> {
     type Experts = Experts<Q>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
-    type Score = Softmax;
-    type Pick = Best;
 
     fn prepare<'a, T: TensorSource + 'a>(
         folder: Opened<'a, T, Q>,
@@ -1000,6 +999,11 @@ impl<Q: FromFiles, W: 'static> ExpertSource<Q> for MadeUpWith<W> {
     fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
         prepared.config.top
     }
+}
+
+impl<Q: FromFiles, W: 'static> Routers<Q> for MadeUpWith<W> {
+    type Score = Softmax;
+    type Pick = Best;
 
     /// Its routers rank as the model's route does: a softmax of logits of the activations' type, then the best, with no bias.
     fn routers<'a, T: TensorSource + 'a>(
@@ -1025,6 +1029,145 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
             load_routed::<W, _, _, _>(backend, config, &folder.format, &folder.tensors, parts)?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded::new(model, config, state))
+    }
+}
+
+/// Model `M` without its routers, all else its own: a model for which a guesser that reads routers can't be chosen. One that reads none
+/// can, as can none:
+///
+/// ```
+/// # use rheon::{Dense, DenseLayout, Engine, Result, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
+/// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
+/// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) -> Result<()>
+/// # where
+/// #     B: Prepare + RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>,
+/// # {
+/// let ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
+///     .with_tensors(tensors.stored_as::<Dense>())
+///     .using_backend(backend)
+///     .with_experts(|experts| experts.without_guesses())
+///     .build()?;
+/// # ready.finish(Ok(()))
+/// # }
+/// ```
+///
+/// `Lookahead`, which reads them, can't, whether the builder takes it unless told otherwise:
+///
+/// ```compile_fail,E0277
+/// # use rheon::{Dense, DenseLayout, Engine, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
+/// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
+/// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
+/// # where
+/// #     B: Prepare + RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>,
+/// # {
+/// let ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
+///     .with_tensors(tensors.stored_as::<Dense>())
+///     .using_backend(backend)
+///     .build();
+/// # }
+/// ```
+///
+/// or is told to:
+///
+/// ```compile_fail,E0277
+/// # use rheon::{Dense, DenseLayout, Engine, builder::{Prepare, guesser::Lookahead}, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
+/// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
+/// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
+/// # where
+/// #     B: Prepare + RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>,
+/// # {
+/// let ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
+///     .with_tensors(tensors.stored_as::<Dense>())
+///     .using_backend(backend)
+///     .with_experts(|experts| experts.guessed_by(Lookahead))
+///     .build();
+/// # }
+/// ```
+pub struct WithoutRouters<M>(PhantomData<fn() -> M>);
+
+impl<M: family::Model> family::Model for WithoutRouters<M> {
+    type Family = M::Family;
+    type Kind = M::Kind;
+    const NAME: &'static str = M::NAME;
+    const OWN_EXPERTS: bool = M::OWN_EXPERTS;
+
+    fn tagged(document: &Value) -> bool {
+        M::tagged(document)
+    }
+
+    fn fits(config: &ConfigOf<M>) -> bool {
+        M::fits(config)
+    }
+
+    fn check(config: &ConfigOf<M>) -> Result<()> {
+        M::check(config)
+    }
+
+    fn options(settings: &mut Settings) -> settings::Result<OptionsOf<M>> {
+        M::options(settings)
+    }
+
+    fn migrating(config: &ConfigOf<M>, options: &OptionsOf<M>) -> OptionsOf<M> {
+        M::migrating(config, options)
+    }
+}
+
+impl<M: ExpertSource<Q>, Q: FromFiles> ExpertSource<Q> for WithoutRouters<M> {
+    type Experts = M::Experts;
+    type Prepared<'a, T: TensorSource + 'a> = M::Prepared<'a, T>;
+
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (ConfigOf<M>, &Value),
+        options: &OptionsOf<M>,
+    ) -> Result<Self::Prepared<'a, T>> {
+        M::prepare(tensors, config, options)
+    }
+
+    fn opened<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p Opened<'a, T, Q> {
+        M::opened(prepared)
+    }
+
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
+        M::shared(prepared)
+    }
+
+    fn catalog<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        source: &impl TensorSource,
+    ) -> Result<ExpertCatalog<Self::Experts>> {
+        M::catalog(prepared, source)
+    }
+
+    fn runs<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>, key: ExpertKey) -> bool {
+        M::runs(prepared, key)
+    }
+
+    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p impl ExpertArithmetic<Self::Experts> {
+        M::arithmetic(prepared)
+    }
+
+    fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
+        M::top(prepared)
+    }
+}
+
+impl<B: Backend, Q: FromFiles, M: LoadRouted<B, Q>> LoadRouted<B, Q> for WithoutRouters<M> {
+    type Model<S: ExpertStore<B> + 'static> = M::Model<S>;
+
+    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
+        backend: Arc<B>,
+        prepared: &Self::Prepared<'a, T>,
+        parts: ExpertParts<Self::Experts, S>,
+    ) -> Result<Loaded<B, Self::Model<S>>> {
+        M::load(backend, prepared, parts)
     }
 }
 

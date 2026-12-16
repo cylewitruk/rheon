@@ -10,6 +10,7 @@ use rheon::{
     Backend, DType, Dense, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles,
     LayerNames, Listed, Profile, ReadBack, Result, TensorSource,
     builder::{
+        guesser::Routers,
         parts::failed,
         store::{ExpertFiles, MakeStore, Saved},
         text::{HasText, HasTokenizer, tokenizer_json},
@@ -184,8 +185,6 @@ fn rounding(read: Config, options: &ModelSettings) -> Config {
 impl<Q: FromFiles, L: 'static> ExpertSource<Q> for Glm5Of<L> {
     type Experts = Experts<Q>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
-    type Score = Sigmoid;
-    type Pick = Best;
 
     fn prepare<'a, T: TensorSource + 'a>(
         folder: Opened<'a, T, Q>,
@@ -232,6 +231,12 @@ impl<Q: FromFiles, L: 'static> ExpertSource<Q> for Glm5Of<L> {
     fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
         prepared.config.router.top
     }
+}
+
+/// Its routers, for a guesser.
+impl<Q: FromFiles, L: 'static> Routers<Q> for Glm5Of<L> {
+    type Score = Sigmoid;
+    type Pick = Best;
 
     /// Its routers rank as the model's route does: a sigmoid of `f32` logits, then the best with the correction bias.
     fn routers<'a, T: TensorSource + 'a>(

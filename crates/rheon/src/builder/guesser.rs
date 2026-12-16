@@ -1,16 +1,42 @@
 //! What makes a guesser of the experts that a rank's layers will ask for, for the builder's
-//! [`guessed_by`](super::ExpertChoices::guessed_by): [`MakeGuesser`], over any store. [`Lookahead`] is the one a builder takes unless
-//! told otherwise, and [`NoGuesses`] makes none.
+//! [`guessed_by`](super::ExpertChoices::guessed_by): [`MakeGuesser`], over any store, for any model it reads what it needs of.
+//! [`Lookahead`] is the one a builder takes unless told otherwise, and reads the model's [`Routers`]; [`NoGuesses`] makes none.
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use rheon_core::{Backend, ExpertStore, Guesses, Result};
+use rheon_core::{Backend, ExpertStore, FromFiles, Guesses, Result, TensorSource};
 use rheon_layers::moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
 use rheon_predict::{self as predict, Accuracy, Far, Gate};
 use rheon_settings::Sections;
 
-use super::sections::{GuessRows, GuessSettings};
+use super::{
+    family::ExpertSource,
+    sections::{GuessRows, GuessSettings},
+};
+
+/// The routers of a model with routed experts, its matrices stored in format `Q`, as a guesser that reads them takes them: those of
+/// the layers it may guess, each ranking as the model's route does.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` gives a guesser no routers",
+    label = "its guesser reads the model's routers",
+    note = "`Lookahead` reads the model's routers: a family's model implements `rheon::builder::guesser::Routers`; otherwise choose a guesser that reads none, or `without_guesses()`"
+)]
+pub trait Routers<Q: FromFiles>: ExpertSource<Q> {
+    /// How its routers score.
+    type Score: Score;
+    /// How they pick.
+    type Pick: Pick;
+
+    /// The routers of the layers a guesser may guess, by layer, of the folder as `prepared` read it.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the gates, as the guesser takes them"
+    )]
+    fn routers<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+    ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>>;
+}
 
 /// What a rank guesses for: its store, and what it runs.
 pub struct GuessFor<'a, S> {
@@ -26,24 +52,26 @@ pub struct GuessFor<'a, S> {
     pub top: usize,
 }
 
-/// What makes a guesser over a store `S` on backend `B`, and says of it what a report does.
+/// What makes a guesser over a store `S` on backend `B`, of the experts of model `M` stored in format `Q`, and says of it what a report
+/// does. What it reads of the model is its own bound on `M`.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` doesn't make a guesser over the store `{S}` on the backend `{B}`",
+    message = "`{Self}` doesn't make a guesser of `{M}` over the store `{S}` on the backend `{B}`",
     label = "chosen with `guessed_by`",
     note = "a guesser's maker implements `rheon::builder::guesser::MakeGuesser`, as `Lookahead` does; `without_guesses()` takes none"
 )]
-pub trait MakeGuesser<B: Backend, S: ExpertStore<B> + 'static>: Sized {
+pub trait MakeGuesser<B: Backend, S: ExpertStore<B> + 'static, M: ExpertSource<Q>, Q: FromFiles>:
+    Sized
+{
     /// What it reads of the settings.
     type Settings: Sections;
     /// The guesser.
     type Guesses: Guesses + 'static;
 
-    /// Makes it for `rank`, with the routers that `routers` reads once they are needed, each layer's; none if there is nothing to
-    /// guess.
-    fn guesser<R: Score, P: Pick>(
+    /// Makes it for `rank`, of the model's folder as `model` read it; none if there is nothing to guess.
+    fn guesser<'a, T: TensorSource + 'a>(
         self,
         rank: &GuessFor<'_, S>,
-        routers: impl FnOnce() -> Result<BTreeMap<u16, Gate<R, P>>>,
+        model: &M::Prepared<'a, T>,
         settings: &Self::Settings,
     ) -> Result<Option<Self::Guesses>>;
 
@@ -64,16 +92,22 @@ pub trait MakeGuesser<B: Backend, S: ExpertStore<B> + 'static>: Sized {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Lookahead;
 
-impl<B: Backend, S: ExpertStore<B> + 'static> MakeGuesser<B, S> for Lookahead {
+impl<B, S, M, Q> MakeGuesser<B, S, M, Q> for Lookahead
+where
+    B: Backend,
+    S: ExpertStore<B> + 'static,
+    M: Routers<Q>,
+    Q: FromFiles,
+{
     type Settings = GuessSettings;
     type Guesses = predict::Lookahead<B, S>;
 
     /// None if `guesses.ahead` names no layers, or the rank's experts stay, as splitting would land layers that run from the route on
-    /// the device.
-    fn guesser<R: Score, P: Pick>(
+    /// the device. The routers are read only when it guesses.
+    fn guesser<'a, T: TensorSource + 'a>(
         self,
         rank: &GuessFor<'_, S>,
-        routers: impl FnOnce() -> Result<BTreeMap<u16, Gate<R, P>>>,
+        model: &M::Prepared<'a, T>,
         settings: &GuessSettings,
     ) -> Result<Option<Self::Guesses>> {
         if rank.stays || settings.ahead.is_empty() {
@@ -90,7 +124,7 @@ impl<B: Backend, S: ExpertStore<B> + 'static> MakeGuesser<B, S> for Lookahead {
             measure: (settings.measure && this == rank.placement.routing()).then_some(rank.top),
         };
         let owns = |key| rank.placement.owner(key) == this;
-        predict::Lookahead::new(Arc::clone(rank.store), routers()?, far, owns).map(Some)
+        predict::Lookahead::new(Arc::clone(rank.store), M::routers(model)?, far, owns).map(Some)
     }
 
     /// Once its thread has taken in what it was told.
@@ -108,14 +142,20 @@ impl<B: Backend, S: ExpertStore<B> + 'static> MakeGuesser<B, S> for Lookahead {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoGuesses;
 
-impl<B: Backend, S: ExpertStore<B> + 'static> MakeGuesser<B, S> for NoGuesses {
+impl<B, S, M, Q> MakeGuesser<B, S, M, Q> for NoGuesses
+where
+    B: Backend,
+    S: ExpertStore<B> + 'static,
+    M: ExpertSource<Q>,
+    Q: FromFiles,
+{
     type Settings = ();
     type Guesses = ();
 
-    fn guesser<R: Score, P: Pick>(
+    fn guesser<'a, T: TensorSource + 'a>(
         self,
         _: &GuessFor<'_, S>,
-        _: impl FnOnce() -> Result<BTreeMap<u16, Gate<R, P>>>,
+        _: &M::Prepared<'a, T>,
         (): &(),
     ) -> Result<Option<()>> {
         Ok(None)
