@@ -28,7 +28,7 @@ use rheon_layers::{
     base::{CopyRows, Linear, load},
     moe::{Fused, MoeRouter, OnHost, RunsRouted},
 };
-use rheon_quant_mlx::{Affine, AffineParams};
+use rheon_quant_mlx::{Affine, AffineLayout, AffineParams};
 use rheon_states::Or;
 use rheon_weights_safetensors::write;
 
@@ -213,6 +213,21 @@ impl Made {
             dtype,
             format,
             tensors: Arc::new(made.tensors),
+        }
+    }
+
+    /// The layout of its quantized matrices, for each kind of product, so that product limits cover them: none if it has none.
+    pub fn coverage(&self) -> Coverage<AffineLayout> {
+        let layouts: Vec<_> = (self.format.affine().default.into_iter())
+            .map(|params| AffineLayout::Quantized {
+                params,
+                scales: self.dtype,
+            })
+            .collect();
+        Coverage {
+            forward: layouts.clone(),
+            transposed: layouts.clone(),
+            experts: layouts,
         }
     }
 
@@ -524,7 +539,7 @@ impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
             &made.tensors,
             catalog,
             store,
-            &Coverage::default(),
+            &made.coverage(),
         );
         Self {
             queue: backend.new_queue().unwrap(),
@@ -544,7 +559,7 @@ impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
         let format = made.format.affine();
         self.model = self
             .model
-            .with_drafts(&format, &made.tensors, &Coverage::default())
+            .with_drafts(&format, &made.tensors, &made.coverage())
             .unwrap();
         self
     }
