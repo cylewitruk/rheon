@@ -26,7 +26,7 @@ use rheon_states::{Held, Paired, Pairing, RowTensor, State, States, pair};
 
 use crate::{
     Blocking, DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Fed, Feed, FeedSlots, JoinSlots,
-    Layout, Model, NoExperts, ProductsOf, TokenPart, TokenSlots, Uses, Work,
+    Layout, Model, NoExperts, ProductsOf, TokenPart, TokenSlots, Uses, Work, part_number,
 };
 
 mod draft;
@@ -1784,7 +1784,7 @@ fn plan<B: Backend>(
         passed: HashMap::new(),
     };
     for (at, work) in layout.iter().enumerate() {
-        let part = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
+        let part = part_number(at)?;
         if let Work::Tokens(used) = work {
             // The part before leaves the streams first; the next enters them after.
             if let Some((left, output, mix)) = parts.pending.take() {
@@ -1884,7 +1884,7 @@ fn last_rows<B: Backend>(
 
 /// The number of the first part of a layer that guesses after the trunk's parts, `layout`.
 fn first_draft_part(layout: &Layout) -> Result<u16> {
-    u16::try_from(layout.len()).map_err(|_| {
+    part_number(layout.len()).map_err(|_| {
         Error::InvalidConfig("too many parts for a layer that guesses after them".into())
     })
 }
@@ -1907,7 +1907,7 @@ fn gathered<B: Backend>(
 ) -> Result<HashMap<u16, ValueId>> {
     let mut gathered = HashMap::new();
     for (at, work) in layout.iter().enumerate() {
-        let part = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
+        let part = part_number(at)?;
         if let Work::Tokens(used) = work
             && hosted(part)
         {
@@ -2273,10 +2273,7 @@ fn draft_stages<B: Backend>(
     let mut pending: Option<(u16, ValueId, ValueId)> = None;
     let mut passed = HashMap::new();
     for (at, work) in guessing.parts.iter().enumerate() {
-        let part = u16::try_from(at)
-            .ok()
-            .and_then(|at| first.checked_add(at))
-            .ok_or_else(|| Error::InvalidConfig("too many parts".into()))?;
+        let part = part_number(usize::from(first) + at)?;
         let (entered, mix);
         match pending {
             None => {

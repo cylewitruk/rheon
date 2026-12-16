@@ -38,7 +38,7 @@ pub use tokens::{
 use std::borrow::Cow;
 
 use rheon_core::{
-    QuantFormat, RecordArithmetic, Result,
+    Error, QuantFormat, RecordArithmetic, Result,
     ir::{Effect, Passing, StateUse, StepShape},
 };
 use rheon_layers::residual::{MixReads, ResidualKind};
@@ -129,6 +129,11 @@ pub enum ProductsOf {
 
 /// The parts of a model, in order.
 pub type Layout = Vec<Work<Uses, (), StateUse>>;
+
+/// The number of the part at `at` in order, the trunk's first, then a layer's that guesses: fails past the last that a `u16` numbers.
+fn part_number(at: usize) -> Result<u16> {
+    u16::try_from(at).map_err(|_| Error::InvalidConfig("too many parts".into()))
+}
 
 /// What a part that reads the past uses: states, and values of the step that parts pass on, numbered in the model.
 #[derive(Clone, Debug, PartialEq, Eq)]

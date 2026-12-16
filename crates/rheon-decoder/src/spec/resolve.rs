@@ -11,7 +11,7 @@ use rheon_core::{
 };
 
 use super::{Choices, Declaration, Desc, Named, PartKind, Spec, States};
-use crate::{Layout, Uses, Work};
+use crate::{Layout, Uses, Work, part_number};
 
 /// A spec, resolved: the parts it runs as the decoder's layout, the declaration each runs, which part writes each state, and its
 /// settings. It knows no backend; loading borrows it.
@@ -141,17 +141,13 @@ impl<C: Choices> fmt::Debug for Resolved<C> {
 impl<C: Choices> Spec<C> {
     /// The spec resolved, once: its runs as parts, their states numbered, what they pass checked. Fails without its ends, its
     /// shortcut or its last merge's name; for a declaration without the name of its entry into the streams, or a feed that passes
-    /// values; for
-    /// a state that no part writes, or two do, used twice by one part, or read in the step before its writer runs; for a value read
-    /// before it is written, or written twice; or for more parts or states than a `u16` numbers.
+    /// values; for a state that no part writes, or two do, used twice by one part, or read in the step before its writer runs; for a
+    /// value read before it is written, or written twice; or for more parts than the decoder numbers, or states than a `u16` does.
     pub fn resolve(self) -> Result<Resolved<C>> {
         let missing = |what: &str| Error::InvalidConfig(format!("a spec without its {what}"));
         let shortcut = self.shortcut.ok_or_else(|| missing("shortcut"))?;
         let ends = self.ends.ok_or_else(|| missing("ends"))?;
         let last = self.last.ok_or_else(|| missing("last merge"))?;
-        let too_many = |what: &str| Error::InvalidConfig(format!("more {what} than a u16 numbers"));
-        // As many parts as the decoder numbers.
-        u16::try_from(self.runs.len()).map_err(|_| too_many("parts"))?;
         // Every declaration that loads enters the streams by weights of its own.
         let entries = self.declared.iter().map(|declaration| match declaration {
             Declaration::Mixer(declared) => &declared.entry,
@@ -168,7 +164,7 @@ impl<C: Choices> Spec<C> {
         for (at, run) in self.runs.iter().enumerate() {
             if let Some(States::Given(uses)) = &run.states {
                 for used in uses.iter().filter(|used| used.effect == Effect::Writes) {
-                    let part = u16::try_from(at).map_err(|_| too_many("parts"))?;
+                    let part = part_number(at)?;
                     if writers.insert(used.state, part).is_some() {
                         return Err(Error::InvalidConfig(format!(
                             "state {} written by two parts",
@@ -183,7 +179,7 @@ impl<C: Choices> Spec<C> {
         let mut layout = Layout::with_capacity(self.runs.len());
         let mut declared = Vec::with_capacity(self.runs.len());
         for (at, run) in self.runs.into_iter().enumerate() {
-            let part = u16::try_from(at).map_err(|_| too_many("parts"))?;
+            let part = part_number(at)?;
             let work = match (run.part.kind, run.states) {
                 (PartKind::Feed, _) if run.passed != super::Passed::default() => {
                     return Err(Error::InvalidConfig(format!(
@@ -195,7 +191,9 @@ impl<C: Choices> Spec<C> {
                     let states = match states {
                         Some(States::Given(uses)) => uses,
                         Some(States::Fresh) | None => {
-                            let state = free.next().ok_or_else(|| too_many("states"))?;
+                            let state = free.next().ok_or_else(|| {
+                                Error::InvalidConfig("more states than a u16 numbers".into())
+                            })?;
                             writers.insert(state, part);
                             vec![StateUse {
                                 state,
