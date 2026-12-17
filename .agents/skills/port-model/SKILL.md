@@ -106,7 +106,8 @@ Review the plan until clean (Review, below) before building, then start if the u
    (`Family::names`), the matrices of the experts it loads (`Family::experts`), and which tensors are experts', tables, or never loaded,
    as a vision tower's (`Family::reads`). A dense model whose pieces have descriptions is its spec instead: its crate reads its config and makes the spec of
    it, which its family loads through `spec::build` and runs with, as Llama's does, and which also composes in code (`Spec`,
-   `Engine::composed`); its new pieces are described and loaded by themselves ([composition](../../../docs/design/composition.md#models-composed-in-code)).
+   `Engine::composed`); a model with routed experts is its spec too, built of its catalog and store by `spec::build_with`, as Qwen3.5's
+   is, but has no family for the builder yet; its new pieces are described and loaded by themselves ([composition](../../../docs/design/composition.md#models-composed-in-code)).
 3. **Prove the tests.** For a new test of a bug or an invariance, run it against the code with the bug put back: it must fail.
 4. **Sweep.** Before each round: look for duplicated code the round adds or leaves (a reader copied into a second crate, say) and
    remove it; search the diff, case-insensitively, for private names and local paths; check every scripted edit actually applied

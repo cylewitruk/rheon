@@ -26,6 +26,7 @@ half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-backend-cuda.workspace = true
 rheon-quant-mlx.workspace = true
+rheon-states.workspace = true
 rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true

@@ -92,7 +92,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   keys (`GatedGrouped`, each head's gates beside its queries in one matrix), with or without RMS norms of heads (`RmsHeads`), turned
   whole, in part (`PartialRotary`) or not; gated delta attention (`GatedDelta`), its convolution stored channel by channel; a gated
   feed, and one scaled by a gate of its own (`Scaled`); plain residuals; table ends. The rows' type and width aren't a piece's, so
-  no description holds them. Qwen3.5 and Qwen4 load their gated delta, gated keys and shared feeds by these descriptions.
+  no description holds them. Qwen4 loads its gated delta, gated keys and shared feeds by these descriptions.
 - **A spec** (`Spec<C>`) is the model's settings, its declarations and its runs, in order. A declaration is a part's weights, named
   once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
   copyable handle and may run any number of times (routed experts once, as experts run in several passes aren't built), its runs
@@ -108,7 +108,10 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   spec; the builder does both (`Engine::composed`, [below](#builder)).
 - **A family may be its spec.** Llama's crate is its config, read of a `config.json`, and its spec of it (`rheon_arch_llama::spec`),
   which checks the config and that the decoder numbers its parts before it makes its layers; it writes no loader. Its terms' addresses
-  are the spec's parts', as they were its own.
+  are the spec's parts', as they were its own. Qwen3.5's spec (`rheon_arch_qwen35::spec`) is of its config and of where a checkpoint
+  keeps its tensors (`Home`: `within` is its prefix without the last dot, or none for an empty one): its layers' two kinds of mixers, routed experts and the
+  shared feed beside them; built by `build_with` of its catalog and store. Tied ends name the embedding for both, so that a head stored
+  apart isn't read.
 - **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
   `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model

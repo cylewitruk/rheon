@@ -58,7 +58,7 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
   delta attention, a gated feed and one scaled by a gate, plain residuals and table ends; a model of them equals one built by hand of
   the same tensors (`tests/spec_pieces.rs`). `build` makes the resolved spec a decoder of
   `Described` choices, whose settings are the resolved spec and whose layout each step borrows; the parts that run one declaration
-  share its weights by `Arc`, and the engine shares the resolved spec with it. Llama is its spec, and layers
+  share its weights by `Arc`, and the engine shares the resolved spec with it. Llama and Qwen3.5 are their specs, and layers
   run twice give the bytes of their copies. Terms installed by address (`with_term_records`) attach to one part (`parts.N`) or to
   a declaration run more than once (`declared.D`), whose record every part that runs it reads beside its own, and which trains as
   one parameter from all of them. `Resolved::names` lists the tensors a spec reads, which the builder
@@ -72,6 +72,6 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
 
 ## To know
 
-- Each family's loader reads its weights by hand today, walking its own layout.
+- The families that aren't specs (Qwen4, DeepSeek-V4.1, GLM-5) read their weights by hand, walking their own layouts.
 - A model is refused when it is made if its parts don't fit their states, values or the residual's reads.
 - [The crate's documentation](src/lib.rs) has each slot's contract.
