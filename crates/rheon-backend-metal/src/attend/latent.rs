@@ -144,7 +144,8 @@ pub unsafe fn once(
             &[scalar.to_string(), params.key.to_string()],
         )
         .with_constants(&[(LISTED, listed.is_some())]),
-        grid: Grid::Groups([params.heads, rows, 1]),
+        // Rows first, as the kernel takes them.
+        grid: Grid::Groups([rows, params.heads, 1]),
         group: [CHUNK, 1, 1],
     };
     let width = listed.as_ref().map_or(0, |&(_, width)| width);

@@ -1230,9 +1230,10 @@ template <typename T>
   }
 }
 
-// Attention in `f32` over the keys that a row reads, after MLX's one-pass vector attention: a threadgroup of 32 SIMD groups per head
-// `at.x` of row `at.y`; a lane has the next values of a latent, and a SIMD group every 32nd key. A row reads `counts[at.y]` keys: by its
-// picks, `width` a row, if `listed`, else its sequence's first ones; none, writing nothing, if its count says its picks are wrong.
+// Attention in `f32` over the keys that a row reads, after MLX's one-pass vector attention: a threadgroup of 32 SIMD groups per row
+// `at.x` and head `at.y`, rows first, which reads many rows faster than heads first; a lane has the next values of a latent, and a SIMD
+// group every 32nd key. A row reads `counts[at.x]` keys: by its picks, `width` a row, if `listed`, else its sequence's first ones; none,
+// writing nothing, if its count says its picks are wrong.
 template <typename T, int D>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void attend_once(
     const device T* queries [[buffer(0)]],
@@ -1251,12 +1252,12 @@ template <typename T, int D>
   threadgroup float maxima[32];
   threadgroup float totals[32];
 
-  const uint head = at.x, row = at.y, count = counts[row];
+  const uint row = at.x, head = at.y, count = counts[row];
   if (count == WRONG_ROW) {
     return;
   }
   const device uint* own = listed ? picks + size_t(row) * width : nullptr;
-  const size_t first_value = (size_t(row) * grid.x + head) * D;
+  const size_t first_value = (size_t(row) * grid.y + head) * D;
   const int first = PART * int(lane);
   float q[PART], k[PART], o[PART];
   for (int i = 0; i < PART; i++) {
