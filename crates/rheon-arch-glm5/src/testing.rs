@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use rheon_core::{Backend, DType, Result, TensorDesc, TensorFile, TensorView};
 
-use crate::{Config, Glm, State, mixers::ByParts};
+use crate::{Config, State};
 use rheon_weights_safetensors::write;
 use serde_json::{Value, json};
 
@@ -17,15 +17,6 @@ use rheon_testing::{fixtures::Fixtures, folder::Folder};
 
 pub mod loaded;
 pub mod steps;
-
-pub use crate::{LatentMixer, model::load_routed_with};
-
-/// GLM-5 of parts `P`, its latent attention run [by parts](crate::mixers::latent_by_parts).
-pub type Composed<P> = Glm<P, ByParts>;
-
-/// GLM-5 for the builder, its latent attention run by parts.
-#[cfg(unix)]
-pub type ComposedFamily = crate::family::Glm5Of<ByParts>;
 
 /// The tokens after the rows that a step of `tokens` pairs, for `state`, a sequence of a model of `config`, which keeps the first
 /// `kept` and after which `next` is read; without `next`, its last kept row waits. Fails unless it keeps at least one and at most all.

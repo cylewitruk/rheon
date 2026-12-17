@@ -255,7 +255,7 @@ The conventions of a backward family are [built](../design/training.md#backward-
 | `DraftJoin` (`StreamJoin`; GLM-5's own) | Into the trunk's final rows and the next tokens' embeddings | Training the layer that guesses |
 | `NGramIds`, `StreamGate`, `ShortConv` (Qwen4's n-gram part) | No gradient to tables or ids; the gate's and the norms' gradients flow on into the incoming streams | Qwen4 |
 | `GatedDelta`, `DeltaAttention` | Through rows of a chunk, and the state between chunks | Qwen3.5, Qwen4, GLM-5 |
-| `LatentAttention`, `AttendPicked`, `PoolKeys` | Through what was read, sliced and transposed maps included; the index's picks have none. With it, a trait for a reading's backward: only attention by `Sources` has one | GLM-5, Qwen4 |
+| GLM-5's latent parts (`GroupedLinearTransposed`, `LayerNorm`, `PoolGated`), `AttendPicked`, `PoolKeys` | Through what was read, sliced and transposed maps included; the index's picks have none. With it, a trait for a reading's backward: only attention by `Sources` has one | GLM-5, Qwen4 |
 | `Embedding` | `EmbeddingBack`: each row's gradient added into its token's table row, rows in order | Trainable rows, tied heads |
 
 **Routed experts.** The experts' backward (`MoeExpertsBack`) takes the rows' input `x`, each row's output gradient `dY` (unweighted),
@@ -295,12 +295,13 @@ frozen matrix belongs to a *logical product*, named by its matrix, not to a weig
   biased product.
 - **Terms that share an input** run together on the CPU ([`Stacked`](../design/training.md#terms)), with `x · Aᵀ` kept. Metal's and
   CUDA's kernels for it, their launches and time are step 10's; Metal's fused feed keeps its own grouping, and keeps nothing, until then.
-- **Whole kernels.** A family that is one kernel without a composed default (`LatentAttention`, `DeltaAttention`, `GatedDelta`) has
-  terms on its inner matrices only once a backend's kernel takes them; that is part of step 9 for each, not of step 3.
+- **Whole kernels.** A family that is one kernel without a composed default (`DeltaAttention`, `GatedDelta`) has terms on its inner
+  matrices only once a backend's kernel takes them; that is part of step 9 for each, not of step 3. GLM-5's latent attention is
+  composed of shared parts; its products take terms in step 9, as each part's do (its mixer takes none yet).
 - **One logical matrix, many uses.** A matrix used in slices or transposed (GLM-5 slices one key-and-value map per head and applies the
   key part transposed) has one term: each use applies its slice and orientation of it, and every use adds to the one record's
-  gradients, `A`'s shared ones included. Its only user today is GLM-5's key-and-value map, inside latent attention's one kernel, so it
-  comes with step 9, as that kernel takes terms.
+  gradients, `A`'s shared ones included. Its only user today is GLM-5's key-and-value map, whose slices its latent attention's parts apply
+  as grouped products, so it comes with step 9, as those products take terms.
 - **A leased record.** Parts lend their terms as `Terms<&T::Record>`, so that records leased from a parameter store fit the same calls.
 - **Term files** of GLM-5: its records are written and read, but it lacks `SavesTerms`, which comes with its first run. `ParamKey` gains
   experts' and rows' forms with their users, and files follow.

@@ -35,7 +35,7 @@ path = "src/bin/paletted.rs"
 default = ["parts"]
 # GLM-5's latent attention by shared parts, an arm of the `latent-layer` engine. Without it, the engine builds at revisions that
 # don't have them.
-parts = ["rheon-arch-glm5/testing"]
+parts = []
 
 [dependencies]
 half = "2.7"

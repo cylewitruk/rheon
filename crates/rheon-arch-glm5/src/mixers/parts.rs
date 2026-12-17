@@ -1,11 +1,8 @@
-//! GLM-5's latent attention made of shared parts, in the whole op's order and with the choices that give its bytes.
+//! GLM-5's latent attention made of shared parts.
 
 use std::ops::Range;
 
-use rheon_core::{
-    Backend, Batch as _, DType, Error, Profile, QuantFormat, Result, TensorDesc,
-    ir::{Effect, Passing, StepShape},
-};
+use rheon_core::{Backend, Batch as _, DType, Error, Profile, QuantFormat, Result, TensorDesc};
 use rheon_layers::{
     attn::{
         AttendParams, AttendPicked, BlockOrder, CacheRows, Combining, ExpandBlocks, IndexScores,
@@ -14,16 +11,12 @@ use rheon_layers::{
         PooledIndex, Rounding, Span, SumFrom, Weighting, check_latent, check_rounding, last_rows,
     },
     base::{
-        CopyRows, GroupedLinearTransposed, LayerNorm, Linear, NormParams, RmsNorm, SlotVisit, Term,
+        CopyRows, GroupedLinearTransposed, LayerNorm, Linear, NormParams, RmsNorm,
         load::check_matrix,
     },
 };
-use rheon_mixers::{
-    Best, IndexedRows, Mixer, MixerLayer, MixerSlots, Passed, UsedStates, Weighted, best_blocks,
-};
-use rheon_states::{Both, Pooled, PooledParams, Rows, RowsParams};
+use rheon_mixers::{Best, IndexedRows, Weighted, best_blocks};
 
-use super::{LatentLayer, latent_params, latent_step, writes_own};
 use crate::config::NO_TAIL;
 
 /// What a backend runs GLM-5's latent attention by parts with.
@@ -53,80 +46,8 @@ impl<B, Q: QuantFormat> LatentParts<Q> for B where
 {
 }
 
-/// GLM-5's latent attention as [`Latent`](super::Latent) is, each layer run by [`latent_by_parts`].
-#[derive(Clone, Copy, Debug)]
-pub struct ByParts;
-
-impl<B, Q> Mixer<B, Q> for ByParts
-where
-    B: LatentParts<Q>,
-    Q: QuantFormat,
-{
-    type Params = LatentLayer;
-    type State = Both<Rows, Pooled>;
-    type Weights = LatentWeights<B::Matrix, B>;
-    /// None: its products take no terms yet.
-    type Terms<R: Send + Sync> = ();
-
-    fn borrow<R: Send + Sync>((): &()) {}
-
-    fn check_terms<T: Term<B>>(
-        _: &B,
-        _: (&LatentLayer, &Self::Weights),
-        (): &(),
-        _: &[Effect],
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn check(
-        params: &LatentLayer,
-        _: &Self::Weights,
-        states: &[(&(RowsParams, PooledParams), Effect)],
-        passing: Passing,
-    ) -> Result<()> {
-        writes_own(states, passing, &latent_params(&params.config)?)
-    }
-
-    fn encode<T: Term<B>>(
-        backend: &B,
-        batch: &mut B::Batch,
-        params: &LatentLayer,
-        (weights, (), _): MixerLayer<'_, '_, '_, B, Q, Self, T>,
-        shape: StepShape,
-        x: &B::Buffer,
-        states: UsedStates<'_, '_, B, Both<Rows, Pooled>>,
-        _: &mut Passed<'_, B>,
-        out: &mut B::Buffer,
-    ) -> Result<()> {
-        let step = (backend, batch, params, shape);
-        latent_step(step, states, |batch, arithmetic, sequences| {
-            let latent = &params.config.latent;
-            latent_by_parts(
-                backend, batch, latent, weights, arithmetic, x, sequences, out,
-            )
-        })
-    }
-}
-
-/// None.
-impl<B, Q> MixerSlots<B, Q> for ByParts
-where
-    B: LatentParts<Q>,
-    Q: QuantFormat,
-{
-    fn slots<R: Send + Sync>(
-        _: (&LatentLayer, &Self::Weights),
-        (): &mut (),
-        _: &[Effect],
-        _: &mut impl SlotVisit<R>,
-    ) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// Encodes GLM-5's latent attention, with its index, on the rows of `x`, those of `sequences[0]` first, as
-/// [`LatentAttention::latent_attention`](rheon_layers::attn::LatentAttention::latent_attention) does, by shared parts:
+/// Encodes GLM-5's latent attention, with its index, on the rows of `x`, those of `sequences[0]` first, writing each sequence's rows
+/// to its state, by shared parts:
 ///
 /// 1. the query down, its RMS norm and up, the step's latents, and the query into latent space by each head's key matrix, transposed;
 /// 2. the index's queries, head weights, keys and gates, whose terms are added as by a matrix stored by inputs, and the keys' layer norm;
@@ -193,26 +114,11 @@ pub fn latent_by_parts<B: LatentParts<Q>, Q: QuantFormat>(
             })
             .collect::<Vec<_>>();
 
-        // The blocks that each row keeps, best first, and the places it reads: none if no row ranks its blocks, so that each reads
-        // every place through its own.
+        // The places each row reads: none if no row ranks its blocks, so that each reads every place through its own.
         let indexed = indexed(&index, sequences, &spans, &joined)?;
-        let scorer = Weighted {
-            params: index.score_params(dtype, profile, 0),
-            queries: &step.index_queries,
-            weights: &step.head_weights,
-        };
-        let selector = Best(BlockOrder::ByScore);
-        let ids = best_blocks(backend, batch, &index, (&scorer, &selector), &indexed)?;
-        let places = match ids {
-            Some(ids) => {
-                let picks = TensorDesc::new(DType::U32, [total, index.picks()]);
-                let mut places = backend.alloc_unset(&picks)?;
-                let order = BlockOrder::ByScore;
-                backend.expand_blocks(batch, &index, order, &spans, Some(&ids), &mut places)?;
-                Some(places)
-            }
-            None => None,
-        };
+        let scored = (&step.index_queries, &step.head_weights);
+        let settings = (&index, dtype, profile);
+        let places = places(backend, batch, settings, scored, (&indexed, &spans, total))?;
 
         // What each head reads, then its value, and the output.
         let mut read = rows(params.heads * params.latent)?;
@@ -227,6 +133,45 @@ pub fn latent_by_parts<B: LatentParts<Q>, Q: QuantFormat>(
         backend.matmul_grouped(batch, dtype, value, &weights.values, &read, &mut values)?;
         backend.matmul(batch, dtype, o, &weights.o, &values, out)
     })
+}
+
+/// Encodes the places that each of a step's rows reads, as GLM-5's index picks them in `profile`, its values of `dtype`, `[rows, picks]`
+/// in `index`'s order: a row that ranks its blocks reads its best by [`best_blocks`], scored as [`PooledIndex::score_params`] says, best
+/// first, then its unfinished block; any other row, every place. `None` if no row ranks. `queries` and `weights` are the step's index
+/// queries and head weights, those of `sequences[0]` first.
+#[cfg(any(test, feature = "testing"))]
+pub fn latent_places<B: IndexScores + PickBest + ExpandBlocks + CopyRows>(
+    backend: &B,
+    batch: &mut B::Batch,
+    settings: (&PooledIndex, DType, Profile),
+    scored: (&B::Buffer, &B::Buffer),
+    sequences: &[IndexedRows<'_, B>],
+) -> Result<Option<B::Buffer>> {
+    let spans: Vec<Span> = sequences.iter().map(|sequence| sequence.span).collect();
+    let total = spans.iter().map(|span| span.rows).sum();
+    places(backend, batch, settings, scored, (sequences, &spans, total))
+}
+
+/// [`latent_places`] of `sequences`, given their `spans` and their `total` rows.
+fn places<B: IndexScores + PickBest + ExpandBlocks + CopyRows>(
+    backend: &B,
+    batch: &mut B::Batch,
+    (index, dtype, profile): (&PooledIndex, DType, Profile),
+    (queries, weights): (&B::Buffer, &B::Buffer),
+    (sequences, spans, total): (&[IndexedRows<'_, B>], &[Span], usize),
+) -> Result<Option<B::Buffer>> {
+    let scorer = Weighted {
+        params: index.score_params(dtype, profile, 0),
+        queries,
+        weights,
+    };
+    let order = BlockOrder::ByScore;
+    let Some(ids) = best_blocks(backend, batch, index, (&scorer, &Best(order)), sequences)? else {
+        return Ok(None);
+    };
+    let mut places = backend.alloc_unset(&TensorDesc::new(DType::U32, [total, index.picks()]))?;
+    backend.expand_blocks(batch, index, order, spans, Some(&ids), &mut places)?;
+    Ok(Some(places))
 }
 
 /// Checks each matrix of a layer of `params` and its index against the shape its sizes give, `rank` its query's: `[outputs, inputs]`.
@@ -478,7 +423,7 @@ fn spans<B: Backend>(sequences: &[LatentState<'_, B>]) -> Vec<Span> {
 }
 
 /// Pools the blocks that a sequence's step of `span` completes into its state, if any: of the kept rows of its unfinished block, then
-/// the step's of `keys` and `gates`, as the whole op pools them.
+/// the step's of `keys` and `gates`.
 fn pool<B: CopyRows + PoolGated>(
     b: &B,
     batch: &mut B::Batch,

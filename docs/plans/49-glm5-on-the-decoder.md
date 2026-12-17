@@ -1,8 +1,8 @@
 # GLM-5 on the decoder
 
-GLM-5 is a `Decoder`: its crate is a `Model` of its own mixers (delta attention and latent attention with its index, each one op),
-the decoder's feed, hyper-connections, ends and `ConcatJoin`, and its loading. What is left is to move its sparse attention onto
-shared parts.
+GLM-5 is a `Decoder`: its crate is a `Model` of its own mixers (delta attention, one op, and latent attention with its index,
+composed of shared parts), the decoder's feed, hyper-connections, ends and `ConcatJoin`, and its loading. What is left is to remove the
+whole latent ops, kept only to compare the parts with.
 
 ## Steps
 
@@ -40,7 +40,8 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 | 5 | `BlockOrder` and the scorer: the whole ops' ranking moves into `PickBest` and `ExpandBlocks` by score, and `best_blocks` takes a scorer and a selector | The captures, every byte, and their picks by `best_blocks`, `PickBest` and `ExpandBlocks` from their inputs; a test's own scorer (a block key's sum) and selector (a row's latest blocks), each plugged into `best_blocks` beside the other's shared part, against picks worked out by hand; each other family's tests and DeepSeek-V4.1's captures |
 | 7 | The composition, and a test-only model of it | GLM-5's recordings, every byte, on the CPU and Metal; the whole op's outputs and caches of every captured case; the state a sequence goes on from, and rows however split, the same as whole |
 | 8 | The Metal measurement | [The bar](#speed), met |
-| 9 | GLM-5 on the composition; the whole ops, the captures and the whole-op bench arm removed | Recordings; independent checks of scores and choices; a few boundary fixtures |
+| 9a | GLM-5 on the composition, and the proof that stays without the whole op | Recordings; independent checks of scores and choices; boundary fixtures, recorded and near the CPU's on Metal |
+| 9b | The whole ops, the captures and the whole-op bench arm removed | Recordings; 9a's tests |
 
 - **Harness.**
   - Rows: `k−1`, `k`, `k+1` and `k+block` rows, a block completed over two steps, and 64 and 65 rows that rank.

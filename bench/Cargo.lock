@@ -1099,11 +1099,8 @@ dependencies = [
  "rheon-experts",
  "rheon-layers",
  "rheon-mixers",
- "rheon-quant-mlx",
  "rheon-states",
- "rheon-testing",
  "rheon-tokens",
- "rheon-weights-safetensors",
  "serde",
  "serde_json",
 ]
@@ -1314,16 +1311,6 @@ version = "0.1.0"
 dependencies = [
  "rheon-core",
  "rheon-layers",
-]
-
-[[package]]
-name = "rheon-testing"
-version = "0.1.0"
-dependencies = [
- "half",
- "rheon-core",
- "rheon-layers",
- "rheon-weights-safetensors",
 ]
 
 [[package]]

@@ -80,19 +80,6 @@ impl Recorded {
         }
     }
 
-    /// Checks `bytes` against those recorded as `name`, also if `RHEON_RECORD` is set: for another way to the bytes that a check records.
-    pub fn compare(&self, name: &str, bytes: &[u8]) {
-        self.checked(false, name, bytes);
-    }
-
-    /// As [`compare`](Self::compare), for bytes that a GPU of kind `gpu` made, as [`check_gpu`](Self::check_gpu) checks them.
-    pub fn compare_gpu(&self, gpu: &str, name: &str, bytes: &[u8]) {
-        let same = |got: &[u8], want: &[u8]| same_bytes(name, got, want);
-        if let Some(skipped) = self.gpu_checked(false, gpu, name, bytes, same) {
-            eprintln!("{skipped}");
-        }
-    }
-
     /// [`check`](Self::check), recording if `record`.
     fn checked(&self, record: bool, name: &str, bytes: &[u8]) {
         self.checked_with(record, name, bytes, |got, want| same_bytes(name, got, want));

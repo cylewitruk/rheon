@@ -11,12 +11,8 @@ use std::{
     },
 };
 
-use rheon_arch_glm5::{
-    mixers::Latent,
-    testing::{
-        LatentMixer,
-        steps::{self as made, Engine, Format, LAYERS, Made, OnDemandStore, VOCAB, config},
-    },
+use rheon_arch_glm5::testing::steps::{
+    self as made, Engine, Format, LAYERS, Made, OnDemandStore, VOCAB, config,
 };
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
@@ -27,7 +23,6 @@ use rheon_core::{
 };
 use rheon_experts::Resident;
 use rheon_layers::moe::OnHost;
-use rheon_quant_mlx::Affine;
 use rheon_testing::values::{floats, near_largest as near};
 
 /// What the model asks of a backend, which the tests read from.
@@ -84,19 +79,9 @@ fn on<B: Runs>(
     format: Format,
     profile: Profile,
 ) -> Engine<B, OnDemandStore<B>, OnHost> {
-    on_with(device, dtype, format, profile)
-}
-
-/// The same, its latent attention `L`'s.
-fn on_with<B: Runs, L: LatentMixer<B, Affine>>(
-    device: &Device<B>,
-    dtype: DType,
-    format: Format,
-    profile: Profile,
-) -> Engine<B, OnDemandStore<B>, OnHost, L> {
     let made = Made::new(dtype, format);
     let config = config(dtype).with_profile(profile);
-    Engine::on_demand_with(device.backend(), config, &made, 12)
+    Engine::on_demand(device.backend(), config, &made, 12)
 }
 
 /// A prompt, a long one, a draft, and decoded tokens: which of 40 tokens each step reads, and whether it is a draft.
@@ -193,14 +178,9 @@ fn guesses_agree_with_the_cpus<B: Runs>(device: &Device<B>) {
 
 /// Below and above the index's `topk`, and the 16 rows that replays tell apart: the same bytes however a prompt is cut.
 fn how_a_prompt_is_cut_changes_nothing<B: Runs>(device: &Device<B>) {
-    cuts_change_nothing::<B, Latent>(device);
-}
-
-/// The same, the model's latent attention `L`'s.
-fn cuts_change_nothing<B: Runs, L: LatentMixer<B, Affine>>(device: &Device<B>) {
     let tokens = tokens(40);
     for (dtype, format) in KINDS {
-        let model = on_with::<B, L>(device, dtype, format, Native);
+        let model = on(device, dtype, format, Native);
         let read = |cuts: &[usize]| {
             let mut sequence = model.start();
             let mut logits = Vec::new();
@@ -222,13 +202,8 @@ fn cuts_change_nothing<B: Runs, L: LatentMixer<B, Affine>>(device: &Device<B>) {
 }
 
 fn sequences_in_one_step_equal_their_solo_runs<B: Runs>(device: &Device<B>) {
-    sequences_are_their_own::<B, Latent>(device);
-}
-
-/// The same, the model's latent attention `L`'s.
-fn sequences_are_their_own<B: Runs, L: LatentMixer<B, Affine>>(device: &Device<B>) {
     for (dtype, format) in KINDS {
-        let model = on_with::<B, L>(device, dtype, format, Native);
+        let model = on(device, dtype, format, Native);
         let tokens = tokens(12);
         let [mut a, mut b, mut c, mut d] = [(); 4].map(|()| model.start());
         for (a, b) in [(&mut a, &mut b), (&mut c, &mut d)] {
@@ -247,13 +222,8 @@ fn sequences_are_their_own<B: Runs, L: LatentMixer<B, Affine>>(device: &Device<B
 }
 
 fn drafts_forks_and_checkpoints_change_nothing<B: Runs>(device: &Device<B>) {
-    drafts_change_nothing::<B, Latent>(device);
-}
-
-/// The same, the model's latent attention `L`'s.
-fn drafts_change_nothing<B: Runs, L: LatentMixer<B, Affine>>(device: &Device<B>) {
     for (dtype, format) in KINDS {
-        let model = on_with::<B, L>(device, dtype, format, Native);
+        let model = on(device, dtype, format, Native);
         let tokens = tokens(12);
         let mut plain = model.start();
         let first = model.decode(&mut plain, &tokens[..9]);
@@ -728,47 +698,6 @@ mod listed {
     }
 }
 
-/// The model's latent attention by parts: what makes a model exact holds of it too.
-mod by_parts {
-    use rheon_arch_glm5::mixers::{ByParts, LatentParts};
-    use rheon_quant_mlx::Affine;
-
-    use super::{Device, Runs};
-
-    pub fn how_a_prompt_is_cut_changes_nothing<B: Runs + LatentParts<Affine>>(device: &Device<B>) {
-        super::cuts_change_nothing::<B, ByParts>(device);
-    }
-
-    pub fn sequences_in_one_step_equal_their_solo_runs<B: Runs + LatentParts<Affine>>(
-        device: &Device<B>,
-    ) {
-        super::sequences_are_their_own::<B, ByParts>(device);
-    }
-
-    pub fn drafts_forks_and_checkpoints_change_nothing<B: Runs + LatentParts<Affine>>(
-        device: &Device<B>,
-    ) {
-        super::drafts_change_nothing::<B, ByParts>(device);
-    }
-}
-
-/// Declares the tests of [`by_parts`] on the [`Device`] an expression gives, in a module of that name, each with the attributes after
-/// it.
-macro_rules! by_parts_on {
-    ($device:expr $(, #[$attr:meta])* $(,)?) => {
-        mod by_parts {
-            use super::*;
-
-            rheon_testing::tests_on! {
-                [$(#[$attr])*] $device, [super::super::by_parts]:
-                how_a_prompt_is_cut_changes_nothing,
-                sequences_in_one_step_equal_their_solo_runs,
-                drafts_forks_and_checkpoints_change_nothing,
-            }
-        }
-    };
-}
-
 /// Declares the tests that every device backend runs, on the [`Device`] an expression gives, each with the attributes after it.
 macro_rules! on_each_device {
     ($device:expr $(, #[$attr:meta])* $(,)?) => {
@@ -793,18 +722,13 @@ macro_rules! on_each_device {
     };
 }
 
-/// The made-up model's runs that are recorded, and the CPU's, which hold anywhere; and the same of the model whose latent attention is
-/// by parts.
+/// The made-up model's runs that are recorded, and the CPU's, which hold anywhere.
 mod recordings {
     use std::{ops::Range, sync::Arc};
 
     use rheon_arch_glm5::{
-        Config, ExpertLimits, GlmRouted, Preset, ProductLimits,
-        mixers::{ByParts, Latent, LatentParts},
-        testing::{
-            Composed, LatentMixer,
-            steps::{self as made, Engine, Made, OnDemandStore, Seq, config},
-        },
+        Config, ExpertLimits, Glm5, Preset, ProductLimits,
+        testing::steps::{self as made, Engine, Made, OnDemandStore, config},
     };
     use rheon_backend_cpu::Backend as Cpu;
     use rheon_backend_cuda::Backend as Cuda;
@@ -812,9 +736,7 @@ mod recordings {
         Backend, DType, Dense,
         Profile::{Native, Replay},
         capability::ExactOn,
-        ir::StepShape,
     };
-    use rheon_decoder::Decoder;
     use rheon_experts::Resident;
     use rheon_layers::moe::OnHost;
     use rheon_quant_mlx::Affine;
@@ -831,40 +753,28 @@ mod recordings {
         rheon_testing::recorded!().check(&format!("{name}_cpu"), got);
     }
 
-    /// Compared with those recorded on the CPU, never recorded: by parts, the whole op's bytes.
-    fn compared_on_cpu(name: &str, got: &[u8]) {
-        rheon_testing::recorded!().compare(&format!("{name}_cpu"), got);
-    }
-
-    /// Each kind's logits in both profiles, over a prompt in pieces, a draft and decoded tokens, on `backend`, its latent attention
-    /// `L`'s.
-    pub fn logits<B: Runs, L: LatentMixer<B, Affine>>(
-        backend: impl Fn() -> Arc<B>,
-        check: impl Check,
-    ) {
+    /// Each kind's logits in both profiles, over a prompt in pieces, a draft and decoded tokens, on `backend`.
+    pub fn logits<B: Runs>(backend: impl Fn() -> Arc<B>, check: impl Check) {
         let tokens = tokens(40);
         for (dtype, format) in KINDS {
             for profile in [Replay, Native] {
                 let made = Made::new(dtype, format);
                 let config = config(dtype).with_profile(profile);
-                let got = over(&engine::<B, L>(backend(), config, &made), &tokens, pieces());
+                let got = over(&engine(backend(), config, &made), &tokens, pieces());
                 check(&format!("glm5_{dtype:?}_{format:?}_{profile:?}"), &got);
             }
         }
     }
 
-    /// Four-bit logits and guesses of a replay with product limits, on `backend`, its latent attention `L`'s. Their long chunks round
-    /// some products' weights, the join's among them, so they aren't those of a replay without limits.
-    pub fn limited_logits<B: Runs, L: LatentMixer<B, Affine>>(
-        backend: impl Fn() -> Arc<B>,
-        check: impl Check,
-    ) {
+    /// Four-bit logits and guesses of a replay with product limits, on `backend`. Their long chunks round some products' weights, the
+    /// join's among them, so they aren't those of a replay without limits.
+    pub fn limited_logits<B: Runs>(backend: impl Fn() -> Arc<B>, check: impl Check) {
         let (dtype, format) = (DType::BF16, Format::FourBit);
         let tokens = tokens(60);
         let made = Made::new(dtype, format);
         let replay = || config(dtype).with_profile(Replay);
         let drafting = || made::drafting(dtype).with_profile(Replay);
-        let engine = |config| engine::<B, L>(backend(), config, &made);
+        let engine = |config| engine(backend(), config, &made);
 
         // Without the layer that guesses.
         let limited = over(&engine(limited(replay())), &tokens, limited_pieces());
@@ -886,21 +796,14 @@ mod recordings {
         check("glm5_limits_guesses_BF16_FourBit_Replay", &limited);
     }
 
-    /// Each kind's logits and guesses with the layer that guesses, in both profiles, over [`guessing_steps`], on `backend`, its latent
-    /// attention `L`'s.
-    pub fn guesses<B: Runs, L: LatentMixer<B, Affine>>(
-        backend: impl Fn() -> Arc<B>,
-        check: impl Check,
-    ) {
+    /// Each kind's logits and guesses with the layer that guesses, in both profiles, over [`guessing_steps`], on `backend`.
+    pub fn guesses<B: Runs>(backend: impl Fn() -> Arc<B>, check: impl Check) {
         let tokens = tokens(24);
         for (dtype, format) in KINDS {
             for profile in [Replay, Native] {
                 let made = Made::new(dtype, format);
                 let config = made::guessing(made::drafting(dtype).with_profile(profile));
-                let got = guessed(
-                    &engine::<B, L>(backend(), config, &made),
-                    guessing_steps(&tokens),
-                );
+                let got = guessed(&engine(backend(), config, &made), guessing_steps(&tokens));
                 check(
                     &format!("glm5_guesses_{dtype:?}_{format:?}_{profile:?}"),
                     &got,
@@ -909,107 +812,43 @@ mod recordings {
         }
     }
 
-    /// Each kind in both profiles, over a prompt in pieces, a draft and decoded tokens, on `backend`: what each latent and delta
-    /// layer holds before each step, which a sequence goes on from, and the logits, the same by parts as whole.
-    pub fn by_parts_holds_what_the_whole_op_does<B: Runs + LatentParts<Affine>>(
-        backend: impl Fn() -> Arc<B>,
-    ) {
-        let tokens = tokens(40);
-        for (dtype, format) in KINDS {
-            for profile in [Replay, Native] {
-                let made = Made::new(dtype, format);
-                let config = || config(dtype).with_profile(profile);
-                let whole = engine::<B, Latent>(backend(), config(), &made);
-                let parts = engine::<B, ByParts>(backend(), config(), &made);
-                let (mut held, mut composed) = (whole.start(), parts.start());
-                let mut steps = 0;
-                for (range, draft) in pieces() {
-                    let name = format!("{dtype:?}, {format:?}, {profile:?}, {range:?}");
-                    let (piece, shape) = (&tokens[range.clone()], shape(&range, draft));
-                    let want = copying(&whole, &mut held, piece, shape);
-                    let got = copying(&parts, &mut composed, piece, shape);
-                    assert!(got.1 == want.1, "{name}: what the layers hold");
-                    assert!(got.0 == want.0, "{name}: the logits");
-                    steps += usize::from(!want.1.is_empty());
-                }
-                assert!(steps > 0);
-            }
-        }
-    }
-
-    /// The logits of a step of `piece`, of shape `shape`, which keeps every row, and what each layer held before it.
-    fn copying<B: Runs, L: LatentMixer<B, Affine>>(
-        engine: &Engine<B, OnDemandStore<B>, OnHost, L>,
-        sequence: &mut Seq<B>,
-        piece: &[u32],
-        shape: StepShape,
-    ) -> (Vec<u8>, Vec<Vec<u8>>) {
-        let rows = [piece.len()];
-        let ran = engine.step_copying(shape, &mut [sequence], &[piece], &rows);
-        let (ran, held) = ran.unwrap();
-        (ran.logits, held)
-    }
-
     #[test]
     fn logits_are_those_recorded() {
-        logits::<_, Latent>(|| Arc::new(Cpu::new()), on_cpu);
+        logits(|| Arc::new(Cpu::new()), on_cpu);
     }
 
     #[test]
     fn limited_logits_are_those_recorded() {
-        limited_logits::<_, Latent>(|| Arc::new(Cpu::new()), on_cpu);
+        limited_logits(|| Arc::new(Cpu::new()), on_cpu);
     }
 
     #[test]
     fn guesses_are_those_recorded() {
-        guesses::<_, Latent>(|| Arc::new(Cpu::new()), on_cpu);
+        guesses(|| Arc::new(Cpu::new()), on_cpu);
     }
 
+    /// The model is exact on the CPU and CUDA, in each format.
     #[test]
-    fn by_parts_logits_are_those_recorded() {
-        logits::<_, ByParts>(|| Arc::new(Cpu::new()), compared_on_cpu);
-    }
-
-    #[test]
-    fn by_parts_limited_logits_are_those_recorded() {
-        limited_logits::<_, ByParts>(|| Arc::new(Cpu::new()), compared_on_cpu);
-    }
-
-    #[test]
-    fn by_parts_guesses_are_those_recorded() {
-        guesses::<_, ByParts>(|| Arc::new(Cpu::new()), compared_on_cpu);
-    }
-
-    /// The model whose latent attention is by parts is exact where the whole op's is: on the CPU and CUDA, in each format.
-    #[test]
-    fn by_parts_is_exact_where_the_whole_op_is() {
+    fn the_model_is_exact_on_the_cpu_and_cuda() {
         fn exact<B: Backend, A: ExactOn<B>>() {}
-        exact::<Cpu, ByPartsModel<Cpu, Dense, Resident<Cpu>>>();
-        exact::<Cpu, ByPartsModel<Cpu, Affine, OnDemandStore<Cpu>>>();
-        exact::<Cuda, ByPartsModel<Cuda, Dense, Resident<Cuda>>>();
-        exact::<Cuda, ByPartsModel<Cuda, Affine, OnDemandStore<Cuda>>>();
+        exact::<Cpu, Glm5<Cpu, Preset<Dense>, Resident<Cpu>>>();
+        exact::<Cpu, Glm5<Cpu, Preset<Affine>, OnDemandStore<Cpu>>>();
+        exact::<Cuda, Glm5<Cuda, Preset<Dense>, Resident<Cuda>>>();
+        exact::<Cuda, Glm5<Cuda, Preset<Affine>, OnDemandStore<Cuda>>>();
     }
 
-    #[test]
-    fn by_parts_holds_what_the_whole_op_does_on_the_cpu() {
-        by_parts_holds_what_the_whole_op_does(|| Arc::new(Cpu::new()));
-    }
-
-    /// GLM-5 on `B` of its own parts in format `Q`, its latent attention by parts, its experts from `S`.
-    pub type ByPartsModel<B, Q, S> = Decoder<Composed<Preset<Q>>, B, GlmRouted<B, Preset<Q>, S>>;
-
-    /// The model of `made` with `config` on `backend`, its latent attention `L`'s.
-    pub fn engine<B: Runs, L: LatentMixer<B, Affine>>(
+    /// The model of `made` with `config` on `backend`.
+    pub fn engine<B: Runs>(
         backend: Arc<B>,
         config: Config,
         made: &Made,
-    ) -> Engine<B, OnDemandStore<B>, OnHost, L> {
-        Engine::on_demand_with(backend, config, made, 12)
+    ) -> Engine<B, OnDemandStore<B>, OnHost> {
+        Engine::on_demand(backend, config, made, 12)
     }
 
     /// The logits of each step over `tokens`: the rows of each range, a check if it says so.
-    pub fn over<B: Runs, L: LatentMixer<B, Affine>>(
-        engine: &Engine<B, OnDemandStore<B>, OnHost, L>,
+    pub fn over<B: Runs>(
+        engine: &Engine<B, OnDemandStore<B>, OnHost>,
         tokens: &[u32],
         steps: impl IntoIterator<Item = (Range<usize>, bool)>,
     ) -> Vec<u8> {
@@ -1023,8 +862,8 @@ mod recordings {
     }
 
     /// Each step's logits, then its guess's, one after another: steps of tokens, the rows they keep and the token after them.
-    pub fn guessed<'a, B: Runs, L: LatentMixer<B, Affine>>(
-        engine: &Engine<B, OnDemandStore<B>, OnHost, L>,
+    pub fn guessed<'a, B: Runs>(
+        engine: &Engine<B, OnDemandStore<B>, OnHost>,
         steps: impl IntoIterator<Item = (&'a [u32], usize, Option<u32>)>,
     ) -> Vec<u8> {
         let mut sequence = engine.start();
@@ -1084,15 +923,12 @@ mod recordings {
 
 #[cfg(target_os = "macos")]
 mod metal {
-    use std::sync::Arc;
-
-    use rheon_arch_glm5::mixers::{ByParts, Latent};
     use rheon_backend_metal::Backend;
     use rheon_core::Profile::{Native, Replay};
 
     use super::{
         Device,
-        recordings::{by_parts_holds_what_the_whole_op_does, guesses, limited_logits, logits},
+        recordings::{guesses, limited_logits, logits},
     };
 
     /// Metal, in both profiles.
@@ -1114,15 +950,7 @@ mod metal {
         );
     }
 
-    /// Compared with those recorded on Metal, never recorded: by parts, the whole op's bytes.
-    fn compared_on_metal(name: &str, got: &[u8]) {
-        let gpu = rheon_backend_metal::architecture().unwrap();
-        rheon_testing::recorded!().compare_gpu(&gpu, &format!("{name}_metal"), got);
-    }
-
     on_each_device!(metal());
-
-    by_parts_on!(metal());
 
     rheon_testing::tests_on! {
         [] metal(), [super::listed]:
@@ -1132,37 +960,17 @@ mod metal {
 
     #[test]
     fn logits_are_those_recorded() {
-        logits::<_, Latent>(|| metal().backend(), on_metal);
+        logits(|| metal().backend(), on_metal);
     }
 
     #[test]
     fn limited_logits_are_those_recorded() {
-        limited_logits::<_, Latent>(|| metal().backend(), on_metal);
+        limited_logits(|| metal().backend(), on_metal);
     }
 
     #[test]
     fn guesses_are_those_recorded() {
-        guesses::<_, Latent>(|| metal().backend(), on_metal);
-    }
-
-    #[test]
-    fn by_parts_logits_are_those_recorded() {
-        logits::<_, ByParts>(|| metal().backend(), compared_on_metal);
-    }
-
-    #[test]
-    fn by_parts_limited_logits_are_those_recorded() {
-        limited_logits::<_, ByParts>(|| metal().backend(), compared_on_metal);
-    }
-
-    #[test]
-    fn by_parts_guesses_are_those_recorded() {
-        guesses::<_, ByParts>(|| metal().backend(), compared_on_metal);
-    }
-
-    #[test]
-    fn by_parts_holds_what_the_whole_op_does_on_metal() {
-        by_parts_holds_what_the_whole_op_does(|| Arc::new(Backend::new().unwrap()));
+        guesses(|| metal().backend(), on_metal);
     }
 }
 
@@ -1182,7 +990,12 @@ mod cpu {
         }
     }
 
-    by_parts_on!(cpu());
+    rheon_testing::tests_on! {
+        [] cpu(), [super]:
+        how_a_prompt_is_cut_changes_nothing,
+        sequences_in_one_step_equal_their_solo_runs,
+        drafts_forks_and_checkpoints_change_nothing,
+    }
 }
 
 mod cuda {
@@ -1205,8 +1018,6 @@ mod cuda {
     }
 
     on_each_device!(cuda(), #[ignore = "needs a CUDA device"]);
-
-    by_parts_on!(cuda(), #[ignore = "needs a CUDA device"]);
 
     /// Bytes copied on the device and transfers the host waits for, per decoded token, don't grow with a conversation: through growth
     /// past a memory, a fork, and a check that keeps part of its rows. What rows move is counted exactly in the backend's

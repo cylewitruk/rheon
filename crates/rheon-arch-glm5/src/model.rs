@@ -18,7 +18,7 @@ use rheon_decoder::{
 };
 use rheon_experts::Home;
 use rheon_layers::{
-    attn::{IndexWeights, LatentAttention, LatentWeights},
+    attn::{IndexWeights, LatentWeights},
     base::{
         Add, BiasedLinear, CopyRows, Embedding, Linear, NoTerm, RmsNorm,
         load::{self, check_matrix, f32s, values},
@@ -35,14 +35,14 @@ use rheon_layers::{
     },
     ssm::{DeltaAttention, DeltaWeights},
 };
-use rheon_mixers::{Mixer, Or};
-use rheon_states::{Both, Pooled, PooledParams, RecurrentParams, Rows, RowsParams};
+use rheon_mixers::Or;
+use rheon_states::{PooledParams, RecurrentParams, RowsParams};
 
 use crate::{
     AttentionKind, Config, Coverage, FeedForwardKind, Glm,
     glm::{number, writes},
     limits::Choices,
-    mixers::{DeltaLayer, Latent, LatentLayer, delta_params, latent_params},
+    mixers::{DeltaLayer, LatentLayer, LatentParts, delta_params, latent_params},
 };
 
 /// Where its tensors' names are, as its authors have them.
@@ -651,7 +651,7 @@ pub fn catalog<X: GlmExperts>(
 /// guesses, and both kinds of residual.
 pub trait Glm5Ops<Q: QuantFormat>:
     DeltaAttention<Q>
-    + LatentAttention<Q>
+    + LatentParts<Q>
     + FeedForward<Q>
     + BiasedLinear<Q>
     + Embedding<Q>
@@ -666,7 +666,7 @@ pub trait Glm5Ops<Q: QuantFormat>:
 
 impl<B, Q: QuantFormat> Glm5Ops<Q> for B where
     B: DeltaAttention<Q>
-        + LatentAttention<Q>
+        + LatentParts<Q>
         + FeedForward<Q>
         + BiasedLinear<Q>
         + Embedding<Q>
@@ -679,29 +679,12 @@ impl<B, Q: QuantFormat> Glm5Ops<Q> for B where
 {
 }
 
-/// A latent-attention mixer that a GLM-5 may have: of [`Latent`](crate::mixers::Latent)'s settings, state and weights.
-pub trait LatentMixer<B: Linear<Q>, Q: QuantFormat>:
-    Mixer<B, Q, Params = LatentLayer, State = Both<Rows, Pooled>, Weights = LatentWeights<B::Matrix, B>>
-{
-}
-
-impl<B: Linear<Q>, Q: QuantFormat, M> LatentMixer<B, Q> for M where
-    M: Mixer<
-            B,
-            Q,
-            Params = LatentLayer,
-            State = Both<Rows, Pooled>,
-            Weights = LatentWeights<B::Matrix, B>,
-        >
-{
-}
-
 /// GLM-5's routed experts, made of parts `P`, from store `S`, and run from routes on the device by `D`.
 pub type GlmRouted<B, P, S, D = OnHost> =
     Routed<B, <P as Parts>::Experts, <P as Parts>::Route, S, D>;
 
 /// GLM-5 on `B`, made of parts `P`, with routed experts from store `S`, run from routes on the device by `D`, and terms `T` on its
-/// products, which give each row alone; its latent attention `L`'s.
+/// products, which give each row alone.
 ///
 /// Where its parts are exact:
 ///
@@ -748,8 +731,7 @@ pub type GlmRouted<B, P, S, D = OnHost> =
 ///     exact::<Glm5<Backend, MyParts, S>>();
 /// }
 /// ```
-pub type Glm5<B, P, S, D = OnHost, T = NoTerm, L = Latent> =
-    Decoder<Glm<P, L>, B, GlmRouted<B, P, S, D>, T>;
+pub type Glm5<B, P, S, D = OnHost, T = NoTerm> = Decoder<Glm<P>, B, GlmRouted<B, P, S, D>, T>;
 
 /// A checkpoint's tensors of a GLM-5 made of parts `P`: how they are stored, where they are, and the layouts that its product limits
 /// were measured for.
@@ -821,34 +803,12 @@ where
     By<P>: RunsExperts<B, P::Experts>,
     D: RunsRouted<B, P::Experts, P::Route>,
 {
-    load_routed_with(backend, config, (own, drafts), (catalog, store), routed)
-}
-
-/// [`load_routed`], its latent attention `L`'s.
-pub fn load_routed_with<B, P, S, D, L>(
-    backend: Arc<B>,
-    config: Config,
-    (own, drafts): (
-        Checkpoint<'_, P, impl TensorSource>,
-        Checkpoint<'_, P, impl TensorSource>,
-    ),
-    (catalog, store): (Arc<ExpertCatalog<P::Experts>>, S),
-    routed: impl FnOnce(&B, &ExpertCatalog<P::Experts>, &S) -> Result<D>,
-) -> Result<Glm5<B, P, S, D, NoTerm, L>>
-where
-    P: Parts<Route: GlmRoute<B>>,
-    B: Glm5Ops<Quant<P>>,
-    S: ExpertStore<B> + Send + Sync + 'static,
-    By<P>: RunsExperts<B, P::Experts>,
-    D: RunsRouted<B, P::Experts, P::Route>,
-    L: LatentMixer<B, Quant<P>>,
-{
     config.validate()?;
     let config = Arc::new(config);
     let c = &*config;
     let layers = c.layers.len();
     // The first layer that guesses, if guessing is on.
-    let guessing = Glm::<P, L>::draft(c)?.is_some();
+    let guessing = Glm::<P>::draft(c)?.is_some();
     let drafted = layers..layers + usize::from(guessing);
     for layer in (0..layers).chain(drafted.clone()) {
         check_experts::<P::Experts>(c, &catalog, layer)?;
@@ -868,7 +828,7 @@ where
             trunk.residual(c, &name, "attn", "input_layernorm")?,
             trunk.residual(c, &name, "ffn", "post_attention_layernorm")?,
         ];
-        let (both, gate) = layer_parts::<B, P, L, _, _>(&trunk, &config, layer, residuals)?;
+        let (both, gate) = layer_parts::<B, P, _, _>(&trunk, &config, layer, residuals)?;
         parts.extend(both);
         if let Some(gate) = gate {
             routers.insert(number(layer)?, gate);
@@ -897,7 +857,7 @@ where
         None => None,
         Some(layer) => {
             let residuals = drafting.plain(c, layer)?;
-            let (both, gate) = layer_parts::<B, P, L, _, _>(&drafting, &config, layer, residuals)?;
+            let (both, gate) = layer_parts::<B, P, _, _>(&drafting, &config, layer, residuals)?;
             if let Some(gate) = gate {
                 routers.insert(number(layer)?, gate);
             }
@@ -937,19 +897,18 @@ where
 
 /// Layer `layer`'s attention and what follows it, joining the streams by `residuals`, and its gate if it has experts.
 #[expect(clippy::type_complexity, reason = "a layer's two parts and its gate")]
-fn layer_parts<B, P, L, K, T>(
+fn layer_parts<B, P, K, T>(
     loader: &Loader<'_, B, Quant<P>, T>,
     config: &Arc<Config>,
     layer: usize,
     [first, second]: [K::Weights<B>; 2],
 ) -> Result<(
-    [Part<Glm<P, L>, B, K>; 2],
+    [Part<Glm<P>, B, K>; 2],
     Option<<P::Route as Routes<B>>::Weights>,
 )>
 where
     P: Parts<Route: GlmRoute<B>>,
     B: Glm5Ops<Quant<P>>,
-    L: LatentMixer<B, Quant<P>>,
     K: ResidualKind,
     T: TensorSource,
 {
