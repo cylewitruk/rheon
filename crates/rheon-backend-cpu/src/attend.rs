@@ -6,10 +6,10 @@ use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers::{
     attn::{
         Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, CacheRows, Combining,
-        KeyedRows, MaskBlocks, PickBest, PickOrder, PickParams, PickedSource, PoolGated,
-        PoolParams, Rotate, RotateBack, RotateParams, Rounding, ScoreStep, Sources, Span, UNPICKED,
-        Unrotate, Weighting, best_blocks, check_attend, check_attend_back, check_attend_picked,
-        check_mask_blocks, check_pick_best, check_pool_gated, check_rotate,
+        KeyedRows, MaskBlocks, PickBest, PickOrder, PickParams, PickedReads, PickedSource,
+        PoolGated, PoolParams, Rotate, RotateBack, RotateParams, Rounding, ScoreStep, Sources,
+        Span, UNPICKED, Unrotate, Weighting, best_blocks, check_attend, check_attend_back,
+        check_attend_picked, check_mask_blocks, check_pick_best, check_pool_gated, check_rotate,
     },
     base::{Contribution, Unary},
 };
@@ -99,14 +99,71 @@ enum Read {
     Latent(Rounding),
 }
 
-/// One source that rows read by picks: its sequences, and each row's picks in them, `width` a row, in `order`; and each of the call's
-/// rows' count of them, if given.
+/// One source that rows read by picks: its sequences, and what each row reads in them.
 pub struct Picked {
     sequences: Vec<Keyed>,
-    picks: Buffer,
-    width: usize,
-    order: PickOrder,
-    lengths: Option<Vec<usize>>,
+    given: Given,
+}
+
+/// What each row of a source reads.
+enum Given {
+    /// Each of the step's rows' picks, `width` a row, in `order`; and each of the call's rows' count of them, if given.
+    Listed {
+        picks: Buffer,
+        width: usize,
+        order: PickOrder,
+        lengths: Option<Vec<usize>>,
+    },
+    /// Each of the call's rows' range of places, `width` at most.
+    Ranges {
+        rows: Vec<Range<usize>>,
+        width: usize,
+    },
+}
+
+impl Given {
+    const fn width(&self) -> usize {
+        match self {
+            Self::Listed { width, .. } | Self::Ranges { width, .. } => *width,
+        }
+    }
+}
+
+/// What a row reads of a source: indices among its sequence's keys.
+enum RowReads {
+    /// In the order of its picks.
+    Listed(Vec<usize>),
+    /// One after another.
+    Range(Range<usize>),
+}
+
+impl RowReads {
+    fn len(&self) -> usize {
+        match self {
+            Self::Listed(at) => at.len(),
+            Self::Range(range) => range.len(),
+        }
+    }
+
+    /// The rows of `rows` that it reads, in its order, each `width` values.
+    fn read(&self, t: Element, rows: &[Segment], width: usize) -> Vec<f32> {
+        match self {
+            Self::Listed(at) => attn::read_picked(t, rows, width, at),
+            Self::Range(range) => attn::read_range(t, rows, width, range.clone()),
+        }
+    }
+
+    /// Its indices, in its order.
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let (listed, range) = match self {
+            Self::Listed(at) => (Some(at.iter().copied()), None),
+            Self::Range(range) => (None, Some(range.clone())),
+        };
+        listed
+            .into_iter()
+            .flatten()
+            .chain(range.into_iter().flatten())
+    }
 }
 
 /// One sequence's keys and values, and what each of its rows reads of them.
@@ -174,32 +231,51 @@ impl Op {
                     params.key_heads * params.key,
                     params.key_heads * params.value,
                 );
-                // Owned, so that no lock is held while others are taken. Of each source, each sequence's rows' picks.
+                // Owned, so that no lock is held while others are taken. Of each source, what each sequence's rows read.
                 let picked = (picks.iter())
-                    .map(|source| {
-                        let words = source.picks.lock();
-                        let mut rows = words.chunks_exact(source.width * 4).skip(at);
-                        let mut lengths = source.lengths.iter().flatten();
-                        (source.sequences.iter())
-                            .map(|s| {
-                                let places = s.start..s.start + s.rows;
-                                // Places first: `zip` takes a row of picks before it finds the places ended.
-                                let rows = places.zip(rows.by_ref());
-                                rows.map(|(place, words)| {
-                                    let at = row_picks(words, place, s, source.order)?;
-                                    match lengths.next() {
-                                        Some(&length) if length != at.len() => {
-                                            Err(Error::Shape(format!(
-                                                "row {place} reads {length} of {} picks",
-                                                at.len()
-                                            )))
+                    .map(|source| match &source.given {
+                        Given::Listed {
+                            picks,
+                            width,
+                            order,
+                            lengths,
+                        } => {
+                            let words = picks.lock();
+                            let mut rows = words.chunks_exact(width * 4).skip(at);
+                            let mut lengths = lengths.iter().flatten();
+                            (source.sequences.iter())
+                                .map(|s| {
+                                    let places = s.start..s.start + s.rows;
+                                    // Places first: `zip` takes a row of picks before it finds the places ended.
+                                    let rows = places.zip(rows.by_ref());
+                                    rows.map(|(place, words)| {
+                                        let at = row_picks(words, place, s, *order)?;
+                                        match lengths.next() {
+                                            Some(&length) if length != at.len() => {
+                                                Err(Error::Shape(format!(
+                                                    "row {place} reads {length} of {} picks",
+                                                    at.len()
+                                                )))
+                                            }
+                                            _ => Ok(RowReads::Listed(at)),
                                         }
-                                        _ => Ok(at),
-                                    }
+                                    })
+                                    .collect::<Result<Vec<_>>>()
                                 })
                                 .collect::<Result<Vec<_>>>()
-                            })
-                            .collect::<Result<Vec<_>>>()
+                        }
+                        // Checked when the call was made: places that each sequence holds.
+                        Given::Ranges { rows, .. } => {
+                            let mut rows = rows.iter();
+                            let sequences = source.sequences.iter().map(|s| {
+                                let own = rows.by_ref().take(s.rows);
+                                own.map(|range| {
+                                    RowReads::Range(range.start - s.first..range.end - s.first)
+                                })
+                                .collect()
+                            });
+                            Ok(sequences.collect())
+                        }
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let read = match weighting {
@@ -253,23 +329,27 @@ impl Op {
                     // Only the keys and values that a row picks, of each source in order.
                     let rows = rows.by_ref().take(s.rows).zip(s.start..).enumerate();
                     let rows: Vec<_> = rows.collect();
-                    let most = (picks.iter())
-                        .fold(0, |sum: usize, source| sum.saturating_add(source.width));
+                    let most = (picks.iter()).fold(0, |sum: usize, source| {
+                        sum.saturating_add(source.given.width())
+                    });
                     extend(cores::flat_map(&rows, work(most), |(r, (row, place))| {
                         let (mut keys, mut held, mut places) = (Vec::new(), Vec::new(), Vec::new());
                         // Each pick's slot: the widths of the sources before its own, and its rank there.
                         let (mut slots, mut before) = (Vec::new(), 0);
+                        // A latent read's values are its keys, and it needs neither places nor slots; only blocks need slots.
                         let latent = matches!(read, Read::Latent(_));
+                        let in_blocks = matches!(read, Read::Blocks(..));
                         for (source, picked) in picks.iter().zip(&picked) {
                             let (s, at) = (&source.sequences[i], &picked[i][r]);
-                            keys.extend(attn::read_picked(t, &s.keys, widths.0, at));
-                            // A latent read's values are its keys.
+                            keys.extend(at.read(t, &s.keys, widths.0));
                             if !latent {
-                                held.extend(attn::read_picked(t, &s.values, widths.1, at));
+                                held.extend(at.read(t, &s.values, widths.1));
+                                places.extend(at.indices().map(|at| s.first + at));
                             }
-                            places.extend(at.iter().map(|&at| s.first + at));
-                            slots.extend((0..at.len()).map(|rank| before + rank));
-                            before += source.width;
+                            if in_blocks {
+                                slots.extend((0..at.len()).map(|rank| before + rank));
+                            }
+                            before += source.given.width();
                         }
                         let reading = (&keys[..], &held[..], place);
                         let mut own = norms.is_some().then(Vec::new);
@@ -1019,10 +1099,22 @@ impl AttendPicked for Backend {
         let picks: Vec<Picked> = (sources.iter())
             .map(|source| Picked {
                 sequences: keyed(source.sequences, |_| Vec::new()),
-                picks: source.picks.0.alias(),
-                width: source.picks.1,
-                order: source.order,
-                lengths: source.lengths.map(<[usize]>::to_vec),
+                given: match source.reads {
+                    PickedReads::Listed {
+                        picks: (picks, width),
+                        order,
+                        lengths,
+                    } => Given::Listed {
+                        picks: picks.alias(),
+                        width,
+                        order,
+                        lengths: lengths.map(<[usize]>::to_vec),
+                    },
+                    PickedReads::Ranges { rows, width } => Given::Ranges {
+                        rows: rows.to_vec(),
+                        width,
+                    },
+                },
             })
             .collect();
         let first = sources.first().map_or(&[][..], |source| source.sequences);

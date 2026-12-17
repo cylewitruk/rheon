@@ -15,12 +15,13 @@ how results are checked and how engines are compared.
 | What | Holds |
 | ---- | ---- |
 | `experts` | The kind `routed-experts` (one layer's experts): `experts generate <case> <folder>`, `experts check <limit> <case> <outputs>` |
-| `parts` | The kinds of single parts, the same two commands: `fp-product`, `gated-mix`, `index-scan`, `latent-layer`, `picked-read`, `table-rows`, `weighted-index` |
-| `engine` | rheon's engines: `cpu`, `cpu-steps` and `metal` for experts; `mix`, `scan`, `fp`, `read`, `index`, `latent` and `reads` for single parts, with flags for device times, keeping the GPU awake and reusing freed memory |
+| `parts` | The kinds of single parts, the same two commands: `fp-product`, `gated-mix`, `index-scan`, `latent-layer`, `picked-read`, `row-copies`, `table-rows`, `weighted-index` |
+| `engine` | rheon's engines: `cpu`, `cpu-steps` and `metal` for experts; `mix`, `scan`, `fp`, `read`, `index`, `latent`, `copies` and `reads` for single parts, with flags for device times, keeping the GPU awake and reusing freed memory |
 | `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv` |
 | `experts.toml`, `mix.toml`, `scan.toml`, `table.toml` | The cases and comparisons that were run: experts against MLX, Qwen4's gated mix and index scan on Metal, table rows read from disk |
 | `fp.toml`, `fp-grouped.toml`, `read-wide.toml`, `read-blocks.toml`, `index.toml`, `index-picks.toml` | The same for DeepSeek-V4.1's device work on Metal: products in blocks of floats, the read and the index |
 | `glm5-latent.toml` | A step of GLM-5's latent attention layer on Metal by shared parts, against the whole op built here and at an earlier revision |
+| `copies.toml`, `copies-decode.toml` | How Metal copies rows of whole words right after a launch, by a kernel or by blits: cache moves, a draft's join of many rows, and a ranked decode step of GLM-5's latent layer |
 | `reads` | Replays a recording of GLM-5's store on a store built as the engine builds it, or asks it for random experts; `--check true` checks every load |
 | `paletted` | A paletted GLM-5 copy's experts against the same experts plain, through Metal's dispatch: every expert (`sweep`), or recorded steps timed (`timing`) |
 | [`prompts`](prompts/README.md) | The `reference` and `mixed` prompt sets, with the ids kept for each family |

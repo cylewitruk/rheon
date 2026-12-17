@@ -20,8 +20,8 @@ use rheon_layers::{
     attn::{
         AttendParams, AttendPicked, BlockOrder, CaptureLatent, Chunk, Combining, ExpandBlocks,
         IndexScores, IndexState, IndexWeights, KeyedRows, LatentArithmetic, LatentAttention,
-        LatentCapture, LatentParams, LatentState, LatentWeights, PickBest, PickOrder, PickedSource,
-        PooledIndex,
+        LatentCapture, LatentParams, LatentState, LatentWeights, PickBest, PickOrder, PickedReads,
+        PickedSource, PooledIndex,
         Rounding::{self, Once, Staged},
         ScoredRows, Span, UNPICKED, Weighting,
     },
@@ -1074,9 +1074,11 @@ fn reads_from_captures<B: AttendPicked + ReadBack>(
                 };
                 let sources = [PickedSource {
                     sequences: &sequences,
-                    picks: (&picks, width),
-                    order: PickOrder::Blocks { block: index.block },
-                    lengths,
+                    reads: PickedReads::Listed {
+                        picks: (&picks, width),
+                        order: PickOrder::Blocks { block: index.block },
+                        lengths,
+                    },
                 }];
                 let queries = CacheRows {
                     buffer: &queries,
@@ -1270,6 +1272,101 @@ fn by_parts_rows_are_their_own<B: Runs>(b: &B) {
     }
 }
 
+/// Steps at GLM-5's `topk`, in blocks of 16 and of 4 (GLM-5.3-Flash's), where no row ranks its blocks, beside some where all or some
+/// do: a prompt of 512 rows from the first place, and a decoded row after it; rows up to `topk` places, then a row and three rows past
+/// it, which read every place but rank; rows on both sides of it in one step; and two sequences of a step whose rows don't rank, in
+/// segments.
+fn about_glm5s_topk() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (block, names) in [
+        (
+            16,
+            ["prompt_512", "up_to_topk", "across_topk", "sequences_short"],
+        ),
+        (
+            4,
+            [
+                "prompt_512_by_4",
+                "up_to_topk_by_4",
+                "across_topk_by_4",
+                "sequences_short_by_4",
+            ],
+        ),
+    ] {
+        let plain = |name, held, steps| Case {
+            name,
+            dtype: DType::BF16,
+            index: index(8, 16, 2048, block),
+            limits: Limits::None,
+            held,
+            steps,
+            segments: 1,
+        };
+        let [prompt, up_to, across, short] = names;
+        cases.extend([
+            plain(prompt, &[0], &[&[&[(512, Staged)]], &[&[(1, Once)]]]),
+            plain(
+                up_to,
+                &[2040],
+                &[&[&[(8, Staged)]], &[&[(1, Once)]], &[&[(3, Once)]]],
+            ),
+            plain(across, &[2044], &[&[&[(4, Staged), (4, Once)]]]),
+            Case {
+                segments: 3,
+                ..plain(short, &[100, 0], &[&[&[(5, Once)], &[(7, Staged)]]])
+            },
+        ]);
+    }
+    cases
+}
+
+/// Every step of `case` in `profile` on `b`, by [`latent_by_parts`] and by the whole op, from the case's made-up caches and what its
+/// steps before wrote: the same output and the same caches. Returns how many steps were compared.
+fn by_parts_as_the_whole_op<B: Runs>(b: &B, case: &Case, profile: Profile) -> usize {
+    let layer = Layer::new(b, case);
+    let mut caches: Vec<Cache> = (case.held.iter().enumerate())
+        .map(|(sequence, &n)| Cache::made(case, sequence, n))
+        .collect();
+    for (at, rows) in case.steps.iter().enumerate() {
+        let chunks = chunks(rows, profile);
+        let total: usize = chunks.iter().flatten().map(|chunk| chunk.rows).sum();
+        let step = Step {
+            case,
+            layer: &layer,
+            arithmetic: case.arithmetic(profile, total),
+            caches: &caches,
+            chunks: &chunks,
+            x: &case.values(total * HIDDEN, 2000 + at as u64, 2.0),
+        };
+        let (whole, _) = step.run(b, How::Whole);
+        let (by_parts, _) = step.run(b, How::ByParts);
+        let name = format!("{}.{profile:?}.{at}", case.name);
+        assert!(by_parts.out == whole.out, "{name}: the output");
+        assert!(by_parts.next == whole.next, "{name}: the caches");
+        for (cache, next) in caches.iter_mut().zip(whole.next) {
+            for (held, bytes) in cache.0.iter_mut().zip(next) {
+                held.extend(bytes);
+            }
+        }
+    }
+    case.steps.len()
+}
+
+/// Steps about GLM-5's `topk` by parts, the whole op's bytes on `b` in both profiles.
+fn about_topk_by_parts_as_the_whole_op<B: Runs>(b: &B) {
+    for profile in [Native, Replay] {
+        for case in about_glm5s_topk() {
+            assert!(by_parts_as_the_whole_op(b, &case, profile) > 0);
+        }
+    }
+}
+
+/// On the CPU.
+#[test]
+fn about_topk_by_parts_as_the_whole_op_on_the_cpu() {
+    about_topk_by_parts_as_the_whole_op(&Cpu::new());
+}
+
 /// What the whole op wrote, by [`latent_by_parts`], on the CPU.
 #[test]
 fn by_parts_writes_the_cpus_captures() {
@@ -1341,10 +1438,15 @@ fn the_cpus_captures_are_those_recorded() {
 #[cfg(target_os = "macos")]
 mod metal {
     use rheon_backend_metal::Backend;
-    use rheon_core::Profile::{Native, Replay};
+    use rheon_core::Profile::{self, Native, Replay};
+
+    use std::fs;
+
+    use serde_json::Value;
 
     use super::{
-        by_parts_from_captures, by_parts_rows_are_their_own, captures, picks_from_captures,
+        Cache, HIDDEN, How, Layer, Step, about_glm5s_topk, about_topk_by_parts_as_the_whole_op,
+        by_parts_from_captures, by_parts_rows_are_their_own, captures, chunks, picks_from_captures,
         reads_from_captures, recorded_captures, scores_from_captures,
     };
 
@@ -1405,6 +1507,89 @@ mod metal {
         for profile in [Native, Replay] {
             let recorded = recorded_captures(profile, "metal");
             assert!(by_parts_from_captures(&Backend::new().unwrap(), profile, &recorded) > 0);
+        }
+    }
+
+    /// On Metal.
+    #[test]
+    fn about_topk_by_parts_as_the_whole_op_on_metal() {
+        about_topk_by_parts_as_the_whole_op(&Backend::new().unwrap());
+    }
+
+    /// The kernels that the first step of the case named launches by parts, in `profile`, as Metal notes them: each one's name once a
+    /// launch.
+    fn launched_by_parts(name: &str, profile: Profile) -> Vec<String> {
+        let cases = about_glm5s_topk();
+        let case = cases.iter().find(|case| case.name == name).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let backend = Backend::new().unwrap().with_gpu_times(file.path()).unwrap();
+        let layer = Layer::new(&backend, case);
+        let caches: Vec<Cache> = (case.held.iter().enumerate())
+            .map(|(sequence, &n)| Cache::made(case, sequence, n))
+            .collect();
+        let chunks = chunks(case.steps[0], profile);
+        let total: usize = chunks.iter().flatten().map(|chunk| chunk.rows).sum();
+        let step = Step {
+            case,
+            layer: &layer,
+            arithmetic: case.arithmetic(profile, total),
+            caches: &caches,
+            chunks: &chunks,
+            x: &case.values(total * HIDDEN, 2000, 2.0),
+        };
+        step.run(&backend, How::ByParts);
+        // The file is complete once the backend and what it was given have gone.
+        drop(layer);
+        drop(backend);
+        let text = fs::read_to_string(file.path()).unwrap();
+        let lines = text
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let launched = lines.flat_map(|line| {
+            let names = line["launches"].as_array().unwrap().clone();
+            names
+                .into_iter()
+                .map(|name| name.as_str().unwrap().to_string())
+        });
+        launched.collect()
+    }
+
+    /// A step whose rows don't rank their blocks places, checks and gathers no picks: its rows read by ranges; one whose rows rank some
+    /// does, its rows read by picks.
+    #[test]
+    fn unranked_steps_place_check_and_gather_no_picks() {
+        let count = |launched: &[String], kernel: &str| {
+            launched
+                .iter()
+                .filter(|name| name.starts_with(kernel))
+                .count()
+        };
+        let picks = ["place_picks", "check_picks", "gather_picked"];
+        for profile in [Native, Replay] {
+            let unranked = launched_by_parts("prompt_512", profile);
+            assert!(!unranked.is_empty(), "{profile:?}");
+            for kernel in picks {
+                assert_eq!(count(&unranked, kernel), 0, "{profile:?}: {kernel}");
+            }
+            // One read of the prompt's rows together, or one a row in stages.
+            let reads = if profile == Native {
+                ["attend_once", "1"]
+            } else {
+                ["scaled", "512"]
+            };
+            assert_eq!(
+                count(&unranked, reads[0]).to_string(),
+                reads[1],
+                "{profile:?}"
+            );
+
+            // Its staged rows gather their keys by their picks in a replay.
+            let ranked = launched_by_parts("across_topk", profile);
+            assert!(count(&ranked, "place_picks") > 0, "{profile:?}");
+            assert!(count(&ranked, "check_picks") > 0, "{profile:?}");
+            let gathered = count(&ranked, "gather_picked");
+            assert_eq!(gathered > 0, profile == Replay, "{profile:?}: {gathered}");
         }
     }
 

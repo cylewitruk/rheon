@@ -5,9 +5,13 @@ pub mod latent;
 use std::{ptr, sync::Arc};
 
 use rheon_core::{CacheRows, DType, Error, Result};
-use rheon_layers::attn::{
-    Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedSource, ScoreStep,
-    Sources, Weighting, check_attend, check_attend_picked,
+use rheon_layers::{
+    attn::{
+        Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedReads,
+        PickedSource, ScoreStep, Sources, Weighting, check_attend, check_attend_picked,
+        range_picks,
+    },
+    base::load,
 };
 
 use crate::{
@@ -66,11 +70,30 @@ const MORE: usize = 16;
 /// `k`, which its values are
 /// scaled by `2^−k` with.
 fn read(begin: usize, count: usize) -> Result<[u32; 3]> {
-    let k = count.max(1).next_power_of_two().trailing_zeros();
     let word = |v: usize| {
         u32::try_from(v).map_err(|_| Error::Unsupported("reads past 2^32 places, on Metal"))
     };
-    Ok([word(begin)?, word(count)?, k])
+    let count = word(count)?;
+    // Of a `u64`, whose powers of two hold every count's.
+    let k = u64::from(count.max(1)).next_power_of_two().trailing_zeros();
+    Ok([word(begin)?, count, k])
+}
+
+/// A source's picks as a read by blocks takes them: rows of `width`, the first the step's row `origin`, in `order`.
+#[derive(Clone)]
+struct Picks {
+    view: View,
+    origin: usize,
+    width: usize,
+    order: PickOrder,
+}
+
+impl Picks {
+    /// Those of `rows` rows from the step's row `at`.
+    fn rows(&self, at: usize, rows: usize) -> View {
+        let first = (at - self.origin) * self.width;
+        self.view.clone().part(DType::U32, first, rows * self.width)
+    }
 }
 
 /// Bytes of a source's entry of the table that the kernels check picks by.
@@ -98,8 +121,8 @@ fn source(
     Ok(())
 }
 
-/// Records `attend.metal`'s `check_picks`, a check of `rows` rows of picks of a source, at places from `start`, each once and its blocks
-/// pairwise, against each row's length if given: `counts` gets each row's count, or a word that says it's wrong. A wrong row fails the
+/// Records `attend.metal`'s `check_picks`, a check of `rows` rows of picks of a source, at places from `start`, each once, a block named
+/// twice found by a bitset of block ids, against each row's length if given: `counts` gets each row's count, or a word that says it's wrong. A wrong row fails the
 /// batch.
 ///
 /// # Safety
@@ -129,14 +152,13 @@ unsafe fn check_picks(
         .constant(3, start.to_ne_bytes())
         .buffer(4, lengths, Use::Read)
         .constant(5, lengthed.to_ne_bytes())
-        .flag(
-            backend,
-            6,
-            "a pick that its row can't read, or a read length other than its picks",
-        )?;
+        .flag(backend, 6, WRONG_PICKS)?;
     // SAFETY: as for this function.
     unsafe { base::launch(backend, batch, &launch, arguments) }
 }
+
+/// What a batch fails with whose [`check_picks`] finds a row wrong.
+const WRONG_PICKS: &str = "a pick that its row can't read, or a read length other than its picks";
 
 /// Threads of a threadgroup of [`check_picks`].
 const CHECKING: usize = 256;
@@ -552,7 +574,7 @@ impl Reading<'_> {
         [queries, out]: [&Buffer; 2],
         at: usize,
         reads: &[[u32; 3]],
-        picks: Option<&[(&Buffer, usize, PickOrder)]>,
+        picks: Option<&[Picks]>,
     ) -> Result<()> {
         let (p, rows) = (self.params, sources[0].rows);
         if rows == 0 {
@@ -562,7 +584,7 @@ impl Reading<'_> {
         let widths: Vec<(usize, PickOrder)> = picks.map_or_else(Vec::new, |picks| {
             picks
                 .iter()
-                .map(|&(_, width, order)| (width, order))
+                .map(|picks| (picks.width, picks.order))
                 .collect()
         });
         // SAFETY: as for this function.
@@ -574,11 +596,8 @@ impl Reading<'_> {
             .buffer(0, rows_of(queries, w.queries), Use::Read)
             .buffer(1, keys, Use::Read)
             .buffer(2, values, Use::Read);
-        let own: Option<Vec<View>> = picks.map(|picks| {
-            (picks.iter())
-                .map(|&(picks, width, _)| view(picks).part(DType::U32, at * width, rows * width))
-                .collect()
-        });
+        let own: Option<Vec<View>> =
+            picks.map(|picks| picks.iter().map(|picks| picks.rows(at, rows)).collect());
         if let Some(own) = &own {
             arguments = picked(arguments, &prepared, own, true).flag(
                 self.backend,
@@ -799,14 +818,32 @@ pub fn attend_picked_in(
             "a read of more than four sources by picks, on Metal",
         ));
     }
-    let width: usize = sources.iter().map(|source| source.picks.1).sum();
+    let width: usize = sources.iter().map(|source| source.reads.width()).sum();
     let reads = vec![read(0, width)?; rows];
-    let picks: Vec<(&Buffer, usize, PickOrder)> = (sources.iter())
-        .map(|source| (source.picks.0, source.picks.1, source.order))
-        .collect();
-    let ordered = sources
+    // Ranges are read as ascending picks that the host writes, rows of the call's.
+    let picks = (sources.iter())
+        .map(|source| match source.reads {
+            PickedReads::Listed {
+                picks: (picks, width),
+                order,
+                ..
+            } => Ok(Picks {
+                view: view(picks),
+                origin: 0,
+                width,
+                order,
+            }),
+            PickedReads::Ranges { rows, width } => Ok(Picks {
+                view: view(&load::u32s(backend, &range_picks(rows, width)?)?),
+                origin: queries.start,
+                width,
+                order: PickOrder::Ascending,
+            }),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ordered = picks
         .iter()
-        .any(|source| source.order != PickOrder::Ascending);
+        .any(|picks| picks.order != PickOrder::Ascending);
     let mut at = queries.start;
     for ((index, s), form) in sources[0].sequences.iter().enumerate().zip(forms) {
         let reading = Reading {
@@ -822,16 +859,15 @@ pub fn attend_picked_in(
             .map(|source| &source.sequences[index])
             .collect();
         let reads = &reads[at - queries.start..at - queries.start + s.rows];
-        // Picks in blocks are checked once a row, their blocks pairwise, before the read's own checks.
-        let ordered = own.iter().zip(sources);
+        // Picks in blocks are checked once a row, before the read's own checks.
+        let ordered = own.iter().zip(&picks);
         for (keyed, picked) in
             ordered.filter(|(_, p)| s.rows > 0 && p.order != PickOrder::Ascending)
         {
-            let (picks, width) = picked.picks;
             let mut table = Vec::with_capacity(SOURCE);
             let held = keyed.keys.iter().map(|part| part.rows).sum();
-            source(&mut table, keyed.first, held, (width, picked.order))?;
-            let rows_of = view(picks).part(DType::U32, at * width, s.rows * width);
+            source(&mut table, keyed.first, held, (picked.width, picked.order))?;
+            let rows_of = picked.rows(at, s.rows);
             let counts = View::from(Arc::new(Allocation::new(backend, s.rows * 4)?));
             // SAFETY: the call is checked: the picks hold the rows', and the counts a word each.
             unsafe {
@@ -852,4 +888,112 @@ pub fn attend_picked_in(
         at += s.rows;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rheon_core::{Backend as _, Completion as _, DType, Error, Queue as _, Result, TensorDesc};
+    use rheon_layers::{
+        attn::{PickOrder, UNPICKED},
+        base::load,
+    };
+
+    use super::{Backend, SOURCE, WRONG_PICKS, check_picks, source};
+    use crate::base::view;
+
+    /// Places of a block, and the block ids that `check_picks`' bitset holds, as `attend.metal`'s `SEEN` words have them.
+    const BLOCK: usize = 4;
+    const SEEN_IDS: usize = 2048 * 32;
+
+    /// A row's count of picks as `check_picks` finds it, or `None` if it finds them wrong: its blocks of `ids`, then its unfinished
+    /// block's 2 places, each `offset` blocks later, with `padding` of `UNPICKED`.
+    fn checked(backend: &Backend, ids: &[usize], offset: usize, padding: usize) -> Option<usize> {
+        let first = |id: usize| (offset + id) * BLOCK;
+        let unfinished = first(ids.iter().max().map_or(0, |&id| id + 1));
+        let place = unfinished + 1;
+        let blocks = ids.iter().flat_map(|&id| first(id)..first(id) + BLOCK);
+        let mut picks: Vec<u32> = (blocks.chain(unfinished..=place))
+            .map(|pick| u32::try_from(pick).unwrap())
+            .collect();
+        let count = picks.len();
+        picks.extend(std::iter::repeat_n(UNPICKED, padding));
+
+        let run = || -> Result<usize> {
+            let order = PickOrder::Blocks { block: BLOCK };
+            let mut table = Vec::with_capacity(SOURCE);
+            source(&mut table, 0, place + 1, (picks.len(), order))?;
+            let picked = view(&load::u32s(backend, &picks)?);
+            let counts = backend.alloc(&TensorDesc::new(DType::U32, [1]))?;
+            let queue = backend.new_queue()?;
+            let mut batch = queue.batch();
+            // SAFETY: the picks hold the row's, and the counts a word.
+            unsafe {
+                check_picks(
+                    backend,
+                    &mut batch,
+                    (picked, table),
+                    [place, 1],
+                    None,
+                    view(&counts),
+                )
+            }?;
+            queue.commit(batch).wait_host()?;
+            let word = counts.to_bytes();
+            Ok(u32::from_le_bytes(word[..4].try_into().unwrap()) as usize)
+        };
+        match run() {
+            Ok(found) => {
+                assert_eq!(found, count, "{ids:?} from block {offset}");
+                Some(found)
+            }
+            Err(Error::Upstream(wrong)) if matches!(&*wrong, Error::Backend(wrong) if wrong == WRONG_PICKS) => {
+                None
+            }
+            Err(other) => panic!("{ids:?} from block {offset}: {other}"),
+        }
+    }
+
+    /// The bitset of block ids finds a block named twice as comparing blocks pairwise does, which ids past the bitset still are:
+    /// the same rows of blocks, at ids within it and past it, with and without `UNPICKED` after them, and rows of both.
+    #[test]
+    fn a_block_named_twice_is_found_by_its_id_as_pairwise() {
+        let backend = Backend::new().unwrap();
+        let distinct: Vec<usize> = (0..600).map(|i| (i * 7) % 600).collect();
+        let mut far_apart = distinct.clone();
+        far_apart[599] = far_apart[0];
+        let rows: [(&str, Vec<usize>, bool); 7] = [
+            ("no blocks", vec![], true),
+            ("distinct", vec![5, 0, 3, 1], true),
+            ("one named twice", vec![5, 0, 5, 1], false),
+            ("first and last alike", vec![2, 7, 1, 2], false),
+            ("next to each other", vec![3, 3], false),
+            ("many, distinct", distinct, true),
+            ("many, the first and last alike", far_apart, false),
+        ];
+        let past = SEEN_IDS;
+        for (what, ids, good) in &rows {
+            for padding in [0, 5] {
+                let within = checked(&backend, ids, 0, padding);
+                let pairwise = checked(&backend, ids, past, padding);
+                assert_eq!(within.is_some(), *good, "{what}, {padding} unpicked");
+                assert_eq!(within, pairwise, "{what}, {padding} unpicked");
+            }
+        }
+
+        // Ids on both sides of the bitset's end, one named twice on either side or neither.
+        let edge = past - 2;
+        let mixed: [(&[usize], bool); 4] = [
+            (&[0, 1, 2, 3], true),
+            (&[0, 3, 1, 3], false),
+            (&[0, 2, 1, 2], false),
+            (&[1, 0, 1, 3], false),
+        ];
+        for (ids, good) in mixed {
+            assert_eq!(
+                checked(&backend, ids, edge, 3).is_some(),
+                good,
+                "{ids:?} from {edge}"
+            );
+        }
+    }
 }

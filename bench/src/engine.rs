@@ -12,6 +12,8 @@ use std::{
 };
 
 use memmap2::Mmap;
+#[cfg(target_os = "macos")]
+use rheon_backend_metal::Ran;
 use rheon_bench::{
     Engine, Error, Result, Times,
     protocol::{self, Device, Hello, NotRun, Prepared},
@@ -89,6 +91,35 @@ pub fn device(times: &[Option<[f64; 2]>]) -> Device {
         sum_ns: known.iter().map(|[start, end]| nanos(end - start)).sum(),
         span_ns: nanos(last - first),
     }
+}
+
+#[cfg(target_os = "macos")]
+/// Adds a step's phases, in nanoseconds of the host's clock, if the GPU told its times: `encode`, from the start until its first
+/// command buffer is committed; `queued`, from then until the GPU starts, the queue's last work to submit it included;
+/// `completion`, from the GPU's end until the host hears of it.
+pub fn phases(times: &mut Times, started: f64, ran: &[Ran], done: f64) {
+    let gpu: Option<Vec<[f64; 2]>> = ran.iter().map(|r| r.gpu).collect();
+    let Some(gpu) = gpu.filter(|gpu| !gpu.is_empty()) else {
+        return;
+    };
+
+    let committed = ran
+        .iter()
+        .map(|r| r.committed)
+        .fold(f64::INFINITY, f64::min);
+    let start = gpu
+        .iter()
+        .map(|[start, _]| *start)
+        .fold(f64::INFINITY, f64::min);
+    let end = gpu
+        .iter()
+        .map(|[_, end]| *end)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let nanos = |seconds: f64| (seconds.max(0.0) * 1e9).round() as u64;
+    times.add("encode", nanos(committed - started));
+    times.add("queued", nanos(start - committed));
+    times.add("completion", nanos(done - end));
 }
 
 /// A buffer whose bytes the host can read once nothing writes them.

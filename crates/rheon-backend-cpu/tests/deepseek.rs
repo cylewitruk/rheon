@@ -339,12 +339,12 @@ fn a_window_and_compressed_entries_read_in_one_softmax_with_a_sink() {
     let read_with = |sources: &[usize], sink: bool| {
         let (w, e) = (keyed(&window_buffer, 6), keyed(&entry_buffer, 5));
         let all = [
-            PickedSource::ascending(&w, (&window_picks, window_width)),
-            PickedSource::ascending(&e, (&entry_picks, entry_width)),
+            (&w, (&window_picks, window_width)),
+            (&e, (&entry_picks, entry_width)),
         ];
         let chosen: Vec<PickedSource<'_, _>> = sources
             .iter()
-            .map(|&i| PickedSource::ascending(all[i].sequences, all[i].picks))
+            .map(|&i| PickedSource::ascending(all[i].0, all[i].1))
             .collect();
         let combining = Combining {
             steps: Vec::new(),

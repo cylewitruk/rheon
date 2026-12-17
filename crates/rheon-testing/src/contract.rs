@@ -137,6 +137,13 @@ macro_rules! picked_contract {
             staged_reads_refuse_what_they_cant_read,
             calls_past_their_buffers_are_refused,
             staged_rows_of_any_lengths_read_as_alone,
+            wide_ranges_read_as_their_places_listed,
+            latent_ranges_read_as_their_places_listed,
+            staged_ranges_read_as_their_places_listed,
+            mixed_sources_read_ranges_as_listed,
+            mixed_sources_in_blocks_read_ranges_as_listed,
+            wrong_ranges_are_refused,
+            an_oversized_row_is_read_or_refused,
         }
     };
 }

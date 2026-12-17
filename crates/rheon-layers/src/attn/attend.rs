@@ -1,6 +1,6 @@
 //! Reading of keys and values.
 
-use std::{fmt, ops::Range};
+use std::{fmt, iter, ops::Range};
 
 use rheon_core::{Backend, DType, Error, Profile, Result, TensorDesc, backend::DeviceBuffer as _};
 
@@ -89,8 +89,8 @@ pub enum Weighting {
     /// An online softmax over a row's picks in blocks of `slots` slots, in order, all in `f32`, for each head: from `m = -10^30` and
     /// sums `D = 0` and `N = 0`, each block's `m' = max(m, its largest score)`, `a = exp(m - m')` and each pick's `e = exp(score -
     /// m')`, then `D = a · D + Σ e`, the block's sum taken first, and `N = a · N + Σ round(e) · value`, each `e` rounded to `rounded`;
-    /// then `D += exp(sink - m)` once, and the output `T(N / D)`. A row's slots are its sources in order, each its picks' width: its
-    /// picks, then empty slots, which weigh nothing. A row with no pick gives zeros. Read only by [`AttendPicked`].
+    /// then `D += exp(sink - m)` once, and the output `T(N / D)`. A row's slots are its sources in order, each its width: its reads,
+    /// then empty slots, which weigh nothing. A row that reads nothing gives zeros. Read only by [`AttendPicked`].
     Blocks {
         /// Slots of a block, above 0.
         slots: usize,
@@ -241,19 +241,29 @@ fn reads<S: Sources, B: Backend>(
             // Nothing is nowhere.
             reads.retain(|range| !range.is_empty());
             for range in &mut reads {
-                let within = |place: usize| place.checked_sub(s.first).filter(|&at| at <= held);
-                let (Some(start), Some(end)) = (within(range.start), within(range.end)) else {
-                    return Err(Error::Shape(format!(
-                        "row {place} reads {range:?} of {held} rows from {}",
-                        s.first
-                    )));
-                };
-                *range = start..end;
+                *range = held_range(range, place, s.first, held)?;
             }
             all.push(reads);
         }
     }
     Ok(all)
+}
+
+/// `range`, places that the row at `place` reads, as places among its sequence's `held` keys, of which the first is at `first`. Fails
+/// unless they are all held.
+fn held_range(
+    range: &Range<usize>,
+    place: usize,
+    first: usize,
+    held: usize,
+) -> Result<Range<usize>> {
+    let within = |place: usize| place.checked_sub(first).filter(|&at| at <= held);
+    match (within(range.start), within(range.end)) {
+        (Some(start), Some(end)) => Ok(start..end),
+        _ => Err(Error::Shape(format!(
+            "row {place} reads {range:?} of {held} rows from {first}"
+        ))),
+    }
 }
 
 /// Checks the sizes of a read of `rows` rows, its steps and each sequence's keys and values. Returns how many keys each sequence has.
@@ -440,21 +450,50 @@ impl PickOrder {
     }
 }
 
-/// One source that a step's rows read by picks: each sequence's keys and values in it, and each row's picks there.
+/// One source that a step's rows read by picks: each sequence's keys and values in it, and what each row reads there.
 #[derive(Debug)]
 pub struct PickedSource<'a, B: Backend> {
     /// Each sequence's rows of the step, as every source has them, and its keys and values in this source.
     pub sequences: &'a [KeyedRows<'a, B>],
-    /// Each row's picks, `width` of them, little-endian `u32`: places of this source, from its first key through the row's own place,
-    /// in `order`, then [`UNPICKED`] to the end of the row. Which places a row may see is for what makes the picks to say: such as
-    /// entries that stand for blocks of rows, of which a row sees those whose blocks it has passed. A read checks only that each pick is
-    /// held, not after the row and named once, and that the picks are in `order`.
-    pub picks: (&'a B::Buffer, usize),
-    /// The order of each row's picks.
-    pub order: PickOrder,
-    /// Each of the call's rows' count of picks before its first [`UNPICKED`], given by the host: only and always of a
-    /// [`Weighting::Staged`] read, whose products are as wide. A row whose count differs fails the batch before it reads.
-    pub lengths: Option<&'a [usize]>,
+    /// What each row reads, in one form for all of the call's rows.
+    pub reads: PickedReads<'a, B>,
+}
+
+/// What each row of a call reads of a source: places, each of its first key or later and at most the row's own, as many as the source's
+/// width at most.
+#[derive(Debug)]
+pub enum PickedReads<'a, B: Backend> {
+    /// Places that the device holds, as another op wrote them. A read checks, when its batch runs, only that each pick is held, not
+    /// after the row and named once, and that the picks are in `order`; a wrong row fails the batch. Which places a row may see is for
+    /// what makes the picks to say: such as entries that stand for blocks of rows, of which a row sees those whose blocks it has passed.
+    Listed {
+        /// Each of the step's rows' picks, `width` of them, little-endian `u32`, the call's from its first row of the step's: places in
+        /// `order`, then [`UNPICKED`] to the end of the row.
+        picks: (&'a B::Buffer, usize),
+        /// The order of each row's picks.
+        order: PickOrder,
+        /// Each of the call's rows' count of picks before its first [`UNPICKED`], given by the host: only and always of a
+        /// [`Weighting::Staged`] read, whose products are as wide. A row whose count differs fails the batch before it reads.
+        lengths: Option<&'a [usize]>,
+    },
+    /// One range of places a row, ascending, that the host knows: of each of the call's rows, from its first. Checked before anything
+    /// is recorded. A [`Weighting::Staged`] read's products are as wide as each range.
+    Ranges {
+        /// Each of the call's rows' range.
+        rows: &'a [Range<usize>],
+        /// Places a row reads at most, above 0: its slots, as listed picks' width.
+        width: usize,
+    },
+}
+
+impl<B: Backend> PickedReads<'_, B> {
+    /// Places a row reads at most.
+    pub const fn width(&self) -> usize {
+        match self {
+            Self::Listed { picks, .. } => picks.1,
+            Self::Ranges { width, .. } => *width,
+        }
+    }
 }
 
 impl<'a, B: Backend> PickedSource<'a, B> {
@@ -465,11 +504,46 @@ impl<'a, B: Backend> PickedSource<'a, B> {
     ) -> Self {
         Self {
             sequences,
-            picks,
-            order: PickOrder::Ascending,
-            lengths: None,
+            reads: PickedReads::Listed {
+                picks,
+                order: PickOrder::Ascending,
+                lengths: None,
+            },
         }
     }
+
+    /// A source whose call's rows read `rows`, one range each, `width` places at most.
+    pub const fn ranges(
+        sequences: &'a [KeyedRows<'a, B>],
+        rows: &'a [Range<usize>],
+        width: usize,
+    ) -> Self {
+        Self {
+            sequences,
+            reads: PickedReads::Ranges { rows, width },
+        }
+    }
+}
+
+/// Rows of picks of `rows`, each at most `width` long, `width` words each: each range's places, ascending, then [`UNPICKED`]. Fails if
+/// a place isn't below [`UNPICKED`], or if memory can't hold the words. For a backend that reads ranges as picks.
+pub fn range_picks(rows: &[Range<usize>], width: usize) -> Result<Vec<u32>> {
+    let too_many = || Error::Unsupported("more picks than memory holds");
+    let mut words = Vec::new();
+    let count = rows.len().checked_mul(width).ok_or_else(too_many)?;
+    words.try_reserve_exact(count).map_err(|_| too_many())?;
+    for range in rows {
+        // Places end where a `u32` does, so the last is below `UNPICKED`; an empty range names none.
+        if !range.is_empty() {
+            let Ok(end) = u32::try_from(range.end) else {
+                return Err(Error::Unsupported("picks of places from 2^32 - 1 on"));
+            };
+            let start = u32::try_from(range.start).map_or(end, |start| start.min(end));
+            words.extend(start..end);
+        }
+        words.extend(iter::repeat_n(UNPICKED, width.saturating_sub(range.len())));
+    }
+    Ok(words)
 }
 
 /// Reading the rows that each row of a step picks, as an index on the device chose them.
@@ -480,11 +554,11 @@ impl<'a, B: Backend> PickedSource<'a, B> {
 /// values are the same rows of the same buffers, as wide, from its first place. They have no sink and no steps. Any other read of them
 /// is refused.
 pub trait AttendPicked: Backend {
-    /// As [`Attend::attend`], where each row reads the places that its row of picks names in each of `sources`: those of the first
-    /// source, then the second's, and so on, in one softmax, its weights as `combining`'s [`Weighting`] says. The call's rows are
-    /// `queries`' rows, rows `queries.start..` of the step's: of `queries`, of each source's picks and of `out`, which hold as many, so
-    /// that a call reads and writes its part of buffers of all of them. A row that reads nothing gives zeros. A row of picks that names
-    /// another place, or not in its order, fails the batch.
+    /// As [`Attend::attend`], where each row reads the places that each of `sources` gives it: those of the first source, then the
+    /// second's, and so on, in one softmax, its weights as `combining`'s [`Weighting`] says. The call's rows are `queries`' rows, rows
+    /// `queries.start..` of the step's: of `queries`, of each source's listed picks and of `out`, which hold as many, so that a call
+    /// reads and writes its part of buffers of all of them; ranges and read lengths are the call's own. A row that reads nothing gives
+    /// zeros. A row of picks that names another place, or not in its order, fails the batch; a range that does is refused.
     fn attend_picked(
         &self,
         batch: &mut Self::Batch,
@@ -497,7 +571,8 @@ pub trait AttendPicked: Backend {
 }
 
 /// Checks the sizes of an [`AttendPicked::attend_picked`] call, before anything is encoded: at least one source, each of the same rows
-/// of the same sequences, and a [latent read](AttendPicked#latent-reads)'s limits. Returns the number of the call's rows.
+/// of the same sequences, each source's ranges, its widths in all, and a [latent read](AttendPicked#latent-reads)'s limits. Returns the
+/// number of the call's rows.
 pub fn check_attend_picked<B: Backend>(
     params: &AttendParams,
     combining: &Combining<'_, B>,
@@ -535,24 +610,72 @@ pub fn check_attend_picked<B: Backend>(
     let spans = |source: &PickedSource<'_, B>| -> Vec<(usize, usize)> {
         source.sequences.iter().map(|s| (s.start, s.rows)).collect()
     };
+    let mut slots = 0_usize;
     for source in sources {
         if spans(source) != spans(first) {
             return Err(Error::Shape(
                 "sources of a read with other rows of the step".into(),
             ));
         }
-        check_read(params, combining, rows, source.sequences)?;
-        let (picks, width) = source.picks;
+        let held = check_read(params, combining, rows, source.sequences)?;
+        let width = source.reads.width();
         if width == 0 {
             return Err(Error::Shape("rows that pick nothing".into()));
         }
-        TensorDesc::new(DType::U32, [all, width]).check_bytes(picks.byte_len())?;
-        if source.order == (PickOrder::Blocks { block: 0 }) {
-            return Err(Error::InvalidConfig("picks in blocks of no places".into()));
+        // A row's slots, and those of all the call's rows, are sizes.
+        slots = slots
+            .checked_add(width)
+            .filter(|&slots| slots.checked_mul(rows.max(1)).is_some())
+            .ok_or_else(|| {
+                Error::Shape(format!("{rows} rows of sources of {slots} + {width} slots"))
+            })?;
+        match source.reads {
+            PickedReads::Listed {
+                picks: (picks, _),
+                order,
+                lengths,
+            } => {
+                TensorDesc::new(DType::U32, [all, width]).check_bytes(picks.byte_len())?;
+                if order == (PickOrder::Blocks { block: 0 }) {
+                    return Err(Error::InvalidConfig("picks in blocks of no places".into()));
+                }
+                check_lengths(combining.weighting, lengths, width, rows)?;
+            }
+            PickedReads::Ranges { rows: ranges, .. } => {
+                check_ranges(source.sequences, &held, ranges, width)?;
+            }
         }
-        check_lengths(combining.weighting, source, rows)?;
     }
     Ok(rows)
+}
+
+/// Fails unless `ranges` has one range a row of `sequences`, each ascending, of places it holds (`held` of each sequence), none after
+/// its row, and at most `width` long.
+fn check_ranges<B: Backend>(
+    sequences: &[KeyedRows<'_, B>],
+    held: &[usize],
+    ranges: &[Range<usize>],
+    width: usize,
+) -> Result<()> {
+    let places = sequences.iter().zip(held).flat_map(|(s, &held)| {
+        (s.start..s.start + s.rows).map(move |place| (place, s.first, held))
+    });
+    if ranges.len() != places.clone().count() {
+        return Err(Error::Shape(format!(
+            "{} ranges of {} rows",
+            ranges.len(),
+            places.count()
+        )));
+    }
+    for (range, (place, first, held)) in ranges.iter().zip(places) {
+        if range.start > range.end || range.end > place + 1 || range.len() > width {
+            return Err(Error::Shape(format!(
+                "row {place} reads {range:?} of {width} places at most"
+            )));
+        }
+        held_range(range, place, first, held)?;
+    }
+    Ok(())
 }
 
 /// Fails unless `sources` are a [latent read](AttendPicked#latent-reads)'s.
@@ -587,15 +710,16 @@ fn check_latent_read<B: Backend>(
     Ok(())
 }
 
-/// Fails unless `source` gives a read length for each of `rows` rows, each at most its width, if and only if it is weighed `Staged`.
-fn check_lengths<B: Backend>(
+/// Fails unless listed picks of `width` a row give a read length for each of `rows` rows, each at most `width`, if and only if they
+/// are weighed `Staged`.
+fn check_lengths(
     weighting: Weighting,
-    source: &PickedSource<'_, B>,
+    lengths: Option<&[usize]>,
+    width: usize,
     rows: usize,
 ) -> Result<()> {
-    match (weighting, source.lengths) {
+    match (weighting, lengths) {
         (Weighting::Staged, Some(lengths)) => {
-            let width = source.picks.1;
             if lengths.len() != rows || lengths.iter().any(|&length| length > width) {
                 return Err(Error::Shape(format!(
                     "read lengths {lengths:?} of {rows} rows of {width} picks"
@@ -615,7 +739,36 @@ fn check_lengths<B: Backend>(
 
 #[cfg(test)]
 mod tests {
-    use super::PickOrder;
+    use std::slice;
+
+    use super::{PickOrder, UNPICKED, range_picks};
+
+    #[test]
+    fn ranges_are_picks_of_their_places() {
+        let picks = range_picks(&[0..3, 5..5, 7..8], 4).unwrap();
+        let unpicked = UNPICKED;
+        assert_eq!(
+            picks,
+            [
+                0, 1, 2, unpicked, unpicked, unpicked, unpicked, unpicked, 7, unpicked, unpicked,
+                unpicked
+            ]
+        );
+
+        // The last place a pick can name is below `UNPICKED`, which marks no place.
+        let last = UNPICKED as usize;
+        let rows = [last - 2..last - 1, last - 1..last];
+        assert_eq!(range_picks(&rows, 1).unwrap(), [UNPICKED - 2, UNPICKED - 1]);
+        assert!(range_picks(&[0..1, last..last + 1], 1).is_err());
+        assert_eq!(
+            range_picks(&[last + 1..last + 1, 0..1], 1).unwrap(),
+            [UNPICKED, 0]
+        );
+
+        // More words than memory holds, and more than a size.
+        assert!(range_picks(slice::from_ref(&(0..1)), usize::MAX).is_err());
+        assert!(range_picks(&[0..1, 0..1], usize::MAX).is_err());
+    }
 
     #[test]
     fn picks_hold_their_order_each_once() {

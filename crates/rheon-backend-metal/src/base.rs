@@ -1497,14 +1497,29 @@ pub fn copy_rows_by_kernel(
         ("ushort", ELEMENT)
     };
     let kernel = Kernel::new(Family::Elementwise, "convert", &[kind.into(), kind.into()]);
-    for (buffer, from_at, to_at, len) in parts {
-        let from = view(buffer).skip(DType::U8, from_at);
-        let to = view(out).skip(DType::U8, to_at);
+    let pieces = parts.into_iter().flat_map(|(buffer, from_at, to_at, len)| {
+        let pieces = pieces(len, MOST_THREADS * size);
+        pieces.map(move |(at, len)| (buffer, from_at + at, to_at + at, len))
+    });
+    for (buffer, from_at, to_at, len) in pieces {
+        // Each copy's own bytes, so that copies of other bytes run together.
+        let from = view(buffer).part(DType::U8, from_at, len);
+        let to = view(out).part(DType::U8, to_at, len);
         let arguments = Arguments::in_order([(from, Use::Read), (to, Use::Write)], []);
         // SAFETY: both hold `len` bytes from there, which are checked, and the kernel copies one element a thread, as they are.
         unsafe { values(backend, batch, kernel.clone(), [len / size, 1], arguments) }?;
     }
     Ok(())
+}
+
+/// Threads that a launch's grid has at most along a side: kernels count them in 32 bits.
+const MOST_THREADS: usize = u32::MAX as usize;
+
+/// `len` bytes in pieces of at most `most`, in order: where each starts, and its bytes.
+fn pieces(len: usize, most: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..len)
+        .step_by(most)
+        .map(move |at| (at, most.min(len - at)))
 }
 
 /// Of rows of whole 2-byte elements: rows of whole words by blits, others by [`copy_rows_by_kernel`].
@@ -2421,9 +2436,9 @@ mod tests {
 
     use super::Matrix;
     use super::{
-        Backend, Batch, Buffer, CacheRows, Command, DType, Error, Family, Grid, Kind, Result,
-        Scalar, Shape, Size, Step, TensorDesc, TensorView, Unquantized, Use, View,
-        copy_rows_by_kernel, dense_product, norm,
+        Backend, Batch, Buffer, CacheRows, Command, DType, Error, Family, Grid, Kind, MOST_THREADS,
+        Result, Scalar, Shape, Size, Step, TensorDesc, TensorView, Unquantized, Use, View, WORD,
+        copy_rows_by_kernel, dense_product, norm, pieces,
     };
     use rheon_core::DenseMatrix;
 
@@ -2690,6 +2705,7 @@ mod tests {
     }
 
     /// Copies by a kernel are launches, of whole words or 2-byte elements, with the bytes of `CopyRows`' blits and of its own kernel.
+    /// `CopyRows` copies rows of whole words by blits, and other rows by the kernel.
     #[test]
     fn rows_copied_by_a_kernel_are_copied_rows() {
         let backend = Backend::new().unwrap();
@@ -2697,31 +2713,55 @@ mod tests {
         let bytes: Vec<u8> = (0..96_u8).map(|i| i.wrapping_mul(37)).collect();
         let mut held = buffer(&backend, DType::U8, [96]);
         held.overwrite(&bytes).unwrap();
+        let launches = |batch: &Batch| {
+            (batch.steps.iter()).all(|step| matches!(step, Step::Run(Command::Dispatch(_))))
+        };
+        let blits = |batch: &Batch| {
+            (batch.steps.iter()).all(|step| matches!(step, Step::Run(Command::Copy { .. })))
+        };
         for width in [2, 4, 8, 10] {
             let from = [(5, 2), (0, 0), (1, 3)].map(|(start, rows)| CacheRows {
                 buffer: &held,
                 start,
                 rows,
             });
+            let want = [&bytes[5 * width..7 * width], &bytes[width..4 * width]].concat();
             let [by_kernel, mut copied] =
                 [(); 2].map(|()| buffer(&backend, DType::U8, [5 * width]));
+
+            // By the kernel, and by `CopyRows`, each in a batch of its own.
             let mut batch = queue.batch();
             copy_rows_by_kernel(&backend, &mut batch, width, &from, &by_kernel).unwrap();
-            assert!(
-                batch
-                    .steps
-                    .iter()
-                    .all(|step| matches!(step, Step::Run(Command::Dispatch(_))))
-            );
+            assert!(launches(&batch), "{width}");
+            queue.commit(batch).wait_host().unwrap();
+
+            let mut batch = queue.batch();
             backend
                 .copy_rows(&mut batch, width, &from, &mut copied)
                 .unwrap();
+            if width.is_multiple_of(WORD) {
+                assert!(blits(&batch), "{width}");
+            } else {
+                assert!(launches(&batch), "{width}");
+            }
             queue.commit(batch).wait_host().unwrap();
 
-            let want = [&bytes[5 * width..7 * width], &bytes[width..4 * width]].concat();
-            assert_eq!(by_kernel.to_bytes(), want, "{width}");
-            assert_eq!(copied.to_bytes(), want, "{width}");
+            assert_eq!(by_kernel.to_bytes(), want, "{width}, by the kernel");
+            assert_eq!(copied.to_bytes(), want, "{width}, by `CopyRows`");
         }
+    }
+
+    /// A copy's bytes go in pieces of at most so many, in order, each but the last full.
+    #[test]
+    fn copies_go_in_pieces_a_launch_can_count() {
+        assert_eq!(pieces(0, 4).count(), 0);
+        assert_eq!(pieces(3, 4).collect::<Vec<_>>(), [(0, 3)]);
+        assert_eq!(pieces(8, 4).collect::<Vec<_>>(), [(0, 4), (4, 4)]);
+        assert_eq!(pieces(10, 4).collect::<Vec<_>>(), [(0, 4), (4, 4), (8, 2)]);
+        // A word-aligned segment of 16 GiB or more, which a single launch can't count.
+        let words = MOST_THREADS * WORD;
+        let huge: Vec<_> = pieces(words + 2 * WORD, words).collect();
+        assert_eq!(huge, [(0, words), (words, 2 * WORD)]);
     }
 
     /// Values of `dtype`, about 1, from a fixed sequence.
