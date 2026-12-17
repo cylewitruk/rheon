@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use objc2::{
@@ -28,15 +29,13 @@ use crate::{
 /// Threads of the one threadgroup.
 const THREADS: usize = 32;
 
-/// How long a launch is meant to take.
-const LONG: f64 = 500e-6;
-
 /// The shortest and the longest that it is tried with.
-const ROUNDS: [f64; 2] = [1e3, 4e8];
+const ROUNDS: [f64; 2] = [1.0, 4e8];
 
 /// Keeps the GPU at work, with one threadgroup, until it's dropped. A GPU that stops often, as when a model's layers wait for the host,
 /// lowers its clock, and what it's given then takes longer. This costs power, and the share of the GPU that one threadgroup has. If a
-/// launch fails, it ends: [`finish`](Self::finish) says why.
+/// launch fails, it ends: [`finish`](Self::finish) says why. Work on other queues may wait for the launch that runs: shorter launches
+/// make it wait less.
 #[derive(Debug)]
 pub struct Awake {
     stop: Arc<AtomicBool>,
@@ -49,8 +48,8 @@ fn failed() -> Error {
 }
 
 impl Backend {
-    /// Keeps the GPU [awake](Awake).
-    pub fn keep_awake(&self) -> Result<Awake> {
+    /// Keeps the GPU [awake](Awake), each launch meant to take `launch`.
+    pub fn keep_awake(&self, launch: Duration) -> Result<Awake> {
         let kernel = Kernel::new(Family::Awake, "spin", &["uint".into()]);
         let pipeline = self.kernels.get(kernel)?;
         let queue = self.device.newCommandQueue().ok_or_else(failed)?;
@@ -64,6 +63,7 @@ impl Backend {
             queue,
             pipeline,
             out,
+            long: launch.as_secs_f64(),
             rounds: 2e4,
             last: None,
         };
@@ -83,6 +83,9 @@ impl Backend {
 }
 
 impl Awake {
+    /// How long a launch is meant to take, unless another length is asked for.
+    pub const LAUNCH: Duration = Duration::from_micros(50);
+
     /// Ends it, as dropping it does, and says why a launch failed, if one did.
     pub fn finish(mut self) -> Outcome {
         self.end()
@@ -109,6 +112,8 @@ struct Spinning {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Pipeline,
     out: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Seconds a launch is meant to take.
+    long: f64,
     /// How far each thread counts, so that a launch takes as long as it's meant to.
     rounds: f64,
     last: Option<Launch>,
@@ -130,8 +135,7 @@ impl Spinning {
             };
             before.waitUntilCompleted();
             if let Some([start, end]) = ran(&before).filter(|[start, end]| end > start) {
-                let [least, most] = ROUNDS;
-                self.rounds = (rounds * LONG / (end - start)).clamp(least, most);
+                self.rounds = adjusted(rounds, self.long, end - start);
             }
             outcome(&before)
         })
@@ -173,6 +177,12 @@ impl Spinning {
     }
 }
 
+/// Rounds for a launch to take `long` seconds, if `rounds` took `took`.
+fn adjusted(rounds: f64, long: f64, took: f64) -> f64 {
+    let [least, most] = ROUNDS;
+    (rounds * long / took).clamp(least, most)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{thread, time::Duration};
@@ -180,12 +190,10 @@ mod tests {
     use rheon_core::{Backend as _, Completion as _, DType, Queue as _, TensorDesc, TensorView};
     use rheon_layers::base::Add as _;
 
-    use super::Backend;
+    use super::{Awake, Backend, ROUNDS, adjusted};
 
-    /// Other work goes on, with the same answers, and it can be started and stopped again and again.
-    #[test]
-    fn a_gpu_that_is_kept_awake_computes_the_same() {
-        let backend = Backend::new().unwrap();
+    /// Twenty sums of a vector with itself, on a queue of their own, as bytes.
+    fn sums(backend: &Backend) -> Vec<u8> {
         let bytes: Vec<u8> = (0..4096_u16)
             .flat_map(|v| f32::from(v).to_le_bytes())
             .collect();
@@ -193,28 +201,61 @@ mod tests {
         let x = backend
             .upload(&TensorView::new(desc.clone(), &bytes).unwrap())
             .unwrap();
-        let sum = || {
-            let queue = backend.new_queue().unwrap();
-            let mut out = backend.alloc(&desc).unwrap();
-            for _ in 0..20 {
-                let mut batch = queue.batch();
-                backend
-                    .add(&mut batch, DType::F32, &x, &x, &mut out)
-                    .unwrap();
-                queue.commit(batch).wait_host().unwrap();
-            }
-            out.to_bytes()
-        };
-        let want = sum();
+
+        let queue = backend.new_queue().unwrap();
+        let mut out = backend.alloc(&desc).unwrap();
+        for _ in 0..20 {
+            let mut batch = queue.batch();
+            backend
+                .add(&mut batch, DType::F32, &x, &x, &mut out)
+                .unwrap();
+            queue.commit(batch).wait_host().unwrap();
+        }
+        out.to_bytes()
+    }
+
+    /// Rounds scale with the length asked for, and stay between their bounds.
+    #[test]
+    fn rounds_are_adjusted_to_the_length_asked_for() {
+        // 1,000 rounds that took 66 µs, asked for 50 µs.
+        assert_eq!(adjusted(1e3, 50e-6, 66e-6).round(), 758.0);
+
+        let [least, most] = ROUNDS;
+        assert_eq!(adjusted(1e3, 0.0, 66e-6), least);
+        assert_eq!(adjusted(1e8, 1.0, 1e-6), most);
+    }
+
+    /// Other work goes on, with the same answers, and it can be started and stopped again and again.
+    #[test]
+    fn a_gpu_that_is_kept_awake_computes_the_same() {
+        let backend = Backend::new().unwrap();
+        let want = sums(&backend);
+
         for _ in 0..3 {
-            let awake = backend.keep_awake().unwrap();
-            assert_eq!(sum(), want);
+            let awake = backend.keep_awake(Awake::LAUNCH).unwrap();
+            assert_eq!(sums(&backend), want);
             thread::sleep(Duration::from_millis(5));
             awake.finish().unwrap();
         }
-        let two = [backend.keep_awake(), backend.keep_awake()];
-        assert_eq!(sum(), want);
+
+        let two = [
+            backend.keep_awake(Awake::LAUNCH),
+            backend.keep_awake(Awake::LAUNCH),
+        ];
+        assert_eq!(sums(&backend), want);
         drop(two);
-        drop(backend.keep_awake().unwrap());
+        drop(backend.keep_awake(Awake::LAUNCH).unwrap());
+    }
+
+    /// Launches of 500 µs leave the answers the same too.
+    #[test]
+    fn a_gpu_kept_awake_by_long_launches_computes_the_same() {
+        let backend = Backend::new().unwrap();
+        let want = sums(&backend);
+
+        let awake = backend.keep_awake(Duration::from_micros(500)).unwrap();
+        assert_eq!(sums(&backend), want);
+        thread::sleep(Duration::from_millis(5));
+        awake.finish().unwrap();
     }
 }

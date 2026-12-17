@@ -444,16 +444,29 @@ impl Section for PlacementSettings {
 }
 
 /// The host.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct HostSettings {
     /// Whether the GPU is kept from sleeping between steps.
     pub awake: bool,
+    /// Microseconds each launch that keeps the GPU awake is meant to take. A step may wait for the one that runs.
+    pub awake_launch_us: u64,
     /// A file on this host to write every command buffer's times to, as it completes, for diagnostics; none writes nothing.
     pub gpu_times: Option<PathBuf>,
     /// Rows an expert from which a forward product decodes escaped weights first instead of reading them in place; none reads them in
     /// place. Measured per host class.
     pub escaped_decoded_from: Option<usize>,
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        Self {
+            awake: false,
+            awake_launch_us: 50,
+            gpu_times: None,
+            escaped_decoded_from: None,
+        }
+    }
 }
 
 impl Section for HostSettings {
@@ -509,5 +522,26 @@ impl BackendSettings {
     /// Bytes of freed memory kept for reuse.
     pub fn keep_freed(&self) -> Result<usize> {
         bytes(self.keep_freed_mib, 1 << 20)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rheon_settings::Layers;
+
+    use super::{BackendSettings, HostSettings};
+
+    fn host(layers: Layers) -> HostSettings {
+        let mut settings = layers.settings().unwrap();
+        BackendSettings::read(&mut settings, false).unwrap().host
+    }
+
+    /// The launches that keep the GPU awake take 50 µs unless a change says otherwise.
+    #[test]
+    fn awake_launches_are_a_setting() {
+        assert_eq!(host(Layers::new()).awake_launch_us, 50);
+
+        let changed = Layers::new().change("host.awake_launch_us=500").unwrap();
+        assert_eq!(host(changed).awake_launch_us, 500);
     }
 }

@@ -70,12 +70,12 @@ pub use metal::{Flags, Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonR
 
 #[cfg(target_os = "macos")]
 mod metal {
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
 
     use rheon_arch_deepseek4::{CandidateParams, Picked, candidates};
     use rheon_backend_metal::{
-        Backend, Buffer, Form, Matrix, PickForm, Queue, ReadForm, attend_picked_in, pick_best_in,
-        product_in,
+        Awake, Backend, Buffer, Form, Matrix, PickForm, Queue, ReadForm, attend_picked_in,
+        pick_best_in, product_in,
     };
     use rheon_bench::{
         Engine, Error, Result, Times,
@@ -108,39 +108,59 @@ mod metal {
         read, scan, weighted,
     };
 
-    /// How an engine on Metal runs: whether it notes what the GPU ran, each launch apart, and keeps the GPU awake.
+    /// How an engine on Metal runs: whether it notes what the GPU ran, each launch apart, and keeps the GPU awake, with launches
+    /// of what length.
     #[derive(Clone, Copy, Debug, Default)]
     pub struct Flags {
         pub timed: bool,
         pub apart: bool,
-        pub awake: bool,
+        pub awake: Option<Duration>,
         pub kept: bool,
     }
 
     impl Flags {
-        /// From words: `times`, `apart`, `awake`, `kept` (1 GiB of freed memory kept, to be used again).
+        /// From words: `times`, `apart`, `awake` (launches of the backend's length) or `awake=<µs>`, `kept` (1 GiB of freed memory
+        /// kept, to be used again).
         pub fn new(words: &[&str]) -> Result<Self> {
             let mut flags = Self::default();
             for word in words {
                 match *word {
                     "times" => flags.timed = true,
                     "apart" => flags.apart = true,
-                    "awake" => flags.awake = true,
+                    "awake" => flags.awake = Some(Awake::LAUNCH),
                     "kept" => flags.kept = true,
-                    other => return Err(Error::new(format!("no flag {other}"))),
+                    other => {
+                        let micros = (other.strip_prefix("awake="))
+                            .ok_or_else(|| Error::new(format!("no flag {other}")))?;
+                        let micros = micros
+                            .parse()
+                            .map_err(|e| Error::new(format!("{other}: {e}")))?;
+                        flags.awake = Some(Duration::from_micros(micros));
+                    }
                 }
             }
             Ok(flags)
         }
+
+        /// Keeps `backend`'s GPU awake, if they ask.
+        pub fn keep_awake(&self, backend: &Backend) -> Result<Option<Awake>> {
+            (self.awake)
+                .map(|launch| backend.keep_awake(launch))
+                .transpose()
+                .map_err(told)
+        }
+
+        /// How long the launches that keep the GPU awake are meant to take, in µs; none if it isn't kept awake.
+        pub fn awake_launch_us(&self) -> Option<u128> {
+            self.awake.map(|launch| launch.as_micros())
+        }
     }
 
-    /// A Metal backend and its queue, which note what the GPU ran if `timed`.
+    /// A Metal backend and its queue, which note what the GPU ran if `timed`, as each launch apart is.
     struct Device {
         backend: Backend,
-        timed: bool,
-        apart: bool,
-        awake: Option<rheon_backend_metal::Awake>,
-        kept: bool,
+        flags: Flags,
+        _awake: Option<Awake>,
     }
 
     impl Device {
@@ -148,31 +168,29 @@ mod metal {
             if flags.kept {
                 backend.keep_freed(1 << 30);
             }
-            let awake = flags
-                .awake
-                .then(|| backend.keep_awake())
-                .transpose()
-                .map_err(told)?;
+            let awake = flags.keep_awake(&backend)?;
             Ok(Self {
                 backend: backend.with_launches_apart(flags.apart),
-                timed: flags.timed || flags.apart,
-                apart: flags.apart,
-                awake,
-                kept: flags.kept,
+                flags: Flags {
+                    timed: flags.timed || flags.apart,
+                    ..flags
+                },
+                _awake: awake,
             })
         }
 
         fn flags(&self) -> serde_json::Value {
             json!({
-                "launches_apart": self.apart,
-                "device_times": self.timed,
-                "awake": self.awake.is_some(),
-                "freed_memory_kept": self.kept,
+                "launches_apart": self.flags.apart,
+                "device_times": self.flags.timed,
+                "awake": self.flags.awake.is_some(),
+                "awake_launch_us": self.flags.awake_launch_us(),
+                "freed_memory_kept": self.flags.kept,
             })
         }
 
         fn queue(&self) -> Result<Queue> {
-            let queue = if self.timed {
+            let queue = if self.flags.timed {
                 self.backend.new_timed_queue()
             } else {
                 self.backend.new_queue()
@@ -196,10 +214,10 @@ mod metal {
             let id = batch.id();
             let made = record(&mut batch).map_err(told)?;
             queue.commit(batch).wait_host().map_err(told)?;
-            if self.timed {
+            if self.flags.timed {
                 let ran = queue.take_times(id);
                 times.device(device(&ran.iter().map(|r| r.gpu).collect::<Vec<_>>()));
-                if self.apart {
+                if self.flags.apart {
                     for (name, nanos) in launch_times(&ran) {
                         times.add(&name, nanos);
                     }

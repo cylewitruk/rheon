@@ -1,7 +1,7 @@
 //! What is Metal's: the backend prepared as the host's settings say (GPU times, the hold that keeps it awake, the memory it keeps), and
 //! with `transport-apple-rdma`, the link between hosts over Thunderbolt RDMA.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::Result;
@@ -27,7 +27,10 @@ impl Prepare for Backend {
         }
         let backend = Arc::new(backend);
         backend.keep_freed(settings.keep_freed()?);
-        let awake = host.awake.then(|| backend.keep_awake()).transpose()?;
+        let launch = Duration::from_micros(host.awake_launch_us);
+        let awake = (host.awake)
+            .then(|| backend.keep_awake(launch))
+            .transpose()?;
         Ok((backend, awake))
     }
 }
@@ -249,5 +252,22 @@ mod tests {
         let catalog = fixture::catalog_of::<fixture::Five>((), &matrices, DType::BF16, &paletted);
         let as_it_runs = fixture::Every(vec![[Fused, Stored, Rounded, Stored, Fused].into()]);
         reads(&backend, &catalog, fixture::KEYS, &as_it_runs).unwrap();
+    }
+}
+
+/// The launches that keep the GPU awake.
+#[cfg(test)]
+mod awake {
+    use std::time::Duration;
+
+    use rheon_backend_metal::Awake;
+
+    use crate::builder::sections::HostSettings;
+
+    /// The setting's default is the backend's.
+    #[test]
+    fn launches_take_the_backends_length_unless_set() {
+        let launch = Duration::from_micros(HostSettings::default().awake_launch_us);
+        assert_eq!(launch, Awake::LAUNCH);
     }
 }
