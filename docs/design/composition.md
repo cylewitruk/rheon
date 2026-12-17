@@ -131,8 +131,19 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   which a catalog is made, and each part's router on the host (`Resolved::routers`). `build_with` makes the decoder of their catalog
   and store (`ExpertsOn`), refused before anything is uploaded unless the catalog holds each part's experts, as many and of the
   settings described, each part's router read and uploaded; `build` is the same for a model without them. A route names what it
-  scores and picks by and its logits' type (`RouteChoice`), as a guesser ranks experts. The builder builds them alone
+  scores and picks by and its logits' type (`RouteChoice`), as a guesser ranks experts. The builder builds them alone and over ranks
   ([below](#builder)).
+- **Ranks compare specs** by a trait of the chosen piece over its description (`Compared`), asked only of a model run over ranks: a
+  name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
+  `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
+  arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names.
+  A route's scores and picks have no description and are named alone (`ComparedKind`); routed experts write their expert and how their
+  router is read, not how they run nor whether a checkpoint may lack them. A spec of compared choices (`ComparedChoices`, every slot's piece and the
+  experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
+  with their key) and each part it runs. `agree` names the first place two such differ, by its path, a setting that one lacks among
+  them, or says the rows' types differ.
+  What is compared is what ranks' shared work computes: backends, budgets, stores, how experts are read, links and tensors' names may
+  differ. Saving a spec to read it again would be a trait of its own.
 
 ## Builder
 
@@ -176,14 +187,19 @@ its resolved spec.
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
 ([above](#models-composed-in-code)): the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by
-its experts' kind (`SpecKind`), and the steps that need a family (`routing_over`, `serving_over`, text) are a family's alone;
-`with_experts` is a routed spec's too. Its tensors need no folder (`Tensors::of`), which a family's model can't be built without. A
+its experts' kind (`SpecKind`), and text, which needs a family, is a family's alone; `with_experts`, `routing_over` and `serving_over`
+are a routed spec's too (by its kind, `Kinded`). Its tensors need no folder (`Tensors::of`), which a family's model can't be built without. A
 folder's `config.json`, if it has one, is read only for what it says of quantization. The matrices that are held against the format are
 exactly those the spec loads (`Resolved::names`, of each description's `Named`), and its experts' records (`Resolved::records`), as the
 source holds them (`Opened::described`); a reply ends at its stops alone, where a family's takes the end tokens its folder gives in their
 place. A family holds a folder to what it reads (`Family::reads`), which may be wider than its spec's names: Llama's reads every tensor
 under a layer's name. Its experts are read from the tensors given (`OnDemand::keeping(Faded).reading(Given)`) unless told otherwise.
-Alone today: ranks don't compare specs yet.
+Over ranks, each rank is given a spec of its own and its own tensors, and builds as a family's rank does, of its spec opened as it is
+alone once the others are linked, with no folder's end tokens nor text. What ranks agree on is the routing and serving builds' alone,
+not the loading contract's: a family's config and what its model shares (`FromFolder::shared`), or, for a spec whose choices are
+compared (`ComparedChoices`, which building alone never asks), its spec as compared, sent once by the rank that routes and checked by
+each rank that serves against its own, which names the first difference (`agree`); the experts' arithmetic and how they are quantized
+are checked beside either, as before. A rank whose tensors hold neither end says its rows' type (`Spec::rows`), which is compared.
 
 **The form tensors are stored in** (`rheon::builder::tensors`). A call names the format's type, as kernels are chosen by it:
 `stored_as::<Q>()`, with `Dense` for unquantized weights, or `stored_with(numbers)`. The format makes itself from the folder's files

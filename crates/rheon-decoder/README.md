@@ -69,7 +69,9 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
   and kept rows of the one made by hand, built by hand or alone through the builder
   ([`rheon/tests/routed_spec.rs`](../rheon/tests/routed_spec.rs)). What the builder asks of them before loading knows no backend:
   their records' names (`Resolved::records`), routers on the host (`Resolved::routers`), and what a route ranks by (`RouteChoice`).
-- **Open:** a spec over ranks, and the other families as specs ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
+  Over ranks, a spec of compared pieces (`Compared`, `ComparedChoices`) is written as a tree of each piece's name and settings, not
+  its tensors' names, and `agree` names the first place two ranks' differ.
+- **Open:** the other families as specs ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know
 

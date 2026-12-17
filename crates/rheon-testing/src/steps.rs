@@ -9,7 +9,8 @@ use std::{
 use rheon_core::{
     Backend, Commit, Completion as _, Cut, Draft, Drive, ReadBack, Sequence, Step,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape},
-    lower::Arch,
+    lower::{Arch, Lower},
+    pass::{self, Pass, Takes},
 };
 use rheon_layers::base::load;
 
@@ -28,6 +29,32 @@ pub fn step<B: ReadBack, A: Drive<B>>(
     next: Option<u32>,
 ) -> Vec<f32> {
     step_paced(backend, model, sequence, tokens, (next, None), &|| {})
+}
+
+/// As [`step`], its plan rewritten by `passes`, which lower what they insert: a step of experts run over ranks, say. It gives no
+/// token after the rows, so a model whose guess is decided after them panics.
+pub fn step_passed<B, A, P>(
+    backend: &B,
+    model: (&A, &A::Config),
+    passes: &P,
+    sequence: &mut Sequence<A::State, B>,
+    tokens: &[u32],
+) -> Vec<f32>
+where
+    B: ReadBack,
+    A: Drive<B>,
+    P: Pass<B>,
+    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+{
+    let shape = if tokens.len() == 1 {
+        StepShape::Decode { sequences: 1 }
+    } else {
+        StepShape::Prefill {
+            tokens: tokens.len(),
+        }
+    };
+    let ran = (tokens, shape, None);
+    run(backend, model, passes, &mut [sequence], ran, None, &|| {})
 }
 
 /// As [`step`], or, given how many rows it keeps, a check of the tokens after the first, whose rows are staged checked.
@@ -57,7 +84,7 @@ pub fn step_paced<B: ReadBack, A: Drive<B>>(
         (None, n) => StepShape::Prefill { tokens: n },
     };
     let ran = (tokens, shape, kept);
-    run(backend, model, &mut [sequence], ran, next, before_rows)
+    run(backend, model, &(), &mut [sequence], ran, next, before_rows)
 }
 
 /// The scores of every row of a step of `shape` of `sequences`, as many of `tokens` each, all kept, of a model that doesn't guess.
@@ -71,6 +98,7 @@ pub fn step_of_each<B: ReadBack, A: Drive<B>>(
     run(
         backend,
         model,
+        &(),
         sequences,
         (tokens, shape, None),
         None,
@@ -78,21 +106,30 @@ pub fn step_of_each<B: ReadBack, A: Drive<B>>(
     )
 }
 
-/// A step of `sequences`, as many of `tokens` each, of which each keeps `kept` rows, or all; a model that guesses, of one sequence.
-fn run<B: ReadBack, A: Drive<B>>(
+/// A step of `sequences`, as many of `tokens` each, of which each keeps `kept` rows, or all, its plan rewritten by `passes`; a model
+/// that guesses, of one sequence.
+fn run<B, A, P>(
     backend: &B,
     (model, config): (&A, &A::Config),
+    passes: &P,
     sequences: &mut [&mut Sequence<A::State, B>],
     (tokens, shape, kept): (&[u32], StepShape, Option<usize>),
     next: Option<u32>,
     before_rows: &impl Fn(),
-) -> Vec<f32> {
-    let plan = A::plan(
+) -> Vec<f32>
+where
+    B: ReadBack,
+    A: Drive<B>,
+    P: Pass<B>,
+    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+{
+    let mut plan = A::plan(
         config,
         shape,
         &mut PlanCtx::new(backend).scoring(Scored::Every),
     )
     .unwrap();
+    passes.run(&mut plan).unwrap();
     let (cuts, lands) = model.cuts(&plan);
     let queue = backend.new_queue().unwrap();
     let mut step = Step::new(&queue);
@@ -129,10 +166,11 @@ fn run<B: ReadBack, A: Drive<B>>(
     }
     let mut lands = lands.iter().zip(rows_landings(&plan, &cuts));
     let members: Vec<&Sequence<A::State, B>> = sequences.iter().map(|s| &**s).collect();
+    let lowerers = (Arch(model), pass::lowerer::<B, A, P>(passes, model));
     step.encode_segmented(
         &queue,
         &plan,
-        &Arch(model),
+        &lowerers,
         &mut values,
         &members,
         &cuts,
@@ -145,7 +183,7 @@ fn run<B: ReadBack, A: Drive<B>>(
         },
     )
     .unwrap();
-    drop(members);
+    drop((members, lowerers));
     let done = step.submit(&queue).unwrap();
     done.done().wait_host().unwrap();
     let accepted = vec![kept.unwrap_or(rows); sequences.len()];

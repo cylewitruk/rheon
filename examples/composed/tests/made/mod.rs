@@ -1,6 +1,6 @@
 //! What the crate's models share: sizes, ends and joins, made-up weights in memory, and a model built of them through the builder.
 
-#![allow(dead_code, reason = "each test uses some of it")]
+#![allow(dead_code, unused_macros, reason = "each test uses some of it")]
 
 use rheon::{
     DType, Dense, TensorDesc, TensorFile,
