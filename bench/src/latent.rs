@@ -398,10 +398,7 @@ mod metal {
             if flags.kept {
                 backend.keep_freed(1 << 30);
             }
-            let awake = (flags.awake)
-                .then(|| backend.keep_awake())
-                .transpose()
-                .map_err(told)?;
+            let awake = flags.keep_awake(&backend)?;
             Ok(Self {
                 arm,
                 backend,
@@ -799,7 +796,8 @@ mod metal {
                 "launches_counted": self.flags.timed,
                 "arithmetic": format!("{:?}", ready.arithmetic),
                 "chunks": chunks,
-                "awake": self.flags.awake,
+                "awake": self.flags.awake.is_some(),
+                "awake_launch_us": self.flags.awake_launch_us(),
                 "freed_memory_kept": self.flags.kept,
                 "language": "Rust",
             });

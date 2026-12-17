@@ -3,8 +3,8 @@
 //! use it again.
 //!
 //! Of single parts: `engine mix` and `engine scan`, each with any of `times` for the device's times, `apart` for each launch's,
-//! `awake` to keep the GPU awake and `kept` to use freed memory again; `engine fp <form>`, a product with a matrix of small floats
-//! in form `packed` or `mlx`, with the same flags, and
+//! `awake` to keep the GPU awake (`awake=<µs>` with launches of that length) and `kept` to use freed memory again;
+//! `engine fp <form>`, a product with a matrix of small floats in form `packed` or `mlx`, with the same flags, and
 //! for groups that take turns `grouped` (one call, the default) or `copied` (each group's rows copied out and back); `engine read <form>`,
 //! rows reading by picks in the form chosen for each sequence (`chosen`), or in form `tree`, `head<splits>` (by head), `heads<splits>` (8 heads together) or
 //! `once<splits>` (their scores once), with the same flags; `engine index <form>`, a piece of an index of weighted heads in the form

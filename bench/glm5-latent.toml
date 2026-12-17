@@ -8,12 +8,12 @@
 # `tokens-decode1` (blocks of 1), and `mixed-prompt16`, a replay's chunk of 16 rows whose first 8 read every place and round in
 # stages and the rest once.
 #
-# This checkout's engine, then the original op's, built from `cbca65f` with the bench of this checkout's commit beside it, but for
-# the files that don't build there (OLD: any new folder):
+# This checkout's engine, then the original op's, built from `cbca65f` with the bench of `665e5a0` beside it, the last whose flags
+# build there, but for the files that don't build there (OLD: any new folder):
 #
 #     cargo build --release --manifest-path bench/Cargo.toml
 #     git worktree add --detach OLD cbca65f
-#     git -C OLD checkout "$(git rev-parse HEAD)" -- bench ':!bench/src/single.rs' ':!bench/Cargo.lock'
+#     git -C OLD checkout 665e5a0 -- bench ':!bench/src/single.rs' ':!bench/Cargo.lock'
 #     CARGO_TARGET_DIR="$PWD/bench/target/original" cargo build --release --manifest-path OLD/bench/Cargo.toml --no-default-features --bin engine
 #     cargo run --release -p rheon-bench -- run bench/glm5-latent.toml --to <folder>
 #
@@ -26,7 +26,8 @@
 #       .case, .first, (.ratio.high // .barred // "no interval")] | @tsv'
 #
 # It uses the GPU. Nothing else should use the machine. An engine's words after its arm are flags: `awake` keeps the GPU awake
-# (two launches of about 500 µs always under way on a queue of their own), `kept` keeps 1 GiB of freed memory, as a decoder may, and
+# (two launches always under way on a queue of their own, of 500 µs in `original`, which takes no other length; the others ask for
+# the same, `awake=500`), `kept` keeps 1 GiB of freed memory, as a decoder may, and
 # `times` adds the GPU's times and the host's phases around them (`encode`, `queued`, `completion`); an engine with it needs
 # `diagnostic = true` in its table, as it measures more than time. Every engine here has `awake` and `kept`; one without `awake` is the control without it. The check before
 # timing asks every engine for the bytes of the one checked first, `original`. Inputs are made once, in `bench/target/latent-inputs`
@@ -45,10 +46,10 @@ compare = [
 command = ["bench/target/original/release/engine", "latent", "whole", "awake", "kept"]
 
 [engine.whole]
-command = ["bench/target/release/engine", "latent", "whole", "awake", "kept"]
+command = ["bench/target/release/engine", "latent", "whole", "awake=500", "kept"]
 
 [engine.parts]
-command = ["bench/target/release/engine", "latent", "parts", "awake", "kept"]
+command = ["bench/target/release/engine", "latent", "parts", "awake=500", "kept"]
 
 [kind.latent-layer]
 generate = ["bench/target/release/parts", "generate"]

@@ -15,6 +15,7 @@ Kernels, launches and products, measured alone on made-up weights unless a row s
 | [Maps of heads in one launch](model-layers.md#maps-of-heads-in-one-launch) | Layers with latent attention: maps of heads one by one, at once, and in one launch |
 | [The GPU's clock](model-layers.md#the-gpus-clock) | Four latent layers decoding with a pause after each token: time a token and the GPU's clock, by pause |
 | [Something to do for the GPU](gpu-kept-awake.md) | GLM-5.3-Flash on two hosts: each rank's GPU kept awake or not; ms a token, clock and power |
+| [How long a keep-awake launch takes](keep-awake-launch-length.md) | Launches of 500, 100 and 50 µs: Qwen4-35B-A3B's decode, prompt and peak memory through `rheon run`, and GLM-5's latent layer's single-row decode by parts against the whole op |
 | [Rows of a prompt in latent attention](prompt-rows-together.md) | A 1,973-token prompt on two hosts: each row's read in a launch of its own against rows together |
 | [Products of several rows](fused-products.md#experts-alone) | 133 experts of 4096 by 2048, 4 bits: `Stored` against `Fused`, at 28 rows and at 1, on both host classes |
 | [Latent attention by shared parts](latent-attention-by-parts.md) | A step of GLM-5's latent attention layer at GLM-5.3-Flash's sizes, made-up weights, `bf16` and 4 bits, both profiles: the shared parts composed against the backend's whole op before and after it moved onto them, and those two against each other; decode at histories 2,047 to 128,000, four sequences, prompts of 16 to 512 rows, in paired blocks |

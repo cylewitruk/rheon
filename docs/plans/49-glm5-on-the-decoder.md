@@ -69,7 +69,9 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
   original op's time and 1.43 of today's, 16 and 17 rows at up to 1.13 of today's; three more whose intervals straddle 1.05. Since
   Metal's latent read launches rows first, the failing cases timed again are over in 7 of 40 comparisons, all single-row decode,
   whose times sit on the 0.5 ms steps of the launches that keep the GPU awake; every prompt passes. Without them, decode at 2,047
-  and 2,049 is level with `bf16` and unsettled with 4 bits. Next: decide how the bar treats keeping the GPU awake.
+  and 2,049 is level with `bf16` and unsettled with 4 bits. With launches of 50 µs, now the default, the parts are within 0.99 to
+  1.008 of the whole op there, one interval straddling 1.05 ([measured](../benchmarks/backends/keep-awake-launch-length.md)). Next:
+  decide how the bar treats keeping the GPU awake.
 
 Picks per group or head, other poolers and scorers, forced blocks, softcap and an FP8 index cache stay out of scope; the choices above
 don't preclude them.

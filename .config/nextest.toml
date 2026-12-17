@@ -4,13 +4,14 @@
 filter = 'rdeps(rheon-backend-metal)'
 retries = { backoff = "fixed", count = 2, delay = "2s" }
 
-# These have that GPU to themselves. Failed launches have clustered around the first, in tests beside it too; the second keeps the GPU
+# These have that GPU to themselves. Failed launches have clustered around the first, in tests beside it too; the others keep the GPU
 # busy while other work runs.
 [[profile.ci.overrides]]
 filter = '''
 package(rheon-backend-metal) & (
     test(=affine::tests::rows_that_take_turns_equal_products_alone)
     | test(=awake::tests::a_gpu_that_is_kept_awake_computes_the_same)
+    | test(=awake::tests::a_gpu_kept_awake_by_long_launches_computes_the_same)
 )
 '''
 threads-required = "num-test-threads"

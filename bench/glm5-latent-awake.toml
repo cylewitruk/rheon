@@ -1,0 +1,74 @@
+# GLM-5's latent attention layer on Metal, single-row decode at histories 2,047 and 2,049, by the backend's whole op (`whole`) and by
+# shared parts (`parts`), the GPU kept awake by launches of 500, 100 and 50 µs: `parts` against `whole` at each length, `parts` at 50
+# µs against itself and against 500 µs. The cases are `decode1`'s in `glm5-latent.toml`, which says what they are; inputs are shared
+# with it, in `bench/target/latent-inputs`.
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/glm5-latent-awake.toml --to <folder>
+#     cargo run --release -p rheon-bench -- ratios <folder>
+#
+# It uses the GPU. Nothing else should use the machine.
+
+compare = [
+    ["whole-500", "parts-500"],
+    ["whole-100", "parts-100"],
+    ["whole-50", "parts-50"],
+    ["parts-50", "parts-50"],
+    ["parts-500", "parts-50"],
+]
+
+[engine.whole-500]
+command = ["bench/target/release/engine", "latent", "whole", "awake=500", "kept"]
+
+[engine.parts-500]
+command = ["bench/target/release/engine", "latent", "parts", "awake=500", "kept"]
+
+[engine.whole-100]
+command = ["bench/target/release/engine", "latent", "whole", "awake=100", "kept"]
+
+[engine.parts-100]
+command = ["bench/target/release/engine", "latent", "parts", "awake=100", "kept"]
+
+[engine.whole-50]
+command = ["bench/target/release/engine", "latent", "whole", "awake=50", "kept"]
+
+[engine.parts-50]
+command = ["bench/target/release/engine", "latent", "parts", "awake=50", "kept"]
+
+[kind.latent-layer]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "0"]
+# Every set of rows.
+keep = [0, 1, 2, 3, 4, 5, 6, 7]
+
+[run]
+blocks = 6
+settle_ms = 1000
+inputs = "bench/target/latent-inputs"
+
+[[case]]
+name = "decode1"
+kind = "latent-layer"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+hidden = 4096
+heads = 64
+query = 256
+value = 256
+latent = 512
+rank = 1536
+index = { heads = 32, dim = 128, topk = 2048, block = 4 }
+weights = "dense"
+profile = "native"
+history = 2047
+rows = 1
+sequences = 1
+layout = "segments"
+segment = 4096
+seed = 1
+
+[case.sweep]
+"with.weights" = ["dense", "affine4"]
+"with.profile" = ["native", "replay"]
+"with.history" = [2047, 2049]

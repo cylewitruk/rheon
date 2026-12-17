@@ -71,7 +71,7 @@ small_frames = [5, 9]
 helper_share = 0.5
 
 [host]
-# Keeps the GPU from sleeping between steps.
+# Keeps the GPU from sleeping between steps, with launches of `awake_launch_us` (50 unless set); a step may wait for one.
 awake = true
 # Escaped experts that a call gives 32 rows or more, each in its own launch, are decoded first, then read plain: on both Apple host
 # classes, decoding first took 16 to 21% less GPU time at 32 rows an expert, about the same at 24, and more below.

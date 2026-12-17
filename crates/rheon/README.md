@@ -126,5 +126,5 @@ let mut ready = Engine::composed(spec)
   stops.
 - **Settings are layered** (`rheon::settings::Layers`: a preset, a host's file, changes) and read strictly: what nothing reads is
   reported. Without settings each part takes its defaults, but a routed model's store has none for its room (`store.gib`).
-  `host.awake`, `host.gpu_times` and `host.escaped_decoded_from` are Metal's; the CPU and CUDA ignore them.
+  `host.awake`, `host.awake_launch_us`, `host.gpu_times` and `host.escaped_decoded_from` are Metal's; the CPU and CUDA ignore them.
 - **`testing`** brings `rheon-testing`, which isn't published; it is for tests.

@@ -16,7 +16,7 @@ how results are checked and how engines are compared.
 | ---- | ---- |
 | `experts` | The kind `routed-experts` (one layer's experts): `experts generate <case> <folder>`, `experts check <limit> <case> <outputs>` |
 | `parts` | The kinds of single parts, the same two commands: `fp-product`, `gated-mix`, `index-scan`, `latent-layer`, `picked-read`, `row-copies`, `table-rows`, `weighted-index` |
-| `engine` | rheon's engines: `cpu`, `cpu-steps` and `metal` for experts; `mix`, `scan`, `fp`, `read`, `index`, `latent`, `copies` and `reads` for single parts, with flags for device times, keeping the GPU awake and reusing freed memory |
+| `engine` | rheon's engines: `cpu`, `cpu-steps` and `metal` for experts; `mix`, `scan`, `fp`, `read`, `index`, `latent`, `copies` and `reads` for single parts, with flags for device times, keeping the GPU awake (`awake`, or `awake=<µs>` for launches of that length) and reusing freed memory |
 | `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv` |
 | `experts.toml`, `mix.toml`, `scan.toml`, `table.toml` | The cases and comparisons that were run: experts against MLX, Qwen4's gated mix and index scan on Metal, table rows read from disk |
 | `fp.toml`, `fp-grouped.toml`, `read-wide.toml`, `read-blocks.toml`, `index.toml`, `index-picks.toml` | The same for DeepSeek-V4.1's device work on Metal: products in blocks of floats, the read and the index |
