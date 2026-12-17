@@ -243,14 +243,15 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 3 | **Routed experts:** the record | A record in `docs/benchmarks/decoder/`, run on a device: the lines Qwen3.5's crate lost, what a next family writes, and speed and memory against `main` before the step, of Qwen4 and Qwen3.5 and of the dense paths the step touched (Llama's spec, the made-up dense model) |
+| 3 | **Routed experts:** what the record didn't time | Run on a device and measured the same way: speed and memory against `main` before the step (`72fbc49`) of Qwen3.5 and of the dense paths the step touched (Llama's spec, the made-up dense model), made-up, and why Qwen4's peak footprint grew by 3 to 20 MB, added to [routed experts by spec](../benchmarks/decoder/routed-experts-by-spec.md); Qwen3.5's checkpoint with [#165](https://github.com/cylewitruk/rheon/issues/165) |
 | 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |
 
 The design documents and the port-model and new-capability skills change with each step. After step 3, what says whether 4 and 5 go
-on is what a family's crate lost in lines, how much a next family would write, and that no model runs slower or holds more memory than
-on `main` before the step, measured the same way, beyond the spread of repeated runs and the bytes of its resolved spec.
+on is [routed experts by spec](../benchmarks/decoder/routed-experts-by-spec.md): what a family's crate lost in lines, how much a next
+family would write, and that no model runs slower or holds more memory than on `main` before the step, beyond the spread of repeated
+runs and the bytes of its resolved spec.
 
 What the design holds and what a step builds differ. What a value is, leaving by replacing, new ways to pass values, a stream of
 another type and latent experts are held by the design and built with the first model that needs each.
