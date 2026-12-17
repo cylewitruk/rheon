@@ -66,8 +66,10 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 - **Measured** ([record](../benchmarks/backends/latent-attention-by-parts.md)): not met, 18 of 112 comparisons over the bar (52
   before the whole op ranked a group's rows together again, the parts read by ranges where no row ranks and took the whole op's
   order). Over it: decode at 2,049, up to 1.45 of the whole op's time; Native prompts after 32,768, 512 rows at up to 1.32 of the
-  original op's time and 1.43 of today's, 16 and 17 rows at up to 1.13 of today's; three more whose intervals straddle 1.05. Next:
-  launches, GPU time and the host's phases there (the bench's `times` flag), then a control without the GPU kept awake.
+  original op's time and 1.43 of today's, 16 and 17 rows at up to 1.13 of today's; three more whose intervals straddle 1.05. Since
+  Metal's latent read launches rows first, the failing cases timed again are over in 7 of 40 comparisons, all single-row decode,
+  whose times sit on the 0.5 ms steps of the launches that keep the GPU awake; every prompt passes. Without them, decode at 2,047
+  and 2,049 is level with `bf16` and unsettled with 4 bits. Next: decide how the bar treats keeping the GPU awake.
 
 Picks per group or head, other poolers and scorers, forced blocks, softcap and an FP8 index cache stay out of scope; the choices above
 don't preclude them.

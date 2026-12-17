@@ -5,7 +5,8 @@ onto shared parts; `whole`, the same op after the move, with its ranking of a gr
 composed of the shared parts. The bar for `parts` to replace the whole op: in every case but the timed-only ones, against `original`
 and against `whole`, the upper end of the 95% interval of its time over theirs, unrounded, under 1.05. It isn't met: 18 of the 112
 comparisons are over it, in 13 of 56 cases; in 7 of the 18 the interval straddles 1.05. The first run (2026-12-16), before the
-changes measured here, had 52 over, in 35 cases.
+changes measured here, had 52 over, in 35 cases. [After the read launches rows first](#after-the-read-launches-rows-first), every
+prompt passes, and what is over is single-row decode, whose times sit on the steps of the launches that keep the GPU awake.
 
 ## Setup
 
@@ -160,12 +161,54 @@ rest once.
   prompts after 32,768, 1.08 to 1.13 of the now faster `whole`'s (0.94 to 0.97 of `original`'s); and three whose intervals straddle
   1.05: four sequences, 4 bits, Native, against `whole` (1.046), adjacent at 32,768, `bf16`, Native, against `whole` (1.058), and
   adjacent at 128,000, `bf16`, Native, against `original` (1.047).
-- **Likely causes, from reading the code, not measured:** decode at 2,049 runs a longer chain of small dependent launches (scores,
-  rank, place, check the picks, read) with breaks between encoders; on long prompts `parts` scores and ranks every row before any
-  read, while `whole` reads a group's rows while it scores the next group's.
-- **Decode's samples are still multimodal,** in modes about 0.5 ms apart (near 1.0, 1.5, 2.0 and 2.5 ms): at 2,049 with 4 bits, 85
-  to 88% of `parts`' samples lie within 1.45 to 1.55 ms in both profiles, while `whole`'s split between 1.0 and 1.5 ms. Whether the
-  launches that keep the GPU awake cause the modes isn't tested.
+- **Why long prompts lost, measured:** GPU time per step (the bench's `times` flag) at 512 rows after 32,768, Native: `whole` 234
+  ms, `parts` 324 ms, the host's phases under 2 ms in both. With each launch committed and waited for alone, `parts` does less work
+  than `whole` (327 against 371 ms in all; the latent read, `attend_once`, 168 ms in one launch against 214 ms in 512 of one row),
+  and its step is about that sum: running it without the concurrent encoder costs it 1.7 ms. `whole` gets 170 ms back from its
+  concurrent encoder, mostly by running 16 single-row reads at once; a barrier forced between its scoring and its reads costs it
+  about 10 ms. `parts`' one read has its threadgroups heads first. Launched rows first, it gives the same bytes and its step takes
+  236.7 ms of GPU time against `whole`'s 234.2 (4 bits, wall time: 242.5 against 241.0). Raw results:
+  `glm5-latent-times-2026-12-17`, `glm5-latent-trace-2026-12-17`.
+- **Decode's samples are multimodal because of the launches that keep the GPU awake:** with them, a block's samples sit on steps
+  about 0.5 ms apart (near 1.0, 1.5, 2.0 and 2.5 ms), their launches' length, and GPU time has the same steps. At 2,049, 4 bits,
+  Replay, 97% of `parts`' samples are within 0.125 ms of 1.50 ms and 71% of `whole`'s within 0.125 ms of 1.00, a ratio of 1.46.
+  Without them (the same binaries, both engines without `awake`), there are no such steps: at 2,047 and 2,049 with `bf16`, `parts` /
+  `whole` is 0.97 to 1.00, intervals within 0.93 to 1.03; with 4 bits 0.83 to 0.96, intervals from 0.61 to 1.19, which settles
+  nothing. What in the GPU makes the steps isn't known. Raw results: `glm5-latent-asleep-2026-12-17`.
 
-Not measured yet: launches, GPU time and the host's phases around it (the bench's `times` flag, off here); decode with the GPU not
-kept awake; CUDA; a whole model. Raw results: `glm5-latent-2026-12-17`.
+Not measured yet: CUDA; a whole model.
+
+## After the read launches rows first
+
+Metal's latent read then launches its threadgroups rows first (`[rows, heads]`), the same bytes. The failing cases of the run above,
+and others, timed again on the same host on 2026-12-17 (40 min), built at `6ae1541` with the change (`whole` and `parts`' engine
+`2d095769…`), as [above](#setup) but with three pairs: `parts` against `original`, against `whole`, and against itself. Columns: the
+case; `parts` / `original` and `parts` / `whole` as above; the verdict.
+
+| Case | History | Weights | Profile | `parts` / `original` | `parts` / `whole` | Verdict |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| Decode, one row | 2,049 | 4 bits | Native | 1.082 (1.024 to 1.143) | 1.257 (1.092 to 1.447) | Over both |
+| Decode, one row | 2,049 | 4 bits | Replay | 1.375 (1.336 to 1.415) | 1.462 (1.449 to 1.475) | Over both |
+| Decode, one row | 2,049 | `bf16` | Native | 0.892 (0.829 to 0.959) | 0.948 (0.890 to 1.010) | Pass |
+| Decode, one row | 2,049 | `bf16` | Replay | 1.090 (1.023 to 1.161) | 1.067 (1.007 to 1.131) | Over both |
+| Decode, one row | 128,000 | 4 bits | Native | 0.500 (0.499 to 0.500) | 0.600 (0.598 to 0.602) | Pass |
+| Decode, one row | 128,000 | 4 bits | Replay | 0.424 (0.422 to 0.425) | 0.557 (0.555 to 0.560) | Pass |
+| Decode, one row | 128,000 | `bf16` | Native | 0.570 (0.570 to 0.571) | 0.726 (0.724 to 0.727) | Pass |
+| Decode, one row | 128,000 | `bf16` | Replay | 0.533 (0.532 to 0.534) | 0.697 (0.695 to 0.699) | Pass |
+| Decode, four sequences | 32,768 | 4 bits | Native | 0.629 (0.627 to 0.630) | 1.000 (0.998 to 1.003) | Pass |
+| Decode, four sequences | 32,768 | `bf16` | Native | 0.713 (0.680 to 0.748) | 0.969 (0.933 to 1.006) | Pass |
+| Decode, caches adjacent | 32,768 | 4 bits | Native | 0.998 (0.997 to 1.000) | 0.747 (0.745 to 0.749) | Pass |
+| Decode, caches adjacent | 32,768 | `bf16` | Native | 0.927 (0.859 to 1.001) | 1.138 (1.036 to 1.251) | Over `whole` |
+| Decode, caches adjacent | 128,000 | 4 bits | Native | 0.994 (0.990 to 0.997) | 0.796 (0.795 to 0.797) | Pass |
+| Decode, caches adjacent | 128,000 | `bf16` | Native | 0.997 (0.974 to 1.020) | 0.851 (0.846 to 0.855) | Pass |
+| Prompt, 16 rows | 32,768 | 4 bits | Native | 0.863 (0.858 to 0.868) | 0.995 (0.990 to 1.001) | Pass |
+| Prompt, 16 rows | 32,768 | `bf16` | Native | 0.848 (0.845 to 0.850) | 0.964 (0.962 to 0.966) | Pass |
+| Prompt, 17 rows | 32,768 | 4 bits | Native | 0.834 (0.830 to 0.838) | 0.977 (0.967 to 0.987) | Pass |
+| Prompt, 17 rows | 32,768 | `bf16` | Native | 0.844 (0.841 to 0.847) | 0.963 (0.958 to 0.969) | Pass |
+| Prompt, 512 rows | 32,768 | 4 bits | Native | 0.943 (0.942 to 0.943) | 1.004 (1.004 to 1.005) | Pass |
+| Prompt, 512 rows | 32,768 | `bf16` | Native | 0.963 (0.930 to 0.998) | 1.007 (1.003 to 1.010) | Pass |
+
+Every prompt passes: 512 rows after 32,768 take 1.004 to 1.007 of `whole`'s time (was 1.41 to 1.43) and 0.94 to 0.96 of `original`'s
+(was 1.31 to 1.32), 16 and 17 rows 0.96 to 1.00 of `whole`'s (was 1.08 to 1.13). Over the bar are single-row decode at 2,049 and
+adjacent at 32,768 with `bf16`, Native: the cases whose samples sit on the steps of the launches that keep the GPU awake. The A/A
+controls: of 20, the median upper end is 1.003; 4 reach outside 0.95 to 1.05. Raw results: `glm5-latent-rowsfirst-2026-12-17`.
