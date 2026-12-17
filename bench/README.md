@@ -20,7 +20,7 @@ how results are checked and how engines are compared.
 | `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv` |
 | `experts.toml`, `mix.toml`, `scan.toml`, `table.toml` | The cases and comparisons that were run: experts against MLX, Qwen4's gated mix and index scan on Metal, table rows read from disk |
 | `fp.toml`, `fp-grouped.toml`, `read-wide.toml`, `read-blocks.toml`, `index.toml`, `index-picks.toml` | The same for DeepSeek-V4.1's device work on Metal: products in blocks of floats, the read and the index |
-| `glm5-latent.toml` | A step of GLM-5's latent attention layer on Metal by shared parts, against the whole op built here and at an earlier revision |
+| `glm5-latent.toml` | A step of GLM-5's latent attention layer on Metal by shared parts, built here against a build of an earlier revision |
 | `copies.toml`, `copies-decode.toml` | How Metal copies rows of whole words right after a launch, by a kernel or by blits: cache moves, a draft's join of many rows, and a ranked decode step of GLM-5's latent layer |
 | `reads` | Replays a recording of GLM-5's store on a store built as the engine builds it, or asks it for random experts; `--check true` checks every load |
 | `paletted` | A paletted GLM-5 copy's experts against the same experts plain, through Metal's dispatch: every expert (`sweep`), or recorded steps timed (`timing`) |
@@ -65,8 +65,8 @@ Measured with it, among others ([the records' index](../docs/benchmarks/README.m
 
 ## To know
 
-- `latent`'s `parts` arm needs the feature `parts` (on by default), which GLM-5's crate has only from its composition on; without it, the
-  engine builds at earlier revisions, as `glm5-latent.toml` says.
+- `latent` runs by shared parts alone, under the arm's word `parts`, which earlier builds that have the parts take too, so one
+  settings file runs both, as `glm5-latent.toml` does.
 - The cases are made-up sizes and settings that name no model; `table.toml`'s `checkpoint` case reads a real checkpoint's tables
   from `with.tables.dir`.
 - Runs use the GPU or the disk alone: nothing else should run, and the display should be off. `experts.toml` makes 3.8 GiB of

@@ -34,7 +34,7 @@ use crate::{
 };
 
 #[cfg(target_os = "macos")]
-pub use metal::{Arm, RheonLatent};
+pub use metal::RheonLatent;
 
 /// The name of this kind.
 pub const KIND: &str = "latent-layer";
@@ -258,8 +258,7 @@ fn earlier(outputs: &[Output]) -> Result<Vec<PathBuf>> {
 mod metal {
     use std::{collections::BTreeMap, path::Path};
 
-    #[cfg(feature = "parts")]
-    use rheon_arch_glm5::mixers::{LatentParts, latent_by_parts};
+    use rheon_arch_glm5::mixers::latent_by_parts;
     use rheon_arch_glm5::{Choices, Config};
     use rheon_backend_metal::{Awake, Backend, Buffer, Queue, host_time};
     use rheon_bench::{
@@ -274,8 +273,8 @@ mod metal {
     };
     use rheon_layers::{
         attn::{
-            Chunk, IndexState, IndexWeights, LatentArithmetic, LatentAttention, LatentParams,
-            LatentState, LatentWeights, Rounding,
+            Chunk, IndexState, IndexWeights, LatentArithmetic, LatentParams, LatentState,
+            LatentWeights, Rounding,
         },
         base::Linear,
     };
@@ -289,48 +288,6 @@ mod metal {
         files::told,
         parts::{BATCHES, Named, bytes, evens, open, said, save},
     };
-
-    /// How an engine runs the layer.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Arm {
-        /// The backend's one op, `LatentAttention::latent_attention`.
-        Whole,
-        /// GLM-5's composition of shared parts, `latent_by_parts`.
-        #[cfg(feature = "parts")]
-        Parts,
-    }
-
-    impl Arm {
-        /// From its word: `whole`, or `parts` if built with them.
-        pub fn new(word: Option<&str>) -> Result<Self> {
-            match word {
-                Some("whole") => Ok(Self::Whole),
-                #[cfg(feature = "parts")]
-                Some("parts") => Ok(Self::Parts),
-                #[cfg(not(feature = "parts"))]
-                Some("parts") => Err(Error::new("built without the parts")),
-                other => Err(Error::new(format!("no arm {other:?}: whole or parts"))),
-            }
-        }
-
-        const fn name(self) -> &'static str {
-            match self {
-                Self::Whole => "rheon-latent-whole",
-                #[cfg(feature = "parts")]
-                Self::Parts => "rheon-latent-parts",
-            }
-        }
-    }
-
-    /// What the backend runs the layer with in weights of format `Q`.
-    #[cfg(feature = "parts")]
-    trait Runs<Q: QuantFormat>: LatentAttention<Q> + LatentParts<Q> {}
-    #[cfg(feature = "parts")]
-    impl<Q: QuantFormat, B: LatentAttention<Q> + LatentParts<Q>> Runs<Q> for B {}
-    #[cfg(not(feature = "parts"))]
-    trait Runs<Q: QuantFormat>: LatentAttention<Q> {}
-    #[cfg(not(feature = "parts"))]
-    impl<Q: QuantFormat, B: LatentAttention<Q>> Runs<Q> for B {}
 
     type Matrix<Q> = <Backend as Linear<Q>>::Matrix;
 
@@ -346,9 +303,8 @@ mod metal {
         Affine(LatentWeights<Matrix<Affine>, Backend>),
     }
 
-    /// One latent layer's step on Metal, run as the arm says.
+    /// One latent layer's step on Metal, by GLM-5's composition of shared parts, `latent_by_parts`.
     pub struct RheonLatent {
-        arm: Arm,
         backend: Backend,
         flags: Flags,
         _awake: Option<Awake>,
@@ -388,9 +344,9 @@ mod metal {
     }
 
     impl RheonLatent {
-        /// The engine of `arm`, which runs as `flags` say: `awake`, `kept` (1 GiB of freed memory kept) and `times` (what it
-        /// launched counted, the GPU's times, and the host's phases around them).
-        pub fn new(arm: Arm, flags: Flags) -> Result<Self> {
+        /// The engine, which runs as `flags` say: `awake`, `kept` (1 GiB of freed memory kept) and `times` (what it launched
+        /// counted, the GPU's times, and the host's phases around them).
+        pub fn new(flags: Flags) -> Result<Self> {
             if flags.apart {
                 return Err(Error::new("a latent layer's launches go together"));
             }
@@ -400,7 +356,6 @@ mod metal {
             }
             let awake = flags.keep_awake(&backend)?;
             Ok(Self {
-                arm,
                 backend,
                 flags,
                 _awake: awake,
@@ -741,35 +696,10 @@ mod metal {
             .collect()
     }
 
-    /// Encodes the step by `arm`.
-    #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
-    fn encode<Q: QuantFormat>(
-        b: &Backend,
-        batch: &mut rheon_backend_metal::Batch,
-        arm: Arm,
-        params: &LatentParams,
-        weights: &LatentWeights<Matrix<Q>, Backend>,
-        arithmetic: &LatentArithmetic,
-        x: &Buffer,
-        states: &mut [LatentState<'_, Backend>],
-        out: &mut Buffer,
-    ) -> rheon_core::Result<()>
-    where
-        Backend: Runs<Q>,
-    {
-        match arm {
-            Arm::Whole => b.latent_attention(batch, params, weights, arithmetic, x, states, out),
-            #[cfg(feature = "parts")]
-            Arm::Parts => {
-                latent_by_parts::<_, Q>(b, batch, params, weights, arithmetic, x, states, out)
-            }
-        }
-    }
-
     impl Engine for RheonLatent {
         fn hello(&self) -> Hello {
             Hello {
-                name: self.arm.name().into(),
+                name: "rheon-latent-parts".into(),
                 versions: [("rheon".into(), env!("CARGO_PKG_VERSION").to_owned())].into(),
                 device: "Metal".into(),
             }
@@ -790,7 +720,6 @@ mod metal {
                 .map(|held| format!("{:?}", held.chunks))
                 .collect();
             let what = json!({
-                "arm": self.arm.name(),
                 "weights": format!("{:?}", said.weights),
                 "layout": format!("{:?}", said.layout),
                 "launches_counted": self.flags.timed,
@@ -806,7 +735,7 @@ mod metal {
         }
 
         fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
-            let (b, arm) = (&self.backend, self.arm);
+            let b = &self.backend;
             let ready = self.ready.as_mut().ok_or_else(|| Error::new("not ready"))?;
             let Ready {
                 params,
@@ -825,10 +754,9 @@ mod metal {
             let mut batch = queue.batch();
             let id = batch.id();
             match weights {
-                Weights::Dense(w) => encode::<Dense>(
+                Weights::Dense(w) => latent_by_parts::<_, Dense>(
                     b,
                     &mut batch,
-                    arm,
                     params,
                     w,
                     arithmetic,
@@ -836,10 +764,9 @@ mod metal {
                     &mut states,
                     out,
                 ),
-                Weights::Affine(w) => encode::<Affine>(
+                Weights::Affine(w) => latent_by_parts::<_, Affine>(
                     b,
                     &mut batch,
-                    arm,
                     params,
                     w,
                     arithmetic,

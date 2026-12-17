@@ -1,7 +1,4 @@
-// Latent attention and its pooled index, and latent reads by picks, in the CPU backend's Native arithmetic.
-//
-// The whole op's row reads a list of keys: every key up to its own, or, where the index chooses, the blocks it picked, best first, then
-// its unfinished block, as `latent_picks` writes them.
+// Gated pools of blocks of rows, and latent reads by picks, in the CPU backend's Native arithmetic.
 
 // A pooled block's logit of position `p`, channel `c`: its gate plus its offset, or +0 without offsets.
 __device__ __forceinline__ float pool_logit(const void* gates, u32 kind, const float* offsets, u64 first, u64 p, u64 dim, u64 c) {
@@ -32,38 +29,6 @@ __device__ __forceinline__ float pool_logit(const void* gates, u32 kind, const f
 
 POOL(f32)
 POOL(bf16)
-
-// What each row of the whole op reads: `places[r]` is its place, so it has `places[r] + 1` positions. If `picks[r]` is not ALL, the
-// row reads the blocks `chosen[r · most ..][.. picks[r]]`, best first, then its unfinished block if `tail`.
-#define ALL 0xffffffffu
-
-struct Rows {
-    const u64* places;
-    const u32* picks;
-    const u32* chosen;
-    u32 most;
-    u64 block;
-};
-
-// The latent row, of its sequence's, of the `j`th key that row `r` reads.
-__device__ __forceinline__ u64 key_of(const Rows* rows, u64 r, u64 j) {
-    u32 picks = rows->picks[r];
-    if (picks == ALL) return j;
-    u64 picked = (u64)picks * rows->block;
-    if (j < picked) return (u64)rows->chosen[r * rows->most + j / rows->block] * rows->block + j % rows->block;
-    u64 n = rows->places[r] + 1;
-    return n - n % rows->block + (j - picked);
-}
-
-// Each row's places that the whole op reads, `width` a row: its first `counts[r]` keys, then UNPICKED.
-extern "C" __global__ void latent_picks(const u64* places, const u32* picks, const u32* chosen, u32 most, u64 block, const u64* counts,
-                                        u32* out, u64 rows, u64 width) {
-    Rows reads = {places, picks, chosen, most, block};
-    u64 i = index();
-    if (i >= rows * width) return;
-    u64 r = i / width, j = i % width;
-    out[i] = j < counts[r] ? (u32)key_of(&reads, r, j) : ALL;
-}
 
 // A latent read's row `r` reads the keys of its picks `picks[r · width ..][.. counts[r]]`, places of its sequence's latents, which are at
 // the address `spans[r]`. Queries and the output are rows of heads of `width` values each.

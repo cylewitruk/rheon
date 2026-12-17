@@ -1,8 +1,8 @@
 //! GLM-5's latent attention by shared parts on made-up layers ([`layers`]), on the CPU and on Metal: every step's output and the caches
 //! it writes, as recorded; the same however a sequence's rows are cut into steps, and alone as beside other sequences; Metal's near the
-//! CPU's; the blocks its index picks, against scores worked out on the host; the weights each product uses; and the caches it refuses.
+//! CPU's; the blocks its index picks, against scores worked out on the host; the weights each product uses; and the caches and the
+//! roundings it refuses.
 
-#[path = "latent/layers.rs"]
 mod layers;
 
 use std::{assert_matches, collections::BTreeMap, iter, slice};
@@ -347,6 +347,64 @@ fn a_cache_that_does_not_fit_is_refused() {
             "{latents} {unfinished} {pooled} {rows} {room}"
         );
     }
+}
+
+/// A native step whose rows round in stages is refused before anything is encoded.
+#[test]
+fn native_rows_that_round_in_stages_are_refused() {
+    let b = Cpu::new();
+    let case = Case {
+        name: "staged",
+        dtype: DType::F32,
+        index: index(2, 16, 2, 2),
+        limits: Limits::None,
+        held: &[0],
+        steps: &[],
+        segments: 1,
+    };
+    let (layer, index) = (Layer::new(&b, &case), case.index);
+    let (dtype, params) = (case.dtype, &layer.params);
+    let x = device::upload(&b, dtype, &case.values(2 * HIDDEN, 57, 2.0));
+    let (mut next_latents, mut next_keys, mut next_gates, mut next_pooled) = (
+        b.alloc(&params.latents(2)).unwrap(),
+        b.alloc(&index.keys(dtype, 2)).unwrap(),
+        b.alloc(&index.keys(dtype, 2)).unwrap(),
+        b.alloc(&index.keys(dtype, 1)).unwrap(),
+    );
+    let mut sequences = [LatentState {
+        chunks: vec![Chunk {
+            rows: 2,
+            rounding: Staged,
+        }],
+        latents: Vec::new(),
+        next_latents: &mut next_latents,
+        index: Some(IndexState {
+            keys: Vec::new(),
+            gates: Vec::new(),
+            pooled: Vec::new(),
+            next_keys: &mut next_keys,
+            next_gates: &mut next_gates,
+            next_pooled: Some(&mut next_pooled),
+        }),
+    }];
+    let mut out = b.alloc(&params.rows(2)).unwrap();
+    let queue = b.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let arithmetic = LatentArithmetic {
+        profile: Native,
+        ..LatentArithmetic::default()
+    };
+    let got = latent_by_parts::<_, Affine>(
+        &b,
+        &mut batch,
+        params,
+        &layer.weights,
+        &arithmetic,
+        &x,
+        &mut sequences,
+        &mut out,
+    );
+    assert_matches!(got, Err(Error::InvalidConfig(_)));
 }
 
 /// GLM-5's index on its own: its scores against those worked out on the host, and its picks against the host's sort of the

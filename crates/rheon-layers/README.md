@@ -16,7 +16,7 @@ on `rheon-core` and `rheon-sample` (for choosing tokens), holds no kernels and n
 | ---- | ---- |
 | `base` | Matrices (`Linear<Q>` and its kin), embeddings, norms, elementwise steps, choosing tokens, LoRA terms, backward steps |
 | `embed` | Embeddings beside a token's own: hashed n-gram ids, gates per stream |
-| `attn` | Attention as steps (`Attend<S>`, `AttendPicked`), rotations, latent attention (MLA), and the pieces of indexes |
+| `attn` | Attention as steps (`Attend<S>`, `AttendPicked`), rotations, latent attention's settings, weights and caches (MLA), and the pieces of indexes |
 | `ssm` | Recurrent layers: delta attention, gated delta attention, a short convolution |
 | `ffn` | Dense feed-forward layers (SwiGLU) |
 | `moe` | Mixtures of experts: routers and ways to route (`Routes<B>`), experts, combines, what runs them (`RunsExperts`) |
@@ -58,5 +58,4 @@ Linear::<Dense>::matmul(b, batch, t, WeightArithmetic::Stored, &m, &x, &mut out)
   where its parts have them.
 - **Layouts are a backend's to read.** A backend declares which layouts a product reads as stored (`Reads<L>`); `checked` keeps
   that decision with the matrix, and other layouts are decoded to their plain form first, or refused.
-- Every family is always compiled; formats are the backends' features. Its one feature, `testing`, adds `CaptureLatent`: latent
-  attention that keeps what it computes on its way, for tests that compare its parts.
+- Every family is always compiled; formats are the backends' features. It has no features of its own.

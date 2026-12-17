@@ -27,19 +27,16 @@
 //! its unfinished block if the index says so. A better block has a higher score, or the same score and a lower position; NaN is worst.
 
 mod attend;
-#[cfg(feature = "testing")]
-mod capture;
 mod index;
 mod pool;
 mod rotate;
 pub mod sources;
 
 use rheon_core::{
-    Backend, DType, DeviceBuffer as _, Error, Profile, QuantFormat, Result, TensorDesc,
-    WeightArithmetic,
+    Backend, DType, DeviceBuffer as _, Error, Profile, Result, TensorDesc, WeightArithmetic,
 };
 
-use crate::base::{Linear, NormParams};
+use crate::base::NormParams;
 
 pub use rheon_core::CacheRows;
 
@@ -49,8 +46,6 @@ pub use attend::{
     Softmax, UNPICKED, Weighting, check_attend, check_attend_back, check_attend_picked,
     range_picks,
 };
-#[cfg(feature = "testing")]
-pub use capture::{CaptureLatent, LatentCapture};
 pub use index::{
     BlockOrder, DotOrder, ExpandBlocks, HeadSum, IndexScores, PoolKeys, RectifiedParams,
     RectifiedScores, ScoreParams, ScoredRows, best_blocks, check_expand_blocks, check_index_scores,
@@ -456,8 +451,8 @@ fn check_index<B: Backend>(
     }
 }
 
-/// Checks the sizes of a [`LatentAttention::latent_attention`] call, except its matrices', before anything is encoded. `rank` is
-/// the width of the low-rank query. Returns the number of rows.
+/// Checks the sizes of a step of latent attention, except its matrices', before anything is encoded. `rank` is the width of the
+/// low-rank query. Returns the number of rows.
 pub fn check_latent<M, B: Backend>(
     params: &LatentParams,
     weights: &LatentWeights<M, B>,
@@ -549,26 +544,6 @@ pub fn check_rounding<B: Backend>(
     }
     Ok(())
 }
-
-/// Latent attention with weights in format `Q`.
-pub trait LatentAttention<Q: QuantFormat>: Linear<Q> {
-    /// Encodes the layer on the rows of `x`: those of `sequences[0]` first, each sequence's in order.
-    #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
-    fn latent_attention(
-        &self,
-        batch: &mut Self::Batch,
-        params: &LatentParams,
-        weights: &LatentWeights<Self::Matrix, Self>,
-        arithmetic: &LatentArithmetic,
-        x: &Self::Buffer,
-        sequences: &mut [LatentState<'_, Self>],
-        out: &mut Self::Buffer,
-    ) -> Result<()>;
-}
-
-/// [`LatentAttention`] whose sequences don't depend on each other, nor on how a sequence's rows are split into steps
-/// (with the same rounding), as exact mode requires.
-pub trait ExactLatentAttention<Q: QuantFormat>: LatentAttention<Q> {}
 
 #[cfg(test)]
 mod tests {

@@ -6,10 +6,6 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[features]
-# What latent attention computes on its way, for tests that compare its parts.
-testing = []
-
 [dependencies]
 rheon-core.workspace = true
 rheon-sample.workspace = true

@@ -9,7 +9,8 @@ Large tensors repeat a table of 251 values: value (i, j) is entry (7 i + 13 j) m
 - `heads.<heads>.<type>`: `scores` of heads and blocks, `weights`, and their `sum`.
 - `order.<blocks>.<keep>`: `scores` and the `ids` of the best blocks.
 - `once.<heads>.<latent>.<keys>.<type>`: tables `q` and `keys`, and `out`.
-- `<layer>.*`: a layer's weights, its rows `x`, outputs `out`, and caches, one row at a time.
+- `<layer>.*`: a layer's weights, its rows `x`, outputs `out`, and caches, one row at a time; of the layers with an index only, as the
+  others' draws are kept for the layers after them.
 """
 
 import os
@@ -207,6 +208,8 @@ LAYERS = {
     # More blocks than an index key is wide, at the latent width of a wide model, with a quantized gate.
     "blocks": (128, 4, 6, 5, 512, 9, 25, BF16, False, (32, 8, 8, 2, True)),
 }
+# Layers without an index: drawn, so that the others' draws stay the same, but not saved, as no test reads them.
+UNSAVED = {layer for layer, settings in LAYERS.items() if settings[-1] is None}
 for layer, (hidden, heads, query, value, latent, rank, rows, dtype, quant, index) in LAYERS.items():
     key = lambda name: f"{layer}.{name}"
     make = lambda name, r, c, q=quant: matrix(key(name), (r, c), dtype, q)
@@ -278,7 +281,7 @@ build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
 mx.eval(*out.values())
 mx.save_safetensors(
     str(Path(__file__).with_name("mlx_attn.safetensors")),
-    {name: mx.contiguous(tensor) for name, tensor in out.items()},
+    {name: mx.contiguous(tensor) for name, tensor in out.items() if name.split(".")[0] not in UNSAVED},
     metadata={
         "mlx": mx.__version__,
         "gpu": mx.device_info()["architecture"],

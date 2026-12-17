@@ -518,34 +518,6 @@ impl<B: Runs> Step<'_, B> {
 
     /// Runs the step on `b` by [`latent_by_parts`], each sequence's cache in segments, and returns what it wrote.
     pub fn run(&self, b: &B) -> Wrote {
-        let (params, weights) = (&self.layer.params, &self.layer.weights);
-        let encode = |batch: &mut B::Batch,
-                      x: &B::Buffer,
-                      states: &mut [LatentState<'_, B>],
-                      out: &mut B::Buffer| {
-            latent_by_parts::<_, Affine>(
-                b,
-                batch,
-                params,
-                weights,
-                &self.arithmetic,
-                x,
-                states,
-                out,
-            )
-        };
-        let (wrote, encoded) = self.run_by(b, encode);
-        encoded.unwrap();
-        wrote
-    }
-
-    /// Runs the step on `b` by `encode`, given its batch, the step's rows, each sequence's state and the output, each sequence's cache in
-    /// segments; returns what it wrote, and what `encode` returned.
-    pub fn run_by<T>(
-        &self,
-        b: &B,
-        encode: impl FnOnce(&mut B::Batch, &B::Buffer, &mut [LatentState<'_, B>], &mut B::Buffer) -> T,
-    ) -> (Wrote, T) {
         let (case, params) = (self.case, &self.layer.params);
         let (dtype, index) = (case.dtype, case.index);
         let size = dtype.size_bytes();
@@ -602,7 +574,17 @@ impl<B: Runs> Step<'_, B> {
 
         let queue = b.new_queue().unwrap();
         let mut batch = queue.batch();
-        let encoded = encode(&mut batch, &x, &mut states, &mut out);
+        latent_by_parts::<_, Affine>(
+            b,
+            &mut batch,
+            params,
+            &self.layer.weights,
+            &self.arithmetic,
+            &x,
+            &mut states,
+            &mut out,
+        )
+        .unwrap();
         queue.commit(batch).wait_host().unwrap();
         drop(states);
 
@@ -616,11 +598,10 @@ impl<B: Runs> Step<'_, B> {
                 })
             })
             .collect();
-        let wrote = Wrote {
+        Wrote {
             out: b.read_back(&out).unwrap(),
             next,
-        };
-        (wrote, encoded)
+        }
     }
 }
 

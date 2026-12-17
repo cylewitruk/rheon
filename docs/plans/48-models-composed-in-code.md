@@ -233,8 +233,8 @@ ranks compare specs ([composition](../design/composition.md#builder)).
 | Joins | A norm | Streams with gates, mixed at the end | Hyper-connections that carry a mix on, to the end too | A norm |
 | What its descriptions must say | Ends under either name; a type for rows if none is said | Rows of two products, shards, a shifted guess, experts that run but aren't guessed | Slices of an output, a bias to pick by alone, a shared expert in the sum | A mixer that isn't built |
 
-GLM-5 isn't in the table: it is built of these choices, but its sparse attention by parts is still
-[plan 49](49-glm5-on-the-decoder.md)'s, and the hardest test of this one.
+GLM-5 isn't in the table: it is built of these choices, its sparse attention of
+[shared parts](../design/ready-made.md#reading-the-past) too, and is the hardest test of this one.
 
 ## Order
 

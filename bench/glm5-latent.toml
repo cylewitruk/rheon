@@ -1,53 +1,44 @@
-# GLM-5's latent attention layer on Metal, a step by shared parts (`parts`) against the backend's one op: built at `cbca65f`, before
-# the op moved onto those parts (`original`), and built here (`whole`). Made-up weights of GLM-5.3-Flash's sizes (its `config.json`
-# at revision `46a050b`): hidden 4,096, 64 heads, query and value 256, latent 512, query rank 1,536, index 32 × 128, `topk` 2,048
-# in blocks of 4; `bf16` and MLX's 4 bits; both profiles. Decode one row at histories 2,047 to 128,000 and four sequences of one
-# row; prompt chunks of 16, 17 and 512 rows at histories 0 and 32,768; held caches in segments of 4,096 rows, the step's rows apart;
-# and `decode1-adjacent`, decode at 32,768 and 128,000 with each cache in one memory and the step's rows right behind, as Metal's
-# growing caches are, so that no arm copies the history. Timed, not gates:
-# `tokens-decode1` (blocks of 1), and `mixed-prompt16`, a replay's chunk of 16 rows whose first 8 read every place and round in
-# stages and the rest once.
+# GLM-5's latent attention layer on Metal, a step by shared parts: this checkout (`parts`) against a build of an earlier revision
+# (`base`), for regressions. Made-up weights of GLM-5.3-Flash's sizes (its `config.json` at revision `46a050b`): hidden 4,096, 64
+# heads, query and value 256, latent 512, query rank 1,536, index 32 × 128, `topk` 2,048 in blocks of 4; `bf16` and MLX's 4 bits;
+# both profiles. Decode one row at histories 2,047 to 128,000 and four sequences of one row; prompt chunks of 16, 17 and 512 rows at
+# histories 0 and 32,768; held caches in segments of 4,096 rows, the step's rows apart; and `decode1-adjacent`, decode at 32,768 and
+# 128,000 with each cache in one memory and the step's rows right behind, as Metal's growing caches are, so that no arm copies the
+# history. Timed, not gates: `tokens-decode1` (blocks of 1), and `mixed-prompt16`, a replay's chunk of 16 rows whose first 8 read
+# every place and round in stages and the rest once. The parts against the backends' whole op, since removed, are in their
+# [record](../docs/benchmarks/backends/latent-attention-by-parts.md), with the revisions that ran them.
 #
-# This checkout's engine, then the original op's, built from `cbca65f` with this checkout's bench beside it, but for the files
-# that don't build there, and with `original-awake.patch`: Metal's keep-awake launches of any length (#227), applied there (OLD: any
-# new folder):
+# This checkout's engine, then the base's, built from a revision at `6a3bb61` or later (BASE: any new folder):
 #
 #     cargo build --release --manifest-path bench/Cargo.toml
-#     git worktree add --detach OLD cbca65f
-#     git -C OLD checkout "$(git rev-parse HEAD)" -- bench ':!bench/src/single.rs' ':!bench/Cargo.lock'
-#     git -C OLD apply "$PWD/bench/original-awake.patch"
-#     CARGO_TARGET_DIR="$PWD/bench/target/original" cargo build --release --manifest-path OLD/bench/Cargo.toml --no-default-features --bin engine
+#     git worktree add --detach BASE <revision>
+#     CARGO_TARGET_DIR="$PWD/bench/target/base" cargo build --release --manifest-path BASE/bench/Cargo.toml --bin engine
 #     cargo run --release -p rheon-bench -- run bench/glm5-latent.toml --to <folder>
 #
-# The bar: in every case but `tokens-` and `mixed-`, `parts` against `original` and against `whole`, the upper end of the 95%
-# interval of the ratio of times, unrounded, is under 1.05. The report's verdicts judge the same unrounded interval by another
-# threshold, 1/0.95, and it shows the interval rounded:
+# The bar: in every case but `tokens-` and `mixed-`, `parts` against `base`, the upper end of the 95% interval of the ratio of times,
+# unrounded, is under 1.05. The report's verdicts judge the same unrounded interval by another threshold, 1/0.95, and it shows the
+# interval rounded:
 #
-#     cargo run --release -p rheon-bench -- ratios <folder> | jq -r 'select(.second == "parts" and .first != "parts"
+#     cargo run --release -p rheon-bench -- ratios <folder> | jq -r 'select(.first == "base" and .second == "parts"
 #       and (.case | test("^(tokens|mixed)") | not)) | [if (.ratio.high // 9) < 1.05 then "pass" else "FAIL" end,
-#       .case, .first, (.ratio.high // .barred // "no interval")] | @tsv'
+#       .case, (.ratio.high // .barred // "no interval")] | @tsv'
 #
 # It uses the GPU. Nothing else should use the machine. An engine's words after its arm are flags: `awake` keeps the GPU awake
-# (two launches always under way on a queue of their own, of the backend's length, or `awake=<µs>`), `kept` keeps 1 GiB of freed memory, as a decoder may, and
-# `times` adds the GPU's times and the host's phases around them (`encode`, `queued`, `completion`); an engine with it needs
-# `diagnostic = true` in its table, as it measures more than time. Every engine here has `awake` and `kept`; one without `awake` is the control without it. The check before
-# timing asks every engine for the bytes of the one checked first, `original`. Inputs are made once, in `bench/target/latent-inputs`
-# (about 2.6 GiB). The run records this checkout's commit (`code`) and each program's SHA-256 (`programs`).
+# (two launches always under way on a queue of their own, of the backend's length, or `awake=<µs>`), `kept` keeps 1 GiB of freed
+# memory, as a decoder may, and `times` adds the GPU's times and the host's phases around them (`encode`, `queued`, `completion`); an
+# engine with it needs `diagnostic = true` in its table, as it measures more than time. Every engine here has `awake` and `kept`. The
+# check before timing asks every engine for the bytes of the one checked first, `base`. Inputs are made once, in
+# `bench/target/latent-inputs` (about 2.6 GiB). The run records this checkout's commit (`code`) and each program's SHA-256
+# (`programs`).
 
 compare = [
-    ["original", "original"],
-    ["whole", "whole"],
+    ["base", "base"],
     ["parts", "parts"],
-    ["original", "parts"],
-    ["whole", "parts"],
-    ["original", "whole"],
+    ["base", "parts"],
 ]
 
-[engine.original]
-command = ["bench/target/original/release/engine", "latent", "whole", "awake", "kept"]
-
-[engine.whole]
-command = ["bench/target/release/engine", "latent", "whole", "awake", "kept"]
+[engine.base]
+command = ["bench/target/base/release/engine", "latent", "parts", "awake", "kept"]
 
 [engine.parts]
 command = ["bench/target/release/engine", "latent", "parts", "awake", "kept"]

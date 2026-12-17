@@ -43,7 +43,7 @@ of 17 in the prompt's 32 tokens). Every run asked its disks for the same experts
 A single-row decode step of GLM-5's latent attention layer with its index, by the backend's whole op (`whole`) and by shared parts
 (`parts`), at histories 2,047 and 2,049: `decode1`'s cases of [latent attention by parts](latent-attention-by-parts.md#setup), made-up
 weights of GLM-5.3-Flash's sizes, `bf16` and MLX's 4 bits, both arithmetic profiles, caches in segments of 4,096 rows, 1 GiB of
-freed memory kept. `bench/glm5-latent-awake.toml` says how. Each engine keeps the GPU awake with launches of its length
+freed memory kept. `bench/glm5-latent-awake.toml` at `db41978` says how. Each engine keeps the GPU awake with launches of its length
 (`awake=500`, `100`, `50`). Six paired blocks a comparison, three with each engine first in a random order, 1 s to settle; 20
 warm-up and 50 timed samples a block. A ratio is the second engine's time over the first's, by each block's medians: the geometric
 mean over blocks, with its 95% interval. `parts` / `whole` is that ratio at one length; A/A is `parts` at 50 µs against itself; 50 /

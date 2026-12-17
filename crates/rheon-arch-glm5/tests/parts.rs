@@ -1,6 +1,6 @@
 //! GLM-5's latent attention by parts on Metal, against MLX's answers for its sparse layers (`rheon-backend-metal`'s
 //! `fixtures/generate_attn.py`): on the kind of GPU MLX's answers were made on, every byte of theirs. Their gates are added as by a matrix
-//! stored by inputs. Also against the whole op on the same inputs: whatever the GPU, every byte it gives.
+//! stored by inputs.
 
 #![cfg(target_os = "macos")]
 
@@ -9,13 +9,13 @@ use std::assert_matches;
 use rheon_arch_glm5::mixers::{LatentParts, latent_by_parts};
 use rheon_backend_metal::{Backend, Buffer, Queue};
 use rheon_core::{
-    Backend as _, Batch as _, BatchId, Completion as _, DType, Dense, DenseMatrix, Error, Profile,
-    QuantFormat, Queue as _, Result, TensorDesc, TensorView,
+    Backend as _, Completion as _, DType, Dense, DenseMatrix, Error, Profile, QuantFormat,
+    Queue as _, Result, TensorDesc, TensorView,
 };
 use rheon_layers::{
     attn::{
-        CacheRows, Chunk, IndexState, IndexWeights, LatentArithmetic, LatentAttention,
-        LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
+        CacheRows, Chunk, IndexState, IndexWeights, LatentArithmetic, LatentParams, LatentState,
+        LatentWeights, PooledIndex, Rounding,
     },
     base::{ExactGroupedLinear, ExactLinear, Linear},
 };
@@ -187,13 +187,6 @@ impl Case {
     }
 }
 
-/// How a layer runs.
-#[derive(Clone, Copy)]
-enum How {
-    Whole,
-    ByParts,
-}
-
 /// Where a step finds a sequence's caches: each in a buffer of its own, with the step's rows in another; in one with the step's right
 /// behind it; or in three, with the step's in another.
 #[derive(Clone, Copy, Debug)]
@@ -210,35 +203,40 @@ struct Cache([Vec<u8>; 4]);
 /// The outputs of a run's steps, one after another, and the caches they wrote.
 type Written = (Vec<u8>, Cache);
 
-/// Runs `case` in `profile` on its rows, a step of each of `sizes` after the last, as `how` says, with weights in format `Q`; returns
-/// the outputs, one after another, and the caches the steps wrote.
+/// Runs `case` in `profile` on its rows, a step of each of `sizes` after the last, with weights in format `Q`; returns the outputs, one
+/// after another, and the caches the steps wrote.
 fn run<Q: QuantFormat>(
     b: &Backend,
     (case, file): (&Case, &File),
     weights: &LatentWeights<<Backend as Linear<Q>>::Matrix, Backend>,
-    (profile, how): (Profile, How),
+    profile: Profile,
     sizes: &[usize],
 ) -> Result<Written>
 where
-    Backend: LatentAttention<Q> + LatentParts<Q>,
+    Backend: LatentParts<Q>,
 {
     let queue = b.new_queue()?;
-    let how = (profile, how, Layout::Apart);
-    let (ran, _) = run_on(b, &queue, (case, file), weights, how, sizes)?;
-    Ok(ran)
+    run_on(
+        b,
+        &queue,
+        (case, file),
+        weights,
+        (profile, Layout::Apart),
+        sizes,
+    )
 }
 
-/// As [`run`], on `queue`, with the caches as `layout` has them; also returns each step's batch.
+/// As [`run`], on `queue`, with the caches as `layout` has them.
 fn run_on<Q: QuantFormat>(
     b: &Backend,
     queue: &Queue,
     (case, file): (&Case, &File),
     weights: &LatentWeights<<Backend as Linear<Q>>::Matrix, Backend>,
-    (profile, how, layout): (Profile, How, Layout),
+    (profile, layout): (Profile, Layout),
     sizes: &[usize],
-) -> Result<(Written, Vec<BatchId>)>
+) -> Result<Written>
 where
-    Backend: LatentAttention<Q> + LatentParts<Q>,
+    Backend: LatentParts<Q>,
 {
     let (p, index) = (&case.params, case.params.index.unwrap());
     let size = p.dtype.size_bytes();
@@ -248,7 +246,6 @@ where
     let mut cache = Cache::default();
     let mut outputs = Vec::new();
     let mut start = 0;
-    let mut batches = Vec::new();
     for &rows in sizes {
         // What is held, and room for what the step writes, of other bytes.
         let completed = index.completed(start, rows);
@@ -289,33 +286,20 @@ where
         let mut out = upload(b, &vec![0x33; rows * row]);
 
         let mut batch = queue.batch();
-        batches.push(batch.id());
         let arithmetic = LatentArithmetic {
             profile,
             ..LatentArithmetic::default()
         };
-        let operands = (p, weights, &arithmetic, &x);
-        match how {
-            How::Whole => b.latent_attention(
-                &mut batch,
-                operands.0,
-                operands.1,
-                operands.2,
-                operands.3,
-                &mut states,
-                &mut out,
-            ),
-            How::ByParts => latent_by_parts::<_, Q>(
-                b,
-                &mut batch,
-                operands.0,
-                operands.1,
-                operands.2,
-                operands.3,
-                &mut states,
-                &mut out,
-            ),
-        }?;
+        latent_by_parts::<_, Q>(
+            b,
+            &mut batch,
+            p,
+            weights,
+            &arithmetic,
+            &x,
+            &mut states,
+            &mut out,
+        )?;
         queue.commit(batch).wait_host()?;
         drop(states);
 
@@ -326,7 +310,7 @@ where
         start += rows;
     }
     assert_eq!(start, case.rows);
-    Ok(((outputs, cache), batches))
+    Ok((outputs, cache))
 }
 
 /// A buffer of `bytes`, or of other bytes if there are none.
@@ -434,28 +418,9 @@ fn by_parts_give_mlxs_answers() {
     for case in cases(&file) {
         let weights = case.affine(&b, &file);
         for sizes in &splits(&case) {
-            let how = (Profile::Replay, How::ByParts);
-            let parts = run::<Affine>(&b, (&case, &file), &weights, how, sizes).unwrap();
+            let parts =
+                run::<Affine>(&b, (&case, &file), &weights, Profile::Replay, sizes).unwrap();
             like_mlx(&case, &file, &parts, &format!("{}, {sizes:?}", case.name));
-        }
-    }
-}
-
-/// Each case by parts in affine weights, in both profiles and [`splits`]: the whole op's bytes.
-#[test]
-fn by_parts_give_the_whole_ops_answers() {
-    let b = Backend::new().unwrap();
-    let file = open();
-    for case in cases(&file) {
-        let weights = case.affine(&b, &file);
-        for profile in [Profile::Replay, Profile::Native] {
-            for sizes in &splits(&case) {
-                let name = format!("{}, {profile:?}, {sizes:?}", case.name);
-                let run = |how| run::<Affine>(&b, (&case, &file), &weights, (profile, how), sizes);
-                let (whole, parts) = (run(How::Whole).unwrap(), run(How::ByParts).unwrap());
-                assert!(parts.0 == whole.0, "{name}: the outputs");
-                assert!(parts.1 == whole.1, "{name}: the caches");
-            }
         }
     }
 }
@@ -485,58 +450,11 @@ fn ranked_decode_steps_by_parts_are_the_same_in_any_layout() {
     for profile in [Profile::Replay, Profile::Native] {
         let [apart, adjacent, segmented] = [Layout::Apart, Layout::Adjacent, Layout::Segmented]
             .map(|layout| {
-                let how = (profile, How::ByParts, layout);
-                let run = run_on::<Affine>(&b, &queue, (&case, &file), &weights, how, &sizes);
-                run.unwrap().0
+                let how = (profile, layout);
+                run_on::<Affine>(&b, &queue, (&case, &file), &weights, how, &sizes).unwrap()
             });
         assert!(adjacent == apart, "{profile:?}: adjacent");
         assert!(segmented == apart, "{profile:?}: segmented");
-    }
-}
-
-/// Decode steps that rank their blocks, one of which completes a block, give the whole op's bytes by parts wherever their sequence's
-/// caches are: in buffers of their own, in one that the step's rows follow, or in segments. On the device each takes no more steps, each
-/// waiting for the one before, than the whole op and as many more as were counted with copies of rows of whole words by blits. Each
-/// blit is a step of its own that ends the launches' encoder, where the whole op copies by a kernel among its launches: the step's
-/// latents, keys and gates kept, the rows joined to pool a block, and a cache in segments joined; and the check of its picks, which
-/// the whole op places itself.
-#[test]
-fn ranked_decode_steps_by_parts_are_the_whole_ops_in_any_layout() {
-    let b = Backend::new().unwrap();
-    let queue = b.new_timed_queue().unwrap();
-    let file = open();
-    let case = cases(&file).into_iter().next().unwrap();
-    let weights = case.affine(&b, &file);
-    let sizes = ranked(&case);
-    let first = sizes[0];
-    // Steps by parts past the whole op's, at most, as counted.
-    let more = |layout| match layout {
-        Layout::Apart | Layout::Adjacent => 7,
-        Layout::Segmented => 14,
-    };
-    for layout in [Layout::Apart, Layout::Adjacent, Layout::Segmented] {
-        for profile in [Profile::Replay, Profile::Native] {
-            let [whole, parts] = [How::Whole, How::ByParts].map(|how| {
-                let how = (profile, how, layout);
-                let run = run_on::<Affine>(&b, &queue, (&case, &file), &weights, how, &sizes);
-                let (ran, batches) = run.unwrap();
-                let steps = batches[1..].iter().map(|&batch| {
-                    let times = queue.take_times(batch);
-                    assert!(!times.is_empty(), "a decode step's times");
-                    times.iter().map(|ran| ran.steps).sum::<usize>()
-                });
-                (ran, steps.collect::<Vec<_>>())
-            });
-            let name = format!("{layout:?}, {profile:?}");
-            assert!(parts.0 == whole.0, "{name}");
-            for (at, (parts, whole)) in parts.1.iter().zip(&whole.1).enumerate() {
-                assert!(
-                    *parts <= whole + more(layout),
-                    "{name}, at {}: {parts} steps by parts, {whole} whole",
-                    first + at
-                );
-            }
-        }
     }
 }
 
@@ -555,8 +473,7 @@ fn dense_layers_by_parts_are_exact() {
     {
         let weights = case.dense(&b, &file);
         let run = |sizes: &[usize]| {
-            let how = (Profile::Replay, How::ByParts);
-            run::<Dense>(&b, (case, &file), &weights, how, sizes).unwrap()
+            run::<Dense>(&b, (case, &file), &weights, Profile::Replay, sizes).unwrap()
         };
         let rows = run(&vec![1; case.rows]);
         let all = run(&[case.rows]);
@@ -581,8 +498,7 @@ fn matrices_of_other_shapes_are_refused() {
     .unwrap();
     let gate = AffineTensors::Dense(DenseMatrix::new(half).unwrap().into());
     weights.index.as_mut().unwrap().gate = Linear::<Affine>::matrix(&b, &gate).unwrap();
-    let how = (Profile::Replay, How::ByParts);
-    let refused = run::<Affine>(&b, (&case, &file), &weights, how, &[case.rows]);
+    let refused = run::<Affine>(&b, (&case, &file), &weights, Profile::Replay, &[case.rows]);
     assert_matches!(&refused, Err(Error::Shape(m)) if m.contains("gate"));
 }
 
@@ -595,7 +511,6 @@ fn an_index_without_a_tail_is_refused() {
     let weights = case.affine(&b, &file);
     let index = case.params.index.as_mut().unwrap();
     index.tail = false;
-    let how = (Profile::Replay, How::ByParts);
-    let refused = run::<Affine>(&b, (&case, &file), &weights, how, &[case.rows]);
+    let refused = run::<Affine>(&b, (&case, &file), &weights, Profile::Replay, &[case.rows]);
     assert_matches!(refused, Err(Error::Unsupported(_)));
 }

@@ -15,7 +15,6 @@ use rheon_core::{
 };
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers::{
-    attn::{ExactLatentAttention, LatentAttention},
     base::{Contribution, Embedding, ExactLinear, Linear, LinearBack},
     ffn::{ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
     moe::{
@@ -291,10 +290,8 @@ fn layers_take_quantized_matrices() {
     where
         B: ExactFeedForward<Affine>
             + ExactDeltaAttention<Affine>
-            + ExactLatentAttention<Affine>
             + FeedForward<Affine>
-            + DeltaAttention<Affine>
-            + LatentAttention<Affine>,
+            + DeltaAttention<Affine>,
     {
     }
     layers(&Backend::new());

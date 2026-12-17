@@ -1,8 +1,8 @@
-# A ranked decode step of GLM-5's latent attention layer on Metal, by shared parts (`parts`) and by the backend's one op (`whole`), as
-# Metal copies rows of whole words right after a launch: by blits (`blits`, this checkout) or by a kernel (`kernels`, this checkout
-# with that one choice made). The copy policy's cases are `copies.toml`, whose header says how to build both engines. Made-up weights
-# of GLM-5.3-Flash's sizes, as `glm5-latent.toml` has them, `bf16`; one row at histories 32,768 and 128,000, held in segments of 4,096
-# rows with the step's rows apart, or in one memory with the step's rows right behind; both profiles.
+# A ranked decode step of GLM-5's latent attention layer on Metal, by shared parts, as Metal copies rows of whole words right after a
+# launch: by blits (`blits`, this checkout) or by a kernel (`kernels`, this checkout with that one choice made). The copy policy's
+# cases are `copies.toml`, whose header says how to build both engines. Made-up weights of GLM-5.3-Flash's sizes, as
+# `glm5-latent.toml` has them, `bf16`; one row at histories 32,768 and 128,000, held in segments of 4,096 rows with the step's rows
+# apart, or in one memory with the step's rows right behind; both profiles.
 #
 #     cargo run --release -p rheon-bench -- run bench/copies-decode.toml --to <folder>
 #
@@ -13,8 +13,6 @@
 
 compare = [
     ["blits-parts", "kernels-parts"],
-    ["blits-whole", "kernels-whole"],
-    ["kernels-whole", "kernels-parts"],
     ["blits-parts-asleep", "kernels-parts-asleep"],
     ["blits-parts-times", "kernels-parts-times"],
 ]
@@ -24,12 +22,6 @@ command = ["bench/target/release/engine", "latent", "parts", "awake", "kept"]
 
 [engine.kernels-parts]
 command = ["bench/target/kernels/release/engine", "latent", "parts", "awake", "kept"]
-
-[engine.blits-whole]
-command = ["bench/target/release/engine", "latent", "whole", "awake", "kept"]
-
-[engine.kernels-whole]
-command = ["bench/target/kernels/release/engine", "latent", "whole", "awake", "kept"]
 
 [engine.blits-parts-asleep]
 command = ["bench/target/release/engine", "latent", "parts", "kept"]

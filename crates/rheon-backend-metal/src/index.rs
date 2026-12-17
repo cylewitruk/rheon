@@ -261,12 +261,11 @@ impl Products {
 
 /// Records [`IndexScores::index_scores`] of one sequence's rows, one for each of `counts`, from the first of `queries` and `weights`
 /// into `out`, `places` apart, of the keys of `runs` (each a view of keys, the first key it holds, and how many). Rows of the same
-/// count go together: a launch a run, or a product a row. A [`DotOrder::Product`] takes one run from the first key, and `products`
-/// if given.
+/// count go together: a launch a run, or a product a row. A [`DotOrder::Product`] takes one run from the first key.
 ///
 /// # Safety
 ///
-/// The views must hold the rows, their scores and the runs' keys, and `products` the rows' products.
+/// The views must hold the rows, their scores and the runs' keys.
 pub unsafe fn record_scores(
     backend: &Backend,
     batch: &mut Batch,
@@ -274,19 +273,16 @@ pub unsafe fn record_scores(
     [queries, weights, out]: [View; 3],
     runs: &[(View, usize, usize)],
     counts: &[usize],
-    products: Option<&Products>,
 ) -> Result<()> {
     let form = Form::of(backend, params)?;
     let (dtype, heads, places) = (params.dtype, params.heads, params.places);
     let held: usize = runs.iter().map(|(_, _, count)| count).sum();
-    let owned;
-    let products = match (form, products) {
-        (Form::Product, None) => {
+    let products = match form {
+        Form::Product => {
             let counts = counts.iter().map(|&count| count.min(held));
-            owned = Products::new(backend, params, counts)?;
-            Some(&owned)
+            Some(Products::new(backend, params, counts)?)
         }
-        (_, products) => products,
+        _ => None,
     };
 
     let mut first = 0;
@@ -303,7 +299,7 @@ pub unsafe fn record_scores(
 
         // SAFETY: as for this function, for the group's rows.
         unsafe {
-            match (form, products) {
+            match (form, &products) {
                 (Form::Product, Some(products)) if count > 0 => {
                     let [(keys, 0, _)] = runs else {
                         return Err(Error::Shape("a product of keys of one run".into()));
@@ -521,7 +517,7 @@ impl IndexScores for Backend {
                     _ => runs(&s.keys, dtype, dim, usize::MAX),
                 };
                 // SAFETY: as above, for the sequence's rows.
-                unsafe { record_scores(self, batch, params, views, &runs, counts, None) }?;
+                unsafe { record_scores(self, batch, params, views, &runs, counts) }?;
                 at += s.rows;
             }
             Ok(())

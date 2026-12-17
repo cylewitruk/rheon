@@ -61,9 +61,8 @@ For supported models and settings. What anyone plugs in has the promises its tes
 ## Qualification
 
 - **Exact traits** record that a family's kernels give a row the same result whatever other rows, or how many, share the
-  call. `ExactOn` (`rheon-core`) is the engine-level bound; families claim `ExactLinear`, `ExactFeedForward`,
-  `ExactLatentAttention`, `ExactResidual`, `ExactMoe`, `ExactRoutes` and others in their modules of `rheon-layers`. Fixtures prove the
-  claim; the trait only records it.
+  call. `ExactOn` (`rheon-core`) is the engine-level bound; families claim `ExactLinear`, `ExactFeedForward`, `ExactResidual`,
+  `ExactMoe`, `ExactRoutes` and others in their modules of `rheon-layers`. Fixtures prove the claim; the trait only records it.
 - **Tests decide where it is qualified:** which shapes, widths and hosts. A host is qualified for an operation if it gives
   the same bytes as the others that may do it. Two kinds of GPU may qualify for experts and not for attention; being qualified
   for experts doesn't allow moving a whole conversation there. Work goes where it is placed either way; qualification is
