@@ -24,8 +24,8 @@ differ.
 | Family | Built of these | Its loader |
 | ---- | ---- | ---- |
 | Llama | Yes | None: it is its spec |
-| Qwen3.5 | Yes: two kinds of mixers, routed experts | Repeats the layout's order, loading its mixers and shared feed by their descriptions. Routers rounded |
-| Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | The same, with the descriptions and Qwen3.5's routers. Tables in shards or on disk, an optional layer with a state of pairs |
+| Qwen3.5 | Yes: two kinds of mixers, routed experts | None: it is its spec, built of its catalog and store. No family for the builder yet |
+| Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | Repeats the layout's order, loading its mixers and shared feed by their descriptions, and Qwen3.5's routers, rounded. Tables in shards or on disk, an optional layer with a state of pairs |
 | DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | Shares the numbering of states and values with its layout. Outputs in slices, a token map, scaled rows on disk |
 | GLM-5 | Yes: two kinds of mixers, routed experts, a layer that guesses with a residual of its own | Repeats the layout's order, by layer kind; the layer that guesses may come from a checkpoint of its own |
 
@@ -255,7 +255,7 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 3 | **Routed experts:** the loading contract once, ranks comparing specs. Qwen3.5 is its spec, and through it has the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
+| 3 | **Routed experts:** the loading contract once, ranks comparing specs. Qwen3.5, which is its spec, has through it the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
 | 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |

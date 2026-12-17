@@ -1861,6 +1861,7 @@ dependencies = [
  "rheon-mixers",
  "rheon-quant-mlx",
  "rheon-sample",
+ "rheon-states",
  "rheon-testing",
  "rheon-tokens",
  "rheon-weights-safetensors",

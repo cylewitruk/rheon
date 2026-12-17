@@ -1115,8 +1115,9 @@ impl RowType for TableSpec {
     }
 }
 
-/// Tied ends are one matrix, under either name; if both names are there and their matrices differ in layout or in any stored part,
-/// they aren't tied, whatever the description says. Matrices of other shapes are refused.
+/// Tied ends are one matrix, under either name; if two names are there and their matrices differ in layout or in any stored part,
+/// they aren't tied, whatever the description says. Name the embedding for both to tie them whatever else is stored. Matrices of
+/// other shapes are refused.
 impl<B, Q, P, S> LoadEnds<B, Q, Table<P, S>> for TableSpec
 where
     B: Embedding<Q>,
@@ -1154,7 +1155,7 @@ where
         let only = match [&embedding, &head].map(|name| there(name)) {
             _ if !self.tied => None,
             [false, true] => Some(&head),
-            [true, true] if !equal(loader, hidden, &embedding, &head)? => None,
+            [true, true] if embedding != head && !equal(loader, hidden, &embedding, &head)? => None,
             _ => Some(&embedding),
         };
         let weights = match only {

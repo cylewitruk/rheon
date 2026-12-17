@@ -98,7 +98,7 @@ fn model<B: Runs>(backend: &Arc<B>, source: &Source, layers: usize) -> Model<B> 
         })
     });
     let store = Resident::load(&**backend, &reader, keys).unwrap();
-    load(Arc::clone(backend), config, &Dense, source, catalog, store).unwrap()
+    load(Arc::clone(backend), &config, &Dense, source, catalog, store).unwrap()
 }
 
 /// The model with all its layers.
@@ -152,7 +152,7 @@ fn each_first_part_of_the_layers_is_near_the_authors<B: Runs + Clone>(backend: &
             .fold(0.0_f32, f32::max);
         let layers_f32 = f32::from(u8::try_from(layers).unwrap());
         assert!(worst <= layers_f32 / 256.0, "{layers}: {worst}");
-        let vocab = model.config().vocab;
+        let vocab = config().vocab;
         let picks = |scores: &[f32]| -> Vec<u32> {
             let best = |row: &[f32]| best_token(row.iter().copied());
             scores.chunks(vocab).map(best).collect()
@@ -179,7 +179,7 @@ fn rows_beside_others_are_their_own<B: Runs + Clone>(backend: &B) {
     let tokens = tokens(&source);
     let model = whole(&Arc::new(backend.clone()), &source);
     let at_hand = (&model, model.config());
-    let vocab = model.config().vocab;
+    let vocab = config().vocab;
     let fresh = || Sequence::new(model.state().unwrap());
     let all = read_in(backend, &model, &tokens[..10], &[10]);
     let (mut a, mut b) = (fresh(), fresh());

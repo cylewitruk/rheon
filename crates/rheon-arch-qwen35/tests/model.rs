@@ -5,7 +5,7 @@
 use std::{fs, path::Path, sync::Arc};
 
 use half::bf16;
-use rheon_arch_qwen35::{Config, Qwen35, catalog, load, stacks};
+use rheon_arch_qwen35::{Config, Qwen35, catalog, load, names, spec, stacks};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Completion as _, Dense, Drive, ExpertKey, ParamUse, QuantFormat, Sequence, Step,
@@ -13,7 +13,7 @@ use rheon_core::{
     ir::{Bindings, Block, Bound, PlanCtx, Scored, Seeds, StepShape, backward},
     lower::Arch,
 };
-use rheon_experts::{Resident, SourceReader, Stacked};
+use rheon_experts::{Home, Resident, SourceReader, Stacked};
 use rheon_quant_mlx::Affine;
 use rheon_weights_safetensors::Safetensors;
 
@@ -50,11 +50,11 @@ fn config() -> Config {
 fn model(source: &Source, layers: usize) -> Model {
     let mut config = config();
     config.layers.truncate(layers);
-    model_of(source, config, &Dense)
+    model_of(source, &config, &Dense)
 }
 
 /// The model of `config`, stored in `format`, every expert loaded.
-fn model_of<Q: QuantFormat>(source: &Source, config: Config, format: &Q) -> Model<Q>
+fn model_of<Q: QuantFormat>(source: &Source, config: &Config, format: &Q) -> Model<Q>
 where
     Backend: rheon_layers::base::Embedding<Q>
         + rheon_layers::base::BiasedLinear<Q>
@@ -63,7 +63,7 @@ where
         + rheon_layers::moe::MoeBlock<rheon_layers::moe::Swiglu, Q>,
 {
     let layers = config.layers.len();
-    let catalog = Arc::new(catalog(&config, format, source).unwrap());
+    let catalog = Arc::new(catalog(config, format, source).unwrap());
     let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(source));
     let keys = (0..layers).flat_map(|layer| {
         (0..config.experts).map(move |e| ExpertKey {
@@ -76,20 +76,18 @@ where
     load(backend, config, format, source, catalog, store).unwrap()
 }
 
-/// The scores of `tokens`, read as one step, cut after each router, whose route lands on the host.
-fn step<A: Drive<Backend, Config = Config>>(
-    model: &A,
-    config: &Config,
+/// The scores of `tokens`, read as one step by a model of `layers` layers, cut after each router, whose route lands on the host.
+fn step<A: Drive<Backend>>(
+    (model, config, layers): (&A, &A::Config, usize),
     sequence: &mut Sequence<A::State, Backend>,
     tokens: &[u32],
 ) -> Vec<f32> {
-    scored(model, config, sequence, tokens, Scored::Every)
+    scored((model, config, layers), sequence, tokens, Scored::Every)
 }
 
 /// The same, scoring the rows that `scored` says if it is a prompt chunk: none, if it scores none.
-fn scored<A: Drive<Backend, Config = Config>>(
-    model: &A,
-    config: &Config,
+fn scored<A: Drive<Backend>>(
+    (model, config, layers): (&A, &A::Config, usize),
     sequence: &mut Sequence<A::State, Backend>,
     tokens: &[u32],
     scored: Scored,
@@ -105,7 +103,7 @@ fn scored<A: Drive<Backend, Config = Config>>(
     let plan = A::plan(config, shape, &mut PlanCtx::new(&backend).scoring(scored)).unwrap();
     let (cuts, lands) = model.cuts(&plan);
     // A chunk that scores nothing has no use for the last layer's experts.
-    let layers = config.layers.len() - usize::from(scored == Scored::Nothing && tokens.len() > 1);
+    let layers = layers - usize::from(scored == Scored::Nothing && tokens.len() > 1);
     assert_eq!(lands.len(), layers);
     let moe = plan
         .stages()
@@ -179,7 +177,7 @@ fn each_first_part_of_the_layers_is_the_authors() {
     for layers in 1..=config().layers.len() {
         let model = model(&source, layers);
         let mut sequence = Sequence::new(model.state().unwrap());
-        let scores = step(&model, model.config(), &mut sequence, &tokens);
+        let scores = step((&model, model.config(), layers), &mut sequence, &tokens);
         let want = source.require(&format!("logits.{layers}")).unwrap();
         let want = want.to_f32s().unwrap();
         assert!(scores.iter().chain(&want).all(|v| v.is_finite()));
@@ -190,7 +188,7 @@ fn each_first_part_of_the_layers_is_the_authors() {
         // Then about one of bf16's steps a layer, measured: 0, 0.0039, 0.0039 and 0.0078.
         let layers_f32 = f32::from(u8::try_from(layers).unwrap());
         close(&scores, &want, layers_f32 / 256.0);
-        let vocab = model.config().vocab;
+        let vocab = config().vocab;
         assert_eq!(picks(&scores, vocab), picks(&want, vocab), "{layers}");
     }
 }
@@ -199,13 +197,14 @@ fn each_first_part_of_the_layers_is_the_authors() {
 fn a_prompt_in_pieces_then_decoding_is_the_whole() {
     let source = source();
     let (tokens, model) = (tokens(&source), model(&source, 4));
+    let at_hand = (&model, model.config(), 4);
     let mut whole = Sequence::new(model.state().unwrap());
-    let all = step(&model, model.config(), &mut whole, &tokens);
+    let all = step(at_hand, &mut whole, &tokens);
     let mut pieces = Sequence::new(model.state().unwrap());
-    let mut parts = step(&model, model.config(), &mut pieces, &tokens[..5]);
-    parts.extend(step(&model, model.config(), &mut pieces, &tokens[5..11]));
+    let mut parts = step(at_hand, &mut pieces, &tokens[..5]);
+    parts.extend(step(at_hand, &mut pieces, &tokens[5..11]));
     for &token in &tokens[11..] {
-        parts.extend(step(&model, model.config(), &mut pieces, &[token]));
+        parts.extend(step(at_hand, &mut pieces, &[token]));
     }
     assert_eq!(bits(&parts), bits(&all));
 }
@@ -214,17 +213,18 @@ fn a_prompt_in_pieces_then_decoding_is_the_whole() {
 fn a_branch_goes_on_from_where_it_was_made() {
     let source = source();
     let (tokens, model) = (tokens(&source), model(&source, 4));
+    let at_hand = (&model, model.config(), 4);
     let mut sequence = Sequence::new(model.state().unwrap());
-    let all = step(&model, model.config(), &mut sequence, &tokens);
-    let vocab = model.config().vocab;
+    let all = step(at_hand, &mut sequence, &tokens);
+    let vocab = config().vocab;
     let mut trunk = Sequence::new(model.state().unwrap());
-    step(&model, model.config(), &mut trunk, &tokens[..7]);
+    step(at_hand, &mut trunk, &tokens[..7]);
     let made = trunk.checkpoint();
     // The trunk goes another way first.
-    step(&model, model.config(), &mut trunk, &[1, 2, 3]);
+    step(at_hand, &mut trunk, &[1, 2, 3]);
     let mut branch = Sequence::new(model.state().unwrap());
     branch.restore(made).ok().unwrap();
-    let rest = step(&model, model.config(), &mut branch, &tokens[7..]);
+    let rest = step(at_hand, &mut branch, &tokens[7..]);
     assert_eq!(bits(&rest), bits(&all[7 * vocab..]));
 }
 
@@ -239,19 +239,20 @@ fn a_checkpoint_as_mlx_converts_it_is_read() {
     assert_eq!(ties, [TIED.0 * gaps.len() / 4 + TIED.1]);
     let format: Affine = serde_json::from_value(document["quantization"].clone()).unwrap();
     let full: Config = serde_json::from_value(document).unwrap();
+    let vocab = full.vocab;
     for layers in 1..=full.layers.len() {
         let mut config = full.clone();
         config.layers.truncate(layers);
-        let model = model_of(&source, config, &format);
+        let model = model_of(&source, &config, &format);
         let mut sequence = Sequence::new(model.state().unwrap());
-        let scores = step(&model, model.config(), &mut sequence, &tokens(&source));
+        let at_hand = (&model, model.config(), layers);
+        let scores = step(at_hand, &mut sequence, &tokens(&source));
         let want = source
             .require(&format!("logits.{layers}"))
             .unwrap()
             .to_f32s()
             .unwrap();
         assert!(scores.iter().chain(&want).all(|v| v.is_finite()));
-        let vocab = model.config().vocab;
         assert_eq!(picks(&scores, vocab), picks(&want, vocab), "{layers}");
         // The authors' products use weights rounded to bf16, rheon's as stored. In the third layer, row 3's router ties its last pick
         // with the next expert exactly, the only tie of all: from there that row may take the other.
@@ -284,16 +285,16 @@ fn a_checkpoint_as_mlx_converts_it_is_read() {
 fn a_prompt_scores_its_last_row_alone_or_nothing() {
     let source = source();
     let (tokens, model) = (tokens(&source), model(&source, 4));
-    let (config, vocab) = (model.config(), model.config().vocab);
+    let (at_hand, vocab) = ((&model, model.config(), 4), config().vocab);
     let mut whole = Sequence::new(model.state().unwrap());
-    let all = step(&model, config, &mut whole, &tokens);
+    let all = step(at_hand, &mut whole, &tokens);
     let mut chunks = Sequence::new(model.state().unwrap());
-    let none = scored(&model, config, &mut chunks, &tokens[..5], Scored::Nothing);
+    let none = scored(at_hand, &mut chunks, &tokens[..5], Scored::Nothing);
     assert_eq!(none, [0.0_f32; 0]);
-    let last = scored(&model, config, &mut chunks, &tokens[5..11], Scored::Last);
+    let last = scored(at_hand, &mut chunks, &tokens[5..11], Scored::Last);
     assert_eq!(bits(&last), bits(&all[10 * vocab..11 * vocab]));
     for (at, &token) in tokens.iter().enumerate().skip(11) {
-        let row = step(&model, config, &mut chunks, &[token]);
+        let row = step(at_hand, &mut chunks, &[token]);
         assert_eq!(bits(&row), bits(&all[at * vocab..(at + 1) * vocab]));
     }
 }
@@ -301,9 +302,11 @@ fn a_prompt_scores_its_last_row_alone_or_nothing() {
 #[test]
 fn every_trained_stage_of_a_prompt_has_a_backward() {
     let backend = Backend::new();
+    let home = names::<Dense>(&source()).unwrap();
+    let resolved = Arc::new(spec(&config(), home).unwrap().resolve().unwrap());
     let shape = StepShape::Prefill { tokens: 4 };
     let mut plan = <Model as rheon_core::Architecture<Backend>>::plan(
-        &config(),
+        &resolved,
         shape,
         &mut PlanCtx::new(&backend),
     )
@@ -346,4 +349,34 @@ fn every_trained_stage_of_a_prompt_has_a_backward() {
             .any(|s| matches!(s.block, Block::Back(_)) && s.origin == origin);
         assert!(has_back, "stage {at} ({:?})", plan.stages()[at].block);
     }
+}
+
+#[test]
+fn names_are_under_the_homes_prefix_or_from_the_root() {
+    let config = config();
+    let named = |home| spec(&config, home).unwrap().resolve().unwrap().names();
+
+    // Under a prefix, its last dot is the spec's own; the head is from the root.
+    let usual = named(Home::new("language_model.model.", "language_model.lm_head"));
+    for name in [
+        "language_model.model.embed_tokens",
+        "language_model.lm_head",
+        "language_model.model.norm",
+        "language_model.model.layers.0.mlp.gate",
+    ] {
+        assert!(usual.contains(name), "{name}: {usual:?}");
+    }
+
+    // Without one, every name is from the root.
+    let root = named(Home::new("", "lm_head"));
+    for name in [
+        "embed_tokens",
+        "lm_head",
+        "norm",
+        "layers.0.linear_attn.in_proj_qkv",
+        "layers.3.self_attn.q_proj",
+    ] {
+        assert!(root.contains(name), "{name}: {root:?}");
+    }
+    assert!(!root.iter().any(|name| name.starts_with('.')), "{root:?}");
 }

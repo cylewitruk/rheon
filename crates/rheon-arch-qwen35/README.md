@@ -2,14 +2,16 @@
 
 Qwen3.5 with experts for rheon: layers of gated delta attention, and every fourth of attention over all rows, each followed by
 routed experts and a shared one. A `Decoder` of `rheon-decoder`, with its settings, tensor names, choices and chat format. Qwen4
-builds on its layers; Qwen3.5 itself runs only from code for now, as it has no family for the builder.
+builds on its layers. Qwen3.5 is a spec of `rheon-decoder`'s pieces, and runs only from code for now, as it has no family for the builder.
 
 ## Where it fits
 
 - **A model, not yet a family:** it has no `family` module, so neither the builder (`rheon::Engine::for_model`) nor `rheon`
-  opens a folder of it, and its chat format is joined to no model ([#165](https://github.com/cylewitruk/rheon/issues/165)). It is
-  loaded by hand: `load` over a backend, a format, a tensor source, an expert catalog and a store. Its gated delta attention,
-  attention and shared expert it loads by their descriptions (`rheon_decoder::spec`), which `delta` and `shared` make of its config.
+  opens a folder of it, and its chat format is joined to no model ([#165](https://github.com/cylewitruk/rheon/issues/165)).
+- **Its spec:** `spec` makes the model's description (`rheon_decoder::spec`) of its config and of where a checkpoint keeps its
+  tensors (`names`): each layer's gated delta attention or attention, then its routed experts and the shared expert beside them.
+  `catalog` lists its experts by the spec, and `load` builds it (`spec::build_with`) over a backend, a format, a tensor source, an
+  expert catalog and a store. `tests/by_hand.rs` holds it to the loader that made it by hand, until the builder's tests cover it.
 - **Shares code with Qwen4:** [`rheon-arch-qwen4`](../rheon-arch-qwen4) depends on it for the layers the two have in common
   (gated delta attention, attention with an output gate, the routed experts and their route, the shared expert, tensor names and
   MLX's stacks).
@@ -44,7 +46,7 @@ let catalog = Arc::new(catalog(&config, &Dense, &source)?);
 let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(&source));
 let backend = Arc::new(Backend::new());
 let store = Resident::load(&*backend, &reader, keys)?; // `keys`: every layer's every expert
-let model = load(backend, config, &Dense, &source, catalog, store)?;
+let model = load(backend, &config, &Dense, &source, catalog, store)?;
 ```
 
 ## State
@@ -72,4 +74,5 @@ Its own records are in [`docs/`](docs); the others were measured on it under a [
   otherwise than the authors: [Numbers](../../docs/design/numbers.md#qwen35-and-qwen4).
 - **A router's matrix** is widened to `f32` once, when it is loaded; routers and shared experts' gates may be quantized as the
   rest.
+- **Tied ends** are the embedding: a head the checkpoint stores beside it isn't read.
 - **No `testing` feature:** its made-up model is in `tests/fixtures`, which its own tests read.
