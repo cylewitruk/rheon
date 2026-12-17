@@ -10,7 +10,8 @@
 //! `once<splits>` (their scores once), with the same flags; `engine index <form>`, a piece of an index of weighted heads in the form
 //! chosen (`chosen`), or picks by `counting` or a `threshold`,
 //! with the same flags; `engine reads <bytes> <threads>`; `engine latent <arm>`, a step of a latent-attention layer by the backend's
-//! one op (`whole`) or by shared parts (`parts`, with the feature of that name), with `awake` and `kept`.
+//! one op (`whole`) or by shared parts (`parts`, with the feature of that name), with `awake`, `kept` and `times`; `engine copies`, rows
+//! copied as `CopyRows` copies them, with `awake`, `kept` and `times`.
 
 use std::{
     env,
@@ -21,6 +22,7 @@ use std::{
 #[cfg(target_os = "macos")]
 use bench_experts::{
     Flags, Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan,
+    copies::RheonCopies,
     latent::{Arm, RheonLatent},
 };
 use bench_experts::{RheonExperts, RheonRows};
@@ -149,6 +151,12 @@ fn run(which: Option<&str>, keeps: Option<&str>, more: Option<&str>, flags: &[&s
                 input,
                 output,
             )
+        }
+        #[cfg(target_os = "macos")]
+        Some("copies") => {
+            // Its flags start at once.
+            let flags: Vec<&str> = keeps.into_iter().chain(flags.iter().copied()).collect();
+            serve(&mut RheonCopies::new(Flags::new(&flags)?)?, input, output)
         }
         #[cfg(target_os = "macos")]
         Some("latent") => {

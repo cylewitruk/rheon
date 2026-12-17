@@ -45,8 +45,9 @@ pub use rheon_core::CacheRows;
 
 pub use attend::{
     Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, Combine, Combining,
-    HeadWidths, KeyedGradients, KeyedRows, PickOrder, PickedSource, ScoreStep, Sink, Softmax,
-    UNPICKED, Weighting, check_attend, check_attend_back, check_attend_picked,
+    HeadWidths, KeyedGradients, KeyedRows, PickOrder, PickedReads, PickedSource, ScoreStep, Sink,
+    Softmax, UNPICKED, Weighting, check_attend, check_attend_back, check_attend_picked,
+    range_picks,
 };
 #[cfg(feature = "testing")]
 pub use capture::{CaptureLatent, LatentCapture};

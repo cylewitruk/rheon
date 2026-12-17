@@ -1,13 +1,15 @@
 //! Latent reads: one source of one key head whose keys are its values, read once in `f32`, or in stages that round, a row's products
-//! as wide as its reads. A row reads by its picks, which are checked once a row first, or, for latent attention's rows that read all
-//! their keys, its sequence's first keys.
+//! as wide as its reads. A row reads by its picks, which are checked once a row first, or by its range, or, for latent attention's rows
+//! that read all their keys, its sequence's first keys.
+
+use std::{ops::Range, slice};
 
 use rheon_core::{
     DType, Error, Result, TensorDesc,
     backend::{Backend as _, Batch as _},
 };
 use rheon_layers::{
-    attn::{AttendParams, CacheRows, PickedSource, Weighting},
+    attn::{AttendParams, CacheRows, KeyedRows, PickOrder, PickedReads, PickedSource, Weighting},
     base::load,
 };
 
@@ -46,16 +48,21 @@ pub struct Staging {
     /// Scores and weights, `[heads, reads]`.
     pub scores: View,
     pub weights: View,
-    /// The keys read, `[reads, key]`.
-    pub gathered: View,
+    /// The keys read, `[reads, key]`, if they are gathered.
+    pub gathered: Option<View>,
     /// Partial sums of products, in `f32`.
     pub sums: View,
 }
 
 impl Staging {
-    /// Scratch of rows of `params` that read `lengths` keys each: the most keys, and the most partial sums of either product of any
-    /// row that reads some.
-    pub fn reserve(backend: &Backend, params: &AttendParams, lengths: &[usize]) -> Result<Self> {
+    /// Scratch of rows of `params` that read `lengths` keys each: the most keys, gathered if `gathers`, and the most partial sums of
+    /// either product of any row that reads some.
+    pub fn reserve(
+        backend: &Backend,
+        params: &AttendParams,
+        lengths: &[usize],
+        gathers: bool,
+    ) -> Result<Self> {
         let scalar = Scalar::new(params.dtype)?;
         let most = lengths.iter().copied().max().unwrap_or(0);
         let sums = (lengths.iter().filter(|&&length| length > 0))
@@ -72,7 +79,9 @@ impl Staging {
             scaled: made(params.dtype, [staged, params.key])?,
             scores: made(params.dtype, [staged, most])?,
             weights: made(params.dtype, [staged, most])?,
-            gathered: made(params.dtype, [most, params.key])?,
+            gathered: gathers
+                .then(|| made(params.dtype, [most, params.key]))
+                .transpose()?,
             sums: made(DType::F32, [sums, 1])?,
         })
     }
@@ -186,7 +195,9 @@ pub unsafe fn staged(
     }
     let keys = match listed {
         Some((picks, _)) => {
-            let gathered = staging.gathered.clone();
+            let Some(gathered) = staging.gathered.clone() else {
+                return Err(Error::Unsupported("picks gathered without room for them"));
+            };
             let gather = Launch {
                 kernel: Kernel::new(Family::Attend, "gather_picked", &[scalar.to_string()]),
                 grid: Grid::Groups([length.div_ceil(GATHERED), 1, 1]),
@@ -235,8 +246,7 @@ pub unsafe fn staged(
 }
 
 /// Records [`AttendPicked`](rheon_layers::attn::AttendPicked)'s read of `source` by [`Weighting::Once`] or [`Weighting::Staged`], once
-/// the call is checked: each sequence's picks checked once a row, its keys joined as one view, then its rows once together, or staged a
-/// row at a time.
+/// the call is checked: by its picks or by its ranges.
 pub fn read(
     backend: &Backend,
     batch: &mut Batch,
@@ -246,29 +256,71 @@ pub fn read(
     source: &PickedSource<'_, Backend>,
     out: &Buffer,
 ) -> Result<()> {
+    let call = (params, weighting, queries, out);
+    match source.reads {
+        PickedReads::Listed {
+            picks,
+            order,
+            lengths,
+        } => listed(
+            backend,
+            batch,
+            call,
+            source.sequences,
+            (picks, order, lengths),
+        ),
+        PickedReads::Ranges { rows, .. } => ranged(backend, batch, call, source.sequences, rows),
+    }
+}
+
+/// A call's sizes, how it weighs, its queries and its output.
+type Call<'a, 'b> = (
+    &'a AttendParams,
+    Weighting,
+    &'a CacheRows<'b, Backend>,
+    &'a Buffer,
+);
+
+/// A count of reads as a kernel takes it: below 2^31, so never the word that marks a wrong row, and no loop over it wraps.
+fn count_word(count: usize) -> Result<u32> {
+    let word = constant(count)?;
+    Ok(word.unsigned_abs())
+}
+
+/// Counts of reads, `values`, on the device.
+fn words(backend: &Backend, values: impl Iterator<Item = usize>) -> Result<View> {
+    let mut words = values.map(count_word).collect::<Result<Vec<_>>>()?;
+    if words.is_empty() {
+        words.push(0);
+    }
+    Ok(view(&load::u32s(backend, &words)?))
+}
+
+/// The read of rows of `sequences` by their picks: each sequence's picks checked once a row, its keys joined as one view, then its
+/// rows once together, or staged a row at a time.
+fn listed(
+    backend: &Backend,
+    batch: &mut Batch,
+    (params, weighting, queries, out): Call<'_, '_>,
+    sequences: &[KeyedRows<'_, Backend>],
+    ((picks, width), order, lengths): ((&Buffer, usize), PickOrder, Option<&[usize]>),
+) -> Result<()> {
     let (dtype, w) = (params.dtype, params.widths()?);
-    let (picks, width) = source.picks;
-    let row_lengths = source.lengths.unwrap_or_default();
+    let row_lengths = lengths.unwrap_or_default();
     let staging = match weighting {
-        Weighting::Staged => Some(Staging::reserve(backend, params, row_lengths)?),
+        Weighting::Staged => Some(Staging::reserve(backend, params, row_lengths, true)?),
         _ => None,
     };
     let lengths = if row_lengths.is_empty() {
         None
     } else {
-        let words = row_lengths.iter().map(|&length| {
-            u32::try_from(length).map_err(|_| Error::Shape(format!("{length} reads")))
-        });
-        Some(view(&load::u32s(
-            backend,
-            &words.collect::<Result<Vec<_>>>()?,
-        )?))
+        Some(words(backend, row_lengths.iter().copied())?)
     };
     // Each row's count of picks, or a word that says they are wrong.
     let counts = view(&backend.alloc(&TensorDesc::new(DType::U32, [queries.rows.max(1)]))?);
     batch.atomically(|batch| {
         let mut at = queries.start;
-        for s in source.sequences.iter().filter(|s| s.rows > 0) {
+        for s in sequences.iter().filter(|s| s.rows > 0) {
             let from = at - queries.start;
             let rows = |buffer, width: usize, from: usize, rows: usize| {
                 view(buffer).part(dtype, from * width, rows * width)
@@ -278,7 +330,7 @@ pub fn read(
             let counted = |from: usize, rows: usize| counts.clone().part(DType::U32, from, rows);
             let held = s.keys.iter().map(|part| part.rows).sum();
             let mut table = Vec::with_capacity(SOURCE);
-            entry(&mut table, 0, held, (width, source.order))?;
+            entry(&mut table, 0, held, (width, order))?;
             let lengths = lengths
                 .clone()
                 .map(|view| view.part(DType::U32, from, s.rows));
@@ -332,4 +384,107 @@ pub fn read(
         }
         Ok(())
     })
+}
+
+/// The read of rows of `sequences` by their ranges, `rows`, the call's from its first: each sequence's keys joined as one view, then
+/// its rows that start alike once together, each over its keys from their start, or staged a row at a time over its range's keys where
+/// they lie. Nothing is checked or gathered on the device.
+fn ranged(
+    backend: &Backend,
+    batch: &mut Batch,
+    (params, weighting, queries, out): Call<'_, '_>,
+    sequences: &[KeyedRows<'_, Backend>],
+    rows: &[Range<usize>],
+) -> Result<()> {
+    let (dtype, w) = (params.dtype, params.widths()?);
+    let lengths: Vec<usize> = rows.iter().map(Range::len).collect();
+    let staging = match weighting {
+        Weighting::Staged => Some(Staging::reserve(backend, params, &lengths, false)?),
+        _ => None,
+    };
+    let counts = words(backend, lengths.iter().copied())?;
+    let counted = |from: usize, rows: usize| counts.clone().part(DType::U32, from, rows);
+    let part = |buffer, width: usize, from: usize, rows: usize| {
+        view(buffer).part(dtype, from * width, rows * width)
+    };
+    batch.atomically(|batch| {
+        let mut at = queries.start;
+        for s in sequences.iter().filter(|s| s.rows > 0) {
+            let from = at - queries.start;
+            let own = &rows[from..from + s.rows];
+            let held: usize = s.keys.iter().map(|part| part.rows).sum();
+            // SAFETY: the call is checked: the keys hold their rows, which are the values, and each range is of keys they hold.
+            let keys = unsafe { base::together(backend, batch, dtype, params.key, &s.keys) }?;
+            // A row's keys from its range's start, as far as any row of `rows` that starts there reads.
+            let keys_from = |start: usize, rows: &[Range<usize>]| {
+                let end = rows.iter().map(|range| range.end).max().unwrap_or(start);
+                keys.clone().part(
+                    dtype,
+                    start * params.key,
+                    (end.min(held) - start) * params.key,
+                )
+            };
+            match &staging {
+                None => {
+                    // Rows that start alike, one after another, go together.
+                    let mut first = 0;
+                    for run in own.chunk_by(|a, b| a.start == b.start) {
+                        let (r, count) = (at + first, run.len());
+                        let views = [
+                            part(queries.buffer, w.queries, r, count),
+                            keys_from(run[0].start, run),
+                            part(out, w.read, r, count),
+                        ];
+                        // SAFETY: as above; each row's count is its range's, of keys from its start.
+                        unsafe {
+                            once(
+                                backend,
+                                batch,
+                                params,
+                                views,
+                                None,
+                                counted(from + first, count),
+                                count,
+                            )
+                        }?;
+                        first += count;
+                    }
+                }
+                Some(staging) => {
+                    for (row, range) in own.iter().enumerate() {
+                        let r = at + row;
+                        let views = [
+                            part(queries.buffer, w.queries, r, 1),
+                            keys_from(range.start, slice::from_ref(range)),
+                            part(out, w.read, r, 1),
+                        ];
+                        let count = (counted(from + row, 1), range.len());
+                        // SAFETY: as above, and `staging` is reserved for each row's length.
+                        unsafe { staged(backend, batch, (params, staging), views, None, count) }?;
+                    }
+                }
+            }
+            at += s.rows;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_word;
+
+    #[test]
+    fn counts_stay_below_the_word_of_a_wrong_row() {
+        assert_eq!(count_word(0).unwrap(), 0);
+        assert_eq!(count_word((1 << 31) - 1).unwrap(), (1 << 31) - 1);
+        for count in [
+            1 << 31,
+            u32::MAX as usize - 31,
+            u32::MAX as usize,
+            usize::MAX,
+        ] {
+            assert!(count_word(count).is_err(), "{count}");
+        }
+    }
 }

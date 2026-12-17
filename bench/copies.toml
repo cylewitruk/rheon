@@ -1,0 +1,93 @@
+# How Metal copies rows of whole words right after a launch: by blits, each ending the launches' encoder (`blits`, this checkout), or by
+# a kernel in that encoder (`kernels`, this checkout with that one choice made; kernel copies keep their own bytes in both). Blits won
+# ([measured](../docs/benchmarks/backends/copies-after-a-launch.md)).
+#
+# Cases: `move`, a growing cache's move of its rows into a new memory (`Backend::move_rows`), rows of 1,024 bytes (a latent of 512
+# `bf16`) at 4,096, 16,384, 65,536 and 128,000 rows (4.2, 16.8, 67 and 131 MB); `join`, a draft's join of 512 rows of 8,192 bytes
+# (4,096 `bf16`), a copy for each row of two buffers (1,024 copies), as `ConcatJoin` copies; each right after a small launch, and
+# alone, where both arms blit (a control). A ranked decode step is `copies-decode.toml`.
+#
+# Arms: `blits` and `kernels` keep the GPU awake and 1 GiB of freed memory; `-asleep` let the GPU sleep (a control); `-times` note
+# the GPU's times and the host's phases around them (`encode`, `queued`, `completion`), and count launches and steps; they cost
+# time, so they are `diagnostic`, a pair of their own that gets no verdict.
+#
+# This checkout's engine, then the `kernels` one, from this checkout with copies after a launch by a kernel (KERNELS: any new folder):
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     git worktree add --detach KERNELS "$(git rev-parse HEAD)"
+#     perl -pi -e 's/^(\s+)if !width\.is_multiple_of\(WORD\) \{$/$1if !width.is_multiple_of(WORD) || matches!(batch.steps.last(), Some(Step::Run(Command::Dispatch(_)))) {/' \
+#         KERNELS/crates/rheon-backend-metal/src/base.rs
+#     grep -c 'Dispatch(_)))) {' KERNELS/crates/rheon-backend-metal/src/base.rs    # 1
+#     CARGO_TARGET_DIR="$PWD/bench/target/kernels" cargo build --release --manifest-path KERNELS/bench/Cargo.toml --bin engine
+#     cargo run --release -p rheon-bench -- run bench/copies.toml --to <folder>
+#
+# It uses the GPU. Nothing else should use the machine. Inputs are made once, in `bench/target/copies-inputs` (about 0.3 GiB).
+
+compare = [
+    ["blits", "blits"],
+    ["kernels", "kernels"],
+    ["blits", "kernels"],
+    ["blits-asleep", "kernels-asleep"],
+    ["blits-times", "kernels-times"],
+]
+
+[engine.blits]
+command = ["bench/target/release/engine", "copies", "awake", "kept"]
+
+[engine.kernels]
+command = ["bench/target/kernels/release/engine", "copies", "awake", "kept"]
+
+[engine.blits-asleep]
+command = ["bench/target/release/engine", "copies", "kept"]
+
+[engine.kernels-asleep]
+command = ["bench/target/kernels/release/engine", "copies", "kept"]
+
+[engine.blits-times]
+command = ["bench/target/release/engine", "copies", "awake", "kept", "times"]
+diagnostic = true
+
+[engine.kernels-times]
+command = ["bench/target/kernels/release/engine", "copies", "awake", "kept", "times"]
+diagnostic = true
+
+[kind.row-copies]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "0"]
+keep = [0]
+
+[run]
+blocks = 6
+settle_ms = 1000
+inputs = "bench/target/copies-inputs"
+
+[[case]]
+name = "move"
+kind = "row-copies"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+pattern = "move"
+width = 1024
+rows = 4096
+after_launch = true
+seed = 1
+
+[case.sweep]
+"with.rows" = [4096, 16384, 65536, 128000]
+"with.after_launch" = [true, false]
+
+[[case]]
+name = "join"
+kind = "row-copies"
+samples = { warm_up = 20, timed = 50, gap_us = 0 }
+
+[case.with]
+pattern = "join"
+width = 8192
+rows = 512
+after_launch = true
+seed = 2
+
+[case.sweep]
+"with.after_launch" = [true, false]

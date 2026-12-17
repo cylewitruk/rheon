@@ -46,7 +46,7 @@ A layer that reads the past is a `Mixer` (`rheon-mixers`). Two kinds in one mode
 | **Keys** (`Keys`): what is made and kept for each row | `Grouped` (MHA, GQA and MQA are one, with a number of heads). `GatedGrouped`: reads gated by a projection of the row (Qwen3.5, Qwen4). Latent (MLA): built as an op family (`LatentAttention`), not as a `Keys` choice. One's own |
 | **Reading** (`Reading`): which rows a row reads | Any `Sources`: `All`, `Window` (the last `n`), `Chunk` (its block of `n`). `Indexed`. Every `n`-th: not built. One's own |
 | **Combine** (`Combine`): scores to weights | `Softmax`, `Sink` (a learned score of nothing). One's own, from steps before the softmax: a function of each score, an offset or a slope times distance per head (enough for Gemma's soft cap and ALiBi) |
-| **How weights meet values** (`Weighting`) | `Wide`: the softmax and its products in `f32` or wider. `Blocks`: in blocks of picks, each weight rounded before its value, as DeepSeek-V4.1's reference kernel does; only `AttendPicked` reads so, in DeepSeek-V4.1's own mixer, on the CPU and Metal. `Once` and `Staged`: GLM-5's latent read, of one key head whose keys are its values, in `f32` and rounded once, or rounded at each stage with products as wide as each row's reads; only `AttendPicked` reads so, picks in any order of whole blocks (`PickOrder::Blocks`). Normalized weights rounded to `T` before the values, as Llama 3's reference does: not built |
+| **How weights meet values** (`Weighting`) | `Wide`: the softmax and its products in `f32` or wider. `Blocks`: in blocks of picks, each weight rounded before its value, as DeepSeek-V4.1's reference kernel does; only `AttendPicked` reads so, in DeepSeek-V4.1's own mixer, on the CPU and Metal. `Once` and `Staged`: GLM-5's latent read, of one key head whose keys are its values, in `f32` and rounded once, or rounded at each stage with products as wide as each row's reads; only `AttendPicked` reads so, picks in any order of whole blocks (`PickOrder::Blocks`) or a range a row. Normalized weights rounded to `T` before the values, as Llama 3's reference does: not built |
 | **Head norms** (`HeadNorms`) | `NoNorms`, `RmsHeads` (queries and keys). One's own |
 | **Rotation** (`Rotation`) | `Rotary`, `PartialRotary`, `NoRotation`. See positions below |
 | **Cache storage** | Resident by default, growing in place where supported, otherwise a buffer per step. [Plan 41](../plans/41-kv-cache.md) adds shared pages per tensor and evaluates NVMe backing from read traces. The reader supplies the logical order. [Lossy formats](https://github.com/cylewitruk/rheon/issues/163) are separate. |
@@ -71,6 +71,23 @@ GLM-5's latent attention with its index is one op family that each backend imple
 own `PoolGated`. Qwen4's index runs as parts that any backend may have (`PoolKeys`, `RectifiedScores`, `PickBest`, `ExpandBlocks`,
 `AttendPicked`), and so does DeepSeek-V4.1's (`PoolGated`, `IndexScores`, `PickBest`, `RowBlockMax`, `MaskBlocks`, `AttendPicked`),
 in its own mixer (`arch-deepseek4`'s `Sparse`).
+
+**Reads by picks.** `AttendPicked` reads, for each row, what each source gives it, the sources in order, in one softmax. A source
+gives it in one form for all of the call's rows (`PickedReads`); the call's sources may differ:
+
+| Form | What a row reads | Checked |
+| ---- | ---- | ---- |
+| `Listed { picks, order, lengths }` | Places that another op wrote on the device, `width` a row, in `order`, then `UNPICKED`: rows of a buffer of the step's rows, the call's from `queries.start`. A `Staged` read is given each row's length | When the batch runs, once the work that writes them is done: a wrong row fails the batch |
+| `Ranges { rows, width }` | One range of places a row, ascending, known to the host: the call's own rows, from its first. A `Staged` read's lengths are theirs | When called, before anything is recorded: one a row, each held by its sequence, none after its row, at most `width` long |
+
+`width` is a source's slots in a row either way, so `Blocks` lays out a row's slots alike; the call's widths in all, times its rows,
+must be a size. A range reads as ascending picks of its places do, so the two forms give the same bytes. An empty range reads nothing.
+A backend that reads ranges as picks writes them on the host (`range_picks`), each place below `UNPICKED`.
+
+GLM-5's latent attention by parts reads ranges when no row of the step ranks its blocks (`best_blocks` gives no ids, by
+`PooledIndex::ranks`): each row reads every place through its own, `0..place + 1`. No places are expanded or written on the device;
+on the CPU and Metal no picks are checked or gathered either, the ranges checked when called, while CUDA writes the ranges as picks and checks them on the host. A step with a ranked row lists every row's places, as before, rows that read every place but rank among them (2,049 to 2,051
+places at a `topk` of 2,048). DeepSeek-V4.1 and Qwen4 list theirs.
 
 **Linear.** Delta (GLM-5, Kimi Linear), gated delta (Qwen3-Next, Qwen3.5, Qwen4) and lightning (MiniMax-01) each keep a memory and
 change it row by row. Delta and gated delta are separate op families in `rheon_layers::ssm`; what they share is the kind of state, a

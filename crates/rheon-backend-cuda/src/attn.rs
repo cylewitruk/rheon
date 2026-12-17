@@ -7,10 +7,13 @@ use rheon_core::{
     CacheRows, DType, Error, Result, TensorDesc,
     backend::{Backend as _, DeviceBuffer as _},
 };
-use rheon_layers::attn::{
-    Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickOrder,
-    PickedSource, Rotate, RotateParams, ScoreStep, Sources, Span, UNPICKED, Unrotate, Weighting,
-    check_attend, check_attend_picked, check_rotate,
+use rheon_layers::{
+    attn::{
+        Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickOrder,
+        PickedReads, PickedSource, Rotate, RotateParams, ScoreStep, Sources, Span, UNPICKED,
+        Unrotate, Weighting, check_attend, check_attend_picked, check_rotate, range_picks,
+    },
+    base::load,
 };
 
 use crate::{
@@ -394,12 +397,12 @@ struct Gathered {
 }
 
 impl Backend {
-    /// What a read of `rows` rows by picks of `sources` takes; a `latent` one's values are its keys.
+    /// What a read of `rows` rows by picks of `sources` takes, the first the step's row `first`; a `latent` one's values are its keys.
     fn gathered(
         &self,
         params: &AttendParams,
         sources: &[PickedSource<'_, Self>],
-        rows: usize,
+        (first, rows): (usize, usize),
         latent: bool,
     ) -> Result<Gathered> {
         let widths = params.widths()?;
@@ -423,11 +426,23 @@ impl Backend {
                     keys: s.keys.iter().map(|rows| rows.rows).sum(),
                 })
                 .collect();
-            let (picks, width) = source.picks;
+            // Ranges are read as ascending picks that the host writes, rows of the call's.
+            let (picks, origin, width, order) = match source.reads {
+                PickedReads::Listed {
+                    picks: (picks, width),
+                    order,
+                    ..
+                } => (Arc::clone(&picks.0), 0, width, order),
+                PickedReads::Ranges { rows, width } => {
+                    let written = load::u32s(self, &range_picks(rows, width)?)?;
+                    (written.0, first, width, PickOrder::Ascending)
+                }
+            };
             picked.push(PickedRows {
-                picks: Arc::clone(&picks.0),
+                picks,
+                origin,
                 width,
-                order: source.order,
+                order,
                 sequences,
             });
         }
@@ -496,6 +511,9 @@ impl Backend {
             .flat_map(|(s, &(_, rows))| std::iter::repeat_n(s.spans[0], rows))
             .collect();
         let tables = [table(self, &row_spans)?, counts, table(self, &at)?];
+        let (own, width) = (&picked[0], source.reads.width());
+        let picks = Arc::clone(&own.picks);
+        let picks = Arg::At(picks, (first - own.origin) * width * size_of::<u32>());
         let check = Picked {
             sources: picked,
             sequences,
@@ -503,8 +521,6 @@ impl Backend {
             tables: None,
             counts: Some(Arc::clone(&tables[1].0)),
         };
-        let (picks, width) = source.picks;
-        let picks = Arg::At(Arc::clone(&picks.0), first * width * size_of::<u32>());
         let launches = latent::launches(
             self,
             Element::new(params.dtype)?,
@@ -564,7 +580,7 @@ impl AttendPicked for Backend {
             Arg::At(Arc::clone(&queries.buffer.0), first * widths.queries * size),
             Arg::OutAt(Arc::clone(&out.0), first * widths.read * size),
         ];
-        let gathered = self.gathered(params, sources, rows, latent)?;
+        let gathered = self.gathered(params, sources, (first, rows), latent)?;
         if latent {
             return self.read_latent(batch, params, gathered, rows_of, (&sources[0], first), rows);
         }
@@ -635,10 +651,11 @@ pub struct Picked {
     counts: Option<Arc<Allocation>>,
 }
 
-/// A source's picks, `width` a row in `order`, and of each sequence, its keys.
+/// A source's picks, `width` a row in `order`, the first the step's row `origin`, and of each sequence, its keys.
 #[derive(Debug)]
 struct PickedRows {
     picks: Arc<Allocation>,
+    origin: usize,
     width: usize,
     order: PickOrder,
     sequences: Vec<Held>,
@@ -678,7 +695,7 @@ impl Picked {
                 let mut count: u64 = 0;
                 for (source, words) in self.sources.iter().zip(&words) {
                     let s = &source.sequences[index];
-                    let picks = &words[row * source.width..][..source.width];
+                    let picks = &words[(row - source.origin) * source.width..][..source.width];
                     count += u64_of(reads.add_picks(picks, place, s, source.order)?);
                 }
                 reads.starts.push(u32_of(reads.ranges.len() / 2)?);

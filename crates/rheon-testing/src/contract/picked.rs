@@ -1,15 +1,15 @@
 //! Reads by picks: each row's picks checked in their order before anything is read by them, a call's rows found among buffers of all
-//! of a step's, and what a latent read refuses.
+//! of a step's, what a latent read refuses, and ranges read as picks of their places are.
 
-use std::{assert_matches, iter};
+use std::{assert_matches, iter, ops::Range, slice};
 
 use rheon_core::{
     Backend, CacheRows, DType, Error, Profile, Queue as _, ReadBack, Result, TensorDesc,
 };
 use rheon_layers::{
     attn::{
-        Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedSource,
-        ScoreStep, UNPICKED, Weighting, sources::All,
+        Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedReads,
+        PickedSource, ScoreStep, UNPICKED, Weighting, sources::All,
     },
     base::Unary,
 };
@@ -153,9 +153,11 @@ fn read<B: AttendPicked>(
     };
     let sources = [PickedSource {
         sequences,
-        picks: (picks, WIDTH),
-        order,
-        lengths: (weighting == Weighting::Staged).then_some(lengths),
+        reads: PickedReads::Listed {
+            picks: (picks, WIDTH),
+            order,
+            lengths: (weighting == Weighting::Staged).then_some(lengths),
+        },
     }];
     backend.attend_picked(batch, &PARAMS, &combining, queries, &sources, out)
 }
@@ -337,9 +339,11 @@ fn refusals<B: AttendPicked + Attend<All> + ReadBack>(backend: &B, weighting: We
     let sequences = [held.sequence((0, ROWS), 0)];
     let source = |sequences, order, lengths| PickedSource {
         sequences,
-        picks: (&picks, WIDTH),
-        order,
-        lengths,
+        reads: PickedReads::Listed {
+            picks: (&picks, WIDTH),
+            order,
+            lengths,
+        },
     };
     let plain = Combining {
         steps: Vec::new(),
@@ -411,7 +415,7 @@ fn refusals<B: AttendPicked + Attend<All> + ReadBack>(backend: &B, weighting: We
             backend,
             &PARAMS,
             combining,
-            (&queries, std::slice::from_ref(&one)),
+            (&queries, slice::from_ref(&one)),
             &mut out,
         );
         assert_matches!(result, Err(Error::Unsupported(_)), "{weighting:?}: {what}");
@@ -561,9 +565,11 @@ pub fn staged_rows_of_any_lengths_read_as_alone<B: AttendPicked + ReadBack>(back
         };
         let sources = [PickedSource {
             sequences: &sequences,
-            picks: (&picks, width),
-            order: PickOrder::Ascending,
-            lengths: Some(lengths),
+            reads: PickedReads::Listed {
+                picks: (&picks, width),
+                order: PickOrder::Ascending,
+                lengths: Some(lengths),
+            },
         }];
         run(backend, |batch| {
             backend.attend_picked(batch, &params, &staged, &queries, &sources, out)
@@ -581,6 +587,378 @@ pub fn staged_rows_of_any_lengths_read_as_alone<B: AttendPicked + ReadBack>(back
     read((0, 2), &[0, 0], &mut nothing);
     let got = values::floats(DType::F32, &read_bytes(backend, &nothing));
     assert!(got.iter().all(|&v| v.to_bits() == 0));
+}
+
+/// Rows of ascending picks of the places of `ranges`, each padded to `width`, after `before` rows that pick nothing.
+fn range_words<B: Backend>(
+    backend: &B,
+    before: usize,
+    ranges: &[Range<usize>],
+    width: usize,
+) -> B::Buffer {
+    let place = |p: usize| u32::try_from(p).unwrap();
+    let rows = ranges.iter().flat_map(|range| {
+        let row = (place(range.start)..place(range.end)).chain(iter::repeat(UNPICKED));
+        row.take(width)
+    });
+    let all = iter::repeat_n(UNPICKED, before * width).chain(rows);
+    let bytes: Vec<u8> = all.flat_map(u32::to_le_bytes).collect();
+    upload_bytes(backend, &bytes)
+}
+
+/// The read of `sources` by the call's `queries`, weighed by `weighting` with a sink if given, into `out`, in a batch of its own.
+fn read_sources<B: AttendPicked>(
+    backend: &B,
+    (weighting, sink): (Weighting, Option<&B::Buffer>),
+    params: &AttendParams,
+    (queries, sources): (&CacheRows<'_, B>, &[PickedSource<'_, B>]),
+    out: &mut B::Buffer,
+) -> Result<()> {
+    let combining = Combining {
+        steps: Vec::new(),
+        sink,
+        weighting,
+    };
+    run(backend, |batch| {
+        backend.attend_picked(batch, params, &combining, queries, sources, out)
+    })
+}
+
+/// Rows read by one range each, `Wide`, give the bytes of rows that pick their places, ascending: prefixes, windows, one key, an
+/// unfinished block, none, and none at the end of the keys held; in one call, and a call a row of buffers of all of them.
+pub fn wide_ranges_read_as_their_places_listed<B: AttendPicked + ReadBack>(backend: &B) {
+    ranges_as_listed(backend, Weighting::Wide);
+}
+
+/// As [`wide_ranges_read_as_their_places_listed`], a latent read `Once`.
+pub fn latent_ranges_read_as_their_places_listed<B: AttendPicked + ReadBack>(backend: &B) {
+    ranges_as_listed(backend, ONCE);
+}
+
+/// As [`wide_ranges_read_as_their_places_listed`], a latent read `Staged`, the picks given their lengths.
+pub fn staged_ranges_read_as_their_places_listed<B: AttendPicked + ReadBack>(backend: &B) {
+    ranges_as_listed(backend, Weighting::Staged);
+}
+
+fn ranges_as_listed<B: AttendPicked + ReadBack>(backend: &B, weighting: Weighting) {
+    let held = Held::new(backend);
+    let cases: [(&str, [Range<usize>; ROWS]); 4] = [
+        ("prefixes", [0..10, 0..11, 0..12]),
+        ("windows", [7..10, 8..11, 9..12]),
+        (
+            "one key, an unfinished block, none at the end",
+            [5..6, 8..11, 12..12],
+        ),
+        ("none, then two that start alike", [0..0, 4..11, 4..12]),
+    ];
+    let out_len = ROWS * PARAMS.heads * PARAMS.value * 4;
+    let staged = weighting == Weighting::Staged;
+    for (what, ranges) in &cases {
+        let lengths: Vec<usize> = ranges.iter().map(Range::len).collect();
+        let picks = range_words(backend, 0, ranges, WIDTH);
+        // Each row's places by its range, or by its picks.
+        let reads = |rows: Range<usize>, ranged: bool| {
+            if ranged {
+                PickedReads::Ranges {
+                    rows: &ranges[rows],
+                    width: WIDTH,
+                }
+            } else {
+                PickedReads::Listed {
+                    picks: (&picks, WIDTH),
+                    order: PickOrder::Ascending,
+                    lengths: staged.then_some(&lengths[rows]),
+                }
+            }
+        };
+        // In one call, then a call a row.
+        let all = |ranged: bool| {
+            let mut out = noise(backend, out_len);
+            let sequences = [held.sequence((0, ROWS), 0)];
+            let sources = [PickedSource {
+                sequences: &sequences,
+                reads: reads(0..ROWS, ranged),
+            }];
+            let call = (&held.queries((0, ROWS)), &sources[..]);
+            read_sources(backend, (weighting, None), &PARAMS, call, &mut out).unwrap();
+            let mut apart = noise(backend, out_len);
+            for row in 0..ROWS {
+                let sequences = [held.sequence((row, 1), 0)];
+                let sources = [PickedSource {
+                    sequences: &sequences,
+                    reads: reads(row..row + 1, ranged),
+                }];
+                let call = (&held.queries((row, 1)), &sources[..]);
+                read_sources(backend, (weighting, None), &PARAMS, call, &mut apart).unwrap();
+            }
+            [read_bytes(backend, &out), read_bytes(backend, &apart)]
+        };
+        let want = all(false);
+        assert_eq!(want[0], want[1], "{weighting:?}, {what}: picks");
+        assert_eq!(all(true), want, "{weighting:?}, {what}");
+    }
+}
+
+/// Keys and values of rows of a sequence, each in two segments of their buffer, from its second row.
+struct Stored<B: Backend> {
+    keys: B::Buffer,
+    values: B::Buffer,
+    held: usize,
+}
+
+impl<B: Backend> Stored<B> {
+    fn new(backend: &B, held: usize, seed: u64) -> Self {
+        let made = |seed| {
+            upload(
+                backend,
+                PARAMS.dtype,
+                &values::hashed((held + 1) * PARAMS.key, seed),
+            )
+        };
+        Self {
+            keys: made(seed),
+            values: made(seed + 1),
+            held,
+        }
+    }
+
+    fn rows<'a>(&'a self, buffer: &'a B::Buffer) -> Vec<CacheRows<'a, B>> {
+        let half = self.held / 2;
+        vec![
+            CacheRows {
+                buffer,
+                start: 1,
+                rows: half,
+            },
+            CacheRows {
+                buffer,
+                start: 1 + half,
+                rows: self.held - half,
+            },
+        ]
+    }
+
+    /// Rows `start..start + rows` of the step, which read them from place `first`.
+    fn sequence(&self, (start, rows): (usize, usize), first: usize) -> KeyedRows<'_, B> {
+        KeyedRows {
+            start,
+            rows,
+            first,
+            keys: self.rows(&self.keys),
+            values: self.rows(&self.values),
+        }
+    }
+}
+
+/// Two sources of two sequences, one read by ranges and one by picks, in either order, `Wide` with a sink, give the bytes of both
+/// read by picks: a call of the step's rows from its third, ranges past a sequence's first key and none at the end of its keys.
+pub fn mixed_sources_read_ranges_as_listed<B: AttendPicked + ReadBack>(backend: &B) {
+    mixed_sources(backend, Weighting::Wide);
+}
+
+/// As [`mixed_sources_read_ranges_as_listed`], in blocks of 64 slots, which a row's sources' 80 cross.
+pub fn mixed_sources_in_blocks_read_ranges_as_listed<B: AttendPicked + ReadBack>(backend: &B) {
+    let blocks = Weighting::Blocks {
+        slots: 64,
+        rounded: DType::BF16,
+    };
+    mixed_sources(backend, blocks);
+}
+
+fn mixed_sources<B: AttendPicked + ReadBack>(backend: &B, weighting: Weighting) {
+    // The step's rows: two that the call doesn't read, then a sequence's 3 at places 44..47 and another's 2 at 38 and 39.
+    let (before, rows, width) = (2, 5, 40);
+    let spans = [(44, 3), (38, 2)];
+    let queries = upload(
+        backend,
+        PARAMS.dtype,
+        &values::hashed((before + rows) * PARAMS.heads * PARAMS.key, 7),
+    );
+    let queries = CacheRows {
+        buffer: &queries,
+        start: before,
+        rows,
+    };
+    let sink = upload(backend, DType::F32, &[0.25, -0.5]);
+
+    // A window of each row, of keys from place 4 and from place 0; the last row's none, at the end of its keys.
+    let window = [Stored::new(backend, 43, 10), Stored::new(backend, 40, 12)];
+    let firsts = [4, 0];
+    let windowed = [5..45, 6..46, 7..47, 0..39, 40..40];
+    let windows: Vec<KeyedRows<'_, B>> = (window.iter().zip(spans).zip(firsts))
+        .map(|((keys, span), first)| keys.sequence(span, first))
+        .collect();
+    // Every other place through each row, of keys from place 0.
+    let entry = [Stored::new(backend, 48, 14), Stored::new(backend, 40, 16)];
+    let entries: Vec<KeyedRows<'_, B>> = (entry.iter().zip(spans))
+        .map(|(keys, span)| keys.sequence(span, 0))
+        .collect();
+    let places = spans.iter().flat_map(|&(start, rows)| start..start + rows);
+    let every_other: Vec<Vec<u32>> = places
+        .map(|place| (0..=u32::try_from(place).unwrap()).step_by(2).collect())
+        .collect();
+    let padded = every_other.iter().flat_map(|row| {
+        row.iter()
+            .copied()
+            .chain(iter::repeat(UNPICKED))
+            .take(width)
+    });
+    let words: Vec<u8> = (iter::repeat_n(UNPICKED, before * width).chain(padded))
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let entry_picks = upload_bytes(backend, &words);
+    let window_picks = range_words(backend, before, &windowed, width);
+
+    let ranged = PickedSource::ranges(&windows, &windowed, width);
+    let listed = || PickedSource::ascending(&windows, (&window_picks, width));
+    let picked = || PickedSource::ascending(&entries, (&entry_picks, width));
+    let out_len = (before + rows) * PARAMS.heads * PARAMS.value * 4;
+    let read = |sources: &[PickedSource<'_, B>]| {
+        let mut out = noise(backend, out_len);
+        let call = (&queries, sources);
+        read_sources(backend, (weighting, Some(&sink)), &PARAMS, call, &mut out).unwrap();
+        read_bytes(backend, &out)
+    };
+    let want = read(&[listed(), picked()]);
+    assert_eq!(
+        read(&[ranged, picked()]),
+        want,
+        "{weighting:?}: ranges first"
+    );
+    let want = read(&[picked(), listed()]);
+    let ranged = PickedSource::ranges(&windows, &windowed, width);
+    assert_eq!(
+        read(&[picked(), ranged]),
+        want,
+        "{weighting:?}: ranges second"
+    );
+}
+
+/// A case of wrong ranges: what is wrong, the sequences, their rows' ranges and their width.
+type Wrong<'a, 'b, B> = (&'a str, &'a [KeyedRows<'b, B>], &'a [Range<usize>], usize);
+
+/// Ranges are refused when called, read `Wide` or `Once`: other than one a row, reversed, after their row, before the sequence's first
+/// key or past its last, longer than their width, of no width, or of widths in all past a size.
+pub fn wrong_ranges_are_refused<B: AttendPicked + ReadBack>(backend: &B) {
+    let held = Held::new(backend);
+    let queries = held.queries((0, ROWS));
+    let out_desc = TensorDesc::new(PARAMS.dtype, [ROWS, PARAMS.heads * PARAMS.value]);
+    let mut out = backend.alloc(&out_desc).unwrap();
+    let sequences = [held.sequence((0, ROWS), 0)];
+    // Of the first 5 keys only.
+    let five = [KeyedRows {
+        keys: held.keys().into_iter().take(1).collect(),
+        values: held.keys().into_iter().take(1).collect(),
+        ..held.sequence((0, ROWS), 0)
+    }];
+    let from_one = [held.sequence((0, ROWS), 1)];
+    let good = [0..10, 0..11, 0..12];
+    #[expect(clippy::reversed_empty_ranges, reason = "a reversed range")]
+    let reversed = [0..10, 5..4, 0..12];
+    let wrong: [Wrong<'_, '_, B>; 6] = [
+        ("one range short", &sequences, &good[..2], WIDTH),
+        ("a reversed range", &sequences, &reversed, WIDTH),
+        (
+            "a range after its row",
+            &sequences,
+            &[0..10, 0..12, 0..12],
+            WIDTH,
+        ),
+        ("a range past the keys", &five, &[0..5, 0..5, 4..6], WIDTH),
+        ("a range longer than its width", &sequences, &good, 11),
+        ("no width", &sequences, &[0..0, 0..0, 0..0], 0),
+    ];
+    // A latent read refuses keys from other than the first place before it looks at ranges.
+    let before_first = (
+        "a range before the first key",
+        &from_one[..],
+        &[1..10, 0..11, 1..12][..],
+        WIDTH,
+    );
+    for weighting in [Weighting::Wide, ONCE] {
+        let combining = Combining {
+            steps: Vec::new(),
+            sink: None,
+            weighting,
+        };
+        let source = |sequences, rows, width| [PickedSource::ranges(sequences, rows, width)];
+        let call = (&queries, &source(&sequences, &good, WIDTH)[..]);
+        recorded(backend, &PARAMS, &combining, call, &mut out).unwrap();
+        let wide = (weighting == Weighting::Wide).then_some(before_first);
+        for (what, sequences, rows, width) in wrong.into_iter().chain(wide) {
+            let call = (&queries, &source(sequences, rows, width)[..]);
+            let result = recorded(backend, &PARAMS, &combining, call, &mut out);
+            assert_matches!(result, Err(Error::Shape(_)), "{weighting:?}: {what}");
+        }
+    }
+
+    let combining = Combining {
+        steps: Vec::new(),
+        sink: None,
+        weighting: Weighting::Wide,
+    };
+
+    // Widths whose sum is past a size, in a call of one row, whose slots in all are its own.
+    let one = [held.sequence((0, 1), 0)];
+    let first = 0..10;
+    let past = usize::MAX / 2 + 1;
+    let summed = [
+        PickedSource::ranges(&one, slice::from_ref(&first), past),
+        PickedSource::ranges(&one, slice::from_ref(&first), past),
+    ];
+    let result = recorded(
+        backend,
+        &PARAMS,
+        &combining,
+        (&held.queries((0, 1)), &summed),
+        &mut out,
+    );
+    assert_matches!(
+        result,
+        Err(Error::Shape(_)),
+        "widths whose sum is past a size"
+    );
+
+    // A width whose slots, of the call's three rows, are past a size, though it is one.
+    let multiplied = [PickedSource::ranges(&sequences, &good, usize::MAX / 2)];
+    let result = recorded(
+        backend,
+        &PARAMS,
+        &combining,
+        (&queries, &multiplied),
+        &mut out,
+    );
+    assert_matches!(
+        result,
+        Err(Error::Shape(_)),
+        "slots of the call's rows past a size"
+    );
+}
+
+/// A row whose width is as large as a size, read `Wide`, gives what it gives at a width it fits, or is refused as more than the backend
+/// can read; it never fails otherwise.
+pub fn an_oversized_row_is_read_or_refused<B: AttendPicked + ReadBack>(backend: &B) {
+    let held = Held::new(backend);
+    let sequences = [held.sequence((0, 1), 0)];
+    let row = 0..10;
+    let queries = held.queries((0, 1));
+    let out_len = ROWS * PARAMS.heads * PARAMS.value * 4;
+    let read = |width: usize| {
+        let mut out = noise(backend, out_len);
+        let sources = [PickedSource::ranges(
+            &sequences,
+            slice::from_ref(&row),
+            width,
+        )];
+        let read = (Weighting::Wide, None);
+        read_sources(backend, read, &PARAMS, (&queries, &sources), &mut out)
+            .map(|()| read_bytes(backend, &out))
+    };
+    let fits = read(WIDTH).unwrap();
+    match read(usize::MAX) {
+        Ok(got) => assert_eq!(got, fits),
+        Err(error) => assert_matches!(error, Error::Unsupported(_) | Error::Shape(_)),
+    }
 }
 
 /// Records a read by picks of `queries` and `sources` in a batch of its own, which isn't committed.

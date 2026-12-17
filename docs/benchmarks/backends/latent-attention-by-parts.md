@@ -1,34 +1,37 @@
 # GLM-5's latent attention by shared parts
 
 A step of GLM-5's latent attention layer, with its index, on Metal, three ways: `original`, the backend's whole op before it moved
-onto shared parts; `whole`, the same op after the move; and `parts`, the layer composed of the shared parts. The bar for `parts` to
-replace the whole op: in every case but the timed-only ones, against `original` and against `whole`, the upper end of the 95%
-interval of its time over theirs, unrounded, under 1.05. It wasn't met: 52 of the 112 comparisons are over it, in 35 of 56 cases; in
-15 of the 52 the interval straddles 1.05, so they fail the bar without showing a slowdown of more than 5%.
+onto shared parts; `whole`, the same op after the move, with its ranking of a group's rows together again; and `parts`, the layer
+composed of the shared parts. The bar for `parts` to replace the whole op: in every case but the timed-only ones, against `original`
+and against `whole`, the upper end of the 95% interval of its time over theirs, unrounded, under 1.05. It isn't met: 18 of the 112
+comparisons are over it, in 13 of 56 cases; in 7 of the 18 the interval straddles 1.05. The first run (2026-12-16), before the
+changes measured here, had 52 over, in 35 cases.
 
 ## Setup
 
-Measured on an Apple M4 Pro (48 GB), macOS 27.3, on 2026-12-16 (3 h 36 min). `original` is built at `cbca65f`, `whole` and `parts`
-at `f63d35f` (the build measured lacked two unrelated earlier changes, Metal's pipeline labels and an export, with the layer's code
-the same), each with the bench added beside this record (`bench/glm5-latent.toml` says how); the run's files don't record them, as
-the bench then didn't. Made-up weights of GLM-5.3-Flash's sizes (its `config.json` at revision `46a050b`): hidden 4,096, 64 heads,
-query and value 256, latent 512, query rank 1,536, index 32 heads × 128, `topk` 2,048 in blocks of 4; stored `bf16` or in MLX's 4
-bits, but the index's gate (128 × 4,096), which is `bf16` in both; both arithmetic profiles, Native and Replay. Held caches are in
-segments of 4,096 rows with the step's rows in a buffer of their own, but in the [adjacent](#decode-caches-adjacent) cases.
+Measured on an Apple M4 Pro (48 GB), macOS 27.3, on 2026-12-17 (3 h 55 min). `original` is built at `cbca65f`, `whole` and `parts`
+at `49a09f2` with the change that brought this record (main's later changes touch no code the step runs): the whole op ranking a
+group's latent rows together and placing their picks before their reads, picked reads by a range a row where no row ranks, and the
+parts in the whole op's order with Metal's copies by blits. Each has the bench beside this record (`bench/glm5-latent.toml` says
+how); the run's files record each program's SHA-256 (`original`'s engine `e69df0f9…`, the other two's `5e57c4b7…`), not the code's
+revision. Made-up weights of GLM-5.3-Flash's sizes (its `config.json` at revision `46a050b`): hidden 4,096, 64 heads, query and
+value 256, latent 512, query rank 1,536, index 32 heads × 128, `topk` 2,048 in blocks of 4; stored `bf16` or in MLX's 4 bits, but
+the index's gate (128 × 4,096), which is `bf16` in both; both arithmetic profiles, Native and Replay. Held caches are in segments of
+4,096 rows with the step's rows in a buffer of their own, but in the [adjacent](#decode-caches-adjacent) cases.
 
 A sample is one step: encoded into one command buffer, committed and waited for on the host, timed on the host's clock. Every engine
 keeps the GPU awake, with two launches of about 500 µs always under way on a queue of their own, and 1 GiB of freed memory. Each
-case runs five pairs: `parts` against `original`, `parts` against `whole`, and each arm against itself (A/A controls). A pair is 6
-blocks of both its sides, which side goes first drawn for each block, with a 1 s pause before each side; a side is 20 warm-up
-samples, then 50 timed, back to back.
+case runs six pairs: `parts` against `original`, `parts` against `whole`, `whole` against `original`, and each arm against itself
+(A/A controls). A pair is 6 blocks of both its sides, which side goes first drawn for each block, with a 1 s pause before each side;
+a side is 20 warm-up samples, then 50 timed, back to back.
 
-Columns of every table: the case's settings; each arm's ms, the median of its block medians over every block it ran in the case (18
-for `original` and `whole`, 24 for `parts`); `parts` / `original` and `parts` / `whole`, the time of `parts` over the other's, the
-geometric mean of the 6 blocks' ratios of medians with its 95% interval (Student's t on their logarithms), above 1 slower; and the
-verdict: *Pass* when both upper ends, unrounded, are under 1.05, else which baselines it is over. Ratios are shown rounded to 3
-decimals. (The bench's own report judges the same intervals by another threshold, 1/0.95.)
+Columns of every table: the case's settings; each arm's ms, the median of its 24 block medians in the case; `parts` / `original` and
+`parts` / `whole`, the time of `parts` over the other's, the geometric mean of the 6 blocks' ratios of medians with its 95% interval
+(Student's t on their logarithms), above 1 slower; the verdict: *Pass* when both upper ends, unrounded, are under 1.05, else which
+baselines it is over; and `whole` / `original`, the same ratio for the whole op against itself before the move, not held to the bar.
+Ratios are shown rounded to 3 decimals. (The bench's own report judges the same intervals by another threshold, 1/0.95.)
 
-The A/A controls say how far a ratio of equals strays: of 186, the median upper end is 1.004 and the 90th percentile 1.039; 22 reach
+The A/A controls say how far a ratio of equals strays: of 186, the median upper end is 1.007 and the 90th percentile 1.043; 24 reach
 outside 0.95 to 1.05.
 
 Answers: before timing, each engine's outputs and cache writes for every set of rows were compared by bytes with `original`'s: equal
@@ -37,128 +40,132 @@ in all 62 cases.
 ## Decode, one row
 
 One sequence, one row a step, at each history: 2,047 and 2,049 bring the sequence to 2,048 and 2,050 places, `topk` and just past
-it; 4,096 starts a block of the index. Baselines `original` and `whole`; columns as [above](#setup).
+it; 4,096 starts a block of the index. Columns as [above](#setup).
 
-| History | Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | Verdict |
-| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| 2,047 | `bf16` | Native | 2.03 | 2.44 | 2.22 | 1.094 (1.003 to 1.194) | 0.914 (0.838 to 0.996) | Over `original` |
-| 2,047 | `bf16` | Replay | 1.53 | 1.51 | 1.70 | 1.116 (1.113 to 1.120) | 1.128 (1.122 to 1.135) | Over both |
-| 2,047 | 4 bits | Native | 1.00 | 1.08 | 1.07 | 1.066 (1.048 to 1.084) | 0.998 (0.947 to 1.051) | Over both |
-| 2,047 | 4 bits | Replay | 0.75 | 0.72 | 0.92 | 1.230 (1.210 to 1.250) | 1.263 (1.243 to 1.283) | Over both |
-| 2,049 | `bf16` | Native | 2.50 | 2.11 | 2.47 | 0.983 (0.974 to 0.992) | 1.169 (1.160 to 1.178) | Over `whole` |
-| 2,049 | `bf16` | Replay | 2.05 | 2.04 | 2.48 | 1.202 (1.187 to 1.217) | 1.216 (1.208 to 1.225) | Over both |
-| 2,049 | 4 bits | Native | 1.39 | 1.14 | 1.52 | 1.167 (1.072 to 1.270) | 1.200 (1.033 to 1.393) | Over both |
-| 2,049 | 4 bits | Replay | 1.09 | 1.04 | 1.52 | 1.399 (1.364 to 1.436) | 1.441 (1.399 to 1.484) | Over both |
-| 4,096 | `bf16` | Native | 2.54 | 2.53 | 2.46 | 0.966 (0.963 to 0.968) | 0.973 (0.963 to 0.982) | Pass |
-| 4,096 | `bf16` | Replay | 2.54 | 2.53 | 2.47 | 0.978 (0.965 to 0.992) | 0.982 (0.970 to 0.994) | Pass |
-| 4,096 | 4 bits | Native | 1.50 | 1.46 | 2.01 | 1.279 (1.134 to 1.443) | 1.317 (1.160 to 1.494) | Over both |
-| 4,096 | 4 bits | Replay | 1.50 | 1.47 | 2.01 | 1.249 (1.105 to 1.412) | 1.260 (1.086 to 1.462) | Over both |
-| 32,768 | `bf16` | Native | 3.55 | 3.17 | 3.55 | 0.999 (0.998 to 1.000) | 1.112 (1.068 to 1.157) | Over `whole` |
-| 32,768 | `bf16` | Replay | 3.56 | 3.04 | 3.14 | 0.891 (0.855 to 0.929) | 1.070 (1.019 to 1.124) | Over `whole` |
-| 32,768 | 4 bits | Native | 3.03 | 2.01 | 2.52 | 0.833 (0.832 to 0.833) | 1.257 (1.256 to 1.259) | Over `whole` |
-| 32,768 | 4 bits | Replay | 2.51 | 2.52 | 2.52 | 1.002 (0.994 to 1.010) | 1.001 (1.000 to 1.002) | Pass |
-| 128,000 | `bf16` | Native | 7.07 | 5.57 | 6.06 | 0.854 (0.844 to 0.863) | 1.084 (1.079 to 1.089) | Over `whole` |
-| 128,000 | `bf16` | Replay | 6.61 | 5.46 | 5.56 | 0.841 (0.838 to 0.843) | 1.027 (0.995 to 1.059) | Over `whole` |
-| 128,000 | 4 bits | Native | 6.03 | 5.04 | 5.07 | 0.857 (0.827 to 0.887) | 1.013 (0.995 to 1.032) | Pass |
-| 128,000 | 4 bits | Replay | 6.01 | 4.53 | 4.54 | 0.756 (0.754 to 0.758) | 1.003 (1.001 to 1.004) | Pass |
+| History | Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | Verdict | `whole` / `original` |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| 2,047 | `bf16` | Native | 2.03 | 2.14 | 1.86 | 0.918 (0.908 to 0.928) | 0.819 (0.765 to 0.877) | Pass | 1.056 (0.986 to 1.132) |
+| 2,047 | `bf16` | Replay | 1.54 | 1.52 | 1.51 | 0.979 (0.976 to 0.981) | 0.992 (0.986 to 0.999) | Pass | 0.983 (0.977 to 0.988) |
+| 2,047 | 4 bits | Native | 1.00 | 1.12 | 1.00 | 1.000 (0.998 to 1.002) | 0.875 (0.797 to 0.961) | Pass | 1.190 (1.056 to 1.341) |
+| 2,047 | 4 bits | Replay | 0.76 | 0.74 | 0.73 | 0.956 (0.943 to 0.969) | 0.994 (0.973 to 1.016) | Pass | 0.979 (0.966 to 0.992) |
+| 2,049 | `bf16` | Native | 2.50 | 2.26 | 2.38 | 0.952 (0.866 to 1.047) | 1.060 (0.989 to 1.137) | Over `whole` | 0.896 (0.841 to 0.955) |
+| 2,049 | `bf16` | Replay | 2.06 | 2.04 | 2.29 | 1.106 (1.031 to 1.186) | 1.106 (1.041 to 1.175) | Over both | 0.986 (0.979 to 0.993) |
+| 2,049 | 4 bits | Native | 1.42 | 1.24 | 1.52 | 1.087 (1.028 to 1.150) | 1.263 (1.144 to 1.394) | Over both | 0.814 (0.759 to 0.873) |
+| 2,049 | 4 bits | Replay | 1.14 | 1.05 | 1.52 | 1.309 (1.182 to 1.449) | 1.446 (1.421 to 1.471) | Over both | 0.862 (0.793 to 0.938) |
+| 4,096 | `bf16` | Native | 2.54 | 2.52 | 2.50 | 0.989 (0.981 to 0.997) | 0.990 (0.981 to 0.999) | Pass | 0.992 (0.983 to 1.001) |
+| 4,096 | `bf16` | Replay | 2.53 | 2.52 | 2.50 | 0.984 (0.961 to 1.008) | 0.994 (0.985 to 1.002) | Pass | 0.998 (0.989 to 1.008) |
+| 4,096 | 4 bits | Native | 1.51 | 1.48 | 1.52 | 0.995 (0.979 to 1.012) | 1.034 (1.019 to 1.049) | Pass | 0.985 (0.966 to 1.004) |
+| 4,096 | 4 bits | Replay | 1.51 | 1.47 | 1.52 | 1.005 (1.000 to 1.010) | 1.032 (1.021 to 1.042) | Pass | 0.969 (0.961 to 0.976) |
+| 32,768 | `bf16` | Native | 3.55 | 3.18 | 2.54 | 0.714 (0.712 to 0.715) | 0.795 (0.759 to 0.833) | Pass | 0.930 (0.884 to 0.979) |
+| 32,768 | `bf16` | Replay | 3.56 | 3.04 | 2.47 | 0.689 (0.679 to 0.699) | 0.815 (0.802 to 0.828) | Pass | 0.854 (0.852 to 0.856) |
+| 32,768 | 4 bits | Native | 3.03 | 2.01 | 2.01 | 0.663 (0.660 to 0.665) | 0.993 (0.982 to 1.003) | Pass | 0.665 (0.662 to 0.667) |
+| 32,768 | 4 bits | Replay | 2.57 | 2.28 | 2.01 | 0.714 (0.610 to 0.835) | 0.900 (0.816 to 0.993) | Pass | 0.854 (0.762 to 0.957) |
+| 128,000 | `bf16` | Native | 7.07 | 5.56 | 4.03 | 0.570 (0.569 to 0.571) | 0.725 (0.723 to 0.727) | Pass | 0.784 (0.780 to 0.788) |
+| 128,000 | `bf16` | Replay | 6.64 | 5.11 | 3.53 | 0.532 (0.530 to 0.533) | 0.686 (0.670 to 0.702) | Pass | 0.775 (0.770 to 0.780) |
+| 128,000 | 4 bits | Native | 6.05 | 5.02 | 3.02 | 0.499 (0.498 to 0.501) | 0.602 (0.601 to 0.603) | Pass | 0.810 (0.782 to 0.839) |
+| 128,000 | 4 bits | Replay | 6.01 | 4.53 | 2.68 | 0.454 (0.433 to 0.477) | 0.599 (0.572 to 0.628) | Pass | 0.755 (0.752 to 0.758) |
 
 ## Decode, four sequences
 
-Four sequences of one row each, at a history of 32,768 each. Baselines and columns as [above](#setup).
+Four sequences of one row each, at a history of 32,768 each. Columns as [above](#setup).
 
-| Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | Verdict |
-| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| `bf16` | Native | 9.65 | 7.54 | 8.04 | 0.823 (0.805 to 0.841) | 1.083 (1.055 to 1.111) | Over `whole` |
-| `bf16` | Replay | 10.1 | 7.12 | 7.54 | 0.765 (0.745 to 0.786) | 1.040 (1.003 to 1.078) | Over `whole` |
-| 4 bits | Native | 9.64 | 6.62 | 7.54 | 0.782 (0.782 to 0.783) | 1.136 (1.106 to 1.166) | Over `whole` |
-| 4 bits | Replay | 8.66 | 6.43 | 7.04 | 0.782 (0.743 to 0.823) | 1.101 (1.084 to 1.118) | Over `whole` |
+| Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | Verdict | `whole` / `original` |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| `bf16` | Native | 9.67 | 7.03 | 6.95 | 0.706 (0.679 to 0.734) | 0.990 (0.962 to 1.018) | Pass | 0.726 (0.722 to 0.730) |
+| `bf16` | Replay | 9.66 | 6.53 | 6.51 | 0.651 (0.622 to 0.682) | 0.999 (0.982 to 1.017) | Pass | 0.679 (0.657 to 0.701) |
+| 4 bits | Native | 9.62 | 6.05 | 6.43 | 0.653 (0.639 to 0.667) | 1.046 (1.020 to 1.073) | Over `whole` | 0.630 (0.627 to 0.634) |
+| 4 bits | Replay | 8.93 | 6.05 | 5.64 | 0.636 (0.601 to 0.673) | 0.964 (0.934 to 0.994) | Pass | 0.691 (0.671 to 0.712) |
 
 ## Prompts
 
-One sequence, a chunk of 16, 17 or 512 rows, after no history and after 32,768 rows. Baselines and columns as [above](#setup).
+One sequence, a chunk of 16, 17 or 512 rows, after no history and after 32,768 rows. Columns as [above](#setup).
 
-| History | Rows | Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | Verdict |
-| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| 0 | 16 | `bf16` | Native | 2.56 | 2.56 | 2.56 | 1.001 (0.999 to 1.004) | 1.001 (1.000 to 1.003) | Pass |
-| 0 | 16 | `bf16` | Replay | 2.05 | 2.03 | 2.22 | 1.087 (1.083 to 1.091) | 1.091 (1.084 to 1.097) | Over both |
-| 0 | 16 | 4 bits | Native | 2.65 | 2.65 | 2.73 | 1.038 (1.023 to 1.054) | 1.035 (1.007 to 1.065) | Over both |
-| 0 | 16 | 4 bits | Replay | 2.99 | 3.00 | 3.17 | 1.058 (1.054 to 1.063) | 1.059 (1.054 to 1.063) | Over both |
-| 0 | 17 | `bf16` | Native | 3.76 | 3.75 | 3.75 | 0.997 (0.995 to 0.999) | 0.998 (0.997 to 1.000) | Pass |
-| 0 | 17 | `bf16` | Replay | 3.18 | 3.16 | 3.35 | 1.050 (1.046 to 1.055) | 1.065 (1.053 to 1.077) | Over both |
-| 0 | 17 | 4 bits | Native | 3.11 | 3.11 | 3.11 | 1.000 (0.997 to 1.003) | 1.000 (0.999 to 1.001) | Pass |
-| 0 | 17 | 4 bits | Replay | 3.22 | 3.22 | 3.42 | 1.062 (1.058 to 1.065) | 1.061 (1.058 to 1.064) | Over both |
-| 0 | 512 | `bf16` | Native | 75.5 | 74.8 | 74.5 | 0.986 (0.981 to 0.991) | 0.999 (0.995 to 1.003) | Pass |
-| 0 | 512 | `bf16` | Replay | 68.7 | 68.4 | 78.9 | 1.149 (1.141 to 1.157) | 1.151 (1.147 to 1.154) | Over both |
-| 0 | 512 | 4 bits | Native | 80.3 | 80.3 | 79.4 | 0.988 (0.988 to 0.989) | 0.990 (0.988 to 0.993) | Pass |
-| 0 | 512 | 4 bits | Replay | 95.0 | 95.1 | 105 | 1.110 (1.108 to 1.112) | 1.109 (1.108 to 1.110) | Over both |
-| 32,768 | 16 | `bf16` | Native | 9.72 | 20.8 | 10.4 | 1.068 (1.067 to 1.070) | 0.501 (0.495 to 0.508) | Over `original` |
-| 32,768 | 16 | `bf16` | Replay | 18.3 | 11.2 | 8.19 | 0.449 (0.448 to 0.450) | 0.730 (0.728 to 0.732) | Pass |
-| 32,768 | 16 | 4 bits | Native | 10.0 | 21.5 | 10.7 | 1.069 (1.060 to 1.077) | 0.500 (0.494 to 0.505) | Over `original` |
-| 32,768 | 16 | 4 bits | Replay | 19.2 | 12.1 | 9.14 | 0.470 (0.464 to 0.476) | 0.753 (0.750 to 0.755) | Pass |
-| 32,768 | 17 | `bf16` | Native | 11.4 | 22.5 | 11.9 | 1.039 (1.035 to 1.044) | 0.530 (0.528 to 0.532) | Pass |
-| 32,768 | 17 | `bf16` | Replay | 10.6 | 9.28 | 7.53 | 0.713 (0.711 to 0.715) | 0.813 (0.810 to 0.816) | Pass |
-| 32,768 | 17 | 4 bits | Native | 10.9 | 21.8 | 11.4 | 1.034 (1.028 to 1.041) | 0.520 (0.516 to 0.525) | Pass |
-| 32,768 | 17 | 4 bits | Replay | 10.6 | 9.28 | 7.56 | 0.715 (0.715 to 0.716) | 0.820 (0.810 to 0.831) | Pass |
-| 32,768 | 512 | `bf16` | Native | 252 | 628 | 317 | 1.257 (1.256 to 1.259) | 0.508 (0.501 to 0.514) | Over `original` |
-| 32,768 | 512 | `bf16` | Replay | 249 | 220 | 168 | 0.672 (0.666 to 0.678) | 0.761 (0.760 to 0.761) | Pass |
-| 32,768 | 512 | 4 bits | Native | 257 | 632 | 309 | 1.201 (1.200 to 1.203) | 0.490 (0.485 to 0.495) | Over `original` |
-| 32,768 | 512 | 4 bits | Replay | 275 | 247 | 194 | 0.707 (0.706 to 0.707) | 0.784 (0.780 to 0.789) | Pass |
+| History | Rows | Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | Verdict | `whole` / `original` |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| 0 | 16 | `bf16` | Native | 2.57 | 2.57 | 2.58 | 1.001 (0.998 to 1.003) | 1.001 (0.999 to 1.002) | Pass | 1.000 (0.999 to 1.002) |
+| 0 | 16 | `bf16` | Replay | 2.07 | 2.05 | 2.02 | 0.981 (0.977 to 0.986) | 0.993 (0.988 to 0.997) | Pass | 0.991 (0.985 to 0.997) |
+| 0 | 16 | 4 bits | Native | 2.69 | 2.71 | 2.73 | 1.019 (0.996 to 1.043) | 1.007 (0.967 to 1.048) | Pass | 1.000 (0.978 to 1.022) |
+| 0 | 16 | 4 bits | Replay | 3.00 | 2.99 | 2.97 | 0.995 (0.992 to 0.999) | 0.997 (0.995 to 0.999) | Pass | 1.003 (0.995 to 1.012) |
+| 0 | 17 | `bf16` | Native | 3.77 | 3.76 | 3.76 | 0.997 (0.993 to 1.000) | 1.000 (0.997 to 1.004) | Pass | 0.997 (0.994 to 1.000) |
+| 0 | 17 | `bf16` | Replay | 3.19 | 3.16 | 3.14 | 0.985 (0.981 to 0.989) | 0.993 (0.988 to 0.999) | Pass | 0.997 (0.992 to 1.002) |
+| 0 | 17 | 4 bits | Native | 3.11 | 3.11 | 3.11 | 0.999 (0.997 to 1.001) | 1.000 (0.997 to 1.003) | Pass | 1.000 (0.997 to 1.004) |
+| 0 | 17 | 4 bits | Replay | 3.22 | 3.23 | 3.21 | 0.992 (0.985 to 1.000) | 0.993 (0.987 to 0.998) | Pass | 0.997 (0.991 to 1.004) |
+| 0 | 512 | `bf16` | Native | 73.7 | 72.9 | 71.3 | 0.965 (0.959 to 0.972) | 0.975 (0.969 to 0.982) | Pass | 0.987 (0.978 to 0.995) |
+| 0 | 512 | `bf16` | Replay | 66.8 | 66.8 | 66.7 | 1.002 (0.995 to 1.010) | 0.994 (0.984 to 1.003) | Pass | 0.998 (0.978 to 1.018) |
+| 0 | 512 | 4 bits | Native | 81.6 | 81.3 | 79.7 | 0.976 (0.974 to 0.979) | 0.979 (0.974 to 0.983) | Pass | 0.995 (0.994 to 0.997) |
+| 0 | 512 | 4 bits | Replay | 95.7 | 95.8 | 95.1 | 0.994 (0.992 to 0.997) | 0.991 (0.989 to 0.994) | Pass | 1.001 (0.998 to 1.003) |
+| 32,768 | 16 | `bf16` | Native | 9.79 | 8.58 | 9.54 | 0.968 (0.950 to 0.987) | 1.111 (1.109 to 1.114) | Over `whole` | 0.872 (0.862 to 0.882) |
+| 32,768 | 16 | `bf16` | Replay | 18.2 | 11.2 | 7.75 | 0.428 (0.423 to 0.433) | 0.693 (0.690 to 0.695) | Pass | 0.623 (0.610 to 0.637) |
+| 32,768 | 16 | 4 bits | Native | 10.1 | 8.73 | 9.80 | 0.967 (0.961 to 0.972) | 1.132 (1.103 to 1.162) | Over `whole` | 0.864 (0.862 to 0.866) |
+| 32,768 | 16 | 4 bits | Replay | 19.1 | 12.1 | 8.70 | 0.461 (0.446 to 0.476) | 0.716 (0.715 to 0.716) | Pass | 0.642 (0.620 to 0.663) |
+| 32,768 | 17 | `bf16` | Native | 11.5 | 10.2 | 11.0 | 0.967 (0.943 to 0.992) | 1.081 (1.073 to 1.088) | Over `whole` | 0.889 (0.881 to 0.897) |
+| 32,768 | 17 | `bf16` | Replay | 10.5 | 9.16 | 7.01 | 0.665 (0.664 to 0.667) | 0.765 (0.762 to 0.768) | Pass | 0.872 (0.866 to 0.878) |
+| 32,768 | 17 | 4 bits | Native | 11.1 | 9.56 | 10.5 | 0.944 (0.939 to 0.948) | 1.119 (1.076 to 1.165) | Over `whole` | 0.858 (0.856 to 0.860) |
+| 32,768 | 17 | 4 bits | Replay | 10.6 | 9.21 | 7.08 | 0.669 (0.667 to 0.671) | 0.770 (0.764 to 0.777) | Pass | 0.872 (0.871 to 0.874) |
+| 32,768 | 512 | `bf16` | Native | 253 | 235 | 333 | 1.320 (1.318 to 1.322) | 1.427 (1.424 to 1.429) | Over both | 0.924 (0.922 to 0.927) |
+| 32,768 | 512 | `bf16` | Replay | 245 | 214 | 163 | 0.664 (0.659 to 0.668) | 0.760 (0.757 to 0.764) | Pass | 0.872 (0.864 to 0.881) |
+| 32,768 | 512 | 4 bits | Native | 260 | 243 | 341 | 1.311 (1.309 to 1.313) | 1.407 (1.405 to 1.408) | Over both | 0.932 (0.931 to 0.934) |
+| 32,768 | 512 | 4 bits | Replay | 274 | 244 | 191 | 0.699 (0.697 to 0.702) | 0.784 (0.780 to 0.789) | Pass | 0.892 (0.887 to 0.896) |
 
 ## Decode, caches adjacent
 
 One row of one sequence with each cache in one memory and the step's rows right behind it, as Metal's growing caches are, so that no
-arm copies the history. Baselines and columns as [above](#setup).
+arm copies the history. Columns as [above](#setup).
 
-| History | Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | Verdict |
-| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| 32,768 | `bf16` | Native | 2.54 | 2.05 | 2.52 | 1.024 (0.944 to 1.111) | 1.230 (1.223 to 1.237) | Over both |
-| 32,768 | `bf16` | Replay | 2.09 | 2.12 | 2.05 | 0.983 (0.971 to 0.994) | 0.973 (0.961 to 0.985) | Pass |
-| 32,768 | 4 bits | Native | 1.51 | 2.01 | 1.50 | 1.000 (0.998 to 1.001) | 0.747 (0.746 to 0.748) | Pass |
-| 32,768 | 4 bits | Replay | 1.47 | 1.51 | 1.51 | 1.063 (0.956 to 1.183) | 1.007 (0.986 to 1.028) | Over `original` |
-| 128,000 | `bf16` | Native | 2.58 | 3.03 | 3.04 | 1.170 (1.149 to 1.191) | 1.005 (1.000 to 1.011) | Over `original` |
-| 128,000 | `bf16` | Replay | 2.46 | 2.53 | 2.54 | 1.057 (1.001 to 1.116) | 1.033 (0.960 to 1.111) | Over both |
-| 128,000 | 4 bits | Native | 2.02 | 2.52 | 2.01 | 0.994 (0.990 to 0.998) | 0.829 (0.752 to 0.913) | Pass |
-| 128,000 | 4 bits | Replay | 1.50 | 2.07 | 1.57 | 1.042 (1.029 to 1.055) | 0.754 (0.749 to 0.759) | Over `original` |
+| History | Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | Verdict | `whole` / `original` |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| 32,768 | `bf16` | Native | 2.53 | 2.06 | 2.16 | 0.879 (0.816 to 0.948) | 1.058 (0.985 to 1.136) | Over `whole` | 0.816 (0.813 to 0.819) |
+| 32,768 | `bf16` | Replay | 2.09 | 2.12 | 2.04 | 0.980 (0.973 to 0.987) | 0.972 (0.962 to 0.982) | Pass | 1.032 (0.996 to 1.068) |
+| 32,768 | 4 bits | Native | 1.51 | 2.01 | 1.50 | 0.998 (0.996 to 1.000) | 0.749 (0.746 to 0.752) | Pass | 1.306 (1.231 to 1.386) |
+| 32,768 | 4 bits | Replay | 1.49 | 1.51 | 1.39 | 0.915 (0.838 to 0.999) | 0.941 (0.905 to 0.978) | Pass | 1.020 (1.008 to 1.032) |
+| 128,000 | `bf16` | Native | 2.56 | 3.04 | 2.60 | 1.047 (0.992 to 1.104) | 0.852 (0.847 to 0.858) | Over `original` | 1.183 (1.174 to 1.193) |
+| 128,000 | `bf16` | Replay | 2.48 | 2.55 | 2.41 | 0.947 (0.897 to 1.001) | 0.930 (0.871 to 0.993) | Pass | 1.020 (1.008 to 1.033) |
+| 128,000 | 4 bits | Native | 2.02 | 2.52 | 2.00 | 0.991 (0.987 to 0.995) | 0.796 (0.795 to 0.797) | Pass | 1.242 (1.239 to 1.246) |
+| 128,000 | 4 bits | Replay | 1.51 | 2.06 | 1.56 | 1.029 (1.011 to 1.046) | 0.751 (0.746 to 0.757) | Pass | 1.378 (1.362 to 1.395) |
 
 ## Timed only
 
-Not held to the bar, and given no verdict; baselines and other columns as [above](#setup). `tokens-decode1`: one row of one sequence
-at a history of 32,768, picked in blocks of 1 (2,048 picks).
+Not held to the bar, and given no verdict; other columns as [above](#setup). `tokens-decode1`: one row of one sequence at a history
+of 32,768, picked in blocks of 1 (2,048 picks).
 
-| Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` |
-| ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| `bf16` | Native | 4.07 | 4.05 | 4.55 | 1.118 (1.114 to 1.123) | 1.123 (1.121 to 1.125) |
-| `bf16` | Replay | 3.56 | 3.55 | 4.06 | 1.140 (1.139 to 1.142) | 1.148 (1.141 to 1.154) |
-| 4 bits | Native | 3.10 | 3.03 | 3.53 | 1.139 (1.137 to 1.141) | 1.168 (1.166 to 1.170) |
-| 4 bits | Replay | 3.02 | 3.02 | 3.53 | 1.168 (1.167 to 1.169) | 1.167 (1.165 to 1.169) |
+| Weights | Profile | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | `whole` / `original` |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| `bf16` | Native | 4.08 | 4.04 | 3.04 | 0.747 (0.743 to 0.750) | 0.752 (0.749 to 0.755) | 0.985 (0.975 to 0.994) |
+| `bf16` | Replay | 3.56 | 3.55 | 2.60 | 0.729 (0.719 to 0.740) | 0.730 (0.719 to 0.741) | 1.000 (0.997 to 1.004) |
+| 4 bits | Native | 3.37 | 3.03 | 2.51 | 0.759 (0.716 to 0.806) | 0.827 (0.823 to 0.832) | 0.899 (0.862 to 0.938) |
+| 4 bits | Replay | 3.01 | 2.59 | 2.01 | 0.666 (0.665 to 0.668) | 0.785 (0.773 to 0.797) | 0.881 (0.825 to 0.941) |
 
 `mixed-prompt16`: a Replay chunk of 16 rows after a history of 2,040, whose first 8 read every place and round in stages and the
 rest once.
 
-| Weights | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` |
-| ---- | ---- | ---- | ---- | ---- | ---- |
-| `bf16` | 7.59 | 9.21 | 4.99 | 0.657 (0.654 to 0.660) | 0.535 (0.522 to 0.549) |
-| 4 bits | 8.60 | 10.0 | 5.93 | 0.690 (0.688 to 0.691) | 0.597 (0.582 to 0.611) |
+| Weights | `original` | `whole` | `parts` | `parts` / `original` | `parts` / `whole` | `whole` / `original` |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| `bf16` | 7.60 | 9.21 | 4.71 | 0.629 (0.623 to 0.635) | 0.520 (0.508 to 0.532) | 1.209 (1.194 to 1.224) |
+| 4 bits | 8.58 | 10.1 | 5.60 | 0.655 (0.652 to 0.657) | 0.561 (0.542 to 0.581) | 1.177 (1.140 to 1.215) |
 
 ## What it shows
 
-- **Where `parts` is ahead:** of `original`, at long histories and with several sequences. Decode at 128,000 with segmented caches
-  takes 0.76 to 0.86 of `original`'s time (against `whole` it is level, or 3 to 8% slower with `bf16`), four sequences 0.77 to 0.82,
-  prompts after 32,768 in Replay 0.45 to 0.72 (and 0.73 to 0.82 of `whole`'s), the mixed chunk 0.66 to 0.69.
-- **`whole` is slower than before on long prompts in Native:** after 32,768 rows, chunks of 16 to 512 rows take 2.0 to 2.5 times
-  `original`'s (16 rows 9.72 to 20.8 ms, 512 rows 252 to 628 ms). From reading the code, not measured:
-  [#206](https://github.com/cylewitruk/rheon/pull/206) and [#207](https://github.com/cylewitruk/rheon/pull/207) made a group's
-  ranking and reads run one row at a time; a fix is in review. `parts` there is 3 to 26% slower than `original`, not traced yet.
-- **Prompts after no history in Replay:** `parts` is 5 to 15% slower than both, 11 to 15% at 512 rows. From reading the code, not
-  measured: rows that don't rank still write and gather picks; a range form of the shared picked read, for steps where no row ranks,
-  is in review. Whether the 16- and 17-row cases have the same cause isn't checked.
-- **Decode isn't explained yet:** at histories 2,047 to 4,096 `parts` is up to 44% slower, more with 4 bits; at 32,768 and beyond it
-  is 3 to 26% slower than `whole` in several cases; with blocks of 1, 12 to 17% slower than both. Decode's samples fall on steps
-  about 0.5 ms apart (1.5, 2.0, 2.5, 3.0 ms): they are multimodal, and block medians switch between the modes. At 4,096, 4 bits,
-  Native, `parts`' block medians are 1.52 to 1.72 ms in 10 blocks and 2.00 to 2.02 ms in 14. A decode ratio is often one step, and
-  arms swap places between similar cases (adjacent caches at 32,768, 4 bits, Native: `whole` 2.01 ms, the others 1.50). A
-  hypothesis, not tested: what keeps the GPU awake runs launches of about 500 µs on another queue, and a step may wait for one of
-  them to end; an engine without `awake` is the control.
+- **After these changes the whole op's slowdown on long prompts in Native is gone:** after 32,768 rows `whole` takes 0.86 to 0.93 of
+  `original`'s time (in the first run 2.0 to 2.5 times, 16 rows 20.8 ms against 9.72). On segmented decode at 32,768 and 128,000,
+  four sequences and every prompt after 32,768 rows, `whole` / `original` is 0.62 to 0.93; after no history, 0.99 to 1.00.
+- **`whole` is slower than `original` on adjacent caches and the mixed chunk,** 1.18 to 1.38 in four of the eight adjacent cases and
+  1.18 to 1.21 on `mixed-prompt16`. The first run's medians, before these changes, give the same ratios within noise (adjacent 0.81
+  to 1.38, mixed 1.17 to 1.21): the slowdown predates them, and its cause isn't traced. `parts` doesn't have it: 0.88 to 1.05 of
+  `original` on adjacent caches.
+- **Where `parts` gained:** segmented decode at 128,000 takes 0.45 to 0.57 of `original`'s time and 0.60 to 0.73 of `whole`'s (in
+  the first run 0.76 to 0.86, and level with or up to 8% behind `whole`); blocks of 1, 0.67 to 0.76 of `original`'s (was 1.12 to
+  1.17). Prompts after no history pass in both profiles (Replay was 5 to 15% slower), and so does decode at 2,047 and 4,096.
+- **Still over the bar:** decode at 2,049, where the row ranks, `parts` / `whole` 1.06 to 1.45 and `parts` / `original` 0.95 to
+  1.31; 512-row Native prompts after 32,768, 1.31 to 1.32 of `original`'s time and 1.41 to 1.43 of `whole`'s; 16- and 17-row Native
+  prompts after 32,768, 1.08 to 1.13 of the now faster `whole`'s (0.94 to 0.97 of `original`'s); and three whose intervals straddle
+  1.05: four sequences, 4 bits, Native, against `whole` (1.046), adjacent at 32,768, `bf16`, Native, against `whole` (1.058), and
+  adjacent at 128,000, `bf16`, Native, against `original` (1.047).
+- **Likely causes, from reading the code, not measured:** decode at 2,049 runs a longer chain of small dependent launches (scores,
+  rank, place, check the picks, read) with breaks between encoders; on long prompts `parts` scores and ranks every row before any
+  read, while `whole` reads a group's rows while it scores the next group's.
+- **Decode's samples are still multimodal,** in modes about 0.5 ms apart (near 1.0, 1.5, 2.0 and 2.5 ms): at 2,049 with 4 bits, 85
+  to 88% of `parts`' samples lie within 1.45 to 1.55 ms in both profiles, while `whole`'s split between 1.0 and 1.5 ms. Whether the
+  launches that keep the GPU awake cause the modes isn't tested.
 
-Not measured yet: the arms after the two fixes in review; decode with the GPU not kept awake; launches, GPU time and the host's
-phases around it (the bench's `times` flag, off here); CUDA; a whole model. Raw results: `glm5-latent-2026-12-16`.
+Not measured yet: launches, GPU time and the host's phases around it (the bench's `times` flag, off here); decode with the GPU not
+kept awake; CUDA; a whole model. Raw results: `glm5-latent-2026-12-17`.

@@ -38,6 +38,7 @@ compare = [
     ["parts", "parts"],
     ["original", "parts"],
     ["whole", "parts"],
+    ["original", "whole"],
 ]
 
 [engine.original]

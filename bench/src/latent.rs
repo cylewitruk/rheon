@@ -7,7 +7,7 @@
 //! the step's rows, `x`, `[BATCHES · sequences · rows, hidden]`, sample `i` taking set `i % BATCHES`. The layer's weights aren't
 //! inputs: the engine makes them from `seed`, the same in every build. Its output is the layer's, `out`, and what the step writes to
 //! each sequence `s`'s caches: `latents.{s}`, `keys.{s}`, `gates.{s}` and, if it completes blocks, `pooled.{s}`. With the flag `times`,
-//! an engine counts what one sample launched, by kernel (`launches <kernel>`), and command buffers (`batches`), and keeps the GPU's
+//! an engine counts what one sample launched, by kernel (`launches <kernel>`), its steps (`steps`) and command buffers (`batches`), and keeps the GPU's
 //! times and the host's phases around them: `encode`, `queued` and `completion`.
 //!
 //! The checker asks for the same bytes from every engine: each output equals those of the engines checked before it on the case (the
@@ -261,7 +261,7 @@ mod metal {
     #[cfg(feature = "parts")]
     use rheon_arch_glm5::mixers::{LatentParts, latent_by_parts};
     use rheon_arch_glm5::{Choices, Config};
-    use rheon_backend_metal::{Awake, Backend, Buffer, Queue, Ran, host_time};
+    use rheon_backend_metal::{Awake, Backend, Buffer, Queue, host_time};
     use rheon_bench::{
         Engine, Error, Result, Times,
         protocol::{self, Hello, NotRun, Prepared},
@@ -285,7 +285,7 @@ mod metal {
     use super::{Case, KIND, Layout, Rounds, Stored};
     use crate::{
         Flags, Float,
-        engine::device,
+        engine::{device, phases},
         files::told,
         parts::{BATCHES, Named, bytes, evens, open, said, save},
     };
@@ -389,7 +389,7 @@ mod metal {
 
     impl RheonLatent {
         /// The engine of `arm`, which runs as `flags` say: `awake`, `kept` (1 GiB of freed memory kept) and `times` (what it
-        /// launched counted, the GPU's times, and the host's [phases](phases) around them).
+        /// launched counted, the GPU's times, and the host's phases around them).
         pub fn new(arm: Arm, flags: Flags) -> Result<Self> {
             if flags.apart {
                 return Err(Error::new("a latent layer's launches go together"));
@@ -823,7 +823,7 @@ mod metal {
             } = ready;
             let x = &sets[id % BATCHES];
             let mut states = states(held, next);
-            let started = host_time();
+            let started = self.flags.timed.then(host_time);
             let mut batch = queue.batch();
             let id = batch.id();
             match weights {
@@ -852,15 +852,17 @@ mod metal {
             }
             .map_err(told)?;
             queue.commit(batch).wait_host().map_err(told)?;
-            let done = host_time();
+            let done = self.flags.timed.then(host_time);
 
             // What it launched, by kernel, and in how many command buffers; the GPU's times, and the host's around them.
-            if self.flags.timed {
+            if let (Some(started), Some(done)) = (started, done) {
                 let ran = queue.take_times(id);
                 times.device(device(&ran.iter().map(|r| r.gpu).collect::<Vec<_>>()));
                 phases(times, started, &ran, done);
                 self.launched.clear();
                 self.launched.insert("batches".into(), ran.len() as f64);
+                let steps = ran.iter().map(|r| r.steps).sum::<usize>();
+                self.launched.insert("steps".into(), steps as f64);
                 for name in ran.iter().flat_map(|r| &r.launches) {
                     *self.launched.entry(format!("launches {name}")).or_default() += 1.0;
                 }
@@ -897,34 +899,6 @@ mod metal {
             }
             save(to, &tensors)
         }
-    }
-
-    /// Adds a step's phases, in nanoseconds of the host's clock, if the GPU told its times: `encode`, from the start until its first
-    /// command buffer is committed; `queued`, from then until the GPU starts, the queue's last work to submit it included;
-    /// `completion`, from the GPU's end until the host hears of it.
-    fn phases(times: &mut Times, started: f64, ran: &[Ran], done: f64) {
-        let gpu: Option<Vec<[f64; 2]>> = ran.iter().map(|r| r.gpu).collect();
-        let Some(gpu) = gpu.filter(|gpu| !gpu.is_empty()) else {
-            return;
-        };
-
-        let committed = ran
-            .iter()
-            .map(|r| r.committed)
-            .fold(f64::INFINITY, f64::min);
-        let start = gpu
-            .iter()
-            .map(|[start, _]| *start)
-            .fold(f64::INFINITY, f64::min);
-        let end = gpu
-            .iter()
-            .map(|[_, end]| *end)
-            .fold(f64::NEG_INFINITY, f64::max);
-
-        let nanos = |seconds: f64| (seconds.max(0.0) * 1e9).round() as u64;
-        times.add("encode", nanos(committed - started));
-        times.add("queued", nanos(start - committed));
-        times.add("completion", nanos(done - end));
     }
 }
 

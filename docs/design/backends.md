@@ -240,9 +240,14 @@ same arithmetic, which give each row the same bytes.
   segments is joined by a copy for each call.
 - **Latent reads.** `AttendPicked` weighed `Once` reads a row's picks a threadgroup a head, after MLX's one-pass vector attention;
   `Staged` gathers a row's keys by its picks, then MLX's products and softmax at that row's count, a row at a time. A launch checks
-  each row's picks once first, blocks compared pairwise, and a staged row's length; a wrong row is read by nothing. Latent attention
-  reads so: a ranked row by picks that a launch places as `ExpandBlocks` does, any other row its first keys where they lie. Picks in
-  blocks of any other read are checked so too, and their order in the read by a kernel compiled for it; ascending picks as before.
+  each row's picks once first, a block named twice found by a bitset of block ids (pairwise past it), and a staged row's length; a
+  wrong row is read by nothing. Latent attention reads so: a ranked row by picks that a launch places as `ExpandBlocks` does, any other
+  row its first keys where they lie. Picks in blocks of any other read are checked so too, and their order in the read by a kernel
+  compiled for it; ascending picks as before.
+- **Ranges.** A latent read by ranges checks and gathers nothing: its counts come from the host. `Staged` reads a row's range where it
+  lies, a view of the sequence's keys, joined once, from its start. `Once` reads a sequence's consecutive rows whose ranges start alike
+  in one launch, its keys viewed from that start, as latent attention reads its unranked rows. Reads by blocks take a call's ranges
+  as ascending picks that the host writes, rows of the call's, checked as any picks are.
 - **An index of weighted heads.** `IndexScores` adding products `Sequential` or `Blocked` gives the CPU's bytes in both profiles, with
   either head sum, unless a product or sum passes `f32`'s range or is subnormal, which a GPU may flush; keys in segments take a launch a
   run, and rows of the same count go together. `Split` adds a product in 32 lanes; `Product` is MLX's matrix product of a row's heads
@@ -300,7 +305,8 @@ same arithmetic, which give each row the same bytes.
   bytes but where a value goes through the device's `exp`, `sin` or `cos`; no device has shown it.
 - **Picks are checked on the host.** `AttendPicked` records a host check after the work that writes the picks; the check fails the batch
   on a wrong one, and writes the tables that the read's kernels take. It reads `Wide`, and `Once` in *Native*, latent attention's
-  kernels; `Staged` replays, and is refused. So DeepSeek-V4.1, whose config asks for `Blocks`,
+  kernels; `Staged` replays, and is refused. Ranges are read as ascending picks that the host writes, rows
+  of the call's, checked as any picks are. So DeepSeek-V4.1, whose config asks for `Blocks`,
   [can't run](https://github.com/cylewitruk/rheon/issues/122).
 - **Experts.** A device miss is served from a cache of records in host memory (`rheon_experts::Hosted`) behind the store's reader;
   `ExpertStore` still hands out device leases. Tests put it there; the builder takes a reader given in code that does, but no setting

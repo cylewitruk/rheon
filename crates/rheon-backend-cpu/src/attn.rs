@@ -341,19 +341,27 @@ pub fn read(t: Element, rows: &[Segment], width: usize) -> Vec<f32> {
 }
 
 /// The first `count` of `rows`, or all if there are fewer, each `width` values.
-pub fn read_first(t: Element, rows: &[Segment], width: usize, mut count: usize) -> Vec<f32> {
+pub fn read_first(t: Element, rows: &[Segment], width: usize, count: usize) -> Vec<f32> {
+    read_range(t, rows, width, 0..count)
+}
+
+/// Rows `range` of `rows`, indices among all of them, or those of them there are, each `width` values.
+pub fn read_range(t: Element, rows: &[Segment], width: usize, range: Range<usize>) -> Vec<f32> {
+    let size = t.dtype().size_bytes() * width;
     let mut out = Vec::new();
+    let mut before = 0;
     for r in rows {
-        if count == 0 {
+        if before >= range.end {
             break;
         }
-        let n = r.rows.min(count);
-        let size = t.dtype().size_bytes() * width;
-        t.extend(
-            &r.buffer.lock()[r.start * size..(r.start + n) * size],
-            &mut out,
-        );
-        count -= n;
+        let end = before + r.rows;
+        let (from, to) = (range.start.max(before), range.end.min(end));
+        if from < to {
+            let bytes = r.buffer.lock();
+            let (from, to) = (r.start + from - before, r.start + to - before);
+            t.extend(&bytes[from * size..to * size], &mut out);
+        }
+        before = end;
     }
     out
 }

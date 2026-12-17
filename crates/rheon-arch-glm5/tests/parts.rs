@@ -7,10 +7,10 @@
 use std::assert_matches;
 
 use rheon_arch_glm5::mixers::{LatentParts, latent_by_parts};
-use rheon_backend_metal::{Backend, Buffer};
+use rheon_backend_metal::{Backend, Buffer, Queue};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, DenseMatrix, Error, Profile, QuantFormat,
-    Queue as _, Result, TensorDesc, TensorView,
+    Backend as _, Batch as _, BatchId, Completion as _, DType, Dense, DenseMatrix, Error, Profile,
+    QuantFormat, Queue as _, Result, TensorDesc, TensorView,
 };
 use rheon_layers::{
     attn::{
@@ -194,9 +194,21 @@ enum How {
     ByParts,
 }
 
+/// Where a step finds a sequence's caches: each in a buffer of its own, with the step's rows in another; in one with the step's right
+/// behind it; or in three, with the step's in another.
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    Apart,
+    Adjacent,
+    Segmented,
+}
+
 /// A sequence's caches: its latents, index keys, gates and pooled keys, each its rows' bytes in order.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Cache([Vec<u8>; 4]);
+
+/// The outputs of a run's steps, one after another, and the caches they wrote.
+type Written = (Vec<u8>, Cache);
 
 /// Runs `case` in `profile` on its rows, a step of each of `sizes` after the last, as `how` says, with weights in format `Q`; returns
 /// the outputs, one after another, and the caches the steps wrote.
@@ -206,7 +218,25 @@ fn run<Q: QuantFormat>(
     weights: &LatentWeights<<Backend as Linear<Q>>::Matrix, Backend>,
     (profile, how): (Profile, How),
     sizes: &[usize],
-) -> Result<(Vec<u8>, Cache)>
+) -> Result<Written>
+where
+    Backend: LatentAttention<Q> + LatentParts<Q>,
+{
+    let queue = b.new_queue()?;
+    let how = (profile, how, Layout::Apart);
+    let (ran, _) = run_on(b, &queue, (case, file), weights, how, sizes)?;
+    Ok(ran)
+}
+
+/// As [`run`], on `queue`, with the caches as `layout` has them; also returns each step's batch.
+fn run_on<Q: QuantFormat>(
+    b: &Backend,
+    queue: &Queue,
+    (case, file): (&Case, &File),
+    weights: &LatentWeights<<Backend as Linear<Q>>::Matrix, Backend>,
+    (profile, how, layout): (Profile, How, Layout),
+    sizes: &[usize],
+) -> Result<(Written, Vec<BatchId>)>
 where
     Backend: LatentAttention<Q> + LatentParts<Q>,
 {
@@ -218,30 +248,19 @@ where
     let mut cache = Cache::default();
     let mut outputs = Vec::new();
     let mut start = 0;
+    let mut batches = Vec::new();
     for &rows in sizes {
         // What is held, and room for what the step writes, of other bytes.
-        let upload = |bytes: &[u8]| -> Buffer {
-            let bytes = if bytes.is_empty() {
-                vec![0x77; 2]
-            } else {
-                bytes.to_vec()
-            };
-            let desc = TensorDesc::new(DType::U8, [bytes.len()]);
-            b.upload(&TensorView::new(desc, &bytes).unwrap()).unwrap()
-        };
-        let held = cache.0.each_ref().map(|bytes| upload(bytes));
         let completed = index.completed(start, rows);
         let room = [rows, rows, rows, completed];
-        let mut next: Vec<Buffer> = (0..4)
-            .map(|part| upload(&vec![0x55; room[part] * widths[part]]))
-            .collect();
+        let (held, mut next) = laid_out(b, layout, &cache, widths, room);
         let held_rows = |part: usize| {
-            let count = cache.0[part].len() / widths[part];
-            vec![CacheRows {
-                buffer: &held[part],
+            let parts = held[part].iter().map(|(buffer, rows)| CacheRows {
+                buffer,
                 start: 0,
-                rows: count,
-            }]
+                rows: *rows,
+            });
+            parts.collect::<Vec<_>>()
         };
         let [latents, keys, gates, pooled] = &mut next[..] else {
             unreachable!()
@@ -266,11 +285,11 @@ where
                 next_pooled: (completed > 0).then_some(pooled),
             }),
         }];
-        let x = upload(&x.bytes()[start * row..(start + rows) * row]);
-        let mut out = upload(&vec![0x33; rows * row]);
+        let x = upload(b, &x.bytes()[start * row..(start + rows) * row]);
+        let mut out = upload(b, &vec![0x33; rows * row]);
 
-        let queue = b.new_queue()?;
         let mut batch = queue.batch();
+        batches.push(batch.id());
         let arithmetic = LatentArithmetic {
             profile,
             ..LatentArithmetic::default()
@@ -307,7 +326,78 @@ where
         start += rows;
     }
     assert_eq!(start, case.rows);
-    Ok((outputs, cache))
+    Ok(((outputs, cache), batches))
+}
+
+/// A buffer of `bytes`, or of other bytes if there are none.
+fn upload(b: &Backend, bytes: &[u8]) -> Buffer {
+    let bytes = if bytes.is_empty() {
+        vec![0x77; 2]
+    } else {
+        bytes.to_vec()
+    };
+    let desc = TensorDesc::new(DType::U8, [bytes.len()]);
+    b.upload(&TensorView::new(desc, &bytes).unwrap()).unwrap()
+}
+
+/// A sequence's `cache` of rows `widths` bytes wide as `layout` has it, each part's buffers and their rows; and room for `room` rows of
+/// each, of other bytes.
+fn laid_out(
+    b: &Backend,
+    layout: Layout,
+    cache: &Cache,
+    widths: [usize; 4],
+    room: [usize; 4],
+) -> (Vec<Vec<(Buffer, usize)>>, Vec<Buffer>) {
+    let segments = match layout {
+        Layout::Segmented => 3,
+        Layout::Apart | Layout::Adjacent => 1,
+    };
+    let held: Vec<Vec<(Buffer, usize)>> = (0..4)
+        .map(|part| {
+            let (bytes, width) = (&cache.0[part], widths[part]);
+            let rows = bytes.len() / width;
+            if rows == 0 {
+                return vec![(upload(b, &[]), 0)];
+            }
+            let buffer = |bytes: &[u8]| match layout {
+                Layout::Adjacent => {
+                    let desc = TensorDesc::new(DType::U8, [bytes.len()]);
+                    let mut buffer = b.alloc_with_room(&desc, room[part] * width).unwrap();
+                    buffer.overwrite(bytes).unwrap();
+                    buffer
+                }
+                Layout::Apart | Layout::Segmented => upload(b, bytes),
+            };
+            let segments = bytes.chunks(rows.div_ceil(segments) * width);
+            segments
+                .map(|segment| (buffer(segment), segment.len() / width))
+                .collect()
+        })
+        .collect();
+
+    // Adjacent rows' room right behind them.
+    let next = (0..4)
+        .map(|part| {
+            let other = vec![0x55; room[part] * widths[part]];
+            let behind = match (layout, &held[part][..]) {
+                (Layout::Adjacent, [(before, rows)]) if *rows > 0 && room[part] > 0 => {
+                    let desc = TensorDesc::new(DType::U8, [other.len()]);
+                    let next = b.alloc_after(before, &desc).unwrap();
+                    Some(next.expect("room right behind the rows"))
+                }
+                _ => None,
+            };
+            match behind {
+                Some(mut next) => {
+                    next.overwrite(&other).unwrap();
+                    next
+                }
+                None => upload(b, &other),
+            }
+        })
+        .collect();
+    (held, next)
 }
 
 /// Checks `got`, the outputs and caches of all of `case`'s rows, against MLX's, every byte, on the kind of GPU they were made on: the
@@ -350,6 +440,59 @@ fn by_parts_give_the_whole_ops_and_mlxs_answers() {
                 if profile == Profile::Replay {
                     like_mlx(&case, &file, &parts, &name);
                 }
+            }
+        }
+    }
+}
+
+/// Decode steps that rank their blocks, one of which completes a block, give the whole op's bytes by parts wherever their sequence's
+/// caches are: in buffers of their own, in one that the step's rows follow, or in segments. On the device each takes no more steps, each
+/// waiting for the one before, than the whole op and as many more as were counted with copies of rows of whole words by blits. Each
+/// blit is a step of its own that ends the launches' encoder, where the whole op copies by a kernel among its launches: the step's
+/// latents, keys and gates kept, the rows joined to pool a block, and a cache in segments joined; and the check of its picks, which
+/// the whole op places itself.
+#[test]
+fn ranked_decode_steps_by_parts_are_the_whole_ops_in_any_layout() {
+    let b = Backend::new().unwrap();
+    let queue = b.new_timed_queue().unwrap();
+    let file = open();
+    let case = cases(&file).into_iter().next().unwrap();
+    let weights = case.affine(&b, &file);
+    let index = case.params.index.unwrap();
+
+    // A step of the rows of a few blocks past `topk`, then decode steps, the first of which completes a block.
+    let first = (index.topk + 2 * index.block).next_multiple_of(index.block) - 1;
+    assert!(index.completed(first, 1) > 0 && case.rows > first + 1);
+    let sizes: Vec<usize> = [first]
+        .into_iter()
+        .chain(vec![1; case.rows - first])
+        .collect();
+    // Steps by parts past the whole op's, at most, as counted.
+    let more = |layout| match layout {
+        Layout::Apart | Layout::Adjacent => 7,
+        Layout::Segmented => 14,
+    };
+    for layout in [Layout::Apart, Layout::Adjacent, Layout::Segmented] {
+        for profile in [Profile::Replay, Profile::Native] {
+            let [whole, parts] = [How::Whole, How::ByParts].map(|how| {
+                let how = (profile, how, layout);
+                let run = run_on::<Affine>(&b, &queue, (&case, &file), &weights, how, &sizes);
+                let (ran, batches) = run.unwrap();
+                let steps = batches[1..].iter().map(|&batch| {
+                    let times = queue.take_times(batch);
+                    assert!(!times.is_empty(), "a decode step's times");
+                    times.iter().map(|ran| ran.steps).sum::<usize>()
+                });
+                (ran, steps.collect::<Vec<_>>())
+            });
+            let name = format!("{layout:?}, {profile:?}");
+            assert!(parts.0 == whole.0, "{name}");
+            for (at, (parts, whole)) in parts.1.iter().zip(&whole.1).enumerate() {
+                assert!(
+                    *parts <= whole + more(layout),
+                    "{name}, at {}: {parts} steps by parts, {whole} whole",
+                    first + at
+                );
             }
         }
     }

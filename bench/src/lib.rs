@@ -10,6 +10,7 @@
 )]
 
 mod check;
+pub mod copies;
 mod engine;
 mod files;
 pub mod fp;

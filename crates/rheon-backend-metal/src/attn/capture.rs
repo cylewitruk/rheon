@@ -10,7 +10,7 @@ use rheon_layers::{
     base::Linear,
 };
 
-use super::{Choice, Lane, Layer, Rows, Scratch};
+use super::{Choice, Layer, Rows, Scratch};
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
@@ -41,17 +41,17 @@ pub struct Capturing {
 }
 
 impl Capturing {
-    /// Records copies of the scores of `rows`, a lane each, widened to `f32`, and of their picks, `ids`.
+    /// Records copies of the scores of `rows` in `f32`, and of their picks: each row's count of blocks and how many it keeps, and
+    /// its scores and ids.
     ///
     /// # Safety
     ///
-    /// A row's lane must hold a score per block, and its ids as many as it keeps.
+    /// A row's scores must hold a score per block, and its ids as many as it keeps.
     pub unsafe fn ranked(
         &mut self,
         layer: &Layer<'_>,
         batch: &mut Batch,
-        rows: &[([usize; 2], &Lane)],
-        ids: &[View],
+        rows: &[([usize; 2], [View; 2])],
     ) -> Result<()> {
         let backend = layer.backend;
         let copy = Kernel::new(
@@ -59,11 +59,11 @@ impl Capturing {
             "convert",
             &["uint".into(), "uint".into()],
         );
-        for (([blocks, keep], lane), ids) in rows.iter().zip(ids) {
+        for ([blocks, keep], [row_scores, ids]) in rows {
             let scores = view(&backend.alloc(&TensorDesc::new(DType::F32, [*blocks]))?);
             let picks = view(&backend.alloc(&TensorDesc::new(DType::U32, [*keep]))?);
             let kinds = [Scalar::F32; 2];
-            let views = [lane.scores.clone(), scores.clone()];
+            let views = [row_scores.clone(), scores.clone()];
             let arguments =
                 Arguments::in_order([(ids.clone(), Use::Read), (picks.clone(), Use::Write)], []);
             // SAFETY: as for this function, and the copies hold as many.

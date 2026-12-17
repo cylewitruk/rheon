@@ -25,7 +25,7 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 | `IndexScores` | A scale inside the `relu`. `head_sum` in order or interleaved: Replay's rule: head `h` added to lane `h mod lanes`, each addition rounded, with eight lanes under 32 heads and 32 from 32 on; only the last reduction differs, eight lanes added one after another and rounded each time, 32 added neighbours first in `f32` and rounded once. `DotOrder` (`Sequential`, `Split`, `Blocked`, `Product`), named by how it adds, `Blocked` with today's fallback by default. Each row's block count and offset rows, so a row keeps its own width |
 | `PickBest`, `ExpandBlocks` | `BlockOrder`. One predicate for which rows rank, shared by grouping, expansion and checks: `ByScore` when `keep > 0` and `n > topk`, `ByPlace` when `keep > 0` and `(p + 1) / block > keep` |
 | `best_blocks` | Generic over a scorer that owns its settings and takes the pooled keys a block has, and a selector that keeps a row's blocks in its order |
-| `AttendPicked` | `PickOrder::{Ascending, Blocks}`, duplicates checked pairwise once a list; offset rows; `Weighting::Once { profile }` and `Staged`, for one key head whose key and value segments are identical (buffers, offsets, lengths), joined by the backend as the whole op joins them; refused with anything else and by ordinary reads and backward. `Staged` alone takes each row's read length from the host, checked against its picks before `UNPICKED` before anything is gathered |
+| `AttendPicked` | `PickOrder::{Ascending, Blocks}`, duplicates checked once a list; offset rows; `Weighting::Once { profile }` and `Staged`, for one key head whose key and value segments are identical (buffers, offsets, lengths), joined by the backend as the whole op joins them; refused with anything else and by ordinary reads and backward. `Staged` alone takes each row's read length from the host, checked against its picks before `UNPICKED` before anything is gathered. Each source's reads listed or a range a row that the host knows (`PickedReads`), which the parts read when no row of a step ranks |
 
 - **Zero.** The heads' sum of scores starts at `+0` everywhere, once the original scores are captured: intermediate only, as `rank`
   ties `±0`.
@@ -63,11 +63,11 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 - **Bar:** in every one of these cases, against both baselines, the upper 95% bound of the slowdown, unrounded, is under 5%. Paired blocks, as
   [measuring](../../.agents/skills/bench-protocol/SKILL.md) says.
 - **Timed, not a gate:** token-level picking (blocks of 1, 2,048 picks) at 32,768.
-- **Measured** ([record](../benchmarks/backends/latent-attention-by-parts.md)): not met, 52 of 112 comparisons over the bar. Before
-  the next run, in review: the whole op's ranking and reads a group at a time again, not a row at a time, and a range form of the
-  shared picked read, so that in a step where no row ranks nothing writes or gathers picks. Still open: why `parts` decodes slower
-  at histories 2,047 to 4,096, and than the whole op after PRs 1–6 at long histories, where decode's times fall on steps about 0.5
-  ms apart: first, a control without the GPU kept awake, whose launches are about 500 µs.
+- **Measured** ([record](../benchmarks/backends/latent-attention-by-parts.md)): not met, 18 of 112 comparisons over the bar (52
+  before the whole op ranked a group's rows together again, the parts read by ranges where no row ranks and took the whole op's
+  order). Over it: decode at 2,049, up to 1.45 of the whole op's time; Native prompts after 32,768, 512 rows at up to 1.32 of the
+  original op's time and 1.43 of today's, 16 and 17 rows at up to 1.13 of today's; three more whose intervals straddle 1.05. Next:
+  launches, GPU time and the host's phases there (the bench's `times` flag), then a control without the GPU kept awake.
 
 Picks per group or head, other poolers and scorers, forced blocks, softcap and an FP8 index cache stay out of scope; the choices above
 don't preclude them.

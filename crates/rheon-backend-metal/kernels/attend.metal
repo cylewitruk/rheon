@@ -208,19 +208,41 @@ inline bool repeated_block(const device uint* own, ulong i, uint count, uint blo
   return false;
 }
 
+// Words of the bitset of block ids by which `marked_twice` finds a block named twice.
+constant constexpr uint SEEN = 2048;
+
+// Whether pick `i`, of `count` before its row's first `UNPICKED`, is the first of a whole block of `block` whose id, its first over
+// `block`, another block's first has marked in `seen`, a cleared bitset of `SEEN` words, before it marks it: so of each id named more
+// than once, all but the first to mark it. An id past the bitset is compared pairwise. Two firsts of one id that differ aren't both
+// multiples of `block`, which `wrong_in_blocks` finds: so a row has a block named twice by this as by `repeated_block`.
+inline bool marked_twice(const device uint* own, ulong i, uint count, uint block, threadgroup atomic_uint* seen) {
+  if (i % block != 0 || i >= count / block * block) {
+    return false;
+  }
+  const uint id = own[i] / block;
+  if (id >= SEEN * 32) {
+    return repeated_block(own, i, count, block);
+  }
+  const uint bit = 1u << (id % 32);
+  return (atomic_fetch_or_explicit(&seen[id / 32], bit, memory_order_relaxed) & bit) != 0;
+}
+
 // Checks a row's picks of every source of the call, `threads` threads from `tid`, before anything is loaded by them, and finds how many
 // each source has before its first `UNPICKED`. Ascending picks are checked as they are scanned; if `blocks`, which a kernel knows when
-// it is compiled, picks in blocks after, once their count is known, and their blocks compared pairwise if `pairwise`. A wrong pick
-// raises `wrong`, and gives false.
+// it is compiled, picks in blocks after, once their count is known, and, given `seen`, a bitset of `SEEN` words, whether a block is
+// named twice (`marked_twice`). A wrong pick raises `wrong`, and gives false.
 inline bool checked_row(
     const device uint* const (&picks)[SOURCES], ulong place, const constant AttendSource* table, uint sources, uint tid,
     uint threads, threadgroup atomic_uint& bad, threadgroup atomic_uint (&ends)[SOURCES], device atomic_uint* wrong,
-    thread uint (&counts)[SOURCES], bool blocks, bool pairwise) {
+    thread uint (&counts)[SOURCES], bool blocks, threadgroup atomic_uint* seen) {
   if (tid == 0) {
     atomic_store_explicit(&bad, 0, memory_order_relaxed);
     for (uint s = 0; s < SOURCES; s++) {
       atomic_store_explicit(&ends[s], s < sources ? table[s].width : 0, memory_order_relaxed);
     }
+  }
+  for (uint w = tid; seen != nullptr && w < SEEN; w += threads) {
+    atomic_store_explicit(&seen[w], 0, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint s = 0; s < sources; s++) {
@@ -242,7 +264,7 @@ inline bool checked_row(
     for (uint s = 0; s < sources; s++) {
       const uint block = table[s].block;
       for (ulong i = tid; block != 0 && i < table[s].width; i += threads) {
-        const bool repeated = pairwise && repeated_block(picks[s], i, counts[s], block);
+        const bool repeated = seen != nullptr && marked_twice(picks[s], i, counts[s], block, seen);
         if (repeated || wrong_in_blocks(picks[s], i, counts[s], place, table[s])) {
           atomic_store_explicit(&bad, 1, memory_order_relaxed);
         }
@@ -357,7 +379,7 @@ template <typename T, int DK, int DV>
       by.picks[s] += size_t(row) * table[s].width;
     }
     uint counts[SOURCES];
-    if (!checked_row(by.picks, place, table, sizes.sources, tid, GROUPS * 32, bad, first_unpicked, wrong, counts, ordered, false)) {
+    if (!checked_row(by.picks, place, table, sizes.sources, tid, GROUPS * 32, bad, first_unpicked, wrong, counts, ordered, nullptr)) {
       return;
     }
     ranks = ranks_of(counts, sizes.sources);
@@ -702,7 +724,7 @@ template <typename T, int DK, int DV>
     by.picks[s] += size_t(row) * table[s].width;
   }
   uint counts[SOURCES];
-  if (!checked_row(by.picks, place, table, sizes.sources, tid, THREADS, bad, ends, wrong, counts, ordered, false)) {
+  if (!checked_row(by.picks, place, table, sizes.sources, tid, THREADS, bad, ends, wrong, counts, ordered, nullptr)) {
     return;
   }
   const Ranks ranks = ranks_of(counts, sizes.sources);
@@ -912,7 +934,7 @@ template <typename T, int DK, int DV>
     by.picks[s] += size_t(row) * table[s].width;
   }
   uint counts[SOURCES];
-  if (!checked_row(by.picks, place, table, sizes.sources, tid, THREADS, bad, ends, wrong, counts, ordered, false)) {
+  if (!checked_row(by.picks, place, table, sizes.sources, tid, THREADS, bad, ends, wrong, counts, ordered, nullptr)) {
     return;
   }
   const Ranks ranks = ranks_of(counts, sizes.sources);
@@ -1138,8 +1160,8 @@ constant constexpr uint WRONG_ROW = 0xFFFFFFFFu;
 constant bool latent_picks [[function_constant(357)]];
 constant bool listed = is_function_constant_defined(latent_picks) && latent_picks;
 
-// Each row's picks of a source checked once, their blocks pairwise, a threadgroup a row at `start + row`: its count of picks, or
-// `WRONG_ROW` if a pick is wrong or, if `lengthed`, its count isn't its length. A wrong row raises `wrong`.
+// Each row's picks of a source checked once, a block named twice found by a bitset of block ids, a threadgroup a row at `start + row`:
+// its count of picks, or `WRONG_ROW` if a pick is wrong or, if `lengthed`, its count isn't its length. A wrong row raises `wrong`.
 template <typename I>
 [[kernel, max_total_threads_per_threadgroup(256)]] void check_picks(
     const device I* picks [[buffer(0)]],
@@ -1154,10 +1176,13 @@ template <typename I>
     uint threads [[threads_per_threadgroup]]) {
   threadgroup atomic_uint bad;
   threadgroup atomic_uint ends[SOURCES];
+  threadgroup atomic_uint seen[SEEN];
   const device uint* own = picks + size_t(row) * source.width;
   const device uint* const all[SOURCES] = {own, own, own, own};
   uint found[SOURCES];
-  const bool checked = checked_row(all, start + row, &source, 1, tid, threads, bad, ends, wrong, found, true, true);
+  // Ascending picks need no bitset: they are checked as they are scanned.
+  threadgroup atomic_uint* blocks = source.block != 0 ? seen : nullptr;
+  const bool checked = checked_row(all, start + row, &source, 1, tid, threads, bad, ends, wrong, found, true, blocks);
   if (tid == 0) {
     const bool fits = checked && (lengthed == 0 || found[0] == lengths[row]);
     if (checked && !fits) {

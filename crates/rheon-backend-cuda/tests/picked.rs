@@ -8,8 +8,8 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedSource, ScoreStep,
-        UNPICKED, Weighting,
+        AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedReads, PickedSource,
+        ScoreStep, UNPICKED, Weighting,
     },
     base::CopyRows,
 };
@@ -373,6 +373,11 @@ rheon_testing::tests_on! {
     latent_rows_that_pick_nothing_read_zeros,
     latent_reads_refuse_what_they_cant_read,
     calls_past_their_buffers_are_refused,
+    wide_ranges_read_as_their_places_listed,
+    latent_ranges_read_as_their_places_listed,
+    mixed_sources_read_ranges_as_listed,
+    wrong_ranges_are_refused,
+    an_oversized_row_is_read_or_refused,
 }
 
 /// Reads that replay another engine's rounding, a latent read staged or once in *Replay*, are refused, as are weights in blocks.
@@ -441,9 +446,11 @@ fn reads_that_replay_or_weigh_in_blocks_are_refused() {
         };
         let sources = [PickedSource {
             sequences: &sequences,
-            picks: (&picks, 4),
-            order: PickOrder::Ascending,
-            lengths,
+            reads: PickedReads::Listed {
+                picks: (&picks, 4),
+                order: PickOrder::Ascending,
+                lengths,
+            },
         }];
         let queue = device.new_queue().unwrap();
         let mut batch = queue.batch();
