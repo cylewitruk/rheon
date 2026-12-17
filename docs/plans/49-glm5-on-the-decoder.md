@@ -39,8 +39,8 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 | 1–4, 6 | One part at a time moves out of the whole ops into the shared op they then call: `LayerNorm`; grouped maps; `matmul_by_inputs` and `CopyRows`; `IndexScores`; `AttendPicked` | The captures, every byte; each other family's tests and DeepSeek-V4.1's captures |
 | 5 | `BlockOrder` and the scorer: the whole ops' ranking moves into `PickBest` and `ExpandBlocks` by score, and `best_blocks` takes a scorer and a selector | The captures, every byte, and their picks by `best_blocks`, `PickBest` and `ExpandBlocks` from their inputs; a test's own scorer (a block key's sum) and selector (a row's latest blocks), each plugged into `best_blocks` beside the other's shared part, against picks worked out by hand; each other family's tests and DeepSeek-V4.1's captures |
 | 7 | The composition, and a test-only model of it | GLM-5's recordings, every byte, on the CPU and Metal; the whole op's outputs and caches of every captured case; the state a sequence goes on from, and rows however split, the same as whole |
-| 8 | The Metal measurement | [The bar](#speed), not met yet |
-| 9 | Waits for PR 8's bar. GLM-5 on the composition; the whole ops, the captures and the whole-op bench arm removed | Recordings; independent checks of scores and choices; a few boundary fixtures |
+| 8 | The Metal measurement | [The bar](#speed), met |
+| 9 | GLM-5 on the composition; the whole ops, the captures and the whole-op bench arm removed | Recordings; independent checks of scores and choices; a few boundary fixtures |
 
 - **Harness.**
   - Rows: `k−1`, `k`, `k+1` and `k+block` rows, a block completed over two steps, and 64 and 65 rows that rank.
@@ -63,16 +63,10 @@ each backend. The whole op stays only if the parts can't match its speed on Meta
 - **Bar:** in every one of these cases, against both baselines, the upper 95% bound of the slowdown, unrounded, is under 5%. Paired blocks, as
   [measuring](../../.agents/skills/bench-protocol/SKILL.md) says.
 - **Timed, not a gate:** token-level picking (blocks of 1, 2,048 picks) at 32,768.
-- **Measured** ([record](../benchmarks/backends/latent-attention-by-parts.md)): not met, 18 of 112 comparisons over the bar (52
-  before the whole op ranked a group's rows together again, the parts read by ranges where no row ranks and took the whole op's
-  order). Over it: decode at 2,049, up to 1.45 of the whole op's time; Native prompts after 32,768, 512 rows at up to 1.32 of the
-  original op's time and 1.43 of today's, 16 and 17 rows at up to 1.13 of today's; three more whose intervals straddle 1.05. Since
-  Metal's latent read launches rows first, the failing cases timed again are over in 7 of 40 comparisons, all single-row decode,
-  whose times sit on the 0.5 ms steps of the launches that keep the GPU awake; every prompt passes. Without them, decode at 2,047
-  and 2,049 is level with `bf16` and unsettled with 4 bits. With launches of 50 µs, now the default, the parts are within 0.99 to
-  1.008 of the whole op there, one interval straddling 1.05 ([measured](../benchmarks/backends/keep-awake-launch-length.md)). The
-  bar's three arms now all keep the GPU awake with launches of 50 µs, `original` built with that change. Next: the whole bar again,
-  against both baselines.
+- **Measured** ([record](../benchmarks/backends/latent-attention-by-parts.md)): met, with every arm's launches that keep the GPU
+  awake 50 µs long: every case passes against both baselines, `parts` 0.63 to 1.03 of the whole op's time and 0.43 to 1.04 of the
+  original's, ahead on segmented decode at long histories, four sequences and Replay's long prompts. Three single-row 4-bit
+  decode comparisons at 2,047 and 2,049, over at 6 blocks with intervals as wide as their A/A controls', pass timed again at 16.
 
 Picks per group or head, other poolers and scorers, forced blocks, softcap and an FP8 index cache stay out of scope; the choices above
 don't preclude them.
