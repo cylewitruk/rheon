@@ -17,8 +17,6 @@ use std::{
 use crate::{
     AttentionKind, Checkpoint, Config, Coverage, FeedForwardKind, Glm5, Glm5Ops, Parts, Preset,
     State, catalog,
-    mixers::Latent,
-    testing::{LatentMixer, load_routed_with},
 };
 use rheon_core::{
     Architecture, Backend, CacheRows, Commit, Cut, DType, Drive as _, Error, ExpertCatalog,
@@ -30,7 +28,7 @@ use rheon_core::{
 use rheon_decoder::Landing;
 use rheon_experts::{Keep, OnDemand, Reader, SourceReader};
 use rheon_layers::{
-    base::{CopyRows, NoTerm, load},
+    base::{CopyRows, load},
     moe::{Fused, MoeBlock, MoeRouter, OnHost, RunsRouted, Swiglu},
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams};
@@ -529,7 +527,7 @@ pub const fn shape(tokens: usize) -> StepShape {
     }
 }
 
-type Model<B, S, D, L> = Glm5<B, Preset<Affine>, S, D, NoTerm, L>;
+type Model<B, S, D> = Glm5<B, Preset<Affine>, S, D>;
 
 /// A backend that runs the model, its matrices four-bit.
 pub trait Runs: Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + ReadBack {}
@@ -538,16 +536,15 @@ impl<B: Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + ReadBack> Runs 
 /// One of the model's sequences.
 pub type Seq<B> = Sequence<State<B>, B>;
 
-/// A model, its latent attention `L`'s, and a queue that its steps run on.
+/// A model, and a queue that its steps run on.
 pub struct Engine<
     B: Runs,
     S: ExpertStore<B> + Send + Sync + 'static,
     D: RunsRouted<B, Packed, Fused>,
-    L: LatentMixer<B, Affine> = Latent,
 > {
     backend: Arc<B>,
     queue: B::Queue,
-    model: Model<B, S, D, L>,
+    model: Model<B, S, D>,
 }
 
 /// What a step gives.
@@ -565,16 +562,9 @@ pub struct Ran {
 impl<B: Runs> Engine<B, OnDemandStore<B>, OnHost> {
     /// The model with a store of `slots` experts.
     pub fn on_demand(backend: Arc<B>, config: Config, made: &Made, slots: u32) -> Self {
-        Self::on_demand_with(backend, config, made, slots)
-    }
-}
-
-impl<B: Runs, L: LatentMixer<B, Affine>> Engine<B, OnDemandStore<B>, OnHost, L> {
-    /// The same, its latent attention `L`'s.
-    pub fn on_demand_with(backend: Arc<B>, config: Config, made: &Made, slots: u32) -> Self {
         let reader = made.reader(&config);
         let store = OnDemand::new(Arc::clone(&backend), slots, reader).unwrap();
-        Self::new_with(backend, config, made, store, |_, _, _| Ok(OnHost))
+        Self::new(backend, config, made, store, |_, _, _| Ok(OnHost))
     }
 }
 
@@ -592,25 +582,6 @@ where
         store: S,
         routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
     ) -> Self {
-        Self::new_with(backend, config, made, store, routed)
-    }
-}
-
-impl<B, S, D, L> Engine<B, S, D, L>
-where
-    B: Runs,
-    S: ExpertStore<B> + Send + Sync + 'static,
-    D: RunsRouted<B, Packed, Fused>,
-    L: LatentMixer<B, Affine>,
-{
-    /// [`Engine::new`], its latent attention `L`'s.
-    pub fn new_with(
-        backend: Arc<B>,
-        config: Config,
-        made: &Made,
-        store: S,
-        routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
-    ) -> Self {
         let catalog = made.catalog(&config);
         let (format, coverage) = (made.format.affine(), made.coverage());
         let source = Checkpoint {
@@ -618,7 +589,7 @@ where
             tensors: &made.tensors,
             coverage: &coverage,
         };
-        let model = load_routed_with(
+        let model = crate::load_routed(
             Arc::clone(&backend),
             config,
             (source, source),
@@ -639,7 +610,7 @@ where
 
     fn plan(&self, shape: StepShape) -> StepPlan<B> {
         let mut cx = PlanCtx::new(&*self.backend);
-        Model::<B, S, D, L>::plan(self.model.config(), shape, &mut cx).unwrap()
+        Model::<B, S, D>::plan(self.model.config(), shape, &mut cx).unwrap()
     }
 
     /// Where a plan is cut, and the layers whose routes come to the host.

@@ -43,7 +43,7 @@ A layer that reads the past is a `Mixer` (`rheon-mixers`). Two kinds in one mode
 
 | Slot of `Attention` | Choices |
 | ---- | ---- |
-| **Keys** (`Keys`): what is made and kept for each row | `Grouped` (MHA, GQA and MQA are one, with a number of heads). `GatedGrouped`: reads gated by a projection of the row (Qwen3.5, Qwen4). Latent (MLA): built as an op family (`LatentAttention`), not as a `Keys` choice. One's own |
+| **Keys** (`Keys`): what is made and kept for each row | `Grouped` (MHA, GQA and MQA are one, with a number of heads). `GatedGrouped`: reads gated by a projection of the row (Qwen3.5, Qwen4). Latent (MLA): GLM-5's, composed of shared parts in its crate (`latent_by_parts`), not as a `Keys` choice. One's own |
 | **Reading** (`Reading`): which rows a row reads | Any `Sources`: `All`, `Window` (the last `n`), `Chunk` (its block of `n`). `Indexed`. Every `n`-th: not built. One's own |
 | **Combine** (`Combine`): scores to weights | `Softmax`, `Sink` (a learned score of nothing). One's own, from steps before the softmax: a function of each score, an offset or a slope times distance per head (enough for Gemma's soft cap and ALiBi) |
 | **How weights meet values** (`Weighting`) | `Wide`: the softmax and its products in `f32` or wider. `Blocks`: in blocks of picks, each weight rounded before its value, as DeepSeek-V4.1's reference kernel does; only `AttendPicked` reads so, in DeepSeek-V4.1's own mixer, on the CPU and Metal. `Once` and `Staged`: GLM-5's latent read, of one key head whose keys are its values, in `f32` and rounded once, or rounded at each stage with products as wide as each row's reads; only `AttendPicked` reads so, picks in any order of whole blocks (`PickOrder::Blocks`) or a range a row. Normalized weights rounded to `T` before the values, as Llama 3's reference does: not built |
@@ -67,8 +67,9 @@ part, so rheon's two indexes are separate choices, not one contract:
 | **Other layers** | | May use an earlier layer's picks | | May use its picks, its keys, or both | | | Read a source's entries and keys, and an index's picks, as states and values of the step |
 | **Read** | Latent | Latent | Grouped | Latent | Grouped | Rows of a window, and the chosen entries of a *second* compressor | Rows of a window and the chosen entries, one key-value head, in one softmax with a sink |
 
-GLM-5's latent attention with its index is one op family that each backend implements whole, pooling the index's keys through its
-own `PoolGated`. Qwen4's index runs as parts that any backend may have (`PoolKeys`, `RectifiedScores`, `PickBest`, `ExpandBlocks`,
+GLM-5's latent attention with its index is composed of shared parts in its crate (`latent_by_parts`): `GroupedLinearTransposed`,
+`LayerNorm`, `CopyRows`, `PoolGated`, `IndexScores`, `PickBest`, `ExpandBlocks` and `AttendPicked`. `LatentAttention`, the op that
+each backend implemented whole, remains for now only to compare the parts with. Qwen4's index runs as parts that any backend may have (`PoolKeys`, `RectifiedScores`, `PickBest`, `ExpandBlocks`,
 `AttendPicked`), and so does DeepSeek-V4.1's (`PoolGated`, `IndexScores`, `PickBest`, `RowBlockMax`, `MaskBlocks`, `AttendPicked`),
 in its own mixer (`arch-deepseek4`'s `Sparse`).
 

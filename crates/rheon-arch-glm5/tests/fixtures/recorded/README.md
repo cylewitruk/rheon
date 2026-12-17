@@ -26,3 +26,8 @@ From revision `cbca65f`, with the captures' instrumentation added and before the
 (`latent_captures_*`, `tests/captures.rs`), before GLM-5's sparse attention moves into shared ops. Each part's inputs and outputs, at
 the rows, heads and widths where the parts' arithmetic changes, and over GLM-5's own schedule of a replay. That sum started from `-0`
 then; the test takes each recorded score of `-0` as `+0`.
+
+From revision `6a3bb61`, with GLM-5's latent attention moved onto its shared parts, the same way: what each step of those layers and
+of the steps about GLM-5's own `topk` writes by parts, on the GPU and the CPU, in each profile (`latent_parts_*`, `tests/latent.rs`):
+its output and each sequence's latents, index keys, gates and pooled keys. Where they share a name with `latent_captures_*`, the
+bytes are the same; the others are the whole op's too, as `tests/captures.rs` checked then.

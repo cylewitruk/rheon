@@ -1,6 +1,6 @@
 //! GLM-5's latent attention by parts on Metal, against MLX's answers for its sparse layers (`rheon-backend-metal`'s
-//! `fixtures/generate_attn.py`), and against the whole op on the same inputs: whatever the GPU, every byte the whole op gives; on the
-//! kind of GPU MLX's answers were made on, every byte of theirs. Their gates are added as by a matrix stored by inputs.
+//! `fixtures/generate_attn.py`): on the kind of GPU MLX's answers were made on, every byte of theirs. Their gates are added as by a matrix
+//! stored by inputs. Also against the whole op on the same inputs: whatever the GPU, every byte it gives.
 
 #![cfg(target_os = "macos")]
 
@@ -420,28 +420,77 @@ fn like_mlx(case: &Case, file: &File, (out, cache): &(Vec<u8>, Cache), name: &st
     }
 }
 
-/// Each case by parts in affine weights, in steps of all rows, of one, and of three then the rest: the whole op's bytes in both
-/// profiles, and MLX's in a replay. Its gate is added as by a matrix stored by inputs, as MLX adds it, which in `f32` only
-/// `matmul_by_inputs` gives.
+/// Each case's rows in steps of all of them, of one, and of three then the rest.
+fn splits(case: &Case) -> [Vec<usize>; 3] {
+    [vec![case.rows], vec![1; case.rows], vec![3, case.rows - 3]]
+}
+
+/// Each case by parts in affine weights in a replay, in [`splits`]: MLX's bytes. Its gate is added as by a matrix stored by inputs, as
+/// MLX adds it, which in `f32` only `matmul_by_inputs` gives.
 #[test]
-fn by_parts_give_the_whole_ops_and_mlxs_answers() {
+fn by_parts_give_mlxs_answers() {
     let b = Backend::new().unwrap();
     let file = open();
     for case in cases(&file) {
         let weights = case.affine(&b, &file);
-        let splits = [vec![case.rows], vec![1; case.rows], vec![3, case.rows - 3]];
+        for sizes in &splits(&case) {
+            let how = (Profile::Replay, How::ByParts);
+            let parts = run::<Affine>(&b, (&case, &file), &weights, how, sizes).unwrap();
+            like_mlx(&case, &file, &parts, &format!("{}, {sizes:?}", case.name));
+        }
+    }
+}
+
+/// Each case by parts in affine weights, in both profiles and [`splits`]: the whole op's bytes.
+#[test]
+fn by_parts_give_the_whole_ops_answers() {
+    let b = Backend::new().unwrap();
+    let file = open();
+    for case in cases(&file) {
+        let weights = case.affine(&b, &file);
         for profile in [Profile::Replay, Profile::Native] {
-            for sizes in &splits {
+            for sizes in &splits(&case) {
                 let name = format!("{}, {profile:?}, {sizes:?}", case.name);
                 let run = |how| run::<Affine>(&b, (&case, &file), &weights, (profile, how), sizes);
                 let (whole, parts) = (run(How::Whole).unwrap(), run(How::ByParts).unwrap());
                 assert!(parts.0 == whole.0, "{name}: the outputs");
                 assert!(parts.1 == whole.1, "{name}: the caches");
-                if profile == Profile::Replay {
-                    like_mlx(&case, &file, &parts, &name);
-                }
             }
         }
+    }
+}
+
+/// The rows of `case`'s steps: one of the rows of a few blocks past `topk`, then decode steps that rank their blocks, the first of which
+/// completes a block.
+fn ranked(case: &Case) -> Vec<usize> {
+    let index = case.params.index.unwrap();
+    let first = (index.topk + 2 * index.block).next_multiple_of(index.block) - 1;
+    assert!(index.completed(first, 1) > 0 && case.rows > first + 1);
+    [first]
+        .into_iter()
+        .chain(vec![1; case.rows - first])
+        .collect()
+}
+
+/// Decode steps that rank their blocks by parts give the same bytes wherever their sequence's caches are: in buffers of their own, in
+/// one that the step's rows follow, or in segments.
+#[test]
+fn ranked_decode_steps_by_parts_are_the_same_in_any_layout() {
+    let b = Backend::new().unwrap();
+    let queue = b.new_queue().unwrap();
+    let file = open();
+    let case = cases(&file).into_iter().next().unwrap();
+    let weights = case.affine(&b, &file);
+    let sizes = ranked(&case);
+    for profile in [Profile::Replay, Profile::Native] {
+        let [apart, adjacent, segmented] = [Layout::Apart, Layout::Adjacent, Layout::Segmented]
+            .map(|layout| {
+                let how = (profile, How::ByParts, layout);
+                let run = run_on::<Affine>(&b, &queue, (&case, &file), &weights, how, &sizes);
+                run.unwrap().0
+            });
+        assert!(adjacent == apart, "{profile:?}: adjacent");
+        assert!(segmented == apart, "{profile:?}: segmented");
     }
 }
 
@@ -458,15 +507,8 @@ fn ranked_decode_steps_by_parts_are_the_whole_ops_in_any_layout() {
     let file = open();
     let case = cases(&file).into_iter().next().unwrap();
     let weights = case.affine(&b, &file);
-    let index = case.params.index.unwrap();
-
-    // A step of the rows of a few blocks past `topk`, then decode steps, the first of which completes a block.
-    let first = (index.topk + 2 * index.block).next_multiple_of(index.block) - 1;
-    assert!(index.completed(first, 1) > 0 && case.rows > first + 1);
-    let sizes: Vec<usize> = [first]
-        .into_iter()
-        .chain(vec![1; case.rows - first])
-        .collect();
+    let sizes = ranked(&case);
+    let first = sizes[0];
     // Steps by parts past the whole op's, at most, as counted.
     let more = |layout| match layout {
         Layout::Apart | Layout::Adjacent => 7,

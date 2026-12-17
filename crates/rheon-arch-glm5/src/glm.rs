@@ -10,11 +10,11 @@ use rheon_decoder::{
     ConcatJoin, Copied, DraftLayout, ExactModel, Gated, Layout, Model, NoTokens, ProductsOf, Table,
     Uses, Work,
 };
-#[cfg(any(test, feature = "testing"))]
-use rheon_layers::base::ExactGroupedLinear;
 use rheon_layers::{
-    attn::ExactLatentAttention, base::ExactLinear, ffn::ExactFeedForward,
-    residual::HyperConnections, ssm::ExactDeltaAttention,
+    base::{ExactGroupedLinear, ExactLinear},
+    ffn::ExactFeedForward,
+    residual::HyperConnections,
+    ssm::ExactDeltaAttention,
 };
 use rheon_mixers::{Either, Or};
 use rheon_states::{
@@ -22,8 +22,6 @@ use rheon_states::{
     States, StatesCheckpoint,
 };
 
-#[cfg(any(test, feature = "testing"))]
-use crate::mixers::ByParts;
 use crate::{
     AttentionKind, Choices, Config, FeedForwardKind, GlmExperts as _, Parts,
     mixers::{Delta, Latent},
@@ -42,14 +40,13 @@ pub type State<B> = States<B, Kept>;
 pub type StateCheckpoint<B> = StatesCheckpoint<B, Kept>;
 
 /// GLM-5, made of parts `P`: each layer's attention, part `2 · layer`, then its dense layer or experts, part `2 · layer + 1`, joined by
-/// hyper-connections; with guessing on, a layer that guesses after them, of plain residuals, fed every row merged. Its latent attention
-/// is `L`'s.
-pub struct Glm<P, L = Latent>(PhantomData<fn() -> (P, L)>);
+/// hyper-connections; with guessing on, a layer that guesses after them, of plain residuals, fed every row merged.
+pub struct Glm<P>(PhantomData<fn() -> P>);
 
-impl<P: Parts, L: 'static> Model for Glm<P, L> {
+impl<P: Parts> Model for Glm<P> {
     type Config = Config;
     type Quant = Quant<P>;
-    type Mixer = Either<Delta, L>;
+    type Mixer = Either<Delta, Latent>;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = HyperConnections;
@@ -114,20 +111,9 @@ impl<P: Parts, L: 'static> Model for Glm<P, L> {
     }
 }
 
-/// Its attention, dense layers, ends and join give each row alone where the backend's do.
+/// Its attention, dense layers, ends and join give each row alone where the backend's do; latent attention's parts other than its
+/// products promise it.
 impl<B, P> ExactModel<B> for Glm<P>
-where
-    P: Parts,
-    B: ExactLinear<Quant<P>>
-        + ExactFeedForward<Quant<P>>
-        + ExactDeltaAttention<Quant<P>>
-        + ExactLatentAttention<Quant<P>>,
-{
-}
-
-/// The same, its latent attention by parts: its products give each row alone where the backend's do, and its other parts promise it.
-#[cfg(any(test, feature = "testing"))]
-impl<B, P> ExactModel<B> for Glm<P, ByParts>
 where
     P: Parts,
     B: ExactLinear<Quant<P>>
