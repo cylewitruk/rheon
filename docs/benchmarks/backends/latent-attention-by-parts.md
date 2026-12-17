@@ -13,12 +13,13 @@ prompt passes, and what is over is single-row decode, whose times sit on the ste
 Measured on an Apple M4 Pro (48 GB), macOS 27.3, on 2026-12-17 (3 h 55 min). `original` is built at `cbca65f`, `whole` and `parts`
 at `49a09f2` with the change that brought this record (main's later changes touch no code the step runs): the whole op ranking a
 group's latent rows together and placing their picks before their reads, picked reads by a range a row where no row ranks, and the
-parts in the whole op's order with Metal's copies by blits. Each has the bench beside this record (`bench/glm5-latent.toml` says
-how); the run's files record each program's SHA-256 (`original`'s engine `e69df0f9…`, the other two's `5e57c4b7…`), not the code's
-revision. Made-up weights of GLM-5.3-Flash's sizes (its `config.json` at revision `46a050b`): hidden 4,096, 64 heads, query and
-value 256, latent 512, query rank 1,536, index 32 heads × 128, `topk` 2,048 in blocks of 4; stored `bf16` or in MLX's 4 bits, but
-the index's gate (128 × 4,096), which is `bf16` in both; both arithmetic profiles, Native and Replay. Held caches are in segments of
-4,096 rows with the step's rows in a buffer of their own, but in the [adjacent](#decode-caches-adjacent) cases.
+parts in the whole op's order with Metal's copies by blits. Each has the bench beside this record, built as `bench/glm5-latent.toml`
+at `665e5a0` says, its launches that keep the GPU awake of 500 µs (the file's recipe since gives `original` launches of any length,
+and every arm 50 µs); the run's files record each program's SHA-256 (`original`'s engine `e69df0f9…`, the other two's `5e57c4b7…`),
+not the code's revision. Made-up weights of GLM-5.3-Flash's sizes (its `config.json` at revision `46a050b`): hidden 4,096, 64 heads,
+query and value 256, latent 512, query rank 1,536, index 32 heads × 128, `topk` 2,048 in blocks of 4; stored `bf16` or in MLX's 4
+bits, but the index's gate (128 × 4,096), which is `bf16` in both; both arithmetic profiles, Native and Replay. Held caches are in
+segments of 4,096 rows with the step's rows in a buffer of their own, but in the [adjacent](#decode-caches-adjacent) cases.
 
 A sample is one step: encoded into one command buffer, committed and waited for on the host, timed on the host's clock. Every engine
 keeps the GPU awake, with two launches of about 500 µs always under way on a queue of their own, and 1 GiB of freed memory. Each

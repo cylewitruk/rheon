@@ -13,6 +13,8 @@ mod check;
 pub mod copies;
 mod engine;
 mod files;
+#[cfg(target_os = "macos")]
+mod flags;
 pub mod fp;
 mod inputs;
 pub mod latent;
@@ -30,11 +32,13 @@ use serde::Deserialize;
 pub use check::check;
 pub use engine::{OutBytes, RheonExperts, Timed};
 pub use files::{Stacked, Trace};
+#[cfg(target_os = "macos")]
+pub use flags::Flags;
 pub use inputs::generate;
 pub use parts::outputs;
 pub use single::RheonRows;
 #[cfg(target_os = "macos")]
-pub use single::{Flags, Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan};
+pub use single::{Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan};
 
 /// The name of this kind of cases.
 pub const KIND: &str = "routed-experts";
