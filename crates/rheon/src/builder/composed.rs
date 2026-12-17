@@ -1,5 +1,5 @@
-//! A model composed in code ([`Engine::composed`](super::Engine::composed)), built alone from tensors of a folder or without one, with
-//! routed experts or without them:
+//! A model composed in code ([`Engine::composed`](super::Engine::composed)), built from tensors of a folder or without one, with routed
+//! experts or without them:
 //!
 //! ```ignore
 //! let mut ready = rheon::Engine::composed(spec)
@@ -15,7 +15,10 @@
 //!
 //! A model with routed experts reads them, unless told otherwise, from the tensors it is given ([`Given`]), which a folder needn't hold.
 //! Its loading contract is its spec's ([`FromSpec`]), and a family's model that is its spec has it too
-//! ([`Specced`](super::family::Specced)). It runs alone: ranks don't compare specs yet. A dense model has no experts to choose for:
+//! ([`Specced`](super::family::Specced)). It runs alone or over ranks, as a family's model does (`routing_over`, `serving_over`),
+//! when each of its chosen pieces is compared ([`ComparedChoices`]): the rank that routes tells each other its spec as it compares it,
+//! which that rank checks against its own, naming the first setting that differs; names of tensors aren't compared. A dense model has
+//! no experts to choose for:
 //!
 //! ```compile_fail,E0277
 //! # use rheon::{Engine, decoder::spec::{Composed, Spec}, mixers::Attention};
@@ -24,9 +27,9 @@
 //! # }
 //! ```
 //!
-//! And no model composed in code has other ranks to route to:
+//! Nor other ranks to route to:
 //!
-//! ```compile_fail,E0599
+//! ```compile_fail,E0277
 //! # use rheon::{Engine, decoder::spec::{Composed, Spec}, mixers::Attention, transport::inproc::Requester};
 //! # fn composed(spec: Spec<Composed<Attention>>, link: Requester) {
 //! let builder = Engine::composed(spec).routing_over(link, |ranks| ranks);
@@ -54,15 +57,15 @@ use std::{
 };
 
 use rheon_core::{
-    Architecture, DType, Error, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore,
-    Experts, FromFiles, Listed, QuantFormat, ReadBack, Result, SequenceState, Set, TensorSource,
+    Architecture, Error, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, Experts,
+    FromFiles, Listed, QuantFormat, ReadBack, Result, SequenceState, Set, TensorSource,
 };
 use rheon_decoder::{
     Decoder, Ends, Feed, NoDraft, NoExperts, NoTokens, Work,
     spec::{
-        self, Built, Choices, DenseKind, Desc, Describe, Described, DescribesExpert, ExpertsChoice,
-        LoadEnds, LoadFeed, LoadMixer, LoadShortcut, Named, Resolved, RouteChoice, RouteOn,
-        RoutedExperts, RoutedKind, RowType, Spec,
+        self, Built, Choices, ComparedChoices, DenseKind, Desc, Describe, Described,
+        DescribesExpert, ExpertsChoice, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, Map, Named,
+        Resolved, RouteChoice, RouteOn, RoutedExperts, RoutedKind, RowType, Spec, Value,
     },
 };
 use rheon_layers::{
@@ -75,12 +78,16 @@ use rheon_predict::{Gate, Order};
 use rheon_settings::Settings;
 
 use super::{
-    Alone, Build, Builder, EngineOn, ExpertChoices, HasExperts, NoText, Prepare, ReadyAlone,
-    ReadyOn, RoutedBackend, RoutedModel, Slot, Source,
+    Agreement, Alone, Backed, Build, Builder, EngineOn, ExpertBackend, ExpertChoices, HasExperts,
+    MakeRequesting, MakeServing, NoText, Prepare, ReadyAlone, ReadyOn, ReadyRouted, RoutedBackend,
+    RoutedModel, RoutingOver, Served, ServingOver, Slot, Source,
     family::{self, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Opened, Reads, Tensors},
     guesser::{MakeGuesser, Routers},
-    parts, rank_alone,
+    over_links, parts,
+    placement::AssignExperts,
+    rank_alone, routing,
     sections::{ComposedRoutedSettings, ComposedSettings},
+    serve, some_links,
     store::{Faded, Given, MakeStore, OnDemand},
     tensors::Dir,
 };
@@ -255,6 +262,140 @@ where
     }
 }
 
+/// The rank that routes over others, each of a spec of its own compared with this one's.
+impl<'a, B, C, T, F, D, L, P, S, G> Build<B, Spec<C>, Tensors<'a, T, F, D>, NoText, ExpertChoices<S, G>>
+    for RoutingOver<L, P>
+where
+    B: RoutedBackend<ExpertsOf<C, F::Quant>>,
+    C: ComparedChoices,
+    Spec<C>: FromSpec<F::Quant, Choices = C> + LoadRouted<B, F::Quant>,
+    T: Listed + 'a,
+    F: Form,
+    D: Dir + 'a,
+    L: MakeRequesting<B>,
+    P: AssignExperts,
+    S: MakeStore<B, ExpertsOf<C, F::Quant>, T>,
+    G: MakeGuesser<B, S::Store, Spec<C>, F::Quant>,
+    <RoutedModel<B, Spec<C>, F::Quant, T, S> as Architecture<B>>::State: SequenceState,
+    <<RoutedModel<B, Spec<C>, F::Quant, T, S> as Architecture<B>>::State as SequenceState>::Checkpoint:
+        Clone,
+    <ExpertsOf<C, F::Quant> as Experts>::By: RunsExperts<B, ExpertsOf<C, F::Quant>>,
+    Slot: ChoosingOn<B>,
+{
+    type Ready = ReadyRouted<B, Spec<C>, F::Quant, T, L::Link, (), S, G>;
+
+    /// As a family's rank that routes does, but of its spec, opened as [`FromSpec::open`] opens it once the other ranks are linked,
+    /// which compare it with theirs; with no folder's end tokens nor text.
+    fn build(
+        self,
+        spec: Spec<C>,
+        backend: B,
+        tensors: Tensors<'a, T, F, D>,
+        mut settings: Settings,
+        NoText: NoText,
+        experts: ExpertChoices<S, G>,
+    ) -> Result<Self::Ready> {
+        some_links(&self.links)?;
+        let settings = ComposedRoutedSettings::<
+            B,
+            (S::Settings, G::Settings, L::Settings, P::Settings),
+        >::read(&mut settings)?;
+        no_folder_of_experts(tensors.experts)?;
+        let (stored, guessing, linking, placing) = &settings.parts;
+        let made = backend.prepare(&settings.backend)?;
+        over_links(made, self.links, linking, |made, links| {
+            let ranked = Ranked::of(spec, &tensors)?;
+            let text = (None, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
+            let parts = ((stored, guessing, placing), &settings.engine);
+            let choices = (experts, self.placed);
+            let source = &ranked.source;
+            routing::<B, Spec<C>, F::Quant, T, L, P, _, S, G>(
+                source, &ranked, parts, made, links, text, choices,
+            )
+        })
+    }
+}
+
+impl<C, T, F, D, B, L, S, G>
+    Builder<Spec<C>, Tensors<'_, T, F, D>, Backed<B>, ServingOver<L>, NoText, ExpertChoices<S, G>>
+where
+    C: ComparedChoices,
+    Spec<C>: FromSpec<F::Quant, Choices = C>,
+    T: Listed,
+    F: Form,
+    D: Dir,
+    B: Prepare,
+{
+    /// Serves this rank's experts to the rank that routes until it stops, as a family's rank that serves does, but of its spec, which it
+    /// compares with that rank's.
+    pub fn serve_experts(self) -> Result<Served>
+    where
+        L: MakeServing<B>,
+        S: MakeStore<B, ExpertsOf<C, F::Quant>, T>,
+        G: MakeGuesser<B, S::Store, Spec<C>, F::Quant>,
+        B: ExpertBackend<ExpertsOf<C, F::Quant>>,
+        <ExpertsOf<C, F::Quant> as Experts>::By: RunsExperts<B, ExpertsOf<C, F::Quant>>,
+    {
+        let ServingOver(link) = self.role;
+        let (tensors, mut settings) = (self.tensors, self.settings);
+        let settings = ComposedRoutedSettings::<B, (S::Settings, G::Settings, L::Settings)>::read(
+            &mut settings,
+        )?;
+        no_folder_of_experts(tensors.experts)?;
+        let ranked = Ranked::of(self.model, &tensors)?;
+        let (backend, _hold) = self.backend.0.prepare(&settings.backend)?;
+        let (stored, guessing, linking) = &settings.parts;
+        let parts = (stored, guessing, linking);
+        serve(&ranked.source, &ranked, &backend, parts, link, self.experts)
+    }
+}
+
+/// A spec of choices `C` prepared of tensors `T` in format `Q` for a rank among several: what it is on no backend, and how ranks compare
+/// it ([`ComparedChoices`]).
+struct Ranked<'a, C: ComparedChoices, T: TensorSource + 'a, Q: FromFiles>
+where
+    Spec<C>: ExpertSource<Q>,
+{
+    source: Source<'a, Spec<C>, Q, T>,
+    tree: Value,
+}
+
+impl<'a, C: ComparedChoices, T: Listed + 'a, Q: FromFiles> Ranked<'a, C, T, Q>
+where
+    Spec<C>: FromSpec<Q, Choices = C>,
+{
+    /// `spec`, of `tensors` opened as [`FromSpec::open`] opens them, its rows' type known.
+    fn of(
+        spec: Spec<C>,
+        tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
+    ) -> Result<Self> {
+        let prepared = spec.open(tensors)?;
+        let tree = C::compared(<Spec<C> as FromSpec<Q>>::resolved(&prepared));
+        Ok(Self {
+            source: Source { prepared },
+            tree,
+        })
+    }
+}
+
+/// Its spec, as ranks compare it; nothing besides.
+impl<'a, C: ComparedChoices, T: TensorSource + 'a, Q: FromFiles> Agreement for Ranked<'a, C, T, Q>
+where
+    Spec<C>: ExpertSource<Q>,
+{
+    fn told(&self) -> &Value {
+        &self.tree
+    }
+
+    fn shared(&self) -> Value {
+        Value::Object(Map::new())
+    }
+
+    fn agrees(&self, theirs: &Value) -> Result<()> {
+        spec::agree(&self.tree, theirs)
+    }
+}
+
 /// Fails for a folder of experts of their own, which a model composed in code doesn't read.
 fn no_folder_of_experts<T>(experts: Option<(&Path, &T)>) -> Result<()> {
     match experts {
@@ -286,6 +427,9 @@ fn reads<Q: QuantFormat>(
     note = "a spec's choices route to experts of a kind described as its records hold them (`RoutedExperts<K, R, W>`, `DescribesExpert<K>`), its ends typing its rows (`RowType`)"
 )]
 pub trait FromSpec<Q: FromFiles>: ExpertSource<Q> + Sized {
+    /// The choices of the spec.
+    type Choices: Choices;
+
     /// It, of `tensors` opened as a family's folder is: resolved, its rows' type known, as it says or as its ends are stored; its experts'
     /// records named as it names them, in place of the family's.
     fn prepare<'a, T: TensorSource + 'a>(
@@ -300,8 +444,10 @@ pub trait FromSpec<Q: FromFiles>: ExpertSource<Q> + Sized {
         tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
     ) -> Result<Self::Prepared<'a, T>>;
 
-    /// The type of its rows.
-    fn rows<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Option<DType>;
+    /// It resolved, its rows' type known.
+    fn resolved<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p Resolved<Self::Choices>;
 }
 
 /// A spec of choices `C` resolved, its rows' type known, and the tensors `T` it was prepared of, stored in format `Q`: what a model
@@ -387,6 +533,8 @@ where
     Desc<C::Shortcut>: Named,
     Desc<C::Ends>: Named + RowType,
 {
+    type Choices = C;
+
     fn prepare<'a, T: TensorSource + 'a>(
         self,
         tensors: Opened<'a, T, Q>,
@@ -424,8 +572,10 @@ where
         })
     }
 
-    fn rows<'a, T: TensorSource + 'a>(prepared: &SpecSource<'a, C, T, Q>) -> Option<DType> {
-        prepared.resolved.rows()
+    fn resolved<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p SpecSource<'a, C, T, Q>,
+    ) -> &'p Resolved<C> {
+        &prepared.resolved
     }
 }
 

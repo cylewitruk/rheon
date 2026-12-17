@@ -1192,6 +1192,7 @@ dependencies = [
  "rheon-layers",
  "rheon-mixers",
  "rheon-states",
+ "serde_json",
 ]
 
 [[package]]

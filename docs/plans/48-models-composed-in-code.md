@@ -30,13 +30,12 @@ differ.
 | GLM-5 | Yes: two kinds of mixers, routed experts, a layer that guesses with a residual of its own | Repeats the layout's order, by layer kind; the layer that guesses may come from a checkpoint of its own |
 
 A model of the pieces that have descriptions (two kinds of mixers, attention with gated keys, gated delta, a feed scaled by a gate, routed
-experts among them), or of pieces of one's own, is written in code and built alone today
+experts among them), or of pieces of one's own, is written in code and built alone or over ranks today
 ([composition](../design/composition.md#models-composed-in-code)). What still keeps others from it:
 
 - **Pieces without descriptions:** two kinds of mixers that share a state (`Same`), streams, n-grams, a layer that guesses. Families
   load them by hand.
 - **A family's config is given by a file alone:** the builder reads `Family::Config` from `config.json`.
-- **Ranks don't compare specs:** a model composed in code runs alone.
 
 ## Held against unlike models
 
@@ -214,16 +213,8 @@ step's own identity, named by a request to a peer and counting their use (picks,
 than the trunk are held, not built: a part of experts may later say their width and projections, which are stages of the plan before and
 after `Moe`, with the router and a shared feed reading the trunk, and the shared feed added after the projection up. A guesser is shown
 the rows a router reads, by what they are, of the type the model says ([composition](../design/composition.md#builder)): a composed
-model says it of its resolved spec (`Model::rows`). The builder's loading contract is implemented once, for every composed model
-([composition](../design/composition.md#builder)).
-
-**Ranks compare** what each was given, so that what differs is named. They compare parsed values, as the builder does today, not the
-bytes that carry them: the spec, a name that each piece gives itself and keeps (not its Rust type's), and what is compared today beside
-a config: the type of rows once known, the settings both share, the format's arithmetic, and, apart from it, how experts are
-quantized. The names of a rank's own tensors aren't compared. This asks something only when the model runs over ranks: a description is written down for
-it by a trait of its own, which building and running on one host never ask, and saving a spec to read it again is another. What
-ranks compare is what their shared work computes; backends, cache budgets, stores, how experts are read, transports and tensors'
-layouts where their arithmetic is the same may differ.
+model says it of its resolved spec (`Model::rows`). The builder's loading contract is implemented once, for every composed model, and
+ranks compare specs ([composition](../design/composition.md#builder)).
 
 ### Without a folder or a file
 
@@ -252,7 +243,7 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 3 | **Routed experts:** ranks comparing specs | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
+| 3 | **Routed experts:** the record | A record in `docs/benchmarks/decoder/`, run on a device: the lines Qwen3.5's crate lost, what a next family writes, and speed and memory against `main` before the step, of Qwen4 and Qwen3.5 and of the dense paths the step touched (Llama's spec, the made-up dense model) |
 | 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |

@@ -1,6 +1,7 @@
 //! A mixer that rheon doesn't have, [`Shift`], which a model composed in code runs as it runs rheon's own. Nothing of rheon is
 //! changed for it: it describes itself ([`Describe`], [`Named`]), loads itself ([`LoadMixer`]) and runs ([`Mixer`]) with ops that
-//! backends have. [`Interleaved`] replaces one piece of rheon's attention so: its rotation.
+//! backends have, and is compared with another rank's ([`Compared`]) when a model of it runs over ranks.
+//! [`Interleaved`] replaces one piece of rheon's attention so: its rotation.
 //!
 //! # A piece the backend lacks
 //!
@@ -42,7 +43,7 @@ use std::num::NonZeroUsize;
 use rheon::{
     Backend, CacheRows, DType, Error, QuantFormat, Result, TensorDesc, TensorSource,
     WeightArithmetic,
-    decoder::spec::{Describe, LoadCx, LoadMixer, Named},
+    decoder::spec::{Compared, Describe, LoadCx, LoadMixer, Named, Value},
     ir::{Effect, Passing, StateUse, StepShape},
     layers::base::{CopyRows, Linear, Term},
     mixers::{self, Mixer, MixerLayer, Passed, UsedStates},
@@ -95,6 +96,15 @@ impl ShiftParams {
 
 impl Describe for Shift {
     type Description = ShiftSpec;
+}
+
+/// Compared with another rank's by its name alone: it has no setting but its matrix's name.
+impl Compared for Shift {
+    const PIECE: &'static str = "shift";
+
+    fn compared(_: &ShiftSpec) -> Value {
+        Value::Null
+    }
 }
 
 impl Named for ShiftSpec {

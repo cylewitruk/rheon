@@ -22,11 +22,13 @@ use rheon_mixers::{
 use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, Table};
 
 mod build;
+mod compare;
 mod experts;
 mod load;
 mod resolve;
 
 pub use build::{Built, Described, build, build_shared, build_with};
+pub use compare::{Compared, ComparedChoices, ComparedKind, Map, Value, agree, exact, tree};
 pub use experts::{
     DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, OfScoresSpec, RouteChoice,
     RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec, WeighChoice,

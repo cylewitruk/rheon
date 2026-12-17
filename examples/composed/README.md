@@ -1,8 +1,9 @@
 # composed
 
 A crate outside rheon's workspace that composes models in code, over weights in memory: one of rheon's own pieces, one with a mixer
-rheon doesn't have, one whose attention is rheon's but for its rotation, and one of two kinds of mixers, rheon's and its own. It shows that a model needs no family's crate, no
-`config.json` and no folder, and that a piece, or a piece of a piece, can come from a user's own crate, with nothing of rheon changed.
+rheon doesn't have, one whose attention is rheon's but for its rotation, one of two kinds of mixers, rheon's and its own, and one of its
+mixer, rheon's attention and routed experts, run alone and over ranks. It shows that a model needs no family's crate, no `config.json`
+and no folder, and that a piece, or a piece of a piece, can come from a user's own crate, with nothing of rheon changed.
 
 ## Where it fits
 
@@ -11,7 +12,7 @@ It depends on the facade, `rheon`, by path, and uses only what it exports.
 | Type | Is | Plugs in through |
 | ---- | ---- | ---- |
 | `Shift` | Token shift in its general form, `out = W · [x_t, x_{t−1}]` of a `[hidden, 2·hidden]` matrix, zero before a sequence's first row; it keeps a sequence's last row | `rheon::mixers::Mixer`, with a `Rows` state of window 2, copies of rows and one product |
-| `ShiftSpec` | Its description: its matrix's name | `rheon::decoder::spec::{Describe, Named, LoadMixer}` |
+| `ShiftSpec` | Its description: its matrix's name, which ranks don't compare, so `Shift` is compared by its name alone | `rheon::decoder::spec::{Describe, Named, LoadMixer, Compared}` |
 | `Interleaved` | Rotary of adjacent channels, `2i` with `2i + 1`, where rheon's `Rotary` pairs halves; attention's rotation in `Attention<Grouped, All, Softmax, NoNorms, Interleaved>` | `rheon::mixers::Rotation`, with the backend's `Rotate` |
 | `InterleavedSpec` | Its description: its frequencies, whose table layers share | `rheon::decoder::spec::{Describe, Named, LoadRotation}` |
 
@@ -60,6 +61,15 @@ Tested on the CPU, in CI (the `outside` job, on macOS: format, clippy, tests and
 - A model of two kinds of mixers, rheon's gated delta attention and `Shift` (`Either`), each with a feed scaled by a gate, builds over
   its convolution stored as a checkpoint stores it, and generates through the engine the best token of each row's scores, the same
   when built again.
+- A model of shifts and rheon's attention, in turn, each with SwiGLU experts routed by the best of a softmax, gives the same bits alone
+  and over two and three ranks in one process (`inproc` links), of uneven budgets (`store.gib` and `store.slots`), each other rank
+  running some of the experts: stepped by hand with the engine's pass, the logits of every row and the rows each layer keeps (the
+  shift's and attention's keys and values), over a prompt in two cuts and two decoded tokens; and through the engine, the log
+  probability of every token of each row decoded after a prompt read as its first four tokens and then whole, going on from them. A
+  rank whose spec differs in a setting (the experts' limit, a fraction no binary number is), in its scores (a sigmoid) or in its picks
+  (by a table), every setting the same, is refused by both, naming where; one whose tensors, and so its spec, are named otherwise, or
+  whose experts are optional, isn't. A rank that holds neither end, its rows' type said, agrees with one that takes it from its
+  embedding, and is refused, naming the rows, if it says another.
 - A mixer that asks for an op no backend has isn't built on the CPU; with the op, it is (doctests).
 
 Its logits aren't held against a reference: nothing defines these models but their parts. Nothing is measured, and it has run on no

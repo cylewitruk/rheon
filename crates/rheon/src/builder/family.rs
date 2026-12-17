@@ -423,7 +423,7 @@ where
     ) -> Result<Self::Prepared<'a, T>> {
         let options_shared = Value::Object(M::shared(options)?);
         let spec = M::spec(&config, options, tensors.home)?.prepare(tensors)?;
-        let rows = <Spec<M::Choices> as FromSpec<Q>>::rows(&spec);
+        let rows = <Spec<M::Choices> as FromSpec<Q>>::resolved(&spec).rows();
         // The options' under a name of their own, which none of theirs can take the place of.
         let shared =
             serde_json::json!({"activations": format!("{rows:?}"), "options": options_shared});
