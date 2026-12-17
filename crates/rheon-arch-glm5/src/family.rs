@@ -18,8 +18,9 @@ use rheon::{
     chat::Result as ChatResult,
     experts_store::{Home, Stacks},
     family::{
-        self, ExpertParts, ExpertSource, Family, Form, LoadRouted, Loaded, Migrate, Names, Opened,
-        OpenedExperts, Reads, Release, Routed, Size, Sizes, Tensors, cataloged, tagged_as,
+        self, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded, Migrate,
+        Names, Opened, OpenedExperts, Reads, Release, Routed, Size, Sizes, Tensors, cataloged,
+        tagged_as,
     },
     layers::{
         base::NoTerm,
@@ -186,28 +187,10 @@ impl<Q: FromFiles, L: 'static> ExpertSource<Q> for Glm5Of<L> {
     type Experts = Experts<Q>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
 
-    fn prepare<'a, T: TensorSource + 'a>(
-        folder: Opened<'a, T, Q>,
-        (read, _): (Config, &Value),
-        options: &ModelSettings,
-    ) -> Result<Prepared<'a, T, Q>> {
-        let model = serde_json::to_value(options).map_err(failed)?;
-        Ok(Prepared {
-            folder,
-            config: rounding(read, options),
-            shared: serde_json::json!({"model": model}),
-            drafts: options.drafts,
-        })
-    }
-
     fn opened<'p, 'a, T: TensorSource + 'a>(
         prepared: &'p Prepared<'a, T, Q>,
     ) -> &'p Opened<'a, T, Q> {
         &prepared.folder
-    }
-
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
-        prepared.shared.clone()
     }
 
     fn catalog<'a, T: TensorSource + 'a>(
@@ -230,6 +213,26 @@ impl<Q: FromFiles, L: 'static> ExpertSource<Q> for Glm5Of<L> {
 
     fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
         prepared.config.router.top
+    }
+}
+
+impl<Q: FromFiles, L: 'static> FromFolder<Q> for Glm5Of<L> {
+    fn prepare<'a, T: TensorSource + 'a>(
+        folder: Opened<'a, T, Q>,
+        (read, _): (Config, &Value),
+        options: &ModelSettings,
+    ) -> Result<Prepared<'a, T, Q>> {
+        let model = serde_json::to_value(options).map_err(failed)?;
+        Ok(Prepared {
+            folder,
+            config: rounding(read, options),
+            shared: serde_json::json!({"model": model}),
+            drafts: options.drafts,
+        })
+    }
+
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
+        prepared.shared.clone()
     }
 }
 

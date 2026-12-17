@@ -67,8 +67,8 @@ use serde_json::{Value, json};
 use crate::builder::{
     Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
     family::{
-        self, ConfigOf, ExpertParts, ExpertSource, Family, LoadDense, LoadRouted, Loaded, Names,
-        Opened, OptionsOf, Reads, Release, Size, Sizes, tagged_as,
+        self, ConfigOf, ExpertParts, ExpertSource, Family, FromFolder, LoadDense, LoadRouted,
+        Loaded, Names, Opened, OptionsOf, Reads, Release, Size, Sizes, tagged_as,
     },
     guesser::Routers,
     link::MakeLink,
@@ -957,27 +957,10 @@ impl<Q: FromFiles, W: 'static> ExpertSource<Q> for MadeUpWith<W> {
     type Experts = Experts<Q>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
 
-    fn prepare<'a, T: TensorSource + 'a>(
-        folder: Opened<'a, T, Q>,
-        (read, _): (Config, &Value),
-        options: &Options,
-    ) -> Result<Prepared<'a, T, Q>> {
-        let model = serde_json::to_value(options).map_err(failed)?;
-        Ok(Prepared {
-            folder,
-            config: options.applied(read),
-            shared: json!({"model": model}),
-        })
-    }
-
     fn opened<'p, 'a, T: TensorSource + 'a>(
         prepared: &'p Prepared<'a, T, Q>,
     ) -> &'p Opened<'a, T, Q> {
         &prepared.folder
-    }
-
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
-        prepared.shared.clone()
     }
 
     fn catalog<'a, T: TensorSource + 'a>(
@@ -999,6 +982,25 @@ impl<Q: FromFiles, W: 'static> ExpertSource<Q> for MadeUpWith<W> {
 
     fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
         prepared.config.top
+    }
+}
+
+impl<Q: FromFiles, W: 'static> FromFolder<Q> for MadeUpWith<W> {
+    fn prepare<'a, T: TensorSource + 'a>(
+        folder: Opened<'a, T, Q>,
+        (read, _): (Config, &Value),
+        options: &Options,
+    ) -> Result<Prepared<'a, T, Q>> {
+        let model = serde_json::to_value(options).map_err(failed)?;
+        Ok(Prepared {
+            folder,
+            config: options.applied(read),
+            shared: json!({"model": model}),
+        })
+    }
+
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
+        prepared.shared.clone()
     }
 }
 
@@ -1120,22 +1122,10 @@ impl<M: ExpertSource<Q>, Q: FromFiles> ExpertSource<Q> for WithoutRouters<M> {
     type Experts = M::Experts;
     type Prepared<'a, T: TensorSource + 'a> = M::Prepared<'a, T>;
 
-    fn prepare<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
-        config: (ConfigOf<M>, &Value),
-        options: &OptionsOf<M>,
-    ) -> Result<Self::Prepared<'a, T>> {
-        M::prepare(tensors, config, options)
-    }
-
     fn opened<'p, 'a, T: TensorSource + 'a>(
         prepared: &'p Self::Prepared<'a, T>,
     ) -> &'p Opened<'a, T, Q> {
         M::opened(prepared)
-    }
-
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
-        M::shared(prepared)
     }
 
     fn catalog<'a, T: TensorSource + 'a>(
@@ -1157,6 +1147,20 @@ impl<M: ExpertSource<Q>, Q: FromFiles> ExpertSource<Q> for WithoutRouters<M> {
 
     fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
         M::top(prepared)
+    }
+}
+
+impl<M: FromFolder<Q>, Q: FromFiles> FromFolder<Q> for WithoutRouters<M> {
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (ConfigOf<M>, &Value),
+        options: &OptionsOf<M>,
+    ) -> Result<Self::Prepared<'a, T>> {
+        M::prepare(tensors, config, options)
+    }
+
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
+        M::shared(prepared)
     }
 }
 

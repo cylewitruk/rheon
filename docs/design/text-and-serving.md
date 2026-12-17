@@ -48,7 +48,7 @@ implements `rheon_chat::Format`:
 | Qwen4 | A port of the authors' `encoding_qwen4.py`, over their ranked vocabulary | As the authors' parser | JSON if it reads as JSON, else text; no schema | `off` (or `none`), `low`, `high`, `xhigh` |
 | Qwen3.5 | The checkpoint's template | As transformers' fallback for `qwen3_5` | Coerced by the schema, as transformers does | On or off; an effort is refused |
 
-Qwen3.5's format isn't joined to a model that the builder loads. Llama has a tokenizer only. GLM-5.3-Flash's and Qwen3.5's
+Qwen3.5's format isn't joined to its model, which the builder loads. Llama has a tokenizer only. GLM-5.3-Flash's and Qwen3.5's
 templates render no developer message, so one is rendered as a system message.
 
 **Shared pieces,** which a family uses or not: `Templated` (a template and its tokenizer), `Tagged` (a reader of parts bounded by

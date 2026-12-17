@@ -1,31 +1,40 @@
 //! A family and its models: what turns a model's folder into a model. [`Family`] is an architecture, and [`Model`] a model of one,
 //! both apart from any backend and any format of weights; [`LoadDense`] and [`LoadRouted`] are how a model loads on a backend from
-//! tensors in a format, without experts and with them, and [`ExpertSource`] what a model with experts is on any rank, on no backend.
-//! A [`Release`] is a model of the sizes it was released in.
+//! tensors in a format, without experts and with them, and [`ExpertSource`] what a model with experts is on any rank, on no backend:
+//! a family's model prepares it of its folder ([`FromFolder`]), and a model composed in code of its spec. A family's model that is
+//! its spec ([`Specced`]) has all of these of the spec. A [`Release`] is a model of the sizes it was released in.
 
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
 };
 
 use rheon_core::{
-    Backend, Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, Experts,
+    Backend, DType, Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, Experts,
     FromFiles, LayerNames, Listed, Result, TensorSource,
 };
-use rheon_decoder::{self as decoder, Decoder, DraftJoin, Ends, Feed, KeptOf, StateOf, TokenPart};
+use rheon_decoder::{
+    self as decoder, Decoder, DraftJoin, Ends, ExpertPart, Feed, KeptOf, StateOf, TokenPart,
+    spec::{Choices, Spec},
+};
 use rheon_experts::Home;
 use rheon_experts_ssd::{
     DiskRows, RowReads,
     contiguous::{self, Manifest, Progress},
 };
+use rheon_layers::moe::{Pick, Score};
 use rheon_mixers::Mixer;
+use rheon_predict::{Gate, Order};
 use rheon_settings::{self as settings, Sections, Settings};
 use rheon_states::States;
 use serde::{Deserialize as _, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use super::guesser::Routers;
 pub use super::{
     Dense, Routed,
+    composed::{FromSpec, SpecSource},
     release::{Release, Size, Sizes},
     tensors::{
         Dir, Form, Names, NoFolder, Opened, OpenedExperts, Reads, StoredAs, Tensors, Unsaid,
@@ -165,7 +174,7 @@ pub trait Migrate<Q: FromFiles>: Model + Sized {
             ));
         }
         let (opened, catalog) = cataloged::<Self, Q, T>(tensors, options)?;
-        let (dir, ways) = (opened.experts.dir, &opened.experts.ways);
+        let (dir, ways) = (opened.experts.folder()?, &opened.experts.ways);
         let writing = settings.writing(&catalog, ways, progress)?;
         contiguous::write(&catalog, dir, ways, dest, &writing)
     }
@@ -178,7 +187,8 @@ pub trait Migrate<Q: FromFiles>: Model + Sized {
         dest: &Path,
     ) -> Result<Manifest> {
         let (opened, catalog) = cataloged::<Self, Q, T>(tensors, options)?;
-        settings.verify(dest, &catalog, opened.experts.dir, &opened.experts.ways)
+        let dir = opened.experts.folder()?;
+        settings.verify(dest, &catalog, dir, &opened.experts.ways)
     }
 }
 
@@ -226,11 +236,12 @@ impl<B: Backend, M: Drive<B>> Loaded<B, M> {
     }
 }
 
-impl<B, M> Loaded<B, Decoder<M, B>>
+impl<B, M, E> Loaded<B, Decoder<M, B, E>>
 where
     B: Backend,
     M: decoder::Model<Config: Clone>,
-    Decoder<M, B>: Drive<B, Config = M::Config, State = States<B, KeptOf<M, B>>>,
+    E: ExpertPart<B, M::Quant>,
+    Decoder<M, B, E>: Drive<B, Config = M::Config, State = States<B, KeptOf<M, B>>>,
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
@@ -238,7 +249,7 @@ where
     M::Join: DraftJoin<B, M::Quant>,
 {
     /// `decoder`, of the config it holds, whose conversations begin in its empty states.
-    pub fn of_decoder(decoder: Decoder<M, B>) -> Result<Self> {
+    pub fn of_decoder(decoder: Decoder<M, B, E>) -> Result<Self> {
         let (config, state) = (decoder.config().clone(), decoder.state()?);
         Ok(Self::new(decoder, config, state))
     }
@@ -288,32 +299,23 @@ pub trait LoadDense<B: Backend, Q: FromFiles>: Model {
     ) -> Result<Loaded<B, Self::Model>>;
 }
 
-/// What a model with routed experts, its matrices stored in format `Q`, is on every rank, on no backend: its folder read once, the
-/// catalog of its experts, what ranks share, and what its experts run with. A rank that serves experts asks for this alone.
+/// What a model with routed experts, its matrices stored in format `Q`, is on every rank, on no backend: its tensors read once, the
+/// catalog of its experts, and what its experts run with. A rank that serves experts asks for this alone. A family's model prepares it
+/// of its folder ([`FromFolder`]); a model composed in code, of its spec.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no routed experts stored as `{Q}`",
-    note = "a family's model with routed experts implements `rheon::family::ExpertSource`, and `LoadRouted` to run on a backend"
+    note = "a family's model with routed experts implements `rheon::family::ExpertSource` and `FromFolder`, and `LoadRouted` to run on a backend; one that is its spec implements `Specced`"
 )]
-pub trait ExpertSource<Q: FromFiles>: Model {
+pub trait ExpertSource<Q: FromFiles>: 'static {
     /// Its routed experts.
     type Experts: Experts<Quant = Q>;
-    /// Its folder read once.
+    /// Its tensors read once.
     type Prepared<'a, T: TensorSource + 'a>;
-
-    /// Reads `tensors` once, whose folder's `config.json` is `config`, as read and as it is: its config as `options` change it.
-    fn prepare<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
-        config: (ConfigOf<Self>, &Value),
-        options: &OptionsOf<Self>,
-    ) -> Result<Self::Prepared<'a, T>>;
 
     /// The tensors it was prepared of.
     fn opened<'p, 'a, T: TensorSource + 'a>(
         prepared: &'p Self::Prepared<'a, T>,
     ) -> &'p Opened<'a, T, Q>;
-
-    /// The values that ranks must share beside the config and how their experts are quantized.
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value;
 
     /// The catalog of the experts that `source` holds or describes, with gaps for the others
     /// ([`ExpertCatalog::add_held`]).
@@ -334,11 +336,29 @@ pub trait ExpertSource<Q: FromFiles>: Model {
     fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize;
 }
 
+/// A family's model with routed experts, prepared of its folder: of its tensors, and of its `config.json`, as its family reads it and as
+/// it is. What ranks share beside the config is its own.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a family's model with routed experts stored as `{Q}`",
+    note = "a family's model with routed experts implements `rheon::family::FromFolder` beside `ExpertSource`, or `Specced`"
+)]
+pub trait FromFolder<Q: FromFiles>: Model + ExpertSource<Q> {
+    /// Reads `tensors` once, whose folder's `config.json` is `config`, as read and as it is: its config as `options` change it.
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (ConfigOf<Self>, &Value),
+        options: &OptionsOf<Self>,
+    ) -> Result<Self::Prepared<'a, T>>;
+
+    /// The values that ranks must share beside the config and how their experts are quantized.
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value;
+}
+
 /// How a model with routed experts, its matrices stored in format `Q`, loads on backend `B`: the model over any store of its experts,
-/// on the rank that routes or one alone.
+/// on the rank that routes or one alone. The config it runs with is its own, as a dense model's is ([`LoadDense::Model`]).
 pub trait LoadRouted<B: Backend, Q: FromFiles>: ExpertSource<Q> {
     /// The model, on `B`, over the store `S` of its experts.
-    type Model<S: ExpertStore<B> + 'static>: Drive<B, Config = ConfigOf<Self>, Experts = Self::Experts>;
+    type Model<S: ExpertStore<B> + 'static>: Drive<B, Experts = Self::Experts>;
 
     /// Its model over `parts`, a catalog and the store of its experts.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
@@ -346,4 +366,159 @@ pub trait LoadRouted<B: Backend, Q: FromFiles>: ExpertSource<Q> {
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
     ) -> Result<Loaded<B, Self::Model<S>>>;
+}
+
+/// A family's model that is its spec: the builder's loading contract ([`FromFolder`], [`ExpertSource`], [`Routers`], [`LoadRouted`])
+/// is the spec's ([`FromSpec`]), its tensors those of its folder.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a model that is its spec",
+    note = "a family's model that is its spec implements `rheon::family::Specced`: its choices, and its spec of its config"
+)]
+pub trait Specced: Model {
+    /// Its choices.
+    type Choices: Choices;
+
+    /// Its spec of `config`, run as `options` say, its tensors named where `home` says. Its experts' records are read by the names it
+    /// gives them, whatever its family names ([`Family::experts`]), which tell only how a folder keeps them.
+    fn spec(
+        config: &ConfigOf<Self>,
+        options: &OptionsOf<Self>,
+        home: Home,
+    ) -> Result<Spec<Self::Choices>>;
+
+    /// What of `options` ranks must share beside the config, by name: each that changes what the spec computes. By default none.
+    fn shared(options: &OptionsOf<Self>) -> Result<Map<String, Value>> {
+        let _ = options;
+        Ok(Map::new())
+    }
+}
+
+/// A family's model that is its spec, prepared of its folder: what its spec prepared, `P`, and what ranks share beside the config.
+pub struct SpeccedSource<P> {
+    spec: P,
+    shared: Value,
+}
+
+impl<P> SpeccedSource<P> {
+    /// What its spec prepared.
+    pub const fn spec(&self) -> &P {
+        &self.spec
+    }
+}
+
+/// What a family's model `M` that is its spec prepares of tensors `T`, its matrices stored in format `Q`.
+type SpecPrepared<'a, M, T, Q> =
+    <Spec<<M as Specced>::Choices> as ExpertSource<Q>>::Prepared<'a, T>;
+
+/// Its spec of its config, of the tensors of its folder, its experts' names its spec's; ranks share its rows' type and what its options
+/// say of what it computes (under `options`) beside its config.
+impl<Q: FromFiles, M: Specced> FromFolder<Q> for M
+where
+    Spec<M::Choices>: FromSpec<Q>,
+{
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        (config, _): (ConfigOf<Self>, &Value),
+        options: &OptionsOf<Self>,
+    ) -> Result<Self::Prepared<'a, T>> {
+        let options_shared = Value::Object(M::shared(options)?);
+        let spec = M::spec(&config, options, tensors.home)?.prepare(tensors)?;
+        let rows = <Spec<M::Choices> as FromSpec<Q>>::rows(&spec);
+        // The options' under a name of their own, which none of theirs can take the place of.
+        let shared =
+            serde_json::json!({"activations": format!("{rows:?}"), "options": options_shared});
+        Ok(SpeccedSource { spec, shared })
+    }
+
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
+        prepared.shared.clone()
+    }
+}
+
+/// Its spec's.
+impl<Q: FromFiles, M: Specced> ExpertSource<Q> for M
+where
+    Spec<M::Choices>: FromSpec<Q>,
+{
+    type Experts = <Spec<M::Choices> as ExpertSource<Q>>::Experts;
+    type Prepared<'a, T: TensorSource + 'a> = SpeccedSource<SpecPrepared<'a, M, T, Q>>;
+
+    fn opened<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p Opened<'a, T, Q> {
+        <Spec<M::Choices> as ExpertSource<Q>>::opened(&prepared.spec)
+    }
+
+    fn catalog<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        source: &impl TensorSource,
+    ) -> Result<ExpertCatalog<Self::Experts>> {
+        <Spec<M::Choices> as ExpertSource<Q>>::catalog(&prepared.spec, source)
+    }
+
+    fn runs<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>, key: ExpertKey) -> bool {
+        <Spec<M::Choices> as ExpertSource<Q>>::runs(&prepared.spec, key)
+    }
+
+    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p impl ExpertArithmetic<Self::Experts> {
+        <Spec<M::Choices> as ExpertSource<Q>>::arithmetic(&prepared.spec)
+    }
+
+    fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
+        <Spec<M::Choices> as ExpertSource<Q>>::top(&prepared.spec)
+    }
+}
+
+/// Its spec's.
+impl<Q: FromFiles, M: Specced> Routers<Q> for M
+where
+    Spec<M::Choices>: FromSpec<Q> + Routers<Q>,
+{
+    type Score = <Spec<M::Choices> as Routers<Q>>::Score;
+    type Pick = <Spec<M::Choices> as Routers<Q>>::Pick;
+
+    fn routers<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+    ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>> {
+        <Spec<M::Choices> as Routers<Q>>::routers(&prepared.spec)
+    }
+
+    fn order<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Order {
+        <Spec<M::Choices> as Routers<Q>>::order(&prepared.spec)
+    }
+}
+
+/// Its spec's.
+impl<B: Backend, Q: FromFiles, M: Specced> LoadRouted<B, Q> for M
+where
+    Spec<M::Choices>: FromSpec<Q> + LoadRouted<B, Q>,
+{
+    type Model<S: ExpertStore<B> + 'static> = <Spec<M::Choices> as LoadRouted<B, Q>>::Model<S>;
+
+    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
+        backend: Arc<B>,
+        prepared: &Self::Prepared<'a, T>,
+        parts: ExpertParts<Self::Experts, S>,
+    ) -> Result<Loaded<B, Self::Model<S>>> {
+        <Spec<M::Choices> as LoadRouted<B, Q>>::load(backend, &prepared.spec, parts)
+    }
+}
+
+/// The gates of `routers`, each a layer's matrix of a row of `f32`s per one of its `experts`, by layer, as a guesser takes them: ranking
+/// by logits of type `logits`, with nothing to pick by but their scores.
+pub fn gates<S: Score, P: Pick<Weights: Default>>(
+    routers: BTreeMap<u16, Vec<f32>>,
+    experts: usize,
+    logits: DType,
+) -> Result<BTreeMap<u16, Gate<S, P>>> {
+    (routers.into_iter())
+        .map(|(layer, weight)| {
+            Ok((
+                layer,
+                Gate::new(weight, experts, logits, P::Weights::default())?,
+            ))
+        })
+        .collect()
 }

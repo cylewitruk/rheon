@@ -1,12 +1,15 @@
 //! The made-up model with routed experts, composed in code, on the CPU: whether its routes land on the host or its experts run from
-//! them on the device, it gives the logits and keeps the rows of the model made by hand, step by step; its experts numbered otherwise,
-//! out of order or with gaps, change nothing; a feed beside them is added to theirs; and what can't be is refused when it is resolved.
+//! them on the device, it gives the logits and keeps the rows of the model made by hand, step by step, and so it does through the
+//! builder, over tensors in memory; its experts numbered otherwise, out of order or with gaps, change nothing; a feed beside them is
+//! added to theirs; and what can't be is refused when it is resolved, or when it is built. A family's model that is its spec, and a
+//! release of it, is built from a folder, guessed in the order it runs its experts; its ranks share what its options change.
 
-use std::{assert_matches, sync::Arc};
+use std::{assert_matches, sync::Arc, thread};
 
 use rheon::{
-    CombineOrder, Dense, Drive, Error, ExpertCatalog, ExpertKey, Result, Sequence, Set, TensorDesc,
-    TensorFile,
+    Backend as _, CombineOrder, Dense, Drive, Engine, Error, ExpertCatalog, ExpertKey, LayerNames,
+    Result, Sequence, Set, TensorDesc, TensorFile,
+    builder::store::{Faded, OnDemand},
     cpu::Backend,
     decoder::{
         Gated, NoDraft, NoTokens, Table, Work,
@@ -17,7 +20,11 @@ use rheon::{
             build_with,
         },
     },
+    experts_store::Home,
     experts_store::{Resident, SourceReader},
+    family::{
+        self, Family, Names, Reads, Release, Routed, Size, Sizes, Specced, Tensors, tagged_as,
+    },
     layers::{
         attn::{Softmax as Combine, sources::All},
         ffn::{SwigluArithmetic, SwigluParams},
@@ -25,8 +32,15 @@ use rheon::{
         residual::{NormRounding, Plain},
     },
     mixers::{Attention, Grouped, NoNorms, NoRotation},
+    safetensors::Checkpoint,
+    sched_single::{self, Settings as EngineSettings},
+    settings::{Layers, Settings},
     states::{KeptPaired, Paired, Rows, States},
-    testing::{self, Config, DTYPE, Lands, Stays, weights},
+    testing::{
+        self, Config, DTYPE, Lands, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
+        Stays, picks, weights,
+    },
+    transport::inproc,
 };
 use rheon_testing::{steps::step, values};
 
@@ -54,6 +68,11 @@ type Stepped = Vec<(Vec<u32>, Kept)>;
 
 /// The prompt, in two pieces, then two tokens decoded.
 const STEPS: [&[u32]; 4] = [&[1, 70, 33, 202, 8], &[104, 6, 1, 33, 250], &[44], &[7]];
+
+/// The prompt an engine reads.
+const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
+/// Tokens decoded after it, at most.
+const NEW: usize = 8;
 
 /// The made-up model's attention, described.
 fn attention(c: &Config) -> AttentionSpec<GroupedSpec, (), (), (), ()> {
@@ -272,19 +291,7 @@ fn experts_numbered_out_of_order_or_with_gaps_change_nothing() {
 
     // Each layer's experts declared apart, the first numbered 9 and the second 2.
     for keys in [[9, 2], [4, 7]] {
-        let mut spec = bare::<Landing, _, _>(&c);
-        let layers = spec.declare_layers(c.layers, |layer| {
-            layer.mixer(attention(&c), "attn").after("attn_norm");
-        });
-        for (at, (layer, key)) in layers.iter().zip(keys).enumerate() {
-            let name = format!("layers.{at}");
-            let experts =
-                spec.declare_experts(experts(&c), &name, &format!("{name}.feed_norm"), key);
-            spec.run_part(layer.parts()[0], None, Passed::default())
-                .unwrap();
-            spec.run_part(experts, None, Passed::default()).unwrap();
-        }
-        let resolved = spec.resolve().unwrap();
+        let resolved = reordered(&c, keys).resolve().unwrap();
         let ran: Vec<_> = (resolved.layout().iter())
             .filter_map(|work| match work {
                 Work::Experts(key, _) => Some(*key),
@@ -325,6 +332,130 @@ fn experts_numbered_out_of_order_or_with_gaps_change_nothing() {
                 .all(|key: ExpertKey| keys.contains(&key.layer))
         );
     }
+}
+
+/// The settings of a store with room for `slots` experts, and each of `changes`.
+fn settings(slots: usize, changes: &[&str]) -> Settings {
+    let slots = format!("store.slots={slots}");
+    let changes = ["store.gib=1", &slots]
+        .into_iter()
+        .chain(changes.iter().copied());
+    let layers = changes.fold(Layers::new(), |layers, change| {
+        layers.change(change).unwrap()
+    });
+    layers.settings().unwrap()
+}
+
+/// The picks of an engine of its own over the model that `spec` describes, built by hand of `file`, its experts all held.
+fn picked_by_hand(spec: Spec<Landing>, file: &TensorFile) -> Vec<u8> {
+    let resolved = spec.resolve().unwrap().typed(&Dense, file).unwrap();
+    let catalog = catalog(&resolved, file);
+    let store = resident(&catalog, file);
+    let backend = Arc::new(Backend::new());
+    let model = build_with(
+        resolved,
+        Arc::clone(&backend),
+        &Dense,
+        file,
+        (catalog, store),
+    )
+    .unwrap();
+    let (config, state) = (Arc::clone(model.config()), model.state().unwrap());
+    // As the builder makes them of the `engine` section, with no folder's ends.
+    let settings = EngineSettings {
+        chunk: 512,
+        picks_on_device: false,
+        points: 8,
+        ends: None,
+    };
+    let queue = backend.new_queue().unwrap();
+    let mut engine =
+        sched_single::Engine::new(backend, model, config, state, queue, (), settings, ()).unwrap();
+    picks(&mut engine, &PROMPT, NEW)
+}
+
+#[test]
+fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_built_by_hand() {
+    let c = Config::routed();
+    let file = Arc::new(weights(&c));
+    let every = c.layers * c.experts;
+
+    // Its experts read from the tensors given, all held, routes landing on the host and staying on the device: logits and kept rows.
+    let want = composed(spec::<Landing, _, _>(&c), &file).unwrap();
+    let mut ready = Engine::composed(spec::<Landing, _, _>(&c))
+        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(every, &[]))
+        .build()
+        .unwrap();
+    let model = ready.engine().model();
+    assert_eq!(steps(model, model.config(), model.state().unwrap()), want);
+    ready.finish(Ok(())).unwrap();
+
+    let want = composed(spec::<Staying, _, _>(&c), &file).unwrap();
+    let mut ready = Engine::composed(spec::<Staying, _, _>(&c))
+        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(every, &[]))
+        .build()
+        .unwrap();
+    let model = ready.engine().model();
+    assert_eq!(steps(model, model.config(), model.state().unwrap()), want);
+    ready.finish(Ok(())).unwrap();
+
+    // Its tokens, every expert held, then room for a layer's and one more, read as routes pick them and guessed ahead in the order
+    // the spec runs them, numbered out of order.
+    let want = picked_by_hand(spec::<Landing, _, _>(&c), &file);
+    assert!(want.len() > 4 * 40, "{} bytes", want.len());
+    let picked = |spec: Spec<Landing>, slots, changes: &[&str]| {
+        let mut ready = Engine::composed(spec)
+            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings(slots, changes))
+            .build()
+            .unwrap();
+        let got = picks(ready.engine(), &PROMPT, NEW);
+        let guessed = ready.guessed();
+        ready.finish(Ok((got, guessed))).unwrap()
+    };
+    assert_eq!(picked(spec::<Landing, _, _>(&c), every, &[]).0, want);
+    let guessing = ["load.stay=false", "guesses.ahead=[1]"];
+    let (got, guessed) = picked(reordered(&c, [9, 2]), c.experts + 1, &guessing);
+    assert_eq!(got, want);
+    assert!(
+        guessed.is_some_and(|[guessed, _]| guessed > 0),
+        "{guessed:?}"
+    );
+}
+
+#[test]
+fn experts_without_a_folder_arent_read_from_disks() {
+    let c = Config::routed();
+    let file = Arc::new(weights(&c));
+    let got = Engine::composed(spec::<Landing, _, _>(&c))
+        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded)))
+        .with_settings(settings(c.layers * c.experts, &[]))
+        .build()
+        .map(drop);
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("need a folder") && m.contains("Given"));
+}
+
+/// [`spec`]'s model, but each layer's experts declared apart and numbered as `keys` say, in the order the layers run.
+fn reordered(c: &Config, keys: [u16; 2]) -> Spec<Landing> {
+    let mut spec = bare::<Landing, _, _>(c);
+    let layers = spec.declare_layers(c.layers, |layer| {
+        layer.mixer(attention(c), "attn").after("attn_norm");
+    });
+    for (at, (layer, key)) in layers.iter().zip(keys).enumerate() {
+        let name = format!("layers.{at}");
+        let experts = spec.declare_experts(experts(c), &name, &format!("{name}.feed_norm"), key);
+        spec.run_part(layer.parts()[0], None, Passed::default())
+            .unwrap();
+        spec.run_part(experts, None, Passed::default()).unwrap();
+    }
+    spec
 }
 
 /// `file` with a gated feed of the model's width beside each layer's experts, `shared`, its products' weights made up, its last
@@ -529,4 +660,188 @@ fn a_catalog_other_than_the_spec_describes_is_refused() {
         let got = built(catalog);
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(why), "{why}");
     }
+}
+
+/// The family of [`SpecOfMadeUp`]: the made-up family's config, options and names, its experts its spec's.
+/// Its experts named by their spec's names, or, if `SWAPPED`, the first two of each layer's named as each other: same-shaped records
+/// that a folder keeps alike.
+struct SpecFamily<const SWAPPED: bool>;
+
+impl<const SWAPPED: bool> Family for SpecFamily<SWAPPED> {
+    const NAME: &'static str = "spec-of-made-up";
+    type Config = Config;
+    type Options = Options;
+
+    fn names() -> Names {
+        MadeUpFamily::names()
+    }
+
+    fn experts(config: &Config, options: &Options, home: Home) -> Result<Vec<LayerNames>> {
+        let resolved = SpecOfMadeUp::<SWAPPED>::spec(config, options, home)?.resolve()?;
+        let mut layers: Vec<LayerNames> = (resolved.experts()?.into_iter())
+            .map(|(names, _)| names)
+            .collect();
+        if SWAPPED {
+            for layer in &mut layers {
+                layer.experts.swap(0, 1);
+            }
+        }
+        Ok(layers)
+    }
+
+    fn reads(config: &Config, options: &Options) -> impl Fn(&str) -> Reads {
+        MadeUpFamily::reads(config, options)
+    }
+}
+
+/// The made-up model with routed experts as a family's model that is its spec: its experts numbered 9 and 2, in the order they run,
+/// their clamp the options' if they say one; its family names them swapped if `SWAPPED`. Ranks share its options, under a name that
+/// the builder's own share takes too (`activations`).
+struct SpecOfMadeUp<const SWAPPED: bool = false>;
+
+impl<const SWAPPED: bool> family::Model for SpecOfMadeUp<SWAPPED> {
+    type Family = SpecFamily<SWAPPED>;
+    type Kind = Routed;
+
+    fn tagged(document: &serde_json::Value) -> bool {
+        tagged_as(document, &[ROUTED], &[])
+    }
+}
+
+impl<const SWAPPED: bool> Specced for SpecOfMadeUp<SWAPPED> {
+    type Choices = Landing;
+
+    fn spec(config: &Config, options: &Options, _: Home) -> Result<Spec<Landing>> {
+        let config = Config {
+            clamp: options.clamp.or(config.clamp),
+            ..config.clone()
+        };
+        Ok(reordered(&config, [9, 2]).rows(DTYPE))
+    }
+
+    fn shared(options: &Options) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let model = serde_json::to_value(options)
+            .map_err(|error| Error::InvalidConfig(error.to_string()))?;
+        Ok([("activations".to_owned(), model)].into_iter().collect())
+    }
+}
+
+/// [`SpecOfMadeUp`] in the sizes of [`Config::routed`].
+struct SpecSizes;
+
+impl Sizes for SpecSizes {
+    type Model = SpecOfMadeUp;
+    const NAME: &'static str = "Spec-Of-Made-Up";
+
+    fn sizes(config: &Config) -> Vec<Size> {
+        vec![Size::new("layers", config.layers, Config::routed().layers)]
+    }
+}
+
+/// The made-up preset's settings, with each of `changes`.
+fn preset(changes: &[&str]) -> Settings {
+    let layers = (changes.iter()).fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
+        layers.change(change).unwrap()
+    });
+    layers.settings().unwrap()
+}
+
+#[test]
+fn a_release_of_a_model_that_is_its_spec_guesses_in_the_order_it_runs_its_experts() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let alone = |settings| {
+        let mut ready = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings)
+            .build()
+            .unwrap();
+        let got = picks(ready.engine(), &PROMPT, NEW);
+        ready.finish(Ok(got)).unwrap()
+    };
+    let want = alone(preset(&[]));
+
+    // Room for a layer's experts and one more, read as routes pick them, each layer's guessed from the one before it: 2's from 9's.
+    let guessing = ["store.slots=7", "load.stay=false", "guesses.ahead=[1]"];
+    let mut ready = Engine::for_model::<Release<SpecSizes>>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(preset(&guessing))
+        .build()
+        .unwrap();
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    let guessed = ready.guessed();
+    assert!(
+        guessed.is_some_and(|[guessed, _]| guessed > 0),
+        "{guessed:?}"
+    );
+    ready.finish(Ok(())).unwrap();
+}
+
+#[test]
+fn ranks_of_a_model_that_is_its_spec_share_what_its_options_change() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let built = || {
+        Engine::for_model::<SpecOfMadeUp>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
+    };
+    let mut ready = built().with_settings(preset(&[])).build().unwrap();
+    let want = picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(())).unwrap();
+
+    // The same config and quantization: alike, the ranks are one; the serving rank's experts clamped otherwise, both refuse, though its
+    // options are shared under the name of the rows' type.
+    for (helper, agree) in [(&[][..], true), (&["model.clamp=0.5"][..], false)] {
+        let (requester, server) = inproc::link();
+        let (routing, serving) = thread::scope(|scope| {
+            let serving = scope.spawn(|| {
+                built()
+                    .with_settings(preset(helper))
+                    .serving_over(server)
+                    .serve_experts()
+            });
+            let routing = built()
+                .with_settings(preset(&[]))
+                .routing_over(requester, |ranks| ranks)
+                .build()
+                .and_then(|mut ready| {
+                    let got = picks(ready.engine(), &PROMPT, NEW);
+                    ready.finish(Ok(got))
+                });
+            (routing, serving.join().unwrap())
+        });
+        if agree {
+            assert_eq!(routing.unwrap(), want);
+            assert!(serving.unwrap().answered > 0);
+        } else {
+            let error = routing.expect_err("refused").to_string();
+            assert!(error.contains("options differ"), "{error}");
+            assert!(serving.is_err());
+        }
+    }
+}
+
+#[test]
+fn a_model_that_is_its_spec_reads_its_experts_by_its_specs_names_whatever_its_family_names() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    // The picks of the model `$model`, alone, every expert held.
+    macro_rules! picked {
+        ($model:ty) => {{
+            let mut ready = Engine::for_model::<$model>()
+                .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+                .using_backend(Backend::new())
+                .with_settings(preset(&[]))
+                .build()
+                .unwrap();
+            let got = picks(ready.engine(), &PROMPT, NEW);
+            ready.finish(Ok(got)).unwrap()
+        }};
+    }
+
+    // A family that names two same-shaped records of each layer as each other loads neither in the other's place.
+    assert_eq!(picked!(SpecOfMadeUp<true>), picked!(SpecOfMadeUp));
 }

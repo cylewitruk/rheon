@@ -26,15 +26,15 @@ use rheon_core::{
     Result, TensorSource,
 };
 use rheon_experts_ssd::contiguous::{Manifest, Progress};
-use rheon_predict::Gate;
+use rheon_predict::{Gate, Order};
 use rheon_settings::{self as settings, Settings};
 use rheon_tokens::Tokens;
 use serde_json::Value;
 
 use super::{
     family::{
-        ConfigOf, ExpertParts, ExpertSource, Form, LoadDense, LoadRouted, Loaded, Migrate, Model,
-        Opened, OptionsOf, Tensors,
+        ConfigOf, ExpertParts, ExpertSource, Form, FromFolder, LoadDense, LoadRouted, Loaded,
+        Migrate, Model, Opened, OptionsOf, Tensors,
     },
     guesser::Routers,
     text::{HasText, HasTokenizer},
@@ -181,22 +181,10 @@ impl<Q: FromFiles, S: Sizes<Model: ExpertSource<Q>>> ExpertSource<Q> for Release
     type Experts = <S::Model as ExpertSource<Q>>::Experts;
     type Prepared<'a, T: TensorSource + 'a> = <S::Model as ExpertSource<Q>>::Prepared<'a, T>;
 
-    fn prepare<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
-        config: (ConfigOf<Self>, &Value),
-        options: &OptionsOf<Self>,
-    ) -> Result<Self::Prepared<'a, T>> {
-        S::Model::prepare(tensors, config, options)
-    }
-
     fn opened<'p, 'a, T: TensorSource + 'a>(
         prepared: &'p Self::Prepared<'a, T>,
     ) -> &'p Opened<'a, T, Q> {
         S::Model::opened(prepared)
-    }
-
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
-        S::Model::shared(prepared)
     }
 
     fn catalog<'a, T: TensorSource + 'a>(
@@ -221,6 +209,20 @@ impl<Q: FromFiles, S: Sizes<Model: ExpertSource<Q>>> ExpertSource<Q> for Release
     }
 }
 
+impl<Q: FromFiles, S: Sizes<Model: FromFolder<Q>>> FromFolder<Q> for Release<S> {
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (ConfigOf<Self>, &Value),
+        options: &OptionsOf<Self>,
+    ) -> Result<Self::Prepared<'a, T>> {
+        S::Model::prepare(tensors, config, options)
+    }
+
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
+        S::Model::shared(prepared)
+    }
+}
+
 impl<Q: FromFiles, S: Sizes<Model: Routers<Q>>> Routers<Q> for Release<S> {
     type Score = <S::Model as Routers<Q>>::Score;
     type Pick = <S::Model as Routers<Q>>::Pick;
@@ -229,6 +231,10 @@ impl<Q: FromFiles, S: Sizes<Model: Routers<Q>>> Routers<Q> for Release<S> {
         prepared: &Self::Prepared<'a, T>,
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>> {
         S::Model::routers(prepared)
+    }
+
+    fn order<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Order {
+        S::Model::order(prepared)
     }
 }
 

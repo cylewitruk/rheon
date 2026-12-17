@@ -24,20 +24,19 @@ differ.
 | Family | Built of these | Its loader |
 | ---- | ---- | ---- |
 | Llama | Yes | None: it is its spec |
-| Qwen3.5 | Yes: two kinds of mixers, routed experts | None: it is its spec, built of its catalog and store. No family for the builder yet |
+| Qwen3.5 | Yes: two kinds of mixers, routed experts | None: it is its spec, built of its catalog and store, or by the builder, whose loading contract it has of its spec |
 | Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | Repeats the layout's order, loading its mixers and shared feed by their descriptions, and Qwen3.5's routers, rounded. Tables in shards or on disk, an optional layer with a state of pairs |
 | DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | Shares the numbering of states and values with its layout. Outputs in slices, a token map, scaled rows on disk |
 | GLM-5 | Yes: two kinds of mixers, routed experts, a layer that guesses with a residual of its own | Repeats the layout's order, by layer kind; the layer that guesses may come from a checkpoint of its own |
 
-A dense model of the pieces that have descriptions (two kinds of mixers, attention with gated keys, gated delta, a feed scaled by a
-gate among them), or of pieces of one's own, is written in code today
+A model of the pieces that have descriptions (two kinds of mixers, attention with gated keys, gated delta, a feed scaled by a gate, routed
+experts among them), or of pieces of one's own, is written in code and built alone today
 ([composition](../design/composition.md#models-composed-in-code)). What still keeps others from it:
 
 - **Pieces without descriptions:** two kinds of mixers that share a state (`Same`), streams, n-grams, a layer that guesses. Families
   load them by hand.
-- **A family's config is given by a file alone:** the builder reads `Family::Config` from `config.json`, and a routed family's model
-  still runs with it.
-- **A routed model needs a family's loading contract** in the builder: names, a catalog, routers, what a record may run with.
+- **A family's config is given by a file alone:** the builder reads `Family::Config` from `config.json`.
+- **Ranks don't compare specs:** a model composed in code runs alone.
 
 ## Held against unlike models
 
@@ -215,10 +214,8 @@ step's own identity, named by a request to a peer and counting their use (picks,
 than the trunk are held, not built: a part of experts may later say their width and projections, which are stages of the plan before and
 after `Moe`, with the router and a shared feed reading the trunk, and the shared feed added after the projection up. A guesser is shown
 the rows a router reads, by what they are, of the type the model says ([composition](../design/composition.md#builder)): a composed
-model says it of its resolved spec (`Model::rows`). The builder's loading contract is then implemented once, for every composed model: names,
-the catalog (from this rank's tensors and other ranks' descriptions) and the arithmetic a layer's records may run with
-(`ExpertSource`), the model on a backend (`LoadRouted`), and the routers a guesser that reads them asks for (`guesser::Routers`). The store, who runs what and the links are the builder's, as
-[composition](../design/composition.md#builder) has them.
+model says it of its resolved spec (`Model::rows`). The builder's loading contract is implemented once, for every composed model
+([composition](../design/composition.md#builder)).
 
 **Ranks compare** what each was given, so that what differs is named. They compare parsed values, as the builder does today, not the
 bytes that carry them: the spec, a name that each piece gives itself and keeps (not its Rust type's), and what is compared today beside
@@ -233,7 +230,7 @@ layouts where their arithmetic is the same may differ.
 - **The model isn't read from a `config.json`.** What one in the folder says of how weights are quantized still is, as a format may need it
   and it may contradict the call.
 - **Tensors need no folder** unless something reads files: experts or tables from disk, text. Experts come from the tensors given
-  through `Given` ([composition](../design/composition.md#builder)), once a routed model is built without a folder.
+  through `Given` ([composition](../design/composition.md#builder)).
 - **The tokens that end a reply** are the spec's. Text comes from a folder that the call names.
 
 ## Held against the families
@@ -255,7 +252,7 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 3 | **Routed experts:** the loading contract once, ranks comparing specs. Qwen3.5, which is its spec, has through it the builder it lacks today; what Qwen4 uses of its loader moves to the shared pieces | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
+| 3 | **Routed experts:** ranks comparing specs | `examples/composed` composes a routed model, alone and over ranks of uneven budgets in one process. Qwen3.5's and Qwen4's tests |
 | 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |

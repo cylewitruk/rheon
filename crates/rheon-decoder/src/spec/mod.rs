@@ -26,7 +26,7 @@ mod experts;
 mod load;
 mod resolve;
 
-pub use build::{Built, Described, build, build_with};
+pub use build::{Built, Described, build, build_shared, build_with};
 pub use experts::{
     DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, OfScoresSpec, RouteChoice,
     RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec, WeighChoice,

@@ -71,6 +71,34 @@ impl<B: Prepare> ComposedSettings<B> {
     }
 }
 
+/// What the build of a model composed in code, with routed experts, on backend `B` reads of the settings: the engine's, the backend's,
+/// and `P`, what the parts it is made of read. A family's model reads its options beside them ([`RoutedSettings`]).
+pub struct ComposedRoutedSettings<B: Prepare, P> {
+    /// The engine.
+    pub engine: EngineSettings,
+    /// Its parts', each its own.
+    pub parts: P,
+    /// The backend's.
+    pub backend: B::Settings,
+}
+
+impl<B: Prepare, P: Sections> ComposedRoutedSettings<B, P> {
+    /// Reads them, refusing settings that are gone, naming what replaced them.
+    pub fn read(settings: &mut Settings) -> Result<Self> {
+        migrate::check_replaced(settings)?;
+        Self::sections(settings)
+    }
+
+    /// Reads their sections alone.
+    fn sections(settings: &mut Settings) -> Result<Self> {
+        Ok(Self {
+            engine: settings.section().map_err(failed)?,
+            parts: P::read(settings).map_err(failed)?,
+            backend: B::settings(settings, true).map_err(failed)?,
+        })
+    }
+}
+
 /// What the build of model `M`, with routed experts, on backend `B` reads of the settings: what no part of it owns, and `P`, what the
 /// parts it is made of read.
 pub struct RoutedSettings<B: Prepare, M: Model, P = EveryPart> {
@@ -88,11 +116,17 @@ impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
     /// Reads them, refusing settings that are gone, naming what replaced them.
     pub fn read(settings: &mut Settings) -> Result<Self> {
         migrate::check_replaced(settings)?;
+        let options = M::options(settings).map_err(failed)?;
+        let ComposedRoutedSettings {
+            engine,
+            parts,
+            backend,
+        } = ComposedRoutedSettings::<B, P>::sections(settings)?;
         Ok(Self {
-            options: M::options(settings).map_err(failed)?,
-            engine: settings.section().map_err(failed)?,
-            parts: P::read(settings).map_err(failed)?,
-            backend: B::settings(settings, true).map_err(failed)?,
+            options,
+            engine,
+            parts,
+            backend,
         })
     }
 }

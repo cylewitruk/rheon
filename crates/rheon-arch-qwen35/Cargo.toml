@@ -1,12 +1,13 @@
 [package]
 name = "rheon-arch-qwen35"
-description = "Qwen3.5 with experts for rheon: its settings, the names of its tensors, and its choices."
+description = "Qwen3.5 with experts for rheon: its settings, the names of its tensors, and its choices; and its family and model for the builder."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rheon.workspace = true
 rheon-tokens.workspace = true
 regex = "1"
 serde_json.workspace = true
@@ -19,6 +20,7 @@ rheon-mixers.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
+rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-mlx", "testing"] }
 rheon-chat = { workspace = true, features = ["testing"] }
 rheon-tokens.workspace = true
 rheon-sample.workspace = true
@@ -32,6 +34,7 @@ rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+rheon = { workspace = true, features = ["backend-metal"] }
 rheon-backend-metal.workspace = true
 
 [lints]

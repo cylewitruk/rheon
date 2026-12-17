@@ -1,27 +1,32 @@
 //! A model composed in code through the builder on the CPU: over tensors in memory or a folder's, it gives the logits and the tokens
 //! of the same spec built and run by hand; it reads the engine's settings, ends at the spec's stops alone, and reads no more of a
 //! folder than what its `config.json` says of quantization; every matrix the spec names is held against the format, and tensors it
-//! doesn't name are left alone.
+//! doesn't name are left alone; and so for a model with routed experts, read from the tensors given, by any name the source calls them.
 
 #![cfg(unix)]
 
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, fs, iter, sync::Arc};
 
 use rheon::{
-    Backend as _, DType, Dense, Engine, Listed, Sequence, TensorDesc, TensorFile, TensorSource,
-    TensorView,
+    Backend as _, CombineOrder, DType, Dense, Engine, Listed, Sequence, TensorDesc, TensorFile,
+    TensorSource, TensorView,
     builder::composed::ComposedModel,
     cpu::Backend,
-    decoder::spec::{
-        self, AttentionSpec, Composed, GatedSpec, GroupedSpec, HeadSizes, Name, Passed, PlainSpec,
-        Spec, States, TableSpec,
+    decoder::{
+        Gated, NoDraft, NoTokens, Table,
+        spec::{
+            self, AttentionSpec, Choices, Composed, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes,
+            Name, OfScoresSpec, Passed, PlainSpec, RouteSpec, RoutedExperts, RoutesSpec, Spec,
+            States, TableSpec,
+        },
     },
     family::Tensors,
     ir::{Effect, StateUse},
     layers::{
         attn::{Frequencies, Scaling},
         ffn::SwigluArithmetic,
-        residual::NormRounding,
+        moe::{Best, Normalize, OfScores, Parted, Softmax, Swiglu},
+        residual::{NormRounding, Plain},
     },
     mixers::Attention,
     quant_mlx::{Affine, AffineParams},
@@ -38,6 +43,20 @@ use rheon_testing::{folder::Folder as Made, steps::step, values};
 
 /// Attention and a gated feed, as Llama is.
 type Llamalike = Composed<Attention>;
+
+/// Attention and routed experts, routes landing on the host.
+type Routedlike = Composed<
+    Attention,
+    Gated,
+    Plain,
+    Table,
+    NoTokens,
+    NoDraft,
+    RoutedExperts<Swiglu, Parted<Softmax, Best, OfScores>>,
+>;
+
+/// Experts in each part of [`Routedlike`]'s model.
+const EXPERTS: usize = 4;
 
 const HIDDEN: usize = 32;
 const INNER: usize = 64;
@@ -76,7 +95,7 @@ fn attention(keyed: bool) -> AttentionSpec<GroupedSpec, (), (), (), Frequencies>
 }
 
 /// A model's settings, its ends, its last merge and its prefix, as a small Llama's, ending at `stops`; nothing declared yet.
-fn bare(stops: &[u32]) -> Spec<Llamalike> {
+fn bare<C: Choices<Shortcut = Plain, Ends = Table>>(stops: &[u32]) -> Spec<C> {
     Spec::new(HIDDEN)
         .joins(PlainSpec {
             eps: 1e-5,
@@ -107,6 +126,35 @@ fn spec(stops: &[u32]) -> Spec<Llamalike> {
     })
 }
 
+/// [`spec`]'s model, but each layer's feed is routed experts, two of [`EXPERTS`] a row, under `mlp`.
+fn routed() -> Spec<Routedlike> {
+    let route = RouteSpec {
+        rounded: false,
+        order: CombineOrder::ExpertId,
+        weigh: OfScoresSpec {
+            normalize: Normalize::Always,
+            epsilon: 0.0,
+            scale: 1.0,
+            rounded: false,
+        },
+    };
+    let experts = ExpertsSpec::new(GatedSpec::new(INNER, SwigluArithmetic::DEFAULT));
+    bare(&[])
+        .routes(RoutesSpec {
+            experts: EXPERTS,
+            top: 2,
+            route,
+        })
+        .layers(LAYERS, |layer| {
+            layer
+                .mixer(attention(true), "self_attn")
+                .after("input_layernorm");
+            layer
+                .experts(experts.clone(), "mlp")
+                .after("post_attention_layernorm");
+        })
+}
+
 /// [`spec`]'s model, but its layers after the first make no keys and values, and read the first's.
 fn sharing() -> Spec<Llamalike> {
     let mut spec = bare(&[]);
@@ -135,18 +183,45 @@ fn sharing() -> Spec<Llamalike> {
     spec
 }
 
+/// `file` with made-up `f32` weights `name` of `shape`.
+fn add(file: &mut TensorFile, name: &str, shape: &[usize]) {
+    let seed = name
+        .bytes()
+        .fold(7, |seed, b| (seed * 31 + usize::from(b)) % 9973);
+    let made = values::around(shape.iter().product(), seed, 0.5);
+    let desc = TensorDesc::new(DType::F32, shape);
+    let bytes = values::bytes(DType::F32, &made);
+    file.insert(format!("{name}.weight"), desc, bytes).unwrap();
+}
+
+/// Made-up weights of [`routed`]'s model: [`weights`], each layer's feed in place of its router and experts.
+fn routed_weights() -> TensorFile {
+    let mut file = weights();
+    file.tensors.retain(|name, _| !name.contains(".mlp."));
+    for layer in 0..LAYERS {
+        let name = |part: &str| format!("model.layers.{layer}.mlp.{part}");
+        add(&mut file, &name("gate"), &[EXPERTS, HIDDEN]);
+        for expert in 0..EXPERTS {
+            for (part, shape) in [
+                ("gate_proj", [INNER, HIDDEN]),
+                ("up_proj", [INNER, HIDDEN]),
+                ("down_proj", [HIDDEN, INNER]),
+            ] {
+                add(
+                    &mut file,
+                    &name(&format!("experts.{expert}.{part}")),
+                    &shape,
+                );
+            }
+        }
+    }
+    file
+}
+
 /// Made-up `f32` weights of [`spec`]'s model.
 fn weights() -> TensorFile {
     let mut file = TensorFile::default();
-    let mut add = |name: &str, shape: &[usize]| {
-        let seed = name
-            .bytes()
-            .fold(7, |seed, b| (seed * 31 + usize::from(b)) % 9973);
-        let made = values::around(shape.iter().product(), seed, 0.5);
-        let desc = TensorDesc::new(DType::F32, shape);
-        let bytes = values::bytes(DType::F32, &made);
-        file.insert(format!("{name}.weight"), desc, bytes).unwrap();
-    };
+    let mut add = |name: &str, shape: &[usize]| add(&mut file, name, shape);
     add("model.embed_tokens", &[VOCAB, HIDDEN]);
     add("lm_head", &[VOCAB, HIDDEN]);
     add("model.norm", &[HIDDEN]);
@@ -491,12 +566,13 @@ fn a_config_that_says_more_is_quantized_than_is_is_refused() {
 }
 
 /// `source`, whose settings may also call a matrix by the name `alias` gives it, if any, as a checkpoint of its own names may.
-struct Aliased<'a, T, A> {
-    source: &'a T,
+#[derive(Clone)]
+struct Aliased<S, A> {
+    source: S,
     alias: A,
 }
 
-impl<T: TensorSource, A: Fn(&str) -> Option<String>> TensorSource for Aliased<'_, T, A> {
+impl<S: TensorSource, A: Fn(&str) -> Option<String>> TensorSource for Aliased<S, A> {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
         self.source.tensor(name)
     }
@@ -507,7 +583,7 @@ impl<T: TensorSource, A: Fn(&str) -> Option<String>> TensorSource for Aliased<'_
     }
 }
 
-impl<T: Listed, A: Fn(&str) -> Option<String>> Listed for Aliased<'_, T, A> {
+impl<S: Listed, A: Fn(&str) -> Option<String>> Listed for Aliased<S, A> {
     fn names(&self) -> impl Iterator<Item = &str> {
         self.source.names()
     }
@@ -599,5 +675,102 @@ fn a_config_exempts_plain_matrices_by_any_name_the_source_calls_them() {
         let tensors = Tensors::new(&made.0, &aliased).stored_as::<Affine>();
         let mut ready = built!(spec(&[]), tensors, Settings::default()).unwrap();
         assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    }
+}
+
+/// [`routed_weights`] with every matrix that `picks` names quantized as [`params`] say.
+fn routed_quantized(picks: impl Fn(&str) -> bool) -> TensorFile {
+    let file = routed_weights();
+    let [quantized, _] = copies(&file, params(), DType::F32, |name| {
+        in_groups(&file, name) && picks(name)
+    });
+    quantized
+}
+
+/// Room for every expert of [`routed`]'s model.
+fn room() -> Settings {
+    settings(&["store.gib=1", "store.slots=8"])
+}
+
+/// A source whose settings may also call one matrix by another name, which experts read from the tensors given can hold.
+type Calling<S> = Aliased<Arc<S>, fn(&str) -> Option<String>>;
+
+#[test]
+fn a_routed_models_matrices_are_held_against_what_the_files_say_by_any_name_the_source_calls_them()
+{
+    // A matrix it loads, and an expert's, each left plain and called `called` too.
+    let q: fn(&str) -> Option<String> =
+        |name| (name == "model.layers.0.self_attn.q_proj").then(|| "called".into());
+    let e: fn(&str) -> Option<String> =
+        |name| (name == "model.layers.0.mlp.experts.1.up_proj").then(|| "called".into());
+    for (plain, alias) in [
+        ("model.layers.0.self_attn.q_proj", q),
+        ("model.layers.0.mlp.experts.1.up_proj", e),
+    ] {
+        let plain_one = routed_quantized(|name| name != plain);
+        let block = |more: &str| {
+            let numbers = format!(r#"{{"bits": 4, "group_size": 32{more}}}"#);
+            Arc::new(TensorFile {
+                metadata: [("quantization".into(), numbers)].into(),
+                ..plain_one.clone()
+            })
+        };
+        let said = block(r#", "called": {"bits": 4, "group_size": 32}"#);
+        let unsaid = block("");
+
+        // Unsaid, it is built and runs; said quantized by the other name, it is refused, naming it.
+        let unsaid: Calling<TensorFile> = Aliased {
+            source: unsaid,
+            alias,
+        };
+        let mut ready =
+            built!(routed(), Tensors::of(&unsaid).stored_as::<Affine>(), room()).unwrap();
+        picks(ready.engine(), &PROMPT, NEW);
+        ready.finish(Ok(())).unwrap();
+        let said: Calling<TensorFile> = Aliased {
+            source: said,
+            alias,
+        };
+        let got = built!(routed(), Tensors::of(&said).stored_as::<Affine>(), room());
+        let error = got.err().expect("refused").to_string();
+        assert!(
+            error.contains(&format!("{plain} isn't quantized")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_config_exempts_a_routed_models_plain_matrices_by_any_name_the_source_calls_them() {
+    let file = routed_weights();
+    let matrices = (file.tensors.iter())
+        .filter(|(_, (desc, _))| desc.shape.len() > 1)
+        .filter_map(|(name, _)| name.strip_suffix(".weight"));
+    let matrices: Vec<&str> = matrices.collect();
+    let plain = Arc::new(file.clone());
+    let mut ready = built!(routed(), Tensors::of(&plain).stored_as::<Dense>(), room()).unwrap();
+    let want = picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(())).unwrap();
+
+    // A quantization that says each matrix it loads, and each expert's, isn't quantized: by its own name, or by another the source
+    // calls it.
+    for named in [
+        |name: &str| name.to_owned(),
+        |name: &str| format!("alias.{name}"),
+    ] {
+        let exempt = (matrices.iter()).fold(String::new(), |mut exempt, name| {
+            write!(exempt, r#", "{}": false"#, named(name)).unwrap();
+            exempt
+        });
+        let made = folder("composed-routed-exempt", &config(&exempt), &file);
+        let checkpoint = Arc::new(Checkpoint::read(&made.0).unwrap());
+        let aliased: Calling<Checkpoint<Vec<u8>>> = Aliased {
+            source: checkpoint,
+            alias: |name: &str| Some(format!("alias.{name}")),
+        };
+        let tensors = Tensors::new(&made.0, &aliased).stored_as::<Affine>();
+        let mut ready = built!(routed(), tensors, room()).unwrap();
+        assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+        ready.finish(Ok(())).unwrap();
     }
 }

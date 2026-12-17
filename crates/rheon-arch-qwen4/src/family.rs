@@ -19,8 +19,8 @@ use rheon::{
     experts_ssd::DiskRows,
     experts_store::Home,
     family::{
-        self, Dense, ExpertParts, ExpertSource, Family, LoadDense, LoadRouted, Loaded, Migrate,
-        Names, Opened, Reads, Release, Routed, Size, Sizes, Tables, tagged_as,
+        self, Dense, ExpertParts, ExpertSource, Family, FromFolder, LoadDense, LoadRouted, Loaded,
+        Migrate, Names, Opened, Reads, Release, Routed, Size, Sizes, Tables, gates, tagged_as,
     },
     layers::{
         base::Add,
@@ -273,29 +273,10 @@ impl<Q: FromFiles> ExpertSource<Q> for Qwen4Moe {
     type Experts = Experts<Q>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
 
-    fn prepare<'a, T: TensorSource + 'a>(
-        folder: Opened<'a, T, Q>,
-        (read, _): (Config, &Value),
-        options: &Options,
-    ) -> Result<Prepared<'a, T, Q>> {
-        let config = crate::typed(&read, &folder.format, &folder.tensors)?;
-        let shared = shared(&options.model, &config)?;
-        Ok(Prepared {
-            folder,
-            config: running(config, options.model.guessing),
-            shared,
-            tables: options.tables.clone(),
-        })
-    }
-
     fn opened<'p, 'a, T: TensorSource + 'a>(
         prepared: &'p Prepared<'a, T, Q>,
     ) -> &'p Opened<'a, T, Q> {
         &prepared.folder
-    }
-
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
-        prepared.shared.clone()
     }
 
     fn catalog<'a, T: TensorSource + 'a>(
@@ -329,6 +310,27 @@ impl<Q: FromFiles> ExpertSource<Q> for Qwen4Moe {
     }
 }
 
+impl<Q: FromFiles> FromFolder<Q> for Qwen4Moe {
+    fn prepare<'a, T: TensorSource + 'a>(
+        folder: Opened<'a, T, Q>,
+        (read, _): (Config, &Value),
+        options: &Options,
+    ) -> Result<Prepared<'a, T, Q>> {
+        let config = crate::typed(&read, &folder.format, &folder.tensors)?;
+        let shared = shared(&options.model, &config)?;
+        Ok(Prepared {
+            folder,
+            config: running(config, options.model.guessing),
+            shared,
+            tables: options.tables.clone(),
+        })
+    }
+
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
+        prepared.shared.clone()
+    }
+}
+
 /// Its routers, for a guesser.
 impl<Q: FromFiles> Routers<Q> for Qwen4Moe {
     type Score = Softmax;
@@ -343,12 +345,7 @@ impl<Q: FromFiles> Routers<Q> for Qwen4Moe {
         };
         let folder = &prepared.folder;
         let (dtype, routers) = crate::routers(&prepared.config, &folder.format, &folder.tensors)?;
-        (routers.into_iter())
-            .map(|(layer, weight)| {
-                let gate = Gate::<Softmax, Best>::new(weight, experts, dtype, Vec::new())?;
-                Ok((layer, gate))
-            })
-            .collect()
+        gates(routers, experts, dtype)
     }
 }
 
@@ -377,7 +374,7 @@ where
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let (settings, folder) = (&prepared.tables, &prepared.folder);
         let tables = Tables::default();
-        let open = |names: &[String]| settings.open(folder.dir, names, &tables);
+        let open = |names: &[String]| settings.open(folder.folder()?, names, &tables);
         let model = load_with_rows(
             backend,
             &prepared.config,
@@ -776,7 +773,7 @@ mod tests {
             (&stack("down"), DType::F32, &[8, 32, 16]),
         ]);
         let read = opened(&checkpoint, Some(&apart)).unwrap();
-        assert_eq!(read.experts.dir, Path::new("experts"));
+        assert_eq!(read.experts.dir, Some(Path::new("experts")));
         // By the model folder's names, whatever the experts' own folder calls them.
         let found = read.experts.tensors.tensor(expert).unwrap();
         assert_eq!(found.desc().dtype, DType::F32);
@@ -787,7 +784,7 @@ mod tests {
                 .is_none()
         );
         let alone = opened(&checkpoint, None).unwrap();
-        assert_eq!(alone.experts.dir, Path::new("checkpoint"));
+        assert_eq!(alone.experts.dir, Some(Path::new("checkpoint")));
         let found = alone.experts.tensors.tensor(expert).unwrap();
         assert_eq!(found.desc().dtype, DType::BF16);
     }

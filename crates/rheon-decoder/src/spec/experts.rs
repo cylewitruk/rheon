@@ -1,7 +1,12 @@
 //! Routed experts in a spec: the choice of them, a part of them, how rows are routed to them, what is known of them before anything is
 //! loaded, and the part of the decoder they make on a backend.
 
-use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use rheon_core::{
     Activations, Backend, CombineOrder, DType, Error, Expert, ExpertCatalog, ExpertStore,
@@ -126,14 +131,22 @@ pub struct RoutesSpec<D> {
     pub route: D,
 }
 
-/// A route apart from any backend: its settings for rows routed to `top` of `experts`, which [`Routes`] takes as they are.
+/// A route apart from any backend: what it ranks experts by, its logits' type, and its settings for rows routed to `top` of `experts`,
+/// which [`Routes`] takes as they are.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no settings of a spec's description",
     label = "this doesn't implement `RouteChoice`"
 )]
 pub trait RouteChoice: Describe {
+    /// How it scores experts.
+    type Score: Score;
+    /// How it picks them.
+    type Pick: Pick;
     /// Its settings.
     type Settings: Clone + fmt::Debug + PartialEq + Send + Sync;
+
+    /// The type of its logits, as `desc` describes it, for rows of `rows`.
+    fn logits(desc: &Self::Description, rows: DType) -> DType;
 
     /// Its settings, as `desc` describes it, for rows `rows` routed to `top` of `experts` each.
     fn settings(
@@ -234,6 +247,11 @@ impl WeighChoice for OfScores {
     }
 }
 
+/// The type of the logits of a route that [`RouteSpec`] describes, for rows of `rows`: theirs if it rounds them, else `f32`.
+fn logits_of<W>(desc: &RouteSpec<W>, rows: DType) -> DType {
+    if desc.rounded { rows } else { DType::F32 }
+}
+
 /// The settings of a route that [`RouteSpec`] describes.
 fn parted<W: WeighChoice>(
     desc: &RouteSpec<Desc<W>>,
@@ -242,7 +260,7 @@ fn parted<W: WeighChoice>(
 ) -> PartedParams<W::Params> {
     PartedParams {
         dtype: rows.dtype,
-        logits: if desc.rounded { rows.dtype } else { DType::F32 },
+        logits: logits_of(desc, rows.dtype),
         hidden: rows.width,
         experts,
         top,
@@ -252,7 +270,13 @@ fn parted<W: WeighChoice>(
 }
 
 impl<S: Score, P: Pick, W: WeighChoice> RouteChoice for Parted<S, P, W> {
+    type Score = S;
+    type Pick = P;
     type Settings = PartedParams<W::Params>;
+
+    fn logits(desc: &RouteSpec<Desc<W>>, rows: DType) -> DType {
+        logits_of(desc, rows)
+    }
 
     fn settings(
         desc: &RouteSpec<Desc<W>>,
@@ -265,7 +289,13 @@ impl<S: Score, P: Pick, W: WeighChoice> RouteChoice for Parted<S, P, W> {
 }
 
 impl<S: Score, P: Pick, W: WeighChoice> RouteChoice for Packed<S, P, W> {
+    type Score = S;
+    type Pick = P;
     type Settings = PartedParams<W::Params>;
+
+    fn logits(desc: &RouteSpec<Desc<W>>, rows: DType) -> DType {
+        logits_of(desc, rows)
+    }
 
     fn settings(
         desc: &RouteSpec<Desc<W>>,
@@ -361,31 +391,98 @@ where
     /// its record can't hold.
     pub fn experts(&self) -> Result<Vec<ExpertsOfPart<K>>> {
         let rows = self.activations()?;
-        let routes = self.routes()?;
+        let experts = self.routes()?.experts;
         let mut parts = Vec::new();
-        for declaration in self.declarations() {
-            let Declaration::Experts(declared) = declaration else {
-                continue;
-            };
-            let piece = &declared.piece;
+        for declared in self.experts_declared() {
             let params = params_of::<K, _>(declared, rows)?;
-            let under = self.under(&declared.name);
-            let names = (0..routes.experts).map(|expert| {
-                let record = format!("{under}.{}.{expert}", piece.records);
-                piece.expert.names(Some(&record))
-            });
             let layer = LayerNames {
                 layer: declared.key,
-                experts: names.collect(),
+                experts: self.records_of(declared, experts).collect(),
                 shapes: K::shapes(&params),
-                optional: piece.optional,
+                optional: declared.piece.optional,
             };
             parts.push((layer, params));
         }
         parts.sort_by_key(|(layer, _)| layer.layer);
         Ok(parts)
     }
+
+    /// The names of every matrix of every part's records, in full, as [`experts`](Self::experts) names them: known before the rows'
+    /// type is. Fails for a spec without its routes.
+    pub fn records(&self) -> Result<BTreeSet<String>> {
+        let experts = self.routes()?.experts;
+        let records = self.experts_declared();
+        let records = records.flat_map(|declared| self.records_of(declared, experts));
+        Ok(records.flatten().collect())
+    }
+
+    /// Each part's router on the host, by key: `[experts, hidden]` in `f32`, read from `source` in `format` as its description says.
+    /// Fails for a spec whose rows' type isn't known yet ([`typed`](Self::typed)).
+    pub fn routers<Q: QuantFormat>(
+        &self,
+        format: &Q,
+        source: &impl TensorSource,
+    ) -> Result<BTreeMap<u16, Vec<f32>>> {
+        let mut routers = BTreeMap::new();
+        self.each_router(format, source, |key, values| {
+            routers.insert(key, values);
+            Ok(())
+        })?;
+        Ok(routers)
+    }
+
+    /// Hands each part's router, read as [`routers`](Self::routers) reads it, to `each` with its key, one at a time.
+    pub fn each_router<Q: QuantFormat>(
+        &self,
+        format: &Q,
+        source: &impl TensorSource,
+        mut each: impl FnMut(u16, Vec<f32>) -> Result<()>,
+    ) -> Result<()> {
+        let (rows, experts) = (self.activations()?, self.routes()?.experts);
+        for declared in self.experts_declared() {
+            let read = &declared.piece.router;
+            let name = joined(Some(&self.under(&declared.name)), &read.name);
+            let rounded = read.rounded.then_some(rows.dtype);
+            let values = router_values(format, source, &name, [experts, rows.width], rounded)?;
+            each(declared.key, values)?;
+        }
+        Ok(())
+    }
+
+    /// Each part's experts' settings, by key, as [`experts`](Self::experts) gives them, without their records' names.
+    pub fn expert_params(&self) -> Result<BTreeMap<u16, K::Params>> {
+        let rows = self.activations()?;
+        (self.experts_declared())
+            .map(|declared| Ok((declared.key, params_of::<K, _>(declared, rows)?)))
+            .collect()
+    }
+
+    /// Its declarations of experts, in order.
+    fn experts_declared(&self) -> impl Iterator<Item = &DeclaredOf<C>> {
+        self.declarations()
+            .iter()
+            .filter_map(|declaration| match declaration {
+                Declaration::Experts(declared) => Some(declared),
+                _ => None,
+            })
+    }
+
+    /// The names of the matrices of each of the `experts` records of `declared`: `{records}.{e}` under its name and the spec's prefix.
+    fn records_of<'d>(
+        &self,
+        declared: &'d DeclaredOf<C>,
+        experts: usize,
+    ) -> impl Iterator<Item = Vec<String>> + 'd {
+        let (piece, under) = (&declared.piece, self.under(&declared.name));
+        (0..experts).map(move |expert| {
+            let record = format!("{under}.{}.{expert}", piece.records);
+            piece.expert.names(Some(&record))
+        })
+    }
 }
+
+/// A declaration of experts of a spec of choices `C`.
+type DeclaredOf<C> = DeclaredExperts<Desc<<C as Choices>::Experts>, Desc<<C as Choices>::Feed>>;
 
 /// The settings of the experts of `declared`, for rows `rows`: refused, naming their key, if their records can't hold them.
 fn params_of<K, F>(
@@ -515,17 +612,10 @@ where
 
         let loader = &cx.loader;
         let mut gates = BTreeMap::new();
-        for declaration in resolved.declarations() {
-            let Declaration::Experts(declared) = declaration else {
-                continue;
-            };
-            let read = &declared.piece.router;
-            let name = joined(Some(&resolved.under(&declared.name)), &read.name);
-            let shape = [spec.experts, cx.hidden];
-            let rounded = read.rounded.then_some(cx.dtype);
-            let values = router_values(loader.format, loader.source, &name, shape, rounded)?;
-            gates.insert(declared.key, R::weights(loader.f32s(&values)?));
-        }
+        resolved.each_router(loader.format, loader.source, |key, values| {
+            gates.insert(key, R::weights(loader.f32s(&values)?));
+            Ok(())
+        })?;
 
         let way = W::runner(loader.backend, &catalog, &store)?;
         Ok(Routed {

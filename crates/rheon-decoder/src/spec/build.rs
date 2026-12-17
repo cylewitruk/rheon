@@ -143,8 +143,33 @@ where
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
 {
+    let resolved = Arc::new(resolved.typed(format, source)?);
+    build_shared(resolved, backend, format, source, experts)
+}
+
+/// The same of `resolved`, its rows' type known ([`Resolved::typed`]), shared with whoever else holds it.
+pub fn build_shared<C, B, Q, S, T>(
+    resolved: Arc<Resolved<C>>,
+    backend: Arc<B>,
+    format: &Q,
+    source: &T,
+    experts: <C::Experts as ExpertsOn<B, Q, S>>::Input,
+) -> Result<Built<C, B, Q, S>>
+where
+    C: Choices<Tokens = NoTokens, Join = NoDraft, Shortcut: ResidualKind>,
+    C::Experts: ExpertsOn<B, Q, S>,
+    B: Linear<Q> + Residual<C::Shortcut>,
+    Q: QuantFormat,
+    T: TensorSource,
+    C::Mixer: Mixer<B, Q>,
+    C::Feed: Feed<B, Q>,
+    C::Ends: Ends<B, Q>,
+    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
+    Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
+    Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
+{
     // The experts are what the spec describes before anything is uploaded.
-    let resolved = resolved.typed(format, source)?;
     C::Experts::check(&resolved, &experts)?;
     let spec = load(&resolved, &*backend, format, source)?;
 
@@ -210,5 +235,5 @@ where
         ends: spec.ends,
         draft: None,
     };
-    Decoder::with_experts(backend, Arc::new(resolved), loaded, experts)
+    Decoder::with_experts(backend, resolved, loaded, experts)
 }
