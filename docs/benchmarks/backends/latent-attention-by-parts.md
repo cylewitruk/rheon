@@ -3,10 +3,12 @@
 A step of GLM-5's latent attention layer, with its index, on Metal, three ways: `original`, the backend's whole op before it moved
 onto shared parts; `whole`, the same op after the move, with its ranking of a group's rows together again; and `parts`, the layer
 composed of the shared parts. The bar for `parts` to replace the whole op: in every case but the timed-only ones, against `original`
-and against `whole`, the upper end of the 95% interval of its time over theirs, unrounded, under 1.05. It isn't met: 18 of the 112
-comparisons are over it, in 13 of 56 cases; in 7 of the 18 the interval straddles 1.05. The first run (2026-12-16), before the
-changes measured here, had 52 over, in 35 cases. [After the read launches rows first](#after-the-read-launches-rows-first), every
-prompt passes, and what is over is single-row decode, whose times sit on the steps of the launches that keep the GPU awake.
+and against `whole`, the upper end of the 95% interval of its time over theirs, unrounded, under 1.05. It is met: with the launches
+that keep the GPU awake [50 µs long in every arm](#the-bar-with-short-launches-to-keep-the-gpu-awake), every case passes against
+both. In the run below, with launches of 500 µs, 18 of the 112 comparisons were over it, in 13 of 56 cases; in 7 of the 18 the
+interval straddled 1.05. The first run (2026-12-16), before the changes measured here, had 52 over, in 35 cases. [After the read
+launches rows first](#after-the-read-launches-rows-first), every prompt passed, and what was over was single-row decode, whose
+times sat on the steps of those launches.
 
 ## Setup
 
@@ -152,12 +154,13 @@ rest once.
   four sequences and every prompt after 32,768 rows, `whole` / `original` is 0.62 to 0.93; after no history, 0.99 to 1.00.
 - **`whole` is slower than `original` on adjacent caches and the mixed chunk,** 1.18 to 1.38 in four of the eight adjacent cases and
   1.18 to 1.21 on `mixed-prompt16`. The first run's medians, before these changes, give the same ratios within noise (adjacent 0.81
-  to 1.38, mixed 1.17 to 1.21): the slowdown predates them, and its cause isn't traced. `parts` doesn't have it: 0.88 to 1.05 of
+  to 1.38, mixed 1.17 to 1.21): the slowdown predates them. With launches of 50 µs it is
+  [gone](#the-bar-with-short-launches-to-keep-the-gpu-awake). `parts` doesn't have it: 0.88 to 1.05 of
   `original` on adjacent caches.
 - **Where `parts` gained:** segmented decode at 128,000 takes 0.45 to 0.57 of `original`'s time and 0.60 to 0.73 of `whole`'s (in
   the first run 0.76 to 0.86, and level with or up to 8% behind `whole`); blocks of 1, 0.67 to 0.76 of `original`'s (was 1.12 to
   1.17). Prompts after no history pass in both profiles (Replay was 5 to 15% slower), and so does decode at 2,047 and 4,096.
-- **Still over the bar:** decode at 2,049, where the row ranks, `parts` / `whole` 1.06 to 1.45 and `parts` / `original` 0.95 to
+- **Over the bar at 500 µs:** decode at 2,049, where the row ranks, `parts` / `whole` 1.06 to 1.45 and `parts` / `original` 0.95 to
   1.31; 512-row Native prompts after 32,768, 1.31 to 1.32 of `original`'s time and 1.41 to 1.43 of `whole`'s; 16- and 17-row Native
   prompts after 32,768, 1.08 to 1.13 of the now faster `whole`'s (0.94 to 0.97 of `original`'s); and three whose intervals straddle
   1.05: four sequences, 4 bits, Native, against `whole` (1.046), adjacent at 32,768, `bf16`, Native, against `whole` (1.058), and
@@ -213,3 +216,91 @@ Every prompt passes: 512 rows after 32,768 take 1.004 to 1.007 of `whole`'s time
 (was 1.31 to 1.32), 16 and 17 rows 0.96 to 1.00 of `whole`'s (was 1.08 to 1.13). Over the bar are single-row decode at 2,049 and
 adjacent at 32,768 with `bf16`, Native: the cases whose samples sit on the steps of the launches that keep the GPU awake. The A/A
 controls: of 20, the median upper end is 1.003; 4 reach outside 0.95 to 1.05. Raw results: `glm5-latent-rowsfirst-2026-12-17`.
+
+## The bar, with short launches to keep the GPU awake
+
+The bar met. The whole run again on the same host on 2026-12-17 (3 h 45 min), every case and pair as [above](#setup), but with the
+launches that keep the GPU awake 50 µs long in all three arms (the length now the default, [measured](keep-awake-launch-length.md)).
+Built at `6a3bb61` as `bench/glm5-latent.toml` says there, `original` with `original-awake.patch` (`original`'s engine
+`d1df2d0c…`, the other two's `f11649fa…`). The bytes of every case were equal, as above. Three comparisons were over the bar,
+`parts` / `whole` on single-row decode with 4 bits at 2,047 (Native) and 2,049 (both profiles), estimates 1.009 to 1.034 with
+intervals up to 1.08, where `parts` against itself reached 1.081 too. The four single-row 4-bit decode cases at 2,047 and 2,049 were
+timed again with 16 blocks, the same binaries, inputs and settings (9 min; `whole` against `parts` and each arm against itself), and
+their rows (¹) give that run's `parts` / `whole`, estimate and interval. Pooled with the 6-block run, the three misses' upper ends
+would be about 1.007 to 1.028. Only those cases were timed again, so the bar holds case by case, not as one 95% claim over the matrix.
+Columns: the case; `parts` / `original` and `parts` / `whole` as [above](#setup); the verdict.
+
+| Case | History | Rows | Weights | Profile | `parts` / `original` | `parts` / `whole` | Verdict |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| Decode, one row | 2,047 | 1 | `bf16` | Native | 0.977 (0.973 to 0.981) | 1.002 (0.994 to 1.010) | Pass |
+| Decode, one row | 2,047 | 1 | `bf16` | Replay | 0.980 (0.978 to 0.983) | 0.998 (0.994 to 1.002) | Pass |
+| Decode, one row | 2,047 | 1 | 4 bits | Native | 0.977 (0.940 to 1.016) | 0.979 (0.961 to 0.997) ¹ | Pass |
+| Decode, one row | 2,047 | 1 | 4 bits | Replay | 0.964 (0.943 to 0.985) | 1.008 (1.001 to 1.015) ¹ | Pass |
+| Decode, one row | 2,049 | 1 | `bf16` | Native | 0.973 (0.969 to 0.977) | 1.003 (0.999 to 1.006) | Pass |
+| Decode, one row | 2,049 | 1 | `bf16` | Replay | 0.977 (0.974 to 0.980) | 1.006 (1.001 to 1.011) | Pass |
+| Decode, one row | 2,049 | 1 | 4 bits | Native | 0.894 (0.863 to 0.925) | 0.994 (0.974 to 1.015) ¹ | Pass |
+| Decode, one row | 2,049 | 1 | 4 bits | Replay | 0.970 (0.942 to 0.999) | 1.006 (0.992 to 1.021) ¹ | Pass |
+| Decode, one row | 4,096 | 1 | `bf16` | Native | 0.963 (0.958 to 0.967) | 1.004 (1.002 to 1.006) | Pass |
+| Decode, one row | 4,096 | 1 | `bf16` | Replay | 0.958 (0.955 to 0.961) | 1.000 (0.997 to 1.002) | Pass |
+| Decode, one row | 4,096 | 1 | 4 bits | Native | 0.910 (0.874 to 0.946) | 1.004 (0.968 to 1.042) | Pass |
+| Decode, one row | 4,096 | 1 | 4 bits | Replay | 0.904 (0.878 to 0.930) | 1.013 (0.998 to 1.028) | Pass |
+| Decode, one row | 32,768 | 1 | `bf16` | Native | 0.725 (0.724 to 0.727) | 0.856 (0.853 to 0.860) | Pass |
+| Decode, one row | 32,768 | 1 | `bf16` | Replay | 0.710 (0.709 to 0.711) | 0.846 (0.845 to 0.848) | Pass |
+| Decode, one row | 32,768 | 1 | 4 bits | Native | 0.627 (0.622 to 0.632) | 0.788 (0.785 to 0.791) | Pass |
+| Decode, one row | 32,768 | 1 | 4 bits | Replay | 0.607 (0.605 to 0.610) | 0.781 (0.776 to 0.786) | Pass |
+| Decode, one row | 128,000 | 1 | `bf16` | Native | 0.536 (0.535 to 0.537) | 0.715 (0.714 to 0.716) | Pass |
+| Decode, one row | 128,000 | 1 | `bf16` | Replay | 0.499 (0.499 to 0.500) | 0.691 (0.690 to 0.692) | Pass |
+| Decode, one row | 128,000 | 1 | 4 bits | Native | 0.474 (0.472 to 0.475) | 0.663 (0.661 to 0.664) | Pass |
+| Decode, one row | 128,000 | 1 | 4 bits | Replay | 0.430 (0.421 to 0.438) | 0.628 (0.623 to 0.633) | Pass |
+| Decode, four sequences | 32,768 | 1 | `bf16` | Native | 0.608 (0.606 to 0.609) | 0.779 (0.777 to 0.780) | Pass |
+| Decode, four sequences | 32,768 | 1 | `bf16` | Replay | 0.576 (0.575 to 0.577) | 0.761 (0.760 to 0.763) | Pass |
+| Decode, four sequences | 32,768 | 1 | 4 bits | Native | 0.566 (0.565 to 0.567) | 0.742 (0.739 to 0.746) | Pass |
+| Decode, four sequences | 32,768 | 1 | 4 bits | Replay | 0.544 (0.542 to 0.545) | 0.736 (0.734 to 0.739) | Pass |
+| Decode, caches adjacent | 32,768 | 1 | `bf16` | Native | 1.005 (1.002 to 1.008) | 1.004 (1.003 to 1.006) | Pass |
+| Decode, caches adjacent | 32,768 | 1 | `bf16` | Replay | 1.002 (0.986 to 1.018) | 1.006 (1.002 to 1.010) | Pass |
+| Decode, caches adjacent | 32,768 | 1 | 4 bits | Native | 0.976 (0.932 to 1.023) | 0.998 (0.988 to 1.007) | Pass |
+| Decode, caches adjacent | 32,768 | 1 | 4 bits | Replay | 0.990 (0.968 to 1.012) | 1.025 (1.018 to 1.033) | Pass |
+| Decode, caches adjacent | 128,000 | 1 | `bf16` | Native | 1.035 (1.032 to 1.037) | 1.011 (1.010 to 1.012) | Pass |
+| Decode, caches adjacent | 128,000 | 1 | `bf16` | Replay | 0.995 (0.992 to 0.998) | 1.007 (1.004 to 1.010) | Pass |
+| Decode, caches adjacent | 128,000 | 1 | 4 bits | Native | 1.032 (1.028 to 1.035) | 0.996 (0.995 to 0.998) | Pass |
+| Decode, caches adjacent | 128,000 | 1 | 4 bits | Replay | 1.001 (0.992 to 1.009) | 1.027 (1.021 to 1.032) | Pass |
+| Prompt | 0 | 16 | `bf16` | Native | 0.980 (0.977 to 0.983) | 0.992 (0.988 to 0.995) | Pass |
+| Prompt | 0 | 16 | `bf16` | Replay | 0.982 (0.978 to 0.986) | 0.986 (0.982 to 0.990) | Pass |
+| Prompt | 0 | 16 | 4 bits | Native | 0.979 (0.978 to 0.981) | 0.976 (0.974 to 0.978) | Pass |
+| Prompt | 0 | 16 | 4 bits | Replay | 0.997 (0.995 to 0.999) | 0.999 (0.995 to 1.002) | Pass |
+| Prompt | 0 | 17 | `bf16` | Native | 0.989 (0.987 to 0.990) | 0.992 (0.988 to 0.996) | Pass |
+| Prompt | 0 | 17 | `bf16` | Replay | 0.986 (0.983 to 0.989) | 0.993 (0.991 to 0.996) | Pass |
+| Prompt | 0 | 17 | 4 bits | Native | 0.981 (0.972 to 0.989) | 0.978 (0.977 to 0.980) | Pass |
+| Prompt | 0 | 17 | 4 bits | Replay | 0.999 (0.996 to 1.003) | 0.999 (0.997 to 1.000) | Pass |
+| Prompt | 0 | 512 | `bf16` | Native | 0.963 (0.962 to 0.965) | 0.971 (0.969 to 0.973) | Pass |
+| Prompt | 0 | 512 | `bf16` | Replay | 0.986 (0.981 to 0.991) | 0.994 (0.990 to 0.997) | Pass |
+| Prompt | 0 | 512 | 4 bits | Native | 0.967 (0.964 to 0.969) | 0.971 (0.970 to 0.972) | Pass |
+| Prompt | 0 | 512 | 4 bits | Replay | 0.995 (0.993 to 0.996) | 0.994 (0.993 to 0.995) | Pass |
+| Prompt | 32,768 | 16 | `bf16` | Native | 0.854 (0.853 to 0.856) | 0.963 (0.961 to 0.965) | Pass |
+| Prompt | 32,768 | 16 | `bf16` | Replay | 0.628 (0.627 to 0.628) | 0.694 (0.693 to 0.695) | Pass |
+| Prompt | 32,768 | 16 | 4 bits | Native | 0.862 (0.861 to 0.864) | 0.966 (0.963 to 0.969) | Pass |
+| Prompt | 32,768 | 16 | 4 bits | Replay | 0.667 (0.666 to 0.667) | 0.728 (0.726 to 0.729) | Pass |
+| Prompt | 32,768 | 17 | `bf16` | Native | 0.859 (0.856 to 0.862) | 0.954 (0.952 to 0.956) | Pass |
+| Prompt | 32,768 | 17 | `bf16` | Replay | 0.655 (0.655 to 0.656) | 0.762 (0.761 to 0.763) | Pass |
+| Prompt | 32,768 | 17 | 4 bits | Native | 0.851 (0.848 to 0.853) | 0.951 (0.949 to 0.954) | Pass |
+| Prompt | 32,768 | 17 | 4 bits | Replay | 0.663 (0.662 to 0.663) | 0.767 (0.765 to 0.768) | Pass |
+| Prompt | 32,768 | 512 | `bf16` | Native | 0.936 (0.935 to 0.936) | 1.010 (1.009 to 1.011) | Pass |
+| Prompt | 32,768 | 512 | `bf16` | Replay | 0.661 (0.659 to 0.662) | 0.753 (0.752 to 0.754) | Pass |
+| Prompt | 32,768 | 512 | 4 bits | Native | 0.936 (0.936 to 0.937) | 1.008 (1.007 to 1.008) | Pass |
+| Prompt | 32,768 | 512 | 4 bits | Replay | 0.693 (0.692 to 0.694) | 0.778 (0.777 to 0.778) | Pass |
+
+- **Every case passes,** against both baselines: `parts` / `whole` is 0.63 to 1.03 by estimate, its highest upper end 1.042
+  (decode at 4,096, 4 bits, Native); `parts` / `original` 0.43 to 1.04, its highest upper end 1.037 (adjacent at 128,000, `bf16`,
+  Native).
+- **Ahead:** segmented decode at 32,768 and 128,000, 0.43 to 0.73 of `original`'s time and 0.63 to 0.86 of `whole`'s; four
+  sequences, 0.54 to 0.61 and 0.74 to 0.78; prompts after 32,768, Replay 0.63 to 0.69 and 0.69 to 0.78, Native 0.85 to 0.94 of
+  `original`'s and 0.95 to 1.01 of `whole`'s. Level, within 0.89 to 1.04 of both: decode at 2,047 to 4,096, adjacent caches and
+  prompts after no history.
+- **The whole op's slowdown on adjacent caches and the mixed chunk is gone** at this length: `whole` / `original` 0.97 to 1.04
+  on adjacent caches (was up to 1.38) and 0.935 and 0.945 on `mixed-prompt16` (was 1.18 to 1.21).
+- **Timed only:** blocks of 1, `parts` / `original` 0.62 to 0.76 and `parts` / `whole` 0.79 to 0.87; `mixed-prompt16`, 0.89
+  to 0.91 and 0.95 to 0.96.
+- **The A/A controls:** of 186, the median upper end is 1.003 and the 90th percentile 1.011 (1.007 and 1.043 at 500 µs); 9 reach
+  outside 0.95 to 1.05. Of the re-time's 8, the highest upper end is 1.038.
+
+Raw results: `glm5-latent-bar-2026-12-17`, `glm5-latent-retime-2026-12-17`.
