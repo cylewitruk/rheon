@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 
 use super::{
     family::{
-        self, ExpertParts, ExpertSource, Family, LoadRouted, Loaded, Opened, OptionsOf, Reads,
-        Routed, Tables, tagged_as,
+        self, ExpertParts, ExpertSource, Family, FromFolder, LoadRouted, Loaded, Opened, OptionsOf,
+        Reads, Routed, Tables, tagged_as,
     },
     guesser::Routers,
     parts::failed,
@@ -122,7 +122,8 @@ fn token_map_in<T, Q>(
                 .into(),
         ));
     }
-    let tokens = Tokens::from_tokenizer_json(folder.dir.join("tokenizer.json")).map_err(failed)?;
+    let tokenizer = folder.folder()?.join("tokenizer.json");
+    let tokens = Tokens::from_tokenizer_json(tokenizer).map_err(failed)?;
     token_map(&tokens)
 }
 
@@ -131,22 +132,10 @@ impl<Q: FromFiles> ExpertSource<Q> for DeepSeek4 {
     type Experts = Experts<Q>;
     type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
 
-    fn prepare<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
-        config: (Config, &Value),
-        options: &OptionsOf<Self>,
-    ) -> Result<Prepared<'a, T, Q>> {
-        Ok(prepared(tensors, config, options))
-    }
-
     fn opened<'p, 'a, T: TensorSource + 'a>(
         prepared: &'p Prepared<'a, T, Q>,
     ) -> &'p Opened<'a, T, Q> {
         &prepared.folder
-    }
-
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
-        prepared.shared.clone()
     }
 
     fn catalog<'a, T: TensorSource + 'a>(
@@ -169,6 +158,20 @@ impl<Q: FromFiles> ExpertSource<Q> for DeepSeek4 {
 
     fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
         prepared.config.experts.picked
+    }
+}
+
+impl<Q: FromFiles> FromFolder<Q> for DeepSeek4 {
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (Config, &Value),
+        options: &OptionsOf<Self>,
+    ) -> Result<Prepared<'a, T, Q>> {
+        Ok(prepared(tensors, config, options))
+    }
+
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
+        prepared.shared.clone()
     }
 }
 
@@ -210,7 +213,8 @@ where
         let (settings, folder) = (&prepared.tables, &prepared.folder);
         let (map, count) = token_map_in(folder, settings)?;
         let tables = Tables::default();
-        let plane = |name: &String| settings.open(folder.dir, slice::from_ref(name), &tables);
+        let dir = folder.folder()?;
+        let plane = |name: &String| settings.open(dir, slice::from_ref(name), &tables);
         let open = |names: &[String]| match names {
             [values, scales] => ScaledRows::new(plane(values)?, plane(scales)?),
             _ => Err(Error::InvalidConfig(format!(

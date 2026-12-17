@@ -70,7 +70,7 @@ all of it, even for a helper, which the builder asks for its experts' ops alone.
 - **Measured:** [`rheon` against the examples it replaced](../../docs/benchmarks/text/rheon-against-the-examples.md) and
   [agent harnesses](../../docs/benchmarks/serving/agent-harnesses.md).
 - **Open:** DeepSeek-V4.1 isn't in the list ([plan 37](../../docs/plans/37-deepseek-v41.md#its-chat-format-and-serving)), nor
-  Qwen3.5, which has no family for the builder ([#165](https://github.com/cylewitruk/rheon/issues/165)). GLM-5.3-Flash's folder and two hosts
+  Qwen3.5, whose family has no chat format joined to it nor a migration ([#165](https://github.com/cylewitruk/rheon/issues/165)). GLM-5.3-Flash's folder and two hosts
   through today's builder ([#130](https://github.com/cylewitruk/rheon/issues/130)). `migrate` doesn't quantize yet:
   `examples/qwen4` (`qwen4-quantize`) writes Qwen4's 4-bit experts.
 

@@ -750,11 +750,8 @@ pub fn catalog_in<Q: QuantFormat>(
     prefix: &str,
 ) -> Result<ExpertCatalog<Experts<Q>>> {
     let params = expert(config)?;
-    let mut catalog = ExpertCatalog::default();
-    for layer in expert_names(config, prefix)? {
-        catalog.add_held(format, source, params, &layer)?;
-    }
-    Ok(catalog)
+    let layers = expert_names(config, prefix)?;
+    ExpertCatalog::held(format, source, layers.iter().map(|layer| (layer, params)))
 }
 
 /// The matrices of each layer's routed experts, as the authors name them, after `prefix`: the layer that guesses' too, a layer of their

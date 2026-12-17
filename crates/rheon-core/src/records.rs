@@ -387,6 +387,20 @@ impl<X: Experts> ExpertCatalog<X> {
         self.insert(format, source, (layer, params), &names.experts, held)
     }
 
+    /// The catalog of `layers`, each layer's names and its experts' settings, of the experts that `source` holds, with gaps for the
+    /// others, each added as [`add_held`](Self::add_held) adds it.
+    pub fn held<'n>(
+        format: &X::Quant,
+        source: &impl TensorSource,
+        layers: impl IntoIterator<Item = (&'n LayerNames, ExpertParams<X>)>,
+    ) -> Result<Self> {
+        let mut catalog = Self::default();
+        for (names, params) in layers {
+            catalog.add_held(format, source, params, names)?;
+        }
+        Ok(catalog)
+    }
+
     /// Adds layer `layer`, with those experts of `names` that `held` says `source` holds.
     fn insert(
         &mut self,

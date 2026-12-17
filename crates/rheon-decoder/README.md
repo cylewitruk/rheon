@@ -66,9 +66,10 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
   the workspace composes models so, one with a mixer of its own ([`examples/composed`](../../examples/composed/README.md)).
   Routed experts are composed too (`RoutedExperts`, `Spec::routes`, `Layer::experts`), numbered in the store as their layer or
   declaration says; `build_with` makes them of their catalog and store, and the made-up model of them composed so gives the logits
-  and kept rows of the one made by hand ([`rheon/tests/routed_spec.rs`](../rheon/tests/routed_spec.rs)).
-- **Open:** routed experts through the builder, and the other families as specs
-  ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
+  and kept rows of the one made by hand, built by hand or alone through the builder
+  ([`rheon/tests/routed_spec.rs`](../rheon/tests/routed_spec.rs)). What the builder asks of them before loading knows no backend:
+  their records' names (`Resolved::records`), routers on the host (`Resolved::routers`), and what a route ranks by (`RouteChoice`).
+- **Open:** a spec over ranks, and the other families as specs ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
 
 ## To know
 

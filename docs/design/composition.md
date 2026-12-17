@@ -110,8 +110,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   which checks the config and that the decoder numbers its parts before it makes its layers; it writes no loader. Its terms' addresses
   are the spec's parts', as they were its own. Qwen3.5's spec (`rheon_arch_qwen35::spec`) is of its config and of where a checkpoint
   keeps its tensors (`Home`: `within` is its prefix without the last dot, or none for an empty one): its layers' two kinds of mixers, routed experts and the
-  shared feed beside them; built by `build_with` of its catalog and store. Tied ends name the embedding for both, so that a head stored
-  apart isn't read.
+  shared feed beside them; built by `build_with` of its catalog and store, or by the builder, its loading contract its spec's
+  (`Specced`, [below](#builder)). Tied ends name the embedding for both, so that a head stored apart isn't read.
 - **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
   `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model
@@ -127,10 +127,12 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   one number, or one run twice. A route makes its router's weights by `RouteOn`: those that pick the best by score alone, until what
   else a route picks by has a description. What is known of them before anything is loaded knows
   no backend: the rows' type, said or that of the first of the ends' tables a source holds (`Resolved::typed`, `RowType`), and each
-  part's records' names and settings (`Resolved::experts`), of which a catalog is made. `build_with` makes the decoder of their catalog
+  part's records' names and settings (`Resolved::experts`; the names alone, `Resolved::records`, before the rows' type is known), of
+  which a catalog is made, and each part's router on the host (`Resolved::routers`). `build_with` makes the decoder of their catalog
   and store (`ExpertsOn`), refused before anything is uploaded unless the catalog holds each part's experts, as many and of the
-  settings described, each part's router read and uploaded; `build` is the same for a model without them. The builder doesn't
-  build them yet.
+  settings described, each part's router read and uploaded; `build` is the same for a model without them. A route names what it
+  scores and picks by and its logits' type (`RouteChoice`), as a guesser ranks experts. The builder builds them alone
+  ([below](#builder)).
 
 ## Builder
 
@@ -153,25 +155,35 @@ let mut ready = Engine::for_model::<Glm53Flash>()
 that names its family and says what a checkpoint of it can't be without: whether it routes to experts (`Dense` or `Routed`), the tags
 of its config, whether a config fits, and whether its experts may have a folder of their own. `LoadDense` or `LoadRouted` is how it
 loads on a backend from tensors in a format, and `HasText` or `HasTokenizer` what its text files hold. A model with routed experts
-is an `ExpertSource` first, on no backend: its folder read once, its experts' catalog, what ranks share and what records run with.
-A rank that serves experts asks for that alone, and of its backend only what runs experts (`ExpertBackend`); `LoadRouted`, the model
-on a backend, and `RoutedBackend`, which also chooses tokens, are the routing rank's and a rank alone's. A `Release` is a model held
+is an `ExpertSource` first, on no backend: its tensors read once, its experts' catalog and what records run with; a family's model
+prepares it of its folder, its config as read and as it is, and says what ranks share beside the config (`FromFolder`). A rank that
+serves experts asks for that alone, and of its backend only what runs experts (`ExpertBackend`); `LoadRouted`, the model on a backend,
+and `RoutedBackend`, which also chooses tokens, are the routing rank's and a rank alone's. These are implemented once for every
+model composed in code (`Spec<C>`, of `FromSpec`: its catalog of `ExpertCatalog::held`, its routers of `family::gates`, as Qwen4's
+are, guessed in the order its layout runs its experts; the loaded model shares its resolved spec by `Arc`, `spec::build_shared`), and a
+family's model that is its spec (`Specced`: its choices, its spec of its config, and what of its options changes what the spec computes)
+has them of its spec, its tensors its folder's, ranks sharing its rows' type and those options (under a name of their own) beside its
+config. Its experts' records are read by the names its spec gives them; those its family names (`Family::experts`) tell only how a
+folder keeps them. A release forwards its model's order. A `Release` is a model held
 to the sizes it was released in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is refused when the engine is built, naming the
 first that differs.
 
 **The config that is read and the one that runs.** A family's `Config` is what its crate reads of a `config.json`, and only it is
 `DeserializeOwned`. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family whose model is
 its spec, as Llama's is, makes the spec of the config it read, and runs with the resolved spec (`Loaded::of_decoder`), as
-`Engine::composed` does; nothing of the read config stays. A routed model still runs with the config it read.
+`Engine::composed` does; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's runs with
+its resolved spec.
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
-([above](#models-composed-in-code)): the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, and the steps that need
-a family (`with_experts`, `routing_over`, `serving_over`, text) are a family's alone. Its tensors need no folder (`Tensors::of`), which a
-family's model can't be built without. A folder's `config.json`, if it has one, is read only for what it says of quantization. The
-matrices that are held against the format are exactly those the spec loads (`Resolved::names`, of each description's `Named`), as
-the source holds them; a reply ends at its stops alone, where a family's takes the end tokens its folder gives in their place. A family
-holds a folder to what it reads (`Family::reads`), which may be wider than its spec's names: Llama's reads every tensor under a layer's
-name. Dense and alone today.
+([above](#models-composed-in-code)): the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by
+its experts' kind (`SpecKind`), and the steps that need a family (`routing_over`, `serving_over`, text) are a family's alone;
+`with_experts` is a routed spec's too. Its tensors need no folder (`Tensors::of`), which a family's model can't be built without. A
+folder's `config.json`, if it has one, is read only for what it says of quantization. The matrices that are held against the format are
+exactly those the spec loads (`Resolved::names`, of each description's `Named`), and its experts' records (`Resolved::records`), as the
+source holds them (`Opened::described`); a reply ends at its stops alone, where a family's takes the end tokens its folder gives in their
+place. A family holds a folder to what it reads (`Family::reads`), which may be wider than its spec's names: Llama's reads every tensor
+under a layer's name. Its experts are read from the tensors given (`OnDemand::keeping(Faded).reading(Given)`) unless told otherwise.
+Alone today: ranks don't compare specs yet.
 
 **The form tensors are stored in** (`rheon::builder::tensors`). A call names the format's type, as kernels are chosen by it:
 `stored_as::<Q>()`, with `Dense` for unquantized weights, or `stored_with(numbers)`. The format makes itself from the folder's files
@@ -209,15 +221,16 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
 
 | Part | Contract (`rheon::builder`) | Unless told otherwise | Its settings |
 | ---- | ---- | ---- | ---- |
-| The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `OnDemand`, over a reader (`MakeReader`: `Disks`, or `Given`) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
+| The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `OnDemand`, over a reader (`MakeReader`: `Disks`, a family's; or `Given`, a composed model's) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
 | What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
 | The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | None: a rank alone. `inproc`'s two ends make themselves; `AppleRdma` (`builder::metal`) makes either end, from JACCL's environment or from a device and the routing end's address | `link` |
 | Who runs which expert | `placement::AssignExperts`, on the rank that routes | `HelperShare` | `placement` |
 
 A store is made in two phases. Its sources are opened first, which says what experts the rank holds. Once the placement is known, the
 store is made for the experts the rank runs: those to be loaded first are, and whether they stay is told to the guesser. So a store that
-must know its experts up front, such as `Resident`, can be one. What a store reads from is opened of the experts' folder and of their
-tensors as the model reads them (`ExpertFiles`): `Disks` reads the folder's files, and `Given` the tensors the builder is given, slices of
+must know its experts up front, such as `Resident`, can be one. What a store reads from is opened of the experts' folder, if they have
+one, and of their tensors as the model reads them (`ExpertFiles`): `Disks` reads the folder's files, refused without one, and `Given` the
+tensors the builder is given, slices of
 stacks among them, which it holds for as long as the store lives (an `Arc` of them shares them, where a bare `TensorFile` is copied whole); it has an
 expert if they hold its record, and its slots are as large as the largest of those. A rank that serves makes its store and its guesser when it hears its
 number and the placement, before it answers, and acknowledges what its guesser, as made, observes (below). What assigns experts is given the catalog and what each rank holds, and gives each expert an owner;
@@ -241,7 +254,7 @@ that crate depends on `rheon`. The builder takes any backend it can prepare (`Pr
 feature of `rheon`), and a model loads on any that has the ops it is bounded by, written once for all of them: `rheon`'s tests compile
 its made-up family's models (`rheon::testing`), dense and with routed experts, through the builder on all three, and each family's
 crate its own on those whose ops they ask for (GLM-5's and Llama's on all three, Qwen4's on the CPU's and Metal's, and a rank serving
-its experts on CUDA's too), which for CUDA's is all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`);
+its experts on CUDA's too, Qwen3.5's on the CPU's), which for CUDA's is all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`);
 `rheon::ranks::{routing, serving}` put a rank together for any architecture, backend, store and link, and the builder over them.
 
 **Settings** are layers merged into one document (`rheon::settings`), of which each part reads its own section, strictly, with its

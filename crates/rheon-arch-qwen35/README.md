@@ -1,29 +1,31 @@
 # rheon-arch-qwen35
 
 Qwen3.5 with experts for rheon: layers of gated delta attention, and every fourth of attention over all rows, each followed by
-routed experts and a shared one. A `Decoder` of `rheon-decoder`, with its settings, tensor names, choices and chat format. Qwen4
-builds on its layers. Qwen3.5 is a spec of `rheon-decoder`'s pieces, and runs only from code for now, as it has no family for the builder.
+routed experts and a shared one. A `Decoder` of `rheon-decoder`, with its settings, tensor names, choices and chat format, and its
+family for the builder. Qwen4 builds on its layers. Qwen3.5 is a spec of `rheon-decoder`'s pieces, built from code or by the builder.
 
 ## Where it fits
 
-- **A model, not yet a family:** it has no `family` module, so neither the builder (`rheon::Engine::for_model`) nor `rheon`
-  opens a folder of it, and its chat format is joined to no model ([#165](https://github.com/cylewitruk/rheon/issues/165)).
+- **A family for the builder** (`family`): `Qwen35Family`, and its model with experts, `family::Qwen35`, which is its spec
+  (`rheon::family::Specced`), so its loading contract is its spec's: `rheon::Engine::for_model::<family::Qwen35>()` builds it from a
+  folder, alone or over ranks. `rheon` doesn't list it, and its chat format is joined to no model
+  ([#165](https://github.com/cylewitruk/rheon/issues/165)).
 - **Its spec:** `spec` makes the model's description (`rheon_decoder::spec`) of its config and of where a checkpoint keeps its
   tensors (`names`): each layer's gated delta attention or attention, then its routed experts and the shared expert beside them.
   `catalog` lists its experts by the spec, and `load` builds it (`spec::build_with`) over a backend, a format, a tensor source, an
-  expert catalog and a store. `tests/by_hand.rs` holds it to the loader that made it by hand, until the builder's tests cover it.
+  expert catalog and a store; the builder's model is the same (`tests/builder.rs`).
 - **Shares code with Qwen4:** [`rheon-arch-qwen4`](../rheon-arch-qwen4) depends on it for the layers the two have in common
   (gated delta attention, attention with an output gate, the routed experts and their route, the shared expert, tensor names and
   MLX's stacks).
-- **Depends on** `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-experts`, and `rheon-chat` and
-  `rheon-tokens` for its text; not on `rheon`, nor on a backend. **Used by** `rheon-arch-qwen4`. Its tests run its made-up model on
+- **Depends on** `rheon` for its family, `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-experts`, and
+  `rheon-chat` and `rheon-tokens` for its text; not on a backend. **Used by** `rheon-arch-qwen4`. Its tests run its made-up model on
   Metal and CUDA (`tests/devices.rs`), and so dev-depend on those backends.
 
 [Ready-made parts](../../docs/design/ready-made.md) owns the subject; the rest is in [the crate's documentation](src/lib.rs).
 
 | Reads | How |
 | ---- | ---- |
-| Releases | A `config.json` alone or under `text_config`, as transformers' `qwen3_5_moe` writes it; the tag isn't checked, as nothing detects a folder of it yet. Aimed at Qwen3.5-35B-A3B and -122B-A10B; every size comes from the config |
+| Releases | A `config.json` alone or under `text_config`, as transformers' `qwen3_5_moe` writes it, tagged so (`qwen3_5_moe`, `qwen3_5_moe_text`), which `rheon::builder::detect` tells; `rheon` doesn't list it yet. Aimed at Qwen3.5-35B-A3B and -122B-A10B; every size comes from the config |
 | Formats | The checkpoint as MLX's converter writes it: norms as applied, experts in MLX's stacks. Tested unquantized and in MLX's 4-bit `Affine`. Not yet the authors' own files (`model.language_model.` names, norms applied as `1 + w`) |
 | Chat format | The checkpoint's template, rendered as transformers renders it; replies read as transformers' fallback for `qwen3_5` reads them; arguments coerced by the tool's schema. Thinking on or off (`enable_thinking`); an effort is refused; a developer message is rendered as a system one |
 
@@ -49,14 +51,31 @@ let store = Resident::load(&*backend, &reader, keys)?; // `keys`: every layer's 
 let model = load(backend, &config, &Dense, &source, catalog, store)?;
 ```
 
+From `tests/builder.rs`, through the builder from a checkpoint's folder, its experts read from disk as routes pick them:
+
+```rust,ignore
+use rheon::{Dense, Engine, cpu::Backend, family::Tensors, safetensors::Checkpoint, settings::Layers};
+use rheon_arch_qwen35::family::Qwen35;
+
+let tensors = Checkpoint::read(&dir)?;
+let mut ready = Engine::for_model::<Qwen35>()
+    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
+    .using_backend(Backend::new())
+    .with_settings(Layers::new().change("store.gib=1")?.settings()?)
+    .build()?;
+```
+
 ## State
 
 - **A made-up model,** whole: on the CPU against the authors' code, logits after each layer, unquantized and as a 4-bit
   converter writes it; on Metal near the CPU's and the authors', the same bytes however its steps are cut, beside others and
   after a check kept in part (`tests/devices.rs`); on CUDA, the same tests, waiting for a GPU, as CUDA's kernels have run on none.
+  Through the builder on the CPU, from a folder: the logits and tokens of its `load`, its experts held or read from disk as routes
+  pick them and guessed ahead, unquantized and as a 4-bit converter writes it, tied ends from the embedding, and alone or over two
+  ranks in one process the same tokens (`tests/builder.rs`).
 - **No real checkpoint has run,** and no speed is measured.
-- **Open,** in [#165](https://github.com/cylewitruk/rheon/issues/165): a family for the builder; Qwen3.5-35B on one host and the comparison with
-  MLX over the same files; Qwen3.5-122B on two hosts; the authors' own checkpoints.
+- **Open,** in [#165](https://github.com/cylewitruk/rheon/issues/165): its chat format, a migration and `rheon`'s list; Qwen3.5-35B on one
+  host and the comparison with MLX over the same files; Qwen3.5-122B on two hosts; the authors' own checkpoints.
 
 ## Measured
 

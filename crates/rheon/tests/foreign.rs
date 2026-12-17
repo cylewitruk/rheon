@@ -17,8 +17,8 @@ use rheon::{
     experts_ssd::contiguous::{Manifest, Progress},
     experts_store::Home,
     family::{
-        self, ExpertParts, ExpertSource, Family, Form, LoadRouted, Loaded, Migrate, Opened, Reads,
-        Release, Routed, Size, Sizes, Tensors, tagged_as,
+        self, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded, Migrate,
+        Opened, Reads, Release, Routed, Size, Sizes, Tensors, tagged_as,
     },
     migrate::MigrateSettings,
     predict::Gate,
@@ -87,23 +87,10 @@ where
     type Experts = <MadeUpRouted as ExpertSource<Q>>::Experts;
     type Prepared<'a, T: TensorSource + 'a> = <MadeUpRouted as ExpertSource<Q>>::Prepared<'a, T>;
 
-    fn prepare<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
-        config: (Config, &Value),
-        options: &Options,
-    ) -> Result<Self::Prepared<'a, T>> {
-        <MadeUpRouted as ExpertSource<Q>>::prepare(tensors, config, options)
-    }
-
     fn opened<'p, 'a, T: TensorSource + 'a>(
         prepared: &'p Self::Prepared<'a, T>,
     ) -> &'p Opened<'a, T, Q> {
         <MadeUpRouted as ExpertSource<Q>>::opened(prepared)
-    }
-
-    /// What the made-up model shares, by a name that a format's might have too.
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
-        json!({"arithmetic": <MadeUpRouted as ExpertSource<Q>>::shared(prepared)})
     }
 
     fn catalog<'a, T: TensorSource + 'a>(
@@ -125,6 +112,24 @@ where
 
     fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
         <MadeUpRouted as ExpertSource<Q>>::top(prepared)
+    }
+}
+
+impl<Q: FromFiles> FromFolder<Q> for NestedRouted
+where
+    MadeUpRouted: FromFolder<Q>,
+{
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (Config, &Value),
+        options: &Options,
+    ) -> Result<Self::Prepared<'a, T>> {
+        <MadeUpRouted as FromFolder<Q>>::prepare(tensors, config, options)
+    }
+
+    /// What the made-up model shares, by a name that a format's might have too.
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
+        json!({"arithmetic": <MadeUpRouted as FromFolder<Q>>::shared(prepared)})
     }
 }
 

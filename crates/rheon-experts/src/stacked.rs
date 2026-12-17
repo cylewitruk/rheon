@@ -341,8 +341,11 @@ impl<S: TensorSource> TensorSource for Stacked<S> {
         }
     }
 
+    /// As its stacks may, then as the source may.
     fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
-        self.stacks.called(name)
+        let mut called = self.stacks.called(name);
+        called.extend(self.source.called(name));
+        called
     }
 }
 

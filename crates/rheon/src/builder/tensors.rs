@@ -57,17 +57,25 @@ pub struct NoFolder;
 /// Where tensors are kept: in a folder, `&Path`, or in none, [`NoFolder`].
 pub trait Dir: Copy {
     /// The folder, if they have one.
-    fn folder(&self) -> Option<&Path>;
+    fn folder<'d>(self) -> Option<&'d Path>
+    where
+        Self: 'd;
 }
 
 impl Dir for &Path {
-    fn folder(&self) -> Option<&Path> {
+    fn folder<'d>(self) -> Option<&'d Path>
+    where
+        Self: 'd,
+    {
         Some(self)
     }
 }
 
 impl Dir for NoFolder {
-    fn folder(&self) -> Option<&Path> {
+    fn folder<'d>(self) -> Option<&'d Path>
+    where
+        Self: 'd,
+    {
         None
     }
 }
@@ -271,11 +279,11 @@ impl Names {
 }
 
 /// A model's folders opened: each one's tensors by the family's own names, and the format they are stored in, every matrix of them held
-/// against it.
+/// against it. Or tensors without a folder, of a model composed in code, by the names its spec gives them.
 pub struct Opened<'a, T, Q> {
-    /// The model's folder.
-    pub dir: &'a Path,
-    /// Where the family's own names are.
+    /// The model's folder, if it has one.
+    pub dir: Option<&'a Path>,
+    /// Where the family's own names are: none of a model composed in code, whose spec names its tensors in full.
     pub home: Home,
     /// The model folder's tensors.
     pub tensors: Stacked<&'a T>,
@@ -287,8 +295,8 @@ pub struct Opened<'a, T, Q> {
 
 /// The folder that routed experts are read from, as [`Opened`] has the model's.
 pub struct OpenedExperts<'a, T, Q> {
-    /// The folder.
-    pub dir: &'a Path,
+    /// The folder, if they have one.
+    pub dir: Option<&'a Path>,
     /// Its tensors.
     pub tensors: Stacked<&'a T>,
     /// The experts that the model loads, by layer, as the family names them.
@@ -341,7 +349,7 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
             kept = model.kept(&ways, &experts, &format);
         }
         let mut experts = OpenedExperts {
-            dir: tensors.dir,
+            dir: Some(tensors.dir),
             tensors: Stacked {
                 source: tensors.source,
                 stacks: kept.unwrap_or_else(|| ways.each_in(home)),
@@ -359,7 +367,7 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
             let format = folder.format::<Q>(said, |reads| reads == Reads::Expert, false)?;
             let kept = folder.kept(&ways, &experts.names, &format);
             experts = OpenedExperts {
-                dir,
+                dir: Some(dir),
                 tensors: Stacked {
                     source,
                     stacks: kept.unwrap_or_else(|| ways.each_in(home)),
@@ -370,7 +378,7 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
             };
         }
         Ok(Self {
-            dir: tensors.dir,
+            dir: Some(tensors.dir),
             home: own,
             tensors: Stacked {
                 source: model.source,
@@ -380,6 +388,78 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
             experts,
         })
     }
+
+    /// `tensors`, of a model composed in code that reads each as `read_as` says, a folder's `config.json`, if they have one, read for
+    /// what it says of quantization alone; its routed experts' matrices, by layer, as `experts` names them of the format and of the
+    /// tensors, beside what else it gives. Fails as [`of`](Self::of) does. Reads descriptors alone.
+    pub fn described<E>(
+        tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
+        read_as: &impl Fn(&str) -> Reads,
+        experts: impl FnOnce(&Q, &Stacked<&'a T>) -> Result<(Vec<LayerNames>, E)>,
+    ) -> Result<(Self, E)> {
+        let dir = tensors.dir.folder();
+        let config = dir.map(|dir| settings(dir, "config.json")).transpose()?;
+        let ways = Ways::default();
+        let folder = Folder {
+            dir,
+            config: config.flatten().unwrap_or_default(),
+            source: tensors.source,
+            view: Stacked {
+                source: tensors.source,
+                stacks: ways.each(),
+            },
+            read_as,
+        };
+        let said = tensors.form.said();
+        let reads = |reads| reads == Reads::Matrix || reads == Reads::Expert;
+        let format = folder.format::<Q>(said, reads, false)?;
+
+        // Named in full, as the spec names them.
+        let view = Stacked {
+            source: tensors.source,
+            stacks: Stacks::default(),
+        };
+        let (names, given) = experts(&format, &view)?;
+        let kept = folder.kept(&ways, &names, &format);
+        let experts = OpenedExperts {
+            dir,
+            tensors: Stacked {
+                source: tensors.source,
+                stacks: kept.unwrap_or_default(),
+            },
+            names,
+            ways,
+            format: format.clone(),
+            said: folder.said(said)?,
+        };
+        let opened = Self {
+            dir,
+            home: Home::new("", ""),
+            tensors: view,
+            format,
+            experts,
+        };
+        Ok((opened, given))
+    }
+}
+
+impl<'a, T, Q> Opened<'a, T, Q> {
+    /// The model's folder. Fails for tensors without one.
+    pub fn folder(&self) -> Result<&'a Path> {
+        self.dir.ok_or_else(no_folder)
+    }
+}
+
+impl<'a, T, Q> OpenedExperts<'a, T, Q> {
+    /// Their folder. Fails for tensors without one.
+    pub fn folder(&self) -> Result<&'a Path> {
+        self.dir.ok_or_else(no_folder)
+    }
+}
+
+/// That tensors have no folder, where one is read.
+fn no_folder() -> Error {
+    Error::InvalidConfig("these tensors have no folder to read".into())
 }
 
 /// One folder, or tensors without one, and how its matrices are seen: as a family stacks its experts, `V`, or as they are.

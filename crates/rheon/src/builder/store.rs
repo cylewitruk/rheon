@@ -62,12 +62,13 @@ use super::{
 /// The store that a builder makes unless told otherwise, of experts `X` on backend `B`, of tensors `T`.
 pub type Store<B, X, T> = <OnDemand as MakeStore<B, X, T>>::Store;
 
-/// A model's experts, as a store's sources are opened for them: in a folder, and among the tensors `T` that the builder is given.
+/// A model's experts, as a store's sources are opened for them: in a folder, if they have one, and among the tensors `T` that the
+/// builder is given.
 pub struct ExpertFiles<'a, X: Experts, T> {
     /// The experts: every one, those that only another rank holds too, or on a rank that serves, those that its folder describes.
     pub catalog: Arc<ExpertCatalog<X>>,
-    /// The folder they are in, which other sources are copies of.
-    pub dir: &'a Path,
+    /// The folder they are in, which other sources are copies of; none for tensors given without one.
+    pub dir: Option<&'a Path>,
     /// Every way in which it, or another folder of them, may keep them.
     pub ways: &'a Ways,
     /// The tensors of that folder, as the model reads its experts' of them: each expert's slice of a stack named as its own.
@@ -210,7 +211,7 @@ impl<X: Experts, T> MakeReader<X, T> for Disks {
     type Reader = ssd::Disks<X>;
 
     /// Each of `sources` in turn, each found as it keeps the experts, each one's origin agreeing with that of the experts'
-    /// folder and with every other's; or that folder alone if none are named.
+    /// folder and with every other's; or that folder alone if none are named. Fails for experts without a folder.
     fn open(
         self,
         files: ExpertFiles<'_, X, T>,
@@ -219,6 +220,12 @@ impl<X: Experts, T> MakeReader<X, T> for Disks {
         let ExpertFiles {
             catalog, dir, ways, ..
         } = files;
+        let dir = dir.ok_or_else(|| {
+            Error::InvalidConfig(
+                "experts read from disks need a folder; read them from the tensors given with `OnDemand::reading(Given)`"
+                    .into(),
+            )
+        })?;
         let mut disks = ssd::Disks::new(catalog)
             .kept(ways)
             .whole_records(settings.whole_records);
@@ -484,10 +491,10 @@ mod tests {
         serde_json::from_value(json!({"whole_records": true, "sources": sources})).unwrap()
     }
 
-    /// The disks that `settings` name for the experts of `dir`, as `catalog` has them.
+    /// The disks that `settings` name for the experts of `dir`, if they have a folder, as `catalog` has them.
     fn disks<X: Experts>(
         catalog: &Arc<ExpertCatalog<X>>,
-        dir: &Path,
+        dir: Option<&Path>,
         settings: &SourceSettings,
     ) -> Result<ssd::Disks<X>> {
         let view = Stacked {
@@ -520,7 +527,7 @@ mod tests {
             serde_json::from_value(json!({"gib": 0, "readers": 1})).unwrap();
         for (slots, want) in [(None, 0), (Some(3), 3)] {
             store.slots = slots;
-            let disks = disks(&catalog, &experts.0, &settings(&[])).unwrap();
+            let disks = disks(&catalog, Some(&experts.0), &settings(&[])).unwrap();
             let store = on_demand(&backend, disks, experts::Recent::default(), &store).unwrap();
             assert_eq!(
                 (store.slots(), store.slot_bytes()),
@@ -545,7 +552,7 @@ mod tests {
         )
         .unwrap();
         let plain = Folder::new("plain", false);
-        let opened = |named: &[&Path]| disks(&catalog, &experts.0, &settings(named));
+        let opened = |named: &[&Path]| disks(&catalog, Some(&experts.0), &settings(named));
         // None named: the experts' folder alone. Then the copy alone, then both.
         for (named, count) in [
             (vec![], 1),
@@ -600,6 +607,13 @@ mod tests {
         let got = got.unwrap_err().to_string();
         assert!(got.contains("store.sources"), "{got}");
         serde_json::from_value::<SourceSettings>(json!({"copies": null})).unwrap();
+    }
+
+    #[test]
+    fn experts_without_a_folder_arent_read_from_disks() {
+        let catalog = catalog();
+        let got = disks(&catalog, None, &settings(&[]));
+        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("need a folder") && m.contains("Given"));
     }
 
     #[test]

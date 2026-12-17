@@ -1850,6 +1850,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "regex",
+ "rheon",
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",

@@ -6,14 +6,15 @@ use std::{
 };
 
 use rheon_core::{
-    Activations, DType, Error, QuantFormat, Result, TensorSource,
+    Activations, DType, Error, ExpertArithmetic, Experts, QuantFormat, RecordArithmetic, Result,
+    TensorSource,
     ir::{Effect, StateUse},
 };
 
 use rheon_layers::moe::check_route_sizes;
 
 use super::{Choices, Declaration, Desc, Named, PartKind, RoutesOf, RowType, Spec, States};
-use crate::{Layout, Uses, Work, part_number};
+use crate::{Layout, Uses, Work, experts_arithmetic, part_number};
 
 /// A spec, resolved: the parts it runs as the decoder's layout, the declaration each runs, which part writes each state, and its
 /// settings. It knows no backend; loading borrows it.
@@ -186,6 +187,13 @@ impl<C: Choices> Resolved<C> {
         names.extend(self.shortcut.names(Some(&self.last())));
         names.extend(self.ends.names(self.within()));
         names
+    }
+}
+
+/// Its routed experts run with their weights as stored, as the decoder's do unless a model chooses others.
+impl<C: Choices, X: Experts> ExpertArithmetic<X> for Resolved<C> {
+    fn expert_arithmetic(&self, _: u16) -> Vec<RecordArithmetic> {
+        vec![experts_arithmetic()]
     }
 }
 
