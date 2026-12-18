@@ -4,10 +4,11 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4, catalog, load_routed, routers};
+use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4Choices, catalog};
+use rheon_arch_qwen35::Route as Parted;
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    Backend as _, Dense, ExpertCatalog,
+    Backend as _, DType, Dense, ExpertCatalog,
     ir::{Scored, StepShape},
 };
 use rheon_experts::{OnDemand, Resident, SourceReader};
@@ -24,7 +25,10 @@ use rheon_sched_single::{
 
 mod common;
 
-use common::{Moe, Source, config, every_expert, guessing_config, moe, source, tokens};
+use common::{
+    Moe, Source, config, every_expert, guessing_config, moe, resolved, routed, source, tokens,
+};
+use rheon_decoder::spec::{Built, InMemory};
 
 /// The model with experts.
 struct WithExperts;
@@ -70,14 +74,12 @@ fn shared(config: &Config) -> Sharing<WithExperts> {
     let source = source("moe");
     let (backend, catalog, store) = every_expert(&source, config).unwrap();
     let store = Arc::new(store);
-    let routed = |_: &_, _: &_, _: &_| Ok(OnHost);
-    let model = load_routed::<_, _, _, _, Packed<Softmax, Best, OfScores>>(
+    let model = routed::<Packed<Softmax, Best, OfScores>, OnHost, _, _, _, _>(
         Arc::clone(&backend),
         config,
-        &Dense,
-        &source,
+        (&Dense, &*source),
         (catalog, Arc::clone(&store)),
-        routed,
+        &InMemory,
     )
     .unwrap();
     let (config, state) = (model.config().clone(), model.state().unwrap());
@@ -90,11 +92,24 @@ fn shared(config: &Config) -> Sharing<WithExperts> {
     (loaded, store)
 }
 
+/// The type of the trunk's rows, and the router of each of its layers, by layer, as the spec reads them.
+fn routers() -> (DType, BTreeMap<u16, Vec<f32>>) {
+    let source = source("moe");
+    let resolved = resolved::<Qwen4Choices<Parted, OnHost>, _>(&config("moe"), &Dense, &*source);
+    let resolved = resolved.unwrap();
+    let dtype = resolved.activations().unwrap().dtype;
+    (dtype, resolved.routers(&Dense, &*source).unwrap())
+}
+
 impl Routed for WithExperts {
     type Experts = Experts<Dense>;
     type Store = Resident<Backend>;
-    type Shared =
-        Qwen4<Backend, Dense, Arc<Resident<Backend>>, OnHost, Packed<Softmax, Best, OfScores>>;
+    type Shared = Built<
+        Qwen4Choices<Packed<Softmax, Best, OfScores>, OnHost>,
+        Backend,
+        Dense,
+        Arc<Resident<Backend>>,
+    >;
     type Score = Softmax;
     type Pick = Best;
 
@@ -115,11 +130,10 @@ impl Routed for WithExperts {
     }
 
     fn gates(&self) -> BTreeMap<u16, Gate<Softmax, Best>> {
-        let (config, source) = (config("moe"), source("moe"));
-        let FeedKind::Experts { experts, .. } = config.feed else {
+        let FeedKind::Experts { experts, .. } = config("moe").feed else {
             panic!("a model without experts");
         };
-        let (dtype, routers) = routers(&config, &Dense, &source).unwrap();
+        let (dtype, routers) = routers();
         (routers.into_iter())
             .map(|(layer, weight)| {
                 (
@@ -139,7 +153,7 @@ impl Routed for WithExperts {
 
     /// Whether a row's `top`-th best logit, reckoned in `f64`, is clear of the next by more than rounding to `bf16` can move it.
     fn clearance(&self) -> Option<impl Fn(u16, &[f32]) -> bool> {
-        let (_, routers) = routers(&config("moe"), &Dense, &source("moe")).unwrap();
+        let (_, routers) = routers();
         let top = Routed::top(self);
         Some(move |layer, row: &[f32]| {
             let mut logits: Vec<f64> = (routers[&layer].chunks_exact(row.len()))

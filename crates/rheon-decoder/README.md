@@ -59,13 +59,13 @@ has one, by `Arc`, so parts may share them.
   n-grams and table ends, norms stored as applied or less one. A layer's token part (`Layer::tokens`) writes a state of its own and
   enters the streams by no weights; what opens its tables is handed to loading (`OpenTables`), which reads them into memory or takes
   rows the host gathers. A model of them equals one built by hand of the same tensors, its tables in memory or the host's
-  (`tests/spec_pieces.rs`), and Qwen4's loader loads its mixers, streams, n-grams and join by them, its bytes unchanged. A layer that
+  (`tests/spec_pieces.rs`), and Qwen4's models are built of them, its bytes unchanged. A layer that
   guesses (`Spec::draft`) has declarations of its own, named under a name from the root or the prefix, and is laid out after the
   trunk, joined as its join's description says (`LoadJoin`, `StreamJoinSpec`); the model borrows its layout (`Model::draft_ref`)
   (`tests/spec_draft.rs`, `tests/spec_load.rs`). `build` makes the
   resolved spec a decoder of `Described` choices, whose settings are the resolved spec and what loading found (`Running`), and whose
   layout each step borrows; the parts that run one declaration
-  share its weights by `Arc`, and the engine shares the resolved spec with it. Llama and Qwen3.5 are their specs, and layers
+  share its weights by `Arc`, and the engine shares the resolved spec with it. Llama, Qwen3.5 and Qwen4 are their specs, and layers
   run twice give the bytes of their copies. Terms installed by address (`with_term_records`) attach to one part (`parts.N`) or to
   a declaration run more than once (`declared.D`), whose record every part that runs it reads beside its own, and which trains as
   one parameter from all of them. `Resolved::names` lists the tensors a spec reads, which the builder
@@ -84,7 +84,6 @@ has one, by `Arc`, so parts may share them.
 
 ## To know
 
-- The families that aren't specs (Qwen4, DeepSeek-V4.1, GLM-5) read their weights by hand, walking their own layouts; Qwen4's
-  loads its described pieces by their descriptions.
+- The families that aren't specs (DeepSeek-V4.1, GLM-5) read their weights by hand, walking their own layouts.
 - A model is refused when it is made if its parts don't fit their states, values or the residual's reads.
 - [The crate's documentation](src/lib.rs) has each slot's contract.

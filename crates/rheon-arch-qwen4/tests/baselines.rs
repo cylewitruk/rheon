@@ -7,18 +7,17 @@ mod common;
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use common::{Runs, Source, config, resident, source, tokens};
-use rheon_arch_qwen4::{
-    Config, FeedKind, LayerKind, Qwen4Dense, Qwen4Moe, load, load_dense, load_with_rows,
-};
-use rheon_arch_qwen35::Route;
+use common::{Runs, Source, config, dense_on, moe_on, moe_with, source, tokens};
+use rheon_arch_qwen4::LayerKind;
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     CacheRows, DType, Dense, Drive, ReadBack, Sequence, TensorDesc, TensorFile, TensorView,
     ir::Effect,
 };
-use rheon_decoder::{DraftLayout, Layout, Model as _, Work};
-use rheon_layers::moe::OnHost;
+use rheon_decoder::{
+    DraftLayout, Layout, Work,
+    spec::{Choices, ResolvedDraft, Running},
+};
 use rheon_states::{
     Both, Either, KeptPaired, KeptPooled, KeptRecurrent, KeptRows, Or, Paired, Pairing, Pooled,
     PooledParams, Recurrent, RecurrentParams, RowTensor, Rows, RowsParams, States,
@@ -164,21 +163,20 @@ struct Read<'a> {
 
 /// The bytes of `model` after each of `reads` of one sequence that starts `empty`, as a safetensors file: each step's scores of every
 /// head, `steps.{n}.heads`, and what each state keeps, `steps.{n}.{writer}.{tensor}`.
-fn baseline<B, A>(backend: &B, model: (&A, &Config), empty: Kept<B>, reads: &[Read<'_>]) -> Vec<u8>
+fn baseline<B, C, A>(
+    backend: &B,
+    model: (&A, &Running<C>),
+    empty: Kept<B>,
+    reads: &[Read<'_>],
+) -> Vec<u8>
 where
     B: ReadBack,
-    A: Drive<B, State = Kept<B>, Config = Config>,
+    C: Choices,
+    A: Drive<B, State = Kept<B>, Config = Running<C>>,
 {
-    let writers = match model.1.feed {
-        FeedKind::Experts { .. } => writers(
-            &Qwen4Moe::<Dense>::layout(model.1).unwrap(),
-            Qwen4Moe::<Dense>::draft(model.1).unwrap().as_ref(),
-        ),
-        FeedKind::Dense { .. } => writers(
-            &Qwen4Dense::<Dense>::layout(model.1).unwrap(),
-            Qwen4Dense::<Dense>::draft(model.1).unwrap().as_ref(),
-        ),
-    };
+    let resolved = model.1.resolved();
+    let draft = resolved.draft().map(ResolvedDraft::layout);
+    let writers = writers(resolved.layout(), draft);
     let mut sequence = Sequence::new(empty);
     let mut named = Vec::new();
     for (at, read) in reads.iter().enumerate() {
@@ -246,16 +244,7 @@ fn moe<B: Runs<Dense>>(backend: &Arc<B>) -> Vec<u8> {
     let config = common::guessing_config();
 
     let in_memory = {
-        let (catalog, store) = resident(&**backend, &config, &source).unwrap();
-        let model = load(
-            Arc::clone(backend),
-            &config,
-            &Dense,
-            &source,
-            catalog,
-            store,
-        )
-        .unwrap();
+        let model = moe_on(backend, &config, &source);
         baseline(
             &**backend,
             (&model, model.config()),
@@ -265,20 +254,11 @@ fn moe<B: Runs<Dense>>(backend: &Arc<B>) -> Vec<u8> {
     };
 
     let from_host = {
-        let held = resident(&**backend, &config, &source).unwrap();
         let open = |names: &[String]| HostRows::of(&*source, names);
-        let routed = |_: &B, _: &_, _: &_| Ok(OnHost);
-        let model = load_with_rows::<_, _, _, _, Route, _>(
-            Arc::clone(backend),
-            &config,
-            &Dense,
-            &source,
-            held,
-            routed,
-            &open,
-        )
-        .unwrap();
-        assert!(model.config().tables_from_host());
+        let model = moe_with(backend, &config, &source, &open).unwrap();
+        let config = model.config();
+        let mut parts = 0..u16::try_from(config.resolved().layout().len()).unwrap();
+        assert!(parts.any(|part| config.rows_from_host(part)));
         baseline(
             &**backend,
             (&model, model.config()),
@@ -299,7 +279,7 @@ fn dense<B: Runs<Dense>>(backend: &Arc<B>) -> Vec<u8> {
     let t = tokens(&source);
     let n = t.len();
     let config = config("dense");
-    let model = load_dense(Arc::clone(backend), &config, &Dense, &source).unwrap();
+    let model = dense_on(backend, &config, &*source).unwrap();
     let read = |tokens| Read {
         tokens,
         next: None,
@@ -379,7 +359,7 @@ fn dense_guessed<B: Runs<Dense>>(backend: &Arc<B>) -> Vec<u8> {
     config.guessing = true;
 
     let file = with_a_layer_that_guesses(&source);
-    let model = load_dense(Arc::clone(backend), &config, &Dense, &file).unwrap();
+    let model = dense_on(backend, &config, &file).unwrap();
     baseline(
         &**backend,
         (&model, model.config()),

@@ -17,22 +17,21 @@ use std::{
     },
 };
 
-use common::{Runs, Source, config, fixture, source, tokens};
-use rheon_arch_qwen4::{
-    Config, Experts, FeedKind, Qwen4, Qwen4Ops, Qwen4Plain, catalog, load, load_dense, load_routed,
-    load_with_rows, mlx_stacks,
+use common::{
+    Moe, Plain, Runs, Source, config, dense_on, fixture, moe_on, moe_with, routed, source, tokens,
 };
+use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4Choices, catalog, mlx_stacks};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     Backend, Cut, DType, Dense, Drive, ExpertCatalog, ExpertKey, Layered, QuantFormat, TableRows,
     TensorDesc, TensorView,
     ir::{PlanCtx, Scored, StepShape},
 };
+use rheon_decoder::spec::{Built, Describe, InMemory, OfScoresSpec, RouteOn, RouteSpec};
 use rheon_experts::{Resident, SourceReader, Stacked};
 use rheon_experts_ssd::{DiskRows, Reading};
 use rheon_layers::moe::{
-    Best, Lists, MoeRouted, OfScores, OfScoresParams, OnHost, PackedRoutes, PartedParams,
-    PartedWeights, Routes, RunsRouted, Softmax, Swiglu,
+    Best, Listed, MakeRouted, MoeRouted, OfScores, OnHost, PackedRoutes, Softmax, Swiglu,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette::Palette};
 use rheon_testing::{
@@ -61,45 +60,34 @@ fn store<B: Backend>(
     common::resident(backend, config, source).unwrap()
 }
 
-/// The model with experts, routed by `R` and run from a route on the device by what `routed` makes.
-fn moe_routed<B, D, R>(
+/// The model with experts, routed by `R` and run as `W` says.
+fn moe_routed<B, R, W>(
     backend: Arc<B>,
     config: &Config,
     source: &Source,
-    routed: impl FnOnce(&B, &ExpertCatalog<Experts<Dense>>, &Resident<B>) -> rheon_core::Result<D>,
-) -> Qwen4<B, Dense, Resident<B>, D, R>
+) -> Built<Qwen4Choices<R, W>, B, Dense, Resident<B>>
 where
     B: Runs<Dense>,
-    R: Routes<B, Params = PartedParams<OfScoresParams>, Weights = PartedWeights<B, Vec<f32>>>,
-    D: RunsRouted<B, Experts<Dense>, R>,
+    R: Describe<Description = RouteSpec<OfScoresSpec>>
+        + RouteOn<B, Params: Send + Sync, Weights: Send + Sync>,
+    W: MakeRouted<B, Experts<Dense>, R>,
 {
     let held = store(&*backend, config, source);
-    load_routed(backend, config, &Dense, source, held, routed).unwrap()
-}
-
-/// The model with experts, every expert resident, routed on the host.
-fn moe<B: Runs<Dense>>(
-    backend: Arc<B>,
-    config: &Config,
-    source: &Source,
-) -> Qwen4<B, Dense, Resident<B>> {
-    let (catalog, store) = store(&*backend, config, source);
-    load(backend, config, &Dense, source, catalog, store).unwrap()
+    let tensors = (&Dense, &**source);
+    routed::<R, W, _, _, _, _>(backend, config, tensors, held, &InMemory).unwrap()
 }
 
 /// The model with experts, its tables' rows gathered by the host as `H`.
-type WithRows<B, H> = Qwen4<B, Dense, Resident<B>, OnHost, rheon_arch_qwen35::Route, H>;
+type WithRows<B, H> = Moe<B, H>;
 
 /// The same model, its tables' rows gathered by the host from what `open` makes of each layer's table names.
 fn moe_with_rows<B: Runs<Dense>, H: TableRows>(
-    backend: Arc<B>,
+    backend: &Arc<B>,
     config: &Config,
     source: &Source,
     open: impl Fn(&[String]) -> rheon_core::Result<H>,
 ) -> WithRows<B, H> {
-    let held = store(&*backend, config, source);
-    let routed = |_: &B, _: &ExpertCatalog<Experts<Dense>>, _: &Resident<B>| Ok(OnHost);
-    load_with_rows(backend, config, &Dense, source, held, routed, &open).unwrap()
+    moe_with(backend, config, source, &open).unwrap()
 }
 
 /// The bits of the scores of `tokens`, read in steps of `cuts` tokens by the model with experts whose tables' rows the host gathers
@@ -111,7 +99,7 @@ fn rows_read<B: Runs<Dense>, H: TableRows>(
     open: impl Fn(&[String]) -> rheon_core::Result<H>,
     (tokens, cuts): (&[u32], &[usize]),
 ) -> Vec<u32> {
-    let model = moe_with_rows(Arc::clone(backend), config, source, open);
+    let model = moe_with_rows(backend, config, source, open);
     bits(&read_by!(
         &**backend,
         (&model, model.config()),
@@ -121,12 +109,8 @@ fn rows_read<B: Runs<Dense>, H: TableRows>(
 }
 
 /// The dense model.
-fn dense<B: Qwen4Ops<Dense>>(
-    backend: Arc<B>,
-    config: &Config,
-    source: &Source,
-) -> Qwen4Plain<B, Dense> {
-    load_dense(backend, config, &Dense, source).unwrap()
+fn dense<B: Runs<Dense>>(backend: &Arc<B>, config: &Config, source: &Source) -> Plain<B> {
+    dense_on(backend, config, &**source).unwrap()
 }
 
 /// The scores of each model, `moe` or `dense`, of its fixture's tokens read in steps of each of `cuts`, by one model on `backend`.
@@ -139,12 +123,12 @@ fn read_kind<B: Runs<Dense>>(
     let source = source(kind);
     let tokens = tokens(&source);
     if kind == "moe" {
-        let model = moe(Arc::clone(backend), config, &source);
-        let read = |cuts| read_by!(&**backend, (&model, config), &tokens, cuts);
+        let model = moe_on(backend, config, &source);
+        let read = |cuts| read_by!(&**backend, (&model, model.config()), &tokens, cuts);
         cuts.iter().map(|cuts| read(cuts)).collect()
     } else {
-        let model = dense(Arc::clone(backend), config, &source);
-        let read = |cuts| read_by!(&**backend, (&model, config), &tokens, cuts);
+        let model = dense(backend, config, &source);
+        let read = |cuts| read_by!(&**backend, (&model, model.config()), &tokens, cuts);
         cuts.iter().map(|cuts| read(cuts)).collect()
     }
 }
@@ -185,15 +169,15 @@ fn guesses_are_near_the_cpus_and_the_same_however_cut<B: Runs<Dense> + Clone>(ba
     let n = tokens.len();
     // The last token is the one decided after the last step.
     let cuts = [n - 4, 1, 1, 1];
-    let on_cpu = moe(Arc::clone(&cpu), &config, &source);
-    let want = read_by!(&*cpu, (&on_cpu, &config), &tokens, &cuts);
-    let model = moe(Arc::clone(&device), &config, &source);
-    let got = read_by!(backend, (&model, &config), &tokens, &cuts);
+    let on_cpu = moe_on(&cpu, &config, &source);
+    let want = read_by!(&*cpu, (&on_cpu, on_cpu.config()), &tokens, &cuts);
+    let model = moe_on(&device, &config, &source);
+    let got = read_by!(backend, (&model, model.config()), &tokens, &cuts);
     agree("qwen4 guessing", &got, &want, config.vocab);
     let mut pieces = vec![5, 6];
     pieces.resize(pieces.len() + n - 12, 1);
-    let whole = read_by!(backend, (&model, &config), &tokens, &cuts);
-    let other = read_by!(backend, (&model, &config), &tokens, &pieces);
+    let whole = read_by!(backend, (&model, model.config()), &tokens, &cuts);
+    let other = read_by!(backend, (&model, model.config()), &tokens, &pieces);
     // Each step's last guess, and the decoded rows', are the same: the prompt's rows score as the pieces' do.
     let tail = |all: &[f32]| bits(&all[all.len() - 6 * config.vocab..]);
     assert_eq!(tail(&whole), tail(&other), "the last steps");
@@ -209,20 +193,20 @@ fn a_check_kept_in_part_then_a_fork_go_on_as_never_checked<B: Runs<Dense> + Clon
         let words = tokens(&source);
         let checked = (&words[..], (9, 3));
         if kind == "dense" {
-            let model = dense(Arc::clone(&device), &config, &source);
+            let model = dense(&device, &config, &source);
             after_a_check(
                 |m| m.state().unwrap(),
                 backend,
-                (&model, &config),
+                (&model, model.config()),
                 checked.0,
                 checked.1,
             );
         } else {
-            let model = moe(Arc::clone(&device), &config, &source);
+            let model = moe_on(&device, &config, &source);
             after_a_check(
                 |m| m.state().unwrap(),
                 backend,
-                (&model, &config),
+                (&model, model.config()),
                 checked.0,
                 checked.1,
             );
@@ -276,21 +260,26 @@ fn rows_the_host_gathers_give_the_bytes_of_tables_in_memory<B: Runs<Dense> + Clo
         for cuts in [&[n - 1][..], &pieces] {
             let name = format!("guessing {guessing}, {} steps", cuts.len());
             let read_in = (&tokens[..], cuts);
-            let memory = moe(Arc::clone(&cpu), &config, &source);
-            let want = bits(&read_by!(&*cpu, (&memory, &config), &tokens, cuts));
+            let memory = moe_on(&cpu, &config, &source);
+            let want = bits(&read_by!(&*cpu, (&memory, memory.config()), &tokens, cuts));
             let got = rows_read(&cpu, &config, &source, from_disk, read_in);
             assert_eq!(got, want, "CPU, from disk, {name}");
             let got = rows_read(&cpu, &config, &source, made_up, read_in);
             assert_eq!(got, want, "CPU, made up, {name}");
-            let memory = moe(Arc::clone(&device), &config, &source);
-            let want = bits(&read_by!(backend, (&memory, &config), &tokens, cuts));
+            let memory = moe_on(&device, &config, &source);
+            let want = bits(&read_by!(
+                backend,
+                (&memory, memory.config()),
+                &tokens,
+                cuts
+            ));
             let got = rows_read(&device, &config, &source, from_disk, read_in);
             assert_eq!(got, want, "device, from disk, {name}");
             let got = rows_read(&device, &config, &source, made_up, read_in);
             assert_eq!(got, want, "device, made up, {name}");
         }
         // A check kept in part, then a fork, as if never checked.
-        let model = moe_with_rows(Arc::clone(&device), &config, &source, from_disk);
+        let model = moe_with_rows(&device, &config, &source, from_disk);
         let at_hand = (&model, model.config());
         after_a_check(|m| m.state().unwrap(), backend, at_hand, &tokens, (9, 3));
     }
@@ -306,7 +295,7 @@ fn steps_encoded_at_once_on_one_model_read_their_own_rows<B: Runs<Dense> + Clone
         budget: 0,
     };
     let model = moe_with_rows(
-        Arc::new(backend.clone()),
+        &Arc::new(backend.clone()),
         &config("moe"),
         &source,
         |names: &[String]| DiskRows::open(&disk.0, names, reading),
@@ -347,15 +336,14 @@ where
     let n = tokens.len();
     let (cpu, device) = (Arc::new(Cpu::new()), Arc::new(backend.clone()));
     // The CPU finishes as the host lands: `Parted`'s bytes.
-    let on_cpu = moe(Arc::clone(&cpu), &config, &source);
-    let parted = read_by!(&*cpu, (&on_cpu, &config), &tokens, &[n - 1]);
-    let packed =
-        moe_routed::<_, _, Packed>(Arc::clone(&cpu), &config, &source, |_, _, _| Ok(OnHost));
-    let got = read_by!(&*cpu, (&packed, &config), &tokens, &[n - 1]);
+    let on_cpu = moe_on(&cpu, &config, &source);
+    let parted = read_by!(&*cpu, (&on_cpu, on_cpu.config()), &tokens, &[n - 1]);
+    let packed = moe_routed::<_, Packed, OnHost>(Arc::clone(&cpu), &config, &source);
+    let got = read_by!(&*cpu, (&packed, packed.config()), &tokens, &[n - 1]);
     assert_eq!(bits(&got), bits(&parted), "the CPU's packed route");
     // On the device, every layer landing: near the CPU's.
-    let landed = moe_routed::<_, _, Packed>(device, &config, &source, |_, _, _| Ok(OnHost));
-    let want = read_by!(backend, (&landed, &config), &tokens, &[n - 1]);
+    let landed = moe_routed::<_, Packed, OnHost>(device, &config, &source);
+    let want = read_by!(backend, (&landed, landed.config()), &tokens, &[n - 1]);
     near("packed on the device", &want, &parted, 1.0 / 16.0);
 }
 
@@ -498,7 +486,7 @@ fn paletted_qwen4(config: &Config, source: &Quantized, format: &Affine) -> Arc<Q
 /// The made-up quantized Qwen4's scores on `backend` in steps of `cuts`, its experts read from `source` with `format`, all held, routed by
 /// what `routed` makes: as the bits of each.
 macro_rules! quantized_logits {
-    ($backend:expr, ($config:expr, $format:expr), $source:expr, $routed:expr, $cuts:expr) => {{
+    ($backend:expr, ($config:expr, $format:expr), $source:expr, $way:ty, $cuts:expr) => {{
         let (backend, source) = ($backend, $source);
         let catalog = Arc::new(catalog($config, $format, &**source).unwrap());
         let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(source));
@@ -509,17 +497,23 @@ macro_rules! quantized_logits {
             })
         });
         let store = Resident::load(&**backend, &reader, keys).unwrap();
-        let model = load_routed::<_, Affine, _, _, Packed>(
+        let tensors = ($format, &**source);
+        let held = (catalog, store);
+        let model = routed::<Packed, $way, _, _, _, _>(
             Arc::clone(backend),
             $config,
-            $format,
-            &**source,
-            (catalog, store),
-            $routed,
+            tensors,
+            held,
+            &InMemory,
         )
         .unwrap();
         let tokens = tokens(&source.1);
-        bits(&read_by!(&**backend, (&model, $config), &tokens, $cuts))
+        bits(&read_by!(
+            &**backend,
+            (&model, model.config()),
+            &tokens,
+            $cuts
+        ))
     }};
 }
 
@@ -552,32 +546,34 @@ fn layers_whose_quantized_experts_all_stay_route_on_the_device_with_the_bytes_of
         let store = Resident::load(backend, &reader, keys).unwrap();
         (catalog, store)
     };
-    let landed = load_routed::<_, Affine, _, _, Packed>(
+    let tensors = (&format, &*source);
+    let landed = routed::<Packed, OnHost, _, _, _, _>(
         Arc::clone(&device),
         &config,
-        &format,
-        &*source,
+        tensors,
         held(),
-        |_, _, _| Ok(OnHost),
+        &InMemory,
     )
     .unwrap();
-    let on_device = load_routed::<_, Affine, _, _, Packed>(
+    let on_device = routed::<Packed, Listed, _, _, _, _>(
         Arc::clone(&device),
         &config,
-        &format,
-        &*source,
+        tensors,
         held(),
-        Lists::new,
+        &InMemory,
     )
     .unwrap();
     // Every layer's route lands, or none does.
-    assert_eq!(landings(backend, &landed, &config), config.layers.len());
-    assert_eq!(landings(backend, &on_device, &config), 0);
+    assert_eq!(
+        landings(backend, &landed, landed.config()),
+        config.layers.len()
+    );
+    assert_eq!(landings(backend, &on_device, on_device.config()), 0);
     let mut pieces = vec![5, 6];
     pieces.resize(pieces.len() + n - 12, 1);
     for cuts in [vec![n - 1], pieces] {
-        let want = read_by!(backend, (&landed, &config), &tokens, &cuts);
-        let got = read_by!(backend, (&on_device, &config), &tokens, &cuts);
+        let want = read_by!(backend, (&landed, landed.config()), &tokens, &cuts);
+        let got = read_by!(backend, (&on_device, on_device.config()), &tokens, &cuts);
         assert_eq!(bits(&got), bits(&want), "cuts {cuts:?}");
     }
 }
@@ -601,31 +597,16 @@ fn a_paletted_copy_gives_the_plain_bytes<B: Finds + Clone>(backend: &B) {
     let mut pieces = vec![5, 6];
     pieces.resize(pieces.len() + n - 12, 1);
     let cpu = Arc::new(Cpu::new());
-    let [want, got] = [&source, &paletted].map(|source| {
-        quantized_logits!(
-            &cpu,
-            (&config, &format),
-            source,
-            |_, _, _| Ok(OnHost),
-            &[n - 1]
-        )
-    });
+    let [want, got] = [&source, &paletted]
+        .map(|source| quantized_logits!(&cpu, (&config, &format), source, OnHost, &[n - 1]));
     assert!(got == want, "on the CPU");
     let device = Arc::new(backend.clone());
     for cuts in [vec![n - 1], pieces] {
-        let [want, got] = [&source, &paletted].map(|source| {
-            quantized_logits!(
-                &device,
-                (&config, &format),
-                source,
-                |_, _, _| Ok(OnHost),
-                &cuts
-            )
-        });
+        let [want, got] = [&source, &paletted]
+            .map(|source| quantized_logits!(&device, (&config, &format), source, OnHost, &cuts));
         assert!(got == want, "landed, cuts {cuts:?}");
-        let [want, got] = [&source, &paletted].map(|source| {
-            quantized_logits!(&device, (&config, &format), source, Lists::new, &cuts)
-        });
+        let [want, got] = [&source, &paletted]
+            .map(|source| quantized_logits!(&device, (&config, &format), source, Listed, &cuts));
         assert!(got == want, "on the device, cuts {cuts:?}");
     }
 }

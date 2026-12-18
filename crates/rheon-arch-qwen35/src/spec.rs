@@ -56,16 +56,7 @@ pub fn spec(c: &Config, home: Home) -> Result<Spec<Qwen35Choices>> {
     // Each kind of mixer's description, the experts' and the shared one's: the same for every layer.
     let recurrent = Or::First(delta(&c.delta));
     let attending = Or::Second(attention(c));
-    let experts = ExpertsSpec {
-        router: RouterSpec {
-            name: "gate".into(),
-            rounded: true,
-        },
-        ..ExpertsSpec::new(GatedSpec {
-            stacked: true,
-            ..GatedSpec::new(c.inner, SwigluArithmetic::DEFAULT)
-        })
-    };
+    let experts = experts(c.inner);
     let beside = shared(c.shared);
 
     // Tied ends name the embedding for both, so that a head stored beside it isn't read.
@@ -83,7 +74,7 @@ pub fn spec(c: &Config, home: Home) -> Result<Spec<Qwen35Choices>> {
 
     let spec = Spec::new(c.hidden)
         .rows(c.dtype)
-        .routes(routes(c))
+        .routes(routes(c.experts, c.top, Normalize::Always))
         .joins(PlainSpec {
             eps: c.norm_eps,
             rounding: NormRounding::Once,
@@ -184,17 +175,36 @@ fn attention(c: &Config) -> AttentionSpec<GatedGroupedSpec, (), (), RmsHeadsSpec
     }
 }
 
-/// How rows are routed, as the authors' code rounds it: a softmax of logits of the rows' type and the best, whose weights are divided
-/// by their sum and rounded to the rows' type.
-fn routes(c: &Config) -> RoutesSpec<RouteSpec<OfScoresSpec>> {
+/// Routed experts `inner` wide inside, stored stacked, as the authors' code computes them: their router, `gate`, rounded to the rows'
+/// type, as a checkpoint of the authors' holds it.
+pub fn experts(inner: usize) -> ExpertsSpec<GatedSpec> {
+    ExpertsSpec {
+        router: RouterSpec {
+            name: "gate".into(),
+            rounded: true,
+        },
+        ..ExpertsSpec::new(GatedSpec {
+            stacked: true,
+            ..GatedSpec::new(inner, SwigluArithmetic::DEFAULT)
+        })
+    }
+}
+
+/// How rows are routed to `top` of `experts`, as the authors' code rounds it: a softmax of logits of the rows' type and the best, whose
+/// weights are divided by their sum as `normalize` says and rounded to the rows' type.
+pub const fn routes(
+    experts: usize,
+    top: usize,
+    normalize: Normalize,
+) -> RoutesSpec<RouteSpec<OfScoresSpec>> {
     RoutesSpec {
-        experts: c.experts,
-        top: c.top,
+        experts,
+        top,
         route: RouteSpec {
             rounded: true,
             order: CombineOrder::ExpertId,
             weigh: OfScoresSpec {
-                normalize: Normalize::Always,
+                normalize,
                 epsilon: 0.0,
                 scale: 1.0,
                 rounded: true,

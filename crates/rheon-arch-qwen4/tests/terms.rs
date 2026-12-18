@@ -10,14 +10,14 @@ use std::{
     sync::Arc,
 };
 
-use rheon_arch_qwen4::{Config, Qwen4Moe};
+use rheon_arch_qwen4::Config;
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
     DType, Dense, Drive, Error, ProductKey, Sequence, TensorDesc, TensorFile, WeightArithmetic,
     ir::{Scored, StepShape},
 };
 use rheon_decoder::{
-    DecoderTerms, GatedWeights, NGramsTerms, ScaledWeights, StreamJoinTerms, Work,
+    DecoderTerms, GatedWeights, NGramsTerms, ScaledWeights, StreamJoinTerms, Work, spec::Described,
 };
 use rheon_layers::{
     base::{Adapted, AddAt, Linear, LowRank, LowRankRecord, TermSlot, Version, decode, encode},
@@ -29,10 +29,12 @@ use serde_json::{Map, Value};
 
 mod common;
 
-use common::{Asked, Moe, Source, bits, config, fixture, guessing, moe, off, source, tokens};
+use common::{
+    Asked, Moe, Routing, Source, bits, config, fixture, guessing, moe, off, source, tokens,
+};
 
 type Lora = LowRankRecord<Backend>;
-type Terms = DecoderTerms<Qwen4Moe<Dense>, Backend, LowRank>;
+type Terms = DecoderTerms<Described<Routing, Dense>, Backend, LowRank>;
 type Slot = TermSlot<Lora>;
 type Feeds = ScaledWeights<GatedWeights<Matrix, Backend>, Matrix>;
 
@@ -179,9 +181,9 @@ fn identity(model: &Moe) -> Terms {
 
 /// The trunk's scores and the guesses of decoding `tokens` a token a step, then the scores of a prompt of them, each from a
 /// sequence of `fresh` states.
-fn read<A: Drive<Backend, Config = Config>>(
+fn read<A: Drive<Backend>>(
     model: &A,
-    config: &Config,
+    config: &A::Config,
     tokens: &[u32],
     fresh: impl Fn() -> A::State,
 ) -> Vec<f32> {
@@ -229,12 +231,12 @@ fn at_their_identity_terms_leave_every_byte_of_the_plain_model() {
     let (source, config) = (source("moe"), settings(DType::BF16));
     let tokens = tokens(&source);
     let plain = moe(&source, &config);
-    let want = read(&plain, &config, &tokens, || plain.state().unwrap());
+    let want = read(&plain, plain.config(), &tokens, || plain.state().unwrap());
     // Every kind of product: two layers of attention, a feed beside the experts of each layer, two of n-grams, the head and the join.
     assert_eq!(products(&plain).len(), 41);
     let adapted = moe(&source, &config).with_terms(identity(&plain)).unwrap();
     assert_eq!(
-        bits(&read(&adapted, &config, &tokens, || adapted
+        bits(&read(&adapted, adapted.config(), &tokens, || adapted
             .state()
             .unwrap())),
         bits(&want)
@@ -342,7 +344,7 @@ fn each_term_alone_is_the_model_with_its_matrix_merged() {
     let source = base.source();
     let tokens = tokens(&source);
     let plain = moe(&source, &config);
-    let want = read(&plain, &config, &tokens, || plain.state().unwrap());
+    let want = read(&plain, plain.config(), &tokens, || plain.state().unwrap());
     let rows = base.rows();
     for (k, matrix) in products(&plain).into_iter().enumerate() {
         let seed = 100 + 2 * k;
@@ -352,7 +354,9 @@ fn each_term_alone_is_the_model_with_its_matrix_merged() {
             (at == k + 1).then(|| (lora(m, seed, false), AddAt::Rounded))
         });
         let adapted = moe(&source, &config).with_terms(only).unwrap();
-        let got = read(&adapted, &config, &tokens, || adapted.state().unwrap());
+        let got = read(&adapted, adapted.config(), &tokens, || {
+            adapted.state().unwrap()
+        });
         // `W + s · B · A`, each row where the checkpoint keeps it.
         let [outputs, inputs] = shape(matrix);
         let [a, b] = factors([outputs, inputs], seed, false);
@@ -372,7 +376,9 @@ fn each_term_alone_is_the_model_with_its_matrix_merged() {
             merged.set(place, &row_values);
         }
         let merged = moe(&merged.source(), &config);
-        let reference = read(&merged, &config, &tokens, || merged.state().unwrap());
+        let reference = read(&merged, merged.config(), &tokens, || {
+            merged.state().unwrap()
+        });
         // Of the larger of each value and one, measured: at most 5.7e-7 from the merged model, at least 6.3e-4 from the plain one (a
         // scale's gate).
         let (near, moved) = (off(&got, &reference), off(&got, &want));
@@ -452,7 +458,7 @@ fn a_model_with_terms_refuses_sequences_of_the_model_without() {
     };
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         guessing(
-            (&adapted, &config),
+            (&adapted, adapted.config()),
             &mut sequence,
             &tokens[..1],
             step,
@@ -480,7 +486,9 @@ fn each_term_is_added_where_its_slot_says() {
                     (at == k + 1).then(|| (lora(m, 100 + 2 * k, false), place))
                 });
                 let adapted = moe(&source, &config).with_terms(only).unwrap();
-                read(&adapted, &config, &tokens, || adapted.state().unwrap())
+                read(&adapted, adapted.config(), &tokens, || {
+                    adapted.state().unwrap()
+                })
             };
             bits(&added(AddAt::Rounded)) == bits(&added(AddAt::Inside))
         })
@@ -529,7 +537,7 @@ fn from_file(
     let (adapted, records) = decode::<Backend, LowRank>(&Backend::new(), file, &base())?;
     let terms = Terms::from_records(model.loaded(), records)?;
     let model = model.with_terms(terms)?;
-    let out = read(&model, config, tokens, || model.state().unwrap());
+    let out = read(&model, model.config(), tokens, || model.state().unwrap());
     let again = encode::<Backend, LowRank>(&Backend::new(), &adapted, model.term_records()?)?;
     Ok((adapted, out, again))
 }
@@ -545,7 +553,9 @@ fn terms_written_to_a_file_and_read_back_are_the_same() {
         Some((lora(matrix, seed, false), AddAt::Rounded))
     });
     let adapted = moe(&source, &config).with_terms(some).unwrap();
-    let want = read(&adapted, &config, &tokens, || adapted.state().unwrap());
+    let want = read(&adapted, adapted.config(), &tokens, || {
+        adapted.state().unwrap()
+    });
     let records = adapted.term_records().unwrap();
     assert_eq!(records.len(), 41);
     let file = encode::<Backend, LowRank>(&Backend::new(), &set("1"), records).unwrap();
@@ -563,7 +573,7 @@ fn a_file_of_terms_at_their_identity_gives_the_plain_model() {
     let (source, config) = (source("moe"), settings(DType::BF16));
     let tokens = tokens(&source);
     let plain = moe(&source, &config);
-    let want = read(&plain, &config, &tokens, || plain.state().unwrap());
+    let want = read(&plain, plain.config(), &tokens, || plain.state().unwrap());
     let adapted = moe(&source, &config).with_terms(identity(&plain)).unwrap();
     let file =
         encode::<Backend, LowRank>(&Backend::new(), &set("0"), adapted.term_records().unwrap())
@@ -667,13 +677,17 @@ fn a_file_of_some_slots_reaches_those_slots() {
     let want = moe(&source, &config).with_terms(typed).unwrap();
     assert_eq!(
         bits(&got),
-        bits(&read(&want, &config, &tokens, || want.state().unwrap()))
+        bits(&read(&want, want.config(), &tokens, || want
+            .state()
+            .unwrap()))
     );
     // A file of no records: the plain model.
     let (_, none, _) = from_file((&source, &config), &by_hand(&[]), &tokens).unwrap();
     assert_eq!(
         bits(&none),
-        bits(&read(&plain, &config, &tokens, || plain.state().unwrap()))
+        bits(&read(&plain, plain.config(), &tokens, || plain
+            .state()
+            .unwrap()))
     );
 }
 

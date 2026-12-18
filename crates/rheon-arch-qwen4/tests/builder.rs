@@ -16,10 +16,11 @@ use rheon::{
     Backend as _, DType, Drive as _, Engine, ExpertKey, Result, TensorDesc, TensorView,
     builder::Served,
     cpu::Backend,
+    decoder::spec::{InMemory, build_shared},
     experts_ssd::DiskRows,
     experts_store::{Resident, SourceReader, Stacked},
     family::Tensors,
-    layers::{base::OnDevice, moe::Lists},
+    layers::base::OnDevice,
     quant_mlx::Affine,
     safetensors::{Checkpoint, Safetensors, write},
     sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
@@ -29,9 +30,9 @@ use rheon::{
     transport::inproc,
 };
 use rheon_arch_qwen4::{
-    Config, FeedKind, catalog,
-    family::{DENSE, Qwen4, Qwen4Moe, Route, TUNING},
-    load_dense, load_with_rows, stacks,
+    Config, DenseChoices, FeedKind, Qwen4Choices, catalog,
+    family::{DENSE, Qwen4, Qwen4Moe, TUNING},
+    names, spec, stacks,
     testing::{folder as qwen4_folder, folder_of as qwen4_folder_of},
 };
 use rheon_testing::folder::Folder as Made;
@@ -92,14 +93,21 @@ fn qwen4_by_hand(dir: &Path, tensors: &Checkpoint<Vec<u8>>) -> Vec<u8> {
     });
     let reader = SourceReader::new(Arc::clone(&catalog), &tensors);
     let store = Resident::load(&*backend, &reader, keys).unwrap();
-    let model = load_with_rows::<_, _, _, _, Route, DiskRows>(
+    let home = names::<Affine>(&tensors).unwrap();
+    let resolved = spec::<Qwen4Choices>(&config, home)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let resolved = Arc::new(resolved.typed(&format, &tensors).unwrap());
+    let in_memory = None::<&fn(&[String]) -> Result<DiskRows>>;
+    let held = (catalog, store);
+    let model = build_shared(
+        resolved,
         Arc::clone(&backend),
-        &config,
         &format,
         &tensors,
-        (catalog, store),
-        Lists::new,
-        &None::<&fn(&[String]) -> Result<DiskRows>>,
+        held,
+        &in_memory,
     )
     .unwrap();
     let (config, state) = (model.config().clone(), model.state().unwrap());
@@ -263,7 +271,21 @@ fn a_qwen4_without_experts_builds_from_its_preset() {
         overrides: BTreeMap::new(),
     };
     let backend = Arc::new(Backend::new());
-    let model = load_dense(Arc::clone(&backend), &config, &format, &tensors).unwrap();
+    let home = names::<Affine>(&tensors).unwrap();
+    let resolved = spec::<DenseChoices>(&config, home)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let resolved = Arc::new(resolved.typed(&format, &tensors).unwrap());
+    let model = build_shared(
+        resolved,
+        Arc::clone(&backend),
+        &format,
+        &tensors,
+        (),
+        &InMemory,
+    )
+    .unwrap();
     let (config, state) = (model.config().clone(), model.state().unwrap());
     let queue = backend.new_queue().unwrap();
     let settings = engine_settings(&made.0, 512);

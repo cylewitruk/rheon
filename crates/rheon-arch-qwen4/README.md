@@ -2,19 +2,23 @@
 
 Qwen4 for rheon: layers of gated delta attention, every fourth of attention over the rows an index picks, between four streams
 mixed by weights of their own; n-gram embeddings before some layers; routed experts with a shared one, or a dense feed-forward
-layer; and a layer that guesses the next token. Its settings, tensor names and choices, its chat format, and its family and models
-for the builder. Use it to run Qwen4-35B-A3B, in memory or with its experts and n-gram tables read from disk, on one host or two.
+layer; and a layer that guesses the next token. Its settings, tensor names, choices and spec, its chat format, and its family and
+models for the builder. Use it to run Qwen4-35B-A3B, in memory or with its experts and n-gram tables read from disk, on one host or two.
 
 ## Where it fits
 
+- **Its models are its spec** (`spec`): one function of its config and where a checkpoint keeps its tensors (`Home`) for both,
+  `Qwen4Choices` with experts and `DenseChoices` without, which say what differs (`Follows`); `records` is the same of its experts'
+  records alone, the layer that guesses' too, for a migration. `catalog` makes the catalog of a checkpoint's experts of it.
 - **For the builder** (`family`, on Unix): `Qwen4Moe`, with routed experts, which may be read from a folder of their own;
   `Qwen4`, dense; and `Qwen4_35B_A3B`, a `Release` held to that checkpoint's sizes. Presets: `TUNING` (`presets/qwen4.toml`)
-  and `DENSE` (`presets/qwen4-dense.toml`). They implement the facade's [`rheon::family`](../rheon/src/builder/family.rs)
-  contracts and `HasText`.
+  and `DENSE` (`presets/qwen4-dense.toml`). Each is its spec (`Specced`), so its loading is the facade's
+  [`rheon::family`](../rheon/src/builder/family.rs) contracts'; the family is its names, what a folder's tensors are read as, its
+  options, tags, release, migration and `HasText`.
 - **Shares code with Qwen3.5:** it depends on [`rheon-arch-qwen35`](../rheon-arch-qwen35) for the layers the two have in common
-  (gated delta attention, attention with an output gate, the routed experts and their route, the shared expert, tensor names and
-  MLX's stacks), and re-exports `Experts`, `names` and `mlx_stacks` from it.
-- **Depends on** [`rheon`](../rheon) for its adapters, `rheon-decoder` (a `Decoder` of ready-made parts), `rheon-layers`,
+  (gated delta attention, the routed experts and their route, the shared expert, tensor names and MLX's stacks), and re-exports
+  `Experts`, `names` and `mlx_stacks` from it.
+- **Depends on** [`rheon`](../rheon) for its adapters, `rheon-decoder` (its `spec`, of ready-made parts), `rheon-layers`,
   `rheon-chat` and `rheon-tokens`; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family qwen4`) and
   `examples/qwen4`.
 
@@ -51,8 +55,9 @@ room, with `--experts DIR` for a folder of experts ([`rheon-cli`](../rheon-cli))
 - **Made-up models,** with experts and dense: on the CPU, against the authors' code after each first part of their layers, the
   layer that guesses and the n-gram hash included; on Metal, near the CPU's and both held to recorded logits
   (`tests/devices.rs`); on both, after each step of a prompt, decodes and checks taken whole and in part, every head's scores and
-  what each state keeps held to the bytes its hand loader recorded (`tests/baselines.rs`). Its mixers, streams, feeds, n-grams and
-  join load by their descriptions (`rheon_decoder::spec`). Through the builder on Metal (`tests/ready.rs`): the one with experts held to
+  what each state keeps held to the bytes its hand loader recorded (`tests/baselines.rs`), now built of its spec. A migration takes
+  every expert, the layer that guesses' too, with guessing off and where that layer is of a kind rheon doesn't run
+  (`tests/forms.rs`). Through the builder on Metal (`tests/ready.rs`): the one with experts held to
   recorded picks and log probabilities, the dense one the same bytes unquantized and in affine. Through the builder on the CPU:
   alone and on two ranks of uneven budgets in one process, one rank's bytes; read in each form above. The engine's suites run
   over the one with experts on the CPU (`tests/engine.rs`): the scheduler's, with its layer that guesses on and off; ranks, its
@@ -85,6 +90,7 @@ Its own records are in [`docs/`](docs); the others were measured on it under a [
 | [Table rows behind a contract](docs/table-rows.md) | The real checkpoint, `bf16` with 4-bit experts, on one host with tables on disk: the 128 token ids before the change and after |
 | [Its picks on the shared pieces](docs/picks-on-shared-pieces.md) | Qwen4's picks on Metal after the move onto the pieces DeepSeek-V4.1 shares, over the time before: decode, batches of four and prompts, by index and places |
 | [Routed experts by spec](../../docs/benchmarks/decoder/routed-experts-by-spec.md) | Its crate's lines before and after its pieces were described, and the checkpoint on one host through `rheon run` before and after: ms a token, prompt seconds, peak memory, the ids |
+| [Qwen4 by spec](../../docs/benchmarks/decoder/qwen4-by-spec.md) | Its crate's lines before and after its models became its spec, and the checkpoint on one host through `rheon run` before and after: ms a token, prompt seconds, peak memory, the ids, and its scores bitwise |
 | [How long a keep-awake launch takes](../../docs/benchmarks/backends/keep-awake-launch-length.md) | The checkpoint on one host through `rheon run` with the GPU kept awake by launches of 500, 100 and 50 µs: ms a token, prompt seconds, peak memory, the ids |
 | [Its layer that guesses, `bf16` read from disk](../../docs/status.md#latest-numbers) | One host of each class at its tuning: ms a token with the layer that guesses and without, four runs an arm. Recorded only in status |
 | [The n-gram tables' rows](../../docs/status.md#latest-numbers) | A 48 GB host, the file cache purged: rows asked for, gathers, and what gathers wait for reads, in decode and in a long prompt. Recorded only in status |
