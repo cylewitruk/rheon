@@ -1,17 +1,22 @@
 //! The made-up model with routed experts, composed in code, on the CPU: whether its routes land on the host or its experts run from
 //! them on the device, it gives the logits and keeps the rows of the model made by hand, step by step, and so it does through the
 //! builder, over tensors in memory; its experts numbered otherwise, out of order or with gaps, change nothing; a feed beside them is
-//! added to theirs; and what can't be is refused when it is resolved, or when it is built. A family's model that is its spec, and a
-//! release of it, is built from a folder, guessed in the order it runs its experts; its ranks share what its options change.
+//! added to theirs; and what can't be is refused when it is resolved, or when it is built. A guesser's gates rank as the route does,
+//! by the bias it picks by too. A family's model that is its spec, and a release of it, is built from a folder, guessed in the order
+//! it runs its experts; its ranks share what its options change.
 
 #![cfg(unix)]
 
 use std::{assert_matches, sync::Arc, thread};
 
 use rheon::{
-    Backend as _, CombineOrder, Dense, Drive, Engine, Error, ExpertCatalog, ExpertKey, LayerNames,
-    Result, Sequence, Set, TensorDesc, TensorFile,
-    builder::store::{Faded, OnDemand},
+    Backend as _, CombineOrder, DType, Dense, Drive, Engine, Error, ExpertCatalog, ExpertKey,
+    LayerNames, Result, Sequence, Set, TensorDesc, TensorFile,
+    builder::{
+        composed::FromSpec,
+        guesser::Routers,
+        store::{Faded, OnDemand},
+    },
     cpu::Backend,
     decoder::{
         Gated, NoDraft, NoTokens, Table, Work,
@@ -30,7 +35,10 @@ use rheon::{
     layers::{
         attn::{Softmax as Combine, sources::All},
         ffn::{SwigluArithmetic, SwigluParams},
-        moe::{Best, Listed, Normalize, OfScores, OnHost, Own, Packed, Parted, Softmax, Swiglu},
+        moe::{
+            Best, Listed, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed, Parted,
+            PartedParams, Softmax, Swiglu, parted_rows,
+        },
         residual::{NormRounding, Plain},
     },
     mixers::{Attention, Grouped, NoNorms, NoRotation},
@@ -120,6 +128,7 @@ fn experts(c: &Config) -> ExpertsSpec<GatedSpec> {
         router: RouterSpec {
             name: "router".into(),
             rounded: true,
+            pick: None,
         },
         ..ExpertsSpec::new(gated(c))
     }
@@ -175,9 +184,19 @@ where
     R: Describe<Description = RouteSpec<OfScoresSpec>>,
     W: 'static,
 {
+    spec_of(c, &experts(c))
+}
+
+/// [`spec`]'s model, each layer's experts described as `experts`.
+fn spec_of<C, R, W>(c: &Config, experts: &ExpertsSpec<GatedSpec>) -> Spec<C>
+where
+    C: Choices<Mixer = Made, Experts = RoutedExperts<Swiglu, R, W>, Shortcut = Plain, Ends = Table>,
+    R: Describe<Description = RouteSpec<OfScoresSpec>>,
+    W: 'static,
+{
     bare(c).layers(c.layers, |layer| {
         layer.mixer(attention(c), "attn").after("attn_norm");
-        layer.experts(experts(c), "").after("feed_norm");
+        layer.experts(experts.clone(), "").after("feed_norm");
     })
 }
 
@@ -868,4 +887,129 @@ fn a_model_that_is_its_spec_reads_its_experts_by_its_specs_names_whatever_its_fa
 
     // A family that names two same-shaped records of each layer as each other loads neither in the other's place.
     assert_eq!(picked!(SpecOfMadeUp<true>), picked!(SpecOfMadeUp));
+}
+
+/// The made-up model's experts, their router picking by a bias beside it, `bias`.
+fn picking(c: &Config) -> ExpertsSpec<GatedSpec> {
+    let mut experts = experts(c);
+    experts.router.pick = Some("bias".into());
+    experts
+}
+
+/// Layer `layer`'s bias to pick by, made up.
+fn bias(c: &Config, layer: usize) -> Vec<f32> {
+    values::around(c.experts, 90 + layer, 0.5)
+}
+
+/// `file` with each layer's bias to pick by, [`bias`], beside its router.
+fn with_bias(file: &TensorFile, c: &Config) -> TensorFile {
+    let mut file = file.clone();
+    for layer in 0..c.layers {
+        let name = format!("layers.{layer}.router.bias");
+        let desc = TensorDesc::new(DType::F32, [c.experts]);
+        file.insert(name, desc, values::bytes(DType::F32, &bias(c, layer)))
+            .unwrap();
+    }
+    file
+}
+
+/// The experts that the route of the made-up model picks for `row` of a router of `matrix` and `bias`: its logits of `f64` sums, then
+/// its scores and picks as a route lands them.
+fn route_picks(c: &Config, (matrix, bias): (&[f32], &Vec<f32>), row: &[f32]) -> Vec<u16> {
+    #[expect(clippy::cast_possible_truncation, reason = "a logit, in f32")]
+    let mut logits: Vec<f32> = (matrix.chunks_exact(c.hidden))
+        .map(|weights| {
+            let dot: f64 = weights.iter().zip(row).map(|(w, x)| f64::from(w * x)).sum();
+            dot as f32
+        })
+        .collect();
+    let params = PartedParams {
+        dtype: DTYPE,
+        logits: DTYPE,
+        hidden: c.hidden,
+        experts: c.experts,
+        top: c.top,
+        weigh: OfScoresParams {
+            normalize: Normalize::Always,
+            epsilon: 0.0,
+            scale: 1.0,
+            to: None,
+        },
+        order: CombineOrder::ExpertId,
+    };
+    let rows = parted_rows::<Softmax, Best, OfScores>(&params, (bias, &[]), &mut logits, &[]);
+    rows.unwrap().remove(0).ids
+}
+
+#[test]
+fn a_guessers_gates_rank_as_the_route_does_by_the_bias_it_picks_by_too() {
+    let c = Config::routed();
+    let file = Arc::new(with_bias(&weights(&c), &c));
+    let tensors = Tensors::of(&file).stored_as::<Dense>();
+    let prepared = FromSpec::open(spec_of::<Landing, _, _>(&c, &picking(&c)), &tensors).unwrap();
+    let gates = <Spec<Landing> as Routers<Dense>>::routers(&prepared).unwrap();
+
+    // Each layer's gate picks for each row what the route does of its router and bias, which changes what some rows pick.
+    let routers = testing::routers(&c, &*file).unwrap();
+    assert_eq!(
+        gates.keys().collect::<Vec<_>>(),
+        routers.keys().collect::<Vec<_>>()
+    );
+    let rows: Vec<Vec<f32>> = (0..32)
+        .map(|seed| values::around(c.hidden, seed, 1.0))
+        .collect();
+    for (layer, matrix) in routers {
+        let bias = bias(&c, layer.into());
+        let mut moved = false;
+        for row in &rows {
+            let picked = route_picks(&c, (&matrix, &bias), row);
+            assert_eq!(gates[&layer].best(row, c.top), picked, "{layer}");
+            moved |= picked != route_picks(&c, (&matrix, &Vec::new()), row);
+        }
+        assert!(moved, "{layer}");
+    }
+}
+
+#[test]
+fn a_bias_is_read_as_stored_and_a_matrix_under_its_name_is_none_the_spec_reads() {
+    let c = Config::routed();
+    let resolved = spec_of::<Landing, _, _>(&c, &picking(&c))
+        .resolve()
+        .unwrap();
+    let names = resolved.names();
+    assert!((0..c.layers).all(|layer| !names.contains(&format!("layers.{layer}.router.bias"))));
+
+    // A quantized matrix of that name, which a plain format doesn't hold, is left alone.
+    let mut file = with_bias(&weights(&c), &c);
+    for layer in 0..c.layers {
+        let name = format!("layers.{layer}.router.bias.weight");
+        let desc = TensorDesc::new(DType::U32, [c.experts, 1]);
+        file.insert(name, desc, vec![0; c.experts * 4]).unwrap();
+    }
+    let file = Arc::new(file);
+    let tensors = Tensors::of(&file).stored_as::<Dense>();
+    FromSpec::open(spec_of::<Landing, _, _>(&c, &picking(&c)), &tensors).unwrap();
+}
+
+#[test]
+fn a_bias_to_pick_by_changes_a_routes_picks_and_a_packed_route_that_runs_refuses_one() {
+    let c = Config::routed();
+    let file = with_bias(&weights(&c), &c);
+
+    // Picking by a bias, the made-up model scores otherwise.
+    let plain = composed(spec::<Landing, _, _>(&c), &file).unwrap();
+    let picked = composed(spec_of::<Landing, _, _>(&c, &picking(&c)), &file).unwrap();
+    assert_ne!(plain, picked);
+
+    // A route that stays on the device picks by its scores alone: refused before the bias is read, and before the decoder's weights
+    // are uploaded.
+    let unread = weights(&c);
+    let got = composed(spec_of::<Staying, _, _>(&c, &picking(&c)), &unread).map(drop);
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("by the scores alone"));
+
+    // Experts declared and run nowhere, only records, may name one.
+    let mut records = spec::<Staying, _, _>(&c);
+    let (name, entry) = (Name::under("layers.0"), Name::under("layers.0.feed_norm"));
+    records.declare_experts(picking(&c), name, entry, 5);
+    composed(records, &unread).unwrap();
 }

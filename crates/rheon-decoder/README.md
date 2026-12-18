@@ -78,8 +78,11 @@ has one, by `Arc`, so parts may share them.
   and kept rows of the one made by hand, built by hand or alone through the builder
   ([`rheon/tests/routed_spec.rs`](../rheon/tests/routed_spec.rs)). What the builder asks of them before loading knows no backend:
   every declared part's records' names, run or not, before the rows' type is known (`Resolved::records`, `layer_names`); the
-  routers of the trunk's parts on the host, which a guesser reads (`Resolved::routers`), where loading routes every part that runs,
-  the layer that guesses' last (`each_router`, `experts_order`); and what a route ranks by (`RouteChoice`).
+  routers of the trunk's parts on the host, with the bias each picks by if it names one, which a guesser reads (`Resolved::routers`),
+  where loading routes every part that runs, the layer that guesses' last (`each_router`, `experts_order`); and what a route ranks and
+  picks by (`RouteChoice`). A feed beside experts is in their sum where their description weighs their picks
+  (`DescribesExpert::weighs`): the made-up model so, its router picking by a bias, equals the one built by hand, alone and over two
+  ranks (`tests/shared_sum.rs`).
   Over ranks, a spec of compared pieces (`Compared`, `ComparedChoices`) is written as a tree of each piece's name and settings, not
   its tensors' names, and `agree` names the first place two ranks' differ.
 - **Open:** the other families as specs ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
