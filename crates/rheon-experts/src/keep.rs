@@ -1,6 +1,9 @@
 //! Rules for which experts a store keeps.
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap},
+};
 
 use rheon_core::{Error, ExpertKey, Priority, Result};
 
@@ -37,6 +40,14 @@ pub trait Keep: Send {
     /// Which of `held` to drop next, by its place. There is at least one. None is in use.
     fn next_to_drop(&mut self, held: &[ExpertKey]) -> usize;
 
+    /// The places of the next `count` of `held` to drop, in order: `count` distinct places, those that as many calls of
+    /// [`next_to_drop`](Self::next_to_drop) would name, each given what the ones before it left. `count` is at most `held`'s length, and
+    /// may be zero. Asking changes nothing the rule says later. None, by default, if only those calls can say: the store then makes
+    /// them, one for each slot it needs, as it does for an answer of another length or with a place out of `held`.
+    fn drops(&self, _held: &[ExpertKey], _count: usize) -> Option<Vec<usize>> {
+        None
+    }
+
     /// Whether an expert's memory should be [kept ready](rheon_core::Backend::keep_ready) while it is loaded.
     fn is_ready(&self, _key: ExpertKey) -> bool {
         false
@@ -68,6 +79,11 @@ impl Keep for Recent {
         let used = held.iter().map(|key| self.used.get(key).copied());
         let oldest = used.enumerate().min_by_key(|(_, used)| *used);
         oldest.map_or(0, |(at, _)| at)
+    }
+
+    fn drops(&self, held: &[ExpertKey], count: usize) -> Option<Vec<usize>> {
+        let used = held.iter().map(|key| self.used.get(key).copied());
+        Some(lowest(used, count, Ord::cmp))
     }
 }
 
@@ -104,6 +120,10 @@ impl Keep for Faded {
     fn next_to_drop(&mut self, held: &[ExpertKey]) -> usize {
         least(&self.0, held)
     }
+
+    fn drops(&self, held: &[ExpertKey], count: usize) -> Option<Vec<usize>> {
+        Some(fewest(&self.0, held, count))
+    }
 }
 
 /// One row uses each.
@@ -116,6 +136,37 @@ fn least(counts: &Counts, held: &[ExpertKey]) -> usize {
     let counts = held.iter().map(|&key| counts.of(key)).enumerate();
     let least = counts.min_by(|(_, a), (_, b)| a.total_cmp(b));
     least.map_or(0, |(at, _)| at)
+}
+
+/// The places of the `count` used the least, in the order that [`least`] names them one after another.
+fn fewest(counts: &Counts, held: &[ExpertKey], count: usize) -> Vec<usize> {
+    let uses = held.iter().map(|&key| counts.of(key));
+    lowest(uses, count, f64::total_cmp)
+}
+
+/// The places of the `count` lowest of `values` by `cmp`, lowest first, and of equal ones the first: the order in which taking the
+/// first lowest of what is left again and again names them.
+fn lowest<T>(
+    values: impl Iterator<Item = T>,
+    count: usize,
+    cmp: impl Fn(&T, &T) -> Ordering,
+) -> Vec<usize> {
+    // One is the lowest, found without ordering any: of equal ones, `min_by` keeps the first.
+    if count == 1 {
+        let lowest = values.enumerate().min_by(|a, b| cmp(&a.1, &b.1));
+        return lowest.map(|(at, _)| at).into_iter().collect();
+    }
+
+    let mut ranked: Vec<(T, usize)> = values.zip(0..).collect();
+    let by = |a: &(T, usize), b: &(T, usize)| cmp(&a.0, &b.0).then(a.1.cmp(&b.1));
+
+    // Only the lowest `count` are put in order.
+    if count < ranked.len() {
+        ranked.select_nth_unstable_by(count, by);
+        ranked.truncate(count);
+    }
+    ranked.sort_unstable_by(by);
+    ranked.into_iter().map(|(_, at)| at).collect()
 }
 
 /// How many experts a group may have.
@@ -245,6 +296,28 @@ impl<K: Keep> Keep for Popular<K> {
         }
         let dropped = self.others.next_to_drop(&rest);
         places.get(dropped).or(places.first()).copied().unwrap_or(0)
+    }
+
+    /// The others first, as their rule drops them, then the group's, the least used first.
+    fn drops(&self, held: &[ExpertKey], count: usize) -> Option<Vec<usize>> {
+        let (in_group, rest): (Vec<_>, Vec<_>) =
+            (0..held.len()).partition(|&at| self.group.contains(&held[at]));
+        let others: Vec<_> = rest.iter().map(|&at| held[at]).collect();
+        let from_others = count.min(rest.len());
+        let dropped = self.others.drops(&others, from_others)?;
+        if dropped.len() != from_others {
+            return None;
+        }
+        let dropped = dropped.into_iter().map(|at| rest.get(at).copied());
+        let mut order = dropped.collect::<Option<Vec<_>>>()?;
+
+        let left = count.saturating_sub(order.len());
+        if left > 0 {
+            let group: Vec<_> = in_group.iter().map(|&at| held[at]).collect();
+            let fewest = fewest(&self.uses, &group, left);
+            order.extend(fewest.into_iter().map(|at| in_group[at]));
+        }
+        Some(order)
     }
 
     fn is_ready(&self, key: ExpertKey) -> bool {
@@ -483,6 +556,75 @@ mod tests {
         let mut rule = popular(BY);
         assert!((0..9).all(|_| !rule.used(0, &[1, 2], Priority::Demand)));
         assert!(!rule.is_ready(key(0, 1)));
+    }
+
+    /// Numbers below `n`, the same each time (`SplitMix64`).
+    fn draws(seed: u64) -> impl FnMut(usize) -> usize {
+        let mut state = seed;
+        move |n| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            usize::try_from((z ^ (z >> 31)) % n as u64).unwrap()
+        }
+    }
+
+    /// Asks `rule` for several drops at once, among random experts after random uses, against one call after another.
+    fn drops_as_one_at_a_time(mut rule: impl Keep, seed: u64) {
+        let mut below = draws(seed);
+        let keys: Vec<_> = (0..2)
+            .flat_map(|layer| (0..12).map(move |e| key(layer, e)))
+            .collect();
+        for _ in 0..200 {
+            // Uses of up to four experts of a layer: some never used, and some used alike, so that ties are common.
+            let layer = u16::try_from(below(2)).unwrap();
+            let mut ids: Vec<u16> = (0..below(5))
+                .map(|_| u16::try_from(below(12)).unwrap())
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let priority = [Priority::Demand, Priority::Prefetch][usize::from(below(4) == 0)];
+            rule.used(layer, &ids, priority);
+
+            let mut held = keys.clone();
+            for last in (1..held.len()).rev() {
+                held.swap(last, below(last + 1));
+            }
+            held.truncate(1 + below(held.len()));
+            let count = below(held.len() + 1);
+
+            let together = rule.drops(&held, count).unwrap();
+            let mut left: Vec<usize> = (0..held.len()).collect();
+            let mut apart = Vec::new();
+            for _ in 0..count {
+                let keys: Vec<_> = left.iter().map(|&at| held[at]).collect();
+                apart.push(left.remove(rule.next_to_drop(&keys)));
+            }
+            assert_eq!(together, apart, "{held:?}");
+        }
+    }
+
+    /// Several drops at once are those that one call after another names, each of what the ones before left: ties go by place.
+    #[test]
+    fn drops_together_are_drops_one_at_a_time() {
+        let fading = Fading {
+            half_lives: [2.0, 16.0],
+            weight: 0.5,
+        };
+        let by = Popularity {
+            most: Most::Experts(5),
+            every: 3,
+            ..BY
+        };
+        for seed in 0..4 {
+            drops_as_one_at_a_time(Recent::default(), seed);
+            drops_as_one_at_a_time(Faded::new(fading).unwrap(), seed);
+            drops_as_one_at_a_time(popular(by), seed);
+            let mut rule = Popular::new(by, Faded::new(fading).unwrap()).unwrap();
+            rule.begin(10, 100);
+            drops_as_one_at_a_time(rule, seed);
+        }
     }
 
     #[test]

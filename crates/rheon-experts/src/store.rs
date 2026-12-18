@@ -12,6 +12,7 @@ use std::{
     },
     thread,
     time::Instant,
+    vec,
 };
 
 use rheon_core::{
@@ -808,11 +809,16 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
             }
         }
         let mut loads: Vec<Load<B>> = Vec::new();
+        // Every key placed so far is wanted: the rest are misses.
+        let mut left = wanted.len() - placed.len();
+        let mut free = Free::of(slots, left);
         for (key, runs) in wanted {
             if placed.contains_key(&key) {
                 continue;
             }
-            let Some(at) = slots.next_free() else {
+            let next = free.next(slots, left);
+            left -= 1;
+            let Some(at) = next else {
                 match priority {
                     Priority::Demand => {
                         let at = Instant::now();
@@ -1019,16 +1025,37 @@ impl<B: Backend, K: Keep> Pool<B, K> {
         decided
     }
 
+    /// Up to `count` slots that nothing uses, in the order in which as many calls of [`next_free`](Self::next_free) would give them,
+    /// each slot taken before the next call: those that hold nothing, then those whose experts the rule [drops](Keep::drops). None if
+    /// the rule names them only one at a time, or names other than it was asked for.
+    fn free(&self, count: usize) -> Option<Vec<Pick>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let Idle { free, places, held } = self.idle(count);
+        let mut picks: Vec<_> = (free.into_iter())
+            .map(|at| Pick { at, held: false })
+            .collect();
+
+        // Those that hold nothing go first: the rule is asked only for the rest.
+        let more = (count - picks.len()).min(held.len());
+        if more > 0 {
+            let dropped = self.rule.drops(&held, more).filter(|d| d.len() == more)?;
+            for at in dropped {
+                picks.push(Pick {
+                    at: *places.get(at)?,
+                    held: true,
+                });
+            }
+        }
+        Some(picks)
+    }
+
     /// A slot that nothing uses: one that holds nothing, or the one whose expert the rule drops.
     fn next_free(&mut self) -> Option<usize> {
-        let (mut places, mut held) = (Vec::new(), Vec::new());
-        let idle = self.slots.iter().enumerate();
-        for (at, slot) in idle.filter(|(_, s)| !Slot::is_busy(s)) {
-            let SlotStatus::Resident(key) = slot.status() else {
-                return Some(at);
-            };
-            places.push(at);
-            held.push(key);
+        let Idle { free, places, held } = self.idle(1);
+        if let Some(&at) = free.first() {
+            return Some(at);
         }
         if held.is_empty() {
             return None;
@@ -1036,6 +1063,31 @@ impl<B: Backend, K: Keep> Pool<B, K> {
         let dropped = self.rule.next_to_drop(&held);
         // A rule that names none of them drops the first.
         places.get(dropped).or(places.first()).copied()
+    }
+
+    /// The slots that nothing uses, in order, until `enough` hold no expert: those found then are all that is needed.
+    fn idle(&self, enough: usize) -> Idle {
+        let mut idle = Idle {
+            free: Vec::new(),
+            places: Vec::new(),
+            held: Vec::new(),
+        };
+        let slots = self.slots.iter().enumerate();
+        for (at, slot) in slots.filter(|(_, s)| !Slot::is_busy(s)) {
+            match slot.status() {
+                SlotStatus::Resident(key) => {
+                    idle.places.push(at);
+                    idle.held.push(key);
+                }
+                SlotStatus::Free | SlotStatus::Loading(_) | SlotStatus::Failed(_) => {
+                    idle.free.push(at);
+                    if idle.free.len() == enough {
+                        break;
+                    }
+                }
+            }
+        }
+        idle
     }
 
     /// Asks for slots to be kept ready, or no longer, as the rule says of what they hold or load.
@@ -1056,6 +1108,59 @@ impl<B: Backend, K: Keep> Pool<B, K> {
         }
         if !changes.is_empty() {
             Slot::keep_ready(backend, &changes);
+        }
+    }
+}
+
+/// Slots that nothing uses: those that hold no expert, and those that do, with theirs.
+struct Idle {
+    free: Vec<usize>,
+    places: Vec<usize>,
+    held: Vec<ExpertKey>,
+}
+
+/// A slot chosen for a load, and whether it held an expert then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pick {
+    at: usize,
+    held: bool,
+}
+
+/// The slots that a request's loads go to, chosen together where the rule can name several at once, else one at a time: a single
+/// slot always, as the scan for it is all there is to do. For more, one at a time scans once more than for each slot, to find that
+/// the rule can't name them together.
+enum Free {
+    Chosen(vec::IntoIter<Pick>),
+    OneByOne,
+}
+
+impl Free {
+    /// For `count` loads in `slots`.
+    fn of<B: Backend, K: Keep>(slots: &Pool<B, K>, count: usize) -> Self {
+        if count == 1 {
+            return Self::OneByOne;
+        }
+        match slots.free(count) {
+            Some(picks) => Self::Chosen(picks.into_iter()),
+            None => Self::OneByOne,
+        }
+    }
+
+    /// The next slot, of `left` still needed, as [`Pool::next_free`] would give it. A chosen slot that something has used since, or
+    /// whose load has made it resident, is passed over and the rest are chosen again from the slots as they are now. A slot let go of since
+    /// is found then, or by the next request.
+    fn next<B: Backend, K: Keep>(&mut self, slots: &mut Pool<B, K>, left: usize) -> Option<usize> {
+        loop {
+            let Self::Chosen(picks) = self else {
+                return slots.next_free();
+            };
+            let Pick { at, held } = picks.next()?;
+            let slot = &slots.slots[at];
+            let holds = matches!(slot.status(), SlotStatus::Resident(_));
+            if !Slot::is_busy(slot) && holds == held {
+                return Some(at);
+            }
+            *self = Self::of(slots, left);
         }
     }
 }
@@ -1237,5 +1342,126 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             ));
         }
         Ok(kept)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{borrow::Cow, ops::Range, sync::Arc};
+
+    use rheon_backend_cpu::Backend;
+    use rheon_core::{Error, ExpertKey, ExpertStore as _, Priority, Result, Slot, SlotStatus};
+
+    use super::{Free, Keep, OnDemand, Pick, Pool, Reader};
+    use crate::{Faded, Fading};
+
+    /// Every expert, of 8 bytes, all zeros; those from 100 on fail to read.
+    struct Zeros;
+
+    impl Reader for Zeros {
+        fn size(&self) -> usize {
+            8
+        }
+
+        #[expect(clippy::single_range_in_vec_init, reason = "a record of one part")]
+        fn parts(&self, _key: ExpertKey) -> Result<Vec<Range<usize>>> {
+            Ok(vec![0..8])
+        }
+
+        fn read(&self, key: ExpertKey, _part: usize) -> Result<Cow<'_, [u8]>> {
+            if key.expert >= 100 {
+                return Err(Error::Backend(format!("no {key:?}")));
+            }
+            Ok(Cow::Borrowed(&[0; 8]))
+        }
+    }
+
+    /// A slot as the store found one before it chose several at once: a scan of all slots for each.
+    fn one_scan<K: Keep>(slots: &mut Pool<Backend, K>) -> Option<usize> {
+        let (mut places, mut held) = (Vec::new(), Vec::new());
+        let idle = slots.slots.iter().enumerate();
+        for (at, slot) in idle.filter(|(_, s)| !Slot::is_busy(s)) {
+            let SlotStatus::Resident(key) = slot.status() else {
+                return Some(at);
+            };
+            places.push(at);
+            held.push(key);
+        }
+        if held.is_empty() {
+            return None;
+        }
+        let dropped = slots.rule.next_to_drop(&held);
+        places.get(dropped).or(places.first()).copied()
+    }
+
+    /// Slots chosen together come in the order that a scan for each gave: failed and empty slots by place, then the experts used the
+    /// least, of equal ones the first by place, never one in use. Each slot is held as its load would hold it before the next.
+    #[test]
+    fn slots_come_in_the_order_that_a_scan_for_each_gave() {
+        let rule = Faded::new(Fading::once(4.0)).unwrap();
+        let store = OnDemand::with_rule(Arc::new(Backend::new()), 12, Zeros, rule).unwrap();
+        let ask = |ids: &[u16], priority| store.request(0, ids, priority).unwrap();
+
+        // Guesses don't count, so the experts they load are used alike, in slots out of the experts' order: 9, 3, 7, 1, 8, 5, 2 and
+        // 6, then a failed load and three empty slots. 7 is used once, 2 twice, and 8 is in use.
+        for expert in [9, 3, 7, 1, 8, 5, 2, 6, 100] {
+            drop(ask(&[expert], Priority::Prefetch));
+        }
+        drop(ask(&[7, 2], Priority::Demand));
+        drop(ask(&[2], Priority::Demand));
+        let in_use = ask(&[8], Priority::Demand);
+        let mut slots = store.shared.lock();
+
+        let mut by_scan = Vec::new();
+        let mut held = Vec::new();
+        while let Some(at) = one_scan(&mut slots) {
+            by_scan.push(at);
+            held.push(Arc::clone(&slots.slots[at]));
+        }
+        drop(held);
+        assert_eq!(by_scan, [8, 9, 10, 11, 0, 1, 3, 5, 7, 2, 6]);
+
+        // Any number at once, also more than there are.
+        for count in 1..=12 {
+            let mut free = Free::of(&slots, count);
+            let (mut together, mut held) = (Vec::new(), Vec::new());
+            for left in (1..=count).rev() {
+                let Some(at) = free.next(&mut slots, left) else {
+                    break;
+                };
+                together.push(at);
+                held.push(Arc::clone(&slots.slots[at]));
+            }
+            assert_eq!(together, by_scan[..count.min(by_scan.len())], "{count}");
+        }
+        drop(in_use);
+    }
+
+    /// A slot chosen for a load that something uses before its turn is passed over, and the rest are chosen as one at a time would.
+    #[test]
+    fn a_chosen_slot_used_since_is_passed_over() {
+        let store = OnDemand::new(Arc::new(Backend::new()), 4, Zeros).unwrap();
+        for expert in 0..4 {
+            drop(store.request(0, &[expert], Priority::Demand).unwrap());
+        }
+        let mut slots = store.shared.lock();
+
+        // The least recent go first: experts 0 and 1, in the slots they were loaded into.
+        let mut free = Free::of(&slots, 2);
+        let Free::Chosen(picks) = &free else {
+            panic!("Recent names several at once");
+        };
+        let held = |at| Pick { at, held: true };
+        assert_eq!(picks.as_slice(), [held(0), held(1)]);
+
+        // Slot 0 is used before it's taken: the next is the one that one at a time names now.
+        let used = Slot::lease(&slots.slots[0]).unwrap();
+        assert_eq!(slots.next_free(), Some(1));
+        assert_eq!(free.next(&mut slots, 2), Some(1));
+
+        // Slot 1 is taken, as its load would take it; then comes slot 2.
+        let taken = Slot::lease(&slots.slots[1]).unwrap();
+        assert_eq!(free.next(&mut slots, 1), Some(2));
+        drop((used, taken));
     }
 }
