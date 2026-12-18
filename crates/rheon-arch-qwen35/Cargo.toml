@@ -26,7 +26,9 @@ rheon.workspace = true
 rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-mlx", "testing"] }
 rheon-chat = { workspace = true, features = ["testing"] }
 rheon-tokens.workspace = true
+rheon-parallel-expert = { workspace = true, features = ["testing"] }
 rheon-sample.workspace = true
+rheon-sched-single = { workspace = true, features = ["testing"] }
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-backend-cuda.workspace = true
