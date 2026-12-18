@@ -1,20 +1,22 @@
 //! A made-up Qwen3.5 with experts against its authors' public code: three layers of gated delta attention and one of attention over
 //! all rows, each with routed experts stored stacked and a shared expert. `fixtures/generate.py` records the logits of each first part
-//! of its layers.
+//! of its layers. Its prompt's backward is derived on one rank and with its experts split over two and three.
 
 use std::{fs, path::Path, sync::Arc};
 
 use half::bf16;
-use rheon_arch_qwen35::{Config, Qwen35, catalog, load, names, spec, stacks};
+use rheon_arch_qwen35::{Config, Qwen35, catalog, load, spec, stacks};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, Completion as _, Dense, Drive, ExpertKey, ParamUse, QuantFormat, Sequence, Step,
+    Backend as _, Completion as _, Dense, Drive, ExpertKey, QuantFormat, Sequence, Step,
     TensorSource as _, best_token,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, Seeds, StepShape, backward},
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
 use rheon_experts::{Home, Resident, SourceReader, Stacked};
+use rheon_parallel_expert::{backward_suite, testing::Trained};
 use rheon_quant_mlx::Affine;
+use rheon_sched_single::testing::{Loaded, Subject};
 use rheon_weights_safetensors::Safetensors;
 
 type Model<Q = Dense> = Qwen35<Backend, Q, Resident<Backend>>;
@@ -170,6 +172,40 @@ fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
 }
 
+/// The whole model, every expert loaded: its prompt's backward on one rank and on several.
+struct Whole;
+
+impl Subject for Whole {
+    type Backend = Backend;
+    type Model = Model;
+
+    fn model(&self) -> Loaded<Backend, Model> {
+        let model = model(&source(), config().layers.len());
+        let (config, state) = (model.config().clone(), model.state().unwrap());
+        Loaded {
+            backend: Arc::new(Backend::new()),
+            model,
+            config,
+            state,
+        }
+    }
+
+    fn prompt(&self) -> Vec<u32> {
+        tokens(&source())
+    }
+
+    fn vocab(&self) -> u32 {
+        u32::try_from(config().vocab).unwrap()
+    }
+}
+
+impl Trained for Whole {
+    const EXPERTS: bool = true;
+    const DRAFTS: bool = false;
+}
+
+backward_suite!(Whole);
+
 #[test]
 fn each_first_part_of_the_layers_is_the_authors() {
     let source = source();
@@ -296,58 +332,6 @@ fn a_prompt_scores_its_last_row_alone_or_nothing() {
     for (at, &token) in tokens.iter().enumerate().skip(11) {
         let row = step(at_hand, &mut chunks, &[token]);
         assert_eq!(bits(&row), bits(&all[at * vocab..(at + 1) * vocab]));
-    }
-}
-
-#[test]
-fn every_trained_stage_of_a_prompt_has_a_backward() {
-    let backend = Backend::new();
-    let home = names::<Dense>(&source()).unwrap();
-    let resolved = Arc::new(spec(&config(), home).unwrap().resolve().unwrap());
-    let shape = StepShape::Prefill { tokens: 4 };
-    let mut plan = <Model as rheon_core::Architecture<Backend>>::plan(
-        &resolved.into(),
-        shape,
-        &mut PlanCtx::new(&backend),
-    )
-    .unwrap();
-    let uses: Vec<_> = plan
-        .stages()
-        .iter()
-        .enumerate()
-        .filter_map(|(at, s)| match s.block {
-            Block::Attention { sublayer, .. } | Block::FeedForward { sublayer, .. } => {
-                Some((at, ParamUse::Part(sublayer)))
-            }
-            Block::Moe { layer, .. } => Some((at, ParamUse::Experts(layer))),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        uses.iter()
-            .any(|(_, used)| matches!(used, ParamUse::Experts(_)))
-    );
-    for &(at, used) in &uses {
-        plan.train(at, [used]).unwrap();
-    }
-    let head = plan
-        .stages()
-        .iter()
-        .find(|s| s.block == Block::Head)
-        .unwrap();
-    let seeds = Seeds {
-        values: head.outputs.clone(),
-        ..Seeds::default()
-    };
-    let derived = backward(&plan, &seeds).unwrap();
-    for (at, _) in uses {
-        let origin = plan.stages()[at].origin;
-        let has_back = derived
-            .plan
-            .stages()
-            .iter()
-            .any(|s| matches!(s.block, Block::Back(_)) && s.origin == origin);
-        assert!(has_back, "stage {at} ({:?})", plan.stages()[at].block);
     }
 }
 

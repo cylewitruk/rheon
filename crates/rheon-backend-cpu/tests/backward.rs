@@ -1078,6 +1078,27 @@ fn token_statistics_agree_with_autograd_and_numerical_gradients() {
 }
 
 #[test]
+fn token_statistics_agree_with_numerical_gradients_at_several_shapes() {
+    // Rows' targets, each row as wide as `width`: the first and last ids among them.
+    for (width, ids) in [
+        (1, vec![0]),
+        (2, vec![1, 0, 1]),
+        (5, vec![4, 0, 2, 2]),
+        (33, vec![0, 32, 17, 5, 31, 8, 20]),
+    ] {
+        let scores = values(F32, ids.len() * width, 7);
+        let dy = values(F32, ids.len() * 2, 8);
+        let f = |scores: &[f32]| token_stats(scores, &ids, width);
+        near(
+            &token_stats_back(&scores, &ids, width, &dy),
+            &numerical(&f, &scores, &dy, STEP),
+            NUMERICAL,
+            &format!("{} rows of {width}", ids.len()),
+        );
+    }
+}
+
+#[test]
 fn a_target_out_of_range_fails_the_batch() {
     let backend = Backend::new();
     let queue = backend.new_queue().unwrap();

@@ -96,14 +96,22 @@ pub fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several<S:
         );
         let trunk = train_all(&mut plan, draft);
         if ranks > 1 {
-            let layers = plan.stages().iter().filter_map(|s| match s.block {
-                Block::Moe { layer, .. } => {
-                    let owners = (0..experts[&layer]).map(|e| u16::try_from(e).unwrap() % ranks);
-                    Some((layer, owners.collect()))
-                }
-                _ => None,
-            });
-            let placement = Placement::new(0, layers.collect());
+            // Each layer's experts dealt round the ranks; a layer whose experts are all on one rank stays whole.
+            let owners: BTreeMap<u16, Vec<u16>> = (plan.stages().iter())
+                .filter_map(|s| match s.block {
+                    Block::Moe { layer, .. } => {
+                        let owners =
+                            (0..experts[&layer]).map(|e| u16::try_from(e).unwrap() % ranks);
+                        Some((layer, owners.collect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let parts = |layer: &u16| owners[layer].iter().collect::<BTreeSet<_>>().len();
+            let split = owners.keys().filter(|&layer| parts(layer) > 1).count();
+            let whole = owners.len() - split;
+
+            let placement = Placement::new(0, owners.clone());
             let links = (1..ranks).map(|rank| (rank, inproc::link().0)).collect();
             let pass: ExpertParallel<_, _, Requester, ()> =
                 ExpertParallel::<_, <S::Model as Architecture<_>>::Experts, _, _>::new(
@@ -113,6 +121,23 @@ pub fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several<S:
                     (),
                 );
             pass.run(&mut plan).unwrap();
+
+            // Each split layer is dispatched to as many parts as ranks own its experts, its backward the pass's fragment.
+            assert_eq!(
+                plan.stages().iter().filter(|s| moe(s)).count(),
+                whole,
+                "{ranks} ranks: blocks left whole"
+            );
+            for stage in plan.stages() {
+                if let Block::Dispatch { layer, parts: got } = stage.block {
+                    assert_eq!(
+                        usize::from(got),
+                        parts(&layer),
+                        "{ranks} ranks: layer {layer}"
+                    );
+                }
+            }
+            assert_eq!(plan.fragments().len(), split, "{ranks} ranks: fragments");
         }
         // The trunk's head scores; the layer that guesses has no seed here.
         let head = (plan.stages().iter())
