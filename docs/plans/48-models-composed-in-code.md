@@ -229,7 +229,7 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The made-up model's logits and kept states that its loader records, on the CPU and the devices its tests run on; its tests, with tables on disk and the cut of its checkpoint; its real checkpoint's capture through the builder, bitwise equal to its loader's. It has no migration and no layer that guesses that rheon runs ([plan 37](37-deepseek-v41.md#not-in-this-plan)) |
+| 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The made-up model's logits and kept states that its loader records, on the CPU and the devices its tests run on (recorded: [status](../status.md#in-progress-and-next)); its tests, with tables on disk and the cut of its checkpoint; its real checkpoint's capture through the builder, bitwise equal to its loader's. It has no migration and no layer that guesses that rheon runs ([plan 37](37-deepseek-v41.md#not-in-this-plan)) |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |
 
 The design documents and the port-model and new-capability skills change with each step. A step that moves a family onto its spec (5)

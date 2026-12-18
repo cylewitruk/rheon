@@ -5,203 +5,54 @@
 
 mod common;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use common::{Runs, Source, config, dense_on, moe_on, moe_with, source, tokens};
 use rheon_arch_qwen4::LayerKind;
 use rheon_backend_cpu::Backend as Cpu;
-use rheon_core::{
-    CacheRows, DType, Dense, Drive, ReadBack, Sequence, TensorDesc, TensorFile, TensorView,
-    ir::Effect,
+use rheon_core::{DType, Dense, Drive, ReadBack, TensorDesc, TensorFile};
+use rheon_decoder::spec::{Choices, ResolvedDraft, Running};
+use rheon_states::States;
+use rheon_testing::{
+    baselines::{self, KeptBytes, Naming, Read},
+    fixtures,
+    host::HostRows,
+    recorded::Recorded,
+    values,
 };
-use rheon_decoder::{
-    DraftLayout, Layout, Work,
-    spec::{Choices, ResolvedDraft, Running},
-};
-use rheon_states::{
-    Both, Either, KeptPaired, KeptPooled, KeptRecurrent, KeptRows, Or, Paired, Pairing, Pooled,
-    PooledParams, Recurrent, RecurrentParams, RowTensor, Rows, RowsParams, States,
-};
-use rheon_testing::{fixtures, host::HostRows, recorded::Recorded, steps, values};
-use rheon_weights_safetensors::write;
 
 #[cfg(target_os = "macos")]
 use rheon_backend_metal::{Backend as MetalBackend, architecture};
-
-/// What a Qwen4 keeps of a sequence.
-type Kept<B> = States<B, Paired<Either<Recurrent, Both<Rows, Pooled>>>>;
-
-/// A state's settings, and what it keeps, of the trunk's kind.
-type InnerParams = Or<RecurrentParams, (RowsParams, PooledParams)>;
-type InnerKept<B> = Or<KeptRecurrent<B>, (KeptRows<B>, KeptPooled<B>)>;
-
-/// Named bytes, as they are recorded.
-type Named = Vec<(String, Vec<u8>)>;
 
 /// The baselines, as recorded.
 fn recorded() -> Recorded {
     Recorded::new(fixtures!().path("baselines"))
 }
 
-/// The part that writes each state, by the state's number: `part.{n}` of the layout, `draft.part.{n}` of the layer that guesses', and
-/// `draft.waiting`.
-fn writers(layout: &Layout, draft: Option<&DraftLayout>) -> BTreeMap<u16, String> {
-    let mut writers = BTreeMap::new();
-    let named = |under: &str, parts: &Layout, writers: &mut BTreeMap<u16, String>| {
-        for (at, work) in parts.iter().enumerate() {
-            let used = match work {
-                Work::Mixer(uses) => uses.states.clone(),
-                Work::Tokens(used) => vec![*used],
-                Work::Feed(()) | Work::Experts(..) => Vec::new(),
-            };
-            for used in used.iter().filter(|used| used.effect == Effect::Writes) {
-                writers.insert(used.state, format!("{under}part.{at}"));
-            }
-        }
-    };
-    named("", layout, &mut writers);
-    if let Some(draft) = draft {
-        named("draft.", &draft.parts, &mut writers);
-        writers.insert(draft.waiting, "draft.waiting".into());
-    }
-    writers
-}
-
-/// The bytes of `rows` of one tensor of `tensor`'s width, oldest first.
-fn rows<'a, B: ReadBack + 'a>(
-    backend: &B,
-    tensor: RowTensor,
-    rows: impl Iterator<Item = CacheRows<'a, B>>,
-) -> Vec<u8> {
-    let width = tensor.width * tensor.dtype.size_bytes();
-    rows.flat_map(
-        |CacheRows {
-             buffer,
-             start,
-             rows,
-         }| {
-            backend.read_back(buffer).unwrap()[start * width..(start + rows) * width].to_vec()
-        },
-    )
-    .collect()
-}
-
-/// What a state of the trunk's kind keeps: a recurrent state's tensors in their kept slot, or the rows of keys and values, and the
-/// index's raw and pooled rows.
-fn inner<B: ReadBack>(backend: &B, params: &InnerParams, kept: &InnerKept<B>) -> Named {
-    match (params, kept) {
-        (Or::First(params), Or::First(kept)) => (params.tensors.iter().zip(&*kept.tensors))
-            .enumerate()
-            .map(|(at, (desc, buffer))| {
-                let len = desc.byte_len();
-                let slot = &backend.read_back(buffer).unwrap()[kept.slot * len..][..len];
-                (format!("recurrent.{at}"), slot.to_vec())
-            })
-            .collect(),
-        (Or::Second((keys, index)), Or::Second((kept_keys, kept_index))) => {
-            let keyed = (keys.tensors.iter().enumerate()).map(|(at, t)| {
-                (
-                    format!("rows.{at}"),
-                    rows(backend, *t, kept_keys.tensor(at)),
-                )
-            });
-            let raw = (index.raw().iter().enumerate()).map(|(at, t)| {
-                (
-                    format!("raw.{at}"),
-                    rows(backend, *t, kept_index.raw_of(at)),
-                )
-            });
-            let pooled = (index.pooled().iter().enumerate()).map(|(at, t)| {
-                let kept = kept_index.pooled_of(at);
-                (format!("pooled.{at}"), rows(backend, *t, kept))
-            });
-            keyed.chain(raw).chain(pooled).collect()
-        }
-        _ => panic!("a state kept as another kind"),
-    }
-}
-
-/// What each state of `states` keeps, under the name of the part that writes it, as `writers` has them.
-fn kept<B: ReadBack>(backend: &B, states: &Kept<B>, writers: &BTreeMap<u16, String>) -> Named {
-    let mut named = Vec::new();
-    for (at, params) in states.params().iter().enumerate() {
-        let writer = &writers[&u16::try_from(at).unwrap()];
-        let kept = states.kept(at).unwrap();
-        let own = match (params, kept) {
-            (Pairing::Plain(params), KeptPaired::Plain(kept)) => inner(backend, params, kept),
-            (Pairing::Pairs(params), KeptPaired::Pairs { inner: kept, pairs }) => {
-                let mut own = inner(backend, params, kept);
-                own.push((
-                    "pairs".into(),
-                    u64::try_from(*pairs).unwrap().to_le_bytes().to_vec(),
-                ));
-                own
-            }
-            (Pairing::Waiting(row), KeptPaired::Waiting(waiting)) => (waiting.iter())
-                .map(|buffer| {
-                    let width = row.width * row.dtype.size_bytes();
-                    let bytes = backend.read_back(buffer).unwrap()[..width].to_vec();
-                    ("row".into(), bytes)
-                })
-                .collect(),
-            _ => panic!("state {at} kept as another kind"),
-        };
-        named.extend(
-            own.into_iter()
-                .map(|(name, bytes)| (format!("{writer}.{name}"), bytes)),
-        );
-    }
-    named
-}
-
-/// A step of a sequence: tokens read, the token after them if the model guesses, and, for a check, how many of its rows it keeps.
-struct Read<'a> {
-    tokens: &'a [u32],
-    next: Option<u32>,
-    kept: Option<usize>,
-}
-
 /// The bytes of `model` after each of `reads` of one sequence that starts `empty`, as a safetensors file: each step's scores of every
-/// head, `steps.{n}.heads`, and what each state keeps, `steps.{n}.{writer}.{tensor}`.
-fn baseline<B, C, A>(
+/// head, `steps.{n}.heads`, and what each state keeps, `steps.{n}.{writer}.{tensor}`, named by the part that writes it.
+fn baseline<B, C, A, S>(
     backend: &B,
     model: (&A, &Running<C>),
-    empty: Kept<B>,
+    empty: States<B, S>,
     reads: &[Read<'_>],
 ) -> Vec<u8>
 where
     B: ReadBack,
     C: Choices,
-    A: Drive<B, State = Kept<B>, Config = Running<C>>,
+    S: KeptBytes<B>,
+    A: Drive<B, State = States<B, S>, Config = Running<C>>,
 {
     let resolved = model.1.resolved();
     let draft = resolved.draft().map(ResolvedDraft::layout);
-    let writers = writers(resolved.layout(), draft);
-    let mut sequence = Sequence::new(empty);
-    let mut named = Vec::new();
-    for (at, read) in reads.iter().enumerate() {
-        let heads = steps::step_as(
-            backend,
-            model,
-            &mut sequence,
-            read.tokens,
-            read.next,
-            read.kept,
-        );
-        let heads: Vec<u8> = heads.iter().flat_map(|v| v.to_le_bytes()).collect();
-        named.push((format!("steps.{at}.heads"), heads));
-        let states = kept(backend, sequence.state(), &writers);
-        named.extend(
-            states
-                .into_iter()
-                .map(|(name, bytes)| (format!("steps.{at}.{name}"), bytes)),
-        );
-    }
-    let views = named.iter().map(|(name, bytes)| {
-        let view = TensorView::new(TensorDesc::new(DType::U8, [bytes.len()]), bytes).unwrap();
-        (name.as_str(), view)
-    });
-    write(views, &BTreeMap::new()).unwrap()
+    let writers = baselines::writers(resolved.layout(), draft);
+    let naming = Naming {
+        scores: "heads",
+        writers: (writers.into_iter())
+            .map(|(state, writer)| (state, writer.part))
+            .collect(),
+    };
+    baselines::file(&baselines::baseline(backend, model, empty, reads, &naming))
 }
 
 /// The steps of the model with experts and its layer that guesses, of the fixture's `tokens`: a prompt and two decodes; a check of
@@ -280,12 +131,11 @@ fn dense<B: Runs<Dense>>(backend: &Arc<B>) -> Vec<u8> {
     let n = t.len();
     let config = config("dense");
     let model = dense_on(backend, &config, &*source).unwrap();
-    let read = |tokens| Read {
-        tokens,
-        next: None,
-        kept: None,
-    };
-    let reads = [read(&t[..n - 2]), read(&t[n - 2..n - 1]), read(&t[n - 1..])];
+    let reads = [
+        Read::of(&t[..n - 2]),
+        Read::of(&t[n - 2..n - 1]),
+        Read::of(&t[n - 1..]),
+    ];
     baseline(
         &**backend,
         (&model, model.config()),

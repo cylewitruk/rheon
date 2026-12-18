@@ -23,7 +23,7 @@ pub type FromDisk<B> =
 const SLOTS: u32 = 8;
 
 /// A folder holding the made-up model's checkpoint alone, removed when dropped.
-fn checkpoint() -> Folder {
+pub fn checkpoint() -> Folder {
     let folder = Folder::new("deepseek4");
     let file = "model.safetensors";
     fs::copy(fixtures().path(file), folder.path().join(file)).unwrap();

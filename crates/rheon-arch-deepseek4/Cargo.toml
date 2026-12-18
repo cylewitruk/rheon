@@ -40,7 +40,7 @@ rheon-backend-cuda = { workspace = true, features = ["quant-fp"] }
 rheon-experts.workspace = true
 rheon-quant-fp.workspace = true
 rheon-tokens.workspace = true
-rheon-testing.workspace = true
+rheon-testing = { workspace = true, features = ["baselines"] }
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 

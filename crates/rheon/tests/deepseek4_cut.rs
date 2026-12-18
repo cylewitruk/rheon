@@ -93,7 +93,7 @@ use rheon::{
     settings::{Layers, Settings},
 };
 use rheon_states::{Or, RowTensor};
-use rheon_testing::values;
+use rheon_testing::{baselines::StateBytes, values};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value as Json, json};
 
@@ -103,7 +103,6 @@ use rheon::deepseek4::testing::{
         allowance_among, allowance_needed, block_scores, kept_blocks, logits_share, logits_within,
         picked_alike_by,
     },
-    layers::StateBytes,
     steps_apart,
     whole::{
         At, Model, Runs, Seq, StateParams, caches, chose_alike, picks_of, plan_of, shape_of,
