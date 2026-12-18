@@ -76,6 +76,11 @@ pub trait Model: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The same, borrowed where the settings hold it. By default, [`draft`](Self::draft)'s, owned.
+    fn draft_ref(config: &Self::Config) -> Result<Option<Cow<'_, DraftLayout>>> {
+        Self::draft(config).map(|draft| draft.map(Cow::Owned))
+    }
+
     /// Tokens that end a reply. By default, none.
     fn ends(config: &Self::Config) -> &[u32] {
         let _ = config;

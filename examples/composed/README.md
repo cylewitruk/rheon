@@ -1,9 +1,10 @@
 # composed
 
 A crate outside rheon's workspace that composes models in code, over weights in memory: one of rheon's own pieces, one with a mixer
-rheon doesn't have, one whose attention is rheon's but for its rotation, one of two kinds of mixers, rheon's and its own, and one of its
-mixer, rheon's attention and routed experts, run alone and over ranks. It shows that a model needs no family's crate, no `config.json`
-and no folder, and that a piece, or a piece of a piece, can come from a user's own crate, with nothing of rheon changed.
+rheon doesn't have, one whose attention is rheon's but for its rotation, one of two kinds of mixers, rheon's and its own, one of its
+mixer, rheon's attention and routed experts, and one of rheon's newer pieces with a layer that guesses, both run alone and over ranks.
+It shows that a model needs no family's crate, no `config.json` and no folder, and that a piece, or a piece of a piece, can come from
+a user's own crate, with nothing of rheon changed.
 
 ## Where it fits
 
@@ -70,6 +71,11 @@ Tested on the CPU, in CI (the `outside` job, on macOS: format, clippy, tests and
   (by a table), every setting the same, is refused by both, naming where; one whose tensors, and so its spec, are named otherwise, or
   whose experts are optional, isn't. A rank that holds neither end, its rows' type said, agrees with one that takes it from its
   embedding, and is refused, naming the rows, if it says another.
+- A model of rheon's newer pieces, gated delta and indexed attention, gated streams, n-grams, experts beside a scaled feed, norms kept
+  less one and a layer that guesses under a name from the root, gives the bits of both heads' scores of the model made by hand
+  (`spec::build_shared`), over a prompt in two cuts and two tokens decoded, alone and over two ranks in one process, the other
+  serving the layer that guesses' experts too; and through the engine the same log probabilities alone and over ranks
+  (`tests/guessing.rs`).
 - A mixer that asks for an op no backend has isn't built on the CPU; with the op, it is (doctests).
 
 Its logits aren't held against a reference: nothing defines these models but their parts. Nothing is measured, and it has run on no

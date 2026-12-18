@@ -450,7 +450,12 @@ fn reordered(c: &Config, keys: [u16; 2]) -> Spec<Landing> {
     });
     for (at, (layer, key)) in layers.iter().zip(keys).enumerate() {
         let name = format!("layers.{at}");
-        let experts = spec.declare_experts(experts(c), &name, &format!("{name}.feed_norm"), key);
+        let experts = spec.declare_experts(
+            experts(c),
+            Name::under(&name),
+            Name::under(&format!("{name}.feed_norm")),
+            key,
+        );
         spec.run_part(layer.parts()[0], None, Passed::default())
             .unwrap();
         spec.run_part(experts, None, Passed::default()).unwrap();
@@ -541,14 +546,24 @@ fn what_cant_be_routed_is_refused() {
     // Two parts numbered alike.
     let mut twice = bare::<Landing, _, _>(&c);
     for key in [3, 3] {
-        let experts = twice.declare_experts(experts(&c), "layers.0", "layers.0.feed_norm", key);
+        let experts = twice.declare_experts(
+            experts(&c),
+            Name::under("layers.0"),
+            Name::under("layers.0.feed_norm"),
+            key,
+        );
         twice.run_part(experts, None, Passed::default()).unwrap();
     }
     refused(twice, "two declarations of experts numbered 3");
 
     // One part run twice.
     let mut again = bare::<Landing, _, _>(&c);
-    let experts_once = again.declare_experts(experts(&c), "layers.0", "layers.0.feed_norm", 0);
+    let experts_once = again.declare_experts(
+        experts(&c),
+        Name::under("layers.0"),
+        Name::under("layers.0.feed_norm"),
+        0,
+    );
     for _ in 0..2 {
         again
             .run_part(experts_once, None, Passed::default())
@@ -567,7 +582,12 @@ fn what_cant_be_routed_is_refused() {
 
     // Experts given states.
     let mut given = bare::<Landing, _, _>(&c);
-    let part = given.declare_experts(experts(&c), "layers.0", "layers.0.feed_norm", 0);
+    let part = given.declare_experts(
+        experts(&c),
+        Name::under("layers.0"),
+        Name::under("layers.0.feed_norm"),
+        0,
+    );
     let fresh = Some(RunStates::Fresh);
     assert_matches!(
         given.run_part(part, fresh, Passed::default()),

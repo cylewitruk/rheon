@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, HashMap},
     fmt,
@@ -12,8 +13,8 @@ use rheon_core::{
     ExpertCatalog, Experts, ParamKey, ParamUse, ProductKey, Queue, ReadBack, RecordArithmetic,
     Result, Scoring, SequenceState, TensorDesc,
     ir::{
-        Bindings, Block, Bound, Effect, Lane, Mix, Passing, PlanCtx, Scored, Stage, StateUse,
-        StepPlan, StepShape, Training, ValueId, ValueKind,
+        Bindings, Block, Bound, Effect, Lane, Mix, PlanCtx, Scored, Stage, StateUse, StepPlan,
+        StepShape, Training, ValueId, ValueKind,
     },
     lower::LowerCx,
     sequence::{Boundary, Cut},
@@ -475,7 +476,7 @@ where
         experts: E,
     ) -> Result<Self> {
         let layout = M::layout_ref(&config)?;
-        let guessing = M::draft(&config)?;
+        let guessing = M::draft_ref(&config)?.map(Cow::into_owned);
         let mut states: Vec<_> = mem::take(&mut loaded.states)
             .into_iter()
             .map(Pairing::Plain)
@@ -1005,7 +1006,7 @@ where
     }
 
     fn plan(config: &M::Config, shape: StepShape, cx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>> {
-        let guessing = M::draft(config)?;
+        let guessing = M::draft_ref(config)?;
         let settings = Settings {
             tokens: E::TOKENS,
             rows: M::rows(config),
@@ -1020,7 +1021,7 @@ where
         let layout = M::layout_ref(config)?;
         plan(
             &layout,
-            guessing.as_ref(),
+            guessing.as_deref(),
             shape,
             &settings,
             (cx.scored(), cx.trained()),
@@ -1933,28 +1934,10 @@ where
     parts.eq(layout.iter().cloned())
 }
 
-/// Checks that a layer that guesses, whose first part is `first`, reads the past only in its first part, over pairs, and that the
-/// trunk's parts use none of its states.
+/// Checks that a layer that guesses, whose first part is `first`, reads the past only in its first part, over pairs of `states`.
 fn check_draft<P>(first: u16, guessing: &DraftLayout, states: &[Pairing<P>]) -> Result<()> {
-    let pairs =
-        |used: &StateUse| matches!(states.get(usize::from(used.state)), Some(Pairing::Pairs(_)));
-    let writes_pairs = |uses: &Uses| {
-        uses.passing() == Passing::NONE
-            && matches!(&uses.states[..], [used] if pairs(used) && used.effect == Effect::Writes)
-    };
-    match &guessing.parts[..] {
-        [Work::Mixer(uses), rest @ ..]
-            if writes_pairs(uses)
-                && rest
-                    .iter()
-                    .all(|work| matches!(work, Work::Feed(()) | Work::Experts(..))) =>
-        {
-            Ok(())
-        }
-        _ => Err(Error::InvalidConfig(format!(
-            "a layer that guesses, from part {first}, that reads the past other than in its first part over pairs"
-        ))),
-    }
+    let pairs = |state: u16| matches!(states.get(usize::from(state)), Some(Pairing::Pairs(_)));
+    guessing.check(first, pairs)
 }
 
 fn other_kind(part: u16) -> Error {

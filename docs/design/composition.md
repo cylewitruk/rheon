@@ -85,7 +85,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   which it lists (`Named`). A piece without a description isn't held by a spec.
 - **A description loads its piece,** by a trait of its slot over `B` and `Q`: `LoadMixer<B, Q, M>` (its states' settings, its own
   settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`, `LoadTokens` (a token part's kept state, as the model's states hold
-  it, and its weights, handed what opens its tables); and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its
+  it, and its weights, handed what opens its tables), `LoadJoin` (how a layer that guesses joins the trunk, and its residual's
+  weights, as `DraftJoin::Shortcut` has them: by the trunk's description, handed in, or by its own); and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its
   reading (`LoadReading<B, Q, A>`: the state it keeps beside its keys', none for `All`, an index's pooled rows, which its run must
   write), its norms of heads (`LoadHeadNorms<B, Q, N>`) and its rotation (`LoadRotation<B, Q, R>`). It is handed a `LoadCx`: the
   loader, the rows' type and width, and the rotation tables made so far; a family that loads by hand makes one (`LoadCx::new`) to
@@ -97,9 +98,10 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   by channel; a gated feed, and one scaled by a gate of its own (`Scaled`); plain residuals, and gated streams (`GatedStreams`: an
   entry's mixer injects, the last merge's doesn't; its matrices kept in their type where they share one the backends take, else
   `f32`); n-grams (`NGrams`: their hash, their tables whole or in shards, which loading finds, and the hash's buffers a checkpoint may
-  keep, checked where held); table ends. A norm kept less one (`w`, applied as `1 + w`) is said by the description that reads it
+  keep, checked where held); a join of the streams and the next token's embedding (`StreamJoin`, whose residual is the trunk's); table
+  ends. A norm kept less one (`w`, applied as `1 + w`) is said by the description that reads it
   (`NormWeight::LessOne`); none is by default. The rows' type and width aren't a piece's, so no description holds them. Qwen4 loads
-  its mixers, streams, feeds and n-grams by these descriptions, its index, attention and layer that guesses sharing one rotation
+  its mixers, streams, feeds, n-grams and join by these descriptions, its index, attention and layer that guesses sharing one rotation
   table.
 - **A spec** (`Spec<C>`) is the model's settings, its declarations and its runs, in order. A declaration is a part's weights, named
   once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
@@ -111,6 +113,12 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   own and writes a state of its own; parts and states are numbered in the order they run. Its choice names the part that runs for the
   rows its tables come in (`TokensChoice`). Its runs share its weights, each with a state of its own; given states or passing values,
   it is refused. A hash that reads past its tables' rows is refused before that part's tensors are read.
+- **A layer that guesses** (`Spec::draft`): its join, a name its tensors are under (from the root, or under the prefix), its layers,
+  each part run once in order, and its last merge. Its declarations are its own, apart from the trunk's and the trunk's `declared()`;
+  its layers are numbered after the trunk's, as their experts are in the store. Resolving lays it out after the trunk
+  (`Resolved::draft`, the decoder's `DraftLayout`), its states after the trunk's and the waiting row's last, refusing one that reads the past other than in its first part, over
+  pairs, by the decoder's own rule (`DraftLayout::check`); the model borrows it
+  (`Model::draft_ref`, as `layout_ref` borrows the layout). Held: a layer that guesses of a source of its own.
 - **Tables are handed to loading.** A spec opens nothing. Building is given what opens a part's tables (`OpenTables`: of their names,
   rows the host gathers, or none, read into memory; `InMemory` opens none); a part need not have tables. Which parts read rows the
   host gathers is recorded beside the resolved spec (`Running`), as loading found it.
@@ -152,13 +160,20 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   Held, not built: experts run in several passes. When a looped model of them comes, each run of a layer of experts gets a number of
   its own beside its declaration's key, in the order a step runs them; it is carried with the step's identity, named by a request to
   a peer, and counts their use (picks, guesses, loads).
+  A part of experts is named by a `Name`, under the prefix or from the root, as the ends are (`Spec::declare_experts` takes one), for
+  its records and its router alike. Experts are walked three ways: every declared part's records, run or not, as a migration takes
+  them (`Resolved::experts`, `records`, and `layer_names`, of their width alone, `DescribesExpert::shapes`, before the rows' type is
+  known); the routers of every part that runs, the layer that guesses' too, which loading routes by (`each_router`) and the builder holds
+  against the format (`Resolved::names`, `runs_experts`); and the trunk's
+  routers alone, which a guesser reads (`Resolved::routers`). Their order is the run order, the layer that guesses' last
+  (`experts_order`), for step boundaries and leases.
   Held, not built: experts narrower than the trunk. Their part says their width and projections, stages of the plan before and after
   `Moe`; the router and a shared feed read the trunk, and the shared feed is added after the projection up.
 - **Ranks compare specs** by a trait of the chosen piece over its description (`Compared`), asked only of a model run over ranks: a
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
-  nor where a table's rows are.
+  nor where a table's rows are. Token parts, the layer that guesses and its join are in the tree.
   A route's scores and picks have no description and are named alone (`ComparedKind`); routed experts write their expert and how their
   router is read, not how they run nor whether a checkpoint may lack them. A spec of compared choices (`ComparedChoices`, every slot's piece and the
   experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
@@ -193,12 +208,12 @@ prepares it of its folder, its config as read and as it is, and says what ranks 
 serves experts asks for that alone, and of its backend only what runs experts (`ExpertBackend`); `LoadRouted`, the model on a backend,
 and `RoutedBackend`, which also chooses tokens, are the routing rank's and a rank alone's. These are implemented once for every
 model composed in code (`Spec<C>`, of `FromSpec`: its catalog of `ExpertCatalog::held`, its routers of `family::gates`, as Qwen4's
-are, guessed in the order its layout runs its experts; the loaded model shares its resolved spec by `Arc`, `spec::build_shared`, and is handed what opens its tables), and a
+are, the trunk's alone, guessed in the order its parts run their experts, the layer that guesses' last; the loaded model shares its resolved spec by `Arc`, `spec::build_shared`, and is handed what opens its tables), and a
 family's model that is its spec (`Specced`: its choices, its spec of its config, and what of its options changes what the spec computes)
 has them of its spec, its tensors its folder's, ranks sharing its rows' type and those options (under a name of their own) beside its
 config. Its experts' records are read by the names its spec gives them; those its family names (`Family::experts`) tell only how a
 folder keeps them. A family's dense model that is its spec (`Specced`, `Kind = Dense`) has `LoadDense` of it, implemented once as a
-dense model composed in code loads (`DenseSpec`): Llama's; a spec that routes to experts isn't loaded so. A release forwards its
+dense model composed in code loads (`DenseSpec`, with a layer that guesses or without): Llama's; a spec that routes to experts isn't loaded so. A release forwards its
 model's order. A `Release` is a model held to the sizes it was released in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is
 refused when the engine is built, naming the first that differs.
 
@@ -209,7 +224,7 @@ its spec, as Llama's is, is loaded by the spec of the config it read, and runs w
 its resolved spec.
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
-([above](#models-composed-in-code)), token parts among them: the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by
+([above](#models-composed-in-code)), token parts and a layer that guesses among them: the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by
 its experts' kind (`SpecKind`), and text, which needs a family, is a family's alone; `with_experts`, `routing_over` and `serving_over`
 are a routed spec's too (by its kind, `Kinded`). Its tensors need no folder (`Tensors::of`), which a family's model can't be built without. A
 folder's `config.json`, if it has one, is read only for what it says of quantization. The matrices that are held against the format are

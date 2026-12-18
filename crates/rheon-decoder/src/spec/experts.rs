@@ -26,7 +26,7 @@ use super::{
     Choices, Declaration, DeclaredExperts, Desc, Describe, GatedSpec, LoadCx, Named, Resolved,
     joined,
 };
-use crate::{ExpertPart, NoExperts, Routed};
+use crate::{ExpertPart, Layout, NoExperts, Routed, Work};
 
 /// What [`ExpertsChoice::Kind`] is for a model without routed experts.
 #[derive(Debug)]
@@ -349,6 +349,16 @@ where
 pub trait DescribesExpert<K: Expert>: Named {
     /// Its settings, for rows `rows`. Fails for settings that an expert's record can't hold.
     fn params(&self, rows: Activations) -> Result<K::Params>;
+
+    /// The shapes of its record's matrices, in order, for rows `hidden` wide, whatever their type: by default, those of its settings
+    /// for rows of `f32`.
+    fn shapes(&self, hidden: usize) -> Result<Vec<[usize; 2]>> {
+        let rows = Activations {
+            dtype: DType::F32,
+            width: hidden,
+        };
+        Ok(K::shapes(&self.params(rows)?))
+    }
 }
 
 /// A SwiGLU expert is described as a gated feed is.
@@ -386,9 +396,9 @@ where
     R: Describe,
     W: 'static,
 {
-    /// Each part of experts, by key: its records' names, under its name and the spec's prefix, and its settings; what a catalog of
-    /// them is made of. Fails for a spec whose rows' type isn't known yet ([`typed`](Self::typed)), or an expert's description that
-    /// its record can't hold.
+    /// Each declared part of experts, by key, run or not, the layer that guesses' too: its records' names, under its name and the spec's
+    /// prefix unless that is from the root, and its settings; what a catalog of them is made of. Fails for a spec whose rows' type isn't
+    /// known yet ([`typed`](Self::typed)), or an expert's description that its record can't hold.
     pub fn experts(&self) -> Result<Vec<ExpertsOfPart<K>>> {
         let rows = self.activations()?;
         let experts = self.routes()?.experts;
@@ -407,8 +417,29 @@ where
         Ok(parts)
     }
 
-    /// The names of every matrix of every part's records, in full, as [`experts`](Self::experts) names them: known before the rows'
-    /// type is. Fails for a spec without its routes.
+    /// Each declared part's records' names and their matrices' shapes, by key, as [`experts`](Self::experts) names them: known before
+    /// the rows' type is, of their width alone ([`DescribesExpert::shapes`]). Fails for a spec without its routes, or an expert's
+    /// description that its record can't hold.
+    pub fn layer_names(&self) -> Result<Vec<LayerNames>> {
+        let experts = self.routes()?.experts;
+        let mut layers = Vec::new();
+        for declared in self.experts_declared() {
+            let shapes = (declared.piece.expert.shapes(self.hidden())).map_err(|error| {
+                Error::InvalidConfig(format!("layer {}'s {error}", declared.key))
+            })?;
+            layers.push(LayerNames {
+                layer: declared.key,
+                experts: self.records_of(declared, experts).collect(),
+                shapes,
+                optional: declared.piece.optional,
+            });
+        }
+        layers.sort_by_key(|layer| layer.layer);
+        Ok(layers)
+    }
+
+    /// The names of every matrix of every declared part's records, in full, as [`experts`](Self::experts) names them: known before the
+    /// rows' type is. Fails for a spec without its routes.
     pub fn records(&self) -> Result<BTreeSet<String>> {
         let experts = self.routes()?.experts;
         let records = self.experts_declared();
@@ -416,32 +447,62 @@ where
         Ok(records.flatten().collect())
     }
 
-    /// Each part's router on the host, by key: `[experts, hidden]` in `f32`, read from `source` in `format` as its description says.
-    /// Fails for a spec whose rows' type isn't known yet ([`typed`](Self::typed)).
+    /// The router of each part of the trunk that runs, on the host, by key: `[experts, hidden]` in `f32`, read from `source` in `format`
+    /// as its description says; what a guesser reads, which the layer that guesses' isn't. Fails for a spec whose rows' type isn't known
+    /// yet ([`typed`](Self::typed)).
     pub fn routers<Q: QuantFormat>(
         &self,
         format: &Q,
         source: &impl TensorSource,
     ) -> Result<BTreeMap<u16, Vec<f32>>> {
         let mut routers = BTreeMap::new();
-        self.each_router(format, source, |key, values| {
+        let trunk = experts_running(self.layout(), self.declared(), self.declarations());
+        self.read_routers(trunk, format, source, |key, values| {
             routers.insert(key, values);
             Ok(())
         })?;
         Ok(routers)
     }
 
-    /// Hands each part's router, read as [`routers`](Self::routers) reads it, to `each` with its key, one at a time.
+    /// Hands the router of each part that runs, the layer that guesses' too, read as [`routers`](Self::routers) reads it, to `each` with
+    /// its key, one at a time, in the order they run: what loading routes by.
     pub fn each_router<Q: QuantFormat>(
         &self,
         format: &Q,
         source: &impl TensorSource,
-        mut each: impl FnMut(u16, Vec<f32>) -> Result<()>,
+        each: impl FnMut(u16, Vec<f32>) -> Result<()>,
     ) -> Result<()> {
+        let trunk = experts_running(self.layout(), self.declared(), self.declarations());
+        let draft = self.draft().into_iter().flat_map(|draft| {
+            experts_running(
+                &draft.layout().parts,
+                draft.declared(),
+                draft.declarations(),
+            )
+        });
+        self.read_routers(trunk.chain(draft), format, source, each)
+    }
+
+    /// The key of each part of experts that runs, in the order in which a step runs them (`running_experts`), gathered.
+    pub fn experts_order(&self) -> Vec<u16> {
+        self.running_experts().collect()
+    }
+
+    /// Hands the router of each of `parts`, read as its description says, to `each` with its key.
+    fn read_routers<'d, Q: QuantFormat>(
+        &self,
+        parts: impl Iterator<Item = &'d DeclaredOf<C>>,
+        format: &Q,
+        source: &impl TensorSource,
+        mut each: impl FnMut(u16, Vec<f32>) -> Result<()>,
+    ) -> Result<()>
+    where
+        C: 'd,
+    {
         let (rows, experts) = (self.activations()?, self.routes()?.experts);
-        for declared in self.experts_declared() {
+        for declared in parts {
             let read = &declared.piece.router;
-            let name = joined(Some(&self.under(&declared.name)), &read.name);
+            let name = joined(Some(&declared.name.full(self.within())), &read.name);
             let rounded = read.rounded.then_some(rows.dtype);
             let values = router_values(format, source, &name, [experts, rows.width], rounded)?;
             each(declared.key, values)?;
@@ -449,7 +510,7 @@ where
         Ok(())
     }
 
-    /// Each part's experts' settings, by key, as [`experts`](Self::experts) gives them, without their records' names.
+    /// Each declared part's experts' settings, by key, as [`experts`](Self::experts) gives them, without their records' names.
     pub fn expert_params(&self) -> Result<BTreeMap<u16, K::Params>> {
         let rows = self.activations()?;
         (self.experts_declared())
@@ -457,28 +518,42 @@ where
             .collect()
     }
 
-    /// Its declarations of experts, in order.
+    /// Its declarations of experts, run or not: the trunk's, then the layer that guesses', each in order.
     fn experts_declared(&self) -> impl Iterator<Item = &DeclaredOf<C>> {
-        self.declarations()
-            .iter()
+        self.every_declaration()
             .filter_map(|declaration| match declaration {
                 Declaration::Experts(declared) => Some(declared),
                 _ => None,
             })
     }
 
-    /// The names of the matrices of each of the `experts` records of `declared`: `{records}.{e}` under its name and the spec's prefix.
+    /// The names of the matrices of each of the `experts` records of `declared`: `{records}.{e}` under its name, under the spec's
+    /// prefix unless its name is from the root.
     fn records_of<'d>(
         &self,
         declared: &'d DeclaredOf<C>,
         experts: usize,
     ) -> impl Iterator<Item = Vec<String>> + 'd {
-        let (piece, under) = (&declared.piece, self.under(&declared.name));
+        let (piece, under) = (&declared.piece, declared.name.full(self.within()));
         (0..experts).map(move |expert| {
             let record = format!("{under}.{}.{expert}", piece.records);
             piece.expert.names(Some(&record))
         })
     }
+}
+
+/// The declarations of experts that the parts of `layout` run, in order, each running its declaration of `declarations` as `declared`
+/// says.
+fn experts_running<'d, C: Choices>(
+    layout: &'d Layout,
+    declared: &'d [u32],
+    declarations: &'d [Declaration<C>],
+) -> impl Iterator<Item = &'d DeclaredOf<C>> {
+    let runs = layout.iter().zip(declared);
+    runs.filter_map(|(work, &at)| match (work, &declarations[at as usize]) {
+        (Work::Experts(..), Declaration::Experts(declared)) => Some(declared),
+        _ => None,
+    })
 }
 
 /// A declaration of experts of a spec of choices `C`.
@@ -577,10 +652,7 @@ where
     ) -> Result<()> {
         catalog.whole()?;
         let (rows, experts) = (resolved.activations()?, resolved.routes()?.experts);
-        for declaration in resolved.declarations() {
-            let Declaration::Experts(declared) = declaration else {
-                continue;
-            };
+        for declared in resolved.experts_declared() {
             let params = params_of::<K, _>(declared, rows)?;
             let layer = catalog.layer(declared.key)?;
             if layer.count() != experts || *layer.params() != params {

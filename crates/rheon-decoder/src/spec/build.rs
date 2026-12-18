@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, convert::Infallible, marker::PhantomData, sync::Arc};
 
-use rheon_core::{Activations, Error, QuantFormat, Result, TableRows, TensorSource};
+use rheon_core::{Activations, Backend, Error, QuantFormat, Result, TableRows, TensorSource};
 use rheon_layers::{
     base::{Linear, load::Loader},
     residual::{Residual, ResidualKind},
@@ -11,12 +11,13 @@ use rheon_layers::{
 use rheon_mixers::Mixer;
 
 use super::{
-    Choices, Desc, ExpertsOn, InMemory, LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadShortcut,
-    LoadTokens, LoadedDeclaration, OpenTables, Resolved, SpecState, TokenPartOf, load,
+    Choices, Desc, DraftKind, ExpertsOn, InMemory, LoadCx, LoadEnds, LoadFeed, LoadJoin, LoadMixer,
+    LoadShortcut, LoadTokens, LoadedDeclaration, OpenTables, Resolved, SpecState, TokenPartOf,
+    load,
 };
 use crate::{
-    Decoder, Ends, Feed, Layout, Loaded, Model, NoDraft, NoExperts, Part, TokenPart, Work,
-    part_number,
+    Decoder, DraftJoin, DraftLayout, Ends, Feed, Layout, Loaded, LoadedDraft, Model, NoExperts,
+    Part, TokenPart, Work, part_number,
 };
 
 /// The model that a spec of choices `C` describes, its weights stored in format `Q`, its token parts' tables in memory or of rows `H`
@@ -89,6 +90,14 @@ where
         Ok(Cow::Borrowed(config.resolved.layout()))
     }
 
+    fn draft(config: &Running<C>) -> Result<Option<DraftLayout>> {
+        Ok(config.resolved.draft().map(|draft| draft.layout().clone()))
+    }
+
+    fn draft_ref(config: &Running<C>) -> Result<Option<Cow<'_, DraftLayout>>> {
+        Ok((config.resolved.draft()).map(|draft| Cow::Borrowed(draft.layout())))
+    }
+
     fn ends(config: &Running<C>) -> &[u32] {
         config.resolved.stops()
     }
@@ -114,8 +123,8 @@ pub type Built<C, B, Q, S, H = Infallible> = Decoder<Described<C, Q, H>, B, Part
 /// The decoder's part of routed experts that choices `C` make on `B` of weights in `Q` and a store `S`.
 type PartOf<C, B, Q, S> = <<C as Choices>::Experts as ExpertsOn<B, Q, S>>::Part;
 
-/// The decoder that `resolved` describes, without routed experts, on `backend`, its weights read from `source` in `format`, as
-/// [`build_with`] makes it.
+/// The decoder that `resolved` describes, without routed experts, on `backend`, its weights read from `source`
+/// in `format`, as [`build_with`] makes it.
 ///
 /// A model with routed experts is built of them, which this doesn't take:
 ///
@@ -148,9 +157,10 @@ pub fn build<C, B, Q, T>(
     source: &T,
 ) -> Result<Decoder<Described<C, Q>, B>>
 where
-    C: Choices<Join = NoDraft, Shortcut: ResidualKind>,
+    C: Choices<Shortcut: ResidualKind>,
     C::Experts: ExpertsOn<B, Q, (), Input = (), Part = NoExperts>,
-    B: Linear<Q> + Residual<C::Shortcut>,
+    C::Join: DraftJoin<B, Q>,
+    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>>,
     Q: QuantFormat,
     T: TensorSource,
     C::Mixer: Mixer<B, Q>,
@@ -162,6 +172,7 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, Infallible>, Infallible>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
     build_with(resolved, backend, format, source, ())
 }
@@ -170,9 +181,8 @@ where
 /// `experts` as their choice says ([`ExpertsOn`]): nothing for a model without them, their catalog and store for one with them, which
 /// must hold what it describes. Each
 /// declaration is loaded once, and every part that runs it shares its weights and those of its entry into the streams. The decoder's
-/// settings are `resolved`, its rows' type known, held once by `Arc`, and its token parts' tables are read into memory.
-///
-/// It builds a model without a layer that guesses.
+/// settings are `resolved`, its rows' type known, held once by `Arc`, and its token parts' tables are read into memory. Its layer that
+/// guesses, if it has one, is loaded as its join says ([`LoadJoin`]), after the trunk.
 pub fn build_with<C, B, Q, S, T>(
     resolved: Resolved<C>,
     backend: Arc<B>,
@@ -181,9 +191,10 @@ pub fn build_with<C, B, Q, S, T>(
     experts: <C::Experts as ExpertsOn<B, Q, S>>::Input,
 ) -> Result<Built<C, B, Q, S>>
 where
-    C: Choices<Join = NoDraft, Shortcut: ResidualKind>,
+    C: Choices<Shortcut: ResidualKind>,
     C::Experts: ExpertsOn<B, Q, S>,
-    B: Linear<Q> + Residual<C::Shortcut>,
+    C::Join: DraftJoin<B, Q>,
+    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>>,
     Q: QuantFormat,
     T: TensorSource,
     C::Mixer: Mixer<B, Q>,
@@ -195,13 +206,14 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, Infallible>, Infallible>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
     let resolved = Arc::new(resolved.typed(format, source)?);
     build_shared(resolved, backend, format, source, experts, &InMemory)
 }
 
-/// The same of `resolved`, its rows' type known ([`Resolved::typed`]), shared with whoever else holds it; its token parts' tables'
-/// rows those `open` opens, which the host gathers, else read into memory.
+/// The same of `resolved`, its rows' type known ([`Resolved::typed`]), shared with whoever else holds it, its layer that guesses too, if
+/// it has one; its token parts' tables' rows those `open` opens, which the host gathers, else read into memory.
 pub fn build_shared<C, B, Q, S, T, O>(
     resolved: Arc<Resolved<C>>,
     backend: Arc<B>,
@@ -211,9 +223,10 @@ pub fn build_shared<C, B, Q, S, T, O>(
     open: &O,
 ) -> Result<Built<C, B, Q, S, O::Rows>>
 where
-    C: Choices<Join = NoDraft, Shortcut: ResidualKind>,
+    C: Choices<Shortcut: ResidualKind>,
     C::Experts: ExpertsOn<B, Q, S>,
-    B: Linear<Q> + Residual<C::Shortcut>,
+    C::Join: DraftJoin<B, Q>,
+    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>>,
     Q: QuantFormat,
     T: TensorSource,
     O: OpenTables,
@@ -226,6 +239,7 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
     // The experts are what the spec describes before anything is uploaded.
     C::Experts::check(&resolved, &experts)?;
@@ -240,8 +254,62 @@ where
     let cx = LoadCx::new(reads, spec.dtype, resolved.hidden());
     let experts = C::Experts::part(&resolved, experts, &cx)?;
 
-    // Each declaration's weights once, and the entry's, for every part that runs it to share; a token part enters the streams by none.
-    let declarations: Vec<_> = (spec.declarations.into_iter())
+    // Each declaration's weights once, and the entry's, for every part that runs it to share; the layer that guesses' after the trunk's.
+    let mut from_host = Vec::new();
+    let runs = (resolved.layout(), resolved.declared());
+    let parts = parts_of(spec.declarations, runs, 0, &mut from_host)?;
+    let draft = match (spec.draft, resolved.draft()) {
+        (Some(loaded), Some(draft)) => {
+            let runs = (&draft.layout().parts, draft.declared());
+            let first = resolved.layout().len();
+            Some(LoadedDraft {
+                states: loaded.states,
+                parts: parts_of(loaded.declarations, runs, first, &mut from_host)?,
+                shortcut: loaded.shortcut,
+                join: loaded.join,
+                last: loaded.last,
+            })
+        }
+        _ => None,
+    };
+
+    let loaded = Loaded {
+        states: spec.states,
+        parts,
+        shortcut: spec.shortcut,
+        last: spec.last,
+        ends: spec.ends,
+        draft,
+    };
+    let running = Running {
+        resolved,
+        from_host,
+    };
+    Decoder::with_experts(backend, running, loaded, experts)
+}
+
+/// The parts of `layout`, numbered from `first`, each running its declaration of `declarations` as `declared` says and sharing its
+/// weights and those of its entry into streams joined as `K`; the token parts whose tables' rows the host gathers are added to
+/// `from_host`.
+#[expect(clippy::type_complexity, reason = "the decoder's parts")]
+fn parts_of<C, B, Q, H, K>(
+    declarations: Vec<LoadedDeclaration<C, B, Q, H, K>>,
+    (layout, declared): (&Layout, &[u32]),
+    first: usize,
+    from_host: &mut Vec<u16>,
+) -> Result<Vec<Part<Described<C, Q, H>, B, K>>>
+where
+    C: Choices<Shortcut: ResidualKind>,
+    B: Backend,
+    Q: QuantFormat,
+    H: TableRows,
+    K: ResidualKind,
+    C::Mixer: Mixer<B, Q>,
+    C::Feed: Feed<B, Q>,
+    TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
+{
+    // A token part enters the streams by none.
+    let declarations: Vec<_> = (declarations.into_iter())
         .map(|declaration| match declaration {
             LoadedDeclaration::Mixer(params, weights, entry) => (
                 Work::Mixer((params, Arc::new(weights))),
@@ -261,10 +329,9 @@ where
         })
         .collect();
 
-    let runs = resolved.layout().iter().zip(resolved.declared());
-    let mut parts = Vec::with_capacity(resolved.layout().len());
-    let mut from_host = Vec::new();
-    for (at, (work, &declared)) in runs.enumerate() {
+    let mut parts = Vec::with_capacity(layout.len());
+    for (at, (work, &declared)) in layout.iter().zip(declared).enumerate() {
+        let at = first + at;
         let (declaration, entry) = &declarations[declared as usize];
         let work = match (work, declaration) {
             (Work::Mixer(uses), Work::Mixer((params, weights))) => {
@@ -295,18 +362,5 @@ where
             shortcut: entry.as_ref().map(Arc::clone),
         });
     }
-
-    let loaded = Loaded {
-        states: spec.states,
-        parts,
-        shortcut: spec.shortcut,
-        last: spec.last,
-        ends: spec.ends,
-        draft: None,
-    };
-    let running = Running {
-        resolved,
-        from_host,
-    };
-    Decoder::with_experts(backend, running, loaded, experts)
+    Ok(parts)
 }

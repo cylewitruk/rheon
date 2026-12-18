@@ -34,12 +34,14 @@ use rheon_states::{PooledParams, Recurrent, RecurrentParams, Rows, State};
 
 use super::{
     AttentionSpec, Choices, Declaration, Desc, GatedDeltaSpec, GatedGroupedSpec, GatedSpec,
-    GatedStreamsSpec, GroupedSpec, IndexedSpec, LoadTokens, Name, Named, NamedShortcut, NormWeight,
-    OpenTables, PlainSpec, Resolved, RmsHeadsSpec, ScaledSpec, TableSpec, TokenPartOf, joined,
+    GatedStreamsSpec, GroupedSpec, IndexedSpec, LoadTokens, Name, Named, NamedJoin, NamedShortcut,
+    NormWeight, OpenTables, PlainSpec, Resolved, RmsHeadsSpec, ScaledSpec, StreamJoinSpec,
+    TableSpec, TokenPartOf, joined,
 };
 use crate::{
-    Ends, Feed, Gated, GatedWeights, Never, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights,
-    Table, TableParams, TableWeights, TokenPart, ends::check_logits,
+    DraftJoin, Ends, Feed, Gated, GatedWeights, Layout, Never, NoDraft, NoFeed, Picking, Scaled,
+    ScaledParams, ScaledWeights, StreamJoin, StreamJoinParams, StreamJoinWeights, Table,
+    TableParams, TableWeights, TokenPart, Work, ends::check_logits,
 };
 
 /// What loading has at hand: what reads tensors onto the backend, the model's row type and width, and the rotation tables made so
@@ -145,6 +147,55 @@ pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind>: NamedShortc
     /// The weights of the last merge, named `name`.
     fn last<T: TensorSource>(&self, cx: &mut LoadCx<'_, B, Q, T>, name: &str)
     -> Result<K::Last<B>>;
+}
+
+/// How the residual of the layer that guesses joins its streams, of choices `C` on `B` with weights in `Q`: as its join says
+/// ([`DraftJoin::Shortcut`]), over the trunk's.
+pub type DraftKind<C, B, Q> =
+    <<C as Choices>::Join as DraftJoin<B, Q>>::Shortcut<<C as Choices>::Shortcut>;
+
+/// The residual of the layer that guesses that join `J` gives a trunk joined as `K` is.
+type JoinedKind<B, Q, J, K> = <J as DraftJoin<B, Q>>::Shortcut<K>;
+
+/// How a join's description loads join `J` of a layer that guesses over a trunk joined as `K`, and the residual of that layer as `J`
+/// has it ([`DraftJoin::Shortcut`]): by the trunk's description, handed in, or by its own.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't load the join `{J}` over residuals of kind `{K}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadJoin<{B}, {Q}, {J}, {K}>`"
+)]
+pub trait LoadJoin<B: Backend, Q: QuantFormat, J: DraftJoin<B, Q>, K: ResidualKind>:
+    NamedJoin
+{
+    /// The settings of its residual, of a trunk that `trunk` describes, for rows of `dtype` and `hidden`.
+    fn params<D: LoadShortcut<B, Q, K>>(
+        &self,
+        trunk: &D,
+        dtype: DType,
+        hidden: usize,
+    ) -> <JoinedKind<B, Q, J, K> as ResidualKind>::Params;
+
+    /// Its settings and weights, its tensors named under `name`, the layer that guesses'.
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(J::Params, J::Weights)>;
+
+    /// The weights by which a part of the layer that guesses enters its streams, named `name`, of a trunk that `trunk` describes.
+    fn entry<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        trunk: &D,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<<JoinedKind<B, Q, J, K> as ResidualKind>::Weights<B>>;
+
+    /// The weights of its last merge, named `name`, of a trunk that `trunk` describes.
+    fn last<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        trunk: &D,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<<JoinedKind<B, Q, J, K> as ResidualKind>::Last<B>>;
 }
 
 /// An ends' description, which says the type of rows where the spec doesn't, as its tables are stored, apart from any backend.
@@ -267,32 +318,33 @@ pub trait LoadHeadNorms<B: Backend, Q: QuantFormat, N: HeadNorms<B>>: Named {
 /// The settings and weights of ends `E`.
 pub type EndsOf<E, B, Q> = (<E as Ends<B, Q>>::Params, <E as Ends<B, Q>>::Weights);
 
-/// The settings and weights of a declaration, and the weights by which its part enters the streams; of a token part's tables, rows `H`
-/// that the host gathers.
-pub enum LoadedDeclaration<C: Choices, B: Backend, Q: QuantFormat, H: TableRows = Infallible>
-where
+/// The settings and weights of a declaration, and the weights by which its part enters streams joined as `K`, the trunk's by default;
+/// of a token part's tables, rows `H` that the host gathers.
+pub enum LoadedDeclaration<
+    C: Choices,
+    B: Backend,
+    Q: QuantFormat,
+    H: TableRows = Infallible,
+    K: ResidualKind = <C as Choices>::Shortcut,
+> where
     C::Mixer: Mixer<B, Q>,
     C::Feed: Feed<B, Q>,
-    C::Shortcut: ResidualKind,
     TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
 {
     /// A mixer's.
     Mixer(
         <C::Mixer as Mixer<B, Q>>::Params,
         <C::Mixer as Mixer<B, Q>>::Weights,
-        <C::Shortcut as ResidualKind>::Weights<B>,
+        K::Weights<B>,
     ),
     /// A feed's.
     Feed(
         <C::Feed as Feed<B, Q>>::Params,
         <C::Feed as Feed<B, Q>>::Weights,
-        <C::Shortcut as ResidualKind>::Weights<B>,
+        K::Weights<B>,
     ),
     /// Routed experts': the feed beside them, if they have one; their routers and records are their part's.
-    Experts(
-        Option<FeedOf<C::Feed, B, Q>>,
-        <C::Shortcut as ResidualKind>::Weights<B>,
-    ),
+    Experts(Option<FeedOf<C::Feed, B, Q>>, K::Weights<B>),
     /// A token part's, and whether the host gathers its tables' rows.
     Tokens(TokensLoaded<C, B, Q, H>, bool),
 }
@@ -308,6 +360,7 @@ where
     C::Feed: Feed<B, Q>,
     C::Shortcut: ResidualKind,
     C::Ends: Ends<B, Q>,
+    C::Join: DraftJoin<B, Q>,
     TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
 {
     /// The rows' type.
@@ -322,10 +375,43 @@ where
     pub last: <C::Shortcut as ResidualKind>::Last<B>,
     /// The ends.
     pub ends: EndsOf<C::Ends, B, Q>,
+    /// The layer that guesses, if the spec has one.
+    pub draft: Option<LoadedDraftSpec<C, B, Q, H>>,
 }
 
-/// Loads `resolved` from `source`, whose matrices `format` stores, onto `backend`: each declaration once, however many parts run it; a
-/// token part's tables' rows those `open` opens, else read into memory.
+/// A declaration of a layer that guesses, loaded, its part entering its streams as its join says.
+type DraftDeclaration<C, B, Q, H> = LoadedDeclaration<C, B, Q, H, DraftKind<C, B, Q>>;
+
+/// The settings and weights of join `J`.
+type JoinOf<J, B, Q> = (
+    <J as DraftJoin<B, Q>>::Params,
+    <J as DraftJoin<B, Q>>::Weights,
+);
+
+/// A spec's layer that guesses, loaded: the settings of each of its states, after the trunk's, each of its declarations' weights, its
+/// residual's settings, its join and its last merge.
+pub struct LoadedDraftSpec<C: Choices, B: Backend, Q: QuantFormat, H: TableRows = Infallible>
+where
+    C::Mixer: Mixer<B, Q>,
+    C::Feed: Feed<B, Q>,
+    C::Shortcut: ResidualKind,
+    C::Join: DraftJoin<B, Q>,
+    TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
+{
+    /// Each of its states' settings, in order: the waiting row's isn't among them.
+    pub states: Vec<StateParamsOf<C::Mixer, B, Q>>,
+    /// Each of its declarations', by number.
+    pub declarations: Vec<DraftDeclaration<C, B, Q, H>>,
+    /// How its parts join its streams.
+    pub shortcut: <DraftKind<C, B, Q> as ResidualKind>::Params,
+    /// Its join.
+    pub join: JoinOf<C::Join, B, Q>,
+    /// Its last merge's weights.
+    pub last: <DraftKind<C, B, Q> as ResidualKind>::Last<B>,
+}
+
+/// Loads `resolved` from `source`, whose matrices `format` stores, onto `backend`: each declaration once, however many parts run it, its
+/// layer that guesses' too; a token part's tables' rows those `open` opens, else read into memory.
 pub fn load<C, B, Q, T, O>(
     resolved: &Resolved<C>,
     backend: &B,
@@ -343,12 +429,14 @@ where
     C::Feed: Feed<B, Q>,
     C::Shortcut: ResidualKind,
     C::Ends: Ends<B, Q>,
+    C::Join: DraftJoin<B, Q>,
     TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
     Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
     let (hidden, prefix) = (resolved.hidden(), resolved.within());
     let dtype = resolved.row_type(format, source)?;
@@ -359,15 +447,90 @@ where
         source,
     };
     let mut cx = LoadCx::new(reads, dtype, hidden);
+    let shortcut = resolved.shortcut();
 
-    // Each state's settings, as the part that writes it says.
+    // Each state's settings, as the part that writes it says, and each declaration once.
+    let runs = (
+        resolved.layout(),
+        resolved.declared(),
+        resolved.declarations(),
+    );
+    let states = states_of::<C, B, Q, T, O>(&cx, runs, 0..resolved.writers().len())?;
+    let mut declarations = Vec::with_capacity(resolved.declarations().len());
+    for declaration in resolved.declarations() {
+        let entry = |cx: &mut LoadCx<'_, B, Q, T>, name: &str| shortcut.entry(cx, name);
+        declarations.push(declared(declaration, &mut cx, prefix, open, entry)?);
+    }
+    let last = shortcut.last(&mut cx, &resolved.last())?;
+    let ends = resolved.ends().load(&mut cx, prefix)?;
+
+    // The layer that guesses: its states after the trunk's, its declarations' entries as its join says.
+    let draft = match resolved.draft() {
+        Some(draft) => {
+            let (layout, join) = (draft.layout(), draft.join());
+            let runs = (&layout.parts, draft.declared(), draft.declarations());
+            let numbered = states.len()..usize::from(layout.waiting);
+            let states = states_of::<C, B, Q, T, O>(&cx, runs, numbered)?;
+            let mut declarations = Vec::with_capacity(draft.declarations().len());
+            for declaration in draft.declarations() {
+                let entry =
+                    |cx: &mut LoadCx<'_, B, Q, T>, name: &str| join.entry(shortcut, cx, name);
+                declarations.push(declared(declaration, &mut cx, prefix, open, entry)?);
+            }
+            Some(LoadedDraftSpec {
+                states,
+                declarations,
+                shortcut: join.params(shortcut, dtype, hidden),
+                join: join.load(&mut cx, &draft.name(prefix))?,
+                last: join.last(shortcut, &mut cx, &draft.last(prefix))?,
+            })
+        }
+        None => None,
+    };
+    Ok(LoadedSpec {
+        dtype,
+        states,
+        declarations,
+        shortcut: shortcut.params(dtype, hidden),
+        last,
+        ends,
+        draft,
+    })
+}
+
+/// The settings of the states numbered `numbered`, in order, as the parts of `layout` that write them say, each running its declaration
+/// of `declarations` as `declared` says.
+fn states_of<C, B, Q, T, O>(
+    cx: &LoadCx<'_, B, Q, T>,
+    (layout, declared, declarations): (&Layout, &[u32], &[Declaration<C>]),
+    numbered: Range<usize>,
+) -> Result<Vec<StateParamsOf<C::Mixer, B, Q>>>
+where
+    C: Choices,
+    B: Backend,
+    Q: QuantFormat,
+    T: TensorSource,
+    O: OpenTables,
+    C::Mixer: Mixer<B, Q>,
+    TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
+{
     let mut states: Vec<Option<StateParamsOf<C::Mixer, B, Q>>> = Vec::new();
-    states.resize_with(resolved.writers().len(), || None);
-    for (work, &at) in resolved.layout().iter().zip(resolved.declared()) {
-        let (uses, declared) = match (work, &resolved.declarations()[at as usize]) {
-            (crate::Work::Mixer(uses), Declaration::Mixer(declared)) => (uses, declared),
-            (crate::Work::Tokens(used), Declaration::Tokens(declared)) => {
-                states[usize::from(used.state)] = Some(declared.piece.state(&cx)?);
+    states.resize_with(numbered.len(), || None);
+    let mut put = |state: u16, params| {
+        let at = usize::from(state).checked_sub(numbered.start);
+        let slot = at
+            .and_then(|at| states.get_mut(at))
+            .ok_or_else(|| Error::InvalidConfig(format!("state {state} isn't of {numbered:?}")))?;
+        *slot = Some(params);
+        Ok::<_, Error>(())
+    };
+    for (work, &at) in layout.iter().zip(declared) {
+        let (uses, declared) = match (work, &declarations[at as usize]) {
+            (Work::Mixer(uses), Declaration::Mixer(declared)) => (uses, declared),
+            (Work::Tokens(used), Declaration::Tokens(declared)) => {
+                put(used.state, declared.piece.state(cx)?)?;
                 continue;
             }
             _ => continue,
@@ -376,7 +539,7 @@ where
             .states
             .iter()
             .filter(|used| used.effect == Effect::Writes);
-        let made = declared.piece.states(&cx, &uses.states)?;
+        let made = declared.piece.states(cx, &uses.states)?;
         let writes = written.clone().count();
         if made.len() != writes {
             return Err(Error::InvalidConfig(format!(
@@ -385,72 +548,69 @@ where
             )));
         }
         for (used, params) in written.zip(made) {
-            states[usize::from(used.state)] = Some(params);
+            put(used.state, params)?;
         }
     }
-    let states = states
-        .into_iter()
-        .enumerate()
-        .map(|(state, params)| {
+    (states.into_iter().zip(numbered))
+        .map(|(params, state)| {
             params.ok_or_else(|| Error::InvalidConfig(format!("no settings of state {state}")))
         })
-        .collect::<Result<_>>()?;
+        .collect()
+}
 
-    // Each declaration once.
-    let shortcut = resolved.shortcut();
-    let mut declarations = Vec::with_capacity(resolved.declarations().len());
-    for declaration in resolved.declarations() {
-        let loaded = match declaration {
-            Declaration::Mixer(declared) => {
-                let (params, weights) = declared
-                    .piece
-                    .load(&mut cx, &resolved.under(&declared.name))?;
-                LoadedDeclaration::Mixer(
-                    params,
-                    weights,
-                    entry(shortcut, &mut cx, resolved, declared.entry.as_deref())?,
-                )
-            }
-            Declaration::Feed(declared) => {
-                let (params, weights) = declared
-                    .piece
-                    .load(&mut cx, &resolved.under(&declared.name))?;
-                LoadedDeclaration::Feed(
-                    params,
-                    weights,
-                    entry(shortcut, &mut cx, resolved, declared.entry.as_deref())?,
-                )
-            }
-            Declaration::Experts(declared) => {
-                let beside = (declared.beside.as_ref())
-                    .map(|beside| beside.feed.load(&mut cx, &resolved.under(&beside.name)))
-                    .transpose()?;
-                LoadedDeclaration::Experts(
-                    beside,
-                    entry(shortcut, &mut cx, resolved, declared.entry.as_deref())?,
-                )
-            }
-            Declaration::Tokens(declared) => {
-                let opening = Opening {
-                    open,
-                    opened: Cell::new(false),
-                };
-                let name = resolved.under(&declared.name);
-                let loaded = declared.piece.load(&mut cx, &name, &opening)?;
-                LoadedDeclaration::Tokens(loaded, opening.opened.get())
-            }
-        };
-        declarations.push(loaded);
-    }
-    let last = shortcut.last(&mut cx, &resolved.last())?;
-    let ends = resolved.ends().load(&mut cx, prefix)?;
-    Ok(LoadedSpec {
-        dtype,
-        states,
-        declarations,
-        shortcut: shortcut.params(dtype, hidden),
-        last,
-        ends,
+/// `declaration`'s weights, its names under `prefix`, its tables' rows those `open` opens, its part entering streams joined as `K` by
+/// the weights `entry` loads of a name.
+fn declared<C, B, Q, T, O, K>(
+    declaration: &Declaration<C>,
+    cx: &mut LoadCx<'_, B, Q, T>,
+    prefix: Option<&str>,
+    open: &O,
+    mut entry: impl FnMut(&mut LoadCx<'_, B, Q, T>, &str) -> Result<K::Weights<B>>,
+) -> Result<LoadedDeclaration<C, B, Q, O::Rows, K>>
+where
+    C: Choices,
+    B: Backend,
+    Q: QuantFormat,
+    T: TensorSource,
+    O: OpenTables,
+    K: ResidualKind,
+    C::Mixer: Mixer<B, Q>,
+    C::Feed: Feed<B, Q>,
+    TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
+    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
+{
+    let mut entered = |cx: &mut LoadCx<'_, B, Q, T>, name: &Option<Name>| {
+        let name = (name.as_ref())
+            .ok_or_else(|| Error::InvalidConfig("a part without its entry's name".into()))?;
+        entry(cx, &name.full(prefix))
+    };
+    Ok(match declaration {
+        Declaration::Mixer(declared) => {
+            let (params, weights) = declared.piece.load(cx, &declared.name.full(prefix))?;
+            LoadedDeclaration::Mixer(params, weights, entered(cx, &declared.entry)?)
+        }
+        Declaration::Feed(declared) => {
+            let (params, weights) = declared.piece.load(cx, &declared.name.full(prefix))?;
+            LoadedDeclaration::Feed(params, weights, entered(cx, &declared.entry)?)
+        }
+        Declaration::Experts(declared) => {
+            let beside = (declared.beside.as_ref())
+                .map(|beside| beside.feed.load(cx, &beside.name.full(prefix)))
+                .transpose()?;
+            LoadedDeclaration::Experts(beside, entered(cx, &declared.entry)?)
+        }
+        Declaration::Tokens(declared) => {
+            let opening = Opening {
+                open,
+                opened: Cell::new(false),
+            };
+            let loaded = declared
+                .piece
+                .load(cx, &declared.name.full(prefix), &opening)?;
+            LoadedDeclaration::Tokens(loaded, opening.opened.get())
+        }
     })
 }
 
@@ -468,22 +628,6 @@ impl<O: OpenTables> OpenTables for Opening<'_, O> {
         self.opened.set(self.opened.get() || opened.is_some());
         Ok(opened)
     }
-}
-
-/// The weights of an entry into the streams, named `name` under the spec's prefix.
-fn entry<C: Choices, B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
-    shortcut: &Desc<C::Shortcut>,
-    cx: &mut LoadCx<'_, B, Q, T>,
-    resolved: &Resolved<C>,
-    name: Option<&str>,
-) -> Result<<C::Shortcut as ResidualKind>::Weights<B>>
-where
-    C::Shortcut: ResidualKind,
-    Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
-{
-    let name =
-        name.ok_or_else(|| Error::InvalidConfig("a part without its entry's name".into()))?;
-    shortcut.entry(cx, &resolved.under(name))
 }
 
 // ---- the pieces there are ----
@@ -1321,6 +1465,125 @@ impl NamedShortcut for GatedStreamsSpec {
     fn last_names(&self, under: Option<&str>) -> Vec<String> {
         let [norm, down, up, _] = &self.names;
         [norm, down, up].map(|part| joined(under, part)).into()
+    }
+}
+
+/// Its norms' and its products'.
+impl Named for StreamJoinSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.names.iter().map(|part| joined(under, part)).collect()
+    }
+}
+
+/// Its residual is the trunk's, named as the trunk's description names it.
+impl NamedJoin for StreamJoinSpec {
+    fn entry_names<S: NamedShortcut>(&self, trunk: &S, under: Option<&str>) -> Vec<String> {
+        trunk.names(under)
+    }
+
+    fn last_names<S: NamedShortcut>(&self, trunk: &S, under: Option<&str>) -> Vec<String> {
+        trunk.last_names(under)
+    }
+}
+
+/// Its norms' weights are `{name}.weight`, the streams' a row each, stored as the description says; its products are `[hidden,
+/// hidden]`. Its residual is the trunk's, loaded by the trunk's description.
+impl<B, Q, K> LoadJoin<B, Q, StreamJoin, K> for StreamJoinSpec
+where
+    B: Linear<Q> + RmsNormOnce + CopyRows + Elementwise,
+    Q: QuantFormat,
+    K: ResidualKind,
+{
+    fn params<D: LoadShortcut<B, Q, K>>(
+        &self,
+        trunk: &D,
+        dtype: DType,
+        hidden: usize,
+    ) -> K::Params {
+        trunk.params(dtype, hidden)
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(StreamJoinParams, StreamJoinWeights<B::Matrix, B>)> {
+        let (hidden, streams) = (cx.hidden, self.streams);
+        let wide = (streams.checked_mul(hidden))
+            .ok_or_else(|| Error::Shape(format!("{streams} streams of {hidden}")))?;
+        let [embed_norm, stream_norm, embed, stream] =
+            self.names.each_ref().map(|part| joined(Some(name), part));
+        let weights = StreamJoinWeights {
+            embed_norm: self.norm.load(cx, &embed_norm, hidden)?,
+            stream_norm: self.norm.load(cx, &stream_norm, wide)?,
+            embed: cx.loader.matrix(&embed, hidden, hidden)?,
+            stream: cx.loader.matrix(&stream, hidden, hidden)?,
+        };
+        let params = StreamJoinParams {
+            dtype: cx.dtype,
+            hidden,
+            streams,
+            eps: self.eps,
+        };
+        Ok((params, weights))
+    }
+
+    fn entry<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        trunk: &D,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<K::Weights<B>> {
+        trunk.entry(cx, name)
+    }
+
+    fn last<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        trunk: &D,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<K::Last<B>> {
+        trunk.last(cx, name)
+    }
+}
+
+/// None: no join is described so.
+impl NamedJoin for Never {
+    fn entry_names<S: NamedShortcut>(&self, _: &S, _: Option<&str>) -> Vec<String> {
+        match *self {}
+    }
+
+    fn last_names<S: NamedShortcut>(&self, _: &S, _: Option<&str>) -> Vec<String> {
+        match *self {}
+    }
+}
+
+/// None to load: a model without a layer that guesses declares none.
+impl<B: Backend, Q: QuantFormat, K: ResidualKind> LoadJoin<B, Q, NoDraft, K> for Never {
+    fn params<D: LoadShortcut<B, Q, K>>(&self, _: &D, _: DType, _: usize) -> K::Params {
+        match *self {}
+    }
+
+    fn load<T: TensorSource>(&self, _: &mut LoadCx<'_, B, Q, T>, _: &str) -> Result<((), ())> {
+        match *self {}
+    }
+
+    fn entry<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        _: &D,
+        _: &mut LoadCx<'_, B, Q, T>,
+        _: &str,
+    ) -> Result<K::Weights<B>> {
+        match *self {}
+    }
+
+    fn last<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        _: &D,
+        _: &mut LoadCx<'_, B, Q, T>,
+        _: &str,
+    ) -> Result<K::Last<B>> {
+        match *self {}
     }
 }
 

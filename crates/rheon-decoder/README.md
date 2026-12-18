@@ -59,7 +59,10 @@ has one, by `Arc`, so parts may share them.
   n-grams and table ends, norms stored as applied or less one. A layer's token part (`Layer::tokens`) writes a state of its own and
   enters the streams by no weights; what opens its tables is handed to loading (`OpenTables`), which reads them into memory or takes
   rows the host gathers. A model of them equals one built by hand of the same tensors, its tables in memory or the host's
-  (`tests/spec_pieces.rs`), and Qwen4's loader loads its mixers, streams and n-grams by them, its bytes unchanged. `build` makes the
+  (`tests/spec_pieces.rs`), and Qwen4's loader loads its mixers, streams, n-grams and join by them, its bytes unchanged. A layer that
+  guesses (`Spec::draft`) has declarations of its own, named under a name from the root or the prefix, and is laid out after the
+  trunk, joined as its join's description says (`LoadJoin`, `StreamJoinSpec`); the model borrows its layout (`Model::draft_ref`)
+  (`tests/spec_draft.rs`, `tests/spec_load.rs`). `build` makes the
   resolved spec a decoder of `Described` choices, whose settings are the resolved spec and what loading found (`Running`), and whose
   layout each step borrows; the parts that run one declaration
   share its weights by `Arc`, and the engine shares the resolved spec with it. Llama and Qwen3.5 are their specs, and layers
@@ -72,7 +75,9 @@ has one, by `Arc`, so parts may share them.
   declaration says; `build_with` makes them of their catalog and store, and the made-up model of them composed so gives the logits
   and kept rows of the one made by hand, built by hand or alone through the builder
   ([`rheon/tests/routed_spec.rs`](../rheon/tests/routed_spec.rs)). What the builder asks of them before loading knows no backend:
-  their records' names (`Resolved::records`), routers on the host (`Resolved::routers`), and what a route ranks by (`RouteChoice`).
+  every declared part's records' names, run or not, before the rows' type is known (`Resolved::records`, `layer_names`); the
+  routers of the trunk's parts on the host, which a guesser reads (`Resolved::routers`), where loading routes every part that runs,
+  the layer that guesses' last (`each_router`, `experts_order`); and what a route ranks by (`RouteChoice`).
   Over ranks, a spec of compared pieces (`Compared`, `ComparedChoices`) is written as a tree of each piece's name and settings, not
   its tensors' names, and `agree` names the first place two ranks' differ.
 - **Open:** the other families as specs ([plan 48](../../docs/plans/48-models-composed-in-code.md)).

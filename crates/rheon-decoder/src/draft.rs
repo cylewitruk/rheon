@@ -3,6 +3,7 @@ use std::fmt;
 use rheon_core::{
     Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, RecordArithmetic, Result,
     TensorDesc,
+    ir::{Effect, Passing, StateUse},
 };
 use rheon_layers::{
     base::{
@@ -12,7 +13,7 @@ use rheon_layers::{
     residual::{Plain, ResidualKind, Streams},
 };
 
-use crate::Layout;
+use crate::{Layout, Uses, Work};
 
 /// The layer that guesses, as a model's settings ask for it: its parts, after the trunk's, and the state of the trunk's row that waits
 /// for the token after it.
@@ -25,6 +26,26 @@ pub struct DraftLayout {
     pub parts: Layout,
     /// The state of the row that waits. It comes after every other state.
     pub waiting: u16,
+}
+
+impl DraftLayout {
+    /// Fails unless it reads the past only in its first part, which writes one state of pairs and passes no values, as `pairs` says of
+    /// a state, and its other parts are feeds or experts. `first` is its first part's number.
+    pub fn check(&self, first: u16, pairs: impl Fn(u16) -> bool) -> Result<()> {
+        let writes_pairs = |uses: &Uses| {
+            uses.passing() == Passing::NONE
+                && matches!(&uses.states[..], [used] if pairs(used.state) && used.effect == Effect::Writes)
+        };
+        let rest_follow = |rest: &[Work<Uses, (), StateUse>]| {
+            (rest.iter()).all(|work| matches!(work, Work::Feed(()) | Work::Experts(..)))
+        };
+        match &self.parts[..] {
+            [Work::Mixer(uses), rest @ ..] if writes_pairs(uses) && rest_follow(rest) => Ok(()),
+            _ => Err(Error::InvalidConfig(format!(
+                "a layer that guesses, from part {first}, that reads the past other than in its first part over pairs"
+            ))),
+        }
+    }
 }
 
 /// What a layer that guesses is fed of each row of the trunk.
