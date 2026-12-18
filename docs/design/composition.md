@@ -322,6 +322,9 @@ its made-up family's models (`rheon::testing`), dense and with routed experts, t
 crate its own on those whose ops they ask for (GLM-5's and Llama's on all three, Qwen4's on the CPU's and Metal's, and a rank serving
 its experts on CUDA's too, Qwen3.5's on the CPU's), which for CUDA's is all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`);
 `rheon::ranks::{routing, serving}` put a rank together for any architecture, backend, store and link, and the builder over them.
+What preparing a backend keeps while it runs (`Prepare::Hold`, a `Hold`: nothing on the CPU and CUDA, on Metal the hold that keeps the
+GPU awake) is finished where the engine ends, by its `finish` or by `serve_experts` once it has served, after the engine and its store
+are let go of; a hold that fails, as when a launch to keep the GPU awake did, fails it after the run's own failure.
 
 **Settings** are layers merged into one document (`rheon::settings`), of which each part reads its own section, strictly, with its
 defaults: a family its options, a backend its own, each part chosen its own, and the builder the engine's and the tables' (`builder::sections`), all
