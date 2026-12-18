@@ -22,7 +22,7 @@ how results are checked and how engines are compared.
 | `fp.toml`, `fp-grouped.toml`, `read-wide.toml`, `read-blocks.toml`, `index.toml`, `index-picks.toml` | The same for DeepSeek-V4.1's device work on Metal: products in blocks of floats, the read and the index |
 | `glm5-latent.toml` | A step of GLM-5's latent attention layer on Metal by shared parts, built here against a build of an earlier revision |
 | `copies.toml`, `copies-decode.toml` | How Metal copies rows of whole words right after a launch, by a kernel or by blits: cache moves, a draft's join of many rows, and a ranked decode step of GLM-5's latent layer |
-| `reads` | Replays a recording of GLM-5's store on a store built as the engine builds it, or asks it for random experts; `--check true` checks every load |
+| `reads` | Replays a recording of GLM-5's store on a store built as the engine builds it, or asks it for random experts; `--check true` checks every load; `--react true` makes its clock react to its waits and predicts the time per token |
 | `pool` | Times a store's requests on the CPU at the slot counts given, by how many experts each misses, or as tokens of decode-shaped requests (`--decode`), under a rule chosen with `--rule`: `pool [--calls N] [--runs R] [--seed S] [--rule faded\|recent\|first] [--decode TOKENS [--skew X] [--spread E] [--layers L] [--warm W]] SLOTS...` |
 | `paletted` | A paletted GLM-5 copy's experts against the same experts plain, through Metal's dispatch: every expert (`sweep`), or recorded steps timed (`timing`) |
 | [`prompts`](prompts/README.md) | The `reference` and `mixed` prompt sets, with the ids kept for each family |
@@ -42,6 +42,7 @@ The programs that replay take a model's folder, and print or fail. `reads` reads
 ```text
 bench/target/release/reads --model DIR --recording FILE --settings HOST.toml [--set path=value]... [--check true]
 bench/target/release/reads --model DIR --recording FILE --set store.gib=GIB [--check true]
+bench/target/release/reads --model DIR --recording FILE --settings HOST.toml --set store.slots=SLOTS --react true
 bench/target/release/paletted sweep --model DIR
 ```
 
@@ -55,6 +56,7 @@ Measured with it, among others ([the records' index](../docs/benchmarks/README.m
 - Experts: [one layer's experts against MLX](../docs/benchmarks/backends/experts-against-mlx.md),
   [launches on Metal](../docs/benchmarks/backends/launches-on-metal.md),
   [a store's replay against live recordings](../docs/benchmarks/experts/replay-against-live.md),
+  [the time per token a reacting replay predicts](../docs/benchmarks/experts/reacting-replay.md),
   [choosing victims in a full pool](../docs/benchmarks/experts/choosing-victims.md) and
   [paletted copies](../docs/benchmarks/experts/paletted-migration.md).
 - Qwen4: [mix and scan](../crates/rheon-arch-qwen4/docs/parts-on-metal.md),

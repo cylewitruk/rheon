@@ -132,7 +132,7 @@ release, a check or a protection like these waits until a failure or a measureme
 | Area | Recorded |
 | ---- | ---- |
 | Expert storage | [Identity](https://github.com/cylewitruk/rheon/issues/123), so that a source standing in for a failed read is shown to hold the same bytes. Measure [memory headroom](plans/02-plain-engine.md#sizing-the-expert-pool) before comparing [ownership](https://github.com/cylewitruk/rheon/issues/162) |
-| Decode | [Predict the exposed cost](https://github.com/cylewitruk/rheon/issues/125) and check it on held-out traces |
+| Decode | [Predict the exposed cost](https://github.com/cylewitruk/rheon/issues/125) and check it on held-out traces: a store's replay whose clock reacts predicts a rank's time per token under another store from its recording, `rheon run` marking each token; on a made-up GLM-5 on Metal, the change in time per token between two store sizes predicted within about 6% of live either way (median errors: the increase over by 5.3%, the decrease under by 5.6%) ([measured](benchmarks/experts/reacting-replay.md)). Left: device work and exchanges, fitted service times, several ranks, real traces |
 | Transport | Qualify registered memory and compare polling after stalls; larger reply slots stay parked ([#156](https://github.com/cylewitruk/rheon/issues/156)) |
 | Numerics and kernels | [Long contexts on real checkpoints](plans/00-numbers-and-speed.md#real-checkpoints-over-long-contexts) and [CUDA device tests and profiling](https://github.com/cylewitruk/rheon/issues/170) |
 | Serving | [Concurrent conversations](plans/31-agent-benchmarks.md#concurrent-conversations) through the existing queue before changing scheduling |

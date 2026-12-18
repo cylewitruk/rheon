@@ -191,13 +191,56 @@ what errors said, and no text or tokens; but it comes from somebody's session.
   go of each lease when it was let go of. What goes otherwise than recorded is counted.
 - **Compare arms within the replay,** alternating on the same recordings. It waits somewhat more than the live run did, and its
   repeats spread up to 10% in the mean wait, so a smaller difference isn't a result
-  ([measured](../benchmarks/experts/replay-against-live.md)). Its times are the recorded ones: a faster read doesn't bring the
-  next request sooner ([a clock that reacts](https://github.com/cylewitruk/rheon/issues/125) isn't built).
+  ([measured](../benchmarks/experts/replay-against-live.md), at recorded times). Its times are the recorded ones unless its clock
+  reacts (below).
 - **Decoding starts** at the engine's mark. A serving rank has none, so it is taken to start after the last request of more than
   two rows, too early if a prompt's last chunk had two or fewer.
 - **`--check true`** compares every load that succeeded, part by part and in a pass that isn't timed, with the checkpoint read another
   way. **`--random SEED`**
   asks for random experts instead, one request at a time.
+
+#### Time per token, and a clock that reacts
+
+A replay whose clock reacts predicts a rank's time per decoded token under another store: other slots, copies, sources or reads.
+
+- **Tokens are marked.** `rheon run` marks `token` as each decode call returns its pick, after `decoding`: one mark per token
+  returned, a held pick included; a draft that a check refused counts in the time and not in the tokens. A pick left held when
+  the reply ends isn't returned, so isn't counted, unlike the program's own time per token.
+- **Time per token,** of any recording, live or replayed: each token's time runs from the mark before it, the last `token` or
+  `decoding` (each turn marks its own); the mean is their sum over the tokens, with the median, the 90th percentile, the most,
+  and the mean after the first eight, as the program leaves out its first rounds.
+  It includes the end token and the work between calls. A recording without `token` marks, as a serving rank's, has none.
+- **Waits.** A needed request waits from its first attempt until the later of the attempt that succeeded and the end of the last
+  load its leases are bound to. A request that failed waits nothing; the recorded wait is unknown if such a load never ended. This
+  is also the wait the replay's numbers count.
+- **The clock** (`--react true`). Each needed request has its recorded ready time: its first attempt plus its wait, or its first
+  attempt if the wait is unknown, or its last if it failed. Something recorded at `t` (a call, a release or a mark) falls due once
+  every needed request ready before `t` has finished in the replay, at `t` plus the sum, over those requests, of the replay's wait
+  less the recorded one (zero where either is unknown or failed). A needed request finishes once the loads of its leases end,
+  or at once with no difference if it fails or gives up. Its loads are waited for apart from the thread that asked, which goes on
+  to what it recorded during the wait (a guess, say), and its wait is timed, as the recorded one is, to when the store ended them
+  (`Recording::ready`), not to when a thread woke. A request that finds no room is retried as its caller does from then on
+  (letting go of guesses, which pause), not at its recorded attempts, up to the caller's deadline. So the recorded work between
+  waits is kept, a request that waits less brings later ones sooner, and
+  the replay's own lateness in making a call isn't counted. Releases go in the order of their times on this clock, which a wait
+  that shrank can change; one whose time can't be told yet holds back none whose time can. What the recording let go of before a
+  call is let go of by the calling thread before it makes the call, so the replay's own lateness in releasing finds no room
+  lacking that the live run had.
+- **The prediction** is each mark's time on that clock, `t` plus its sum, so the time per token of marks placed there; beside it,
+  the replay's own recording's (which includes its lateness) and the live recording's. It is complete only if no needed request
+  failed or gave up where it hadn't live, none's load went unread, and no recorded wait is unknown; each is counted. One that
+  waits for room that only a later release would give, as a smaller store may, gives up at the caller's deadline.
+- **The candidate** is the store `reads` builds from its settings, from the same calls, read from this host's disks: queueing and
+  service as they come, not fitted. Loading settings are reset, so preloading isn't predicted.
+- **What it assumes.** Needed waits don't overlap: a rank's experts are asked by one chain at a time. Guesses are the recorded
+  ones, at their times on the clock: which guesses the guesser makes, keeps or drops under another store, and its own cost, aren't
+  predicted. Work that the engine did between a call and its wait counts as waiting, and a wait that work hid stays hidden in no
+  case: so changes in waits shorter than that overlap are overstated, both ways. Device work and exchanges keep their recorded
+  times: kernels and links aren't predicted, nor how a peer's wait reaches this rank.
+- **Checked** on a made-up model and an emulated engine ([measured](../benchmarks/experts/reacting-replay.md)); not yet on a real
+  checkpoint.
+- **What is left** ([#125](https://github.com/cylewitruk/rheon/issues/125)): device work and exchanges in the recording; service
+  times fitted from calibration, to predict without the hardware; several ranks; checks on held-out real traces.
 
 ### Palettes
 

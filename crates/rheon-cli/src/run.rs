@@ -21,7 +21,7 @@ use rheon::{
         Message, Reply, Request, generate, prepare, run_prepared,
     },
     sample::{Chooser, Limit, Mode, TokenEngine},
-    timed::{Decoded, Timed},
+    timed::{Decoded, Moment, Timed},
     tokens::{Specials, Tokens},
 };
 use serde_json::{Value, json};
@@ -446,15 +446,18 @@ fn warm(run: &Run, engine: &mut impl TokenEngine, prompt: &[u32]) -> Result<(), 
     Ok(())
 }
 
-/// `engine`, timed, marking where decoding starts in `ready`'s recording if it records.
+/// `engine`, timed, marking where decoding starts and each token in `ready`'s recording if it records.
 fn timed<'e, R: Ready>(
     engine: &'e mut R::Engine,
     recording: Option<&std::sync::Arc<rheon::experts_store::Recording>>,
-) -> Timed<'e, R::Engine, impl FnOnce() + use<'e, R>> {
+) -> Timed<'e, R::Engine, impl FnMut(Moment) + use<'e, R>> {
     let recording = recording.cloned();
-    Timed::marked(engine, move || {
-        if let Some(recording) = recording {
-            recording.mark("decoding");
+    Timed::marked(engine, move |moment| {
+        if let Some(recording) = &recording {
+            recording.mark(match moment {
+                Moment::Decoding => "decoding",
+                Moment::Token => "token",
+            });
         }
     })
 }

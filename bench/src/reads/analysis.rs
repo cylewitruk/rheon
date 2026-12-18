@@ -96,6 +96,29 @@ pub fn requests(lines: &[Line]) -> Vec<Request> {
     out
 }
 
+/// Each load's first end, should a recording note one twice: when, and how.
+pub fn ends(lines: &[Line]) -> HashMap<u64, (f64, End)> {
+    let mut ended = HashMap::new();
+    for line in lines {
+        if let Event::Ended { load, end } = &line.event {
+            ended.entry(*load).or_insert((line.at, *end));
+        }
+    }
+    ended
+}
+
+/// How long `request` waited: from its first attempt until the later of the attempt that succeeded and the end of the last load
+/// its leases are bound to. None if it failed, or if such a load never ended.
+pub fn wait(request: &Request, ended: &HashMap<u64, (f64, End)>) -> Option<f64> {
+    let (succeeded, Outcome::Leases(leases)) = request.attempts.last()? else {
+        return None;
+    };
+    let last = (leases.iter()).try_fold(*succeeded, |last, lease| {
+        ended.get(&lease.load).map(|(at, _)| last.max(*at))
+    });
+    last.map(|last| last - request.first)
+}
+
 /// Where decoding starts.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,17 +194,13 @@ pub fn percentiles(values: &[f64]) -> [f64; 4] {
 pub fn stats(lines: &[Line]) -> Stats {
     let requests = requests(lines);
     let boundary = Boundary::of(lines, &requests);
-    // A load's first end, should a recording note one twice.
-    let mut ended: HashMap<u64, (f64, End)> = HashMap::new();
+    let ended = ends(lines);
     let mut loads = [0; 5];
+    for &(at, end) in ended.values() {
+        loads[2 + end as usize] += usize::from(boundary.after(at));
+    }
     for line in lines {
         match &line.event {
-            Event::Ended { load, end } => {
-                if !ended.contains_key(load) {
-                    ended.insert(*load, (line.at, *end));
-                    loads[2 + *end as usize] += usize::from(boundary.after(line.at));
-                }
-            }
             Event::Issued { .. } => loads[0] += usize::from(boundary.after(line.at)),
             Event::Committed { .. } => loads[1] += usize::from(boundary.after(line.at)),
             _ => {}
@@ -194,20 +213,13 @@ pub fn stats(lines: &[Line]) -> Stats {
     let (mut waits, mut unfinished, mut needed, mut failed) = (Vec::new(), 0, 0, 0);
     for request in in_decoding.iter().filter(|r| r.call.needed()) {
         needed += 1;
-        let Some(leases) = request.leases() else {
+        if request.leases().is_none() {
             failed += 1;
             continue;
-        };
-        // From the first attempt until the last load its leases are bound to ended; a load that had ended by then waits nothing.
-        let ends: Option<Vec<f64>> = (leases.iter())
-            .map(|lease| ended.get(&lease.load).map(|(at, _)| *at))
-            .collect();
-        match ends {
+        }
+        match wait(request, &ended) {
             None => unfinished += 1,
-            Some(ends) => {
-                let last = ends.into_iter().fold(request.first, f64::max);
-                waits.push((last - request.first) * 1e3);
-            }
+            Some(wait) => waits.push(wait * 1e3),
         }
     }
     let mean_ms = waits.iter().sum::<f64>() / waits.len().max(1) as f64;
@@ -232,11 +244,64 @@ pub fn stats(lines: &[Line]) -> Stats {
     }
 }
 
+/// Time per decoded token, by a recording's `decoding` and `token` marks: each token's time runs from the mark before it, the last
+/// `token` or `decoding`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Tokens {
+    /// Tokens marked after decoding started.
+    pub tokens: usize,
+    /// Their mean time, in ms: their sum over the tokens.
+    pub mean_ms: f64,
+    /// Their median, 90th percentile and most, in ms.
+    pub ms: [f64; 3],
+    /// The mean of those after the first [`WARM`], as the program's own time per token leaves out its first rounds; none if there
+    /// are no more.
+    pub after_warm_ms: Option<f64>,
+}
+
+/// Tokens that warm up before [`Tokens::after_warm_ms`] counts.
+pub const WARM: usize = 8;
+
+/// The time per token that `lines` mark; none without a token marked after decoding started.
+pub fn tokens(lines: &[Line]) -> Option<Tokens> {
+    let mut times = Vec::new();
+    let mut since = None;
+    for line in lines {
+        let Event::Mark { label } = &line.event else {
+            continue;
+        };
+        match label.as_str() {
+            "decoding" => since = Some(line.at),
+            "token" => {
+                if let Some(from) = since {
+                    times.push((line.at - from) * 1e3);
+                    since = Some(line.at);
+                }
+            }
+            _ => {}
+        }
+    }
+    if times.is_empty() {
+        return None;
+    }
+    let mean = |times: &[f64]| times.iter().sum::<f64>() / times.len() as f64;
+    let [p50, p90, _, most] = percentiles(&times);
+    let after = times.get(WARM..).filter(|after| !after.is_empty());
+    Some(Tokens {
+        tokens: times.len(),
+        mean_ms: mean(&times),
+        ms: [p50, p90, most],
+        after_warm_ms: after.map(mean),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use rheon_experts::recording::Call;
+    use std::collections::HashMap;
 
-    use super::Request;
+    use rheon_experts::recording::{Call, End, Event, Leased, Line};
+
+    use super::{Outcome, Request, tokens, wait};
 
     fn request(scoped: bool, retries: bool, demand: bool) -> Request {
         Request {
@@ -269,5 +334,65 @@ mod tests {
             }
             .resumes_guesses()
         );
+    }
+
+    fn mark(at: f64, label: &str) -> Line {
+        Line {
+            at,
+            event: Event::Mark {
+                label: label.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn each_token_runs_from_the_mark_before_it() {
+        let lines = [
+            // Tokens before decoding starts aren't counted.
+            mark(0.5, "token"),
+            mark(0.6, "token"),
+            mark(1.0, "decoding"),
+            mark(1.010, "token"),
+            mark(1.040, "token"),
+            // A later turn starts again from its own mark.
+            mark(2.0, "decoding"),
+            mark(2.020, "token"),
+        ];
+        let got = tokens(&lines).unwrap();
+        assert_eq!(got.tokens, 3);
+        assert!((got.mean_ms - 20.0).abs() < 1e-6, "{got:?}");
+        assert!((got.ms[2] - 30.0).abs() < 1e-6, "{got:?}");
+        assert_eq!(got.after_warm_ms, None);
+        assert_eq!(tokens(&lines[..3]), None);
+    }
+
+    #[test]
+    fn a_retried_request_waits_until_its_last_attempt_or_its_loads() {
+        let leased = |load| Leased {
+            expert: 1,
+            load,
+            tag: load,
+            ended: true,
+        };
+        let request = Request {
+            attempts: vec![
+                (1.0, Outcome::Pinned),
+                (1.5, Outcome::Leases(vec![leased(7)])),
+            ],
+            first: 1.0,
+            ..request(true, true, true)
+        };
+        // Its load had ended before its last attempt, at which it waited no more.
+        let ended = HashMap::from([(7, (1.2, End::Loaded))]);
+        assert_eq!(wait(&request, &ended), Some(0.5));
+        let ended = HashMap::from([(7, (1.75, End::Loaded))]);
+        assert_eq!(wait(&request, &ended), Some(0.75));
+        // A load that never ended leaves it unknown; a request that failed waited nothing to be told.
+        assert_eq!(wait(&request, &HashMap::new()), None);
+        let failed = Request {
+            attempts: vec![(1.0, Outcome::Failed)],
+            ..request
+        };
+        assert_eq!(wait(&failed, &HashMap::new()), None);
     }
 }

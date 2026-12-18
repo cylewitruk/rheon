@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bench_experts::reads::{self, Boundary, Divergence};
+use bench_experts::reads::{self, Boundary, Divergence, Pace};
 use rheon_backend_cpu::Backend;
 use rheon_bench::stats::Draws;
 use rheon_core::{
@@ -301,8 +301,13 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
     let recording = Recording::new();
     assert!(replayed.record(Arc::clone(&recording)));
     replayed.reader().start(&recording);
-    let mark = |label: &str| recording.mark(label);
-    let divergence = reads::replay(&live_lines, &replayed, PATIENCE, mark).divergence;
+    let divergence = reads::replay(
+        &live_lines,
+        &replayed,
+        (Pace::Recorded, PATIENCE),
+        &recording,
+    )
+    .divergence;
     assert!(recording.settled(SETTLING));
     let replay_lines = lines(&recording);
     let replay = reads::stats(&replay_lines);
@@ -370,9 +375,12 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
         });
         // The checker holds each load until it is checked, so this pass may retry where the timed one didn't: what it went through
         // isn't asked.
-        reads::replay(&live_lines, &checked_store, PATIENCE, |label| {
-            recording.mark(label)
-        });
+        reads::replay(
+            &live_lines,
+            &checked_store,
+            (Pace::Recorded, PATIENCE),
+            &recording,
+        );
         assert!(recording.settled(SETTLING));
         checked_store.stop_checking();
         checking.join().unwrap().unwrap()
