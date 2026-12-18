@@ -54,9 +54,10 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
   (`Choices`, `Composed`), and a `Spec` of declarations, each a part's weights named once, and the parts that run them, a
   declaration as often as asked, each mixer's run with its own state. A spec resolves once into the decoder's layout, each part
   naming its declaration and each state its writer (`Resolved`), and loads each declaration once onto a backend (`load`): two kinds
-  of mixers (`Either`), grouped attention of plain or gated keys, with or without norms of heads, turned whole, in part or not, gated
-  delta attention, a gated feed and one scaled by a gate, plain residuals and table ends; a model of them equals one built by hand of
-  the same tensors (`tests/spec_pieces.rs`). `build` makes the resolved spec a decoder of
+  of mixers (`Either`), grouped attention of plain or gated keys, over all rows or those an index picks, with or without norms of
+  heads, turned whole, in part or not, gated delta attention, a gated feed and one scaled by a gate, plain residuals, gated streams
+  and table ends, norms stored as applied or less one; a model of them equals one built by hand of the same tensors
+  (`tests/spec_pieces.rs`), and Qwen4's loader loads its mixers and streams by them, its bytes unchanged. `build` makes the resolved spec a decoder of
   `Described` choices, whose settings are the resolved spec and whose layout each step borrows; the parts that run one declaration
   share its weights by `Arc`, and the engine shares the resolved spec with it. Llama and Qwen3.5 are their specs, and layers
   run twice give the bytes of their copies. Terms installed by address (`with_term_records`) attach to one part (`parts.N`) or to
@@ -75,6 +76,7 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
 
 ## To know
 
-- The families that aren't specs (Qwen4, DeepSeek-V4.1, GLM-5) read their weights by hand, walking their own layouts.
+- The families that aren't specs (Qwen4, DeepSeek-V4.1, GLM-5) read their weights by hand, walking their own layouts; Qwen4's
+  loads its described pieces by their descriptions.
 - A model is refused when it is made if its parts don't fit their states, values or the residual's reads.
 - [The crate's documentation](src/lib.rs) has each slot's contract.

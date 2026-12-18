@@ -2,19 +2,55 @@
 
 #![allow(dead_code, reason = "each test uses some of it")]
 
-use std::{fs, path::Path, sync::Arc};
+use std::{fmt::Debug, fs, path::Path, sync::Arc};
 
-use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4, Qwen4Plain, catalog, load};
+use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4, Qwen4Ops, Qwen4Plain, catalog, load};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, Commit, Completion as _, Dense, Draft, Drive, ExpertCatalog, ExpertKey, Sequence,
-    Step, TensorSource as _, TensorView,
+    Backend as _, Commit, Completion as _, Dense, Draft, Drive, ExpertCatalog, ExpertKey,
+    QuantFormat, ReadBack, Sequence, Step, TensorSource as _, TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader};
+use rheon_layers::{
+    base::Add,
+    embed::{NGramIds, StreamGate},
+    moe::{MoeBlock, RouteSteps, Swiglu},
+    residual::{Plain as PlainResidual, Residual},
+    ssm::ShortConv,
+};
 use rheon_weights_safetensors::Safetensors;
 use serde_json::Value;
+
+/// What the models ask of a backend in `Q`, which the tests read from.
+pub trait Runs<Q: QuantFormat>:
+    Debug
+    + Add
+    + MoeBlock<Swiglu, Q>
+    + NGramIds
+    + Qwen4Ops<Q>
+    + ReadBack
+    + Residual<PlainResidual>
+    + RouteSteps
+    + ShortConv
+    + StreamGate
+{
+}
+
+impl<B, Q: QuantFormat> Runs<Q> for B where
+    B: Debug
+        + Add
+        + MoeBlock<Swiglu, Q>
+        + NGramIds
+        + Qwen4Ops<Q>
+        + ReadBack
+        + Residual<PlainResidual>
+        + RouteSteps
+        + ShortConv
+        + StreamGate
+{
+}
 
 pub type Moe = Qwen4<Backend, Dense, Resident<Backend>>;
 
@@ -58,14 +94,27 @@ pub type Held = (
     Resident<Backend>,
 );
 
+/// A catalog of experts, and a store on `B` that holds them.
+pub type Stored<B> = (Arc<ExpertCatalog<Experts<Dense>>>, Resident<B>);
+
 /// A backend, and every expert of `config` in a store.
 pub fn every_expert(source: &Source, config: &Config) -> rheon_core::Result<Held> {
+    let backend = Arc::new(Backend::new());
+    let (catalog, store) = resident(&*backend, config, source)?;
+    Ok((backend, catalog, store))
+}
+
+/// A catalog of every expert of `config`, and a store on `backend` that holds them: the layer that guesses' a layer after the layers'.
+pub fn resident<B: rheon_core::Backend>(
+    backend: &B,
+    config: &Config,
+    source: &Source,
+) -> rheon_core::Result<Stored<B>> {
     let catalog = Arc::new(catalog(config, &Dense, source)?);
     let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(source));
     let FeedKind::Experts { experts, .. } = config.feed else {
         panic!("experts")
     };
-    // The layer that guesses' experts are a layer after the layers'.
     let layers = config.layers.len() + usize::from(config.guessing);
     let keys = (0..layers).flat_map(|layer| {
         (0..experts).map(move |e| ExpertKey {
@@ -73,9 +122,8 @@ pub fn every_expert(source: &Source, config: &Config) -> rheon_core::Result<Held
             expert: u16::try_from(e).unwrap(),
         })
     });
-    let backend = Arc::new(Backend::new());
-    let store = Resident::load(&*backend, &reader, keys)?;
-    Ok((backend, catalog, store))
+    let store = Resident::load(backend, &reader, keys)?;
+    Ok((catalog, store))
 }
 
 /// The scores of `tokens` of `sequence`, read as one step of shape `shape`, the rows `scored` says if it is a prompt chunk, cut after

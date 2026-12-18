@@ -9,7 +9,6 @@ mod common;
 use std::{
     assert_matches,
     collections::BTreeMap,
-    fmt::Debug,
     fs,
     path::PathBuf,
     sync::{
@@ -18,28 +17,22 @@ use std::{
     },
 };
 
-use common::{Source, config, fixture, source, tokens};
+use common::{Runs, Source, config, fixture, source, tokens};
 use rheon_arch_qwen4::{
     Config, Experts, FeedKind, Qwen4, Qwen4Ops, Qwen4Plain, catalog, load, load_dense, load_routed,
     load_with_rows, mlx_stacks,
 };
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
-    Backend, Cut, DType, Dense, Drive, ExpertCatalog, ExpertKey, Layered, QuantFormat, ReadBack,
-    TableRows, TensorDesc, TensorView,
+    Backend, Cut, DType, Dense, Drive, ExpertCatalog, ExpertKey, Layered, QuantFormat, TableRows,
+    TensorDesc, TensorView,
     ir::{PlanCtx, Scored, StepShape},
 };
 use rheon_experts::{Resident, SourceReader, Stacked};
 use rheon_experts_ssd::{DiskRows, Reading};
-use rheon_layers::{
-    base::Add,
-    embed::{NGramIds, StreamGate},
-    moe::{
-        Best, Lists, MoeBlock, MoeRouted, OfScores, OfScoresParams, OnHost, PackedRoutes,
-        PartedParams, PartedWeights, RouteSteps, Routes, RunsRouted, Softmax, Swiglu,
-    },
-    residual::{Plain, Residual},
-    ssm::ShortConv,
+use rheon_layers::moe::{
+    Best, Lists, MoeRouted, OfScores, OfScoresParams, OnHost, PackedRoutes, PartedParams,
+    PartedWeights, Routes, RunsRouted, Softmax, Swiglu,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette::Palette};
 use rheon_testing::{
@@ -48,35 +41,6 @@ use rheon_testing::{
     values::{around as values, bits, near_largest as near},
 };
 use rheon_weights_safetensors::{Safetensors, write};
-
-/// What the models ask of a backend in `Q`, which the tests read from.
-trait Runs<Q: QuantFormat>:
-    Debug
-    + Add
-    + MoeBlock<Swiglu, Q>
-    + NGramIds
-    + Qwen4Ops<Q>
-    + ReadBack
-    + Residual<Plain>
-    + RouteSteps
-    + ShortConv
-    + StreamGate
-{
-}
-
-impl<B, Q: QuantFormat> Runs<Q> for B where
-    B: Debug
-        + Add
-        + MoeBlock<Swiglu, Q>
-        + NGramIds
-        + Qwen4Ops<Q>
-        + ReadBack
-        + Residual<Plain>
-        + RouteSteps
-        + ShortConv
-        + StreamGate
-{
-}
 
 /// The route of a Qwen4 with experts finished on the device.
 type Packed = rheon_layers::moe::Packed<Softmax, Best, OfScores>;
@@ -94,20 +58,7 @@ fn store<B: Backend>(
     config: &Config,
     source: &Source,
 ) -> (Arc<ExpertCatalog<Experts<Dense>>>, Resident<B>) {
-    let catalog = Arc::new(catalog(config, &Dense, source).unwrap());
-    let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(source));
-    let FeedKind::Experts { experts, .. } = config.feed else {
-        panic!("experts")
-    };
-    let layers = config.layers.len() + usize::from(config.guessing);
-    let keys = (0..layers).flat_map(|layer| {
-        (0..experts).map(move |e| ExpertKey {
-            layer: u16::try_from(layer).unwrap(),
-            expert: u16::try_from(e).unwrap(),
-        })
-    });
-    let store = Resident::load(backend, &reader, keys).unwrap();
-    (catalog, store)
+    common::resident(backend, config, source).unwrap()
 }
 
 /// The model with experts, routed by `R` and run from a route on the device by what `routed` makes.

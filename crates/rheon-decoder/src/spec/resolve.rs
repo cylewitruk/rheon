@@ -13,7 +13,9 @@ use rheon_core::{
 
 use rheon_layers::moe::check_route_sizes;
 
-use super::{Choices, Declaration, Desc, Named, PartKind, RoutesOf, RowType, Spec, States};
+use super::{
+    Choices, Declaration, Desc, Named, NamedShortcut, PartKind, RoutesOf, RowType, Spec, States,
+};
 use crate::{Layout, Uses, Work, experts_arithmetic, part_number};
 
 /// A spec, resolved: the parts it runs as the decoder's layout, the declaration each runs, which part writes each state, and its
@@ -149,12 +151,12 @@ impl<C: Choices> Resolved<C> {
     }
 
     /// The names of every matrix that loading it reads, a norm's weight among them, in full ([`Named`]): each declaration's piece's
-    /// and its entry's, the last merge's and the ends'.
+    /// and its entry's, the last merge's ([`NamedShortcut::last_names`]) and the ends'.
     pub fn names(&self) -> BTreeSet<String>
     where
         Desc<C::Mixer>: Named,
         Desc<C::Feed>: Named,
-        Desc<C::Shortcut>: Named,
+        Desc<C::Shortcut>: NamedShortcut,
         Desc<C::Ends>: Named,
         Desc<C::Experts>: Named,
     {
@@ -184,7 +186,7 @@ impl<C: Choices> Resolved<C> {
                 names.extend(self.shortcut.names(Some(&self.under(entry))));
             }
         }
-        names.extend(self.shortcut.names(Some(&self.last())));
+        names.extend(self.shortcut.last_names(Some(&self.last())));
         names.extend(self.ends.names(self.within()));
         names
     }

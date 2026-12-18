@@ -310,6 +310,13 @@ pub struct GatedParams {
 }
 
 impl GatedParams {
+    /// Width of all streams, `streams · hidden`. Fails unless the streams and their mixers' rank are positive.
+    pub fn width(&self) -> Result<usize> {
+        let width = self.streams.checked_mul(self.hidden);
+        let width = width.filter(|_| self.rank > 0 && self.streams > 0);
+        width.ok_or_else(|| Error::Shape(format!("streams of {self:?}")))
+    }
+
     /// Descriptor of the weights of `n` rows' outputs on each stream.
     pub fn inject(&self, n: usize) -> TensorDesc {
         TensorDesc::new(self.dtype, [n, self.streams])
@@ -362,9 +369,7 @@ pub fn check_gated<B: Backend>(
     out: &B::Buffer,
 ) -> Result<usize> {
     let rows = check_start(params, out, streams)?;
-    let width = params.streams.checked_mul(params.hidden);
-    let width = width.filter(|_| params.rank > 0 && params.streams > 0);
-    let width = width.ok_or_else(|| Error::Shape(format!("streams of {params:?}")))?;
+    let width = params.width()?;
     let stored = weights.stored;
     for (buffer, dtype, shape) in [
         (&weights.norm, DType::F32, &[width][..]),

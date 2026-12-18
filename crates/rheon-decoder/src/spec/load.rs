@@ -9,25 +9,33 @@ use rheon_core::{
     ir::{Effect, StateUse},
 };
 use rheon_layers::{
-    attn::{AttendParams, Frequencies, Softmax, sources::All},
+    attn::{
+        Attend, AttendParams, AttendPicked, ExpandBlocks, Frequencies, PickBest, PoolKeys,
+        RectifiedScores, Rotate, Softmax, sources::All,
+    },
     base::{
-        Elementwise, Embedding, Linear, Product, RmsNormOnce,
+        BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Product, RmsNormOnce,
         load::{Loader, check_matrix, row_type},
     },
     ffn::{SwigluParams, SwigluWeights},
-    residual::{Plain, PlainParams, PlainWeights, ResidualKind},
+    residual::{
+        GatedParams, GatedStreams, GatedWeights as StreamWeights, Plain, PlainParams, PlainWeights,
+        ResidualKind,
+    },
     ssm::{GatedDeltaParams, GatedDeltaWeights},
 };
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer,
-    GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, HeadNorms, Keys, Mixer, NoNorms,
-    NoRotation, Or, PartialRotary, RmsHeads, RmsHeadsWeights, Rotary, Rotation, one_use,
+    GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, HeadNorms, Indexed, IndexedParams,
+    IndexedWeights, Keys, Mixer, NoNorms, NoRotation, Or, PartialRotary, Reading, RmsHeads,
+    RmsHeadsWeights, Rotary, Rotation, one_use,
 };
-use rheon_states::{Recurrent, RecurrentParams, Rows, RowsParams, State};
+use rheon_states::{PooledParams, Recurrent, RecurrentParams, Rows, State};
 
 use super::{
     AttentionSpec, Choices, Declaration, Desc, GatedDeltaSpec, GatedGroupedSpec, GatedSpec,
-    GroupedSpec, Name, Named, PlainSpec, Resolved, RmsHeadsSpec, ScaledSpec, TableSpec, joined,
+    GatedStreamsSpec, GroupedSpec, IndexedSpec, Name, Named, NamedShortcut, NormWeight, PlainSpec,
+    Resolved, RmsHeadsSpec, ScaledSpec, TableSpec, joined,
 };
 use crate::{
     Ends, Feed, Gated, GatedWeights, Never, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights,
@@ -114,7 +122,7 @@ pub trait LoadFeed<B: Backend, Q: QuantFormat, F: Feed<B, Q>>: Named {
     message = "`{Self}` can't load residuals of kind `{K}` on `{B}`",
     label = "this doesn't implement `LoadShortcut<{B}, {Q}, {K}>`"
 )]
-pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind>: Named {
+pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind>: NamedShortcut {
     /// Its settings, for rows of `dtype` and `hidden`.
     fn params(&self, dtype: DType, hidden: usize) -> K::Params;
 
@@ -193,6 +201,43 @@ pub trait LoadKeys<B: Backend, Q: QuantFormat, K: Keys<B, Q>>: Named {
         attend: &AttendParams,
         name: &str,
     ) -> Result<K::Weights>;
+}
+
+/// How the description of attention's reading loads reading `A`.
+///
+/// A description loads its own reading, not another:
+///
+/// ```compile_fail,E0277
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::Dense;
+/// use rheon_decoder::spec::{IndexedSpec, LoadReading};
+/// use rheon_layers::attn::sources::All;
+///
+/// fn loads<D: LoadReading<Backend, Dense, All>>() {}
+///
+/// loads::<IndexedSpec>();
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't load reading `{A}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadReading<{B}, {Q}, {A}>`"
+)]
+pub trait LoadReading<B: Backend, Q: QuantFormat, A: Reading<B, Q>>: Named {
+    /// The settings of each state that a run of heads `attend` writes, of the keys' settings `keys`, in the order of `uses`, its
+    /// states. Fails for uses that it can't keep.
+    fn states<K: State<B>>(
+        &self,
+        attend: &AttendParams,
+        keys: K::Params,
+        uses: &[StateUse],
+    ) -> Result<Vec<<A::State<K> as State<B>>::Params>>;
+
+    /// Its settings and weights, for heads `attend`, its tensors named under `name`, its attention's.
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        attend: &AttendParams,
+        name: &str,
+    ) -> Result<(A::Params, A::Weights)>;
 }
 
 /// How the description of attention's norms of heads loads norms `N`.
@@ -395,32 +440,34 @@ where
 
 // ---- the pieces there are ----
 
-/// Attention over all rows, of keys, norms and a rotation that have descriptions.
-impl<B, Q, K, N, R, DK, DN, DR> LoadMixer<B, Q, Attention<K, All, Softmax, N, R>>
-    for AttentionSpec<DK, (), (), DN, DR>
+/// Attention of keys, a reading, norms and a rotation that have descriptions.
+impl<B, Q, K, A, N, R, DK, DA, DN, DR> LoadMixer<B, Q, Attention<K, A, Softmax, N, R>>
+    for AttentionSpec<DK, DA, (), DN, DR>
 where
     B: Linear<Q>,
     Q: QuantFormat,
-    K: Keys<B, Q>,
+    K: Keys<B, Q, State = Rows>,
+    A: Reading<B, Q>,
     N: HeadNorms<B>,
     R: Rotation<B>,
-    Attention<K, All, Softmax, N, R>: Mixer<
+    Attention<K, A, Softmax, N, R>: Mixer<
             B,
             Q,
-            Params = AttentionParams<(), (), N::Params, R::Params>,
-            Weights = AttentionWeights<K::Weights, (), N::Weights, R::Weights>,
-            State = Rows,
+            Params = AttentionParams<A::Params, (), N::Params, R::Params>,
+            Weights = AttentionWeights<K::Weights, (), N::Weights, R::Weights, A::Weights>,
+            State = A::State<Rows>,
         >,
     DK: LoadKeys<B, Q, K>,
+    DA: LoadReading<B, Q, A>,
     DN: LoadHeadNorms<B, Q, N>,
     DR: LoadRotation<B, Q, R>,
 {
-    /// Keys and values of its own, if it is keyed; none if it reads another layer's.
+    /// Its reading's, of keys and values of its own if it is keyed; of none if it reads another layer's.
     fn states<T: TensorSource>(
         &self,
         cx: &LoadCx<'_, B, Q, T>,
         uses: &[StateUse],
-    ) -> Result<Vec<RowsParams>> {
+    ) -> Result<Vec<<A::State<Rows> as State<B>>::Params>> {
         let writes = uses
             .iter()
             .filter(|used| used.effect == Effect::Writes)
@@ -433,9 +480,10 @@ where
                 if keyed { "makes" } else { "makes no" }
             )));
         }
+
         let attend = attend(self, cx.dtype);
-        let state = Grouped::state(&attend, None)?;
-        Ok(vec![state; writes])
+        let keys = Grouped::state(&attend, None)?;
+        self.reading.states::<Rows>(&attend, keys, uses)
     }
 
     fn load<T: TensorSource>(
@@ -443,20 +491,21 @@ where
         cx: &mut LoadCx<'_, B, Q, T>,
         name: &str,
     ) -> Result<(
-        AttentionParams<(), (), N::Params, R::Params>,
-        AttentionWeights<K::Weights, (), N::Weights, R::Weights>,
+        AttentionParams<A::Params, (), N::Params, R::Params>,
+        AttentionWeights<K::Weights, (), N::Weights, R::Weights, A::Weights>,
     )> {
         let attend = attend(self, cx.dtype);
         attend.widths()?;
         self.rotation.check(self.heads.key)?;
 
         let keys = self.keys.load(cx, &attend, name)?;
+        let (reading, read) = self.reading.load(cx, &attend, name)?;
         let (norms, normed) = self.norms.load(cx, &attend, name)?;
         let (rotation, turned) = self.rotation.load(cx, name)?;
         let params = AttentionParams {
             hidden: cx.hidden,
             attend,
-            reading: (),
+            reading,
             combine: (),
             norms,
             rotation,
@@ -464,12 +513,144 @@ where
         };
         let weights = AttentionWeights {
             keys,
-            reading: (),
+            reading: read,
             combine: (),
             norms: normed,
             rotation: turned,
         };
         Ok((params, weights))
+    }
+}
+
+/// Every row: the keys' state alone, one for each run that writes it.
+impl<B: Backend + Attend<All>, Q: QuantFormat> LoadReading<B, Q, All> for () {
+    fn states<K: State<B>>(
+        &self,
+        _: &AttendParams,
+        keys: K::Params,
+        uses: &[StateUse],
+    ) -> Result<Vec<K::Params>> {
+        let writes = uses
+            .iter()
+            .filter(|used| used.effect == Effect::Writes)
+            .count();
+        Ok(vec![keys; writes])
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        _: &mut LoadCx<'_, B, Q, T>,
+        _: &AttendParams,
+        _: &str,
+    ) -> Result<((), ())> {
+        Ok(((), ()))
+    }
+}
+
+/// The rows an index picks: its pooled rows beside the keys', which its one run writes. Its queries' and key's products are rows of one
+/// matrix, its norms a head's width, and its turn the attention's table.
+impl<B, Q> LoadReading<B, Q, Indexed> for IndexedSpec
+where
+    B: AttendPicked
+        + PoolKeys
+        + RectifiedScores
+        + PickBest
+        + ExpandBlocks
+        + Rotate
+        + RmsNormOnce
+        + BiasedLinear<Q>
+        + CopyRows,
+    Q: QuantFormat,
+    Frequencies: LoadRotation<B, Q, PartialRotary>,
+{
+    fn states<K: State<B>>(
+        &self,
+        attend: &AttendParams,
+        keys: K::Params,
+        uses: &[StateUse],
+    ) -> Result<Vec<(K::Params, PooledParams)>> {
+        if one_use(uses)?.effect != Effect::Writes {
+            return Err(Error::InvalidConfig(
+                "an index that doesn't write its state".into(),
+            ));
+        }
+        Ok(vec![(keys, Indexed::state(attend.dtype, &self.params())?)])
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        _: &AttendParams,
+        name: &str,
+    ) -> Result<(IndexedParams, IndexedWeights<B::Matrix, B>)> {
+        // Its heads turn in part, as the attention's do.
+        let params = self.params();
+        let i = &params.index;
+        LoadRotation::<B, Q, PartialRotary>::check(&self.frequencies, i.dim)?;
+        let queries = i.heads.checked_mul(i.dim);
+        let rows = queries.and_then(|queries| queries.checked_add(i.dim));
+        let (Some(queries), Some(rows)) = (queries, rows) else {
+            return Err(Error::Shape(format!("an index of {i:?}")));
+        };
+
+        let frequencies = cx.table(&self.frequencies)?;
+        let [projection, q_norm, k_norm] = self.named(Some(name));
+        let product = |range| {
+            let matrix = cx.loader.rows(&projection, [rows, cx.hidden], &[range])?;
+            Ok::<_, Error>(Product { matrix, bias: None })
+        };
+        let weights = IndexedWeights {
+            queries: product(0..queries)?,
+            key: product(queries..rows)?,
+            q_norm: self.norm.load(cx, &q_norm, i.dim)?,
+            k_norm: self.norm.load(cx, &k_norm, i.dim)?,
+            frequencies,
+        };
+        Ok((params, weights))
+    }
+}
+
+impl IndexedSpec {
+    /// The reading's settings: as many channels of a head turn as its frequencies are wide.
+    const fn params(&self) -> IndexedParams {
+        IndexedParams {
+            index: self.index,
+            rotated: self.frequencies.dim,
+            eps: self.eps,
+        }
+    }
+
+    /// The projection's name, the queries' norm's and the key's, under `under`.
+    fn named(&self, under: Option<&str>) -> [String; 3] {
+        self.names.each_ref().map(|part| joined(under, part))
+    }
+}
+
+impl Named for IndexedSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.named(under).into()
+    }
+}
+
+impl NormWeight {
+    /// The weight of norm `name`, `{name}.weight`, `len` values, as a buffer of `f32` as it is applied.
+    pub fn load<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
+        self,
+        cx: &LoadCx<'_, B, Q, T>,
+        name: &str,
+        len: usize,
+    ) -> Result<B::Buffer> {
+        let name = format!("{name}.weight");
+        match self {
+            Self::AsApplied => cx.loader.tensor(&name, &[len]),
+            Self::LessOne => {
+                let mut values = cx.loader.values(&name, &[len])?;
+                for w in &mut values {
+                    *w += 1.0;
+                }
+                cx.loader.f32s(&values)
+            }
+        }
     }
 }
 
@@ -600,7 +781,7 @@ impl<B: Backend, Q: QuantFormat> LoadHeadNorms<B, Q, NoNorms> for () {
     }
 }
 
-/// Each norm's weight is a tensor of a head's width, `{name}.weight`, as it is applied.
+/// Each norm's weight is a tensor of a head's width, `{name}.weight`, stored as the description says.
 impl<B, Q> LoadHeadNorms<B, Q, RmsHeads> for RmsHeadsSpec
 where
     B: Linear<Q> + RmsNormOnce,
@@ -613,7 +794,7 @@ where
         name: &str,
     ) -> Result<(f32, RmsHeadsWeights<B>)> {
         let [queries, keys] = self.named(Some(name));
-        let norm = |name: &str| cx.loader.tensor(&format!("{name}.weight"), &[attend.key]);
+        let norm = |name: &str| self.norm.load(cx, name, attend.key);
         let weights = RmsHeadsWeights {
             queries: norm(&queries)?,
             keys: norm(&keys)?,
@@ -1052,6 +1233,9 @@ impl Named for PlainSpec {
     }
 }
 
+/// The last merge's norm is named as an entry's.
+impl NamedShortcut for PlainSpec {}
+
 /// Each norm's weight is a tensor of the width of rows, `{name}.weight`.
 impl<B: Linear<Q>, Q: QuantFormat> LoadShortcut<B, Q, Plain> for PlainSpec {
     fn params(&self, dtype: DType, hidden: usize) -> PlainParams {
@@ -1074,6 +1258,114 @@ impl<B: Linear<Q>, Q: QuantFormat> LoadShortcut<B, Q, Plain> for PlainSpec {
 
     fn last<T: TensorSource>(&self, cx: &mut LoadCx<'_, B, Q, T>, name: &str) -> Result<B::Buffer> {
         cx.loader.tensor(&format!("{name}.weight"), &[cx.hidden])
+    }
+}
+
+/// An entry's mixer's: its norm's, its mixes down and up, and its injection.
+impl Named for GatedStreamsSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.names.iter().map(|part| joined(under, part)).collect()
+    }
+}
+
+/// The last merge's mixer has no injection.
+impl NamedShortcut for GatedStreamsSpec {
+    fn last_names(&self, under: Option<&str>) -> Vec<String> {
+        let [norm, down, up, _] = &self.names;
+        [norm, down, up].map(|part| joined(under, part)).into()
+    }
+}
+
+/// A mixer's matrices are `{name}.{part}.weight`, kept in their type where they share one that the backends take, `bf16` or `f32`,
+/// else as `f32`.
+impl<B: Linear<Q>, Q: QuantFormat> LoadShortcut<B, Q, GatedStreams> for GatedStreamsSpec {
+    fn params(&self, dtype: DType, hidden: usize) -> GatedParams {
+        self.gated(dtype, hidden)
+    }
+
+    fn entry<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<StreamWeights<B>> {
+        self.mixer(cx, name, true)
+    }
+
+    fn last<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<StreamWeights<B>> {
+        self.mixer(cx, name, false)
+    }
+}
+
+impl GatedStreamsSpec {
+    /// Its settings, for rows of `dtype` and `hidden`.
+    const fn gated(&self, dtype: DType, hidden: usize) -> GatedParams {
+        GatedParams {
+            dtype,
+            hidden,
+            streams: self.streams,
+            rank: self.rank,
+            norm_eps: self.eps,
+        }
+    }
+
+    /// The mixer `name`, which injects if `inject`. Fails, before reading anything, unless its streams and rank are positive.
+    fn mixer<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+        name: &str,
+        inject: bool,
+    ) -> Result<StreamWeights<B>> {
+        let (streams, rank, loader) = (self.streams, self.rank, &cx.loader);
+        let wide = self.gated(cx.dtype, cx.hidden).width()?;
+
+        // `{name}.{part}.weight`: the mixes down and up, then the injection, if it injects.
+        let [norm, down, up, injected] = &self.names;
+        let shaped = [
+            (down, [rank, wide]),
+            (up, [wide, rank]),
+            (injected, [streams, wide]),
+        ];
+        let matrices: Vec<(String, [usize; 2])> = (shaped[..2 + usize::from(inject)].iter())
+            .map(|(part, shape)| (format!("{name}.{part}.weight"), *shape))
+            .collect();
+
+        // As stored if they share a type that backends take, else widened to `f32`.
+        let dtype = |(part, _): &(String, [usize; 2])| {
+            (loader.source.require(part)).map(|view| view.desc().dtype)
+        };
+        let first = dtype(&matrices[0])?;
+        let mut alike = true;
+        for matrix in &matrices[1..] {
+            alike &= dtype(matrix)? == first;
+        }
+        let stored = if alike && [DType::BF16, DType::F32].contains(&first) {
+            first
+        } else {
+            DType::F32
+        };
+
+        let mut read = matrices.iter().map(|(part, shape)| {
+            if stored == DType::F32 {
+                loader.tensor(part, shape)
+            } else {
+                Ok(loader.stored(part, shape)?.0)
+            }
+        });
+        let mut next = || {
+            read.next()
+                .unwrap_or_else(|| unreachable!("a matrix a part"))
+        };
+        Ok(StreamWeights {
+            stored,
+            norm: self.norm.load(cx, &joined(Some(name), norm), wide)?,
+            down: next()?,
+            up: next()?,
+            inject: inject.then(&mut next).transpose()?,
+        })
     }
 }
 

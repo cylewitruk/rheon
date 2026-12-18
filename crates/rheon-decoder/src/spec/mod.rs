@@ -9,14 +9,14 @@ use std::{
 
 use rheon_core::{DType, Error, Result, ir::StateUse};
 use rheon_layers::{
-    attn::{Frequencies, Softmax, sources::All},
+    attn::{Frequencies, PooledIndex, Softmax, sources::All},
     ffn::SwigluArithmetic,
-    residual::{NormRounding, Plain},
+    residual::{GatedStreams, NormRounding, Plain},
     ssm::{GatedDeltaArithmetic, OutputGate},
 };
 use rheon_mixers::{
-    Attention, Either, GatedDelta, GatedGrouped, Grouped, NoNorms, NoRotation, Or, PartialRotary,
-    RmsHeads, Rotary,
+    Attention, Either, GatedDelta, GatedGrouped, Grouped, Indexed, NoNorms, NoRotation, Or,
+    PartialRotary, RmsHeads, Rotary,
 };
 
 use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, Table};
@@ -34,8 +34,8 @@ pub use experts::{
     RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec, WeighChoice,
 };
 pub use load::{
-    LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadKeys, LoadMixer, LoadRotation, LoadShortcut,
-    LoadedDeclaration, LoadedSpec, RowType, StateParamsOf, load,
+    LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadKeys, LoadMixer, LoadReading, LoadRotation,
+    LoadShortcut, LoadedDeclaration, LoadedSpec, RowType, StateParamsOf, load,
 };
 pub use resolve::Resolved;
 
@@ -58,6 +58,24 @@ pub type Desc<P> = <P as Describe>::Description;
 pub trait Named {
     /// Their names, under `under`: a piece's own name, or the ends' prefix (which names from the root ignore).
     fn names(&self, under: Option<&str>) -> Vec<String>;
+}
+
+/// A shortcut's description, which names the matrices of an entry into the streams ([`Named`]) and those of the last merge apart.
+pub trait NamedShortcut: Named {
+    /// The last merge's, under `under`: by default an entry's.
+    fn last_names(&self, under: Option<&str>) -> Vec<String> {
+        self.names(under)
+    }
+}
+
+/// How a norm's weight is stored: as it is applied, or less one (`w`, applied as `1 + w`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NormWeight {
+    /// As it is applied.
+    #[default]
+    AsApplied,
+    /// Less one.
+    LessOne,
 }
 
 /// A model's pieces, one a slot, apart from backend and format.
@@ -257,15 +275,18 @@ impl Describe for GatedGrouped {
 pub struct RmsHeadsSpec {
     /// The norms' epsilon.
     pub eps: f32,
+    /// How their weights are stored.
+    pub norm: NormWeight,
     /// The queries' norm's name and the keys', under the attention's.
     pub names: [String; 2],
 }
 
 impl RmsHeadsSpec {
-    /// Of epsilon `eps`, its norms `q_norm` and `k_norm`.
+    /// Of epsilon `eps`, its norms `q_norm` and `k_norm`, stored as they are applied.
     pub fn new(eps: f32) -> Self {
         Self {
             eps,
+            norm: NormWeight::AsApplied,
             names: ["q_norm", "k_norm"].map(String::from),
         }
     }
@@ -273,6 +294,40 @@ impl RmsHeadsSpec {
 
 impl Describe for RmsHeads {
     type Description = RmsHeadsSpec;
+}
+
+/// [`Indexed`]'s description: its index, the attention's frequencies, of which as many channels of an index head turn, the epsilon and
+/// storage of its norms, and its tensors' names under the attention's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexedSpec {
+    /// Its sizes and budget.
+    pub index: PooledIndex,
+    /// The attention's frequencies: their table is shared.
+    pub frequencies: Frequencies,
+    /// The norms' epsilon.
+    pub eps: f32,
+    /// How their weights are stored.
+    pub norm: NormWeight,
+    /// The projection's, `[(heads + 1) · dim, hidden]`, the queries' rows then the key's; the queries' norm's and the key's.
+    pub names: [String; 3],
+}
+
+impl IndexedSpec {
+    /// Of `index` and the attention's `frequencies`, its norms of epsilon `eps`, stored as they are applied, named as Qwen4's
+    /// checkpoints name them: `indexer.index_qk_proj`, `indexer.q_layernorm` and `indexer.k_layernorm`.
+    pub fn new(index: PooledIndex, frequencies: Frequencies, eps: f32) -> Self {
+        Self {
+            index,
+            frequencies,
+            eps,
+            norm: NormWeight::AsApplied,
+            names: ["index_qk_proj", "q_layernorm", "k_layernorm"].map(|n| format!("indexer.{n}")),
+        }
+    }
+}
+
+impl Describe for Indexed {
+    type Description = IndexedSpec;
 }
 
 /// [`GatedDelta`]'s description: its sizes but its rows', which are the spec's, where it rounds, and its tensors' names.
@@ -400,6 +455,46 @@ pub struct PlainSpec {
 
 impl Describe for Plain {
     type Description = PlainSpec;
+}
+
+/// [`GatedStreams`]' description: its streams, the rank of their mixers, the epsilon and storage of their norms, and the names of a
+/// mixer's tensors under its own. An entry's mixer injects a part's output; the last merge's doesn't.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GatedStreamsSpec {
+    /// Streams.
+    pub streams: usize,
+    /// Rank of a mixer.
+    pub rank: usize,
+    /// The norms' epsilon.
+    pub eps: f32,
+    /// How their weights are stored.
+    pub norm: NormWeight,
+    /// The norm's, the mix down's, up's and the injection's.
+    pub names: [String; 4],
+}
+
+impl GatedStreamsSpec {
+    /// Of `streams` mixed at rank `rank`, their norms of epsilon `eps`, stored as they are applied, named as Qwen4's checkpoints name
+    /// them: `hc_norm`, `input_mix_weight_down`, `input_mix_weight_up` and `block_inject_weight`.
+    pub fn new(streams: usize, rank: usize, eps: f32) -> Self {
+        Self {
+            streams,
+            rank,
+            eps,
+            norm: NormWeight::AsApplied,
+            names: [
+                "hc_norm",
+                "input_mix_weight_down",
+                "input_mix_weight_up",
+                "block_inject_weight",
+            ]
+            .map(String::from),
+        }
+    }
+}
+
+impl Describe for GatedStreams {
+    type Description = GatedStreamsSpec;
 }
 
 /// A tensor's name: under the spec's prefix ([`Spec::within`]), or from the checkpoint's root, as many heads are.

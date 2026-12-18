@@ -25,7 +25,7 @@ differ.
 | ---- | ---- | ---- |
 | Llama | Yes | None: it is its spec |
 | Qwen3.5 | Yes: two kinds of mixers, routed experts | None: it is its spec, built of its catalog and store, or by the builder, whose loading contract it has of its spec |
-| Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | Repeats the layout's order, loading its mixers and shared feed by their descriptions, and Qwen3.5's routers, rounded. Tables in shards or on disk, an optional layer with a state of pairs |
+| Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | Repeats the layout's order, loading its mixers, streams and feeds by their descriptions, and Qwen3.5's routers, rounded. Tables in shards or on disk, an optional layer with a state of pairs |
 | DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | Shares the numbering of states and values with its layout. Outputs in slices, a token map, scaled rows on disk |
 | GLM-5 | Yes: two kinds of mixers, routed experts, a layer that guesses with a residual of its own | Repeats the layout's order, by layer kind; the layer that guesses may come from a checkpoint of its own |
 
@@ -33,7 +33,7 @@ A model of the pieces that have descriptions (two kinds of mixers, attention wit
 experts among them), or of pieces of one's own, is written in code and built alone or over ranks today
 ([composition](../design/composition.md#models-composed-in-code)). What still keeps others from it:
 
-- **Pieces without descriptions:** two kinds of mixers that share a state (`Same`), streams, n-grams, a layer that guesses. Families
+- **Pieces without descriptions:** two kinds of mixers that share a state (`Same`), n-grams, a layer that guesses. Families
   load them by hand.
 - **A family's config is given by a file alone:** the builder reads `Family::Config` from `config.json`.
 
@@ -244,7 +244,7 @@ sequence goes on from are compared, and not tokens alone.
 | | What | Shown by |
 | ---- | ---- | ---- |
 | 3 | **Routed experts:** what the record didn't time | Run on a device and measured the same way: speed and memory against `main` before the step (`72fbc49`) of Qwen3.5 and of the dense paths the step touched (Llama's spec, the made-up dense model), made-up, and why Qwen4's peak footprint grew by 3 to 20 MB, added to [routed experts by spec](../benchmarks/decoder/routed-experts-by-spec.md); Qwen3.5's checkpoint with [#165](https://github.com/cylewitruk/rheon/issues/165) |
-| 4 | Streams, an index, n-grams, a layer that guesses. Both Qwen4s are specs | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
+| 4 | N-grams, a layer that guesses. Both Qwen4s are specs ([below](#step-4-both-qwen4s-are-specs)) | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |
 
@@ -255,6 +255,27 @@ runs and the bytes of its resolved spec.
 
 What the design holds and what a step builds differ. What a value is, leaving by replacing, new ways to pass values, a stream of
 another type and latent experts are held by the design and built with the first model that needs each.
+
+### Step 4: both Qwen4s are specs
+
+In three pull requests, each merged before the next opens, each holding the made-up models' bytes that the hand loader recorded
+(`rheon-arch-qwen4/tests/baselines.rs`) on the CPU and Metal.
+
+| Pull request | What | Shown by |
+| ---- | ---- | ---- |
+| Token parts and tables handed to loading | `Declaration::Tokens`; a token choice that names its running part for the rows its tables come in (`TokensChoice`); `LoadTokens`, a token part's state of the model's (`Holds::of`); what opens tables (`OpenTables`); the running config (`Running`: the resolved spec, and the token parts whose rows the host gathers); `NGramsSpec`, with the hash's buffers a checkpoint may keep, checked where held; the builder's `tables` section, `Reads::Table` and shards for composed models, table statistics; `Engine::composed` with token parts. Qwen4's loader loads its n-grams by `NGramsSpec` | The `moe` baselines, tables in memory and from the host; a composed made-up model with n-grams equal to one made by hand; the settings below, a partial `[tables]`, and nothing new unread in the program's report; resolving's refusals |
+| A layer that guesses in a spec, and dense specs through the builder | `Spec::draft`: declarations of its own, under a name from the root or the prefix; `LoadJoin`, the join and its residual as `DraftJoin::Shortcut` has it; `StreamJoinSpec`; `Model::draft_ref`, borrowed as `layout_ref` is. Three walks of experts: every declared part's records (a migration's), the routers of the parts that run (loading's), the trunk's alone (a guesser's); `Resolved::layer_names` before the rows' type; experts named by `Name`; the run order, the layer that guesses' last. Dense `Specced`, Llama onto it; `examples/composed` with every new piece | The baselines, the dense model with a layer that guesses among them, the join loaded by `StreamJoinSpec`; the allocation test with a guessing plan; each walk, names from the root under a prefix, the order; the example alone and over two ranks; Llama's tests unchanged |
+| Qwen4's models are its spec | Its spec of its config and `Home`, a choice of its own for what differs (token parts, and a gated feed or experts beside a scaled one); `Specced` for both; its family cut to names, reads, options, tag, release, migration and chat; the hand loader and what only it calls gone | The baselines through the spec; `builder.rs`, `ready.rs` and `engine.rs` as they hold; migrations through `cataloged` take every expert, the layer that guesses' too, with guessing off and where that layer is of a kind rheon doesn't run; the checkpoint's capture (`tests/checkpoint.rs`) bitwise equal to its capture with `main`'s loader, and its speed and peak memory by `rheon run --greedy` |
+
+Decided by the maintainer on 2026-12-18:
+
+- **The builder owns the `tables` settings,** read for a model whose type may have tables before its config is read, so that the
+  program reports them. Qwen4's and DeepSeek-V4.1's options lose them; the key stays `tables`; DeepSeek-V4.1 still refuses tables in
+  memory.
+- **`on_disk` unsaid,** in a whole or partial section, reads rows from the folder's files where there are any and into memory where
+  there are none; `true` without files is refused; `false` is memory.
+- **The checkpoint is compared by an ignored test** (`tests/checkpoint.rs`), run with `main`'s loader and after the last pull
+  request, not by an option of `rheon run`.
 
 ## Not in this plan
 
