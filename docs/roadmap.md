@@ -58,9 +58,9 @@ Beside the order, more models and backends:
 | [Composable KV caches](plans/41-kv-cache.md) | Planned. Page resident state for growth and rewinds. Decide on NVMe backing from read traces and landing costs |
 | [Loaded picks first](https://github.com/cylewitruk/rheon/issues/167) | Parked: an experiment, off by default, its estimate to be made again on top of paletted copies |
 
-The [inference follow-ups](status.md#inference-follow-ups) include [checkpoint identity](https://github.com/cylewitruk/rheon/issues/123)
-before [mirror failover](https://github.com/cylewitruk/rheon/issues/124) and [decode cost prediction](https://github.com/cylewitruk/rheon/issues/125)
-for placement.
+The [inference follow-ups](status.md#inference-follow-ups) include [checkpoint identity](https://github.com/cylewitruk/rheon/issues/123),
+which would show that a source standing in for a failed read holds the same bytes, and [decode cost
+prediction](https://github.com/cylewitruk/rheon/issues/125) for placement.
 
 ## Remaining work by area
 

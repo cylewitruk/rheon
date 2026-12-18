@@ -76,6 +76,7 @@ pub struct Counts {
     buffered: AtomicU64,
     asked: AtomicU64,
     read: AtomicU64,
+    failed: AtomicU64,
 }
 
 /// Reads made, by how, and bytes asked for and read: what [`Disks::reads`](crate::Disks::reads) reports.
@@ -91,6 +92,8 @@ pub struct Reads {
     pub asked: u64,
     /// Bytes read, rounding included.
     pub read: u64,
+    /// Pieces whose read failed here, each read again from another source where one holds it.
+    pub failed: u64,
 }
 
 impl iter::Sum for Reads {
@@ -101,6 +104,7 @@ impl iter::Sum for Reads {
             buffered: all.buffered + one.buffered,
             asked: all.asked + one.asked,
             read: all.read + one.read,
+            failed: all.failed + one.failed,
         })
     }
 }
@@ -115,7 +119,13 @@ impl Counts {
             buffered: load(&self.buffered),
             asked: load(&self.asked),
             read: load(&self.read),
+            failed: load(&self.failed),
         }
+    }
+
+    /// Counts a piece whose read failed.
+    pub fn failed(&self) {
+        Self::add(&self.failed, 1);
     }
 
     fn add(count: &AtomicU64, n: u64) {
