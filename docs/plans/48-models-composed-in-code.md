@@ -204,18 +204,6 @@ it; Ouro's norm between passes is then a part like any other.
 **What is stored oddly** is in a piece's description where several families have it, and in a family's own piece where one does: rows of
 two products in one matrix, a norm kept less one, tables in shards.
 
-### Routed experts
-
-The choice of experts, their numbers in the store and guessing in the order a step runs them are
-[composition](../design/composition.md#models-composed-in-code)'s. Experts run in several passes are refused: when a looped model of
-them comes, where a layer of experts runs gets a number of its own beside its key, in the order a step runs them, carried with the
-step's own identity, named by a request to a peer and counting their use (picks, guesses, loads). Experts narrower
-than the trunk are held, not built: a part of experts may later say their width and projections, which are stages of the plan before and
-after `Moe`, with the router and a shared feed reading the trunk, and the shared feed added after the projection up. A guesser is shown
-the rows a router reads, by what they are, of the type the model says ([composition](../design/composition.md#builder)): a composed
-model says it of its resolved spec (`Model::rows`). The builder's loading contract is implemented once, for every composed model, and
-ranks compare specs ([composition](../design/composition.md#builder)).
-
 ### Without a folder or a file
 
 - **The model isn't read from a `config.json`.** What one in the folder says of how weights are quantized still is, as a format may need it
@@ -243,15 +231,14 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 3 | **Routed experts:** what the record didn't time | Run on a device and measured the same way: speed and memory against `main` before the step (`72fbc49`) of Qwen3.5 and of the dense paths the step touched (Llama's spec, the made-up dense model), made-up, and why Qwen4's peak footprint grew by 3 to 20 MB, added to [routed experts by spec](../benchmarks/decoder/routed-experts-by-spec.md); Qwen3.5's checkpoint with [#165](https://github.com/cylewitruk/rheon/issues/165) |
 | 4 | N-grams, a layer that guesses. Both Qwen4s are specs ([below](#step-4-both-qwen4s-are-specs)) | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
 | 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |
 
-The design documents and the port-model and new-capability skills change with each step. After step 3, what says whether 4 and 5 go
-on is [routed experts by spec](../benchmarks/decoder/routed-experts-by-spec.md): what a family's crate lost in lines, how much a next
-family would write, and that no model runs slower or holds more memory than on `main` before the step, beyond the spread of repeated
-runs and the bytes of its resolved spec.
+The design documents and the port-model and new-capability skills change with each step. A step that moves a family onto its spec (4
+and 5) has a record, as [routed experts by spec](../benchmarks/decoder/routed-experts-by-spec.md) is: what the family's crate lost in
+lines, how much a next family would write, and that no model runs slower or holds more memory than on `main` before the step, beyond
+the spread of repeated runs and the bytes of its resolved spec.
 
 What the design holds and what a step builds differ. What a value is, leaving by replacing, new ways to pass values, a stream of
 another type and latent experts are held by the design and built with the first model that needs each.
