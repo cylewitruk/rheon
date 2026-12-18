@@ -32,10 +32,10 @@ order here, and nothing in the design. So:
 | 6 | **[Loading experts](design/experts.md):** reads, cache rules, read-ahead, more disks | In part: built and measured but for guesses of the next token's experts and experts laid out together ([#158](https://github.com/cylewitruk/rheon/issues/158)); rules are compared by loads alone. Masks are [step 13's](https://github.com/cylewitruk/rheon/issues/163). [Linux's direct reads](https://github.com/cylewitruk/rheon/issues/127) wait for a host; [escaped experts](https://github.com/cylewitruk/rheon/issues/128) for the mixed prompts | 8, 9, 10, 12, 13, 14 |
 | 7 | **[Guessing ahead, one conversation](design/execution.md)** | In part: the model's own guesses for GLM-5 and Qwen4, checked in the step; GLM-5's decision on the device was [measured](../crates/rheon-arch-glm5/docs/guessing-ahead.md) and retired ([#177](https://github.com/cylewitruk/rheon/issues/177)). Left ([#159](https://github.com/cylewitruk/rheon/issues/159)): copying from the prompt | 2, 3, 4, 24, 25 |
 | 8 | **[Prompt windows](plans/08-prompt-windows.md):** chunks together so a layer's experts are read once; prompt chunks computed fast, each row as if decoded alone | In part: Native Metal reads a chunk's rows together. Missing: windows across chunks, so a layer's experts are read once for several | |
-| 9 | **[Helpers](https://github.com/cylewitruk/rheon/issues/160):** small batches whose members come and go | Parked: waits on the [agent benchmarks'](plans/31-agent-benchmarks.md) queueing measurements | 16, 29 |
+| 9 | **[Helpers](plans/50-shared-engine.md):** small batches whose members come and go | Planned: after the [agent benchmarks'](plans/31-agent-benchmarks.md) queueing measurements | 16, 29 |
 | 10 | **[Conversations on disk](https://github.com/cylewitruk/rheon/issues/161):** a versioned format, save and restore | Parked: a conversation kept in memory comes first | 30 |
 | 11 | **[More from several hosts](https://github.com/cylewitruk/rheon/issues/162):** better shares, copies of popular experts, several links, more ranks | Not started | 15, 17, 18, 19, 20 |
-| 12 | **Guessing ahead in batches ([#160](https://github.com/cylewitruk/rheon/issues/160)), and other guessers ([#159](https://github.com/cylewitruk/rheon/issues/159))** | Not started | 1, 5, 6, 7 |
+| 12 | **Guessing ahead in batches ([plan 50](plans/50-shared-engine.md#guessing-together)), and other guessers ([#159](https://github.com/cylewitruk/rheon/issues/159))** | Not started | 1, 5, 6, 7 |
 | 13 | **[What may change answers](https://github.com/cylewitruk/rheon/issues/163):** after the quality test, one at a time, off by default | Parked: which ideas may be tried isn't decided | 31, 33, 34, 35, 37 |
 | 14 | **[Training](plans/35-backward.md):** adapters, one layer alone, then more | In part: backward plans, the CPU's backwards that LoRA on a Llama needs, LoRA on the CPU and Metal (CUDA's with the CPU in the device's place), and a trainer for LoRA on a made-up Llama on the CPU | 40 |
 
@@ -112,14 +112,14 @@ Open risks: the effort of Metal kernels for every attention kind, and testing on
 | 26 fused kernels; 28 conversations kept in memory; 40 training | In part |
 | 13 disk straight to the GPU (Metal's loading queue) | Tried, dropped: scattered reads were slower |
 | 2 longer guesses, 4 adaptive guesses | Open: [#159](https://github.com/cylewitruk/rheon/issues/159) |
-| 1 batched guesses; 3 copying from the prompt; 5 trees, 6 a trained guesser, 7 a draft model | Parked: batched guesses [#160](https://github.com/cylewitruk/rheon/issues/160), the rest [#159](https://github.com/cylewitruk/rheon/issues/159) |
+| 1 batched guesses; 3 copying from the prompt; 5 trees, 6 a trained guesser, 7 a draft model | Batched guesses planned (12); the rest parked: [#159](https://github.com/cylewitruk/rheon/issues/159) |
 | 8 read-ahead for prompts (built: a prompt reads ahead the nearest later layer with a router); 9 a trained predictor; 12 more disks (built: two copies); 14 experts laid out together | Open: [#158](https://github.com/cylewitruk/rheon/issues/158) |
 | 11 short follow-ups | Planned (4) |
 | 17 copies; 18 moving work; 20 several links | Open: [#162](https://github.com/cylewitruk/rheon/issues/162) |
 | 15 splitting sequences; 19 reading and writing apart | Parked: [#162](https://github.com/cylewitruk/rheon/issues/162) |
-| 16 reading while writing | Parked: [#160](https://github.com/cylewitruk/rheon/issues/160) |
+| 16 reading while writing | Planned (9) |
 | 24 rows together in attention; 25 wider exact windows; 27 recorded commands | Planned (5, 8); rows together in attention [#159](https://github.com/cylewitruk/rheon/issues/159) |
-| 29 reading while a tool runs; 30 conversations on disk | Parked: [#160](https://github.com/cylewitruk/rheon/issues/160), [#161](https://github.com/cylewitruk/rheon/issues/161) |
+| 29 reading while a tool runs; 30 conversations on disk | 29 planned (9); 30 parked: [#161](https://github.com/cylewitruk/rheon/issues/161) |
 | 31 a lossy cache format; 33 deeper pruning; 34 per layer; 35 mixed bits; 37 fewer experts per token | Parked: [#163](https://github.com/cylewitruk/rheon/issues/163) |
 | 36 merging similar experts; 39 skipping layers | Research ([#163](https://github.com/cylewitruk/rheon/issues/163)) |
 | 38 preferring a loaded expert when routing | Not built: answers would depend on timing; a fixed set chosen beforehand is parked in [#163](https://github.com/cylewitruk/rheon/issues/163) |
