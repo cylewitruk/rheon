@@ -1,25 +1,21 @@
-//! Llama for the builder: its family and its model ([`Llama`]), dense, its weights in any format. Its chat format isn't ported, so it takes raw text only. It has no preset: each part's defaults are its settings.
+//! Llama for the builder: its family and its model ([`Llama`]), dense, its weights in any format, which is its spec ([`Specced`]): its
+//! loading contract is its spec's. Its chat format isn't ported, so it takes raw text only. It has no preset: each part's defaults are
+//! its settings.
 
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
 use rheon::{
-    FromFiles, LayerNames, ReadBack, Result, TensorSource,
+    LayerNames, Result,
     builder::text::{HasTokenizer, tokenizer_json},
     chat,
-    decoder::spec,
+    decoder::spec::Spec,
     experts_store::Home,
-    family::{self, Dense, DiskTables, Family, LoadDense, Loaded, Names, Opened, Reads, tagged_as},
-    layers::{
-        attn::{Attend, Rotate, sources::All},
-        base::{BiasedLinear, CopyRows, Embedding},
-        ffn::FeedForward,
-        residual::{Plain, Residual},
-    },
+    family::{self, Dense, Family, Names, Reads, Specced, tagged_as},
     tokens::Tokens,
 };
 use serde_json::Value;
 
-use crate::Config;
+use crate::{Config, LlamaChoices};
 
 /// Llama's family, without options.
 pub struct LlamaFamily;
@@ -65,32 +61,14 @@ impl family::Model for Llama {
     }
 }
 
-/// On any backend that has its layers, its weights in any format that they read.
-impl<B, Q> LoadDense<B, Q> for Llama
-where
-    B: Attend<All>
-        + Rotate
-        + BiasedLinear<Q>
-        + CopyRows
-        + Embedding<Q>
-        + FeedForward<Q>
-        + Residual<Plain>
-        + ReadBack,
-    Q: FromFiles,
-{
-    type Model = crate::Llama<B, Q>;
+/// Its spec of its config, which it loads by and runs with; on any backend that has its layers, its weights in any format that they
+/// read.
+impl Specced for Llama {
+    type Choices = LlamaChoices;
 
-    /// Its spec of `config`, which it runs with.
-    fn load<T: TensorSource>(
-        backend: Arc<B>,
-        tensors: &Opened<'_, T, Q>,
-        config: Config,
-        (): &(),
-        _: &DiskTables,
-    ) -> Result<Loaded<B, Self::Model>> {
-        let resolved = crate::spec(&config)?.resolve()?;
-        let model = spec::build(resolved, backend, &tensors.format, &tensors.tensors)?;
-        Loaded::of_decoder(model)
+    /// Its spec, its tensors under `model.` and `lm_head`, its family's one home.
+    fn spec(config: &Config, (): &(), _: Home) -> Result<Spec<LlamaChoices>> {
+        crate::spec(config)
     }
 }
 

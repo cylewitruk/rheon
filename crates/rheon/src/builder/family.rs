@@ -2,7 +2,8 @@
 //! both apart from any backend and any format of weights; [`LoadDense`] and [`LoadRouted`] are how a model loads on a backend from
 //! tensors in a format, without experts and with them, and [`ExpertSource`] what a model with experts is on any rank, on no backend:
 //! a family's model prepares it of its folder ([`FromFolder`]), and a model composed in code of its spec. A family's model that is
-//! its spec ([`Specced`]) has all of these of the spec. A [`Release`] is a model of the sizes it was released in.
+//! its spec ([`Specced`]), dense or with routed experts, has these of the spec. A [`Release`] is a model of the sizes it was released
+//! in.
 
 use std::{
     collections::BTreeMap,
@@ -31,15 +32,15 @@ use rheon_states::States;
 use serde::{Deserialize as _, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use super::guesser::Routers;
 pub use super::{
     Dense, Routed,
-    composed::{FromSpec, SpecSource},
+    composed::{DenseSpec, FromSpec, SpecSource},
     release::{Release, Size, Sizes},
     tensors::{
         Dir, Form, Names, NoFolder, Opened, OpenedExperts, Reads, StoredAs, Tensors, Unsaid,
     },
 };
+use super::{composed::DenseSpecModel, guesser::Routers};
 use crate::migrate::MigrateSettings;
 
 /// An architecture, apart from any backend: what its models share.
@@ -419,8 +420,43 @@ pub trait LoadRouted<B: Backend, Q: FromFiles>: ExpertSource<Q> {
     ) -> Result<Loaded<B, Self::Model<S>>>;
 }
 
-/// A family's model that is its spec: the builder's loading contract ([`FromFolder`], [`ExpertSource`], [`Routers`], [`LoadRouted`])
-/// is the spec's ([`FromSpec`]), its tensors those of its folder.
+/// A family's model that is its spec: the builder's loading contract is the spec's, its tensors those of its folder. A dense one's
+/// ([`LoadDense`]) is its spec's as a model composed in code loads it ([`DenseSpec`]); one with routed experts' ([`FromFolder`],
+/// [`ExpertSource`], [`Routers`], [`LoadRouted`]) is its spec's of [`FromSpec`].
+///
+/// A dense model's spec routes to no experts, whatever the backend runs:
+///
+/// ```compile_fail,E0271
+/// # use rheon::{Dense, ReadBack, Result, experts_store::Home, family::{self, Specced}, mixers::Attention};
+/// # use rheon::decoder::{Gated, NoDraft, NoTokens, Table, spec::{Composed, RoutedExperts, Spec}};
+/// # use rheon::layers::{attn::{Attend, Rotate, sources::All}, base::{Add, BiasedLinear, CopyRows, Embedding}};
+/// # use rheon::layers::{ffn::FeedForward, moe::{Best, MoeCombine, OfScores, Parted, Softmax, Swiglu}};
+/// # use rheon::layers::residual::{Plain, Residual};
+/// # use rheon::testing::{self, Config, MadeUpFamily, Options};
+/// # type Experts = RoutedExperts<Swiglu, Parted<Softmax, Best, OfScores>>;
+/// type Routing = Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, Experts>;
+///
+/// struct Wrong;
+///
+/// impl family::Model for Wrong {
+///     type Family = MadeUpFamily;
+///     type Kind = family::Dense;
+///     # fn tagged(_: &serde_json::Value) -> bool { true }
+/// }
+///
+/// impl Specced for Wrong {
+///     type Choices = Routing;
+///     # fn spec(_: &Config, _: &Options, _: Home) -> Result<Spec<Routing>> { unimplemented!() }
+/// }
+///
+/// # fn on<B>()
+/// # where
+/// #     B: Attend<All> + Rotate + BiasedLinear<Dense> + CopyRows + Embedding<Dense> + FeedForward<Dense>,
+/// #     B: Residual<Plain> + MoeCombine + Add + ReadBack,
+/// # {
+/// testing::loads_dense::<B, Wrong, Dense>();
+/// # }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a model that is its spec",
     note = "a family's model that is its spec implements `rheon::family::Specced`: its choices, and its spec of its config"
@@ -538,6 +574,26 @@ where
 
     fn order<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Order {
         <Spec<M::Choices> as Routers<Q>>::order(&prepared.spec)
+    }
+}
+
+/// Its spec of its config, which it runs with, as a dense model composed in code does.
+impl<B: Backend, Q: FromFiles, M: Specced> LoadDense<B, Q> for M
+where
+    Spec<M::Choices>: DenseSpec<B, Q, Choices = M::Choices>,
+{
+    type Model = DenseSpecModel<B, M::Choices, Q>;
+
+    fn load<T: TensorSource>(
+        backend: Arc<B>,
+        tensors: &Opened<'_, T, Q>,
+        config: ConfigOf<Self>,
+        options: &OptionsOf<Self>,
+        tables: &DiskTables,
+    ) -> Result<Loaded<B, Self::Model>> {
+        let resolved = M::spec(&config, options, tensors.home)?.resolve()?;
+        let (format, source) = (&tensors.format, &tensors.tensors);
+        <Spec<M::Choices> as DenseSpec<B, Q>>::load(resolved, backend, format, source, tables)
     }
 }
 

@@ -10,8 +10,8 @@ backend feature, and on the family's crate unless it composes the model in code.
   `sample`, `chat`, `tokens`, `settings`, `transport`, …). A backend, a format and the link between Apple hosts are features.
 - **The builder** (`rheon::builder`, on Unix). `Engine::for_model::<M>()` takes any `M` that implements the contracts in
   `rheon::family` (`Family`, `Model`, `LoadDense`, or `ExpertSource`, `FromFolder` and `LoadRouted`; a rank that serves experts
-  asks for `FromFolder` alone; a model that is its spec implements `Specced` in their place); text, if asked for, needs
-  `rheon::builder::text`'s `HasText` (`with_text`) or `HasTokenizer` (`with_tokenizer`). A family's crate implements them and
+  asks for `FromFolder` alone; a model that is its spec, dense or routed, implements `Specced` in their place); text, if asked for,
+  needs `rheon::builder::text`'s `HasText` (`with_text`) or `HasTokenizer` (`with_tokenizer`). A family's crate implements them and
   depends on this one: [`rheon-arch-glm5`](../rheon-arch-glm5), [`rheon-arch-qwen4`](../rheon-arch-qwen4),
   [`rheon-arch-llama`](../rheon-arch-llama), [`rheon-arch-qwen35`](../rheon-arch-qwen35). `builder::detect` tells which model of
   a list a folder is. `Engine::composed(spec)` takes a model composed in code (`rheon::decoder::spec`), dense or with routed experts

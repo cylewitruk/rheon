@@ -8,9 +8,10 @@ smallest family: use it to run a Llama from a folder by raw text or ids, or as t
 ## Where it fits
 
 - **For the builder** (`family`, on Unix): `Llama`, dense, of any size. It implements the facade's
-  [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasTokenizer`; it has no chat format and no preset. It loads as
-  its spec of the folder's config, which it then runs with; the same spec composed in code (`Engine::composed`) gives the same model,
-  but ends at its config's end tokens, where the family's takes the folder's.
+  [`rheon::family`](../rheon/src/builder/family.rs) `Family` and `Model`, `Specced` in place of a loader, and `HasTokenizer`; it has
+  no chat format and no preset. Its loading is the builder's for a dense spec: its spec of the folder's config, which it then runs
+  with, the model the same spec composed in code (`Engine::composed`) gives, but ending at its config's end tokens, where the family's
+  takes the folder's.
 - **Depends on** [`rheon`](../rheon) for its adapter, `rheon-core`, `rheon-layers`, `rheon-mixers` and `rheon-decoder`; on no
   backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family llama`). Its tests drive [`rheon-train`](../rheon-train), and run
   its made-up models on Metal and CUDA (`tests/devices.rs`).

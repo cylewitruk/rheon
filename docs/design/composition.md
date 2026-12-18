@@ -197,14 +197,15 @@ are, guessed in the order its layout runs its experts; the loaded model shares i
 family's model that is its spec (`Specced`: its choices, its spec of its config, and what of its options changes what the spec computes)
 has them of its spec, its tensors its folder's, ranks sharing its rows' type and those options (under a name of their own) beside its
 config. Its experts' records are read by the names its spec gives them; those its family names (`Family::experts`) tell only how a
-folder keeps them. A release forwards its model's order. A `Release` is a model held
-to the sizes it was released in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is refused when the engine is built, naming the
-first that differs.
+folder keeps them. A family's dense model that is its spec (`Specced`, `Kind = Dense`) has `LoadDense` of it, implemented once as a
+dense model composed in code loads (`DenseSpec`): Llama's; a spec that routes to experts isn't loaded so. A release forwards its
+model's order. A `Release` is a model held to the sizes it was released in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is
+refused when the engine is built, naming the first that differs.
 
 **The config that is read and the one that runs.** A family's `Config` is what its crate reads of a `config.json`, and only it is
-`DeserializeOwned`. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family whose model is
-its spec, as Llama's is, makes the spec of the config it read, and runs with the resolved spec and what loading found
-(`Running`, `Loaded::of_decoder`), as `Engine::composed` does; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's runs with
+`DeserializeOwned`. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family's model that is
+its spec, as Llama's is, is loaded by the spec of the config it read, and runs with the resolved spec and what loading found
+(`Running`, `Loaded::of_decoder`), the model `Engine::composed` builds of that spec; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's runs with
 its resolved spec.
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
