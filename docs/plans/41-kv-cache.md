@@ -130,7 +130,7 @@ outstanding segments, read scratch and dirty writeback.
 Until runtime [topology](../design/overview.md) and [host budgets](02-plain-engine.md#memory) are built, supply
 pool limits and any backing location explicitly per rank. Check each pool locally and report the sum. Sizing pools
 against all other allocations waits for plan 2. Admitting or delaying helpers against the combined peak belongs to
-helpers ([#160](https://github.com/cylewitruk/rheon/issues/160)). Neither is needed to page a single sequence.
+helpers ([plan 50](50-shared-engine.md#memory)). Neither is needed to page a single sequence.
 
 **Earlier consumers have first claim.** Admit reads in consumption order. A later hint can warm evictable pages.
 An early fetch or range pin may use only capacity left after reserving the outstanding needs of every earlier consumer
