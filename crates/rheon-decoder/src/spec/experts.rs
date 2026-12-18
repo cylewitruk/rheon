@@ -18,7 +18,7 @@ use rheon_layers::{
     moe::{
         Best, MakeRouted, MoeCombine, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
         PackedRoutes, Parted, PartedParams, PartedWeights, Pick, RouteSteps, Routes, RunsExperts,
-        Score, Swiglu, Weigh, router_values,
+        Score, Swiglu, Table, Weigh, router_values,
     },
 };
 
@@ -314,20 +314,20 @@ fn parted<W: WeighChoice>(
     }
 }
 
-/// The best by score, and by a bias too where its router names one.
-impl<S: Score, W: WeighChoice> RouteChoice for Parted<S, Best, W> {
+/// Picks by its scores, and by a bias too where its picks take one and its router names one.
+impl<S: Score, P: PickBias, W: WeighChoice> RouteChoice for Parted<S, P, W> {
     type Score = S;
-    type Pick = Best;
+    type Pick = P;
     type Settings = PartedParams<W::Params>;
 
-    const PICKS_BY_BIAS: bool = true;
+    const PICKS_BY_BIAS: bool = P::BY_BIAS;
 
     fn logits(desc: &RouteSpec<Desc<W>>, rows: DType) -> DType {
         logits_of(desc, rows)
     }
 
-    fn pick(bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
-        Ok(bias.unwrap_or_default())
+    fn pick(bias: Option<Vec<f32>>) -> Result<P::Weights> {
+        P::of_bias(bias)
     }
 
     fn settings(
@@ -340,10 +340,10 @@ impl<S: Score, W: WeighChoice> RouteChoice for Parted<S, Best, W> {
     }
 }
 
-/// The best by score alone, which a packed route can't have otherwise: a bias to pick by is refused.
-impl<S: Score, W: WeighChoice> RouteChoice for Packed<S, Best, W> {
+/// Picks by its scores alone, which a packed route can't have otherwise: a bias to pick by is refused.
+impl<S: Score, P: PickBias, W: WeighChoice> RouteChoice for Packed<S, P, W> {
     type Score = S;
-    type Pick = Best;
+    type Pick = P;
     type Settings = PartedParams<W::Params>;
 
     const PICKS_BY_BIAS: bool = false;
@@ -352,9 +352,9 @@ impl<S: Score, W: WeighChoice> RouteChoice for Packed<S, Best, W> {
         logits_of(desc, rows)
     }
 
-    fn pick(bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
+    fn pick(bias: Option<Vec<f32>>) -> Result<P::Weights> {
         match bias {
-            None => Ok(Vec::new()),
+            None => P::of_bias(None),
             Some(_) => Err(scores_alone()),
         }
     }
@@ -366,6 +366,36 @@ impl<S: Score, W: WeighChoice> RouteChoice for Packed<S, Best, W> {
         top: usize,
     ) -> Self::Settings {
         parted::<W>(desc, rows, [experts, top])
+    }
+}
+
+/// How a kind of pick takes a bias its router names ([`RouterSpec::pick`]): what its picks depend on, of one or none.
+pub trait PickBias: Pick {
+    /// Whether it takes one.
+    const BY_BIAS: bool;
+
+    /// What its picks depend on, of `bias`. Fails for a bias where it takes none.
+    fn of_bias(bias: Option<Vec<f32>>) -> Result<Self::Weights>;
+}
+
+/// Added to the scores for the choice alone, or nothing.
+impl PickBias for Best {
+    const BY_BIAS: bool = true;
+
+    fn of_bias(bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
+        Ok(bias.unwrap_or_default())
+    }
+}
+
+/// A table of each token's experts, which no bias sets.
+impl PickBias for Table {
+    const BY_BIAS: bool = false;
+
+    fn of_bias(bias: Option<Vec<f32>>) -> Result<Vec<u16>> {
+        match bias {
+            None => Ok(Vec::new()),
+            Some(_) => Err(scores_alone()),
+        }
     }
 }
 

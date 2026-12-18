@@ -34,7 +34,7 @@ pub use build::{Built, Described, Running, build, build_shared, build_with};
 pub use compare::{Compared, ComparedChoices, ComparedKind, Map, Value, agree, exact, tree};
 pub use experts::{
     DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, HostRouter, OfScoresSpec,
-    RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec,
+    PickBias, RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec,
     WeighChoice,
 };
 pub use load::{
