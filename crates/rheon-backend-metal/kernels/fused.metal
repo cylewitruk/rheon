@@ -70,14 +70,6 @@ struct Together {
 static_assert(sizeof(Together<Parts<float>>) == 32, "as the host writes it");
 static_assert(sizeof(Together<Paletted<float>>) == 40, "as the host writes it");
 
-// Value `at` of those that are packed in `weight`, the first in the lowest bits.
-template <int bits>
-METAL_FUNC float unpacked(const device uint8_t* weight, size_t at) {
-  const size_t bit = at * bits;
-  const uint shift = uint(bit & 7);
-  return float((uint(weight[bit >> 3]) >> shift) & ((1u << bits) - 1));
-}
-
 // The products of `LANES` rows with a tile of a matrix, whose weights are read once for all. With `fast`, a tile is two SIMD groups
 // with four outputs each, and a lane has the next eight of 4-bit inputs. Otherwise it's a SIMD group with one output, and a lane has
 // every 32nd input. Scales and biases are read through `parts`, of either kind.
@@ -162,7 +154,7 @@ METAL_FUNC void fused_tile(
     for (int at = int(simd_lid); at < inputs; at += 32) {
       const float2 pair = source[at / group];
       const float scale = pair.x, bias = pair.y;
-      const float value = fma(scale, unpacked<bits>(weight, at), bias);
+      const float value = fma(scale, float(stream_value<bits>(weight, at)), bias);
       result = fma(load(at), V(value), result);
     }
     store(result, int(tile));

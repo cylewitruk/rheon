@@ -710,14 +710,16 @@ type Way = fn(
     &mut Buffer,
 ) -> Result<()>;
 
-/// Experts of 4 and 8 bits, an unquantized one, and one of 4 bits with `f32` scales.
+/// Experts of 4 and 8 bits, an unquantized one, one of 4 bits with `f32` scales, and ones of 3 and 6 bits, whose values cross bytes.
 fn mixed() -> (Source, Affine, Vec<Vec<String>>) {
     let t = DType::BF16;
-    let kinds: [(&str, Option<(u8, DType)>); 4] = [
+    let kinds: [(&str, Option<(u8, DType)>); 6] = [
         ("four", Some((4, DType::BF16))),
         ("eight", Some((8, DType::BF16))),
         ("plain", None),
         ("wide", Some((4, DType::F32))),
+        ("three", Some((3, DType::BF16))),
+        ("six", Some((6, DType::BF16))),
     ];
     let mut source = Source::default();
     let mut format = affine();
@@ -840,7 +842,7 @@ fn only_served_experts_decide_what_a_call_may_do() {
     }
 }
 
-/// Experts of 4 and 8 bits and unquantized ones, with scales of two types, in one layer. Each gives what it gives in a layer of its
+/// Experts of 3, 4, 6 and 8 bits and unquantized ones, with scales of two types, in one layer. Each gives what it gives in a layer of its
 /// own, whichever is picked with it.
 #[test]
 fn experts_of_one_layer_may_be_stored_differently() {
@@ -890,16 +892,17 @@ fn experts_of_one_layer_may_be_stored_differently() {
         }],
         ..Routing::default()
     };
-    let each: Vec<Vec<u32>> = (0..4)
+    let kinds = names.len();
+    let each: Vec<Vec<u32>> = (0..kinds)
         .map(|e| outputs(&names[e..=e], &alone(0)).1)
         .collect();
-    assert!((1..4).all(|e| each[e] != each[0]));
+    assert!((1..kinds).all(|e| each[e] != each[0]));
     for (expert, want) in (0..).zip(&each) {
         let (layouts, got) = outputs(&names, &alone(expert));
-        assert_eq!((layouts, &got), (4, want), "{expert}");
+        assert_eq!((layouts, &got), (kinds, want), "{expert}");
     }
     // Two kinds in one row, in both orders of their picks, and other ones in the next row.
-    for pair in [[0, 2], [2, 0], [1, 3], [3, 1]] {
+    for pair in [[0, 2], [2, 0], [1, 3], [3, 1], [4, 5], [5, 0]] {
         let row = |ids: [u16; 2]| RouteRow {
             ids: ids.into(),
             weights: vec![1.0, 0.0],

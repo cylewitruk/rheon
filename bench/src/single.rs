@@ -104,7 +104,7 @@ mod metal {
         Flags,
         engine::device,
         files::told,
-        fp, mix,
+        flags, fp, mix,
         parts::{BATCHES, launch_times, open},
         read, scan, weighted,
     };
@@ -113,7 +113,7 @@ mod metal {
     struct Device {
         backend: Backend,
         flags: Flags,
-        _awake: Option<Awake>,
+        awake: Option<Awake>,
     }
 
     impl Device {
@@ -128,8 +128,13 @@ mod metal {
                     timed: flags.timed || flags.apart,
                     ..flags
                 },
-                _awake: awake,
+                awake,
             })
+        }
+
+        /// Ends keeping the GPU awake, if it was: fails if a launch did.
+        fn end(&mut self) -> Result<()> {
+            flags::end_awake(self.awake.take())
         }
 
         fn flags(&self) -> serde_json::Value {
@@ -322,6 +327,10 @@ mod metal {
                     ("inject", p.dtype, vec![rows, p.streams], inject.to_bytes()),
                 ],
             )
+        }
+
+        fn end(&mut self) -> Result<()> {
+            self.device.end()
         }
     }
 
@@ -530,6 +539,10 @@ mod metal {
                 to,
                 &[("y", ready.case.activations.dtype(), shape, out.to_bytes())],
             )
+        }
+
+        fn end(&mut self) -> Result<()> {
+            self.device.end()
         }
     }
 
@@ -849,6 +862,10 @@ mod metal {
                 to,
                 &[("y", case.activations.dtype(), shape, out.to_bytes())],
             )
+        }
+
+        fn end(&mut self) -> Result<()> {
+            self.device.end()
         }
     }
 
@@ -1283,6 +1300,10 @@ mod metal {
             };
             output(to, &[(name, dtype, shape, bytes)])
         }
+
+        fn end(&mut self) -> Result<()> {
+            self.device.end()
+        }
     }
 
     pub struct RheonScan {
@@ -1427,6 +1448,10 @@ mod metal {
             };
             let shape = vec![ready.case.all_rows(), ready.case.picks()];
             output(to, &[("picks", DType::U32, shape, out.to_bytes())])
+        }
+
+        fn end(&mut self) -> Result<()> {
+            self.device.end()
         }
     }
 }

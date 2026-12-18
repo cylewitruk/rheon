@@ -5,6 +5,8 @@
 
 use std::{collections::BTreeMap, path::Path, thread};
 
+#[cfg(all(target_os = "macos", feature = "backend-metal"))]
+use rheon::metal::Backend as Metal;
 use rheon::{
     DType, Dense, Engine, Error, FromFiles, Result, TensorFile,
     builder::tensors::{VisitForm, find_form},
@@ -65,14 +67,17 @@ fn settings() -> Settings {
     Layers::new().toml(ROUTED_PRESET).settings().unwrap()
 }
 
-/// What the model `$model` in `$dir` says alone, its tensors as `$form` makes of them; or why it isn't built.
+/// What the model `$model` in `$dir` says alone, its tensors as `$form` makes of them, on the CPU or `$backend`; or why it isn't built.
 macro_rules! says {
-    ($model:ty, $dir:expr, $form:expr, $settings:expr) => {{
+    ($model:ty, $dir:expr, $form:expr, $settings:expr) => {
+        says!($model, $dir, $form, $settings, Backend::new())
+    };
+    ($model:ty, $dir:expr, $form:expr, $settings:expr, $backend:expr) => {{
         let dir: &Path = $dir;
         let tensors = Checkpoint::read(dir).unwrap();
         let built = Engine::for_model::<$model>()
             .with_tensors($form(Tensors::new(dir, &tensors)))
-            .using_backend(Backend::new())
+            .using_backend($backend)
             .with_settings($settings)
             .build();
         built.and_then(|mut ready| {
@@ -117,7 +122,11 @@ fn refused<T>(got: Result<T>, parts: &[&str]) {
 
 #[test]
 fn a_quantized_folder_says_what_its_values_say_plain() {
-    for params in [four(), AffineParams::new(8, 64).unwrap()] {
+    let widths = [(3, 32), (6, 64)].map(|(bits, group)| AffineParams::new(bits, group).unwrap());
+    for params in [four(), AffineParams::new(8, 64).unwrap()]
+        .into_iter()
+        .chain(widths)
+    {
         let [quantized, values] = both(&wide(Config::dense()), params);
         let want = dense_folder(&values, &json!({}));
         let want = says!(MadeUp, &want.0, plain, Settings::default()).unwrap();
@@ -155,6 +164,26 @@ fn a_quantized_folder_says_what_its_values_say_plain() {
             .build()
             .unwrap();
         assert_eq!(said(ready.engine(), &PROMPT, NEW), first);
+    }
+}
+
+/// The same on Metal, at widths whose values cross bytes and at 4 bits: against the values plain on Metal.
+#[cfg(all(target_os = "macos", feature = "backend-metal"))]
+#[test]
+fn a_quantized_folder_says_on_metal_what_its_values_say_plain() {
+    for (bits, group) in [(3, 32), (6, 64), (4, 32)] {
+        let params = AffineParams::new(bits, group).unwrap();
+        let [quantized, values] = both(&wide(Config::dense()), params);
+        let block = json!({"bits": bits, "group_size": group});
+        let quantized = dense_folder(&quantized, &json!({"quantization": block}));
+        let values = dense_folder(&values, &json!({}));
+
+        let metal = || Metal::new().unwrap();
+        let got = says!(MadeUp, &quantized.0, affine, Settings::default(), metal()).unwrap();
+        let want = says!(MadeUp, &values.0, plain, Settings::default(), metal()).unwrap();
+        let far = apart(&got, &want);
+        eprintln!("{params} on Metal: {far:e} of {LIMIT:e}");
+        assert!(far <= LIMIT, "{params}: {far}");
     }
 }
 

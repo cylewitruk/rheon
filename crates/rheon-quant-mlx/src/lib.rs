@@ -2,7 +2,9 @@
 //!
 //! A weight matrix of `rows × cols` is stored as three tensors:
 //!
-//! - `weight`: `u32` words, `rows × cols × bits / 32`, each word packing `32 / bits` values, low bits first;
+//! - `weight`: `u32` words, `rows × cols × bits / 32`. Each row is one stream of bits, read as a little-endian number: value `i` is
+//!   bits `i · bits` to `(i + 1) · bits − 1` of it. At 1, 2, 4 and 8 bits a value stays in its word; at 3, 5 and 6 bits it may cross a
+//!   byte and a word;
 //! - `scales` and `biases`: one value per group of `group_size` consecutive elements of a row, `rows × cols /
 //!   group_size`, both in the same float type.
 //!
@@ -15,7 +17,7 @@
 
 pub mod palette;
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, iter, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, fmt, iter, ops::Range, slice};
 
 use half::bf16;
 
@@ -265,7 +267,7 @@ impl Affine {
             let words = source.tensor(&format!("{name}.weight"));
             let words = words.and_then(|words| words.desc().shape.last().copied());
             usize::from(params.bits) * params.group_size == per_group
-                && cols.is_none_or(|cols| words.map(|n| n * params.per_word()) == Some(cols))
+                && cols.is_none_or(|cols| words.is_some_and(|n| params.words(cols) == Some(n)))
         };
         let mut fitting = AffineParams::every().filter(fits);
         match (fitting.next(), fitting.next()) {
@@ -620,7 +622,7 @@ impl Layout for AffineLayout {
                     )));
                 }
                 let groups = TensorDesc::new(*scales, [rows, cols / params.group_size]);
-                let words = TensorDesc::new(DType::U32, [rows, cols / params.per_word()]);
+                let words = TensorDesc::new(DType::U32, [rows, params.row_words(cols)?]);
                 Ok(vec![words, groups.clone(), groups])
             }
             Self::Paletted {
@@ -637,10 +639,12 @@ impl Layout for AffineLayout {
                 let groups = rows
                     .checked_mul(cols / params.group_size)
                     .ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
-                let words = TensorDesc::new(DType::U32, [rows, cols / params.per_word()]);
+                let words = TensorDesc::new(DType::U32, [rows, params.row_words(cols)?]);
                 let palette = Palette::palette_desc(*scales, *width);
+                let weight_bytes = (words.checked_byte_len())
+                    .ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
                 let indices =
-                    Palette::indices_desc(groups, *width, words.byte_len(), palette.byte_len())?;
+                    Palette::indices_desc(groups, *width, weight_bytes, palette.byte_len())?;
                 Ok(vec![words, palette, indices])
             }
         }
@@ -953,7 +957,7 @@ pub struct AffineParams {
 
 impl AffineParams {
     /// The bits and the group sizes this crate reads.
-    const BITS: [u8; 4] = [1, 2, 4, 8];
+    const BITS: [u8; 7] = [1, 2, 3, 4, 5, 6, 8];
     const GROUPS: [usize; 3] = [32, 64, 128];
 
     /// Every one this crate reads.
@@ -975,12 +979,11 @@ impl AffineParams {
         ])
     }
 
-    /// `bits` must be 1, 2, 4 or 8, and `group_size` 32, 64 or 128. MLX also has 3, 5 and 6 bits, whose values
-    /// straddle words; they aren't supported yet.
+    /// `bits` must be 1, 2, 3, 4, 5, 6 or 8, and `group_size` 32, 64 or 128.
     pub fn new(bits: u8, group_size: usize) -> Result<Self> {
         if !Self::BITS.contains(&bits) {
             return Err(Error::Unsupported(
-                "MLX affine quantization with other than 1, 2, 4 or 8 bits",
+                "MLX affine quantization with other than 1, 2, 3, 4, 5, 6 or 8 bits",
             ));
         }
         if !Self::GROUPS.contains(&group_size) {
@@ -1013,8 +1016,8 @@ impl AffineParams {
                 "quantized weight must be U32 [rows, words], not {weight:?}"
             )));
         };
-        let cols = words
-            .checked_mul(self.per_word())
+        let cols = self
+            .cols(words)
             .filter(|cols| cols.is_multiple_of(self.group_size))
             .ok_or_else(|| {
                 Error::Shape(format!(
@@ -1071,8 +1074,11 @@ impl AffineParams {
         let width = palette::width_of(entries)?;
         let groups = TensorDesc::new(palette.dtype, [1, 1]);
         let [rows, cols] = (self.with_groups(weight, &groups))?;
-        let groups = rows * (cols / self.group_size);
-        let expected = Palette::indices_desc(groups, width, weight.byte_len(), palette.byte_len())?;
+        let groups = (rows.checked_mul(cols / self.group_size))
+            .ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
+        let weight_bytes =
+            (weight.checked_byte_len()).ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
+        let expected = Palette::indices_desc(groups, width, weight_bytes, palette.byte_len())?;
         if *indices != expected {
             return Err(Error::Shape(format!(
                 "indices must be {expected:?}, not {indices:?}"
@@ -1085,7 +1091,7 @@ impl AffineParams {
     fn with_groups(self, weight: &TensorDesc, groups: &TensorDesc) -> Result<[usize; 2]> {
         let rows = weight.shape.first().copied().unwrap_or(0);
         let words = weight.shape.get(1).copied().unwrap_or(0);
-        let cols = words * self.per_word();
+        let cols = self.cols(words).unwrap_or(0);
         let per_row = if cols.is_multiple_of(self.group_size) {
             cols / self.group_size
         } else {
@@ -1107,18 +1113,19 @@ impl AffineParams {
                 self.group_size
             )));
         }
-        let top = f32::from(u8::try_from(self.mask()).unwrap_or(u8::MAX));
+        let top = u8::try_from(self.mask()).unwrap_or(u8::MAX);
         let groups = values.len() / self.group_size;
         let mut out = Quantized {
-            weight: Vec::with_capacity(values.len() / self.per_word()),
+            weight: Vec::with_capacity(values.len() * usize::from(self.bits) / 32),
             scales: Vec::with_capacity(groups),
             biases: Vec::with_capacity(groups),
         };
+        let mut levels = Vec::with_capacity(self.group_size);
         for group in values.chunks_exact(self.group_size) {
             let least = group.iter().copied().fold(f32::INFINITY, f32::min);
             let most = group.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let bias = bf16::from_f32(least);
-            let scale = bf16::from_f32((most - bias.to_f32()).max(0.0) / top);
+            let scale = bf16::from_f32((most - bias.to_f32()).max(0.0) / f32::from(top));
             let (b, s) = (bias.to_f32(), scale.to_f32());
             let level = |v: f32| {
                 let q = if s > 0.0 { ((v - b) / s).round() } else { 0.0 };
@@ -1128,28 +1135,100 @@ impl AffineParams {
                     clippy::cast_sign_loss,
                     reason = "clamped"
                 )]
-                let q = q.clamp(0.0, top) as u32;
+                let q = q.clamp(0.0, f32::from(top)) as u8;
                 q
             };
-            for word in group.chunks_exact(self.per_word()) {
-                let packed = (word.iter().enumerate()).fold(0_u32, |w, (i, &v)| {
-                    w | level(v) << (i * usize::from(self.bits))
-                });
-                out.weight.push(packed);
-            }
+            levels.clear();
+            levels.extend(group.iter().map(|&v| level(v)));
+            self.pack_into(&levels, &mut out.weight)?;
             out.scales.push(scale);
             out.biases.push(bias);
         }
         Ok(out)
     }
 
-    /// Elements packed in one `u32` word.
-    const fn per_word(self) -> usize {
-        32 / self.bits as usize
+    /// Packs `levels`, each below `2^bits`, as a row's stream of bits: whole words, value `i` at bit `i · bits`. Fails unless they fill
+    /// whole words, or if a level is too large.
+    pub fn pack(self, levels: &[u8]) -> Result<Vec<u32>> {
+        let mut out = Vec::with_capacity(self.row_words(levels.len())?);
+        self.pack_into(levels, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`pack`](Self::pack), onto the end of `out`. Leaves `out` as it was if it fails.
+    fn pack_into(self, levels: &[u8], out: &mut Vec<u32>) -> Result<()> {
+        self.row_words(levels.len())?;
+        if let Some(level) = levels.iter().find(|&&level| u32::from(level) > self.mask()) {
+            return Err(Error::Shape(format!(
+                "a level of {level} in {} bits",
+                self.bits
+            )));
+        }
+        // Bits not yet written, low first, and how many.
+        let (mut pending, mut held) = (0_u64, 0_u32);
+        for &level in levels {
+            pending |= u64::from(level) << held;
+            held += u32::from(self.bits);
+            if held >= 32 {
+                // The low 32 bits are whole.
+                #[expect(clippy::cast_possible_truncation, reason = "the low word")]
+                out.push(pending as u32);
+                pending >>= 32;
+                held -= 32;
+            }
+        }
+        Ok(())
+    }
+
+    /// `u32` words of a row of `cols` values, if they are whole.
+    pub fn words(self, cols: usize) -> Option<usize> {
+        let bits = cols.checked_mul(usize::from(self.bits))?;
+        bits.is_multiple_of(32).then_some(bits / 32)
+    }
+
+    /// The same, as an error if they aren't.
+    fn row_words(self, cols: usize) -> Result<usize> {
+        self.words(cols).ok_or_else(|| {
+            Error::Shape(format!(
+                "{cols} values of {} bits aren't whole words",
+                self.bits
+            ))
+        })
+    }
+
+    /// Values in a row of `words` words.
+    fn cols(self, words: usize) -> Option<usize> {
+        let bits = words.checked_mul(32)?;
+        bits.is_multiple_of(usize::from(self.bits))
+            .then(|| bits / usize::from(self.bits))
     }
 
     const fn mask(self) -> u32 {
         (1 << self.bits) - 1
+    }
+}
+
+/// The values of a stream of bits, `bits` each, low bits first.
+struct Values<'a> {
+    bytes: slice::Iter<'a, u8>,
+    /// Bits read and not yet taken, low first, and how many.
+    pending: u32,
+    held: u32,
+    bits: u32,
+}
+
+impl Iterator for Values<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        while self.held < self.bits {
+            self.pending |= u32::from(*self.bytes.next()?) << self.held;
+            self.held += 8;
+        }
+        let value = self.pending & ((1 << self.bits) - 1);
+        self.pending >>= self.bits;
+        self.held -= self.bits;
+        Some(value)
     }
 }
 
@@ -1278,24 +1357,22 @@ impl<'a> AffineWeight<'a> {
         self.params
     }
 
-    /// The quantized values of row `row`, in order.
+    /// The quantized values of row `row`, in order: read from its stream of bits a byte at a time, never past the row.
     fn quantized_row(&self, row: usize) -> impl Iterator<Item = f32> {
-        let params = self.params;
-        let row_bytes = self.cols / params.per_word() * 4;
-        self.packed[row * row_bytes..(row + 1) * row_bytes]
-            .as_chunks()
-            .0
-            .iter()
-            .flat_map(move |&b| {
-                let word = u32::from_le_bytes(b);
-                (0..params.per_word()).map(move |i| {
-                    let q = (word >> (i * usize::from(params.bits))) & params.mask();
-                    // At most 8 bits, so the conversion is exact.
-                    #[expect(clippy::cast_precision_loss, reason = "at most 8 bits")]
-                    let q = q as f32;
-                    q
-                })
-            })
+        let row_bytes = self.cols * usize::from(self.params.bits) / 8;
+        let bytes = &self.packed[row * row_bytes..(row + 1) * row_bytes];
+        Values {
+            bytes: bytes.iter(),
+            pending: 0,
+            held: 0,
+            bits: u32::from(self.params.bits),
+        }
+        .map(|q| {
+            // At most 8 bits, so the conversion is exact.
+            #[expect(clippy::cast_precision_loss, reason = "at most 8 bits")]
+            let q = q as f32;
+            q
+        })
     }
 
     /// The scale and bias of each group of row `row`, in order.
@@ -1402,7 +1479,7 @@ impl<'a> AffineWeight<'a> {
     /// multiply many rows at once; sums are in `f32`. The weights are those of [`embedding`](Self::embedding), which has
     /// the same type here. The scales must be `bf16`: with others, the product's type isn't.
     ///
-    /// It takes every layout this crate reads. Only groups of 64 have been compared with MLX, at 4 bits. The order of
+    /// It takes every layout this crate reads. Only groups of 64 have been compared with MLX, at 3, 4, 5 and 6 bits. The order of
     /// adding isn't MLX's, so a value next to a tie may round to the neighbouring `bf16` value.
     pub fn matvec_rounded(&self, x: &[bf16]) -> Result<Vec<f32>> {
         self.check_inputs(x)?;

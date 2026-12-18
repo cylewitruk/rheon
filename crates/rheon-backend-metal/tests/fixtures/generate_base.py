@@ -2,7 +2,8 @@
 
 - `dense.<outputs>x<inputs>.<type>`: a matrix, 3 rows of inputs `x` and outputs `y`, and the products of each row alone, put
   together, in both directions. `x · Wᵀ` is what MLX computes for `x @ W.T` with `W` stored by rows of outputs.
-- `embed.<bits>.<group>.<scales' type>`: a quantized matrix of 24 rows, and tokens with their embeddings in both types.
+- `embed.<bits>.<group>.<scales' type>`: a quantized matrix of 24 rows, and tokens with their embeddings in both types; 3, 5 and
+  6 bits last, after every other draw.
   `tie.*`: embeddings at and next to the halfway points between two bf16 values.
 - `sum.<type>`: two tensors and their sum, with bf16 values whose sum is halfway, or far apart in size.
 - `norm.<width>.<type>`: 2 rows, a weight, and their norm. `weight` is f32; the bf16 rows' is the widened bf16 one MLX used.
@@ -74,30 +75,34 @@ for outputs, inputs in LARGE:
         f"{key}.back": alone(y, lambda row: row @ weight),
     }
 
-for bits in (1, 2, 4, 8):
-    for group in (32, 64, 128):
-        for name, dtype in TYPES.items():
-            key = f"embed.{bits}.{group}.{name}"
-            weight, scales, biases = mx.quantize(
-                mx.random.normal((24, 128)), group_size=group, bits=bits
-            )
-            scales, biases = scales.astype(dtype), biases.astype(dtype)
-            tokens = mx.array([23, 0, 5, 5, 17], dtype=mx.uint32)
-            rows = mx.dequantize(
-                weight[tokens],
-                scales[tokens],
-                biases[tokens],
-                group_size=group,
-                bits=bits,
-            )
-            out |= {
-                f"{key}.weight": weight,
-                f"{key}.scales": scales,
-                f"{key}.biases": biases,
-                f"{key}.tokens": tokens,
-                f"{key}.bf16": rows.astype(BF16),
-                f"{key}.f32": rows.astype(F32),
-            }
+def embeddings(widths):
+    for bits in widths:
+        for group in (32, 64, 128):
+            for name, dtype in TYPES.items():
+                key = f"embed.{bits}.{group}.{name}"
+                weight, scales, biases = mx.quantize(
+                    mx.random.normal((24, 128)), group_size=group, bits=bits
+                )
+                scales, biases = scales.astype(dtype), biases.astype(dtype)
+                tokens = mx.array([23, 0, 5, 5, 17], dtype=mx.uint32)
+                rows = mx.dequantize(
+                    weight[tokens],
+                    scales[tokens],
+                    biases[tokens],
+                    group_size=group,
+                    bits=bits,
+                )
+                out.update({
+                    f"{key}.weight": weight,
+                    f"{key}.scales": scales,
+                    f"{key}.biases": biases,
+                    f"{key}.tokens": tokens,
+                    f"{key}.bf16": rows.astype(BF16),
+                    f"{key}.f32": rows.astype(F32),
+                })
+
+
+embeddings((1, 2, 4, 8))
 
 TINY = 2.0**-25
 ties = [
@@ -155,6 +160,8 @@ for width in (5, 128, 1000, 4097):
         f"{key}.weight": weight,
         f"{key}.norm": (inner.astype(F32) * weight).astype(BF16),
     }
+
+embeddings((3, 5, 6))
 
 build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
 mx.eval(*out.values())

@@ -221,16 +221,25 @@ fn verdict(
     (whole, lost): (&[Block], usize),
 ) -> (Option<Interval>, Option<String>) {
     let engines = [first, second].map(|name| &run.settings.engines[name]);
-    let barred = if engines.iter().any(|e| e.diagnostic) {
-        Some("No comparison: one measures more than time".into())
-    } else if !run.finished {
-        Some("No verdict: the run isn't finished".into())
-    } else if lost > 0 {
+    let lost = (lost > 0).then(|| {
         let why: BTreeSet<&str> = halves.iter().filter_map(|h| h.failed.as_deref()).collect();
         let why: Vec<_> = why.into_iter().collect();
-        Some(format!("No verdict: {lost} lost. {}", why.join(". ")))
+        format!("{lost} lost. {}", why.join(". "))
+    });
+
+    // Blocks lost, and why, are said whatever else bars a verdict.
+    let other = if engines.iter().any(|e| e.diagnostic) {
+        Some("No comparison: one measures more than time")
+    } else if !run.finished {
+        Some("No verdict: the run isn't finished")
     } else {
         None
+    };
+    let barred = match (other, lost) {
+        (Some(other), Some(lost)) => Some(format!("{other}. {lost}")),
+        (Some(other), None) => Some(other.into()),
+        (None, Some(lost)) => Some(format!("No verdict: {lost}")),
+        (None, None) => None,
     };
     (ratio(whole).filter(|_| barred.is_none()), barred)
 }

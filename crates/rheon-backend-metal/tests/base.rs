@@ -309,7 +309,7 @@ fn quantized_embeddings_equal_mlxs() {
     let backend = Backend::new().unwrap();
     let file = open();
     let cases = cases(&file, "embed.", "tokens");
-    assert_eq!(cases.len(), 24);
+    assert_eq!(cases.len(), 42);
     for case in cases {
         let get = |part: &str| file.get(&format!("{case}.{part}")).unwrap();
         let mut parts = case.split('.').skip(1);

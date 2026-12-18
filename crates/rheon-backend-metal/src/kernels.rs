@@ -235,6 +235,12 @@ const PATCHES: &[Patch] = &[
 
   QuantizedBlockLoader(",
     },
+    // `QuantizedBlockLoader` multiplies a row's place up before it divides it down to bytes, which overflows 32 bits first.
+    Patch {
+        path: "quantized.h",
+        old: "                          : BROWS * src_ld * bytes_per_pack / pack_factor),",
+        new: "                          : int(size_t(BROWS) * src_ld * bytes_per_pack / pack_factor)),",
+    },
     Patch {
         path: "quantized.h",
         old: "        src(src_ + bi * src_ld * bytes_per_pack / pack_factor +
@@ -244,7 +250,7 @@ const PATCHES: &[Patch] = &[
         new: "        src(src_),
         scales(scales_),
         biases(biases_),
-        at(bi * src_ld * bytes_per_pack / pack_factor + bj * bytes_per_pack),
+        at(size_t(bi) * src_ld * bytes_per_pack / pack_factor + bj * bytes_per_pack),
         group_at(bi * src_ld / group_size) {}",
     },
     Patch {
@@ -994,6 +1000,8 @@ mod tests {
             "    at += tile_stride;\n  }",
             "    at += tile_stride;\n    if (reduction_dim == 1) {",
             "        group_at(bi * src_ld / group_size) {}",
+            "        at(size_t(bi) * src_ld * bytes_per_pack / pack_factor + bj * bytes_per_pack),",
+            ": int(size_t(BROWS) * src_ld * bytes_per_pack / pack_factor)),",
             "          src + at + i * bytes_per_pack, scale",
             "(src + at + i * bytes_per_pack),",
             "      return;\n    D += sm * ldd + sn;",

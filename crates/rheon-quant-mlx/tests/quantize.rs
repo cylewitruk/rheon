@@ -25,7 +25,7 @@ fn values(n: usize) -> Vec<f32> {
 fn quantized_values_read_back_within_half_a_level() {
     let (rows, cols) = (6, 256);
     let values = values(rows * cols);
-    for (bits, group) in [(4, 64), (8, 32), (2, 128)] {
+    for (bits, group) in [(4, 64), (8, 32), (2, 128), (3, 64), (5, 32), (6, 128)] {
         let params = AffineParams::new(bits, group).unwrap();
         let q = params.quantize(&values, cols).unwrap();
         let words: Vec<u8> = q.weight.iter().flat_map(|w| w.to_le_bytes()).collect();

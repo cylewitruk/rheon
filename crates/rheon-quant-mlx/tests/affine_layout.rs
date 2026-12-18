@@ -137,6 +137,108 @@ fn values_pack_low_bits_first() {
     assert_eq!(unpacked(1, &[0b0110])[..4], [0.0, 1.0, 1.0, 0.0]);
 }
 
+/// Packs `values` of `bits` each as a stream, a bit at a time: value `i` at bit `i · bits`, low bits first.
+fn stream(bits: u8, values: &[u8]) -> Vec<u32> {
+    let bits = usize::from(bits);
+    let mut words = vec![0_u32; values.len() * bits / 32];
+    for (i, &value) in values.iter().enumerate() {
+        for b in 0..bits {
+            let at = i * bits + b;
+            words[at / 32] |= u32::from(value >> b & 1) << (at % 32);
+        }
+    }
+    words
+}
+
+#[test]
+fn values_of_every_width_are_one_stream_of_bits() {
+    for bits in [1, 2, 3, 4, 5, 6, 8] {
+        let top = u8::try_from((1_u32 << bits) - 1).unwrap();
+        // Two rows of 64, every value different from its neighbours and the last the largest.
+        let values: Vec<u8> = (0..128_u8)
+            .map(|i| {
+                if i % 64 == 63 {
+                    top
+                } else {
+                    i.wrapping_mul(37).wrapping_add(11) & top
+                }
+            })
+            .collect();
+        let words = stream(bits, &values);
+        assert_eq!(
+            params(bits, 32).pack(&values).unwrap(),
+            words,
+            "{bits} bits"
+        );
+
+        let weight = Tensor::u32(&[2, words.len() / 2], &words);
+        let (scales, biases) = (
+            Tensor::f32(&[2, 2], &[1.0; 4]),
+            Tensor::f32(&[2, 2], &[0.0; 4]),
+        );
+        let read = AffineWeight::new(
+            &weight.view(),
+            &scales.view(),
+            &biases.view(),
+            params(bits, 32),
+        );
+        let want: Vec<f32> = values.iter().map(|&v| f32::from(v)).collect();
+        assert_eq!(read.unwrap().dequantize(), want, "{bits} bits");
+    }
+}
+
+#[test]
+fn values_cross_bytes_and_words_at_three_five_and_six_bits() {
+    // A value that ends a pack, one that crosses a byte, one that crosses a word, and a row's last, alone among zeros.
+    for (bits, at, crosses) in [
+        (3, 7, "ends a pack"),
+        (3, 2, "a byte"),
+        (3, 10, "a word"),
+        (5, 7, "ends a pack"),
+        (5, 1, "a byte"),
+        (5, 6, "a word"),
+        (6, 3, "ends a pack"),
+        (6, 1, "a byte"),
+        (6, 5, "a word"),
+        (3, 31, "the row's last"),
+        (5, 31, "the row's last"),
+        (6, 31, "the row's last"),
+    ] {
+        let top = u8::try_from((1_u32 << bits) - 1).unwrap();
+        let mut values = [0_u8; 32];
+        values[at] = top;
+        let got = unpacked(bits, &stream(bits, &values));
+        let want: Vec<f32> = values.iter().map(|&v| f32::from(v)).collect();
+        assert_eq!(got, want, "{bits} bits, {crosses}");
+    }
+}
+
+#[test]
+fn packing_takes_whole_words_of_levels_that_fit() {
+    assert_matches!(params(3, 32).pack(&[0; 31]), Err(Error::Shape(_)));
+    assert_matches!(params(3, 32).pack(&[8; 32]), Err(Error::Shape(_)));
+    assert_eq!(params(3, 32).pack(&[7; 32]).unwrap(), [u32::MAX; 3]);
+}
+
+#[test]
+fn rows_of_three_bits_must_be_whole() {
+    // 64 values of 3 bits are 6 words; 5 or 7 are refused.
+    let scales = Tensor::f32(&[1, 2], &[1.0; 2]);
+    let check = |words: usize| {
+        let weight = Tensor::u32(&[1, words], &vec![0; words]);
+        AffineWeight::new(
+            &weight.view(),
+            &scales.view(),
+            &scales.view(),
+            params(3, 32),
+        )
+        .map(|weight| weight.cols())
+    };
+    assert_eq!(check(6).unwrap(), 64);
+    assert_matches!(check(5), Err(Error::Shape(_)));
+    assert_matches!(check(7), Err(Error::Shape(_)));
+}
+
 #[test]
 fn each_group_has_its_own_scale_and_bias() {
     // Two rows of two groups, every quantized value 2.
@@ -171,7 +273,7 @@ fn floats_decode_exactly() {
 
 #[test]
 fn only_layouts_this_crate_reads_have_params() {
-    for bits in [0, 3, 5, 6, 7, 16] {
+    for bits in [0, 7, 9, 16] {
         assert_matches!(AffineParams::new(bits, 64), Err(Error::Unsupported(_)));
     }
     for group_size in [0, 8, 16, 48, 256] {
