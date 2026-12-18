@@ -2,11 +2,12 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
-    panic,
+    collections::{BTreeSet, BinaryHeap, HashMap},
+    mem, panic,
     sync::{
         Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -15,10 +16,13 @@ use std::{
 use rheon_core::{
     Backend, Completion as _, Error, ExpertStore, Lease, Priority, RequestScope, Result,
 };
-use rheon_experts::recording::{Call, Event, Leased, Line};
+use rheon_experts::{
+    Recording,
+    recording::{Call, Event, Leased, Line},
+};
 use serde::Serialize;
 
-use super::analysis::{Outcome, Request, percentiles, requests};
+use super::analysis::{Outcome, Request, ends, percentiles, requests, wait};
 
 /// Where a replay went otherwise than the recording.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -38,6 +42,8 @@ pub struct Divergence {
     pub missing: usize,
     /// Guesses not asked, as the replay had let go of guesses for room and paused them where the live run hadn't.
     pub skipped: usize,
+    /// Needed leases whose load the replay waited for and didn't read, when its clock reacts.
+    pub unloaded: usize,
 }
 
 impl Divergence {
@@ -50,6 +56,7 @@ impl Divergence {
             + self.unmatched
             + self.missing
             + self.skipped
+            + self.unloaded
             == 0
     }
 
@@ -61,6 +68,7 @@ impl Divergence {
         self.unmatched += other.unmatched;
         self.missing += other.missing;
         self.skipped += other.skipped;
+        self.unloaded += other.unloaded;
     }
 }
 
@@ -69,15 +77,159 @@ impl Divergence {
 pub struct Replayed {
     /// Where it went otherwise than the recording.
     pub divergence: Divergence,
-    /// How late its requests' first attempts came, against their recorded times, in ms: the median, the 90th and 99th percentiles,
-    /// and the most.
+    /// How late its requests' first attempts came, against their times on its clock, in ms: the median, the 90th and 99th
+    /// percentiles, and the most.
     pub late_ms: [f64; 4],
+    /// The recording's marks at their times on its clock: when it reacts, where the replay predicts them.
+    pub marks: Vec<Line>,
+    /// Needed requests whose recorded wait is unknown, as a load they were bound to never ended: they move its clock by nothing.
+    pub unknown: usize,
+    /// Needed requests that got no leases where they did live, when its clock reacts.
+    pub lost: usize,
+    /// Needed leases whose load's end `store`'s recording couldn't say, so that their wait was timed to when a thread woke: none
+    /// if it recorded into the recording given from before the replay began.
+    pub woken: usize,
+}
+
+impl Replayed {
+    /// Whether its prediction is complete: no needed request got no leases where it did live, none's load went unread, and no
+    /// recorded wait is unknown.
+    pub const fn complete(&self) -> bool {
+        self.lost + self.divergence.unloaded + self.unknown == 0
+    }
+}
+
+/// How a replay's clock runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// Everything at its recorded time.
+    Recorded,
+    /// Everything recorded at a time once every needed request ready before it has finished, later by the sum of their waits less
+    /// the recorded ones.
+    Reacting,
+}
+
+/// When what a recording noted at a time falls due in a replay, by its [`Pace`]: as recorded; or once every needed request ready
+/// before that time has finished, later by the sum of the differences their waits made.
+struct Clock {
+    start: Instant,
+    /// The needed requests' recorded ready times, in order, if it reacts; none if it doesn't.
+    readies: Vec<f64>,
+    state: Mutex<Finished>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Finished {
+    /// Each needed request's difference, once it has finished.
+    differences: Vec<Option<f64>>,
+    /// The sums of the differences of the first requests that have all finished: `sums[n]` of the first `n`.
+    sums: Vec<f64>,
+    /// Set when a thread of the replay panics: nobody waits any more.
+    cancelled: bool,
+}
+
+impl Clock {
+    /// A clock that starts now, its needed requests ready at `readies`, in order, if it reacts.
+    fn new(readies: Vec<f64>) -> Self {
+        let state = Finished {
+            differences: vec![None; readies.len()],
+            sums: vec![0.0],
+            cancelled: false,
+        };
+        Self {
+            start: Instant::now(),
+            readies,
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Finished> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The needed requests that something at `at` waits for: those ready before it.
+    fn before(&self, at: f64) -> usize {
+        self.readies.partition_point(|&r| r < at)
+    }
+
+    /// The time on this clock of something recorded at `at`, if the requests it waits for have all finished.
+    fn moved(&self, at: f64, state: &Finished) -> Option<f64> {
+        let sum = state.sums.get(self.before(at)).copied();
+        if state.cancelled {
+            return Some(at + sum.unwrap_or_else(|| *state.sums.last().unwrap_or(&0.0)));
+        }
+        sum.map(|sum| at + sum)
+    }
+
+    /// When something recorded at `at` falls due, if it can be told yet.
+    fn try_due(&self, at: f64) -> Option<Instant> {
+        let moved = self.moved(at, &self.lock())?;
+        Some(self.start + Duration::from_secs_f64(moved.max(0.0)))
+    }
+
+    /// When something recorded at `at` falls due, waiting until it can be told.
+    fn due(&self, at: f64) -> Instant {
+        let mut state = self.lock();
+        loop {
+            if let Some(moved) = self.moved(at, &state) {
+                return self.start + Duration::from_secs_f64(moved.max(0.0));
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The needed request at `place` has finished, its wait made `difference`.
+    fn finished(&self, place: usize, difference: f64) {
+        let mut state = self.lock();
+        state.differences[place] = Some(difference);
+        while let Some(Some(next)) = state.differences.get(state.sums.len() - 1).copied() {
+            let sum = state.sums.last().copied().unwrap_or(0.0) + next;
+            state.sums.push(sum);
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Nobody waits any more: a thread of the replay panicked.
+    fn cancel(&self) {
+        self.lock().cancelled = true;
+        self.changed.notify_all();
+    }
+
+    /// `lines`' marks at their times on this clock, once every needed request has finished.
+    fn marks(&self, lines: &[Line]) -> Vec<Line> {
+        let state = self.lock();
+        (lines.iter())
+            .filter(|line| matches!(line.event, Event::Mark { .. }))
+            .map(|line| Line {
+                at: self.moved(line.at, &state).unwrap_or(line.at),
+                event: line.event.clone(),
+            })
+            .collect()
+    }
 }
 
 /// A lease to let go of at a time; a needed one only once its load has ended.
 struct Held<B: Backend> {
     lease: Lease<B>,
     needed: bool,
+    /// When the recording let go of it.
+    at: f64,
+}
+
+/// Counts a releaser's leases as let go of once dropped, however their dropping ends.
+struct Dropped<'r, B: Backend>(&'r Releaser<B>);
+
+impl<B: Backend> Drop for Dropped<'_, B> {
+    fn drop(&mut self) {
+        self.0.lock().dropping -= 1;
+        self.0.changed.notify_all();
+    }
 }
 
 /// Lets go of leases at their times.
@@ -87,29 +239,53 @@ struct Releaser<B: Backend> {
 }
 
 struct Releasing<B: Backend> {
+    /// What is held whose time on the clock can't be told yet, by when the recording let go of it, in ns, and its number.
+    pending: BinaryHeap<Reverse<(u64, u64)>>,
+    /// What is held, by its time on the clock, and its number.
     due: BinaryHeap<Reverse<(Instant, u64)>>,
     held: HashMap<u64, Held<B>>,
+    /// If calls let go of what was let go of before them: what is held, by when the recording let go of it, in ns, and its number;
+    /// and some that went since.
+    recorded: Option<BTreeSet<(u64, u64)>>,
+    /// Leases taken from what is held and being let go of, outside the lock.
+    dropping: usize,
+    /// Needed leases due whose loads hadn't ended.
+    loading: Vec<u64>,
     next: u64,
     open: bool,
+    /// Whether what is held goes now, as it would at its time.
+    now: bool,
     /// Whether guesses wait, as a guesser that let go of its guesses for room waits until a layer's request succeeds. Under the
     /// same lock as what is held, so that a guess is never kept past letting go.
     paused: bool,
 }
 
-/// Leases, each with when to let go of it.
-type Timed<B> = Vec<(Lease<B>, Instant)>;
+/// Leases, each with when the recording let go of it.
+type Timed<B> = Vec<(Lease<B>, f64)>;
 
-/// How long a needed lease whose load hasn't ended waits before it is looked at again.
+/// A time of a recording, in ns, rounded as the clock rounds it.
+fn ns(at: f64) -> u64 {
+    let ns = Duration::from_secs_f64(at.max(0.0)).as_nanos();
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+/// How long a needed lease whose load hasn't ended, or one whose time can't be told yet, waits before it is looked at again.
 const RECHECK: Duration = Duration::from_micros(100);
 
 impl<B: Backend> Releaser<B> {
-    fn new() -> Self {
+    /// A releaser; `by_calls` if calls let go of what was let go of before them ([`Self::release_through`]).
+    fn new(by_calls: bool) -> Self {
         Self {
             state: Mutex::new(Releasing {
+                pending: BinaryHeap::new(),
                 due: BinaryHeap::new(),
                 held: HashMap::new(),
+                recorded: by_calls.then(BTreeSet::new),
+                dropping: 0,
+                loading: Vec::new(),
                 next: 0,
                 open: true,
+                now: false,
                 paused: false,
             }),
             changed: Condvar::new(),
@@ -126,15 +302,64 @@ impl<B: Backend> Releaser<B> {
         if !needed && state.paused {
             return Some(leases);
         }
-        for (lease, until) in leases {
+        for (lease, at) in leases {
             let id = state.next;
             state.next += 1;
-            state.held.insert(id, Held { lease, needed });
-            state.due.push(Reverse((until, id)));
+            state.held.insert(id, Held { lease, needed, at });
+            state.pending.push(Reverse((ns(at), id)));
+            if let Some(recorded) = &mut state.recorded {
+                recorded.insert((ns(at), id));
+            }
         }
         drop(state);
         self.changed.notify_all();
         None
+    }
+
+    /// Lets go of `gone`, taken from what is held under `state`, outside the lock; then locks again. Meanwhile it counts as being
+    /// let go of, so that [`Self::release_through`] knows its slots aren't free yet.
+    fn drop_unlocked<'s>(
+        &'s self,
+        mut state: MutexGuard<'s, Releasing<B>>,
+        gone: Vec<Held<B>>,
+    ) -> MutexGuard<'s, Releasing<B>> {
+        if gone.is_empty() {
+            return state;
+        }
+        state.dropping += 1;
+        drop(state);
+        {
+            let _dropped = Dropped(self);
+            drop(gone);
+        }
+        self.lock()
+    }
+
+    /// Lets go now of what the recording let go of by `at`, as the thread that made a call at `at` had: a needed lease once its
+    /// load has ended. Returns once those, and any lease being let go of elsewhere, are let go of.
+    fn release_through(&self, at: f64) {
+        let mut state = self.lock();
+        let Some(recorded) = &mut state.recorded else {
+            return;
+        };
+        let later = recorded.split_off(&(ns(at) + 1, 0));
+        let through = mem::replace(recorded, later);
+        let mut gone = Vec::new();
+        for (_, id) in through {
+            let Some(held) = state.held.remove(&id) else {
+                continue;
+            };
+            if held.needed && held.lease.loaded().poll().is_none() {
+                state.held.insert(id, held);
+                state.loading.push(id);
+            } else {
+                gone.push(held);
+            }
+        }
+        let mut state = self.drop_unlocked(state, gone);
+        while state.dropping > 0 {
+            state = (self.changed.wait(state)).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Whether guesses are paused.
@@ -149,28 +374,52 @@ impl<B: Backend> Releaser<B> {
 
     /// Lets go of every guess held, and pauses guesses until a layer's request succeeds, as a caller that needs room does.
     fn let_go(&self) {
-        let gone: Vec<_> = {
-            let mut state = self.lock();
-            state.paused = true;
-            let guesses: Vec<u64> = (state.held.iter())
-                .filter(|(_, h)| !h.needed)
-                .map(|(id, _)| *id)
-                .collect();
-            (guesses.into_iter())
-                .filter_map(|id| state.held.remove(&id))
-                .collect()
-        };
-        drop(gone);
+        let mut state = self.lock();
+        state.paused = true;
+        let guesses: Vec<u64> = (state.held.iter())
+            .filter(|(_, h)| !h.needed)
+            .map(|(id, _)| *id)
+            .collect();
+        let gone = (guesses.into_iter())
+            .filter_map(|id| state.held.remove(&id))
+            .collect();
+        drop(self.drop_unlocked(state, gone));
     }
 
-    /// Lets go of what is due, until closed and empty.
-    fn run(&self) {
+    /// Lets go of what is due on `clock`, until closed and empty.
+    fn run(&self, clock: &Clock) {
         let mut state = self.lock();
         loop {
             let now = Instant::now();
+            // What can be told goes to the order of its time on the clock: what was let go of later can't be told sooner.
+            while let Some(&Reverse((_, id))) = state.pending.peek() {
+                let at = state.held.get(&id).map(|held| held.at);
+                let due = match at {
+                    None => None,
+                    Some(_) if state.now => Some(now),
+                    Some(at) => match clock.try_due(at) {
+                        Some(due) => Some(due),
+                        None => break,
+                    },
+                };
+                state.pending.pop();
+                if let Some(due) = due {
+                    state.due.push(Reverse((due, id)));
+                }
+            }
             let mut gone = Vec::new();
-            while let Some(&Reverse((at, id))) = state.due.peek() {
-                if at > now {
+            let Releasing { held, loading, .. } = &mut *state;
+            loading.retain(|id| {
+                let loaded = held
+                    .get(id)
+                    .is_none_or(|h| h.lease.loaded().poll().is_some());
+                if loaded {
+                    gone.extend(held.remove(id));
+                }
+                !loaded
+            });
+            while let Some(&Reverse((due, id))) = state.due.peek() {
+                if due > now && !state.now {
                     break;
                 }
                 state.due.pop();
@@ -179,23 +428,26 @@ impl<B: Backend> Releaser<B> {
                 };
                 if held.needed && held.lease.loaded().poll().is_none() {
                     state.held.insert(id, held);
-                    state.due.push(Reverse((now + RECHECK, id)));
+                    state.loading.push(id);
                 } else {
                     gone.push(held);
                 }
             }
             if !gone.is_empty() {
-                drop(state);
-                drop(gone);
-                state = self.lock();
+                state = self.drop_unlocked(state, gone);
                 continue;
             }
             if !state.open && state.held.is_empty() {
                 return;
             }
-            let wait = state.due.peek().map_or(RECHECK, |Reverse((at, _))| {
-                at.saturating_duration_since(now)
-            });
+            let next =
+                (state.due.peek()).map(|Reverse((due, _))| due.saturating_duration_since(now));
+            let waiting = !state.loading.is_empty() || !state.pending.is_empty();
+            let wait = match next {
+                Some(next) if waiting => next.min(RECHECK),
+                Some(next) => next,
+                None => RECHECK,
+            };
             state = (self.changed.wait_timeout(state, wait))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
@@ -206,11 +458,7 @@ impl<B: Backend> Releaser<B> {
     fn close(&self, now: bool) {
         let mut state = self.lock();
         state.open = false;
-        if now {
-            let at = Instant::now();
-            let due: Vec<_> = state.held.keys().map(|&id| Reverse((at, id))).collect();
-            state.due.extend(due);
-        }
+        state.now |= now;
         drop(state);
         self.changed.notify_all();
     }
@@ -287,12 +535,12 @@ struct Noting {
 }
 
 impl<'a> Marks<'a> {
-    /// The marks of `lines`, whose requests are first made at the times `firsts`.
+    /// The marks of `lines`, whose requests are first made at the times `firsts`, in order.
     fn new(lines: &'a [Line], firsts: &[f64]) -> Self {
         let all: Vec<_> = (lines.iter())
             .filter_map(|line| match &line.event {
                 Event::Mark { label } => {
-                    let before = firsts.iter().filter(|&&first| first < line.at).count();
+                    let before = firsts.partition_point(|&first| first < line.at);
                     Some((line.at, label.as_str(), before))
                 }
                 _ => None,
@@ -368,16 +616,79 @@ impl<'a> Marks<'a> {
     }
 }
 
-/// Asks `store` what `lines` say was asked, at the recorded times from now: each recorded thread's requests on a thread of its own,
-/// in order. Each lease is let go of when the recording says, a needed one only once its load has ended. A scoped request that fails
-/// for want of room where it succeeded live is retried as its caller does: letting go of held guesses, pausing guesses until a
-/// needed request comes, until `patience` runs out; between attempts it backs off, where the caller only yields. Each mark the recording has is made again with `mark`, at its time. A panic on
-/// any of its threads reaches the caller.
+/// Closes the releaser, letting go of what it holds now, if its thread panics: so that nobody waits for it.
+struct Closing<'r, B: Backend>(&'r Releaser<B>);
+
+impl<B: Backend> Drop for Closing<'_, B> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.close(true);
+        }
+    }
+}
+
+/// Cancels the clock if its thread panics, so that no other waits for a request that won't finish.
+struct Stop<'c>(&'c Clock);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.cancel();
+        }
+    }
+}
+
+/// A needed request whose loads are waited for apart from its thread.
+struct Finishing<B: Backend> {
+    /// Its place on the clock.
+    place: usize,
+    /// When its first attempt was made, and the one that succeeded.
+    first: Instant,
+    succeeded: Instant,
+    /// Its recorded wait, if known.
+    recorded: Option<f64>,
+    /// Its leases' loads, each with its lease's tag in the store's recording.
+    loads: Vec<(B::Completion, Option<u64>)>,
+}
+
+/// For a needed request on a reacting clock: its place there, and its recorded wait if known.
+type Finishes = Option<(usize, Option<f64>)>;
+
+/// The needed requests of `requests`, whose recorded waits are `waits`, that a reacting clock waits for: each one's place among them,
+/// by recorded ready time, and those times in order. Ready is the first attempt plus the wait, or the first attempt if the wait is
+/// unknown, or the last if it failed.
+fn readies(requests: &[Request], waits: &[Option<f64>]) -> (Vec<Option<usize>>, Vec<f64>) {
+    let mut needed: Vec<(usize, f64)> = (requests.iter().zip(waits).enumerate())
+        .filter(|(_, (request, _))| request.call.needed())
+        .map(|(n, (request, wait))| {
+            let ready = match (request.leases(), wait) {
+                (Some(_), Some(wait)) => request.first + wait,
+                (Some(_), None) => request.first,
+                (None, _) => request.attempts.last().map_or(request.first, |(at, _)| *at),
+            };
+            (n, ready)
+        })
+        .collect();
+    needed.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut places = vec![None; requests.len()];
+    for (place, &(n, _)) in needed.iter().enumerate() {
+        places[n] = Some(place);
+    }
+    (places, needed.into_iter().map(|(_, ready)| ready).collect())
+}
+
+/// Asks `store` what `lines` say was asked, from now, at times its clock gives by `pace`: each recorded thread's requests on a thread
+/// of its own, in order. Each lease is let go of at the time the recording says, a needed one only once its load has ended. A scoped
+/// request that fails for want of room is retried as its caller does (letting go of held guesses, pausing guesses until a needed
+/// request comes, until `patience` runs out; between attempts it backs off, where the caller only yields): at its recorded attempts
+/// where it succeeded live, or, if the clock reacts, from then on. `recording` is the one `store` records into: each mark the recording
+/// has is made again there, at its time, and a reacting clock takes from it when each load ended. A panic on any of its threads reaches
+/// the caller.
 pub fn replay<B, S>(
     lines: &[Line],
     store: &S,
-    patience: Duration,
-    mark: impl Fn(&str) + Sync,
+    (pace, patience): (Pace, Duration),
+    recording: &Recording,
 ) -> Replayed
 where
     B: Backend,
@@ -391,60 +702,130 @@ where
         })
         .collect();
     let end = lines.last().map_or(0.0, |line| line.at);
-    let mut threads: HashMap<u64, Vec<Request>> = HashMap::new();
-    let mut firsts = Vec::new();
-    for request in requests(lines) {
-        firsts.push(request.first);
-        threads.entry(request.thread).or_default().push(request);
+    let requests = requests(lines);
+    let ended = ends(lines);
+    let waits: Vec<Option<f64>> = requests.iter().map(|r| wait(r, &ended)).collect();
+    let unknown = (requests.iter().zip(&waits))
+        .filter(|(r, wait)| r.call.needed() && r.leases().is_some() && wait.is_none())
+        .count();
+    let (places, readies) = match pace {
+        Pace::Recorded => (vec![None; requests.len()], Vec::new()),
+        Pace::Reacting => readies(&requests, &waits),
+    };
+    let firsts: Vec<f64> = requests.iter().map(|r| r.first).collect();
+    let marks = Marks::new(lines, &firsts);
+    let mut threads: HashMap<u64, Vec<(Request, Finishes)>> = HashMap::new();
+    for ((request, place), wait) in requests.into_iter().zip(places).zip(waits) {
+        let finishes = place.map(|place| (place, wait));
+        threads
+            .entry(request.thread)
+            .or_default()
+            .push((request, finishes));
     }
     let released = &released;
-    let releaser = Releaser::new();
-    let start = Instant::now();
-    let due = |at: f64| start + Duration::from_secs_f64(at.max(0.0));
+    let releaser = Releaser::new(pace == Pace::Reacting);
     let (divergence, late) = (Mutex::new(Divergence::default()), Mutex::new(Vec::new()));
-    let marks = Marks::new(lines, &firsts);
-    let (marks, mark) = (&marks, &mark);
+    let (lost, woke) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let clock = Clock::new(readies);
+    let mark = |label: &str| recording.mark(label);
+    let (marks, mark, clock, lost, woke) = (&marks, &mark, &clock, &lost, &woke);
+    let (finishing, finished) = mpsc::channel::<Finishing<B>>();
     let panicked = thread::scope(|scope| {
-        scope.spawn(|| releaser.run());
+        // Should this thread panic, as in spawning, nobody waits for what it won't do.
+        let _unwind = (Cancel(marks), Stop(clock), Closing(&releaser));
+        scope.spawn(|| releaser.run(clock));
         // Marks at their times; a request made after a mark notes it first, however late this thread wakes.
         scope.spawn(|| {
             let _cancel = Cancel(marks);
             for &(at, ..) in &marks.all {
-                sleep_until(due(at));
+                sleep_until(clock.due(at));
                 marks.come(at, mark);
             }
+        });
+        // A needed request finishes once its loads end; meanwhile its thread goes on.
+        let finisher = scope.spawn(|| {
+            let _stop = Stop(clock);
+            let (mut unloaded, mut woken) = (0, 0);
+            for finishing in finished {
+                let Finishing {
+                    place,
+                    first,
+                    succeeded,
+                    recorded,
+                    loads,
+                } = finishing;
+                // Ready once its last load ended, as the store's recording says, as the recorded wait is; when this thread woke
+                // if it can't say.
+                let mut ready = succeeded;
+                for (load, tag) in &loads {
+                    unloaded += usize::from(load.wait_host().is_err());
+                    let ended = tag.and_then(|tag| recording.ready(tag));
+                    woken += usize::from(ended.is_none());
+                    ready = ready.max(ended.unwrap_or_else(Instant::now));
+                }
+                let waited = ready.saturating_duration_since(first).as_secs_f64();
+                clock.finished(place, recorded.map_or(0.0, |recorded| waited - recorded));
+            }
+            let mut divergence = divergence.lock().unwrap_or_else(PoisonError::into_inner);
+            divergence.unloaded += unloaded;
+            woke.store(woken, Ordering::Relaxed);
         });
         let workers: Vec<_> = (threads.into_values())
             .map(|requests| {
                 let (releaser, divergence, late) = (&releaser, &divergence, &late);
+                let finishing = finishing.clone();
                 scope.spawn(move || {
-                    let _cancel = Cancel(marks);
+                    let (_cancel, _stop) = (Cancel(marks), Stop(clock));
                     let mut seen = Divergence::default();
                     let mut lateness = Vec::with_capacity(requests.len());
-                    for request in requests {
+                    for (request, finishes) in requests {
                         // A guess is skipped when it comes while guesses are paused, not before.
-                        sleep_until(due(request.first));
+                        let due = clock.due(request.first);
+                        sleep_until(due);
                         marks.before(request.first, mark);
                         if !request.call.needed() && releaser.paused() {
                             seen.skipped += 1;
                             marks.asked(mark);
                             continue;
                         }
+                        // What was let go of before the call, by its thread or another, goes before it is made again.
+                        if pace == Pace::Reacting {
+                            releaser.release_through(request.first);
+                        }
                         let asked = || marks.asked(mark);
-                        let (leases, first) = attempt(
-                            store,
-                            &request,
-                            (patience, &due),
-                            (releaser, asked),
-                            &mut seen,
-                        );
-                        lateness.push(
-                            (first.saturating_duration_since(due(request.first))).as_secs_f64()
-                                * 1e3,
-                        );
+                        let (leases, first, succeeded) = match pace {
+                            Pace::Recorded => {
+                                let due = |at| clock.due(at);
+                                let (leases, first) = attempt(
+                                    store,
+                                    &request,
+                                    (patience, &due),
+                                    (releaser, asked),
+                                    &mut seen,
+                                );
+                                (leases, first, first)
+                            }
+                            Pace::Reacting => {
+                                reacting(store, &request, patience, (releaser, asked), &mut seen)
+                            }
+                        };
+                        lateness.push(first.saturating_duration_since(due).as_secs_f64() * 1e3);
                         let Some(leases) = leases else {
+                            if let Some((place, _)) = finishes {
+                                lost.fetch_add(
+                                    usize::from(request.leases().is_some()),
+                                    Ordering::Relaxed,
+                                );
+                                clock.finished(place, 0.0);
+                            }
                             continue;
                         };
+                        let loads = finishes.map(|finishes| {
+                            let loads: Vec<_> = (leases.iter())
+                                .map(|lease| (lease.loaded().clone(), lease.tag()))
+                                .collect();
+                            (finishes, loads)
+                        });
                         if request.resumes_guesses() {
                             releaser.resume();
                         }
@@ -459,13 +840,25 @@ where
                         seen.unmatched += unmatched;
                         let timed = (leases.into_iter().zip(matched))
                             .map(|(lease, live)| {
-                                (lease, due(live.map_or_else(|| latest.unwrap_or(0.0), at)))
+                                (lease, live.map_or_else(|| latest.unwrap_or(0.0), at))
                             })
                             .collect();
                         // A guess that comes back once guesses were let go of is let go of at once, as the guesser does.
                         if let Some(refused) = releaser.hold(timed, request.call.needed()) {
                             seen.skipped += 1;
                             drop(refused);
+                        }
+                        // Once its leases are held, so that a call the clock lets through after it finds them to let go of.
+                        if let Some(((place, recorded), loads)) = loads {
+                            let finished = Finishing {
+                                place,
+                                first,
+                                succeeded,
+                                recorded,
+                                loads,
+                            };
+                            // The finisher outlives every worker.
+                            let _ = finishing.send(finished);
                         }
                     }
                     divergence
@@ -478,14 +871,18 @@ where
                 })
             })
             .collect();
+        drop(finishing);
         let mut panicked = None;
         for worker in workers {
             if let Err(payload) = worker.join() {
                 panicked.get_or_insert(payload);
             }
         }
+        if let Err(payload) = finisher.join() {
+            panicked.get_or_insert(payload);
+        }
         if panicked.is_none() {
-            sleep_until(due(end));
+            sleep_until(clock.due(end));
         }
         releaser.close(panicked.is_some());
         panicked
@@ -499,6 +896,10 @@ where
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner),
         late_ms: percentiles(&late),
+        marks: clock.marks(lines),
+        unknown,
+        lost: lost.load(Ordering::Relaxed),
+        woken: woke.load(Ordering::Relaxed),
     }
 }
 
@@ -556,31 +957,18 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
                     return (None, first);
                 }
                 seen.retried += 1;
-                releaser.let_go();
                 let until = *until.get_or_insert(now + patience);
-                let mut wait = Duration::ZERO;
-                loop {
-                    // Backs off from yielding to a millisecond, so that a replay that went otherwise makes a bounded number of
-                    // attempts, each of them recorded.
-                    if wait.is_zero() {
-                        thread::yield_now();
-                    } else {
-                        thread::sleep(wait);
+                return match retry(store, &request.call, until, releaser).0 {
+                    Ok(leases) => (Some(leases), first),
+                    Err(Error::Pinned) => {
+                        seen.gave_up += 1;
+                        (None, first)
                     }
-                    wait = (wait * 2).clamp(BACKOFF.0, BACKOFF.1);
-                    match ask(store, &request.call) {
-                        Ok(leases) => return (Some(leases), first),
-                        Err(Error::Pinned) if Instant::now() < until => {}
-                        Err(Error::Pinned) => {
-                            seen.gave_up += 1;
-                            return (None, first);
-                        }
-                        Err(_) => {
-                            seen.failed += 1;
-                            return (None, first);
-                        }
+                    Err(_) => {
+                        seen.failed += 1;
+                        (None, first)
                     }
-                }
+                };
             }
             Err(Error::Pinned) if matches!(live, Outcome::Pinned) => {
                 until.get_or_insert(now + patience);
@@ -599,6 +987,78 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
     (None, first.unwrap_or_else(Instant::now))
 }
 
+/// Asks again, as a caller that needs room does: lets go of the guesses held, which pauses them, then backs off from yielding to a
+/// millisecond until it succeeds, fails otherwise, or finds no room at `until`. Its last answer, and when that attempt was made.
+fn retry<B: Backend, S: ExpertStore<B>>(
+    store: &S,
+    call: &Call,
+    until: Instant,
+    releaser: &Releaser<B>,
+) -> (Result<Vec<Lease<B>>>, Instant) {
+    releaser.let_go();
+    let mut wait = Duration::ZERO;
+    loop {
+        // Backing off, a replay that went otherwise makes a bounded number of attempts, each of them recorded.
+        if wait.is_zero() {
+            thread::yield_now();
+        } else {
+            thread::sleep(wait);
+        }
+        wait = (wait * 2).clamp(BACKOFF.0, BACKOFF.1);
+        let at = Instant::now();
+        match ask(store, call) {
+            Err(Error::Pinned) if Instant::now() < until => {}
+            answer => return (answer, at),
+        }
+    }
+}
+
+/// Makes `request`'s first attempt now, in a request scope if it had one, and if it finds no room retries it as its caller does;
+/// the leases it got, when its first attempt was made, and its last. An outcome of another kind than the live request's is counted.
+fn reacting<B: Backend, S: ExpertStore<B>>(
+    store: &S,
+    request: &Request,
+    patience: Duration,
+    (releaser, asked): (&Releaser<B>, impl FnOnce()),
+    seen: &mut Divergence,
+) -> (Option<Vec<Lease<B>>>, Instant, Instant) {
+    let _scope = request.scoped.then(|| RequestScope::open(request.retries));
+    let (Some((_, live_first)), Some((_, live))) =
+        (request.attempts.first(), request.attempts.last())
+    else {
+        asked();
+        let now = Instant::now();
+        return (None, now, now);
+    };
+    let first = Instant::now();
+    let (mut answer, mut last) = (ask(store, &request.call), first);
+    asked();
+    // The live attempt this answer is set against: the first, or once retried, the last.
+    let mut against = live_first;
+    if matches!(answer, Err(Error::Pinned)) && request.retries {
+        seen.retried += usize::from(matches!(live_first, Outcome::Leases(_)));
+        (answer, last) = retry(store, &request.call, first + patience, releaser);
+        against = live;
+    }
+    let leases = match (answer, live) {
+        (Ok(leases), _) => {
+            seen.sooner += usize::from(!matches!(against, Outcome::Leases(_)));
+            Some(leases)
+        }
+        (Err(Error::Pinned), Outcome::Pinned) => None,
+        (Err(Error::Pinned), Outcome::Leases(_)) if request.retries => {
+            seen.gave_up += 1;
+            None
+        }
+        (Err(error), Outcome::Failed) if !matches!(error, Error::Pinned) => None,
+        (Err(_), _) => {
+            seen.failed += 1;
+            None
+        }
+    };
+    (leases, first, last)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -613,7 +1073,7 @@ mod tests {
     };
 
     use rheon_backend_cpu::Backend;
-    use rheon_core::{ExpertKey, ExpertStore as _, Lease, Priority, Result};
+    use rheon_core::{Completion as _, ExpertKey, ExpertStore as _, Lease, Priority, Result};
     use rheon_experts::{
         OnDemand, Reader,
         recording::{Event, Leased, Line},
@@ -621,7 +1081,10 @@ mod tests {
 
     use rheon_experts::recording::Call;
 
-    use super::{Cancel, Divergence, Marks, Outcome, Releaser, Request, attempt, matched};
+    use super::{
+        Cancel, Clock, Divergence, Marks, Outcome, Releaser, Request, attempt, matched, reacting,
+        readies,
+    };
 
     /// Records of one byte, each of its expert's number.
     struct Bytes;
@@ -690,8 +1153,8 @@ mod tests {
     #[test]
     fn guesses_are_held_only_while_guesses_are_not_paused() {
         let store = OnDemand::new(Arc::new(Backend::new()), 8, Bytes).unwrap();
-        let releaser = super::Releaser::new();
-        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let releaser = super::Releaser::new(false);
+        let later = 60.0;
         let timed = |ids: &[u16]| {
             leases(&store, ids)
                 .into_iter()
@@ -717,8 +1180,8 @@ mod tests {
             .unwrap()
             .with_workers(1)
             .unwrap();
-        let releaser = super::Releaser::new();
-        let due = Instant::now();
+        let releaser = super::Releaser::new(false);
+        let (clock, due) = (Clock::new(Vec::new()), 0.0);
         let ask = |id| {
             (store.request(0, &[id], Priority::Prefetch).unwrap())
                 .into_iter()
@@ -728,7 +1191,7 @@ mod tests {
         assert!(releaser.hold(ask(1), true).is_none());
         assert!(releaser.hold(ask(2), false).is_none());
         let held = thread::scope(|scope| {
-            scope.spawn(|| releaser.run());
+            scope.spawn(|| releaser.run(&clock));
             // Both are due and neither load can end: only the needed one is held.
             let until = Instant::now() + Duration::from_secs(5);
             while releaser.lock().held.len() > 1 && Instant::now() < until {
@@ -885,10 +1348,189 @@ mod tests {
             &store,
             &request,
             (Duration::from_secs(5), &|_| now),
-            (&Releaser::new(), move || drop(held)),
+            (&Releaser::new(false), move || drop(held)),
             &mut seen,
         );
         assert_eq!(got.map(|l| l.len()), Some(1));
         assert_eq!((seen.retried, seen.gave_up), (1, 0));
+    }
+
+    /// Something recorded at `at`'s time on `clock`, from its start, if it can be told yet.
+    fn moved(clock: &Clock, at: f64) -> Option<f64> {
+        let due = clock.try_due(at)?;
+        Some(due.duration_since(clock.start).as_secs_f64())
+    }
+
+    fn close(got: Option<f64>, want: f64) -> bool {
+        got.is_some_and(|got| (got - want).abs() < 1e-9)
+    }
+
+    #[test]
+    fn a_reacting_clock_moves_what_follows_a_wait_by_its_difference() {
+        // Two needed requests in a chain, ready at 1 and 2 s as recorded.
+        let clock = Clock::new(vec![1.0, 2.0]);
+        // What came before the first is due as recorded; what came after it waits for it.
+        assert!(close(moved(&clock, 0.5), 0.5));
+        assert_eq!(moved(&clock, 1.5), None);
+        // It waited 250 ms longer: what follows it comes 250 ms later, up to the second request.
+        clock.finished(0, 0.25);
+        assert!(close(moved(&clock, 1.5), 1.75));
+        assert_eq!(moved(&clock, 2.5), None);
+        // The second waited 500 ms less: what follows both comes 250 ms sooner than recorded.
+        clock.finished(1, -0.5);
+        assert!(close(moved(&clock, 2.5), 2.25));
+        // So something let go of at 2.1 s now falls due before something let go of at 1.9 s.
+        assert!(moved(&clock, 2.1) < moved(&clock, 1.9));
+    }
+
+    #[test]
+    fn a_clock_waits_for_every_earlier_request_whatever_order_they_finish_in() {
+        let clock = Clock::new(vec![1.0, 2.0]);
+        clock.finished(1, 0.5);
+        assert_eq!(moved(&clock, 2.5), None);
+        assert_eq!(moved(&clock, 1.5), None);
+        clock.finished(0, 0.0);
+        assert!(close(moved(&clock, 1.5), 1.5));
+        assert!(close(moved(&clock, 2.5), 3.0));
+    }
+
+    #[test]
+    fn a_clock_places_marks_and_a_cancelled_one_waits_for_nobody() {
+        let mark = |at| Line {
+            at,
+            event: Event::Mark {
+                label: "token".into(),
+            },
+        };
+        let clock = Clock::new(vec![1.0]);
+        let waiting = thread::scope(|scope| {
+            let waiting = scope.spawn(|| clock.due(1.5));
+            clock.cancel();
+            waiting.join()
+        });
+        assert!(waiting.is_ok());
+
+        let clock = Clock::new(vec![1.0]);
+        clock.finished(0, 0.1);
+        let marks = clock.marks(&[mark(0.5), mark(1.5)]);
+        assert_eq!(
+            marks
+                .iter()
+                .map(|l| (l.at * 1e3).round())
+                .collect::<Vec<_>>(),
+            [500.0, 1600.0]
+        );
+    }
+
+    #[test]
+    fn needed_requests_are_ready_after_their_wait_or_their_last_attempt() {
+        let request = |first: f64, outcome: Outcome, last: f64, demand: bool| Request {
+            first,
+            thread: 0,
+            scoped: true,
+            retries: true,
+            call: Call::Request {
+                layer: 0,
+                ids: vec![1],
+                rows: 1,
+                used: vec![1],
+                demand,
+            },
+            attempts: vec![(first, Outcome::Pinned), (last, outcome)],
+        };
+        let ended = |load, at| Line {
+            at,
+            event: Event::Ended {
+                load,
+                end: rheon_experts::recording::End::Loaded,
+            },
+        };
+        let requests = [
+            // Retried until 0.3, its load ending at 0.4: ready at 0.4.
+            request(0.0, Outcome::Leases(live(&[1])), 0.3, true),
+            // A guess: not waited for.
+            request(0.1, Outcome::Leases(live(&[2])), 0.1, false),
+            // Its load never ended: ready at its first attempt.
+            request(0.2, Outcome::Leases(live(&[3, 3])[1..].to_vec()), 0.2, true),
+            // Failed at its last attempt, 0.35.
+            request(0.25, Outcome::Failed, 0.35, true),
+        ];
+        let lines = [ended(1, 0.4)];
+        let ended = super::ends(&lines);
+        let waits: Vec<_> = requests.iter().map(|r| super::wait(r, &ended)).collect();
+        let (places, readies) = readies(&requests, &waits);
+        assert_eq!(places, [Some(2), None, Some(0), Some(1)]);
+        assert_eq!(readies, [0.2, 0.35, 0.4]);
+    }
+
+    #[test]
+    fn a_call_lets_go_of_what_was_let_go_of_before_it_first() {
+        let store = OnDemand::new(Arc::new(Backend::new()), 1, Bytes).unwrap();
+        let releaser = Releaser::new(true);
+        let held = leases(&store, &[1]);
+        held[0].loaded().wait_host().unwrap();
+        assert!(
+            releaser
+                .hold(held.into_iter().map(|l| (l, 1.0)).collect(), true)
+                .is_none()
+        );
+        // A call before its release finds no room; one at it, after letting go, finds the slot free.
+        releaser.release_through(0.5);
+        assert!(store.request(0, &[2], Priority::Demand).is_err());
+        releaser.release_through(1.0);
+        assert_eq!(leases(&store, &[2]).len(), 1);
+    }
+
+    fn scoped(attempts: Vec<(f64, Outcome)>) -> Request {
+        Request {
+            first: 0.0,
+            thread: 0,
+            scoped: true,
+            retries: true,
+            call: Call::Request {
+                layer: 0,
+                ids: vec![2],
+                rows: 1,
+                used: vec![1],
+                demand: true,
+            },
+            attempts,
+        }
+    }
+
+    #[test]
+    fn a_reacting_request_retries_as_its_caller_until_its_deadline() {
+        let store = OnDemand::new(Arc::new(Backend::new()), 1, Bytes).unwrap();
+        let held = leases(&store, &[1]);
+        let mut seen = Divergence::default();
+        // It succeeded live; here the only slot stays held, so it gives up.
+        let request = scoped(vec![(0.0, Outcome::Leases(live(&[2])))]);
+        let patience = Duration::from_millis(20);
+        let (got, ..) = reacting(
+            &store,
+            &request,
+            patience,
+            (&Releaser::new(true), || {}),
+            &mut seen,
+        );
+        assert!(got.is_none());
+        assert_eq!((seen.retried, seen.gave_up, seen.sooner), (1, 1, 0));
+
+        // Live it found no room at first; here it succeeds at once: sooner.
+        drop(held);
+        let request = scoped(vec![
+            (0.0, Outcome::Pinned),
+            (0.1, Outcome::Leases(live(&[2]))),
+        ]);
+        let mut seen = Divergence::default();
+        let (got, ..) = reacting(
+            &store,
+            &request,
+            patience,
+            (&Releaser::new(true), || {}),
+            &mut seen,
+        );
+        assert_eq!(got.map(|l| l.len()), Some(1));
+        assert_eq!((seen.retried, seen.gave_up, seen.sooner), (0, 0, 1));
     }
 }
