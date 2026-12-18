@@ -11,6 +11,10 @@ turns a family on: a family's crate depends on `rheon`, and a user adds it besid
 generic over the backend, which the builder's own tests run over on the CPU. It has no feature for `train`, which is depended on
 directly.
 
+What needs Unix says so with `cfg`; CI checks that the rest of the workspace builds on Windows. Unix-only: the facade's builder,
+`migrate` and `testing`, each family's `family` module, `rheon-experts-ssd`, `rheon-transport-jaccl` and the program
+(`rheon-cli`). `rheon-backend-metal` is macOS-only.
+
 | Layer | Crates | Notes |
 | ---- | ---- | ---- |
 | Core | `core` (dtypes, tensors, errors, the step IR and its values, plan passes, backend, store, sequence, architecture and capability traits) | No op families and no heavy dependencies. The IR lives in core because `Architecture::plan` returns it, and plan passes beside it, as its `pass` module |

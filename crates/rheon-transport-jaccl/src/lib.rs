@@ -3,8 +3,9 @@
 //!
 //! Requests and replies are copied once each way: into a channel's send slots, and out of its receive slots. A link without copies
 //! on its small channel ([`Link::connect_zero_copy`]) sends its requests from registered memory, its replies land in pinned memory
-//! where the device reads them, and the end that serves reads its requests where they landed.
+//! where the device reads them, and the end that serves reads its requests where they landed. On Unix, as `jaccl-rs` is.
 
+#![cfg(unix)]
 // Only where memory is given to jaccl-rs and parts of it are cut (`zero`).
 #![deny(unsafe_code)]
 

@@ -12,7 +12,6 @@ testing = ["dep:rheon-testing", "dep:rheon-weights-safetensors"]
 
 [dependencies]
 regex = "1"
-rheon.workspace = true
 serde_json.workspace = true
 rheon-chat.workspace = true
 rheon-tokens.workspace = true
@@ -26,6 +25,10 @@ rheon-testing = { workspace = true, optional = true }
 rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 
+
+# The builder's family; the builder is Unix-only.
+[target.'cfg(unix)'.dependencies]
+rheon.workspace = true
 [dev-dependencies]
 rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-mlx", "testing"] }
 rheon-arch-qwen4 = { path = ".", features = ["testing"] }
