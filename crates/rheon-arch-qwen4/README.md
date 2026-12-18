@@ -50,7 +50,9 @@ room, with `--experts DIR` for a folder of experts ([`rheon-cli`](../rheon-cli))
 
 - **Made-up models,** with experts and dense: on the CPU, against the authors' code after each first part of their layers, the
   layer that guesses and the n-gram hash included; on Metal, near the CPU's and both held to recorded logits
-  (`tests/devices.rs`). Through the builder on Metal (`tests/ready.rs`): the one with experts held to
+  (`tests/devices.rs`); on both, after each step of a prompt, decodes and checks taken whole and in part, every head's scores and
+  what each state keeps held to the bytes its hand loader recorded (`tests/baselines.rs`). Its mixers, streams and feeds load by
+  their descriptions (`rheon_decoder::spec`). Through the builder on Metal (`tests/ready.rs`): the one with experts held to
   recorded picks and log probabilities, the dense one the same bytes unquantized and in affine. Through the builder on the CPU:
   alone and on two ranks of uneven budgets in one process, one rank's bytes; read in each form above. The engine's suites run
   over the one with experts on the CPU (`tests/engine.rs`): the scheduler's, with its layer that guesses on and off; ranks, its
@@ -58,8 +60,9 @@ room, with `--experts DIR` for a folder of experts ([`rheon-cli`](../rheon-cli))
 - **The real checkpoint:** Qwen4-35B-A3B, `bf16` or with 4-bit experts, on one Apple silicon host (an Apple M4 Max (64 GB) or an
   Apple M4 Pro (48 GB)) and on both linked by Thunderbolt RDMA; `bf16` through `rheon run` on one host and two. Its own `bf16`
   files gave the same greedy tokens through today's builder as before, on the 64 GB host. Cut to four layers, on Metal, it gives
-  the authors' greedy pick after each of a prompt's 33 tokens and the next 10 decoded. Its 4-bit experts are written by
-  `examples/qwen4` (`qwen4-quantize`), until a migration quantizes.
+  the authors' greedy pick after each of a prompt's 33 tokens and the next 10 decoded. `tests/checkpoint.rs`, ignored, writes the
+  scores of a fixed prompt (the trunk's head) and of each token decoded after it (both heads) through the builder, to compare two
+  revisions bitwise. Its 4-bit experts are written by `examples/qwen4` (`qwen4-quantize`), until a migration quantizes.
 - **Open:** [plan 28](../../docs/plans/28-qwen4.md) (tiled products for prompts, a comparison with llama.cpp, what wasn't
   measured); whether escaped experts become the preset's ([#128](https://github.com/cylewitruk/rheon/issues/128)); an MLX
   conversion's norms ([#114](https://github.com/cylewitruk/rheon/issues/114)).

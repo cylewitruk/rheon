@@ -22,9 +22,10 @@ first.
   `arch-*` crate, passed in as values.
 - **A piece a model composed in code holds** (a mixer, a feed, a residual kind, ends) has a description beside its running trait:
   `Describe` and `Named` for what it is and the tensors it names, and its slot's loading (`LoadMixer`, `LoadFeed`, `LoadShortcut`,
-  `LoadEnds`; attention's pieces `LoadKeys`, `LoadHeadNorms`, `LoadRotation`), implemented by the description for the piece it makes
-  ([composition](../../../docs/design/composition.md#models-composed-in-code)). A family that loads by hand loads a described piece
-  through a `LoadCx` of its own, rather than a helper of its own. A kind of routed expert describes itself by `DescribesExpert`, a
+  `LoadEnds`; attention's pieces `LoadKeys`, `LoadReading`, `LoadHeadNorms`, `LoadRotation`), implemented by the description for the
+  piece it makes ([composition](../../../docs/design/composition.md#models-composed-in-code)); a residual kind names its last merge's
+  matrices apart if they differ from an entry's (`NamedShortcut`), and a norm stored less one says so (`NormWeight`). A family that
+  loads by hand loads a described piece through a `LoadCx` of its own, rather than a helper of its own. A kind of routed expert describes itself by `DescribesExpert`, a
   route by `RouteChoice` (with what it scores and picks by, as a guesser ranks) and `RouteOn`, and a way to run experts from routes
   on the device by `MakeRouted`; what is known of them before loading knows no backend, and the builder's loading contract is the
   spec's, implemented once, so a piece adds nothing to the builder. To run over ranks, a piece is also `Compared` (a name it keeps and

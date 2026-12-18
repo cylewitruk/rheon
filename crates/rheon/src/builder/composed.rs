@@ -65,7 +65,8 @@ use rheon_decoder::{
     spec::{
         self, Built, Choices, ComparedChoices, DenseKind, Desc, Describe, Described,
         DescribesExpert, ExpertsChoice, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, Map, Named,
-        Resolved, RouteChoice, RouteOn, RoutedExperts, RoutedKind, RowType, Spec, Value,
+        NamedShortcut, Resolved, RouteChoice, RouteOn, RoutedExperts, RoutedKind, RowType, Spec,
+        Value,
     },
 };
 use rheon_layers::{
@@ -530,7 +531,7 @@ where
     W: 'static,
     Desc<C::Mixer>: Named,
     Desc<C::Feed>: Named,
-    Desc<C::Shortcut>: Named,
+    Desc<C::Shortcut>: NamedShortcut,
     Desc<C::Ends>: Named + RowType,
 {
     type Choices = C;

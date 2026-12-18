@@ -85,6 +85,11 @@ impl<B: Backend, S: State<B>> States<B, S> {
     pub fn kept(&self, state: usize) -> Option<&S::Kept> {
         self.kept.get(state)
     }
+
+    /// Each state's settings, by number.
+    pub fn params(&self) -> &[S::Params] {
+        &self.params
+    }
 }
 
 impl<B: Backend, S: State<B>> States<B, S> {

@@ -84,15 +84,20 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 - **A piece describes itself** without `B` or `Q` (`Describe`): plain data, its sizes and the names of its tensors under its own,
   which it lists (`Named`). A piece without a description isn't held by a spec.
 - **A description loads its piece,** by a trait of its slot over `B` and `Q`: `LoadMixer<B, Q, M>` (its states' settings, its own
-  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`; and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its norms
-  of heads (`LoadHeadNorms<B, Q, N>`) and its rotation (`LoadRotation<B, Q, R>`). It is handed a `LoadCx`: the loader, the rows'
-  type and width, and the rotation tables made so far; a family that loads by hand makes one (`LoadCx::new`) to load a described
-  piece among its own. The running traits (`Mixer`, `Feed`, …) don't change for it.
-- **Pieces with descriptions:** two kinds of mixers, `Either<A, C>`, by `Or` of theirs; attention over all rows of plain or gated
-  keys (`GatedGrouped`, each head's gates beside its queries in one matrix), with or without RMS norms of heads (`RmsHeads`), turned
-  whole, in part (`PartialRotary`) or not; gated delta attention (`GatedDelta`), its convolution stored channel by channel; a gated
-  feed, and one scaled by a gate of its own (`Scaled`); plain residuals; table ends. The rows' type and width aren't a piece's, so
-  no description holds them. Qwen4 loads its gated delta, gated keys and shared feeds by these descriptions.
+  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`; and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its
+  reading (`LoadReading<B, Q, A>`: the state it keeps beside its keys', none for `All`, an index's pooled rows, which its run must
+  write), its norms of heads (`LoadHeadNorms<B, Q, N>`) and its rotation (`LoadRotation<B, Q, R>`). It is handed a `LoadCx`: the
+  loader, the rows' type and width, and the rotation tables made so far; a family that loads by hand makes one (`LoadCx::new`) to
+  load a described piece among its own. The running traits (`Mixer`, `Feed`, …) don't change for it.
+- **Pieces with descriptions:** two kinds of mixers, `Either<A, C>`, by `Or` of theirs; attention of plain or gated keys
+  (`GatedGrouped`, each head's gates beside its queries in one matrix), over all rows or those an index picks (`Indexed`: its
+  queries' and key's rows of one matrix, turned by the attention's frequencies and their table), with or without RMS norms of heads
+  (`RmsHeads`), turned whole, in part (`PartialRotary`) or not; gated delta attention (`GatedDelta`), its convolution stored channel
+  by channel; a gated feed, and one scaled by a gate of its own (`Scaled`); plain residuals, and gated streams (`GatedStreams`: an
+  entry's mixer injects, the last merge's doesn't; its matrices kept in their type where they share one the backends take, else
+  `f32`); table ends. A norm kept less one (`w`, applied as `1 + w`) is said by the description that reads it
+  (`NormWeight::LessOne`); none is by default. The rows' type and width aren't a piece's, so no description holds them. Qwen4 loads
+  its mixers, streams and feeds by these descriptions, its index, attention and layer that guesses sharing one rotation table.
 - **A spec** (`Spec<C>`) is the model's settings, its declarations and its runs, in order. A declaration is a part's weights, named
   once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
   copyable handle and may run any number of times (routed experts once, as experts run in several passes aren't built), its runs
@@ -100,10 +105,11 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   declaration ([terms](training.md#terms)). A mixer's run writes a state of its own
   unless it is given others (`States`); a mixer's run may read and write values of the step (`Passed`), a feed's passes none.
 - **Resolved once** (`Resolved`), knowing no backend: the decoder's layout, each part's declaration, each state's writer, and the
-  matrices it loads (`Resolved::names`). It refuses a declaration without its entry; a state that no part writes, or that two write;
-  a part that uses a state twice, or reads its rows of the step (`ReadsStep`) before their writer runs, while what earlier steps
-  kept (`ReadsKept`) may be read anywhere; a value read before a part writes it, or written twice; a feed that passes values; and
-  more parts than the decoder numbers, by the decoder's own rule. A run of another spec's declaration is refused when it is added.
+  matrices it loads (`Resolved::names`), the last merge's named apart from an entry's (`NamedShortcut`). It refuses a declaration
+  without its entry; a state that no part writes, or that two write; a part that uses a state twice, or reads its rows of the step
+  (`ReadsStep`) before their writer runs, while what earlier steps kept (`ReadsKept`) may be read anywhere; a value read before a
+  part writes it, or written twice; a feed that passes values; and more parts than the decoder numbers, by the decoder's own rule.
+  A run of another spec's declaration is refused when it is added.
   `load` reads each declaration once, and `build` makes the decoder, `Decoder<Described<C, Q>, B>`, whose settings are the resolved
   spec; the builder does both (`Engine::composed`, [below](#builder)).
 - **A family may be its spec.** Llama's crate is its config, read of a `config.json`, and its spec of it (`rheon_arch_llama::spec`),

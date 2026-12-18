@@ -7,7 +7,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4, hash, load_dense, load_with_rows};
+use rheon_arch_qwen4::{
+    Config, Experts, FeedKind, LayerKind, Qwen4, hash, load_dense, load_with_rows,
+};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture as _, Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft,
@@ -135,6 +137,23 @@ fn each_first_part_of_the_layers_is_the_authors() {
             tokens,
         )
     });
+}
+
+#[test]
+fn a_model_of_gated_delta_alone_needs_no_index() {
+    let source = source("dense");
+    let tokens = tokens(&source);
+    let indexed = cut(config("dense"), 3);
+    assert!(!indexed.layers.contains(&LayerKind::Indexed));
+    let mut alone = indexed.clone();
+    alone.index = None;
+
+    let scores = |config: &Config| {
+        let model = dense(&source, config);
+        let mut sequence = Sequence::new(model.state().unwrap());
+        step((&model, model.config()), &mut sequence, &tokens)
+    };
+    assert_eq!(bits(&scores(&alone)), bits(&scores(&indexed)));
 }
 
 #[test]

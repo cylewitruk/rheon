@@ -11,11 +11,11 @@ use rheon_layers::{
         Best, OfScores, Packed, Parted, Raw, RoundedSoftmax, Sigmoid, Softmax, SqrtSoftplus,
         Swiglu, Table as ByTable,
     },
-    residual::Plain,
+    residual::{GatedStreams, Plain},
 };
 use rheon_mixers::{
-    Attention, Either, GatedDelta, GatedGrouped, Grouped, NoNorms, NoRotation, Or, PartialRotary,
-    RmsHeads, Rotary,
+    Attention, Either, GatedDelta, GatedGrouped, Grouped, Indexed, NoNorms, NoRotation, Or,
+    PartialRotary, RmsHeads, Rotary,
 };
 use serde_json::json;
 pub use serde_json::{Map, Value};
@@ -353,7 +353,22 @@ impl Compared for RmsHeads {
     const PIECE: &'static str = "rms_heads";
 
     fn compared(desc: &Self::Description) -> Value {
-        json!({ "eps": exact(desc.eps) })
+        json!({ "eps": exact(desc.eps), "norm": named(&desc.norm) })
+    }
+}
+
+/// Its index, the frequencies it turns by, and its norms.
+impl Compared for Indexed {
+    const PIECE: &'static str = "indexed";
+
+    fn compared(desc: &Self::Description) -> Value {
+        let i = &desc.index;
+        json!({
+            "index": { "heads": i.heads, "dim": i.dim, "topk": i.topk, "block": i.block, "tail": i.tail },
+            "frequencies": frequencies(&desc.frequencies),
+            "eps": exact(desc.eps),
+            "norm": named(&desc.norm),
+        })
     }
 }
 
@@ -414,6 +429,19 @@ impl Compared for Plain {
 
     fn compared(desc: &Self::Description) -> Value {
         json!({ "eps": exact(desc.eps), "rounding": named(&desc.rounding) })
+    }
+}
+
+impl Compared for GatedStreams {
+    const PIECE: &'static str = "gated_streams";
+
+    fn compared(desc: &Self::Description) -> Value {
+        json!({
+            "streams": desc.streams,
+            "rank": desc.rank,
+            "eps": exact(desc.eps),
+            "norm": named(&desc.norm),
+        })
     }
 }
 
@@ -488,11 +516,12 @@ mod tests {
     use std::assert_matches;
 
     use rheon_layers::{
-        attn::{Frequencies, Scaling},
+        attn::{Frequencies, PooledIndex, Scaling},
         ffn::SwigluArithmetic,
     };
 
     use super::*;
+    use crate::spec::{GatedStreamsSpec, IndexedSpec, NormWeight, RmsHeadsSpec};
 
     /// A piece of one's own whose settings hold a `piece`.
     struct Claims;
@@ -608,5 +637,49 @@ mod tests {
         there["rows"] = "BF16".into();
         let error = agree(&here, &there).unwrap_err();
         assert_matches!(error, Error::InvalidConfig(m) if m == "the ranks' rows differ: \"F32\" here, \"BF16\" there");
+    }
+
+    #[test]
+    fn norms_stored_less_one_are_told_apart_from_norms_as_applied() {
+        let index = PooledIndex {
+            heads: 2,
+            dim: 4,
+            topk: 4,
+            block: 2,
+            tail: true,
+        };
+        let frequencies = Frequencies {
+            dim: 4,
+            theta: 10_000.0,
+            scaling: Scaling::None,
+        };
+
+        // Each piece's tree with its norms as applied, then less one.
+        let heads = |norm| {
+            tree::<RmsHeads>(&RmsHeadsSpec {
+                norm,
+                ..RmsHeadsSpec::new(1e-6)
+            })
+        };
+        let indexed = |norm| {
+            let spec = IndexedSpec {
+                norm,
+                ..IndexedSpec::new(index, frequencies, 1e-6)
+            };
+            tree::<Indexed>(&spec)
+        };
+        let streams = |norm| {
+            let spec = GatedStreamsSpec {
+                norm,
+                ..GatedStreamsSpec::new(4, 8, 1e-6)
+            };
+            tree::<GatedStreams>(&spec)
+        };
+        let both = [NormWeight::AsApplied, NormWeight::LessOne];
+        for [applied, less_one] in [both.map(heads), both.map(indexed), both.map(streams)] {
+            agree(&applied, &sent(&applied)).unwrap();
+            let error = agree(&applied, &sent(&less_one)).unwrap_err();
+            assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `settings.norm`: \"AsApplied\" here, \"LessOne\" there"));
+        }
     }
 }

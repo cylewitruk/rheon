@@ -12,11 +12,17 @@ use rheon_decoder::{
     Copied, Decoder, DraftLayout, Gated, Layout, Loaded, LoadedDraft, Model, NGrams, NGramsParams,
     NGramsWeights, NoTokens, Part, Routed, Scaled, StreamJoin, StreamJoinParams, StreamJoinWeights,
     Table, TableParams, TableWeights, Tables, Uses, Work,
-    spec::{GatedGroupedSpec, GatedSpec, LoadCx, LoadFeed, LoadKeys as _, LoadMixer},
+    spec::{
+        AttentionSpec, Desc, GatedGroupedSpec, GatedSpec, GatedStreamsSpec, HeadSizes, IndexedSpec,
+        LoadCx, LoadFeed, LoadMixer, LoadShortcut, NormWeight, RmsHeadsSpec,
+    },
 };
 use rheon_experts::{Home, Part as StackedPart, Stacks};
 use rheon_layers::{
-    attn::{AttendPicked, ExpandBlocks, PickBest, PoolKeys, RectifiedScores, Rotate, Softmax},
+    attn::{
+        AttendPicked, ExpandBlocks, Frequencies, PickBest, PoolKeys, RectifiedScores, Rotate,
+        Softmax,
+    },
     base::{
         Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
         load::row_type,
@@ -31,8 +37,8 @@ use rheon_layers::{
     ssm::{GatedDelta as DeltaOps, ShortConv},
 };
 use rheon_mixers::{
-    Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedGrouped, Grouped,
-    Indexed, IndexedWeights, Mixer as MixerOf, Or, PartialRotary, RmsHeads, RmsHeadsWeights,
+    Attention, Either, GatedDelta, GatedGrouped, Indexed, Mixer as MixerOf, Or, PartialRotary,
+    RmsHeads,
 };
 use rheon_states::State;
 
@@ -235,144 +241,101 @@ impl<Q: QuantFormat> Model for Qwen4Dense<Q> {
     }
 }
 
-/// Reads tensors of a Qwen4's text model, whose RMS norms' weights are stored as `w` and applied as `1 + w`.
+/// Reads tensors of a Qwen4's text model, whose RMS norms' weights are stored as `w` and applied as `1 + w`: its mixers and streams by
+/// their descriptions, sharing one rotation table, the rest by hand.
 struct Reader<'a, B: Backend, Q, T> {
-    loader: Loader<'a, B, Q, T>,
+    cx: LoadCx<'a, B, Q, T>,
     config: &'a Config,
     home: Home,
-    table: Arc<B::Buffer>,
+    streams: GatedStreamsSpec,
+}
+
+/// The mixers' descriptions: gated delta attention's, or indexed attention's.
+type MixerSpec = Desc<Mixer>;
+
+/// Its streams, their norms stored less one.
+fn gated_streams(c: &Config) -> GatedStreamsSpec {
+    let s = &c.streams;
+    GatedStreamsSpec {
+        norm: NormWeight::LessOne,
+        ..GatedStreamsSpec::new(s.streams, s.rank, s.norm_eps)
+    }
+}
+
+/// Indexed attention, its rows turned `shift` places past their own: gated keys, norms of heads and the index's stored less one, and
+/// heads that turn in part, as the index's do.
+fn indexed(
+    c: &Config,
+    shift: usize,
+) -> Result<AttentionSpec<GatedGroupedSpec, IndexedSpec, (), RmsHeadsSpec, Frequencies>> {
+    let settings = (c.index)
+        .ok_or_else(|| Error::InvalidConfig("indexed attention without an index".into()))?;
+    let a = &c.attend;
+    Ok(AttentionSpec {
+        heads: HeadSizes {
+            heads: a.heads,
+            key_heads: a.key_heads,
+            key: a.key,
+            value: a.value,
+            scale: a.scale,
+        },
+        shift,
+        keys: GatedGroupedSpec::default(),
+        reading: IndexedSpec {
+            norm: NormWeight::LessOne,
+            ..IndexedSpec::new(settings.index, c.frequencies, settings.eps)
+        },
+        combine: (),
+        norms: RmsHeadsSpec {
+            norm: NormWeight::LessOne,
+            ..RmsHeadsSpec::new(c.norm_eps)
+        },
+        rotation: c.frequencies,
+    })
 }
 
 impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
     /// The weight `name` of an RMS norm, `len` values, as it is applied.
     fn applied(&self, name: &str, len: usize) -> Result<B::Buffer> {
-        let values = self.loader.values(&format!("{name}.weight"), &[len])?;
-        self.loader
-            .f32s(&values.iter().map(|w| 1.0 + w).collect::<Vec<_>>())
+        NormWeight::LessOne.load(&self.cx, name, len)
     }
 
-    /// A mixer of the streams, `name`, which injects if it has `inject`.
-    fn streams(&self, name: &str, inject: bool) -> Result<StreamWeights<B>> {
-        let s = &self.config.streams;
-        let wide = s.streams * s.hidden;
-        let mut parts = vec![
-            ("input_mix_weight_down", [s.rank, wide]),
-            ("input_mix_weight_up", [wide, s.rank]),
-        ];
-        if inject {
-            parts.push(("block_inject_weight", [s.streams, wide]));
-        }
-        let names: Vec<String> = parts
-            .iter()
-            .map(|(part, _)| format!("{name}.{part}.weight"))
-            .collect();
-        let types = (names.iter())
-            .map(|name| Ok(self.loader.source.require(name)?.desc().dtype))
-            .collect::<Result<Vec<_>>>()?;
-        // As stored if they share a type that backends take, else widened to `f32`.
-        let stored = match types[..] {
-            [first, ..]
-                if types.iter().all(|t| *t == first)
-                    && [DType::BF16, DType::F32].contains(&first) =>
-            {
-                first
-            }
-            _ => DType::F32,
-        };
-        let mut matrices = (names.iter().zip(&parts)).map(|(name, (_, shape))| {
-            if stored == DType::F32 {
-                self.loader.tensor(name, shape)
-            } else {
-                Ok(self.loader.stored(name, shape)?.0)
-            }
-        });
-        let mut next = || {
-            matrices
-                .next()
-                .unwrap_or_else(|| unreachable!("a matrix a part"))
-        };
-        Ok(StreamWeights {
-            stored,
-            norm: self.applied(&format!("{name}.hc_norm"), wide)?,
-            down: next()?,
-            up: next()?,
-            inject: inject.then(&mut next).transpose()?,
-        })
-    }
-
-    /// What reads the past in layer `name`, its rows turned `shift` places past their own: its state's settings, its own settings
-    /// and its weights.
-    fn mixer(&self, name: &str, kind: LayerKind, shift: usize) -> Result<MixerParts<B, Q>>
+    /// What reads the past in layer `name`, of kind `kind`, its rows turned `shift` places past their own, its state used as `used`
+    /// says: its state's settings, its own settings and its weights.
+    fn mixer(
+        &mut self,
+        name: &str,
+        kind: LayerKind,
+        shift: usize,
+        used: StateUse,
+    ) -> Result<MixerParts<B, Q>>
     where
         B: Qwen4Ops<Q>,
     {
         let c = self.config;
-        match kind {
-            LayerKind::Delta => {
-                let mut cx = LoadCx::new(self.loader, c.delta.dtype, c.delta.hidden);
-                let (layer, weights) = LoadMixer::<_, _, GatedDelta>::load(
-                    &delta(&c.delta),
-                    &mut cx,
-                    &format!("{name}.linear_attn"),
-                )?;
-                Ok((
-                    Or::First(layer.state()?),
-                    Or::First(layer),
-                    Or::First(weights),
-                ))
-            }
-            LayerKind::Indexed => {
-                let attention = format!("{name}.self_attn");
-                let index = format!("{attention}.indexer");
-                let settings = c.index.ok_or_else(|| {
-                    Error::InvalidConfig("indexed attention without an index".into())
-                })?;
-                let i = &settings.index;
-                let projection = [(i.heads + 1) * i.dim, c.hidden];
-                let rows = |range| {
-                    let matrix = self.loader.rows(
-                        &format!("{index}.index_qk_proj"),
-                        projection,
-                        &[range],
-                    )?;
-                    Ok::<_, Error>(Product { matrix, bias: None })
-                };
-                let width = c.attend.key;
-                let mut cx = LoadCx::new(self.loader, c.attend.dtype, c.hidden);
-                let keys = GatedGroupedSpec::default().load(&mut cx, &c.attend, &attention)?;
-                let weights = AttentionWeights {
-                    keys,
-                    reading: IndexedWeights {
-                        queries: rows(0..i.heads * i.dim)?,
-                        key: rows(i.heads * i.dim..(i.heads + 1) * i.dim)?,
-                        q_norm: self.applied(&format!("{index}.q_layernorm"), i.dim)?,
-                        k_norm: self.applied(&format!("{index}.k_layernorm"), i.dim)?,
-                        frequencies: Arc::clone(&self.table),
-                    },
-                    combine: (),
-                    norms: RmsHeadsWeights {
-                        queries: self.applied(&format!("{attention}.q_norm"), width)?,
-                        keys: self.applied(&format!("{attention}.k_norm"), width)?,
-                    },
-                    rotation: Arc::clone(&self.table),
-                };
-                let params = AttentionParams {
-                    hidden: c.hidden,
-                    attend: c.attend,
-                    reading: settings,
-                    combine: (),
-                    norms: c.norm_eps,
-                    rotation: c.frequencies.dim,
-                    shift,
-                };
-                let state = (
-                    Grouped::state(&c.attend, None)?,
-                    Indexed::state(c.attend.dtype, &settings)?,
-                );
-                Ok((Or::Second(state), Or::Second(params), Or::Second(weights)))
-            }
-        }
+        let (mixer, under): (MixerSpec, _) = match kind {
+            LayerKind::Delta => (Or::First(delta(&c.delta)), "linear_attn"),
+            LayerKind::Indexed => (Or::Second(indexed(c, shift)?), "self_attn"),
+        };
+        let states = LoadMixer::<B, Q, Mixer>::states(&mixer, &self.cx, &[used])?;
+        let [state] = <[_; 1]>::try_from(states).map_err(|states| {
+            Error::InvalidConfig(format!("a mixer of {} states", states.len()))
+        })?;
+        let name = format!("{name}.{under}");
+        let (params, weights) = LoadMixer::<B, Q, Mixer>::load(&mixer, &mut self.cx, &name)?;
+        Ok((state, params, weights))
     }
+
+    /// The weights by which a part enters the streams, named `name`.
+    fn entry(&mut self, name: &str) -> Result<StreamWeights<B>> {
+        LoadShortcut::<B, Q, GatedStreams>::entry(&self.streams, &mut self.cx, name)
+    }
+
+    /// The weights of a last merge of the streams, named `name`.
+    fn last(&mut self, name: &str) -> Result<StreamWeights<B>> {
+        LoadShortcut::<B, Q, GatedStreams>::last(&self.streams, &mut self.cx, name)
+    }
+
     /// How the layer that guesses joins the trunk's streams and the embedding of the token after.
     fn join(&self) -> Result<(StreamJoinParams, StreamJoinWeights<B::Matrix, B>)> {
         let c = self.config;
@@ -382,10 +345,8 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
             streams: c.streams.streams,
             eps: c.norm_eps,
         };
-        let matrix = |name: &str| {
-            self.loader
-                .matrix(&format!("{GUESSES}{name}"), c.hidden, c.hidden)
-        };
+        let matrix =
+            |name: &str| (self.cx.loader).matrix(&format!("{GUESSES}{name}"), c.hidden, c.hidden);
         let weights = StreamJoinWeights {
             embed_norm: self.applied(&format!("{GUESSES}pre_fc_norm_embedding"), c.hidden)?,
             stream_norm: self.applied(
@@ -401,7 +362,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
     /// Checks `hash`, derived from the settings, against the buffers that the checkpoint keeps of it under `name`, if it does:
     /// `layer_multipliers`, `ngram_heads_vocab_sizes` and `ngram_heads_offsets`, of `i64`.
     fn check_hash(&self, name: &str, hash: &NGramHash) -> Result<()> {
-        let source = self.loader.source;
+        let source = self.cx.loader.source;
         // Of `len` values, if it's kept.
         let longs = |name: &str, len: usize| -> Result<Option<Vec<u64>>> {
             let Some((dtype, shape, bytes)) = source.raw(name) else {
@@ -478,7 +439,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
         // In shards, or whole.
         let shards: Vec<String> = (0..=u16::MAX)
             .map(|i| format!("{table}.shard_{i}"))
-            .take_while(|shard| Q::held(self.loader.source, shard).is_some())
+            .take_while(|shard| Q::held(self.cx.loader.source, shard).is_some())
             .collect();
         // Gathered by the host, not joined.
         let from_host = open
@@ -503,18 +464,14 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
             .transpose()?;
         let tables = match (from_host, shards.is_empty()) {
             (Some(tables), _) => tables,
-            (None, true) => Tables::InMemory(self.loader.matrix(&table, rows, width)?),
-            (None, false) => Tables::InMemory(self.loader.joined(&shards, [rows, width])?),
+            (None, true) => Tables::InMemory(self.cx.loader.matrix(&table, rows, width)?),
+            (None, false) => Tables::InMemory(self.cx.loader.joined(&shards, [rows, width])?),
         };
         let product = |part: &str, out| {
-            let matrix = self
-                .loader
-                .matrix(&format!("{name}.{part}"), out, n.embed)?;
+            let matrix = (self.cx.loader).matrix(&format!("{name}.{part}"), out, n.embed)?;
             Ok::<_, Error>(Product { matrix, bias: None })
         };
-        let conv = self
-            .loader
-            .values(&format!("{name}.conv1d.weight"), &[wide, 1, n.taps])?;
+        let conv = (self.cx.loader).values(&format!("{name}.conv1d.weight"), &[wide, 1, n.taps])?;
         let weights = NGramsWeights {
             tables,
             key: product("key_proj", wide)?,
@@ -522,7 +479,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
             key_norm: self.applied(&format!("{name}.norm_key"), wide)?,
             stream_norm: self.applied(&format!("{name}.norm_query"), wide)?,
             conv_norm: self.applied(&format!("{name}.norm_conv"), wide)?,
-            conv: self.loader.f32s(&conv)?,
+            conv: self.cx.loader.f32s(&conv)?,
         };
         Ok((params, weights))
     }
@@ -535,10 +492,10 @@ type StateParams<M, B> = <rheon_decoder::StateOf<M, B> as State<B>>::Params;
 /// The layers and ends of a Qwen4, and its layer that guesses if the settings ask for it. `tokens` gives the `at`-th n-gram part,
 /// before layer `layer`, and its state's settings; `follows` what follows a layer's mixer, of its feed `name`, as layer `layer` of
 /// experts.
-fn body<M, B, Q, T, F, U>(
-    reader: &Reader<'_, B, Q, T>,
-    tokens: impl Fn(usize, usize) -> Result<(StateParams<M, B>, PartOf<M, B>)>,
-    follows: impl Fn(&str, u16) -> Result<PartOf<M, B>>,
+fn body<'a, M, B, Q, T, F, U>(
+    reader: &mut Reader<'a, B, Q, T>,
+    tokens: impl Fn(&mut Reader<'a, B, Q, T>, usize, usize) -> Result<(StateParams<M, B>, PartOf<M, B>)>,
+    follows: impl Fn(&mut Reader<'a, B, Q, T>, &str, u16) -> Result<PartOf<M, B>>,
 ) -> Result<Loaded<M, B>>
 where
     M: Model<
@@ -564,7 +521,7 @@ where
     let (mut states, mut later) = (Vec::with_capacity(layers + ngrams.len()), Vec::new());
     for (layer, &kind) in c.layers.iter().enumerate() {
         if let Some(at) = ngrams.iter().position(|&l| l == layer) {
-            let (state, work) = tokens(layer, at)?;
+            let (state, work) = tokens(reader, layer, at)?;
             later.push(state);
             parts.push(Part {
                 work,
@@ -572,37 +529,41 @@ where
             });
         }
         let name = format!("{prefix}layers.{layer}");
-        let (state, params, weights) = reader.mixer(&name, kind, 0)?;
+        let used = written(layer)?;
+        let (state, params, weights) = reader.mixer(&name, kind, 0, used)?;
         states.push(state);
         let at =
             u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+        let follows = follows(reader, &format!("{name}.mlp"), at)?;
         parts.extend(layer_parts(
             reader,
             &name,
-            (written(layer)?, params, weights),
-            follows(&format!("{name}.mlp"), at)?,
+            (used, params, weights),
+            follows,
         )?);
     }
     // The n-grams' states follow the layers', as the layout has them.
     states.extend(later);
+    let shortcut =
+        LoadShortcut::<B, Q, GatedStreams>::params(&reader.streams, c.streams.dtype, c.hidden);
     let draft = if c.guessing {
         let name = format!("{GUESSES}layers.0");
-        let (state, params, weights) = reader.mixer(&name, LayerKind::Indexed, 1)?;
         let used = written(states.len())?;
+        let (state, params, weights) = reader.mixer(&name, LayerKind::Indexed, 1, used)?;
         let at =
             u16::try_from(layers).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
-        let follows = follows(&format!("{name}.mlp"), at)?;
+        let follows = follows(reader, &format!("{name}.mlp"), at)?;
         Some(LoadedDraft {
             states: vec![state],
             parts: layer_parts(reader, &name, (used, params, weights), follows)?.into(),
-            shortcut: c.streams,
+            shortcut,
             join: reader.join()?,
-            last: reader.streams(&format!("{GUESSES}hyper_connection_mixer"), false)?,
+            last: reader.last(&format!("{GUESSES}hyper_connection_mixer"))?,
         })
     } else {
         None
     };
-    let loader = &reader.loader;
+    let loader = &reader.cx.loader;
     let embedding = Arc::new(loader.matrix(&format!("{prefix}embed_tokens"), c.vocab, c.hidden)?);
     let head = if c.tied {
         Arc::clone(&embedding)
@@ -612,8 +573,8 @@ where
     Ok(Loaded {
         states,
         parts,
-        shortcut: c.streams,
-        last: reader.streams(&format!("{prefix}hyper_connection_mixer"), false)?,
+        shortcut,
+        last: reader.last(&format!("{prefix}hyper_connection_mixer"))?,
         ends: (
             TableParams {
                 dtype: c.streams.dtype,
@@ -628,7 +589,7 @@ where
 
 /// The parts of layer `name`: what reads the past, then what follows it, each with its weights of joining the streams.
 fn layer_parts<M, B, Q, T>(
-    reader: &Reader<'_, B, Q, T>,
+    reader: &mut Reader<'_, B, Q, T>,
     name: &str,
     mixer: (StateUse, MixerParams<B, Q>, MixerWeights<B, Q>),
     follows: PartOf<M, B>,
@@ -647,12 +608,12 @@ where
             used.into(),
             params,
             weights,
-            reader.streams(&format!("{name}.attn_hyper_connection"), true)?,
+            reader.entry(&format!("{name}.attn_hyper_connection"))?,
         ),
         Part {
             work: follows,
             shortcut: Some(Arc::new(
-                reader.streams(&format!("{name}.mlp_hyper_connection"), true)?,
+                reader.entry(&format!("{name}.mlp_hyper_connection"))?,
             )),
         },
     ])
@@ -826,12 +787,11 @@ fn reader<'a, B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
         format,
         source,
     };
-    let table = Arc::new(loader.f32s(&config.frequencies.table())?);
     Ok(Reader {
-        loader,
+        cx: LoadCx::new(loader, config.streams.dtype, config.hidden),
         config,
         home,
-        table,
+        streams: gated_streams(config),
     })
 }
 
@@ -913,26 +873,25 @@ where
     else {
         return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
     };
-    let r = reader(&*backend, format, source, &c)?;
+    let mut r = reader(&*backend, format, source, &c)?;
     let dtype = c.streams.dtype;
-    let tokens = |layer, at| {
+    let tokens = |r: &mut Reader<'_, B, Q, _>, layer, at| {
         let (params, weights) = r.ngrams(layer, at, open)?;
         let state = Or::First(params.state()?);
         let used = written(c.layers.len() + at)?;
         Ok((state, Work::Tokens((used, params, weights))))
     };
-    let follows = |mlp: &str, at: u16| {
-        let mut cx = LoadCx::new(r.loader, dtype, c.hidden);
+    let follows = |r: &mut Reader<'_, B, Q, _>, mlp: &str, at: u16| {
         let (params, weights) =
-            LoadFeed::<_, _, Scaled<Gated>>::load(&shared(inner), &mut cx, mlp)?;
+            LoadFeed::<_, _, Scaled<Gated>>::load(&shared(inner), &mut r.cx, mlp)?;
         Ok(Work::Experts(at, Some((params, Arc::new(weights)))))
     };
-    let model = body::<Qwen4Moe<Q, H>, B, Q, _, _, _>(&r, tokens, follows)?;
+    let model = body::<Qwen4Moe<Q, H>, B, Q, _, _, _>(&mut r, tokens, follows)?;
     let mut routers = BTreeMap::new();
     for (at, mlp) in feeds(&c, r.home.prefix).into_iter().enumerate() {
         let at = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
         let gate = format!("{mlp}.gate");
-        routers.insert(at, router(&r.loader, dtype, [experts, c.hidden], &gate)?);
+        routers.insert(at, router(&r.cx.loader, dtype, [experts, c.hidden], &gate)?);
     }
     let normalize = if normalize {
         Normalize::Always
@@ -966,16 +925,16 @@ where
     let FeedKind::Dense { inner } = c.feed else {
         return Err(Error::InvalidConfig("a Qwen4 with experts".into()));
     };
-    let r = reader(&*backend, format, source, &c)?;
-    let dtype = c.streams.dtype;
-    let tokens = |_, _| Err(Error::InvalidConfig("a dense Qwen4 with n-grams".into()));
-    let follows = |mlp: &str, _| {
-        let mut cx = LoadCx::new(r.loader, dtype, c.hidden);
+    let mut r = reader(&*backend, format, source, &c)?;
+    let tokens = |_: &mut Reader<'_, B, Q, _>, _, _| {
+        Err(Error::InvalidConfig("a dense Qwen4 with n-grams".into()))
+    };
+    let follows = |r: &mut Reader<'_, B, Q, _>, mlp: &str, _| {
         let feed = GatedSpec::new(inner, SwigluArithmetic::DEFAULT);
-        let (params, weights) = LoadFeed::<_, _, Gated>::load(&feed, &mut cx, mlp)?;
+        let (params, weights) = LoadFeed::<_, _, Gated>::load(&feed, &mut r.cx, mlp)?;
         Ok(Work::Feed((params, Arc::new(weights))))
     };
-    let model = body::<Qwen4Dense<Q>, B, Q, _, _, _>(&r, tokens, follows)?;
+    let model = body::<Qwen4Dense<Q>, B, Q, _, _, _>(&mut r, tokens, follows)?;
     drop(r);
     Decoder::new(backend, c, model)
 }
