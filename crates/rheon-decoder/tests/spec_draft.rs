@@ -13,7 +13,7 @@ use rheon_decoder::{
     spec::{
         AttentionSpec, Composed, ExpertsSpec, GatedSpec, GatedStreamsSpec, GroupedSpec, HeadSizes,
         NGramsSpec, Name, OfScoresSpec, PlainSpec, RouteSpec, RoutedExperts, RoutesSpec, Spec,
-        StreamJoinSpec, TableSpec,
+        StreamJoinSpec, TableSpec, UsedState,
     },
 };
 use rheon_layers::{
@@ -222,6 +222,49 @@ fn a_layer_that_guesses_is_laid_out_after_the_trunk_its_states_after_theirs() {
     twice.declare_experts(experts(), Name::under("x"), Name::under("x_norm"), 1);
     let error = twice.resolve().unwrap_err();
     assert_matches!(error, Error::InvalidConfig(m) if m.contains("two declarations of experts numbered 1"));
+}
+
+#[test]
+fn a_layer_that_guesses_uses_only_states_of_its_own() {
+    // The trunk's mixer names its state; the layer that guesses' mixer uses `states`.
+    let guessing = |states: Vec<UsedState>| {
+        let trunk = trunk().layers(1, |layer| {
+            layer
+                .mixer(attention(0), "self_attn")
+                .after("attn_hyper_connection")
+                .uses([UsedState::named("keys", Effect::Writes)]);
+        });
+        trunk.draft(StreamJoinSpec::new(2, 1e-6), Name::root("mtp"), |draft| {
+            draft.layer("layers.0", |layer| {
+                layer
+                    .mixer(attention(1), "self_attn")
+                    .after("attn_hyper_connection")
+                    .uses(states);
+            });
+            draft.last("hyper_connection_mixer");
+        })
+    };
+
+    // Its own, said or by default, is laid out as by default: after the trunk's two.
+    let resolved = guessing(vec![UsedState::own()]).resolve().unwrap();
+    let draft = resolved.draft().unwrap();
+    let want = Uses::from(StateUse {
+        state: 2,
+        effect: Effect::Writes,
+    });
+    assert_eq!(draft.layout().parts, [Work::Mixer(want)]);
+    assert_eq!(resolved.state("keys"), Some(1));
+
+    // The trunk's, read, or one it names and writes, are refused; so is one of its own given another way, or none.
+    for states in [
+        vec![UsedState::named("keys", Effect::ReadsKept)],
+        vec![UsedState::named("pairs", Effect::Writes)],
+    ] {
+        let error = guessing(states).resolve().unwrap_err();
+        assert_matches!(error, Error::InvalidConfig(m) if m == "part 3 of a layer that guesses names states or passes values: its states are its own");
+    }
+    let error = guessing(Vec::new()).resolve().unwrap_err();
+    assert_matches!(error, Error::InvalidConfig(m) if m.contains("other than in its first part over pairs"));
 }
 
 #[test]

@@ -1,4 +1,5 @@
-//! A spec resolved once, into what the decoder runs: its parts as a layout, each naming its declaration, and its states numbered.
+//! A spec resolved once, into what the decoder runs: its parts as a layout, each naming its declaration, and its states and values
+//! numbered.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,13 +15,13 @@ use rheon_core::{
 use rheon_layers::moe::check_route_sizes;
 
 use super::{
-    Choices, Declaration, Desc, Drafted, Name, Named, NamedJoin, NamedShortcut, PartKind, RoutesOf,
-    RowType, Run, Spec, States, fresh,
+    Choices, Declaration, Desc, Drafted, Name, Named, NamedJoin, NamedShortcut, PartKind, PartRef,
+    Passed, RoutesOf, RowType, Run, Spec, StateRef, UsedState,
 };
 use crate::{DraftLayout, Layout, Uses, Work, experts_arithmetic, part_number};
 
-/// A spec, resolved: the parts it runs as the decoder's layout, the declaration each runs, which part writes each state, and its
-/// settings. It knows no backend; loading borrows it.
+/// A spec, resolved: the parts it runs as the decoder's layout, the declaration each runs, which part writes each state, the numbers of
+/// its named states and values, and its settings. It knows no backend; loading borrows it.
 pub struct Resolved<C: Choices> {
     hidden: usize,
     rows: Option<DType>,
@@ -34,6 +35,8 @@ pub struct Resolved<C: Choices> {
     layout: Layout,
     declared: Vec<u32>,
     writers: Vec<u16>,
+    states: BTreeMap<String, u16>,
+    values: Vec<String>,
     draft: Option<ResolvedDraft<C>>,
 }
 
@@ -94,6 +97,22 @@ impl<C: Choices> Resolved<C> {
     /// The part that writes each state, by the state's number.
     pub fn writers(&self) -> &[u16] {
         &self.writers
+    }
+
+    /// The number of the state named `name`, if a part of the trunk writes one so named.
+    pub fn state(&self, name: &str) -> Option<u16> {
+        self.states.get(name).copied()
+    }
+
+    /// The number of the value named `name`, if a part writes one so named.
+    pub fn value(&self, name: &str) -> Option<u16> {
+        let at = self.values.iter().position(|value| value == name)?;
+        u16::try_from(at).ok()
+    }
+
+    /// The values' names, by number.
+    pub fn values(&self) -> &[String] {
+        &self.values
     }
 
     /// Its declarations, by number: the trunk's.
@@ -333,20 +352,23 @@ impl<C: Choices> fmt::Debug for Resolved<C> {
             .field("layout", &self.layout)
             .field("declared", &self.declared)
             .field("writers", &self.writers)
+            .field("states", &self.states)
+            .field("values", &self.values)
             .finish_non_exhaustive()
     }
 }
 
 impl<C: Choices> Spec<C> {
-    /// The spec resolved, once: its runs as parts, their states numbered in the order their parts run, what they pass checked; its layer
-    /// that guesses, if it has one, after them, its states after theirs and the waiting row's last. Fails without its ends, its
-    /// shortcut or its last merge's name, or a layer that guesses without its own, or that reads the past other than in its first
-    /// part, over pairs, or runs other parts than feeds and experts after it; for a declaration without the name of its entry into
-    /// the streams, but a part that reads the step's tokens, which has none; for a feed, experts or a part of tokens that pass values;
-    /// for experts without the spec's routes, routes to none of the experts or to more than there are, or to more than a `u16` numbers;
-    /// for two declarations of experts numbered alike, the layer that guesses' among them, or experts run twice; for a state that no
-    /// part writes, or two do, used twice by one part, or read in the step before its writer runs; for a value read before it is
-    /// written, or written twice; or for more parts than the decoder numbers, or states than a `u16` does.
+    /// The spec resolved, once: its runs as parts, their states numbered in the order their writers run and their values in the order
+    /// they are written; its layer that guesses, if it has one, after them, its states after theirs and the waiting row's last. Fails
+    /// without its ends, its shortcut or its last merge's name, or a layer that guesses without its own, or that reads the past other
+    /// than in its first part, over pairs of its own, or runs other parts than feeds and experts after it; for a declaration without the
+    /// name of its entry into the streams, but a part that reads the step's tokens, which has none; for states given to a part that
+    /// isn't a mixer, or a feed, experts or a part of tokens that pass values; for experts without the spec's routes, routes to none
+    /// of the experts or to more than there are, or to more than a `u16` numbers; for two declarations of experts numbered alike, the
+    /// layer that guesses' among them, or experts run twice; for a named state that no part writes, or two do, used twice by one
+    /// part, or read in the step before its writer runs, or a state of a part's own that it reads; for a value read before it is
+    /// written, or written twice; or for more parts than the decoder numbers, or states or values than a `u16` does.
     pub fn resolve(self) -> Result<Resolved<C>> {
         let missing = |what: &str| Error::InvalidConfig(format!("a spec without its {what}"));
         let shortcut = self.shortcut.ok_or_else(|| missing("shortcut"))?;
@@ -359,41 +381,24 @@ impl<C: Choices> Spec<C> {
             check_route_sizes(routes.experts, routes.top)?;
         }
 
-        // The states that runs name, which they write; fresh states take the lowest numbers free after them, in order of runs.
-        let mut writers = BTreeMap::new();
-        for (at, run) in self.runs.iter().enumerate() {
-            if let Some(States::Given(uses)) = &run.states {
-                for used in uses.iter().filter(|used| used.effect == Effect::Writes) {
-                    let part = part_number(at)?;
-                    if writers.insert(used.state, part).is_some() {
-                        return Err(Error::InvalidConfig(format!(
-                            "state {} written by two parts",
-                            used.state
-                        )));
-                    }
-                }
-            }
-        }
-        let named: BTreeSet<u16> = writers.keys().copied().collect();
-        let mut free = (0..=u16::MAX).filter(|state| !named.contains(state));
-        let mut layout = Layout::with_capacity(self.runs.len());
-        let mut declared = Vec::with_capacity(self.runs.len());
+        let runs = taken(self.runs, 0)?;
+        let mut numbering = Numbering::default();
+        numbering.name(&runs)?;
+        let mut layout = Layout::with_capacity(runs.len());
+        let mut declared = Vec::with_capacity(runs.len());
         let mut ran = BTreeSet::new();
-        for (at, run) in self.runs.into_iter().enumerate() {
-            let part = part_number(at)?;
-            // A state of the part's own, numbered after those taken, which it writes.
-            let fresh = || {
-                let state = free.next().ok_or_else(too_many_states)?;
-                writers.insert(state, part);
-                Ok(written(state))
-            };
+        for (at, run) in runs.iter().enumerate() {
             declared.push(run.part.at);
-            layout.push(work(&self.declared, run, at, &mut ran, fresh)?);
+            layout.push(work(
+                &self.declared,
+                run,
+                part_number(at)?,
+                &mut ran,
+                &mut numbering,
+            )?);
         }
-        let writers = dense(writers)?;
-        check_uses(&layout, &writers)?;
         let draft = (self.draft)
-            .map(|draft| draft.resolve(layout.len(), writers.len()))
+            .map(|draft| draft.resolve(layout.len(), numbering.next))
             .transpose()?;
         Ok(Resolved {
             hidden: self.hidden,
@@ -407,41 +412,49 @@ impl<C: Choices> Spec<C> {
             declarations: self.declared,
             layout,
             declared,
-            writers,
+            writers: numbering.writers,
+            states: numbering.states,
+            values: numbering.values.into_names(),
             draft,
         })
     }
 }
 
 impl<C: Choices> Drafted<C> {
-    /// It resolved after a trunk of `parts` parts and `states` states: its parts numbered on from the trunk's, each a state of its own
-    /// numbered on from the trunk's, the waiting row's after them.
+    /// It resolved after a trunk of `parts` parts and `states` states: its parts numbered on from the trunk's, its states on from the
+    /// trunk's, the waiting row's after them. Fails for a part that names a state or passes values, or unless its first part alone
+    /// reads the past, over pairs of its own ([`DraftLayout::check`]).
     fn resolve(self, parts: usize, states: usize) -> Result<ResolvedDraft<C>> {
         let last = (self.last).ok_or_else(|| {
             Error::InvalidConfig("a layer that guesses without its last merge".into())
         })?;
         check_entries(&self.declared)?;
 
-        let mut next = states;
-        let (mut layout, mut declared, mut ran) = (Layout::new(), Vec::new(), BTreeSet::new());
-        for (at, part) in self.parts.into_iter().enumerate() {
-            part_number(parts + at)?;
-            let own = || {
-                let state = u16::try_from(next).map_err(|_| too_many_states())?;
-                next += 1;
-                Ok(written(state))
-            };
-            declared.push(part.at);
-            layout.push(work(&self.declared, fresh(part), at, &mut ran, own)?);
+        // Its states are its own, so none is named; nor is a value, which no part of it passes.
+        let runs = taken(self.runs, parts)?;
+        let names = |run: &Taken| {
+            let named = (run.states.iter()).any(|used| matches!(used.state, StateRef::Named(_)));
+            named || run.passed != Passed::default()
+        };
+        if let Some(at) = runs.iter().position(names) {
+            return Err(Error::InvalidConfig(format!(
+                "part {} of a layer that guesses names states or passes values: its states are its own",
+                parts + at
+            )));
         }
-        // Its own states, pairs, are those after the trunk's.
-        let waiting = u16::try_from(next).map_err(|_| too_many_states())?;
+        let mut numbering = Numbering::from(states);
+        let (mut layout, mut declared, mut ran) = (Layout::new(), Vec::new(), BTreeSet::new());
+        for (at, run) in runs.iter().enumerate() {
+            declared.push(run.part.at);
+            let part = part_number(parts + at)?;
+            layout.push(work(&self.declared, run, part, &mut ran, &mut numbering)?);
+        }
         let layout = DraftLayout {
             parts: layout,
-            waiting,
+            waiting: state_number(numbering.next)?,
         };
         layout.check(part_number(parts)?, |state| {
-            (states..next).contains(&usize::from(state))
+            (states..numbering.next).contains(&usize::from(state))
         })?;
         Ok(ResolvedDraft {
             join: self.join,
@@ -454,37 +467,198 @@ impl<C: Choices> Drafted<C> {
     }
 }
 
-/// What part `at` does that runs `run` of `declared`; `ran`, the experts run so far; a state of its own made by `fresh`. Fails for a
-/// feed, experts or a part of tokens that pass values, or experts run twice.
-fn work<C: Choices>(
-    declared: &[Declaration<C>],
-    run: Run,
-    at: usize,
-    ran: &mut BTreeSet<u32>,
-    mut fresh: impl FnMut() -> Result<StateUse>,
-) -> Result<Work<Uses, (), StateUse>> {
-    Ok(match (run.part.kind, run.states) {
-        (PartKind::Feed | PartKind::Experts | PartKind::Tokens, _)
-            if run.passed != super::Passed::default() =>
-        {
+/// A run whose states are known: those given to a mixer, or by default its own.
+struct Taken {
+    part: PartRef,
+    states: Vec<UsedState>,
+    passed: Passed,
+}
+
+/// `runs`, numbered on from part `first`, their states known. Fails for states given to a part that isn't a mixer, or a named state
+/// that a part uses twice.
+fn taken(runs: Vec<Run>, first: usize) -> Result<Vec<Taken>> {
+    let take = |(at, run): (usize, Run)| {
+        let at = first + at;
+        let states = match (run.part.kind, run.states) {
+            (PartKind::Mixer, Some(given)) => given,
+            (PartKind::Mixer | PartKind::Tokens, None) => vec![UsedState::own()],
+            (PartKind::Feed | PartKind::Experts, None) => Vec::new(),
+            (kind, Some(_)) => {
+                return Err(Error::InvalidConfig(format!(
+                    "part {at}, of kind {kind:?}, is given states: only a mixer's are"
+                )));
+            }
+        };
+        let mut named = BTreeSet::new();
+        for used in &states {
+            if let StateRef::Named(name) = &used.state
+                && !named.insert(name)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "part {at} uses state `{name}` twice"
+                )));
+            }
+        }
+        Ok(Taken {
+            part: run.part,
+            states,
+            passed: run.passed,
+        })
+    };
+    runs.into_iter().enumerate().map(take).collect()
+}
+
+/// What runs use, numbered: states in the order their writers run, values in the order they are written.
+#[derive(Default)]
+struct Numbering {
+    /// The named states' numbers.
+    states: BTreeMap<String, u16>,
+    /// The next state's number.
+    next: usize,
+    /// The part that writes each state numbered here, in order.
+    writers: Vec<u16>,
+    /// The values' numbers.
+    values: Values,
+}
+
+/// Numbering on from state `next`.
+impl From<usize> for Numbering {
+    fn from(next: usize) -> Self {
+        Self {
+            next,
+            ..Self::default()
+        }
+    }
+}
+
+/// Values' numbers, by name.
+#[derive(Default)]
+struct Values(BTreeMap<String, u16>);
+
+impl Values {
+    /// Their names, by number.
+    fn into_names(self) -> Vec<String> {
+        let mut names = vec![String::new(); self.0.len()];
+        for (name, at) in self.0 {
+            names[usize::from(at)] = name;
+        }
+        names
+    }
+}
+
+impl Numbering {
+    /// Names the states that `runs` write, with the numbers that [`state`](Self::state) gives them as they run, so that a part may
+    /// read what is kept of one before its writer runs. Fails for a state that two parts write.
+    fn name(&mut self, runs: &[Taken]) -> Result<()> {
+        let uses = runs.iter().flat_map(|run| &run.states);
+        let written = uses.filter(|used| used.effect == Effect::Writes);
+        for (n, used) in written.enumerate() {
+            if let StateRef::Named(name) = &used.state
+                && (self.states)
+                    .insert(name.clone(), state_number(self.next + n)?)
+                    .is_some()
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "state `{name}` written by two parts"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `used` by part `part`, numbered: a state written takes the next number, a state read its name's. Fails for a state of the
+    /// part's own that it reads, a named one that no part writes, or one read in the step before its writer runs.
+    fn state(&mut self, part: u16, used: &UsedState) -> Result<StateUse> {
+        if used.effect == Effect::Writes {
+            let state = state_number(self.next)?;
+            self.next += 1;
+            self.writers.push(part);
+            return Ok(written(state));
+        }
+
+        let StateRef::Named(name) = &used.state else {
             return Err(Error::InvalidConfig(format!(
-                "part {at}, of kind {:?}, passes values of the step",
-                run.part.kind
+                "part {part} reads a state of its own, which it can only write"
+            )));
+        };
+        let state = *self.states.get(name).ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "part {part} uses state `{name}`, which no part writes"
+            ))
+        })?;
+        // A part reads the step's rows of a state only after its writer; what is kept, whenever.
+        if used.effect == Effect::ReadsStep && usize::from(state) >= self.next {
+            return Err(Error::InvalidConfig(format!(
+                "part {part} reads state `{name}` in the step before its writer runs"
             )));
         }
-        (PartKind::Feed, _) => Work::Feed(()),
-        (PartKind::Experts, _) => experts_run(declared, run.part.at, ran)?,
-        // Never given states, which running it refuses.
-        (PartKind::Tokens, _) => Work::Tokens(fresh()?),
-        (PartKind::Mixer, states) => {
-            let states = match states {
-                Some(States::Given(uses)) => uses,
-                Some(States::Fresh) | None => vec![fresh()?],
+        Ok(StateUse {
+            state,
+            effect: used.effect,
+        })
+    }
+
+    /// The number of value `name`, which part `part` reads. Fails for one that no part before it writes.
+    fn read(&self, part: u16, name: &str) -> Result<u16> {
+        (self.values.0.get(name).copied()).ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "part {part} reads value `{name}`, which no part before it writes"
+            ))
+        })
+    }
+
+    /// The number of value `name`, written: the next. Fails for one written before.
+    fn write(&mut self, name: &str) -> Result<u16> {
+        let values = &mut self.values.0;
+        let at = value_number(values.len())?;
+        if values.insert(name.into(), at).is_some() {
+            return Err(Error::InvalidConfig(format!(
+                "value `{name}` written twice"
+            )));
+        }
+        Ok(at)
+    }
+}
+
+/// What part `part` does that runs `run` of `declared`, its states and values numbered by `numbering`; `ran`, the experts run so far.
+/// Fails for a feed, experts or a part of tokens that pass values, or experts run twice.
+fn work<C: Choices>(
+    declared: &[Declaration<C>],
+    run: &Taken,
+    part: u16,
+    ran: &mut BTreeSet<u32>,
+    numbering: &mut Numbering,
+) -> Result<Work<Uses, (), StateUse>> {
+    let kind = run.part.kind;
+    if kind != PartKind::Mixer && run.passed != Passed::default() {
+        return Err(Error::InvalidConfig(format!(
+            "part {part}, of kind {kind:?}, passes values of the step"
+        )));
+    }
+    let states = (run.states.iter())
+        .map(|used| numbering.state(part, used))
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(match kind {
+        PartKind::Feed => Work::Feed(()),
+        PartKind::Experts => experts_run(declared, run.part.at, ran)?,
+        PartKind::Tokens => {
+            let [own] = states[..] else {
+                unreachable!("a part of tokens writes one state of its own")
             };
+            Work::Tokens(own)
+        }
+        PartKind::Mixer => {
+            let reads = (run.passed.reads.iter())
+                .map(|value| numbering.read(part, value))
+                .collect::<Result<_>>()?;
+            let writes = (run.passed.writes.iter())
+                .map(|value| numbering.write(value))
+                .collect::<Result<_>>()?;
             Work::Mixer(Uses {
                 states,
-                reads: run.passed.reads,
-                writes: run.passed.writes,
+                reads,
+                writes,
             })
         }
     })
@@ -498,8 +672,14 @@ const fn written(state: u16) -> StateUse {
     }
 }
 
-fn too_many_states() -> Error {
-    Error::InvalidConfig("more states than a u16 numbers".into())
+/// State `at`'s number. Fails past what a `u16` numbers.
+fn state_number(at: usize) -> Result<u16> {
+    u16::try_from(at).map_err(|_| Error::InvalidConfig("more states than a u16 numbers".into()))
+}
+
+/// Value `at`'s number. Fails past what a `u16` numbers.
+fn value_number(at: usize) -> Result<u16> {
+    u16::try_from(at).map_err(|_| Error::InvalidConfig("more values than a u16 numbers".into()))
 }
 
 /// The part of experts that runs declaration `at` of `declared`, numbered in the store as declared; `ran`, those run so far. Fails for
@@ -565,66 +745,6 @@ fn check_experts<'d, C: Choices>(
                 "two declarations of experts numbered {}",
                 experts.key
             )));
-        }
-    }
-    Ok(())
-}
-
-/// Each state's writer, by number, if the states are numbered `0..n`.
-fn dense(writers: BTreeMap<u16, u16>) -> Result<Vec<u16>> {
-    let gap = writers
-        .keys()
-        .enumerate()
-        .find(|&(at, &state)| usize::from(state) != at);
-    if let Some((at, _)) = gap {
-        return Err(Error::InvalidConfig(format!("no part writes state {at}")));
-    }
-    Ok(writers.into_values().collect())
-}
-
-/// Fails for a state that no part writes, used twice by one part, or read in the step before its writer runs; or for a value read
-/// before it is written, or written twice.
-fn check_uses(layout: &Layout, writers: &[u16]) -> Result<()> {
-    let mut written = BTreeSet::new();
-    for (at, work) in layout.iter().enumerate() {
-        let Work::Mixer(uses) = work else {
-            continue;
-        };
-        for (n, used) in uses.states.iter().enumerate() {
-            let writer = writers.get(usize::from(used.state)).ok_or_else(|| {
-                Error::InvalidConfig(format!(
-                    "part {at} uses state {}, which no part writes",
-                    used.state
-                ))
-            })?;
-            if uses.states[..n]
-                .iter()
-                .any(|other| other.state == used.state)
-            {
-                return Err(Error::InvalidConfig(format!(
-                    "part {at} uses state {} twice",
-                    used.state
-                )));
-            }
-            // A part reads the step's rows of a state only after its writer; what is kept, whenever.
-            if used.effect == Effect::ReadsStep && usize::from(*writer) >= at {
-                return Err(Error::InvalidConfig(format!(
-                    "part {at} reads state {} in the step before part {writer} writes it",
-                    used.state
-                )));
-            }
-        }
-        for value in &uses.reads {
-            if !written.contains(value) {
-                return Err(Error::InvalidConfig(format!(
-                    "part {at} reads value {value}, which no part before it writes"
-                )));
-            }
-        }
-        for &value in &uses.writes {
-            if !written.insert(value) {
-                return Err(Error::InvalidConfig(format!("value {value} written twice")));
-            }
         }
     }
     Ok(())

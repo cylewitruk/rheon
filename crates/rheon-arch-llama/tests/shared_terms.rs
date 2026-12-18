@@ -16,12 +16,12 @@ use rheon_core::{
     Architecture, Backend as _, Dense, Error, ParamKey, ProductKey, Sequence, Step, TensorSource,
     TensorView,
     capability::Trains,
-    ir::{Bindings, Bound, Effect, PlanCtx, StateUse, StepShape},
+    ir::{Bindings, Bound, Effect, PlanCtx, StepShape},
     lower::Arch,
 };
 use rheon_decoder::{
     Decoder, DecoderTerms, NoExperts, Overlaid,
-    spec::{self, Described, Passed, Spec, States},
+    spec::{self, Declaration, Described, Passed, Spec, UsedState},
 };
 use rheon_layers::base::{
     Adapted, AddAt, LowRank, LowRankRecord, SavesTerms as _, TermRecords, Version, decode,
@@ -115,21 +115,45 @@ fn copied() -> Llama<Backend, Dense> {
     built(llama::spec(&deeper).unwrap())
 }
 
-/// The fixture's layers run once, then the first layer's attention again reading the keys and values the first wrote in the step,
-/// and its feed: part 6 runs declaration 0 and makes no keys, part 7 declaration 1.
+/// The fixture's layers run once, the first's keys and values named, then the first layer's attention again reading those it wrote in
+/// the step, and its feed: part 6 runs declaration 0 and makes no keys, part 7 declaration 1.
 fn reading() -> Llama<Backend, Dense> {
     let (config, _) = fixture();
-    let mut spec = llama::spec(&config).unwrap();
-    let runs = spec.runs().to_vec();
-    let reads = StateUse {
-        state: 0,
-        effect: Effect::ReadsStep,
+    let llama = llama::spec(&config).unwrap();
+    let [Declaration::Mixer(attention), Declaration::Feed(feed), ..] = llama.declarations() else {
+        unreachable!("Llama's layers are attention and a feed")
     };
-    let states = Some(States::Given(vec![reads]));
-    spec.run_part(runs[0].part, states, Passed::default())
+
+    // Llama's spec, its first layer's state named.
+    let mut spec = Spec::new(config.hidden)
+        .joins(*llama.shortcut().unwrap())
+        .ends(llama.ends_of().unwrap().clone())
+        .last("norm")
+        .within("model")
+        .stops(&config.ends);
+    if let Some(dtype) = config.dtype {
+        spec = spec.rows(dtype);
+    }
+    let mut first = true;
+    let layers = spec.declare_layers(config.layers, |layer| {
+        layer
+            .mixer(attention.piece.clone(), "self_attn")
+            .after("input_layernorm");
+        if first {
+            layer.uses([UsedState::named("first", Effect::Writes)]);
+            first = false;
+        }
+        layer
+            .feed(feed.piece.clone(), "mlp")
+            .after("post_attention_layernorm");
+    });
+    spec.run(&layers).unwrap();
+
+    let [mixer, feed] = [0, 1].map(|at| layers[0].runs()[at].part);
+    let reads = vec![UsedState::named("first", Effect::ReadsStep)];
+    spec.run_part(mixer, Some(reads), Passed::default())
         .unwrap();
-    spec.run_part(runs[1].part, None, Passed::default())
-        .unwrap();
+    spec.run_part(feed, None, Passed::default()).unwrap();
     built(spec)
 }
 

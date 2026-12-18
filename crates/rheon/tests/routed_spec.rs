@@ -18,7 +18,7 @@ use rheon::{
         spec::{
             AttentionSpec, Choices, Composed, Declaration, Describe, ExpertsOn, ExpertsSpec,
             GatedSpec, GroupedSpec, HeadSizes, Name, OfScoresSpec, Passed, PlainSpec, Resolved,
-            RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec, States as RunStates, TableSpec,
+            RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec, TableSpec, UsedState,
             build_with,
         },
     },
@@ -458,7 +458,7 @@ fn reordered(c: &Config, keys: [u16; 2]) -> Spec<Landing> {
             Name::under(&format!("{name}.feed_norm")),
             key,
         );
-        spec.run_part(layer.parts()[0], None, Passed::default())
+        spec.run_part(layer.runs()[0].part, None, Passed::default())
             .unwrap();
         spec.run_part(experts, None, Passed::default()).unwrap();
     }
@@ -590,11 +590,9 @@ fn what_cant_be_routed_is_refused() {
         Name::under("layers.0.feed_norm"),
         0,
     );
-    let fresh = Some(RunStates::Fresh);
-    assert_matches!(
-        given.run_part(part, fresh, Passed::default()),
-        Err(Error::InvalidConfig(_))
-    );
+    let own = Some(vec![UsedState::own()]);
+    given.run_part(part, own, Passed::default()).unwrap();
+    refused(given, "is given states");
 
     // Experts of biased products, which a record doesn't hold: when what is known of them is asked.
     let biased = bare::<Landing, _, _>(&c).layers(1, |layer| {

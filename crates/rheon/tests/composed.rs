@@ -17,11 +17,11 @@ use rheon::{
         spec::{
             self, AttentionSpec, Choices, Composed, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes,
             InMemory, Layer, NGramsSpec, Name, OfScoresSpec, Passed, PlainSpec, RouteSpec,
-            RoutedExperts, RoutesSpec, Spec, States, StreamJoinSpec, TableSpec,
+            RoutedExperts, RoutesSpec, Spec, StreamJoinSpec, TableSpec, UsedState,
         },
     },
     family::Tensors,
-    ir::{Effect, StateUse},
+    ir::Effect,
     layers::{
         attn::{Frequencies, Scaling},
         embed::NGramHash,
@@ -40,7 +40,14 @@ use rheon::{
         picks,
     },
 };
-use rheon_testing::{folder::Folder as Made, steps::step, values};
+use rheon_testing::{
+    baselines::{self, Naming, Read},
+    fixtures,
+    folder::Folder as Made,
+    recorded::Recorded,
+    steps::step,
+    values,
+};
 
 /// Attention and a gated feed, as Llama is.
 type Llamalike = Composed<Attention>;
@@ -165,10 +172,6 @@ fn routed() -> Spec<Routedlike> {
 /// [`spec`]'s model, but its layers after the first make no keys and values, and read the first's.
 fn sharing() -> Spec<Llamalike> {
     let mut spec = bare(&[]);
-    let firsts = vec![StateUse {
-        state: 0,
-        effect: Effect::ReadsStep,
-    }];
     for n in 0..LAYERS {
         let keyed = n == 0;
         let (mixer, entry) = (
@@ -176,8 +179,14 @@ fn sharing() -> Spec<Llamalike> {
             format!("layers.{n}.input_layernorm"),
         );
         let mixer = spec.declare_mixer(attention(keyed), &mixer, &entry);
-        let states = (!keyed).then(|| States::Given(firsts.clone()));
-        spec.run_part(mixer, states, Passed::default()).unwrap();
+        let effect = if keyed {
+            Effect::Writes
+        } else {
+            Effect::ReadsStep
+        };
+        let states = vec![UsedState::named("first", effect)];
+        spec.run_part(mixer, Some(states), Passed::default())
+            .unwrap();
 
         let feed = GatedSpec::new(INNER, SwigluArithmetic::DEFAULT);
         let (name, entry) = (
@@ -1012,4 +1021,29 @@ fn the_tables_section_is_read_where_the_models_choices_may_have_tables() {
         .unwrap();
     assert_eq!(read.unread(), ["tables.window"]);
     assert_eq!((tables.on_disk, tables.threads), (None, 2));
+}
+
+#[test]
+fn layers_that_read_the_firsts_keys_keep_the_bytes_recorded() {
+    let resolved = sharing().resolve().unwrap();
+    // One state, the first layer's keys and values, which every later layer reads in the step.
+    assert_eq!(resolved.writers(), [0]);
+    let backend = Arc::new(Backend::new());
+    let model = spec::build(resolved, Arc::clone(&backend), &Dense, &weights()).unwrap();
+
+    // The prompt in two pieces, then two decodes: each step's logits and the first layer's kept keys and values.
+    let naming = Naming {
+        scores: "logits",
+        writers: [(0, "part.0".into())].into(),
+    };
+    let reads = [&PROMPT[..5], &PROMPT[5..], &[2], &[9]].map(Read::of);
+    let named = baselines::baseline(
+        &*backend,
+        (&model, model.config()),
+        model.state().unwrap(),
+        &reads,
+        &naming,
+    );
+    let recorded = Recorded::new(fixtures!().path("recorded"));
+    recorded.check_tensors("sharing", &baselines::file(&named));
 }

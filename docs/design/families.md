@@ -29,7 +29,7 @@ family differ. "All backends" is CPU, Metal and CUDA; CUDA's kernels haven't run
 | **Reading the past** | | |
 | Attention with shared key heads, and positions by rotation | Gemma, gpt-oss, Llama, MiniMax, Mistral, Nemotron, Qwen | Built, all backends. Llama, Qwen3.5, Qwen4 |
 | A learned score beside those of the keys (a sink) | DeepSeek-V4.1, gpt-oss | Built, all backends. DeepSeek-V4.1 |
-| A cache that several layers share | DeepSeek-V4.1, Gemma 3n | Built: a state has one layer that writes it and any that read it. DeepSeek-V4.1 (all backends) |
+| A cache that several layers share | DeepSeek-V4.1, Gemma 3n | Built: a state has one layer that writes it and any that read it, named in a spec. DeepSeek-V4.1 (all backends) |
 | Norms of queries and keys | Gemma 3, MiniMax-M2, Qwen3 | Built (RMS per head). Qwen3.5, Qwen4 |
 | A window that slides, in some layers | DeepSeek-V4.1, Gemma 3, gpt-oss | Built, all backends. DeepSeek-V4.1 |
 | Latent attention | DeepSeek-V3, GLM-5, Kimi K2 | Built, without positions, all backends. GLM-5 |
