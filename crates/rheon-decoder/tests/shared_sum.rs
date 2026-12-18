@@ -1,36 +1,44 @@
 //! A shared expert beside routed experts that weigh their own picks: a term of their `f32` sum before it rounds, as DeepSeek-V4.1's
-//! is. On one rank, and with the experts split over two ranks through the real pass.
+//! is. On one rank, and with the experts split over two ranks through the real pass. The same model composed in code, its router
+//! picking by a bias, gives the scores of the one made by hand, alone and over two ranks, its shared expert in the sum by its experts'
+//! description alone.
 
 use std::{assert_matches, collections::BTreeMap, mem, sync::Arc, thread};
 
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense, DenseMatrix,
-    Error, Picks, Priority, Queue as _, RecordArithmetic, Result, Sequence, TensorDesc, TensorView,
-    WeightArithmetic,
+    Activations, Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense,
+    DenseMatrix, Drive, Error, Expert as _, ExpertCatalog, Picks, Priority, Queue as _,
+    RecordArithmetic, Result, Sequence, TensorDesc, TensorFile, TensorView, WeightArithmetic,
     ir::{Block, PlanCtx, StepPlan, StepShape},
     lower::{Arch, Lower},
     pass::{self, Pass as _},
 };
 use rheon_decoder::{
-    Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NoTokens, Part, ProductsOf,
+    Decoder, Gated, GatedWeights, Layout, Loaded, Model, NoDraft, NoTokens, Part, ProductsOf,
     Routed, Table, TableParams, TableWeights, Work,
+    spec::{
+        self, ComparedChoices as _, Composed, DescribesExpert as _, ExpertsSpec, GatedSpec, Name,
+        OfScoresSpec, PlainSpec, RouteChoice as _, RouteSpec, RoutedExperts, RouterSpec,
+        RoutesSpec, Running, Spec, TableSpec, build_with,
+    },
 };
-use rheon_experts::Resident;
+use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
     base::{Add as _, Linear},
     ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights},
     moe::{
-        Best, MoeCombine as _, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted,
-        PartedParams, PartedWeights, PickRows, RunsExperts, Softmax, Sum, pick_order, request,
+        Best, MoeCombine as _, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed, Parted,
+        PartedParams, PartedWeights, PickRows, RunsExperts, Softmax, Sum, Swiglu, pick_order,
+        request,
     },
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
 };
+use rheon_mixers::Attention;
 use rheon_parallel_expert::{ExpertParallel, Placement};
-use rheon_states::States;
 use rheon_transport::inproc;
 
-use made::{Experts, How, Probe, Ran, experts, run, shape, store, typed, values};
+use made::{Experts, How, Probe, Ran, expert_tensors, experts, run, shape, store, typed, values};
 
 mod made;
 
@@ -100,7 +108,11 @@ fn chosen(of: ProductsOf) -> RecordArithmetic {
 
 type Route = Parted<Softmax, Best, OfScores>;
 type Toy = Decoder<Summed, Backend, Routed<Backend, Experts, Route, Resident<Backend>>>;
-type Seq = Sequence<States<Backend, KeptOf<Summed, Backend>>, Backend>;
+
+/// The toy's model composed in code: attention is a choice it makes no part of.
+type Choices =
+    Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, Route>>;
+type Built = spec::Built<Choices, Backend, Dense, Resident<Backend>>;
 
 fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
     let bytes = typed(T, &values(rows * cols, seed));
@@ -127,7 +139,17 @@ fn swiglu(intermediate: usize, weigh: bool) -> SwigluParams {
     }
 }
 
+/// What the toy's router picks by besides the scores, where it picks by a bias.
+fn bias() -> Vec<f32> {
+    values(COUNT, 70)
+}
+
 fn toy(config: Config) -> Result<Toy> {
+    picking(config, Vec::new())
+}
+
+/// [`toy`], its router picking by `bias` besides the scores.
+fn picking(config: Config, bias: Vec<f32>) -> Result<Toy> {
     let catalog = experts(swiglu(INNER, config[1]), COUNT);
     let route = PartedParams {
         dtype: T,
@@ -146,7 +168,7 @@ fn toy(config: Config) -> Result<Toy> {
     let router = PartedWeights {
         matrix: Buffer::from_f32s(&values(COUNT * HIDDEN, 50)),
         bias: None,
-        pick: Vec::new(),
+        pick: bias,
         eligible: Vec::new(),
     };
     let made = Routed {
@@ -205,27 +227,35 @@ fn plan(toy: &Toy) -> StepPlan<Backend> {
     Toy::plan(toy.config(), shape, &mut PlanCtx::new(&backend)).unwrap()
 }
 
-fn fresh(toy: &Toy) -> Seq {
-    Sequence::new(toy.state().unwrap())
+/// A model whose sequences start empty.
+trait Fresh: Drive<Backend> {
+    fn fresh(&self) -> Self::State;
 }
 
-/// The prompt's step of `toy`, lowered by `lowerers`, every value kept.
-fn step(
-    toy: &Toy,
-    lowerers: &impl Lower<Backend, States<Backend, KeptOf<Summed, Backend>>>,
+impl Fresh for Toy {
+    fn fresh(&self) -> Self::State {
+        self.state().unwrap()
+    }
+}
+
+impl Fresh for Built {
+    fn fresh(&self) -> Self::State {
+        self.state().unwrap()
+    }
+}
+
+/// The prompt's step of `model`, lowered by `lowerers`, every value kept.
+fn step<A: Fresh>(
+    model: &A,
+    lowerers: &impl Lower<Backend, A::State>,
     plan: StepPlan<Backend>,
 ) -> Ran {
     let pinned = How {
         pinned: true,
         ..How::default()
     };
-    run(
-        toy,
-        lowerers,
-        plan,
-        (&mut [&mut fresh(toy)], &PROMPT),
-        &pinned,
-    )
+    let mut fresh = Sequence::new(model.fresh());
+    run(model, lowerers, plan, (&mut [&mut fresh], &PROMPT), &pinned)
 }
 
 fn bits(buffer: &Buffer) -> Vec<u16> {
@@ -314,19 +344,21 @@ fn the_shared_expert_is_a_term_of_the_experts_sum_not_added_after() {
     assert_ne!(bits(got), bits(&after));
 }
 
-#[test]
-fn experts_split_over_two_ranks_with_the_shared_term_give_one_ranks_scores() {
-    let toy = toy([true, true, false, false]).unwrap();
-    let single = step(&toy, &Arch(&toy), plan(&toy));
-    let catalog = toy.experts().catalog.clone();
+/// The prompt's step of `model`, of `plan`, its experts of `catalog` split over two ranks by the expert-parallel pass, each holding
+/// every expert that `held` holds; the other rank serves its share. The split takes the shared term into its combine.
+fn over_two_ranks<A: Fresh<Experts = Experts>>(
+    model: &A,
+    plan: StepPlan<Backend>,
+    catalog: &Arc<ExpertCatalog<Experts>>,
+    held: impl Fn(&Arc<ExpertCatalog<Experts>>) -> Resident<Backend>,
+) -> Ran {
     let (requester, link) = inproc::link();
     let serving = {
-        let catalog = Arc::clone(&catalog);
+        let (catalog, store) = (Arc::clone(catalog), held(catalog));
         thread::spawn(move || {
             let backend = Backend::new();
             let queue = backend.new_queue().unwrap();
-            rheon_parallel_expert::serve(&link, &backend, &queue, &catalog, &store(&catalog, COUNT))
-                .unwrap()
+            rheon_parallel_expert::serve(&link, &backend, &queue, &catalog, &store).unwrap()
         })
     };
     let placement = Placement::by_rule(0, [(0, COUNT)], |key| key.expert % 2);
@@ -334,20 +366,31 @@ fn experts_split_over_two_ranks_with_the_shared_term_give_one_ranks_scores() {
         Arc::new(Backend::new()),
         placement,
         BTreeMap::from([(1, requester)]),
-        store(&catalog, COUNT),
+        held(catalog),
     );
-    let mut split = plan(&toy);
+
+    let mut split = plan;
     pass.run(&mut split).unwrap();
     let combine = split
         .stages()
         .iter()
         .find(|s| matches!(s.block, Block::Combine { .. }));
     assert_matches!(combine.unwrap().block, Block::Combine { shared: true, .. });
-    toy.accepts(&split).unwrap();
-    let lowerer = pass::lowerer::<Backend, Toy, _>(&pass, &toy);
-    let ran = step(&toy, &(Arch(&toy), lowerer), split);
+
+    let lowerer = pass::lowerer::<Backend, A, _>(&pass, model);
+    let ran = step(model, &(Arch(model), lowerer), split);
     drop(pass);
     assert!(serving.join().unwrap() > 0);
+    ran
+}
+
+#[test]
+fn experts_split_over_two_ranks_with_the_shared_term_give_one_ranks_scores() {
+    let toy = toy([true, true, false, false]).unwrap();
+    let single = step(&toy, &Arch(&toy), plan(&toy));
+    let catalog = &toy.experts().catalog;
+    let ran = over_two_ranks(&toy, plan(&toy), catalog, |catalog| store(catalog, COUNT));
+    toy.accepts(&split(&toy, plan(&toy))).unwrap();
     assert_eq!(ran.scores(), single.scores());
 }
 
@@ -738,4 +781,202 @@ fn a_fused_sum_and_shared_expert_take_their_parts_weights_each() {
     let in_sum = toy([true, true, true, false]).unwrap();
     let summed = fused_in_sum(plan(&in_sum));
     assert_matches!(in_sum.accepts(&summed), Err(Error::InvalidConfig(_)));
+}
+
+/// A SwiGLU of width `intermediate`, named as the toy's experts are, rounding once and weighing its picks on the activation if `weigh`.
+fn gated(intermediate: usize, weigh: bool) -> GatedSpec {
+    GatedSpec {
+        names: ["gate", "up", "down"].map(String::from),
+        ..GatedSpec::new(intermediate, swiglu(intermediate, weigh).arithmetic)
+    }
+}
+
+/// The toy's model of one use of its layer, described: its experts weigh their own picks if `weigh`, and its router picks by `bias`
+/// besides the scores where it is said. Whether the shared expert is in the sum isn't said.
+fn described(weigh: bool, bias: Option<&str>) -> Spec<Choices> {
+    let experts = ExpertsSpec {
+        router: RouterSpec {
+            name: "router".into(),
+            rounded: false,
+            pick: bias.map(String::from),
+        },
+        ..ExpertsSpec::new(gated(INNER, weigh))
+    };
+    let route = RouteSpec {
+        rounded: true,
+        order: CombineOrder::ExpertId,
+        weigh: OfScoresSpec {
+            normalize: Normalize::Always,
+            epsilon: 0.0,
+            scale: 1.5,
+            rounded: true,
+        },
+    };
+    let embedding = Name::root("embed");
+    Spec::new(HIDDEN)
+        .routes(RoutesSpec {
+            experts: COUNT,
+            top: 2,
+            route,
+        })
+        .joins(PlainSpec {
+            eps: 1e-6,
+            rounding: NormRounding::Once,
+        })
+        .ends(TableSpec {
+            vocab: VOCAB,
+            logits: None,
+            embedding: embedding.clone(),
+            head: embedding,
+            tied: true,
+        })
+        .layers(1, |layer| {
+            (layer.experts(experts.clone(), ""))
+                .beside(gated(SHARED, false), "shared")
+                .after("norm");
+        })
+        .last("norm")
+}
+
+/// The toy's tensors as [`described`] names them: its experts' records of the weights their weighing is, its router's bias.
+fn tensors(weigh: bool) -> TensorFile {
+    // The experts', each record's under the part's name.
+    let mut file = TensorFile::default();
+    for (name, tensor) in expert_tensors(&swiglu(INNER, weigh), COUNT).tensors {
+        let record = name.strip_prefix("0.").unwrap();
+        file.tensors
+            .insert(format!("layers.0.experts.{record}"), tensor);
+    }
+    let mut put = |name: &str, dtype, shape: &[usize], values: &[f32]| {
+        let tensor = (TensorDesc::new(dtype, shape), typed(dtype, values));
+        file.tensors.insert(name.into(), tensor);
+    };
+
+    // The router, the bias it picks by, the shared expert, the norms and the table, as the toy makes them.
+    put(
+        "layers.0.router.weight",
+        DType::F32,
+        &[COUNT, HIDDEN],
+        &values(COUNT * HIDDEN, 50),
+    );
+    put("layers.0.router.bias", DType::F32, &[COUNT], &bias());
+    for (part, shape, seed) in [
+        ("gate", [SHARED, HIDDEN], 60),
+        ("up", [SHARED, HIDDEN], 61),
+        ("down", [HIDDEN, SHARED], 62),
+    ] {
+        let name = format!("layers.0.shared.{part}.weight");
+        put(&name, T, &shape, &values(SHARED * HIDDEN, seed));
+    }
+    for norm in ["layers.0.norm.weight", "norm.weight"] {
+        put(norm, DType::F32, &[HIDDEN], &[1.0; HIDDEN]);
+    }
+    put(
+        "embed.weight",
+        T,
+        &[VOCAB, HIDDEN],
+        &values(VOCAB * HIDDEN, 7),
+    );
+    file
+}
+
+/// Every expert of `catalog`, loaded from `file`.
+fn held(catalog: &Arc<ExpertCatalog<Experts>>, file: &TensorFile) -> Resident<Backend> {
+    let reader = SourceReader::new(Arc::clone(catalog), file);
+    Resident::load(&Backend::new(), &reader, catalog.keys()).unwrap()
+}
+
+/// The model that `spec` describes, of `file`, its experts all held.
+fn composed(spec: Spec<Choices>, file: &TensorFile) -> Result<Built> {
+    let resolved = spec.resolve()?.typed(&Dense, file)?;
+    let mut catalog = ExpertCatalog::default();
+    for (names, params) in resolved.experts()? {
+        catalog.add_held(&Dense, file, params, &names)?;
+    }
+    let catalog = Arc::new(catalog);
+    let store = held(&catalog, file);
+    build_with(
+        resolved,
+        Arc::new(Backend::new()),
+        &Dense,
+        file,
+        (catalog, store),
+    )
+}
+
+/// The plan of the prompt's step of a model of `config`.
+fn planned(config: &Running<Choices>) -> StepPlan<Backend> {
+    let backend = Backend::new();
+    let shape = shape(1, PROMPT.len(), false);
+    Built::plan(config, shape, &mut PlanCtx::new(&backend)).unwrap()
+}
+
+#[test]
+fn composed_with_a_bias_to_pick_by_and_a_shared_expert_in_the_sum_it_is_the_one_made_by_hand() {
+    let file = tensors(true);
+    let model = composed(described(true, Some("bias")), &file).unwrap();
+    let by_hand = picking([true, true, false, false], bias()).unwrap();
+
+    // Alone: the same scores, of which the bias changes some.
+    let ran = step(&model, &Arch(&model), planned(model.config()));
+    let want = step(&by_hand, &Arch(&by_hand), plan(&by_hand));
+    assert_eq!(ran.scores(), want.scores());
+    let unbiased = toy([true, true, false, false]).unwrap();
+    assert_ne!(
+        ran.scores(),
+        step(&unbiased, &Arch(&unbiased), plan(&unbiased)).scores()
+    );
+
+    // Over two ranks.
+    let catalog = &model.experts().catalog;
+    let split = over_two_ranks(&model, planned(model.config()), catalog, |catalog| {
+        held(catalog, &file)
+    });
+    assert_eq!(split.scores(), want.scores());
+}
+
+#[test]
+fn the_sum_takes_a_shared_expert_where_its_experts_weigh_and_running_configs_plan_alike() {
+    for weigh in [false, true] {
+        // The description says what the settings do.
+        let rows = Activations {
+            dtype: T,
+            width: HIDDEN,
+        };
+        let expert = gated(INNER, weigh);
+        assert_eq!(
+            expert.weighs(),
+            Swiglu::weighs(&expert.params(rows).unwrap())
+        );
+
+        // Built and made alone of the same resolved spec, the shared expert in the sum where the experts weigh.
+        let model = composed(described(weigh, None), &tensors(weigh)).unwrap();
+        let alone = Running::from(Arc::clone(model.config().resolved()));
+        assert_eq!(alone.shared_in_sum(0), weigh);
+        assert_eq!(model.config().shared_in_sum(0), weigh);
+
+        let (built, alone) = (planned(model.config()), planned(&alone));
+        assert_eq!(built.stages(), alone.stages(), "{weigh}");
+        let term =
+            (built.stages().iter()).any(|s| matches!(s.block, Block::Moe { shared: true, .. }));
+        assert_eq!(term, weigh);
+    }
+}
+
+#[test]
+fn a_packed_route_refuses_a_bias_to_pick_by() {
+    type PackedRoute = Packed<Softmax, Best, OfScores>;
+    assert_eq!(PackedRoute::pick(None).unwrap(), Vec::<f32>::new());
+    let refused = PackedRoute::pick(Some(bias()));
+    assert_matches!(refused, Err(Error::InvalidConfig(m)) if m.contains("by the scores alone"));
+    assert_eq!(Route::pick(Some(bias())).unwrap(), bias());
+}
+
+#[test]
+fn ranks_compare_whether_a_router_picks_by_a_bias() {
+    let compared = |bias| Choices::compared(&described(true, bias).resolve().unwrap());
+    let (plain, biased) = (compared(None), compared(Some("bias")));
+    spec::agree(&biased, &compared(Some("other"))).unwrap();
+    let error = spec::agree(&plain, &biased).unwrap_err();
+    assert_matches!(error, Error::InvalidConfig(m) if m.contains("router.pick"));
 }

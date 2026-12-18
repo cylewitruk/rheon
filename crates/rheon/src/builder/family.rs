@@ -614,19 +614,17 @@ where
     }
 }
 
-/// The gates of `routers`, each a layer's matrix of a row of `f32`s per one of its `experts`, by layer, as a guesser takes them: ranking
-/// by logits of type `logits`, with nothing to pick by but their scores.
-pub fn gates<S: Score, P: Pick<Weights: Default>>(
-    routers: BTreeMap<u16, Vec<f32>>,
+/// The gates of `routers`, each a layer's matrix of a row of `f32`s per one of its `experts` and what its picks depend on, or why it
+/// couldn't be read, by layer, as a guesser takes them: ranking by logits of type `logits`.
+pub fn gates<S: Score, P: Pick>(
+    routers: impl IntoIterator<Item = Result<(u16, Vec<f32>, P::Weights)>>,
     experts: usize,
     logits: DType,
 ) -> Result<BTreeMap<u16, Gate<S, P>>> {
     (routers.into_iter())
-        .map(|(layer, weight)| {
-            Ok((
-                layer,
-                Gate::new(weight, experts, logits, P::Weights::default())?,
-            ))
+        .map(|router| {
+            let (layer, weight, pick) = router?;
+            Ok((layer, Gate::new(weight, experts, logits, pick)?))
         })
         .collect()
 }

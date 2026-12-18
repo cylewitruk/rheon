@@ -129,7 +129,7 @@ input.
 | **Weigh** (`Weigh`) | `OfScores` (divided by their sum or not, scaled), `SoftmaxOfPicks`. One's own |
 | **Expert** (`Expert`) | `Swiglu`. Any written in steps (`Formula`, run `ByParts`): CPU, CUDA. One's own, with a `RunsExperts` |
 | **Run** | `Own` (the backend's kernels), `ByParts`. From routes that stay on the device (`RunsRouted`): CPU, Metal; a way of making it of the backend, the catalog and the store (`MakeRouted`: `OnHost`, `Listed`) |
-| **In a spec** | `RoutedExperts<K, R, W>`, of `Swiglu` (described as a gated feed is) and `Parted` or `Packed` with `OfScores` (`RouteSpec`, `OfScoresSpec`), run as `W` says (`OnHost`, `Listed`): Qwen3.5's, Qwen4's |
+| **In a spec** | `RoutedExperts<K, R, W>`, of `Swiglu` (described as a gated feed is) and `Parted` or `Packed` with `OfScores` (`RouteSpec`, `OfScoresSpec`), run as `W` says (`OnHost`, `Listed`): Qwen3.5's, Qwen4's. A bias to pick by (`RouterSpec::pick`, `Parted` routes); a shared expert in the sum where the experts weigh their own picks |
 | **Record layout** | One for all experts, or each its own |
 | **Order of adding up** | By expert id, by pick (`CombineOrder`) |
 | **Beside them** | Nothing, a shared expert (GLM-5, DeepSeek), a gated one (`Scaled`, Qwen) |

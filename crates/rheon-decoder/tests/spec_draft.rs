@@ -1,8 +1,9 @@
 //! A layer that guesses, described: laid out after the trunk, its declarations apart, the matrices it names under a name from the root,
 //! and the three walks of experts: every declared part's records, run or not; the routers of every part that runs, the layer that
-//! guesses' last; and the trunk's routers alone.
+//! guesses' last; and the trunk's routers alone. A feed beside experts is in their sum where they weigh, by key, the layer that
+//! guesses' too.
 
-use std::assert_matches;
+use std::{assert_matches, sync::Arc};
 
 use rheon_core::{
     CombineOrder, DType, Dense, Error, TensorDesc, TensorFile,
@@ -12,14 +13,14 @@ use rheon_decoder::{
     DraftLayout, Gated, NGrams, NoTokens, StreamJoin, Table, Uses, Work,
     spec::{
         AttentionSpec, Composed, ExpertsSpec, GatedSpec, GatedStreamsSpec, GroupedSpec, HeadSizes,
-        NGramsSpec, Name, OfScoresSpec, PlainSpec, RouteSpec, RoutedExperts, RoutesSpec, Spec,
-        StreamJoinSpec, TableSpec, UsedState,
+        HostRouter, NGramsSpec, Name, OfScoresSpec, PlainSpec, RouteSpec, RoutedExperts,
+        RoutesSpec, Running, Spec, StreamJoinSpec, TableSpec, UsedState,
     },
 };
 use rheon_layers::{
     attn::{Frequencies, Scaling},
     embed::NGramHash,
-    ffn::SwigluArithmetic,
+    ffn::{PickWeight, SwigluArithmetic},
     moe::{Best, Normalize, OfScores, Parted, Softmax, Swiglu},
     residual::{GatedStreams, NormRounding, Plain},
 };
@@ -94,9 +95,8 @@ fn ngrams() -> NGramsSpec {
     NGramsSpec::new(hash, [48, 2], [4, 3], 1, 1e-5)
 }
 
-/// One layer of attention and experts, under `model`, nothing said of its rows' type.
-fn trunk() -> Spec<Guessing> {
-    let routes = RoutesSpec {
+fn routes() -> RoutesSpec<RouteSpec<OfScoresSpec>> {
+    RoutesSpec {
         experts: EXPERTS,
         top: 2,
         route: RouteSpec {
@@ -109,9 +109,13 @@ fn trunk() -> Spec<Guessing> {
                 rounded: false,
             },
         },
-    };
+    }
+}
+
+/// One layer of attention and experts, under `model`, nothing said of its rows' type.
+fn trunk() -> Spec<Guessing> {
     Spec::new(HIDDEN)
-        .routes(routes)
+        .routes(routes())
         .joins(GatedStreamsSpec::new(2, 2, 1e-6))
         .ends(ends())
         .layers(1, |layer| {
@@ -332,8 +336,8 @@ fn loading_routes_the_layer_that_guesses_last_and_a_guesser_reads_the_trunks_rou
 
     // Loading's: every part that runs, in order, its router found from the root.
     let mut routed = Vec::new();
-    let each = |key, values: Vec<f32>| {
-        routed.push((key, values.len()));
+    let each = |key, router: HostRouter| {
+        routed.push((key, router.matrix.len()));
         Ok(())
     };
     resolved.each_router(&Dense, &source, each).unwrap();
@@ -343,4 +347,53 @@ fn loading_routes_the_layer_that_guesses_last_and_a_guesser_reads_the_trunks_rou
     // A guesser's: the trunk's.
     let routers = resolved.routers(&Dense, &source).unwrap();
     assert_eq!(routers.keys().copied().collect::<Vec<_>>(), [0]);
+}
+
+#[test]
+fn a_feed_beside_experts_is_in_their_sum_by_key_where_they_weigh_the_layer_that_guesses_too() {
+    let weighing = ExpertsSpec::new(GatedSpec::new(
+        16,
+        SwigluArithmetic {
+            weight: PickWeight::Activation,
+            ..SwigluArithmetic::DEFAULT
+        },
+    ));
+    let shared = || GatedSpec::new(8, SwigluArithmetic::DEFAULT);
+
+    // Experts that don't weigh, with a feed beside them; a layer of attention alone; experts that weigh, without a feed; and in the
+    // layer that guesses, experts that weigh with one beside them, numbered 3 as its layer is though they're the third experts to run.
+    let mut at = 0;
+    let spec = Spec::<Guessing>::new(HIDDEN)
+        .routes(routes())
+        .joins(GatedStreamsSpec::new(2, 2, 1e-6))
+        .ends(ends())
+        .layers(3, |layer| {
+            layer.mixer(attention(0), "self_attn").after("attn");
+            match at {
+                0 => {
+                    (layer.experts(experts(), "mlp"))
+                        .beside(shared(), "shared")
+                        .after("mlp");
+                }
+                1 => {}
+                _ => {
+                    layer.experts(weighing.clone(), "mlp").after("mlp");
+                }
+            }
+            at += 1;
+        })
+        .last("norm")
+        .draft(StreamJoinSpec::new(2, 1e-6), Name::root("mtp"), |draft| {
+            draft.layer("layers.0", |layer| {
+                layer.mixer(attention(1), "self_attn").after("attn");
+                (layer.experts(weighing.clone(), "mlp"))
+                    .beside(shared(), "shared")
+                    .after("mlp");
+            });
+            draft.last("norm");
+        });
+    let running = Running::from(Arc::new(spec.resolve().unwrap()));
+
+    let keys: Vec<u16> = (0..5).filter(|&key| running.shared_in_sum(key)).collect();
+    assert_eq!(keys, [3]);
 }
