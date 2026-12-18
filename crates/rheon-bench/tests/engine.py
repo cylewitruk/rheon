@@ -11,7 +11,7 @@ from pathlib import Path
 how, share = sys.argv[1], float(sys.argv[2])
 # Each process has its own luck.
 luck = random.Random(os.urandom(8))
-trace, made = [], None
+trace, made, asked = [], None, None
 
 
 def sample(i, gap_us):
@@ -35,6 +35,7 @@ def sample(i, gap_us):
 
 
 def answer(ask):
+    global asked
     say = ask["say"]
     if say == "hello":
         return {"say": "hello", "name": how, "versions": {"python": "3"}, "device": "none"}
@@ -57,6 +58,7 @@ def answer(ask):
             (Path(case["inputs"]).parent / "workers").open("a").write(f"{pid}\n")
         return {"say": "prepared", "what": {"doubling": case["with"]["by"]}}
     if say in ("run", "check"):
+        asked = say
         s, keep, outputs, samples = ask["samples"], ask.get("keep", []), [], []
         for i in range(s["warm_up"] + s["timed"]):
             samples.append(sample(i, s["gap_us"]))
@@ -73,6 +75,9 @@ def answer(ask):
         if how == "short":
             samples.pop()
         return {"say": "ran", "samples": samples, "counters": {"loads": 0}}
+    if how == f"ends-badly-{asked}":
+        # What ran beside the samples, such as work that keeps a GPU awake, failed while they ran.
+        return {"say": "failed", "why": "the GPU fell asleep"}
     return {"say": "bye"}
 
 

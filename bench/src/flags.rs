@@ -54,3 +54,9 @@ impl Flags {
         self.awake.map(|launch| launch.as_micros())
     }
 }
+
+/// Ends keeping the GPU awake, if it was: fails if a launch did, as the run's times are then not what was asked for.
+pub fn end_awake(awake: Option<Awake>) -> Result<()> {
+    (awake.map_or(Ok(()), Awake::finish))
+        .map_err(|e| Error::new(format!("the GPU wasn't kept awake: {e}")))
+}

@@ -7,7 +7,8 @@
 //! `reads --model DIR --random SEED [--warm REQUESTS] [--timed REQUESTS] [--settings HOST.toml] [--set path=value]...`
 //!
 //! Prints one JSON object: the recording's own numbers, the replay's, where the replay went otherwise, and the bytes it read from
-//! each copy, and how late its requests came; `--save FILE` writes the replay's own recording. With `--check true`, the pass isn't timed: every load is checked against the checkpoint read another way, and a
+//! each copy, and how late its requests came, and `awake_failed` if the GPU was kept awake and a launch failed, which fails it;
+//! `--save FILE` writes the replay's own recording. With `--check true`, the pass isn't timed: every load is checked against the checkpoint read another way, and a
 //! mismatch, or a set of checked loads other than those that succeeded, fails it. On macOS, where the engine runs.
 
 #[cfg(target_os = "macos")]
@@ -36,7 +37,7 @@ mod macos {
         time::Duration,
     };
 
-    use bench_experts::reads;
+    use bench_experts::{end_awake, reads};
     use rheon::ExpertKey;
     use rheon::{
         builder::{
@@ -49,14 +50,14 @@ mod macos {
             recording::{self, Line},
         },
         family::{Model as _, Tensors},
-        metal::Backend,
+        metal::{Awake, Backend},
         quant_mlx::Affine,
         safetensors::{Checkpoint, Mmap},
         settings::{Layers, Sections as _},
     };
     use rheon_arch_glm5::family::{self as glm5, Glm5};
     use rheon_bench::stats::Draws;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// The store, as the engine makes it.
     type Kept = Store<Backend, glm5::Experts<Affine>, Checkpoint<Mmap>>;
@@ -152,10 +153,25 @@ mod macos {
         // SAFETY: nothing changes the model's files while this runs.
         let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
         let tensors = Tensors::new(&args.model, &checkpoint).stored_as::<Affine>();
-        let (backend, _awake) = Backend::new()?.prepare(&host)?;
+        let (backend, awake) = Backend::new()?.prepare(&host)?;
         let stored = glm5::stored(backend, &tensors, &options, (OnDemand::default(), &store))?;
+        replay(&args, &stored, awake)
+    }
+
+    /// Ends keeping the GPU `awake`, once what is timed has run: a launch that failed is said in `report`, and fails the run, whose
+    /// times then aren't what was asked for.
+    fn awake_ended(awake: Option<Awake>, report: &mut Value) -> rheon_bench::Result<()> {
+        let ended = end_awake(awake);
+        if let Err(why) = &ended {
+            report["awake_failed"] = json!(why.to_string());
+        }
+        ended
+    }
+
+    /// Replays the recording that `args` name on `stored`, or asks it at random, kept `awake`, and prints how it went.
+    fn replay(args: &Args, stored: &Stored, awake: Option<Awake>) -> Result<(), Box<dyn Error>> {
         if let Some(random) = args.random {
-            return asked_at_random(&stored, random);
+            return asked_at_random(stored, random, awake);
         }
         let recorded = args.recording.as_ref().ok_or("--recording, or --random")?;
         let live: Vec<Line> = recording::read(BufReader::new(File::open(recorded)?))?;
@@ -184,6 +200,7 @@ mod macos {
                 drop(stop);
                 (replayed, settled, checking.join())
             });
+            let awake = awake_ended(awake, &mut report);
             let checked = checked.map_err(|_| "the checker panicked")?;
             let verdict = reads::verdict(&checked?, &recording.lines());
             report["divergence"] = json!(replayed.divergence);
@@ -193,6 +210,7 @@ mod macos {
                 Err(why) => json!({"failed": why}),
             };
             println!("{report}");
+            awake?;
             if verdict.is_err() || !settled {
                 std::process::exit(1);
             }
@@ -201,13 +219,15 @@ mod macos {
         let replayed = reads::replay(&live, &*stored.store, PATIENCE, mark);
         // Counted once every load issued has ended.
         let settled = recording.settled(SETTLING);
+        let awake = awake_ended(awake, &mut report);
         let lines = recording.lines();
         report["replay"] = json!(reads::stats(&lines));
         report["settled"] = json!(settled);
         report["late_ms"] = json!(replayed.late_ms);
         report["divergence"] = json!(replayed.divergence);
-        if !settled {
+        if !settled || awake.is_err() {
             println!("{report}");
+            awake?;
             return Err(
                 "loads were still under way after the replay; its numbers aren't counted".into(),
             );
@@ -222,10 +242,11 @@ mod macos {
     }
 
     /// Asks `stored` for random experts, seeded: `warm` requests untimed, then `timed` that are; prints how the timed ones went, with
-    /// the bytes and reads of each copy over them.
+    /// the bytes and reads of each copy over them, kept `awake`.
     fn asked_at_random(
         stored: &Stored,
         (seed, warm, timed): (u64, usize, usize),
+        awake: Option<Awake>,
     ) -> Result<(), Box<dyn Error>> {
         let per_token = stored.per_token;
         let disks = stored.store.reader();
@@ -258,11 +279,12 @@ mod macos {
             .collect();
         #[expect(clippy::cast_precision_loss, reason = "bytes a second")]
         let per_second = bytes.iter().sum::<u64>() as f64 / random.seconds;
-        let report = json!({
+        let mut report = json!({
             "seed": seed, "warm": warm, "per_token": per_token, "random": random,
             "bytes_per_s": per_second, "read_bytes": bytes, "reads": reads,
         });
+        let awake = awake_ended(awake, &mut report);
         println!("{report}");
-        Ok(())
+        Ok(awake?)
     }
 }
