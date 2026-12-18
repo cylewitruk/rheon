@@ -6,7 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[dependencies]
+# The crate is Unix-only, as `jaccl-rs` is.
+[target.'cfg(unix)'.dependencies]
 jaccl-rs.workspace = true
 rheon-core.workspace = true
 rheon-transport.workspace = true
@@ -15,7 +16,7 @@ rheon-transport.workspace = true
 # Links in one process, on jaccl-rs's in-process transport: for tests without RDMA hardware.
 fake = ["jaccl-rs/fake"]
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 rheon-backend-cpu.workspace = true
 rheon-transport-jaccl = { path = ".", features = ["fake"] }
 

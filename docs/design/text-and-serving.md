@@ -248,7 +248,7 @@ none is lost. The options override the conversation's file, which overrides the 
 - **The model's ends and the format's must agree,** as sets, or a chat engine isn't built.
 - **Roles.** `alone`, `lead` (the rank that routes) and `helper` (a rank that serves experts, `run` only); a dense model runs
   alone.
-- **Platforms.** macOS runs every command on Metal. Elsewhere only `run`, alone, of a dense model on the CPU.
+- **Platforms.** macOS runs every command on Metal. Other Unix only `run`, alone, of a dense model on the CPU. The program is Unix-only.
 
 ## What is checked
 

@@ -63,4 +63,4 @@ let mut ready = Engine::for_model::<Glm5>()
 - **MLX's MIT notice** is part of every kernel source compiled, so it ships in binaries; MLX 0.32.4's headers are vendored
   unmodified and checksummed (`vendor/mlx`).
 - `Backend::keep_awake` keeps the GPU's clock up while the host works, with launches of the length asked for, at a cost in
-  power; `with_gpu_times` writes every command buffer's GPU times to a file, for diagnostics.
+  power, until finished (`Awake::finish`, which says why a launch failed) or dropped; `with_gpu_times` writes every command buffer's GPU times to a file, for diagnostics.

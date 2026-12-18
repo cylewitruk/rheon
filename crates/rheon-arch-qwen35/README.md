@@ -6,7 +6,7 @@ family for the builder. Qwen4 builds on its layers. Qwen3.5 is a spec of `rheon-
 
 ## Where it fits
 
-- **A family for the builder** (`family`): `Qwen35Family`, and its model with experts, `family::Qwen35`, which is its spec
+- **A family for the builder** (`family`, on Unix): `Qwen35Family`, and its model with experts, `family::Qwen35`, which is its spec
   (`rheon::family::Specced`), so its loading contract is its spec's: `rheon::Engine::for_model::<family::Qwen35>()` builds it from a
   folder, alone or over ranks. `rheon` doesn't list it, and its chat format is joined to no model
   ([#165](https://github.com/cylewitruk/rheon/issues/165)).
