@@ -4,10 +4,10 @@
 use std::{sync::Arc, time::Duration};
 
 use rheon_backend_metal::{Awake, Backend};
-use rheon_core::Result;
+use rheon_core::{Error, Result};
 use rheon_settings::{self as settings, Settings};
 
-use super::{Prepare, sections::BackendSettings};
+use super::{Hold, Prepare, sections::BackendSettings};
 #[cfg(feature = "transport-apple-rdma")]
 pub use link::{AppleRdma, Link};
 
@@ -32,6 +32,13 @@ impl Prepare for Backend {
             .then(|| backend.keep_awake(launch))
             .transpose()?;
         Ok((backend, awake))
+    }
+}
+
+/// Keeping the GPU awake ends with the engine: a launch that failed fails it, as the run's times aren't then what was asked for.
+impl Hold for Awake {
+    fn finish(self) -> Result<()> {
+        Self::finish(self).map_err(|e| Error::Backend(format!("the GPU wasn't kept awake: {e}")))
     }
 }
 
