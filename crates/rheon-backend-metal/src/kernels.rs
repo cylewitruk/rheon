@@ -396,8 +396,9 @@ const PLACES: (&str, &str) = (
 );
 
 /// The functions of `quantized.h` whose lanes form pointers for inputs that they may not have, and what is replaced in each, wherever
-/// it is: they keep the row's pointers, and add a lane's place where it reads.
-const LANES: [(&str, &[(&str, &str)]); 2] = [
+/// it is: they keep the pointers of their threadgroup's part, and add a lane's place where it reads. `qvm_impl` also forms its part's
+/// pointers only for a part that it has.
+const LANES: [(&str, &[(&str, &str)]); 3] = [
     (
         "METAL_FUNC void qmv_impl(",
         &[
@@ -466,6 +467,53 @@ const LANES: [(&str, &[(&str, &str)]); 2] = [
             (
                 "biases + src * in_vec_size_g",
                 "biases + lane_g + src * in_vec_size_g",
+            ),
+        ],
+    ),
+    (
+        "METAL_FUNC void qvm_impl(",
+        &[
+            (
+                "  ws += out_col * bytes_per_pack / pack_factor + simd_lid * out_vec_size_w;
+  scales += out_col / group_size + simd_lid * out_vec_size_g;
+  biases += out_col / group_size + simd_lid * out_vec_size_g;
+  x += tid.x * in_vec_stride + simd_lid;
+  y += tid.x * out_vec_size + out_col;
+
+  if (out_col >= out_vec_size) {
+    return;
+  }
+",
+                "  if (out_col >= out_vec_size) {
+    return;
+  }
+
+  ws += out_col * bytes_per_pack / pack_factor;
+  scales += out_col / group_size;
+  biases += out_col / group_size;
+  x += tid.x * in_vec_stride;
+  y += tid.x * out_vec_size + out_col;
+
+  size_t lane_w = size_t(simd_lid) * out_vec_size_w;
+  size_t lane_g = size_t(simd_lid) * out_vec_size_g;
+  int lane_x = simd_lid;
+",
+            ),
+            ("x_local = *x;", "x_local = x[lane_x];"),
+            ("scale = *scales;", "scale = scales[lane_g];"),
+            ("bias = *biases;", "bias = biases[lane_g];"),
+            (
+                "w_local = *((device vec_w*)ws);",
+                "w_local = *((device vec_w*)(ws + lane_w));",
+            ),
+            (
+                "      x += block_size;
+      scales += block_size * out_vec_size_g;
+      biases += block_size * out_vec_size_g;
+      ws += block_size * out_vec_size_w;",
+                "      lane_x += block_size;
+      lane_g += block_size * out_vec_size_g;
+      lane_w += block_size * out_vec_size_w;",
             ),
         ],
     ),
@@ -1021,7 +1069,27 @@ mod tests {
                 .count(),
             2
         );
-        for gone in ["src(src_ + bi", "scales++", "src += tile_stride"] {
+        for (fixed, count) in [
+            (
+                "  if (out_col >= out_vec_size) {\n    return;\n  }\n\n  ws += ",
+                1,
+            ),
+            ("x_local = x[lane_x];", 3),
+            ("scale = scales[lane_g];", 3),
+            ("bias = biases[lane_g];", 3),
+            ("w_local = *((device vec_w*)(ws + lane_w));", 3),
+            ("      lane_x += block_size;", 2),
+            ("      lane_g += block_size * out_vec_size_g;", 2),
+            ("      lane_w += block_size * out_vec_size_w;", 2),
+        ] {
+            assert_eq!(source.matches(fixed).count(), count, "{fixed}");
+        }
+        for gone in [
+            "src(src_ + bi",
+            "scales++",
+            "src += tile_stride",
+            "ws += block_size * out_vec_size_w",
+        ] {
             assert_eq!(source.matches(gone).count(), 0, "{gone}");
         }
         let kernel = Kernel::new(Family::Vector, "some_kernel", &["float".into()]);

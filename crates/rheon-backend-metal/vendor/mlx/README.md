@@ -18,8 +18,9 @@ changes an answer. In `quantized.h`:
 - `qvm_impl`, with inputs that aren't a multiple of 32, gives lanes without an input uninitialized weights, then multiplies
   them by zero. Now they start at zero.
 
-- `qmv_impl` and `qmv_fast_impl` form pointers past the data, for lanes without an input and after the last. Now lanes keep their row's pointers,
-  and add their place where they read (`LANES` in `src/kernels.rs`).
+- `qmv_impl`, `qmv_fast_impl` and `qvm_impl` form pointers past the data, for lanes without an input and after the last. Now lanes
+  keep their part's pointers, and add their place where they read (`LANES` in `src/kernels.rs`). `qvm_impl` also offsets its
+  pointers before it returns for columns it doesn't have; now it returns first.
 
 In `gemv.h`:
 
