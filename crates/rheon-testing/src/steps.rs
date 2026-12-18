@@ -46,6 +46,24 @@ where
     P: Pass<B>,
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
 {
+    step_passed_before(backend, model, passes, sequence, tokens, None)
+}
+
+/// As [`step_passed`], a model whose guess is decided after the rows given `next` after them, as [`step`] gives it.
+pub fn step_passed_before<B, A, P>(
+    backend: &B,
+    model: (&A, &A::Config),
+    passes: &P,
+    sequence: &mut Sequence<A::State, B>,
+    tokens: &[u32],
+    next: Option<u32>,
+) -> Vec<f32>
+where
+    B: ReadBack,
+    A: Drive<B>,
+    P: Pass<B>,
+    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+{
     let shape = if tokens.len() == 1 {
         StepShape::Decode { sequences: 1 }
     } else {
@@ -54,7 +72,7 @@ where
         }
     };
     let ran = (tokens, shape, None);
-    run(backend, model, passes, &mut [sequence], ran, None, &|| {})
+    run(backend, model, passes, &mut [sequence], ran, next, &|| {})
 }
 
 /// As [`step`], or, given how many rows it keeps, a check of the tokens after the first, whose rows are staged checked.

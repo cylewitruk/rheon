@@ -51,8 +51,8 @@ room, with `--experts DIR` for a folder of experts ([`rheon-cli`](../rheon-cli))
 - **Made-up models,** with experts and dense: on the CPU, against the authors' code after each first part of their layers, the
   layer that guesses and the n-gram hash included; on Metal, near the CPU's and both held to recorded logits
   (`tests/devices.rs`); on both, after each step of a prompt, decodes and checks taken whole and in part, every head's scores and
-  what each state keeps held to the bytes its hand loader recorded (`tests/baselines.rs`). Its mixers, streams and feeds load by
-  their descriptions (`rheon_decoder::spec`). Through the builder on Metal (`tests/ready.rs`): the one with experts held to
+  what each state keeps held to the bytes its hand loader recorded (`tests/baselines.rs`). Its mixers, streams, feeds, n-grams and
+  join load by their descriptions (`rheon_decoder::spec`). Through the builder on Metal (`tests/ready.rs`): the one with experts held to
   recorded picks and log probabilities, the dense one the same bytes unquantized and in affine. Through the builder on the CPU:
   alone and on two ranks of uneven budgets in one process, one rank's bytes; read in each form above. The engine's suites run
   over the one with experts on the CPU (`tests/engine.rs`): the scheduler's, with its layer that guesses on and off; ranks, its

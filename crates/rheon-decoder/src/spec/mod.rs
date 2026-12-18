@@ -19,7 +19,7 @@ use rheon_mixers::{
     PartialRotary, RmsHeads, Rotary,
 };
 
-use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, Table};
+use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table};
 
 mod build;
 mod compare;
@@ -35,10 +35,11 @@ pub use experts::{
     RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec, WeighChoice,
 };
 pub use load::{
-    LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadKeys, LoadMixer, LoadReading, LoadRotation,
-    LoadShortcut, LoadedDeclaration, LoadedSpec, RowType, SpecState, StateParamsOf, load,
+    DraftKind, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys, LoadMixer,
+    LoadReading, LoadRotation, LoadShortcut, LoadedDeclaration, LoadedDraftSpec, LoadedSpec,
+    RowType, SpecState, StateParamsOf, load,
 };
-pub use resolve::Resolved;
+pub use resolve::{Resolved, ResolvedDraft};
 pub use tokens::{
     InMemory, LoadTokens, NGramsNames, NGramsSpec, OpenTables, TokenPartOf, TokensChoice,
 };
@@ -76,6 +77,16 @@ pub trait NamedShortcut: Named {
     fn last_names(&self, under: Option<&str>) -> Vec<String> {
         self.names(under)
     }
+}
+
+/// A join's description, which names its matrices ([`Named`]) and those of the residual of the layer that guesses: as the trunk's
+/// description names them, or by its own.
+pub trait NamedJoin: Named {
+    /// An entry's, under `under`, of a trunk whose residual `trunk` describes.
+    fn entry_names<S: NamedShortcut>(&self, trunk: &S, under: Option<&str>) -> Vec<String>;
+
+    /// The last merge's, under `under`, of a trunk whose residual `trunk` describes.
+    fn last_names<S: NamedShortcut>(&self, trunk: &S, under: Option<&str>) -> Vec<String>;
 }
 
 /// How a norm's weight is stored: as it is applied, or less one (`w`, applied as `1 + w`).
@@ -507,6 +518,43 @@ impl Describe for GatedStreams {
     type Description = GatedStreamsSpec;
 }
 
+/// [`StreamJoin`]'s description: the streams it joins, the epsilon and storage of its norms, and its tensors' names under the layer
+/// that guesses'. Its residual is the trunk's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamJoinSpec {
+    /// Streams of a row.
+    pub streams: usize,
+    /// The norms' epsilon.
+    pub eps: f32,
+    /// How their weights are stored.
+    pub norm: NormWeight,
+    /// The embedding's norm's, the streams' norm's, the embedding's product's and the streams' product's.
+    pub names: [String; 4],
+}
+
+impl StreamJoinSpec {
+    /// Of `streams`, its norms of epsilon `eps`, stored as they are applied, named as Qwen4's checkpoints name them:
+    /// `pre_fc_norm_embedding`, `pre_fc_norm_hidden`, `fc_embedding` and `fc_hidden`.
+    pub fn new(streams: usize, eps: f32) -> Self {
+        Self {
+            streams,
+            eps,
+            norm: NormWeight::AsApplied,
+            names: [
+                "pre_fc_norm_embedding",
+                "pre_fc_norm_hidden",
+                "fc_embedding",
+                "fc_hidden",
+            ]
+            .map(String::from),
+        }
+    }
+}
+
+impl Describe for StreamJoin {
+    type Description = StreamJoinSpec;
+}
+
 /// A tensor's name: under the spec's prefix ([`Spec::within`]), or from the checkpoint's root, as many heads are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
@@ -530,6 +578,14 @@ impl Name {
         Self {
             path: path.into(),
             from_root: true,
+        }
+    }
+
+    /// `part` under it, from where it is.
+    fn child(&self, part: &str) -> Self {
+        Self {
+            path: format!("{}.{part}", self.path),
+            from_root: self.from_root,
         }
     }
 }
@@ -619,9 +675,9 @@ pub struct Declared<D> {
     /// The piece.
     pub piece: D,
     /// Its tensors' name, the prefix of each of its products'.
-    pub name: String,
+    pub name: Name,
     /// The weights by which its part enters the streams, once named.
-    pub entry: Option<String>,
+    pub entry: Option<Name>,
 }
 
 /// A part of routed experts declared: their description, the name of their tensors and of their entry into the streams, the number that
@@ -631,9 +687,9 @@ pub struct DeclaredExperts<D, F> {
     /// The experts.
     pub piece: D,
     /// Their tensors' name, the prefix of their router's and their records'.
-    pub name: String,
+    pub name: Name,
     /// The weights by which their part enters the streams, once named.
-    pub entry: Option<String>,
+    pub entry: Option<Name>,
     /// Their number in the store: the layer they are declared in, or the one given with them.
     pub key: u16,
     /// The feed beside them, on the same rows, whose output is added to theirs.
@@ -646,7 +702,7 @@ pub struct Beside<F> {
     /// The feed.
     pub feed: F,
     /// Its tensors' name.
-    pub name: String,
+    pub name: Name,
 }
 
 /// What a declaration is: [`MixerOf`], [`FeedOf`], [`ExpertsOf`] or [`TokensOf`].
@@ -823,8 +879,19 @@ pub struct Spec<C: Choices> {
     stops: Vec<u32>,
     declared: Vec<Declaration<C>>,
     runs: Vec<Run>,
+    draft: Option<Drafted<C>>,
     /// Layers declared so far: the next is named after them.
     layers: usize,
+}
+
+/// A layer that guesses, as a spec declares it ([`Spec::draft`]): how it joins the trunk, the name its tensors are under, its own
+/// declarations, the parts it runs, in order, and its last merge's name under its own.
+struct Drafted<C: Choices> {
+    join: Desc<C::Join>,
+    name: Name,
+    declared: Vec<Declaration<C>>,
+    parts: Vec<PartRef>,
+    last: Option<String>,
 }
 
 impl<C: Choices> Spec<C> {
@@ -842,6 +909,7 @@ impl<C: Choices> Spec<C> {
             stops: Vec::new(),
             declared: Vec::new(),
             runs: Vec::new(),
+            draft: None,
             layers: 0,
         }
     }
@@ -896,6 +964,33 @@ impl<C: Choices> Spec<C> {
         self
     }
 
+    /// Its layer that guesses, after the trunk: joined to the trunk as `join` describes, its tensors named under `name`, its layers and
+    /// last merge as `draft` declares them. Its declarations are its own, apart from the trunk's; each of its parts runs once, in
+    /// order, a mixer with a state of its own. Its layers are numbered on from the trunk's declared so far, as their experts are in
+    /// the store.
+    #[must_use]
+    pub fn draft(
+        mut self,
+        join: Desc<C::Join>,
+        name: Name,
+        draft: impl FnOnce(&mut Drafting<C>),
+    ) -> Self {
+        let mut drafting = Drafting {
+            id: self.id,
+            number: self.layers,
+            drafted: Drafted {
+                join,
+                name,
+                declared: Vec::new(),
+                parts: Vec::new(),
+                last: None,
+            },
+        };
+        draft(&mut drafting);
+        self.draft = Some(drafting.drafted);
+        self
+    }
+
     /// Declares a mixer `piece`, its tensors named `name`, its part entering the streams by `entry`; runs it nowhere yet.
     pub fn declare_mixer(
         &mut self,
@@ -903,7 +998,8 @@ impl<C: Choices> Spec<C> {
         name: &str,
         entry: &str,
     ) -> Handle<MixerOf> {
-        self.declare(Declaration::Mixer(declared(piece, name, Some(entry))))
+        let declared = declared(piece, Name::under(name), Some(Name::under(entry)));
+        self.declare(Declaration::Mixer(declared))
     }
 
     /// Declares a feed `piece`, its tensors named `name`, its part entering the streams by `entry`; runs it nowhere yet.
@@ -913,35 +1009,30 @@ impl<C: Choices> Spec<C> {
         name: &str,
         entry: &str,
     ) -> Handle<FeedOf> {
-        self.declare(Declaration::Feed(declared(piece, name, Some(entry))))
+        let declared = declared(piece, Name::under(name), Some(Name::under(entry)));
+        self.declare(Declaration::Feed(declared))
     }
 
     /// Declares routed experts `piece`, their tensors named `name`, their part entering the streams by `entry`, numbered `key` in the
-    /// store; runs them nowhere yet.
+    /// store; runs them nowhere yet. Their records are taken wherever experts are asked for, run or not.
     pub fn declare_experts(
         &mut self,
         piece: Desc<C::Experts>,
-        name: &str,
-        entry: &str,
+        name: Name,
+        entry: Name,
         key: u16,
     ) -> Handle<ExpertsOf> {
         self.declare(Declaration::Experts(DeclaredExperts {
             piece,
-            name: name.into(),
-            entry: Some(entry.into()),
+            name,
+            entry: Some(entry),
             key,
             beside: None,
         }))
     }
 
     fn declare<K>(&mut self, declaration: Declaration<C>) -> Handle<K> {
-        let at = u32::try_from(self.declared.len()).expect("fewer than 2³² declarations");
-        self.declared.push(declaration);
-        Handle {
-            spec: self.id,
-            at,
-            kind: PhantomData,
-        }
+        declare(&mut self.declared, self.id, declaration)
     }
 
     /// Declares `count` layers, each's parts as `layer` declares them; runs none of them. Layers are numbered on from those declared
@@ -956,9 +1047,10 @@ impl<C: Choices> Spec<C> {
         (first..first + count)
             .map(|n| {
                 let mut declaring = Layer {
-                    spec: self,
+                    declared: &mut self.declared,
+                    id: self.id,
                     number: n,
-                    prefix: format!("layers.{n}"),
+                    prefix: Name::under(&format!("layers.{n}")),
                     parts: Vec::new(),
                 };
                 layer(&mut declaring);
@@ -1063,19 +1155,25 @@ impl<C: Choices> Spec<C> {
         self.within.as_deref()
     }
 
-    /// Its declarations, by number.
+    /// Its declarations, by number: the trunk's, not its layer that guesses'.
     pub fn declarations(&self) -> &[Declaration<C>] {
         &self.declared
     }
 
-    /// The parts it runs, in order.
+    /// The parts it runs, in order: the trunk's.
     pub fn runs(&self) -> &[Run] {
         &self.runs
+    }
+
+    /// Its layer that guesses' declarations, by number, if it has one.
+    pub fn draft_declarations(&self) -> Option<&[Declaration<C>]> {
+        self.draft.as_ref().map(|draft| &draft.declared[..])
     }
 }
 
 impl<C: Choices> fmt::Debug for Spec<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let draft = (self.draft.as_ref()).map(|draft| (&draft.join, &draft.name, &draft.declared));
         f.debug_struct("Spec")
             .field("hidden", &self.hidden)
             .field("rows", &self.rows)
@@ -1087,6 +1185,7 @@ impl<C: Choices> fmt::Debug for Spec<C> {
             .field("stops", &self.stops)
             .field("declared", &self.declared)
             .field("runs", &self.runs)
+            .field("draft", &draft)
             .finish_non_exhaustive()
     }
 }
@@ -1109,48 +1208,87 @@ fn fresh(part: PartRef) -> Run {
     }
 }
 
-fn declared<D>(piece: D, name: &str, entry: Option<&str>) -> Declared<D> {
-    Declared {
-        piece,
-        name: name.into(),
-        entry: entry.map(String::from),
+fn declared<D>(piece: D, name: Name, entry: Option<Name>) -> Declared<D> {
+    Declared { piece, name, entry }
+}
+
+/// `declaration`, pushed onto `declared`, those of spec `id`.
+fn declare<C: Choices, K>(
+    declared: &mut Vec<Declaration<C>>,
+    id: SpecId,
+    declaration: Declaration<C>,
+) -> Handle<K> {
+    let at = u32::try_from(declared.len()).expect("fewer than 2³² declarations");
+    declared.push(declaration);
+    Handle {
+        spec: id,
+        at,
+        kind: PhantomData,
+    }
+}
+
+/// A layer that guesses being declared ([`Spec::draft`]): its layers, each run once in order, and its last merge.
+pub struct Drafting<C: Choices> {
+    id: SpecId,
+    /// The number of its next layer.
+    number: usize,
+    drafted: Drafted<C>,
+}
+
+impl<C: Choices> Drafting<C> {
+    /// Declares a layer of it, its names under `name` under the layer that guesses', its parts as `layer` declares them; runs each
+    /// once, in order, after those declared before.
+    pub fn layer(&mut self, name: &str, layer: impl FnOnce(&mut Layer<'_, C>)) -> &mut Self {
+        let drafted = &mut self.drafted;
+        let mut declaring = Layer {
+            declared: &mut drafted.declared,
+            id: self.id,
+            number: self.number,
+            prefix: drafted.name.child(name),
+            parts: Vec::new(),
+        };
+        layer(&mut declaring);
+        drafted.parts.extend(declaring.parts);
+        self.number += 1;
+        self
+    }
+
+    /// The name of the weights by which its streams are merged into the row the head reads, under the layer that guesses'.
+    pub fn last(&mut self, name: &str) -> &mut Self {
+        self.drafted.last = Some(name.into());
+        self
     }
 }
 
 /// A layer being declared: each piece named declares its weights under the layer's name, or as the layer's own if its name is empty;
 /// [`after`](Self::after) names its part's entry into the streams.
 pub struct Layer<'s, C: Choices> {
-    spec: &'s mut Spec<C>,
+    declared: &'s mut Vec<Declaration<C>>,
+    id: SpecId,
     /// Its number among the spec's layers.
     number: usize,
-    prefix: String,
+    prefix: Name,
     parts: Vec<PartRef>,
 }
 
 impl<C: Choices> Layer<'_, C> {
     /// Declares a mixer `piece`, its tensors named `name` under the layer's.
     pub fn mixer(&mut self, piece: Desc<C::Mixer>, name: &str) -> &mut Self {
-        let declared = declared(piece, &self.named(name), None);
-        let handle: Handle<MixerOf> = self.spec.declare(Declaration::Mixer(declared));
-        self.parts.push(handle.into());
-        self
+        let declared = declared(piece, self.named(name), None);
+        self.push::<MixerOf>(Declaration::Mixer(declared))
     }
 
     /// Declares a feed `piece`, its tensors named `name` under the layer's.
     pub fn feed(&mut self, piece: Desc<C::Feed>, name: &str) -> &mut Self {
-        let declared = declared(piece, &self.named(name), None);
-        let handle: Handle<FeedOf> = self.spec.declare(Declaration::Feed(declared));
-        self.parts.push(handle.into());
-        self
+        let declared = declared(piece, self.named(name), None);
+        self.push::<FeedOf>(Declaration::Feed(declared))
     }
 
     /// Declares a part `piece` that reads the step's tokens, its tensors named `name` under the layer's. It writes a state of its own
     /// and enters the streams by no weights of its own.
     pub fn tokens(&mut self, piece: Desc<C::Tokens>, name: &str) -> &mut Self {
-        let declared = declared(piece, &self.named(name), None);
-        let handle: Handle<TokensOf> = self.spec.declare(Declaration::Tokens(declared));
-        self.parts.push(handle.into());
-        self
+        let declared = declared(piece, self.named(name), None);
+        self.push::<TokensOf>(Declaration::Tokens(declared))
     }
 
     /// Declares routed experts `piece`, their tensors named `name` under the layer's, numbered in the store as the layer is.
@@ -1167,9 +1305,7 @@ impl<C: Choices> Layer<'_, C> {
             key,
             beside: None,
         };
-        let handle: Handle<ExpertsOf> = self.spec.declare(Declaration::Experts(declared));
-        self.parts.push(handle.into());
-        self
+        self.push::<ExpertsOf>(Declaration::Experts(declared))
     }
 
     /// Declares a feed `feed` beside the experts declared last, on the same rows, its tensors named `name` under the layer's.
@@ -1183,19 +1319,26 @@ impl<C: Choices> Layer<'_, C> {
             .parts
             .last()
             .expect("experts declared before a feed beside them");
-        let Declaration::Experts(declared) = &mut self.spec.declared[last.at as usize] else {
+        let Declaration::Experts(declared) = &mut self.declared[last.at as usize] else {
             panic!("a feed beside a part that isn't experts");
         };
         declared.beside = Some(Beside { feed, name });
         self
     }
 
+    /// Declares `declaration` as the layer's next part.
+    fn push<K: Kind>(&mut self, declaration: Declaration<C>) -> &mut Self {
+        let handle: Handle<K> = declare(self.declared, self.id, declaration);
+        self.parts.push(handle.into());
+        self
+    }
+
     /// `name` under the layer's name, or the layer's own if it is empty.
-    fn named(&self, name: &str) -> String {
+    fn named(&self, name: &str) -> Name {
         if name.is_empty() {
             self.prefix.clone()
         } else {
-            format!("{}.{name}", self.prefix)
+            self.prefix.child(name)
         }
     }
 
@@ -1206,8 +1349,8 @@ impl<C: Choices> Layer<'_, C> {
     /// If no part of the layer is declared yet, or the last reads the step's tokens, which enters them by no weights.
     pub fn after(&mut self, entry: &str) -> &mut Self {
         let last = self.parts.last().expect("a part declared before its entry");
-        let entry = Some(format!("{}.{entry}", self.prefix));
-        match &mut self.spec.declared[last.at as usize] {
+        let entry = Some(self.prefix.child(entry));
+        match &mut self.declared[last.at as usize] {
             Declaration::Mixer(declared) => declared.entry = entry,
             Declaration::Feed(declared) => declared.entry = entry,
             Declaration::Experts(declared) => declared.entry = entry,

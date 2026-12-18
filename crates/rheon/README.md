@@ -15,7 +15,7 @@ backend feature, and on the family's crate unless it composes the model in code.
   depends on this one: [`rheon-arch-glm5`](../rheon-arch-glm5), [`rheon-arch-qwen4`](../rheon-arch-qwen4),
   [`rheon-arch-llama`](../rheon-arch-llama), [`rheon-arch-qwen35`](../rheon-arch-qwen35). `builder::detect` tells which model of
   a list a folder is. `Engine::composed(spec)` takes a model composed in code (`rheon::decoder::spec`), dense or with routed experts
-  read from the tensors given, with token parts or without, alone, over tensors with a folder or without one (`Tensors::of`). What makes each part of an engine
+  read from the tensors given, with token parts and a layer that guesses or without, alone, over tensors with a folder or without one (`Tensors::of`). What makes each part of an engine
   (`builder::{store, guesser, link, placement}`) is a contract that a crate of one's own may implement.
 - **Ranks** (`rheon::ranks`, on every target): the rank that routes and the ranks that serve experts to it, which the builder
   puts together. `rheon::migrate` (Unix) is a migration's settings and checks; `rheon::timed` times decoding.

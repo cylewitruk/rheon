@@ -14,8 +14,8 @@ use rheon_decoder::{
     Table, TableParams, TableWeights, Tables, Uses, Work, part_number,
     spec::{
         AttentionSpec, Desc, GatedGroupedSpec, GatedSpec, GatedStreamsSpec, HeadSizes, InMemory,
-        IndexedSpec, LoadCx, LoadFeed, LoadMixer, LoadShortcut, LoadTokens, NGramsSpec, NormWeight,
-        OpenTables, RmsHeadsSpec,
+        IndexedSpec, LoadCx, LoadFeed, LoadJoin, LoadMixer, LoadShortcut, LoadTokens, NGramsSpec,
+        NormWeight, OpenTables, RmsHeadsSpec, StreamJoinSpec,
     },
 };
 use rheon_experts::{Home, Part as StackedPart, Stacks};
@@ -242,7 +242,7 @@ impl<Q: QuantFormat> Model for Qwen4Dense<Q> {
     }
 }
 
-/// Reads tensors of a Qwen4's text model, whose RMS norms' weights are stored as `w` and applied as `1 + w`: its mixers, streams and
+/// Reads tensors of a Qwen4's text model, whose RMS norms' weights are stored as `w` and applied as `1 + w`: its mixers, streams, join and
 /// n-grams by their descriptions, sharing one rotation table, the rest by hand.
 struct Reader<'a, B: Backend, Q, T> {
     cx: LoadCx<'a, B, Q, T>,
@@ -260,6 +260,14 @@ fn gated_streams(c: &Config) -> GatedStreamsSpec {
     GatedStreamsSpec {
         norm: NormWeight::LessOne,
         ..GatedStreamsSpec::new(s.streams, s.rank, s.norm_eps)
+    }
+}
+
+/// How its layer that guesses joins the trunk, its norms stored less one.
+fn stream_join(c: &Config) -> StreamJoinSpec {
+    StreamJoinSpec {
+        norm: NormWeight::LessOne,
+        ..StreamJoinSpec::new(c.streams.streams, c.norm_eps)
     }
 }
 
@@ -314,11 +322,6 @@ fn indexed(
 }
 
 impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
-    /// The weight `name` of an RMS norm, `len` values, as it is applied.
-    fn applied(&self, name: &str, len: usize) -> Result<B::Buffer> {
-        NormWeight::LessOne.load(&self.cx, name, len)
-    }
-
     /// What reads the past in layer `name`, of kind `kind`, its rows turned `shift` places past their own, its state used as `used`
     /// says: its state's settings, its own settings and its weights.
     fn mixer(
@@ -355,27 +358,23 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
         LoadShortcut::<B, Q, GatedStreams>::last(&self.streams, &mut self.cx, name)
     }
 
-    /// How the layer that guesses joins the trunk's streams and the embedding of the token after.
-    fn join(&self) -> Result<(StreamJoinParams, StreamJoinWeights<B::Matrix, B>)> {
-        let c = self.config;
-        let params = StreamJoinParams {
-            dtype: c.streams.dtype,
-            hidden: c.hidden,
-            streams: c.streams.streams,
-            eps: c.norm_eps,
-        };
-        let matrix =
-            |name: &str| (self.cx.loader).matrix(&format!("{GUESSES}{name}"), c.hidden, c.hidden);
-        let weights = StreamJoinWeights {
-            embed_norm: self.applied(&format!("{GUESSES}pre_fc_norm_embedding"), c.hidden)?,
-            stream_norm: self.applied(
-                &format!("{GUESSES}pre_fc_norm_hidden"),
-                c.streams.streams * c.hidden,
-            )?,
-            embed: matrix("fc_embedding")?,
-            stream: matrix("fc_hidden")?,
-        };
-        Ok((params, weights))
+    /// How the layer that guesses joins the trunk's streams and the embedding of the token after, by its description.
+    fn join(&mut self) -> Result<(StreamJoinParams, StreamJoinWeights<B::Matrix, B>)>
+    where
+        B: RmsNormOnce + CopyRows + Elementwise,
+    {
+        let join = stream_join(self.config);
+        let name = GUESSES.trim_end_matches('.');
+        LoadJoin::<B, Q, StreamJoin, GatedStreams>::load(&join, &mut self.cx, name)
+    }
+
+    /// The last merge of the layer that guesses' streams, named `name`, as its join loads it: the trunk's.
+    fn draft_last(&mut self, name: &str) -> Result<StreamWeights<B>>
+    where
+        B: RmsNormOnce + CopyRows + Elementwise,
+    {
+        let join = stream_join(self.config);
+        LoadJoin::<B, Q, StreamJoin, GatedStreams>::last(&join, &self.streams, &mut self.cx, name)
     }
 
     /// The n-grams before layer `layer`, the `at`-th of them, by their description: their tables' rows those `open` opens, else read
@@ -474,7 +473,7 @@ where
             parts: layer_parts(reader, &name, (used, params, weights), follows)?.into(),
             shortcut,
             join: reader.join()?,
-            last: reader.last(&format!("{GUESSES}hyper_connection_mixer"))?,
+            last: reader.draft_last(&format!("{GUESSES}hyper_connection_mixer"))?,
         })
     } else {
         None

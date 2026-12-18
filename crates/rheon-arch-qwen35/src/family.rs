@@ -29,11 +29,9 @@ impl Family for Qwen35Family {
         }
     }
 
-    /// Its spec's.
+    /// Its spec's, known before its rows' type is.
     fn experts(config: &Config, (): &(), home: Home) -> Result<Vec<LayerNames>> {
-        let resolved = spec(config, home)?.resolve()?;
-        let parts = resolved.experts()?.into_iter();
-        Ok(parts.map(|(names, _)| names).collect())
+        spec(config, home)?.resolve()?.layer_names()
     }
 
     /// Its text model's: not a vision tower's, nor a layer's that guesses, nor a head's where that is the embedding.

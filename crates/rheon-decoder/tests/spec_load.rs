@@ -8,6 +8,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     collections::BTreeMap,
+    marker::PhantomData,
     ptr,
     sync::Arc,
 };
@@ -20,19 +21,20 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_decoder::{
-    Decoder, KeptOf, Model as _, NoFeed, Table, Work,
+    Decoder, DraftJoin, DraftLayout, Ends, Feed, Gated, KeptOf, Layout, Model as _, NoFeed,
+    NoTokens, StreamJoin, Table, Work,
     spec::{
-        self, AttentionSpec, Composed, Describe, GatedSpec, GroupedSpec, HeadSizes, InMemory,
-        LoadCx, LoadMixer, LoadedDeclaration, Name, Named, Passed, PlainSpec, Resolved, Running,
-        Spec, States, TableSpec, build, load,
+        self, AttentionSpec, Choices, Composed, Describe, GatedSpec, GroupedSpec, HeadSizes,
+        InMemory, Layer, LoadCx, LoadMixer, LoadedDeclaration, Name, Named, Passed, PlainSpec,
+        Resolved, Running, Spec, States, StreamJoinSpec, TableSpec, build, load,
     },
 };
 use rheon_layers::{
     attn::{Frequencies, Scaling, Softmax, sources::All},
     ffn::SwigluArithmetic,
-    residual::NormRounding,
+    residual::{NormRounding, Plain, ResidualKind},
 };
-use rheon_mixers::{Attention, Grouped, NoNorms, NoRotation};
+use rheon_mixers::{Attention, Grouped, Mixer, NoNorms, NoRotation};
 use rheon_states::{self, KeptPaired, RowTensor, RowsParams};
 
 mod made;
@@ -177,7 +179,7 @@ impl TensorSource for Counted {
     }
 }
 
-fn layer(declaring: &mut rheon_decoder::spec::Layer<'_, Llamalike>) {
+fn layer<C: Choices<Mixer = Attention, Feed = Gated>>(declaring: &mut Layer<'_, C>) {
     declaring
         .mixer(attention(), "self_attn")
         .after("input_layernorm");
@@ -810,40 +812,94 @@ fn allocations(f: impl FnOnce()) -> usize {
     COUNTED.with(|counted| counted.take().unwrap())
 }
 
-/// Llama's choices, with the settings of a described model, but a layout that each step copies.
-struct Copied;
+/// Choices `C`, with the settings of a described model, but a layer that guesses that each step copies, and its layout too if
+/// `LAYOUT`.
+struct Copied<C, const LAYOUT: bool>(PhantomData<fn() -> C>);
 
-impl rheon_decoder::Model for Copied {
-    type Config = Arc<Resolved<Llamalike>>;
+impl<C: Choices<Shortcut: ResidualKind>, const LAYOUT: bool> rheon_decoder::Model
+    for Copied<C, LAYOUT>
+{
+    type Config = Arc<Resolved<C>>;
     type Quant = Dense;
-    type Mixer = Attention;
-    type Feed = rheon_decoder::Gated;
-    type Tokens = rheon_decoder::NoTokens;
-    type Shortcut = rheon_layers::residual::Plain;
-    type Ends = Table;
-    type Join = rheon_decoder::NoDraft;
+    type Mixer = C::Mixer;
+    type Feed = C::Feed;
+    type Tokens = NoTokens;
+    type Shortcut = C::Shortcut;
+    type Ends = C::Ends;
+    type Join = C::Join;
 
-    fn layout(config: &Arc<Resolved<Llamalike>>) -> rheon_core::Result<rheon_decoder::Layout> {
+    fn layout(config: &Arc<Resolved<C>>) -> rheon_core::Result<Layout> {
         Ok(config.layout().clone())
+    }
+
+    fn layout_ref(config: &Arc<Resolved<C>>) -> rheon_core::Result<Cow<'_, Layout>> {
+        if LAYOUT {
+            Self::layout(config).map(Cow::Owned)
+        } else {
+            Ok(Cow::Borrowed(config.layout()))
+        }
+    }
+
+    fn draft(config: &Arc<Resolved<C>>) -> rheon_core::Result<Option<DraftLayout>> {
+        Ok(config.draft().map(|draft| draft.layout().clone()))
     }
 }
 
-#[test]
-fn a_described_models_plan_borrows_its_layout() {
-    let resolved = Arc::new(spec::<Llamalike>().layers(4, layer).resolve().unwrap());
+/// Llama's choices, with a layer that guesses joined as Qwen4's is.
+type Guessing = Composed<Attention, Gated, Plain, Table, NoTokens, StreamJoin>;
+
+/// How many allocations a plan of `resolved`'s model of each shape makes, borrowed and copied as [`Copied`] copies it.
+fn planned<C, const LAYOUT: bool>(resolved: Spec<C>) -> Vec<[usize; 2]>
+where
+    C: Choices<Shortcut = Plain, Tokens = NoTokens>,
+    C::Mixer: Mixer<Backend, Dense>,
+    C::Feed: Feed<Backend, Dense>,
+    C::Ends: Ends<Backend, Dense>,
+    C::Join: DraftJoin<Backend, Dense, Shortcut<Plain> = Plain>,
+{
+    let resolved = Arc::new(resolved.resolve().unwrap());
     let running = Running::from(Arc::clone(&resolved));
     let backend = Backend::new();
-    for shape in [
+    let shapes = [
         StepShape::Decode { sequences: 1 },
         StepShape::Prefill { tokens: 5 },
-    ] {
-        let borrowed = allocations(|| {
-            Described::plan(&running, shape, &mut PlanCtx::new(&backend)).unwrap();
-        });
-        let copied = allocations(|| {
-            Decoder::<Copied, Backend>::plan(&resolved, shape, &mut PlanCtx::new(&backend))
+    ];
+    (shapes.into_iter())
+        .map(|shape| {
+            let borrowed = allocations(|| {
+                Decoder::<spec::Described<C, Dense>, Backend>::plan(
+                    &running,
+                    shape,
+                    &mut PlanCtx::new(&backend),
+                )
                 .unwrap();
-        });
+            });
+            let copied = allocations(|| {
+                Decoder::<Copied<C, LAYOUT>, Backend>::plan(
+                    &resolved,
+                    shape,
+                    &mut PlanCtx::new(&backend),
+                )
+                .unwrap();
+            });
+            [borrowed, copied]
+        })
+        .collect()
+}
+
+#[test]
+fn a_described_models_plan_borrows_its_layout_and_its_layer_that_guesses() {
+    let plain = spec::<Llamalike>().layers(4, layer);
+    let guessing = spec::<Guessing>().layers(4, layer).draft(
+        StreamJoinSpec::new(1, 1e-6),
+        Name::root("mtp"),
+        |draft| {
+            draft.layer("layers.0", layer).last("norm");
+        },
+    );
+    // Its layout, and then its layer that guesses alone, copied.
+    let plans = planned::<_, true>(plain).into_iter();
+    for [borrowed, copied] in plans.chain(planned::<_, false>(guessing)) {
         assert!(borrowed < copied, "{borrowed} {copied}");
     }
 }

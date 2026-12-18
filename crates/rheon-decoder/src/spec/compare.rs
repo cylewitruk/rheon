@@ -24,7 +24,9 @@ use super::{
     Choices, Declaration, Desc, Describe, ExpertsChoice, ExpertsSpec, GatedSpec, GroupedSpec,
     Resolved, RouteSpec,
 };
-use crate::{Gated, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, Table, Work};
+use crate::{
+    Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table, Work,
+};
 
 /// What piece it is and what it computes, written for another rank to compare. Asked only of a model run over ranks.
 #[diagnostic::on_unimplemented(
@@ -86,8 +88,8 @@ pub fn exact(value: impl fmt::Debug) -> Value {
 )]
 pub trait ComparedChoices: Choices + Sized {
     /// `resolved` written whole: its width, its rows' type if known, how parts join the streams, its ends, stops and routes, each
-    /// declaration's piece (experts with their key) and each part it runs. Its tensors' names aren't, nor whether the host gathers a
-    /// table's rows.
+    /// declaration's piece (experts with their key) and each part it runs, and its layer that guesses' join, declarations and parts.
+    /// Its tensors' names aren't, nor whether the host gathers a table's rows.
     fn compared(resolved: &Resolved<Self>) -> Value;
 }
 
@@ -108,46 +110,14 @@ where
             let route = tree::<<C::Experts as ExpertsChoice>::Route>(&routes.route);
             json!({ "experts": routes.experts, "top": routes.top, "route": route })
         });
-        let declarations: Vec<Value> = (resolved.declarations().iter())
-            .map(|declaration| match declaration {
-                Declaration::Mixer(declared) => {
-                    json!({ "mixer": tree::<C::Mixer>(&declared.piece) })
-                }
-                Declaration::Feed(declared) => json!({ "feed": tree::<C::Feed>(&declared.piece) }),
-                Declaration::Experts(declared) => {
-                    let beside =
-                        (declared.beside.as_ref()).map(|beside| tree::<C::Feed>(&beside.feed));
-                    json!({
-                        "experts": tree::<C::Experts>(&declared.piece),
-                        "key": declared.key,
-                        "beside": beside,
-                    })
-                }
-                Declaration::Tokens(declared) => {
-                    json!({ "tokens": tree::<C::Tokens>(&declared.piece) })
-                }
+        let draft = resolved.draft().map(|draft| {
+            json!({
+                "join": tree::<C::Join>(draft.join()),
+                "declarations": declarations::<C>(draft.declarations()),
+                "runs": runs(&draft.layout().parts, draft.declared()),
+                "waiting": draft.layout().waiting,
             })
-            .collect();
-        let runs: Vec<Value> = (resolved.layout().iter().zip(resolved.declared()))
-            .map(|(work, declaration)| match work {
-                Work::Mixer(uses) => {
-                    let states = uses.states.iter().map(|used| json!([used.state, named(&used.effect)]));
-                    json!({
-                        "declaration": declaration,
-                        "states": states.collect::<Vec<_>>(),
-                        "reads": uses.reads,
-                        "writes": uses.writes,
-                    })
-                }
-                Work::Feed(()) => json!({ "declaration": declaration }),
-                Work::Experts(key, beside) => {
-                    json!({ "declaration": declaration, "key": key, "beside": beside.is_some() })
-                }
-                Work::Tokens(used) => {
-                    json!({ "declaration": declaration, "state": [used.state, named(&used.effect)] })
-                }
-            })
-            .collect();
+        });
         json!({
             "hidden": resolved.hidden(),
             "rows": resolved.rows().map(|rows| named(&rows)),
@@ -155,10 +125,64 @@ where
             "ends": tree::<C::Ends>(resolved.ends()),
             "stops": resolved.stops(),
             "routes": routes,
-            "declarations": declarations,
-            "runs": runs,
+            "declarations": declarations::<C>(resolved.declarations()),
+            "runs": runs(resolved.layout(), resolved.declared()),
+            "draft": draft,
         })
     }
+}
+
+/// Each of `declared`'s pieces, as compared: experts with their key.
+fn declarations<C>(declared: &[Declaration<C>]) -> Vec<Value>
+where
+    C: Choices<Mixer: Compared, Feed: Compared, Tokens: Compared, Experts: Compared>,
+{
+    (declared.iter())
+        .map(|declaration| match declaration {
+            Declaration::Mixer(declared) => {
+                json!({ "mixer": tree::<C::Mixer>(&declared.piece) })
+            }
+            Declaration::Feed(declared) => json!({ "feed": tree::<C::Feed>(&declared.piece) }),
+            Declaration::Experts(declared) => {
+                let beside = (declared.beside.as_ref()).map(|beside| tree::<C::Feed>(&beside.feed));
+                json!({
+                    "experts": tree::<C::Experts>(&declared.piece),
+                    "key": declared.key,
+                    "beside": beside,
+                })
+            }
+            Declaration::Tokens(declared) => {
+                json!({ "tokens": tree::<C::Tokens>(&declared.piece) })
+            }
+        })
+        .collect()
+}
+
+/// Each part of `layout`, as compared: the declaration it runs, of `declared`, and the states and values it uses.
+fn runs(layout: &Layout, declared: &[u32]) -> Vec<Value> {
+    (layout.iter().zip(declared))
+        .map(|(work, declaration)| match work {
+            Work::Mixer(uses) => {
+                let states = uses
+                    .states
+                    .iter()
+                    .map(|used| json!([used.state, named(&used.effect)]));
+                json!({
+                    "declaration": declaration,
+                    "states": states.collect::<Vec<_>>(),
+                    "reads": uses.reads,
+                    "writes": uses.writes,
+                })
+            }
+            Work::Feed(()) => json!({ "declaration": declaration }),
+            Work::Experts(key, beside) => {
+                json!({ "declaration": declaration, "key": key, "beside": beside.is_some() })
+            }
+            Work::Tokens(used) => {
+                json!({ "declaration": declaration, "state": [used.state, named(&used.effect)] })
+            }
+        })
+        .collect()
 }
 
 /// Fails, naming the first place where `there`, another rank's spec as [`ComparedChoices`] writes it, differs from `here`, this rank's:
@@ -446,6 +470,15 @@ impl Compared for GatedStreams {
             "eps": exact(desc.eps),
             "norm": named(&desc.norm),
         })
+    }
+}
+
+/// Its streams and norms: its residual is the trunk's, compared with it.
+impl Compared for StreamJoin {
+    const PIECE: &'static str = "stream_join";
+
+    fn compared(desc: &Self::Description) -> Value {
+        json!({ "streams": desc.streams, "eps": exact(desc.eps), "norm": named(&desc.norm) })
     }
 }
 

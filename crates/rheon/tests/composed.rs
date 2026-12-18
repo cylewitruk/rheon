@@ -13,11 +13,11 @@ use rheon::{
     builder::sections::ComposedSettings,
     cpu::Backend,
     decoder::{
-        Gated, NGrams, NoDraft, NoTokens, Table,
+        Gated, NGrams, NoDraft, NoTokens, StreamJoin, Table,
         spec::{
             self, AttentionSpec, Choices, Composed, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes,
-            NGramsSpec, Name, OfScoresSpec, Passed, PlainSpec, RouteSpec, RoutedExperts,
-            RoutesSpec, Spec, States, TableSpec,
+            InMemory, Layer, NGramsSpec, Name, OfScoresSpec, Passed, PlainSpec, RouteSpec,
+            RoutedExperts, RoutesSpec, Spec, States, StreamJoinSpec, TableSpec,
         },
     },
     family::Tensors,
@@ -55,6 +55,9 @@ type Routedlike = Composed<
     NoDraft,
     RoutedExperts<Swiglu, Parted<Softmax, Best, OfScores>>,
 >;
+
+/// Llama's choices, with a layer that guesses joined as Qwen4's is.
+type Guessing = Composed<Attention, Gated, Plain, Table, NoTokens, StreamJoin>;
 
 /// Attention, or gated delta attention, which no layer runs but whose state holds the n-grams'; a gated feed; and n-grams.
 type Tokened = Composed<Either<GatedDelta, Attention>, Gated, Plain, Table, NGrams>;
@@ -758,6 +761,45 @@ fn a_routed_models_matrices_are_held_against_what_the_files_say_by_any_name_the_
 }
 
 #[test]
+fn experts_that_run_nowhere_keep_their_records_and_hold_no_router_against_the_format() {
+    // [`routed`]'s model, and a part of experts declared from the root and run nowhere, keyed after its layers.
+    let unused = || {
+        let mut spec = routed();
+        let experts = ExpertsSpec::new(GatedSpec::new(INNER, SwigluArithmetic::DEFAULT));
+        let (name, entry) = (Name::root("unused.mlp"), Name::root("unused.norm"));
+        spec.declare_experts(experts, name, entry, 7);
+        spec
+    };
+
+    // Their records and entry, plain; their router quantized, which no other matrix is.
+    let mut file = routed_weights();
+    add(&mut file, "unused.norm", &[HIDDEN]);
+    add(&mut file, "unused.mlp.gate", &[EXPERTS, HIDDEN]);
+    for expert in 0..EXPERTS {
+        let record = |part: &str| format!("unused.mlp.experts.{expert}.{part}");
+        add(&mut file, &record("gate_proj"), &[INNER, HIDDEN]);
+        add(&mut file, &record("up_proj"), &[INNER, HIDDEN]);
+        add(&mut file, &record("down_proj"), &[HIDDEN, INNER]);
+    }
+    let [file, _] = copies(&file, params(), DType::F32, |name| {
+        name == "unused.mlp.gate"
+    });
+    assert!(file.tensors.contains_key("unused.mlp.gate.scales"));
+
+    let resolved = unused().resolve().unwrap();
+    assert!(!resolved.names().contains("unused.mlp.gate"));
+    assert!(
+        resolved
+            .records()
+            .unwrap()
+            .contains("unused.mlp.experts.0.gate_proj")
+    );
+    let mut ready = built!(unused(), Tensors::of(&file).stored_as::<Dense>(), room()).unwrap();
+    picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(())).unwrap();
+}
+
+#[test]
 fn a_config_exempts_a_routed_models_plain_matrices_by_any_name_the_source_calls_them() {
     let file = routed_weights();
     let matrices = (file.tensors.iter())
@@ -790,6 +832,84 @@ fn a_config_exempts_a_routed_models_plain_matrices_by_any_name_the_source_calls_
         assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
         ready.finish(Ok(())).unwrap();
     }
+}
+
+/// [`spec`]'s model and a layer that guesses under `mtp` from the root, of attention over pairs and a feed, joined as Qwen4's is.
+fn guessing() -> Spec<Guessing> {
+    let feed = GatedSpec::new(INNER, SwigluArithmetic::DEFAULT);
+    let layer = |layer: &mut Layer<'_, Guessing>| {
+        layer
+            .mixer(attention(true), "self_attn")
+            .after("input_layernorm");
+        layer
+            .feed(feed.clone(), "mlp")
+            .after("post_attention_layernorm");
+    };
+    bare(&[]).layers(LAYERS, layer).draft(
+        StreamJoinSpec::new(1, 1e-5),
+        Name::root("mtp"),
+        |draft| {
+            draft.layer("layers.0", |own| {
+                layer(own);
+            });
+            draft.last("norm");
+        },
+    )
+}
+
+/// The bits of the scores of each head that `model`, of `config`, gives from its empty `state`: [`PROMPT`] read, then a token decoded,
+/// guessed after with the next.
+fn guessed<A: Drive<Backend>>(model: &A, config: &A::Config, state: A::State) -> Vec<u32> {
+    let mut sequence = Sequence::new(state);
+    let backend = Backend::new();
+    let mut scores = step(&backend, (model, config), &mut sequence, &PROMPT, None);
+    scores.extend(step(
+        &backend,
+        (model, config),
+        &mut sequence,
+        &[14],
+        Some(7),
+    ));
+    scores.into_iter().map(f32::to_bits).collect()
+}
+
+#[test]
+fn a_dense_spec_with_a_layer_that_guesses_loads_through_the_builder_as_it_is_built_by_hand() {
+    let mut file = weights();
+    for part in ["input_layernorm", "post_attention_layernorm"] {
+        add(&mut file, &format!("mtp.layers.0.{part}"), &[HIDDEN]);
+    }
+    for (part, shape) in [
+        ("self_attn.q_proj", [32, HIDDEN]),
+        ("self_attn.k_proj", [16, HIDDEN]),
+        ("self_attn.v_proj", [16, HIDDEN]),
+        ("self_attn.o_proj", [HIDDEN, 32]),
+        ("mlp.gate_proj", [INNER, HIDDEN]),
+        ("mlp.up_proj", [INNER, HIDDEN]),
+        ("mlp.down_proj", [HIDDEN, INNER]),
+    ] {
+        add(&mut file, &format!("mtp.layers.0.{part}"), &shape);
+    }
+    for norm in ["pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"] {
+        add(&mut file, &format!("mtp.{norm}"), &[HIDDEN]);
+    }
+    for product in ["fc_embedding", "fc_hidden"] {
+        add(&mut file, &format!("mtp.{product}"), &[HIDDEN, HIDDEN]);
+    }
+
+    // By hand, and through the builder, as a dense model composed in code loads.
+    let resolved = Arc::new(guessing().resolve().unwrap().typed(&Dense, &file).unwrap());
+    let backend = Arc::new(Backend::new());
+    let model = spec::build_shared(resolved, backend, &Dense, &file, (), &InMemory).unwrap();
+    let want = guessed(&model, model.config(), model.state().unwrap());
+    // Both heads score a decoded token.
+    assert_eq!(want.len(), (PROMPT.len() + 2) * VOCAB);
+
+    let tensors = Tensors::of(&file).stored_as::<Dense>();
+    let mut ready = built!(guessing(), tensors, Settings::default()).unwrap();
+    let model = ready.engine().model();
+    assert!(model.config().resolved().draft().is_some());
+    assert_eq!(guessed(model, model.config(), model.state().unwrap()), want);
 }
 
 /// N-grams of three tokens, of two tables of each length, of 48 rows two wide in all.

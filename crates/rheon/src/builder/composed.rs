@@ -62,12 +62,13 @@ use rheon_core::{
     TensorSource,
 };
 use rheon_decoder::{
-    Decoder, Ends, Feed, NoDraft, NoExperts, TokenPart, Work,
+    Decoder, DraftJoin, Ends, Feed, NoExperts, TokenPart,
     spec::{
         self, Built, Choices, ComparedChoices, DenseKind, Desc, Describe, Described,
-        DescribesExpert, ExpertsChoice, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, LoadTokens,
-        Map, Named, NamedShortcut, Resolved, RouteChoice, RouteOn, RoutedExperts, RoutedKind,
-        RowType, Spec, SpecState, TokenPartOf, TokensChoice, Value,
+        DescribesExpert, DraftKind, ExpertsChoice, LoadEnds, LoadFeed, LoadJoin, LoadMixer,
+        LoadShortcut, LoadTokens, Map, Named, NamedJoin, NamedShortcut, Resolved, RouteChoice,
+        RouteOn, RoutedExperts, RoutedKind, RowType, Spec, SpecState, TokenPartOf, TokensChoice,
+        Value,
     },
 };
 use rheon_experts_ssd::DiskRows;
@@ -194,6 +195,7 @@ where
     Desc<C::Tokens>: Named,
     Desc<C::Shortcut>: NamedShortcut,
     Desc<C::Ends>: Named,
+    Desc<C::Join>: NamedJoin,
     Desc<C::Experts>: Named,
     <DenseSpecModel<B, C, F::Quant> as Architecture<B>>::State: SequenceState,
     <<DenseSpecModel<B, C, F::Quant> as Architecture<B>>::State as SequenceState>::Checkpoint:
@@ -242,7 +244,7 @@ where
 /// a family's dense model that is its spec forwards to ([`Specced`](family::Specced)).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a dense spec that loads on `{B}` from matrices stored as `{Q}`",
-    note = "a dense spec's choices route to no experts and guess nothing, and `{B}` has the ops of every piece they choose"
+    note = "a dense spec's choices route to no experts, and `{B}` has the ops of every piece they choose, its layer that guesses' too"
 )]
 pub trait DenseSpec<B: Backend, Q: FromFiles> {
     /// The choices of the spec.
@@ -264,12 +266,12 @@ pub trait DenseSpec<B: Backend, Q: FromFiles> {
 /// The model a dense spec of choices `C` loads on backend `B`, its matrices stored in format `Q`.
 pub type DenseSpecModel<B, C, Q> = <Spec<C> as DenseSpec<B, Q>>::Model;
 
-/// The decoder its spec describes, sharing it by `Arc`.
+/// The decoder its spec describes, sharing it by `Arc`, its layer that guesses too, if it has one.
 impl<B, Q, C> DenseSpec<B, Q> for Spec<C>
 where
-    B: Linear<Q> + Residual<C::Shortcut> + ReadBack,
+    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>> + ReadBack,
     Q: FromFiles,
-    C: Choices<Join = NoDraft, Experts = NoExperts, Shortcut: ResidualKind>,
+    C: Choices<Experts = NoExperts, Shortcut: ResidualKind, Join: DraftJoin<B, Q>>,
     C::Mixer: Mixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
@@ -279,6 +281,7 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
     type Choices = C;
     type Model = ComposedModel<B, C, Q>;
@@ -600,8 +603,9 @@ where
         ExpertCatalog::held(&experts.format, source, layers)
     }
 
-    fn runs<'a, T: TensorSource + 'a>(_: &SpecSource<'a, C, T, Q>, _: ExpertKey) -> bool {
-        true
+    /// Those of the parts that run: experts declared and run nowhere are only records, as a migration takes them.
+    fn runs<'a, T: TensorSource + 'a>(prepared: &SpecSource<'a, C, T, Q>, key: ExpertKey) -> bool {
+        prepared.resolved.runs_experts(key.layer)
     }
 
     fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
@@ -628,6 +632,7 @@ where
     Desc<C::Tokens>: Named,
     Desc<C::Shortcut>: NamedShortcut,
     Desc<C::Ends>: Named + RowType,
+    Desc<C::Join>: NamedJoin,
 {
     type Choices = C;
 
@@ -675,7 +680,8 @@ where
     }
 }
 
-/// Each part's router, read as its description says, ranking as the spec's route does; the parts in the order the spec runs them.
+/// The router of each part of the trunk, read as its description says, ranking as the spec's route does; every part in the order the
+/// spec runs them, the layer that guesses' last, which isn't guessed.
 impl<Q, C, K, R, W> Routers<Q> for Spec<C>
 where
     Q: FromFiles,
@@ -699,21 +705,21 @@ where
     }
 
     fn order<'a, T: TensorSource + 'a>(prepared: &SpecSource<'a, C, T, Q>) -> Order {
-        let runs = prepared.resolved.layout().iter();
-        let keys = runs.filter_map(|work| match work {
-            Work::Experts(key, _) => Some(*key),
-            _ => None,
-        });
-        Order::listed(keys.collect())
+        Order::listed(prepared.resolved.experts_order())
     }
 }
 
 /// The decoder its spec describes, over any store of its experts, its tables' rows read from disk if the builder's settings say so.
 impl<B, Q, C, K, R, W> LoadRouted<B, Q> for Spec<C>
 where
-    B: Linear<Q> + Residual<C::Shortcut> + MoeCombine + Add + ReadBack,
+    B: Linear<Q>
+        + Residual<C::Shortcut>
+        + Residual<DraftKind<C, B, Q>>
+        + MoeCombine
+        + Add
+        + ReadBack,
     Q: FromFiles,
-    C: Choices<Join = NoDraft, Shortcut: ResidualKind, Experts = RoutedExperts<K, R, W>>,
+    C: Choices<Shortcut: ResidualKind, Join: DraftJoin<B, Q>, Experts = RoutedExperts<K, R, W>>,
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
     Own: RunsExperts<B, Set<K, Q, Own>>,
@@ -728,6 +734,7 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
     type Model<S: ExpertStore<B> + 'static> = Built<C, B, Q, Arc<S>, DiskRows>;
 

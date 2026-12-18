@@ -54,12 +54,14 @@ fn names(spec: &Spec<Dense>) -> Vec<(String, Option<String>)> {
         .declarations()
         .iter()
         .map(|declaration| match declaration {
-            Declaration::Mixer(declared) => (declared.name.clone(), declared.entry.clone()),
-            Declaration::Feed(declared) => (declared.name.clone(), declared.entry.clone()),
-            Declaration::Experts(declared) => (declared.name.clone(), declared.entry.clone()),
-            Declaration::Tokens(declared) => (declared.name.clone(), declared.entry.clone()),
+            Declaration::Mixer(declared) => (&declared.name, &declared.entry),
+            Declaration::Feed(declared) => (&declared.name, &declared.entry),
+            Declaration::Experts(declared) => (&declared.name, &declared.entry),
+            Declaration::Tokens(declared) => (&declared.name, &declared.entry),
         });
-    each.collect()
+    let path = |name: &Name| name.path.clone();
+    each.map(|(name, entry)| (path(name), entry.as_ref().map(path)))
+        .collect()
 }
 
 #[test]
