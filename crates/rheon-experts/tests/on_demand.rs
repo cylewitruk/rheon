@@ -5,6 +5,7 @@ use std::{
     assert_matches,
     borrow::Cow,
     collections::HashMap,
+    mem,
     ops::Range,
     sync::{
         Arc, Condvar, Mutex,
@@ -1287,5 +1288,122 @@ fn parts_outside_a_slot_are_refused_before_anything_is_reserved() {
         let got = store.request(0, &[expert], Priority::Demand);
         assert_matches!(got, Err(Error::Shape(_)), "{expert}");
         assert!(!store.is_reserved(key(expert)));
+    }
+}
+
+/// `K`'s choices, named one at a time: the store asks for each slot it needs alone.
+struct OneByOne<K>(K);
+
+impl<K: Keep> Keep for OneByOne<K> {
+    fn begin(&mut self, rooms: usize, bytes: usize) {
+        self.0.begin(rooms, bytes);
+    }
+
+    fn used(&mut self, layer: u16, ids: &[u16], priority: Priority) -> bool {
+        self.0.used(layer, ids, priority)
+    }
+
+    fn used_by(
+        &mut self,
+        layer: u16,
+        rows: usize,
+        uses: &[(u16, usize)],
+        priority: Priority,
+    ) -> bool {
+        self.0.used_by(layer, rows, uses, priority)
+    }
+
+    fn next_to_drop(&mut self, held: &[ExpertKey]) -> usize {
+        self.0.next_to_drop(held)
+    }
+
+    fn is_ready(&self, key: ExpertKey) -> bool {
+        self.0.is_ready(key)
+    }
+
+    fn stays(&self, key: ExpertKey) -> bool {
+        self.0.stays(key)
+    }
+}
+
+/// Makes the same random requests of a store that chooses its slots together under `rule` and of one that chooses them one at a
+/// time: after each, both hold the same experts, and give the same leases or the same failure.
+fn same_slots_as_one_at_a_time<K: Keep + Clone>(rule: &K, seed: u64) {
+    let together = OnDemand::with_rule(Arc::new(Backend::new()), 5, Fake::default(), rule.clone());
+    let apart = OnDemand::with_rule(
+        Arc::new(Backend::new()),
+        5,
+        Fake::default(),
+        OneByOne(rule.clone()),
+    );
+    let (together, apart) = (together.unwrap(), apart.unwrap());
+    let mut state = seed;
+    let mut below = |n: u64| {
+        // A linear congruential generator's high bits.
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let keys: Vec<_> = (0..3)
+        .flat_map(|layer| (0..10).map(move |expert| ExpertKey { layer, expert }))
+        .collect();
+
+    // Leases of the last request, held through the next now and then, so that some slots are in use.
+    let mut held = (Vec::new(), Vec::new());
+    for _ in 0..400 {
+        let layer = u16::try_from(below(3)).unwrap();
+        let mut ids: Vec<u16> = (0..=below(4))
+            .map(|_| u16::try_from(below(10)).unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let priority = [Priority::Demand, Priority::Prefetch][usize::from(below(4) == 0)];
+        if below(2) == 0 {
+            drop(mem::take(&mut held));
+        }
+
+        let got_together = together.request(layer, &ids, priority);
+        let got_apart = apart.request(layer, &ids, priority);
+        let named = |got: &Result<Vec<Lease<Backend>>>| match got {
+            Ok(leases) => {
+                leases.iter().for_each(check);
+                Ok(leases.iter().map(Lease::key).collect::<Vec<_>>())
+            }
+            Err(error) => Err(format!("{error:?}")),
+        };
+        assert_eq!(named(&got_together), named(&got_apart), "{layer} {ids:?}");
+        let held_together: Vec<_> = keys.iter().map(|&k| together.is_reserved(k)).collect();
+        let held_apart: Vec<_> = keys.iter().map(|&k| apart.is_reserved(k)).collect();
+        assert_eq!(held_together, held_apart, "{layer} {ids:?}");
+
+        held = (
+            got_together.unwrap_or_default(),
+            got_apart.unwrap_or_default(),
+        );
+    }
+}
+
+/// A store that chooses several slots at once drops the same experts, in the same order, as one that chooses them one at a time.
+#[test]
+fn slots_chosen_together_are_those_chosen_one_at_a_time() {
+    let fading = Fading {
+        half_lives: [2.0, 16.0],
+        weight: 0.5,
+    };
+    let by = Popularity {
+        most: Most::Experts(2),
+        fading,
+        every: 2,
+        margin: 1.0,
+        ready: false,
+    };
+    for seed in 0..8 {
+        same_slots_as_one_at_a_time(&Recent::default(), seed);
+        same_slots_as_one_at_a_time(&Faded::new(fading).unwrap(), seed);
+        same_slots_as_one_at_a_time(
+            &Popular::new(by, Faded::new(fading).unwrap()).unwrap(),
+            seed,
+        );
     }
 }

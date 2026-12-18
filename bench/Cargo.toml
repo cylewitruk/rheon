@@ -31,6 +31,10 @@ path = "src/bin/reads.rs"
 name = "paletted"
 path = "src/bin/paletted.rs"
 
+[[bin]]
+name = "pool"
+path = "src/bin/pool.rs"
+
 [dependencies]
 half = "2.7"
 libc = "0.2.191"

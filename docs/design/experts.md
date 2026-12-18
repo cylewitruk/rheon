@@ -69,7 +69,11 @@ any experts of a layer whatever their sizes, each in one piece:
 Rules of what to keep (`Keep`) change how often experts are read, never an answer. A rule hears each request with the step's rows
 and how many of them use each expert, and names what to drop among what nothing uses: `Recent` (least recently used), `Faded`
 (uses that fade, by two half-lives) and `Popular` (keeps the most-used group, chosen anew now and then, its memory optionally kept
-ready for the GPU).
+ready for the GPU). A full store chooses all of a request's victims in one scan of its slots where its rule names several at once
+(`Keep::drops`), in the order that naming them one after another gives, as these three do. A slot that something uses, or that
+becomes resident, before its turn makes the rest be chosen again; one that something lets go of meanwhile is seen then or by the
+next request. A rule that names only one at a time is asked once a victim
+([measured](../benchmarks/experts/choosing-victims.md)).
 
 The builder takes what makes a rank's store (`rheon::builder::store::MakeStore`, [composition](composition.md#builder)): by default an
 `OnDemand` over `Disks` that keeps by `Faded`, its rule and its reader each replaceable (`OnDemand::keeping`, `reading`): `Given` reads
