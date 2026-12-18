@@ -14,7 +14,7 @@ use rheon::{
         tensors::{VisitForm, find_form},
     },
     cpu::Backend,
-    family::{Migrate as _, Model as _, Release, Size, Sizes, Tensors},
+    family::{Migrate as _, Model as _, Release, Size, Sizes, Specced as _, Tensors, cataloged},
     quant_mlx::{Affine, AffineParams},
     safetensors::{Checkpoint, Safetensors},
     settings::{Layers, Settings},
@@ -26,7 +26,7 @@ use rheon::{
 };
 use rheon_arch_qwen4::{
     Config,
-    family::{DENSE, MigrateSettings, Options, Qwen4, Qwen4Moe, TUNING},
+    family::{DENSE, Guessing, MigrateSettings, ModelSettings, Options, Qwen4, Qwen4Moe, TUNING},
     testing::folder_of,
 };
 use rheon_testing::{folder::Folder, values};
@@ -1108,6 +1108,51 @@ fn a_layer_that_guesses_counts_as_read_where_it_is_loaded() {
     assert_eq!(manifests[0], manifests[1]);
     let layers = u16::try_from(read.layers.len()).unwrap();
     assert!(manifests[0].iter().any(|[layer, _]| *layer == layers));
+}
+
+/// A migration's catalog, of the made-up folder with guessing off, takes every expert, the layer that guesses' too, named from the root
+/// under `mtp.`, as its spec's records name them: also where that layer is of a kind that rheon doesn't run, which only the spec of the
+/// model that runs checks.
+#[test]
+fn a_migrations_catalog_takes_every_expert_whatever_kind_the_layer_that_guesses_is() {
+    let (file, config) = made("moe");
+    let mut delta: Value = serde_json::from_str(&config).unwrap();
+    delta["text_config"]["mtp_layer_types"] = json!(["linear_attention"]);
+    for (tag, config) in [("indexed", config), ("delta", delta.to_string())] {
+        let made = folder("qwen4-cataloged", &config, &file);
+        let tensors = Checkpoint::read(&made.0).unwrap();
+        let opened = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
+        let (read, _) = opened.config::<Qwen4Moe>().unwrap();
+        let options = Options {
+            model: ModelSettings {
+                guessing: Guessing::Set(false),
+            },
+        };
+        let (opened, catalog) = cataloged::<Qwen4Moe, Dense, _>(&opened, &options).unwrap();
+        assert_eq!(opened.home.prefix, "model.", "{tag}");
+        let layers = u16::try_from(read.layers.len()).unwrap();
+        let keys: Vec<u16> = catalog.layers().map(|(layer, _)| layer).collect();
+        assert_eq!(keys, (0..=layers).collect::<Vec<_>>(), "{tag}");
+        let guesses = opened
+            .experts
+            .names
+            .iter()
+            .find(|names| names.layer == layers);
+        let first = &guesses.unwrap().experts[0][0];
+        assert!(
+            first.starts_with("mtp.layers.0.mlp.experts.0."),
+            "{tag}: {first}"
+        );
+
+        // Only the model that runs is checked whole: guessing, one of a kind that rheon doesn't run is refused.
+        let guessing = Options {
+            model: ModelSettings {
+                guessing: Guessing::Set(true),
+            },
+        };
+        let running = Qwen4Moe::spec(&read, &guessing, opened.home);
+        assert_eq!(running.is_ok(), tag == "indexed", "{tag}");
+    }
 }
 
 /// The made-up model, as released in the sizes it has.

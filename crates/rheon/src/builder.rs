@@ -564,16 +564,16 @@ where
         let (stored, guessing, linking) = &settings.parts;
         tensors.read_by::<M>()?;
         let folder = Folder::<M, F::Quant, T>::of(&tensors, &settings.options)?;
-        let (backend, _hold) = self.backend.0.prepare(&settings.backend)?;
+        let made = self.backend.0.prepare(&settings.backend)?;
         let parts = (stored, guessing, linking);
-        serve(&folder.source, &folder, &backend, parts, link, self.experts)
+        serve(&folder.source, &folder, made, parts, link, self.experts)
     }
 }
 
 /// A backend the builder prepares, once its settings are read: what it keeps while it runs, such as a hold that keeps it awake.
 pub trait Prepare: Backend + Sized {
-    /// What it keeps.
-    type Hold;
+    /// What it keeps, finished where the engine ends.
+    type Hold: Hold;
     /// Its settings.
     type Settings;
 
@@ -582,6 +582,36 @@ pub trait Prepare: Backend + Sized {
 
     /// Prepares it as `settings` say.
     fn prepare(self, settings: &Self::Settings) -> Result<(Arc<Self>, Self::Hold)>;
+}
+
+/// What a backend keeps while an engine runs on it, from its [preparation](Prepare): ended with the engine, saying how it went.
+pub trait Hold {
+    /// Ends it: fails if what it did while held did, as a hold that keeps a device awake fails if a launch did.
+    fn finish(self) -> Result<()>;
+
+    /// Ends it after a run that came to `outcome`: the run's failure first, then its own.
+    fn after<R>(self, outcome: Result<R>) -> Result<R>
+    where
+        Self: Sized,
+    {
+        let held = self.finish();
+        let outcome = outcome?;
+        held.map(|()| outcome)
+    }
+}
+
+/// Nothing kept.
+impl Hold for () {
+    fn finish(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Kept if asked for.
+impl<H: Hold> Hold for Option<H> {
+    fn finish(self) -> Result<()> {
+        self.map_or(Ok(()), H::finish)
+    }
 }
 
 /// What a backend must do to run routed experts `X` for another rank: read their layout, combine their outputs and read them back. What
@@ -687,7 +717,7 @@ pub struct ReadyOn<B: Prepare, A: Drive<B>, X = ()> {
     engine: EngineOn<B, A>,
     tables: Tables,
     text: X,
-    _hold: B::Hold,
+    hold: B::Hold,
 }
 
 /// A dense model's engine, ready, with what it read of its text files.
@@ -730,7 +760,7 @@ where
             engine: engine.choosing(on_device.then_some(OnDevice)),
             tables: tables.tables().clone(),
             text,
-            _hold: hold,
+            hold,
         })
     }
 }
@@ -788,10 +818,11 @@ impl<B: Prepare, A: Drive<B>, X> ReadyOn<B, A, X> {
         self.tables.reads()
     }
 
-    /// Ends it after a run that came to `outcome`.
+    /// Ends it after a run that came to `outcome`, then what its backend kept: the run's failure first, then the hold's.
     pub fn finish<R>(self, outcome: Result<R>) -> Result<R> {
-        drop(self);
-        outcome
+        let Self { engine, hold, .. } = self;
+        drop(engine);
+        hold.after(outcome)
     }
 }
 
@@ -831,7 +862,7 @@ type RoutingRank<B, M, Q, T, L, S, G> = Routing<
 /// What a rank keeps while it runs: the backend, what the backend keeps, the catalog, and its store `S`.
 struct Host<B: Prepare, X: Experts, S> {
     backend: Arc<B>,
-    _hold: B::Hold,
+    hold: B::Hold,
     catalog: Arc<ExpertCatalog<X>>,
     /// Last, so that if its recording isn't saved before, it saves what the rest let go of.
     made: Made<S>,
@@ -925,9 +956,9 @@ where
     }
 
     /// Ends it after a run that came to `outcome`: tells every other rank that no more requests come, closes each link once the engine has
-    /// let go of it, lets go of the guesser, and saves the store's recording, if it records. The run's failure first, then the stop's
-    /// and the close's, then the recording's. A run whose error is of another kind, such as a chat run's, finishes with `Ok(())` and
-    /// returns its own error first.
+    /// let go of it, lets go of the guesser, saves the store's recording, if it records, and ends what its backend kept. The run's
+    /// failure first, then the stop's and the close's, then the recording's, then the hold's. A run whose error is of another kind,
+    /// such as a chat run's, finishes with `Ok(())` and returns its own error first.
     pub fn finish<R>(self, outcome: Result<R>) -> Result<R> {
         let Self {
             routing,
@@ -935,11 +966,19 @@ where
             host,
             ..
         } = self;
+        let Host {
+            backend,
+            hold,
+            catalog,
+            made,
+        } = host;
         let finished = routing.finish(outcome, L::close);
         drop(guesses);
-        let saved = host.made.save();
-        let outcome = finished?;
-        saved.map(|()| outcome)
+        let saved = made.save();
+
+        // What the backend kept ends last, once the engine and the store are let go of.
+        drop((backend, catalog, made));
+        hold.after(finished.and_then(|outcome| saved.map(|()| outcome)))
     }
 }
 
@@ -1053,7 +1092,7 @@ where
     let guesses = source.guesser::<B, _, _>(&made, experts.guesser, runs, guessing)?;
     let host = Host {
         backend,
-        _hold: hold,
+        hold,
         catalog,
         made,
     };
@@ -1406,7 +1445,7 @@ where
     let guesses = source.guesser::<B, _, _>(&made, experts.guesser, runs, guessing)?;
     let host = Host {
         backend,
-        _hold: hold,
+        hold,
         catalog,
         made,
     };
@@ -1503,11 +1542,36 @@ pub struct Served {
     pub room: [usize; 2],
 }
 
-/// Runs a rank that serves until the rank that routes stops, of the tensors of `source`, which agree with that rank's as `agreement`
-/// checks, on the backend `backend` prepared: everything this rank knows of its own first, then the link that `link` makes with the
-/// settings of each; it makes its store and its guesser as `experts` say once it is told its number and the placement, runs the experts
-/// that gives it, and closes the link at the end.
+/// Runs a rank that serves until the rank that routes stops, as [`serve_on`] does, on the backend `made` prepared, then ends what it kept:
+/// the serving's failure first, then the hold's.
 fn serve<'a, B, M, Q, T, L, S, G>(
+    source: &Source<'a, M, Q, T>,
+    agreement: &impl Agreement,
+    (backend, hold): (Arc<B>, B::Hold),
+    settings: (&S::Settings, &G::Settings, &L::Settings),
+    link: L,
+    experts: ExpertChoices<S, G>,
+) -> Result<Served>
+where
+    B: ExpertBackend<M::Experts>,
+    M: ExpertSource<Q>,
+    Q: FromFiles,
+    T: TensorSource + 'a,
+    L: MakeServing<B>,
+    S: MakeStore<B, M::Experts, T>,
+    G: MakeGuesser<B, S::Store, M, Q>,
+    <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
+{
+    let served = serve_on(source, agreement, &backend, settings, link, experts);
+    drop(backend);
+    hold.after(served)
+}
+
+/// Runs a rank that serves until the rank that routes stops, of the tensors of `source`, which agree with that rank's as `agreement`
+/// checks, on `backend`: everything this rank knows of its own first, then the link that `link` makes with the settings of each; it
+/// makes its store and its guesser as `experts` say once it is told its number and the placement, runs the experts that gives it, and
+/// closes the link at the end.
+fn serve_on<'a, B, M, Q, T, L, S, G>(
     source: &Source<'a, M, Q, T>,
     agreement: &impl Agreement,
     backend: &Arc<B>,
@@ -1888,5 +1952,43 @@ impl Prepare for rheon_backend_cuda::Backend {
     fn prepare(self, settings: &Self::Settings) -> Result<(Arc<Self>, ())> {
         self.keep_freed(settings.keep_freed()?);
         Ok((Arc::new(self), ()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{assert_matches, cell::Cell};
+
+    use super::*;
+
+    /// A hold that fails with its reason when finished, if it has one, and marks that it was.
+    struct Failing<'a>(Option<&'static str>, &'a Cell<bool>);
+
+    impl Hold for Failing<'_> {
+        fn finish(self) -> Result<()> {
+            self.1.set(true);
+            self.0.map_or(Ok(()), |why| Err(Error::Backend(why.into())))
+        }
+    }
+
+    #[test]
+    fn a_hold_ends_after_the_run_and_the_runs_failure_comes_first() {
+        let finished = Cell::new(false);
+
+        // A hold that ends well leaves the run's outcome alone.
+        assert_matches!(Failing(None, &finished).after(Ok(7)), Ok(7));
+        assert_matches!(().after(Ok(7)), Ok(7));
+        assert_matches!(None::<Failing<'_>>.after(Ok(7)), Ok(7));
+
+        // One that fails fails a run that didn't, with its reason.
+        let failed = Some(Failing(Some("a launch failed"), &finished)).after(Ok(7));
+        assert_matches!(failed, Err(Error::Backend(why)) if why == "a launch failed");
+
+        // A run that failed says its own failure, and the hold is finished all the same.
+        finished.set(false);
+        let run = Err(Error::InvalidConfig("the run".into()));
+        let failed: Result<()> = Failing(Some("a launch failed"), &finished).after(run);
+        assert_matches!(failed, Err(Error::InvalidConfig(why)) if why == "the run");
+        assert!(finished.get());
     }
 }

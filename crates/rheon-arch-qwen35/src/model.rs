@@ -1,19 +1,12 @@
 //! The model's pieces, and the names of its tensors.
 
-use rheon_core::{
-    CombineOrder, DType, Error, Expert as _, LayerNames, Profile, QuantFormat, Result, Set,
-    TensorSource,
-};
+use rheon_core::{Error, Profile, QuantFormat, Result, Set, TensorSource};
 use rheon_decoder::spec::{GatedDeltaNames, GatedDeltaSpec, GatedSpec, ScaledSpec};
 use rheon_experts::{Home, Stacks};
 use rheon_layers::{
     attn::sources::All,
-    base::{Linear, Loader},
-    ffn::{SwigluArithmetic, SwigluParams},
-    moe::{
-        Best, Normalize, OfScores, OfScoresParams, Own, Parted, PartedParams, PartedWeights,
-        Swiglu, router_values,
-    },
+    ffn::SwigluArithmetic,
+    moe::{Best, OfScores, Own, Parted, Swiglu},
     ssm::{GatedDeltaArithmetic, GatedDeltaParams},
 };
 use rheon_mixers::{Attention, Either, GatedDelta, GatedGrouped, PartialRotary, RmsHeads};
@@ -45,59 +38,6 @@ pub fn stacks() -> Stacks {
     Stacks::new("experts", "switch_mlp")
 }
 
-/// The matrices of the routed experts of `layers` layers of `experts` each, of settings `params`, whose tensors are named after
-/// `prefix`.
-pub fn expert_names_of(
-    prefix: &str,
-    layers: usize,
-    experts: usize,
-    params: &SwigluParams,
-) -> Result<Vec<LayerNames>> {
-    (0..layers)
-        .map(|layer| {
-            let at =
-                u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
-            let experts = (0..experts)
-                .map(|e| {
-                    ["gate", "up", "down"]
-                        .map(|part| format!("{prefix}layers.{layer}.mlp.experts.{e}.{part}_proj"))
-                        .into()
-                })
-                .collect();
-            Ok(LayerNames {
-                layer: at,
-                experts,
-                shapes: Swiglu::shapes(params),
-                optional: false,
-            })
-        })
-        .collect()
-}
-
-/// How a Qwen's rows of type `dtype`, `hidden` wide, are routed to `top` of `experts`, as the authors round it, their weights divided
-/// by their sum as `normalize` says.
-pub const fn route_of(
-    dtype: DType,
-    hidden: usize,
-    [experts, top]: [usize; 2],
-    normalize: Normalize,
-) -> PartedParams<OfScoresParams> {
-    PartedParams {
-        dtype,
-        logits: dtype,
-        hidden,
-        experts,
-        top,
-        weigh: OfScoresParams {
-            normalize,
-            epsilon: 0.0,
-            scale: 1.0,
-            to: Some(dtype),
-        },
-        order: CombineOrder::ExpertId,
-    }
-}
-
 /// Gated delta attention of the sizes of `params`, as the authors' code rounds it, its tensors named as theirs.
 pub fn delta(params: &GatedDeltaParams) -> GatedDeltaSpec {
     GatedDeltaSpec {
@@ -114,28 +54,6 @@ pub fn delta(params: &GatedDeltaParams) -> GatedDeltaSpec {
         },
         names: GatedDeltaNames::default(),
     }
-}
-
-/// A layer's router, `[experts, hidden]`, its matrix widened to `f32`: each weight as the model holds it, in its activations' type
-/// `dtype`, as a checkpoint of the authors' stores it.
-pub fn router<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
-    loader: &Loader<'_, B, Q, T>,
-    dtype: DType,
-    shape: [usize; 2],
-    name: &str,
-) -> Result<PartedWeights<B, Vec<f32>>> {
-    Ok(PartedWeights {
-        matrix: loader.f32s(&router_values(
-            loader.format,
-            loader.source,
-            name,
-            shape,
-            Some(dtype),
-        )?)?,
-        bias: None,
-        pick: Vec::new(),
-        eligible: Vec::new(),
-    })
 }
 
 /// The shared expert, `inner` wide inside, scaled by its gate: `shared_expert` and `shared_expert_gate` under a layer's feed.

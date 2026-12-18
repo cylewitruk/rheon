@@ -12,16 +12,15 @@ quant-mlx = ["dep:rheon-quant-mlx"]
 # Its fixtures, for other crates' tests.
 testing = ["dep:rheon-testing"]
 
-[dependencies]
+# The crate is macOS-only.
+[target.'cfg(target_os = "macos")'.dependencies]
 rheon-core.workspace = true
-rheon-queue.workspace = true
 rheon-layers.workspace = true
 rheon-quant-fp = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
+rheon-queue.workspace = true
 rheon-sample.workspace = true
 rheon-testing = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
 serde_json.workspace = true
 objc2.workspace = true

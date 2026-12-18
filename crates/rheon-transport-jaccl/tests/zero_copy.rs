@@ -1,6 +1,6 @@
 //! Messages without copies on the small channel, over jaccl-rs's in-process transport, in the CPU backend's pinned memory.
 
-#![cfg(feature = "fake")]
+#![cfg(all(unix, feature = "fake"))]
 
 use std::{
     sync::{Arc, atomic::Ordering, mpsc},

@@ -4,6 +4,8 @@
 //! added to theirs; and what can't be is refused when it is resolved, or when it is built. A family's model that is its spec, and a
 //! release of it, is built from a folder, guessed in the order it runs its experts; its ranks share what its options change.
 
+#![cfg(unix)]
+
 use std::{assert_matches, sync::Arc, thread};
 
 use rheon::{

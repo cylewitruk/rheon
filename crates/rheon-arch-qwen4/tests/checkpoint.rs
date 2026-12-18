@@ -59,7 +59,9 @@ fn scores_of_each_step_are_written() {
     // The prompt, then a token a step, each told the token after its rows.
     let model = ready.engine().model();
     let config = model.config();
-    assert!(config.guessing && config.tables_from_host());
+    let mut parts = 0..u16::try_from(config.resolved().layout().len()).unwrap();
+    let from_host = parts.any(|part| config.rows_from_host(part));
+    assert!(config.resolved().draft().is_some() && from_host);
     let mut sequence = Sequence::new(model.state().unwrap());
     let steps_read = iter::once(0..PROMPT).chain((PROMPT..TOKENS.len() - 1).map(|at| at..at + 1));
     let mut scores = TensorFile::default();

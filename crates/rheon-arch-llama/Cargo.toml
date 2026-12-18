@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-rheon.workspace = true
 rheon-core.workspace = true
 rheon-decoder.workspace = true
 rheon-layers.workspace = true
@@ -15,6 +14,10 @@ rheon-mixers.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true
 
+
+# The builder's family; the builder is Unix-only.
+[target.'cfg(unix)'.dependencies]
+rheon.workspace = true
 [dev-dependencies]
 rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-mlx", "testing"] }
 rheon-backend-cpu.workspace = true

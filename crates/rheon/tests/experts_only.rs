@@ -1,16 +1,17 @@
 //! A rank that serves experts asks of its backend only what runs them: `ExpertsOnly`, the CPU backend narrowed to the ops of routed
 //! experts, has no attention, feed, residual or table, and chooses no tokens, yet serves the made-up model's experts to a rank that
-//! routes on the CPU, giving the tokens and log probabilities of the CPU alone.
+//! routes on the CPU, giving the tokens and log probabilities of the CPU alone. What its preparation keeps ends with the rank, and a hold
+//! that fails fails it.
 
 #![cfg(unix)]
 
 use std::{mem, path::Path, sync::Arc, thread};
 
 use rheon::{
-    Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Lease, QueueId, ReadBack,
-    RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
+    Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Error, Lease, QueueId,
+    ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
-    builder::{Prepare, sections::BackendSettings},
+    builder::{Hold, Prepare, Served, sections::BackendSettings},
     cpu,
     family::Tensors,
     layers::{
@@ -31,9 +32,18 @@ const NEW: usize = 12;
 
 // ---- a backend with only the experts' ops ----
 
-/// The CPU backend, narrowed to what a rank that serves experts runs.
+/// The CPU backend, narrowed to what a rank that serves experts runs; its hold fails with the reason given, if one is.
 #[derive(Clone, Copy, Debug, Default)]
-struct ExpertsOnly(cpu::Backend);
+struct ExpertsOnly(cpu::Backend, Option<&'static str>);
+
+/// What `ExpertsOnly` keeps while it runs: a hold that fails with its reason when finished, if it has one.
+struct Kept(Option<&'static str>);
+
+impl Hold for Kept {
+    fn finish(self) -> Result<()> {
+        self.0.map_or(Ok(()), |why| Err(Error::Backend(why.into())))
+    }
+}
 
 /// Its queue: the CPU's.
 struct OnlyQueue(Arc<cpu::Queue>);
@@ -118,15 +128,15 @@ impl Backend for ExpertsOnly {
 }
 
 impl Prepare for ExpertsOnly {
-    type Hold = ();
+    type Hold = Kept;
     type Settings = BackendSettings;
 
     fn settings(settings: &mut Settings, experts: bool) -> settings::Result<BackendSettings> {
         BackendSettings::read(settings, experts)
     }
 
-    fn prepare(self, _: &BackendSettings) -> Result<(Arc<Self>, ())> {
-        Ok((Arc::new(self), ()))
+    fn prepare(self, _: &BackendSettings) -> Result<(Arc<Self>, Kept)> {
+        Ok((Arc::new(self), Kept(self.1)))
     }
 }
 
@@ -244,21 +254,16 @@ fn alone(dir: &Path) -> Vec<u8> {
     got
 }
 
-#[test]
-fn a_rank_serves_experts_on_a_backend_of_their_ops_alone() {
-    serves_experts::<ExpertsOnly, MadeUpRouted, Dense>();
-    let made = MadeUpRouted::folder();
-    let dir = &made.0;
-    let want = alone(dir);
-
-    // The rank that routes on the CPU, and the one that serves half of the experts on `ExpertsOnly`.
+/// The picks of the made-up model in `dir` on a rank that routes on the CPU, and of how the one that serves half of the experts on
+/// `backend` went.
+fn served_on(dir: &Path, backend: ExpertsOnly) -> (Result<Vec<u8>>, Result<Served>) {
     let (asks, answers) = inproc::link();
     let tensors = Checkpoint::read(dir).unwrap();
-    let (got, served) = thread::scope(|scope| {
+    thread::scope(|scope| {
         let serving = scope.spawn(|| {
             Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-                .using_backend(ExpertsOnly(cpu::Backend::new()))
+                .using_backend(backend)
                 .serving_over(answers)
                 .with_settings(preset())
                 .serve_experts()
@@ -274,9 +279,34 @@ fn a_rank_serves_experts_on_a_backend_of_their_ops_alone() {
                 ready.finish(Ok(got))
             });
         (routing, serving.join().unwrap())
-    });
+    })
+}
+
+#[test]
+fn a_rank_serves_experts_on_a_backend_of_their_ops_alone() {
+    serves_experts::<ExpertsOnly, MadeUpRouted, Dense>();
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let want = alone(dir);
+
+    let (got, served) = served_on(dir, ExpertsOnly(cpu::Backend::new(), None));
 
     assert_eq!(got.unwrap(), want);
     let served = served.unwrap();
     assert!(served.answered > 0, "{served:?}");
+}
+
+#[test]
+fn a_hold_that_fails_fails_the_rank_that_serves_once_it_has_served() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let want = alone(dir);
+
+    let backend = ExpertsOnly(cpu::Backend::new(), Some("a launch failed"));
+    let (got, served) = served_on(dir, backend);
+
+    // The rank that routes is answered in full; the one that serves says why its hold failed.
+    assert_eq!(got.unwrap(), want);
+    let error = served.unwrap_err();
+    assert!(error.to_string().contains("a launch failed"), "{error}");
 }

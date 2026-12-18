@@ -1,7 +1,7 @@
 # rheon-transport-jaccl
 
 The link between two ranks on two Apple silicon hosts over Thunderbolt RDMA, through `jaccl-rs`'s channels; rheon has no verbs
-code of its own. Use it to split a model's experts between two such hosts.
+code of its own. Use it to split a model's experts between two such hosts. It builds on Unix only, as `jaccl-rs` does.
 
 ## Where it fits
 

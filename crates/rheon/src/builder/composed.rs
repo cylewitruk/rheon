@@ -433,10 +433,10 @@ where
         )?;
         no_folder_of_experts(tensors.experts)?;
         let ranked = Ranked::of(self.model, &tensors)?;
-        let (backend, _hold) = self.backend.0.prepare(&settings.backend)?;
+        let made = self.backend.0.prepare(&settings.backend)?;
         let (stored, guessing, linking) = &settings.parts;
         let parts = (stored, guessing, linking);
-        serve(&ranked.source, &ranked, &backend, parts, link, self.experts)
+        serve(&ranked.source, &ranked, made, parts, link, self.experts)
     }
 }
 

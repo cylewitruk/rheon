@@ -44,7 +44,6 @@ testing = [
 rheon-core.workspace = true
 rheon-backend-cpu = { workspace = true, optional = true }
 rheon-backend-cuda = { workspace = true, optional = true }
-rheon-backend-metal = { workspace = true, optional = true }
 rheon-arch-deepseek4 = { workspace = true, optional = true }
 rheon-layers.workspace = true
 rheon-experts.workspace = true
@@ -68,12 +67,17 @@ rheon-weights-safetensors.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rheon-backend-metal = { workspace = true, optional = true }
+
 [dev-dependencies]
 half.workspace = true
-jaccl-rs.workspace = true
 rheon = { path = ".", features = ["testing"] }
 rheon-chat = { workspace = true, features = ["testing"] }
 rheon-testing.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+jaccl-rs.workspace = true
 
 [[test]]
 name = "arena"

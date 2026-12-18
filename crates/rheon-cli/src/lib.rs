@@ -3,7 +3,9 @@
 //! Its models are named once, in a list that says what each has and the preset it begins with; a folder's is detected from its
 //! `config.json`, or its family named with `--family`; and the format it is stored in, of those the list gives its model, from its
 //! tensors, or as `--stored-as` names it; each command is the whole of it for that model, on any backend the builder
-//! builds it on.
+//! builds it on. On Unix, as the builder is.
+
+#![cfg(unix)]
 
 use std::{
     io::{Read, Write},

@@ -159,7 +159,8 @@ encoders don't, and stay on the queue's worker.
   ([measured](../benchmarks/backends/chain-of-layers.md)). Spinning, threads of the highest class, relaxed math and untracked memory
   gave no gain, or were worse.
 - **Keeping the GPU awake.** A GPU that often waits for the host lowers its clock. `Backend::keep_awake` spins one threadgroup on a
-  queue of its own until dropped. GLM-5.3-Flash on two Apple silicon hosts went from 181.5 to 155 ms a token. It costs power and one
+  queue of its own until finished or dropped; finishing says why a launch failed, and the builder's engines end with it, failing if one
+  did. GLM-5.3-Flash on two Apple silicon hosts went from 181.5 to 155 ms a token. It costs power and one
   threadgroup's share of the GPU. A step may wait for the launch that runs, so launches are short: 50 µs unless
   `host.awake_launch_us` says otherwise. Against 500 µs, Qwen4 on an Apple M4 Pro (48 GB) decoded 8.6% faster, its prompts level,
   and GLM-5's latent layer by parts came level with the whole op in single-row decode at histories 2,047 and 2,049, from up to 1.46
