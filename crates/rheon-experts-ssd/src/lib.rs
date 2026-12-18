@@ -3,25 +3,27 @@
 //! [`Disks`] reads from the sources added to it, each opened as what it is: a folder of safetensors files ([`Safetensors`]: a
 //! checkpoint, a plain mirror, a rank's folder) or a [contiguous](contiguous) copy ([`Contiguous`]), laid out its own way. Each is
 //! checked against the catalog when added. Each read goes to the source, of those holding the whole expert, with the fewest reads
-//! under way, so sources on other disks add their speed. Each piece is read as whole blocks where the shard allows it, straight into
+//! under way, so sources on other disks add their speed; a piece whose read fails there with an I/O error is read again whole from each
+//! other source holding the expert, until one serves it. Each piece is read as whole blocks where the shard allows it, straight into
 //! its place or through a buffer. On Unix.
 
 #![cfg(unix)]
 
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd as _;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
     fs::File,
-    iter,
+    io, iter,
     ops::Range,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
-#[cfg(target_os = "macos")]
-use std::{io, os::fd::AsRawFd as _};
 
 use rheon_core::{
     Error, ExpertCatalog, ExpertKey, Experts, QuantFormat as _, RecordLayout, Result, TensorDesc,
@@ -63,6 +65,8 @@ struct Part {
 
 /// A source added: its files, and where each expert it holds is in them.
 struct Added {
+    /// Its folder.
+    dir: PathBuf,
     files: Box<[Shard<File>]>,
     /// How it has the experts.
     stacks: Stacks,
@@ -152,29 +156,64 @@ impl<X: Experts> Disks<X> {
         self.whole = whole;
     }
 
-    /// The least busy of the sources holding `key` as their counts were seen, the first added on a tie, counted busy, with its parts
-    /// there.
-    fn least_busy(&self, key: ExpertKey) -> Result<(Busy<'_>, &[Part])> {
-        let missing = || Error::InvalidConfig(format!("no {key:?} here"));
+    /// The least busy of the sources holding `key` but `tried` as their counts were seen, the first added on a tie, counted busy, with
+    /// its place in the order added and its parts there; none if no other source holds it.
+    fn least_busy(&self, key: ExpertKey, tried: &[usize]) -> Option<(usize, Busy<'_>, &[Part])> {
         let holding = || {
-            (self.sources.iter()).filter_map(|source| Some((source, &**source.parts.get(&key)?)))
+            (self.sources.iter().enumerate())
+                .filter(|(n, _)| !tried.contains(n))
+                .filter_map(|(n, source)| Some((n, source, &**source.parts.get(&key)?)))
         };
         if let [source] = &*self.sources {
-            let parts = source.parts.get(&key).ok_or_else(missing)?;
-            return Ok((Busy::of(source), parts));
+            let parts = source.parts.get(&key).filter(|_| tried.is_empty())?;
+            return Some((0, Busy::of(source), parts));
         }
 
         // The least count seen is taken only if it is still that count, else the choice is made again: while no reads finish, threads
         // choosing at once never take the same count of one source, so they spread as the counts say.
         loop {
             let counted = holding()
-                .map(|(source, parts)| (source.busy.load(Ordering::Relaxed), source, parts));
-            let (seen, source, parts) =
-                counted.min_by_key(|(seen, ..)| *seen).ok_or_else(missing)?;
+                .map(|(n, source, parts)| (source.busy.load(Ordering::Relaxed), n, source, parts));
+            let (seen, n, source, parts) = counted.min_by_key(|(seen, ..)| *seen)?;
             if let Some(busy) = Busy::if_still(source, seen) {
-                return Ok((busy, parts));
+                return Some((n, busy, parts));
             }
         }
+    }
+
+    /// Reads `what` of `key` by `read` from the least busy source holding it, and on an I/O error from the least busy of the others
+    /// not yet tried, each once. Any other error is the request's, the same at every source, and is returned as it is. With every source
+    /// failed, fails with the one source's error, or with each one's folder and cause.
+    fn read_from_any(
+        &self,
+        key: ExpertKey,
+        what: impl Fn() -> String,
+        mut read: impl FnMut(&Added, &[Part]) -> Result<()>,
+    ) -> Result<()> {
+        let (mut tried, mut causes) = (Vec::new(), Vec::new());
+        while let Some((n, busy, parts)) = self.least_busy(key, &tried) {
+            match read(busy.0, parts) {
+                Err(Error::Io(cause)) => {
+                    busy.0.counts.failed();
+                    tried.push(n);
+                    causes.push(cause);
+                }
+                outcome => return outcome,
+            }
+        }
+
+        let Some(first) = causes.first() else {
+            return Err(Error::InvalidConfig(format!("no {key:?} here")));
+        };
+        if let [_] = &*causes {
+            return Err(Error::Io(causes.swap_remove(0)));
+        }
+        let each = (tried.iter().zip(&causes))
+            .map(|(&n, cause)| format!("{}: {cause}", self.sources[n].dir.display()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let message = format!("{} failed at every source: {each}", what());
+        Err(Error::Io(io::Error::new(first.kind(), message)))
     }
 
     /// Bytes read from each source, in the order added.
@@ -229,23 +268,22 @@ impl<X: Experts> Reader for Disks<X> {
     }
 
     fn read_into(&self, key: ExpertKey, part: usize, at: usize, to: &mut [u8]) -> Result<()> {
-        let (busy, parts) = self.least_busy(key)?;
-        let Some(Part { file, range }) = parts.get(part) else {
-            return Err(Error::InvalidConfig(format!("no part {part} of {key:?}")));
-        };
-        let start = (range.start.checked_add(at as u64)).filter(|start| {
-            start
-                .checked_add(to.len() as u64)
-                .is_some_and(|end| end <= range.end)
-        });
-        let Some(start) = start else {
-            return Err(Error::Shape(format!(
-                "{} bytes at {at} of part {part} of {key:?}",
-                to.len()
-            )));
-        };
-        let source = busy.0;
-        source.read(*file, start, to)
+        let len = to.len();
+        let what = || format!("{len} bytes at {at} of part {part} of {key:?}");
+        self.read_from_any(key, what, |source, parts| {
+            let Some(Part { file, range }) = parts.get(part) else {
+                return Err(Error::InvalidConfig(format!("no part {part} of {key:?}")));
+            };
+            let start = (range.start.checked_add(at as u64)).filter(|start| {
+                start
+                    .checked_add(len as u64)
+                    .is_some_and(|end| end <= range.end)
+            });
+            let Some(start) = start else {
+                return Err(Error::Shape(what()));
+            };
+            source.read(*file, start, to)
+        })
     }
 
     fn runs(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
@@ -280,27 +318,29 @@ impl<X: Experts> Reader for Disks<X> {
             )));
         };
         let layout = self.catalog.layout(key)?;
+        let what = || format!("{} bytes at {at} of run {run} of {key:?}", piece.len());
+
         // One source for the whole piece, counted busy until its last read.
-        let (busy, parts) = self.least_busy(key)?;
-        let source = busy.0;
-        // A source holding the record in one run reads the piece whole, gaps included, from where its first part lies.
-        if source.in_one.contains(&key) {
-            let first = (layout.parts().map(|part| part.range.start).zip(parts))
-                .min_by_key(|(slot, _)| *slot);
-            let Some((slot, Part { file, range })) = first else {
-                return Err(Error::InvalidConfig(format!("no part of {key:?}")));
-            };
-            return source.read(*file, range.start + (piece.start - slot) as u64, to);
-        }
-        for (file, start, slot) in calls(layout.parts().map(|part| &part.range).zip(parts), &piece)
-        {
-            source.read(
-                file,
-                start,
-                &mut to[slot.start - piece.start..slot.end - piece.start],
-            )?;
-        }
-        Ok(())
+        self.read_from_any(key, what, |source, parts| {
+            // A source holding the record in one run reads the piece whole, gaps included, from where its first part lies.
+            if source.in_one.contains(&key) {
+                let first = (layout.parts().map(|part| part.range.start).zip(parts))
+                    .min_by_key(|(slot, _)| *slot);
+                let Some((slot, Part { file, range })) = first else {
+                    return Err(Error::InvalidConfig(format!("no part of {key:?}")));
+                };
+                return source.read(*file, range.start + (piece.start - slot) as u64, to);
+            }
+            let placed = layout.parts().map(|part| &part.range).zip(parts);
+            for (file, start, slot) in calls(placed, &piece) {
+                source.read(
+                    file,
+                    start,
+                    &mut to[slot.start - piece.start..slot.end - piece.start],
+                )?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -473,6 +513,7 @@ mod tests {
         assert_matches,
         collections::BTreeMap,
         fs::{self, OpenOptions},
+        io,
         ops::Range,
         os::unix::fs::FileExt as _,
         path::{Path, PathBuf},
@@ -485,7 +526,7 @@ mod tests {
     use rheon_weights_safetensors::{Laid, header, write as safetensors_write};
 
     use super::{
-        Contiguous, Disks, Reads, Safetensors, Source,
+        Contiguous, Disks, Places, Reads, Safetensors, Source,
         contiguous::{self, Writing},
     };
 
@@ -673,6 +714,7 @@ mod tests {
     }
 
     const GUARD: u8 = 0x55;
+    const POISON: u8 = 0xC3;
 
     /// Expert `expert`'s record, read run by run in pieces of `piece` bytes, piece `n` from copy `from(n)` (the others look busy),
     /// each into a buffer with guard bytes around it. Bytes of the slot no piece reads hold 0xAA.
@@ -782,32 +824,157 @@ mod tests {
         assert_eq!(disks.runs(key(0)).unwrap(), disks.parts(key(0)).unwrap());
     }
 
+    /// Breaks expert `expert` in source `n` after it was added: its first tensor's bytes become `POISON`, and the file holding its last
+    /// tensor ends two bytes into it, so a read of the whole record writes poison and then fails.
+    fn poison_and_cut(disks: &Disks<Experts>, n: usize, expert: u16) {
+        let source = &disks.sources[n];
+        let names = Places::open(&source.dir).unwrap().0.files().to_vec();
+        let open = |file: usize| {
+            let path = source.dir.join(&names[file]);
+            OpenOptions::new().write(true).open(path).unwrap()
+        };
+        let parts = &source.parts[&key(expert)];
+        let (first, last) = (&parts[0], &parts[parts.len() - 1]);
+
+        let poison = vec![POISON; usize::try_from(first.range.end - first.range.start).unwrap()];
+        open(first.file)
+            .write_all_at(&poison, first.range.start)
+            .unwrap();
+        open(last.file).set_len(last.range.start + 2).unwrap();
+    }
+
+    /// Pieces whose read failed at each source.
+    fn failed(disks: &Disks<Experts>) -> Vec<u64> {
+        let reads = disks.reads_by_source().into_iter();
+        reads.map(|r| r.failed).collect()
+    }
+
     #[test]
-    fn a_failed_later_call_fails_its_piece_and_leaves_what_lies_outside() {
-        let source = TempDir::checkpoint("ssd-failed");
+    fn a_piece_that_fails_at_one_source_is_read_again_whole_from_the_other() {
+        // A scattered checkpoint failing, read again from a contiguous copy, and the other way round.
+        for broken in [0, 1] {
+            let source = TempDir::checkpoint(&format!("ssd-retry-{broken}"));
+            let catalog = catalog();
+            let beside = TempDir::new(&format!("ssd-retry-copy-{broken}"));
+            let copy = copied(&catalog, source.path(), &beside, None);
+            let disks = opened(Arc::clone(&catalog), source.path(), &[copy]).unwrap();
+            poison_and_cut(&disks, broken, 1);
+            disks.sources[1 - broken].busy.store(1, Ordering::Relaxed);
+
+            // Its first tensor reads, as poison: a corrupt read is no failure.
+            let mut first = vec![0; tensor(1, 0).2.len()];
+            disks.read_into(key(1), 0, 0, &mut first).unwrap();
+            assert_eq!(first, vec![POISON; first.len()], "{broken}");
+
+            // Expert 1's whole run, first from the broken source: its poison is written over, and nothing outside the piece.
+            let whole = disks.runs(key(1)).unwrap()[0].clone();
+            let mut guarded = vec![GUARD; whole.len() + 8];
+            let read = disks.read_run_into(key(1), 0, 0, &mut guarded[4..4 + whole.len()]);
+            read.unwrap();
+            assert_eq!(
+                [&guarded[..4], &guarded[4 + whole.len()..]],
+                [[GUARD; 4]; 2],
+                "{broken}"
+            );
+            let mut slot = vec![GUARD; disks.catalog.layout(key(1)).unwrap().size()];
+            slot[whole].copy_from_slice(&guarded[4..guarded.len() - 4]);
+            assert!(holds_tensors(&disks, &catalog, &slot, 1), "{broken}");
+            assert_eq!(failed(&disks)[broken], 1);
+
+            // Its last tensor, read as a part.
+            let mut last = vec![GUARD; tensor(1, 1).2.len()];
+            disks.read_into(key(1), 1, 0, &mut last).unwrap();
+            assert_eq!(last, tensor(1, 1).2, "{broken}");
+            assert_eq!(failed(&disks)[broken], 2);
+            assert_eq!(failed(&disks)[1 - broken], 0);
+        }
+    }
+
+    #[test]
+    fn a_piece_that_fails_at_two_sources_is_read_from_the_third_the_least_busy_tried_first() {
+        let (source, mirror) = (
+            TempDir::checkpoint("ssd-third"),
+            TempDir::checkpoint("ssd-third-mirror"),
+        );
         let catalog = catalog();
-        let beside = TempDir::new("ssd-failed-copy");
+        let beside = TempDir::new("ssd-third-copy");
+        let copy = copied(&catalog, source.path(), &beside, None);
+        let copies = [mirror.path().to_path_buf(), copy];
+        let disks = opened(Arc::clone(&catalog), source.path(), &copies).unwrap();
+        poison_and_cut(&disks, 0, 1);
+        poison_and_cut(&disks, 1, 1);
+        let whole = disks.runs(key(1)).unwrap()[0].clone();
+
+        // The checkpoint fails first; the copy, less busy than the mirror, serves next. Then the mirror is less busy: it is tried, and
+        // fails, before the copy.
+        for (busy, failed_so_far) in [([0, 2, 1], [1, 0, 0]), ([0, 1, 2], [2, 1, 0])] {
+            for (added, busy) in disks.sources.iter().zip(busy) {
+                added.busy.store(busy, Ordering::Relaxed);
+            }
+            let before = disks.bytes()[2];
+
+            let mut slot = vec![GUARD; disks.catalog.layout(key(1)).unwrap().size()];
+            disks
+                .read_run_into(key(1), 0, 0, &mut slot[whole.clone()])
+                .unwrap();
+
+            assert!(holds_tensors(&disks, &catalog, &slot, 1), "{busy:?}");
+            assert_eq!(failed(&disks), failed_so_far, "{busy:?}");
+            assert_eq!(disks.bytes()[2] - before, whole.len() as u64);
+            let counts: Vec<usize> = (disks.sources.iter())
+                .map(|added| added.busy.load(Ordering::Relaxed))
+                .collect();
+            assert_eq!(counts, busy);
+        }
+    }
+
+    #[test]
+    fn a_piece_that_fails_at_every_source_names_each_and_a_requests_own_error_is_not_retried() {
+        let source = TempDir::checkpoint("ssd-every");
+        let catalog = catalog();
+        let beside = TempDir::new("ssd-every-copy");
         let copy = copied(&catalog, source.path(), &beside, None);
         let disks = opened(Arc::clone(&catalog), source.path(), &[copy]).unwrap();
-        // Expert 1's second tensor is the only one in the checkpoint's second file; it is gone after open.
-        fs::OpenOptions::new()
-            .write(true)
-            .open(source.path().join("b.safetensors"))
-            .unwrap()
-            .set_len(0)
-            .unwrap();
+        let alone = opened(Arc::clone(&catalog), source.path(), &[]).unwrap();
+        poison_and_cut(&disks, 0, 1);
+        poison_and_cut(&disks, 1, 1);
+
+        // Each source's folder and cause.
         let whole = disks.runs(key(1)).unwrap()[0].clone();
-        let mut guarded = vec![GUARD; whole.len() + 8];
-        disks.sources[1].busy.store(1, Ordering::Relaxed);
-        let read = disks.read_run_into(key(1), 0, 0, &mut guarded[4..4 + whole.len()]);
-        assert!(read.is_err());
-        assert_eq!(
-            [&guarded[..4], &guarded[4 + whole.len()..]],
-            [[GUARD; 4]; 2]
+        let mut slot = vec![0; whole.len()];
+        let read = disks.read_run_into(key(1), 0, 0, &mut slot);
+        let Err(Error::Io(error)) = read else {
+            panic!("{read:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let message = error.to_string();
+        assert!(message.contains("of run 0 of"), "{message}");
+        for added in &disks.sources {
+            let named = format!(
+                "{}: {}",
+                added.dir.display(),
+                io::Error::from(io::ErrorKind::UnexpectedEof)
+            );
+            assert!(message.contains(&named), "{message}");
+        }
+        assert_eq!(failed(&disks), [1, 1]);
+
+        // With one source holding it, that source's own error.
+        let mut last = vec![0; tensor(1, 1).2.len()];
+        let read = alone.read_into(key(1), 1, 0, &mut last);
+        let Err(Error::Io(error)) = read else {
+            panic!("{read:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!error.to_string().contains("every source"), "{error}");
+
+        // A range outside its part is the request's own error: no source is counted failed.
+        let mut piece = [0; 2];
+        assert_matches!(
+            disks.read_into(key(0), 0, 5, &mut piece),
+            Err(Error::Shape(_))
         );
-        // The copy still serves it.
-        let slot = read_runs(&disks, 1, 3, |_| 1);
-        assert!(holds_tensors(&disks, &catalog, &slot, 1));
+        assert_eq!(failed(&disks), [1, 1]);
     }
 
     #[test]
@@ -979,7 +1146,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        disks.least_busy(key(0)).map(|(busy, _)| busy)
+                        disks.least_busy(key(0), &[]).map(|(_, busy, _)| busy)
                     })
                 })
                 .collect();

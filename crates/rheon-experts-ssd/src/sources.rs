@@ -324,6 +324,7 @@ fn added(
         })
         .collect::<Result<_>>()?;
     Ok(Added {
+        dir: dir.to_path_buf(),
         files: shards,
         stacks,
         parts,

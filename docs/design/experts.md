@@ -121,6 +121,19 @@ rank holds, makes the store for what the rank runs, and tells a report its room 
   catalog, and optionally (`of`) against a reference: their origins, the checkpoints their weights came from, mustn't contradict. Each
   read goes to the source, of those holding the whole expert, with the fewest reads under way, so sources on other disks add their
   speed. The ready-made engines name them in `store.sources`.
+- **A failed read, from another source.** A piece whose read fails at a source with an I/O error (a device error, a file
+  shorter than its header said) is read again, whole, from another source holding the expert: the least busy of those not yet
+  tried, each once. Interruptions and short reads that make progress are the file reader's own and don't reach this. A
+  failure of the request itself (a range outside the part, a part the record lacks) is the same at every source and isn't
+  retried. The retry is the reading thread's, inside its piece: pieces fill disjoint ranges of the slot, each retry writes all
+  of its piece's tensor bytes again, and the fill finishes only after its last piece returns ([slots](#expert-slots-and-leases)),
+  so it needs no coordination with other pieces and the store's failure rule is unchanged. Where the sources hold the same tensor
+  bytes, the same bytes land; bytes between a record's parts belong to no tensor and are unspecified. A piece already being read
+  when its load is given up may still retry. With every source failed, the piece fails with its expert, range, and each source's
+  folder and cause; with one source holding the expert, with that source's error; the load keeps the first failure of its pieces.
+  A source may stand in once it is added: the catalog checks its layout and, if asked, `of` that its origin agrees, but neither
+  its bytes; [identity](https://github.com/cylewitruk/rheon/issues/123) would. `Disks::reads_by_source` counts each
+  source's failed reads.
 - **Runs.** A reader says which ranges of a slot it reads a record into (`Reader::runs`): its parts, or for an expert that a copy
   holds in one range, the whole record, which the store then cuts into pieces as it does parts (`store.whole_records`, off unless set:
   [measured slower](../benchmarks/experts/whole-records.md)). A piece of a whole record from a copy laid out
