@@ -57,8 +57,9 @@ use std::{
 };
 
 use rheon_core::{
-    Architecture, Error, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, Experts,
-    FromFiles, Listed, QuantFormat, ReadBack, Result, SequenceState, Set, TensorSource,
+    Architecture, Backend, Drive, Error, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey,
+    ExpertStore, Experts, FromFiles, Listed, QuantFormat, ReadBack, Result, SequenceState, Set,
+    TensorSource,
 };
 use rheon_decoder::{
     Decoder, Ends, Feed, NoDraft, NoExperts, TokenPart, Work,
@@ -182,24 +183,24 @@ where
 
 impl<'a, B, C, T, F, D, E> SpecKind<'a, B, C, T, F, D, E> for DenseKind
 where
-    B: Prepare + BestTokens + ReadBack + Linear<F::Quant> + Residual<C::Shortcut>,
-    C: Choices<Join = NoDraft, Experts = NoExperts, Shortcut: ResidualKind>,
+    B: Prepare + BestTokens + ReadBack,
+    C: Choices,
+    Spec<C>: DenseSpec<B, F::Quant, Choices = C>,
     T: Listed,
     F: Form,
     D: Dir,
-    C::Mixer: Mixer<B, F::Quant>,
-    C::Feed: Feed<B, F::Quant>,
-    C::Ends: Ends<B, F::Quant>,
-    TokenPartOf<C, DiskRows>: TokenPart<B, F::Quant, SpecState<C, B, F::Quant>>,
-    Desc<C::Mixer>: LoadMixer<B, F::Quant, C::Mixer>,
-    Desc<C::Feed>: LoadFeed<B, F::Quant, C::Feed>,
-    Desc<C::Tokens>:
-        LoadTokens<B, F::Quant, SpecState<C, B, F::Quant>, TokenPartOf<C, DiskRows>, DiskRows>,
-    Desc<C::Shortcut>: LoadShortcut<B, F::Quant, C::Shortcut>,
-    Desc<C::Ends>: LoadEnds<B, F::Quant, C::Ends>,
+    Desc<C::Mixer>: Named,
+    Desc<C::Feed>: Named,
+    Desc<C::Tokens>: Named,
+    Desc<C::Shortcut>: NamedShortcut,
+    Desc<C::Ends>: Named,
+    Desc<C::Experts>: Named,
+    <DenseSpecModel<B, C, F::Quant> as Architecture<B>>::State: SequenceState,
+    <<DenseSpecModel<B, C, F::Quant> as Architecture<B>>::State as SequenceState>::Checkpoint:
+        Clone,
     Slot: ChoosingOn<B>,
 {
-    type Ready = ReadyComposed<B, C, F::Quant>;
+    type Ready = ReadyOn<B, DenseSpecModel<B, C, F::Quant>>;
 
     /// Reads the engine's, the tables' (where its choices may have them) and the backend's settings; resolves the spec; makes the
     /// format of the tensors' files and the call, every matrix that the spec loads held against it, its tables not; prepares the
@@ -221,16 +222,77 @@ where
         let format = tensors.format(&|tensor: &str| reads::<F::Quant>(&names, None, tensor))?;
 
         let (backend, hold) = backend.prepare(&settings.backend)?;
-        let resolved = Arc::new(resolved.typed(&format, tensors.source)?);
         let source = tensors.source;
-        let model =
-            spec::build_shared(resolved, Arc::clone(&backend), &format, source, (), &tables)?;
-        let loaded = Loaded::of_decoder(model)?;
+        let loaded = <Spec<C> as DenseSpec<B, F::Quant>>::load(
+            resolved,
+            Arc::clone(&backend),
+            &format,
+            source,
+            &tables,
+        )?;
 
         // No folder's end tokens: the spec's alone.
         let engine = parts::engine_settings(&settings.engine, None)?;
         let on_device = settings.engine.choose_on_device;
         ReadyOn::new((backend, hold), (loaded, &tables), (engine, on_device), ())
+    }
+}
+
+/// A spec without routed experts that loads on backend `B`, its matrices stored in format `Q`: a dense model composed in code, and what
+/// a family's dense model that is its spec forwards to ([`Specced`](family::Specced)).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a dense spec that loads on `{B}` from matrices stored as `{Q}`",
+    note = "a dense spec's choices route to no experts and guess nothing, and `{B}` has the ops of every piece they choose"
+)]
+pub trait DenseSpec<B: Backend, Q: FromFiles> {
+    /// The choices of the spec.
+    type Choices: Choices;
+    /// The model, on `B`, which runs with the resolved spec and what loading found.
+    type Model: Drive<B>;
+
+    /// The model `resolved` describes, on `backend`, its rows' type known of `source`, whose matrices it reads in `format`; its tables'
+    /// rows read from disk where `tables` opens them, else into memory.
+    fn load(
+        resolved: Resolved<Self::Choices>,
+        backend: Arc<B>,
+        format: &Q,
+        source: &impl TensorSource,
+        tables: &DiskTables,
+    ) -> Result<Loaded<B, Self::Model>>;
+}
+
+/// The model a dense spec of choices `C` loads on backend `B`, its matrices stored in format `Q`.
+pub type DenseSpecModel<B, C, Q> = <Spec<C> as DenseSpec<B, Q>>::Model;
+
+/// The decoder its spec describes, sharing it by `Arc`.
+impl<B, Q, C> DenseSpec<B, Q> for Spec<C>
+where
+    B: Linear<Q> + Residual<C::Shortcut> + ReadBack,
+    Q: FromFiles,
+    C: Choices<Join = NoDraft, Experts = NoExperts, Shortcut: ResidualKind>,
+    C::Mixer: Mixer<B, Q>,
+    C::Feed: Feed<B, Q>,
+    C::Ends: Ends<B, Q>,
+    TokenPartOf<C, DiskRows>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
+    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, DiskRows>, DiskRows>,
+    Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
+    Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
+{
+    type Choices = C;
+    type Model = ComposedModel<B, C, Q>;
+
+    fn load(
+        resolved: Resolved<C>,
+        backend: Arc<B>,
+        format: &Q,
+        source: &impl TensorSource,
+        tables: &DiskTables,
+    ) -> Result<Loaded<B, ComposedModel<B, C, Q>>> {
+        let resolved = Arc::new(resolved.typed(format, source)?);
+        let model = spec::build_shared(resolved, backend, format, source, (), tables)?;
+        Loaded::of_decoder(model)
     }
 }
 

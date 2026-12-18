@@ -24,14 +24,14 @@ on `rheon-core` and `rheon-sample` (for choosing tokens), holds no kernels and n
 
 ## How it is used
 
-As a model's bounds, and through a family's methods on a batch:
+As the bounds of a model or its pieces, and through a family's methods on a batch:
 
 ```rust,ignore
-// rheon-arch-llama/src/family.rs: what Llama asks of a backend.
-impl<B, Q> LoadDense<B, Q> for Llama
+// rheon-decoder/src/feed.rs: what a gated feed asks of a backend.
+impl<B, Q> Feed<B, Q> for Gated
 where
-    B: Attend<All> + Rotate + BiasedLinear<Q> + CopyRows + Embedding<Q> + FeedForward<Q> + Residual<Plain> + ReadBack,
-    Q: FromFiles,
+    B: FeedForward<Q> + BiasedLinear<Q>,
+    Q: QuantFormat,
 { … }
 
 // rheon-backend-cpu/tests/layers.rs: a product, recorded into a batch.
