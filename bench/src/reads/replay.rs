@@ -16,7 +16,10 @@ use std::{
 use rheon_core::{
     Backend, Completion as _, Error, ExpertStore, Lease, Priority, RequestScope, Result,
 };
-use rheon_experts::recording::{Call, Event, Leased, Line};
+use rheon_experts::{
+    Recording,
+    recording::{Call, Event, Leased, Line},
+};
 use serde::Serialize;
 
 use super::analysis::{Outcome, Request, ends, percentiles, requests, wait};
@@ -83,6 +86,9 @@ pub struct Replayed {
     pub unknown: usize,
     /// Needed requests that got no leases where they did live, when its clock reacts.
     pub lost: usize,
+    /// Needed leases whose load's end `store`'s recording couldn't say, so that their wait was timed to when a thread woke: none
+    /// if it recorded into the recording given from before the replay began.
+    pub woken: usize,
 }
 
 impl Replayed {
@@ -632,9 +638,18 @@ impl Drop for Stop<'_> {
     }
 }
 
-/// A needed request whose loads are waited for apart from its thread: its place on the clock, when its first attempt was made,
-/// its recorded wait if known, and its loads.
-type Finishing<B> = (usize, Instant, Option<f64>, Vec<<B as Backend>::Completion>);
+/// A needed request whose loads are waited for apart from its thread.
+struct Finishing<B: Backend> {
+    /// Its place on the clock.
+    place: usize,
+    /// When its first attempt was made, and the one that succeeded.
+    first: Instant,
+    succeeded: Instant,
+    /// Its recorded wait, if known.
+    recorded: Option<f64>,
+    /// Its leases' loads, each with its lease's tag in the store's recording.
+    loads: Vec<(B::Completion, Option<u64>)>,
+}
 
 /// For a needed request on a reacting clock: its place there, and its recorded wait if known.
 type Finishes = Option<(usize, Option<f64>)>;
@@ -666,13 +681,14 @@ fn readies(requests: &[Request], waits: &[Option<f64>]) -> (Vec<Option<usize>>, 
 /// of its own, in order. Each lease is let go of at the time the recording says, a needed one only once its load has ended. A scoped
 /// request that fails for want of room is retried as its caller does (letting go of held guesses, pausing guesses until a needed
 /// request comes, until `patience` runs out; between attempts it backs off, where the caller only yields): at its recorded attempts
-/// where it succeeded live, or, if the clock reacts, from then on. Each mark the recording has is made again with `mark`, at its time.
-/// A panic on any of its threads reaches the caller.
+/// where it succeeded live, or, if the clock reacts, from then on. `recording` is the one `store` records into: each mark the recording
+/// has is made again there, at its time, and a reacting clock takes from it when each load ended. A panic on any of its threads reaches
+/// the caller.
 pub fn replay<B, S>(
     lines: &[Line],
     store: &S,
     (pace, patience): (Pace, Duration),
-    mark: impl Fn(&str) + Sync,
+    recording: &Recording,
 ) -> Replayed
 where
     B: Backend,
@@ -709,9 +725,10 @@ where
     let released = &released;
     let releaser = Releaser::new(pace == Pace::Reacting);
     let (divergence, late) = (Mutex::new(Divergence::default()), Mutex::new(Vec::new()));
-    let lost = AtomicUsize::new(0);
+    let (lost, woke) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let clock = Clock::new(readies);
-    let (marks, mark, clock, lost) = (&marks, &mark, &clock, &lost);
+    let mark = |label: &str| recording.mark(label);
+    let (marks, mark, clock, lost, woke) = (&marks, &mark, &clock, &lost, &woke);
     let (finishing, finished) = mpsc::channel::<Finishing<B>>();
     let panicked = thread::scope(|scope| {
         // Should this thread panic, as in spawning, nobody waits for what it won't do.
@@ -728,14 +745,30 @@ where
         // A needed request finishes once its loads end; meanwhile its thread goes on.
         let finisher = scope.spawn(|| {
             let _stop = Stop(clock);
-            let mut unloaded = 0;
-            for (place, first, recorded, loads) in finished {
-                unloaded += loads.iter().filter(|l| l.wait_host().is_err()).count();
-                let waited = first.elapsed().as_secs_f64();
+            let (mut unloaded, mut woken) = (0, 0);
+            for finishing in finished {
+                let Finishing {
+                    place,
+                    first,
+                    succeeded,
+                    recorded,
+                    loads,
+                } = finishing;
+                // Ready once its last load ended, as the store's recording says, as the recorded wait is; when this thread woke
+                // if it can't say.
+                let mut ready = succeeded;
+                for (load, tag) in &loads {
+                    unloaded += usize::from(load.wait_host().is_err());
+                    let ended = tag.and_then(|tag| recording.ready(tag));
+                    woken += usize::from(ended.is_none());
+                    ready = ready.max(ended.unwrap_or_else(Instant::now));
+                }
+                let waited = ready.saturating_duration_since(first).as_secs_f64();
                 clock.finished(place, recorded.map_or(0.0, |recorded| waited - recorded));
             }
             let mut divergence = divergence.lock().unwrap_or_else(PoisonError::into_inner);
             divergence.unloaded += unloaded;
+            woke.store(woken, Ordering::Relaxed);
         });
         let workers: Vec<_> = (threads.into_values())
             .map(|requests| {
@@ -760,14 +793,18 @@ where
                             releaser.release_through(request.first);
                         }
                         let asked = || marks.asked(mark);
-                        let (leases, first) = match pace {
-                            Pace::Recorded => attempt(
-                                store,
-                                &request,
-                                (patience, &|at| clock.due(at)),
-                                (releaser, asked),
-                                &mut seen,
-                            ),
+                        let (leases, first, succeeded) = match pace {
+                            Pace::Recorded => {
+                                let due = |at| clock.due(at);
+                                let (leases, first) = attempt(
+                                    store,
+                                    &request,
+                                    (patience, &due),
+                                    (releaser, asked),
+                                    &mut seen,
+                                );
+                                (leases, first, first)
+                            }
                             Pace::Reacting => {
                                 reacting(store, &request, patience, (releaser, asked), &mut seen)
                             }
@@ -784,7 +821,9 @@ where
                             continue;
                         };
                         let loads = finishes.map(|finishes| {
-                            let loads: Vec<_> = leases.iter().map(|l| l.loaded().clone()).collect();
+                            let loads: Vec<_> = (leases.iter())
+                                .map(|lease| (lease.loaded().clone(), lease.tag()))
+                                .collect();
                             (finishes, loads)
                         });
                         if request.resumes_guesses() {
@@ -811,8 +850,15 @@ where
                         }
                         // Once its leases are held, so that a call the clock lets through after it finds them to let go of.
                         if let Some(((place, recorded), loads)) = loads {
+                            let finished = Finishing {
+                                place,
+                                first,
+                                succeeded,
+                                recorded,
+                                loads,
+                            };
                             // The finisher outlives every worker.
-                            let _ = finishing.send((place, first, recorded, loads));
+                            let _ = finishing.send(finished);
                         }
                     }
                     divergence
@@ -853,6 +899,7 @@ where
         marks: clock.marks(lines),
         unknown,
         lost: lost.load(Ordering::Relaxed),
+        woken: woke.load(Ordering::Relaxed),
     }
 }
 
@@ -911,7 +958,7 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
                 }
                 seen.retried += 1;
                 let until = *until.get_or_insert(now + patience);
-                return match retry(store, &request.call, until, releaser) {
+                return match retry(store, &request.call, until, releaser).0 {
                     Ok(leases) => (Some(leases), first),
                     Err(Error::Pinned) => {
                         seen.gave_up += 1;
@@ -941,13 +988,13 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
 }
 
 /// Asks again, as a caller that needs room does: lets go of the guesses held, which pauses them, then backs off from yielding to a
-/// millisecond until it succeeds, fails otherwise, or finds no room at `until`.
+/// millisecond until it succeeds, fails otherwise, or finds no room at `until`. Its last answer, and when that attempt was made.
 fn retry<B: Backend, S: ExpertStore<B>>(
     store: &S,
     call: &Call,
     until: Instant,
     releaser: &Releaser<B>,
-) -> Result<Vec<Lease<B>>> {
+) -> (Result<Vec<Lease<B>>>, Instant) {
     releaser.let_go();
     let mut wait = Duration::ZERO;
     loop {
@@ -958,55 +1005,58 @@ fn retry<B: Backend, S: ExpertStore<B>>(
             thread::sleep(wait);
         }
         wait = (wait * 2).clamp(BACKOFF.0, BACKOFF.1);
+        let at = Instant::now();
         match ask(store, call) {
             Err(Error::Pinned) if Instant::now() < until => {}
-            answer => return answer,
+            answer => return (answer, at),
         }
     }
 }
 
 /// Makes `request`'s first attempt now, in a request scope if it had one, and if it finds no room retries it as its caller does;
-/// the leases it got, and when its first attempt was made. An outcome of another kind than the live request's is counted.
+/// the leases it got, when its first attempt was made, and its last. An outcome of another kind than the live request's is counted.
 fn reacting<B: Backend, S: ExpertStore<B>>(
     store: &S,
     request: &Request,
     patience: Duration,
     (releaser, asked): (&Releaser<B>, impl FnOnce()),
     seen: &mut Divergence,
-) -> (Option<Vec<Lease<B>>>, Instant) {
+) -> (Option<Vec<Lease<B>>>, Instant, Instant) {
     let _scope = request.scoped.then(|| RequestScope::open(request.retries));
     let (Some((_, live_first)), Some((_, live))) =
         (request.attempts.first(), request.attempts.last())
     else {
         asked();
-        return (None, Instant::now());
+        let now = Instant::now();
+        return (None, now, now);
     };
     let first = Instant::now();
-    let mut answer = ask(store, &request.call);
+    let (mut answer, mut last) = (ask(store, &request.call), first);
     asked();
     // The live attempt this answer is set against: the first, or once retried, the last.
     let mut against = live_first;
     if matches!(answer, Err(Error::Pinned)) && request.retries {
         seen.retried += usize::from(matches!(live_first, Outcome::Leases(_)));
-        answer = retry(store, &request.call, first + patience, releaser);
+        (answer, last) = retry(store, &request.call, first + patience, releaser);
         against = live;
     }
-    match (answer, live) {
+    let leases = match (answer, live) {
         (Ok(leases), _) => {
             seen.sooner += usize::from(!matches!(against, Outcome::Leases(_)));
-            (Some(leases), first)
+            Some(leases)
         }
-        (Err(Error::Pinned), Outcome::Pinned) => (None, first),
+        (Err(Error::Pinned), Outcome::Pinned) => None,
         (Err(Error::Pinned), Outcome::Leases(_)) if request.retries => {
             seen.gave_up += 1;
-            (None, first)
+            None
         }
-        (Err(error), Outcome::Failed) if !matches!(error, Error::Pinned) => (None, first),
+        (Err(error), Outcome::Failed) if !matches!(error, Error::Pinned) => None,
         (Err(_), _) => {
             seen.failed += 1;
-            (None, first)
+            None
         }
-    }
+    };
+    (leases, first, last)
 }
 
 #[cfg(test)]
@@ -1456,7 +1506,7 @@ mod tests {
         // It succeeded live; here the only slot stays held, so it gives up.
         let request = scoped(vec![(0.0, Outcome::Leases(live(&[2])))]);
         let patience = Duration::from_millis(20);
-        let (got, _) = reacting(
+        let (got, ..) = reacting(
             &store,
             &request,
             patience,
@@ -1473,7 +1523,7 @@ mod tests {
             (0.1, Outcome::Leases(live(&[2]))),
         ]);
         let mut seen = Divergence::default();
-        let (got, _) = reacting(
+        let (got, ..) = reacting(
             &store,
             &request,
             patience,

@@ -301,9 +301,13 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
     let recording = Recording::new();
     assert!(replayed.record(Arc::clone(&recording)));
     replayed.reader().start(&recording);
-    let mark = |label: &str| recording.mark(label);
-    let divergence =
-        reads::replay(&live_lines, &replayed, (Pace::Recorded, PATIENCE), mark).divergence;
+    let divergence = reads::replay(
+        &live_lines,
+        &replayed,
+        (Pace::Recorded, PATIENCE),
+        &recording,
+    )
+    .divergence;
     assert!(recording.settled(SETTLING));
     let replay_lines = lines(&recording);
     let replay = reads::stats(&replay_lines);
@@ -375,7 +379,7 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
             &live_lines,
             &checked_store,
             (Pace::Recorded, PATIENCE),
-            |label| recording.mark(label),
+            &recording,
         );
         assert!(recording.settled(SETTLING));
         checked_store.stop_checking();

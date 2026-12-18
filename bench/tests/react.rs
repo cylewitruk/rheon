@@ -93,71 +93,83 @@ fn recorded(slots: u32) -> Vec<Line> {
     lines(&recording)
 }
 
-/// `live` replayed on a store of `slots`, its clock reacting: its predicted time per token, and its own recording's.
-fn predicted(live: &[Line], slots: u32) -> (Tokens, Tokens) {
+/// `live` replayed on a store of `slots`, its clock reacting: its predicted time per token.
+fn predicted(live: &[Line], slots: u32) -> Tokens {
     let (store, recording) = store(slots);
-    let replayed = reads::replay(live, &store, (Pace::Reacting, PATIENCE), |label: &str| {
-        recording.mark(label)
-    });
+    let replayed = reads::replay(live, &store, (Pace::Reacting, PATIENCE), &recording);
     assert!(replayed.complete(), "{:?}", replayed.divergence);
-    let observed = reads::tokens(&lines(&recording)).unwrap();
-    (reads::tokens(&replayed.marks).unwrap(), observed)
+    assert_eq!(replayed.woken, 0);
+    reads::tokens(&replayed.marks).unwrap()
 }
 
-/// How close a prediction comes to the live run, on a host that may be busy: live runs alone spread up to 15% there.
-const CLOSE: f64 = 0.3;
+/// How far a predicted change in time per token may be from the live change, as a share of it, on a host that may be busy: live runs
+/// alone spread up to 15% there.
+const CHANGE: f64 = 0.5;
 
-/// `got` within [`CLOSE`] of `want`.
-fn near(got: f64, want: f64) -> bool {
-    (got - want).abs() <= want * CLOSE
+/// `predicted` goes the way `live` does, and is within [`CHANGE`] of it.
+fn close(predicted: f64, live: f64) -> bool {
+    predicted.signum() == live.signum() && (predicted - live).abs() <= live.abs() * CHANGE
 }
 
 #[test]
-fn a_reacting_replay_predicts_the_time_per_token_under_another_store() {
+fn a_reacting_replay_predicts_the_change_in_time_per_token_under_another_store() {
     let (all, few) = (recorded(ALL), recorded(FEW));
-    let [all_ms, few_ms] = [&all, &few].map(|lines| reads::tokens(lines).unwrap());
+    let [all_ms, few_ms] = [&all, &few].map(|lines| reads::tokens(lines).unwrap().mean_ms);
     assert_eq!(
-        (all_ms.tokens, few_ms.tokens),
-        (usize::from(TOKENS), usize::from(TOKENS))
+        [&all, &few].map(|lines| reads::tokens(lines).unwrap().tokens),
+        [usize::from(TOKENS); 2]
     );
     // Little room misses often, and each miss waits a read: the two runs are far apart.
-    assert!(
-        few_ms.mean_ms > all_ms.mean_ms * 1.4,
-        "{all_ms:?} against {few_ms:?}"
-    );
+    let live = few_ms - all_ms;
+    assert!(live > all_ms * 0.4, "{all_ms} against {few_ms}");
 
     // From the run with every expert held, the run with little room; and the other way.
-    let (few_from_all, _) = predicted(&all, FEW);
-    let (all_from_few, _) = predicted(&few, ALL);
-    assert!(
-        near(few_from_all.mean_ms, few_ms.mean_ms),
-        "{few_from_all:?} against {few_ms:?}"
-    );
-    assert!(
-        near(all_from_few.mean_ms, all_ms.mean_ms),
-        "{all_from_few:?} against {all_ms:?}"
-    );
+    let more = predicted(&all, FEW).mean_ms - all_ms;
+    let less = predicted(&few, ALL).mean_ms - few_ms;
+    assert!(close(more, live), "{more} ms a token more, live {live}");
+    assert!(close(less, -live), "{less} ms a token less, live {live}");
+}
 
-    // Each on its own store again: the run it was recorded from.
-    let (same_few, _) = predicted(&few, FEW);
-    let (same_all, _) = predicted(&all, ALL);
-    assert!(
-        near(same_few.mean_ms, few_ms.mean_ms),
-        "{same_few:?} against {few_ms:?}"
-    );
-    assert!(
-        near(same_all.mean_ms, all_ms.mean_ms),
-        "{same_all:?} against {all_ms:?}"
-    );
+#[test]
+fn tokens_whose_requests_all_hit_are_predicted_at_their_recorded_intervals() {
+    // With room for every expert, tokens after the first eight find all theirs held, live and replayed.
+    let all = recorded(ALL);
+    let ended = reads::ends(&all);
+    let token = |lines: &[Line]| -> Vec<f64> {
+        (lines.iter())
+            .filter(|line| matches!(&line.event, Event::Mark { label } if label == "token"))
+            .map(|line| line.at)
+            .collect()
+    };
+    let warm = token(&all)[7];
+    let waited = (reads::requests(&all).iter())
+        .filter(|request| request.first > warm)
+        .filter_map(|request| reads::wait(request, &ended))
+        .fold(0.0, f64::max);
+    assert_eq!(waited, 0.0);
+
+    // Their waits made no difference, however late the replay's own threads woke: each comes as long after the one before as live.
+    let (store, recording) = store(ALL);
+    let replayed = reads::replay(&all, &store, (Pace::Reacting, PATIENCE), &recording);
+    assert!(replayed.complete(), "{:?}", replayed.divergence);
+    assert_eq!(replayed.woken, 0);
+    let intervals =
+        |times: Vec<f64>| -> Vec<f64> { times[7..].windows(2).map(|w| w[1] - w[0]).collect() };
+    let (live, predicted) = (intervals(token(&all)), intervals(token(&replayed.marks)));
+    assert_eq!(live.len(), predicted.len());
+    for (live, predicted) in live.iter().zip(&predicted) {
+        assert!(
+            (live - predicted).abs() < 1e-9,
+            "{predicted} s against {live} s live"
+        );
+    }
 }
 
 #[test]
 fn a_replay_at_recorded_times_keeps_them() {
     let all = recorded(ALL);
     let (store, recording) = store(FEW);
-    let replayed = reads::replay(&all, &store, (Pace::Recorded, PATIENCE), |label: &str| {
-        recording.mark(label)
-    });
+    let replayed = reads::replay(&all, &store, (Pace::Recorded, PATIENCE), &recording);
     let marks = |lines: &[Line]| -> Vec<(f64, String)> {
         (lines.iter())
             .filter_map(|line| match &line.event {
@@ -238,8 +250,10 @@ fn a_call_on_another_thread_finds_what_an_earlier_one_let_go_of() {
     ];
     // Whichever thread runs first, many times over.
     for _ in 0..50 {
+        let recording = Recording::new();
         let store = OnDemand::new(Arc::new(Backend::new()), 1, Reads(Duration::ZERO)).unwrap();
-        let replayed = reads::replay(&lines, &store, (Pace::Reacting, PATIENCE), |_: &str| {});
+        assert!(store.record(Arc::clone(&recording)));
+        let replayed = reads::replay(&lines, &store, (Pace::Reacting, PATIENCE), &recording);
         assert!(replayed.complete(), "{:?}", replayed.divergence);
         assert_eq!(replayed.divergence.failed, 0);
     }

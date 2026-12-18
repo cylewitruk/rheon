@@ -217,9 +217,11 @@ A replay whose clock reacts predicts a rank's time per decoded token under anoth
   attempt if the wait is unknown, or its last if it failed. Something recorded at `t` (a call, a release or a mark) falls due once
   every needed request ready before `t` has finished in the replay, at `t` plus the sum, over those requests, of the replay's wait
   less the recorded one (zero where either is unknown or failed). A needed request finishes once the loads of its leases end,
-  or at once with no difference if it fails or gives up, its loads waited for apart from the thread that asked, which goes on to what it recorded during the wait (a guess, say). A request that
-  finds no room is retried as its caller does from then on (letting go of guesses, which pause), not at its recorded attempts, up
-  to the caller's deadline. So the recorded work between waits is kept, a request that waits less brings later ones sooner, and
+  or at once with no difference if it fails or gives up. Its loads are waited for apart from the thread that asked, which goes on
+  to what it recorded during the wait (a guess, say), and its wait is timed, as the recorded one is, to when the store ended them
+  (`Recording::ready`), not to when a thread woke. A request that finds no room is retried as its caller does from then on
+  (letting go of guesses, which pause), not at its recorded attempts, up to the caller's deadline. So the recorded work between
+  waits is kept, a request that waits less brings later ones sooner, and
   the replay's own lateness in making a call isn't counted. Releases go in the order of their times on this clock, which a wait
   that shrank can change; one whose time can't be told yet holds back none whose time can. What the recording let go of before a
   call is let go of by the calling thread before it makes the call, so the replay's own lateness in releasing finds no room
@@ -233,9 +235,8 @@ A replay whose clock reacts predicts a rank's time per decoded token under anoth
 - **What it assumes.** Needed waits don't overlap: a rank's experts are asked by one chain at a time. Guesses are the recorded
   ones, at their times on the clock: which guesses the guesser makes, keeps or drops under another store, and its own cost, aren't
   predicted. Work that the engine did between a call and its wait counts as waiting, and a wait that work hid stays hidden in no
-  case: so changes in waits shorter than that overlap are overstated, both ways. A replay's wait ends when the waiting thread
-  wakes, a little after its load ends. Device work and exchanges keep their recorded times: kernels and links aren't predicted,
-  nor how a peer's wait reaches this rank.
+  case: so changes in waits shorter than that overlap are overstated, both ways. Device work and exchanges keep their recorded
+  times: kernels and links aren't predicted, nor how a peer's wait reaches this rank.
 - **Checked** on a made-up model and an emulated engine ([measured](../benchmarks/experts/reacting-replay.md)); not yet on a real
   checkpoint.
 - **What is left** ([#125](https://github.com/cylewitruk/rheon/issues/125)): device work and exchanges in the recording; service

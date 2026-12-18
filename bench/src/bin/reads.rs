@@ -194,7 +194,6 @@ mod macos {
         });
         let recording = Recording::new();
         stored.store.record(Arc::clone(&recording));
-        let mark = |label: &str| recording.mark(label);
         if args.check {
             let (to_checker, handed) = mpsc::channel();
             stored.store.check_with(to_checker);
@@ -211,7 +210,7 @@ mod macos {
                 // Lets go of the checker however this ends, a panic included, so that its thread ends too.
                 let stop = Stopping(&stored.store);
                 let pace = (Pace::Recorded, CHECKING_PATIENCE);
-                let replayed = reads::replay(&live, &*stored.store, pace, mark);
+                let replayed = reads::replay(&live, &*stored.store, pace, &recording);
                 // Every load issued ends before the checker is let go of, so its channel ends after the last.
                 let settled = recording.settled(SETTLING);
                 drop(stop);
@@ -238,7 +237,7 @@ mod macos {
         } else {
             Pace::Recorded
         };
-        let replayed = reads::replay(&live, &*stored.store, (pace, PATIENCE), mark);
+        let replayed = reads::replay(&live, &*stored.store, (pace, PATIENCE), &recording);
         // Counted once every load issued has ended.
         let settled = recording.settled(SETTLING);
         let awake = awake_ended(awake, &mut report);
@@ -250,6 +249,7 @@ mod macos {
             report["complete"] = json!(replayed.complete());
             report["unknown"] = json!(replayed.unknown);
             report["lost"] = json!(replayed.lost);
+            report["woken"] = json!(replayed.woken);
         }
         report["settled"] = json!(settled);
         report["late_ms"] = json!(replayed.late_ms);

@@ -310,10 +310,11 @@ impl Noted {
         self
     }
 
-    /// Ends as `end`, now: as the load's completion is published.
+    /// Ends as `end`, now: before the load's completion is published, which the recording can say at once.
     fn ends(&mut self, end: End) {
-        self.end = end;
-        self.at = Some(Instant::now());
+        let at = Instant::now();
+        (self.end, self.at) = (end, Some(at));
+        self.recording.ending(at, self.id);
     }
 }
 
