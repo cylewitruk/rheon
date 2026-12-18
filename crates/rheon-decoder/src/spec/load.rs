@@ -19,8 +19,8 @@ use rheon_layers::{
     },
     ffn::{SwigluParams, SwigluWeights},
     residual::{
-        GatedParams, GatedStreams, GatedWeights as StreamWeights, Plain, PlainParams, PlainWeights,
-        ResidualKind,
+        GatedParams, GatedStreams, GatedWeights as StreamWeights, HyperConnections, HyperParams,
+        HyperWeights, Plain, PlainParams, PlainWeights, ResidualKind,
     },
     ssm::{GatedDeltaParams, GatedDeltaWeights},
 };
@@ -33,10 +33,10 @@ use rheon_mixers::{
 use rheon_states::{PooledParams, Recurrent, RecurrentParams, Rows, State};
 
 use super::{
-    AttentionSpec, Choices, Declaration, Desc, GatedDeltaSpec, GatedGroupedSpec, GatedSpec,
-    GatedStreamsSpec, GroupedSpec, IndexedSpec, LoadTokens, Name, Named, NamedJoin, NamedShortcut,
-    NormWeight, OpenTables, PlainSpec, Resolved, RmsHeadsSpec, ScaledSpec, StreamJoinSpec,
-    TableSpec, TokenPartOf, joined,
+    AttentionSpec, Choices, Declaration, Desc, DescribesShortcut, GatedDeltaSpec, GatedGroupedSpec,
+    GatedSpec, GatedStreamsSpec, GroupedSpec, HyperSpec, IndexedSpec, LoadTokens, Name, Named,
+    NamedJoin, NamedShortcut, NormWeight, OpenTables, PlainSpec, Resolved, RmsHeadsSpec,
+    ScaledSpec, StreamJoinSpec, TableSpec, TokenPartOf, joined,
 };
 use crate::{
     DraftJoin, Ends, Feed, Gated, GatedWeights, Layout, Never, NoDraft, NoFeed, Picking, Scaled,
@@ -133,10 +133,7 @@ pub trait LoadFeed<B: Backend, Q: QuantFormat, F: Feed<B, Q>>: Named {
     message = "`{Self}` can't load residuals of kind `{K}` on `{B}`",
     label = "this doesn't implement `LoadShortcut<{B}, {Q}, {K}>`"
 )]
-pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind>: NamedShortcut {
-    /// Its settings, for rows of `dtype` and `hidden`.
-    fn params(&self, dtype: DType, hidden: usize) -> K::Params;
-
+pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind>: DescribesShortcut<K> {
     /// The weights by which a part enters the streams, named `name`.
     fn entry<T: TensorSource>(
         &self,
@@ -1428,8 +1425,7 @@ impl Named for PlainSpec {
 /// The last merge's norm is named as an entry's.
 impl NamedShortcut for PlainSpec {}
 
-/// Each norm's weight is a tensor of the width of rows, `{name}.weight`.
-impl<B: Linear<Q>, Q: QuantFormat> LoadShortcut<B, Q, Plain> for PlainSpec {
+impl DescribesShortcut<Plain> for PlainSpec {
     fn params(&self, dtype: DType, hidden: usize) -> PlainParams {
         PlainParams {
             dtype,
@@ -1438,7 +1434,10 @@ impl<B: Linear<Q>, Q: QuantFormat> LoadShortcut<B, Q, Plain> for PlainSpec {
             rounding: self.rounding,
         }
     }
+}
 
+/// Each norm's weight is a tensor of the width of rows, `{name}.weight`.
+impl<B: Linear<Q>, Q: QuantFormat> LoadShortcut<B, Q, Plain> for PlainSpec {
     fn entry<T: TensorSource>(
         &self,
         cx: &mut LoadCx<'_, B, Q, T>,
@@ -1587,13 +1586,21 @@ impl<B: Backend, Q: QuantFormat, K: ResidualKind> LoadJoin<B, Q, NoDraft, K> for
     }
 }
 
+impl DescribesShortcut<GatedStreams> for GatedStreamsSpec {
+    fn params(&self, dtype: DType, hidden: usize) -> GatedParams {
+        GatedParams {
+            dtype,
+            hidden,
+            streams: self.streams,
+            rank: self.rank,
+            norm_eps: self.eps,
+        }
+    }
+}
+
 /// A mixer's matrices are `{name}.{part}.weight`, kept in their type where they share one that the backends take, `bf16` or `f32`,
 /// else as `f32`.
 impl<B: Linear<Q>, Q: QuantFormat> LoadShortcut<B, Q, GatedStreams> for GatedStreamsSpec {
-    fn params(&self, dtype: DType, hidden: usize) -> GatedParams {
-        self.gated(dtype, hidden)
-    }
-
     fn entry<T: TensorSource>(
         &self,
         cx: &mut LoadCx<'_, B, Q, T>,
@@ -1612,17 +1619,6 @@ impl<B: Linear<Q>, Q: QuantFormat> LoadShortcut<B, Q, GatedStreams> for GatedStr
 }
 
 impl GatedStreamsSpec {
-    /// Its settings, for rows of `dtype` and `hidden`.
-    const fn gated(&self, dtype: DType, hidden: usize) -> GatedParams {
-        GatedParams {
-            dtype,
-            hidden,
-            streams: self.streams,
-            rank: self.rank,
-            norm_eps: self.eps,
-        }
-    }
-
     /// The mixer `name`, which injects if `inject`. Fails, before reading anything, unless its streams and rank are positive.
     fn mixer<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
         &self,
@@ -1631,7 +1627,7 @@ impl GatedStreamsSpec {
         inject: bool,
     ) -> Result<StreamWeights<B>> {
         let (streams, rank, loader) = (self.streams, self.rank, &cx.loader);
-        let wide = self.gated(cx.dtype, cx.hidden).width()?;
+        let wide = self.params(cx.dtype, cx.hidden).width()?;
 
         // `{name}.{part}.weight`: the mixes down and up, then the injection, if it injects.
         let [norm, down, up, injected] = &self.names;
@@ -1677,6 +1673,70 @@ impl GatedStreamsSpec {
             up: next()?,
             inject: inject.then(&mut next).transpose()?,
         })
+    }
+}
+
+impl HyperSpec {
+    /// The names of entry `entry`'s norm, mixing matrix, offsets and scales: each pattern of the entry's last segment, under what the
+    /// entry is under.
+    fn beside(&self, entry: &str) -> [String; 4] {
+        let (under, word) = match entry.rsplit_once('.') {
+            Some((under, word)) => (Some(under), word),
+            None => (None, entry),
+        };
+        (self.names.each_ref()).map(|pattern| joined(under, &pattern.replace("{}", word)))
+    }
+}
+
+/// An entry's norm, mixing matrix, offsets and scales, beside it.
+impl Named for HyperSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        under.map_or_else(Vec::new, |entry| self.beside(entry).into())
+    }
+}
+
+/// The last merge is a norm, named as the spec names it.
+impl NamedShortcut for HyperSpec {
+    fn last_names(&self, under: Option<&str>) -> Vec<String> {
+        under.map(String::from).into_iter().collect()
+    }
+}
+
+impl DescribesShortcut<HyperConnections> for HyperSpec {
+    fn params(&self, dtype: DType, hidden: usize) -> HyperParams {
+        HyperParams {
+            dtype,
+            hidden,
+            streams: self.streams,
+            norm_eps: self.norm_eps,
+            mix_eps: self.mix_eps,
+            rounds: self.rounds,
+            arithmetic: self.arithmetic,
+        }
+    }
+}
+
+/// An entry's norm and the last merge's are `{name}.weight`, of the width of rows; an entry's mixing matrix, `[mixes, streams ·
+/// hidden]`, its offsets, `[mixes]`, and their scales, `[3]`, are tensors of their names. All are read as `f32`. An entry of no streams,
+/// or of more than a number holds, is refused before anything is read.
+impl<B: Linear<Q>, Q: QuantFormat> LoadShortcut<B, Q, HyperConnections> for HyperSpec {
+    fn entry<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<HyperWeights<B>> {
+        let [mixes, wide] = self.params(cx.dtype, cx.hidden).mix_shape()?;
+        let [norm, mix, base, scale] = self.beside(name);
+        Ok(HyperWeights {
+            norm: NormWeight::AsApplied.load(cx, &norm, cx.hidden)?,
+            mix: cx.loader.tensor(&mix, &[mixes, wide])?,
+            base: cx.loader.tensor(&base, &[mixes])?,
+            scale: cx.loader.tensor(&scale, &[3])?,
+        })
+    }
+
+    fn last<T: TensorSource>(&self, cx: &mut LoadCx<'_, B, Q, T>, name: &str) -> Result<B::Buffer> {
+        NormWeight::AsApplied.load(cx, name, cx.hidden)
     }
 }
 
