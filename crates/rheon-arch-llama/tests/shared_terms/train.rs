@@ -50,7 +50,7 @@ fn looped_gradients(
     keys: &[&str],
 ) -> Gradients<Backend> {
     let model = looped().with_term_records::<LowRank>(terms).unwrap();
-    let config = Arc::clone(model.config());
+    let config = model.config().clone();
     gradients_of(model, config, keys)
 }
 
@@ -110,7 +110,7 @@ fn each_pass_keeps_its_own_values_for_its_backward() {
         let model =
             looped().with_term_records::<Stacked<LowRank>>(records(&[(SHARED, 1, QUERIES)]));
         let model = model.unwrap();
-        let config = Arc::clone(model.config());
+        let config = model.config().clone();
         let trainer = trainer((model, config), &[SHARED]).keeping(keeping);
         let gradients = trainer.gradients(&update()).unwrap().unwrap();
         (joined(&gradients, SHARED), trainer.captured())
@@ -239,7 +239,7 @@ fn both_runs_contributions_fold_into_one_record_in_backwards_order() {
     let model = looped()
         .with_term_records::<Recording>(records(&[(SHARED, 1, QUERIES)]))
         .unwrap();
-    let config = Arc::clone(model.config());
+    let config = model.config().clone();
     let sequence = &update()[..1];
     let got = trainer((model, config), &[SHARED])
         .gradients(sequence)
@@ -292,7 +292,7 @@ fn one_update_steps_the_shared_record_once_from_both_runs_gradient() {
         SHARED,
     );
     let model = looped().with_term_records::<LowRank>(terms).unwrap();
-    let config = Arc::clone(model.config());
+    let config = model.config().clone();
     let mut trainer = trainer((model, config), &[SHARED]);
     trainer.update(&update()).unwrap();
 
@@ -368,7 +368,7 @@ fn a_term_of_one_run_trains_apart_from_its_declarations() {
     let model = looped()
         .with_term_records::<LowRank>(records(&terms))
         .unwrap();
-    let config = Arc::clone(model.config());
+    let config = model.config().clone();
     let mut trainer = trainer((model, config), &["parts.6.keys.values"]);
     let before = (
         params(trainer.model(), SHARED),
@@ -389,7 +389,7 @@ fn a_term_of_one_run_trains_apart_from_its_declarations() {
         ("parts.6.keys.values", 2, VALUES),
     ];
     let copied = with(copied(), &on_each);
-    let config = Arc::clone(copied.config());
+    let config = copied.config().clone();
     let want = gradients_of(copied, config, &["parts.6.keys.values"]);
     let at = "parts.6.keys.values";
     assert_eq!(bits(&joined(&local, at)), bits(&joined(&want, at)));
@@ -405,7 +405,7 @@ fn two_equal_declarations_stay_apart_and_one_run_twice_takes_both_runs_gradients
 
     // Training the first copy leaves the second as it was.
     let model = with(copied(), &copies);
-    let config = Arc::clone(model.config());
+    let config = model.config().clone();
     let mut first = trainer((model, config), &keys[..1]);
     let (one, second) = (
         params(first.model(), keys[0]),
@@ -417,7 +417,7 @@ fn two_equal_declarations_stay_apart_and_one_run_twice_takes_both_runs_gradients
 
     // The shared record's gradient is both copies' summed, up to how the sums are grouped.
     let model = with(copied(), &copies);
-    let config = Arc::clone(model.config());
+    let config = model.config().clone();
     let each = gradients_of(model, config, &keys);
     let summed: Vec<f32> = (joined(&each, keys[0]).iter().zip(joined(&each, keys[1])))
         .map(|(a, b)| a + b)
@@ -444,7 +444,7 @@ fn a_run_of_shared_terms_goes_on_as_if_it_hadnt_stopped() {
         let model = looped()
             .with_term_records::<LowRank>(records(&terms))
             .unwrap();
-        let config = Arc::clone(model.config());
+        let config = model.config().clone();
         trainer((model, config), &keys)
     };
     let (_dir, path) = run_dir();
@@ -480,7 +480,7 @@ fn a_run_of_shared_terms_goes_on_as_if_it_hadnt_stopped() {
             ("parts.11.down", 2, DOWN),
         ],
     );
-    let config = Arc::clone(copied.config());
+    let config = copied.config().clone();
     let mut copied = trainer((copied, config), &keys);
     assert!(copied.go_on(&run).is_err());
 }
@@ -510,7 +510,7 @@ fn a_part_trains_its_own_term_and_its_declarations_together() {
     assert_eq!(marks(1), [ParamUse::Declared(1)]);
 
     // The gate's gradient is the copied model's; the shared `up`'s, both copies' summed.
-    let config = Arc::clone(model.config());
+    let config = model.config().clone();
     let got = gradients_of(model, config, &keys);
     let on_each = [
         ("parts.1.up", 1, UP),
@@ -518,7 +518,7 @@ fn a_part_trains_its_own_term_and_its_declarations_together() {
         ("parts.7.gate", 2, UP),
     ];
     let copied = with(copied(), &on_each);
-    let config = Arc::clone(copied.config());
+    let config = copied.config().clone();
     let each = gradients_of(
         copied,
         config,
@@ -539,7 +539,7 @@ fn settings_that_wire_a_declaration_otherwise_than_the_model_are_refused() {
     let model = looped()
         .with_term_records::<LowRank>(records(&[(SHARED, 1, QUERIES)]))
         .unwrap();
-    let rewired = Arc::clone(copied().config());
+    let rewired = copied().config().clone();
     let trainer = trainer((model, rewired), &[SHARED]);
     assert_matches!(
         trainer.gradients(&update()),

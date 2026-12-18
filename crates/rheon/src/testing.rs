@@ -67,8 +67,8 @@ use serde_json::{Value, json};
 use crate::builder::{
     Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
     family::{
-        self, ConfigOf, ExpertParts, ExpertSource, Family, FromFolder, LoadDense, LoadRouted,
-        Loaded, Names, Opened, OptionsOf, Reads, Release, Size, Sizes, tagged_as,
+        self, ConfigOf, DiskTables, ExpertParts, ExpertSource, Family, FromFolder, LoadDense,
+        LoadRouted, Loaded, Names, Opened, OptionsOf, Reads, Release, Size, Sizes, tagged_as,
     },
     guesser::Routers,
     link::MakeLink,
@@ -864,6 +864,7 @@ impl<B: Ops<Q>, Q: FromFiles> LoadDense<B, Q> for MadeUp {
         tensors: &Opened<'_, T, Q>,
         config: Config,
         options: &Options,
+        _: &DiskTables,
     ) -> Result<Loaded<B, Self::Model>> {
         let config = options.applied(config);
         let model = load_dense(backend, config, &tensors.format, &tensors.tensors)?;
@@ -1026,6 +1027,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
         backend: Arc<B>,
         prepared: &Prepared<'a, T, Q>,
         parts: ExpertParts<Experts<Q>, S>,
+        _: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let (config, folder) = (prepared.config.clone(), &prepared.folder);
         let model =
@@ -1096,6 +1098,7 @@ impl<M: family::Model> family::Model for WithoutRouters<M> {
     type Kind = M::Kind;
     const NAME: &'static str = M::NAME;
     const OWN_EXPERTS: bool = M::OWN_EXPERTS;
+    const TABLES: bool = M::TABLES;
 
     fn tagged(document: &Value) -> bool {
         M::tagged(document)
@@ -1171,8 +1174,9 @@ impl<B: Backend, Q: FromFiles, M: LoadRouted<B, Q>> LoadRouted<B, Q> for Without
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
-        M::load(backend, prepared, parts)
+        M::load(backend, prepared, parts, tables)
     }
 }
 

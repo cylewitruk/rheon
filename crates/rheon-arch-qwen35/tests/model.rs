@@ -306,7 +306,7 @@ fn every_trained_stage_of_a_prompt_has_a_backward() {
     let resolved = Arc::new(spec(&config(), home).unwrap().resolve().unwrap());
     let shape = StepShape::Prefill { tokens: 4 };
     let mut plan = <Model as rheon_core::Architecture<Backend>>::plan(
-        &resolved,
+        &resolved.into(),
         shape,
         &mut PlanCtx::new(&backend),
     )

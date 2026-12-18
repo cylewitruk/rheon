@@ -24,7 +24,7 @@ use super::{
     Choices, Declaration, Desc, Describe, ExpertsChoice, ExpertsSpec, GatedSpec, GroupedSpec,
     Resolved, RouteSpec,
 };
-use crate::{Gated, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, Table, Work};
+use crate::{Gated, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, Table, Work};
 
 /// What piece it is and what it computes, written for another rank to compare. Asked only of a model run over ranks.
 #[diagnostic::on_unimplemented(
@@ -86,7 +86,8 @@ pub fn exact(value: impl fmt::Debug) -> Value {
 )]
 pub trait ComparedChoices: Choices + Sized {
     /// `resolved` written whole: its width, its rows' type if known, how parts join the streams, its ends, stops and routes, each
-    /// declaration's piece (experts with their key) and each part it runs. Its tensors' names aren't.
+    /// declaration's piece (experts with their key) and each part it runs. Its tensors' names aren't, nor whether the host gathers a
+    /// table's rows.
     fn compared(resolved: &Resolved<Self>) -> Value;
 }
 
@@ -121,6 +122,9 @@ where
                         "key": declared.key,
                         "beside": beside,
                     })
+                }
+                Declaration::Tokens(declared) => {
+                    json!({ "tokens": tree::<C::Tokens>(&declared.piece) })
                 }
             })
             .collect();
@@ -439,6 +443,33 @@ impl Compared for GatedStreams {
         json!({
             "streams": desc.streams,
             "rank": desc.rank,
+            "eps": exact(desc.eps),
+            "norm": named(&desc.norm),
+        })
+    }
+}
+
+/// Its hash, its tables' sizes, its convolution, streams and norms: not where its tables' rows are.
+impl<R: 'static> Compared for NGrams<R> {
+    const PIECE: &'static str = "ngrams";
+
+    fn compared(desc: &Self::Description) -> Value {
+        let h = &desc.hash;
+        json!({
+            "hash": {
+                "n": h.n,
+                "tables": h.tables,
+                "multipliers": h.multipliers,
+                "sizes": h.sizes,
+                "offsets": h.offsets,
+                "fill": h.fill,
+                "stop": h.stop,
+            },
+            "rows": desc.rows,
+            "width": desc.width,
+            "taps": desc.taps,
+            "dilation": desc.dilation,
+            "streams": desc.streams,
             "eps": exact(desc.eps),
             "norm": named(&desc.norm),
         })

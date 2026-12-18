@@ -27,7 +27,7 @@ use rheon_core::{
 };
 use rheon_decoder::{
     Decoder, NoExperts, Overlaid,
-    spec::{self, Described, Resolved},
+    spec::{self, Described},
 };
 use rheon_layers::base::{
     AddAt, ExactTerm, LowRank, LowRankRecord, SavesTerms, TermRecords, TokenStats as _, Version,
@@ -49,7 +49,7 @@ fn fixture(file: &str, name: &str) -> Vec<f32> {
 type Of<T> = Decoder<Described<LlamaChoices, Dense>, Backend, NoExperts, T, Overlaid>;
 type Adapted = Of<LowRank>;
 /// The settings it runs with.
-type Running = Arc<Resolved<LlamaChoices>>;
+type Running = spec::Running<LlamaChoices>;
 type Queue = <Backend as Device>::Queue;
 
 const FILE: &str = "train_plain_f32";
@@ -74,7 +74,7 @@ fn base() -> (Llama<Backend, Dense>, Running) {
     let config: Config = serde_json::from_str(&file.metadata()["config"]).unwrap();
     let resolved = llama::spec(&config).unwrap().resolve().unwrap();
     let model = spec::build(resolved, Arc::new(Backend::new()), &Dense, &Weights(file)).unwrap();
-    let running = Arc::clone(model.config());
+    let running = model.config().clone();
     (model, running)
 }
 

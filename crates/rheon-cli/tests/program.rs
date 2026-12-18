@@ -209,6 +209,11 @@ fn a_report_has_the_settings_as_read_and_names_those_nothing_reads() {
     assert_eq!(settings["load"]["stay"], false);
     assert_eq!(settings["migrate"]["encoding"], "paletted");
     assert_eq!(told["unread"], json!(["store.typo", "tables"]));
+    // One whose type may have tables reads them as the builder's, its preset's said, and leaves nothing unread.
+    let routed = qwen4_folder_of("moe", |_| false);
+    let told = reported(&routed, &["--set", "store.gib=1"]);
+    assert_eq!(told["settings"]["tables"]["on_disk"], true);
+    assert_eq!(told["unread"], json!([]));
     // One without reads no store.
     let dense = qwen4_folder_of("dense", |_| false);
     let told = reported(&dense, &["--set", "store.gib=1"]);

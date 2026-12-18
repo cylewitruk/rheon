@@ -8,7 +8,7 @@ use rheon::{
     chat,
     decoder::spec,
     experts_store::Home,
-    family::{self, Dense, Family, LoadDense, Loaded, Names, Opened, Reads, tagged_as},
+    family::{self, Dense, DiskTables, Family, LoadDense, Loaded, Names, Opened, Reads, tagged_as},
     layers::{
         attn::{Attend, Rotate, sources::All},
         base::{BiasedLinear, CopyRows, Embedding},
@@ -86,6 +86,7 @@ where
         tensors: &Opened<'_, T, Q>,
         config: Config,
         (): &(),
+        _: &DiskTables,
     ) -> Result<Loaded<B, Self::Model>> {
         let resolved = crate::spec(&config)?.resolve()?;
         let model = spec::build(resolved, backend, &tensors.format, &tensors.tensors)?;

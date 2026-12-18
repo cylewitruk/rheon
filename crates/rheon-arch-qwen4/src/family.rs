@@ -1,6 +1,6 @@
 //! Qwen4 for the builder: its family, and its models, [`Qwen4Moe`], with experts as the authors store them read from the checkpoint's
-//! files past the system's cache as routes pick them, its n-gram tables read from disk, alone or split over ranks; and [`Qwen4`],
-//! without experts. [`TUNING`] and [`DENSE`] are their tuning, to which each host adds its own paths and room. [`Qwen4_35B_A3B`] is a
+//! files past the system's cache as routes pick them, its n-gram tables read as the builder's `tables` settings say, alone or split over
+//! ranks; and [`Qwen4`], without experts. [`TUNING`] and [`DENSE`] are their tuning, to which each host adds its own paths and room. [`Qwen4_35B_A3B`] is a
 //! release. Their matrices are in any format, the experts' too, which may be read from a folder of their own.
 //!
 //! The rank that serves runs a share of every layer's experts, spread evenly; the rank that routes runs the rest and everything else.
@@ -19,8 +19,9 @@ use rheon::{
     experts_ssd::DiskRows,
     experts_store::Home,
     family::{
-        self, Dense, ExpertParts, ExpertSource, Family, FromFolder, LoadDense, LoadRouted, Loaded,
-        Migrate, Names, Opened, Reads, Release, Routed, Size, Sizes, Tables, gates, tagged_as,
+        self, Dense, DiskTables, ExpertParts, ExpertSource, Family, FromFolder, LoadDense,
+        LoadRouted, Loaded, Migrate, Names, Opened, Reads, Release, Routed, Size, Sizes, gates,
+        tagged_as,
     },
     layers::{
         base::Add,
@@ -35,7 +36,7 @@ use rheon::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use rheon::{builder::sections::TableSettings, migrate::MigrateSettings};
+pub use rheon::migrate::MigrateSettings;
 
 use crate::{Config, FeedKind, Qwen4Ops, chat, load_with_rows, mlx_stacks, of_guess, stacks};
 
@@ -50,7 +51,7 @@ pub type Experts<Q> = crate::Experts<Q>;
 /// Its route: finished on the device, which every layer that lands reads, so that every arm reads the same picks.
 pub type Route = Packed<Softmax, Best, OfScores>;
 /// The model on backend `B`, its matrices in format `Q`, over store `S`: layers whose experts all stay run from the route on the device; its n-gram tables' rows
-/// read from disk, if asked for.
+/// read from disk, as the builder's `tables` settings say.
 pub type Model<B, Q, S> = crate::Qwen4<B, Q, S, Lists<B, Experts<Q>>, Route, DiskRows>;
 
 /// Qwen4's family.
@@ -107,8 +108,6 @@ impl Family for Qwen4Family {
 pub struct Options {
     /// The model.
     pub model: ModelSettings,
-    /// The n-gram tables.
-    pub tables: TableSettings,
 }
 
 impl Sections for Options {
@@ -116,7 +115,6 @@ impl Sections for Options {
         check_replaced(settings)?;
         Ok(Self {
             model: settings.section()?,
-            tables: settings.section()?,
         })
     }
 }
@@ -172,10 +170,12 @@ pub enum Auto {
 /// Qwen4 with experts, of any size.
 pub struct Qwen4Moe;
 
+/// Its n-gram tables are read as the builder's `tables` settings say.
 impl family::Model for Qwen4Moe {
     type Family = Qwen4Family;
     type Kind = Routed;
     const OWN_EXPERTS: bool = true;
+    const TABLES: bool = true;
 
     fn tagged(document: &Value) -> bool {
         tagged_as(
@@ -190,11 +190,10 @@ impl family::Model for Qwen4Moe {
     }
 
     /// Guessing, where the checkpoint has a layer that does.
-    fn migrating(read: &Config, options: &Options) -> Options {
+    fn migrating(read: &Config, _: &Options) -> Options {
         let guessing = Guessing::Set(!read.guesses.is_empty());
         Options {
             model: ModelSettings { guessing },
-            ..options.clone()
         }
     }
 }
@@ -212,15 +211,6 @@ impl family::Model for Qwen4 {
 
     fn fits(config: &Config) -> bool {
         matches!(config.feed, FeedKind::Dense { .. })
-    }
-
-    /// Whether it guesses, alone: it has no experts and no tables.
-    fn options(settings: &mut Settings) -> settings::Result<Options> {
-        check_replaced(settings)?;
-        Ok(Options {
-            model: settings.section()?,
-            ..Options::default()
-        })
     }
 }
 
@@ -265,7 +255,6 @@ pub struct Prepared<'a, T, Q> {
     config: Config,
     /// What both ranks must share, but the config.
     shared: Value,
-    tables: TableSettings,
 }
 
 /// Its matrices in any format.
@@ -322,7 +311,6 @@ impl<Q: FromFiles> FromFolder<Q> for Qwen4Moe {
             folder,
             config: running(config, options.model.guessing),
             shared,
-            tables: options.tables.clone(),
         })
     }
 
@@ -366,15 +354,14 @@ where
 {
     type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
 
-    /// Its n-gram tables' rows read from the checkpoint's files if the options say so.
+    /// Its n-gram tables' rows those `tables` opens of the checkpoint's files, else read into memory.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Prepared<'a, T, Q>,
         parts: ExpertParts<Experts<Q>, S>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
-        let (settings, folder) = (&prepared.tables, &prepared.folder);
-        let tables = Tables::default();
-        let open = |names: &[String]| settings.open(folder.folder()?, names, &tables);
+        let folder = &prepared.folder;
         let model = load_with_rows(
             backend,
             &prepared.config,
@@ -382,13 +369,10 @@ where
             &folder.tensors,
             parts,
             Lists::new,
-            settings.on_disk.then_some(&open),
+            tables,
         )?;
         let (config, state) = (model.config().clone(), model.state()?);
-        Ok(Loaded {
-            tables,
-            ..Loaded::new(model, config, state)
-        })
+        Ok(Loaded::new(model, config, state))
     }
 }
 
@@ -401,6 +385,7 @@ impl<B: Qwen4Ops<Q> + ReadBack, Q: FromFiles> LoadDense<B, Q> for Qwen4 {
         folder: &Opened<'_, T, Q>,
         config: Config,
         options: &Options,
+        _: &DiskTables,
     ) -> Result<Loaded<B, Self::Model>> {
         let config = running(config, options.model.guessing);
         let model = crate::load_dense(backend, &config, &folder.format, &folder.tensors)?;
@@ -488,7 +473,7 @@ mod tests {
         DType, Described, Layered, Numbers, TensorDesc, TensorFile,
         builder::{
             parts,
-            sections::{DenseSettings, RoutedSettings},
+            sections::{DenseSettings, RoutedSettings, TableSettings},
         },
         cpu,
         family::{Model as _, Tensors},
@@ -525,8 +510,8 @@ mod tests {
     fn the_tuning_reads_with_a_hosts_room_and_nothing_left_over() {
         let (build, unread) = read(layers(&[])).unwrap();
         assert_eq!(unread, [""; 0]);
-        assert!(build.options.tables.on_disk);
-        assert_eq!(build.options.tables.window_kb, 4);
+        let tables = build.tables.unwrap();
+        assert_eq!((tables.on_disk, tables.window_kb), (Some(true), 4));
         // A host's room is its own: without it, nothing is read.
         assert!(read(Layers::new().toml(TUNING)).is_err());
         // The setting that `migrate.encoding` replaced is refused, naming it.
@@ -545,14 +530,31 @@ mod tests {
     }
 
     #[test]
-    fn without_a_preset_it_doesnt_guess_and_reads_its_tables_from_disk() {
+    fn without_a_preset_it_doesnt_guess_and_reads_its_tables_from_its_folder() {
         let room = Layers::new().set("store.gib", 1.into()).unwrap();
         let (build, _) = read(room).unwrap();
         assert_eq!(build.options.model.guessing, Guessing::Set(false));
-        // The tables' defaults are the tuning's.
+
+        // Unsaid, its tables' rows are read from its folder's files, which a family's model has.
+        let tables = build.tables.unwrap();
+        assert_eq!(tables.on_disk, None);
+        assert!(
+            tables
+                .opener(Some(Path::new("checkpoint")))
+                .unwrap()
+                .on_disk()
+        );
+
+        // How they are read is the tuning's.
         let (tuned, _) = read(layers(&[])).unwrap();
-        let table = |settings: &TableSettings| serde_json::to_value(settings).unwrap();
-        assert_eq!(table(&build.options.tables), table(&tuned.options.tables));
+        let reading = |settings: TableSettings| {
+            let unsaid = TableSettings {
+                on_disk: None,
+                ..settings
+            };
+            serde_json::to_value(unsaid).unwrap()
+        };
+        assert_eq!(reading(tables), reading(tuned.tables.unwrap()));
     }
 
     #[test]
@@ -626,7 +628,6 @@ mod tests {
         let last = config.layers.len() - 1;
         let of = |guessing: Guessing| Options {
             model: ModelSettings { guessing },
-            ..Options::default()
         };
         let auto = of(Guessing::Auto(Auto::Auto));
         let read = |config: &Config, name: &str| Qwen4Family::reads(config, &auto)(name);

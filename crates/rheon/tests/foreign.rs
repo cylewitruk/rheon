@@ -17,8 +17,8 @@ use rheon::{
     experts_ssd::contiguous::{Manifest, Progress},
     experts_store::Home,
     family::{
-        self, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded, Migrate,
-        Opened, Reads, Release, Routed, Size, Sizes, Tensors, tagged_as,
+        self, DiskTables, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded,
+        Migrate, Opened, Reads, Release, Routed, Size, Sizes, Tensors, tagged_as,
     },
     migrate::MigrateSettings,
     predict::Gate,
@@ -157,8 +157,9 @@ where
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
-        <MadeUpRouted as LoadRouted<B, Q>>::load(backend, prepared, parts)
+        <MadeUpRouted as LoadRouted<B, Q>>::load(backend, prepared, parts, tables)
     }
 }
 
