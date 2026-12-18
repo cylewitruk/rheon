@@ -106,8 +106,13 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
   copyable handle and may run any number of times (routed experts once, as experts run in several passes aren't built), its runs
   sharing its weights by `Arc`, and terms on them if they are given to the
-  declaration ([terms](training.md#terms)). A mixer's run writes a state of its own
-  unless it is given others (`States`); a mixer's run may read and write values of the step (`Passed`), a feed's passes none.
+  declaration ([terms](training.md#terms)).
+- **States and values are named.** A run's state is one of its own (`StateRef::Own`), which it writes, or one named
+  (`StateRef::Named`) that one run writes and others read (`UsedState`, with its `Effect`). A mixer's run writes one of its own unless
+  it is given others; a value of the step is named, written once by a mixer's run and read by later ones (`Passed`). A layer names
+  them for the part declared last (`Layer::uses`, `Layer::passes`), and its `LayerParts` keep them, so `layers`, `run` and a layer
+  that guesses run each part with what it was declared with; a part run again writes its named states again, which is refused. Names
+  are strings, and values stay untyped. Held: names for each pass.
 - **Token parts.** A layer may declare a part that reads the step's tokens (`Layer::tokens`). It enters the streams by no weights of its
   own and writes a state of its own; parts and states are numbered in the order they run. Its choice names the part that runs for the
   rows its tables come in (`TokensChoice`). Its runs share its weights, each with a state of its own; given states or passing values,
@@ -116,16 +121,18 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   each part run once in order, and its last merge. Its declarations are its own, apart from the trunk's and the trunk's `declared()`;
   its layers are numbered after the trunk's, as their experts are in the store. Resolving lays it out after the trunk
   (`Resolved::draft`, the decoder's `DraftLayout`), its states after the trunk's and the waiting row's last, refusing one that reads the past other than in its first part, over
-  pairs, by the decoder's own rule (`DraftLayout::check`); the model borrows it
+  pairs of its own, by the decoder's own rule (`DraftLayout::check`): it names no state and passes no value; the model borrows it
   (`Model::draft_ref`, as `layout_ref` borrows the layout). Held: a layer that guesses of a source of its own.
 - **Tables are handed to loading.** A spec opens nothing. Building is given what opens a part's tables (`OpenTables`: of their names,
   rows the host gathers, or none, read into memory; `InMemory` opens none); a part need not have tables. Which parts read rows the
   host gathers is recorded beside the resolved spec (`Running`), as loading found it.
 - **Resolved once** (`Resolved`), knowing no backend: the decoder's layout, each part's declaration, each state's writer, and the
-  matrices it loads (`Resolved::names`), the last merge's named apart from an entry's (`NamedShortcut`). It refuses a declaration
-  without its entry; a state that no part writes, or that two write; a part that uses a state twice, or reads its rows of the step
-  (`ReadsStep`) before their writer runs, while what earlier steps kept (`ReadsKept`) may be read anywhere; a value read before a
-  part writes it, or written twice; a feed that passes values; and more parts than the decoder numbers, by the decoder's own rule.
+  matrices it loads (`Resolved::names`), the last merge's named apart from an entry's (`NamedShortcut`). It numbers states in the
+  order their writers run and values in the order they are written; `Resolved::state`, `value` and `values` give names' numbers. It
+  refuses a declaration without its entry; a named state that no part writes, or that two write; a part that uses a state twice, or
+  reads its rows of the step (`ReadsStep`) before their writer runs, while what earlier steps kept (`ReadsKept`) may be read anywhere;
+  a state of a part's own that it reads; a value read before a part writes it, or written twice; states given to a part that isn't
+  a mixer, or a feed that passes values; and more parts than the decoder numbers, by the decoder's own rule.
   A run of another spec's declaration is refused when it is added.
   `load` reads each declaration once, and `build` makes the decoder, `Decoder<Described<C, Q>, B>`, whose settings are the resolved
   spec and what loading found (`Running`); the builder does both (`Engine::composed`, [below](#builder)).
@@ -181,7 +188,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   A route's scores and picks have no description and are named alone (`ComparedKind`); routed experts write their expert and how their
   router is read, not how they run nor whether a checkpoint may lack them. A spec of compared choices (`ComparedChoices`, every slot's piece and the
   experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
-  with their key, token parts among them) and each part it runs. `agree` names the first place two such differ, by its path, a setting that one lacks among
+  with their key, token parts among them) and each part it runs, with its states and values numbered, not named: naming a state
+  another way changes no arithmetic. `agree` names the first place two such differ, by its path, a setting that one lacks among
   them, or says the rows' types differ.
   What is compared is what ranks' shared work computes: backends, budgets, stores, how experts are read, links and tensors' names may
   differ. Saving a spec to read it again would be a trait of its own.

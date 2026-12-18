@@ -22,11 +22,12 @@ use rheon_core::{
 };
 use rheon_decoder::{
     Decoder, DraftJoin, DraftLayout, Ends, Feed, Gated, KeptOf, Layout, Model as _, NoFeed,
-    NoTokens, StreamJoin, Table, Work,
+    NoTokens, StreamJoin, Table, Uses, Work,
     spec::{
-        self, AttentionSpec, Choices, Composed, Describe, GatedSpec, GroupedSpec, HeadSizes,
-        InMemory, Layer, LoadCx, LoadMixer, LoadedDeclaration, Name, Named, Passed, PlainSpec,
-        Resolved, Running, Spec, States, StreamJoinSpec, TableSpec, build, load,
+        self, AttentionSpec, Choices, ComparedChoices as _, Composed, Describe, GatedSpec,
+        GroupedSpec, HeadSizes, InMemory, Layer, LoadCx, LoadMixer, LoadedDeclaration, Name, Named,
+        Passed, PlainSpec, Resolved, Running, Spec, StreamJoinSpec, TableSpec, UsedState, build,
+        load,
     },
 };
 use rheon_layers::{
@@ -314,7 +315,7 @@ fn a_rotation_table_is_made_once_for_its_frequencies() {
 }
 
 /// A spec of one mixer a run, each run given `states`, or a state of its own; its mixers keyed if `keyed`.
-fn runs(given: &[Option<Vec<StateUse>>], keyed: &[bool]) -> Spec<Llamalike> {
+fn runs(given: &[Option<Vec<UsedState>>], keyed: &[bool]) -> Spec<Llamalike> {
     let mut spec = spec::<Llamalike>();
     for (n, (states, &keyed)) in given.iter().zip(keyed).enumerate() {
         let piece = attention_of(frequencies(10_000.0), keyed);
@@ -323,58 +324,94 @@ fn runs(given: &[Option<Vec<StateUse>>], keyed: &[bool]) -> Spec<Llamalike> {
             &format!("layers.{n}.self_attn"),
             &format!("layers.{n}.input_layernorm"),
         );
-        spec.run_part(handle, states.clone().map(States::Given), Passed::default())
+        spec.run_part(handle, states.clone(), Passed::default())
             .unwrap();
     }
     spec
 }
 
-fn used(state: u16, effect: Effect) -> StateUse {
-    StateUse { state, effect }
+fn named(name: &str, effect: Effect) -> UsedState {
+    UsedState::named(name, effect)
 }
 
 #[test]
-fn states_are_numbered_named_first_and_checked_by_who_writes_them() {
-    // A state named after a fresh one keeps its number; the fresh one takes the next.
-    let resolved = runs(&[None, Some(vec![used(0, Effect::Writes)])], &[true, true])
-        .resolve()
-        .unwrap();
-    assert_eq!(resolved.writers(), [1, 0]);
+fn states_are_numbered_as_their_writers_run_and_checked_by_who_writes_them() {
+    // A state of its own, then a named one: each numbered as its writer runs.
+    let resolved = runs(
+        &[None, Some(vec![named("keys", Effect::Writes)])],
+        &[true, true],
+    )
+    .resolve()
+    .unwrap();
+    assert_eq!(resolved.writers(), [0, 1]);
+    assert_eq!(
+        (resolved.state("keys"), resolved.state("other")),
+        (Some(1), None)
+    );
 
     // Read in the step after its writer; what is kept, before it. Both load, a part that keeps nothing writing none.
     for readers in [
-        [None, Some(vec![used(0, Effect::ReadsStep)])],
         [
-            Some(vec![used(0, Effect::ReadsKept)]),
-            Some(vec![used(0, Effect::Writes)]),
+            Some(vec![named("keys", Effect::Writes)]),
+            Some(vec![named("keys", Effect::ReadsStep)]),
+        ],
+        [
+            Some(vec![named("keys", Effect::ReadsKept)]),
+            Some(vec![named("keys", Effect::Writes)]),
         ],
     ] {
-        let keyed = [readers[0].is_none(), readers[0].is_some()];
+        // The writer makes keys; the reader makes none.
+        let keyed = readers.each_ref().map(|states| {
+            states
+                .as_ref()
+                .is_some_and(|states| states[0].effect == Effect::Writes)
+        });
         let resolved = runs(&readers, &keyed).resolve().unwrap();
+        assert_eq!(resolved.state("keys"), Some(0));
         let loaded = load(&resolved, &Backend::new(), &Dense, &weights(2), &InMemory).unwrap();
         assert_eq!(loaded.states.len(), 1);
     }
 
-    // Refused: read in the step before its writer, two writers, a state used twice by one part, a state that no part writes.
-    for given in [
-        vec![
-            Some(vec![used(0, Effect::ReadsStep)]),
-            Some(vec![used(0, Effect::Writes)]),
-        ],
-        vec![
-            Some(vec![used(0, Effect::Writes)]),
-            Some(vec![used(0, Effect::Writes)]),
-        ],
-        vec![Some(vec![
-            used(0, Effect::Writes),
-            used(0, Effect::ReadsKept),
-        ])],
-        vec![Some(vec![used(1, Effect::Writes)])],
+    // Refused: read in the step before its writer, two writers, a state used twice by one part, a state that no part writes, a state
+    // of a part's own read.
+    for (given, reason) in [
+        (
+            vec![
+                Some(vec![named("keys", Effect::ReadsStep)]),
+                Some(vec![named("keys", Effect::Writes)]),
+            ],
+            "part 0 reads state `keys` in the step before its writer runs",
+        ),
+        (
+            vec![
+                Some(vec![named("keys", Effect::Writes)]),
+                Some(vec![named("keys", Effect::Writes)]),
+            ],
+            "state `keys` written by two parts",
+        ),
+        (
+            vec![Some(vec![
+                named("keys", Effect::Writes),
+                named("keys", Effect::ReadsKept),
+            ])],
+            "part 0 uses state `keys` twice",
+        ),
+        (
+            vec![None, Some(vec![named("keys", Effect::ReadsKept)])],
+            "part 1 uses state `keys`, which no part writes",
+        ),
+        (
+            vec![Some(vec![UsedState {
+                effect: Effect::ReadsKept,
+                ..UsedState::own()
+            }])],
+            "part 0 reads a state of its own, which it can only write",
+        ),
     ] {
         let keyed = vec![true; given.len()];
         assert_matches!(
             runs(&given, &keyed).resolve().map(|_| ()),
-            Err(Error::InvalidConfig(_)),
+            Err(Error::InvalidConfig(m)) if m == reason,
             "{given:?}"
         );
     }
@@ -388,42 +425,160 @@ fn states_are_numbered_named_first_and_checked_by_who_writes_them() {
 }
 
 #[test]
-fn values_and_settings_that_dont_resolve_are_refused() {
-    let refused = |spec: Spec<Llamalike>| {
-        assert_matches!(spec.resolve().map(|_| ()), Err(Error::InvalidConfig(_)));
+fn states_of_their_own_and_named_ones_are_numbered_together_as_their_writers_run() {
+    // DeepSeek-V4.1's shape: each layer writes a window of its own; the first writes entries that the others read in the step.
+    let entries = |effect| named("entries", effect);
+    let given = [
+        Some(vec![UsedState::own(), entries(Effect::Writes)]),
+        Some(vec![UsedState::own(), entries(Effect::ReadsStep)]),
+        Some(vec![UsedState::own(), entries(Effect::ReadsStep)]),
+    ];
+    let resolved = runs(&given, &[true; 3]).resolve().unwrap();
+
+    // The first's window and entries, then each later window, numbered in turn; the entries read by their number.
+    let used = |state, effect| StateUse { state, effect };
+    let mixer = |states: [StateUse; 2]| {
+        Work::Mixer(Uses {
+            states: states.into(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+        })
     };
-    let mixer = |spec: &mut Spec<Llamalike>, n: usize, passed: Passed| {
+    assert_eq!(
+        resolved.layout(),
+        &[
+            mixer([used(0, Effect::Writes), used(1, Effect::Writes)]),
+            mixer([used(2, Effect::Writes), used(1, Effect::ReadsStep)]),
+            mixer([used(3, Effect::Writes), used(1, Effect::ReadsStep)]),
+        ]
+    );
+    assert_eq!(resolved.writers(), [0, 0, 1, 2]);
+    assert_eq!(resolved.state("entries"), Some(1));
+}
+
+#[test]
+fn a_layer_run_again_that_writes_a_named_state_and_states_given_to_a_feed_are_refused() {
+    // A layer whose mixer writes a named state, run `passes` times.
+    let run = |passes: usize| {
+        let mut spec = spec::<Llamalike>();
+        let layers = spec.declare_layers(1, |declaring| {
+            declaring
+                .mixer(attention(), "self_attn")
+                .after("input_layernorm")
+                .uses([named("keys", Effect::Writes)]);
+        });
+        for _ in 0..passes {
+            spec.run(&layers).unwrap();
+        }
+        spec.resolve()
+    };
+    // Run once, it resolves; run again, it writes that state twice.
+    assert_eq!(run(1).unwrap().state("keys"), Some(0));
+    assert_matches!(
+        run(2).map(|_| ()),
+        Err(Error::InvalidConfig(m)) if m == "state `keys` written by two parts"
+    );
+
+    // States given to a feed.
+    let given = spec::<Llamalike>().layers(1, |declaring| {
+        layer(declaring);
+        declaring.uses([]);
+    });
+    assert_matches!(
+        given.resolve().map(|_| ()),
+        Err(Error::InvalidConfig(m)) if m == "part 1, of kind Feed, is given states: only a mixer's are"
+    );
+}
+
+#[test]
+fn values_are_numbered_as_they_are_written_and_those_that_dont_resolve_are_refused() {
+    let mixer = |spec: &mut Spec<Llamalike>, n: usize, reads: &[&str], writes: &[&str]| {
         let handle = spec.declare_mixer(
             attention(),
             &format!("layers.{n}.self_attn"),
             &format!("layers.{n}.input_layernorm"),
         );
+        let passed = Passed {
+            reads: reads.iter().map(|&value| value.into()).collect(),
+            writes: writes.iter().map(|&value| value.into()).collect(),
+        };
         spec.run_part(handle, None, passed).unwrap();
     };
+    let refused = |spec: Spec<Llamalike>, reason: &str| {
+        assert_matches!(spec.resolve().map(|_| ()), Err(Error::InvalidConfig(m)) if m == reason);
+    };
+
+    // Numbered as written, whatever they are named; read by their numbers.
+    let mut passing = spec::<Llamalike>();
+    mixer(&mut passing, 0, &[], &["picks", "candidates"]);
+    mixer(&mut passing, 1, &["candidates"], &["after"]);
+    let resolved = passing.resolve().unwrap();
+    assert_eq!(resolved.values(), ["picks", "candidates", "after"]);
+    assert_eq!(
+        (resolved.value("after"), resolved.value("other")),
+        (Some(2), None)
+    );
+    let Work::Mixer(uses) = &resolved.layout()[1] else {
+        unreachable!("a mixer")
+    };
+    assert_eq!((&uses.reads[..], &uses.writes[..]), (&[1][..], &[2][..]));
 
     // A value read before it is written, or written twice.
     let mut early = spec::<Llamalike>();
-    mixer(
-        &mut early,
-        0,
-        Passed {
-            reads: vec![0],
-            writes: Vec::new(),
-        },
+    mixer(&mut early, 0, &["picks"], &["picks"]);
+    refused(
+        early,
+        "part 0 reads value `picks`, which no part before it writes",
     );
-    refused(early);
     let mut twice = spec::<Llamalike>();
     for n in 0..2 {
-        mixer(
-            &mut twice,
-            n,
-            Passed {
-                reads: Vec::new(),
-                writes: vec![0],
-            },
-        );
+        mixer(&mut twice, n, &[], &["picks"]);
     }
-    refused(twice);
+    refused(twice, "value `picks` written twice");
+}
+
+#[test]
+fn ranks_compare_states_and_values_by_number_not_by_name() {
+    // A mixer that writes a state and a value, and one that reads both, the state as `effect` says.
+    let compared = |state: &str, value: &str, effect: Effect| {
+        let mut spec = spec::<Llamalike>();
+        for (n, effect) in [Effect::Writes, effect].into_iter().enumerate() {
+            let handle = spec.declare_mixer(
+                attention_of(frequencies(10_000.0), n == 0),
+                &format!("layers.{n}.self_attn"),
+                &format!("layers.{n}.input_layernorm"),
+            );
+            let passed = match effect {
+                Effect::Writes => Passed {
+                    reads: Vec::new(),
+                    writes: vec![value.into()],
+                },
+                _ => Passed {
+                    reads: vec![value.into()],
+                    writes: Vec::new(),
+                },
+            };
+            let states = vec![named(state, effect)];
+            spec.run_part(handle, Some(states), passed).unwrap();
+        }
+        Llamalike::compared(&spec.resolve().unwrap())
+    };
+
+    // Renamed consistently, the same tree; read otherwise, another.
+    let here = compared("keys", "picks", Effect::ReadsStep);
+    assert_eq!(compared("first", "chosen", Effect::ReadsStep), here);
+    spec::agree(&here, &compared("first", "chosen", Effect::ReadsStep)).unwrap();
+    assert_matches!(
+        spec::agree(&here, &compared("keys", "picks", Effect::ReadsKept)),
+        Err(Error::InvalidConfig(_))
+    );
+}
+
+#[test]
+fn settings_that_dont_resolve_are_refused() {
+    let refused = |spec: Spec<Llamalike>| {
+        assert_matches!(spec.resolve().map(|_| ()), Err(Error::InvalidConfig(_)));
+    };
 
     // A feed that passes values.
     let mut passing = spec::<Llamalike>();
@@ -438,7 +593,7 @@ fn values_and_settings_that_dont_resolve_are_refused() {
             None,
             Passed {
                 reads: Vec::new(),
-                writes: vec![0],
+                writes: vec!["picks".into()],
             },
         )
         .unwrap();
@@ -516,9 +671,11 @@ fn one_keyed_attention_writes_its_keys_in_one_run_and_reads_them_in_another() {
         "layers.0.self_attn",
         "layers.0.input_layernorm",
     );
-    spec.run_part(handle, None, Passed::default()).unwrap();
-    let reads = vec![used(0, Effect::ReadsStep)];
-    spec.run_part(handle, Some(States::Given(reads)), Passed::default())
+    let writes = vec![named("keys", Effect::Writes)];
+    spec.run_part(handle, Some(writes), Passed::default())
+        .unwrap();
+    let reads = vec![named("keys", Effect::ReadsStep)];
+    spec.run_part(handle, Some(reads), Passed::default())
         .unwrap();
     let loaded = load(
         &spec.resolve().unwrap(),
@@ -575,18 +732,16 @@ impl LoadMixer<Backend, Dense, made::Probe> for Keeping {
 #[test]
 fn a_mixer_keeps_exactly_the_states_its_run_writes() {
     type Probed = Composed<made::Probe, NoFeed>;
-    // A run writing `writes` states, of a mixer that keeps `kept`.
-    let loads = |writes: u16, kept: usize| {
+    // A run writing `writes` states of its own, of a mixer that keeps `kept`.
+    let loads = |writes: usize, kept: usize| {
         let mut spec = spec::<Probed>();
         let handle = spec.declare_mixer(
             Keeping(kept),
             "layers.0.self_attn",
             "layers.0.input_layernorm",
         );
-        let states = (0..writes)
-            .map(|state| used(state, Effect::Writes))
-            .collect();
-        spec.run_part(handle, Some(States::Given(states)), Passed::default())
+        let states = vec![UsedState::own(); writes];
+        spec.run_part(handle, Some(states), Passed::default())
             .unwrap();
         load(
             &spec.resolve().unwrap(),
@@ -655,7 +810,7 @@ fn more_parts_than_the_decoder_numbers_or_a_declaration_without_its_entry_are_re
             "layers.0.input_layernorm",
         );
         for _ in 0..parts {
-            many.run_part(handle, Some(States::Given(Vec::new())), Passed::default())
+            many.run_part(handle, Some(Vec::new()), Passed::default())
                 .unwrap();
         }
         many.resolve().map(|_| ())
@@ -922,7 +1077,10 @@ fn a_described_model_borrows_its_layout_and_ends_with_its_stops() {
 #[test]
 fn a_spec_names_exactly_the_matrices_it_loads() {
     // A keyed layer, then one that reads its keys and makes none.
-    let readers = [None, Some(vec![used(0, Effect::ReadsStep)])];
+    let readers = [
+        Some(vec![named("keys", Effect::Writes)]),
+        Some(vec![named("keys", Effect::ReadsStep)]),
+    ];
     let resolved = runs(&readers, &[true, false]).resolve().unwrap();
     let names: Vec<_> = resolved.names().into_iter().collect();
     let mut want = ["lm_head", "model.embed_tokens", "model.norm"]
