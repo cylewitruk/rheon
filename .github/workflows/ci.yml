@@ -220,10 +220,24 @@ jobs:
       - run: cargo clippy -p rheon-cli --all-targets -- -D warnings
       - run: cargo nextest run -p rheon-cli --no-fail-fast
 
+  # The workspace on a target that isn't Unix, built and linted only: what is Unix-only is left out by its own `cfg`, the rest must
+  # build.
+  windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: warn
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
   # The check that `main` requires: passes only if every job above did, or all were skipped as only Markdown changed.
   ci:
     if: always()
-    needs: [changes, lint, build, test, outside, features, linux-reads, linux-program]
+    needs: [changes, lint, build, test, outside, features, linux-reads, linux-program, windows]
     runs-on: ubuntu-latest
     steps:
       - run: |

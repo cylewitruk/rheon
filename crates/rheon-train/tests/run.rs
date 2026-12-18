@@ -1,8 +1,9 @@
 //! A run's folder: versions current all at once, what a failed or stopped save leaves, and what reading refuses.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::{
     assert_matches, fs,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -129,6 +130,8 @@ fn a_writer_gone_before_the_manifests_rename_leaves_the_version_before_and_after
     assert_eq!(names(&path), ["g0000000001.a", "g0000000002.a", MANIFEST]);
 }
 
+// Unix permissions keep the folder from being opened.
+#[cfg(unix)]
 #[test]
 fn a_manifest_renamed_whose_folder_fails_to_sync_is_current_and_nothing_is_removed() {
     let (_dir, path, mut run) = run();

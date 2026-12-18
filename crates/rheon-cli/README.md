@@ -76,8 +76,8 @@ all of it, even for a helper, which the builder asks for its experts' ops alone.
 
 ## To know
 
-- **Platforms.** On macOS every command runs on Metal. Elsewhere only `run`, alone, of a dense model, on the CPU; the rest is
-  refused.
+- **Platforms.** On macOS every command runs on Metal. On other Unix only `run`, alone, of a dense model, on the CPU; the rest is
+  refused. Off Unix the program exits at once, as the builder isn't there.
 - **Roles.** A dense model runs alone. `serve` is `alone` or `lead`; a helper runs `rheon run --role helper`.
 - **Settings** are layered: the model's preset, then `--settings HOST.toml`, then each `--set`, in order. A host adds its own
   `store.gib` and `store.sources`. The report lists what nothing read.

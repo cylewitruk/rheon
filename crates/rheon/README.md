@@ -114,8 +114,7 @@ let mut ready = Engine::composed(spec)
 
 ## To know
 
-- **Unix only:** `builder`, `Engine`, `family`, `migrate` and `testing`. Nothing checks a build for another target
-  ([#108](https://github.com/cylewitruk/rheon/issues/108)).
+- **Unix only:** `builder`, `Engine`, `family`, `migrate` and `testing`. CI checks that the rest builds on Windows.
 - **No feature turns a family on,** and a family turns on no format: add the family's crate, and the format the folder is in.
   DeepSeek-V4.1 is the exception, behind `deepseek4`.
 - **What can't work doesn't compile:** a builder without tensors or a backend, experts or ranks for a dense model or one

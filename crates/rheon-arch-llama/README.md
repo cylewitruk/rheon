@@ -62,6 +62,6 @@ It has no records of its own. Its LoRA update and stacked terms are measured und
 
 ## To know
 
-- **Off macOS,** `rheon run` runs a dense family alone on the CPU, so Llama runs there; on macOS, on Metal.
+- **On Unix other than macOS,** `rheon run` runs a dense family alone on the CPU, so Llama runs there; on macOS, on Metal.
 - **No preset:** each part's defaults are its settings, so a run needs none.
 - **`tests/stacked_measure.rs` and `tests/stacked_heap.rs` are measurements,** ignored by default; each says how to run it.
