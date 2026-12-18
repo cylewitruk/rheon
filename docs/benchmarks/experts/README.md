@@ -17,6 +17,7 @@ until the plan is closed or cut down.
 | [How often a layer's picks are loaded](picks-already-loaded.md) | A recorded session of 698 tokens replayed: picks on a host's list of loaded experts, and layers with all of theirs on it, by room and hosts |
 | [Why aligned reads](aligned-reads.md#before-building) | A replay of decode's expert loads on the serving rank of the two-host GLM-5.3-Flash engine: what requests wait for their loads, by how the reads are made |
 | [The replay against live recordings](replay-against-live.md) | Three recorded runs of the reference workload, each replayed three times: the replay's waits against the live runs', and what recording costs |
+| [The time per token a reacting replay predicts](reacting-replay.md) | The made-up GLM-5 on Metal, room for every expert against for 3: each arm's time per token predicted from the other's recordings, against live and against no change |
 | [Aligned reads in the replay](aligned-reads.md#in-the-replay) | Each recording replayed with reads as asked and with aligned reads, alternating: request waits, mean and percentiles |
 | [Aligned reads in the engine](aligned-reads.md#in-the-engine) | GLM-5.3-Flash on two hosts, the reference workload, reads as asked against aligned reads, alternating runs: ms a token |
 | [A contiguous copy](contiguous-copies.md#one-copy-on-the-serving-ranks-external-disk) | The serving rank reading a plain mirror against a contiguous copy of every expert: writing times, the replay's waits, and two hosts' decode |

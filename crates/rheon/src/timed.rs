@@ -92,7 +92,14 @@ where
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
     Q: Queue<B>,
 {
-    let mut timed = Timed::marked(engine, decoding);
+    let mut decoding = Some(decoding);
+    let mut timed = Timed::marked(engine, |moment| {
+        if moment == Moment::Decoding
+            && let Some(decoding) = decoding.take()
+        {
+            decoding();
+        }
+    });
     timed.read(tokens, chooser, &Limit::None)?;
     let mut ids = Vec::new();
     for _ in 0..new {
@@ -133,27 +140,39 @@ where
     }
 }
 
+/// A moment that [`Timed`] marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// Its first prompt is read: decoding starts.
+    Decoding,
+    /// A decode call returned its pick: a token kept.
+    Token,
+}
+
 /// An engine timed as it runs: its last prompt's read, and each decode since, whether it ran a round, and the guesses it checked.
-/// It calls `M` once its first prompt is read: to mark where decoding starts.
+/// It calls `M` with each [`Moment`]: to mark where decoding starts and each token.
 pub struct Timed<'e, E, M> {
     engine: &'e mut E,
     read: Option<(rheon_sample::Read, f64)>,
     calls: Vec<(bool, f64)>,
     checked: usize,
     right: usize,
-    decoding: Option<M>,
+    mark: M,
+    /// Whether decoding's start is still to be marked.
+    unmarked: bool,
 }
 
-impl<'e, E: Timing, M: FnOnce()> Timed<'e, E, M> {
-    /// `engine`, timed, calling `decoding` once its first prompt is read.
-    pub const fn marked(engine: &'e mut E, decoding: M) -> Self {
+impl<'e, E: Timing, M: FnMut(Moment)> Timed<'e, E, M> {
+    /// `engine`, timed, calling `mark` once its first prompt is read and as each decode call returns.
+    pub const fn marked(engine: &'e mut E, mark: M) -> Self {
         Self {
             engine,
             read: None,
             calls: Vec::new(),
             checked: 0,
             right: 0,
-            decoding: Some(decoding),
+            mark,
+            unmarked: true,
         }
     }
 
@@ -192,7 +211,7 @@ impl<'e, E: Timing, M: FnOnce()> Timed<'e, E, M> {
     }
 }
 
-impl<E: Timing, M: FnOnce()> TokenEngine for Timed<'_, E, M> {
+impl<E: Timing, M: FnMut(Moment)> TokenEngine for Timed<'_, E, M> {
     fn read(
         &mut self,
         ids: &[u32],
@@ -214,8 +233,9 @@ impl<E: Timing, M: FnOnce()> TokenEngine for Timed<'_, E, M> {
         self.read = Some((read, begun.elapsed().as_secs_f64()));
         self.calls.clear();
         (self.checked, self.right) = (0, 0);
-        if let Some(decoding) = self.decoding.take() {
-            decoding();
+        if self.unmarked {
+            self.unmarked = false;
+            (self.mark)(Moment::Decoding);
         }
         Ok(read)
     }
@@ -232,6 +252,7 @@ impl<E: Timing, M: FnOnce()> TokenEngine for Timed<'_, E, M> {
             .push((round, begun.elapsed().as_secs_f64() * 1e3));
         self.checked += usize::from(guess.is_some());
         self.right += usize::from(guess.is_some() && guess == Some(pick.token));
+        (self.mark)(Moment::Token);
         Ok(pick)
     }
 

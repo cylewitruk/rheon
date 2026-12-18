@@ -116,7 +116,7 @@ pub enum Event {
         /// The lease's tag.
         tag: u64,
     },
-    /// A moment the engine marked: `"decoding"` where decoding starts.
+    /// A moment the engine marked: `"decoding"` where decoding starts, `"token"` as each token is returned.
     Mark {
         /// What.
         label: String,
@@ -250,7 +250,7 @@ impl Recording {
         (self.events.lock().unwrap_or_else(PoisonError::into_inner)).push((now, event));
     }
 
-    /// Marks this moment: `"decoding"` where decoding starts.
+    /// Marks this moment: `"decoding"` where decoding starts, `"token"` as each token is returned.
     pub fn mark(&self, label: &str) {
         self.note(Event::Mark {
             label: label.into(),

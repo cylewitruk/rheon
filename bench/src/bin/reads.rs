@@ -1,6 +1,6 @@
 //! Replays a recording of GLM-5's store on a store built as the engine builds it, from the same folder and settings:
 //!
-//! `reads --model DIR --recording FILE [--settings HOST.toml] [--set path=value]... [--check true] [--save FILE]`
+//! `reads --model DIR --recording FILE [--settings HOST.toml] [--set path=value]... [--check true | --react true] [--save FILE]`
 //!
 //! or asks it for random experts instead:
 //!
@@ -8,7 +8,9 @@
 //!
 //! Prints one JSON object: the recording's own numbers, the replay's, where the replay went otherwise, and the bytes it read from
 //! each copy, and how late its requests came, and `awake_failed` if the GPU was kept awake and a launch failed, which fails it;
-//! `--save FILE` writes the replay's own recording. With `--check true`, the pass isn't timed: every load is checked against the checkpoint read another way, and a
+//! `--save FILE` writes the replay's own recording. Each recording's time per token is among its numbers, if it marks tokens. With
+//! `--react true` its clock reacts to its waits, and `predicted` is the time per token of the recording's marks on that clock, with
+//! whether the prediction is complete. With `--check true`, the pass isn't timed: every load is checked against the checkpoint read another way, and a
 //! mismatch, or a set of checked loads other than those that succeeded, fails it. On macOS, where the engine runs.
 
 #[cfg(target_os = "macos")]
@@ -37,7 +39,10 @@ mod macos {
         time::Duration,
     };
 
-    use bench_experts::{end_awake, reads};
+    use bench_experts::{
+        end_awake,
+        reads::{self, Pace},
+    };
     use rheon::ExpertKey;
     use rheon::{
         builder::{
@@ -91,6 +96,7 @@ mod macos {
         settings: Option<PathBuf>,
         changes: Vec<String>,
         check: bool,
+        react: bool,
         save: Option<PathBuf>,
         /// The seed of random requests, warmed and timed, in place of a recording.
         random: Option<(u64, usize, usize)>,
@@ -100,6 +106,7 @@ mod macos {
         fn read() -> Result<Self, Box<dyn Error>> {
             let (mut model, mut recording, mut settings, mut changes, mut check, mut save) =
                 (None, None, None, Vec::new(), false, None);
+            let mut react = false;
             let (mut seed, mut warm, mut timed) = (None, WARM, TIMED);
             let mut args = env::args().skip(1);
             while let Some(name) = args.next() {
@@ -112,6 +119,7 @@ mod macos {
                     "--settings" => settings = Some(PathBuf::from(value)),
                     "--set" => changes.push(value),
                     "--check" => check = value.parse()?,
+                    "--react" => react = value.parse()?,
                     "--save" => save = Some(PathBuf::from(value)),
                     "--random" => seed = Some(value.parse()?),
                     "--warm" => warm = value.parse()?,
@@ -119,8 +127,13 @@ mod macos {
                     _ => return Err(format!("an argument {name}").into()),
                 }
             }
-            if seed.is_some() && (recording.is_some() || check || save.is_some()) {
-                return Err("--random asks at random: no --recording, --check or --save".into());
+            if seed.is_some() && (recording.is_some() || check || react || save.is_some()) {
+                return Err(
+                    "--random asks at random: no --recording, --check, --react or --save".into(),
+                );
+            }
+            if check && react {
+                return Err("--check isn't timed: no --react".into());
             }
             Ok(Self {
                 model: model.ok_or("--model")?,
@@ -129,6 +142,7 @@ mod macos {
                 settings,
                 changes,
                 check,
+                react,
                 save,
             })
         }
@@ -175,7 +189,9 @@ mod macos {
         }
         let recorded = args.recording.as_ref().ok_or("--recording, or --random")?;
         let live: Vec<Line> = recording::read(BufReader::new(File::open(recorded)?))?;
-        let mut report = json!({"live": reads::stats(&live), "check": args.check});
+        let mut report = json!({
+            "live": reads::stats(&live), "live_tokens": reads::tokens(&live), "check": args.check, "react": args.react,
+        });
         let recording = Recording::new();
         stored.store.record(Arc::clone(&recording));
         let mark = |label: &str| recording.mark(label);
@@ -194,7 +210,8 @@ mod macos {
                 });
                 // Lets go of the checker however this ends, a panic included, so that its thread ends too.
                 let stop = Stopping(&stored.store);
-                let replayed = reads::replay(&live, &*stored.store, CHECKING_PATIENCE, mark);
+                let pace = (Pace::Recorded, CHECKING_PATIENCE);
+                let replayed = reads::replay(&live, &*stored.store, pace, mark);
                 // Every load issued ends before the checker is let go of, so its channel ends after the last.
                 let settled = recording.settled(SETTLING);
                 drop(stop);
@@ -216,12 +233,24 @@ mod macos {
             }
             return Ok(());
         }
-        let replayed = reads::replay(&live, &*stored.store, PATIENCE, mark);
+        let pace = if args.react {
+            Pace::Reacting
+        } else {
+            Pace::Recorded
+        };
+        let replayed = reads::replay(&live, &*stored.store, (pace, PATIENCE), mark);
         // Counted once every load issued has ended.
         let settled = recording.settled(SETTLING);
         let awake = awake_ended(awake, &mut report);
         let lines = recording.lines();
         report["replay"] = json!(reads::stats(&lines));
+        report["replay_tokens"] = json!(reads::tokens(&lines));
+        if args.react {
+            report["predicted"] = json!(reads::tokens(&replayed.marks));
+            report["complete"] = json!(replayed.complete());
+            report["unknown"] = json!(replayed.unknown);
+            report["lost"] = json!(replayed.lost);
+        }
         report["settled"] = json!(settled);
         report["late_ms"] = json!(replayed.late_ms);
         report["divergence"] = json!(replayed.divergence);

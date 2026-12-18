@@ -224,6 +224,35 @@ fn a_report_has_the_settings_as_read_and_names_those_nothing_reads() {
 }
 
 #[test]
+fn a_store_that_records_marks_where_decoding_starts_and_each_id_returned() {
+    let made = glm5(&[]);
+    let out = Made::new("out");
+    let (input, got, recorded) = (
+        out.0.join("in.tok"),
+        out.0.join("got.tok"),
+        out.0.join("store.jsonl"),
+    );
+    tok::write(&input, &[1, 7, 3, 2]).unwrap();
+    let record = format!("store.record={}", at(&recorded));
+    let args = [
+        &["--input-tokens", at(&input), "--max-tokens", "5"][..],
+        &["--output-tokens", at(&got), "--set", &record],
+        &GLM5,
+    ];
+    glm5_run(&made, &args.concat(), "").outcome.unwrap();
+
+    let text = fs::read_to_string(&recorded).unwrap();
+    let labels: Vec<String> = (text.lines().skip(1))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["e"] == "mark")
+        .map(|line| line["label"].as_str().unwrap().to_owned())
+        .collect();
+    let ids = tok::read(&got).unwrap().len();
+    assert_eq!(labels[0], "decoding");
+    assert_eq!(labels[1..], vec!["token"; ids]);
+}
+
+#[test]
 fn a_conversation_runs_its_later_turns() {
     let made = glm5(&TEXT_FILES);
     let out = Made::new("out");
