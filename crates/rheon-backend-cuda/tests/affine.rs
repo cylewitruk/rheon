@@ -178,7 +178,7 @@ fn embed<B: Families>(backend: &B, host: &Host, dtype: DType) -> Vec<u8> {
 fn products_and_embeddings_equal_the_cpus_bytes() {
     let cuda = Cuda::new().unwrap();
     let cpu = Cpu::new();
-    for bits in [1, 2, 4, 8] {
+    for bits in [1, 2, 3, 4, 5, 6, 8] {
         for group in [32, 64, 128] {
             for scale_type in [DType::F32, DType::BF16, DType::F16] {
                 let host = Host::new(4, 256, bits, group, scale_type);

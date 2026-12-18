@@ -179,8 +179,13 @@ encoders don't, and stay on the queue's worker.
   test). They are joined in MLX's include order, and patched at load (`PATCHES` in `src/kernels.rs`) only where their code isn't
   defined: one writer per output, barriers that every thread reaches, no pointers formed past the data. No patch changes an answer. An
   update copies another release's files, updates the commit and checksums, and reruns the byte fixtures.
+- **Affine widths.** A quantized row is one stream of bits, value `i` at bits `i·b` to `(i + 1)·b − 1`, low bits first; at 3, 5 and 6
+  bits a value may cross a byte and a word. MLX's kernels read every width in its packs (8 values in 3 or 5 bytes, 4 in 3 at 6 bits).
+  rheon's own that unpack (embeddings, the biased product, fused products) read a value from the stream: from one byte, or the next
+  too where it crosses, never past its row. The experts' wrappers leave unpacking to MLX's kernels.
 - **Offsets.** rheon's kernels use 64-bit offsets; MLX's 32-bit ones are checked over every row of a call, and larger sizes are
-  unsupported. Bounds that MLX's kernels read past (padding of scales and biases, whole tiles) are padded and tested directly, since
+  unsupported. Where MLX multiplies an offset up before it divides it down to bytes (the quantized loader's start and stride, up to
+  8 times the byte offset), a patch does it in 64 bits. Bounds that MLX's kernels read past (padding of scales and biases, whole tiles) are padded and tested directly, since
   Metal's shader validation didn't report them.
 - **Shader validation.** `MTL_SHADER_VALIDATION=1 MTL_DEBUG_LAYER=1` checks every launch's memory accesses;
   `MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1` prints its reports, which otherwise go to the unified log. A pipeline's label is its
@@ -205,9 +210,9 @@ same arithmetic, which give each row the same bytes.
 
 | Product | Kernel |
 | ---- | ---- |
-| Quantized, forward, `Stored` | As MLX picks for one row: `qmv_quad`, `qmv_fast` or `qmv`. Every row of a call gets its one-row bits, so MLX's `qmv_wide` for several rows isn't used |
+| Quantized, forward, `Stored` | As MLX picks for one row: `qmv_quad` at an inner width of 128, or 64 from 2 bits, for widths that are powers of two; `qmv_fast` where the inner width is a multiple of MLX's alignment for it (2,048 values at 1 bit, 512 at 2 to 5, 256 at 6 and 8); else `qmv`. Every row of a call gets its one-row bits, so MLX's `qmv_wide` for several rows isn't used |
 | Quantized, forward, `Rounded` | `qmm_t_splitk` with MLX's parts for the call's size, summed by MLX's kernel; `qmm_t` for one part |
-| Quantized, forward, `Fused` | rheon's kernel: one order for any number of rows, which share each read of the weights |
+| Quantized, forward, `Fused` | rheon's kernel: one order for any number of rows, which share each read of the weights. 4-bit matrices of whole tiles (inner width a multiple of 256, outputs of 8) in tiles of 8 outputs; other widths and shapes a SIMD group an output |
 | Quantized, transposed | `qvm` for stored or fused weights, `qmm_n` for rounded ones |
 | Dense, forward, a matrix stored by outputs | From three rows, rheon's `gemv_rows`, a port of MLX's `gemv` with the one-row arithmetic its logical shape picks; rows share a read of the weights, in tiles of up to 8. One and two rows: `gemv` itself, a batch for each row, as fast there. One output keeps `gemv`'s arithmetic, not MLX's `dot` ([measured](../benchmarks/backends/shared-reads.md)) |
 | Dense, transposed | MLX's `gemv_t`, chosen as for one row; several rows are the kernel's batch |
@@ -297,6 +302,7 @@ same arithmetic, which give each row the same bytes.
 - **Kernels.** CUDA C in `kernels/*.cu`, compiled together by NVRTC for the device's compute capability: no fast math, no flushing to
   zero, precise division and square root, and no contraction to fused multiply-adds, so kernels compute what they say in the order they
   say it. A product's order doesn't depend on its rows, so `ExactLinear` and `ExactGroupedLinear` are claimed for every format.
+  Affine values are read from their row's bit stream, as on the CPU, at every width the format reads.
 - **Memory.** Device memory, zeroed unless `alloc_unset`; the host never addresses it. `read` and `write` transfer directly between
   device memory and the caller's bytes; `write_with` fills a pinned staging buffer (`keep_staging` keeps some) and copies. `keep_ready` does nothing. Rows in place are views of
   one allocation, in whole words, as on Metal. `traffic` counts copies and host transfers, for measurements.

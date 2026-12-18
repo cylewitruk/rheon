@@ -20,10 +20,7 @@ type Parts = Vec<(&'static str, TensorDesc, Vec<u8>)>;
 /// that every value is a `bf16`: products that round their weights first read the same of both.
 fn quantized(floats: &[f32], shape: &[usize], params: AffineParams, scales: DType) -> [Parts; 2] {
     let (&cols, outer) = shape.split_last().unwrap();
-    let (bits, half) = (
-        u32::from(params.bits()),
-        f32::from(1_u8 << (params.bits() - 1)),
-    );
+    let half = f32::from(1_u8 << (params.bits() - 1));
     let (mut words, mut steps, mut biases) = (Vec::new(), Vec::new(), Vec::new());
     for group in floats.chunks_exact(params.group_size()) {
         let most = group
@@ -32,18 +29,19 @@ fn quantized(floats: &[f32], shape: &[usize], params: AffineParams, scales: DTyp
         let step = (most / (half - 1.0)).log2().ceil().exp2();
         steps.push(step);
         biases.push(-half * step);
-        for word in group.chunks_exact(32 / params.bits() as usize) {
-            let packed = (0..).zip(word).fold(0_u32, |packed, (at, v)| {
+        let levels: Vec<u8> = (group.iter())
+            .map(|v| {
                 #[expect(
                     clippy::cast_possible_truncation,
                     clippy::cast_sign_loss,
                     reason = "a level, from 0"
                 )]
-                let level = ((v / step).round() + half) as u32;
-                packed | level << (at * bits)
-            });
-            words.extend(packed.to_le_bytes());
-        }
+                let level = ((v / step).round() + half) as u8;
+                level
+            })
+            .collect();
+        let packed = params.pack(&levels).unwrap();
+        words.extend(packed.iter().flat_map(|word| word.to_le_bytes()));
     }
     let of = |last: usize, dtype| TensorDesc::new(dtype, [outer, &[last]].concat());
     let groups = of(cols / params.group_size(), scales);

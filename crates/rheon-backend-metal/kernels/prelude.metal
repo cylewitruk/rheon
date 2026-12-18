@@ -14,6 +14,21 @@ inline uint palette_index(const device uint8_t* indices, size_t start, uint widt
   return (word >> uint(start & 7)) & ((1u << width) - 1);
 }
 
+// Value `at` of a stream of `bits`-bit values, low bits first: from the byte it starts in, and the next where it crosses into it.
+template <int bits>
+inline uint stream_value(const device uint8_t* stream, size_t at) {
+  const size_t bit = at * bits;
+  const uint shift = uint(bit & 7);
+  uint value = uint(stream[bit >> 3]) >> shift;
+  // A width that is a power of two never crosses a byte.
+  if constexpr ((bits & (bits - 1)) != 0) {
+    if (shift + bits > 8) {
+      value |= uint(stream[(bit >> 3) + 1]) << (8 - shift);
+    }
+  }
+  return value & ((1u << bits) - 1);
+}
+
 // As MLX computes it.
 inline float sigmoid(float x) {
   const float y = 1 / (1 + metal::precise::exp(metal::abs(x)));

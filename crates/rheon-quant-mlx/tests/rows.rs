@@ -1,16 +1,25 @@
 //! Products in both directions and embeddings, against what MLX computes; see `fixtures/generate_rows.py`.
 
 use half::bf16;
-use rheon_core::DType;
+use rheon_core::{DType, TensorDesc, TensorView};
 use rheon_quant_mlx::{AffineParams, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
 
-const CASES: [(u8, usize, &str, DType); 5] = [
+const CASES: [(u8, usize, &str, DType); 14] = [
     (4, 64, "bfloat16", DType::BF16),
     (4, 64, "float16", DType::F16),
     (4, 64, "float32", DType::F32),
     (8, 32, "bfloat16", DType::BF16),
     (2, 128, "bfloat16", DType::BF16),
+    (3, 32, "bfloat16", DType::BF16),
+    (3, 64, "float16", DType::F16),
+    (3, 128, "float32", DType::F32),
+    (5, 32, "float32", DType::F32),
+    (5, 64, "bfloat16", DType::BF16),
+    (5, 128, "bfloat16", DType::BF16),
+    (6, 32, "bfloat16", DType::BF16),
+    (6, 64, "float32", DType::F32),
+    (6, 128, "float16", DType::F16),
 ];
 
 /// Calls `check` with each case's name, matrix and a way to get its other tensors.
@@ -38,6 +47,32 @@ fn close(name: &str, got: &[f32], want: &[f32], tolerance: f32) {
         assert!(
             (g - w).abs() <= tolerance * scale,
             "{name}, element {i}: {g} instead of {w}"
+        );
+    }
+}
+
+#[test]
+fn values_are_the_codes_mlx_packed() {
+    let bytes = include_bytes!("fixtures/mlx_affine_rows.safetensors");
+    let file = Safetensors::parse(bytes.as_slice()).unwrap();
+    for (bits, group, kind, _) in CASES {
+        let name = format!("{bits}.{group}.{kind}");
+        let get = |part: &str| file.get(&format!("{name}.{part}")).unwrap();
+        let ones = TensorDesc::new(DType::F32, get("scales").desc().shape.clone());
+        let (one, zero) = (
+            1.0_f32.to_le_bytes().repeat(ones.numel()),
+            vec![0; ones.byte_len()],
+        );
+        let (scales, biases) = (
+            TensorView::new(ones.clone(), &one).unwrap(),
+            TensorView::new(ones, &zero).unwrap(),
+        );
+        let params = AffineParams::new(bits, group).unwrap();
+        let weight = AffineWeight::new(&get("weight"), &scales, &biases, params).unwrap();
+        assert_eq!(
+            weight.dequantize(),
+            get("codes").to_f32s().unwrap(),
+            "{name}"
         );
     }
 }

@@ -320,12 +320,15 @@ struct Stack {
     records: Vec<Vec<u8>>,
 }
 
-const CASES: [(&str, usize, usize, usize, u8); 5] = [
+const CASES: [(&str, usize, usize, usize, u8); 8] = [
     ("g64", 128, 64, 64, 4),
     ("g32", 512, 96, 32, 4),
     ("eight", 64, 128, 64, 8),
     ("wide", 128, 512, 64, 4),
     ("uneven", 128, 44, 32, 4),
+    ("three", 128, 64, 64, 3),
+    ("five", 256, 64, 32, 5),
+    ("six", 128, 256, 64, 6),
 ];
 
 impl Stack {
@@ -555,6 +558,12 @@ fn picks_are_independent_in_every_layout() {
         (8, 32, DType::BF16, Rounded),
         (4, 64, DType::F32, Stored),
         (1, 32, DType::F32, Stored),
+        (3, 64, DType::BF16, Stored),
+        (3, 32, DType::BF16, Fused),
+        (5, 128, DType::BF16, Rounded),
+        (5, 32, DType::F32, Stored),
+        (6, 128, DType::BF16, Fused),
+        (6, 64, DType::F32, Stored),
     ] {
         let stack = Stack::made(bits, group, dtype);
         let store = stack.store(&backend, 0);
@@ -1104,83 +1113,95 @@ fn blocks_that_weigh_their_activations_agree_with_the_cpus() {
 fn blocks_are_the_same_split_or_whole_and_for_a_row_alone() {
     let backend = Backend::new().unwrap();
     let file = open();
-    let stack = Stack::open(&file, 0);
-    let store = stack.store(&backend, 64);
-    let width = stack.params.hidden * 2;
-    let rows = file.get("experts.g64.x").unwrap().slice(0..4).unwrap();
-    let x = backend.upload(&rows).unwrap();
-    let route = mixed_route();
-    for arithmetic in [Stored, Rounded, Fused] {
-        let block = |x: &Buffer, route: &Routing, fill| {
-            let experts = request(&store, 0, &Picks::all(route), Priority::Demand).unwrap();
-            let out = stack.params.rows(route.rows.len());
-            run(&backend, &out, fill, |batch, out| {
-                MoeBlock::<Swiglu, Affine>::moe_block(
-                    &backend,
-                    batch,
-                    &stack.params,
-                    &stack.layout,
-                    &choices(arithmetic),
-                    x,
-                    route,
-                    experts,
-                    out,
-                )
-            })
-        };
-        let whole = block(&x, &route, 0xee);
-        // A row without picks is zero.
-        assert!(whole[width..2 * width].iter().all(|&b| b == 0));
-        assert!(whole[..width].iter().any(|&b| b != 0));
-
-        // Split over ranks, whose parts come in any order, one of them empty.
-        let combine = |parts: &[PickRows<'_, Backend>]| {
-            run(&backend, &stack.params.rows(4), 0xee, |batch, out| {
-                backend.moe_combine(
-                    batch,
-                    &stack.params.activations(),
-                    &route,
-                    parts,
-                    Sum::Weighted,
-                    out,
-                )
-            })
-        };
-        let split = [0_u16, 1, 2].map(|rank| {
-            part(
-                &backend,
-                &stack,
-                &store,
-                arithmetic,
-                &x,
-                &route,
-                move |id| id % 2 == rank,
-            )
-        });
-        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
-            let parts = order.map(|at: usize| {
-                let (picks, rows) = &split[at];
-                PickRows { picks, rows }
-            });
-            assert_eq!(combine(&parts), whole);
-        }
-
-        for row in 0..4 {
-            let x = backend.upload(&rows.slice(row..row + 1).unwrap()).unwrap();
-            let alone = Routing {
-                rows: vec![route.rows[row].clone()],
-                order: route.order,
+    // 4 bits, and widths whose values cross bytes.
+    for case in [0, 5, 6, 7] {
+        let name = CASES[case].0;
+        let stack = Stack::open(&file, case);
+        let store = stack.store(&backend, 64);
+        let width = stack.params.hidden * 2;
+        let rows = file
+            .get(&format!("experts.{name}.x"))
+            .unwrap()
+            .slice(0..4)
+            .unwrap();
+        let x = backend.upload(&rows).unwrap();
+        let route = mixed_route();
+        for arithmetic in [Stored, Rounded, Fused] {
+            let block = |x: &Buffer, route: &Routing, fill| {
+                let experts = request(&store, 0, &Picks::all(route), Priority::Demand).unwrap();
+                let out = stack.params.rows(route.rows.len());
+                run(&backend, &out, fill, |batch, out| {
+                    MoeBlock::<Swiglu, Affine>::moe_block(
+                        &backend,
+                        batch,
+                        &stack.params,
+                        &stack.layout,
+                        &choices(arithmetic),
+                        x,
+                        route,
+                        experts,
+                        out,
+                    )
+                })
             };
-            let got = block(&x, &alone, 0xee);
-            assert_eq!(got, whole[row * width..][..width], "row {row}");
-        }
+            let whole = block(&x, &route, 0xee);
+            // A row without picks is zero.
+            assert!(whole[width..2 * width].iter().all(|&b| b == 0));
+            assert!(whole[..width].iter().any(|&b| b != 0));
 
-        // No row has a pick.
-        let nothing = Routing {
-            rows: vec![RouteRow::default(); 4],
-            ..Routing::default()
-        };
-        assert!(block(&x, &nothing, 0xee).iter().all(|&b| b == 0));
+            // Split over ranks, whose parts come in any order, one of them empty.
+            let combine = |parts: &[PickRows<'_, Backend>]| {
+                run(&backend, &stack.params.rows(4), 0xee, |batch, out| {
+                    backend.moe_combine(
+                        batch,
+                        &stack.params.activations(),
+                        &route,
+                        parts,
+                        Sum::Weighted,
+                        out,
+                    )
+                })
+            };
+            let split = [0_u16, 1, 2].map(|rank| {
+                part(
+                    &backend,
+                    &stack,
+                    &store,
+                    arithmetic,
+                    &x,
+                    &route,
+                    move |id| id % 2 == rank,
+                )
+            });
+            for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+                let parts = order.map(|at: usize| {
+                    let (picks, rows) = &split[at];
+                    PickRows { picks, rows }
+                });
+                assert_eq!(combine(&parts), whole, "{name}, {arithmetic:?}");
+            }
+
+            for row in 0..4 {
+                let x = backend.upload(&rows.slice(row..row + 1).unwrap()).unwrap();
+                let alone = Routing {
+                    rows: vec![route.rows[row].clone()],
+                    order: route.order,
+                };
+                let got = block(&x, &alone, 0xee);
+                assert_eq!(
+                    got,
+                    whole[row * width..][..width],
+                    "{name}, {arithmetic:?}, row {row}"
+                );
+            }
+
+            // No row has a pick.
+            let nothing = Routing {
+                rows: vec![RouteRow::default(); 4],
+                ..Routing::default()
+            };
+            assert!(block(&x, &nothing, 0xee).iter().all(|&b| b == 0));
+        }
     }
 }
 
@@ -2120,7 +2141,17 @@ fn experts_that_the_gpu_finds_are_those_of_a_route_on_the_host() {
     let backend = Backend::new().unwrap();
     let file = open();
     let mut stacks: Vec<_> = (0..4).map(|case| Stack::open(&file, case)).collect();
-    for (bits, group) in [(1, 64), (2, 64), (4, 32), (4, 64), (4, 128), (8, 32)] {
+    for (bits, group) in [
+        (1, 64),
+        (2, 64),
+        (3, 64),
+        (4, 32),
+        (4, 64),
+        (4, 128),
+        (5, 32),
+        (6, 128),
+        (8, 32),
+    ] {
         stacks.extend([DType::BF16, DType::F32].map(|scales| Stack::made(bits, group, scales)));
     }
     for (at, stack) in stacks.iter().enumerate() {
@@ -2527,7 +2558,13 @@ impl Stack {
 #[test]
 fn early_picks_and_the_rest_are_a_block() {
     let backend = Backend::new().unwrap();
-    for (bits, scales) in [(4, DType::BF16), (8, DType::F32)] {
+    for (bits, scales) in [
+        (4, DType::BF16),
+        (8, DType::F32),
+        (3, DType::BF16),
+        (5, DType::BF16),
+        (6, DType::F32),
+    ] {
         let stack = Stack::made(bits, 64, scales);
         for (rows, order) in [1, 5, 130].into_iter().flat_map(|n| ORDERS.map(|o| (n, o))) {
             let mut route = three_each(rows, order);

@@ -199,6 +199,9 @@ fn fused_rows_read_palettes_as_quantized_matrices() {
         (8, 32, [40, 256], DType::BF16, &[][..]),
         (2, 64, [8, 256], DType::F32, &[][..]),
         (4, 64, [8, 64], DType::BF16, &[][..]),
+        (3, 64, [24, 512], DType::BF16, &[Some(13)][..]),
+        (5, 32, [9, 96], DType::F32, &[][..]),
+        (6, 128, [8, 256], DType::BF16, &[Some(11)][..]),
     ] {
         let params = AffineParams::new(bits, group).unwrap();
         let mut source = Source::default();
@@ -442,6 +445,10 @@ fn cases() -> Vec<Case> {
         (8, 32, [65, 128], DType::BF16),
         (4, 32, [16, 768], DType::F32),
         (2, 64, [8, 256], DType::F32),
+        // Widths whose values cross bytes: fast, and not.
+        (3, 64, [24, 512], DType::BF16),
+        (5, 32, [9, 160], DType::BF16),
+        (6, 64, [8, 256], DType::F32),
     ]
     .into_iter()
     .map(|(bits, group, shape, dtype)| {
@@ -854,8 +861,8 @@ fn swiglu(dtype: DType, hidden: usize, intermediate: usize) -> SwigluParams {
     }
 }
 
-/// The two kinds of tile: fast, with 4 bits, inputs of 256s and outputs of 8s; and not.
-fn shapes() -> [(SwigluParams, AffineParams); 2] {
+/// The two kinds of tile: fast, with 4 bits, inputs of 256s and outputs of 8s; and not, also at a width whose values cross bytes.
+fn shapes() -> [(SwigluParams, AffineParams); 3] {
     [
         (
             swiglu(DType::BF16, 256, 256),
@@ -864,6 +871,10 @@ fn shapes() -> [(SwigluParams, AffineParams); 2] {
         (
             swiglu(DType::BF16, 64, 96),
             AffineParams::new(8, 32).unwrap(),
+        ),
+        (
+            swiglu(DType::BF16, 64, 96),
+            AffineParams::new(6, 32).unwrap(),
         ),
     ]
 }

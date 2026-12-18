@@ -42,15 +42,15 @@ let read = AffineWeight::new(&weight, &scales, &biases, params)?.dequantize();
 
 ## State
 
-- **Built:** 1, 2, 4 and 8 bits in groups of 32, 64 or 128; per-matrix entries and matrices left unquantized; stacks of experts;
-  [paletted](../../docs/design/experts.md#palettes) scales and biases (`AffineLayout::Paletted`); a quantizer; products in both
-  directions and embeddings on the host, with stored or rounded weights.
-- **Tested** on the CPU: the layout and products against what MLX computes, on a GPU, for one row and many (`tests/fixtures`, 4
-  and 8 bits in groups of 64 for rounded weights); paletted products bitwise equal to the plain matrix's. The backends hold their
-  products to these, Metal on Apple silicon and CUDA with the CPU in the device's place only.
+- **Built:** 1, 2, 3, 4, 5, 6 and 8 bits in groups of 32, 64 or 128, each row one stream of bits; per-matrix entries and matrices
+  left unquantized; stacks of experts; [paletted](../../docs/design/experts.md#palettes) scales and biases
+  (`AffineLayout::Paletted`); a quantizer; products in both directions and embeddings on the host, with stored or rounded weights.
+- **Tested** on the CPU: the layout, the codes MLX packed, and products against what MLX computes, on a GPU, for one row and many
+  (`tests/fixtures`, 2 to 8 bits; 3 to 6 bits in groups of 64 for rounded weights); paletted products bitwise equal to
+  the plain matrix's. The backends hold their products to these, Metal on Apple silicon and CUDA with the CPU in the device's place
+  only.
 - **Measured:** paletted copies, on GLM-5.3-Flash and Qwen4 ([experts' records](../../docs/benchmarks/experts/README.md)), and
   palettes decoded before products on Metal ([backends' records](../../docs/benchmarks/backends/README.md)).
-- **Open:** [3, 5 and 6 bits](https://github.com/cylewitruk/rheon/issues/126), whose values straddle words.
 
 ## To know
 
