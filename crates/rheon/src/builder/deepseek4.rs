@@ -9,6 +9,7 @@ use rheon_core::{
     DType, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles, LayerNames,
     Profile, ReadBack, Result, TensorSource,
 };
+use rheon_decoder::spec::OpenTables as _;
 use rheon_experts::Home;
 use rheon_experts_ssd::DiskRows;
 use rheon_layers::moe::{Best, MoeBlock, OnHost, RouteSteps, SqrtSoftplus, Swiglu};
@@ -19,12 +20,11 @@ use serde_json::{Value, json};
 
 use super::{
     family::{
-        self, ExpertParts, ExpertSource, Family, FromFolder, LoadRouted, Loaded, Opened, OptionsOf,
-        Reads, Routed, Tables, tagged_as,
+        self, DiskTables, ExpertParts, ExpertSource, Family, FromFolder, LoadRouted, Loaded,
+        Opened, OptionsOf, Reads, Routed, tagged_as,
     },
     guesser::Routers,
     parts::failed,
-    sections::TableSettings,
 };
 
 /// The tuning, in TOML: the first of the settings' layers.
@@ -37,21 +37,21 @@ pub type Rows = ScaledRows<DiskRows, DiskRows>;
 /// The model on backend `B`, its matrices in format `Q`, over store `S`, routed on the host.
 pub type Model<B, Q, S> = rheon_arch_deepseek4::DeepSeek<B, Q, S, OnHost, Rows>;
 
-/// DeepSeek-V4.1's family: its options are how its n-gram tables are read.
+/// DeepSeek-V4.1's family: it has no options.
 pub struct DeepSeek4Family;
 
 impl Family for DeepSeek4Family {
     const NAME: &'static str = "deepseek4";
     type Config = Config;
-    type Options = TableSettings;
+    type Options = ();
 
-    fn experts(config: &Config, _: &TableSettings, _: Home) -> Result<Vec<LayerNames>> {
+    fn experts(config: &Config, (): &(), _: Home) -> Result<Vec<LayerNames>> {
         rheon_arch_deepseek4::expert_names(config)
     }
 
     /// Its text model's alone: not the vision tower's, nor the layers' that guess a block of tokens. Its n-gram tables are small floats
     /// with scales, whatever its matrices are stored in.
-    fn reads(config: &Config, _: &TableSettings) -> impl Fn(&str) -> Reads {
+    fn reads(config: &Config, (): &()) -> impl Fn(&str) -> Reads {
         let (names, layers) = (Self::names(), config.layers.len());
         move |name| {
             if !names.of_text(name, 0..layers, &["embed", "norm", "head"]) {
@@ -70,9 +70,11 @@ impl Family for DeepSeek4Family {
 /// DeepSeek-V4.1's text model.
 pub struct DeepSeek4;
 
+/// Its n-gram tables are read as the builder's `tables` settings say: from disk, which they must be.
 impl family::Model for DeepSeek4 {
     type Family = DeepSeek4Family;
     type Kind = Routed;
+    const TABLES: bool = true;
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &["deepseek_v41"], &["deepseek_v41_text"])
@@ -86,16 +88,13 @@ pub struct Prepared<'a, T, Q> {
     config: Config,
     /// What both ranks must share, but the config.
     shared: Value,
-    tables: TableSettings,
 }
 
-/// The model in `folder`, whose `config.json` is `config`, as read and as it is, its tables read as `tables` say: its config, pinned
-/// to the arithmetic its reference is replayed from. Ranks share the config's `quantization_config`, which says how products round
-/// their inputs.
+/// The model in `folder`, whose `config.json` is `config`, as read and as it is: its config, pinned to the arithmetic its reference is
+/// replayed from. Ranks share the config's `quantization_config`, which says how products round their inputs.
 fn prepared<'a, T, Q>(
     folder: Opened<'a, T, Q>,
     (read, whole): (Config, &Value),
-    tables: &TableSettings,
 ) -> Prepared<'a, T, Q> {
     let config = Config {
         profile: Profile::Replay,
@@ -106,25 +105,25 @@ fn prepared<'a, T, Q>(
         folder,
         config,
         shared,
-        tables: tables.clone(),
     }
 }
 
 /// Each token id's compressed id, and how many there are, of the `tokenizer.json` in `folder`, which the model's n-grams hash, read
-/// whether or not the engine takes text; once its tables, read as `tables` say, are known to be read from disk.
-fn token_map_in<T, Q>(
-    folder: &Opened<'_, T, Q>,
-    tables: &TableSettings,
-) -> Result<(Vec<u32>, u32)> {
-    if !tables.on_disk {
-        return Err(Error::InvalidConfig(
-            "DeepSeek-V4.1's n-gram tables are read from disk: tables.on_disk can't be false"
-                .into(),
-        ));
+/// whether or not the engine takes text; once its tables, which `tables` opens, are known to be read from disk.
+fn token_map_in<T, Q>(folder: &Opened<'_, T, Q>, tables: &DiskTables) -> Result<(Vec<u32>, u32)> {
+    if !tables.on_disk() {
+        return Err(in_memory());
     }
     let tokenizer = folder.folder()?.join("tokenizer.json");
     let tokens = Tokens::from_tokenizer_json(tokenizer).map_err(failed)?;
     token_map(&tokens)
+}
+
+/// That its n-gram tables would be read into memory.
+fn in_memory() -> Error {
+    Error::InvalidConfig(
+        "DeepSeek-V4.1's n-gram tables are read from disk: tables.on_disk can't be false".into(),
+    )
 }
 
 /// Its matrices in any format.
@@ -165,9 +164,9 @@ impl<Q: FromFiles> FromFolder<Q> for DeepSeek4 {
     fn prepare<'a, T: TensorSource + 'a>(
         tensors: Opened<'a, T, Q>,
         config: (Config, &Value),
-        options: &OptionsOf<Self>,
+        (): &OptionsOf<Self>,
     ) -> Result<Prepared<'a, T, Q>> {
-        Ok(prepared(tensors, config, options))
+        Ok(prepared(tensors, config))
     }
 
     fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
@@ -203,18 +202,17 @@ where
 {
     type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
 
-    /// Each n-gram table's values and scales read from the checkpoint's files, kept for the run's report; the tokens' map they hash
-    /// read of the folder's `tokenizer.json`.
+    /// Each n-gram table's values and scales read from the checkpoint's files by `tables`; the tokens' map they hash read of the folder's
+    /// `tokenizer.json`.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Prepared<'a, T, Q>,
         parts: ExpertParts<Experts<Q>, S>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
-        let (settings, folder) = (&prepared.tables, &prepared.folder);
-        let (map, count) = token_map_in(folder, settings)?;
-        let tables = Tables::default();
-        let dir = folder.folder()?;
-        let plane = |name: &String| settings.open(dir, slice::from_ref(name), &tables);
+        let folder = &prepared.folder;
+        let (map, count) = token_map_in(folder, tables)?;
+        let plane = |name: &String| (tables.open(slice::from_ref(name))?).ok_or_else(in_memory);
         let open = |names: &[String]| match names {
             [values, scales] => ScaledRows::new(plane(values)?, plane(scales)?),
             _ => Err(Error::InvalidConfig(format!(
@@ -230,10 +228,7 @@ where
             ((&map, count), &open),
         )?;
         let (config, state) = (model.config().clone(), model.state()?);
-        Ok(Loaded {
-            tables,
-            ..Loaded::new(model, config, state)
-        })
+        Ok(Loaded::new(model, config, state))
     }
 }
 
@@ -244,6 +239,8 @@ mod tests {
     use rheon_arch_deepseek4::testing;
     use rheon_core::TensorFile;
     use rheon_quant_fp::BlockFloat;
+
+    use crate::builder::sections::TableSettings;
 
     use super::{
         family::{Model as _, Tensors},
@@ -261,7 +258,7 @@ mod tests {
         let read = RoutedSettings::<rheon_backend_cpu::Backend, DeepSeek4>::read(&mut settings);
         let read = read.unwrap();
         assert_eq!(settings.unread(), [""; 0]);
-        assert!(read.options.on_disk);
+        assert_eq!(read.tables.unwrap().on_disk, Some(true));
         assert_eq!(read.parts.guesses.ahead, Vec::<usize>::new());
     }
 
@@ -276,18 +273,19 @@ mod tests {
     }
 
     #[test]
-    fn tables_joined_in_memory_are_refused() {
+    fn tables_read_into_memory_are_refused() {
+        let dir = Path::new("nowhere");
         let tables = TableSettings {
-            on_disk: false,
+            on_disk: Some(false),
             ..TableSettings::default()
         };
         let document = fs::read_to_string(testing::fixtures().path("model.json")).unwrap();
         let whole: Value = serde_json::from_str(&document).unwrap();
         let config = DeepSeek4Family::config(&whole).unwrap();
         let none = TensorFile::default();
-        let folder = Tensors::new(Path::new("nowhere"), &none).stored_as::<BlockFloat>();
-        let opened = Opened::of::<DeepSeek4>(&folder, (&config, &whole), &tables, true).unwrap();
-        let got = token_map_in(&opened, &tables).map(|_| ());
+        let folder = Tensors::new(dir, &none).stored_as::<BlockFloat>();
+        let opened = Opened::of::<DeepSeek4>(&folder, (&config, &whole), &(), true).unwrap();
+        let got = token_map_in(&opened, &tables.opener(Some(dir)).unwrap()).map(|_| ());
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("on_disk"));
     }
 }

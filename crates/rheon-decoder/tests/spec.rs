@@ -57,6 +57,7 @@ fn names(spec: &Spec<Dense>) -> Vec<(String, Option<String>)> {
             Declaration::Mixer(declared) => (declared.name.clone(), declared.entry.clone()),
             Declaration::Feed(declared) => (declared.name.clone(), declared.entry.clone()),
             Declaration::Experts(declared) => (declared.name.clone(), declared.entry.clone()),
+            Declaration::Tokens(declared) => (declared.name.clone(), declared.entry.clone()),
         });
     each.collect()
 }
@@ -104,7 +105,7 @@ fn an_ordinary_model_declares_each_layers_weights_and_runs_each_once() {
     for run in runs {
         let state = match run.part.kind() {
             PartKind::Mixer => Some(States::Fresh),
-            PartKind::Feed | PartKind::Experts => None,
+            PartKind::Feed | PartKind::Experts | PartKind::Tokens => None,
         };
         assert_eq!(run.states, state);
     }

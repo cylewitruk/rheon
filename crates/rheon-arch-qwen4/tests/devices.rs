@@ -99,7 +99,7 @@ fn moe_with_rows<B: Runs<Dense>, H: TableRows>(
 ) -> WithRows<B, H> {
     let held = store(&*backend, config, source);
     let routed = |_: &B, _: &ExpertCatalog<Experts<Dense>>, _: &Resident<B>| Ok(OnHost);
-    load_with_rows(backend, config, &Dense, source, held, routed, Some(&open)).unwrap()
+    load_with_rows(backend, config, &Dense, source, held, routed, &open).unwrap()
 }
 
 /// The bits of the scores of `tokens`, read in steps of `cuts` tokens by the model with experts whose tables' rows the host gathers

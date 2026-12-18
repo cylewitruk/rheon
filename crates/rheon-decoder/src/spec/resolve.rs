@@ -156,6 +156,7 @@ impl<C: Choices> Resolved<C> {
     where
         Desc<C::Mixer>: Named,
         Desc<C::Feed>: Named,
+        Desc<C::Tokens>: Named,
         Desc<C::Shortcut>: NamedShortcut,
         Desc<C::Ends>: Named,
         Desc<C::Experts>: Named,
@@ -168,6 +169,10 @@ impl<C: Choices> Resolved<C> {
                     (declared.piece.names(Some(&name)), &declared.entry)
                 }
                 Declaration::Feed(declared) => {
+                    let name = self.under(&declared.name);
+                    (declared.piece.names(Some(&name)), &declared.entry)
+                }
+                Declaration::Tokens(declared) => {
                     let name = self.under(&declared.name);
                     (declared.piece.names(Some(&name)), &declared.entry)
                 }
@@ -189,6 +194,22 @@ impl<C: Choices> Resolved<C> {
         names.extend(self.shortcut.last_names(Some(&self.last())));
         names.extend(self.ends.names(self.within()));
         names
+    }
+
+    /// The names of the tables that its token parts read, in full ([`Named::tables`]): no matrices of the format.
+    pub fn tables(&self) -> BTreeSet<String>
+    where
+        Desc<C::Tokens>: Named,
+    {
+        let tokens = self
+            .declarations
+            .iter()
+            .filter_map(|declaration| match declaration {
+                Declaration::Tokens(declared) => Some(declared),
+                _ => None,
+            });
+        (tokens.flat_map(|declared| declared.piece.tables(Some(&self.under(&declared.name)))))
+            .collect()
     }
 }
 
@@ -213,28 +234,19 @@ impl<C: Choices> fmt::Debug for Resolved<C> {
 }
 
 impl<C: Choices> Spec<C> {
-    /// The spec resolved, once: its runs as parts, their states numbered, what they pass checked. Fails without its ends, its
-    /// shortcut or its last merge's name; for a declaration without the name of its entry into the streams, or a feed or experts that
-    /// pass values; for experts without the spec's routes, routes to none of the experts or to more than there are, or to more than a
-    /// `u16` numbers; for two declarations of experts numbered alike, or experts run twice; for a
-    /// state that no part writes, or two do, used twice by one part, or read in the step before its writer runs; for a value read
-    /// before it is written, or written twice; or for more parts than the decoder numbers, or states than a `u16` does.
+    /// The spec resolved, once: its runs as parts, their states numbered in the order their parts run, what they pass checked. Fails
+    /// without its ends, its shortcut or its last merge's name; for a declaration without the name of its entry into the streams, but a
+    /// part that reads the step's tokens, which has none; for a feed, experts or a part of tokens that pass values; for experts without
+    /// the spec's routes, routes to none of the experts or to more than there are, or to more than a `u16` numbers; for two declarations
+    /// of experts numbered alike, or experts run twice; for a state that no part writes, or two do, used twice by
+    /// one part, or read in the step before its writer runs; for a value read before it is written, or written twice; or for more parts
+    /// than the decoder numbers, or states than a `u16` does.
     pub fn resolve(self) -> Result<Resolved<C>> {
         let missing = |what: &str| Error::InvalidConfig(format!("a spec without its {what}"));
         let shortcut = self.shortcut.ok_or_else(|| missing("shortcut"))?;
         let ends = self.ends.ok_or_else(|| missing("ends"))?;
         let last = self.last.ok_or_else(|| missing("last merge"))?;
-        // Every declaration that loads enters the streams by weights of its own.
-        let entries = self.declared.iter().map(|declaration| match declaration {
-            Declaration::Mixer(declared) => &declared.entry,
-            Declaration::Feed(declared) => &declared.entry,
-            Declaration::Experts(declared) => &declared.entry,
-        });
-        if let Some(at) = entries.into_iter().position(Option::is_none) {
-            return Err(Error::InvalidConfig(format!(
-                "declaration {at} without the name of its entry into the streams"
-            )));
-        }
+        check_entries(&self.declared)?;
         check_experts(&self.declared, self.routes.is_some())?;
         if let Some(routes) = &self.routes {
             check_route_sizes(routes.experts, routes.top)?;
@@ -262,8 +274,19 @@ impl<C: Choices> Spec<C> {
         let mut ran = BTreeSet::new();
         for (at, run) in self.runs.into_iter().enumerate() {
             let part = part_number(at)?;
+            // A state of the part's own, numbered after those taken, which it writes.
+            let mut fresh = || {
+                let state = free
+                    .next()
+                    .ok_or_else(|| Error::InvalidConfig("more states than a u16 numbers".into()))?;
+                writers.insert(state, part);
+                Ok::<_, Error>(StateUse {
+                    state,
+                    effect: Effect::Writes,
+                })
+            };
             let work = match (run.part.kind, run.states) {
-                (PartKind::Feed | PartKind::Experts, _)
+                (PartKind::Feed | PartKind::Experts | PartKind::Tokens, _)
                     if run.passed != super::Passed::default() =>
                 {
                     return Err(Error::InvalidConfig(format!(
@@ -273,19 +296,12 @@ impl<C: Choices> Spec<C> {
                 }
                 (PartKind::Feed, _) => Work::Feed(()),
                 (PartKind::Experts, _) => experts_run(&self.declared, run.part.at, &mut ran)?,
+                // Never given states, which running it refuses.
+                (PartKind::Tokens, _) => Work::Tokens(fresh()?),
                 (PartKind::Mixer, states) => {
                     let states = match states {
                         Some(States::Given(uses)) => uses,
-                        Some(States::Fresh) | None => {
-                            let state = free.next().ok_or_else(|| {
-                                Error::InvalidConfig("more states than a u16 numbers".into())
-                            })?;
-                            writers.insert(state, part);
-                            vec![StateUse {
-                                state,
-                                effect: Effect::Writes,
-                            }]
-                        }
+                        Some(States::Fresh) | None => vec![fresh()?],
                     };
                     Work::Mixer(Uses {
                         states,
@@ -337,6 +353,26 @@ fn experts_run<C: Choices>(
         experts.key,
         experts.beside.as_ref().map(|_| ()),
     ))
+}
+
+/// Fails for a declaration without the name of its entry into the streams: every one that loads enters them by weights of its own, but
+/// a part of tokens, which enters them by none.
+fn check_entries<C: Choices>(declared: &[Declaration<C>]) -> Result<()> {
+    let entries = declared.iter().map(|declaration| match declaration {
+        Declaration::Mixer(declared) => Some(&declared.entry),
+        Declaration::Feed(declared) => Some(&declared.entry),
+        Declaration::Experts(declared) => Some(&declared.entry),
+        Declaration::Tokens(_) => None,
+    });
+    match entries
+        .into_iter()
+        .position(|entry| entry.is_some_and(Option::is_none))
+    {
+        Some(at) => Err(Error::InvalidConfig(format!(
+            "declaration {at} without the name of its entry into the streams"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Fails for declarations of experts without the spec's routes, or two of them numbered alike in the store.

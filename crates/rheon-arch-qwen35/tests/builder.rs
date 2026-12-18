@@ -141,7 +141,7 @@ fn a_qwen35_through_the_builder_is_the_one_its_load_builds() {
     let model = by_hand(&made.0, &tensors, &Dense);
     let want = scores(&model, model.config(), model.state().unwrap());
     let backend = Arc::new(Backend::new());
-    let (config, state) = (Arc::clone(model.config()), model.state().unwrap());
+    let (config, state) = (model.config().clone(), model.state().unwrap());
     let engine_settings = EngineSettings {
         chunk: 512,
         picks_on_device: false,

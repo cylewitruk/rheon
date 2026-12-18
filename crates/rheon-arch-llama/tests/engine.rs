@@ -49,7 +49,7 @@ impl Subject for Tiny {
         let resolved = llama::spec(&config(&file)).unwrap().resolve().unwrap();
         let model = spec::build(resolved, Arc::new(Backend::new()), &Dense, &Weights(file));
         let model = model.unwrap();
-        let (config, state) = (Arc::clone(model.config()), model.state().unwrap());
+        let (config, state) = (model.config().clone(), model.state().unwrap());
         Loaded {
             backend: Arc::new(Backend::new()),
             model,

@@ -360,7 +360,7 @@ fn picked_by_hand(spec: Spec<Landing>, file: &TensorFile) -> Vec<u8> {
         (catalog, store),
     )
     .unwrap();
-    let (config, state) = (Arc::clone(model.config()), model.state().unwrap());
+    let (config, state) = (model.config().clone(), model.state().unwrap());
     // As the builder makes them of the `engine` section, with no folder's ends.
     let settings = EngineSettings {
         chunk: 512,

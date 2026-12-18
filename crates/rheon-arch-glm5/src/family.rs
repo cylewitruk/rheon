@@ -18,9 +18,9 @@ use rheon::{
     chat::Result as ChatResult,
     experts_store::{Home, Stacks},
     family::{
-        self, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded, Migrate,
-        Names, Opened, OpenedExperts, Reads, Release, Routed, Size, Sizes, Tensors, cataloged,
-        tagged_as,
+        self, DiskTables, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded,
+        Migrate, Names, Opened, OpenedExperts, Reads, Release, Routed, Size, Sizes, Tensors,
+        cataloged, tagged_as,
     },
     layers::moe::{Best, MoeBlock, MoeRouter, Sigmoid, Swiglu},
     predict::Gate,
@@ -261,6 +261,7 @@ where
         backend: Arc<B>,
         prepared: &Prepared<'a, T, Q>,
         (catalog, store): ExpertParts<Experts<Q>, S>,
+        _: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let coverage = Coverage::default();
         let source = Checkpoint {

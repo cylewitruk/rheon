@@ -99,7 +99,7 @@ fn qwen4_by_hand(dir: &Path, tensors: &Checkpoint<Vec<u8>>) -> Vec<u8> {
         &tensors,
         (catalog, store),
         Lists::new,
-        None::<&fn(&[String]) -> Result<DiskRows>>,
+        &None::<&fn(&[String]) -> Result<DiskRows>>,
     )
     .unwrap();
     let (config, state) = (model.config().clone(), model.state().unwrap());

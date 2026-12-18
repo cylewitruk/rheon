@@ -22,9 +22,9 @@ use rheon_core::{
 use rheon_decoder::{
     Decoder, KeptOf, Model as _, NoFeed, Table, Work,
     spec::{
-        self, AttentionSpec, Composed, Describe, GatedSpec, GroupedSpec, HeadSizes, LoadCx,
-        LoadMixer, LoadedDeclaration, Name, Named, Passed, PlainSpec, Resolved, Spec, States,
-        TableSpec, build, load,
+        self, AttentionSpec, Composed, Describe, GatedSpec, GroupedSpec, HeadSizes, InMemory,
+        LoadCx, LoadMixer, LoadedDeclaration, Name, Named, Passed, PlainSpec, Resolved, Running,
+        Spec, States, TableSpec, build, load,
     },
 };
 use rheon_layers::{
@@ -207,7 +207,7 @@ fn an_ordinary_model_resolves_to_a_part_a_run_and_a_state_a_mixer() {
     assert_eq!(resolved.writers(), [0, 2]);
 
     // Loaded: the row type the embedding is stored in, a state's settings a mixer, a declaration each.
-    let loaded = load(&resolved, &Backend::new(), &Dense, &weights(2)).unwrap();
+    let loaded = load(&resolved, &Backend::new(), &Dense, &weights(2), &InMemory).unwrap();
     assert_eq!(loaded.dtype, DType::F32);
     assert_eq!((loaded.states.len(), loaded.declarations.len()), (2, 4));
 }
@@ -216,7 +216,14 @@ fn an_ordinary_model_resolves_to_a_part_a_run_and_a_state_a_mixer() {
 fn layers_run_twice_load_once_and_keep_a_state_a_run() {
     let source = |spec: Spec<Llamalike>| {
         let counted = Counted(weights(2), RefCell::default());
-        let loaded = load(&resolved_of(spec), &Backend::new(), &Dense, &counted).unwrap();
+        let loaded = load(
+            &resolved_of(spec),
+            &Backend::new(),
+            &Dense,
+            &counted,
+            &InMemory,
+        )
+        .unwrap();
         (
             loaded.states.len(),
             loaded.declarations.len(),
@@ -239,7 +246,7 @@ fn layers_run_twice_load_once_and_keep_a_state_a_run() {
         assert_eq!(resolved.declared(), [0, 1, 2, 3, 0, 1, 2, 3]);
         assert_eq!(resolved.writers(), [0, 2, 4, 6]);
         let counted = Counted(weights(2), RefCell::default());
-        let loaded = load(&resolved, &Backend::new(), &Dense, &counted).unwrap();
+        let loaded = load(&resolved, &Backend::new(), &Dense, &counted, &InMemory).unwrap();
         (
             loaded.states.len(),
             loaded.declarations.len(),
@@ -271,7 +278,7 @@ fn a_rotation_table_is_made_once_for_its_frequencies() {
             spec.run_part(handle, None, Passed::default()).unwrap();
         }
         let resolved = spec.resolve().unwrap();
-        let loaded = load(&resolved, &Backend::new(), &Dense, &weights(2)).unwrap();
+        let loaded = load(&resolved, &Backend::new(), &Dense, &weights(2), &InMemory).unwrap();
         let [first, second] = &loaded.declarations[..] else {
             unreachable!("two declarations");
         };
@@ -298,6 +305,7 @@ fn a_rotation_table_is_made_once_for_its_frequencies() {
         &Backend::new(),
         &Dense,
         &weights(1),
+        &InMemory,
     )
     .unwrap();
     assert_eq!(loaded.declarations.len(), 1);
@@ -341,7 +349,7 @@ fn states_are_numbered_named_first_and_checked_by_who_writes_them() {
     ] {
         let keyed = [readers[0].is_none(), readers[0].is_some()];
         let resolved = runs(&readers, &keyed).resolve().unwrap();
-        let loaded = load(&resolved, &Backend::new(), &Dense, &weights(2)).unwrap();
+        let loaded = load(&resolved, &Backend::new(), &Dense, &weights(2), &InMemory).unwrap();
         assert_eq!(loaded.states.len(), 1);
     }
 
@@ -372,7 +380,7 @@ fn states_are_numbered_named_first_and_checked_by_who_writes_them() {
     // A mixer that keeps no keys of its own, run writing one, is refused as it loads.
     let resolved = runs(&[None], &[false]).resolve().unwrap();
     assert_matches!(
-        load(&resolved, &Backend::new(), &Dense, &weights(1)).map(|_| ()),
+        load(&resolved, &Backend::new(), &Dense, &weights(1), &InMemory).map(|_| ()),
         Err(Error::InvalidConfig(_))
     );
 }
@@ -473,6 +481,7 @@ fn a_model_of_mixers_alone_loads_without_a_feed() {
         &Backend::new(),
         &Dense,
         &weights(2),
+        &InMemory,
     )
     .unwrap();
     assert_eq!((loaded.states.len(), loaded.declarations.len()), (2, 2));
@@ -492,6 +501,7 @@ fn rotations_of_another_width_than_keys_are_refused_before_loading() {
         &Backend::new(),
         &Dense,
         &weights(1),
+        &InMemory,
     );
     assert_matches!(loaded.map(|_| ()), Err(Error::InvalidConfig(_)));
 }
@@ -513,6 +523,7 @@ fn one_keyed_attention_writes_its_keys_in_one_run_and_reads_them_in_another() {
         &Backend::new(),
         &Dense,
         &weights(1),
+        &InMemory,
     )
     .unwrap();
     assert_eq!((loaded.states.len(), loaded.declarations.len()), (1, 1));
@@ -580,6 +591,7 @@ fn a_mixer_keeps_exactly_the_states_its_run_writes() {
             &Backend::new(),
             &Dense,
             &weights(1),
+            &InMemory,
         )
         .map(|loaded| loaded.states.len())
     };
@@ -598,7 +610,7 @@ fn a_mixer_keeps_exactly_the_states_its_run_writes() {
 fn settings_that_cant_be_loaded_are_refused_before_their_weights() {
     let loads = |spec: Spec<Llamalike>| {
         let resolved = spec.layers(1, layer).resolve().unwrap();
-        load(&resolved, &Backend::new(), &Dense, &weights(1)).map(|_| ())
+        load(&resolved, &Backend::new(), &Dense, &weights(1), &InMemory).map(|_| ())
     };
     // Rows of no width, or of integers; ends of no tokens, or scored in another type.
     assert_matches!(
@@ -819,13 +831,14 @@ impl rheon_decoder::Model for Copied {
 #[test]
 fn a_described_models_plan_borrows_its_layout() {
     let resolved = Arc::new(spec::<Llamalike>().layers(4, layer).resolve().unwrap());
+    let running = Running::from(Arc::clone(&resolved));
     let backend = Backend::new();
     for shape in [
         StepShape::Decode { sequences: 1 },
         StepShape::Prefill { tokens: 5 },
     ] {
         let borrowed = allocations(|| {
-            Described::plan(&resolved, shape, &mut PlanCtx::new(&backend)).unwrap();
+            Described::plan(&running, shape, &mut PlanCtx::new(&backend)).unwrap();
         });
         let copied = allocations(|| {
             Decoder::<Copied, Backend>::plan(&resolved, shape, &mut PlanCtx::new(&backend))
@@ -846,7 +859,7 @@ fn a_described_model_borrows_its_layout_and_ends_with_its_stops() {
     );
     let model = model.unwrap();
     let layout = spec::Described::<Llamalike, Dense>::layout_ref(model.config()).unwrap();
-    assert_matches!(layout, Cow::Borrowed(layout) if ptr::eq(layout, model.config().layout()));
+    assert_matches!(layout, Cow::Borrowed(layout) if ptr::eq(layout, model.config().resolved().layout()));
     assert_eq!(model.ends(), [3, 8]);
 }
 

@@ -54,7 +54,7 @@ fn a_llama_through_the_builder_is_the_llama_made_by_hand() {
     let backend = Arc::new(Backend::new());
     let resolved = llama::spec(&config.unwrap()).unwrap().resolve().unwrap();
     let model = spec::build(resolved, Arc::clone(&backend), &Dense, &tensors).unwrap();
-    let (config, state) = (Arc::clone(model.config()), model.state().unwrap());
+    let (config, state) = (model.config().clone(), model.state().unwrap());
     let queue = backend.new_queue().unwrap();
     // The engine's settings as the builder makes them of the `engine` section's defaults, with the checkpoint's ends.
     let settings = EngineSettings {

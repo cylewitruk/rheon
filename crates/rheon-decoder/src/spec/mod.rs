@@ -26,8 +26,9 @@ mod compare;
 mod experts;
 mod load;
 mod resolve;
+mod tokens;
 
-pub use build::{Built, Described, build, build_shared, build_with};
+pub use build::{Built, Described, Running, build, build_shared, build_with};
 pub use compare::{Compared, ComparedChoices, ComparedKind, Map, Value, agree, exact, tree};
 pub use experts::{
     DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, OfScoresSpec, RouteChoice,
@@ -35,9 +36,12 @@ pub use experts::{
 };
 pub use load::{
     LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadKeys, LoadMixer, LoadReading, LoadRotation,
-    LoadShortcut, LoadedDeclaration, LoadedSpec, RowType, StateParamsOf, load,
+    LoadShortcut, LoadedDeclaration, LoadedSpec, RowType, SpecState, StateParamsOf, load,
 };
 pub use resolve::Resolved;
+pub use tokens::{
+    InMemory, LoadTokens, NGramsNames, NGramsSpec, OpenTables, TokenPartOf, TokensChoice,
+};
 
 /// What a piece is, apart from any backend or format: plain data that a spec holds. The model's width and the type of its rows
 /// aren't a piece's; they are the spec's.
@@ -58,6 +62,12 @@ pub type Desc<P> = <P as Describe>::Description;
 pub trait Named {
     /// Their names, under `under`: a piece's own name, or the ends' prefix (which names from the root ignore).
     fn names(&self, under: Option<&str>) -> Vec<String>;
+
+    /// The names of the tables it reads, which are no matrices of the format, under `under`: none by default.
+    fn tables(&self, under: Option<&str>) -> Vec<String> {
+        let _ = under;
+        Vec::new()
+    }
 }
 
 /// A shortcut's description, which names the matrices of an entry into the streams ([`Named`]) and those of the last merge apart.
@@ -84,8 +94,8 @@ pub trait Choices: 'static {
     type Mixer: Describe;
     /// What else a layer does.
     type Feed: Describe;
-    /// What adds to the streams from the step's tokens.
-    type Tokens: Describe;
+    /// What adds to the streams from the step's tokens: [`NoTokens`], or a [`TokensChoice`] of one's own.
+    type Tokens: TokensChoice;
     /// How a part's output joins the stream.
     type Shortcut: Describe;
     /// From tokens to the first stream, and from the last to scores.
@@ -126,7 +136,7 @@ where
     F: Describe,
     S: Describe,
     E: Describe,
-    T: Describe,
+    T: TokensChoice,
     J: Describe,
     X: ExpertsChoice,
 {
@@ -564,6 +574,8 @@ pub enum Declaration<C: Choices> {
     Feed(Declared<Desc<C::Feed>>),
     /// Routed experts, and a feed beside them.
     Experts(DeclaredExperts<Desc<C::Experts>, Desc<C::Feed>>),
+    /// What adds to the streams from the step's tokens, which enters them by no weights of its own.
+    Tokens(Declared<Desc<C::Tokens>>),
 }
 
 impl<C: Choices> Clone for Declaration<C> {
@@ -572,6 +584,7 @@ impl<C: Choices> Clone for Declaration<C> {
             Self::Mixer(declared) => Self::Mixer(declared.clone()),
             Self::Feed(declared) => Self::Feed(declared.clone()),
             Self::Experts(declared) => Self::Experts(declared.clone()),
+            Self::Tokens(declared) => Self::Tokens(declared.clone()),
         }
     }
 }
@@ -582,6 +595,7 @@ impl<C: Choices> fmt::Debug for Declaration<C> {
             Self::Mixer(declared) => f.debug_tuple("Mixer").field(declared).finish(),
             Self::Feed(declared) => f.debug_tuple("Feed").field(declared).finish(),
             Self::Experts(declared) => f.debug_tuple("Experts").field(declared).finish(),
+            Self::Tokens(declared) => f.debug_tuple("Tokens").field(declared).finish(),
         }
     }
 }
@@ -592,12 +606,14 @@ impl<C: Choices> PartialEq for Declaration<C> {
             (Self::Mixer(a), Self::Mixer(b)) => a == b,
             (Self::Feed(a), Self::Feed(b)) => a == b,
             (Self::Experts(a), Self::Experts(b)) => a == b,
+            (Self::Tokens(a), Self::Tokens(b)) => a == b,
             _ => false,
         }
     }
 }
 
-/// A piece's description, the name of its tensors, and that of its part's entry into the streams (a norm, for [`Plain`]).
+/// A piece's description, the name of its tensors, and that of its part's entry into the streams (a norm, for [`Plain`]), if it has
+/// one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Declared<D> {
     /// The piece.
@@ -633,7 +649,7 @@ pub struct Beside<F> {
     pub name: String,
 }
 
-/// What a declaration is: [`MixerOf`], [`FeedOf`] or [`ExpertsOf`].
+/// What a declaration is: [`MixerOf`], [`FeedOf`], [`ExpertsOf`] or [`TokensOf`].
 pub trait Kind: 'static {
     /// As a part.
     const PART: PartKind;
@@ -651,6 +667,10 @@ pub enum FeedOf {}
 #[derive(Debug)]
 pub enum ExpertsOf {}
 
+/// A declaration of a part that reads the step's tokens.
+#[derive(Debug)]
+pub enum TokensOf {}
+
 impl Kind for MixerOf {
     const PART: PartKind = PartKind::Mixer;
 }
@@ -663,6 +683,10 @@ impl Kind for ExpertsOf {
     const PART: PartKind = PartKind::Experts;
 }
 
+impl Kind for TokensOf {
+    const PART: PartKind = PartKind::Tokens;
+}
+
 /// Which slot a part fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartKind {
@@ -672,6 +696,8 @@ pub enum PartKind {
     Feed,
     /// Routed experts'.
     Experts,
+    /// A part's that reads the step's tokens.
+    Tokens,
 }
 
 /// A handle to a declaration of `K` in one spec: cheap and `Copy`.
@@ -965,7 +991,7 @@ impl<C: Choices> Spec<C> {
     }
 
     /// Runs `part` once: a mixer using `states`, or a state of its own if none are given, reading and writing values as `passed`
-    /// says. Fails for a part of another spec's, or a feed or experts given states.
+    /// says. Fails for a part of another spec's, or a part of another kind given states.
     pub fn run_part(
         &mut self,
         part: impl Into<PartRef>,
@@ -974,11 +1000,18 @@ impl<C: Choices> Spec<C> {
     ) -> Result<()> {
         let part = part.into();
         self.check(part)?;
-        if part.kind != PartKind::Mixer && states.is_some() {
-            return Err(Error::InvalidConfig(format!(
-                "a part of kind {:?} keeps no states",
-                part.kind
-            )));
+        match (part.kind, &states) {
+            (PartKind::Mixer, _) | (_, None) => {}
+            (PartKind::Tokens, Some(_)) => {
+                return Err(Error::InvalidConfig(
+                    "a part that reads the step's tokens can't be given states: it writes one of its own".into(),
+                ));
+            }
+            (kind, Some(_)) => {
+                return Err(Error::InvalidConfig(format!(
+                    "a part of kind {kind:?} keeps no states"
+                )));
+            }
         }
         let states = states.or(fresh(part).states);
         self.runs.push(Run {
@@ -1111,6 +1144,15 @@ impl<C: Choices> Layer<'_, C> {
         self
     }
 
+    /// Declares a part `piece` that reads the step's tokens, its tensors named `name` under the layer's. It writes a state of its own
+    /// and enters the streams by no weights of its own.
+    pub fn tokens(&mut self, piece: Desc<C::Tokens>, name: &str) -> &mut Self {
+        let declared = declared(piece, &self.named(name), None);
+        let handle: Handle<TokensOf> = self.spec.declare(Declaration::Tokens(declared));
+        self.parts.push(handle.into());
+        self
+    }
+
     /// Declares routed experts `piece`, their tensors named `name` under the layer's, numbered in the store as the layer is.
     ///
     /// # Panics
@@ -1161,7 +1203,7 @@ impl<C: Choices> Layer<'_, C> {
     ///
     /// # Panics
     ///
-    /// If no part of the layer is declared yet.
+    /// If no part of the layer is declared yet, or the last reads the step's tokens, which enters them by no weights.
     pub fn after(&mut self, entry: &str) -> &mut Self {
         let last = self.parts.last().expect("a part declared before its entry");
         let entry = Some(format!("{}.{entry}", self.prefix));
@@ -1169,6 +1211,7 @@ impl<C: Choices> Layer<'_, C> {
             Declaration::Mixer(declared) => declared.entry = entry,
             Declaration::Feed(declared) => declared.entry = entry,
             Declaration::Experts(declared) => declared.entry = entry,
+            Declaration::Tokens(_) => panic!("a part of tokens enters the streams by no weights"),
         }
         self
     }

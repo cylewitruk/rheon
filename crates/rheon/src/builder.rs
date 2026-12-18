@@ -170,8 +170,8 @@ use crate::{
 };
 use composed::ComposedChoices;
 use family::{
-    ConfigOf, ExpertSource, Family as _, Form, FromFolder, LoadDense, LoadRouted, Loaded, Model,
-    Opened, OptionsOf, Tables, Tensors,
+    ConfigOf, DiskTables, ExpertSource, Family as _, Form, FromFolder, LoadDense, LoadRouted,
+    Loaded, Model, Opened, OptionsOf, Tables, Tensors,
 };
 use guesser::{GuessFor, Lookahead, MakeGuesser, NoGuesses};
 use link::MakeLink;
@@ -701,10 +701,11 @@ where
     <A::State as SequenceState>::Checkpoint: Clone,
     Slot: ChoosingOn<B>,
 {
-    /// The engine of `loaded` on `backend`, kept as `hold`, with `settings`, choosing on the device if `on_device`; with `text`.
+    /// The engine of `loaded` on `backend`, kept as `hold`, its tables those `tables` opened, with `settings`, choosing on the device if
+    /// `on_device`; with `text`.
     fn new(
         (backend, hold): (Arc<B>, B::Hold),
-        loaded: Loaded<B, A>,
+        (loaded, tables): (Loaded<B, A>, &DiskTables),
         (settings, on_device): (rheon_sched_single::Settings, bool),
         text: X,
     ) -> Result<Self> {
@@ -712,7 +713,6 @@ where
             model,
             config,
             state,
-            tables,
         } = loaded;
 
         let queue = backend.new_queue()?;
@@ -728,7 +728,7 @@ where
         )?;
         Ok(Self {
             engine: engine.choosing(on_device.then_some(OnDevice)),
-            tables,
+            tables: tables.tables().clone(),
             text,
             _hold: hold,
         })
@@ -758,13 +758,16 @@ where
         let settings = DenseSettings::<B, M>::read(&mut settings)?;
         tensors.read_by::<M>()?;
         let text = text.read(tensors.dir)?;
+        let tables = sections::opener(settings.tables.as_ref(), Some(tensors.dir))?;
         let (backend, hold) = backend.prepare(&settings.backend)?;
         let (config, whole) = tensors.config::<M>()?;
         let opened = Opened::of::<M>(&tensors, (&config, &whole), &settings.options, false)?;
-        let loaded = M::load(Arc::clone(&backend), &opened, config, &settings.options)?;
+        let options = &settings.options;
+        let loaded = M::load(Arc::clone(&backend), &opened, config, options, &tables)?;
         let engine_settings = parts::engine_settings(&settings.engine, Some(tensors.dir))?;
         X::agrees(&text, engine_settings.ends_for(loaded.model.ends()))?;
         let on_device = settings.engine.choose_on_device;
+        let loaded = (loaded, &tables);
         ReadyOn::new((backend, hold), loaded, (engine_settings, on_device), text)
     }
 }
@@ -999,6 +1002,7 @@ where
     ) -> Result<Self::Ready> {
         let settings = RoutedSettings::<B, M, (S::Settings, G::Settings)>::read(&mut settings)?;
         tensors.read_by::<M>()?;
+        let tables = sections::opener(settings.tables.as_ref(), Some(tensors.dir))?;
         let folder = Folder::<M, F::Quant, T>::of(&tensors, &settings.options)?;
         let text = text.read(tensors.dir)?;
         let made = backend.prepare(&settings.backend)?;
@@ -1011,21 +1015,21 @@ where
             &folder.source,
             made,
             experts,
-            (&settings.parts, &settings.engine),
+            (&settings.parts, (&settings.engine, &tables)),
             text,
         )
     }
 }
 
 /// A rank alone, of the tensors of `source`, on the backend `made` prepared, its store and its guesser made as `experts` say, of the
-/// settings of each, the engine's beside them; its text `text`, of the folder `dir`, if it has one, which `agrees` holds the engine's
-/// end ids to.
+/// settings of each, the engine's beside them and what opens its tables; its text `text`, of the folder `dir`, if it has one, which
+/// `agrees` holds the engine's end ids to.
 #[expect(clippy::type_complexity, reason = "a rank alone, as its parts make it")]
 fn rank_alone<'a, B, M, Q, T, X, S, G>(
     source: &Source<'a, M, Q, T>,
     (backend, hold): (Arc<B>, B::Hold),
     experts: ExpertChoices<S, G>,
-    ((stored, guessing), settings): (&(S::Settings, G::Settings), &EngineSettings),
+    ((stored, guessing), settings): (&(S::Settings, G::Settings), (&EngineSettings, &DiskTables)),
     (dir, text, agrees): (Option<&Path>, X, fn(&X, &[u32]) -> Result<()>),
 ) -> Result<ReadyAlone<B, M, Q, T, X, S, G>>
 where
@@ -1103,6 +1107,7 @@ where
         some_links(&self.links)?;
         let settings = RoutingSettings::<B, M, F::Quant, T, S, G, L, P>::read(&mut settings)?;
         let (stored, guessing, linking, placing) = &settings.parts;
+        let tables = sections::opener(settings.tables.as_ref(), Some(tensors.dir))?;
         let made = backend.prepare(&settings.backend)?;
         over_links(made, self.links, linking, |made, links| {
             tensors.read_by::<M>()?;
@@ -1113,7 +1118,7 @@ where
                 text,
                 X::agrees as fn(&_, &[u32]) -> Result<()>,
             );
-            let parts = ((stored, guessing, placing), &settings.engine);
+            let parts = ((stored, guessing, placing), (&settings.engine, &tables));
             let choices = (experts, self.placed);
             let source = &folder.source;
             routing::<B, M, F::Quant, T, L, P, _, S, G>(
@@ -1354,8 +1359,8 @@ impl<'a, M: FromFolder<Q>, Q: FromFiles, T: TensorSource + 'a> Agreement for Fol
 
 /// The rank that routes, of the tensors of `source`, over `links` to the others by number, once connected, that agree with it on what
 /// `agreement` tells them; each expert run where `placed` says, its store and guesser made as `experts` say, of the settings of each,
-/// the placement's and the engine's beside them; on the backend `made` prepared. Its text `text`, of the folder `dir`, if it has one,
-/// which `agrees` holds the engine's end ids to.
+/// the placement's and the engine's beside them and what opens its tables; on the backend `made` prepared. Its text `text`, of the
+/// folder `dir`, if it has one, which `agrees` holds the engine's end ids to.
 #[expect(
     clippy::type_complexity,
     reason = "the rank that routes, as its parts make it"
@@ -1365,7 +1370,7 @@ fn routing<'a, B, M, Q, T, L, P, X, S, G>(
     agreement: &impl Agreement,
     ((stored, guessing, placing), settings): (
         (&S::Settings, &G::Settings, &P::Settings),
-        &EngineSettings,
+        (&EngineSettings, &DiskTables),
     ),
     (backend, hold): (Arc<B>, B::Hold),
     links: &BTreeMap<u16, Arc<L::Link>>,
@@ -1425,7 +1430,7 @@ where
 }
 
 /// The model and the engine of the rank that routes, of the model in `dir`, if it has a folder, over `links` to the others, by
-/// `placement`, guessing with `guesses`, once `agrees` passes the engine's end ids; and its tables.
+/// `placement`, guessing with `guesses`, once `agrees` passes the engine's end ids, its tables opened by `tables`; and what they read.
 #[expect(
     clippy::type_complexity,
     reason = "the routing rank, as its parts make it"
@@ -1439,7 +1444,7 @@ fn engine<'a, B, M, Q, T, L, S, G>(
         BTreeMap<u16, Arc<L>>,
         GuesserOf<B, M, Q, T, S, G>,
     ),
-    settings: &EngineSettings,
+    (settings, tables): (&EngineSettings, &DiskTables),
 ) -> Result<(RoutingRank<B, M, Q, T, L, S, G>, Tables)>
 where
     B: RoutedBackend<M::Experts>,
@@ -1460,8 +1465,7 @@ where
         model,
         config,
         state,
-        tables,
-    } = M::load(Arc::clone(&host.backend), prepared, parts)?;
+    } = M::load(Arc::clone(&host.backend), prepared, parts, tables)?;
     let engine_settings = parts::engine_settings(settings, dir)?;
     agrees(engine_settings.ends_for(model.ends()))?;
     let queue = host.backend.new_queue()?;
@@ -1475,7 +1479,7 @@ where
         engine_settings,
         slot,
     )?;
-    Ok((routing, tables))
+    Ok((routing, tables.tables().clone()))
 }
 
 /// What a rank that serves experts did.

@@ -1,8 +1,13 @@
 //! Pieces of two kinds of mixers, described: gated delta attention, whose convolution is stored channel by channel, attention whose
-//! queries' matrix holds its gates, with norms of heads and a rotation of part of each, and a feed scaled by a gate. A model of them
-//! loaded from its spec is the model built by hand of the same tensors.
+//! queries' matrix holds its gates, with norms of heads and a rotation of part of each, and a feed scaled by a gate; and n-grams before
+//! some layers, their tables whole or in shards. A model of them loaded from its spec is the model built by hand of the same tensors,
+//! its tables in memory or rows the host gathers.
 
-use std::{assert_matches, sync::Arc};
+use std::{
+    assert_matches,
+    convert::Infallible,
+    sync::{Arc, Mutex},
+};
 
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
@@ -12,12 +17,14 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_decoder::{
-    Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NoDraft, NoTokens, Part, Scaled,
-    ScaledParams, ScaledWeights, Table, TableParams, TableWeights, Work,
+    Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NGrams, NGramsParams,
+    NGramsWeights, NoDraft, Part, Scaled, ScaledParams, ScaledWeights, Table, TableParams,
+    TableWeights, Tables, Work,
     spec::{
-        self, AttentionSpec, Composed, GatedDeltaNames, GatedDeltaSpec, GatedGroupedSpec,
-        GatedSpec, GroupedSpec, HeadSizes, LoadCx, LoadKeys as _, LoadMixer, Name, Passed,
-        PlainSpec, RmsHeadsSpec, ScaledSpec, Spec, States as Uses, TableSpec, build, load,
+        self, AttentionSpec, ComparedChoices as _, Composed, GatedDeltaNames, GatedDeltaSpec,
+        GatedGroupedSpec, GatedSpec, GroupedSpec, HeadSizes, InMemory, Layer, LoadCx,
+        LoadKeys as _, LoadMixer, LoadTokens, NGramsSpec, Name, Passed, PlainSpec, RmsHeadsSpec,
+        ScaledSpec, Spec, States as Uses, TableSpec, build, build_shared, load,
     },
 };
 use rheon_layers::{
@@ -32,7 +39,8 @@ use rheon_mixers::{
     GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, Or, PartialRotary, RmsHeads,
     RmsHeadsWeights,
 };
-use rheon_states::{KeptPaired, States};
+use rheon_states::{self, KeptPaired, Recurrent, Rows, States};
+use rheon_testing::host::HostRows;
 
 mod made;
 
@@ -53,8 +61,23 @@ type Choices = Composed<Mixer, Feed>;
 
 type Described = Decoder<spec::Described<Choices, Dense>, Backend>;
 
+/// The same, and n-grams.
+type Tokened = Composed<Mixer, Feed, Plain, Table, NGrams>;
+
 /// Gated delta attention, then attention, then gated delta attention again, each followed by a scaled feed.
 const KINDS: [bool; 3] = [true, false, true];
+
+/// The layers that n-grams come before: the first, whose tables are whole, and the last, whose tables are in [`SHARDS`].
+const NGRAMS: [bool; 3] = [true, false, true];
+
+/// Rows of the n-grams' tables, as their hash has them.
+const ROWS: usize = 48;
+
+/// Shards of the last layer's tables, of as many rows each.
+const SHARDS: usize = 3;
+
+/// The token that ends an n-gram's history.
+const END: u32 = 5;
 
 const ATTEND: AttendParams = AttendParams {
     dtype: T,
@@ -141,8 +164,8 @@ const fn mixer_name(delta: bool) -> &'static str {
 }
 
 /// A spec of the model's settings, nothing declared yet.
-fn bare() -> Spec<Choices> {
-    Spec::<Choices>::new(HIDDEN)
+fn bare<C: spec::Choices<Shortcut = Plain, Ends = Table>>() -> Spec<C> {
+    Spec::<C>::new(HIDDEN)
         .joins(PlainSpec {
             eps: EPS,
             rounding: NormRounding::Once,
@@ -159,9 +182,34 @@ fn bare() -> Spec<Choices> {
 }
 
 fn spec() -> Spec<Choices> {
-    let mut kinds = KINDS.into_iter();
+    spec_with(|_, _| {})
+}
+
+/// The n-grams' description.
+fn ngrams() -> NGramsSpec {
+    let p = made::ngrams(1, HIDDEN, END);
+    NGramsSpec::new(p.hash, [ROWS, p.width], [p.taps, p.dilation], 1, p.eps)
+}
+
+/// The model and n-grams before the layers [`NGRAMS`] says.
+fn tokened() -> Spec<Tokened> {
+    spec_with(|layer, n| {
+        if NGRAMS[n] {
+            layer.tokens(ngrams(), "ple");
+        }
+    })
+}
+
+/// A spec of choices `C` of the model's mixers and feeds, each layer's other parts declared first as `before` says of it and its
+/// number.
+fn spec_with<C>(mut before: impl FnMut(&mut Layer<'_, C>, usize)) -> Spec<C>
+where
+    C: spec::Choices<Mixer = Mixer, Feed = Feed, Shortcut = Plain, Ends = Table>,
+{
+    let mut kinds = KINDS.into_iter().enumerate();
     bare().layers(KINDS.len(), |layer| {
-        let delta_layer = kinds.next().unwrap();
+        let (n, delta_layer) = kinds.next().unwrap();
+        before(layer, n);
         let mixer = if delta_layer {
             Or::First(delta())
         } else {
@@ -243,28 +291,80 @@ fn weights() -> TensorFile {
     file
 }
 
-/// The same choices, loaded by hand.
+/// The model's tensors and its n-grams': the first layer's tables whole, the last's in shards.
+fn tokened_weights() -> TensorFile {
+    let mut file = weights();
+    let p = made::ngrams(1, HIDDEN, END);
+    let (embedding, wide) = p.widths().unwrap();
+    for (n, _) in NGRAMS.iter().enumerate().filter(|(_, ngrams)| **ngrams) {
+        let ple = format!("model.layers.{n}.ple");
+        for (name, shape) in table_names(n).iter().zip(table_shapes(n)) {
+            put(&mut file, name, &shape);
+        }
+        for (name, shape) in [
+            ("key_proj", &[wide, embedding][..]),
+            ("value_proj", &[HIDDEN, embedding]),
+            ("norm_key", &[wide]),
+            ("norm_query", &[wide]),
+            ("norm_conv", &[wide]),
+            ("conv1d", &[wide, 1, p.taps]),
+        ] {
+            put(&mut file, &format!("{ple}.{name}.weight"), shape);
+        }
+    }
+    file
+}
+
+/// The names of layer `n`'s tables' tensors: their shards, in order, for the last layer; else the one whole.
+fn table_names(n: usize) -> Vec<String> {
+    let table = format!("model.layers.{n}.ple.ple_embedding.ngram_embedding");
+    if n + 1 == KINDS.len() {
+        (0..SHARDS)
+            .map(|i| format!("{table}.shard_{i}.weight"))
+            .collect()
+    } else {
+        vec![format!("{table}.weight")]
+    }
+}
+
+/// Their shapes.
+fn table_shapes(n: usize) -> Vec<[usize; 2]> {
+    let rows = ROWS / table_names(n).len();
+    vec![[rows, 2]; table_names(n).len()]
+}
+
+/// The same choices, loaded by hand; with n-grams before the layers [`NGRAMS`] says where its settings say where their tables are:
+/// in memory (`false`) or rows the host gathers (`true`). States are numbered in the order their parts run.
 struct Hand;
 
 impl Model for Hand {
-    type Config = ();
+    type Config = Option<bool>;
     type Quant = Dense;
     type Mixer = Mixer;
     type Feed = Feed;
-    type Tokens = NoTokens;
+    type Tokens = NGrams<HostRows>;
     type Shortcut = Plain;
     type Ends = Table;
     type Join = NoDraft;
 
-    fn layout((): &()) -> Result<Layout> {
-        let layers = (0..KINDS.len()).flat_map(|layer| {
-            let used = StateUse {
-                state: u16::try_from(layer).unwrap(),
-                effect: Effect::Writes,
-            };
-            [Work::Mixer(used.into()), Work::Feed(())]
-        });
-        Ok(layers.collect())
+    fn layout(ngrams: &Option<bool>) -> Result<Layout> {
+        let mut states = 0..;
+        let mut written = || StateUse {
+            state: states.next().unwrap(),
+            effect: Effect::Writes,
+        };
+        let mut layout = Vec::new();
+        for tokened in NGRAMS {
+            if ngrams.is_some() && tokened {
+                layout.push(Work::Tokens(written()));
+            }
+            layout.extend([Work::Mixer(written().into()), Work::Feed(())]);
+        }
+        Ok(layout)
+    }
+
+    fn rows_from_host(ngrams: &Option<bool>, _: u16) -> bool {
+        *ngrams == Some(true)
     }
 }
 
@@ -391,7 +491,50 @@ fn scaled_by_hand(
     (params, weights)
 }
 
-fn by_hand(file: &TensorFile) -> HandModel {
+/// The n-grams named `name`, of layer `n`: their tables in memory, or rows the host gathers if `from_host`.
+fn ngrams_by_hand(
+    loader: &Reads<'_>,
+    (name, n): (&str, usize),
+    from_host: bool,
+) -> (NGramsParams, NGramsWeights<Matrix, Backend, HostRows>) {
+    let p = made::ngrams(1, HIDDEN, END);
+    let (embedding, wide) = p.widths().unwrap();
+    let tables = if from_host {
+        Tables::FromHost(HostRows::of(loader.source, &table_names(n)).unwrap())
+    } else {
+        let stored: Vec<String> = (table_names(n).iter())
+            .map(|name| name.strip_suffix(".weight").unwrap().into())
+            .collect();
+        Tables::InMemory(loader.joined(&stored, [ROWS, p.width]).unwrap())
+    };
+    let product = |part: &str, rows| Product {
+        matrix: loader
+            .matrix(&format!("{name}.{part}"), rows, embedding)
+            .unwrap(),
+        bias: None,
+    };
+    let tensor = |part: &str| {
+        loader
+            .tensor(&format!("{name}.{part}.weight"), &[wide])
+            .unwrap()
+    };
+    let conv = loader
+        .tensor(&format!("{name}.conv1d.weight"), &[wide, p.taps])
+        .unwrap();
+    let weights = NGramsWeights {
+        tables,
+        key: product("key_proj", wide),
+        value: product("value_proj", HIDDEN),
+        key_norm: tensor("norm_key"),
+        stream_norm: tensor("norm_query"),
+        conv_norm: tensor("norm_conv"),
+        conv,
+    };
+    (p, weights)
+}
+
+/// The model of `file`, with n-grams where `ngrams` says where their tables are.
+fn by_hand(file: &TensorFile, ngrams: Option<bool>) -> HandModel {
     let backend = Backend::new();
     let loader = Loader {
         backend: &backend,
@@ -400,12 +543,20 @@ fn by_hand(file: &TensorFile) -> HandModel {
     };
     let table = Arc::new(Buffer::from_f32s(&frequencies().table()));
     let (mut states, mut parts) = (Vec::new(), Vec::new());
+    let mut numbers = 0..;
+    let mut written = || StateUse {
+        state: numbers.next().unwrap(),
+        effect: Effect::Writes,
+    };
     for (layer, delta) in KINDS.into_iter().enumerate() {
         let name = format!("model.layers.{layer}");
-        let used = StateUse {
-            state: u16::try_from(layer).unwrap(),
-            effect: Effect::Writes,
-        };
+        if let Some(from_host) = ngrams.filter(|_| NGRAMS[layer]) {
+            let ple = format!("{name}.ple");
+            let (params, weights) = ngrams_by_hand(&loader, (&ple, layer), from_host);
+            states.push(Or::First(params.state().unwrap()));
+            parts.push(Part::tokens(written(), params, weights));
+        }
+        let used = written();
         let norm = |which: &str| PlainWeights {
             norm: loader
                 .tensor(&format!("{name}.{which}.weight"), &[HIDDEN])
@@ -475,7 +626,7 @@ fn by_hand(file: &TensorFile) -> HandModel {
         ),
         draft: None,
     };
-    Decoder::new(Arc::new(backend), (), model).unwrap()
+    Decoder::new(Arc::new(backend), ngrams, model).unwrap()
 }
 
 /// What a sequence of either model keeps.
@@ -493,9 +644,10 @@ enum KeptState {
 /// What a sequence keeps in each state.
 type Kept = Vec<KeptState>;
 
-fn kept(sequence: &Sequence<KeptStates, Backend>) -> Kept {
-    assert!(sequence.state().kept(KINDS.len()).is_none());
-    (0..KINDS.len())
+/// What a sequence keeps in each of `count` states.
+fn kept(sequence: &Sequence<KeptStates, Backend>, count: usize) -> Kept {
+    assert!(sequence.state().kept(count).is_none());
+    (0..count)
         .map(|state| match sequence.state().kept(state) {
             Some(KeptPaired::Plain(Or::First(recurrent))) => {
                 let tensors = recurrent.tensors.iter().map(Buffer::to_bytes).collect();
@@ -512,8 +664,8 @@ fn kept(sequence: &Sequence<KeptStates, Backend>) -> Kept {
         .collect()
 }
 
-/// The bits of a model's scores and what its sequence, `empty` at first, keeps, at each step of a sequence: a prompt in two pieces,
-/// then decodes. `plan` plans a step of a shape.
+/// The bits of a model's scores and what its sequence, `empty` at first, keeps in each state, at each step of a sequence: a prompt in
+/// two pieces, then decodes. `plan` plans a step of a shape.
 fn steps<D>(
     model: &D,
     empty: KeptStates,
@@ -522,6 +674,7 @@ fn steps<D>(
 where
     D: Drive<Backend, State = KeptStates>,
 {
+    let count = empty.params().len();
     let mut sequence = Sequence::new(empty);
     let decode = StepShape::Decode { sequences: 1 };
     let prefill = |tokens| StepShape::Prefill { tokens };
@@ -539,7 +692,7 @@ where
             (&mut [&mut sequence], tokens),
             &made::How::default(),
         );
-        ran.push((step.scores(), kept(&sequence)));
+        ran.push((step.scores(), kept(&sequence, count)));
     }
     ran
 }
@@ -549,7 +702,7 @@ fn a_model_of_two_kinds_of_mixers_and_a_scaled_feed_is_the_model_built_by_hand()
     let file = weights();
     let resolved = spec().resolve().unwrap();
     let described: Described = build(resolved, Arc::new(Backend::new()), &Dense, &file).unwrap();
-    let hand = by_hand(&file);
+    let hand = by_hand(&file, None);
 
     let planner = Backend::new();
     let ours = steps(&described, described.state().unwrap(), |shape| {
@@ -558,9 +711,13 @@ fn a_model_of_two_kinds_of_mixers_and_a_scaled_feed_is_the_model_built_by_hand()
     let theirs = steps(&hand, hand.state().unwrap(), |shape| {
         HandModel::plan(hand.config(), shape, &mut PlanCtx::new(&planner)).unwrap()
     });
+    every_state_kept(&ours);
+    assert_eq!(ours, theirs);
+}
 
-    // Every state kept something at every step, and the scores are finite.
-    for (scores, kept) in &ours {
+/// Fails unless every state kept something at every step, and the scores are finite.
+fn every_state_kept(steps: &[(Vec<u32>, Kept)]) {
+    for (scores, kept) in steps {
         assert!(scores.iter().all(|&bits| f32::from_bits(bits).is_finite()));
         let empty = |state: &KeptState| match state {
             KeptState::Recurrent(_, tensors) => tensors.is_empty(),
@@ -568,7 +725,6 @@ fn a_model_of_two_kinds_of_mixers_and_a_scaled_feed_is_the_model_built_by_hand()
         };
         assert!(!kept.iter().any(empty));
     }
-    assert_eq!(ours, theirs);
 }
 
 #[test]
@@ -632,14 +788,14 @@ fn gated_delta_that_doesnt_write_one_state_of_its_own_is_refused_before_loading(
         ),
     ];
     for (runs, reason) in given {
-        let mut spec = bare().rows(T);
+        let mut spec = bare::<Choices>().rows(T);
         let delta = spec.declare_mixer(Or::First(delta()), "delta", "norm");
         for states in &runs {
             let states = states.clone().map(Uses::Given);
             spec.run_part(delta, states, Passed::default()).unwrap();
         }
         let resolved = spec.resolve().unwrap();
-        let refused = load(&resolved, &Backend::new(), &Dense, &Untouched).map(|_| ());
+        let refused = load(&resolved, &Backend::new(), &Dense, &Untouched, &InMemory).map(|_| ());
         assert_matches!(refused, Err(Error::InvalidConfig(why)) if why == reason);
     }
 }
@@ -722,4 +878,220 @@ fn gated_keys_biases_are_each_heads_rows_of_the_queries_then_of_the_gates() {
         .flatten()
         .chain([&keys.grouped.output]);
     assert!(others.all(|product| product.bias.is_some()));
+}
+
+/// A model of n-grams, of tables `H` where the host gathers them.
+type TokenedOf<H> = Decoder<spec::Described<Tokened, Dense, H>, Backend>;
+
+#[test]
+fn a_model_with_ngrams_is_the_model_built_by_hand_its_tables_in_memory_or_the_hosts() {
+    let file = tokened_weights();
+    let resolved = Arc::new(tokened().resolve().unwrap().typed(&Dense, &file).unwrap());
+    let backend = Arc::new(Backend::new());
+    let planner = Backend::new();
+
+    // In memory, the last layer's shards joined.
+    let memory: TokenedOf<Infallible> = build_shared(
+        Arc::clone(&resolved),
+        Arc::clone(&backend),
+        &Dense,
+        &file,
+        (),
+        &InMemory,
+    )
+    .unwrap();
+    let ours = steps(&memory, memory.state().unwrap(), |shape| {
+        TokenedOf::<Infallible>::plan(memory.config(), shape, &mut PlanCtx::new(&planner)).unwrap()
+    });
+    let hand = by_hand(&file, Some(false));
+    let theirs = steps(&hand, hand.state().unwrap(), |shape| {
+        HandModel::plan(hand.config(), shape, &mut PlanCtx::new(&planner)).unwrap()
+    });
+    every_state_kept(&ours);
+    assert_eq!(ours, theirs);
+
+    // Rows the host gathers, each layer's tables opened once, in order, by their names: whole, or the shards in order.
+    let asked = Mutex::new(Vec::new());
+    let open = |names: &[String]| {
+        asked.lock().unwrap().push(names.to_vec());
+        HostRows::of(&file, names)
+    };
+    let hosted: TokenedOf<HostRows> =
+        build_shared(resolved, backend, &Dense, &file, (), &open).unwrap();
+    assert_eq!(*asked.lock().unwrap(), [table_names(0), table_names(2)]);
+    let from_host = (0..8).filter(|&part| hosted.config().rows_from_host(part));
+    assert_eq!(from_host.collect::<Vec<_>>(), [0, 5]);
+    let gathered = steps(&hosted, hosted.state().unwrap(), |shape| {
+        TokenedOf::<HostRows>::plan(hosted.config(), shape, &mut PlanCtx::new(&planner)).unwrap()
+    });
+    let hand = by_hand(&file, Some(true));
+    let theirs = steps(&hand, hand.state().unwrap(), |shape| {
+        HandModel::plan(hand.config(), shape, &mut PlanCtx::new(&planner)).unwrap()
+    });
+    assert_eq!(gathered, theirs);
+    assert_eq!(gathered, ours);
+}
+
+#[test]
+fn a_spec_of_ngrams_names_their_matrices_and_their_tables_apart() {
+    let resolved = tokened().resolve().unwrap();
+    let file = tokened_weights();
+
+    // Every matrix but the tables', which are named apart, whole, however they are stored.
+    let (names, tables) = (resolved.names(), resolved.tables());
+    let matrices: Vec<_> = (file.tensors.keys())
+        .filter(|name| !name.contains(".ngram_embedding"))
+        .filter_map(|name| name.strip_suffix(".weight"))
+        .collect();
+    assert_eq!(
+        names.iter().map(String::as_str).collect::<Vec<_>>(),
+        matrices
+    );
+    let table = |n| format!("model.layers.{n}.ple.ple_embedding.ngram_embedding");
+    assert_eq!(tables.into_iter().collect::<Vec<_>>(), [table(0), table(2)]);
+
+    // A part of tokens writes a state of its own, numbered in run order, and enters the streams by no weights.
+    let layout = resolved.layout();
+    let used = |state| StateUse {
+        state,
+        effect: Effect::Writes,
+    };
+    assert_eq!(layout[0], Work::Tokens(used(0)));
+    assert_eq!(layout[1], Work::Mixer(used(1).into()));
+    assert_eq!(layout[5], Work::Tokens(used(3)));
+}
+
+#[test]
+fn a_part_of_tokens_is_given_no_states_and_passes_no_values() {
+    let one = |spec: &mut Spec<Tokened>| {
+        let layers = spec.declare_layers(1, |layer| {
+            layer.tokens(ngrams(), "ple");
+        });
+        layers[0].parts()[0]
+    };
+
+    // Given states, it is refused as it is run.
+    let mut spec = bare::<Tokened>();
+    let part = one(&mut spec);
+    let given = spec.run_part(part, Some(Uses::Given(Vec::new())), Passed::default());
+    assert_matches!(given, Err(Error::InvalidConfig(m)) if m.contains("can't be given states"));
+
+    // Passing values, it is refused as the spec is resolved.
+    let writes = Passed {
+        reads: Vec::new(),
+        writes: vec![0],
+    };
+    spec.run_part(part, None, writes).unwrap();
+    assert_matches!(spec.resolve().map(drop), Err(Error::InvalidConfig(m)) if m.contains("passes values"));
+
+    // Run as asked, it resolves, though it names no entry into the streams.
+    let mut spec = bare::<Tokened>();
+    let part = one(&mut spec);
+    spec.run_part(part, None, Passed::default()).unwrap();
+    spec.resolve().unwrap();
+}
+
+#[test]
+fn a_layer_of_ngrams_run_twice_loads_them_once_each_run_with_a_state_of_its_own() {
+    // The first layer, n-grams before its mixer, run twice.
+    let mut spec = bare::<Tokened>();
+    let layers = spec.declare_layers(1, |layer| {
+        layer.tokens(ngrams(), "ple");
+        layer
+            .mixer(Or::First(delta()), "linear_attn")
+            .after("input_layernorm");
+        layer
+            .feed(scaled(), "mlp")
+            .after("post_attention_layernorm");
+    });
+    for _ in 0..2 {
+        spec.run(&layers).unwrap();
+    }
+    let file = tokened_weights();
+    let resolved = Arc::new(spec.resolve().unwrap().typed(&Dense, &file).unwrap());
+    let used = |state| StateUse {
+        state,
+        effect: Effect::Writes,
+    };
+    assert_eq!(resolved.layout()[3], Work::Tokens(used(2)));
+
+    // Their tables opened once, the rows each run reads the host's; the same as tables in memory.
+    let asked = Mutex::new(Vec::new());
+    let open = |names: &[String]| {
+        asked.lock().unwrap().push(names.to_vec());
+        HostRows::of(&file, names)
+    };
+    let backend = Arc::new(Backend::new());
+    let hosted: TokenedOf<HostRows> = build_shared(
+        Arc::clone(&resolved),
+        Arc::clone(&backend),
+        &Dense,
+        &file,
+        (),
+        &open,
+    )
+    .unwrap();
+    assert_eq!(*asked.lock().unwrap(), [table_names(0)]);
+    let from_host = (0..6).filter(|&part| hosted.config().rows_from_host(part));
+    assert_eq!(from_host.collect::<Vec<_>>(), [0, 3]);
+    let memory: TokenedOf<Infallible> =
+        build_shared(resolved, backend, &Dense, &file, (), &InMemory).unwrap();
+
+    let planner = Backend::new();
+    let gathered = steps(&hosted, hosted.state().unwrap(), |shape| {
+        TokenedOf::<HostRows>::plan(hosted.config(), shape, &mut PlanCtx::new(&planner)).unwrap()
+    });
+    let read = steps(&memory, memory.state().unwrap(), |shape| {
+        TokenedOf::<Infallible>::plan(memory.config(), shape, &mut PlanCtx::new(&planner)).unwrap()
+    });
+    every_state_kept(&gathered);
+    assert_eq!(gathered[0].1.len(), 4);
+    assert_eq!(gathered, read);
+}
+
+#[test]
+fn tables_fewer_rows_than_their_hash_reads_are_refused_before_loading() {
+    let backend = Backend::new();
+    let loader = Loader {
+        backend: &backend,
+        format: &Dense,
+        source: &Untouched,
+    };
+    let mut cx = LoadCx::new(loader, T, HIDDEN);
+    let short = NGramsSpec {
+        rows: ROWS - 1,
+        ..ngrams()
+    };
+    let refused =
+        LoadTokens::<_, _, rheon_states::Either<Recurrent, Rows>, NGrams, Infallible>::load(
+            &short, &mut cx, "ple", &InMemory,
+        );
+    assert_matches!(refused.map(drop), Err(Error::Shape(m)) if m.contains("reads past"));
+}
+
+#[test]
+fn ranks_compare_ngrams_by_their_settings_not_by_their_tensors_names() {
+    let compared = |spec: Spec<Tokened>| Tokened::compared(&spec.resolve().unwrap());
+    let here = compared(tokened());
+    assert_eq!(here["declarations"][0]["tokens"]["piece"], "ngrams");
+
+    // Tables named otherwise are the same; a hash that differs isn't.
+    let renamed = spec_with(|layer, n| {
+        if NGRAMS[n] {
+            let mut ngrams = ngrams();
+            ngrams.names.table = "elsewhere".into();
+            ngrams.names.hash = None;
+            layer.tokens(ngrams, "ple");
+        }
+    });
+    spec::agree(&here, &compared(renamed)).unwrap();
+    let rehashed = spec_with(|layer, n| {
+        if NGRAMS[n] {
+            let mut ngrams = ngrams();
+            ngrams.hash.multipliers[0] += 2;
+            layer.tokens(ngrams, "ple");
+        }
+    });
+    let error = spec::agree(&here, &compared(rehashed)).unwrap_err();
+    assert_matches!(error, Error::InvalidConfig(m) if m.contains("declarations.0.tokens.settings.hash.multipliers.0"));
 }

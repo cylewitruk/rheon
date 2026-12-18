@@ -6,7 +6,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -16,11 +16,11 @@ use rheon_core::{
 };
 use rheon_decoder::{
     self as decoder, Decoder, DraftJoin, Ends, ExpertPart, Feed, KeptOf, StateOf, TokenPart,
-    spec::{Choices, Spec},
+    spec::{Choices, OpenTables, Spec},
 };
 use rheon_experts::Home;
 use rheon_experts_ssd::{
-    DiskRows, RowReads,
+    DiskRows, Reading, RowReads,
     contiguous::{self, Manifest, Progress},
 };
 use rheon_layers::moe::{Pick, Score};
@@ -92,6 +92,8 @@ pub trait Model: 'static {
     const NAME: &'static str = <Self::Family as Family>::NAME;
     /// Whether it reads routed experts from a folder of their own ([`Tensors::experts_from`]).
     const OWN_EXPERTS: bool = false;
+    /// Whether its type may have parts that read tables, whose settings the builder reads then (`tables`), before any config is.
+    const TABLES: bool = false;
 
     /// Whether `config.json`, `document`, carries its tags: its outer and inner `model_type`.
     fn tagged(document: &Value) -> bool;
@@ -212,7 +214,7 @@ pub fn cataloged<'a, M: Migrate<Q>, Q: FromFiles, T: Listed>(
     Ok((opened, Arc::new(catalog)))
 }
 
-/// A model, its config, and its first state; and the n-gram tables it reads from disk, if it does.
+/// A model, its config, and its first state.
 pub struct Loaded<B: Backend, M: Drive<B>> {
     /// The model.
     pub model: M,
@@ -220,18 +222,15 @@ pub struct Loaded<B: Backend, M: Drive<B>> {
     pub config: M::Config,
     /// Its first state.
     pub state: M::State,
-    /// What its tables read from disk have done.
-    pub tables: Tables,
 }
 
 impl<B: Backend, M: Drive<B>> Loaded<B, M> {
     /// `model`, of `config`, whose conversations begin in `state`.
-    pub fn new(model: M, config: M::Config, state: M::State) -> Self {
+    pub const fn new(model: M, config: M::Config, state: M::State) -> Self {
         Self {
             model,
             config,
             state,
-            tables: Tables::default(),
         }
     }
 }
@@ -255,7 +254,7 @@ where
     }
 }
 
-/// N-gram tables read from disk, as a model opened them.
+/// Tables read from disk, as a model opened them.
 #[derive(Clone, Default)]
 pub struct Tables(Arc<Mutex<Vec<DiskRows>>>);
 
@@ -281,6 +280,56 @@ impl Tables {
     }
 }
 
+/// What opens a model's tables, as the builder's `tables` settings say: their rows read from the files of its folder, each table kept
+/// for the run's report ([`Tables`]); or none, read into memory.
+#[derive(Clone)]
+pub struct DiskTables {
+    /// The folder, and how rows are read of it, if they are.
+    reading: Option<(PathBuf, Reading)>,
+    opened: Tables,
+}
+
+impl DiskTables {
+    /// None: tables read into memory.
+    pub fn in_memory() -> Self {
+        Self {
+            reading: None,
+            opened: Tables::default(),
+        }
+    }
+
+    /// Rows read from the files in `dir` as `reading` says.
+    pub fn reading(dir: &Path, reading: Reading) -> Self {
+        Self {
+            reading: Some((dir.to_path_buf(), reading)),
+            opened: Tables::default(),
+        }
+    }
+
+    /// Whether it reads rows from disk.
+    pub const fn on_disk(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// What the tables it opened have read.
+    pub const fn tables(&self) -> &Tables {
+        &self.opened
+    }
+}
+
+impl OpenTables for DiskTables {
+    type Rows = DiskRows;
+
+    fn open(&self, names: &[String]) -> Result<Option<DiskRows>> {
+        let Some((dir, reading)) = &self.reading else {
+            return Ok(None);
+        };
+        let rows = DiskRows::open(dir, names, *reading)?;
+        self.opened.keep(rows.clone());
+        Ok(Some(rows))
+    }
+}
+
 /// What a model with experts `X` runs over: their catalog, and the store `S` of them.
 pub type ExpertParts<X, S> = (Arc<ExpertCatalog<X>>, Arc<S>);
 
@@ -290,12 +339,13 @@ pub trait LoadDense<B: Backend, Q: FromFiles>: Model {
     /// `config.json` is read as.
     type Model: Drive<B>;
 
-    /// Loads it from `tensors`, whose folder's config is `config`, on `backend`, as `options` say.
+    /// Loads it from `tensors`, whose folder's config is `config`, on `backend`, as `options` say, its tables opened by `tables`.
     fn load<T: TensorSource>(
         backend: Arc<B>,
         tensors: &Opened<'_, T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model>>;
 }
 
@@ -360,11 +410,12 @@ pub trait LoadRouted<B: Backend, Q: FromFiles>: ExpertSource<Q> {
     /// The model, on `B`, over the store `S` of its experts.
     type Model<S: ExpertStore<B> + 'static>: Drive<B, Experts = Self::Experts>;
 
-    /// Its model over `parts`, a catalog and the store of its experts.
+    /// Its model over `parts`, a catalog and the store of its experts, its tables opened by `tables`.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>>;
 }
 
@@ -501,8 +552,9 @@ where
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
-        <Spec<M::Choices> as LoadRouted<B, Q>>::load(backend, &prepared.spec, parts)
+        <Spec<M::Choices> as LoadRouted<B, Q>>::load(backend, &prepared.spec, parts, tables)
     }
 }
 

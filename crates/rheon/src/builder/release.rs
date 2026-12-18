@@ -33,8 +33,8 @@ use serde_json::Value;
 
 use super::{
     family::{
-        ConfigOf, ExpertParts, ExpertSource, Form, FromFolder, LoadDense, LoadRouted, Loaded,
-        Migrate, Model, Opened, OptionsOf, Tensors,
+        ConfigOf, DiskTables, ExpertParts, ExpertSource, Form, FromFolder, LoadDense, LoadRouted,
+        Loaded, Migrate, Model, Opened, OptionsOf, Tensors,
     },
     guesser::Routers,
     text::{HasText, HasTokenizer},
@@ -82,6 +82,7 @@ impl<S: Sizes> Model for Release<S> {
     type Kind = <S::Model as Model>::Kind;
     const NAME: &'static str = S::NAME;
     const OWN_EXPERTS: bool = S::Model::OWN_EXPERTS;
+    const TABLES: bool = S::Model::TABLES;
 
     fn tagged(document: &Value) -> bool {
         S::Model::tagged(document)
@@ -172,8 +173,9 @@ impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadDense<B, Q>>> LoadDense<B, Q>
         tensors: &Opened<'_, T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model>> {
-        S::Model::load(backend, tensors, config, options)
+        S::Model::load(backend, tensors, config, options, tables)
     }
 }
 
@@ -245,7 +247,8 @@ impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadRouted<B, Q>>> LoadRouted<B, 
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, E>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<E>>> {
-        S::Model::load(backend, prepared, parts)
+        S::Model::load(backend, prepared, parts, tables)
     }
 }

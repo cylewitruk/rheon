@@ -37,8 +37,8 @@ let llama: Llama<B, Q> = spec::build(resolved, backend, &format, &source)?;
 
 A family that isn't described so implements `Model` itself: its choices as associated types, and `layout(config)`, its parts in
 order. A family's loader reads the weights into a `Loaded`, each part made by `Part::mixer`, `Part::feed`, `Part::experts` or
-`Part::tokens`, and calls `Decoder::new(backend, config, loaded)`. A mixer's or feed's part holds its weights and its entry into
-the streams by `Arc`, so parts may share them; a token part's weights are its own.
+`Part::tokens`, and calls `Decoder::new(backend, config, loaded)`. A part holds its weights and its entry into the streams, if it
+has one, by `Arc`, so parts may share them.
 
 ## State
 
@@ -55,10 +55,13 @@ the streams by `Arc`, so parts may share them; a token part's weights are its ow
   declaration as often as asked, each mixer's run with its own state. A spec resolves once into the decoder's layout, each part
   naming its declaration and each state its writer (`Resolved`), and loads each declaration once onto a backend (`load`): two kinds
   of mixers (`Either`), grouped attention of plain or gated keys, over all rows or those an index picks, with or without norms of
-  heads, turned whole, in part or not, gated delta attention, a gated feed and one scaled by a gate, plain residuals, gated streams
-  and table ends, norms stored as applied or less one; a model of them equals one built by hand of the same tensors
-  (`tests/spec_pieces.rs`), and Qwen4's loader loads its mixers and streams by them, its bytes unchanged. `build` makes the resolved spec a decoder of
-  `Described` choices, whose settings are the resolved spec and whose layout each step borrows; the parts that run one declaration
+  heads, turned whole, in part or not, gated delta attention, a gated feed and one scaled by a gate, plain residuals, gated streams,
+  n-grams and table ends, norms stored as applied or less one. A layer's token part (`Layer::tokens`) writes a state of its own and
+  enters the streams by no weights; what opens its tables is handed to loading (`OpenTables`), which reads them into memory or takes
+  rows the host gathers. A model of them equals one built by hand of the same tensors, its tables in memory or the host's
+  (`tests/spec_pieces.rs`), and Qwen4's loader loads its mixers, streams and n-grams by them, its bytes unchanged. `build` makes the
+  resolved spec a decoder of `Described` choices, whose settings are the resolved spec and what loading found (`Running`), and whose
+  layout each step borrows; the parts that run one declaration
   share its weights by `Arc`, and the engine shares the resolved spec with it. Llama and Qwen3.5 are their specs, and layers
   run twice give the bytes of their copies. Terms installed by address (`with_term_records`) attach to one part (`parts.N`) or to
   a declaration run more than once (`declared.D`), whose record every part that runs it reads beside its own, and which trains as

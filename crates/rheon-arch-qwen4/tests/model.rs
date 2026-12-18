@@ -3,12 +3,14 @@
 //! delta attention and one of indexed attention, past its budget.
 
 use std::{
-    assert_matches, fs,
+    assert_matches,
+    cell::Cell,
+    fs,
     sync::{Arc, Mutex},
 };
 
 use rheon_arch_qwen4::{
-    Config, Experts, FeedKind, LayerKind, Qwen4, hash, load_dense, load_with_rows,
+    Config, Experts, FeedKind, LayerKind, Qwen4, Qwen4Moe, hash, load_dense, load_with_rows,
 };
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
@@ -18,6 +20,7 @@ use rheon_core::{
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
+use rheon_decoder::{Model, Work, spec::OpenTables};
 use rheon_experts::Resident;
 use rheon_layers::{
     base::{Embedding, Loader},
@@ -402,7 +405,7 @@ fn with_rows(
         tensors,
         held,
         routed,
-        from_host.then_some(&open),
+        &from_host.then_some(&open),
     );
     (model.unwrap(), asked.into_inner().unwrap())
 }
@@ -473,6 +476,117 @@ fn an_opener_is_asked_for_each_layers_tables_in_order_and_only_then_are_rows_the
         .map(|&l| vec![format!("{}.weight", table(l))])
         .collect();
     opened_as(&source, &Whole(&source), &whole, &want);
+}
+
+/// Opens the first table it is asked for as rows the host gathers of `tensors`, and reads the others into memory.
+struct FirstOnly<'a, T> {
+    tensors: &'a T,
+    asked: Cell<usize>,
+}
+
+impl<T: TensorSource> OpenTables for FirstOnly<'_, T> {
+    type Rows = HostRows;
+
+    fn open(&self, names: &[String]) -> rheon_core::Result<Option<HostRows>> {
+        let first = self.asked.replace(self.asked.get() + 1) == 0;
+        first.then(|| HostRows::of(self.tensors, names)).transpose()
+    }
+}
+
+/// The model with experts of `config` of `tensors`, its experts of `source`, the first table it asks for gathered by the host and the
+/// others in memory: whether each of its n-gram parts' rows are the host's, in order, the stages that make or bind them, and its scores
+/// of the fixture's tokens.
+fn mixed(
+    source: &Source,
+    tensors: &impl TensorSource,
+    config: &Config,
+) -> (Vec<bool>, usize, Vec<u32>) {
+    let (backend, catalog, store) = every_expert(source, config).unwrap();
+    let routed = |_: &Backend, _: &ExpertCatalog<Experts<Dense>>, _: &Resident<Backend>| Ok(OnHost);
+    let open = FirstOnly {
+        tensors,
+        asked: Cell::new(0),
+    };
+    let held = (catalog, store);
+    let model: WithRows =
+        load_with_rows(backend, config, &Dense, tensors, held, routed, &open).unwrap();
+    let layout = <Qwen4Moe<Dense, HostRows> as Model>::layout(config).unwrap();
+    let tokens_parts = (layout.iter().enumerate())
+        .filter(|(_, work)| matches!(work, Work::Tokens(_)))
+        .map(|(at, _)| model.config().rows_from_host(u16::try_from(at).unwrap()));
+    let mut sequence = Sequence::new(model.state().unwrap());
+    let scores = bits(&step(
+        (&model, model.config()),
+        &mut sequence,
+        &tokens(source),
+    ));
+    (tokens_parts.collect(), host_stages(model.config()), scores)
+}
+
+/// The fixture's tensors, the n-grams of two layers swapped: each is read for the other's place among them, when they are listed the
+/// other way round.
+struct Swapped<'a>(&'a Safetensors<Vec<u8>>, [String; 2]);
+
+impl Swapped<'_> {
+    /// The fixture's name of what `name` reads.
+    fn of(&self, name: &str) -> String {
+        let [a, b] = &self.1;
+        match (name.strip_prefix(a.as_str()), name.strip_prefix(b.as_str())) {
+            (Some(rest), _) => format!("{b}{rest}"),
+            (_, Some(rest)) => format!("{a}{rest}"),
+            _ => name.into(),
+        }
+    }
+}
+
+impl TensorSource for Swapped<'_> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        TensorSource::tensor(self.0, &self.of(name))
+    }
+
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        TensorSource::raw(self.0, &self.of(name))
+    }
+}
+
+#[test]
+fn an_opener_may_take_one_layers_rows_from_the_host_and_read_anothers_into_memory() {
+    let source = source("moe");
+    let mut config = config("moe");
+    let layers = config.ngrams.as_ref().unwrap().layers.clone();
+    let ple = |layer: usize| format!("model.layers.{layer}.ple.");
+
+    // The first in the model's order reads the host's rows, the second its tables in memory, whose ids and rows are planned alone; and
+    // its scores are those of all its tables in memory. The same with the layers listed the other way round, each read for its place.
+    let tensors = &*source;
+    let swapped = Swapped(&source, [ple(layers[0]), ple(layers[1])]);
+    for reversed in [false, true] {
+        if reversed {
+            config.ngrams.as_mut().unwrap().layers.reverse();
+        }
+        let (hosted, stages, scores) = if reversed {
+            mixed(&source, &swapped, &config)
+        } else {
+            mixed(&source, tensors, &config)
+        };
+        let memory = if reversed {
+            with_rows(&source, &swapped, &config, false).0
+        } else {
+            with_rows(&source, tensors, &config, false).0
+        };
+        let mut sequence = Sequence::new(memory.state().unwrap());
+        let want = bits(&step(
+            (&memory, memory.config()),
+            &mut sequence,
+            &tokens(&source),
+        ));
+        assert_eq!(
+            (hosted, stages),
+            (vec![true, false], 2),
+            "reversed: {reversed}"
+        );
+        assert_eq!(scores, want, "reversed: {reversed}");
+    }
 }
 
 #[test]
