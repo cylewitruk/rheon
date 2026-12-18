@@ -52,8 +52,9 @@ has one, by `Arc`, so parts may share them.
   [DeepSeek-V4.1](../rheon-arch-deepseek4/README.md#measured)).
 - **Described in code** (`spec`): pieces' descriptions apart from backend and format (`Describe`), a model's choices
   (`Choices`, `Composed`), and a `Spec` of declarations, each a part's weights named once, and the parts that run them, a
-  declaration as often as asked, each mixer's run with its own state. A spec resolves once into the decoder's layout, each part
-  naming its declaration and each state its writer (`Resolved`), and loads each declaration once onto a backend (`load`): two kinds
+  declaration as often as asked, each mixer's run with its own state unless its layer names the states it uses and the values it
+  passes (`Layer::uses`, `Layer::passes`). A spec resolves once into the decoder's layout, each part naming its declaration and
+  each state its writer, names numbered (`Resolved`) and refused where they don't resolve (`tests/spec_load.rs`), and loads each declaration once onto a backend (`load`): two kinds
   of mixers (`Either`), grouped attention of plain or gated keys, over all rows or those an index picks, with or without norms of
   heads, turned whole, in part or not, gated delta attention, a gated feed and one scaled by a gate, plain residuals, gated streams,
   n-grams and table ends, norms stored as applied or less one. A layer's token part (`Layer::tokens`) writes a state of its own and

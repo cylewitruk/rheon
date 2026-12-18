@@ -2,13 +2,10 @@
 
 use std::assert_matches;
 
-use rheon_core::{
-    Error,
-    ir::{Effect, StateUse},
-};
+use rheon_core::{Error, ir::Effect};
 use rheon_decoder::spec::{
     AttentionSpec, Composed, Declaration, GatedSpec, GroupedSpec, HeadSizes, Layer, Name, PartKind,
-    Passed, PlainSpec, Spec, States, TableSpec,
+    Passed, PlainSpec, Spec, TableSpec, UsedState,
 };
 use rheon_layers::{
     attn::{Frequencies, Scaling},
@@ -96,7 +93,7 @@ fn an_ordinary_model_declares_each_layers_weights_and_runs_each_once() {
         ]
     );
 
-    // Each runs once, in order, a mixer with a state of its own and a feed with none.
+    // Each runs once, in order, its states by default and passing nothing.
     let runs = spec.runs();
     assert_eq!(runs.len(), 6);
     assert!(
@@ -104,13 +101,10 @@ fn an_ordinary_model_declares_each_layers_weights_and_runs_each_once() {
             .enumerate()
             .all(|(at, run)| run.part.at() as usize == at)
     );
-    for run in runs {
-        let state = match run.part.kind() {
-            PartKind::Mixer => Some(States::Fresh),
-            PartKind::Feed | PartKind::Experts | PartKind::Tokens => None,
-        };
-        assert_eq!(run.states, state);
-    }
+    assert!(
+        runs.iter()
+            .all(|run| run.states.is_none() && run.passed == Passed::default())
+    );
     assert_eq!(
         (spec.last_name(), spec.prefix()),
         (Some("norm"), Some("model"))
@@ -139,14 +133,51 @@ fn layers_declared_once_run_twice_share_their_weights_and_not_their_states() {
     let at = |run: usize| runs[run].part.at();
     assert!((0..4).all(|run| at(run) == at(run + 4)));
 
-    // Every mixer's run has a state of its own, pass after pass.
+    // Every mixer's run has its states by default, a state of its own, pass after pass.
     let mixers = runs.iter().filter(|run| run.part.kind() == PartKind::Mixer);
-    assert!(
-        mixers.clone().count() == 4
-            && mixers
-                .into_iter()
-                .all(|run| run.states == Some(States::Fresh))
+    assert!(mixers.clone().count() == 4 && mixers.into_iter().all(|run| run.states.is_none()));
+}
+
+#[test]
+fn what_a_layer_names_its_parts_use_and_pass_is_kept_by_every_run_of_it() {
+    // A layer whose mixer reads a state and writes a value, both named, and whose feed is declared plainly.
+    let reads = vec![UsedState::named("keys", Effect::ReadsKept)];
+    let writes = Passed {
+        reads: Vec::new(),
+        writes: vec!["picks".into()],
+    };
+    let mut spec = Spec::<Dense>::new(HIDDEN).layers(1, |layer| {
+        layer
+            .mixer(attention(), "self_attn")
+            .after("input_layernorm")
+            .uses(reads.clone())
+            .passes(writes.clone());
+        layer.feed(feed(), "mlp").after("post_attention_layernorm");
+    });
+    let layers = spec.declare_layers(1, |layer| {
+        layer
+            .mixer(attention(), "self_attn")
+            .after("input_layernorm")
+            .uses(reads.clone())
+            .passes(writes.clone());
+    });
+    spec.run(&layers).unwrap();
+    spec.run(&layers).unwrap();
+
+    // Run by `layers` and by `run`, again and again, each mixer's run uses and passes what its layer named.
+    let runs = spec.runs();
+    assert_eq!(runs.len(), 4);
+    for at in [0, 2, 3] {
+        assert_eq!(
+            (&runs[at].states, &runs[at].passed),
+            (&Some(reads.clone()), &writes)
+        );
+    }
+    assert_eq!(
+        (&runs[1].states, &runs[1].passed),
+        (&None, &Passed::default())
     );
+    assert_eq!(layers[0].runs(), &runs[2..3]);
 }
 
 #[test]
@@ -169,40 +200,28 @@ fn declarations_of_equal_pieces_stay_apart() {
 }
 
 #[test]
-fn a_mixer_may_use_states_it_is_given_and_any_part_pass_values() {
+fn a_part_run_alone_keeps_the_states_and_values_it_is_given() {
     let mut spec = Spec::<Dense>::new(HIDDEN);
     let mixer = spec.declare_mixer(attention(), "self_attn", "input_layernorm");
     let feed = spec.declare_feed(feed(), "mlp", "post_attention_layernorm");
 
-    // A mixer reading another part's state and writing a value; a feed reading it, as Gemma's per-layer input would be read.
-    let read = vec![StateUse {
-        state: 0,
-        effect: Effect::ReadsKept,
-    }];
+    // A mixer reading another part's state and writing a value; a feed reading it, as Gemma's per-layer input would be read, which
+    // resolving refuses.
+    let read = vec![UsedState::named("keys", Effect::ReadsKept)];
     let writes = Passed {
         reads: Vec::new(),
-        writes: vec![0],
+        writes: vec!["input".into()],
     };
     let reads = Passed {
-        reads: vec![0],
+        reads: vec!["input".into()],
         writes: Vec::new(),
     };
-    spec.run_part(mixer, Some(States::Given(read.clone())), writes.clone())
+    spec.run_part(mixer, Some(read.clone()), writes.clone())
         .unwrap();
     spec.run_part(feed, None, reads.clone()).unwrap();
     let runs = spec.runs();
-    assert_eq!(
-        (&runs[0].states, &runs[0].passed),
-        (&Some(States::Given(read)), &writes)
-    );
+    assert_eq!((&runs[0].states, &runs[0].passed), (&Some(read), &writes));
     assert_eq!((&runs[1].states, &runs[1].passed), (&None, &reads));
-
-    // A feed keeps no states.
-    let none = Some(States::Given(Vec::new()));
-    assert_matches!(
-        spec.run_part(feed, none, Passed::default()),
-        Err(Error::InvalidConfig(_))
-    );
 }
 
 #[test]

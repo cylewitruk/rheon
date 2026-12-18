@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use rheon_core::{DType, Error, Result, ir::StateUse};
+use rheon_core::{DType, Error, Result, ir::Effect};
 use rheon_layers::{
     attn::{Frequencies, PooledIndex, Softmax, sources::All},
     ffn::SwigluArithmetic,
@@ -822,43 +822,81 @@ impl<K: Kind> From<Handle<K>> for PartRef {
     }
 }
 
-/// The states a mixer's run uses.
+/// A state that a run uses: one of its own, or one named in the spec, which one run writes and others read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum States {
-    /// One of its own, which it writes: attention's keys and values.
-    Fresh,
-    /// These, in order: another part's, several, or none, for a mixer that keeps nothing.
-    Given(Vec<StateUse>),
+pub enum StateRef {
+    /// Its own, which it writes.
+    Own,
+    /// The one of this name.
+    Named(String),
 }
 
-/// The values of the step a run reads and writes, numbered in the model: none by default.
+/// A state that a run uses, and what it does with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsedState {
+    /// Which state.
+    pub state: StateRef,
+    /// What the run does with it.
+    pub effect: Effect,
+}
+
+impl UsedState {
+    /// A state of its own, which it writes.
+    pub const fn own() -> Self {
+        Self {
+            state: StateRef::Own,
+            effect: Effect::Writes,
+        }
+    }
+
+    /// The state named `name`, of which it does `effect`.
+    pub fn named(name: &str, effect: Effect) -> Self {
+        Self {
+            state: StateRef::Named(name.into()),
+            effect,
+        }
+    }
+}
+
+/// The values of the step a run reads and writes, by name: none by default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Passed {
     /// The values it reads, each written by an earlier run.
-    pub reads: Vec<u16>,
+    pub reads: Vec<String>,
     /// The values it writes, each once in the model.
-    pub writes: Vec<u16>,
+    pub writes: Vec<String>,
 }
 
-/// A part that runs: a declaration, for a mixer the states its run uses, and the values it passes. Two runs of one declaration
-/// share its weights, not their states.
+/// A part that runs: a declaration, the states it uses if they are given, and the values it passes. Two runs of one declaration
+/// share its weights, not their states of their own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     /// What runs.
     pub part: PartRef,
-    /// The states it uses, for a mixer.
-    pub states: Option<States>,
-    /// The values of the step it reads and writes, whatever its kind.
+    /// The states it uses, in order, if they are given: a mixer's alone. By default a mixer or a part of tokens writes one of its own.
+    pub states: Option<Vec<UsedState>>,
+    /// The values of the step it reads and writes: a mixer's alone.
     pub passed: Passed,
 }
 
-/// A layer's parts, declared together, in order.
+impl Run {
+    /// A run of `part`, its states by default and passing nothing.
+    fn of(part: PartRef) -> Self {
+        Self {
+            part,
+            states: None,
+            passed: Passed::default(),
+        }
+    }
+}
+
+/// A layer's parts, declared together, as each runs: in order, with the states and values it was declared with.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LayerParts(Vec<PartRef>);
+pub struct LayerParts(Vec<Run>);
 
 impl LayerParts {
-    /// Its parts, in order.
-    pub fn parts(&self) -> &[PartRef] {
+    /// Its parts' runs, in order.
+    pub fn runs(&self) -> &[Run] {
         &self.0
     }
 }
@@ -890,7 +928,7 @@ struct Drafted<C: Choices> {
     join: Desc<C::Join>,
     name: Name,
     declared: Vec<Declaration<C>>,
-    parts: Vec<PartRef>,
+    runs: Vec<Run>,
     last: Option<String>,
 }
 
@@ -966,7 +1004,7 @@ impl<C: Choices> Spec<C> {
 
     /// Its layer that guesses, after the trunk: joined to the trunk as `join` describes, its tensors named under `name`, its layers and
     /// last merge as `draft` declares them. Its declarations are its own, apart from the trunk's; each of its parts runs once, in
-    /// order, a mixer with a state of its own. Its layers are numbered on from the trunk's declared so far, as their experts are in
+    /// order, as it was declared. Its layers are numbered on from the trunk's declared so far, as their experts are in
     /// the store.
     #[must_use]
     pub fn draft(
@@ -982,7 +1020,7 @@ impl<C: Choices> Spec<C> {
                 join,
                 name,
                 declared: Vec::new(),
-                parts: Vec::new(),
+                runs: Vec::new(),
                 last: None,
             },
         };
@@ -1051,10 +1089,10 @@ impl<C: Choices> Spec<C> {
                     id: self.id,
                     number: n,
                     prefix: Name::under(&format!("layers.{n}")),
-                    parts: Vec::new(),
+                    runs: Vec::new(),
                 };
                 layer(&mut declaring);
-                LayerParts(declaring.parts)
+                LayerParts(declaring.runs)
             })
             .collect()
     }
@@ -1063,49 +1101,30 @@ impl<C: Choices> Spec<C> {
     #[must_use]
     pub fn layers(mut self, count: usize, layer: impl FnMut(&mut Layer<'_, C>)) -> Self {
         let layers = self.declare_layers(count, layer);
-        let parts = layers
-            .iter()
-            .flat_map(|layer| layer.parts().iter().copied());
-        self.runs.extend(parts.map(fresh));
+        self.runs
+            .extend(layers.into_iter().flat_map(|layer| layer.0));
         self
     }
 
-    /// Runs `layers`' parts again, in order, each mixer with a state of its own. Fails, running none, for a part of another spec's.
+    /// Runs `layers`' parts again, in order, each with the states and values it was declared with: a state of its own is another, and
+    /// a named state written again is refused when the spec is resolved. Fails, running none, for a part of another spec's.
     pub fn run(&mut self, layers: &[LayerParts]) -> Result<()> {
-        let parts = || {
-            layers
-                .iter()
-                .flat_map(|layer| layer.parts().iter().copied())
-        };
-        parts().try_for_each(|part| self.check(part))?;
-        self.runs.extend(parts().map(fresh));
+        let runs = || layers.iter().flat_map(LayerParts::runs);
+        runs().try_for_each(|run| self.check(run.part))?;
+        self.runs.extend(runs().cloned());
         Ok(())
     }
 
-    /// Runs `part` once: a mixer using `states`, or a state of its own if none are given, reading and writing values as `passed`
-    /// says. Fails for a part of another spec's, or a part of another kind given states.
+    /// Runs `part` once: using `states`, or its states by default if none are given, reading and writing values as `passed` says.
+    /// Fails for a part of another spec's.
     pub fn run_part(
         &mut self,
         part: impl Into<PartRef>,
-        states: Option<States>,
+        states: Option<Vec<UsedState>>,
         passed: Passed,
     ) -> Result<()> {
         let part = part.into();
         self.check(part)?;
-        match (part.kind, &states) {
-            (PartKind::Mixer, _) | (_, None) => {}
-            (PartKind::Tokens, Some(_)) => {
-                return Err(Error::InvalidConfig(
-                    "a part that reads the step's tokens can't be given states: it writes one of its own".into(),
-                ));
-            }
-            (kind, Some(_)) => {
-                return Err(Error::InvalidConfig(format!(
-                    "a part of kind {kind:?} keeps no states"
-                )));
-            }
-        }
-        let states = states.or(fresh(part).states);
         self.runs.push(Run {
             part,
             states,
@@ -1198,16 +1217,6 @@ fn joined(under: Option<&str>, part: &str) -> String {
     }
 }
 
-/// A run of `part`, a mixer with a state of its own.
-fn fresh(part: PartRef) -> Run {
-    let states = (part.kind == PartKind::Mixer).then_some(States::Fresh);
-    Run {
-        part,
-        states,
-        passed: Passed::default(),
-    }
-}
-
 fn declared<D>(piece: D, name: Name, entry: Option<Name>) -> Declared<D> {
     Declared { piece, name, entry }
 }
@@ -1245,10 +1254,10 @@ impl<C: Choices> Drafting<C> {
             id: self.id,
             number: self.number,
             prefix: drafted.name.child(name),
-            parts: Vec::new(),
+            runs: Vec::new(),
         };
         layer(&mut declaring);
-        drafted.parts.extend(declaring.parts);
+        drafted.runs.extend(declaring.runs);
         self.number += 1;
         self
     }
@@ -1261,14 +1270,15 @@ impl<C: Choices> Drafting<C> {
 }
 
 /// A layer being declared: each piece named declares its weights under the layer's name, or as the layer's own if its name is empty;
-/// [`after`](Self::after) names its part's entry into the streams.
+/// [`after`](Self::after) names its part's entry into the streams, and [`uses`](Self::uses) and [`passes`](Self::passes) what its runs
+/// use and pass.
 pub struct Layer<'s, C: Choices> {
     declared: &'s mut Vec<Declaration<C>>,
     id: SpecId,
     /// Its number among the spec's layers.
     number: usize,
     prefix: Name,
-    parts: Vec<PartRef>,
+    runs: Vec<Run>,
 }
 
 impl<C: Choices> Layer<'_, C> {
@@ -1316,10 +1326,10 @@ impl<C: Choices> Layer<'_, C> {
     pub fn beside(&mut self, feed: Desc<C::Feed>, name: &str) -> &mut Self {
         let name = self.named(name);
         let last = self
-            .parts
+            .runs
             .last()
             .expect("experts declared before a feed beside them");
-        let Declaration::Experts(declared) = &mut self.declared[last.at as usize] else {
+        let Declaration::Experts(declared) = &mut self.declared[last.part.at as usize] else {
             panic!("a feed beside a part that isn't experts");
         };
         declared.beside = Some(Beside { feed, name });
@@ -1329,7 +1339,7 @@ impl<C: Choices> Layer<'_, C> {
     /// Declares `declaration` as the layer's next part.
     fn push<K: Kind>(&mut self, declaration: Declaration<C>) -> &mut Self {
         let handle: Handle<K> = declare(self.declared, self.id, declaration);
-        self.parts.push(handle.into());
+        self.runs.push(Run::of(handle.into()));
         self
     }
 
@@ -1348,14 +1358,42 @@ impl<C: Choices> Layer<'_, C> {
     ///
     /// If no part of the layer is declared yet, or the last reads the step's tokens, which enters them by no weights.
     pub fn after(&mut self, entry: &str) -> &mut Self {
-        let last = self.parts.last().expect("a part declared before its entry");
+        let last = self.runs.last().expect("a part declared before its entry");
         let entry = Some(self.prefix.child(entry));
-        match &mut self.declared[last.at as usize] {
+        match &mut self.declared[last.part.at as usize] {
             Declaration::Mixer(declared) => declared.entry = entry,
             Declaration::Feed(declared) => declared.entry = entry,
             Declaration::Experts(declared) => declared.entry = entry,
             Declaration::Tokens(_) => panic!("a part of tokens enters the streams by no weights"),
         }
+        self
+    }
+
+    /// Names the states that the part declared last uses, in order: a mixer's alone, which by default writes one of its own.
+    ///
+    /// # Panics
+    ///
+    /// If no part of the layer is declared yet.
+    pub fn uses(&mut self, states: impl IntoIterator<Item = UsedState>) -> &mut Self {
+        let last = self
+            .runs
+            .last_mut()
+            .expect("a part declared before its uses");
+        last.states = Some(states.into_iter().collect());
+        self
+    }
+
+    /// Names the values of the step that the part declared last reads and writes: a mixer's alone.
+    ///
+    /// # Panics
+    ///
+    /// If no part of the layer is declared yet.
+    pub fn passes(&mut self, passed: Passed) -> &mut Self {
+        let last = self
+            .runs
+            .last_mut()
+            .expect("a part declared before what it passes");
+        last.passed = passed;
         self
     }
 }

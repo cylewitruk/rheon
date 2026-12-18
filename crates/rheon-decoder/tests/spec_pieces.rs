@@ -24,7 +24,7 @@ use rheon_decoder::{
         self, AttentionSpec, ComparedChoices as _, Composed, GatedDeltaNames, GatedDeltaSpec,
         GatedGroupedSpec, GatedSpec, GroupedSpec, HeadSizes, InMemory, Layer, LoadCx,
         LoadKeys as _, LoadMixer, LoadTokens, NGramsSpec, Name, Passed, PlainSpec, RmsHeadsSpec,
-        ScaledSpec, Spec, States as Uses, TableSpec, build, build_shared, load,
+        ScaledSpec, Spec, TableSpec, UsedState, build, build_shared, load,
     },
 };
 use rheon_layers::{
@@ -774,16 +774,19 @@ fn a_rotation_wider_than_keys_or_of_odd_width_is_refused_before_loading() {
 
 #[test]
 fn gated_delta_that_doesnt_write_one_state_of_its_own_is_refused_before_loading() {
-    let used = |state, effect| StateUse { state, effect };
+    let used = |name, effect| UsedState::named(name, effect);
     let given = [
         // A second run that reads what the first wrote.
         (
-            vec![None, Some(vec![used(0, Effect::ReadsKept)])],
+            vec![
+                Some(vec![used("delta", Effect::Writes)]),
+                Some(vec![used("delta", Effect::ReadsKept)]),
+            ],
             "gated delta attention that doesn't write its own state",
         ),
         // A run that writes two states.
         (
-            vec![Some(vec![used(0, Effect::Writes), used(1, Effect::Writes)])],
+            vec![Some(vec![UsedState::own(), used("more", Effect::Writes)])],
             "a layer of one state, given 2",
         ),
     ];
@@ -791,8 +794,8 @@ fn gated_delta_that_doesnt_write_one_state_of_its_own_is_refused_before_loading(
         let mut spec = bare::<Choices>().rows(T);
         let delta = spec.declare_mixer(Or::First(delta()), "delta", "norm");
         for states in &runs {
-            let states = states.clone().map(Uses::Given);
-            spec.run_part(delta, states, Passed::default()).unwrap();
+            spec.run_part(delta, states.clone(), Passed::default())
+                .unwrap();
         }
         let resolved = spec.resolve().unwrap();
         let refused = load(&resolved, &Backend::new(), &Dense, &Untouched, &InMemory).map(|_| ());
@@ -962,24 +965,27 @@ fn a_spec_of_ngrams_names_their_matrices_and_their_tables_apart() {
 }
 
 #[test]
-fn a_part_of_tokens_is_given_no_states_and_passes_no_values() {
+fn a_part_of_tokens_given_states_or_passing_values_is_refused() {
     let one = |spec: &mut Spec<Tokened>| {
         let layers = spec.declare_layers(1, |layer| {
             layer.tokens(ngrams(), "ple");
         });
-        layers[0].parts()[0]
+        layers[0].runs()[0].part
     };
 
-    // Given states, it is refused as it is run.
+    // Given states, it is refused as the spec is resolved.
     let mut spec = bare::<Tokened>();
     let part = one(&mut spec);
-    let given = spec.run_part(part, Some(Uses::Given(Vec::new())), Passed::default());
-    assert_matches!(given, Err(Error::InvalidConfig(m)) if m.contains("can't be given states"));
+    spec.run_part(part, Some(Vec::new()), Passed::default())
+        .unwrap();
+    assert_matches!(spec.resolve().map(drop), Err(Error::InvalidConfig(m)) if m.contains("is given states"));
 
     // Passing values, it is refused as the spec is resolved.
+    let mut spec = bare::<Tokened>();
+    let part = one(&mut spec);
     let writes = Passed {
         reads: Vec::new(),
-        writes: vec![0],
+        writes: vec!["input".into()],
     };
     spec.run_part(part, None, writes).unwrap();
     assert_matches!(spec.resolve().map(drop), Err(Error::InvalidConfig(m)) if m.contains("passes values"));

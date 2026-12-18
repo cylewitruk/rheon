@@ -79,7 +79,8 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   writer) or only what was kept (`ReadsKept`). A plan writes all of a sequence's states or none, and then advances nothing.
   So a rewrite gives each effect to one stage. The whole plan is checked before anything is encoded, and a lowerer gets
   a state only as its stage declared it. A decoder's part names the states it uses, each once (`Uses`), and its mixer is handed one
-  held state for each, in that order.
+  held state for each, in that order. A spec names states and values, and resolving gives the names these numbers; the IR keeps
+  only numbers.
 - **Values a part passes** to later parts (`Passing`) live in the step from the writer to the last reader, across its cuts. A model whose
   part reads one before a part writes it, or where two write it, is refused. They aren't kept with the sequence: after a check kept in
   part, or a fork, the next step makes them again from the kept states.
