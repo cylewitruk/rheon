@@ -29,11 +29,11 @@ fn a_default_and_entries_for_single_matrices() {
 fn what_the_format_cannot_read_is_named() {
     for (block, name) in [
         (r#"{"bits": 4}"#, "group_size"),
-        (r#"{"bits": 5, "group_size": 64}"#, "the default"),
+        (r#"{"bits": 7, "group_size": 64}"#, "the default"),
         (r#"{"bits": 4, "group_size": 48}"#, "the default"),
         (r#"{"bits": 4, "group_size": 64, "mode": "nf4"}"#, "nf4"),
         (
-            r#"{"bits": 4, "group_size": 64, "x.y": {"bits": 3, "group_size": 64}}"#,
+            r#"{"bits": 4, "group_size": 64, "x.y": {"bits": 7, "group_size": 64}}"#,
             "x.y",
         ),
         (

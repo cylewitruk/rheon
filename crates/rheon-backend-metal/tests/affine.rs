@@ -22,7 +22,7 @@ const ONE: &[u8] =
 const MANY: &[u8] =
     include_bytes!("../../rheon-quant-mlx/tests/fixtures/mlx_affine_gpu_many.safetensors");
 
-const BF16_CASES: [&str; 15] = [
+const BF16_CASES: [&str; 27] = [
     "8x64.4.64.bf16",
     "70x64.2.32.bf16",
     "64x128.8.64.bf16",
@@ -38,10 +38,32 @@ const BF16_CASES: [&str; 15] = [
     "17x384.2.128.bf16",
     "3x64.1.32.bf16",
     "12x1024.1.64.bf16",
+    "24x512.3.64.bf16",
+    "21x512.5.128.bf16",
+    "10x256.6.32.bf16",
+    "16x1024.3.32.bf16",
+    "9x512.6.64.bf16",
+    "30x192.3.64.bf16",
+    "5x320.5.64.bf16",
+    "33x96.6.32.bf16",
+    "17x384.5.128.bf16",
+    "8x128.3.128.bf16",
+    "70x64.6.64.bf16",
+    "8x128.5.128.bf16",
 ];
 /// Cases whose stored and rounded products are the same bytes.
 const EXACT: [&str; 3] = ["70x64.2.32.bf16", "16x512.2.64.bf16", "17x384.2.128.bf16"];
-const F32_CASES: [&str; 3] = ["24x512.4.64.f32", "70x128.8.64.f32", "30x192.2.64.f32"];
+const F32_CASES: [&str; 9] = [
+    "24x512.4.64.f32",
+    "70x128.8.64.f32",
+    "30x192.2.64.f32",
+    "24x512.3.64.f32",
+    "70x128.6.64.f32",
+    "30x192.5.64.f32",
+    "20x128.3.32.f32",
+    "12x512.5.64.f32",
+    "9x256.6.32.f32",
+];
 
 /// The direction of a product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,6 +468,12 @@ fn fused_products_are_the_same_for_any_number_of_rows() {
         (1, 32, [3, 64], DType::BF16),
         (1, 128, [8, 256], DType::F32),
         (8, 32, [40, 256], DType::BF16),
+        (3, 64, [24, 512], DType::BF16),
+        (3, 32, [9, 96], DType::F32),
+        (5, 128, [8, 256], DType::BF16),
+        (5, 32, [16, 64], DType::F32),
+        (6, 64, [8, 256], DType::BF16),
+        (6, 32, [7, 160], DType::BF16),
     ] {
         let params = AffineParams::new(bits, group).unwrap();
         let [rows, cols] = shape;

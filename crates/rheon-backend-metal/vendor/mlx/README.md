@@ -33,6 +33,9 @@ In `loader.h`, `quantized.h` and `mma.h`:
 - `BlockLoader`, `QuantizedBlockLoader` and `store_result_safe` form pointers past the data in a short tile, for lanes that then
   do nothing. Now they keep the base pointer and an index, and use it in range.
 
+In `quantized.h`, `QuantizedBlockLoader` multiplies a row's place by its bytes a pack before it divides by the values a pack, in 32
+bits, so a start or a stride whose bytes fit can overflow first, at up to 8 times their size. Now it multiplies in 64 bits.
+
 In `steel_gemm_fused.h`, the arguments for adding to another matrix are only read where they exist.
 
 The router's scores, and the gate of a pooled index, use `gemv_t` with its matrix's rows and columns exchanged (`exchange` in `src/kernels.rs`): the same terms

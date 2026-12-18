@@ -4,6 +4,7 @@
   value, so each scale and bias pair gives one element, repeated.
 - One rectangular 4-bit matrix per size, with bf16 scales: its product with one bf16 row, and with one f32 row, in both
   directions, and with 32 bf16 rows at once.
+- The same at 3, 5 and 6 bits, named `bits.size`, after them.
 """
 
 from pathlib import Path
@@ -33,10 +34,12 @@ out |= {
     "tie.embedding": mx.dequantize(weight, scales, biases, group_size=32, bits=4),
 }
 
-for rows, cols in [(8, 64), (8, 128), (24, 512), (64, 512)]:
-    name = f"{rows}x{cols}"
+SIZES = [(8, 64), (8, 128), (24, 512), (64, 512)]
+WIDTHS = [(bits, rows, cols) for bits in (3, 5, 6) for rows, cols in [(8, 128), (24, 512)]]
+for bits, rows, cols in [(4, *size) for size in SIZES] + WIDTHS:
+    name = f"{rows}x{cols}" if bits == 4 else f"{bits}.{rows}x{cols}"
     weight, scales, biases = mx.quantize(
-        mx.random.normal((rows, cols)), group_size=64, bits=4
+        mx.random.normal((rows, cols)), group_size=64, bits=bits
     )
     scales, biases = scales.astype(mx.bfloat16), biases.astype(mx.bfloat16)
     matrix = (weight, scales, biases)
@@ -50,7 +53,7 @@ for rows, cols in [(8, 64), (8, 128), (24, 512), (64, 512)]:
         f"{name}.x": x,
         f"{name}.y": y,
         f"{name}.one": mx.quantized_matmul(
-            x[:1], *matrix, transpose=True, group_size=64, bits=4
+            x[:1], *matrix, transpose=True, group_size=64, bits=bits
         ),
         f"{name}.one_f32": mx.quantized_matmul(
             x[:1].astype(mx.float32),
@@ -58,13 +61,13 @@ for rows, cols in [(8, 64), (8, 128), (24, 512), (64, 512)]:
             *wide,
             transpose=True,
             group_size=64,
-            bits=4,
+            bits=bits,
         ),
         f"{name}.many": mx.quantized_matmul(
-            x, *matrix, transpose=True, group_size=64, bits=4
+            x, *matrix, transpose=True, group_size=64, bits=bits
         ),
         f"{name}.back": mx.quantized_matmul(
-            y, *matrix, transpose=False, group_size=64, bits=4
+            y, *matrix, transpose=False, group_size=64, bits=bits
         ),
         f"{name}.back_f32": mx.quantized_matmul(
             y.astype(mx.float32),
@@ -72,7 +75,7 @@ for rows, cols in [(8, 64), (8, 128), (24, 512), (64, 512)]:
             *wide,
             transpose=False,
             group_size=64,
-            bits=4,
+            bits=bits,
         ),
     }
 mx.eval(*out.values())

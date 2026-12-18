@@ -7,7 +7,19 @@ use rheon_core::Error;
 use rheon_quant_mlx::{AffineParams, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
 
-const SIZES: [(usize, usize); 4] = [(8, 64), (8, 128), (24, 512), (64, 512)];
+/// Bits, rows and columns of each matrix: 4 bits first, then those whose values may cross a byte.
+const CASES: [(u8, usize, usize); 10] = [
+    (4, 8, 64),
+    (4, 8, 128),
+    (4, 24, 512),
+    (4, 64, 512),
+    (3, 8, 128),
+    (3, 24, 512),
+    (5, 8, 128),
+    (5, 24, 512),
+    (6, 8, 128),
+    (6, 24, 512),
+];
 
 fn file() -> Safetensors<&'static [u8]> {
     Safetensors::parse(include_bytes!("fixtures/mlx_affine_gpu.safetensors").as_slice()).unwrap()
@@ -16,23 +28,28 @@ fn file() -> Safetensors<&'static [u8]> {
 fn weight<'a>(
     file: &'a Safetensors<&'static [u8]>,
     name: &str,
+    bits: u8,
     group_size: usize,
 ) -> AffineWeight<'a> {
     let get = |part: &str| file.get(&format!("{name}.{part}")).unwrap();
-    let params = AffineParams::new(4, group_size).unwrap();
+    let params = AffineParams::new(bits, group_size).unwrap();
     AffineWeight::new(&get("weight"), &get("scales"), &get("biases"), params).unwrap()
 }
 
 /// Calls `check` with each matrix, its name and size, and a way to get its other tensors.
 fn each(check: impl Fn(&str, [usize; 2], &AffineWeight<'_>, &dyn Fn(&str) -> Vec<f32>)) {
     let file = file();
-    for (rows, cols) in SIZES {
-        let name = format!("{rows}x{cols}");
+    for (bits, rows, cols) in CASES {
+        let name = if bits == 4 {
+            format!("{rows}x{cols}")
+        } else {
+            format!("{bits}.{rows}x{cols}")
+        };
         let get = |part: &str| {
             let tensor = file.get(&format!("{name}.{part}")).unwrap();
             tensor.to_f32s().unwrap()
         };
-        check(&name, [rows, cols], &weight(&file, &name, 64), &get);
+        check(&name, [rows, cols], &weight(&file, &name, bits, 64), &get);
     }
 }
 
@@ -57,7 +74,7 @@ fn close(name: &str, got: &[f32], want: &[f32]) {
 #[test]
 fn embeddings_equal_the_gpu_at_halfway_points() {
     let file = file();
-    let weight = weight(&file, "tie", 32);
+    let weight = weight(&file, "tie", 4, 32);
     let want = file.get("tie.embedding").unwrap().to_f32s().unwrap();
     let got: Vec<f32> = (0..weight.rows())
         .flat_map(|row| weight.embedding(row))
@@ -155,7 +172,7 @@ fn rounded_products_need_bf16_scales_and_a_value_per_column() {
     let bytes = include_bytes!("fixtures/mlx_affine_rows.safetensors");
     let file = Safetensors::parse(bytes.as_slice()).unwrap();
     for kind in ["float16", "float32"] {
-        let weight = weight(&file, &format!("4.64.{kind}"), 64);
+        let weight = weight(&file, &format!("4.64.{kind}"), 4, 64);
         let got = weight.matvec_rounded(&vec![bf16::ZERO; weight.cols()]);
         assert_matches!(got, Err(Error::Unsupported(_)), "{kind}");
     }

@@ -1,14 +1,19 @@
 // Products and embeddings of matrices in MLX's affine format, in the CPU backend's arithmetic.
 //
-// A row of `cols` values is packed in 32-bit words, `32 / bits` values a word, the first in the lowest bits. Scales and biases are
+// A row of `cols` values is one stream of bits in 32-bit words, value `j` at bit `j bits`, low bits first; at 3, 5 and 6 bits a value
+// may cross a word. Scales and biases are
 // `f32` here, one each per group of `group` values. Stored weights are `scale q + bias`, a product then a sum; rounded and embedded
 // weights are the fused `fma(scale, q, bias)`, rounded to bf16 where the scales are bf16. Scales and biases are read in their stored
 // type, `kind`.
 
 __device__ __forceinline__ float quantized(const u32* row, u64 j, u32 bits) {
-    u32 per_word = 32u / bits;
-    u32 word = row[j / per_word];
-    return (float)((word >> ((u32)(j % per_word) * bits)) & ((1u << bits) - 1u));
+    u64 bit = j * bits;
+    u32 shift = (u32)(bit % 32u);
+    u32 value = row[bit / 32u] >> shift;
+    if (shift + bits > 32u) {
+        value |= row[bit / 32u + 1u] << (32u - shift);
+    }
+    return (float)(value & ((1u << bits) - 1u));
 }
 
 // The rounded weight of element `j` of a row whose scales and biases start at `s` and `b`: `bf16(fma(scale, q, bias))`.

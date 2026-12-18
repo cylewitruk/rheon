@@ -2,7 +2,8 @@
 
 One rectangular matrix per case (bits, group size, type of the scales), and what MLX computes from it: its product with
 a row in both directions, on the CPU with everything in f32, and its rows as embeddings, on the GPU in the scales' own
-type, or in f32 if that is f16. The bf16 copy of the embeddings is rounded on the CPU.
+type, or in f32 if that is f16. The bf16 copy of the embeddings is rounded on the CPU. `codes` are the packed values
+themselves: the matrix dequantized with a scale of 1 and a bias of 0.
 """
 
 from pathlib import Path
@@ -19,6 +20,16 @@ for bits, group, kind in [
     (4, 64, mx.float32),
     (8, 32, mx.bfloat16),
     (2, 128, mx.bfloat16),
+    # Widths whose values may cross a byte and a word.
+    (3, 32, mx.bfloat16),
+    (3, 64, mx.float16),
+    (3, 128, mx.float32),
+    (5, 32, mx.float32),
+    (5, 64, mx.bfloat16),
+    (5, 128, mx.bfloat16),
+    (6, 32, mx.bfloat16),
+    (6, 64, mx.float32),
+    (6, 128, mx.float16),
 ]:
     name = f"{bits}.{group}.{str(kind).rpartition('.')[2]}"
     weight, scales, biases = mx.quantize(
@@ -47,6 +58,10 @@ for bits, group, kind in [
         f"{name}.embedding": embedding,
     }
     out[f"{name}.embedding_bf16"] = out[f"{name}.embedding"].astype(mx.bfloat16)
+    ones = mx.ones(scales.shape, dtype=mx.float32)
+    out[f"{name}.codes"] = mx.dequantize(
+        weight, ones, mx.zeros_like(ones), group_size=group, bits=bits
+    )
 mx.save_safetensors(
     str(Path(__file__).with_name("mlx_affine_rows.safetensors")),
     out,

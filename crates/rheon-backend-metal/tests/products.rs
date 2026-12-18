@@ -20,21 +20,21 @@ mod both;
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 
-/// A matrix's tensors, quantized in 4 bits in groups of 32 if `quantized`.
+/// A matrix's tensors, quantized in groups of 32 if it has `bits`.
 struct Tensors {
     weight: Vec<u8>,
     scales: Vec<u8>,
     biases: Vec<u8>,
     shape: [usize; 2],
     dtype: DType,
-    quantized: bool,
+    bits: Option<u8>,
 }
 
 impl Tensors {
     #[expect(clippy::cast_precision_loss, reason = "small sizes")]
-    fn new(dtype: DType, [outputs, inputs]: [usize; 2], quantized: bool) -> Self {
+    fn new(dtype: DType, [outputs, inputs]: [usize; 2], bits: Option<u8>) -> Self {
         let most = 2.0 / (inputs as f32).sqrt();
-        if !quantized {
+        let Some(width) = bits else {
             let weight = bytes(dtype, &values(outputs * inputs, 3, most));
             return Self {
                 weight,
@@ -42,10 +42,10 @@ impl Tensors {
                 biases: Vec::new(),
                 shape: [outputs, inputs],
                 dtype,
-                quantized,
+                bits,
             };
-        }
-        let words: Vec<u8> = (0..outputs * inputs / 8)
+        };
+        let words: Vec<u8> = (0..outputs * inputs * usize::from(width) / 32)
             .flat_map(|i| {
                 u32::try_from((i * 2_654_435_761) % (1 << 32))
                     .unwrap()
@@ -65,7 +65,7 @@ impl Tensors {
             biases: bytes(dtype, &values(groups, 6, most)),
             shape: [outputs, inputs],
             dtype,
-            quantized,
+            bits,
         }
     }
 
@@ -74,19 +74,20 @@ impl Tensors {
         let view = |dtype, shape: &[usize], bytes| {
             TensorView::new(TensorDesc::new(dtype, shape), bytes).unwrap()
         };
-        if !self.quantized {
+        let Some(bits) = self.bits else {
             return AffineTensors::Dense(
                 DenseMatrix::new(view(self.dtype, &[outputs, inputs], &self.weight))
                     .unwrap()
                     .into(),
             );
-        }
+        };
+        let words = inputs * usize::from(bits) / 32;
         AffineTensors::Quantized {
             shape: self.shape,
-            weight: view(DType::U32, &[outputs, inputs / 8], &self.weight),
+            weight: view(DType::U32, &[outputs, words], &self.weight),
             scales: view(self.dtype, &[outputs, inputs / 32], &self.scales),
             biases: view(self.dtype, &[outputs, inputs / 32], &self.biases),
-            params: AffineParams::new(4, 32).unwrap(),
+            params: AffineParams::new(bits, 32).unwrap(),
         }
     }
 }
@@ -119,11 +120,11 @@ fn biased<B: Read + BiasedLinear<Affine>>(
 fn products_with_a_bias_agree_with_the_cpus() {
     let (cpu, metal) = (Cpu::new(), metal());
     for dtype in TYPES {
-        for quantized in [false, true] {
+        for bits in [None, Some(4), Some(3), Some(5), Some(6)] {
             // Widths of 8s, and one past a step of the products.
             for shape in [[5, 64], [33, 2112]] {
-                let tensors = Tensors::new(dtype, shape, quantized);
-                let arithmetics = if quantized && dtype == DType::BF16 {
+                let tensors = Tensors::new(dtype, shape, bits);
+                let arithmetics = if bits.is_some() && dtype == DType::BF16 {
                     vec![WeightArithmetic::Stored, WeightArithmetic::Rounded]
                 } else {
                     vec![WeightArithmetic::Stored]
@@ -131,7 +132,7 @@ fn products_with_a_bias_agree_with_the_cpus() {
                 for arithmetic in arithmetics {
                     for rows in [1, 3, 9] {
                         let name = format!(
-                            "{dtype:?}, {shape:?}, quantized {quantized}, {arithmetic:?}, {rows} rows"
+                            "{dtype:?}, {shape:?}, bits {bits:?}, {arithmetic:?}, {rows} rows"
                         );
                         let [got, want] = [
                             biased(&metal, &tensors, arithmetic, rows),

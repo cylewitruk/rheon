@@ -106,7 +106,11 @@ fn every_source_that_says_numbers_must_say_the_same() {
 #[test]
 fn what_nothing_says_follows_from_a_matrixs_shapes_and_columns() {
     let unsaid = Affine::default();
-    for (bits, group) in [(4, 64), (8, 32), (2, 128), (1, 32), (8, 128)] {
+    let widths = [(3, 64), (3, 128), (5, 32), (6, 32), (6, 128)];
+    for (bits, group) in [(4, 64), (8, 32), (2, 128), (1, 32), (8, 128)]
+        .into_iter()
+        .chain(widths)
+    {
         let file = file(usize::from(bits), group);
         let read = unsaid.matrix(&file, "m", Some(128)).unwrap();
         assert_eq!(read.layout().params(), Some(params(bits, group)));
@@ -123,6 +127,22 @@ fn what_nothing_says_follows_from_a_matrixs_shapes_and_columns() {
         error.contains('m') && error.contains("256 bits a group"),
         "{error}"
     );
+    // So may 3 bits in groups of 64 be 6 in groups of 32, and 3 in groups of 128 be 6 in groups of 64.
+    for ((bits, group), (other, its)) in [((3_u8, 64), (6, 32)), ((3, 128), (6, 64))] {
+        let error = (unsaid
+            .matrix(&file(usize::from(bits), group), "m", None)
+            .unwrap_err())
+        .to_string();
+        assert!(
+            error.contains(&format!("{} bits a group", 3 * group)),
+            "{error}"
+        );
+        for (bits, group) in [(bits, group), (other, its)] {
+            let file = file(usize::from(bits), group);
+            let read = unsaid.matrix(&file, "m", Some(128)).unwrap();
+            assert_eq!(read.layout().params(), Some(params(bits, group)));
+        }
+    }
     let widest = file(8, 128);
     let read = unsaid.matrix(&widest, "m", None).unwrap();
     assert_eq!(read.layout().params(), Some(params(8, 128)));

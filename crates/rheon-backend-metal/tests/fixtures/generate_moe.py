@@ -149,7 +149,9 @@ EXPERTS = {
     "uneven": (4, 128, 44, 32, 4),
 }
 COUNTS = (1, 15, 16, 17)
-for case, (experts, hidden, inner, group, bits) in EXPERTS.items():
+
+
+def experts_case(case, experts, hidden, inner, group, bits):
     key = f"experts.{case}"
     matrices = {}
     for name, shape in (("gate", (inner, hidden)), ("up", (inner, hidden)), ("down", (hidden, inner))):
@@ -182,13 +184,17 @@ for case, (experts, hidden, inner, group, bits) in EXPERTS.items():
     x = normal((sum(COUNTS), hidden), BF16)
     some = mx.array([2, 0, 3, 1, 2, 2, 0], dtype=mx.uint32)
     grouped = mx.array(np.repeat(np.arange(experts), COUNTS).astype(np.uint32))
-    out |= {
+    out.update({
         f"{key}.x": x,
         f"{key}.any_ids": some,
         f"{key}.any": run(x[: some.size], some, False),
         f"{key}.sorted_ids": grouped,
         f"{key}.sorted": run(x, grouped, True),
-    }
+    })
+
+
+for case, spec in EXPERTS.items():
+    experts_case(case, *spec)
 
 # Hidden width, experts, picks, whether normalized, scale, type of the rows.
 ROUTES = {
@@ -267,6 +273,15 @@ for name, dtype in TYPES.items():
         f"{key}.y": y,
         f"{key}.sum": acc,
     }
+
+# Experts at widths whose values cross bytes, after every other draw.
+WIDTH_EXPERTS = {
+    "three": (4, 128, 64, 64, 3),
+    "five": (4, 256, 64, 32, 5),
+    "six": (4, 128, 256, 64, 6),
+}
+for case, spec in WIDTH_EXPERTS.items():
+    experts_case(case, *spec)
 
 build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
 mx.eval(*out.values())

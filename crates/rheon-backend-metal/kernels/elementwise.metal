@@ -19,7 +19,6 @@ template <typename E, typename T, int group_size, int bits, bool paletted = fals
     device atomic_uint* wrong [[buffer(8), function_constant(checks_tokens)]],
     const constant int& limit [[buffer(9), function_constant(checks_tokens)]],
     uint2 at [[thread_position_in_grid]]) {
-  constexpr int per_word = 32 / bits;
   uint token = tokens[at.y];
   if (checks_tokens && token >= uint(limit)) {
     atomic_store_explicit(wrong, 1, memory_order_relaxed);
@@ -27,7 +26,7 @@ template <typename E, typename T, int group_size, int bits, bool paletted = fals
   }
   const size_t element = size_t(token) * size_t(width) + at.x;
   const size_t group = element / group_size;
-  const uint q = (weight[element / per_word] >> (bits * (at.x % per_word))) & ((1u << bits) - 1);
+  const uint q = stream_value<bits>((const device uint8_t*)weight, element);
   float scale, bias;
   if (paletted) {
     const uint entry = palette_index((const device uint8_t*)biases, code.y + group * code.x, code.x);
@@ -265,12 +264,11 @@ template <typename E, typename T, int group_size, int bits>
     const constant int& rounded [[buffer(8)]],
     uint2 at [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint per_word = 32 / bits;
   float sum = 0;
   for (uint i = lane; i < inputs; i += 32) {
     const size_t element = size_t(at.x) * inputs + i;
     const size_t group = element / group_size;
-    const uint q = (weight[element / per_word] >> (bits * (i % per_word))) & ((1u << bits) - 1);
+    const uint q = stream_value<bits>((const device uint8_t*)weight, element);
     float w = fma(float(scales[group]), float(q), float(biases[group]));
     if (rounded) {
       w = float(static_cast<T>(w));

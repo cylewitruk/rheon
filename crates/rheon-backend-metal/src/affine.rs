@@ -209,9 +209,10 @@ impl Shape {
         Kernel::new(family, template, &arguments)
     }
 
-    /// Whether MLX has a kernel for rows this short.
+    /// Whether MLX has a kernel for rows this short: at widths that are powers of two, whose values it addresses a word at a time.
     fn is_quad(&self) -> bool {
-        self.cols == 128 || (self.cols == 64 && self.params.bits() >= 2)
+        let bits = self.params.bits();
+        bits.is_power_of_two() && (self.cols == 128 || (self.cols == 64 && bits >= 2))
     }
 
     /// Rows of scales and biases to add: `qmv_quad` loads those of the outputs up to its next multiple, and doesn't use
@@ -224,10 +225,15 @@ impl Shape {
         }
     }
 
-    /// Inputs that `qmv_fast` reads at once.
+    /// Inputs of which MLX takes `qmv_fast`'s multiples: 32 lanes of two packs (one at 2 bits) of `get_pack_factor<bits, 32>` values.
     fn fast_block(&self) -> usize {
         let bits = usize::from(self.params.bits());
-        32 / bits * if bits == 2 { 1 } else { 2 } * 32
+        let pack = match bits {
+            3 | 5 => 8,
+            6 => 4,
+            _ => 32 / bits,
+        };
+        pack * if bits == 2 { 1 } else { 2 } * 32
     }
 
     /// `x · Wᵀ` with the stored weights, for each row alone.
@@ -1992,6 +1998,35 @@ mod tests {
         bytes.flatten().collect()
     }
 
+    /// Whether a product is transposed, its shape, bits and group size, and whether a kernel takes its rows together.
+    const TURNS: [(bool, [usize; 2], u8, usize, bool); 21] = [
+        (false, [40, 512], 4, 64, true),
+        // A last tile that is short.
+        (false, [44, 512], 4, 64, true),
+        (false, [5, 512], 4, 32, true),
+        // Too narrow for the fast kernel.
+        (false, [24, 32], 4, 32, true),
+        (false, [20, 96], 8, 32, true),
+        (false, [256, 512], 8, 64, true),
+        // Kernels for rows this short.
+        (false, [40, 128], 4, 64, false),
+        (false, [40, 64], 4, 32, false),
+        (true, [256, 512], 4, 64, true),
+        (true, [20, 512], 4, 64, true),
+        (true, [33, 64], 8, 32, true),
+        (true, [4, 32], 4, 32, true),
+        (false, [24, 512], 2, 64, true),
+        (true, [64, 512], 2, 64, true),
+        (false, [24, 512], 1, 64, true),
+        // Widths whose values cross bytes, which take turns even at rows of 128.
+        (false, [40, 512], 3, 64, true),
+        (false, [44, 256], 6, 32, true),
+        (false, [24, 128], 5, 64, true),
+        (false, [20, 96], 3, 32, true),
+        (true, [20, 512], 5, 128, true),
+        (true, [33, 64], 6, 32, true),
+    ];
+
     /// Each row as if its matrix were the only one. Where no kernel takes them together, none is recorded.
     #[test]
     fn rows_that_take_turns_equal_products_alone() {
@@ -2003,26 +2038,7 @@ mod tests {
 
     fn rows_take_turns(heads: usize) {
         let backend = Backend::new().unwrap();
-        for (transposed, shape, bits, group, together) in [
-            (false, [40, 512], 4, 64, true),
-            // A last tile that is short.
-            (false, [44, 512], 4, 64, true),
-            (false, [5, 512], 4, 32, true),
-            // Too narrow for the fast kernel.
-            (false, [24, 32], 4, 32, true),
-            (false, [20, 96], 8, 32, true),
-            (false, [256, 512], 8, 64, true),
-            // Kernels for rows this short.
-            (false, [40, 128], 4, 64, false),
-            (false, [40, 64], 4, 32, false),
-            (true, [256, 512], 4, 64, true),
-            (true, [20, 512], 4, 64, true),
-            (true, [33, 64], 8, 32, true),
-            (true, [4, 32], 4, 32, true),
-            (false, [24, 512], 2, 64, true),
-            (true, [64, 512], 2, 64, true),
-            (false, [24, 512], 1, 64, true),
-        ] {
+        for (transposed, shape, bits, group, together) in TURNS {
             for dtype in [DType::F32, DType::BF16] {
                 let params = AffineParams::new(bits, group).unwrap();
                 let [matrices, paletted] = [false, true].map(|paletted| {
@@ -2569,6 +2585,14 @@ mod tests {
             ([8, 2048], 1, "affine_qmv_fast<false, false>"),
             ([8, 96], 4, "affine_qmv<false, false>"),
             ([8, 32], 4, "affine_qmv<false, false>"),
+            // Widths whose values cross bytes: never `qmv_quad`, and `qmv_fast` by MLX's packs.
+            ([8, 128], 3, "affine_qmv<false, false>"),
+            ([8, 64], 6, "affine_qmv<false, false>"),
+            ([8, 512], 3, "affine_qmv_fast<false, false>"),
+            ([9, 512], 5, "affine_qmv_fast<false, true>"),
+            ([8, 256], 5, "affine_qmv<false, false>"),
+            ([8, 256], 6, "affine_qmv_fast<false, false>"),
+            ([8, 384], 6, "affine_qmv<false, false>"),
         ];
         for (size, bits, want) in cases {
             assert_eq!(forward(size, bits), want, "{size:?} at {bits} bits");
@@ -2587,6 +2611,8 @@ mod tests {
             assert_eq!(shape(size, 4).padding(), want, "{size:?}");
         }
         assert_eq!(shape([8, 64], 1).padding(), 0);
+        assert_eq!(shape([8, 128], 3).padding(), 0);
+        assert_eq!(shape([8, 64], 6).padding(), 0);
     }
 
     /// The flag for aligned outputs doesn't change answers: it decides whether the kernel may read past the matrix.
@@ -2738,6 +2764,10 @@ mod tests {
                 ([9, 512], 4, "picked_qmv<bfloat16_t, 32, 4, false>"),
                 ([16, 256], 8, "picked_qmv<bfloat16_t, 32, 8, true>"),
                 ([16, 256], 4, "picked_qmv<bfloat16_t, 32, 4, false>"),
+                ([16, 256], 6, "picked_qmv<bfloat16_t, 32, 6, true>"),
+                ([9, 256], 6, "picked_qmv<bfloat16_t, 32, 6, false>"),
+                ([8, 512], 5, "picked_qmv<bfloat16_t, 32, 5, true>"),
+                ([8, 256], 3, "picked_qmv<bfloat16_t, 32, 3, false>"),
             ] {
                 let launch = shape(size, bits).gathered_stored(3);
                 assert_eq!(launch.kernel.to_string(), want, "{size:?} at {bits} bits");
