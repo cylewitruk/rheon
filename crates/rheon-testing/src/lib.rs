@@ -10,6 +10,7 @@
     reason = "a helper panics where its test would"
 )]
 
+pub mod baselines;
 pub mod contract;
 pub mod device;
 pub mod fixtures;

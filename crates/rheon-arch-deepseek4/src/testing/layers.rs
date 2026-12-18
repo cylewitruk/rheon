@@ -4,14 +4,13 @@
 use std::collections::BTreeMap;
 
 use rheon_core::{
-    Backend, CacheRows, Completion as _, Queue as _, ReadBack, TensorDesc, TensorSource as _,
-    ir::Effect,
+    Backend, Completion as _, Queue as _, ReadBack, TensorDesc, TensorSource as _, ir::Effect,
 };
 use rheon_layers::{attn::Weighting, base::Linear};
 use rheon_mixers::Passed;
 use rheon_quant_fp::BlockFloat;
-use rheon_states::{Access, Held, Or, Place, RowTensor, State};
-use rheon_testing::{device, values};
+use rheon_states::{Access, Held, Place, State};
+use rheon_testing::{baselines::state_bytes, device, values};
 
 use super::{HIDDEN, T, authors_cuts, fixtures, format};
 use crate::{
@@ -197,7 +196,7 @@ fn keep_steps<B: Runs>(
         kept.insert(number, (params, next));
     }
     for (&number, (params, kept)) in kept.iter() {
-        let (rows, raw) = read_state(b, params, kept);
+        let (rows, raw) = state_bytes::<B, SparseState>(b, params, kept);
         ran.kept.entry(number).or_default().extend(rows);
         ran.raw.entry(number).or_default().extend(raw);
     }
@@ -229,42 +228,5 @@ impl Ran {
             let out = device::read(b, T, out);
             self.outputs[layer].1.extend(&out[..rows * HIDDEN]);
         }
-    }
-}
-
-/// A state's bytes: each tensor's kept rows, and a pooled state's raw rows.
-pub type StateBytes = (Vec<Vec<u8>>, Vec<Vec<u8>>);
-
-/// The bytes of a state's kept rows, each tensor's oldest first (window rows; entries and index keys); and, of a pooled state, those
-/// of its raw rows.
-pub fn read_state<B: Runs>(b: &B, params: &Params<B>, kept: &Kept<B>) -> StateBytes {
-    let read = |rows: Vec<CacheRows<'_, B>>, tensor: &RowTensor| -> Vec<u8> {
-        let size = tensor.width * tensor.dtype.size_bytes();
-        (rows.into_iter())
-            .flat_map(|r| {
-                b.read_back(r.buffer).unwrap()[r.start * size..][..r.rows * size].to_vec()
-            })
-            .collect()
-    };
-    match (params, kept) {
-        (Or::Second(Or::First(p)), Or::Second(Or::First(k))) => {
-            let each = p.tensors.iter().enumerate();
-            (
-                each.map(|(at, t)| read(k.tensor(at).collect(), t))
-                    .collect(),
-                Vec::new(),
-            )
-        }
-        (Or::Second(Or::Second(p)), Or::Second(Or::Second(k))) => {
-            let pooled = p.pooled().iter().enumerate();
-            let raw = p.raw().iter().enumerate();
-            (
-                pooled
-                    .map(|(at, t)| read(k.pooled_of(at).collect(), t))
-                    .collect(),
-                raw.map(|(at, t)| read(k.raw_of(at).collect(), t)).collect(),
-            )
-        }
-        _ => panic!("a state that isn't rows or pooled rows"),
     }
 }

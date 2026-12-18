@@ -7,10 +7,16 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# The part that writes each state of a decoder's layout (`baselines::writers`).
+baselines = ["dep:rheon-decoder"]
+
 [dependencies]
 half.workspace = true
 rheon-core.workspace = true
+rheon-decoder = { workspace = true, optional = true }
 rheon-layers.workspace = true
+rheon-states.workspace = true
 rheon-weights-safetensors.workspace = true
 
 [lints]

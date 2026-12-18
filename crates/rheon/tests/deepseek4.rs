@@ -571,8 +571,8 @@ fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() 
 }
 
 /// Greedy tokens of the real checkpoint, in the folder `DEEPSEEK_V41_CHECKPOINT` names, after each prompt of `DEEPSEEK_V41_PROMPTS`
-/// (`.tok` files, as `PATH` lists them), on Metal with the experts' store at `DEEPSEEK_V41_STORE_GIB`: an observation, as no reference
-/// runs the whole checkpoint here.
+/// (`.tok` files, as `PATH` lists them), on Metal with the experts' store at `DEEPSEEK_V41_STORE_GIB`, each with its timings: an
+/// observation, as no reference runs the whole checkpoint here.
 #[cfg(all(target_os = "macos", feature = "backend-metal"))]
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT, and prompts, in DEEPSEEK_V41_PROMPTS"]
@@ -596,10 +596,10 @@ fn the_checkpoints_greedy_tokens_are_printed() {
             .collect();
         let engine = ready.engine();
         engine.reset().unwrap();
-        let tokens = timed::decode(engine, &prompt, OBSERVED).unwrap().ids;
-        let said = text.decode(&tokens);
+        let decoded = timed::decode(engine, &prompt, OBSERVED).unwrap();
+        let said = text.decode(&decoded.ids);
         eprintln!(
-            "{}: {} ids, then {tokens:?}\n{said:?}",
+            "{}: {} ids, then {decoded:?}\n{said:?}",
             file.display(),
             prompt.len()
         );

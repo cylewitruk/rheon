@@ -13,7 +13,11 @@ use rheon_experts::{Resident, SourceReader};
 use rheon_layers::moe::{MoeBlock, OnHost, RouteSteps, Swiglu};
 use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_states::{KeptPaired, Or, State};
-use rheon_testing::{host::HostRows, values};
+use rheon_testing::{
+    baselines::{StateBytes, state_bytes},
+    host::HostRows,
+    values,
+};
 use rheon_tokens::Tokens;
 use rheon_weights_safetensors::Safetensors;
 
@@ -452,18 +456,18 @@ pub fn histories<B: Runs>(b: &B, c: &Config, sequence: &Seq<B>) -> Vec<Vec<u8>> 
         .collect()
 }
 
-/// The bytes of every attention state `sequence` keeps, by its number, as [`read_state`](super::layers::read_state) reads them.
+/// The bytes of every attention state `sequence` keeps, by its number, as [`state_bytes`] reads them.
 pub fn caches<B: Runs>(
     b: &B,
     states: &BTreeMap<u16, StateParams<B>>,
     sequence: &Seq<B>,
-) -> BTreeMap<u16, super::layers::StateBytes> {
+) -> BTreeMap<u16, StateBytes> {
     (states.iter())
         .map(|(&number, state)| {
             let Some(KeptPaired::Plain(kept)) = sequence.state().kept(usize::from(number)) else {
                 panic!("no state {number}");
             };
-            (number, super::layers::read_state(b, state, kept))
+            (number, state_bytes::<B, SparseState>(b, state, kept))
         })
         .collect()
 }

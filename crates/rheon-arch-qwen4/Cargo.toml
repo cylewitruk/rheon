@@ -40,7 +40,7 @@ rheon-quant-mlx.workspace = true
 rheon-states.workspace = true
 rheon-predict = { workspace = true, features = ["testing"] }
 rheon-sched-single = { workspace = true, features = ["testing"] }
-rheon-testing.workspace = true
+rheon-testing = { workspace = true, features = ["baselines"] }
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 
