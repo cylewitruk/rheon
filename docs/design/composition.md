@@ -90,14 +90,18 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   reading (`LoadReading<B, Q, A>`: the state it keeps beside its keys', none for `All`, an index's pooled rows, which its run must
   write), its norms of heads (`LoadHeadNorms<B, Q, N>`) and its rotation (`LoadRotation<B, Q, R>`). It is handed a `LoadCx`: the
   loader, the rows' type and width, and the rotation tables made so far; a family that loads by hand makes one (`LoadCx::new`) to
-  load a described piece among its own. The running traits (`Mixer`, `Feed`, …) don't change for it.
+  load a described piece among its own. The running traits (`Mixer`, `Feed`, …) don't change for it. A shortcut's settings are its
+  description's, without a backend (`DescribesShortcut`, which `LoadShortcut` extends), so the mixes a composed model's residual
+  reads (`Model::mix_reads`) come of the same arithmetic, worked out once when it is built (`Running`), not each step.
 - **Pieces with descriptions:** two kinds of mixers, `Either<A, C>`, by `Or` of theirs; attention of plain or gated keys
   (`GatedGrouped`, each head's gates beside its queries in one matrix), over all rows or those an index picks (`Indexed`: its
   queries' and key's rows of one matrix, turned by the attention's frequencies and their table), with or without RMS norms of heads
   (`RmsHeads`), turned whole, in part (`PartialRotary`) or not; gated delta attention (`GatedDelta`), its convolution stored channel
   by channel; a gated feed, and one scaled by a gate of its own (`Scaled`); plain residuals, and gated streams (`GatedStreams`: an
   entry's mixer injects, the last merge's doesn't; its matrices kept in their type where they share one the backends take, else
-  `f32`); n-grams (`NGrams`: their hash, their tables whole or in shards, which loading finds, and the hash's buffers a checkpoint may
+  `f32`); hyper-connections (`HyperConnections`: their streams, rounds, epsilons and arithmetic, a carried `pre` among them; an
+  entry's norm and mixes named by patterns of the entry's last segment, beside it, `{}_norm` and `hc_{}_fn` by default; the last
+  merge a norm); n-grams (`NGrams`: their hash, their tables whole or in shards, which loading finds, and the hash's buffers a checkpoint may
   keep, checked where held); a join of the streams and the next token's embedding (`StreamJoin`, whose residual is the trunk's); table
   ends. A norm kept less one (`w`, applied as `1 + w`) is said by the description that reads it
   (`NormWeight::LessOne`); none is by default. The rows' type and width aren't a piece's, so no description holds them. An index,
@@ -107,6 +111,16 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   copyable handle and may run any number of times (routed experts once, as experts run in several passes aren't built), its runs
   sharing its weights by `Arc`, and terms on them if they are given to the
   declaration ([terms](training.md#terms)).
+- **Entering and leaving the stream** (held, built with the first model that replaces: Ouro's norm between passes). A part leaves as
+  its run says (`Leave`), adding by default. The kind says what replacing means, by one rule (`ResidualKind::replace`), and a kind
+  without one is refused when the spec is resolved: for `Plain`, the stream becomes the part's output; for gated streams and
+  hyper-connections, every stream does, and `post` and `comb` aren't applied. The fused step (`ResidualStep { next }`), only where
+  the two parts are adjacent, writes back the part before `next` by that part's `Leave`; an exit alone (`ResidualExit { sublayer }`),
+  the path before a token part, by its own part's, and `TokenStreams` (or `TokenRows`, where the host gathers rows) adds to the
+  streams as written back, replaced or not, before `ResidualEnter { previous }`. The mix carried is the replacing part's, made at its
+  entry, and passes over token parts as now; the merge by the last `pre` reads the last part's, and a first part's `pre`,
+  `[1, 0, …]`, isn't reset by a replacement. The IR doesn't change: blocks keep their operands, and replacing is how the architecture
+  lowers them, its backward with it.
 - **States and values are named.** A run's state is one of its own (`StateRef::Own`), which it writes, or one named
   (`StateRef::Named`) that one run writes and others read (`UsedState`, with its `Effect`). A mixer's run writes one of its own unless
   it is given others; a value of the step is named, written once by a mixer's run and read by later ones (`Passed`). A layer names
@@ -184,7 +198,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
-  nor where a table's rows are. Token parts, the layer that guesses and its join are in the tree.
+  nor where a table's rows are. Hyper-connections' arithmetic, token parts, the layer that guesses and its join are in the tree.
   A route's scores and picks have no description and are named alone (`ComparedKind`); routed experts write their expert and how their
   router is read, not how they run nor whether a checkpoint may lack them. A spec of compared choices (`ComparedChoices`, every slot's piece and the
   experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts

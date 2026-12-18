@@ -149,7 +149,7 @@ A residual is a `ResidualKind` (`rheon_layers::residual`).
 | Norms before and after | Both | Gemma 2, GLM-4 | Not built |
 | Parallel | Both parts read the same row, and are added together | GPT-NeoX, Cohere | Not built |
 | Scaled | A number on each addition | Granite | Not built |
-| `HyperConnections` | Several streams, mixed by weights from the streams | GLM-5, DeepSeek-V4, DeepSeek-V4.1 | Built |
+| `HyperConnections` | Several streams, mixed by weights from the streams | GLM-5, DeepSeek-V4, DeepSeek-V4.1 | Built; in a spec, `HyperSpec` |
 | `GatedStreams` | Several streams; a part reads their gated mean, and its output is added to each, weighed | Qwen4 | CPU, Metal |
 | Sides | Two mixers in one layer, with a join | Falcon-H1 | Not built |
 | One's own | A `ResidualKind` | | Built |

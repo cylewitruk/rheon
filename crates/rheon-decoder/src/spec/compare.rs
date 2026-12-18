@@ -11,7 +11,7 @@ use rheon_layers::{
         Best, OfScores, Packed, Parted, Raw, RoundedSoftmax, Sigmoid, Softmax, SqrtSoftplus,
         Swiglu, Table as ByTable,
     },
-    residual::{GatedStreams, Plain},
+    residual::{GatedStreams, HyperConnections, Plain},
 };
 use rheon_mixers::{
     Attention, Either, GatedDelta, GatedGrouped, Grouped, Indexed, NoNorms, NoRotation, Or,
@@ -473,6 +473,28 @@ impl Compared for GatedStreams {
     }
 }
 
+/// Its streams, balancing, epsilons and each choice of its arithmetic.
+impl Compared for HyperConnections {
+    const PIECE: &'static str = "hyper_connections";
+
+    fn compared(desc: &Self::Description) -> Value {
+        let a = &desc.arithmetic;
+        json!({
+            "streams": desc.streams,
+            "rounds": desc.rounds,
+            "norm_eps": exact(desc.norm_eps),
+            "mix_eps": exact(desc.mix_eps),
+            "arithmetic": {
+                "pre": named(&a.pre),
+                "mixes": named(&a.mixes),
+                "norm": named(&a.norm),
+                "write_back": named(&a.write_back),
+                "merge": named(&a.merge),
+            },
+        })
+    }
+}
+
 /// Its streams and norms: its residual is the trunk's, compared with it.
 impl Compared for StreamJoin {
     const PIECE: &'static str = "stream_join";
@@ -582,10 +604,11 @@ mod tests {
     use rheon_layers::{
         attn::{Frequencies, PooledIndex, Scaling},
         ffn::SwigluArithmetic,
+        residual::{HyperArithmetic, Merge, MixesFrom, NormRounding, PreFrom, WriteBack},
     };
 
     use super::*;
-    use crate::spec::{GatedStreamsSpec, IndexedSpec, NormWeight, RmsHeadsSpec};
+    use crate::spec::{GatedStreamsSpec, HyperSpec, IndexedSpec, NormWeight, RmsHeadsSpec};
 
     /// A piece of one's own whose settings hold a `piece`.
     struct Claims;
@@ -744,6 +767,37 @@ mod tests {
             agree(&applied, &sent(&applied)).unwrap();
             let error = agree(&applied, &sent(&less_one)).unwrap_err();
             assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `settings.norm`: \"AsApplied\" here, \"LessOne\" there"));
+        }
+    }
+
+    #[test]
+    fn hyper_connections_are_told_apart_by_each_choice_of_their_arithmetic() {
+        let hyper = |arithmetic| {
+            tree::<HyperConnections>(&HyperSpec {
+                arithmetic,
+                ..HyperSpec::new(4, 20, 1e-6, 1e-6)
+            })
+        };
+        let plain = hyper(HyperArithmetic::DEFAULT);
+        agree(&plain, &sent(&plain)).unwrap();
+
+        // Each choice made otherwise alone, named by its path.
+        let other = |change: fn(&mut HyperArithmetic)| {
+            let mut arithmetic = HyperArithmetic::DEFAULT;
+            change(&mut arithmetic);
+            arithmetic
+        };
+        let others = [
+            ("pre", other(|a| a.pre = PreFrom::Previous)),
+            ("mixes", other(|a| a.mixes = MixesFrom::Raw)),
+            ("norm", other(|a| a.norm = NormRounding::Once)),
+            ("write_back", other(|a| a.write_back = WriteBack::Once)),
+            ("merge", other(|a| a.merge = Merge::ByPre)),
+        ];
+        for (choice, other) in others {
+            let error = agree(&plain, &sent(&hyper(other))).unwrap_err();
+            let path = format!("at `settings.arithmetic.{choice}`");
+            assert_matches!(error, Error::InvalidConfig(m) if m.contains(&path), "{choice}");
         }
     }
 }

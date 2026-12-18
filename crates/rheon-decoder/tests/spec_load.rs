@@ -15,14 +15,12 @@ use std::{
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    Architecture as _, DType, Dense, Drive as _, Error, Sequence, TensorDesc, TensorFile,
-    TensorSource, TensorView,
+    Architecture as _, DType, Dense, Drive as _, Error, TensorFile, TensorSource, TensorView,
     ir::{Effect, PlanCtx, StateUse, StepShape},
-    lower::Arch,
 };
 use rheon_decoder::{
-    Decoder, DraftJoin, DraftLayout, Ends, Feed, Gated, KeptOf, Layout, Model as _, NoFeed,
-    NoTokens, StreamJoin, Table, Uses, Work,
+    Decoder, DraftJoin, DraftLayout, Ends, Feed, Gated, Layout, Model as _, NoFeed, NoTokens,
+    StreamJoin, Table, Uses, Work,
     spec::{
         self, AttentionSpec, Choices, ComparedChoices as _, Composed, Describe, GatedSpec,
         GroupedSpec, HeadSizes, InMemory, Layer, LoadCx, LoadMixer, LoadedDeclaration, Name, Named,
@@ -36,7 +34,7 @@ use rheon_layers::{
     residual::{NormRounding, Plain, ResidualKind},
 };
 use rheon_mixers::{Attention, Grouped, Mixer, NoNorms, NoRotation};
-use rheon_states::{self, KeptPaired, RowTensor, RowsParams};
+use rheon_states::{self, RowTensor, RowsParams};
 
 mod made;
 
@@ -45,9 +43,6 @@ type Llamalike = Composed<Attention>;
 
 /// A model of Llama's choices, described in code.
 type Described = Decoder<spec::Described<Llamalike, Dense>, Backend>;
-
-/// What a sequence of it keeps.
-type KeptStates = rheon_states::States<Backend, KeptOf<spec::Described<Llamalike, Dense>, Backend>>;
 
 /// Attention without a rotation, alone.
 type Unturned = Composed<Attention<Grouped, All, Softmax, NoNorms, NoRotation>, NoFeed>;
@@ -122,21 +117,6 @@ where
         .within("model")
 }
 
-/// Made-up `f32`s of `shape` under `name`.
-fn put(file: &mut TensorFile, name: &str, shape: &[usize]) {
-    let count: usize = shape.iter().product();
-    let seed: usize = name.bytes().map(usize::from).sum();
-    let bytes = (0..count)
-        .flat_map(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "small")]
-            let value = ((seed * 7 + i * 13) % 31) as f32 / 31.0 - 0.5;
-            value.to_le_bytes()
-        })
-        .collect();
-    file.tensors
-        .insert(name.into(), (TensorDesc::new(DType::F32, shape), bytes));
-}
-
 /// Weights of `layers` layers of attention and a feed, and the ends, under the names a Llama has.
 fn weights(layers: usize) -> TensorFile {
     let mut file = TensorFile::default();
@@ -148,7 +128,7 @@ fn weights(layers: usize) -> TensorFile {
             ("v_proj", [4, HIDDEN]),
             ("o_proj", [HIDDEN, 8]),
         ] {
-            put(
+            made::put(
                 &mut file,
                 &format!("{layer}.self_attn.{part}.weight"),
                 &shape,
@@ -159,14 +139,14 @@ fn weights(layers: usize) -> TensorFile {
             ("up_proj", [INNER, HIDDEN]),
             ("down_proj", [HIDDEN, INNER]),
         ] {
-            put(&mut file, &format!("{layer}.mlp.{part}.weight"), &shape);
+            made::put(&mut file, &format!("{layer}.mlp.{part}.weight"), &shape);
         }
         for norm in ["input_layernorm", "post_attention_layernorm"] {
-            put(&mut file, &format!("{layer}.{norm}.weight"), &[HIDDEN]);
+            made::put(&mut file, &format!("{layer}.{norm}.weight"), &[HIDDEN]);
         }
     }
-    put(&mut file, "model.norm.weight", &[HIDDEN]);
-    put(&mut file, "model.embed_tokens.weight", &[VOCAB, HIDDEN]);
+    made::put(&mut file, "model.norm.weight", &[HIDDEN]);
+    made::put(&mut file, "model.embed_tokens.weight", &[VOCAB, HIDDEN]);
     file
 }
 
@@ -845,52 +825,6 @@ fn copied(layers: usize) -> TensorFile {
     file
 }
 
-/// What a sequence of `model` keeps after a step: each state's rows of keys, then of values, with their places.
-type Kept = Vec<[Vec<(usize, usize, Vec<u8>)>; 2]>;
-
-/// What `sequence` keeps in each of `states` states, and that it keeps no more.
-fn kept(sequence: &Sequence<KeptStates, Backend>, states: usize) -> Kept {
-    assert!(sequence.state().kept(states).is_none());
-    (0..states)
-        .map(|state| {
-            let Some(KeptPaired::Plain(rows)) = sequence.state().kept(state) else {
-                unreachable!("a trunk's rows")
-            };
-            [0, 1].map(|tensor| {
-                (rows.tensor(tensor))
-                    .map(|cached| (cached.start, cached.rows, cached.buffer.to_bytes()))
-                    .collect()
-            })
-        })
-        .collect()
-}
-
-/// The bits of `model`'s scores and what its sequence keeps, at each step of a sequence: a prompt in two pieces, then decodes.
-fn steps(model: &Described, states: usize) -> Vec<(Vec<u32>, Kept)> {
-    let mut sequence = Sequence::new(model.state().unwrap());
-    let mut scores = Vec::new();
-    let decode = StepShape::Decode { sequences: 1 };
-    let prefill = |tokens| StepShape::Prefill { tokens };
-    for (tokens, shape) in [
-        (&[1, 4, 7][..], prefill(3)),
-        (&[2, 9], prefill(2)),
-        (&[5], decode),
-        (&[3], decode),
-    ] {
-        let plan =
-            Described::plan(model.config(), shape, &mut PlanCtx::new(&Backend::new())).unwrap();
-        let ran = made::run(
-            model,
-            &Arch(model),
-            plan,
-            (&mut [&mut sequence], tokens),
-            &made::How::default(),
-        );
-        scores.push((ran.scores(), kept(&sequence, states)));
-    }
-    scores
-}
-
 #[test]
 fn layers_run_twice_share_their_weights_and_give_the_bytes_of_their_copies() {
     let mut passes = spec::<Llamalike>();
@@ -903,7 +837,7 @@ fn layers_run_twice_share_their_weights_and_give_the_bytes_of_their_copies() {
     let copies = build(copies, Arc::new(Backend::new()), &Dense, &copied(2)).unwrap();
 
     // The same scores and kept rows at every step, prompts and decodes, with a state a run.
-    let ran = steps(&twice, 4);
+    let ran = made::steps(&twice, 4);
     // Keys and values of every state, at every step.
     let tensors: Vec<_> = ran
         .iter()
@@ -911,7 +845,7 @@ fn layers_run_twice_share_their_weights_and_give_the_bytes_of_their_copies() {
         .collect();
     assert_eq!(tensors.len(), 4 * 4 * 2);
     assert!(tensors.iter().all(|rows| !rows.is_empty()));
-    assert_eq!(ran, steps(&copies, 4));
+    assert_eq!(ran, made::steps(&copies, 4));
 
     // One copy of each declaration's weights and entry, shared by its two runs; none between declarations or in the copies.
     let shared = |model: &Described, a: usize, b: usize| {

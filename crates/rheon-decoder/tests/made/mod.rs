@@ -9,14 +9,14 @@ use half::bf16;
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
-    Backend as Device, CacheRows, Commit, Completion as _, DType, Dense, DenseMatrix,
-    DeviceBuffer as _, Drive, Error, ExpertCatalog, ExpertKey, RecordArithmetic, Result, Sequence,
-    Set, Step, TensorDesc, TensorFile, TensorView, WeightArithmetic,
-    ir::{Bindings, Block, Bound, Effect, Passing, Stage, StepPlan, StepShape, ValueId},
-    lower::Lower,
+    Architecture as _, Backend as Device, CacheRows, Commit, Completion as _, DType, Dense,
+    DenseMatrix, DeviceBuffer as _, Drive, Error, ExpertCatalog, ExpertKey, RecordArithmetic,
+    Result, Sequence, Set, Step, TensorDesc, TensorFile, TensorView, WeightArithmetic,
+    ir::{Bindings, Block, Bound, Effect, Passing, PlanCtx, Stage, StepPlan, StepShape, ValueId},
+    lower::{Arch, Lower},
     sequence::Cut,
 };
-use rheon_decoder::{Feed, NGramsParams};
+use rheon_decoder::{Decoder, Feed, Gated, Model, NGramsParams, NoDraft, NoTokens, Table};
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
     base::{CopyRows, Keep, Linear, Product, Term},
@@ -25,8 +25,8 @@ use rheon_layers::{
     moe::{Own, Swiglu},
     ssm::{GatedDeltaParams, GatedDeltaWeights},
 };
-use rheon_mixers::{Mixer, Passed, UsedStates};
-use rheon_states::{Access, Rows, RowsParams};
+use rheon_mixers::{Attention, Mixer, Passed, UsedStates};
+use rheon_states::{Access, KeptPaired, Paired, Rows, RowsParams, States};
 
 /// A feed that gives its input.
 pub struct Echo;
@@ -453,4 +453,81 @@ pub fn store(catalog: &Arc<ExpertCatalog<Experts>>, count: usize) -> Resident<Ba
         expert: u16::try_from(e).unwrap(),
     });
     Resident::load(&Backend::new(), &reader, keys).unwrap()
+}
+
+/// Made-up `f32`s of `shape` under `name`, which seeds them.
+pub fn put(file: &mut TensorFile, name: &str, shape: &[usize]) {
+    let count: usize = shape.iter().product();
+    let seed: usize = name.bytes().map(usize::from).sum();
+    let bytes = (0..count)
+        .flat_map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "small")]
+            let value = ((seed * 7 + i * 13) % 31) as f32 / 31.0 - 0.5;
+            value.to_le_bytes()
+        })
+        .collect();
+    file.tensors
+        .insert(name.into(), (TensorDesc::new(DType::F32, shape), bytes));
+}
+
+/// What a sequence of a model of attention and gated feeds keeps.
+pub type AttentionStates = States<Backend, Paired<<Attention as Mixer<Backend, Dense>>::State>>;
+
+/// What a sequence keeps after a step: each state's rows of keys, then of values, with their places.
+pub type Kept = Vec<[Vec<(usize, usize, Vec<u8>)>; 2]>;
+
+/// What `sequence` keeps in each of `states` states, and that it keeps no more.
+pub fn kept(sequence: &Sequence<AttentionStates, Backend>, states: usize) -> Kept {
+    assert!(sequence.state().kept(states).is_none());
+    (0..states)
+        .map(|state| {
+            let Some(KeptPaired::Plain(rows)) = sequence.state().kept(state) else {
+                unreachable!("a trunk's rows")
+            };
+            [0, 1].map(|tensor| {
+                (rows.tensor(tensor))
+                    .map(|cached| (cached.start, cached.rows, cached.buffer.to_bytes()))
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+/// The bits of `model`'s scores and what its sequence keeps in its `states` states, at each step of a sequence: a prompt in two
+/// pieces, then decodes.
+pub fn steps<M>(model: &Decoder<M, Backend>, states: usize) -> Vec<(Vec<u32>, Kept)>
+where
+    M: Model<
+            Quant = Dense,
+            Mixer = Attention,
+            Feed = Gated,
+            Tokens = NoTokens,
+            Ends = Table,
+            Join = NoDraft,
+        >,
+    Decoder<M, Backend>: Drive<Backend, State = AttentionStates, Config = M::Config>,
+{
+    let mut sequence = Sequence::new(model.state().unwrap());
+    let prefill = |tokens| StepShape::Prefill { tokens };
+    let decode = StepShape::Decode { sequences: 1 };
+    let mut ran = Vec::new();
+    for (tokens, shape) in [
+        (&[1, 4, 7][..], prefill(3)),
+        (&[2, 9], prefill(2)),
+        (&[5], decode),
+        (&[3], decode),
+    ] {
+        let backend = Backend::new();
+        let mut cx = PlanCtx::new(&backend);
+        let plan = Decoder::<M, Backend>::plan(model.config(), shape, &mut cx).unwrap();
+        let step = run(
+            model,
+            &Arch(model),
+            plan,
+            (&mut [&mut sequence], tokens),
+            &How::default(),
+        );
+        ran.push((step.scores(), kept(&sequence, states)));
+    }
+    ran
 }

@@ -121,8 +121,8 @@ let spec = spec
     .last(between);
 ```
 
-How a part that replaces the stream is said waits for the spike on leaving the stream, below; Ouro's miniature does it through a
-residual kind of its own. `passes` is shorthand only: it expands to the same flat list of parts that referencing declarations by hand
+How a part that replaces the stream says so is held in [composition](../design/composition.md#models-composed-in-code) ("Entering and
+leaving the stream"); Ouro's miniature did it through a residual kind of its own. `passes` is shorthand only: it expands to the same flat list of parts that referencing declarations by hand
 gives, so a shared middle with layers of their own at either end, two sets of weights in turn, or weights shared by otherwise unlike
 layers need nothing more of the decoder.
 
@@ -189,13 +189,9 @@ numbers, which are the running pieces' (`parts.N`), or a declaration's (`declare
 for values passed on. `Decoder` checks these as today. A state is a part's that runs, not a parameter's: two passes over one set of
 weights write two.
 
-**Entering and leaving the stream.** A part says how it enters the stream and how it leaves it, which today is the residual kind's alone;
-every ready-made kind adds. Whether that is a residual that holds its entry, exit and the mix between them together (`Part<Body, Residual>`, with a
-residual that replaces as one kind), or an entry and an exit chosen apart, is settled by a spike, apart from the steps, against `Plain`,
-hyper-connections and Qwen4's gated streams; the way that leaves fewer special cases across the families wins. It is done when it
-shows how a part that leaves by replacing says so both through the fused step, which names the next part (`ResidualStep`), and through
-an exit alone, which names the part it leaves (`ResidualExit`), with mixes carried on as today. Replacing is built with the first model that needs
-it; Ouro's norm between passes is then a part like any other.
+**Entering and leaving the stream** is held in [composition](../design/composition.md#models-composed-in-code): a part leaves as its
+run says, adding by default, and its kind says what replacing means. Replacing is built with the first model that needs it; Ouro's norm
+between passes is then a part like any other.
 
 **The stream's type** is a setting of the residual's description, the rows' type by default.
 
