@@ -274,6 +274,7 @@ mod macos {
                     "buffered": now.buffered - then.buffered,
                     "asked": now.asked - then.asked,
                     "read": now.read - then.read,
+                    "failed": now.failed - then.failed,
                 })
             })
             .collect();

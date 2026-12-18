@@ -43,8 +43,8 @@ let store = OnDemand::new(Arc::new(Backend::new()), 2, disks)?
 
 ## State
 
-Built: reads past the cache, whole-block reads, several sources, contiguous, paletted and escaped copies, verification, table
-rows. Tested on the CPU backend on macOS, and on Linux in CI with direct reads. Measured on Apple silicon hosts:
+Built: reads past the cache, whole-block reads, several sources, a failed read retried on each other source, contiguous,
+paletted and escaped copies, verification, table rows. Tested on the CPU backend on macOS, and on Linux in CI with direct reads. Measured on Apple silicon hosts:
 
 | Record | What |
 | ---- | ---- |
@@ -57,8 +57,8 @@ rows. Tested on the CPU backend on macOS, and on Linux in CI with direct reads. 
 
 Open: Linux's direct reads are built and tested, and off until
 [a Linux host measures them](https://github.com/cylewitruk/rheon/issues/127);
-[retrying on a verified mirror](https://github.com/cylewitruk/rheon/issues/124) after
-[identity](https://github.com/cylewitruk/rheon/issues/123).
+[identity](https://github.com/cylewitruk/rheon/issues/123), to show a source standing in for a failed read holds the same
+bytes.
 
 ## To know
 
@@ -69,4 +69,6 @@ Open: Linux's direct reads are built and tested, and off until
 - **Copies are refused, not trusted:** an unknown manifest version, codec or encoding, a shard that differs from its manifest, or
   sources whose origins contradict (`of`). Opening reads headers only; only `verify` reads every byte, and without checksums the
   same change to source and copy isn't seen.
+- **A failed read is read again** from each other source holding the expert, the least busy first; an error of the request
+  itself isn't. `Reads::failed` counts each source's failures.
 - `whole_records` is off unless set: it was measured slower.

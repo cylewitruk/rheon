@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-use std::{assert_matches, collections::BTreeMap, fs, sync::Arc};
+use std::{assert_matches, collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
@@ -362,6 +362,70 @@ fn a_load_whose_read_fails_fails_alone() {
     leases[0].loaded().wait_host().unwrap();
     assert_eq!(leases[0].buffer().to_bytes(), record(&catalog, 0));
     assert!(leases[1].loaded().wait_host().is_err());
+}
+
+/// Cuts each file of the folder `dir` to its first byte.
+fn cut(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "safetensors") {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(1)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_store_whose_first_copy_fails_loads_from_the_second_and_one_whose_copies_all_fail_names_each() {
+    let catalog = catalog();
+    let store = |dirs: &[&Path]| {
+        // Added first, the mirror is chosen first on a tie.
+        let disks = (dirs.iter()).fold(Disks::new(Arc::clone(&catalog)), |disks, dir| {
+            disks.with(Safetensors::open(dir).unwrap()).unwrap()
+        });
+        OnDemand::new(Arc::new(Backend::new()), 2, disks)
+            .unwrap()
+            .with_pieces(3)
+            .with_workers(2)
+            .unwrap()
+    };
+
+    // The mirror's files are cut after they are added: each piece is read again from the checkpoint.
+    let (mirror, model) = (
+        TempDir::checkpoint("store-retry-mirror"),
+        TempDir::checkpoint("store-retry-model"),
+    );
+    let both = store(&[mirror.path(), model.path()]);
+    cut(mirror.path());
+    let leases = both.request(0, &[0, 1], Priority::Demand).unwrap();
+    for (lease, expert) in leases.iter().zip([0, 1]) {
+        lease.loaded().wait_host().unwrap();
+        assert_eq!(lease.buffer().to_bytes(), record(&catalog, expert));
+    }
+    let failed: Vec<u64> = (both.reader().reads_by_source().iter())
+        .map(|r| r.failed)
+        .collect();
+    assert!(failed[0] > 0 && failed[1] == 0, "{failed:?}");
+
+    // Both cut: each load fails, naming both folders.
+    let (mirror, model) = (
+        TempDir::checkpoint("store-every-mirror"),
+        TempDir::checkpoint("store-every-model"),
+    );
+    let both = store(&[mirror.path(), model.path()]);
+    cut(mirror.path());
+    cut(model.path());
+    let leases = both.request(0, &[0, 1], Priority::Demand).unwrap();
+    for lease in &leases {
+        let error = lease.loaded().wait_host().unwrap_err().to_string();
+        for dir in [&mirror, &model] {
+            assert!(error.contains(&dir.path().display().to_string()), "{error}");
+        }
+    }
 }
 
 #[test]
