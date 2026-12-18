@@ -286,6 +286,7 @@ mod metal {
         Flags, Float,
         engine::{device, phases},
         files::told,
+        flags,
         parts::{BATCHES, Named, bytes, evens, open, said, save},
     };
 
@@ -307,7 +308,7 @@ mod metal {
     pub struct RheonLatent {
         backend: Backend,
         flags: Flags,
-        _awake: Option<Awake>,
+        awake: Option<Awake>,
         ready: Option<Ready>,
         /// What the last sample launched, if the flags ask.
         launched: BTreeMap<String, f64>,
@@ -358,7 +359,7 @@ mod metal {
             Ok(Self {
                 backend,
                 flags,
-                _awake: awake,
+                awake,
                 ready: None,
                 launched: BTreeMap::new(),
             })
@@ -823,6 +824,10 @@ mod metal {
                 }
             }
             save(to, &tensors)
+        }
+
+        fn end(&mut self) -> Result<()> {
+            flags::end_awake(self.awake.take())
         }
     }
 }

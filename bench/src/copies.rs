@@ -159,6 +159,7 @@ mod metal {
         Flags,
         engine::{device, phases},
         files::told,
+        flags,
         parts::{Named, open, said, save},
     };
 
@@ -169,7 +170,7 @@ mod metal {
     pub struct RheonCopies {
         backend: Backend,
         flags: Flags,
-        _awake: Option<Awake>,
+        awake: Option<Awake>,
         ready: Option<Ready>,
         /// What the last sample launched and copied, if the flags ask.
         counted: BTreeMap<String, f64>,
@@ -199,7 +200,7 @@ mod metal {
             Ok(Self {
                 backend,
                 flags,
-                _awake: awake,
+                awake,
                 ready: None,
                 counted: BTreeMap::new(),
             })
@@ -347,6 +348,10 @@ mod metal {
             let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
             let bytes = ready.out.to_bytes();
             save(to, &[Named::new("out", DType::U8, &[bytes.len()], bytes)])
+        }
+
+        fn end(&mut self) -> Result<()> {
+            flags::end_awake(self.awake.take())
         }
     }
 }
