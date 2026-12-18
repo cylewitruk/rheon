@@ -42,7 +42,7 @@ From each memory budget subtract the simultaneous peak **excluding expert slots*
 OS and driver still to be reserved. Include retained scratch, table caches, pinned staging and
 [link buffers](#link-buffers). Count shared allocations once and separate host and device
 pools where they differ. For plan 41's paged KV, count the physical pool, tables, tails, staging and any
-writeback buffers. Keep per-read admission in plan 41 and helper admission in [#160](https://github.com/cylewitruk/rheon/issues/160).
+writeback buffers. Keep per-read admission in plan 41 and helper admission in [plan 50](50-shared-engine.md#memory).
 Size the remainder in whole local slots. A rank with no local records needs none. Report any shortfall
 against the minimum above, even if a single required slot exceeds the remainder.
 
