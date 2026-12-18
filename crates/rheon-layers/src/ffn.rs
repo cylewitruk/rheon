@@ -47,6 +47,11 @@ impl SwigluArithmetic {
         weight: PickWeight::Output,
     };
 
+    /// Whether an expert of it applies its pick's weight itself ([`PickWeight::Activation`]).
+    pub const fn weighs(&self) -> bool {
+        matches!(self.weight, PickWeight::Activation)
+    }
+
     /// Fails unless it is the default, for a backend that computes no other.
     pub fn check_default(&self) -> Result<()> {
         if *self == Self::DEFAULT {

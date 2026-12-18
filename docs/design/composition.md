@@ -170,16 +170,22 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   stay on the device (`MakeRouted`: `OnHost`, or `Listed`, which makes `Lists` of the backend, the catalog and the store). How rows are
   routed is the spec's, for every part (`Spec::routes`: experts in each, how many a row picks, the route's settings, `RouteChoice`). A
   part of them (`ExpertsSpec`) has each expert's description, the names of its records and its router (whose weights may be rounded to
-  the rows' type), and a feed beside it on the same rows if it has one (`Layer::beside`); a layer's experts are numbered in the store
-  as the layer is, or as their declaration says (`Spec::declare_experts`), and that number is `ExpertKey`'s layer. Resolving refuses
-  experts without the spec's routes, routes to none of the experts or to more than there are (or than a `u16` numbers), two parts of
-  one number, or one run twice. A route makes its router's weights by `RouteOn`: those that pick the best by score alone, until what
-  else a route picks by has a description. What is known of them before anything is loaded knows
-  no backend: the rows' type, said or that of the first of the ends' tables a source holds (`Resolved::typed`, `RowType`), and each
-  part's records' names and settings (`Resolved::experts`; the names alone, `Resolved::records`, before the rows' type is known), of
-  which a catalog is made, and each part's router on the host (`Resolved::routers`). `build_with` makes the decoder of their catalog
-  and store (`ExpertsOn`), refused before anything is uploaded unless the catalog holds each part's experts, as many and of the
-  settings described, each part's router read and uploaded; `build` is the same for a model without them. A route names what it
+  the rows' type, and which may name a bias it picks by alone, `RouterSpec::pick`, `f32 [experts]` under its name, read on the host),
+  and a feed beside it on the same rows if it has one (`Layer::beside`); a layer's experts are numbered in the store as the layer is,
+  or as their declaration says (`Spec::declare_experts`), and that number is `ExpertKey`'s layer. Resolving refuses experts without
+  the spec's routes, routes to none of the experts or to more than there are (or than a `u16` numbers), two parts of one number, or
+  one run twice. A route makes its router's weights by `RouteOn`, of its matrix and what its picks depend on, which it makes of the
+  bias, if any (`RouteChoice::pick`), which is read as stored, not as a matrix: the best by score take one, and a packed route, which
+  picks by its scores alone (`RouteChoice::PICKS_BY_BIAS`), refuses one that a part that runs names before the decoder's weights are
+  uploaded, as a guesser's gates do. A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires: their
+  description says so without a rows' type (`DescribesExpert::weighs`, as `Expert::weighs` of its settings), and `Running`'s one
+  constructor keeps those keys, so a running config made alone plans as a built one does. What is known of them before anything is
+  loaded knows no backend: the rows' type, said or that of the first of the ends' tables a source holds (`Resolved::typed`,
+  `RowType`), and each part's records' names and settings (`Resolved::experts`; the names alone, `Resolved::records`, before the rows'
+  type is known), of which a catalog is made, and each part's router and bias on the host (`Resolved::routers`, `HostRouter`), which a
+  guesser's gates rank by as the route does. `build_with` makes the decoder of their catalog and store (`ExpertsOn`), refused before
+  anything is uploaded unless the catalog holds each part's experts, as many and of the settings described, each part's router read
+  and uploaded; `build` is the same for a model without them. A route names what it
   scores and picks by and its logits' type (`RouteChoice`), as a guesser ranks experts. The builder builds them alone and over ranks
   ([below](#builder)).
   Held, not built: experts run in several passes. When a looped model of them comes, each run of a layer of experts gets a number of
@@ -198,10 +204,10 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
-  nor where a table's rows are. Hyper-connections' arithmetic, token parts, the layer that guesses and its join are in the tree.
-  A route's scores and picks have no description and are named alone (`ComparedKind`); routed experts write their expert and how their
-  router is read, not how they run nor whether a checkpoint may lack them. A spec of compared choices (`ComparedChoices`, every slot's piece and the
-  experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
+  nor where a table's rows are. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
+  in the tree. A route's scores and picks have no description and are named alone (`ComparedKind`); routed experts write their expert,
+  how their router is read and whether it picks by a bias, not how they run nor whether a checkpoint may lack them. A spec of compared
+  choices (`ComparedChoices`, every slot's piece and the experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
   with their key, token parts among them) and each part it runs, with its states and values numbered, not named: naming a state
   another way changes no arithmetic. `agree` names the first place two such differ, by its path, a setting that one lacks among
   them, or says the rows' types differ.

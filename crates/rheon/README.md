@@ -96,7 +96,7 @@ let mut ready = Engine::composed(spec)
   crate could use are taken as the builder's own; every form a folder is read in, and what is refused; a model composed in code
   gives the logits and tokens of the same spec built by hand, its n-grams' tables in memory or read from its folder's files as the
   `tables` settings say, and Llama's spec, composed, its family's tokens up to the ends that its folder gives in place of the
-  model's. On Metal (Apple
+  model's; a spec's router that picks by a bias gives a guesser gates that rank by it as the route does. On Metal (Apple
   silicon): the arena store on two ranks, and DeepSeek-V4.1's made-up model. The engine's suites (`tests/engine.rs`) run over the
   made-up models made by hand: the scheduler's, ranks over in-process links and, with `transport-apple-rdma`, JACCL's links in one
   process (copied and landing), backwards on ranks, and the guesser's own over a routed model of four layers. On CUDA, `tests/backends.rs` only compiles each
