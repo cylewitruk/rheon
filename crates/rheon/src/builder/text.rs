@@ -10,14 +10,18 @@ use std::{
 };
 
 use rheon_chat::{
-    Choosing, Completion, Content, Conversation, Defaults, Error as ChatError, Event, Format,
-    Message, Reply, Report, Request,
+    Choosing, Completion, Content, Conversation, Defaults, Error as ChatError, Event, Fallback,
+    Format, Message, Reply, Report, Request,
 };
 use rheon_core::{Error, Result};
 use rheon_sample::TokenEngine;
 use rheon_tokens::Tokens;
 
-use super::{TextFiles, family::Model};
+use super::{
+    TextFiles,
+    family::{ConfigOf, Model},
+    tensors::Chosen,
+};
 
 /// A model whose text files have a tokenizer.
 #[diagnostic::on_unimplemented(
@@ -27,6 +31,9 @@ use super::{TextFiles, family::Model};
 pub trait HasTokenizer: Model {
     /// The tokenizer of the text files in `dir`.
     fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens>;
+
+    /// The tokens that `config` says end a reply: the model's own.
+    fn ends(config: &ConfigOf<Self>) -> &[u32];
 }
 
 /// A model whose text files have a chat format.
@@ -39,8 +46,8 @@ pub trait HasText: HasTokenizer {
     /// The format.
     type Format: Format;
 
-    /// The format of the text files in `dir`.
-    fn format(dir: &Path) -> rheon_chat::Result<Self::Format>;
+    /// The format of the text files in `dir`, its end tokens `ends` after `generation_config.json`'s.
+    fn format(dir: &Path, ends: Fallback<'_>) -> rheon_chat::Result<Self::Format>;
 }
 
 /// The tokenizer of a `tokenizer.json` in `dir`.
@@ -57,9 +64,10 @@ pub struct FromTokenizer(pub Option<PathBuf>);
 impl<M: HasText> TextFiles<M> for FromText {
     type Text = Chat<M::Format>;
 
-    fn read(self, model: &Path) -> Result<Chat<M::Format>> {
+    fn read(self, model: &Path, config: &Chosen<ConfigOf<M>>) -> Result<Chat<M::Format>> {
         let dir = self.0.as_deref().unwrap_or(model);
-        let format = M::format(dir).map_err(|error| {
+        let ends = config.fallback(M::ends(&config.running));
+        let format = M::format(dir, ends).map_err(|error| {
             Error::InvalidConfig(format!(
                 "{}'s chat format in {}: {error}; text without a template takes the raw path (`with_tokenizer`), which needs \
                  only the tokenizer",
@@ -74,15 +82,16 @@ impl<M: HasText> TextFiles<M> for FromText {
     }
 
     fn agrees(text: &Chat<M::Format>, ends: &[u32]) -> Result<()> {
-        ends_agree(ends, &text.format.defaults().ends, &text.dir)
+        ends_agree(ends, text.format.defaults().end_ids(), &text.dir)
     }
 }
 
 impl<M: HasTokenizer> TextFiles<M> for FromTokenizer {
     type Text = Raw;
 
-    fn read(self, model: &Path) -> Result<Raw> {
+    fn read(self, model: &Path, config: &Chosen<ConfigOf<M>>) -> Result<Raw> {
         let dir = self.0.as_deref().unwrap_or(model);
+        let ends = config.fallback(M::ends(&config.running));
         let failed = |error: ChatError| {
             Error::InvalidConfig(format!(
                 "{}'s tokenizer in {}: {error}",
@@ -92,7 +101,7 @@ impl<M: HasTokenizer> TextFiles<M> for FromTokenizer {
         };
         Ok(Raw {
             tokens: M::tokenizer(dir).map_err(failed)?,
-            defaults: Defaults::from_folder(dir).map_err(failed)?,
+            defaults: Defaults::from_folder(dir, ends).map_err(failed)?,
         })
     }
 
@@ -178,6 +187,11 @@ impl Raw {
     /// The tokenizer.
     pub const fn tokens(&self) -> &Tokens {
         &self.tokens
+    }
+
+    /// The checkpoint's choosing defaults and end tokens.
+    pub const fn defaults(&self) -> &Defaults {
+        &self.defaults
     }
 
     /// As [`complete`](Self::complete), of `prompt`'s ids.

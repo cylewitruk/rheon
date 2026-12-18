@@ -40,6 +40,7 @@ use rheon::{
     migrate::MigrateSettings,
     quant_mlx::Affine,
     safetensors::{Checkpoint, Mmap},
+    sample::Fallback,
     settings::{Layers, Settings},
     timed::Timing,
 };
@@ -433,7 +434,7 @@ macro_rules! paths {
             TextPath::Chat => paths!(@chat $text, $builder, text, $run, $head, $io),
             TextPath::Raw => run::raw(|| Ok($builder.with_tokenizer_from(text).build()?), $run, $head, $io),
             TextPath::Ids { decoded } => {
-                let defaults = Defaults::from_folder(text)?;
+                let defaults = Defaults::from_folder(text, Fallback::ConfigJson)?;
                 if decoded {
                     run::ids(|| Ok($builder.with_tokenizer_from(text).build()?), $run, $head, $io, &defaults)
                 } else {
@@ -527,8 +528,8 @@ macro_rules! routed {
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
                 let text = text_of(serve.text.as_ref(), &serve.model).to_path_buf();
-                let format = <Self as HasText>::format(&text)?;
-                let (model, ends) = (owned(&serve.model), format.defaults().ends.clone());
+                let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
+                let (model, ends) = (owned(&serve.model), format.defaults().end_ids().to_vec());
                 let link = (serve.role == Role::Lead).then(B::link).flatten();
                 match (serve.role, link) {
                     (Role::Lead, Some(link)) => serve::serve(serve, head, io, format, move || {
@@ -648,8 +649,8 @@ macro_rules! dense {
     };
     (@serve chat, $q:ty, $serve:expr, $tensors:expr, $settings:expr, $head:expr, $io:expr) => {{
         let text = text_of($serve.text.as_ref(), &$serve.model).to_path_buf();
-        let format = <Self as HasText>::format(&text)?;
-        let (model, ends) = (owned(&$serve.model), format.defaults().ends.clone());
+        let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
+        let (model, ends) = (owned(&$serve.model), format.defaults().end_ids().to_vec());
         let (tensors, settings) = ($tensors, $settings);
         serve::serve($serve, $head, $io, format, move || {
             serve::made(tensors, &ends, &text, |tensors| {

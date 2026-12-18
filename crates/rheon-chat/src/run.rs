@@ -11,8 +11,8 @@ use std::{
 };
 
 use rheon_sample::{
-    Chooser, Limit, Logprobs, Mode, Penalties, Pick, Read, Reading, Sampling, TokenEngine,
-    ends_after, settings,
+    Chooser, Fallback, Limit, Logprobs, Mode, Penalties, Pick, Read, Reading, Sampling,
+    TokenEngine, ends_after, settings,
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
@@ -57,8 +57,8 @@ pub struct Defaults {
     pub top_k: Option<u32>,
     /// Its min-p.
     pub min_p: f32,
-    /// Its end tokens.
-    pub ends: Vec<u32>,
+    /// Its end tokens, if it says any: empty ones (`[]`) end nowhere.
+    pub ends: Option<Vec<u32>>,
 }
 
 impl Default for Defaults {
@@ -69,14 +69,14 @@ impl Default for Defaults {
             top_p: 1.0,
             top_k: Some(50),
             min_p: 0.0,
-            ends: Vec::new(),
+            ends: None,
         }
     }
 }
 
 impl Defaults {
-    /// The defaults of the checkpoint in `folder`: its `generation_config.json`, its end tokens falling back to `config.json`'s.
-    pub fn from_folder(folder: &Path) -> Result<Self> {
+    /// The defaults of the checkpoint in `folder`: its `generation_config.json`, its end tokens falling back to `fallback`'s.
+    pub fn from_folder(folder: &Path, fallback: Fallback<'_>) -> Result<Self> {
         let wrong = |what: String| Error::Request(format!("generation_config.json: {what}"));
         let engine = |error: rheon_core::Error| Error::Request(error.to_string());
         let generation = settings(folder, "generation_config.json")
@@ -114,10 +114,13 @@ impl Defaults {
             top_p: float("top_p", defaults.top_p)?,
             top_k,
             min_p: float("min_p", defaults.min_p)?,
-            ends: ends_after(folder, &generation)
-                .map_err(engine)?
-                .unwrap_or_default(),
+            ends: ends_after(folder, &generation, fallback).map_err(engine)?,
         })
+    }
+
+    /// Its end tokens: none where it says none.
+    pub fn end_ids(&self) -> &[u32] {
+        self.ends.as_deref().unwrap_or_default()
     }
 
     /// The chooser a request resolves to: a positive temperature samples, with the request's fields or the checkpoint's; 0 is

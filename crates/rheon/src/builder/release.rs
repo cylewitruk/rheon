@@ -21,6 +21,7 @@
 
 use std::{collections::BTreeMap, marker::PhantomData, path::Path, sync::Arc};
 
+use rheon_chat::Fallback;
 use rheon_core::{
     Backend, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles, Listed,
     Result, TensorSource,
@@ -120,13 +121,17 @@ impl<S: Sizes<Model: HasTokenizer>> HasTokenizer for Release<S> {
     fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens> {
         S::Model::tokenizer(dir)
     }
+
+    fn ends(config: &ConfigOf<Self>) -> &[u32] {
+        S::Model::ends(config)
+    }
 }
 
 impl<S: Sizes<Model: HasText>> HasText for Release<S> {
     type Format = <S::Model as HasText>::Format;
 
-    fn format(dir: &Path) -> rheon_chat::Result<Self::Format> {
-        S::Model::format(dir)
+    fn format(dir: &Path, ends: Fallback<'_>) -> rheon_chat::Result<Self::Format> {
+        S::Model::format(dir, ends)
     }
 }
 

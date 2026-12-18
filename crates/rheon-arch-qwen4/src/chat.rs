@@ -7,9 +7,9 @@ use std::{collections::HashSet, fmt::Write as _, fs, path::Path};
 
 use regex::Regex;
 use rheon_chat::{
-    Arguments, Assistant, Content, Conversation, Defaults, Encoded, Error, Format, Grammar,
-    HeaderLimits, Headers, Message, Part, Piece, Result, Settings, Tagged, Tags, Tool, ToolChoice,
-    ToolResult, Trim, header_limits,
+    Arguments, Assistant, Content, Conversation, Defaults, Encoded, Error, Fallback, Format,
+    Grammar, HeaderLimits, Headers, Message, Part, Piece, Result, Settings, Tagged, Tags, Tool,
+    ToolChoice, ToolResult, Trim, header_limits,
     json::{dumps, py_lstrip, py_rstrip, py_strip},
     tag,
 };
@@ -71,8 +71,9 @@ pub fn tokens(folder: &Path) -> Result<Tokens> {
 }
 
 impl Qwen4 {
-    /// The format of the checkpoint in `folder`: its [`tokens`], and its choosing defaults and end tokens.
-    pub fn from_folder(folder: &Path) -> Result<Self> {
+    /// The format of the checkpoint in `folder`: its [`tokens`], and its choosing defaults and end tokens, `ends` after
+    /// `generation_config.json`'s.
+    pub fn from_folder(folder: &Path, ends: Fallback<'_>) -> Result<Self> {
         let tokens = tokens(folder)?;
         let tags = Tags {
             think: Some((tag(&tokens, THINK_O)?, tag(&tokens, THINK_C)?)),
@@ -83,7 +84,7 @@ impl Qwen4 {
             tokens,
             tags,
             calls: Calls::new(),
-            defaults: Defaults::from_folder(folder)?,
+            defaults: Defaults::from_folder(folder, ends)?,
         })
     }
 
@@ -140,7 +141,7 @@ impl Format for Qwen4 {
             |text: &str, specials| self.tokens.encode(text, specials).map_err(Error::Tokens);
         header_limits(
             &self.tags,
-            &self.defaults.ends,
+            self.defaults.end_ids(),
             &self.whitespace,
             &encoded.ids,
             (choice, tools, parallel),

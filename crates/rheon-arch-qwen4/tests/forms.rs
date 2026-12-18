@@ -14,7 +14,10 @@ use rheon::{
         tensors::{VisitForm, find_form},
     },
     cpu::Backend,
-    family::{Migrate as _, Model as _, Release, Size, Sizes, Specced as _, Tensors, cataloged},
+    family::{
+        Family as _, Migrate as _, Model as _, Release, Size, Sizes, Specced as _, Tensors,
+        cataloged,
+    },
     quant_mlx::{Affine, AffineParams},
     safetensors::{Checkpoint, Safetensors},
     settings::{Layers, Settings},
@@ -26,7 +29,10 @@ use rheon::{
 };
 use rheon_arch_qwen4::{
     Config,
-    family::{DENSE, Guessing, MigrateSettings, ModelSettings, Options, Qwen4, Qwen4Moe, TUNING},
+    family::{
+        DENSE, Guessing, MigrateSettings, ModelSettings, Options, Qwen4, Qwen4Family, Qwen4Moe,
+        TUNING,
+    },
     testing::folder_of,
 };
 use rheon_testing::{folder::Folder, values};
@@ -1150,7 +1156,8 @@ fn a_migrations_catalog_takes_every_expert_whatever_kind_the_layer_that_guesses_
                 guessing: Guessing::Set(true),
             },
         };
-        let running = Qwen4Moe::spec(&read, &guessing, opened.home);
+        let running = Qwen4Family::running(read.clone(), &guessing);
+        let running = Qwen4Moe::spec(&running, &guessing, opened.home);
         assert_eq!(running.is_ok(), tag == "indexed", "{tag}");
     }
 }

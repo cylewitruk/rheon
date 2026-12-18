@@ -11,13 +11,14 @@ use rheon::{
     DType, Dense, Engine, Error, FromFiles, Result, TensorFile,
     builder::tensors::{VisitForm, find_form},
     cpu::Backend,
-    family::{StoredAs, Tensors},
+    family::{ConfigSource, StoredAs, Tensors},
     quant_mlx::{Affine, AffineParams},
     safetensors::Checkpoint,
     settings::{Layers, Settings},
     testing::{
         Config, DENSE, MadeUp, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
         forms::{Said, apart, copies, folder, in_groups, paletted, said},
+        given::sourced,
         weights,
     },
     transport::inproc,
@@ -230,10 +231,24 @@ fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
     let tensors = Checkpoint::read(&folder.0).unwrap();
     let said = Affine::from(AffineParams::new(4, 64).unwrap());
     let got = Engine::for_model::<MadeUp>()
-        .with_tensors(Tensors::new(&folder.0, &tensors).stored_with(said))
+        .with_tensors(Tensors::new(&folder.0, &tensors).stored_with(said.clone()))
         .using_backend(Backend::new())
         .build();
     refused(got.map(drop), &[&both[..], &["the call"]].concat());
+    // Given its config in code, the same.
+    let (read, _) = Tensors::new(&folder.0, &tensors)
+        .config::<MadeUp>()
+        .unwrap();
+    for source in [
+        ConfigSource::Given(read.clone()),
+        ConfigSource::Overridden(read),
+    ] {
+        let builder = Engine::for_model::<MadeUp>()
+            .with_tensors(Tensors::new(&folder.0, &tensors).stored_with(said.clone()))
+            .using_backend(Backend::new());
+        let got = sourced(builder, source).build();
+        refused(got.map(drop), &[&both[..], &["the call"]].concat());
+    }
     // A config that describes another quantization than the tensors are in, whatever they are read as: as one left by a conversion.
     let fp8 = json!({"quantization_config": {"quant_method": "fp8", "fmt": "e4m3"}});
     let got = says!(

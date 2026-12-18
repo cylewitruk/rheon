@@ -121,6 +121,53 @@ impl<X: Experts> ExpertArithmetic<X> for Config {
 }
 
 impl Config {
+    /// Fails unless the settings hold together: the output's groups divide its heads' width; each layer that reads entries reads, of
+    /// its own ratio, those a layer at or before it writes, picked by a layer at or before it, no earlier than their writer, that picks
+    /// among the same entries; candidates are kept by a layer that picks; and the n-gram tables are each of a layer of the model's.
+    pub fn validate(&self) -> Result<()> {
+        let (groups, width) = (self.groups, self.heads.checked_mul(self.head));
+        if groups == 0 || width.is_none_or(|width| !width.is_multiple_of(groups)) {
+            return Err(invalid(format!(
+                "{} heads of {} in {groups} groups",
+                self.heads, self.head
+            )));
+        }
+
+        for (at, layer) in self.layers.iter().enumerate() {
+            let (entries, index) = match (layer.ratio, layer.entries, layer.index) {
+                (0, None, None) => continue,
+                (ratio, Some(entries), Some(index)) if ratio > 0 => (entries, index),
+                _ => return Err(invalid(format!("layer {at} of {layer:?}"))),
+            };
+            // Both are of its ratio, at or before it, and the layer that picks picks among the entries it reads.
+            let writer = self.layers.get(entries).filter(|_| entries <= at);
+            let indexer = self.layers.get(index).filter(|_| index <= at);
+            let (Some(writer), Some(indexer)) = (writer, indexer) else {
+                return Err(invalid(format!(
+                    "layer {at} reads entries that no layer before it writes or picks"
+                )));
+            };
+            let entries_ok = writer.entries == Some(entries) && writer.ratio == layer.ratio;
+            let index_ok = indexer.index == Some(index) && indexer.ratio == layer.ratio;
+            if !entries_ok || !index_ok || index < entries || indexer.entries != Some(entries) {
+                return Err(invalid(format!(
+                    "layer {at} reads entries of other groups, or picked of others"
+                )));
+            }
+        }
+
+        if self.candidates.is_some_and(|(at, _)| !self.indexes(at)) {
+            return Err(invalid("candidates of a layer without an index"));
+        }
+        if let Some(ngrams) = &self.ngrams {
+            let of_layers = ngrams.layers.iter().all(|&at| at < self.layers.len());
+            if ngrams.rows.len() != ngrams.layers.len() || !of_layers {
+                return Err(invalid("n-gram tables of other layers"));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether layer `at` writes the entries and index keys it reads.
     pub fn writes_entries(&self, at: usize) -> bool {
         self.layers.get(at).is_some_and(|l| l.entries == Some(at))
@@ -243,8 +290,7 @@ fn invalid(what: impl Into<String>) -> Error {
 }
 
 impl Text {
-    /// What each layer reads: its ratio, the last layer at or before it that writes entries, and the last that picks them, each of
-    /// its ratio.
+    /// What each layer reads: its ratio, the last layer at or before it that writes entries, and the last that picks them.
     fn layers(&self) -> Result<Vec<Layer>> {
         let count = self.num_hidden_layers;
         let ratios = (self.compress_ratios.get(..count))
@@ -270,11 +316,6 @@ impl Text {
                         "layer {at} reads entries that no layer before it writes or picks"
                     )));
                 };
-                if ratios[entries] != ratio || ratios[index] != ratio || index < entries {
-                    return Err(invalid(format!(
-                        "layer {at} reads entries of other groups, or picked of others"
-                    )));
-                }
                 Ok(Layer {
                     ratio,
                     entries: Some(entries),
@@ -320,13 +361,6 @@ impl TryFrom<Document> for Config {
                 "DeepSeek-V4.1 settings other than its checkpoint's",
             ));
         }
-        let groups = t.o_groups;
-        if groups == 0 || !(t.num_attention_heads * t.head_dim).is_multiple_of(groups) {
-            return Err(invalid(format!(
-                "{} heads of {} in {groups} groups",
-                t.num_attention_heads, t.head_dim
-            )));
-        }
         let layers = t.layers()?;
         let candidates = usize::try_from(t.candidate_source_layer_id)
             .ok()
@@ -338,15 +372,12 @@ impl TryFrom<Document> for Config {
             };
             (at, params)
         });
-        if candidates.is_some_and(|(at, _)| layers[at].index != Some(at)) {
-            return Err(invalid("candidates of a layer without an index"));
-        }
         let ends = match document.eos_token_id {
             Some(Ends::One(end)) => vec![end],
             Some(Ends::Several(ends)) => ends,
             None => Vec::new(),
         };
-        Ok(Self {
+        let config = Self {
             dtype: DType::BF16,
             vocab: t.vocab_size,
             hidden: t.hidden_size,
@@ -380,6 +411,8 @@ impl TryFrom<Document> for Config {
             layers,
             ends,
             profile: Profile::Replay,
-        })
+        };
+        config.validate()?;
+        Ok(config)
     }
 }

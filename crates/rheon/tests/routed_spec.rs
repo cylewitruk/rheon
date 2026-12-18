@@ -696,6 +696,14 @@ impl<const SWAPPED: bool> Family for SpecFamily<SWAPPED> {
         MadeUpFamily::names()
     }
 
+    fn running(config: Config, options: &Options) -> Config {
+        MadeUpFamily::running(config, options)
+    }
+
+    fn validate(config: &Config) -> Result<()> {
+        MadeUpFamily::validate(config)
+    }
+
     fn experts(config: &Config, options: &Options, home: Home) -> Result<Vec<LayerNames>> {
         let resolved = SpecOfMadeUp::<SWAPPED>::spec(config, options, home)?.resolve()?;
         let mut layers: Vec<LayerNames> = (resolved.experts()?.into_iter())
@@ -731,12 +739,8 @@ impl<const SWAPPED: bool> family::Model for SpecOfMadeUp<SWAPPED> {
 impl<const SWAPPED: bool> Specced for SpecOfMadeUp<SWAPPED> {
     type Choices = Landing;
 
-    fn spec(config: &Config, options: &Options, _: Home) -> Result<Spec<Landing>> {
-        let config = Config {
-            clamp: options.clamp.or(config.clamp),
-            ..config.clone()
-        };
-        Ok(reordered(&config, [9, 2]).rows(DTYPE))
+    fn spec(config: &Config, _: &Options, _: Home) -> Result<Spec<Landing>> {
+        Ok(reordered(config, [9, 2]).rows(DTYPE))
     }
 
     fn shared(options: &Options) -> Result<serde_json::Map<String, serde_json::Value>> {

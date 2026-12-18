@@ -1,5 +1,6 @@
 //! DeepSeek-V4.1 through the builder: the made-up model's folder, by ids, gives the bytes of its engine made by hand, on the CPU and on
-//! Metal; and every tensor the family loads of a checkpoint is there, stored as the checkpoint's headers say it is.
+//! Metal; and every tensor the family loads of a checkpoint is there, stored as the checkpoint's headers say it is. Given its config in
+//! code, it holds to the tensors it reads, and one that doesn't hold together is refused before they are opened.
 
 #![cfg(all(unix, feature = "backend-cpu", feature = "deepseek4"))]
 
@@ -22,16 +23,17 @@ use rheon::{
         deepseek4::{DeepSeek4, TUNING},
         store::{self, ExpertFiles, MakeStore, OnDemand},
     },
-    deepseek4::{self, Config},
+    deepseek4::{self, Config, Layer},
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
-    family::Tensors,
+    family::{ConfigSource, Tensors},
     layers::{base::OnDevice, moe::OnHost},
     quant_fp::{BlockFloat, INPUT_FLOOR, ScaledRows},
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Settings as EngineSettings},
     settings::{Layers, Settings},
+    testing::given::{Configs, holds_given_config, sourced, stepped, without_config},
     transport::inproc,
 };
 #[cfg(all(feature = "quant-mlx", feature = "testing"))]
@@ -329,6 +331,18 @@ fn in_affine_it_says_what_its_values_say_without_rounded_inputs() {
     assert_eq!(says!(&more.0, Affine), says!(&affine.0, Affine));
     let want = says!(&plain.0, BlockFloat);
     assert_eq!(says!(&plain.0, Dense), want);
+    // Plain, without a `config.json` to say so, its config given in code.
+    let bare = without_config(&plain.0);
+    let tensors = Checkpoint::read(&bare.0).unwrap();
+    let mut ready = Engine::for_model::<DeepSeek4>()
+        .with_tensors(Tensors::new(&bare.0, &tensors).stored_as::<BlockFloat>())
+        .using_backend(rheon::cpu::Backend::new())
+        .with_settings(settings(&["store.slots=40"]))
+        .with_config(serde_json::from_str(&config).unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(said(ready.engine(), &PROMPT, NEW), want);
+    ready.finish(Ok(())).unwrap();
     let far = apart(&says!(&affine.0, Affine), &want);
     eprintln!("deepseek4 in affine: {far:e} of {LIMIT:e}");
     assert!(far <= LIMIT, "{far}");
@@ -744,4 +758,127 @@ fn experts_are_stored_in_the_type_the_config_says() {
     }
     let why = built(&typed("fp2".into())).unwrap_err().to_string();
     assert!(why.contains("expert_dtype fp2"), "{why}");
+}
+
+/// The made-up model of `dir` alone, its matrices in the blocks its checkpoint has whatever its files say, its config taken as `source`
+/// says: what it scores and keeps of a prompt, and decodes after it.
+fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
+    let tensors = Checkpoint::read(dir)?;
+    let builder = Engine::for_model::<DeepSeek4>()
+        .with_tensors(Tensors::new(dir, &tensors).stored_with(deepseek4::testing::format()))
+        .using_backend(rheon::cpu::Backend::new())
+        .with_settings(settings(&["store.slots=40"]));
+    let mut ready = sourced(builder, source).build()?;
+    let model = ready.engine().model();
+    let (config, state) = (model.config(), model.state()?);
+    let mut got = stepped(&rheon::cpu::Backend::new(), (model, config), state, &PROMPT);
+    got.extend(picks(ready.engine()));
+    ready.finish(Ok(got))
+}
+
+/// The made-up model's config.
+fn read() -> Config {
+    serde_json::from_value(document(&made_up().0)).unwrap()
+}
+
+#[test]
+fn given_its_config_in_code_it_holds_to_the_tensors_it_reads() {
+    let made = made_up();
+    let read = read();
+    let configs = Configs {
+        allowed: Config {
+            eps: 0.25,
+            ..read.clone()
+        },
+        shape: Config {
+            q_lora: read.q_lora + 8,
+            ..read.clone()
+        },
+        tensor: "layers.0.attn.wq_a",
+        read,
+    };
+    holds_given_config(&made.0, &configs, given);
+}
+
+/// Its blocks said by nothing, without a `config.json`, are refused; said by the call, they are read.
+#[test]
+fn without_a_config_json_its_blocks_are_said_by_the_call() {
+    let made = made_up();
+    let bare = without_config(&made.0);
+    let tensors = Checkpoint::read(&bare.0).unwrap();
+    let got = Engine::for_model::<DeepSeek4>()
+        .with_tensors(Tensors::new(&bare.0, &tensors).stored_as::<BlockFloat>())
+        .using_backend(rheon::cpu::Backend::new())
+        .with_settings(settings(&["store.slots=40"]))
+        .with_config(read())
+        .build()
+        .map(drop);
+    let refused = got.unwrap_err().to_string();
+    assert!(refused.contains("no quantization_config"), "{refused}");
+    let want = given(&made.0, ConfigSource::Read).unwrap();
+    assert_eq!(given(&bare.0, ConfigSource::Given(read())).unwrap(), want);
+}
+
+#[test]
+fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
+    let made = made_up();
+    let none = rheon::TensorFile::default();
+    let read = read();
+    let layer = |ratio, entries, index| Layer {
+        ratio,
+        entries: Some(entries),
+        index: Some(index),
+    };
+    let with_layer = |at: usize, changed: Layer| {
+        let mut config = read.clone();
+        config.layers[at] = changed;
+        config
+    };
+    for (config, why) in [
+        (
+            Config {
+                groups: 0,
+                ..read.clone()
+            },
+            "groups",
+        ),
+        // Heads whose width overflows.
+        (
+            Config {
+                heads: usize::MAX,
+                ..read.clone()
+            },
+            "groups",
+        ),
+        // Reading layer 2's entries, of another ratio.
+        (with_layer(3, layer(1, 2, 2)), "layer 3"),
+        // Picks of layer 2, before layer 4 wrote the entries it reads.
+        (with_layer(5, layer(2, 4, 2)), "layer 5"),
+        // Layer 2's entries, picked by layer 4 among its own.
+        (with_layer(5, layer(2, 2, 4)), "layer 5"),
+    ] {
+        // Alone, and serving, over tensors that hold nothing.
+        let builder = || {
+            Engine::for_model::<DeepSeek4>()
+                .with_tensors(Tensors::new(&made.0, &none).stored_as::<BlockFloat>())
+                .using_backend(rheon::cpu::Backend::new())
+                .with_settings(settings(&["store.slots=40"]))
+                .override_config(config.clone())
+        };
+        let alone = builder().build().map(drop);
+        let (_, answers) = inproc::link();
+        let serving = builder().serving_over(answers).serve_experts().map(drop);
+        for got in [alone, serving] {
+            let refused = got.unwrap_err().to_string();
+            assert!(refused.contains(why), "{why}: {refused}");
+        }
+    }
+
+    // Its own arrangement, layer 8 picking among the entries layer 6 wrote, is taken.
+    assert_eq!(read.layers[8], layer(1, 6, 8));
+    let want = given(&made.0, ConfigSource::Read).unwrap();
+    assert_eq!(
+        given(&made.0, ConfigSource::Overridden(read)).unwrap(),
+        want
+    );
 }

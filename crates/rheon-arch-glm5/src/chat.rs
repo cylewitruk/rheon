@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use rheon_chat::{
-    Conversation, Defaults, DeveloperAs, Encoded, Error, Format, Grammar, HeaderLimits, Headers,
-    Result, Settings, Tagged, Tags, Templated, Tool, ToolChoice, Trim, header_limits, tag,
+    Conversation, Defaults, DeveloperAs, Encoded, Error, Fallback, Format, Grammar, HeaderLimits,
+    Headers, Result, Settings, Tagged, Tags, Templated, Tool, ToolChoice, Trim, header_limits, tag,
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::{Map, Value};
@@ -20,12 +20,12 @@ pub struct Glm5 {
     whitespace: Vec<u32>,
 }
 
-/// The format of the checkpoint in `folder`. Its template's arguments are `reasoning_effort` and `clear_thinking` (earlier turns'
+/// The format of the checkpoint in `folder`, its end tokens `ends` after `generation_config.json`'s. Its template's arguments are `reasoning_effort` and `clear_thinking` (earlier turns'
 /// reasoning dropped); it renders no developer message, so one is rendered as a system message.
-pub fn format(folder: &Path) -> Result<Glm5> {
+pub fn format(folder: &Path, ends: Fallback<'_>) -> Result<Glm5> {
     Glm5::new(
         Templated::from_folder(folder, args, DeveloperAs::System)?,
-        Defaults::from_folder(folder)?,
+        Defaults::from_folder(folder, ends)?,
     )
 }
 
@@ -102,7 +102,7 @@ impl Format for Glm5 {
         };
         header_limits(
             &self.tags,
-            &self.defaults.ends,
+            self.defaults.end_ids(),
             &self.whitespace,
             &encoded.ids,
             (choice, tools, parallel),

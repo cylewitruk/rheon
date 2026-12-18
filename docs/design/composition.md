@@ -213,7 +213,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 `rheon::Engine::for_model::<M>()` starts a builder for a model, whose steps collect its tensors, which the caller opens and says the
 format of (`with_tensors`), a backend (`using_backend`), what makes the parts of a model with routed experts (`with_experts`), a rank's
 role (`routing_over` links or `serving_over` one), its text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither,
-and the engine takes ids) and settings (`with_settings`), in any order that no step's bound forbids; `build` (or `serve_experts`) does
+and the engine takes ids), its config if not its folder's (`with_config`, `override_config`) and settings (`with_settings`), in any order
+that no step's bound forbids; `build` (or `serve_experts`) does
 the work, in order:
 
 ```rust
@@ -230,7 +231,7 @@ that names its family and says what a checkpoint of it can't be without: whether
 of its config, whether a config fits, and whether its experts may have a folder of their own. `LoadDense` or `LoadRouted` is how it
 loads on a backend from tensors in a format, and `HasText` or `HasTokenizer` what its text files hold. A model with routed experts
 is an `ExpertSource` first, on no backend: its tensors read once, its experts' catalog and what records run with; a family's model
-prepares it of its folder, its config as read and as it is, and says what ranks share beside the config (`FromFolder`). A rank that
+prepares it of its folder, its config as it runs and its `config.json`, and says what ranks share beside the config (`FromFolder`). A rank that
 serves experts asks for that alone, and of its backend only what runs experts (`ExpertBackend`); `LoadRouted`, the model on a backend,
 and `RoutedBackend`, which also chooses tokens, are the routing rank's and a rank alone's. These are implemented once for every
 model composed in code (`Spec<C>`, of `FromSpec`: its catalog of `ExpertCatalog::held`, its routers of `family::gates`, the trunk's
@@ -244,7 +245,16 @@ model's order. A `Release` is a model held to the sizes it was released in (`Glm
 refused when the engine is built, naming the first that differs.
 
 **The config that is read and the one that runs.** A family's `Config` is what its crate reads of a `config.json`, and only it is
-`DeserializeOwned`. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family's model that is
+`DeserializeOwned`. A family's model may be given its config in code, a value of its family's `Config`: by `with_config`, which must be
+what its folder's `config.json` reads as, where it has one, or is refused; by `override_config`, whatever that says. The config that
+runs is that one, or the one read, with what the family takes of its options applied once (`Family::running`), and checked once
+(`Family::validate`, its architecture's own, which parsing calls too), before any tensor is opened, on the paths that run it; reading a
+folder alone (migrations, detection) parses it as before; a release's sizes are checked on it. Neither step changes the tensors: each
+the model reads is held to its shape when it is read, and the format to the folder's files and the call before any is, as for a config
+read. The folder's `config.json`, if there is one, still says how weights are quantized, and is the document a family shares of. A reply
+ends as the folder's files say where the config is the file's (read, or given equal to it), and otherwise at
+`generation_config.json`'s end tokens, else the given config's; the chat format's defaults are read by the same rule. A family's model
+without a folder is composed in code: `Engine::composed` of its spec. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family's model that is
 its spec, as Llama's is, is loaded by the spec of the config it read, and runs with the resolved spec and what loading found
 (`Running`, `Loaded::of_decoder`), the model `Engine::composed` builds of that spec; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's and Qwen4's run
 with their resolved specs.
@@ -260,7 +270,9 @@ place. A family holds a folder to what it reads (`Family::reads`), which may be 
 under a layer's name. Its experts are read from the tensors given (`OnDemand::keeping(Faded).reading(Given)`) unless told otherwise.
 Over ranks, each rank is given a spec of its own and its own tensors, and builds as a family's rank does, of its spec opened as it is
 alone once the others are linked, with no folder's end tokens nor text. What ranks agree on is the routing and serving builds' alone,
-not the loading contract's: a family's config and what its model shares (`FromFolder::shared`), or, for a spec whose choices are
+not the loading contract's: for a family's model, the folder's `config.json` of the rank that routes, which must parse as the config it
+selected, before options, and is compared with the config each rank that serves selected; and what its model shares, options among it
+(`FromFolder::shared`); or, for a spec whose choices are
 compared (`ComparedChoices`, which building alone never asks), its spec as compared, sent once by the rank that routes and checked by
 each rank that serves against its own, which names the first difference (`agree`); the experts' arithmetic and how they are quantized
 are checked beside either, as before. A rank whose tensors hold neither end says its rows' type (`Spec::rows`), which is compared.

@@ -52,6 +52,14 @@ impl Family for Nested {
         MadeUpFamily::config(&document["text_config"])
     }
 
+    fn running(config: Config, options: &Options) -> Config {
+        MadeUpFamily::running(config, options)
+    }
+
+    fn validate(config: &Config) -> Result<()> {
+        MadeUpFamily::validate(config)
+    }
+
     fn experts(config: &Config, options: &Options, home: Home) -> Result<Vec<LayerNames>> {
         MadeUpFamily::experts(config, options, home)
     }

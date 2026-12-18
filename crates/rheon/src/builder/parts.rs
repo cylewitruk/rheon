@@ -9,6 +9,7 @@ use rheon_core::{
 };
 use rheon_layers::{base::Reads, moe::check_reads};
 use rheon_parallel_expert::{Placement, Quantized, differing};
+use rheon_sample::Fallback;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
@@ -26,18 +27,38 @@ pub fn bytes(count: usize, unit: usize) -> Result<usize> {
         .ok_or_else(|| Error::InvalidConfig(format!("{count} of {unit} bytes")))
 }
 
-/// The engine's settings: `settings`, eight saved points, and the end tokens of the checkpoint in `dir`, if a model's own are
-/// replaced by its folder's; none for a model whose own are its only ones.
+/// Where an engine's end tokens are read, beside its model's own.
+#[derive(Clone, Copy, Debug)]
+pub enum Ending<'a> {
+    /// Nowhere: the model's own are its only ones.
+    Own,
+    /// The files of a folder whose `config.json` is the model's config: its `generation_config.json`, else its `config.json`.
+    Files(&'a Path),
+    /// The `generation_config.json` of a folder whose model's config is given in code, else the model's own.
+    Given(&'a Path),
+}
+
+/// The engine's settings: `settings`, eight saved points, and the end tokens that `ending` reads, which replace the model's own,
+/// `model`, if it reads any.
 pub fn engine_settings(
     settings: &EngineSettings,
-    dir: Option<&Path>,
+    ending: Ending<'_>,
+    model: &[u32],
 ) -> Result<rheon_sched_single::Settings> {
-    let ends = dir.map(rheon_sample::checkpoint_ends).transpose()?;
+    let ends = match ending {
+        Ending::Own => None,
+        Ending::Files(dir) => rheon_sample::checkpoint_ends(dir)?,
+        Ending::Given(dir) => {
+            let generation = rheon_sample::settings(dir, "generation_config.json")?;
+            let given = Fallback::Given(model);
+            rheon_sample::ends_after(dir, &generation.unwrap_or_default(), given)?
+        }
+    };
     Ok(rheon_sched_single::Settings {
         chunk: settings.chunk,
         picks_on_device: settings.picks_on_device,
         points: 8,
-        ends: ends.flatten(),
+        ends,
     })
 }
 

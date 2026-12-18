@@ -14,7 +14,7 @@ use rheon::{
         parts::failed,
         text::{HasText, HasTokenizer},
     },
-    chat::Result as ChatResult,
+    chat::{Fallback, Result as ChatResult},
     decoder::spec::Spec,
     experts_store::Home,
     family::{
@@ -59,23 +59,31 @@ impl Family for Qwen4Family {
         }
     }
 
-    /// Its routed model's records, the layer that guesses' too where its options guess, whether or not rheon runs a layer of its kind;
-    /// none for its dense model.
-    fn experts(config: &Config, options: &Options, home: Home) -> Result<Vec<LayerNames>> {
+    /// Guessing as its options say.
+    fn running(config: Config, options: &Options) -> Config {
+        running(config, options.model.guessing)
+    }
+
+    fn validate(config: &Config) -> Result<()> {
+        config.validate()
+    }
+
+    /// Its routed model's records, the layer that guesses' too where it guesses, whether or not rheon runs a layer of its kind; none
+    /// for its dense model.
+    fn experts(config: &Config, _: &Options, home: Home) -> Result<Vec<LayerNames>> {
         if !matches!(config.feed, FeedKind::Experts { .. }) {
             return Ok(Vec::new());
         }
-        let running = running(config.clone(), options.model.guessing);
-        records::<Qwen4Choices>(&running, home)?
+        records::<Qwen4Choices>(config, home)?
             .resolve()?
             .layer_names()
     }
 
     /// Its text model's and those of the layer that guesses, where that is loaded: not the vision tower's, nor other layers' that
     /// guess, nor a head's where that is the embedding.
-    fn reads(config: &Config, options: &Options) -> impl Fn(&str) -> Reads {
+    fn reads(config: &Config, _: &Options) -> impl Fn(&str) -> Reads {
         let (names, layers, tied) = (Self::names(), config.layers.len(), config.tied);
-        let guesses = guesses(config, options.model.guessing);
+        let guesses = config.guessing;
         move |name| {
             let text = names.of_text(name, 0..layers, &["embed_tokens", "hyper_connection_mixer"]);
             let guess = guesses && of_guess(name);
@@ -237,13 +245,13 @@ impl Sizes for Qwen4_35BSizes {
     }
 }
 
-/// Its spec of its config, guessing as its options say, which it loads by and runs with; on any backend that has its layers, routing on
-/// the device and running a layer's experts from the route there, its matrices in any format that they read.
+/// Its spec of its config, which it loads by and runs with; on any backend that has its layers, routing on the device and running a
+/// layer's experts from the route there, its matrices in any format that they read.
 impl Specced for Qwen4Moe {
     type Choices = Qwen4Choices;
 
-    fn spec(config: &Config, options: &Options, home: Home) -> Result<Spec<Qwen4Choices>> {
-        spec::spec(&running(config.clone(), options.model.guessing), home)
+    fn spec(config: &Config, _: &Options, home: Home) -> Result<Spec<Qwen4Choices>> {
+        spec::spec(config, home)
     }
 
     /// The `model` section, which says whether it guesses.
@@ -253,12 +261,12 @@ impl Specced for Qwen4Moe {
     }
 }
 
-/// Its spec of its config, guessing as its options say; on any backend that has its layers, its matrices in any format that they read.
+/// Its spec of its config; on any backend that has its layers, its matrices in any format that they read.
 impl Specced for Qwen4 {
     type Choices = DenseChoices;
 
-    fn spec(config: &Config, options: &Options, home: Home) -> Result<Spec<DenseChoices>> {
-        spec::spec(&running(config.clone(), options.model.guessing), home)
+    fn spec(config: &Config, _: &Options, home: Home) -> Result<Spec<DenseChoices>> {
+        spec::spec(config, home)
     }
 }
 
@@ -308,13 +316,17 @@ macro_rules! qwen4_text {
             fn tokenizer(dir: &Path) -> ChatResult<Tokens> {
                 chat::tokens(dir)
             }
+
+            fn ends(config: &Config) -> &[u32] {
+                &config.ends
+            }
         }
 
         impl HasText for $model {
             type Format = chat::Qwen4;
 
-            fn format(dir: &Path) -> ChatResult<chat::Qwen4> {
-                chat::Qwen4::from_folder(dir)
+            fn format(dir: &Path, ends: Fallback<'_>) -> ChatResult<chat::Qwen4> {
+                chat::Qwen4::from_folder(dir, ends)
             }
         }
     )*};
@@ -486,8 +498,13 @@ mod tests {
         let of = |guessing: Guessing| Options {
             model: ModelSettings { guessing },
         };
+        // Of the config that runs, as its options say.
+        let reads = |config: &Config, options: &Options, name: &str| {
+            let running = Qwen4Family::running(config.clone(), options);
+            Qwen4Family::reads(&running, options)(name)
+        };
         let auto = of(Guessing::Auto(Auto::Auto));
-        let read = |config: &Config, name: &str| Qwen4Family::reads(config, &auto)(name);
+        let read = |config: &Config, name: &str| reads(config, &auto, name);
         for prefix in ["model.", "model.language_model.", "language_model.model."] {
             for (name, want) in [
                 ("embed_tokens.weight".into(), Reads::Matrix),
@@ -531,7 +548,7 @@ mod tests {
         // The layer that guesses is loaded only where the model guesses.
         let silent = of(Guessing::Set(false));
         for name in ["mtp.fc_hidden.weight", "mtp.layers.0.mlp.experts.down_proj"] {
-            assert_eq!(Qwen4Family::reads(&config, &silent)(name), Reads::Nothing);
+            assert_eq!(reads(&config, &silent, name), Reads::Nothing);
         }
         // A head that is the embedding, and a layer that guesses in a way that rheon doesn't run, are never loaded.
         let mut other = config;

@@ -8,7 +8,7 @@ use std::fs;
 #[cfg(unix)]
 use rheon::testing;
 use rheon::{
-    chat::{Content, Conversation, Format as _, Message, Settings},
+    chat::{Content, Conversation, Fallback, Format as _, Message, Settings},
     tokens::{self, Specials},
 };
 use rheon_arch_glm5::chat as glm5;
@@ -26,7 +26,7 @@ fn turn(text: &str) -> Conversation {
 
 /// GLM-5.3-Flash's format, from the checkpoint's text files in the cache.
 fn glm5_format() -> glm5::Glm5 {
-    glm5::format(&tokens::cached(GLM5.0, GLM5.1)).unwrap()
+    glm5::format(&tokens::cached(GLM5.0, GLM5.1), Fallback::ConfigJson).unwrap()
 }
 
 /// The GLM-5.3-Flash checkpoint, its repository and revision.

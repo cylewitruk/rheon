@@ -2,7 +2,7 @@
 //! ids. Needs the checkpoint's text files in the Hugging Face cache.
 
 use rheon::{
-    chat::{Content, Conversation, Format as _, Message, Settings},
+    chat::{Content, Conversation, Fallback, Format as _, Message, Settings},
     tokens,
 };
 use rheon_arch_qwen4::chat::Qwen4;
@@ -23,7 +23,7 @@ fn the_reference_sets_text_gives_its_kept_ids() {
         "Qwen/Qwen4-35B-A3B",
         "849378c8db0d4537b7c6731738147378729d8920",
     );
-    let format = Qwen4::from_folder(&folder).unwrap();
+    let format = Qwen4::from_folder(&folder, Fallback::ConfigJson).unwrap();
     for (name, text, kept) in prompts::set("reference", "qwen4") {
         let encoded = format.encode(&turn(&text), &Settings::default()).unwrap();
         assert_eq!(encoded.ids, kept, "{name}");
