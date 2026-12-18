@@ -1,6 +1,7 @@
 //! Whole runs with invented engines, in another language than the driver's.
 
 use std::{
+    assert_matches,
     collections::BTreeMap,
     fs,
     io::Cursor,
@@ -184,8 +185,21 @@ fn a_report_is_the_same_again_and_other_versions_are_refused() {
 fn one_engine_that_misbehaves_stops_no_other() {
     let bench = Bench::new();
     let hows = [
-        "good", "wrong", "stale", "not-run", "floods", "dies", "raises", "short", "nonsense",
-        "loses", "twice", "changes", "endless",
+        "good",
+        "wrong",
+        "stale",
+        "not-run",
+        "floods",
+        "dies",
+        "raises",
+        "short",
+        "nonsense",
+        "loses",
+        "twice",
+        "changes",
+        "endless",
+        "ends-badly-run",
+        "ends-badly-check",
     ];
     let engines: Vec<_> = hows.iter().map(|how| (*how, *how, 1.0)).collect();
     let compare: Vec<_> = hows.iter().map(|how| ["good", *how]).collect();
@@ -200,7 +214,14 @@ fn one_engine_that_misbehaves_stops_no_other() {
         "{report}"
     );
     for how in [
-        "wrong", "stale", "not-run", "dies", "raises", "loses", "twice",
+        "wrong",
+        "stale",
+        "not-run",
+        "dies",
+        "raises",
+        "loses",
+        "twice",
+        "ends-badly-check",
     ] {
         let compared = line(&report, &format!("| {how} against good"));
         assert!(
@@ -218,6 +239,10 @@ fn one_engine_that_misbehaves_stops_no_other() {
     );
     assert!(
         engine("raises").contains("**Failed**: can't do sample 5"),
+        "{report}"
+    );
+    assert!(
+        engine("ends-badly-check").contains("**Failed**: the GPU fell asleep"),
         "{report}"
     );
     for how in ["floods", "good"] {
@@ -240,6 +265,7 @@ fn one_engine_that_misbehaves_stops_no_other() {
         ("short", "13 samples that aren't the 14 asked for"),
         ("nonsense", "an answer that can't be read"),
         ("changes", "it isn't, or doesn't run, what was checked"),
+        ("ends-badly-run", "the GPU fell asleep"),
     ] {
         let compared = line(&report, &format!("| {how} against good"));
         let says = format!("| 0 | No verdict: 2 lost. {why}");
@@ -573,6 +599,19 @@ fn there_is_no_verdict_without_every_block() {
     let lost = report(&folder).unwrap();
     assert!(share(&cut) && share(&lost));
     assert!(line(&lost, "| new against old").contains("| 5 | No verdict: 1 lost"));
+
+    // A half that failed: why is said even of a pair that gets no comparison.
+    let mut failed: Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+    failed["ran"] = Value::Null;
+    failed["failed"] = json!("the GPU fell asleep");
+    let mut halves = vec![failed.to_string()];
+    halves.extend(kept.iter().map(|line| (*line).to_owned()));
+    fs::write(&blocks, halves.join("\n")).unwrap();
+    fs::write(&file, &run).unwrap();
+    let barred = report(&folder).unwrap();
+    assert!(line(&barred, "| new against old").ends_with(
+        "| 5 | No comparison: one measures more than time. 1 lost. the GPU fell asleep |"
+    ));
 }
 
 #[test]
@@ -603,6 +642,8 @@ fn a_kind_that_nobody_checks_and_a_busy_host() {
 struct Adds {
     made: usize,
     samples: usize,
+    /// Whether what it ran beside the samples failed.
+    ends_badly: bool,
 }
 
 impl Engine for Adds {
@@ -655,20 +696,22 @@ impl Engine for Adds {
             f64::from(u32::try_from(self.samples).unwrap()),
         )])
     }
+
+    fn end(&mut self) -> Result<()> {
+        if self.ends_badly {
+            return Err(Error::new("it fell asleep"));
+        }
+        Ok(())
+    }
 }
 
-fn ask(requests: &[Request]) -> Vec<Reply> {
+fn ask(engine: &mut Adds, requests: &[Request]) -> Vec<Reply> {
     let lines: Vec<String> = requests
         .iter()
         .map(|r| serde_json::to_string(r).unwrap())
         .collect();
     let mut output = Vec::new();
-    serve(
-        &mut Adds::default(),
-        Cursor::new(lines.join("\n")),
-        &mut output,
-    )
-    .unwrap();
+    serve(engine, Cursor::new(lines.join("\n")), &mut output).unwrap();
     String::from_utf8(output)
         .unwrap()
         .lines()
@@ -690,28 +733,31 @@ fn an_engine_in_rust_answers_each_request_once() {
         with: Value::Null,
         inputs: None,
     };
-    let replies = ask(&[
-        Request::Hello,
-        Request::Prepare {
-            case: case("drawing"),
-        },
-        Request::Prepare {
-            case: case("adding"),
-        },
-        Request::Run {
-            samples: samples(3),
-        },
-        Request::Check {
-            samples: samples(3),
-            keep: vec![1, 4],
-            to: folder.path().into(),
-        },
-        Request::Run {
-            samples: samples(20),
-        },
-        Request::Bye,
-        Request::Hello,
-    ]);
+    let replies = ask(
+        &mut Adds::default(),
+        &[
+            Request::Hello,
+            Request::Prepare {
+                case: case("drawing"),
+            },
+            Request::Prepare {
+                case: case("adding"),
+            },
+            Request::Run {
+                samples: samples(3),
+            },
+            Request::Check {
+                samples: samples(3),
+                keep: vec![1, 4],
+                to: folder.path().into(),
+            },
+            Request::Run {
+                samples: samples(20),
+            },
+            Request::Bye,
+            Request::Hello,
+        ],
+    );
     let [hello, not_run, prepared, ran, checked, failed, bye] = &replies[..] else {
         panic!("{replies:?}");
     };
@@ -754,4 +800,21 @@ fn an_engine_in_rust_answers_each_request_once() {
     assert_eq!(outputs.iter().map(|o| o.id).collect::<Vec<_>>(), [1, 4]);
     assert!(matches!(failed, Reply::Failed { why } if why == "nine is too many"));
     assert_eq!(*bye, Reply::Bye);
+}
+
+#[test]
+fn an_engine_whose_work_beside_the_samples_failed_fails_its_goodbye() {
+    let mut engine = Adds {
+        ends_badly: true,
+        ..Adds::default()
+    };
+
+    let replies = ask(&mut engine, &[Request::Hello, Request::Bye, Request::Hello]);
+
+    // It ends all the same: nothing answers after the goodbye.
+    let [hello, failed] = &replies[..] else {
+        panic!("{replies:?}");
+    };
+    assert_matches!(hello, Reply::Hello(_));
+    assert_matches!(failed, Reply::Failed { why } if why == "it fell asleep");
 }

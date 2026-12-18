@@ -61,7 +61,7 @@ pub enum Request {
         /// The folder to keep them in.
         to: PathBuf,
     },
-    /// End. Answered by [`Reply::Bye`].
+    /// End. Answered by [`Reply::Bye`], or by [`Reply::Failed`], which fails the run or check.
     Bye,
 }
 

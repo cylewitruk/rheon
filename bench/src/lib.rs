@@ -33,7 +33,7 @@ pub use check::check;
 pub use engine::{OutBytes, RheonExperts, Timed};
 pub use files::{Stacked, Trace};
 #[cfg(target_os = "macos")]
-pub use flags::Flags;
+pub use flags::{Flags, end_awake};
 pub use inputs::generate;
 pub use parts::outputs;
 pub use single::RheonRows;

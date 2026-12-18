@@ -36,6 +36,11 @@ pub trait Engine {
     fn counters(&self) -> BTreeMap<String, f64> {
         BTreeMap::new()
     }
+
+    /// Ends it at the driver's goodbye: an error, such as of work beside the samples, fails the run or check.
+    fn end(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A sample's named pieces.
@@ -126,7 +131,10 @@ fn answer<E: Engine>(engine: &mut E, request: Request) -> Result<Reply> {
             })?;
             Reply::Checked { outputs }
         }
-        Request::Bye => Reply::Bye,
+        Request::Bye => {
+            engine.end()?;
+            Reply::Bye
+        }
     })
 }
 
