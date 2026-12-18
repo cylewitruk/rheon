@@ -58,7 +58,10 @@ room, with `--experts DIR` for a folder of experts ([`rheon-cli`](../rheon-cli))
   what each state keeps held to the bytes its hand loader recorded (`tests/baselines.rs`), now built of its spec. A migration takes
   every expert, the layer that guesses' too, with guessing off and where that layer is of a kind rheon doesn't run
   (`tests/forms.rs`). Through the builder on Metal (`tests/ready.rs`): the one with experts held to
-  recorded picks and log probabilities, the dense one the same bytes unquantized and in affine. Through the builder on the CPU:
+  recorded picks and log probabilities, the dense one the same bytes unquantized and in affine. On Metal, two sequences decoding in
+  one step, one past where its index ranks and one before, each the bytes of its own run, both models (`tests/devices.rs`). On the
+  CPU, a step whose table rows fail to be asked for or read fails and publishes nothing, the sequence going on as if it hadn't run
+  (`tests/model.rs`). Through the builder on the CPU:
   alone and on two ranks of uneven budgets in one process, one rank's bytes; read in each form above. The engine's suites run
   over the one with experts on the CPU (`tests/engine.rs`): the scheduler's, with its layer that guesses on and off; ranks, its
   route finished on the device; guesses on ranks; backwards on ranks, for the trunk and none for the layer that guesses; and the guesser's own. Not on CUDA: its backend lacks some of the layers (listed in `tests/backends.rs`).

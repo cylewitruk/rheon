@@ -26,8 +26,8 @@ What follows is open.
 | 1 | [Matrix products of many rows](#matrix-products-of-many-rows) | Kept if prompts are faster and a row's bytes stay its own; else recorded and closed |
 | 2 | [The comparison with llama.cpp](#the-comparison-with-llamacpp) | Both engines at their best on one host, recorded |
 
-What wasn't measured on the checkpoint, leaving out the index's work where every block fits, and the tests the code still lacks
-are in [#166](https://github.com/cylewitruk/rheon/issues/166); deciding on the device what a check keeps, in
+What wasn't measured on the checkpoint, leaving out the index's queries where every block fits among it, is in
+[#166](https://github.com/cylewitruk/rheon/issues/166); deciding on the device what a check keeps, in
 [#177](https://github.com/cylewitruk/rheon/issues/177).
 
 ## Matrix products of many rows

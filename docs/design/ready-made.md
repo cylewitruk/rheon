@@ -88,7 +88,10 @@ A backend that reads ranges as picks writes them on the host (`range_picks`), ea
 GLM-5's latent attention by parts reads ranges when no row of the step ranks its blocks (`best_blocks` gives no ids, by
 `PooledIndex::ranks`): each row reads every place through its own, `0..place + 1`. No places are expanded or written on the device;
 on the CPU and Metal no picks are checked or gathered either, the ranges checked when called, while CUDA writes the ranges as picks and checks them on the host. A step with a ranked row lists every row's places, as before, rows that read every place but rank among them (2,049 to 2,051
-places at a `topk` of 2,048). DeepSeek-V4.1 and Qwen4 list theirs.
+places at a `topk` of 2,048). Qwen4's index (`Indexed`) does the same, by its order of blocks (`BlockOrder::ByPlace`): when no row of
+a call sees more complete blocks than it keeps, each reads the places its picks would list (`PooledIndex::unranked`), and the
+index's queries aren't made, normed or turned; its raw and pooled keys are kept either way. Its read is `Wide`, whose ranges Metal
+and CUDA write as picks on the host and upload. DeepSeek-V4.1 lists its picks.
 
 **Linear.** Delta (GLM-5, Kimi Linear), gated delta (Qwen3-Next, Qwen3.5, Qwen4) and lightning (MiniMax-01) each keep a memory and
 change it row by row. Delta and gated delta are separate op families in `rheon_layers::ssm`; what they share is the kind of state, a

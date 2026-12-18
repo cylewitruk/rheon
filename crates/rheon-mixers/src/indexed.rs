@@ -1,13 +1,13 @@
 //! Attention that reads the rows an index picks.
 
-use std::{marker::PhantomData, num::NonZeroUsize, sync::Arc};
+use std::{marker::PhantomData, num::NonZeroUsize, ops::Range, sync::Arc};
 
 use rheon_core::{
     Backend, CacheRows, DType, Error, QuantFormat, Result, TensorDesc, WeightArithmetic, ir::Effect,
 };
 use rheon_layers::{
     attn::{
-        AttendParams, AttendPicked, Channels, Combining, ExpandBlocks, Pairs, PickBest,
+        AttendParams, AttendPicked, BlockOrder, Channels, Combining, ExpandBlocks, Pairs, PickBest,
         PickedSource, PoolKeys, PooledIndex, RectifiedScores, Rotate, RotateParams, Span,
     },
     base::{
@@ -15,7 +15,7 @@ use rheon_layers::{
         borrow_slot,
     },
 };
-use rheon_states::{Access, Both, Held, Pooled, PooledParams, RowTensor, State, starts};
+use rheon_states::{Access, Both, Held, Place, Pooled, PooledParams, RowTensor, State, starts};
 
 use crate::{
     Keys, KeysCx, Reading, ReadingSlots,
@@ -24,7 +24,8 @@ use crate::{
 
 /// Each row reads the best blocks of the rows it sees, by an index of their mean keys, and its unfinished block. The index has query
 /// heads and a key of its own, normed and turned as the attention's are, by as many channels; a block's key is the mean of its rows'
-/// keys, normed, and turned at its first place. Qwen4's.
+/// keys, normed, and turned at its first place. A call none of whose rows sees more complete blocks than it keeps reads, for each row,
+/// the places it would pick, as ranges, and makes no index queries. Qwen4's.
 #[derive(Clone, Copy, Debug)]
 pub struct Indexed;
 
@@ -186,6 +187,35 @@ where
             format: PhantomData,
         };
         let i = &params.index;
+
+        // The raw and pooled keys are kept whether or not any row ranks, for the steps after.
+        let raw = index.product::<T>(batch, (&weights.key, terms.key), x, 1)?;
+        let blocks = index.pool(batch, &pooled, &raw)?;
+        index.keep(batch, &mut pooled, &raw, blocks.as_ref())?;
+
+        let keyed = K::keyed(&keyed)?;
+        let queries = CacheRows {
+            buffer: &queries,
+            start: 0,
+            rows: cx.rows,
+        };
+        // A call of rows that each see no more blocks than they keep reads the places their picks would list, from the first: nothing
+        // is asked of the index.
+        let ranks = pooled.iter().any(|held| {
+            let Place { start, rows } = held.at;
+            rows > 0 && i.ranks(start + rows - 1, BlockOrder::ByPlace)
+        });
+        if !ranks {
+            let ranges: Vec<Range<usize>> = (pooled.iter())
+                .flat_map(|held| held.at.start..held.at.start + held.at.rows)
+                .map(|place| i.unranked(place))
+                .collect();
+            let sources = [PickedSource::ranges(&keyed, &ranges, i.picks())];
+            cx.backend
+                .attend_picked(batch, cx.params, combining, &queries, &sources, out)?;
+            return Ok(carried);
+        }
+
         let asked = index.product::<T>(batch, (&weights.queries, terms.queries), x, i.heads)?;
         let asked = index.turned(
             batch,
@@ -194,17 +224,8 @@ where
             (cx.rows, i.heads),
             (cx.spans, 1),
         )?;
-        let raw = index.product::<T>(batch, (&weights.key, terms.key), x, 1)?;
-        let blocks = index.pool(batch, &pooled, &raw)?;
-        index.keep(batch, &mut pooled, &raw, blocks.as_ref())?;
         let picks = index.pick(batch, &asked, &pooled)?;
-        let keyed = K::keyed(&keyed)?;
         let sources = [PickedSource::ascending(&keyed, (&picks, i.picks()))];
-        let queries = CacheRows {
-            buffer: &queries,
-            start: 0,
-            rows: cx.rows,
-        };
         cx.backend
             .attend_picked(batch, cx.params, combining, &queries, &sources, out)?;
         Ok(carried)

@@ -23,20 +23,21 @@ use common::{
 use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4Choices, catalog, mlx_stacks};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
-    Backend, Cut, DType, Dense, Drive, ExpertCatalog, ExpertKey, Layered, QuantFormat, TableRows,
-    TensorDesc, TensorView,
+    Backend, Cut, DType, Dense, Drive, ExpertCatalog, ExpertKey, Layered, QuantFormat, ReadBack,
+    Sequence, TableRows, TensorDesc, TensorView,
     ir::{PlanCtx, Scored, StepShape},
 };
 use rheon_decoder::spec::{Built, Describe, InMemory, OfScoresSpec, RouteOn, RouteSpec};
 use rheon_experts::{Resident, SourceReader, Stacked};
 use rheon_experts_ssd::{DiskRows, Reading};
+use rheon_layers::attn::BlockOrder;
 use rheon_layers::moe::{
     Best, Listed, MakeRouted, MoeRouted, OfScores, OnHost, PackedRoutes, Softmax, Swiglu,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette::Palette};
 use rheon_testing::{
     host::HostRows,
-    steps::{Meet, after_a_check, agree, read, read_paced},
+    steps::{Meet, after_a_check, agree, read, read_paced, step_of_each},
     values::{around as values, bits, near_largest as near},
 };
 use rheon_weights_safetensors::{Safetensors, write};
@@ -210,6 +211,69 @@ fn a_check_kept_in_part_then_a_fork_go_on_as_never_checked<B: Runs<Dense> + Clon
                 checked.0,
                 checked.1,
             );
+        }
+    }
+}
+
+/// Two sequences, one of each of `words`, decoding a row each in one step after prompts of each pair of `lengths`: each row the bytes of
+/// the same row of a prompt of all of its words.
+fn rows_beside_others<B: ReadBack, A: Drive<B>>(
+    backend: &B,
+    (model, config): (&A, &A::Config),
+    start: impl Fn(&A) -> A::State,
+    (words, vocab): ([&[u32]; 2], usize),
+    lengths: &[[usize; 2]],
+) {
+    let all = words.map(|words| read(&start, backend, (model, config), (words, &[words.len()])));
+    let row = |of: usize, at: usize| bits(&all[of][at * vocab..(at + 1) * vocab]);
+    for &[a, b] in lengths {
+        let mut sequences = [(words[0], a), (words[1], b)].map(|(words, length)| {
+            let mut sequence = Sequence::new(start(model));
+            let prompt = StepShape::Prefill { tokens: length };
+            let at_hand = (model, config);
+            step_of_each(
+                backend,
+                at_hand,
+                &mut [&mut sequence],
+                &words[..length],
+                prompt,
+            );
+            sequence
+        });
+        let [first, second] = &mut sequences;
+        let shape = StepShape::Decode { sequences: 2 };
+        let next = [words[0][a], words[1][b]];
+        let got = step_of_each(backend, (model, config), &mut [first, second], &next, shape);
+        assert_eq!(bits(&got[..vocab]), row(0, a), "{a} beside {b}");
+        assert_eq!(bits(&got[vocab..]), row(1, b), "{b} beside {a}");
+    }
+}
+
+/// Each model, its layer that guesses off, decoding two sequences in one step: one whose index ranks its blocks beside one whose rows
+/// see no more than they keep, both before, and both past.
+fn rows_beside_others_are_their_own<B: Runs<Dense> + Clone>(backend: &B) {
+    let device = Arc::new(backend.clone());
+    for kind in ["moe", "dense"] {
+        let source = source(kind);
+        let tokens = tokens(&source);
+        let config = config(kind);
+        let index = config.index.unwrap().index;
+        // The first place whose row ranks.
+        let ranks = (0..tokens.len())
+            .find(|&at| index.ranks(at, BlockOrder::ByPlace))
+            .unwrap();
+        let lengths = [[ranks + 2, 2], [2, ranks - 2], [ranks, ranks + 3]];
+        // The second sequence's tokens are the first's, reversed.
+        let other: Vec<u32> = tokens.iter().rev().copied().collect();
+        let at_hand = ([&tokens[..], &other[..]], config.vocab);
+        if kind == "moe" {
+            let model = moe_on(&device, &config, &source);
+            let start = |m: &Moe<B>| m.state().unwrap();
+            rows_beside_others(backend, (&model, model.config()), start, at_hand, &lengths);
+        } else {
+            let model = dense(&device, &config, &source);
+            let start = |m: &Plain<B>| m.state().unwrap();
+            rows_beside_others(backend, (&model, model.config()), start, at_hand, &lengths);
         }
     }
 }
@@ -630,6 +694,7 @@ mod metal {
         the_models_are_the_same_however_their_steps_are_cut,
         guesses_are_near_the_cpus_and_the_same_however_cut,
         a_check_kept_in_part_then_a_fork_go_on_as_never_checked,
+        rows_beside_others_are_their_own,
         rows_the_host_gathers_give_the_bytes_of_tables_in_memory,
         steps_encoded_at_once_on_one_model_read_their_own_rows,
         routes_finished_on_the_device_give_the_same_bytes_landed_or_not,

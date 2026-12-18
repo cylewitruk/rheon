@@ -9,11 +9,11 @@ use rheon_arch_qwen4::{
     spec,
 };
 use rheon_arch_qwen35::Route as Parted;
-use rheon_backend_cpu::{Backend, Buffer};
+use rheon_backend_cpu::{Backend, Buffer, Queue};
 use rheon_core::{
     Backend as _, Commit, Completion as _, Dense, Draft, Drive, ExpertCatalog, ExpertKey,
     ExpertStore, QuantFormat, ReadBack, Result, Sequence, Step, TensorSource, TensorView,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape},
     lower::Arch,
 };
 use rheon_decoder::spec::{
@@ -260,16 +260,29 @@ pub struct Asked<'a> {
     pub checked: bool,
 }
 
-/// As [`run`], and the guess of the token after the next, if the model guesses, as `asked` says.
-pub fn guessing<A: Drive<Backend>>(
+/// A step of `tokens` staged on `sequence` and encoded, as [`encode`] makes it.
+pub struct Encoded<A: Drive<Backend>> {
+    /// Its plan.
+    pub plan: StepPlan<Backend>,
+    /// The queue it was encoded to.
+    pub queue: Queue,
+    /// The step, to submit.
+    pub step: Step<A::State, Backend>,
+    /// Its bindings, which hold its scores once it has run.
+    pub values: Bindings<Backend>,
+}
+
+/// Stages a step of `tokens` on `sequence` and encodes it, its layer that guesses told what `asked` says; or why encoding failed, the
+/// step dropped.
+pub fn encode<A: Drive<Backend>>(
     (model, config): (&A, &A::Config),
     sequence: &mut Sequence<A::State, Backend>,
     tokens: &[u32],
-    (shape, scored, accepted): (StepShape, Scored, usize),
+    (shape, scored): (StepShape, Scored),
     asked: Asked<'_>,
-) -> Ran {
+) -> Result<Encoded<A>> {
     let backend = Backend::new();
-    let plan = A::plan(config, shape, &mut PlanCtx::new(&backend).scoring(scored)).unwrap();
+    let plan = A::plan(config, shape, &mut PlanCtx::new(&backend).scoring(scored))?;
     let after = model
         .draft(&plan, false)
         .map(|draft| match (draft, asked.after) {
@@ -284,27 +297,20 @@ pub fn guessing<A: Drive<Backend>>(
             }
         });
     let (cuts, lands) = model.cuts(&plan);
-    let queue = Backend::new().new_queue().unwrap();
+    let queue = backend.new_queue()?;
     let mut step = Step::new(&queue);
     if asked.checked || matches!(shape, StepShape::Verify { .. }) {
-        step.stage_checked(sequence, tokens.len()).unwrap();
+        step.stage_checked(sequence, tokens.len())?;
     } else {
-        step.stage(sequence, tokens.len()).unwrap();
+        step.stage(sequence, tokens.len())?;
     }
+
     let mut values = Bindings::new(&plan);
     let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-    values
-        .bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))
-        .unwrap();
+    values.bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))?;
     if let Some((at, after)) = after {
-        let bytes = after
-            .unwrap()
-            .iter()
-            .flat_map(|t| t.to_le_bytes())
-            .collect();
-        values
-            .bind(at, Bound::Buffer(Buffer::from_bytes(bytes)))
-            .unwrap();
+        let bytes = after?.iter().flat_map(|t| t.to_le_bytes()).collect();
+        values.bind(at, Bound::Buffer(Buffer::from_bytes(bytes)))?;
     }
     let mut lands = lands.iter();
     step.encode_segmented(
@@ -315,8 +321,29 @@ pub fn guessing<A: Drive<Backend>>(
         &[&*sequence],
         &cuts,
         |at, values| model.land(at, lands.next().unwrap(), values),
-    )
-    .unwrap();
+    )?;
+    Ok(Encoded {
+        plan,
+        queue,
+        step,
+        values,
+    })
+}
+
+/// As [`run`], and the guess of the token after the next, if the model guesses, as `asked` says.
+pub fn guessing<A: Drive<Backend>>(
+    (model, config): (&A, &A::Config),
+    sequence: &mut Sequence<A::State, Backend>,
+    tokens: &[u32],
+    (shape, scored, accepted): (StepShape, Scored, usize),
+    asked: Asked<'_>,
+) -> Ran {
+    let Encoded {
+        plan,
+        queue,
+        step,
+        values,
+    } = encode((model, config), sequence, tokens, (shape, scored), asked).unwrap();
     let done = step.submit(&queue).unwrap();
     done.done().wait_host().unwrap();
     let commit = done
