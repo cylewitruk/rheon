@@ -590,8 +590,7 @@ And routers that differ (Qwen3.5's softmax, parted; Qwen4's, packed on the devic
 
 ## Checks that steps 1 to 4 left
 
-Planned with those steps and not shown yet, each with the step named. Those no step owns are in
-[#168](https://github.com/cylewitruk/rheon/issues/168).
+Planned with those steps and not shown yet, each with the step named.
 
 | What | With |
 | ---- | ---- |

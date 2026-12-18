@@ -10,8 +10,8 @@ mod stacked;
 
 use std::{
     assert_matches,
-    cell::Cell,
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -40,9 +40,17 @@ use rheon_train::{Adam, CrossEntropy, Example, Folds, Optimizer, Run, SavesState
 use rheon_weights_safetensors::Safetensors;
 use sequences::update;
 
-/// Tensor `name` of fixture `file`, as `f32`s.
+/// Tensor `name` of fixture `file`, as `f32`s, read once a thread: numerical gradients ask for it for each value they move.
 fn fixture(file: &str, name: &str) -> Vec<f32> {
-    fixtures!(file, name)
+    thread_local! {
+        static READ: RefCell<HashMap<(String, String), Vec<f32>>> = RefCell::new(HashMap::new());
+    }
+    let key = (file.to_owned(), name.to_owned());
+    READ.with_borrow_mut(|read| {
+        (read.entry(key))
+            .or_insert_with(|| fixtures!(file, name))
+            .clone()
+    })
 }
 
 /// The model with terms of kind `T`.
@@ -256,10 +264,42 @@ fn one_update_is_torchs_adam_step() {
     }
 }
 
+/// The derivative of the update's loss along each of `entries` of `product`'s factor `which` (`A` 0, `B` 1), by central differences.
+fn numerical_at(examples: &[Example], product: &str, which: usize, entries: &[usize]) -> Vec<f32> {
+    let trained = [product.to_owned()];
+    let start = fixture(FILE, &format!("{product}.{}", ["a", "b"][which]));
+    let loss = |values: &[f32]| -> f64 {
+        let moved = adapted(|name, a, b| match (name == product, which) {
+            (true, 0) => (values.to_vec(), b),
+            (true, _) => (a, values.to_vec()),
+            (false, _) => (a, b),
+        });
+        let loss = trainer(moved, &trained, adam())
+            .gradients(examples)
+            .unwrap()
+            .unwrap()
+            .loss;
+        f64::from(loss)
+    };
+    let h = 1e-2_f32;
+    (entries.iter())
+        .map(|&n| {
+            let at = |by: f32| {
+                let mut moved = start.clone();
+                moved[n] += by;
+                loss(&moved)
+            };
+            #[expect(clippy::cast_possible_truncation, reason = "a gradient in f32")]
+            let slope = ((at(h) - at(-h)) / f64::from(2.0 * h)) as f32;
+            slope
+        })
+        .collect()
+}
+
 #[test]
 fn gradients_agree_with_numerical_ones() {
     let examples = update();
-    // A deep term's `A` and a late one's `B`, and the head's `A`.
+    // A deep term's `A` and a late one's `B`, and the head's `A`, whole.
     for (product, which) in [
         ("parts.0.keys.queries", 0),
         ("parts.5.down", 1),
@@ -271,34 +311,37 @@ fn gradients_agree_with_numerical_ones() {
             .unwrap()
             .unwrap();
         let got = &got.sums[&key(product)][which].to_f32s();
-        let start = fixture(FILE, &format!("{product}.{}", ["a", "b"][which]));
-        let loss = |values: &[f32]| -> f64 {
-            let moved = adapted(|name, a, b| match (name == product, which) {
-                (true, 0) => (values.to_vec(), b),
-                (true, _) => (a, values.to_vec()),
-                (false, _) => (a, b),
-            });
-            let loss = trainer(moved, &trained, adam())
-                .gradients(&examples)
-                .unwrap()
-                .unwrap()
-                .loss;
-            f64::from(loss)
-        };
-        let h = 1e-2_f32;
-        let want: Vec<f32> = (0..start.len())
-            .map(|n| {
-                let at = |by: f32| {
-                    let mut moved = start.clone();
-                    moved[n] += by;
-                    loss(&moved)
-                };
-                #[expect(clippy::cast_possible_truncation, reason = "a gradient in f32")]
-                let slope = ((at(h) - at(-h)) / f64::from(2.0 * h)) as f32;
-                slope
-            })
-            .collect();
-        near(got, &want, 1e-3, product);
+        let every: Vec<usize> = (0..got.len()).collect();
+        near(
+            got,
+            &numerical_at(&examples, product, which, &every),
+            1e-3,
+            product,
+        );
+    }
+}
+
+#[test]
+fn every_factors_gradient_agrees_with_numerical_ones_at_its_first_middle_and_last_values() {
+    let examples = update();
+    let gradients = trainer(fixture_model(), &products(), adam())
+        .gradients(&examples)
+        .unwrap()
+        .unwrap();
+    for product in products() {
+        for which in [0, 1] {
+            let got = gradients.sums[&key(&product)][which].to_f32s();
+            // The first and last values, and one past the middle: both rank rows of `A`, both rank columns of `B`.
+            let entries = [0, got.len() / 2 + 1, got.len() - 1];
+            let got: Vec<f32> = entries.iter().map(|&n| got[n]).collect();
+            let want = numerical_at(&examples, &product, which, &entries);
+            near(
+                &got,
+                &want,
+                1e-3,
+                &format!("{product}, {}", ["A", "B"][which]),
+            );
+        }
     }
 }
 

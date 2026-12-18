@@ -42,15 +42,14 @@ fn rotation() -> (RotateParams, Vec<Span>) {
     (params, vec![Span { start: 5, rows: 3 }])
 }
 
-fn rotate(x: &[f32], frequencies: &[f32]) -> Vec<f32> {
-    let (params, spans) = rotation();
+fn rotate((params, spans): &(RotateParams, Vec<Span>), x: &[f32], frequencies: &[f32]) -> Vec<f32> {
     let mut out = f32s(x.len());
     run(|b, batch| {
         b.rotate(
             batch,
-            &params,
+            params,
             &buffer(F32, frequencies),
-            &spans,
+            spans,
             &buffer(F32, x),
             &mut out,
         )
@@ -58,16 +57,19 @@ fn rotate(x: &[f32], frequencies: &[f32]) -> Vec<f32> {
     read(F32, &out)
 }
 
-fn rotate_back(dy: &[f32], frequencies: &[f32]) -> Vec<f32> {
-    let (params, spans) = rotation();
+fn rotate_back(
+    (params, spans): &(RotateParams, Vec<Span>),
+    dy: &[f32],
+    frequencies: &[f32],
+) -> Vec<f32> {
     let mut dx = f32s(dy.len());
     run(|b, batch| {
         let frequencies = buffer(F32, frequencies);
         b.rotate_back(
             batch,
-            &params,
+            params,
             &frequencies,
-            &spans,
+            spans,
             &buffer(F32, dy),
             Contribution::written(&mut dx),
         )
@@ -77,28 +79,91 @@ fn rotate_back(dy: &[f32], frequencies: &[f32]) -> Vec<f32> {
 
 #[test]
 fn a_rotations_gradient_is_the_opposite_turn() {
+    let rotation = rotation();
     let frequencies = fixture("rotate.frequencies");
     let (x, dy) = (fixture("rotate.x"), fixture("rotate.dy"));
     near(
-        &rotate_back(&dy, &frequencies),
+        &rotate_back(&rotation, &dy, &frequencies),
         &fixture("rotate.dx"),
         AUTOGRAD,
         "autograd",
     );
-    let f = |x: &[f32]| rotate(x, &frequencies);
+    let f = |x: &[f32]| rotate(&rotation, x, &frequencies);
     near(
-        &rotate_back(&dy, &frequencies),
+        &rotate_back(&rotation, &dy, &frequencies),
         &numerical(&f, &x, &dy, STEP),
         NUMERICAL,
         "numerical",
     );
     // Turning back what was turned gives the rows again.
     near(
-        &rotate_back(&rotate(&x, &frequencies), &frequencies),
+        &rotate_back(
+            &rotation,
+            &rotate(&rotation, &x, &frequencies),
+            &frequencies,
+        ),
         &x,
         1e-6,
         "inverse",
     );
+}
+
+#[test]
+fn rotations_agree_with_numerical_gradients_at_several_shapes() {
+    // Heads, channels and how many of them turn, which and how paired, the places between rows, and the spans.
+    let shapes = [
+        (1, 2, 2, Channels::First, Pairs::Halves, 1, vec![(0, 1)]),
+        (
+            3,
+            6,
+            4,
+            Channels::First,
+            Pairs::Halves,
+            1,
+            vec![(2, 2), (0, 3)],
+        ),
+        (2, 10, 10, Channels::First, Pairs::Adjacent, 1, vec![(7, 4)]),
+        (
+            2,
+            7,
+            4,
+            Channels::Last,
+            Pairs::Halves,
+            4,
+            vec![(1, 2), (9, 1)],
+        ),
+        (4, 5, 2, Channels::Last, Pairs::Adjacent, 2, vec![(3, 3)]),
+    ];
+    for (heads, dim, rotated, channels, pairs, stride, spans) in shapes {
+        let params = RotateParams {
+            dtype: F32,
+            heads,
+            dim,
+            rotated,
+            stride,
+            channels,
+            pairs,
+        };
+        let spans: Vec<Span> = (spans.into_iter())
+            .map(|(start, rows)| Span { start, rows })
+            .collect();
+        let rows: usize = spans.iter().map(|s| s.rows).sum();
+        let rotation = (params, spans);
+
+        let (frequencies, x, dy) = (
+            values(F32, rotated / 2, 3),
+            values(F32, rows * heads * dim, 4),
+            values(F32, rows * heads * dim, 5),
+        );
+        let f = |x: &[f32]| rotate(&rotation, x, &frequencies);
+        let case = format!("{params:?}, {:?}", rotation.1);
+        near(
+            &rotate_back(&rotation, &dy, &frequencies),
+            &numerical(&f, &x, &dy, STEP),
+            NUMERICAL,
+            &case,
+        );
+    }
 }
 
 /// Gradients of a sequence's keys and values, if asked for.
