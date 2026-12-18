@@ -13,7 +13,7 @@ use rheon_core::{
     LayerNames, QuantFormat, Result, Set, TensorSource,
 };
 use rheon_layers::{
-    base::{Add, Linear},
+    base::{Add, Linear, load},
     ffn::SwigluParams,
     moe::{
         Best, MakeRouted, MoeCombine, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
@@ -26,7 +26,7 @@ use super::{
     Choices, Declaration, DeclaredExperts, Desc, Describe, GatedSpec, LoadCx, Named, Resolved,
     joined,
 };
-use crate::{ExpertPart, Layout, NoExperts, Routed, Work};
+use crate::{ExpertPart, Layout, Never, NoExperts, Routed, Work};
 
 /// What [`ExpertsChoice::Kind`] is for a model without routed experts.
 #[derive(Debug)]
@@ -47,11 +47,19 @@ pub trait ExpertsChoice: Describe {
     type Kind;
     /// How rows are routed, described by the spec ([`Spec::routes`](super::Spec::routes)); none for a model without experts.
     type Route: Describe;
+
+    /// Whether experts that `desc` describes apply each pick's weight themselves, as [`Expert::weighs`] says of their settings: then a
+    /// feed beside them is a term of their sum.
+    fn weighs(desc: &Self::Description) -> bool;
 }
 
 impl ExpertsChoice for NoExperts {
     type Kind = DenseKind;
     type Route = Self;
+
+    fn weighs(desc: &Never) -> bool {
+        match *desc {}
+    }
 }
 
 /// Routed experts of kind `K`, rows routed to them by `R`, run as `W` says where routes stay on the device: one choice for the model.
@@ -64,9 +72,19 @@ impl<K: Describe, R: Describe, W: 'static> Describe for RoutedExperts<K, R, W> {
     type Description = ExpertsSpec<Desc<K>>;
 }
 
-impl<K: Describe, R: Describe, W: 'static> ExpertsChoice for RoutedExperts<K, R, W> {
+impl<K, R, W> ExpertsChoice for RoutedExperts<K, R, W>
+where
+    K: Expert + Describe,
+    Desc<K>: DescribesExpert<K>,
+    R: Describe,
+    W: 'static,
+{
     type Kind = RoutedKind;
     type Route = R;
+
+    fn weighs(desc: &ExpertsSpec<Desc<K>>) -> bool {
+        desc.expert.weighs()
+    }
 }
 
 /// A part of routed experts: each one's description, and how their records and their router are named under the part's name.
@@ -94,30 +112,45 @@ impl<E> ExpertsSpec<E> {
     }
 }
 
-/// Its router's matrix: the only one that loading reads; the experts' records are the catalog's.
+/// Its router's matrix: the only one that loading reads; the bias it picks by is read as it is stored, and the experts' records are the
+/// catalog's.
 impl<E> Named for ExpertsSpec<E> {
     fn names(&self, under: Option<&str>) -> Vec<String> {
         vec![joined(under, &self.router.name)]
     }
 }
 
-/// A part's router: its matrix's name, `[experts, hidden]`, and how its weights are read.
+/// A part's router: its matrix's name, `[experts, hidden]`, how its weights are read, and the bias it picks by, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouterSpec {
     /// Its name, under the part's.
     pub name: String,
     /// Whether each weight is rounded to the rows' type, as a checkpoint of activations of that type holds it.
     pub rounded: bool,
+    /// The name, under its own, of a bias added to the scores for the choice alone, `[experts]` in `f32`, read on the host; none for a
+    /// router that picks by the scores alone.
+    pub pick: Option<String>,
 }
 
 impl Default for RouterSpec {
-    /// `gate`, read as stored.
+    /// `gate`, read as stored, picking by the scores alone.
     fn default() -> Self {
         Self {
             name: "gate".into(),
             rounded: false,
+            pick: None,
         }
     }
+}
+
+/// A part's router as the host reads it: its matrix, `[experts, hidden]` in `f32`, and the bias it picks by, `[experts]`, where its
+/// description names one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostRouter {
+    /// Its matrix.
+    pub matrix: Vec<f32>,
+    /// The bias it picks by.
+    pub pick: Option<Vec<f32>>,
 }
 
 /// How a model's rows are routed to its experts: how many experts each part has, how many a row picks, and the route's own settings.
@@ -145,8 +178,15 @@ pub trait RouteChoice: Describe {
     /// Its settings.
     type Settings: Clone + fmt::Debug + PartialEq + Send + Sync;
 
+    /// Whether it picks by a bias that its router names ([`RouterSpec::pick`]), besides the scores.
+    const PICKS_BY_BIAS: bool;
+
     /// The type of its logits, as `desc` describes it, for rows of `rows`.
     fn logits(desc: &Self::Description, rows: DType) -> DType;
+
+    /// What its picks depend on, of the bias that its router names to pick by ([`RouterSpec::pick`]), if any. Fails for a bias where it
+    /// picks by the scores alone.
+    fn pick(bias: Option<Vec<f32>>) -> Result<<Self::Pick as Pick>::Weights>;
 
     /// Its settings, as `desc` describes it, for rows `rows` routed to `top` of `experts` each.
     fn settings(
@@ -157,8 +197,8 @@ pub trait RouteChoice: Describe {
     ) -> Self::Settings;
 }
 
-/// How a route's weights are made on backend `B` of its router's matrix: for routes that pick by the scores alone, as no description
-/// of what else they pick by is there yet. The best by score have them:
+/// How a route's weights are made on backend `B` of its router's matrix and what its picks depend on ([`RouteChoice::pick`]). The best
+/// by score have them:
 ///
 /// ```
 /// use rheon_backend_cpu::Backend;
@@ -189,8 +229,8 @@ pub trait RouteChoice: Describe {
 pub trait RouteOn<B: Backend>:
     RouteChoice + Routes<B, Params = <Self as RouteChoice>::Settings>
 {
-    /// The weights of a router of `matrix`, `[experts, hidden]` in `f32`.
-    fn weights(matrix: B::Buffer) -> Self::Weights;
+    /// The weights of a router of `matrix`, `[experts, hidden]` in `f32`, picking by `pick`.
+    fn weights(matrix: B::Buffer, pick: <Self::Pick as Pick>::Weights) -> Self::Weights;
 }
 
 /// [`Parted`]'s and [`Packed`]'s description: where their logits round, the order in which a row's picks are added up, and how picks
@@ -247,6 +287,11 @@ impl WeighChoice for OfScores {
     }
 }
 
+/// The refusal of a bias to pick by, to a route that picks by the scores alone.
+fn scores_alone() -> Error {
+    Error::InvalidConfig("a bias to pick by, for a route that picks by the scores alone".into())
+}
+
 /// The type of the logits of a route that [`RouteSpec`] describes, for rows of `rows`: theirs if it rounds them, else `f32`.
 fn logits_of<W>(desc: &RouteSpec<W>, rows: DType) -> DType {
     if desc.rounded { rows } else { DType::F32 }
@@ -269,13 +314,20 @@ fn parted<W: WeighChoice>(
     }
 }
 
-impl<S: Score, P: Pick, W: WeighChoice> RouteChoice for Parted<S, P, W> {
+/// The best by score, and by a bias too where its router names one.
+impl<S: Score, W: WeighChoice> RouteChoice for Parted<S, Best, W> {
     type Score = S;
-    type Pick = P;
+    type Pick = Best;
     type Settings = PartedParams<W::Params>;
+
+    const PICKS_BY_BIAS: bool = true;
 
     fn logits(desc: &RouteSpec<Desc<W>>, rows: DType) -> DType {
         logits_of(desc, rows)
+    }
+
+    fn pick(bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
+        Ok(bias.unwrap_or_default())
     }
 
     fn settings(
@@ -288,13 +340,23 @@ impl<S: Score, P: Pick, W: WeighChoice> RouteChoice for Parted<S, P, W> {
     }
 }
 
-impl<S: Score, P: Pick, W: WeighChoice> RouteChoice for Packed<S, P, W> {
+/// The best by score alone, which a packed route can't have otherwise: a bias to pick by is refused.
+impl<S: Score, W: WeighChoice> RouteChoice for Packed<S, Best, W> {
     type Score = S;
-    type Pick = P;
+    type Pick = Best;
     type Settings = PartedParams<W::Params>;
+
+    const PICKS_BY_BIAS: bool = false;
 
     fn logits(desc: &RouteSpec<Desc<W>>, rows: DType) -> DType {
         logits_of(desc, rows)
+    }
+
+    fn pick(bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
+        match bias {
+            None => Ok(Vec::new()),
+            Some(_) => Err(scores_alone()),
+        }
     }
 
     fn settings(
@@ -307,35 +369,35 @@ impl<S: Score, P: Pick, W: WeighChoice> RouteChoice for Packed<S, P, W> {
     }
 }
 
-/// Every expert eligible, and nothing to pick by but the scores.
+/// Every expert eligible.
 impl<B, S, W> RouteOn<B> for Parted<S, Best, W>
 where
     B: RouteSteps,
     S: Score,
     W: WeighChoice,
 {
-    fn weights(matrix: B::Buffer) -> PartedWeights<B, Vec<f32>> {
+    fn weights(matrix: B::Buffer, pick: Vec<f32>) -> PartedWeights<B, Vec<f32>> {
         PartedWeights {
             matrix,
             bias: None,
-            pick: Vec::new(),
+            pick,
             eligible: Vec::new(),
         }
     }
 }
 
-/// Nothing to pick by but the scores, which a packed route can't have otherwise.
+/// Every expert eligible, picked by the scores alone ([`RouteChoice::pick`]).
 impl<B, S, W> RouteOn<B> for Packed<S, Best, W>
 where
     B: PackedRoutes<S, W>,
     S: Score,
     W: WeighChoice,
 {
-    fn weights(matrix: B::Buffer) -> PartedWeights<B, Vec<f32>> {
+    fn weights(matrix: B::Buffer, pick: Vec<f32>) -> PartedWeights<B, Vec<f32>> {
         PartedWeights {
             matrix,
             bias: None,
-            pick: Vec::new(),
+            pick,
             eligible: Vec::new(),
         }
     }
@@ -358,6 +420,12 @@ pub trait DescribesExpert<K: Expert>: Named {
             width: hidden,
         };
         Ok(K::shapes(&self.params(rows)?))
+    }
+
+    /// Whether its experts apply each pick's weight themselves, whatever their rows, as [`Expert::weighs`] says of its settings. By
+    /// default not, as there.
+    fn weighs(&self) -> bool {
+        false
     }
 }
 
@@ -382,6 +450,10 @@ impl DescribesExpert<Swiglu> for GatedSpec {
             stacked: self.stacked,
             arithmetic: self.arithmetic,
         })
+    }
+
+    fn weighs(&self) -> bool {
+        self.arithmetic.weighs()
     }
 }
 
@@ -447,18 +519,18 @@ where
         Ok(records.flatten().collect())
     }
 
-    /// The router of each part of the trunk that runs, on the host, by key: `[experts, hidden]` in `f32`, read from `source` in `format`
-    /// as its description says; what a guesser reads, which the layer that guesses' isn't. Fails for a spec whose rows' type isn't known
-    /// yet ([`typed`](Self::typed)).
+    /// The router of each part of the trunk that runs, on the host, by key: its matrix and the bias it picks by, read from `source` in
+    /// `format` as its description says; what a guesser reads, which the layer that guesses' isn't. Fails for a spec whose rows' type
+    /// isn't known yet ([`typed`](Self::typed)).
     pub fn routers<Q: QuantFormat>(
         &self,
         format: &Q,
         source: &impl TensorSource,
-    ) -> Result<BTreeMap<u16, Vec<f32>>> {
+    ) -> Result<BTreeMap<u16, HostRouter>> {
         let mut routers = BTreeMap::new();
         let trunk = experts_running(self.layout(), self.declared(), self.declarations());
-        self.read_routers(trunk, format, source, |key, values| {
-            routers.insert(key, values);
+        self.read_routers(trunk, format, source, |key, router| {
+            routers.insert(key, router);
             Ok(())
         })?;
         Ok(routers)
@@ -470,8 +542,13 @@ where
         &self,
         format: &Q,
         source: &impl TensorSource,
-        each: impl FnMut(u16, Vec<f32>) -> Result<()>,
+        each: impl FnMut(u16, HostRouter) -> Result<()>,
     ) -> Result<()> {
+        self.read_routers(self.experts_run(), format, source, each)
+    }
+
+    /// The declarations of experts of each part that runs, the layer that guesses' too, in the order they run.
+    fn experts_run(&self) -> impl Iterator<Item = &DeclaredOf<C>> {
         let trunk = experts_running(self.layout(), self.declared(), self.declarations());
         let draft = self.draft().into_iter().flat_map(|draft| {
             experts_running(
@@ -480,7 +557,7 @@ where
                 draft.declarations(),
             )
         });
-        self.read_routers(trunk.chain(draft), format, source, each)
+        trunk.chain(draft)
     }
 
     /// The key of each part of experts that runs, in the order in which a step runs them (`running_experts`), gathered.
@@ -494,7 +571,7 @@ where
         parts: impl Iterator<Item = &'d DeclaredOf<C>>,
         format: &Q,
         source: &impl TensorSource,
-        mut each: impl FnMut(u16, Vec<f32>) -> Result<()>,
+        mut each: impl FnMut(u16, HostRouter) -> Result<()>,
     ) -> Result<()>
     where
         C: 'd,
@@ -504,8 +581,11 @@ where
             let read = &declared.piece.router;
             let name = joined(Some(&declared.name.full(self.within())), &read.name);
             let rounded = read.rounded.then_some(rows.dtype);
-            let values = router_values(format, source, &name, [experts, rows.width], rounded)?;
-            each(declared.key, values)?;
+            let matrix = router_values(format, source, &name, [experts, rows.width], rounded)?;
+            let pick = (read.pick.as_ref())
+                .map(|pick| load::values(source, &joined(Some(&name), pick), &[experts]))
+                .transpose()?;
+            each(declared.key, HostRouter { matrix, pick })?;
         }
         Ok(())
     }
@@ -645,11 +725,21 @@ where
     type Input = (Arc<ExpertCatalog<Set<K, Q, Own>>>, S);
     type Part = Routed<B, Set<K, Q, Own>, R, S, W::Runner>;
 
-    /// Fails unless the catalog holds every expert of each part, as many as the spec routes to and of the settings it describes.
+    /// Fails unless the catalog holds every expert of each part, as many as the spec routes to and of the settings it describes, and
+    /// unless the route picks by a bias where a part that runs names one.
     fn check<C: Choices<Experts = Self>>(
         resolved: &Resolved<C>,
         (catalog, _): &Self::Input,
     ) -> Result<()> {
+        let biased = || {
+            resolved
+                .experts_run()
+                .any(|declared| declared.piece.router.pick.is_some())
+        };
+        if !R::PICKS_BY_BIAS && biased() {
+            return Err(scores_alone());
+        }
+
         catalog.whole()?;
         let (rows, experts) = (resolved.activations()?, resolved.routes()?.experts);
         for declared in resolved.experts_declared() {
@@ -667,8 +757,8 @@ where
         Ok(())
     }
 
-    /// Each part's router of `[experts, hidden]` read as its description says, by key; the route's settings for the rows `cx` loads;
-    /// and what runs the experts from routes on the device, of the catalog and the store.
+    /// Each part's router of `[experts, hidden]` and the bias it picks by, read as its description says, by key; the route's settings
+    /// for the rows `cx` loads; and what runs the experts from routes on the device, of the catalog and the store.
     fn part<C: Choices<Experts = Self>, T: TensorSource>(
         resolved: &Resolved<C>,
         (catalog, store): Self::Input,
@@ -684,8 +774,9 @@ where
 
         let loader = &cx.loader;
         let mut gates = BTreeMap::new();
-        resolved.each_router(loader.format, loader.source, |key, values| {
-            gates.insert(key, R::weights(loader.f32s(&values)?));
+        resolved.each_router(loader.format, loader.source, |key, router| {
+            let pick = R::pick(router.pick)?;
+            gates.insert(key, R::weights(loader.f32s(&router.matrix)?, pick));
             Ok(())
         })?;
 
