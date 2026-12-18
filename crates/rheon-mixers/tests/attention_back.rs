@@ -1,9 +1,11 @@
-//! Attention's backward with terms, against autograd in `torch` (`fixtures/generate_attention_back.py`) and numerical gradients:
-//! grouped and gated keys, two sequences with kept rows, and a layer that reads the step's rows that another writes.
+//! Attention's backward with terms, against autograd in `torch` (`fixtures/generate_attention_back.py`), in `f32` and near it in
+//! `bf16`, and numerical gradients: grouped and gated keys, two sequences with kept rows, a layer that reads the step's rows that
+//! another writes, and each arm of `Either` and `Same`.
 
 use std::{
     assert_matches,
     cell::{Cell, RefCell},
+    collections::HashMap,
     sync::Arc,
 };
 
@@ -22,17 +24,25 @@ use rheon_layers::{
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Either, GatedGrouped,
     GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights, Mixer,
-    MixerBack, NoNorms, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, Rotary, StatesBack,
+    MixerBack, NoNorms, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, Rotary, Same, StatesBack,
 };
-use rheon_states::{Access, Held, Or, Place, Rows, RowsParams, State};
+use rheon_states::{Access, Held, Or, Place, Rows, RowsParams, State, StateBack};
 use rheon_testing::{
     device, fixtures,
-    values::{bits, near, numerical},
+    values::{bits, near, numerical, rounded},
 };
 
-/// Tensor `name` of fixture `file`, as `f32`s.
+/// Tensor `name` of fixture `file`, as `f32`s, read once a thread: numerical gradients ask for it for each value they move.
 fn fixture(file: &str, name: &str) -> Vec<f32> {
-    fixtures!(file, name)
+    thread_local! {
+        static READ: RefCell<HashMap<(String, String), Vec<f32>>> = RefCell::new(HashMap::new());
+    }
+    let key = (file.to_owned(), name.to_owned());
+    READ.with_borrow_mut(|read| {
+        (read.entry(key))
+            .or_insert_with(|| fixtures!(file, name))
+            .clone()
+    })
 }
 
 type Plain = Attention<Grouped, All, Sink, NoNorms, Rotary>;
@@ -47,9 +57,9 @@ const FREQUENCIES: [f32; 3] = [1.0, 0.31, 0.097];
 /// Each sequence's kept rows and step's rows.
 const SEQUENCES: [(usize, usize); 2] = [(2, 3), (1, 2)];
 
-fn attend() -> AttendParams {
+fn attend(dtype: DType) -> AttendParams {
     AttendParams {
-        dtype: DType::F32,
+        dtype,
         heads: 4,
         key_heads: 2,
         key: 6,
@@ -82,7 +92,7 @@ fn product(
 }
 
 fn shape(name: &str) -> [usize; 2] {
-    let p = attend();
+    let p = attend(DType::F32);
     match name {
         "queries" => [p.heads * p.key, HIDDEN],
         "keys" => [p.key_heads * p.key, HIDDEN],
@@ -128,19 +138,26 @@ fn table(turned: usize) -> Arc<Buffer> {
     Arc::new(Buffer::from_f32s(&FREQUENCIES[..turned / 2]))
 }
 
-/// A mixer whose state is rows, with its settings, weights and terms.
+/// A mixer whose state is rows, with its rows' type, settings, weights and terms.
 struct Layer<M: Mixer<Backend, Dense>> {
+    dtype: DType,
     params: M::Params,
     weights: M::Weights,
     terms: M::Terms<LowRankRecord<Backend>>,
 }
 
 fn plain() -> Layer<Plain> {
+    plain_in(DType::F32)
+}
+
+/// [`plain`], its rows of type `dtype`.
+fn plain_in(dtype: DType) -> Layer<Plain> {
     let (keys, terms) = grouped("grouped", true);
     Layer {
+        dtype,
         params: AttentionParams {
             hidden: HIDDEN,
-            attend: attend(),
+            attend: attend(dtype),
             reading: (),
             combine: (),
             norms: (),
@@ -162,12 +179,18 @@ fn plain() -> Layer<Plain> {
 }
 
 fn gated() -> Layer<Gated> {
+    gated_in(DType::F32)
+}
+
+/// [`gated`], its rows of type `dtype`.
+fn gated_in(dtype: DType) -> Layer<Gated> {
     let (keys, terms) = grouped("gated", true);
     let (gates, g) = product("gated", "gates", shape("gates"));
     Layer {
+        dtype,
         params: AttentionParams {
             hidden: HIDDEN,
-            attend: attend(),
+            attend: attend(dtype),
             reading: (),
             combine: (),
             norms: 1e-6,
@@ -200,9 +223,10 @@ fn gated() -> Layer<Gated> {
 fn windowed(prefix: &str, writes: bool) -> Layer<Windowed> {
     let (keys, terms) = grouped(prefix, writes);
     Layer {
+        dtype: DType::F32,
         params: AttentionParams {
             hidden: HIDDEN,
-            attend: attend(),
+            attend: attend(DType::F32),
             reading: 3,
             combine: (),
             norms: (),
@@ -355,8 +379,8 @@ where
     M: Mixer<Backend, Dense, State = Rows>,
     T: Term<Backend, Record = LowRankRecord<Backend>>,
 {
-    let b = Backend::new();
-    let params = Grouped::state(&attend(), window.and_then(std::num::NonZeroUsize::new))?;
+    let (b, t) = (Backend::new(), layer.dtype);
+    let params = Grouped::state(&attend(t), window.and_then(std::num::NonZeroUsize::new))?;
     let encode = |layer: &Layer<M>,
                   held: Vec<Held<'_, Backend, Rows>>,
                   (x, keep): (&[f32], Option<&RefCell<Keep<Backend>>>),
@@ -364,7 +388,7 @@ where
      -> Result<Vec<f32>> {
         let terms = M::borrow(&layer.terms);
         let sentinel = vec![3.5; rows * HIDDEN];
-        let mut out = Buffer::from_f32s(&sentinel);
+        let mut out = device::upload(&b, t, &sentinel);
         let queue = b.new_queue()?;
         let mut batch = queue.batch();
         let shape = StepShape::Prefill { tokens: rows };
@@ -374,21 +398,22 @@ where
             &layer.params,
             (&layer.weights, &terms, keep),
             shape,
-            &Buffer::from_f32s(x),
+            &device::upload(&b, t, x),
             &mut [held],
             &mut Passed::none(),
             &mut out,
         );
         queue.commit(batch).wait_host()?;
+        let out = device::read(&b, t, &out);
         // A refusal leaves its batch as it was: nothing of it written.
         if encoded.is_err() {
             assert_eq!(
-                bits(&out.to_f32s()),
+                bits(&out),
                 bits(&sentinel),
                 "a refused layer wrote its output"
             );
         }
-        encoded.map(|()| out.to_f32s())
+        encoded.map(|()| out)
     };
     let mut kept = Vec::new();
     for (prefix, _) in sequences {
@@ -487,7 +512,10 @@ where
         held: &mut held,
         written,
     };
-    let (x, dy) = (Buffer::from_f32s(x), dy.map(Buffer::from_f32s));
+    let (x, dy) = (
+        device::upload(&b, layer.dtype, x),
+        dy.map(Buffer::from_f32s),
+    );
     let shape = StepShape::Prefill { tokens: rows };
     let dx = match dx {
         Ask::No => None,
@@ -533,8 +561,8 @@ fn sequences(case: &str) -> (Vec<(Vec<f32>, usize)>, Vec<f32>) {
 
 const ALL: [&str; 5] = ["queries", "keys", "values", "output", "gates"];
 
-/// `layer`'s gradients of `case` against autograd's: the rows' and every term's.
-fn against_autograd<M>(case: &str, layer: &Layer<M>)
+/// `layer`'s gradients of `case` against autograd's, each within `tolerance`: the rows' and every term's. Gives the rows'.
+fn against_autograd<M>(case: &str, layer: &Layer<M>, tolerance: f32) -> Vec<f32>
 where
     M: MixerBack<Backend, Dense, State = Rows>,
     M::Terms<LowRankRecord<Backend>>: Named<TermSlot<LowRankRecord<Backend>>>,
@@ -553,11 +581,10 @@ where
         Ask::Written,
     )
     .unwrap();
-    // Measured: 4.2e-7 at most.
     near(
         &dx,
         &fixture(FILE, &format!("{case}.dx")),
-        1e-5,
+        tolerance,
         &format!("{case}, dx"),
     );
     let all = finished(&mut grads);
@@ -566,7 +593,7 @@ where
         near(
             got,
             &[want("da"), want("db")].concat(),
-            1e-5,
+            tolerance,
             &format!("{case}, {name}"),
         );
     }
@@ -589,27 +616,75 @@ where
     for ((name, got), (_, want)) in finished(&mut without).iter().zip(&all) {
         assert_eq!(bits(got), bits(want), "{case}, {name}");
     }
+    dx
+}
+
+/// The rows' gradient of `layer` on the fixture's `case`, its kept rows and step's rows rounded to `bf16` first.
+fn of_rounded_rows<M>(case: &str, layer: &Layer<M>) -> Vec<f32>
+where
+    M: MixerBack<Backend, Dense, State = Rows>,
+    M::Terms<LowRankRecord<Backend>>: Named<TermSlot<LowRankRecord<Backend>>>,
+    M::Terms<Grads>: Named<TermSlot<Grads>>,
+{
+    let round = |v: &[f32]| rounded(DType::BF16, v);
+    let (sequences, x) = sequences(case);
+    let sequences: Vec<_> = (sequences.into_iter())
+        .map(|(kept, rows)| (round(&kept), rows))
+        .collect();
+    let (x, dy) = (round(&x), fixture(FILE, &format!("{case}.dy")));
+    let (_, steps) = forward(layer, None, &sequences, &x).unwrap();
+    let mut grads = grads_of(layer, &[]);
+    let operands = (&x[..], Some(&dy[..]));
+    back(
+        layer,
+        &steps,
+        (Effect::Writes, None),
+        operands,
+        &mut grads,
+        Ask::Written,
+    )
+    .unwrap()
 }
 
 #[test]
 fn grouped_attentions_gradients_are_autograds() {
-    against_autograd("grouped", &plain());
+    // Measured: 2.5e-7 at most.
+    against_autograd("grouped", &plain(), 1e-5);
 }
 
 #[test]
 fn gated_attentions_gradients_are_autograds() {
-    against_autograd("gated", &gated());
+    // Measured: 4.2e-7 at most.
+    against_autograd("gated", &gated(), 1e-5);
 }
 
 #[test]
-fn attentions_gradients_agree_with_numerical_ones() {
-    let layer = plain();
-    let (sequences, x) = sequences("grouped");
-    let dy = fixture(FILE, "grouped.dy");
-    let (_, steps) = forward(&layer, None, &sequences, &x).unwrap();
-    let mut grads = grads_of(&layer, &ALL);
+fn attentions_gradients_in_bf16_are_near_autograds_in_f32() {
+    // The rows, heads and reads are rounded to `bf16`, autograd's aren't. Measured: 8.6e-3 at most.
+    let grouped_dx = against_autograd("grouped", &plain_in(DType::BF16), 2e-2);
+    let gated_dx = against_autograd("gated", &gated_in(DType::BF16), 2e-2);
+
+    // What is between the products is rounded too: not the bytes of the layer in `f32` given the same rounded rows.
+    assert_ne!(
+        bits(&grouped_dx),
+        bits(&of_rounded_rows("grouped", &plain()))
+    );
+    assert_ne!(bits(&gated_dx), bits(&of_rounded_rows("gated", &gated())));
+}
+
+/// `layer()`'s gradients of `case` against numerical ones: the rows' and every term's.
+fn against_numerical<M>(case: &str, layer: fn() -> Layer<M>)
+where
+    M: MixerBack<Backend, Dense, State = Rows>,
+    M::Terms<LowRankRecord<Backend>>: Named<TermSlot<LowRankRecord<Backend>>>,
+    M::Terms<Grads>: Named<TermSlot<Grads>>,
+{
+    let (sequences, x) = sequences(case);
+    let dy = fixture(FILE, &format!("{case}.dy"));
+    let (_, steps) = forward(&layer(), None, &sequences, &x).unwrap();
+    let mut grads = grads_of(&layer(), &ALL);
     let dx = back(
-        &layer,
+        &layer(),
         &steps,
         (Effect::Writes, None),
         (&x, Some(&dy)),
@@ -617,15 +692,22 @@ fn attentions_gradients_agree_with_numerical_ones() {
         Ask::Written,
     )
     .unwrap();
-    let out = |x: &[f32]| forward(&layer, None, &sequences, x).unwrap().0;
-    // Measured: 6.2e-5 at most, over the terms too.
-    near(&dx, &numerical(&out, &x, &dy, 1e-2), 1e-3, "dx");
-    let records = |name: &str| fixture(FILE, &format!("grouped.{name}.a")).len();
-    for (name, got) in finished(&mut grads) {
+    let out = |x: &[f32]| forward(&layer(), None, &sequences, x).unwrap().0;
+    // Measured: 2.0e-4 at most, over the terms too (gated keys' rows; 6.2e-5 grouped).
+    near(
+        &dx,
+        &numerical(&out, &x, &dy, 1e-2),
+        1e-3,
+        &format!("{case}, dx"),
+    );
+
+    // Each term's `A` and `B` moved in the step alone: the kept rows are a state an earlier chunk left.
+    let all = finished(&mut grads);
+    for (name, got) in &all {
         let moved = |which: &str, values: &[f32]| {
-            let mut layer = plain();
-            for (n, slot) in layer.terms.named() {
-                if n == name {
+            let mut moved = layer();
+            for (n, slot) in moved.terms.named() {
+                if n == *name {
                     let (record, _) = slot.as_mut().unwrap();
                     let buffer = Buffer::from_f32s(values);
                     if which == "a" {
@@ -635,22 +717,36 @@ fn attentions_gradients_agree_with_numerical_ones() {
                     }
                 }
             }
-            forward_after(&plain(), &layer, None, &sequences, &x)
+            forward_after(&layer(), &moved, None, &sequences, &x)
                 .unwrap()
                 .0
         };
         let (a, b) = (
-            fixture(FILE, &format!("grouped.{name}.a")),
-            fixture(FILE, &format!("grouped.{name}.b")),
+            fixture(FILE, &format!("{case}.{name}.a")),
+            fixture(FILE, &format!("{case}.{name}.b")),
         );
         let want = [
             numerical(&|v| moved("a", v), &a, &dy, 1e-2),
             numerical(&|v| moved("b", v), &b, &dy, 1e-2),
         ]
         .concat();
-        assert_eq!(got.len(), records(name) + b.len());
-        near(&got, &want, 1e-3, name);
+        near(got, &want, 1e-3, &format!("{case}, {name}"));
     }
+    assert_eq!(
+        all.len(),
+        ALL.len() - usize::from(case == "grouped"),
+        "{case}"
+    );
+}
+
+#[test]
+fn attentions_gradients_agree_with_numerical_ones() {
+    against_numerical("grouped", plain);
+}
+
+#[test]
+fn gated_attentions_gradients_agree_with_numerical_ones() {
+    against_numerical("gated", gated);
 }
 
 #[test]
@@ -788,93 +884,131 @@ fn a_gradient_for_a_product_without_a_term_is_refused_with_nothing_encoded() {
     assert!(zeros.iter().all(|&v| v.to_bits() == 0));
 }
 
-#[test]
-fn either_runs_its_arms_backward() {
-    type Both = Either<Plain, Gated>;
-    let (sequences, x) = sequences("grouped");
-    let dy = fixture(FILE, "grouped.dy");
-    let (_, steps) = forward(&plain(), None, &sequences, &x).unwrap();
-    let mut grads = grads_of(&plain(), &ALL);
-    let want = back(
-        &plain(),
-        &steps,
-        (Effect::Writes, None),
-        (&x, Some(&dy)),
-        &mut grads,
-        Ask::Written,
-    )
-    .unwrap();
-    let want_terms = finished(&mut grads);
-    let Steps {
+/// A layer of `M`'s backward from `dy`, reading each sequence's kept rows and what its step wrote: the rows' gradient.
+fn arm_back<M>(
+    (params, weights, terms): (&M::Params, &M::Weights, &M::Terms<LowRankRecord<Backend>>),
+    (state, kept, staged, at): StatesOf<'_, M::State>,
+    (x, dy): (&[f32], &[f32]),
+    grads: &mut M::Terms<Grads>,
+) -> Result<Vec<f32>>
+where
+    M: MixerBack<Backend, Dense, State: StateBack<Backend>>,
+{
+    let b = Backend::new();
+    let mut held: Vec<_> = (kept.iter().zip(staged).zip(at))
+        .map(|((kept, step), &at)| Held {
+            params: state,
+            kept,
+            step: Access::Read(step),
+            at,
+        })
+        .collect();
+    let states = StatesBack {
+        effect: Effect::Writes,
+        held: &mut held,
+        written: None,
+    };
+    let terms = M::borrow(terms);
+    let mut out = device::f32s(&b, x.len());
+    let queue = b.new_queue()?;
+    let mut batch = queue.batch();
+    let shape = StepShape::Prefill {
+        tokens: x.len() / HIDDEN,
+    };
+    let (x, dy) = (Buffer::from_f32s(x), Buffer::from_f32s(dy));
+    M::encode_back::<LowRank>(
+        &b,
+        &mut batch,
         params,
-        kept,
-        staged,
-        at,
-    } = steps;
-    let params = Or::First(params);
-    let kept: Vec<_> = kept.into_iter().map(Or::First).collect();
-    let staged: Vec<_> = staged.into_iter().map(Or::First).collect();
-    let Layer {
-        params: p,
-        weights,
-        terms,
-    } = plain();
-    let (p, weights, terms) = (Or::First(p), Or::First(weights), Some(Or::First(terms)));
-    let terms = <Both as Mixer<Backend, Dense>>::borrow(&terms);
-    let run = |grads: &mut <Both as Mixer<Backend, Dense>>::Terms<Grads>| -> Result<Vec<f32>> {
-        let b = Backend::new();
-        let mut held: Vec<_> = kept
-            .iter()
-            .zip(&staged)
-            .zip(&at)
-            .map(|((kept, step), &at)| Held {
-                params: &params,
-                kept,
-                step: Access::Read(step),
-                at,
-            })
-            .collect();
-        let mut out = device::f32s(&Backend::new(), x.len());
-        let queue = b.new_queue()?;
-        let mut batch = queue.batch();
-        let states = StatesBack {
-            effect: Effect::Writes,
-            held: &mut held,
-            written: None,
+        (weights, &terms, grads, None),
+        shape,
+        states,
+        (&x, Some(&dy)),
+        Some(Contribution::written(&mut out)),
+    )?;
+    queue.commit(batch).wait_host()?;
+    Ok(out.to_f32s())
+}
+
+/// A state's settings, and each sequence's kept rows, step and place.
+type StatesOf<'a, S> = (
+    &'a <S as State<Backend>>::Params,
+    &'a [<S as State<Backend>>::Kept],
+    &'a [<S as State<Backend>>::Step],
+    &'a [Place],
+);
+
+/// Runs `$layer()` on the fixture's `$case` as arm `$arm` of `$mixer`, its states as they are or made an arm's by `[$state]`:
+/// its backward gives the bytes that the layer's alone gives, its terms' too; and gradients of the other arm (`$other` of
+/// `$terms`) are refused.
+macro_rules! runs_as_arm {
+    ($mixer:ty, $arm:ident, $layer:ident, $case:literal, [$($state:tt)*], $other:ident($terms:ty)) => {{
+        let (sequences, x) = sequences($case);
+        let dy = fixture(FILE, &format!("{}.dy", $case));
+        let (_, steps) = forward(&$layer(), None, &sequences, &x).unwrap();
+        let mut alone = grads_of(&$layer(), &ALL);
+        let operands = (&x[..], Some(&dy[..]));
+        let effect = (Effect::Writes, None);
+        let want = back(&$layer(), &steps, effect, operands, &mut alone, Ask::Written).unwrap();
+        let want_terms = finished(&mut alone);
+
+        let Layer { params, weights, terms, .. } = $layer();
+        let (params, weights, terms) = (Or::$arm(params), Or::$arm(weights), Some(Or::$arm(terms)));
+        let Steps { params: settings, kept, staged, at } = steps;
+        let state = $($state)*(settings);
+        let kept: Vec<_> = kept.into_iter().map(|kept| $($state)*(kept)).collect();
+        let staged: Vec<_> = staged.into_iter().map(|step| $($state)*(step)).collect();
+        let layer = (&params, &weights, &terms);
+        let states = (&state, &kept[..], &staged[..], &at[..]);
+
+        let mut grads = Some(Or::$arm(grads_of(&$layer(), &ALL)));
+        let got = arm_back::<$mixer>(layer, states, (&x, &dy), &mut grads).unwrap();
+        assert_eq!(bits(&got), bits(&want), $case);
+        let Some(Or::$arm(mut grads)) = grads else {
+            panic!("{}: the arm's gradients given back", $case);
         };
-        let (xb, dyb) = (Buffer::from_f32s(&x), Buffer::from_f32s(&dy));
-        let shape = StepShape::Prefill {
-            tokens: x.len() / HIDDEN,
-        };
-        let dx = Some(Contribution::written(&mut out));
-        let layer = (&weights, &terms, grads, None);
-        <Both as MixerBack<Backend, Dense>>::encode_back::<LowRank>(
-            &b,
-            &mut batch,
-            &p,
-            layer,
-            shape,
-            states,
-            (&xb, Some(&dyb)),
-            dx,
-        )?;
-        queue.commit(batch).wait_host()?;
-        Ok(out.to_f32s())
-    };
-    let mut grads = Some(Or::First(grads_of(&plain(), &ALL)));
-    let got = run(&mut grads).unwrap();
-    assert_eq!(bits(&got), bits(&want));
-    let Some(Or::First(mut grads)) = grads else {
-        panic!("the arm's gradients given back");
-    };
-    for ((name, got), (_, want)) in finished(&mut grads).iter().zip(&want_terms) {
-        assert_eq!(bits(got), bits(want), "{name}");
-    }
-    // The other arm's gradients are refused.
-    let mut other = Some(Or::Second(
-        <Gated as Mixer<Backend, Dense>>::Terms::<Grads>::default(),
-    ));
-    assert_matches!(run(&mut other), Err(Error::InvalidConfig(_)));
+        let got_terms = finished(&mut grads);
+        assert_eq!(got_terms.len(), want_terms.len(), $case);
+        for ((name, got), (_, want)) in got_terms.iter().zip(&want_terms) {
+            assert_eq!(bits(got), bits(want), "{}, {name}", $case);
+        }
+
+        let mut other = Some(Or::$other(<$terms>::default()));
+        let refused = arm_back::<$mixer>(layer, states, (&x, &dy), &mut other);
+        assert_matches!(refused, Err(Error::InvalidConfig(_)), $case);
+    }};
+}
+
+#[test]
+fn either_runs_each_arm_backward() {
+    type Both = Either<Plain, Gated>;
+    type PlainGrads = <Plain as Mixer<Backend, Dense>>::Terms<Grads>;
+    type GatedGrads = <Gated as Mixer<Backend, Dense>>::Terms<Grads>;
+    runs_as_arm!(
+        Both,
+        First,
+        plain,
+        "grouped",
+        [Or::First],
+        Second(GatedGrads)
+    );
+    runs_as_arm!(
+        Both,
+        Second,
+        gated,
+        "gated",
+        [Or::Second],
+        First(PlainGrads)
+    );
+}
+
+#[test]
+fn same_runs_each_arm_backward() {
+    type Both = Same<Plain, Gated>;
+    type PlainGrads = <Plain as Mixer<Backend, Dense>>::Terms<Grads>;
+    type GatedGrads = <Gated as Mixer<Backend, Dense>>::Terms<Grads>;
+    runs_as_arm!(Both, First, plain, "grouped", [], Second(GatedGrads));
+    runs_as_arm!(Both, Second, gated, "gated", [], First(PlainGrads));
 }
 
 /// The writer and the reader of the fixture's `shared` case, the steps the writer's forward left, and the rows and `dy`.

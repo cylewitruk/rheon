@@ -1,5 +1,7 @@
 //! Saving and going on: a run that stops goes on as if it hadn't, and a version that doesn't fit is refused, changing nothing.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::{collections::BTreeMap, fs};
 
 use rheon_core::{Error, Result, TensorDesc, TensorFile};
@@ -116,6 +118,63 @@ fn a_save_that_stops_leaves_the_version_before_to_go_on_from() {
     updates(&mut clean, 2);
     updates(&mut second, 1);
     assert_eq!(snapshot(second.model()), snapshot(clean.model()));
+}
+
+/// Checks that a trainer going on from the run at `path`, saved with "two" after two updates, is bitwise a trainer of four updates
+/// that never stopped: its records, moments and count.
+fn goes_on_as_never_stopped(path: &Path) {
+    let all = products();
+    let run = Run::open(path, &version()).unwrap();
+    let mut second = trainer(identity(), &all, adam());
+    assert_eq!(second.go_on(&run).unwrap(), "two");
+    updates(&mut second, 2);
+    let mut clean = trainer(fixture_model(), &all, adam());
+    updates(&mut clean, 4);
+    assert_eq!(second.count(), clean.count());
+    assert_eq!(snapshot(second.model()), snapshot(clean.model()));
+    assert_eq!(moments(&second, &run), moments(&clean, &run));
+}
+
+#[test]
+fn a_trainer_goes_on_from_a_save_whose_writer_died_just_after_the_manifests_rename() {
+    let (_dir, path, mut run) = new_run();
+    let mut writer = trainer(fixture_model(), &products(), adam());
+    updates(&mut writer, 2);
+    // The manifest renamed, the writer gone: its run and trainer with it. A save does nothing after the rename but sync the
+    // folder, which changes nothing a later open reads; so it leaves what a writer gone just after the rename does.
+    writer.save(&mut run, "two").unwrap();
+    drop((run, writer));
+    goes_on_as_never_stopped(&path);
+}
+
+// Unix permissions keep the folder from being opened.
+#[cfg(unix)]
+#[test]
+fn a_trainer_goes_on_from_a_save_whose_folder_failed_to_sync_after_the_manifests_rename() {
+    let (_dir, path, mut run) = new_run();
+    let mut writer = trainer(fixture_model(), &products(), adam());
+    updates(&mut writer, 2);
+    // The save's steps by hand: its owner's folder published, then the manifest replaced in a folder that can't be synced.
+    let generation = run.next_generation().unwrap();
+    let mut owning = run.stage(generation, OWNER).unwrap();
+    for (name, file) in writer.files(&run, generation, "two").unwrap() {
+        owning.write(name, &file).unwrap();
+    }
+    let owned = owning.publish().unwrap();
+    let mode = |m: u32| fs::set_permissions(&path, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o300);
+    if fs::File::open(&path).is_ok() {
+        // Permissions don't hold this process back: nothing to test here.
+        mode(0o755);
+        eprintln!("skipped: permissions don't keep this process from opening the run's folder");
+        return;
+    }
+    let got = run.commit(generation, writer.count(), vec![owned]);
+    mode(0o755);
+    assert_matches!(got, Err(Error::Backend(m)) if m.contains("isn't synced"));
+    assert_eq!(run.manifest().generation, generation);
+    drop((run, writer));
+    goes_on_as_never_stopped(&path);
 }
 
 /// Adam under another name.
