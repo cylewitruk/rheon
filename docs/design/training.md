@@ -253,8 +253,9 @@ Not built. Saved terms follow the same rule ([saved runs](#saved-runs)), and the
 
 ## Checks
 
-Shown, on the CPU: gradients against numerical ones and the references' autograd in `f32`; LoRA with `B` zero leaving outputs unchanged
-and giving `B` a nonzero gradient; a run that stops and goes on. With what they check, these come too:
+Shown, on the CPU: gradients against numerical ones and the references' autograd in `f32`, and the gated feed's and attention's in
+`bf16` within 2e-2 of that autograd (of the larger of a value and one); LoRA with `B` zero leaving outputs unchanged and giving `B` a
+nonzero gradient; a run that stops and goes on, also from a save whose manifest was renamed and whose folder then failed to sync. With what they check, these come too:
 
 - Gradients that flow through the router, against numerical ones.
 - A pruned checkpoint, renumbered or not, equals the full one under the same mask, including a tie whose order renumbering

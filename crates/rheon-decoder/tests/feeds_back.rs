@@ -17,7 +17,7 @@ use rheon_layers::{
 };
 use rheon_testing::{
     device, fixtures,
-    values::{bits, mixed as values, near, numerical},
+    values::{bits, mixed as values, near, numerical, rounded},
 };
 
 /// A layer's terms' gradients in progress.
@@ -232,7 +232,8 @@ struct Gradients {
     terms: [Option<Vec<f32>>; 3],
 }
 
-fn reference(case: &str) -> (Layer, Vec<f32>, Gradients) {
+/// The fixture's layer of `case`, its rows of type `t`; its `dy`, and autograd's gradients.
+fn reference(case: &str, t: DType) -> (Layer, Vec<f32>, Gradients) {
     let floats = |name: &str| fixtures!("reference_feed_back", &format!("{case}.{name}"));
     let optional = |name: &str| {
         if case == "biased" {
@@ -251,12 +252,7 @@ fn reference(case: &str) -> (Layer, Vec<f32>, Gradients) {
         ]
     };
     let parts = [part(PARTS[0]), part(PARTS[1]), part(PARTS[2])];
-    let layer = Layer::new(
-        FIXTURE,
-        DType::F32,
-        (&parts, floats("scale")[0]),
-        &floats("x"),
-    );
+    let layer = Layer::new(FIXTURE, t, (&parts, floats("scale")[0]), &floats("x"));
     let grads = |p: &str| Some([floats(&format!("{p}.da")), floats(&format!("{p}.db"))].concat());
     let want = Gradients {
         dx: floats("dx"),
@@ -294,7 +290,7 @@ fn parts(shape: Shape, biased: bool) -> Parts {
 #[test]
 fn the_feeds_gradients_with_terms_are_autograds_of_pefts_forward() {
     for case in ["plain", "biased"] {
-        let (layer, dy, want) = reference(case);
+        let (layer, dy, want) = reference(case, DType::F32);
         let got = layer.back(&dy, [true; 3], Dx::Written).unwrap();
         // Measured: 2.4e-7 at most.
         near(&got.dx, &want.dx, 1e-5, &format!("{case}, dx"));
@@ -314,6 +310,26 @@ fn the_feeds_gradients_with_terms_are_autograds_of_pefts_forward() {
             alone.terms[1].is_none() && alone.terms[2].is_none(),
             "{case}"
         );
+    }
+}
+
+#[test]
+fn the_feeds_gradients_with_terms_in_bf16_are_near_autograds_in_f32() {
+    for case in ["plain", "biased"] {
+        let (layer, dy, want) = reference(case, DType::BF16);
+        let got = layer.back(&dy, [true; 3], Dx::Written).unwrap();
+        // The rows and what is between the products are rounded to `bf16`, autograd's aren't. Measured: 7.1e-3 at most.
+        near(&got.dx, &want.dx, 2e-2, &format!("{case}, dx"));
+        for (n, (got, want)) in got.terms.iter().zip(&want.terms).enumerate() {
+            let (got, want) = (got.as_ref().unwrap(), want.as_ref().unwrap());
+            near(got, want, 2e-2, &format!("{case}, {}", PARTS[n]));
+        }
+
+        // What is between the products is rounded too: not the bytes of the layer in `f32` given the same rounded rows.
+        let (mut wide, _, _) = reference(case, DType::F32);
+        wide.x = rounded(DType::BF16, &wide.x);
+        let wide = wide.back(&dy, [true; 3], Dx::Written).unwrap();
+        assert_ne!(bits(&got.dx), bits(&wide.dx), "{case}");
     }
 }
 
@@ -456,7 +472,7 @@ fn what_is_asked_of_the_feed_gives_the_same_bytes() {
 
 #[test]
 fn a_gradient_for_a_product_without_a_term_is_refused() {
-    let (mut layer, dy, _) = reference("plain");
+    let (mut layer, dy, _) = reference("plain", DType::F32);
     let backend = Backend::new();
     let mut grads: Grads = SwigluWeights {
         gate: Some((
