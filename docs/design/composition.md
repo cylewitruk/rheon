@@ -139,6 +139,11 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   settings described, each part's router read and uploaded; `build` is the same for a model without them. A route names what it
   scores and picks by and its logits' type (`RouteChoice`), as a guesser ranks experts. The builder builds them alone and over ranks
   ([below](#builder)).
+  Held, not built: experts run in several passes. When a looped model of them comes, each run of a layer of experts gets a number of
+  its own beside its declaration's key, in the order a step runs them; it is carried with the step's identity, named by a request to
+  a peer, and counts their use (picks, guesses, loads).
+  Held, not built: experts narrower than the trunk. Their part says their width and projections, stages of the plan before and after
+  `Moe`; the router and a shared feed read the trunk, and the shared feed is added after the projection up.
 - **Ranks compare specs** by a trait of the chosen piece over its description (`Compared`), asked only of a model run over ranks: a
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
@@ -260,7 +265,7 @@ the builder refuses a placement that leaves an expert out, names a rank that isn
 
 **What a guesser observes** is its own (`Guesses::observing`), as made: none for one that isn't, as when guessing is off or a rank's
 experts stay. It may need the rows each layer's router read, and take or need each layer's whole route, which only the rank that
-routes has. The rows are shown by what they are: the router's input, of the type its model says (`rheon_decoder::Model::rows`), which
+routes has. The rows are shown by what they are: the router's input, of the type its model says (`rheon_decoder::Model::rows`; a composed model's, of its resolved spec), which
 the router's lowering holds to what it reads, and not the experts' rows when those differ, as latent experts' do. Where they are the
 experts' own, a guesser is shown them with no operand of their own; where they aren't, as a last operand of this rank's experts, which
 carries no gradient. A serving rank, sent only its experts' rows, acknowledges with what its guesser observes and, by a bit for each
