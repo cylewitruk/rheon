@@ -54,8 +54,7 @@ From a folder: `rheon run --model DIR --prompt prompt.txt`, with a host's `--set
   on a 48 GB Apple silicon host, and on two linked by Thunderbolt RDMA (an Apple M4 Max (64 GB) routing, an Apple M4 Pro (48 GB)
   serving), through `rheon run` on two hosts and `rheon serve` on one and two. Since the builder took tensors in any format, its
   folder hasn't been opened again ([#130](https://github.com/cylewitruk/rheon/issues/130)).
-- **Open:** [#130](https://github.com/cylewitruk/rheon/issues/130), [plan 49](../../docs/plans/49-glm5-on-the-decoder.md), and
-  guessing ahead's next steps ([#159](https://github.com/cylewitruk/rheon/issues/159)).
+- **Open:** [#130](https://github.com/cylewitruk/rheon/issues/130) and guessing ahead's next steps ([#159](https://github.com/cylewitruk/rheon/issues/159)).
 
 ## Measured
 
@@ -98,5 +97,5 @@ The headline numbers are in [status](../../docs/status.md#latest-numbers).
 - **Three types are named `Glm5`:** the model (`rheon_arch_glm5::Glm5`), the builder's (`family::Glm5`) and the chat format
   (`chat::Glm5`).
 - **Latent attention is shared parts** (`mixers::latent_by_parts`); a backend runs it with `mixers::LatentParts`. Its tests on made-up
-  layers are `tests/latent.rs`.
+  layers are `tests/latent`.
 - **`testing`** adds made-up models with their weights and folders, for tests of what runs a model.

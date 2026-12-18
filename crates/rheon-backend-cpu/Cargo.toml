@@ -9,8 +9,6 @@ repository.workspace = true
 [features]
 quant-fp = ["dep:rheon-quant-fp"]
 quant-mlx = ["dep:rheon-quant-mlx"]
-# What latent attention computes on its way, for tests that compare its parts.
-testing = ["rheon-layers/testing"]
 
 [dependencies]
 half.workspace = true

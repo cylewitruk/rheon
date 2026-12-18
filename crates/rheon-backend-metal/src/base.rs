@@ -223,6 +223,7 @@ pub enum Scalar {
 
 impl Scalar {
     /// Its type.
+    #[cfg(feature = "quant-mlx")]
     pub const fn dtype(self) -> DType {
         match self {
             Self::F32 => DType::F32,

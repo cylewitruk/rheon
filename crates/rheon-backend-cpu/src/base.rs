@@ -294,21 +294,6 @@ fn blocks_product(split: &Split, inputs: &BlockEncoding, x: &[f32]) -> Vec<f32> 
     .collect()
 }
 
-/// One row of grouped products: each of `x`'s groups times its own of `matrices`, as [`Matrix::oriented_product`] gives it.
-pub fn grouped_row(
-    t: Element,
-    arithmetic: WeightArithmetic,
-    transposed: bool,
-    matrices: &[Matrix],
-    x: &[f32],
-) -> Vec<f32> {
-    let width = matrices.first().map_or(1, |m| m.ends(transposed)[0]);
-    x.chunks_exact(width)
-        .zip(matrices)
-        .flat_map(|(x, matrix)| matrix.oriented_product(t, arithmetic, transposed, x))
-        .collect()
-}
-
 /// `x · rows`, rows of `cols` columns: each output sums its column over the rows, in order, in `f32`.
 fn transposed<R: AsRef<[f32]>>(rows: impl Iterator<Item = R>, cols: usize, x: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0_f32; cols];

@@ -2,7 +2,8 @@
 
 **What was measured.** How Metal's `CopyRows` copies rows of whole words right after a launch in the same batch: by blits, each a
 step of its own that ends the launches' encoder (`blits`, kept), or by a kernel in that encoder (`kernels`). The cases are
-[`bench/copies.toml`](../../../bench/copies.toml) and [`bench/copies-decode.toml`](../../../bench/copies-decode.toml):
+[`bench/copies.toml`](../../../bench/copies.toml) and `bench/copies-decode.toml` as it was at
+[`ae13f29`](https://github.com/cylewitruk/rheon/blob/ae13f29/bench/copies-decode.toml), with the whole op's arms:
 
 - **Moves:** `Backend::move_rows` of a buffer's rows of 1,024 bytes (a latent of 512 `bf16`) into another, as a growing cache moves.
 - **Join:** 512 rows of 8,192 bytes (4,096 `bf16`) of two buffers beside each other, a copy for each row of each (1,024 copies), as a

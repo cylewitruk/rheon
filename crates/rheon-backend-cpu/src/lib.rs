@@ -547,7 +547,6 @@ enum Command {
         dst: Buffer,
         values: Vec<f32>,
     },
-    Attn(Box<attn::Op>),
     Attend(attend::Op),
     Index(index::Op),
     Back(back::Op),
@@ -570,7 +569,6 @@ impl Command {
     fn run(self) -> Result<()> {
         match self {
             Self::Write { dst, values } => write_f32s(&dst.0, &values),
-            Self::Attn(op) => op.run(),
             Self::Attend(op) => op.run(),
             Self::Index(op) => op.run(),
             Self::Back(op) => op.run(),

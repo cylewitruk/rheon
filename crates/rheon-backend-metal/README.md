@@ -54,7 +54,7 @@ let mut ready = Engine::for_model::<Glm5>()
 - **macOS only.** The crate compiles to nothing elsewhere. Kernels need macOS 15 and SIMD groups of 32; those that read matrices
   by address need tier-2 argument buffers. They are compiled at run time, when first used.
 - **Features:** `quant-mlx` (`rheon-quant-mlx`'s `Affine`) and `quant-fp` (`rheon-quant-fp`'s `BlockFloat`). Without them it has
-  `Dense` alone. `testing` implements `CaptureLatent`, and gives its fixtures to other crates' tests.
+  `Dense` alone. `testing` gives its fixtures to other crates' tests.
 - **Tests**, as the crate, are `#![cfg(target_os = "macos")]`; five, measurements and one that needs a checkpoint, are
   `#[ignore]`d. On CI a test that reaches Metal is tried again, as hosted GPUs fail launches under load (`.config/nextest.toml`).
   Under Metal's shader validation, two limits are known ([backends](../../docs/design/backends.md#kernels)).

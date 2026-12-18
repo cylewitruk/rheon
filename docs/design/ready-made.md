@@ -68,10 +68,10 @@ part, so rheon's two indexes are separate choices, not one contract:
 | **Read** | Latent | Latent | Grouped | Latent | Grouped | Rows of a window, and the chosen entries of a *second* compressor | Rows of a window and the chosen entries, one key-value head, in one softmax with a sink |
 
 GLM-5's latent attention with its index is composed of shared parts in its crate (`latent_by_parts`): `GroupedLinearTransposed`,
-`LayerNorm`, `CopyRows`, `PoolGated`, `IndexScores`, `PickBest`, `ExpandBlocks` and `AttendPicked`. `LatentAttention`, the op that
-each backend implemented whole, remains for now only to compare the parts with. Qwen4's index runs as parts that any backend may have (`PoolKeys`, `RectifiedScores`, `PickBest`, `ExpandBlocks`,
-`AttendPicked`), and so does DeepSeek-V4.1's (`PoolGated`, `IndexScores`, `PickBest`, `RowBlockMax`, `MaskBlocks`, `AttendPicked`),
-in its own mixer (`arch-deepseek4`'s `Sparse`).
+`LayerNorm`, `CopyRows`, `PoolGated`, `IndexScores`, `PickBest`, `ExpandBlocks` and `AttendPicked`. Qwen4's index runs as parts that
+any backend may have (`PoolKeys`, `RectifiedScores`, `PickBest`, `ExpandBlocks`, `AttendPicked`), and so does DeepSeek-V4.1's
+(`PoolGated`, `IndexScores`, `PickBest`, `RowBlockMax`, `MaskBlocks`, `AttendPicked`), in its own mixer (`arch-deepseek4`'s
+`Sparse`).
 
 **Reads by picks.** `AttendPicked` reads, for each row, what each source gives it, the sources in order, in one softmax. A source
 gives it in one form for all of the call's rows (`PickedReads`); the call's sources may differ:

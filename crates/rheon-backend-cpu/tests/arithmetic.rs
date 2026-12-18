@@ -8,17 +8,13 @@ mod common;
 use std::assert_matches;
 
 use common::{bits, buffer, empty, matrix, read, run, values};
-use rheon_backend_cpu::{Backend, Buffer, Matrix};
+use rheon_backend_cpu::{Backend, Matrix};
 use rheon_core::{
     Backend as _, Completion as _, DType, Error, Profile, Queue as _, Result, TensorDesc,
     TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
 use rheon_layers::{
-    attn::{
-        Chunk, IndexState, IndexWeights, LatentArithmetic, LatentAttention, LatentParams,
-        LatentState, LatentWeights, PooledIndex, Rounding,
-    },
     base::Linear,
     ssm::{DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights},
 };
@@ -209,123 +205,6 @@ fn delta_attention_uses_the_weights_it_is_told_to() {
     }
 }
 
-const INDEX: PooledIndex = PooledIndex {
-    heads: 2,
-    dim: 4,
-    topk: 2,
-    block: 2,
-    tail: true,
-};
-
-const LATENT: LatentParams = LatentParams {
-    dtype: T,
-    hidden: COLS,
-    heads: 2,
-    query: 8,
-    value: 32,
-    latent: COLS,
-    norm_eps: 1e-5,
-    index: Some(INDEX),
-};
-
-fn latent_weights(scales: DType, copied: Option<usize>) -> LatentWeights<Matrix, Backend> {
-    let m = |at: usize, rows, seed| weight(rows, seed, scales, copied == Some(at));
-    let f32s = |n, seed| buffer(DType::F32, &values(DType::F32, n, seed));
-    LatentWeights {
-        q_a: m(0, 64, 31),
-        q_norm: f32s(64, 32),
-        q_b: m(1, 16, 33),
-        kv_a: m(2, 64, 34),
-        kv_norm: f32s(64, 35),
-        keys: vec![m(3, 8, 36), m(3, 8, 37)],
-        values: vec![m(4, 32, 38), m(4, 32, 39)],
-        o: m(5, 64, 40),
-        index: Some(IndexWeights {
-            query: m(6, 8, 41),
-            key: m(7, 4, 42),
-            key_norm: f32s(4, 43),
-            key_bias: f32s(4, 44),
-            weight: m(8, 2, 45),
-            gate: m(9, 4, 46),
-            offsets: f32s(8, 47),
-        }),
-    }
-}
-
-fn latent_arithmetic(rounded: Option<usize>) -> LatentArithmetic {
-    LatentArithmetic {
-        profile: Profile::Replay,
-        q_a: choice(0, rounded),
-        q_b: choice(1, rounded),
-        kv_a: choice(2, rounded),
-        keys: choice(3, rounded),
-        values: choice(4, rounded),
-        o: choice(5, rounded),
-        query: choice(6, rounded),
-        key: choice(7, rounded),
-        weight: choice(8, rounded),
-        gate: choice(9, rounded),
-    }
-}
-
-/// The layer's outputs, then the index keys and pooled keys it caches.
-fn latent(
-    scales: DType,
-    t: DType,
-    input: u16,
-    rounded: Option<usize>,
-    copied: Option<usize>,
-) -> Result<Vec<f32>> {
-    let p = LatentParams { dtype: t, ..LATENT };
-    // Enough rows for rounding the index's query or head weights to change the keys some row reads.
-    let rows = 64;
-    let mut next_latents = empty(&p.latents(rows));
-    let keys = |n| empty(&INDEX.keys(t, n));
-    let (mut next_keys, mut next_gates, mut next_pooled) = (keys(rows), keys(rows), keys(rows / 2));
-    let mut out = empty(&p.rows(rows));
-    let x = buffer(t, &values(t, rows * COLS, input));
-    let queue = Backend::new().new_queue()?;
-    let mut batch = queue.batch();
-    LatentAttention::<Affine>::latent_attention(
-        &Backend::new(),
-        &mut batch,
-        &p,
-        &latent_weights(scales, copied),
-        &latent_arithmetic(rounded),
-        &x,
-        &mut [LatentState {
-            chunks: vec![Chunk {
-                rows,
-                rounding: Rounding::Staged,
-            }],
-            latents: Vec::new(),
-            next_latents: &mut next_latents,
-            index: Some(IndexState {
-                keys: Vec::new(),
-                gates: Vec::new(),
-                pooled: Vec::new(),
-                next_keys: &mut next_keys,
-                next_gates: &mut next_gates,
-                next_pooled: Some(&mut next_pooled),
-            }),
-        }],
-        &mut out,
-    )?;
-    finish(&queue, batch)?;
-    let cached: [&Buffer; 2] = [&next_keys, &next_pooled];
-    let cached = cached.map(|b| read(t, b)).concat();
-    Ok([read(t, &out), cached].concat())
-}
-
-#[test]
-fn latent_attention_uses_the_weights_it_is_told_to() {
-    for at in 0..10 {
-        check(at, |input, rounded, copied| {
-            latent(T, T, input, rounded, copied).unwrap()
-        });
-    }
-}
-
 #[test]
 fn rounded_weights_need_bf16_scales_and_activations() {
     for (scales, t) in [(DType::F32, T), (T, DType::F32)] {
@@ -333,12 +212,8 @@ fn rounded_weights_need_bf16_scales_and_activations() {
         for at in 0..9 {
             refused(delta(scales, t, 20, Some(at), None));
         }
-        for at in 0..10 {
-            refused(latent(scales, t, 20, Some(at), None));
-        }
         // Stored weights, and unquantized matrices, take anything.
         delta(scales, t, 20, None, None).unwrap();
-        latent(scales, t, 20, None, None).unwrap();
         delta(scales, t, 20, Some(8), Some(8)).unwrap();
     }
 }

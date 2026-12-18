@@ -56,7 +56,7 @@ let engine = Engine::for_model::<Glm53Flash>()
 - **A model's config can be overridden,** by layers given on purpose and by code. If a config asks for something else than the
   type has, loading says so and stops today; the caller's value then counts. What is merely unusual isn't refused.
 - **Model identity** is in [training](../design/training.md#model-identity).
-- **GLM-5's sparse attention of shared parts** is [plan 49](49-glm5-on-the-decoder.md).
+- **GLM-5's sparse attention of shared parts** is [built](../design/ready-made.md#reading-the-past).
 - Each authors' setting listed as read, refused or doesn't matter beyond Llama, and no `untagged` enum around a whole config
   document, are in [#164](https://github.com/cylewitruk/rheon/issues/164).
 

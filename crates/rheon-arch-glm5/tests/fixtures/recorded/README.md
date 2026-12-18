@@ -21,13 +21,7 @@ From revision `7d37b36`, before the decoder chose arithmetic by a step's shape, 
 decode step's weights, round the routed experts' and round some products' while storing others' (`glm5_limits_*`); and, with the
 layer that guesses on, over a 21-row chunk and a check, which reads the join's rounded product (`glm5_limits_guesses_*`).
 
-From revision `cbca65f`, with the captures' instrumentation added and before the CPU's *Native* sum of a block's heads started from
-`+0`, the same way: what the whole latent-attention op computes on its way, on the GPU and the CPU, in each profile
-(`latent_captures_*`, `tests/captures.rs`), before GLM-5's sparse attention moves into shared ops. Each part's inputs and outputs, at
-the rows, heads and widths where the parts' arithmetic changes, and over GLM-5's own schedule of a replay. That sum started from `-0`
-then; the test takes each recorded score of `-0` as `+0`.
-
 From revision `6a3bb61`, with GLM-5's latent attention moved onto its shared parts, the same way: what each step of those layers and
-of the steps about GLM-5's own `topk` writes by parts, on the GPU and the CPU, in each profile (`latent_parts_*`, `tests/latent.rs`):
-its output and each sequence's latents, index keys, gates and pooled keys. Where they share a name with `latent_captures_*`, the
-bytes are the same; the others are the whole op's too, as `tests/captures.rs` checked then.
+of the steps about GLM-5's own `topk` writes by parts, on the GPU and the CPU, in each profile (`latent_parts_*`, `tests/latent`):
+its output and each sequence's latents, index keys, gates and pooled keys. They are also the bytes of the whole latent-attention op
+that each backend had then, as tests since removed checked.

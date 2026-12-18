@@ -37,7 +37,7 @@ rheon-arch-glm5 = { path = ".", features = ["testing"] }
 rheon-chat = { workspace = true, features = ["testing"] }
 rheon-tokens.workspace = true
 half.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["quant-mlx", "testing"] }
+rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-backend-cuda = { workspace = true, features = ["quant-mlx"] }
 rheon-parallel-expert = { workspace = true, features = ["testing"] }
 rheon-predict = { workspace = true, features = ["testing"] }

@@ -67,24 +67,6 @@ pub fn parts<'a>(rows: &'a [CacheRows<'_, Backend>]) -> Vec<Part<'a>> {
     rows.iter().map(Part::from).collect()
 }
 
-/// The last `n` rows of `parts`, which hold at least as many.
-pub fn last<'a>(parts: &[Part<'a>], mut n: usize) -> Vec<Part<'a>> {
-    let mut last = Vec::new();
-    for part in parts.iter().rev() {
-        let rows = part.rows.min(n);
-        if rows > 0 {
-            last.push(Part {
-                start: part.start + part.rows - rows,
-                rows,
-                ..*part
-            });
-        }
-        n -= rows;
-    }
-    last.reverse();
-    last
-}
-
 impl Rotate for Backend {
     fn rotate(
         &self,
