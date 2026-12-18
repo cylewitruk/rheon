@@ -21,7 +21,7 @@
 
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     io::{self, BufRead, Write},
     mem,
     sync::{
@@ -49,6 +49,7 @@ pub struct Recording {
     start: Instant,
     began: SystemTime,
     events: Mutex<Vec<(Instant, Event)>>,
+    ready: Mutex<Ready>,
     released: Released,
     tags: AtomicU64,
     loads: AtomicU64,
@@ -116,7 +117,7 @@ pub enum Event {
         /// The lease's tag.
         tag: u64,
     },
-    /// A moment the engine marked: `"decoding"` where decoding starts.
+    /// A moment the engine marked: `"decoding"` where decoding starts, `"token"` as each token is returned.
     Mark {
         /// What.
         label: String,
@@ -205,6 +206,13 @@ struct Header {
     began: Option<f64>,
 }
 
+/// Each lease's load, by tag, and when each load first ended: for [`Recording::ready`].
+#[derive(Debug, Default)]
+struct Ready {
+    loads: HashMap<u64, u64>,
+    ends: HashMap<u64, Instant>,
+}
+
 static THREADS: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
@@ -227,6 +235,7 @@ impl Default for Recording {
             start: Instant::now(),
             began: SystemTime::now(),
             events: Mutex::default(),
+            ready: Mutex::default(),
             released: Released::default(),
             tags: AtomicU64::new(1),
             loads: AtomicU64::new(1),
@@ -250,7 +259,7 @@ impl Recording {
         (self.events.lock().unwrap_or_else(PoisonError::into_inner)).push((now, event));
     }
 
-    /// Marks this moment: `"decoding"` where decoding starts.
+    /// Marks this moment: `"decoding"` where decoding starts, `"token"` as each token is returned.
     pub fn mark(&self, label: &str) {
         self.note(Event::Mark {
             label: label.into(),
@@ -277,7 +286,12 @@ impl Recording {
         let scope = attempt.map(|(id, attempt, _)| [id, u64::from(attempt)]);
         let retries = attempt.is_some_and(|(.., retries)| retries);
         let (leases, error, pinned) = match outcome {
-            Ok(leased) => (Some(leased.to_vec()), None, false),
+            Ok(leased) => {
+                (self.ready.lock().unwrap_or_else(PoisonError::into_inner))
+                    .loads
+                    .extend(leased.iter().map(|lease| (lease.tag, lease.load)));
+                (Some(leased.to_vec()), None, false)
+            }
             Err(error) => (
                 None,
                 Some(error.to_string()),
@@ -314,8 +328,29 @@ impl Recording {
 
     /// For a store that records: load `load` ended at `at`.
     pub fn ended(&self, at: Instant, load: u64, end: End) {
+        self.ending(at, load);
         let event = Event::Ended { load, end };
         (self.events.lock().unwrap_or_else(PoisonError::into_inner)).push((at, event));
+    }
+
+    /// For a store that records: load `load` ends at `at`, before its completion is published, so that [`Self::ready`] already says
+    /// so to whoever it wakes; [`Self::ended`] notes the event. The earliest end is kept.
+    pub fn ending(&self, at: Instant, load: u64) {
+        (self.ready.lock().unwrap_or_else(PoisonError::into_inner))
+            .ends
+            .entry(load)
+            .and_modify(|ended| *ended = (*ended).min(at))
+            .or_insert(at);
+    }
+
+    /// When the load that the lease tagged `tag` is bound to first ended, if it has.
+    pub fn ready(&self, tag: u64) -> Option<Instant> {
+        let ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        ready
+            .loads
+            .get(&tag)
+            .and_then(|load| ready.ends.get(load))
+            .copied()
     }
 
     /// What was noted so far, in time order.
