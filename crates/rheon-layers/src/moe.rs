@@ -40,7 +40,7 @@ use rheon_core::{
 
 use crate::{
     base::{Operation, Reading, Reads, Usage, reading},
-    ffn::{PickWeight, SwigluParams},
+    ffn::SwigluParams,
 };
 
 /// How a router turns scores into picks and weights.
@@ -237,14 +237,14 @@ pub fn request<B: Backend>(
     Ok(rows.collect())
 }
 
-/// Each pick's weight, in [`pick_order`], where a SwiGLU's activation applies it ([`PickWeight::Activation`]); `None` where it
-/// doesn't. An expert without weights weighs its picks by 1.
+/// Each pick's weight, in [`pick_order`], where a SwiGLU's activation applies it
+/// ([`PickWeight::Activation`](crate::ffn::PickWeight::Activation)); `None` where it doesn't. An expert without weights weighs its
+/// picks by 1.
 pub fn pick_weights<B: Backend>(
     params: &SwigluParams,
     experts: &[ExpertRows<B>],
 ) -> Option<Vec<f32>> {
-    let weighs = params.arithmetic.weight == PickWeight::Activation;
-    weighs.then(|| {
+    params.arithmetic.weighs().then(|| {
         (experts.iter())
             .flat_map(|expert| match &expert.weights[..] {
                 [] => vec![1.0; expert.picks.len()],
@@ -318,7 +318,7 @@ impl Expert for Swiglu {
     }
 
     fn weighs(params: &SwigluParams) -> bool {
-        params.arithmetic.weight == PickWeight::Activation
+        params.arithmetic.weighs()
     }
 }
 
