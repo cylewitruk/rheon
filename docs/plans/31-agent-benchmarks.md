@@ -87,7 +87,7 @@ Report sample counts and tails by request mix and concurrency, completed request
 second, reuse and per-rank KV bytes over time and at peak. Measure KV allocations alongside request telemetry.
 Check that cancelled work releases its resources and other requests retain their answers. If queueing or
 head-of-line blocking warrants multi-user scheduling, use the same traces to compare interleaving and
-batching under [#160](https://github.com/cylewitruk/rheon/issues/160).
+batching under [plan 50](50-shared-engine.md).
 
 ## Comparisons
 
@@ -146,5 +146,5 @@ replay the recorded prompt digests. The forced-path hook
 
 ## Not in this plan
 
-Private workloads; training on traces; a harness of rheon's own; several conversations in one step (helpers, [#160](https://github.com/cylewitruk/rheon/issues/160)), which
+Private workloads; training on traces; a harness of rheon's own; several conversations in one step (helpers, [plan 50](50-shared-engine.md)), which
 these measurements will motivate or not.

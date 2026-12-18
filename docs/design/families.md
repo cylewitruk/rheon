@@ -42,7 +42,7 @@ family differ. "All backends" is CPU, Metal and CUDA; CUDA's kernels haven't run
 | Attention and a recurrent part side by side | Falcon-H1 | Not built: a layout has no place for parts side by side |
 | A norm before *and* after a part | Gemma 2 and 3 | Not built: a residual has one norm, before |
 | One stream | Most | Built, all backends |
-| Several streams | DeepSeek-V4, DeepSeek-V4.1, GLM-5, Qwen4 | Built: GLM-5's hyper-connections (all backends), DeepSeek-V4.1's with `pre` carried (all backends), Qwen4's gated streams (CPU, Metal), in its spec (`GatedStreamsSpec`) |
+| Several streams | DeepSeek-V4, DeepSeek-V4.1, GLM-5, Qwen4 | Built: GLM-5's hyper-connections (all backends), DeepSeek-V4.1's with `pre` carried (all backends), described (`HyperSpec`) and loaded so; Qwen4's gated streams (CPU, Metal), in its spec (`GatedStreamsSpec`) |
 | **Feed-forward and experts** | | |
 | Gated, SiLU | Most | Built, all backends |
 | Gated, GELU | Gemma | Not built |
