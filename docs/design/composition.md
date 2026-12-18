@@ -89,8 +89,9 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   weights, as `DraftJoin::Shortcut` has them: by the trunk's description, handed in, or by its own); and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its
   reading (`LoadReading<B, Q, A>`: the state it keeps beside its keys', none for `All`, an index's pooled rows, which its run must
   write), its norms of heads (`LoadHeadNorms<B, Q, N>`) and its rotation (`LoadRotation<B, Q, R>`). It is handed a `LoadCx`: the
-  loader, the rows' type and width, and the rotation tables made so far; a family that loads by hand makes one (`LoadCx::new`) to
-  load a described piece among its own. The running traits (`Mixer`, `Feed`, …) don't change for it. A shortcut's settings are its
+  loader, the rows' type and width, and what several parts read, each made once a load: rotation tables by their frequencies
+  (`LoadCx::table`), and arrays of ids by the `Arc` that holds them (`LoadCx::ids`). A family that loads by hand makes one
+  (`LoadCx::new`) to load described pieces among its own. The running traits (`Mixer`, `Feed`, …) don't change for it. A shortcut's settings are its
   description's, without a backend (`DescribesShortcut`, which `LoadShortcut` extends), so the mixes a composed model's residual
   reads (`Model::mix_reads`) come of the same arithmetic, worked out once when it is built (`Running`), not each step.
 - **Pieces with descriptions:** two kinds of mixers, `Either<A, C>`, by `Or` of theirs; attention of plain or gated keys
@@ -130,15 +131,17 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 - **Token parts.** A layer may declare a part that reads the step's tokens (`Layer::tokens`). It enters the streams by no weights of its
   own and writes a state of its own; parts and states are numbered in the order they run. Its choice names the part that runs for the
   rows its tables come in (`TokensChoice`). Its runs share its weights, each with a state of its own; given states or passing values,
-  it is refused. A hash that reads past its tables' rows is refused before that part's tensors are read.
+  it is refused. A hash that reads past its tables' rows is refused before that part's tensors are read (`NGramHash::check_rows`).
 - **A layer that guesses** (`Spec::draft`): its join, a name its tensors are under (from the root, or under the prefix), its layers,
   each part run once in order, and its last merge. Its declarations are its own, apart from the trunk's and the trunk's `declared()`;
   its layers are numbered after the trunk's, as their experts are in the store. Resolving lays it out after the trunk
   (`Resolved::draft`, the decoder's `DraftLayout`), its states after the trunk's and the waiting row's last, refusing one that reads the past other than in its first part, over
   pairs of its own, by the decoder's own rule (`DraftLayout::check`): it names no state and passes no value; the model borrows it
   (`Model::draft_ref`, as `layout_ref` borrows the layout). Held: a layer that guesses of a source of its own.
-- **Tables are handed to loading.** A spec opens nothing. Building is given what opens a part's tables (`OpenTables`: of their names,
-  rows the host gathers, or none, read into memory; `InMemory` opens none); a part need not have tables. Which parts read rows the
+- **Tables are handed to loading.** A spec opens nothing. Building is given what opens a part's tables (`OpenTables`: of one plane's
+  names, its shards in order or its one whole, rows the host gathers, or none, read into memory; `InMemory` opens none); a part need not
+  have tables. A table stored as several planes is opened a plane at a time and joined once, by its description: DeepSeek-V4.1's
+  values and scales (`ScaledRows`), which refuses a plane left to memory. Which parts read rows the
   host gathers is recorded beside the resolved spec (`Running`), as loading found it.
 - **Resolved once** (`Resolved`), knowing no backend: the decoder's layout, each part's declaration, each state's writer, and the
   matrices it loads (`Resolved::names`), the last merge's named apart from an entry's (`NamedShortcut`). It numbers states in the
@@ -162,7 +165,11 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   declares the layer that guesses' experts without running that layer (`rheon_arch_qwen4::records`), so a layer rheon can't run is
   neither described nor checked, and its experts are still taken; only the model that runs is checked whole.
 - **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
-  `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. Where its
+  `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. DeepSeek-V4.1's
+  crate describes its attention (`SparseSpec`: its states its run's uses, its widths and rotation checked before anything is read, its
+  output's first products row slices of one matrix, one rotation table a kind of layer) and its n-grams (`NGramsSpec`: their hash, of
+  the token map the spec holds, one host map uploaded once, and a gate taken as the product of two vectors), which its loader loads by.
+  Tensors they read as stored (sinks, the gate's vectors) aren't among their names. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model
   of two kinds of mixers, rheon's and its own.
 - **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W>`,
@@ -205,7 +212,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
   nor where a table's rows are. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
-  in the tree. A route's scores and picks have no description and are named alone (`ComparedKind`); routed experts write their expert,
+  in the tree; a token map by its length. A family's own pieces write their trees by the same helpers (`exact`, `named`,
+  `frequencies`, `ngram_hash`). A route's scores and picks have no description and are named alone (`ComparedKind`); routed experts write their expert,
   how their router is read and whether it picks by a bias, not how they run nor whether a checkpoint may lack them. A spec of compared
   choices (`ComparedChoices`, every slot's piece and the experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
   with their key, token parts among them) and each part it runs, with its states and values numbered, not named: naming a state

@@ -4,14 +4,14 @@
 
 mod common;
 
-use std::{assert_matches, iter};
+use std::{assert_matches, iter, sync::Arc};
 
 use rheon_testing::values;
 
 use common::{
     HIDDEN, KEY, RATIOS, T, authors_cuts, bf16_buffer,
     compare::{block_scores, kept_blocks, picked_alike, picked_alike_by},
-    fixtures, format, frequencies, inputs, ints,
+    fixtures, inputs, ints, layers, whole,
 };
 use rheon_arch_deepseek4::{
     CandidateParams, IndexParams, IndexWeights, Picked, candidates, fp4_keys, picks,
@@ -26,7 +26,7 @@ use rheon_layers::{
         Channels, DotOrder, HeadSum, IndexScores as _, Pairs, Rotate as _, RotateParams,
         ScoreParams, ScoredRows, Span, UNPICKED,
     },
-    base::{Loader, NormParams, Product, RmsNormOnce as _, RoundBlocks as _},
+    base::{NormParams, Product, RmsNormOnce as _, RoundBlocks as _},
 };
 use rheon_quant_fp::BlockFloat;
 use rheon_states::Place;
@@ -45,34 +45,27 @@ const CANDIDATE_SOURCE: usize = 6;
 /// The layers with an index, and the source of the keys each reads.
 const INDICES: [(usize, usize); 4] = [(2, 2), (4, 4), (6, 6), (8, 6)];
 
-/// What makes a layer's low-rank query, and its index's queries and weights.
+/// What makes a layer's low-rank query, its index's queries and weights, and the frequencies it turns by.
 struct Weights {
     wq_a: Product<rheon_backend_cpu::Matrix, Backend>,
     q_norm: Buffer,
     index: IndexWeights<rheon_backend_cpu::Matrix, Backend>,
+    frequencies: Arc<Buffer>,
 }
 
+/// Layer `layer`'s index, of its attention loaded by its description.
 fn weights(layer: usize) -> Weights {
-    let (b, f) = (Backend::new(), fixtures().file("model"));
-    let loader = Loader {
-        backend: &b,
-        format: &format(),
-        source: &f,
-    };
-    let name = |part: &str| format!("layers.{layer}.attn.{part}");
+    let (b, c, f) = (
+        Backend::new(),
+        whole::config(usize::MAX),
+        fixtures().file("model"),
+    );
+    let (_, weights) = layers::layer(&b, &c, &f, layer);
     Weights {
-        wq_a: loader
-            .product(&name("wq_a"), [Q_LORA, HIDDEN], false)
-            .unwrap(),
-        q_norm: loader.tensor(&name("q_norm.weight"), &[Q_LORA]).unwrap(),
-        index: IndexWeights {
-            wq_b: loader
-                .product(&name("indexer.wq_b"), [HEADS * KEY, Q_LORA], false)
-                .unwrap(),
-            weights_proj: loader
-                .matrix(&name("indexer.weights_proj"), HEADS, HIDDEN)
-                .unwrap(),
-        },
+        wq_a: weights.wq_a,
+        q_norm: weights.q_norm,
+        index: weights.index.unwrap(),
+        frequencies: weights.frequencies,
     }
 }
 
@@ -206,13 +199,13 @@ fn step(
     let queue = b.new_queue()?;
     let mut batch = queue.batch();
     let qr = low_rank(b, &mut batch, &w, &x, count);
-    let frequencies = frequencies(p.ratio);
+    let frequencies = &*w.frequencies;
     let inputs = (&x, &qr);
     let picked = picks::<Backend, BlockFloat>(
         &b,
         &mut batch,
         &p,
-        (&w.index, &frequencies),
+        (&w.index, frequencies),
         inputs,
         held,
         &places,
@@ -221,7 +214,7 @@ fn step(
     let magnitudes = magnitudes(
         b,
         &mut batch,
-        (&p, &w, &frequencies),
+        (&p, &w, frequencies),
         (&x, &qr),
         (&keys, sequences),
         (&places, width),
