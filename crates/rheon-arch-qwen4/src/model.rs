@@ -11,10 +11,11 @@ use rheon_core::{
 use rheon_decoder::{
     Copied, Decoder, DraftLayout, Gated, Layout, Loaded, LoadedDraft, Model, NGrams, NGramsParams,
     NGramsWeights, NoTokens, Part, Routed, Scaled, StreamJoin, StreamJoinParams, StreamJoinWeights,
-    Table, TableParams, TableWeights, Tables, Uses, Work,
+    Table, TableParams, TableWeights, Tables, Uses, Work, part_number,
     spec::{
-        AttentionSpec, Desc, GatedGroupedSpec, GatedSpec, GatedStreamsSpec, HeadSizes, IndexedSpec,
-        LoadCx, LoadFeed, LoadMixer, LoadShortcut, NormWeight, RmsHeadsSpec,
+        AttentionSpec, Desc, GatedGroupedSpec, GatedSpec, GatedStreamsSpec, HeadSizes, InMemory,
+        IndexedSpec, LoadCx, LoadFeed, LoadMixer, LoadShortcut, LoadTokens, NGramsSpec, NormWeight,
+        OpenTables, RmsHeadsSpec,
     },
 };
 use rheon_experts::{Home, Part as StackedPart, Stacks};
@@ -24,10 +25,10 @@ use rheon_layers::{
         Softmax,
     },
     base::{
-        Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
+        Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, RmsNormOnce,
         load::row_type,
     },
-    embed::{NGramHash, NGramIds, StreamGate},
+    embed::{NGramIds, StreamGate},
     ffn::{FeedForward, SwigluArithmetic, SwigluParams},
     moe::{
         MoeBlock, Normalize, OfScoresParams, OnHost, PartedParams, PartedWeights, RouteSteps,
@@ -210,8 +211,8 @@ impl<Q: QuantFormat, H: TableRows> Model for Qwen4Moe<Q, H> {
         &config.ends
     }
 
-    fn rows_from_host(config: &Config, _: u16) -> bool {
-        config.tables_from_host()
+    fn rows_from_host(config: &Config, part: u16) -> bool {
+        config.rows_from_host(part)
     }
 }
 
@@ -241,8 +242,8 @@ impl<Q: QuantFormat> Model for Qwen4Dense<Q> {
     }
 }
 
-/// Reads tensors of a Qwen4's text model, whose RMS norms' weights are stored as `w` and applied as `1 + w`: its mixers and streams by
-/// their descriptions, sharing one rotation table, the rest by hand.
+/// Reads tensors of a Qwen4's text model, whose RMS norms' weights are stored as `w` and applied as `1 + w`: its mixers, streams and
+/// n-grams by their descriptions, sharing one rotation table, the rest by hand.
 struct Reader<'a, B: Backend, Q, T> {
     cx: LoadCx<'a, B, Q, T>,
     config: &'a Config,
@@ -260,6 +261,24 @@ fn gated_streams(c: &Config) -> GatedStreamsSpec {
         norm: NormWeight::LessOne,
         ..GatedStreamsSpec::new(s.streams, s.rank, s.norm_eps)
     }
+}
+
+/// The `at`-th n-grams, by their place among them: their hash as the authors derive it, their norms stored less one.
+fn ngrams(c: &Config, at: usize) -> Result<NGramsSpec> {
+    let n = (c.ngrams.as_ref()).ok_or_else(|| Error::InvalidConfig("no n-grams".into()))?;
+    let (hash, rows) = hash::hash(n, c.vocab, at)?;
+    let width = n.embed / hash.ids();
+    let spec = NGramsSpec::new(
+        hash,
+        [rows, width],
+        [n.taps, n.n],
+        c.streams.streams,
+        c.norm_eps,
+    );
+    Ok(NGramsSpec {
+        norm: NormWeight::LessOne,
+        ..spec
+    })
 }
 
 /// Indexed attention, its rows turned `shift` places past their own: gated keys, norms of heads and the index's stored less one, and
@@ -359,129 +378,26 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
         Ok((params, weights))
     }
 
-    /// Checks `hash`, derived from the settings, against the buffers that the checkpoint keeps of it under `name`, if it does:
-    /// `layer_multipliers`, `ngram_heads_vocab_sizes` and `ngram_heads_offsets`, of `i64`.
-    fn check_hash(&self, name: &str, hash: &NGramHash) -> Result<()> {
-        let source = self.cx.loader.source;
-        // Of `len` values, if it's kept.
-        let longs = |name: &str, len: usize| -> Result<Option<Vec<u64>>> {
-            let Some((dtype, shape, bytes)) = source.raw(name) else {
-                return match source.tensor(name) {
-                    Some(view) => Err(Error::InvalidConfig(format!(
-                        "{name} is {:?}, not I64",
-                        view.desc().dtype
-                    ))),
-                    None => Ok(None),
-                };
-            };
-            if dtype != "I64" {
-                return Err(Error::InvalidConfig(format!("{name} is {dtype}, not I64")));
-            }
-            if shape != [len] || bytes.len() != len * 8 {
-                return Err(Error::Shape(format!(
-                    "{name} is {shape:?} of {} bytes, not [{len}]",
-                    bytes.len()
-                )));
-            }
-            let values = bytes
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|w| u64::from_le_bytes(*w));
-            Ok(Some(values.collect()))
-        };
-        let parts = [
-            ("layer_multipliers", &hash.multipliers),
-            ("ngram_heads_vocab_sizes", &hash.sizes),
-            ("ngram_heads_offsets", &hash.offsets),
-        ];
-        for (part, derived) in parts {
-            if let Some(stored) = longs(&format!("{name}.{part}"), derived.len())?
-                && stored != *derived
-            {
-                return Err(Error::InvalidConfig(format!(
-                    "{name}.{part} is {stored:?}, but the settings make {derived:?}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// The n-grams before layer `layer`, the `at`-th of them, and their state's settings: their tables' rows from `open`, given the
-    /// tables' names, if there is one; else in memory.
+    /// The n-grams before layer `layer`, the `at`-th of them, by their description: their tables' rows those `open` opens, else read
+    /// into memory.
     fn ngrams<H: TableRows>(
-        &self,
+        &mut self,
         layer: usize,
         at: usize,
-        open: Option<&impl Fn(&[String]) -> Result<H>>,
-    ) -> Result<NGramParts<B, Q, H>> {
-        let c = self.config;
-        let n = c
-            .ngrams
-            .as_ref()
-            .ok_or_else(|| Error::InvalidConfig("no n-grams".into()))?;
-        let (hash, rows) = hash::hash(n, c.vocab, at)?;
+        open: &impl OpenTables<Rows = H>,
+    ) -> Result<NGramParts<B, Q, H>>
+    where
+        B: Embedding<Q>
+            + BiasedLinear<Q>
+            + RmsNormOnce
+            + Elementwise
+            + NGramIds
+            + StreamGate
+            + ShortConv,
+    {
+        let spec = ngrams(self.config, at)?;
         let name = format!("{}layers.{layer}.ple", self.home.prefix);
-        self.check_hash(&format!("{name}.ple_embedding"), &hash)?;
-        let width = n.embed / hash.ids();
-        let params = NGramsParams {
-            hash,
-            dtype: c.streams.dtype,
-            streams: c.streams.streams,
-            hidden: c.hidden,
-            width,
-            taps: n.taps,
-            dilation: n.n,
-            eps: c.norm_eps,
-        };
-        let wide = c.streams.streams * c.hidden;
-        let table = format!("{name}.ple_embedding.ngram_embedding");
-        // In shards, or whole.
-        let shards: Vec<String> = (0..=u16::MAX)
-            .map(|i| format!("{table}.shard_{i}"))
-            .take_while(|shard| Q::held(self.cx.loader.source, shard).is_some())
-            .collect();
-        // Gathered by the host, not joined.
-        let from_host = open
-            .map(|open| {
-                let names: Vec<String> = if shards.is_empty() {
-                    vec![format!("{table}.weight")]
-                } else {
-                    shards
-                        .iter()
-                        .map(|shard| format!("{shard}.weight"))
-                        .collect()
-                };
-                let opened = open(&names)?;
-                if opened.rows() != rows as u64 {
-                    return Err(Error::Shape(format!(
-                        "tables of {} rows, not {rows}",
-                        opened.rows()
-                    )));
-                }
-                Ok(Tables::FromHost(opened))
-            })
-            .transpose()?;
-        let tables = match (from_host, shards.is_empty()) {
-            (Some(tables), _) => tables,
-            (None, true) => Tables::InMemory(self.cx.loader.matrix(&table, rows, width)?),
-            (None, false) => Tables::InMemory(self.cx.loader.joined(&shards, [rows, width])?),
-        };
-        let product = |part: &str, out| {
-            let matrix = (self.cx.loader).matrix(&format!("{name}.{part}"), out, n.embed)?;
-            Ok::<_, Error>(Product { matrix, bias: None })
-        };
-        let conv = (self.cx.loader).values(&format!("{name}.conv1d.weight"), &[wide, 1, n.taps])?;
-        let weights = NGramsWeights {
-            tables,
-            key: product("key_proj", wide)?,
-            value: product("value_proj", c.hidden)?,
-            key_norm: self.applied(&format!("{name}.norm_key"), wide)?,
-            stream_norm: self.applied(&format!("{name}.norm_query"), wide)?,
-            conv_norm: self.applied(&format!("{name}.norm_conv"), wide)?,
-            conv: self.cx.loader.f32s(&conv)?,
-        };
-        Ok((params, weights))
+        LoadTokens::<B, Q, ModelState, NGrams<H>, H>::load(&spec, &mut self.cx, &name, open)
     }
 }
 
@@ -837,13 +753,12 @@ where
     R: Routes<B, Params = PartedParams<OfScoresParams>, Weights = PartedWeights<B, Vec<f32>>>,
     D: RunsRouted<B, Experts<Q>, R>,
 {
-    let open = None::<&fn(&[String]) -> Result<Infallible>>;
-    load_with_rows(backend, config, format, source, experts, routed, open)
+    load_with_rows(backend, config, format, source, experts, routed, &InMemory)
 }
 
-/// As [`load_routed`], its n-gram tables' rows gathered by the host from what `open` makes of each layer's table names (its shards in
-/// order, or its one `.weight`), if given; in memory if not. The model, and the plans of its settings, take rows from the host only
-/// then.
+/// As [`load_routed`], its n-gram tables' rows gathered by the host from what `open` opens of each layer's table names (its shards in
+/// order, or its one `.weight`); in memory where it opens none. The model, and the plans of its settings, take rows from the host only
+/// where it opened them.
 pub fn load_with_rows<B, Q, S, D, R, H>(
     backend: Arc<B>,
     config: &Config,
@@ -851,7 +766,7 @@ pub fn load_with_rows<B, Q, S, D, R, H>(
     source: &impl TensorSource,
     (catalog, store): (Arc<ExpertCatalog<Experts<Q>>>, S),
     routed: impl FnOnce(&B, &ExpertCatalog<Experts<Q>>, &S) -> Result<D>,
-    open: Option<&impl Fn(&[String]) -> Result<H>>,
+    open: &impl OpenTables<Rows = H>,
 ) -> Result<Qwen4<B, Q, S, D, R, H>>
 where
     B: Qwen4Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add + NGramIds + StreamGate + ShortConv,
@@ -862,7 +777,6 @@ where
     H: TableRows,
 {
     let mut c = typed(config, format, source)?;
-    config::set_tables_from_host(&mut c, open.is_some());
     let FeedKind::Experts {
         experts,
         top,
@@ -879,7 +793,7 @@ where
         let (params, weights) = r.ngrams(layer, at, open)?;
         let state = Or::First(params.state()?);
         let used = written(c.layers.len() + at)?;
-        Ok((state, Work::Tokens((used, params, weights))))
+        Ok((state, Work::Tokens((used, params, Arc::new(weights)))))
     };
     let follows = |r: &mut Reader<'_, B, Q, _>, mlp: &str, at: u16| {
         let (params, weights) =
@@ -887,6 +801,15 @@ where
         Ok(Work::Experts(at, Some((params, Arc::new(weights)))))
     };
     let model = body::<Qwen4Moe<Q, H>, B, Q, _, _, _>(&mut r, tokens, follows)?;
+    // The n-gram parts whose tables' rows the host gathers, as the opener opened them, by their places among the parts.
+    let mut hosted = Vec::new();
+    for (at, part) in model.parts.iter().enumerate() {
+        if let Work::Tokens((_, _, weights)) = &part.work
+            && matches!(weights.tables, Tables::FromHost(_))
+        {
+            hosted.push(part_number(at)?);
+        }
+    }
     let mut routers = BTreeMap::new();
     for (at, mlp) in feeds(&c, r.home.prefix).into_iter().enumerate() {
         let at = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
@@ -907,6 +830,7 @@ where
         routed,
     };
     drop(r);
+    config::set_tables_from_host(&mut c, hosted);
     Decoder::with_experts(backend, c, model, experts)
 }
 

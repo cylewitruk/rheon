@@ -158,7 +158,7 @@ pub fn trainer<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>() -> Trai
         .map(|(p, _)| ParamKey::Term(ProductKey::parse(&p).unwrap()))
         .collect();
     let model = model::<T>();
-    let running = Arc::clone(model.config());
+    let running = model.config().clone();
     Trainer::new(
         (backend, queue),
         (model, running),

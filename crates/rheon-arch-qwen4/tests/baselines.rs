@@ -275,7 +275,7 @@ fn moe<B: Runs<Dense>>(backend: &Arc<B>) -> Vec<u8> {
             &source,
             held,
             routed,
-            Some(&open),
+            &open,
         )
         .unwrap();
         assert!(model.config().tables_from_host());

@@ -102,7 +102,7 @@ The headline numbers are in [status](../../docs/status.md#latest-numbers).
 - **The layer that guesses** runs where the checkpoint has one (`model.guessing = "auto"`); `true` insists, `false` leaves it out.
   Its guesses are checked only for greedy replies.
 - **The presets are for Apple hosts:** each host adds its own `store.gib` and `store.sources`. The n-gram tables' rows are read
-  from disk as `tables` says.
+  from disk as the builder's `tables` section says: from the folder's files unless `on_disk` is `false`.
 - **Norms are stored less one and applied as `1 + w`,** as the authors store them. An MLX conversion that stores them as applied
   would run with no error and answer wrongly; none has been checked ([#114](https://github.com/cylewitruk/rheon/issues/114)).
 - **Arithmetic:** built `Native`; where it rounds otherwise than the authors:

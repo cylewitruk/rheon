@@ -8,27 +8,28 @@
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, fs, iter, sync::Arc};
 
 use rheon::{
-    Backend as _, CombineOrder, DType, Dense, Engine, Listed, Sequence, TensorDesc, TensorFile,
-    TensorSource, TensorView,
-    builder::composed::ComposedModel,
+    Backend as _, CombineOrder, DType, Dense, Drive, Engine, Listed, Sequence, TensorDesc,
+    TensorFile, TensorSource, TensorView,
+    builder::sections::ComposedSettings,
     cpu::Backend,
     decoder::{
-        Gated, NoDraft, NoTokens, Table,
+        Gated, NGrams, NoDraft, NoTokens, Table,
         spec::{
             self, AttentionSpec, Choices, Composed, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes,
-            Name, OfScoresSpec, Passed, PlainSpec, RouteSpec, RoutedExperts, RoutesSpec, Spec,
-            States, TableSpec,
+            NGramsSpec, Name, OfScoresSpec, Passed, PlainSpec, RouteSpec, RoutedExperts,
+            RoutesSpec, Spec, States, TableSpec,
         },
     },
     family::Tensors,
     ir::{Effect, StateUse},
     layers::{
         attn::{Frequencies, Scaling},
+        embed::NGramHash,
         ffn::SwigluArithmetic,
         moe::{Best, Normalize, OfScores, Parted, Softmax, Swiglu},
         residual::{NormRounding, Plain},
     },
-    mixers::Attention,
+    mixers::{Attention, Either, GatedDelta, Or},
     quant_mlx::{Affine, AffineParams},
     safetensors::Checkpoint,
     sample::checkpoint_ends,
@@ -54,6 +55,9 @@ type Routedlike = Composed<
     NoDraft,
     RoutedExperts<Swiglu, Parted<Softmax, Best, OfScores>>,
 >;
+
+/// Attention, or gated delta attention, which no layer runs but whose state holds the n-grams'; a gated feed; and n-grams.
+type Tokened = Composed<Either<GatedDelta, Attention>, Gated, Plain, Table, NGrams>;
 
 /// Experts in each part of [`Routedlike`]'s model.
 const EXPERTS: usize = 4;
@@ -278,7 +282,7 @@ fn by_hand(spec: Spec<Llamalike>, file: &TensorFile, chunk: usize) -> Vec<u8> {
     let backend = Arc::new(Backend::new());
     let resolved = spec.resolve().unwrap();
     let model = spec::build(resolved, Arc::clone(&backend), &Dense, file).unwrap();
-    let (config, state) = (Arc::clone(model.config()), model.state().unwrap());
+    let (config, state) = (model.config().clone(), model.state().unwrap());
     let queue = backend.new_queue().unwrap();
     // As the builder makes them of the `engine` section, with no folder's ends.
     let settings = EngineSettings {
@@ -292,12 +296,25 @@ fn by_hand(spec: Spec<Llamalike>, file: &TensorFile, chunk: usize) -> Vec<u8> {
     picks(&mut engine, &PROMPT, NEW)
 }
 
-/// The bits of `model`'s logits of each row of [`PROMPT`], read as one step.
-fn logits(model: &ComposedModel<Backend, Llamalike, Dense>) -> Vec<u32> {
-    let mut sequence = Sequence::new(model.state().unwrap());
-    let model = (model, model.config());
-    let logits = step(&Backend::new(), model, &mut sequence, &PROMPT, None);
+/// The bits of the logits of each row of [`PROMPT`], read as one step by `model` of `config`, from its empty `state`.
+fn logits_of<A: Drive<Backend>>(model: &A, config: &A::Config, state: A::State) -> Vec<u32> {
+    let mut sequence = Sequence::new(state);
+    let logits = step(
+        &Backend::new(),
+        (model, config),
+        &mut sequence,
+        &PROMPT,
+        None,
+    );
     logits.into_iter().map(f32::to_bits).collect()
+}
+
+/// [`logits_of`] a model, of its own config and empty state.
+macro_rules! logits {
+    ($model:expr) => {{
+        let model = $model;
+        logits_of(model, model.config(), model.state().unwrap())
+    }};
 }
 
 #[test]
@@ -313,7 +330,7 @@ fn a_model_composed_over_tensors_in_memory_is_the_one_built_by_hand() {
     // The model's logits, stepped by hand.
     let resolved = spec(&[]).resolve().unwrap();
     let want = spec::build(resolved, Arc::new(Backend::new()), &Dense, &file).unwrap();
-    assert_eq!(logits(ready.engine().model()), logits(&want));
+    assert_eq!(logits!(ready.engine().model()), logits!(&want));
 
     // Its tokens, through the engine.
     let want = by_hand(spec(&[]), &file, 512);
@@ -773,4 +790,106 @@ fn a_config_exempts_a_routed_models_plain_matrices_by_any_name_the_source_calls_
         assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
         ready.finish(Ok(())).unwrap();
     }
+}
+
+/// N-grams of three tokens, of two tables of each length, of 48 rows two wide in all.
+fn ngrams() -> NGramsSpec {
+    let hash = NGramHash {
+        n: 3,
+        tables: 2,
+        multipliers: vec![3, 1_000_003, 12_345_679],
+        sizes: vec![7, 11, 13, 17],
+        offsets: vec![0, 7, 18, 31],
+        fill: 5,
+        stop: Some(5),
+    };
+    NGramsSpec::new(hash, [48, 2], [4, 3], 1, 1e-5)
+}
+
+/// [`spec`]'s model, with n-grams before its last layer.
+fn tokened() -> Spec<Tokened> {
+    let feed = GatedSpec::new(INNER, SwigluArithmetic::DEFAULT);
+    let mut layers = 0..;
+    bare(&[]).layers(LAYERS, |layer| {
+        if layers.next() == Some(LAYERS - 1) {
+            layer.tokens(ngrams(), "ple");
+        }
+        layer
+            .mixer(Or::Second(attention(true)), "self_attn")
+            .after("input_layernorm");
+        layer
+            .feed(feed.clone(), "mlp")
+            .after("post_attention_layernorm");
+    })
+}
+
+/// Made-up `f32` weights of [`tokened`]'s model: [`weights`], and its n-grams', their tables in two shards.
+fn tokened_weights() -> TensorFile {
+    let mut file = weights();
+    let ple = format!("model.layers.{}.ple", LAYERS - 1);
+    for shard in 0..2 {
+        let name = format!("{ple}.ple_embedding.ngram_embedding.shard_{shard}");
+        add(&mut file, &name, &[24, 2]);
+    }
+    for (part, shape) in [
+        ("key_proj", &[HIDDEN, 8][..]),
+        ("value_proj", &[HIDDEN, 8]),
+        ("norm_key", &[HIDDEN]),
+        ("norm_query", &[HIDDEN]),
+        ("norm_conv", &[HIDDEN]),
+        ("conv1d", &[HIDDEN, 1, 4]),
+    ] {
+        add(&mut file, &format!("{ple}.{part}"), shape);
+    }
+    file
+}
+
+#[test]
+fn a_model_composed_with_ngrams_reads_its_tables_as_its_settings_say() {
+    let file = tokened_weights();
+    let resolved = tokened().resolve().unwrap();
+    let want = logits!(&spec::build(resolved, Arc::new(Backend::new()), &Dense, &file).unwrap());
+
+    // Without a folder, its tables are read into memory; said to be on disk, it is refused.
+    let tensors = Tensors::of(&file).stored_as::<Dense>();
+    let mut ready = built!(tokened(), tensors, Settings::default()).unwrap();
+    assert_eq!(logits!(ready.engine().model()), want);
+    assert_eq!(ready.table_reads().gathers, 0);
+    let refused = built!(tokened(), tensors, settings(&["tables.on_disk=true"]));
+    let error = refused.err().expect("refused").to_string();
+    assert!(error.contains("tables.on_disk"), "{error}");
+
+    // In a folder, their rows are read from its files, of no section or a partial one; said not to be, into memory.
+    let made = Made::new("composed-ngrams");
+    save(&made.0, &file);
+    let checkpoint = Checkpoint::read(&made.0).unwrap();
+    let folder = Tensors::new(&made.0, &checkpoint).stored_as::<Dense>();
+    for (changes, from_disk) in [
+        (&[][..], true),
+        (&["tables.threads=2"], true),
+        (&["tables.on_disk=false"], false),
+    ] {
+        let mut ready = built!(tokened(), folder, settings(changes)).unwrap();
+        assert_eq!(logits!(ready.engine().model()), want, "{changes:?}");
+        assert_eq!(ready.table_reads().gathers > 0, from_disk, "{changes:?}");
+    }
+}
+
+#[test]
+fn the_tables_section_is_read_where_the_models_choices_may_have_tables() {
+    let given = || settings(&["tables.threads=2", "tables.window=4"]);
+
+    // Left unread for a model whose choices have no tables.
+    let mut unread = given();
+    ComposedSettings::<Backend>::read(&mut unread, false).unwrap();
+    assert_eq!(unread.unread(), ["tables"]);
+
+    // Read for one that may have them, a part of the section said, and what no setting is named left unread.
+    let mut read = given();
+    let tables = ComposedSettings::<Backend>::read(&mut read, true)
+        .unwrap()
+        .tables
+        .unwrap();
+    assert_eq!(read.unread(), ["tables.window"]);
+    assert_eq!((tables.on_disk, tables.threads), (None, 2));
 }

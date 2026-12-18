@@ -61,14 +61,15 @@ use rheon_core::{
     FromFiles, Listed, QuantFormat, ReadBack, Result, SequenceState, Set, TensorSource,
 };
 use rheon_decoder::{
-    Decoder, Ends, Feed, NoDraft, NoExperts, NoTokens, Work,
+    Decoder, Ends, Feed, NoDraft, NoExperts, TokenPart, Work,
     spec::{
         self, Built, Choices, ComparedChoices, DenseKind, Desc, Describe, Described,
-        DescribesExpert, ExpertsChoice, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, Map, Named,
-        NamedShortcut, Resolved, RouteChoice, RouteOn, RoutedExperts, RoutedKind, RowType, Spec,
-        Value,
+        DescribesExpert, ExpertsChoice, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, LoadTokens,
+        Map, Named, NamedShortcut, Resolved, RouteChoice, RouteOn, RoutedExperts, RoutedKind,
+        RowType, Spec, SpecState, TokenPartOf, TokensChoice, Value,
     },
 };
+use rheon_experts_ssd::DiskRows;
 use rheon_layers::{
     base::{Add, BestTokens, ChoosingOn, Linear},
     moe::{MakeRouted, MoeCombine, Own, Pick, RunsExperts},
@@ -82,19 +83,23 @@ use super::{
     Agreement, Alone, Backed, Build, Builder, EngineOn, ExpertBackend, ExpertChoices, HasExperts,
     MakeRequesting, MakeServing, NoText, Prepare, ReadyAlone, ReadyOn, ReadyRouted, RoutedBackend,
     RoutedModel, RoutingOver, Served, ServingOver, Slot, Source,
-    family::{self, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Opened, Reads, Tensors},
+    family::{
+        self, DiskTables, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Opened, Reads,
+        Tensors,
+    },
     guesser::{MakeGuesser, Routers},
     over_links, parts,
     placement::AssignExperts,
     rank_alone, routing,
-    sections::{ComposedRoutedSettings, ComposedSettings},
+    sections::{self, ComposedRoutedSettings, ComposedSettings},
     serve, some_links,
     store::{Faded, Given, MakeStore, OnDemand},
     tensors::Dir,
 };
 
-/// A model composed in code of choices `C`, its matrices stored in format `Q`, on backend `B`.
-pub type ComposedModel<B, C, Q> = Decoder<Described<C, Q>, B>;
+/// A model composed in code of choices `C`, its matrices stored in format `Q`, on backend `B`, its tables' rows read from disk if the
+/// builder's `tables` settings say so.
+pub type ComposedModel<B, C, Q> = Decoder<Described<C, Q, DiskRows>, B>;
 
 /// Its engine, alone.
 pub type ComposedEngine<B, C, Q> = EngineOn<B, ComposedModel<B, C, Q>>;
@@ -178,24 +183,28 @@ where
 impl<'a, B, C, T, F, D, E> SpecKind<'a, B, C, T, F, D, E> for DenseKind
 where
     B: Prepare + BestTokens + ReadBack + Linear<F::Quant> + Residual<C::Shortcut>,
-    C: Choices<Tokens = NoTokens, Join = NoDraft, Experts = NoExperts, Shortcut: ResidualKind>,
+    C: Choices<Join = NoDraft, Experts = NoExperts, Shortcut: ResidualKind>,
     T: Listed,
     F: Form,
     D: Dir,
     C::Mixer: Mixer<B, F::Quant>,
     C::Feed: Feed<B, F::Quant>,
     C::Ends: Ends<B, F::Quant>,
+    TokenPartOf<C, DiskRows>: TokenPart<B, F::Quant, SpecState<C, B, F::Quant>>,
     Desc<C::Mixer>: LoadMixer<B, F::Quant, C::Mixer>,
     Desc<C::Feed>: LoadFeed<B, F::Quant, C::Feed>,
+    Desc<C::Tokens>:
+        LoadTokens<B, F::Quant, SpecState<C, B, F::Quant>, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, F::Quant, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, F::Quant, C::Ends>,
     Slot: ChoosingOn<B>,
 {
     type Ready = ReadyComposed<B, C, F::Quant>;
 
-    /// Reads the engine's and the backend's settings; resolves the spec; makes the format of the tensors' files and the call, every
-    /// matrix that the spec loads held against it; prepares the backend; loads the model; makes the engine, which ends a reply at the
-    /// spec's stops. Fails for a folder of experts of their own, which it doesn't read.
+    /// Reads the engine's, the tables' (where its choices may have them) and the backend's settings; resolves the spec; makes the
+    /// format of the tensors' files and the call, every matrix that the spec loads held against it, its tables not; prepares the
+    /// backend; loads the model, its tables read as their settings say; makes the engine, which ends a reply at the spec's stops.
+    /// Fails for a folder of experts of their own, which it doesn't read.
     fn alone(
         spec: Spec<C>,
         backend: B,
@@ -203,22 +212,31 @@ where
         mut settings: Settings,
         _: E,
     ) -> Result<Self::Ready> {
-        let settings = ComposedSettings::<B>::read(&mut settings)?;
+        let settings = ComposedSettings::<B>::read(&mut settings, has_tables::<C>())?;
         no_folder_of_experts(tensors.experts)?;
+        let tables = sections::opener(settings.tables.as_ref(), tensors.dir.folder())?;
 
         let resolved = spec.resolve()?;
-        let names = resolved.names();
+        let names = (resolved.names(), resolved.tables());
         let format = tensors.format(&|tensor: &str| reads::<F::Quant>(&names, None, tensor))?;
 
         let (backend, hold) = backend.prepare(&settings.backend)?;
-        let model = spec::build(resolved, Arc::clone(&backend), &format, tensors.source)?;
+        let resolved = Arc::new(resolved.typed(&format, tensors.source)?);
+        let source = tensors.source;
+        let model =
+            spec::build_shared(resolved, Arc::clone(&backend), &format, source, (), &tables)?;
         let loaded = Loaded::of_decoder(model)?;
 
         // No folder's end tokens: the spec's alone.
         let engine = parts::engine_settings(&settings.engine, None)?;
         let on_device = settings.engine.choose_on_device;
-        ReadyOn::new((backend, hold), loaded, (engine, on_device), ())
+        ReadyOn::new((backend, hold), (loaded, &tables), (engine, on_device), ())
     }
+}
+
+/// Whether a model of choices `C` may have parts that read tables, whose settings it reads then.
+const fn has_tables<C: Choices>() -> bool {
+    <C::Tokens as TokensChoice>::TABLES
 }
 
 impl<'a, B, C, T, F, D, S, G> SpecKind<'a, B, C, T, F, D, ExpertChoices<S, G>> for RoutedKind
@@ -250,16 +268,20 @@ where
         mut settings: Settings,
         experts: ExpertChoices<S, G>,
     ) -> Result<Self::Ready> {
-        let settings =
-            ComposedRoutedSettings::<B, (S::Settings, G::Settings)>::read(&mut settings)?;
+        let settings = ComposedRoutedSettings::<B, (S::Settings, G::Settings)>::read(
+            &mut settings,
+            has_tables::<C>(),
+        )?;
         no_folder_of_experts(tensors.experts)?;
+        let tables = sections::opener(settings.tables.as_ref(), tensors.dir.folder())?;
         let source = Source::<Spec<C>, F::Quant, T> {
             prepared: spec.open(&tensors)?,
         };
         let made = backend.prepare(&settings.backend)?;
         // No folder's end tokens nor text: the spec's stops alone.
         let text = (None, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
-        rank_alone(&source, made, experts, (&settings.parts, &settings.engine), text)
+        let parts = (&settings.parts, (&settings.engine, &tables));
+        rank_alone(&source, made, experts, parts, text)
     }
 }
 
@@ -300,14 +322,15 @@ where
         let settings = ComposedRoutedSettings::<
             B,
             (S::Settings, G::Settings, L::Settings, P::Settings),
-        >::read(&mut settings)?;
+        >::read(&mut settings, has_tables::<C>())?;
         no_folder_of_experts(tensors.experts)?;
         let (stored, guessing, linking, placing) = &settings.parts;
+        let tables = sections::opener(settings.tables.as_ref(), tensors.dir.folder())?;
         let made = backend.prepare(&settings.backend)?;
         over_links(made, self.links, linking, |made, links| {
             let ranked = Ranked::of(spec, &tensors)?;
             let text = (None, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
-            let parts = ((stored, guessing, placing), &settings.engine);
+            let parts = ((stored, guessing, placing), (&settings.engine, &tables));
             let choices = (experts, self.placed);
             let source = &ranked.source;
             routing::<B, Spec<C>, F::Quant, T, L, P, _, S, G>(
@@ -341,6 +364,7 @@ where
         let (tensors, mut settings) = (self.tensors, self.settings);
         let settings = ComposedRoutedSettings::<B, (S::Settings, G::Settings, L::Settings)>::read(
             &mut settings,
+            has_tables::<C>(),
         )?;
         no_folder_of_experts(tensors.experts)?;
         let ranked = Ranked::of(self.model, &tensors)?;
@@ -407,16 +431,24 @@ fn no_folder_of_experts<T>(experts: Option<(&Path, &T)>) -> Result<()> {
     }
 }
 
-/// What a spec that loads the matrices `names`, and whose experts' records are of the matrices `records`, reads `tensor` as: part of a
-/// matrix or of an expert's, if it is a part of one of them as format `Q` names it; else nothing.
+/// What a spec that loads the matrices `names` and reads the tables `tables`, and whose experts' records are of the matrices `records`,
+/// reads `tensor` as: part of a matrix, of an expert's, or of a table, whole or a shard of it (`{table}.shard_{i}`), if it is a part of
+/// one of them as format `Q` names it; else nothing.
 fn reads<Q: QuantFormat>(
-    names: &BTreeSet<String>,
+    (names, tables): &(BTreeSet<String>, BTreeSet<String>),
     records: Option<&BTreeSet<String>>,
     tensor: &str,
 ) -> Reads {
+    let of_table = |matrix: &str| {
+        let whole = matrix
+            .rsplit_once(".shard_")
+            .and_then(|(table, shard)| shard.parse::<u16>().is_ok().then_some(table));
+        tables.contains(whole.unwrap_or(matrix))
+    };
     match Q::matrix_of(tensor) {
         Some(matrix) if names.contains(matrix) => Reads::Matrix,
         Some(matrix) if records.is_some_and(|records| records.contains(matrix)) => Reads::Expert,
+        Some(matrix) if of_table(matrix) => Reads::Table,
         _ => Reads::Nothing,
     }
 }
@@ -531,6 +563,7 @@ where
     W: 'static,
     Desc<C::Mixer>: Named,
     Desc<C::Feed>: Named,
+    Desc<C::Tokens>: Named,
     Desc<C::Shortcut>: NamedShortcut,
     Desc<C::Ends>: Named + RowType,
 {
@@ -554,13 +587,13 @@ where
         })
     }
 
-    /// Each tensor read as the spec reads it: a matrix it loads, an expert's of its records, or nothing.
+    /// Each tensor read as the spec reads it: a matrix it loads, an expert's of its records, a table's, or nothing.
     fn open<'a, T: Listed + 'a>(
         self,
         tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
     ) -> Result<SpecSource<'a, C, T, Q>> {
         let resolved = self.resolve()?;
-        let (names, records) = (resolved.names(), resolved.records()?);
+        let (names, records) = ((resolved.names(), resolved.tables()), resolved.records()?);
         let read_as = |tensor: &str| reads::<Q>(&names, Some(&records), tensor);
         let (opened, resolved) = Opened::described(tensors, &read_as, |format, view| {
             let typed = resolved.typed(format, view)?;
@@ -613,17 +646,12 @@ where
     }
 }
 
-/// The decoder its spec describes, over any store of its experts.
+/// The decoder its spec describes, over any store of its experts, its tables' rows read from disk if the builder's settings say so.
 impl<B, Q, C, K, R, W> LoadRouted<B, Q> for Spec<C>
 where
     B: Linear<Q> + Residual<C::Shortcut> + MoeCombine + Add + ReadBack,
     Q: FromFiles,
-    C: Choices<
-            Tokens = NoTokens,
-            Join = NoDraft,
-            Shortcut: ResidualKind,
-            Experts = RoutedExperts<K, R, W>,
-        >,
+    C: Choices<Join = NoDraft, Shortcut: ResidualKind, Experts = RoutedExperts<K, R, W>>,
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
     Own: RunsExperts<B, Set<K, Q, Own>>,
@@ -632,21 +660,24 @@ where
     C::Mixer: Mixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
+    TokenPartOf<C, DiskRows>: TokenPart<B, Q, SpecState<C, B, Q>>,
     Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
+    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
 {
-    type Model<S: ExpertStore<B> + 'static> = Built<C, B, Q, Arc<S>>;
+    type Model<S: ExpertStore<B> + 'static> = Built<C, B, Q, Arc<S>, DiskRows>;
 
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &SpecSource<'a, C, T, Q>,
-        (catalog, store): ExpertParts<Set<K, Q, Own>, S>,
+        experts: ExpertParts<Set<K, Q, Own>, S>,
+        tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let (resolved, opened) = (Arc::clone(&prepared.resolved), &prepared.opened);
         let (format, source) = (&opened.format, &opened.tensors);
-        let model = spec::build_shared(resolved, backend, format, source, (catalog, store))?;
+        let model = spec::build_shared(resolved, backend, format, source, experts, tables)?;
         Loaded::of_decoder(model)
     }
 }

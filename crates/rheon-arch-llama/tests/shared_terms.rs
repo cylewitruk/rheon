@@ -411,7 +411,7 @@ fn beneath_copies((declaration, slot, shape): Frozen<'_>) -> (f32, Vec<f32>) {
 
 /// The update's loss and the trained term's gradient, `A`'s then `B`'s, of `model`.
 fn gradient(model: Shared) -> (f32, Vec<f32>) {
-    let config = Arc::clone(model.config());
+    let config = model.config().clone();
     let gradients = trainer((model, config), &[TRAINED])
         .gradients(&update())
         .unwrap()

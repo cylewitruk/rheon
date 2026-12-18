@@ -103,14 +103,14 @@ pub struct Config {
     pub guesses: Vec<Option<LayerKind>>,
     /// Whether the first layer that guesses runs. Off unless asked for.
     pub guessing: bool,
-    /// Whether the n-gram tables' rows are gathered by the host: set by the loader that was handed their opener.
-    from_host: bool,
+    /// The n-gram parts whose tables' rows the host gathers, by part number: set by the loader, as their opener opened them.
+    from_host: Vec<u16>,
 }
 
-/// Sets whether `config`'s n-gram tables' rows are gathered by the host. Only the loader, which the crate doesn't export this to, sets
-/// it: as it was handed their opener.
-pub fn set_tables_from_host(config: &mut Config, from_host: bool) {
-    config.from_host = from_host;
+/// Sets the n-gram parts of `config`'s model whose tables' rows the host gathers, by part number. Only the loader, which the crate
+/// doesn't export this to, sets them: as its opener opened them.
+pub fn set_tables_from_host(config: &mut Config, parts: Vec<u16>) {
+    config.from_host = parts;
 }
 
 /// The decoder's: every layer's routed experts run with the same weights at every step.
@@ -133,9 +133,14 @@ impl Config {
         c
     }
 
-    /// Whether the n-gram tables' rows are gathered by the host, as a model loaded with their opener has them.
+    /// Whether any n-gram part's tables' rows are gathered by the host, as their opener opened them.
     pub const fn tables_from_host(&self) -> bool {
-        self.from_host
+        !self.from_host.is_empty()
+    }
+
+    /// Whether the n-gram part `part` reads rows of its tables that the host gathers.
+    pub fn rows_from_host(&self, part: u16) -> bool {
+        self.from_host.contains(&part)
     }
 
     /// Checks that the settings fit each other.
@@ -609,7 +614,7 @@ impl TryFrom<Document> for Config {
             ends: ends.or_else(|| t.eos_token_id.clone()).unwrap_or_default(),
             guesses: t.guesses(),
             guessing: false,
-            from_host: false,
+            from_host: Vec::new(),
         };
         config.validate()?;
         Ok(config)

@@ -136,6 +136,9 @@ pub trait Holds<B: Backend, S: State<B>>: State<B> + Sized {
     /// Its settings, if it is of the part's kind.
     fn params(params: &Self::Params) -> Option<&S::Params>;
 
+    /// Its settings of the part's, `params`.
+    fn of(params: S::Params) -> Self::Params;
+
     /// The part's state, as a stage has it, if it is of its kind.
     fn held(held: Held<'_, B, Self>) -> Option<Held<'_, B, S>>;
 }
@@ -143,6 +146,10 @@ pub trait Holds<B: Backend, S: State<B>>: State<B> + Sized {
 impl<B: Backend, S: State<B>> Holds<B, S> for S {
     fn params(params: &S::Params) -> Option<&S::Params> {
         Some(params)
+    }
+
+    fn of(params: S::Params) -> S::Params {
+        params
     }
 
     fn held(held: Held<'_, B, S>) -> Option<Held<'_, B, S>> {
@@ -157,6 +164,10 @@ impl<B: Backend, S: State<B>, C: State<B>> Holds<B, S> for Either<S, C> {
             Or::First(params) => Some(params),
             Or::Second(_) => None,
         }
+    }
+
+    fn of(params: S::Params) -> Or<S::Params, C::Params> {
+        Or::First(params)
     }
 
     fn held(held: Held<'_, B, Self>) -> Option<Held<'_, B, S>> {

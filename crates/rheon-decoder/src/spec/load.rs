@@ -2,10 +2,10 @@
 //!
 //! Each slot has a trait that a piece's description implements for the running piece it makes.
 
-use std::{ops::Range, sync::Arc};
+use std::{cell::Cell, convert::Infallible, ops::Range, sync::Arc};
 
 use rheon_core::{
-    Backend, DType, Error, HostMatrix as _, QuantFormat, Result, TensorSource,
+    Backend, DType, Error, HostMatrix as _, QuantFormat, Result, TableRows, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_layers::{
@@ -34,12 +34,12 @@ use rheon_states::{PooledParams, Recurrent, RecurrentParams, Rows, State};
 
 use super::{
     AttentionSpec, Choices, Declaration, Desc, GatedDeltaSpec, GatedGroupedSpec, GatedSpec,
-    GatedStreamsSpec, GroupedSpec, IndexedSpec, Name, Named, NamedShortcut, NormWeight, PlainSpec,
-    Resolved, RmsHeadsSpec, ScaledSpec, TableSpec, joined,
+    GatedStreamsSpec, GroupedSpec, IndexedSpec, LoadTokens, Name, Named, NamedShortcut, NormWeight,
+    OpenTables, PlainSpec, Resolved, RmsHeadsSpec, ScaledSpec, TableSpec, TokenPartOf, joined,
 };
 use crate::{
     Ends, Feed, Gated, GatedWeights, Never, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights,
-    Table, TableParams, TableWeights, ends::check_logits,
+    Table, TableParams, TableWeights, TokenPart, ends::check_logits,
 };
 
 /// What loading has at hand: what reads tensors onto the backend, the model's row type and width, and the rotation tables made so
@@ -80,6 +80,15 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> LoadCx<'_, B, Q, T> {
 
 /// The settings of a state that mixer `M` keeps.
 pub type StateParamsOf<M, B, Q> = <<M as Mixer<B, Q>>::State as State<B>>::Params;
+
+/// The states of a model of choices `C` on `B` with weights in format `Q`: its mixer's.
+pub type SpecState<C, B, Q> = <<C as Choices>::Mixer as Mixer<B, Q>>::State;
+
+/// The settings and weights of the token part that choices `C` run on `B` with weights in `Q`, of rows `H` that the host gathers.
+type TokensLoaded<C, B, Q, H> = (
+    <TokenPartOf<C, H> as TokenPart<B, Q, SpecState<C, B, Q>>>::Params,
+    <TokenPartOf<C, H> as TokenPart<B, Q, SpecState<C, B, Q>>>::Weights,
+);
 
 /// How a mixer's description loads mixer `M`.
 #[diagnostic::on_unimplemented(
@@ -258,12 +267,14 @@ pub trait LoadHeadNorms<B: Backend, Q: QuantFormat, N: HeadNorms<B>>: Named {
 /// The settings and weights of ends `E`.
 pub type EndsOf<E, B, Q> = (<E as Ends<B, Q>>::Params, <E as Ends<B, Q>>::Weights);
 
-/// The settings and weights of a declaration, and the weights by which its part enters the streams.
-pub enum LoadedDeclaration<C: Choices, B: Backend, Q: QuantFormat>
+/// The settings and weights of a declaration, and the weights by which its part enters the streams; of a token part's tables, rows `H`
+/// that the host gathers.
+pub enum LoadedDeclaration<C: Choices, B: Backend, Q: QuantFormat, H: TableRows = Infallible>
 where
     C::Mixer: Mixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Shortcut: ResidualKind,
+    TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
 {
     /// A mixer's.
     Mixer(
@@ -282,25 +293,29 @@ where
         Option<FeedOf<C::Feed, B, Q>>,
         <C::Shortcut as ResidualKind>::Weights<B>,
     ),
+    /// A token part's, and whether the host gathers its tables' rows.
+    Tokens(TokensLoaded<C, B, Q, H>, bool),
 }
 
 /// The settings and weights of feed `F`.
 pub type FeedOf<F, B, Q> = (<F as Feed<B, Q>>::Params, <F as Feed<B, Q>>::Weights);
 
-/// A spec loaded: each declaration's weights once, each state's settings, the residual's, the ends and the last merge.
-pub struct LoadedSpec<C: Choices, B: Backend, Q: QuantFormat>
+/// A spec loaded: each declaration's weights once, each state's settings, the residual's, the ends and the last merge; its token parts'
+/// tables in memory or of rows `H` that the host gathers.
+pub struct LoadedSpec<C: Choices, B: Backend, Q: QuantFormat, H: TableRows = Infallible>
 where
     C::Mixer: Mixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Shortcut: ResidualKind,
     C::Ends: Ends<B, Q>,
+    TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
 {
     /// The rows' type.
     pub dtype: DType,
     /// Each state's settings, by number.
     pub states: Vec<StateParamsOf<C::Mixer, B, Q>>,
     /// Each declaration's, by number.
-    pub declarations: Vec<LoadedDeclaration<C, B, Q>>,
+    pub declarations: Vec<LoadedDeclaration<C, B, Q, H>>,
     /// How parts join the streams.
     pub shortcut: <C::Shortcut as ResidualKind>::Params,
     /// The last merge's weights.
@@ -309,24 +324,29 @@ where
     pub ends: EndsOf<C::Ends, B, Q>,
 }
 
-/// Loads `resolved` from `source`, whose matrices `format` stores, onto `backend`: each declaration once, however many parts run it.
-pub fn load<C, B, Q, T>(
+/// Loads `resolved` from `source`, whose matrices `format` stores, onto `backend`: each declaration once, however many parts run it; a
+/// token part's tables' rows those `open` opens, else read into memory.
+pub fn load<C, B, Q, T, O>(
     resolved: &Resolved<C>,
     backend: &B,
     format: &Q,
     source: &T,
-) -> Result<LoadedSpec<C, B, Q>>
+    open: &O,
+) -> Result<LoadedSpec<C, B, Q, O::Rows>>
 where
     C: Choices,
     B: Linear<Q>,
     Q: QuantFormat,
     T: TensorSource,
+    O: OpenTables,
     C::Mixer: Mixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Shortcut: ResidualKind,
     C::Ends: Ends<B, Q>,
+    TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
     Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
+    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
 {
@@ -344,10 +364,13 @@ where
     let mut states: Vec<Option<StateParamsOf<C::Mixer, B, Q>>> = Vec::new();
     states.resize_with(resolved.writers().len(), || None);
     for (work, &at) in resolved.layout().iter().zip(resolved.declared()) {
-        let (crate::Work::Mixer(uses), Declaration::Mixer(declared)) =
-            (work, &resolved.declarations()[at as usize])
-        else {
-            continue;
+        let (uses, declared) = match (work, &resolved.declarations()[at as usize]) {
+            (crate::Work::Mixer(uses), Declaration::Mixer(declared)) => (uses, declared),
+            (crate::Work::Tokens(used), Declaration::Tokens(declared)) => {
+                states[usize::from(used.state)] = Some(declared.piece.state(&cx)?);
+                continue;
+            }
+            _ => continue,
         };
         let written = uses
             .states
@@ -407,6 +430,15 @@ where
                     entry(shortcut, &mut cx, resolved, declared.entry.as_deref())?,
                 )
             }
+            Declaration::Tokens(declared) => {
+                let opening = Opening {
+                    open,
+                    opened: Cell::new(false),
+                };
+                let name = resolved.under(&declared.name);
+                let loaded = declared.piece.load(&mut cx, &name, &opening)?;
+                LoadedDeclaration::Tokens(loaded, opening.opened.get())
+            }
         };
         declarations.push(loaded);
     }
@@ -420,6 +452,22 @@ where
         last,
         ends,
     })
+}
+
+/// What `open` opens, noting whether it opened a table.
+struct Opening<'o, O> {
+    open: &'o O,
+    opened: Cell<bool>,
+}
+
+impl<O: OpenTables> OpenTables for Opening<'_, O> {
+    type Rows = O::Rows;
+
+    fn open(&self, names: &[String]) -> Result<Option<O::Rows>> {
+        let opened = self.open.open(names)?;
+        self.opened.set(self.opened.get() || opened.is_some());
+        Ok(opened)
+    }
 }
 
 /// The weights of an entry into the streams, named `name` under the spec's prefix.

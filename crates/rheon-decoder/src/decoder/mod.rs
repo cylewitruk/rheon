@@ -285,11 +285,11 @@ where
     }
 }
 
-/// Settings and weights of what a part does: a mixer's or a feed's weights shared with the other parts that run them.
+/// Settings and weights of what a part does: its weights shared with the other parts that run them.
 pub type WorkOf<M, B> = Work<
     (Uses, MixerParams<M, B>, Arc<MixerWeights<M, B>>),
     (FeedParams<M, B>, Arc<FeedWeights<M, B>>),
-    (StateUse, TokenParams<M, B>, TokenWeights<M, B>),
+    (StateUse, TokenParams<M, B>, Arc<TokenWeights<M, B>>),
 >;
 
 /// A part of a model, which joins the streams as `R` does: the trunk's, by default.
@@ -352,7 +352,7 @@ where
     /// A part that adds what it makes of the step's tokens and the state `used`.
     pub fn tokens(used: StateUse, params: TokenParams<M, B>, weights: TokenWeights<M, B>) -> Self {
         Self {
-            work: Work::Tokens((used, params, weights)),
+            work: Work::Tokens((used, params, Arc::new(weights))),
             shortcut: None,
         }
     }

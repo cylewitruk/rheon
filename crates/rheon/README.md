@@ -15,7 +15,7 @@ backend feature, and on the family's crate unless it composes the model in code.
   depends on this one: [`rheon-arch-glm5`](../rheon-arch-glm5), [`rheon-arch-qwen4`](../rheon-arch-qwen4),
   [`rheon-arch-llama`](../rheon-arch-llama), [`rheon-arch-qwen35`](../rheon-arch-qwen35). `builder::detect` tells which model of
   a list a folder is. `Engine::composed(spec)` takes a model composed in code (`rheon::decoder::spec`), dense or with routed experts
-  read from the tensors given, alone, over tensors with a folder or without one (`Tensors::of`). What makes each part of an engine
+  read from the tensors given, with token parts or without, alone, over tensors with a folder or without one (`Tensors::of`). What makes each part of an engine
   (`builder::{store, guesser, link, placement}`) is a contract that a crate of one's own may implement.
 - **Ranks** (`rheon::ranks`, on every target): the rank that routes and the ranks that serve experts to it, which the builder
   puts together. `rheon::migrate` (Unix) is a migration's settings and checks; `rheon::timed` times decoding.
@@ -94,8 +94,9 @@ let mut ready = Engine::composed(spec)
 - **Tested** over the made-up family on the CPU: an engine through the builder gives the bytes of one made by hand, alone and
   on two to four ranks in one process; a store, a link over TCP, a family and a format written in tests with only what another
   crate could use are taken as the builder's own; every form a folder is read in, and what is refused; a model composed in code
-  gives the logits and tokens of the same spec built by hand, and Llama's spec, composed, its family's tokens up to the ends that
-  its folder gives in place of the model's. On Metal (Apple
+  gives the logits and tokens of the same spec built by hand, its n-grams' tables in memory or read from its folder's files as the
+  `tables` settings say, and Llama's spec, composed, its family's tokens up to the ends that its folder gives in place of the
+  model's. On Metal (Apple
   silicon): the arena store on two ranks, and DeepSeek-V4.1's made-up model. The engine's suites (`tests/engine.rs`) run over the
   made-up models made by hand: the scheduler's, ranks over in-process links and, with `transport-apple-rdma`, JACCL's links in one
   process (copied and landing), backwards on ranks, and the guesser's own over a routed model of four layers. On CUDA, `tests/backends.rs` only compiles each
@@ -125,6 +126,8 @@ let mut ready = Engine::composed(spec)
   tensors are left alone, and of a folder only what its `config.json` says of quantization is read. It ends a reply at its spec's
   stops.
 - **Settings are layered** (`rheon::settings::Layers`: a preset, a host's file, changes) and read strictly: what nothing reads is
-  reported. Without settings each part takes its defaults, but a routed model's store has none for its room (`store.gib`).
+  reported. Without settings each part takes its defaults, but a routed model's store has none for its room (`store.gib`). The
+  builder reads `tables` for a model whose type may have tables (Qwen4 with experts, DeepSeek-V4.1, a spec of n-grams) and hands its
+  loading what opens them: rows from the files of its folder, unless `tables.on_disk` is `false` or there is no folder.
   `host.awake`, `host.awake_launch_us`, `host.gpu_times` and `host.escaped_decoded_from` are Metal's; the CPU and CUDA ignore them.
 - **`testing`** brings `rheon-testing`, which isn't published; it is for tests.
