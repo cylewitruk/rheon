@@ -2,8 +2,8 @@
 
 [Plan 15](15-composable-models.md) set the goal: a model is a list of choices, and a model's crate is a config, names of tensors and a
 preset. The choices are there, and a dense model of pieces with descriptions is made from its description alone, written in code without
-a family's crate, a `config.json` or a folder, and Llama is its spec. The other families still load their weights by hand, so for them a
-list of choices says what a model is and can't make one. This plan makes one description of each enough to lay it out, load it and run it.
+a family's crate, a `config.json` or a folder, and Llama, Qwen3.5 and Qwen4 are their specs. The other families still load their weights by hand, so for
+them a list of choices says what a model is and can't make one. This plan makes one description of each enough to lay it out, load it and run it.
 
 ## Asked for
 
@@ -25,7 +25,7 @@ differ.
 | ---- | ---- | ---- |
 | Llama | Yes | None: it is its spec |
 | Qwen3.5 | Yes: two kinds of mixers, routed experts | None: it is its spec, built of its catalog and store, or by the builder, whose loading contract it has of its spec |
-| Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | Repeats the layout's order, loading its mixers, streams, feeds, n-grams and join by their descriptions, and Qwen3.5's routers, rounded. An optional layer with a state of pairs |
+| Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | None: both models are its spec, by the builder's loading contract |
 | DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | Shares the numbering of states and values with its layout. Outputs in slices, a token map, scaled rows on disk |
 | GLM-5 | Yes: two kinds of mixers, routed experts, a layer that guesses with a residual of its own | Repeats the layout's order, by layer kind; the layer that guesses may come from a checkpoint of its own |
 
@@ -167,8 +167,7 @@ Names of methods are for review. What isn't is how the types meet:
 8. **A model's running config is apart from the one that is read.** A composed model's is its resolved spec, which holds its layout
    and its draft's, made once: `Architecture::plan` is handed the config, so each step's plan borrows them there, copying neither
    (a test counts the plan's allocations). How this engine runs the model, as whether the host gathers token tables, isn't the
-   spec's: it is held beside the resolved spec in the running config, which no user writes; Qwen4's loader writes it into its
-   config today. A family's `Model::layout` and `draft` stay as they are, so no family moves for it. Only what is read of a file is
+   spec's: it is held beside the resolved spec in the running config, which no user writes. A family's `Model::layout` and `draft` stay as they are, so no family moves for it. Only what is read of a file is
    `DeserializeOwned`; a dense model runs with its own config, as [composition](../design/composition.md#builder) has it, and a routed
    one stops asking for its parsed `Config` with the first routed spec. A config given in code that
    contradicts the tensors (a shape, how weights are quantized) is refused, as one read from a file is; changing a setting the
@@ -230,33 +229,17 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 4 | N-grams, a layer that guesses. Both Qwen4s are specs ([below](#step-4-both-qwen4s-are-specs)) | Its tests, with tables on disk, a migration and guesses; its real checkpoint |
-| 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The same |
+| 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The made-up model's logits and kept states that its loader records, on the CPU and the devices its tests run on; its tests, with tables on disk and the cut of its checkpoint; its real checkpoint's capture through the builder, bitwise equal to its loader's. It has no migration and no layer that guesses that rheon runs ([plan 37](37-deepseek-v41.md#not-in-this-plan)) |
 | 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |
 
-The design documents and the port-model and new-capability skills change with each step. A step that moves a family onto its spec (4
-and 5) has a record, as [routed experts by spec](../benchmarks/decoder/routed-experts-by-spec.md) is: what the family's crate lost in
+The design documents and the port-model and new-capability skills change with each step. A step that moves a family onto its spec (5)
+has a record, as [routed experts by spec](../benchmarks/decoder/routed-experts-by-spec.md) and
+[Qwen4 by spec](../benchmarks/decoder/qwen4-by-spec.md) are: what the family's crate lost in
 lines, how much a next family would write, and that no model runs slower or holds more memory than on `main` before the step, beyond
 the spread of repeated runs and the bytes of its resolved spec.
 
 What the design holds and what a step builds differ. What a value is, leaving by replacing, new ways to pass values, a stream of
 another type and latent experts are held by the design and built with the first model that needs each.
-
-### Step 4: both Qwen4s are specs
-
-Each pull request holds the made-up models' bytes that the hand loader recorded (`rheon-arch-qwen4/tests/baselines.rs`) on the CPU
-and Metal. The layer that guesses is stacked on dense specs, and Qwen4's models on both.
-
-| Pull request | What | Shown by |
-| ---- | ---- | ---- |
-| Dense specs through the builder ([#244](https://github.com/cylewitruk/rheon/pull/244)) | Dense `Specced` (`DenseSpec`), Llama onto it | Llama's tests unchanged |
-| A layer that guesses in a spec | `Spec::draft`: declarations of its own, under a name from the root or the prefix, its layout held to the decoder's rule for a layer that guesses when it resolves; `LoadJoin`, the join and its residual as `DraftJoin::Shortcut` has it; `StreamJoinSpec`; `Model::draft_ref`, borrowed as `layout_ref` is. Three walks of experts: every declared part's records (a migration's), the routers of the parts that run (loading's, and the names held against the format), the trunk's alone (a guesser's); `Resolved::layer_names` before the rows' type; experts named by `Name`; the run order, the layer that guesses' last; `Engine::composed` and `DenseSpec` with a layer that guesses; `examples/composed` with every new piece | The baselines, the dense model with a layer that guesses among them, the join loaded by `StreamJoinSpec`; the allocation test with a guessing plan; each walk, names from the root under a prefix, the order, an unrun router held against nothing; a layer that guesses of the wrong shape refused when it resolves; the example alone and over two ranks, the other serving its experts; a dense spec with one through the builder's dense path as `build_shared` builds it |
-| Qwen4's models are its spec | Its spec of its config and `Home`, a choice of its own for what differs (token parts, and a gated feed or experts beside a scaled one); `Specced` for both; its family cut to names, reads, options, tag, release, migration and chat; the hand loader and what only it calls gone | The baselines through the spec; `builder.rs`, `ready.rs` and `engine.rs` as they hold; migrations through `cataloged` take every expert, the layer that guesses' too, with guessing off and where that layer is of a kind rheon doesn't run; the checkpoint's capture (`tests/checkpoint.rs`) bitwise equal to its capture with `main`'s loader, and its speed and peak memory by `rheon run --greedy` |
-
-Decided by the maintainer on 2026-12-18, beside the builder's tables, now in the design ([composition](../design/composition.md#builder)):
-
-- **The checkpoint is compared by an ignored test** (`tests/checkpoint.rs`), run with `main`'s loader and after the last pull
-  request, not by an option of `rheon run`.
 
 ## Not in this plan
 

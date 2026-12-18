@@ -9,19 +9,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use rheon_arch_qwen4::{
-    Config, Experts, FeedKind, LayerKind, Qwen4, Qwen4Moe, hash, load_dense, load_with_rows,
-};
+use rheon_arch_qwen4::{Config, Experts, FeedKind, LayerKind, hash, names, spec};
+use rheon_arch_qwen35::Route as Parted;
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture as _, Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft,
-    Drive, ExpertArithmetic, ExpertCatalog, Queue as _, RecordArithmetic, Sequence, Step,
-    TensorSource, TensorView, best_token,
+    Drive, ExpertArithmetic, Queue as _, RecordArithmetic, Sequence, Step, TensorSource,
+    TensorView, best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
-use rheon_decoder::{Model, Work, spec::OpenTables};
-use rheon_experts::Resident;
+use rheon_decoder::{
+    Work,
+    spec::{Declaration, OpenTables, Running},
+};
 use rheon_layers::{
     base::{Embedding, Loader},
     moe::OnHost,
@@ -32,9 +33,8 @@ use serde_json::Value;
 
 use rheon_testing::host::HostRows;
 
-/// The same, its tables' rows the host's if it was loaded so.
-type WithRows =
-    Qwen4<Backend, Dense, Resident<Backend>, OnHost, rheon_arch_qwen35::Route, HostRows>;
+/// The model with experts, its tables' rows the host's if it was loaded so.
+type WithRows = Moe<Backend, HostRows>;
 
 /// `config` cut to its first `layers` layers, and the n-grams before them.
 fn cut(mut config: Config, layers: usize) -> Config {
@@ -51,17 +51,17 @@ fn cut(mut config: Config, layers: usize) -> Config {
 mod common;
 
 use common::{
-    Asked, Moe, Plain, Source, bits, config, document, every_expert, fixture, guessing,
-    guessing_config, loaded, moe, off, run, source, tokens,
+    Asked, Moe, Plain, Routing, Source, bits, config, dense_on, document, fixture, guessing,
+    guessing_config, loaded, moe, off, resident, resolved, routed, run, source, tokens,
 };
 
 fn dense(source: &Source, config: &Config) -> Plain {
-    load_dense(Arc::new(Backend::new()), config, &Dense, source).unwrap()
+    dense_on(&Arc::new(Backend::new()), config, &**source).unwrap()
 }
 
 /// The scores of every row of `tokens`, read as one step.
-fn step<A: Drive<Backend, Config = Config>>(
-    model: (&A, &Config),
+fn step<A: Drive<Backend>>(
+    model: (&A, &A::Config),
     sequence: &mut Sequence<A::State, Backend>,
     tokens: &[u32],
 ) -> Vec<f32> {
@@ -214,7 +214,7 @@ fn a_check_kept_in_part_and_a_branch_go_on_as_never_guessed() {
     let source = source("moe");
     let tokens = tokens(&source);
     let model = moe(&source, &config("moe"));
-    let vocab = model.config().vocab;
+    let vocab = config("moe").vocab;
     let all = step(
         (&model, model.config()),
         &mut Sequence::new(model.state().unwrap()),
@@ -395,23 +395,16 @@ fn with_rows(
         asked.lock().unwrap().push(names.to_vec());
         HostRows::of(tensors, names)
     };
-    let (backend, catalog, store) = every_expert(source, config).unwrap();
-    let routed = |_: &Backend, _: &ExpertCatalog<Experts<Dense>>, _: &Resident<Backend>| Ok(OnHost);
-    let held = (catalog, store);
-    let model = load_with_rows(
-        backend,
-        config,
-        &Dense,
-        tensors,
-        held,
-        routed,
-        &from_host.then_some(&open),
-    );
+    let backend = Arc::new(Backend::new());
+    let held = resident(&*backend, config, source).unwrap();
+    let open = from_host.then_some(&open);
+    let model =
+        routed::<Parted, OnHost, _, _, _, _>(backend, config, (&Dense, tensors), held, &open);
     (model.unwrap(), asked.into_inner().unwrap())
 }
 
 /// Stages of a step of one row, planned with `config`, that make ids of rows for the host or bind the rows it gathered.
-fn host_stages(config: &Config) -> usize {
+fn host_stages(config: &Running<Routing>) -> usize {
     let shape = StepShape::Decode { sequences: 1 };
     let plan = WithRows::plan(config, shape, &mut PlanCtx::new(&Backend::new())).unwrap();
     (plan.stages().iter())
@@ -501,16 +494,16 @@ fn mixed(
     tensors: &impl TensorSource,
     config: &Config,
 ) -> (Vec<bool>, usize, Vec<u32>) {
-    let (backend, catalog, store) = every_expert(source, config).unwrap();
-    let routed = |_: &Backend, _: &ExpertCatalog<Experts<Dense>>, _: &Resident<Backend>| Ok(OnHost);
+    let backend = Arc::new(Backend::new());
+    let held = resident(&*backend, config, source).unwrap();
     let open = FirstOnly {
         tensors,
         asked: Cell::new(0),
     };
-    let held = (catalog, store);
     let model: WithRows =
-        load_with_rows(backend, config, &Dense, tensors, held, routed, &open).unwrap();
-    let layout = <Qwen4Moe<Dense, HostRows> as Model>::layout(config).unwrap();
+        routed::<Parted, OnHost, _, _, _, _>(backend, config, (&Dense, tensors), held, &open)
+            .unwrap();
+    let layout = model.config().resolved().layout();
     let tokens_parts = (layout.iter().enumerate())
         .filter(|(_, work)| matches!(work, Work::Tokens(_)))
         .map(|(at, _)| model.config().rows_from_host(u16::try_from(at).unwrap()));
@@ -589,6 +582,30 @@ fn an_opener_may_take_one_layers_rows_from_the_host_and_read_anothers_into_memor
     }
 }
 
+/// N-grams listed twice before one layer, as a config given in code may, declare one part there, the first's, and the layers after
+/// still have theirs, each of the hash of its place in the list.
+#[test]
+fn n_grams_listed_twice_before_a_layer_are_declared_once() {
+    let mut config = config("moe");
+    let n = config.ngrams.as_mut().unwrap();
+    let [first, second] = n.layers[..] else {
+        panic!("n-grams before two layers")
+    };
+    n.layers = vec![first, first, second];
+    config.validate().unwrap();
+
+    let spec = spec::<Routing>(&config, names::<Dense>(&*source("moe")).unwrap()).unwrap();
+    let hashes: Vec<_> = (spec.declarations().iter())
+        .filter_map(|declaration| match declaration {
+            Declaration::Tokens(declared) => Some(declared.piece.hash.clone()),
+            _ => None,
+        })
+        .collect();
+    let n = config.ngrams.as_ref().unwrap();
+    let hash_at = |at| hash(n, config.vocab, at).unwrap().0;
+    assert_eq!(hashes, [hash_at(0), hash_at(2)]);
+}
+
 #[test]
 fn last_rows_picked_after_the_last_mix_are_the_same() {
     let source = source("moe");
@@ -663,7 +680,7 @@ fn last_rows_picked_after_the_last_mix_are_the_same() {
         &bytes,
     )
     .unwrap();
-    let vocab = config.vocab;
+    let vocab = common::config("moe").vocab;
     assert_eq!(
         bits(&view.to_f32s().unwrap()),
         bits(&all[(tokens.len() - 1) * vocab..])
@@ -721,8 +738,12 @@ fn pooled(
     model: &Moe,
     sequence: &Sequence<<Moe as rheon_core::Architecture<Backend>>::State, Backend>,
 ) -> Vec<f32> {
-    let c = model.config();
-    let state = c.layers.len() + c.ngrams.as_ref().map_or(0, |n| n.layers.len());
+    // The state of the pairs, which the layer that guesses' mixer writes.
+    let draft = model.config().resolved().draft().unwrap().layout();
+    let Work::Mixer(uses) = &draft.parts[0] else {
+        panic!("the layer that guesses' mixer")
+    };
+    let state = usize::from(uses.states[0].state);
     let Some(KeptPaired::Pairs {
         inner: Or::Second((_, kept)),
         ..
@@ -730,7 +751,7 @@ fn pooled(
     else {
         panic!("the pairs' state")
     };
-    let index = c.index.unwrap().index;
+    let index = guessing_config().index.unwrap().index;
     let width = index.dim * DType::BF16.size_bytes();
     let bytes: Vec<u8> = kept
         .pooled()
@@ -751,7 +772,7 @@ fn the_layer_that_guesses_is_the_authors() {
     let source = source("moe");
     let tokens = tokens(&source);
     let model = moe(&source, &guessing_config());
-    let vocab = model.config().vocab;
+    let vocab = guessing_config().vocab;
     let mut sequence = Sequence::new(model.state().unwrap());
     let (_, guesses) = decode(&model, &mut sequence, &tokens, 0);
     let want = source.require("mtp.logits").unwrap().to_f32s().unwrap();
@@ -786,7 +807,7 @@ fn guesses_after_a_prompt_in_pieces_are_those_of_decoding() {
     let source = source("moe");
     let tokens = tokens(&source);
     let model = moe(&source, &guessing_config());
-    let vocab = model.config().vocab;
+    let vocab = guessing_config().vocab;
     let mut whole = Sequence::new(model.state().unwrap());
     let (scores, guesses) = decode(&model, &mut whole, &tokens, 0);
     // Cuts across the index's blocks of pairs, 3 and 4 among them; and a prompt of one token.
@@ -812,7 +833,7 @@ fn a_check_kept_in_part_and_a_fork_guess_as_never_guessed() {
     let source = source("moe");
     let tokens = tokens(&source);
     let model = moe(&source, &guessing_config());
-    let vocab = model.config().vocab;
+    let vocab = guessing_config().vocab;
     let mut whole = Sequence::new(model.state().unwrap());
     let (_, guesses) = decode(&model, &mut whole, &tokens, 0);
     for kept in 1..=4 {
@@ -910,7 +931,7 @@ fn sequences_that_decode_together_guess_as_each_alone() {
     let tokens = tokens(&source);
     let model = moe(&source, &guessing_config());
     let config = model.config();
-    let vocab = config.vocab;
+    let vocab = guessing_config().vocab;
     let mut whole = Sequence::new(model.state().unwrap());
     let (_, guesses) = decode(&model, &mut whole, &tokens, 0);
     // One after a prompt, its last row waiting; one decoded, none waiting.
@@ -996,7 +1017,7 @@ fn a_prompt_chunk_kept_in_part_waits_with_its_last_kept_row() {
     let source = source("moe");
     let tokens = tokens(&source);
     let model = moe(&source, &guessing_config());
-    let vocab = model.config().vocab;
+    let vocab = guessing_config().vocab;
     let mut whole = Sequence::new(model.state().unwrap());
     let (_, guesses) = decode(&model, &mut whole, &tokens, 0);
     // Four rows staged as a check's are, two kept, after which one pair is.
@@ -1086,12 +1107,12 @@ fn hash_buffers_kept_in_a_checkpoint_must_be_the_settings() {
     }
 }
 
-/// Every layer's routed experts run as stored, whatever the step: as the decoder plans them.
+/// Every layer's routed experts run as stored, whatever the step: as the decoder plans them, of the spec.
 #[test]
 fn routed_experts_run_stored() {
-    let config = config("moe");
+    let resolved = resolved::<Routing, _>(&config("moe"), &Dense, &*source("moe")).unwrap();
     for layer in 0..4 {
-        let all = ExpertArithmetic::<Experts<Dense>>::expert_arithmetic(&config, layer);
+        let all = ExpertArithmetic::<Experts<Dense>>::expert_arithmetic(&resolved, layer);
         assert_eq!(all, [RecordArithmetic::default()]);
     }
 }

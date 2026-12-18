@@ -100,9 +100,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   `f32`); n-grams (`NGrams`: their hash, their tables whole or in shards, which loading finds, and the hash's buffers a checkpoint may
   keep, checked where held); a join of the streams and the next token's embedding (`StreamJoin`, whose residual is the trunk's); table
   ends. A norm kept less one (`w`, applied as `1 + w`) is said by the description that reads it
-  (`NormWeight::LessOne`); none is by default. The rows' type and width aren't a piece's, so no description holds them. Qwen4 loads
-  its mixers, streams, feeds, n-grams and join by these descriptions, its index, attention and layer that guesses sharing one rotation
-  table.
+  (`NormWeight::LessOne`); none is by default. The rows' type and width aren't a piece's, so no description holds them. An index,
+  the attention it picks for and a layer that guesses share one rotation table (`LoadCx::table`, by frequencies).
 - **A spec** (`Spec<C>`) is the model's settings, its declarations and its runs, in order. A declaration is a part's weights, named
   once, and those by which it enters the streams. Naming a piece in a layer declares it; one declared apart is referenced by a
   copyable handle and may run any number of times (routed experts once, as experts run in several passes aren't built), its runs
@@ -135,7 +134,12 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   are the spec's parts', as they were its own. Qwen3.5's spec (`rheon_arch_qwen35::spec`) is of its config and of where a checkpoint
   keeps its tensors (`Home`: `within` is its prefix without the last dot, or none for an empty one): its layers' two kinds of mixers, routed experts and the
   shared feed beside them; built by `build_with` of its catalog and store, or by the builder, its loading contract its spec's
-  (`Specced`, [below](#builder)). Tied ends name the embedding for both, so that a head stored apart isn't read.
+  (`Specced`, [below](#builder)). Tied ends name the embedding for both, so that a head stored apart isn't read. Qwen4's two models
+  are one spec function of its config, typed and guessing as its options say, and its `Home` (`rheon_arch_qwen4::spec`); a choice of
+  its own (`Follows`) says what differs: token parts (none for the dense model), and what follows a mixer (a gated feed, or routed
+  experts beside a scaled feed). Where only the experts' records are asked for (`Family::experts`, a migration's catalog), its spec
+  declares the layer that guesses' experts without running that layer (`rheon_arch_qwen4::records`), so a layer rheon can't run is
+  neither described nor checked, and its experts are still taken; only the model that runs is checked whole.
 - **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
   `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model
@@ -207,21 +211,21 @@ is an `ExpertSource` first, on no backend: its tensors read once, its experts' c
 prepares it of its folder, its config as read and as it is, and says what ranks share beside the config (`FromFolder`). A rank that
 serves experts asks for that alone, and of its backend only what runs experts (`ExpertBackend`); `LoadRouted`, the model on a backend,
 and `RoutedBackend`, which also chooses tokens, are the routing rank's and a rank alone's. These are implemented once for every
-model composed in code (`Spec<C>`, of `FromSpec`: its catalog of `ExpertCatalog::held`, its routers of `family::gates`, as Qwen4's
-are, the trunk's alone, guessed in the order its parts run their experts, the layer that guesses' last; the loaded model shares its resolved spec by `Arc`, `spec::build_shared`, and is handed what opens its tables), and a
+model composed in code (`Spec<C>`, of `FromSpec`: its catalog of `ExpertCatalog::held`, its routers of `family::gates`, the trunk's
+alone, guessed in the order its parts run their experts, the layer that guesses' last; the loaded model shares its resolved spec by `Arc`, `spec::build_shared`, and is handed what opens its tables), and a
 family's model that is its spec (`Specced`: its choices, its spec of its config, and what of its options changes what the spec computes)
 has them of its spec, its tensors its folder's, ranks sharing its rows' type and those options (under a name of their own) beside its
 config. Its experts' records are read by the names its spec gives them; those its family names (`Family::experts`) tell only how a
 folder keeps them. A family's dense model that is its spec (`Specced`, `Kind = Dense`) has `LoadDense` of it, implemented once as a
-dense model composed in code loads (`DenseSpec`, with a layer that guesses or without): Llama's; a spec that routes to experts isn't loaded so. A release forwards its
+dense model composed in code loads (`DenseSpec`, with a layer that guesses or without): Llama's and Qwen4's; a spec that routes to experts isn't loaded so. A release forwards its
 model's order. A `Release` is a model held to the sizes it was released in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is
 refused when the engine is built, naming the first that differs.
 
 **The config that is read and the one that runs.** A family's `Config` is what its crate reads of a `config.json`, and only it is
 `DeserializeOwned`. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family's model that is
 its spec, as Llama's is, is loaded by the spec of the config it read, and runs with the resolved spec and what loading found
-(`Running`, `Loaded::of_decoder`), the model `Engine::composed` builds of that spec; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's runs with
-its resolved spec.
+(`Running`, `Loaded::of_decoder`), the model `Engine::composed` builds of that spec; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's and Qwen4's run
+with their resolved specs.
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
 ([above](#models-composed-in-code)), token parts and a layer that guesses among them: the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by

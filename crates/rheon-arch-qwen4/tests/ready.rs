@@ -6,6 +6,7 @@
 use rheon::{
     DType, Dense, Engine, Result,
     builder::parts::reads,
+    experts_store::Home,
     family::Tensors,
     metal,
     parallel_expert::Placement,
@@ -17,9 +18,9 @@ use rheon::{
     testing::paletted,
 };
 use rheon_arch_qwen4::{
-    Config,
+    Config, Qwen4Choices,
     family::{DENSE, Qwen4, Qwen4Moe, TUNING},
-    testing as qwen4,
+    spec, testing as qwen4,
 };
 
 /// The prompt every run reads.
@@ -137,17 +138,21 @@ fn qwen4_without_experts_is_one_model_in_either_form() {
     assert_eq!(alone!(Qwen4, Affine, folder, settings()), dense);
 }
 
-/// Qwen4's experts run stored, which reads a paletted one decoded: every rank runs them.
+/// Qwen4's experts run stored, as its spec says, which reads a paletted one decoded: every rank runs them.
 #[test]
 fn a_rank_runs_paletted_qwen4_experts() {
     let backend = metal::Backend::new().unwrap();
     let catalog = paletted::experts(DType::BF16);
     let config: Config = serde_json::from_str(include_str!("fixtures/moe.json")).unwrap();
+    let resolved = spec::<Qwen4Choices>(&config, Home::USUAL[2])
+        .unwrap()
+        .resolve()
+        .unwrap();
     let layers = || [(3, 2)];
     let all = Placement::by_rule(0, layers(), |_| 0);
-    reads(&backend, &catalog, all.keys_of(0), &config).unwrap();
+    reads(&backend, &catalog, all.keys_of(0), &resolved).unwrap();
     let split = Placement::by_rule(0, layers(), |key| key.expert);
     for rank in [0, 1] {
-        reads(&backend, &catalog, split.keys_of(rank), &config).unwrap();
+        reads(&backend, &catalog, split.keys_of(rank), &resolved).unwrap();
     }
 }

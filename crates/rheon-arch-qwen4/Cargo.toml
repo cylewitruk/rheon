@@ -22,7 +22,6 @@ rheon-decoder.workspace = true
 rheon-experts.workspace = true
 rheon-layers.workspace = true
 rheon-mixers.workspace = true
-rheon-states.workspace = true
 rheon-testing = { workspace = true, optional = true }
 rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
@@ -35,6 +34,7 @@ rheon-tokens.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-parallel-expert = { workspace = true, features = ["testing"] }
 rheon-quant-mlx.workspace = true
+rheon-states.workspace = true
 rheon-predict = { workspace = true, features = ["testing"] }
 rheon-sched-single = { workspace = true, features = ["testing"] }
 rheon-testing.workspace = true

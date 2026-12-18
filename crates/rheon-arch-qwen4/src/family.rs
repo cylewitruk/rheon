@@ -1,58 +1,45 @@
 //! Qwen4 for the builder: its family, and its models, [`Qwen4Moe`], with experts as the authors store them read from the checkpoint's
 //! files past the system's cache as routes pick them, its n-gram tables read as the builder's `tables` settings say, alone or split over
-//! ranks; and [`Qwen4`], without experts. [`TUNING`] and [`DENSE`] are their tuning, to which each host adds its own paths and room. [`Qwen4_35B_A3B`] is a
-//! release. Their matrices are in any format, the experts' too, which may be read from a folder of their own.
+//! ranks; and [`Qwen4`], without experts. Each is its spec ([`Specced`]): its loading contract is its spec's. [`TUNING`] and [`DENSE`]
+//! are their tuning, to which each host adds its own paths and room. [`Qwen4_35B_A3B`] is a release. Their matrices are in any format,
+//! the experts' too, which may be read from a folder of their own.
 //!
 //! The rank that serves runs a share of every layer's experts, spread evenly; the rank that routes runs the rest and everything else.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::path::Path;
 
 use rheon::{
-    Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles, LayerNames,
-    ReadBack, Result, TensorSource,
+    ExpertCatalog, FromFiles, LayerNames, Result, TensorSource,
     builder::{
-        guesser::Routers,
         parts::failed,
         text::{HasText, HasTokenizer},
     },
     chat::Result as ChatResult,
-    experts_ssd::DiskRows,
+    decoder::spec::Spec,
     experts_store::Home,
     family::{
-        self, Dense, DiskTables, ExpertParts, ExpertSource, Family, FromFolder, LoadDense,
-        LoadRouted, Loaded, Migrate, Names, Opened, Reads, Release, Routed, Size, Sizes, gates,
+        self, Dense, Family, Migrate, Names, Opened, Reads, Release, Routed, Size, Sizes, Specced,
         tagged_as,
     },
-    layers::{
-        base::Add,
-        embed::{NGramIds, StreamGate},
-        moe::{Best, Lists, MoeBlock, MoeRouted, OfScores, Packed, PackedRoutes, Softmax, Swiglu},
-        ssm::ShortConv,
-    },
-    predict::Gate,
     settings::{self, Section, Sections, Settings},
     tokens::Tokens,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub use rheon::migrate::MigrateSettings;
 
-use crate::{Config, FeedKind, Qwen4Ops, chat, load_with_rows, mlx_stacks, of_guess, stacks};
+use crate::{
+    Config, DenseChoices, Experts, FeedKind, Qwen4Choices, chat, mlx_stacks, of_guess, records,
+    spec::{self, held},
+    stacks,
+};
 
 /// The tuning of Qwen4 with experts on Apple hosts, in TOML: the first of the settings' layers.
 pub const TUNING: &str = include_str!("../presets/qwen4.toml");
 
 /// The same of Qwen4 without experts.
 pub const DENSE: &str = include_str!("../presets/qwen4-dense.toml");
-
-/// The model's experts, in format `Q`.
-pub type Experts<Q> = crate::Experts<Q>;
-/// Its route: finished on the device, which every layer that lands reads, so that every arm reads the same picks.
-pub type Route = Packed<Softmax, Best, OfScores>;
-/// The model on backend `B`, its matrices in format `Q`, over store `S`: layers whose experts all stay run from the route on the device; its n-gram tables' rows
-/// read from disk, as the builder's `tables` settings say.
-pub type Model<B, Q, S> = crate::Qwen4<B, Q, S, Lists<B, Experts<Q>>, Route, DiskRows>;
 
 /// Qwen4's family.
 pub struct Qwen4Family;
@@ -72,14 +59,16 @@ impl Family for Qwen4Family {
         }
     }
 
+    /// Its routed model's records, the layer that guesses' too where its options guess, whether or not rheon runs a layer of its kind;
+    /// none for its dense model.
     fn experts(config: &Config, options: &Options, home: Home) -> Result<Vec<LayerNames>> {
         if !matches!(config.feed, FeedKind::Experts { .. }) {
             return Ok(Vec::new());
         }
-        crate::expert_names(
-            &running(config.clone(), options.model.guessing),
-            home.prefix,
-        )
+        let running = running(config.clone(), options.model.guessing);
+        records::<Qwen4Choices>(&running, home)?
+            .resolve()?
+            .layer_names()
     }
 
     /// Its text model's and those of the layer that guesses, where that is loaded: not the vision tower's, nor other layers' that
@@ -248,149 +237,28 @@ impl Sizes for Qwen4_35BSizes {
     }
 }
 
-/// A folder of Qwen4 with experts, read once.
-pub struct Prepared<'a, T, Q> {
-    folder: Opened<'a, T, Q>,
-    /// Its config, as the options change it, its activations' type known.
-    config: Config,
-    /// What both ranks must share, but the config.
-    shared: Value,
-}
+/// Its spec of its config, guessing as its options say, which it loads by and runs with; on any backend that has its layers, routing on
+/// the device and running a layer's experts from the route there, its matrices in any format that they read.
+impl Specced for Qwen4Moe {
+    type Choices = Qwen4Choices;
 
-/// Its matrices in any format.
-impl<Q: FromFiles> ExpertSource<Q> for Qwen4Moe {
-    type Experts = Experts<Q>;
-    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
-
-    fn opened<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T, Q>,
-    ) -> &'p Opened<'a, T, Q> {
-        &prepared.folder
+    fn spec(config: &Config, options: &Options, home: Home) -> Result<Spec<Qwen4Choices>> {
+        spec::spec(&running(config.clone(), options.model.guessing), home)
     }
 
-    fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T, Q>,
-        source: &impl TensorSource,
-    ) -> Result<ExpertCatalog<Experts<Q>>> {
-        let folder = &prepared.folder;
-        crate::catalog_in(
-            &prepared.config,
-            &folder.experts.format,
-            source,
-            folder.home.prefix,
-        )
-    }
-
-    fn runs<'a, T: TensorSource + 'a>(_: &Prepared<'a, T, Q>, _: ExpertKey) -> bool {
-        true
-    }
-
-    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T, Q>,
-    ) -> &'p impl ExpertArithmetic<Experts<Q>> {
-        &prepared.config
-    }
-
-    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
-        match prepared.config.feed {
-            FeedKind::Experts { top, .. } => top,
-            FeedKind::Dense { .. } => 0,
-        }
+    /// The `model` section, which says whether it guesses.
+    fn shared(options: &Options) -> Result<Map<String, Value>> {
+        let model = serde_json::to_value(&options.model).map_err(failed)?;
+        Ok(Map::from_iter([("model".into(), model)]))
     }
 }
 
-impl<Q: FromFiles> FromFolder<Q> for Qwen4Moe {
-    fn prepare<'a, T: TensorSource + 'a>(
-        folder: Opened<'a, T, Q>,
-        (read, _): (Config, &Value),
-        options: &Options,
-    ) -> Result<Prepared<'a, T, Q>> {
-        let config = crate::typed(&read, &folder.format, &folder.tensors)?;
-        let shared = shared(&options.model, &config)?;
-        Ok(Prepared {
-            folder,
-            config: running(config, options.model.guessing),
-            shared,
-        })
-    }
+/// Its spec of its config, guessing as its options say; on any backend that has its layers, its matrices in any format that they read.
+impl Specced for Qwen4 {
+    type Choices = DenseChoices;
 
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
-        prepared.shared.clone()
-    }
-}
-
-/// Its routers, for a guesser.
-impl<Q: FromFiles> Routers<Q> for Qwen4Moe {
-    type Score = Softmax;
-    type Pick = Best;
-
-    /// Its routers rank as the model's route does: a softmax of logits of the activations' type, then the best, with no bias.
-    fn routers<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T, Q>,
-    ) -> Result<BTreeMap<u16, Gate<Softmax, Best>>> {
-        let FeedKind::Experts { experts, .. } = prepared.config.feed else {
-            return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
-        };
-        let folder = &prepared.folder;
-        let (dtype, routers) = crate::routers(&prepared.config, &folder.format, &folder.tensors)?;
-        gates(routers, experts, dtype)
-    }
-}
-
-/// On any backend that has its layers, routes on the device and runs a layer's experts from the route there, its matrices in any
-/// format that they read.
-impl<B, Q> LoadRouted<B, Q> for Qwen4Moe
-where
-    B: Qwen4Ops<Q>
-        + Add
-        + MoeBlock<Swiglu, Q>
-        + MoeRouted<Swiglu, Q>
-        + NGramIds
-        + PackedRoutes<Softmax, OfScores>
-        + ReadBack
-        + ShortConv
-        + StreamGate,
-    Q: FromFiles,
-{
-    type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
-
-    /// Its n-gram tables' rows those `tables` opens of the checkpoint's files, else read into memory.
-    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
-        backend: Arc<B>,
-        prepared: &Prepared<'a, T, Q>,
-        parts: ExpertParts<Experts<Q>, S>,
-        tables: &DiskTables,
-    ) -> Result<Loaded<B, Self::Model<S>>> {
-        let folder = &prepared.folder;
-        let model = load_with_rows(
-            backend,
-            &prepared.config,
-            &folder.format,
-            &folder.tensors,
-            parts,
-            Lists::new,
-            tables,
-        )?;
-        let (config, state) = (model.config().clone(), model.state()?);
-        Ok(Loaded::new(model, config, state))
-    }
-}
-
-/// On any backend that has its layers, its matrices in any format that they read.
-impl<B: Qwen4Ops<Q> + ReadBack, Q: FromFiles> LoadDense<B, Q> for Qwen4 {
-    type Model = crate::Qwen4Plain<B, Q>;
-
-    fn load<T: TensorSource>(
-        backend: Arc<B>,
-        folder: &Opened<'_, T, Q>,
-        config: Config,
-        options: &Options,
-        _: &DiskTables,
-    ) -> Result<Loaded<B, Self::Model>> {
-        let config = running(config, options.model.guessing);
-        let model = crate::load_dense(backend, &config, &folder.format, &folder.tensors)?;
-        let (config, state) = (model.config().clone(), model.state()?);
-        Ok(Loaded::new(model, config, state))
+    fn spec(config: &Config, options: &Options, home: Home) -> Result<Spec<DenseChoices>> {
+        spec::spec(&running(config.clone(), options.model.guessing), home)
     }
 }
 
@@ -412,18 +280,11 @@ fn running(mut read: Config, guessing: Guessing) -> Config {
     read
 }
 
-/// What both ranks must share, but the config: the `model` section, and the type of the activations they exchange, which a rank may
-/// take from its checkpoint.
-fn shared(settings: &ModelSettings, config: &Config) -> Result<Value> {
-    let model = serde_json::to_value(settings).map_err(failed)?;
-    let activations = format!("{:?}", config.streams.dtype);
-    Ok(serde_json::json!({"model": model, "activations": activations}))
-}
-
 impl<Q: FromFiles> Migrate<Q> for Qwen4Moe {
     type Experts = Experts<Q>;
 
-    /// The layer that guesses' too, where the checkpoint has one, whether or not the engine guesses.
+    /// Its spec's records: the layer that guesses' too, where the checkpoint has one, whether or not the engine guesses or runs a layer of
+    /// its kind.
     fn every_expert<T: TensorSource>(
         tensors: &Opened<'_, T, Q>,
         read: Config,
@@ -432,15 +293,11 @@ impl<Q: FromFiles> Migrate<Q> for Qwen4Moe {
         let every = <Self as family::Model>::migrating(&read, options)
             .model
             .guessing;
-        let config = crate::typed(&read, &tensors.format, &tensors.tensors)?;
-        let experts = &tensors.experts;
-        let prefix = tensors.home.prefix;
-        crate::catalog_in(
-            &running(config, every),
-            &experts.format,
-            &experts.tensors,
-            prefix,
-        )
+        let records = records::<Qwen4Choices>(&running(read, every), tensors.home)?;
+        let resolved = records
+            .resolve()?
+            .typed(&tensors.format, &tensors.tensors)?;
+        held(&resolved, &tensors.experts.format, &tensors.experts.tensors)
     }
 }
 
@@ -467,16 +324,16 @@ qwen4_text!(Qwen4Moe, Qwen4);
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
+    use std::{assert_matches, collections::BTreeMap};
 
     use rheon::{
-        DType, Described, Layered, Numbers, TensorDesc, TensorFile,
+        DType, Described, Error, ExpertKey, Layered, Numbers, QuantFormat, TensorDesc, TensorFile,
         builder::{
             parts,
             sections::{DenseSettings, RoutedSettings, TableSettings},
         },
         cpu,
-        family::{Model as _, Tensors},
+        family::{FromFolder, Model as _, Tensors},
         parallel_expert::{self as parallel, Quantized},
         quant_mlx::Affine,
         settings::Layers,
@@ -718,13 +575,21 @@ mod tests {
         (document, config)
     }
 
+    /// What a rank of the made-up model, its activations of `dtype`, shares with the others, as the options say.
+    fn shared_of(dtype: DType, options: &Options) -> Value {
+        let checkpoint = zeros(&[EMBEDDING]);
+        let (document, mut config) = made(dtype);
+        config.dtype = None;
+        let config = config.typed(dtype);
+        let tensors = Tensors::new(Path::new("checkpoint"), &checkpoint).stored_as::<Affine>();
+        let opened = Opened::of::<Qwen4Moe>(&tensors, (&config, &document), options, true);
+        let prepared = Qwen4Moe::prepare(opened.unwrap(), (config, &document), options).unwrap();
+        <Qwen4Moe as FromFolder<Affine>>::shared(&prepared)
+    }
+
     #[test]
     fn hosts_whose_activations_differ_disagree() {
-        let shared = |dtype| {
-            let mut read = made(dtype).1;
-            read.dtype = None;
-            shared(&tuned(), &read.typed(dtype)).unwrap()
-        };
+        let shared = |dtype| shared_of(dtype, &Options::default());
         let (config, none) = (serde_json::json!({"hidden": 8}), BTreeMap::new());
         let theirs = parts::agreement(&config, &shared(DType::F16), &Numbers::new(), &none);
         let same = |c: &Value| parts::agrees(c, &config);
@@ -732,6 +597,21 @@ mod tests {
             parts::check(&theirs, same, &shared(DType::BF16), &Numbers::new(), &none).unwrap_err();
         assert!(error.to_string().contains("activations differ"), "{error}");
         parts::check(&theirs, same, &shared(DType::F16), &Numbers::new(), &none).unwrap();
+
+        // Nor do hosts that guess and don't.
+        let guessing = Options {
+            model: ModelSettings {
+                guessing: Guessing::Set(true),
+            },
+        };
+        let error = parts::check(
+            &theirs,
+            same,
+            &shared_of(DType::F16, &guessing),
+            &Numbers::new(),
+            &none,
+        );
+        assert!(error.is_err());
     }
 
     /// Tensors of these names, types and shapes, of zeros.
@@ -761,6 +641,20 @@ mod tests {
 
     const EMBEDDING: (&str, DType, &[usize]) =
         ("model.embed_tokens.weight", DType::BF16, &[64, 32]);
+
+    /// Where the made-up model keeps its tensors.
+    const MODEL: Home = Home::new("model.", "lm_head");
+
+    /// The catalog of the experts of `config` that `source` holds in `format`, named where `home` says, its rows' type said.
+    fn catalog_in<Q: QuantFormat>(
+        config: &Config,
+        format: &Q,
+        source: &impl TensorSource,
+        home: Home,
+    ) -> Result<ExpertCatalog<Experts<Q>>> {
+        let resolved = records::<Qwen4Choices>(config, home)?.resolve()?;
+        held(&resolved.typed(format, source)?, format, source)
+    }
 
     #[test]
     fn experts_are_read_from_their_own_folder_alone_if_there_is_one() {
@@ -799,7 +693,7 @@ mod tests {
         let quantized = |tensors: &[(&str, DType, &[usize])]| {
             let experts = zeros(tensors);
             let read = opened(&checkpoint, Some(&experts)).unwrap().experts;
-            let experts = crate::catalog_in(&config, &read.format, &read.tensors, "model.");
+            let experts = catalog_in(&config, &read.format, &read.tensors, MODEL);
             parallel::quantized(&experts.unwrap()).unwrap()
         };
         let expert = |layer: usize| {
@@ -847,7 +741,7 @@ mod tests {
         assert_eq!(*all, [[0, 7]]);
         let model = serde_json::json!({"hidden": 8});
         let agree = |theirs: &Quantized, ours: &Quantized| {
-            let shared = shared(&tuned(), &config).unwrap();
+            let shared = shared_of(DType::BF16, &Options::default());
             let agreed = parts::agreement(&model, &shared, &Numbers::new(), theirs);
             parts::check(
                 &agreed,
@@ -876,7 +770,8 @@ mod tests {
         let checkpoint = zeros(&[EMBEDDING]);
         let experts = zeros(&[]);
         let held = opened(&checkpoint, Some(&experts)).unwrap();
-        let names = crate::expert_names(&config, held.home.prefix).unwrap();
+        let records = records::<Qwen4Choices>(&config, held.home).unwrap();
+        let names = records.resolve().unwrap().layer_names().unwrap();
         // Gates and ups of 4 bits in groups of 32, if `packed`, whose downs no group fits.
         let described = |packed: bool| {
             let mut descs = Vec::new();
@@ -899,7 +794,7 @@ mod tests {
         for packed in [false, true] {
             let source = Layered(&held.experts.tensors, described(packed));
             let format = &held.experts.format;
-            let catalog = crate::catalog_in(&config, format, &source, held.home.prefix).unwrap();
+            let catalog = catalog_in(&config, format, &source, held.home).unwrap();
             let key = ExpertKey {
                 layer: 0,
                 expert: 0,

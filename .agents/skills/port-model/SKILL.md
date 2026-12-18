@@ -108,6 +108,9 @@ Review the plan until clean (Review, below) before building, then start if the u
    which also composes in code (`Spec`, `Engine::composed`), dense as Llama's, or with routed experts, built of its catalog and store
    by `spec::build_with`, as Qwen3.5's is; its family's model implements `rheon::family::Specced` (its choices and its spec of its
    config) in place of the builder's loading contract, which it then has of its spec, and runs with the resolved spec; its new pieces are described and loaded by themselves ([composition](../../../docs/design/composition.md#models-composed-in-code)).
+   A family of several models writes one spec function for all, generic over a choice of its own that says what differs, as Qwen4's
+   (`Follows`) does for its dense and routed models; where a migration takes experts the model doesn't run (a layer that guesses of a
+   kind rheon doesn't run), a records-only spec declares them (`Spec::declare_experts`) and only the running spec is checked whole.
 3. **Prove the tests.** For a new test of a bug or an invariance, run it against the code with the bug put back: it must fail.
 4. **Sweep.** Before each round: look for duplicated code the round adds or leaves (a reader copied into a second crate, say) and
    remove it; search the diff, case-insensitively, for private names and local paths; check every scripted edit actually applied

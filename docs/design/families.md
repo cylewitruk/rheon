@@ -42,7 +42,7 @@ family differ. "All backends" is CPU, Metal and CUDA; CUDA's kernels haven't run
 | Attention and a recurrent part side by side | Falcon-H1 | Not built: a layout has no place for parts side by side |
 | A norm before *and* after a part | Gemma 2 and 3 | Not built: a residual has one norm, before |
 | One stream | Most | Built, all backends |
-| Several streams | DeepSeek-V4, DeepSeek-V4.1, GLM-5, Qwen4 | Built: GLM-5's hyper-connections (all backends), DeepSeek-V4.1's with `pre` carried (all backends), Qwen4's gated streams (CPU, Metal) |
+| Several streams | DeepSeek-V4, DeepSeek-V4.1, GLM-5, Qwen4 | Built: GLM-5's hyper-connections (all backends), DeepSeek-V4.1's with `pre` carried (all backends), Qwen4's gated streams (CPU, Metal), in its spec (`GatedStreamsSpec`) |
 | **Feed-forward and experts** | | |
 | Gated, SiLU | Most | Built, all backends |
 | Gated, GELU | Gemma | Not built |
@@ -57,8 +57,8 @@ family differ. "All backends" is CPU, Metal and CUDA; CUDA's kernels haven't run
 | Embeddings that are also the head | Gemma, small Llama and Qwen | Built |
 | Scaled embeddings, squashed scores | Gemma | Not built |
 | Inputs that go to every layer | Gemma 3n, Gemma 4 | Not built |
-| Embeddings of a row's last tokens (n-grams) | DeepSeek-V4.1, Qwen4 | Built: Qwen4 (CPU, Metal), DeepSeek-V4.1 of compressed ids, tables from the host (all backends). Qwen4's described in a spec (`NGramsSpec`) |
-| An extra layer that guesses the next token | DeepSeek-V3, GLM-5, Qwen4 | Built. GLM-5, Qwen4 |
+| Embeddings of a row's last tokens (n-grams) | DeepSeek-V4.1, Qwen4 | Built: Qwen4 (CPU, Metal), DeepSeek-V4.1 of compressed ids, tables from the host (all backends). Qwen4's in its spec (`NGramsSpec`) |
+| An extra layer that guesses the next token | DeepSeek-V3, GLM-5, Qwen4 | Built. GLM-5, Qwen4 (in its spec, `Spec::draft`) |
 | Biases in products | gpt-oss | Built |
 | Other norms | gpt-oss, Nemotron | Not built |
 
