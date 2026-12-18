@@ -33,8 +33,9 @@ mod tokens;
 pub use build::{Built, Described, Running, build, build_shared, build_with};
 pub use compare::{Compared, ComparedChoices, ComparedKind, Map, Value, agree, exact, tree};
 pub use experts::{
-    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, OfScoresSpec, RouteChoice,
-    RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec, WeighChoice,
+    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, HostRouter, OfScoresSpec,
+    PickBias, RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec,
+    WeighChoice,
 };
 pub use load::{
     DraftKind, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys, LoadMixer,

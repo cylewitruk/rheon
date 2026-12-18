@@ -13,9 +13,9 @@ use rheon_layers::{
 use rheon_mixers::Mixer;
 
 use super::{
-    Choices, Desc, DescribesShortcut, DraftKind, ExpertsOn, InMemory, LoadCx, LoadEnds, LoadFeed,
-    LoadJoin, LoadMixer, LoadShortcut, LoadTokens, LoadedDeclaration, OpenTables, Resolved,
-    SpecState, TokenPartOf, load,
+    Choices, Declaration, Desc, DescribesShortcut, DraftKind, ExpertsChoice as _, ExpertsOn,
+    InMemory, LoadCx, LoadEnds, LoadFeed, LoadJoin, LoadMixer, LoadShortcut, LoadTokens,
+    LoadedDeclaration, OpenTables, Resolved, SpecState, TokenPartOf, load,
 };
 use crate::{
     Decoder, DraftJoin, DraftLayout, Ends, Feed, Layout, Loaded, LoadedDraft, Model, NoExperts,
@@ -30,12 +30,15 @@ pub struct Described<C, Q, H = Infallible>(PhantomData<Kinds<C, Q, H>>);
 /// [`Described`]'s choices, format and rows, as a type.
 type Kinds<C, Q, H> = fn() -> (C, Q, H);
 
-/// The settings a model composed in code runs with: its resolved spec, which of its parts' mixes its residual reads, worked out once of
-/// its description, and what loading found, the token parts whose tables' rows the host gathers.
+/// The settings a model composed in code runs with: its resolved spec; worked out once of its descriptions, which of its parts' mixes
+/// its residual reads and which parts of experts take the feed beside them into their sum; and what loading found, the token parts
+/// whose tables' rows the host gathers.
 pub struct Running<C: Choices> {
     resolved: Arc<Resolved<C>>,
     reads: MixReads,
-    /// Those parts, by number, in order.
+    /// Those parts of experts, by key, in order.
+    in_sum: Vec<u16>,
+    /// Those token parts, by number, in order.
     from_host: Vec<u16>,
 }
 
@@ -49,6 +52,11 @@ impl<C: Choices> Running<C> {
     pub fn rows_from_host(&self, part: u16) -> bool {
         self.from_host.binary_search(&part).is_ok()
     }
+
+    /// Whether the feed beside the experts numbered `key` is a term of their sum: where they weigh their own picks.
+    pub fn shared_in_sum(&self, key: u16) -> bool {
+        self.in_sum.binary_search(&key).is_ok()
+    }
 }
 
 /// Of `resolved`, its tables read into memory.
@@ -61,8 +69,21 @@ where
         // Which mixes are read is the arithmetic's, whatever the rows' type, which a spec not yet typed doesn't know.
         let rows = resolved.rows().unwrap_or(DType::F32);
         let settings = resolved.shortcut().params(rows, resolved.hidden());
+
+        // A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires.
+        let mut in_sum: Vec<u16> = (resolved.every_declaration())
+            .filter_map(|declaration| match declaration {
+                Declaration::Experts(declared) => Some(declared),
+                _ => None,
+            })
+            .filter(|declared| declared.beside.is_some() && C::Experts::weighs(&declared.piece))
+            .map(|declared| declared.key)
+            .collect();
+        in_sum.sort_unstable();
+
         Self {
             reads: settings.mix_reads(),
+            in_sum,
             resolved,
             from_host: Vec::new(),
         }
@@ -74,6 +95,7 @@ impl<C: Choices> Clone for Running<C> {
         Self {
             resolved: Arc::clone(&self.resolved),
             reads: self.reads,
+            in_sum: self.in_sum.clone(),
             from_host: self.from_host.clone(),
         }
     }
@@ -116,6 +138,10 @@ where
 
     fn mix_reads(config: &Running<C>) -> MixReads {
         config.reads
+    }
+
+    fn shared_in_sum(config: &Running<C>, layer: u16) -> bool {
+        config.shared_in_sum(layer)
     }
 
     /// The trunk's rows, which its routers read, once their type is known: a spec is built typed.

@@ -28,7 +28,7 @@ mod common;
 use common::{
     Moe, Source, config, every_expert, guessing_config, moe, resolved, routed, source, tokens,
 };
-use rheon_decoder::spec::{Built, InMemory};
+use rheon_decoder::spec::{Built, HostRouter, InMemory};
 
 /// The model with experts.
 struct WithExperts;
@@ -93,7 +93,7 @@ fn shared(config: &Config) -> Sharing<WithExperts> {
 }
 
 /// The type of the trunk's rows, and the router of each of its layers, by layer, as the spec reads them.
-fn routers() -> (DType, BTreeMap<u16, Vec<f32>>) {
+fn routers() -> (DType, BTreeMap<u16, HostRouter>) {
     let source = source("moe");
     let resolved = resolved::<Qwen4Choices<Parted, OnHost>, _>(&config("moe"), &Dense, &*source);
     let resolved = resolved.unwrap();
@@ -135,10 +135,10 @@ impl Routed for WithExperts {
         };
         let (dtype, routers) = routers();
         (routers.into_iter())
-            .map(|(layer, weight)| {
+            .map(|(layer, router)| {
                 (
                     layer,
-                    Gate::new(weight, experts, dtype, Vec::new()).unwrap(),
+                    Gate::new(router.matrix, experts, dtype, Vec::new()).unwrap(),
                 )
             })
             .collect()
@@ -156,7 +156,7 @@ impl Routed for WithExperts {
         let (_, routers) = routers();
         let top = Routed::top(self);
         Some(move |layer, row: &[f32]| {
-            let mut logits: Vec<f64> = (routers[&layer].chunks_exact(row.len()))
+            let mut logits: Vec<f64> = (routers[&layer].matrix.chunks_exact(row.len()))
                 .map(|w| {
                     w.iter()
                         .zip(row)

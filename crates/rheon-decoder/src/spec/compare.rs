@@ -544,15 +544,18 @@ impl<P: 'static, S: 'static> Compared for Table<P, S> {
     }
 }
 
-/// Each expert's piece, and how the router is read; not how they run nor whether a checkpoint may lack them, which change nothing
-/// they compute.
+/// Each expert's piece, how the router is read, and whether it picks by a bias; not how they run nor whether a checkpoint may lack
+/// them, which change nothing they compute.
 impl<K: Compared, R: Describe, W: 'static> Compared for super::RoutedExperts<K, R, W> {
     const PIECE: &'static str = "routed";
 
     fn compared(desc: &ExpertsSpec<Desc<K>>) -> Value {
         json!({
             "expert": tree::<K>(&desc.expert),
-            "router": { "rounded": desc.router.rounded },
+            "router": {
+                "rounded": desc.router.rounded,
+                "pick": desc.router.pick.is_some(),
+            },
         })
     }
 }

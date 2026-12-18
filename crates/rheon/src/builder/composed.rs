@@ -74,7 +74,7 @@ use rheon_decoder::{
 use rheon_experts_ssd::DiskRows;
 use rheon_layers::{
     base::{Add, BestTokens, ChoosingOn, Linear},
-    moe::{MakeRouted, MoeCombine, Own, Pick, RunsExperts},
+    moe::{MakeRouted, MoeCombine, Own, RunsExperts},
     residual::{Residual, ResidualKind},
 };
 use rheon_mixers::Mixer;
@@ -680,15 +680,15 @@ where
     }
 }
 
-/// The router of each part of the trunk, read as its description says, ranking as the spec's route does; every part in the order the
-/// spec runs them, the layer that guesses' last, which isn't guessed.
+/// The router of each part of the trunk, and the bias it picks by, read as its description says, ranking as the spec's route does;
+/// every part in the order the spec runs them, the layer that guesses' last, which isn't guessed.
 impl<Q, C, K, R, W> Routers<Q> for Spec<C>
 where
     Q: FromFiles,
     C: Choices<Experts = RoutedExperts<K, R, W>>,
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
-    R: RouteChoice<Pick: Pick<Weights: Default>>,
+    R: RouteChoice,
     W: 'static,
 {
     type Score = R::Score;
@@ -699,9 +699,12 @@ where
     ) -> Result<BTreeMap<u16, Gate<R::Score, R::Pick>>> {
         let (resolved, opened) = (&prepared.resolved, &prepared.opened);
         let (spec, rows) = (resolved.routes()?, resolved.activations()?);
-        let matrices = resolved.routers(&opened.format, &opened.tensors)?;
+        let routers = resolved
+            .routers(&opened.format, &opened.tensors)?
+            .into_iter();
+        let routers = routers.map(|(key, router)| Ok((key, router.matrix, R::pick(router.pick)?)));
         let logits = R::logits(&spec.route, rows.dtype);
-        family::gates(matrices, spec.experts, logits)
+        family::gates(routers, spec.experts, logits)
     }
 
     fn order<'a, T: TensorSource + 'a>(prepared: &SpecSource<'a, C, T, Q>) -> Order {

@@ -180,8 +180,8 @@ fn attention(c: &Config) -> AttentionSpec<GatedGroupedSpec, (), (), RmsHeadsSpec
 pub fn experts(inner: usize) -> ExpertsSpec<GatedSpec> {
     ExpertsSpec {
         router: RouterSpec {
-            name: "gate".into(),
             rounded: true,
+            ..RouterSpec::default()
         },
         ..ExpertsSpec::new(GatedSpec {
             stacked: true,
