@@ -44,6 +44,8 @@ struct Count {
 #[derive(Clone, Debug, Default)]
 struct Layer {
     step: u64,
+    /// How many times its counts changed.
+    changes: u64,
     /// By expert. One that was never used is missing, or counts nothing.
     experts: Vec<Count>,
 }
@@ -73,6 +75,7 @@ impl Counts {
         let by = self.by;
         let layer = grown(&mut self.layers, layer);
         layer.step += rows as u64;
+        layer.changes += 1;
         let rows = rows as f64;
         // What a use in every row counts after the last of them.
         let every = by.half_lives.map(|steps| {
@@ -130,6 +133,13 @@ impl Counts {
                     (key, self.sum(*count, of.step))
                 })
             })
+    }
+
+    /// A count that changes whenever any of `layer`'s counts may have.
+    pub fn changes(&self, layer: u16) -> u64 {
+        self.layers
+            .get(usize::from(layer))
+            .map_or(0, |layer| layer.changes)
     }
 
     /// How many layers had steps.

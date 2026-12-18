@@ -67,5 +67,65 @@ A slot that something uses, or that becomes resident, before its turn makes the 
 one that something lets go of meanwhile is seen at that point or by the next request, where one scan a slot would have seen it at
 once.
 
-Not measured: lock waits under several requesting threads, and a whole decode. An index kept beside the pool, which would make a
-miss cheaper than a scan, wasn't tried. Raw results: `pool-victims-2026-12-18`, the runs' JSON lines, kept outside the repository.
+Not measured: lock waits under several requesting threads, and a whole decode. Raw results: `pool-victims-2026-12-18`, the runs'
+JSON lines, kept outside the repository.
+
+## Slots kept in order by worth
+
+**What was measured.** The store keeping, for a rule that drops [by worth](../../design/experts.md#expert-stores) (`Faded`), each
+layer's resident slots in the order the rule drops them, made again only when that layer's counts change or slots join it, against
+main at `8580f08`, which chooses a request's victims by one scan of all slots. The same experts are dropped in the same order in both;
+tests show it, and every case below missed the same share in both builds.
+
+`bench/target/release/pool` on an Apple M4 Max (64 GB), one thread, `nice -n 20`, load average about 2. Main: `8580f08` with this
+change's timer copied in (binary sha256 `96749b39…`); the index: the change that adds this section (`ccfe99da…`). The store as
+above: CPU backend, `Faded` at the builder's default fading, every slot kept ready, 16-byte records read in the call. Five runs a
+build, the builds alternating (main first in runs 1, 3 and 5), the same seed for both builds in a run.
+
+**Store time a token.** `--decode`: a token asks each of 43 layers in turn for eight experts, at demand priority, drawn without
+replacement from the layer's own popularity, the expert ranked `r` weighing `r^-X`; two experts for each slot unless said. 1,000
+tokens warm the store from empty, then 500 are timed (one layer: 20,000 and 2,000). A token's time is the sum of its calls' elapsed
+times in µs: the whole of each request, as above. Each cell gives the range over the five runs of that run's p50 or p95. Missed is
+the share of experts asked for that weren't loaded.
+
+| Case | Slots | Missed | Main, p50 | Main, p95 | Index, p50 | Index, p95 |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| Decode-shaped, `X` = 1.3 | 1,024 | 16.9–17.0% | 517–533 | 579–592 | 105–106 | 114–118 |
+| Decode-shaped, `X` = 1.3 | 2,696 | 12.1–12.4% | 1,021–1,047 | 1,184–1,233 | 119–123 | 133–137 |
+| Decode-shaped, `X` = 1.3 | 3,268 | 11.1–11.4% | 1,154–1,170 | 1,349–1,388 | 123–129 | 137–141 |
+| Decode-shaped, `X` = 1.3 | 6,536 | 8.9–9.0% | 1,907–1,938 | 2,333–2,413 | 160–165 | 174–179 |
+| Few misses, `X` = 2.5 | 2,696 | 1.3% | 179–191 | 302–336 | 79–85 | 92–107 |
+| Few misses, `X` = 2.5 | 6,536 | 0.4–0.5% | 85–107 | 176–189 | 47 | 53–54 |
+| Never full, 0.8 experts a slot | 2,696 | 0.0% | 51–53 | 53–56 | 50–55 | 54–69 |
+| Never full, 0.8 experts a slot | 6,536 | 0.0% | 49–50 | 53–56 | 49–52 | 54–62 |
+| One layer holds the whole pool, `X` = 0.8 | 2,696 | 21.3–22.0% | 33–34 | 38 | 35 | 45–46 |
+| One layer holds the whole pool, `X` = 0.8 | 6,536 | 20.7–21.2% | 78–80 | 87–95 | 77–80 | 101–107 |
+
+Filling a pool that never fills, the mean token while warming took 118–123 µs on main and 55–58 with the index at 6,536 slots.
+
+**A call.** The random-layer calls of the first section (eight experts of a random layer, 2,000 requests to warm, then 1,000 calls
+of each case), µs a call, range of the runs' p50:
+
+| Slots | Main, 1 miss | Index, 1 miss | Main, 8 misses | Index, 8 misses | Main, none | Index, none |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| 512 | 8.0–8.2 | 2.7–2.8 | 10.3–10.5 | 4.5–4.8 | 1.3 | 1.3 |
+| 2,696 | 34.8–35.1 | 4.5–4.6 | 38.8–39.1 | 6.4–6.5 | 1.4 | 1.4 |
+| 3,268 | 41.4–41.8 | 4.8–4.9 | 45.8–46.2 | 6.7–6.8 | 1.4–1.5 | 1.4–1.5 |
+| 6,536 | 82.2–83.0 | 7.3–7.4 | 88.5–89.5 | 8.4–8.7 | 1.5 | 1.5 |
+
+What it shows:
+
+- **A miss costs a few µs instead of a scan,** and decode-shaped store time falls 5 to 12 times, more the larger the pool: by about
+  0.9 ms a token at 2,696 slots and 1.0 ms at 3,268, the two-host GLM-5.3-Flash ranks' counts. Calls that miss nothing cost what
+  they did, and a pool that never fills about what it did.
+- **About 1% of a token, estimated, not measured:** that saving is store time on one thread in this synthetic, demand-only decode.
+  Next to the 83 ms a token of [the paletted copies' record](paletted-two-hosts.md#the-reference-workload) it would be about 1% on
+  each rank, if all of it were on the critical path; no decode was run end to end.
+- **The tradeoff, one layer holding the whole pool:** each of its steps changes every worth in the pool, so the index sorts it again
+  each time a request needs a victim. The median is about even (35 against 33–34 µs at 2,696 slots, the same at 6,536), the p95
+  higher: 45–46 against 38 µs at 2,696 slots, 101–107 against 87–95 at 6,536. With 43 layers, each layer that changed since the
+  last victim sorts its own slots, about a 43rd of the pool each in this workload. The sort is a stable one, which costs little on
+  the order that a step mostly leaves.
+
+Not measured: a whole two-host decode; guesses, which load from other threads and don't change `Faded`'s counts; lock waits under
+several requesting threads. Raw results: `pool-index-2026-12-18`, the runs' JSON lines, kept outside the repository.

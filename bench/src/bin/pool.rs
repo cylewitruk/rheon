@@ -1,26 +1,33 @@
 //! Times requests of a full store, on the CPU: where it chooses which experts to drop.
 //!
-//! `pool [--calls N] [--runs R] [--seed S] SLOTS...`
+//! `pool [--calls N] [--runs R] [--seed S] [--rule faded|recent|first] [--decode TOKENS [--skew X] [--spread E] [--layers L] [--warm W]] SLOTS...`
 //!
-//! For each count of slots, `R` runs, each on a new store with the builder's default rule (`Faded`, its default fading) and every
-//! slot kept ready, of 43 layers of experts with 16-byte records, about twice as many experts as slots (at least 16 a layer). The
-//! store is filled and warmed with requests at random, then asked `N` times for each case in turn: eight experts of one layer, of
-//! which none, 1, 2, 4 or 8 are loaded by the call. Records are read from memory in the call, on its thread: a call's elapsed time is the whole request's, most of
-//! it choosing slots when it misses. Prints one JSON line a run: µs a call by case, p50, p95 and the mean.
+//! For each count of slots, `R` runs, each on a new store with every slot kept ready, of 43 layers of experts with 16-byte records,
+//! about twice as many experts as slots (at least 16 a layer). Its rule is the builder's default (`faded`: `Faded`, its default
+//! fading), `recent` (`Recent`), or `first`, which drops the first experts it is shown and so costs next to nothing. The store is
+//! filled and warmed with requests at random, then asked `N` times for each case in turn: eight experts of one layer, of which none,
+//! 1, 2, 4 or 8 are loaded by the call. Records are read from memory in the call, on its thread: a call's elapsed time is the whole
+//! request's, most of it choosing slots when it misses. Prints one JSON line a run: µs a call by case, p50, p95 and the mean.
+//!
+//! With `--decode`, the calls are tokens instead: each asks every layer in turn for eight experts, drawn without replacement from a
+//! popularity of the layer's own, the expert ranked `r` (from 1) weighing `r^-X` (`--skew`, 1 by default), of `E` experts a slot
+//! (`--spread`, 2 by default; below 1 the pool is never full), over `L` layers (`--layers`, 43 by default). `W` tokens warm the store first, from empty (`--warm`, a thousand by default). Prints µs a token
+//! spent in the store's calls, p50, p95 and the mean, the mean over the warming tokens, and the share of experts asked for that
+//! weren't loaded.
 
 use std::{borrow::Cow, env, error, ops::Range, sync::Arc, time::Instant};
 
 use rheon_backend_cpu::Backend;
 use rheon_bench::stats::{self, Draws};
 use rheon_core::{Error, ExpertKey, ExpertStore as _, Priority, Result};
-use rheon_experts::{Faded, Fading, OnDemand, Reader};
+use rheon_experts::{Faded, Fading, Keep, OnDemand, Reader, Recent};
 
 const LAYERS: u16 = 43;
 const RECORD: usize = 16;
 const PER_CALL: usize = 8;
 const MISSES: [usize; 5] = [0, 1, 2, 4, 8];
 
-/// Every expert of `per_layer` in each layer, of one part, all zeros.
+/// Every expert below `per_layer` of any layer, of one part, all zeros.
 struct Zeros {
     per_layer: u16,
 }
@@ -32,7 +39,7 @@ impl Reader for Zeros {
 
     #[expect(clippy::single_range_in_vec_init, reason = "a record of one part")]
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
-        if key.layer < LAYERS && key.expert < self.per_layer {
+        if key.expert < self.per_layer {
             Ok(vec![0..RECORD])
         } else {
             Err(Error::InvalidConfig(format!("no {key:?}")))
@@ -44,11 +51,26 @@ impl Reader for Zeros {
     }
 }
 
-type Store = OnDemand<Backend, Zeros, Faded>;
+/// Drops the first of what it is shown.
+struct First;
+
+impl Keep for First {
+    fn used(&mut self, _layer: u16, _ids: &[u16], _priority: Priority) -> bool {
+        false
+    }
+
+    fn next_to_drop(&mut self, _held: &[ExpertKey]) -> usize {
+        0
+    }
+
+    fn drops(&self, _held: &[ExpertKey], count: usize) -> Option<Vec<usize>> {
+        Some((0..count).collect())
+    }
+}
 
 /// Eight experts of a layer drawn at random, `misses` of them not held. Fails if a thousand layers drawn have too few of either.
-fn draw(
-    store: &Store,
+fn draw<K: Keep>(
+    store: &OnDemand<Backend, Zeros, K>,
     per_layer: u16,
     misses: usize,
     draws: &mut Draws,
@@ -76,15 +98,143 @@ fn draw(
     )))
 }
 
-/// One run on a new store of `slots` slots, `calls` calls of each case: the store, and µs a call by case.
-fn run(slots: u32, calls: usize, draws: &mut Draws) -> Result<serde_json::Value> {
+/// Tokens of decode-shaped calls.
+#[derive(Clone, Copy)]
+struct Decode {
+    tokens: usize,
+    /// How much more popular popular experts are.
+    skew: f64,
+    /// Experts a slot.
+    spread: f64,
+    /// How many layers.
+    layers: u16,
+    /// Tokens that warm the store first.
+    warm: usize,
+}
+
+/// Eight distinct experts of a layer whose popularity is `ranks`, by the `weights` of those ranks, drawn without replacement.
+fn picks(ranks: &[u16], weights: &[f64], draws: &mut Draws) -> Vec<u16> {
+    let mut taken = vec![false; ranks.len()];
+    let mut ids = Vec::with_capacity(PER_CALL);
+    for _ in 0..PER_CALL.min(ranks.len()) {
+        let left = || {
+            (weights.iter().zip(&taken)).filter_map(|(&weight, &taken)| (!taken).then_some(weight))
+        };
+
+        // 53 random bits, as a share of the weight left; rounding that passes it all, or weights too small to count, take the last
+        // rank left.
+        #[expect(clippy::cast_precision_loss, reason = "53 bits")]
+        let mut at = (draws.next() >> 11) as f64 / (1u64 << 53) as f64 * left().sum::<f64>();
+        let mut rank = taken.iter().rposition(|&taken| !taken).unwrap_or(0);
+        for (place, &weight) in weights.iter().enumerate() {
+            if taken[place] {
+                continue;
+            }
+            if at < weight {
+                rank = place;
+                break;
+            }
+            at -= weight;
+        }
+        taken[rank] = true;
+        ids.push(ranks[rank]);
+    }
+    ids
+}
+
+/// A run of `decode.tokens` tokens on a new store of `slots` slots under `rule`: µs a token in the store's calls, and the share of
+/// experts missed.
+fn decode<K: Keep + 'static>(
+    rule: K,
+    slots: u32,
+    decode: Decode,
+    draws: &mut Draws,
+) -> Result<serde_json::Value> {
+    let Decode {
+        tokens,
+        skew,
+        spread,
+        layers,
+        warm,
+    } = decode;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few thousand experts a layer"
+    )]
+    let per_layer = (spread * f64::from(slots) / f64::from(layers))
+        .ceil()
+        .max(16.0) as u16;
+    let backend = Arc::new(Backend::new());
+    let store = OnDemand::with_rule(backend, slots, Zeros { per_layer }, rule)?.with_all_ready();
+
+    // Each layer's own popularity: its experts in a random order, the first the most popular.
+    let ranked: Vec<Vec<u16>> = (0..layers)
+        .map(|_| {
+            let mut ranks: Vec<u16> = (0..per_layer).collect();
+            draws.shuffle(&mut ranks);
+            ranks
+        })
+        .collect();
+    let weights: Vec<f64> = (1..=per_layer)
+        .map(|rank| f64::from(rank).powf(-skew))
+        .collect();
+
+    let mut token = |timed: bool| -> Result<(f64, usize)> {
+        let (mut spent, mut missed) = (0.0, 0);
+        for (layer, ranks) in (0..layers).zip(&ranked) {
+            let ids = picks(ranks, &weights, draws);
+            if timed {
+                missed += ids
+                    .iter()
+                    .filter(|&&expert| !store.is_reserved(ExpertKey { layer, expert }))
+                    .count();
+            }
+            let start = Instant::now();
+            let leases = store.request(layer, &ids, Priority::Demand)?;
+            spent += start.elapsed().as_secs_f64() * 1e6;
+            drop(leases);
+        }
+        Ok((spent, missed))
+    };
+    let mut warming = 0.0;
+    for _ in 0..warm {
+        warming += token(false)?.0;
+    }
+    let (mut times, mut missed) = (Vec::with_capacity(tokens), 0);
+    for _ in 0..tokens {
+        let (spent, misses) = token(true)?;
+        times.push(spent);
+        missed += misses;
+    }
+
+    let at = |share| stats::quantile(&times, share).unwrap_or(f64::NAN);
+    let mean = stats::mean(&times).map_or(f64::NAN, |interval| interval.estimate);
+    #[expect(clippy::cast_precision_loss, reason = "counts of experts")]
+    let missed = missed as f64 / (tokens * PER_CALL * usize::from(layers)) as f64;
+    Ok(serde_json::json!({
+        "slots": slots,
+        "experts": u32::from(per_layer) * u32::from(layers),
+        "tokens": tokens,
+        "skew": skew,
+        "spread": spread,
+        "layers": layers,
+        "warm": warm,
+        "missed": missed,
+        "token_us": { "p50": at(0.5), "p95": at(0.95), "mean": mean },
+        "warming_us": warming / warm.max(1) as f64,
+    }))
+}
+
+/// One run on a new store of `slots` slots under `rule`, `calls` calls of each case: the store, and µs a call by case.
+fn run<K: Keep + 'static>(
+    rule: K,
+    slots: u32,
+    calls: usize,
+    draws: &mut Draws,
+) -> Result<serde_json::Value> {
     let per_layer =
         u16::try_from((2 * slots).div_ceil(u32::from(LAYERS)).max(16)).unwrap_or(u16::MAX);
-    let [fast, slow, weight] = [8.0, 32.0, 0.2];
-    let rule = Faded::new(Fading {
-        half_lives: [fast, slow],
-        weight,
-    })?;
     let backend = Arc::new(Backend::new());
     let store = OnDemand::with_rule(backend, slots, Zeros { per_layer }, rule)?.with_all_ready();
 
@@ -130,6 +280,8 @@ fn run(slots: u32, calls: usize, draws: &mut Draws) -> Result<serde_json::Value>
 
 fn main() -> std::result::Result<(), Box<dyn error::Error>> {
     let (mut calls, mut runs, mut seed, mut slots) = (1_000, 5, 1, Vec::new());
+    let mut rule = String::from("faded");
+    let (mut tokens, mut skew, mut spread, mut layers, mut warm) = (None, 1.0, 2.0, LAYERS, 1_000);
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -137,18 +289,52 @@ fn main() -> std::result::Result<(), Box<dyn error::Error>> {
             "--calls" => calls = value()?.parse()?,
             "--runs" => runs = value()?.parse()?,
             "--seed" => seed = value()?.parse()?,
+            "--rule" => rule = value()?,
+            "--decode" => tokens = Some(value()?.parse::<usize>()?),
+            "--skew" => skew = value()?.parse()?,
+            "--spread" => spread = value()?.parse()?,
+            "--layers" => layers = value()?.parse()?,
+            "--warm" => warm = value()?.parse()?,
             _ => slots.push(arg.parse::<u32>()?),
         }
     }
     if slots.is_empty() {
-        return Err("pool [--calls N] [--runs R] [--seed S] SLOTS...".into());
+        return Err(
+            "pool [--calls N] [--runs R] [--seed S] [--rule faded|recent|first] [--decode TOKENS [--skew X] [--spread E] [--layers L] [--warm W]] SLOTS..."
+                .into(),
+        );
     }
 
     // Runs alternate between counts of slots.
     let mut draws = Draws::new(seed);
     for _ in 0..runs {
         for &count in &slots {
-            println!("{}", run(count, calls, &mut draws)?);
+            let [fast, slow, weight] = [8.0, 32.0, 0.2];
+            let faded = || {
+                Faded::new(Fading {
+                    half_lives: [fast, slow],
+                    weight,
+                })
+            };
+            let tokens = tokens.map(|tokens| Decode {
+                tokens,
+                skew,
+                spread,
+                layers,
+                warm,
+            });
+            let line = match (rule.as_str(), tokens) {
+                ("faded", None) => run(faded()?, count, calls, &mut draws)?,
+                ("recent", None) => run(Recent::default(), count, calls, &mut draws)?,
+                ("first", None) => run(First, count, calls, &mut draws)?,
+                ("faded", Some(tokens)) => decode(faded()?, count, tokens, &mut draws)?,
+                ("recent", Some(tokens)) => decode(Recent::default(), count, tokens, &mut draws)?,
+                ("first", Some(tokens)) => decode(First, count, tokens, &mut draws)?,
+                _ => return Err(format!("no rule {rule}").into()),
+            };
+            let mut line = line;
+            line["rule"] = rule.clone().into();
+            println!("{line}");
         }
     }
     Ok(())

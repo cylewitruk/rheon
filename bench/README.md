@@ -23,7 +23,7 @@ how results are checked and how engines are compared.
 | `glm5-latent.toml` | A step of GLM-5's latent attention layer on Metal by shared parts, built here against a build of an earlier revision |
 | `copies.toml`, `copies-decode.toml` | How Metal copies rows of whole words right after a launch, by a kernel or by blits: cache moves, a draft's join of many rows, and a ranked decode step of GLM-5's latent layer |
 | `reads` | Replays a recording of GLM-5's store on a store built as the engine builds it, or asks it for random experts; `--check true` checks every load |
-| `pool` | Times a full store's requests on the CPU by how many experts each misses, at the slot counts given: `pool [--calls N] [--runs R] [--seed S] SLOTS...` |
+| `pool` | Times a store's requests on the CPU at the slot counts given, by how many experts each misses, or as tokens of decode-shaped requests (`--decode`), under a rule chosen with `--rule`: `pool [--calls N] [--runs R] [--seed S] [--rule faded\|recent\|first] [--decode TOKENS [--skew X] [--spread E] [--layers L] [--warm W]] SLOTS...` |
 | `paletted` | A paletted GLM-5 copy's experts against the same experts plain, through Metal's dispatch: every expert (`sweep`), or recorded steps timed (`timing`) |
 | [`prompts`](prompts/README.md) | The `reference` and `mixed` prompt sets, with the ids kept for each family |
 

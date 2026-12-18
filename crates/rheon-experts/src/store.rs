@@ -22,6 +22,7 @@ use rheon_core::{
 
 use crate::{
     Keep, Reader, Recent,
+    by_worth::ByWorth,
     recording::{Call, End, Leased, Recording},
 };
 
@@ -277,6 +278,8 @@ struct Pool<B: Backend, K> {
     /// Whether all are, whatever the rule says.
     all_ready: bool,
     rule: K,
+    /// Its slots by worth, for a rule that drops [by worth](Keep::by_worth).
+    by_worth: Option<ByWorth>,
 }
 
 /// A load that a request has to do: its fill, and where each run of the record goes.
@@ -510,6 +513,7 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
                 all_ready: false,
                 places: BTreeMap::new(),
                 loads: vec![0; slots.len()],
+                by_worth: rule.by_worth().then(|| ByWorth::new(slots.len())),
                 slots,
                 rule,
             }),
@@ -832,6 +836,9 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
             };
             let dropped = slots.slots[at].key();
             let fill = Slot::assign(&mut slots.slots[at], key, &self.backend)?;
+            if let Some(by_worth) = &mut slots.by_worth {
+                by_worth.given(at);
+            }
             if let Some(dropped) = dropped.filter(|dropped| slots.places.get(dropped) == Some(&at))
             {
                 slots.places.remove(&dropped);
@@ -1126,9 +1133,9 @@ struct Pick {
     held: bool,
 }
 
-/// The slots that a request's loads go to, chosen together where the rule can name several at once, else one at a time: a single
-/// slot always, as the scan for it is all there is to do. For more, one at a time scans once more than for each slot, to find that
-/// the rule can't name them together.
+/// The slots that a request's loads go to, chosen together: from the slots kept in order for a rule that drops by worth, else by one
+/// scan where the rule can name several at once. Otherwise one at a time, by a scan for each: always for a single slot of such a rule,
+/// as that scan is all there is to do; for more, once more than for each, to find that the rule can't name them together.
 enum Free {
     Chosen(vec::IntoIter<Pick>),
     OneByOne,
@@ -1136,7 +1143,14 @@ enum Free {
 
 impl Free {
     /// For `count` loads in `slots`.
-    fn of<B: Backend, K: Keep>(slots: &Pool<B, K>, count: usize) -> Self {
+    fn of<B: Backend, K: Keep>(slots: &mut Pool<B, K>, count: usize) -> Self {
+        // A rule that drops by worth: its slots are kept in order.
+        if let Some(by_worth) = &mut slots.by_worth {
+            let (free, held) = by_worth.free(&slots.slots, &slots.rule, count);
+            let free = free.into_iter().map(|at| Pick { at, held: false });
+            let held = held.into_iter().map(|at| Pick { at, held: true });
+            return Self::Chosen(free.chain(held).collect::<Vec<_>>().into_iter());
+        }
         if count == 1 {
             return Self::OneByOne;
         }
@@ -1423,7 +1437,7 @@ mod tests {
 
         // Any number at once, also more than there are.
         for count in 1..=12 {
-            let mut free = Free::of(&slots, count);
+            let mut free = Free::of(&mut slots, count);
             let (mut together, mut held) = (Vec::new(), Vec::new());
             for left in (1..=count).rev() {
                 let Some(at) = free.next(&mut slots, left) else {
@@ -1437,6 +1451,96 @@ mod tests {
         drop(in_use);
     }
 
+    /// Every slot the pool has for loads, as many as there are: by the choice it makes now, and by a scan for each; each slot held, as
+    /// its load would hold it, before the next. Both the same.
+    fn chosen_as_by_scans(slots: &mut Pool<Backend, Faded>) {
+        let (mut by_scan, mut held) = (Vec::new(), Vec::new());
+        while let Some(at) = one_scan(slots) {
+            by_scan.push(at);
+            held.push(Arc::clone(&slots.slots[at]));
+        }
+        drop(held);
+
+        // One more than there are.
+        let count = by_scan.len() + 1;
+        let mut free = Free::of(slots, count);
+        let (mut chosen, mut held) = (Vec::new(), Vec::new());
+        for left in (1..=count).rev() {
+            let Some(at) = free.next(slots, left) else {
+                break;
+            };
+            chosen.push(at);
+            held.push(Arc::clone(&slots.slots[at]));
+        }
+        assert_eq!(chosen, by_scan);
+    }
+
+    /// Slots kept in order by worth give what a scan for each gives, after each change: of three layers' experts, out of their slots'
+    /// order, uses that tie and uses that don't, slots that join and leave layers, a failed load, and a slot used before its turn.
+    #[test]
+    fn slots_kept_by_worth_are_those_a_scan_for_each_gives() {
+        let fading = Fading {
+            half_lives: [2.0, 16.0],
+            weight: 0.5,
+        };
+        let rule = Faded::new(fading).unwrap();
+        let store = OnDemand::with_rule(Arc::new(Backend::new()), 12, Zeros, rule).unwrap();
+        assert!(store.shared.lock().by_worth.is_some());
+        let ask = |layer, ids: &[u16], rows, used: &[usize], priority| {
+            drop(store.request_for(layer, ids, rows, used, priority).unwrap());
+        };
+        let check = || chosen_as_by_scans(&mut store.shared.lock());
+
+        // Guesses don't count, so the experts they load tie, three layers' in turn, then three empty slots.
+        for (layer, expert) in [
+            (2, 5),
+            (0, 9),
+            (1, 3),
+            (0, 2),
+            (2, 1),
+            (1, 8),
+            (0, 7),
+            (2, 4),
+            (1, 6),
+        ] {
+            ask(layer, &[expert], 1, &[1], Priority::Prefetch);
+        }
+        check();
+
+        // Hits alone change one layer's order, its rows using them unevenly.
+        ask(1, &[3, 8], 4, &[3, 1], Priority::Demand);
+        check();
+
+        // Guesses fill the empty slots, joining a layer without counting.
+        ask(0, &[11, 12, 13], 1, &[1, 1, 1], Priority::Prefetch);
+        check();
+
+        // Misses of another layer take slots from the others.
+        ask(2, &[20, 21], 2, &[2, 1], Priority::Demand);
+        check();
+
+        // A failed load leaves its slot empty, and the first taken; asked again, it fails again in a slot of its own.
+        ask(1, &[100], 1, &[1], Priority::Demand);
+        check();
+        ask(1, &[100], 1, &[1], Priority::Demand);
+        check();
+
+        // A guess takes the failed slot, joining a layer whose counts didn't move ahead of experts it ties with.
+        ask(0, &[14], 1, &[1], Priority::Prefetch);
+        check();
+
+        // The first chosen is used before its turn: the rest are those a scan for each gives now.
+        let mut slots = store.shared.lock();
+        let mut free = Free::of(&mut slots, 2);
+        let Free::Chosen(picks) = &free else {
+            panic!("Faded drops by worth");
+        };
+        let used = Arc::clone(&slots.slots[picks.as_slice()[0].at]);
+        let by_scan = one_scan(&mut slots);
+        assert_eq!(free.next(&mut slots, 2), by_scan);
+        drop(used);
+    }
+
     /// A slot chosen for a load that something uses before its turn is passed over, and the rest are chosen as one at a time would.
     #[test]
     fn a_chosen_slot_used_since_is_passed_over() {
@@ -1447,7 +1551,7 @@ mod tests {
         let mut slots = store.shared.lock();
 
         // The least recent go first: experts 0 and 1, in the slots they were loaded into.
-        let mut free = Free::of(&slots, 2);
+        let mut free = Free::of(&mut slots, 2);
         let Free::Chosen(picks) = &free else {
             panic!("Recent names several at once");
         };
