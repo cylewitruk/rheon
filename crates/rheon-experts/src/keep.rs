@@ -48,6 +48,25 @@ pub trait Keep: Send {
         None
     }
 
+    /// Whether the rule drops by worth alone: what [`next_to_drop`](Self::next_to_drop) names is always the least
+    /// [worth](Self::worth) by `f64::total_cmp`, of equal ones the first it is shown, and an expert's worth changes only when its
+    /// layer's [changes](Self::changes) do. A store then keeps its experts in that order between requests instead of asking for
+    /// each slot. Asked once, after [`begin`](Self::begin). No, by default.
+    fn by_worth(&self) -> bool {
+        false
+    }
+
+    /// What keeping `key` is worth, for a rule that drops [by worth](Self::by_worth). Asking changes nothing.
+    fn worth(&self, _key: ExpertKey) -> f64 {
+        0.0
+    }
+
+    /// A count that changes whenever the worth of any expert of `layer` may have, and never comes back to a value it had, for a rule
+    /// that drops [by worth](Self::by_worth). Asking changes nothing.
+    fn changes(&self, _layer: u16) -> u64 {
+        0
+    }
+
     /// Whether an expert's memory should be [kept ready](rheon_core::Backend::keep_ready) while it is loaded.
     fn is_ready(&self, _key: ExpertKey) -> bool {
         false
@@ -123,6 +142,18 @@ impl Keep for Faded {
 
     fn drops(&self, held: &[ExpertKey], count: usize) -> Option<Vec<usize>> {
         Some(fewest(&self.0, held, count))
+    }
+
+    fn by_worth(&self) -> bool {
+        true
+    }
+
+    fn worth(&self, key: ExpertKey) -> f64 {
+        self.0.of(key)
+    }
+
+    fn changes(&self, layer: u16) -> u64 {
+        self.0.changes(layer)
     }
 }
 

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod by_worth;
 mod counts;
 mod hosted;
 mod keep;

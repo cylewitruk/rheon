@@ -66,14 +66,22 @@ any experts of a layer whatever their sizes, each in one piece:
 | `Stacked` | Experts whose tensors are slices of stacked tensors |
 | `Ways` | Every way in which a folder may keep a model's experts: each on its own or in a family's stacks, under any of its prefixes. A folder's is the one in which the most experts are whole, every part of every matrix there; a folder with parts of some and none whole is refused. Reading, writing and verifying go by it. Other weights are what isn't an expert's in any way, and a copy's own experts are those in its experts' shards |
 
-Rules of what to keep (`Keep`) change how often experts are read, never an answer. A rule hears each request with the step's rows
-and how many of them use each expert, and names what to drop among what nothing uses: `Recent` (least recently used), `Faded`
-(uses that fade, by two half-lives) and `Popular` (keeps the most-used group, chosen anew now and then, its memory optionally kept
-ready for the GPU). A full store chooses all of a request's victims in one scan of its slots where its rule names several at once
-(`Keep::drops`), in the order that naming them one after another gives, as these three do. A slot that something uses, or that
-becomes resident, before its turn makes the rest be chosen again; one that something lets go of meanwhile is seen then or by the
-next request. A rule that names only one at a time is asked once a victim
+Rules of what to keep (`Keep`) change how often experts are read, never an answer. A rule hears each request with the step's rows and
+how many of them use each expert, and names what to drop among what nothing uses: `Recent` (least recently used), `Faded` (uses that
+fade, by two half-lives) and `Popular` (keeps the most-used group, chosen anew now and then, its memory optionally kept ready for the
+GPU). For a rule that doesn't rank by worth (below), a full store chooses all of a request's victims in one scan of its slots where
+the rule names several at once (`Keep::drops`), in the order that naming them one after another gives, as these three do. A slot that
+something uses, or that becomes resident, before its turn makes the rest be chosen again; one that something lets go of meanwhile is
+seen then or by the next request. A rule that names only one at a time is asked once a victim
 ([measured](../benchmarks/experts/choosing-victims.md)).
+
+A rule may say that it drops by worth (`Keep::by_worth`): what it drops is always the least `worth(key)` by `f64::total_cmp`, of equal
+ones the one in the first slot, and an expert's worth changes only when its layer's `changes(layer)` count does, a count that never
+comes back to an earlier value; asking either changes nothing. A rule that ranks by worth must report those changes. The store then
+keeps each layer's resident slots in that order, made again only when the layer's count moved or slots joined it, and takes victims by
+merging the layers' orders, passing over slots in use. On the CPU, a call that misses cost 4 to 9 µs instead of 35 to 89 at 2,696 to
+6,536 slots of 43 layers ([measured](../benchmarks/experts/choosing-victims.md#slots-kept-in-order-by-worth)). Only `Faded` ranks by
+worth; its count is how many times its layer's counts changed.
 
 The builder takes what makes a rank's store (`rheon::builder::store::MakeStore`, [composition](composition.md#builder)): by default an
 `OnDemand` over `Disks` that keeps by `Faded`, its rule and its reader each replaceable (`OnDemand::keeping`, `reading`): `Given` reads
