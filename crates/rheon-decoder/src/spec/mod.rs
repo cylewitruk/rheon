@@ -11,7 +11,9 @@ use rheon_core::{DType, Error, Result, ir::Effect};
 use rheon_layers::{
     attn::{Frequencies, PooledIndex, Softmax, sources::All},
     ffn::SwigluArithmetic,
-    residual::{GatedStreams, NormRounding, Plain},
+    residual::{
+        GatedStreams, HyperArithmetic, HyperConnections, NormRounding, Plain, ResidualKind,
+    },
     ssm::{GatedDeltaArithmetic, OutputGate},
 };
 use rheon_mixers::{
@@ -77,6 +79,17 @@ pub trait NamedShortcut: Named {
     fn last_names(&self, under: Option<&str>) -> Vec<String> {
         self.names(under)
     }
+}
+
+/// A shortcut's description, which says the settings of residuals of kind `K` apart from any backend: for a model composed in code,
+/// what it loads and which of its parts' mixes it reads ([`Streams::mix_reads`](rheon_layers::residual::Streams::mix_reads)).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't describe residuals of kind `{K}`",
+    label = "this doesn't implement `DescribesShortcut<{K}>`"
+)]
+pub trait DescribesShortcut<K: ResidualKind>: NamedShortcut {
+    /// Its settings, for rows of `dtype` and `hidden`.
+    fn params(&self, dtype: DType, hidden: usize) -> K::Params;
 }
 
 /// A join's description, which names its matrices ([`Named`]) and those of the residual of the layer that guesses: as the trunk's
@@ -516,6 +529,77 @@ impl GatedStreamsSpec {
 
 impl Describe for GatedStreams {
     type Description = GatedStreamsSpec;
+}
+
+/// [`HyperConnections`]' description: their streams, rounds of balancing, the epsilons of their norms and mixes, and their arithmetic;
+/// and the names of an entry's tensors, patterns of the entry's last segment (`{}`), beside it. The last merge is a norm.
+///
+/// A backend without them builds no model of them:
+///
+/// ```compile_fail,E0277
+/// use std::sync::Arc;
+///
+/// use rheon_core::{Dense, Result, TensorSource};
+/// use rheon_decoder::{
+///     Ends, Feed, Gated, Table,
+///     spec::{AttentionSpec, Composed, GatedSpec, GroupedSpec, LoadEnds, LoadFeed, LoadMixer, Resolved, TableSpec, build},
+/// };
+/// use rheon_layers::{
+///     attn::Frequencies,
+///     base::Linear,
+///     residual::{HyperConnections, Plain, Residual},
+/// };
+/// use rheon_mixers::{Attention, Mixer};
+///
+/// type Hyper = Composed<Attention, Gated, HyperConnections>;
+///
+/// fn built<B>(resolved: Resolved<Hyper>, backend: Arc<B>, source: &impl TensorSource) -> Result<()>
+/// where
+///     B: Linear<Dense> + Residual<Plain>,
+///     Attention: Mixer<B, Dense>,
+///     Gated: Feed<B, Dense>,
+///     Table: Ends<B, Dense>,
+///     AttentionSpec<GroupedSpec, (), (), (), Frequencies>: LoadMixer<B, Dense, Attention>,
+///     GatedSpec: LoadFeed<B, Dense, Gated>,
+///     TableSpec: LoadEnds<B, Dense, Table>,
+/// {
+///     build(resolved, backend, &Dense, source).map(drop)
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct HyperSpec {
+    /// Streams.
+    pub streams: usize,
+    /// Rounds of balancing.
+    pub rounds: usize,
+    /// The norms' epsilon.
+    pub norm_eps: f32,
+    /// The mixes' epsilon.
+    pub mix_eps: f32,
+    /// Where they read what, and round.
+    pub arithmetic: HyperArithmetic,
+    /// Patterns of the names of an entry's norm (its weight `{name}.weight`), its mixing matrix, its mixes' offsets and their scales
+    /// (each a tensor of that name).
+    pub names: [String; 4],
+}
+
+impl HyperSpec {
+    /// Of `streams`, balanced in `rounds`, norms of epsilon `norm_eps` and mixes of `mix_eps`, of the default arithmetic, named as
+    /// DeepSeek-V4.1's checkpoints name them: `{}_norm`, `hc_{}_fn`, `hc_{}_base` and `hc_{}_scale`.
+    pub fn new(streams: usize, rounds: usize, norm_eps: f32, mix_eps: f32) -> Self {
+        Self {
+            streams,
+            rounds,
+            norm_eps,
+            mix_eps,
+            arithmetic: HyperArithmetic::DEFAULT,
+            names: ["{}_norm", "hc_{}_fn", "hc_{}_base", "hc_{}_scale"].map(String::from),
+        }
+    }
+}
+
+impl Describe for HyperConnections {
+    type Description = HyperSpec;
 }
 
 /// [`StreamJoin`]'s description: the streams it joins, the epsilon and storage of its norms, and its tensors' names under the layer

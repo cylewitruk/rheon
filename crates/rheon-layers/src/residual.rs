@@ -216,6 +216,16 @@ impl HyperParams {
         (2 + self.streams) * self.streams
     }
 
+    /// The shape of a sublayer's mixing matrix, `[mixes, streams · hidden]`. Fails unless there are streams and both fit a number.
+    pub fn mix_shape(&self) -> Result<[usize; 2]> {
+        let (streams, hidden) = (self.streams, self.hidden);
+        let mixes = (streams.checked_add(2)).and_then(|kinds| kinds.checked_mul(streams));
+        match (mixes, streams.checked_mul(hidden)) {
+            (Some(mixes), Some(width)) if streams > 0 => Ok([mixes, width]),
+            _ => Err(Error::Shape(format!("streams of {self:?}"))),
+        }
+    }
+
     /// Descriptor of the write-back weights of `n` rows.
     pub fn post(&self, n: usize) -> TensorDesc {
         TensorDesc::new(DType::F32, [n, self.streams])
@@ -241,10 +251,7 @@ impl Streams for HyperParams {
     }
 
     fn mix_reads(&self) -> MixReads {
-        MixReads {
-            entries: self.arithmetic.pre == PreFrom::Previous,
-            merge: self.arithmetic.merge == Merge::ByPre,
-        }
+        self.arithmetic.mix_reads()
     }
 
     /// Its post, comb and pre.
@@ -469,10 +476,20 @@ impl HyperArithmetic {
         merge: Merge::Mean,
     };
 
+    /// Which of its sublayers' mixes it reads once they are written back: the one before, for [`PreFrom::Previous`]; the last, for
+    /// [`Merge::ByPre`].
+    pub fn mix_reads(&self) -> MixReads {
+        MixReads {
+            entries: self.pre == PreFrom::Previous,
+            merge: self.merge == Merge::ByPre,
+        }
+    }
+
     /// Whether a sublayer's mix carries its `pre`, as a third buffer `[rows, S]` `f32`: for the next sublayer to read
     /// ([`PreFrom::Previous`]), or the head ([`Merge::ByPre`]).
     pub fn carries_pre(&self) -> bool {
-        self.pre == PreFrom::Previous || self.merge == Merge::ByPre
+        let reads = self.mix_reads();
+        reads.entries || reads.merge
     }
 
     /// Fails unless it is the default, for a backend that computes no other.

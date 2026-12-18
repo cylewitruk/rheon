@@ -10,6 +10,7 @@ use rheon_core::{
 use rheon_decoder::{
     Decoder, Gated, GatedWeights, Layout, Loaded, Model, NoDraft, Part, Routed, Table, TableParams,
     TableWeights, Tables, Uses, Work,
+    spec::{DescribesShortcut as _, HyperSpec, LoadCx, LoadShortcut as _},
 };
 use rheon_layers::{
     attn::{Frequencies, Scaling, Weighting},
@@ -21,8 +22,8 @@ use rheon_layers::{
         PartedWeights, RouteSteps, Routes, RunsRouted, SqrtSoftplus, Swiglu,
     },
     residual::{
-        HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixReads, MixesFrom,
-        NormRounding, PreFrom, Residual, Streams as _, WriteBack,
+        HyperArithmetic, HyperConnections, Merge, MixReads, MixesFrom, NormRounding, PreFrom,
+        Residual, WriteBack,
     },
 };
 use rheon_mixers::Or;
@@ -98,8 +99,8 @@ impl<Q: QuantFormat, H: TableRows> Model for DeepSeek4<Q, H> {
         &config.ends
     }
 
-    fn mix_reads(config: &Config) -> MixReads {
-        hyper(config).mix_reads()
+    fn mix_reads(_: &Config) -> MixReads {
+        HYPER.mix_reads()
     }
 
     fn shared_in_sum(_: &Config, _: u16) -> bool {
@@ -111,24 +112,23 @@ impl<Q: QuantFormat, H: TableRows> Model for DeepSeek4<Q, H> {
     }
 }
 
-/// How the streams join: each sublayer's input mixed by the previous sublayer's `pre`, mixes from the raw streams, norms rounded once,
+/// How its streams join: each sublayer's input mixed by the previous sublayer's `pre`, mixes from the raw streams, norms rounded once,
 /// the write-back rounded once, and the head reading the streams by the last `pre`.
-pub fn hyper(config: &Config) -> HyperParams {
+const HYPER: HyperArithmetic = HyperArithmetic {
+    pre: PreFrom::Previous,
+    mixes: MixesFrom::Raw,
+    norm: NormRounding::Once,
+    write_back: WriteBack::Once,
+    merge: Merge::ByPre,
+};
+
+/// Its hyper-connections, of its arithmetic. A sublayer `attn` or `ffn` enters by `{}_norm` and `hc_{}_{fn,base,scale}` beside it;
+/// the last merge is a norm.
+pub fn hyper(config: &Config) -> HyperSpec {
     let (streams, rounds, mix_eps) = config.streams;
-    HyperParams {
-        dtype: config.dtype,
-        hidden: config.hidden,
-        streams,
-        norm_eps: config.eps,
-        mix_eps,
-        rounds,
-        arithmetic: HyperArithmetic {
-            pre: PreFrom::Previous,
-            mixes: MixesFrom::Raw,
-            norm: NormRounding::Once,
-            write_back: WriteBack::Once,
-            merge: Merge::ByPre,
-        },
+    HyperSpec {
+        arithmetic: HYPER,
+        ..HyperSpec::new(streams, rounds, config.eps, mix_eps)
     }
 }
 
@@ -388,20 +388,6 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
         self.loader.tensor(name, shape)
     }
 
-    /// How the streams join into and out of sublayer `part` (`attn` or `ffn`) of layer `layer`.
-    fn joins(&self, layer: usize, part: &str) -> Result<HyperWeights<B>> {
-        let c = self.config;
-        let streams = c.streams.0;
-        let mixes = (2 + streams) * streams;
-        let name = |what: &str| format!("layers.{layer}.hc_{part}_{what}");
-        Ok(HyperWeights {
-            norm: self.tensor(&format!("layers.{layer}.{part}_norm.weight"), &[c.hidden])?,
-            mix: self.tensor(&name("fn"), &[mixes, streams * c.hidden])?,
-            base: self.tensor(&name("base"), &[mixes])?,
-            scale: self.tensor(&name("scale"), &[3])?,
-        })
-    }
-
     /// The frequencies of layer `layer`: its compressed layers' `YaRN`, or plain for a window alone.
     fn frequencies(&self, layer: usize) -> Result<B::Buffer> {
         let (c, r) = (self.config, self.config.rotation);
@@ -655,6 +641,10 @@ where
         },
         config: c,
     };
+    // Each sublayer's entry and the last merge, by their description.
+    let (streams, mut joins) = (hyper(c), LoadCx::new(r.loader, c.dtype, c.hidden));
+    let mut entry =
+        |layer: usize, part: &str| streams.entry(&mut joins, &format!("layers.{layer}.{part}"));
     let numbers = Numbers::of(c);
     let ngrams = c.ngrams.as_ref().map_or(&[][..], |n| &n.layers[..]);
     let map_buffer = Arc::new(rheon_layers::base::load::u32s(&*backend, map)?);
@@ -696,13 +686,13 @@ where
             numbers.uses(layer)?,
             params,
             weights,
-            r.joins(layer, "attn")?,
+            entry(layer, "attn")?,
         ));
         let at = Numbers::number(layer)?;
         parts.push(Part::experts(
             at,
             Some(r.shared(layer)?),
-            r.joins(layer, "ffn")?,
+            entry(layer, "ffn")?,
         ));
         routers.insert(at, r.router(layer)?);
     }
@@ -722,8 +712,8 @@ where
     let model = Loaded {
         states,
         parts,
-        shortcut: hyper(c),
-        last: r.tensor("norm.weight", &[c.hidden])?,
+        shortcut: streams.params(c.dtype, c.hidden),
+        last: streams.last(&mut joins, "norm")?,
         ends,
         draft: None,
     };

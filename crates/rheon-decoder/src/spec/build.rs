@@ -3,17 +3,19 @@
 
 use std::{borrow::Cow, convert::Infallible, marker::PhantomData, sync::Arc};
 
-use rheon_core::{Activations, Backend, Error, QuantFormat, Result, TableRows, TensorSource};
+use rheon_core::{
+    Activations, Backend, DType, Error, QuantFormat, Result, TableRows, TensorSource,
+};
 use rheon_layers::{
     base::{Linear, load::Loader},
-    residual::{Residual, ResidualKind},
+    residual::{MixReads, Residual, ResidualKind, Streams as _},
 };
 use rheon_mixers::Mixer;
 
 use super::{
-    Choices, Desc, DraftKind, ExpertsOn, InMemory, LoadCx, LoadEnds, LoadFeed, LoadJoin, LoadMixer,
-    LoadShortcut, LoadTokens, LoadedDeclaration, OpenTables, Resolved, SpecState, TokenPartOf,
-    load,
+    Choices, Desc, DescribesShortcut, DraftKind, ExpertsOn, InMemory, LoadCx, LoadEnds, LoadFeed,
+    LoadJoin, LoadMixer, LoadShortcut, LoadTokens, LoadedDeclaration, OpenTables, Resolved,
+    SpecState, TokenPartOf, load,
 };
 use crate::{
     Decoder, DraftJoin, DraftLayout, Ends, Feed, Layout, Loaded, LoadedDraft, Model, NoExperts,
@@ -28,10 +30,11 @@ pub struct Described<C, Q, H = Infallible>(PhantomData<Kinds<C, Q, H>>);
 /// [`Described`]'s choices, format and rows, as a type.
 type Kinds<C, Q, H> = fn() -> (C, Q, H);
 
-/// The settings a model composed in code runs with: its resolved spec, and what loading found, the token parts whose tables' rows the
-/// host gathers.
+/// The settings a model composed in code runs with: its resolved spec, which of its parts' mixes its residual reads, worked out once of
+/// its description, and what loading found, the token parts whose tables' rows the host gathers.
 pub struct Running<C: Choices> {
     resolved: Arc<Resolved<C>>,
+    reads: MixReads,
     /// Those parts, by number, in order.
     from_host: Vec<u16>,
 }
@@ -49,9 +52,17 @@ impl<C: Choices> Running<C> {
 }
 
 /// Of `resolved`, its tables read into memory.
-impl<C: Choices> From<Arc<Resolved<C>>> for Running<C> {
+impl<C> From<Arc<Resolved<C>>> for Running<C>
+where
+    C: Choices<Shortcut: ResidualKind>,
+    Desc<C::Shortcut>: DescribesShortcut<C::Shortcut>,
+{
     fn from(resolved: Arc<Resolved<C>>) -> Self {
+        // Which mixes are read is the arithmetic's, whatever the rows' type, which a spec not yet typed doesn't know.
+        let rows = resolved.rows().unwrap_or(DType::F32);
+        let settings = resolved.shortcut().params(rows, resolved.hidden());
         Self {
+            reads: settings.mix_reads(),
             resolved,
             from_host: Vec::new(),
         }
@@ -62,6 +73,7 @@ impl<C: Choices> Clone for Running<C> {
     fn clone(&self) -> Self {
         Self {
             resolved: Arc::clone(&self.resolved),
+            reads: self.reads,
             from_host: self.from_host.clone(),
         }
     }
@@ -100,6 +112,10 @@ where
 
     fn ends(config: &Running<C>) -> &[u32] {
         config.resolved.stops()
+    }
+
+    fn mix_reads(config: &Running<C>) -> MixReads {
+        config.reads
     }
 
     /// The trunk's rows, which its routers read, once their type is known: a spec is built typed.
@@ -282,8 +298,8 @@ where
         draft,
     };
     let running = Running {
-        resolved,
         from_host,
+        ..Running::from(resolved)
     };
     Decoder::with_experts(backend, running, loaded, experts)
 }
