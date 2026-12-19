@@ -1,5 +1,5 @@
 //! The made-up DeepSeek-V4.1 whole, on any backend, built of its spec: loading it, its steps, and the invariances it holds to whatever
-//! the cuts, checks and sequences beside. Its hand loader's model beside it ([`by_hand`]), whose bytes its baselines hold the spec's to.
+//! the cuts, checks and sequences beside.
 
 use std::{collections::BTreeMap, fs, sync::Arc};
 
@@ -12,14 +12,14 @@ use rheon_core::{
 };
 use rheon_decoder::{
     Layout, Work,
-    spec::{Built, LoadCx, LoadMixer as _, OpenTables, build_shared},
+    spec::{LoadCx, LoadMixer as _, OpenTables, build_shared},
 };
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
     base::Loader,
-    moe::{MoeBlock, OnHost, RouteSteps, Swiglu},
+    moe::{MoeBlock, RouteSteps, Swiglu},
 };
-use rheon_quant_fp::{BlockFloat, ScaledRows};
+use rheon_quant_fp::BlockFloat;
 use rheon_states::{KeptPaired, Or, State};
 use rheon_testing::{
     baselines::{StateBytes, state_bytes},
@@ -31,8 +31,7 @@ use rheon_weights_safetensors::Safetensors;
 
 use super::{attention_uses, fixtures, ints};
 use crate::{
-    Config, DeepSeek, DeepSeekChoices, DeepSeekOps, Experts, HOME, SparseSpec, SparseState,
-    catalog, load, spec, token_map,
+    Config, DeepSeek, DeepSeekOps, Experts, HOME, SparseSpec, SparseState, catalog, spec, token_map,
 };
 
 /// What a backend runs the whole model with, and reads back.
@@ -48,11 +47,7 @@ impl<B> Runs for B where
 
 /// The made-up model built of its spec, its experts from store `S`, each plane of its n-gram tables rows `H` that the host gathers:
 /// by default every expert resident and the tables in memory.
-pub type Model<B, S = Resident<B>, H = HostRows> = Built<DeepSeekChoices, B, BlockFloat, S, H>;
-
-/// The same, loaded by its hand loader.
-pub type ByHand<B, S = Resident<B>, H = HostRows> =
-    DeepSeek<B, BlockFloat, S, OnHost, ScaledRows<H, H>>;
+pub type Model<B, S = Resident<B>, H = HostRows> = DeepSeek<B, BlockFloat, S, H>;
 
 /// A sequence of model `A`.
 pub type Seq<B, A = Model<B>> = Sequence<<A as Architecture<B>>::State, B>;
@@ -103,14 +98,6 @@ pub fn loaded<B: Runs>(
     let source = Arc::new(fixtures().file("model"));
     let store = |b: &B, catalog: &Arc<_>| resident(b, catalog, &source);
     loaded_with(b, (config, &*source), map, store, &planes(&*source, rows))
-}
-
-/// The made-up model of `config` on `b` by its hand loader, every expert held, its tables in memory.
-pub fn by_hand<B: Runs>(b: &B, config: &Config) -> ByHand<B> {
-    let source = Arc::new(fixtures().file("model"));
-    let store = |b: &B, catalog: &Arc<_>| resident(b, catalog, &source);
-    let open = planes(&*source, |rows| rows);
-    by_hand_with(b, (config, &*source), store, &open).unwrap()
 }
 
 /// Every expert of `catalog`, held on `b`, read from `source`.
@@ -172,33 +159,6 @@ where
     let store = store(b, &catalog)?;
     let backend = Arc::new(b.clone());
     build_shared(resolved, backend, &format, source, (catalog, store), open)
-}
-
-/// The made-up model of `config` on `b` by its hand loader, its weights from `source`, its experts from the store that `store` makes of
-/// their catalog, each plane of its tables' rows as `open` opens it.
-pub fn by_hand_with<B: Runs, S, R>(
-    b: &B,
-    (config, source): (&Config, &impl TensorSource),
-    store: impl FnOnce(&B, &Arc<ExpertCatalog<Experts<BlockFloat>>>) -> Result<S>,
-    open: &impl OpenTables<Rows = R>,
-) -> Result<ByHand<B, S, R>>
-where
-    S: ExpertStore<B> + Send + Sync + 'static,
-    R: TableRows,
-{
-    let format = super::format();
-    let catalog = Arc::new(catalog(config, &format, source)?);
-    let store = store(b, &catalog)?;
-    let (map, count) = token_map_of(|map, count| (map, count))?;
-    let routed = |_: &B, _: &ExpertCatalog<Experts<BlockFloat>>, _: &S| Ok(OnHost);
-    load(
-        Arc::new(b.clone()),
-        config,
-        (&format, source),
-        (catalog, store),
-        routed,
-        ((&map, count), open),
-    )
 }
 
 /// What a step decided on its way: each route's picks, row by row, and each value that parts passed, as the host first saw them,

@@ -67,7 +67,7 @@ has one, by `Arc`, so parts may share them.
   (`tests/spec_draft.rs`, `tests/spec_load.rs`). `build` makes the
   resolved spec a decoder of `Described` choices, whose settings are the resolved spec and what loading found (`Running`), and whose
   layout each step borrows; the parts that run one declaration
-  share its weights by `Arc`, and the engine shares the resolved spec with it. Llama, Qwen3.5 and Qwen4 are their specs, and layers
+  share its weights by `Arc`, and the engine shares the resolved spec with it. Llama, Qwen3.5, Qwen4 and DeepSeek-V4.1 are their specs, and layers
   run twice give the bytes of their copies. Terms installed by address (`with_term_records`) attach to one part (`parts.N`) or to
   a declaration run more than once (`declared.D`), whose record every part that runs it reads beside its own, and which trains as
   one parameter from all of them. `Resolved::names` lists the tensors a spec reads, which the builder
@@ -85,11 +85,11 @@ has one, by `Arc`, so parts may share them.
   ranks (`tests/shared_sum.rs`).
   Over ranks, a spec of compared pieces (`Compared`, `ComparedChoices`) is written as a tree of each piece's name and settings, not
   its tensors' names, and `agree` names the first place two ranks' differ.
-- **Open:** the other families as specs ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
+- **Open:** ranks of a family's model that is its spec agreeing on the spec they serve
+  ([plan 48](../../docs/plans/48-models-composed-in-code.md)); GLM-5 as its spec.
 
 ## To know
 
-- The families that aren't specs (DeepSeek-V4.1, GLM-5) read their weights by hand, walking their own layouts; DeepSeek-V4.1's
-  loads its pieces by their descriptions, its own among them, through a `LoadCx`.
+- GLM-5, which isn't its spec, reads its weights by hand, walking its own layout.
 - A model is refused when it is made if its parts don't fit their states, values or the residual's reads.
 - [The crate's documentation](src/lib.rs) has each slot's contract.

@@ -11,35 +11,92 @@ use rheon_core::{
 use rheon_decoder::{
     Gated, Holds, NoDraft, Table, Tables, part_number,
     spec::{
-        Compared, Composed, Describe, ExpertsSpec, GatedSpec, LoadCx, LoadMixer, LoadTokens, Name,
-        Named, OfScoresSpec, OpenTables, Passed, RouteSpec, RoutedExperts, RouterSpec, RoutesSpec,
-        Spec, StateParamsOf, TableSpec, TokensChoice, UsedState, Value, exact, frequencies, joined,
-        named, ngram_hash,
+        Built, Compared, Composed, Describe, ExpertsSpec, GatedSpec, HyperSpec, LoadCx, LoadMixer,
+        LoadTokens, Name, Named, OfScoresSpec, OpenTables, Passed, RouteSpec, RoutedExperts,
+        RouterSpec, RoutesSpec, Spec, StateParamsOf, TableSpec, TokensChoice, UsedState, Value,
+        exact, frequencies, joined, named, ngram_hash,
     },
 };
 use rheon_experts::Home;
 use rheon_layers::{
     attn::{Frequencies, Scaling, Weighting},
-    base::{BiasedLinear, Embedding, Product},
+    base::{Add, BiasedLinear, Embedding, Product},
     embed::{KeyedGate, NGramHash, NGramIds},
-    ffn::{PickWeight, SwigluArithmetic, SwigluRounding},
-    moe::{Normalize, Swiglu},
-    residual::HyperConnections,
+    ffn::{FeedForward, PickWeight, SwigluArithmetic, SwigluRounding},
+    moe::{Best, Normalize, OfScores, Own, Parted, SqrtSoftplus, Swiglu},
+    residual::{
+        HyperArithmetic, HyperConnections, Merge, MixesFrom, NormRounding, PreFrom, Residual,
+        WriteBack,
+    },
 };
 use rheon_quant_fp::ScaledRows;
 use rheon_states::Recurrent;
 use serde_json::json;
 
 use crate::{
-    Candidates, Config, Experts, Groups, HashSettings, IndexParams, IndexWeights, NGrams,
-    NGramsParams, NGramsWeights, OutputParams, OutputWeights, Route, SourceWeights, Sparse,
-    SparseOps, SparseParams, SparseWeights, WindowWeights, WriteParams, hash, hyper,
+    Candidates, Config, Groups, HashSettings, IndexParams, IndexWeights, NGrams, NGramsParams,
+    NGramsWeights, OutputParams, OutputWeights, SourceWeights, Sparse, SparseOps, SparseParams,
+    SparseWeights, WindowWeights, WriteParams, hash,
 };
+
+/// Its routed experts: `SwiGLU`s of format `Q`.
+pub type Experts<Q> = rheon_core::Set<Swiglu, Q, Own>;
+
+/// How rows are routed, as the authors' code does: the root of the softplus of each logit, the best by those plus a bias, whose
+/// weights are divided by their sum and scaled.
+pub type Route = Parted<SqrtSoftplus, Best, OfScores>;
 
 /// DeepSeek-V4.1's pieces: its attention, a gated shared expert beside routed ones whose picks weigh their activations, routed on the
 /// host, several streams, table ends, its n-grams, and no layer that guesses.
 pub type DeepSeekChoices =
     Composed<Sparse, Gated, HyperConnections, Table, NGrams, NoDraft, RoutedExperts<Swiglu, Route>>;
+
+/// A DeepSeek-V4.1 built of its spec on backend `B`, with weights in format `Q`, whose experts come from store `S`, its n-gram tables'
+/// rows gathered by the host as `H`.
+pub type DeepSeek<B, Q, S, H> = Built<DeepSeekChoices, B, Q, S, H>;
+
+/// What a backend runs a DeepSeek-V4.1's layers with, its experts aside.
+pub trait DeepSeekOps<Q: QuantFormat>:
+    SparseOps<Q>
+    + Embedding<Q>
+    + FeedForward<Q>
+    + Residual<HyperConnections>
+    + NGramIds
+    + KeyedGate
+    + Add
+{
+}
+
+impl<B, Q: QuantFormat> DeepSeekOps<Q> for B where
+    B: SparseOps<Q>
+        + Embedding<Q>
+        + FeedForward<Q>
+        + Residual<HyperConnections>
+        + NGramIds
+        + KeyedGate
+        + Add
+{
+}
+
+/// How its streams join: each sublayer's input mixed by the previous sublayer's `pre`, mixes from the raw streams, norms rounded once,
+/// the write-back rounded once, and the head reading the streams by the last `pre`.
+const HYPER: HyperArithmetic = HyperArithmetic {
+    pre: PreFrom::Previous,
+    mixes: MixesFrom::Raw,
+    norm: NormRounding::Once,
+    write_back: WriteBack::Once,
+    merge: Merge::ByPre,
+};
+
+/// Its hyper-connections, of its arithmetic. A sublayer `attn` or `ffn` enters by `{}_norm` and `hc_{}_{fn,base,scale}` beside it;
+/// the last merge is a norm.
+pub fn hyper(config: &Config) -> HyperSpec {
+    let (streams, rounds, mix_eps) = config.streams;
+    HyperSpec {
+        arithmetic: HYPER,
+        ..HyperSpec::new(streams, rounds, config.eps, mix_eps)
+    }
+}
 
 /// Where its checkpoints keep its text model: from the root, its head `head`.
 pub const HOME: Home = Home::new("", "head");

@@ -1,4 +1,4 @@
-//! DeepSeek-V4.1 on the decoder: its settings, the names of its tensors, its token map and n-grams, and its choices.
+//! DeepSeek-V4.1 on the decoder: its settings, its model, which is its spec of them ([`spec`]), its own pieces, and its token map.
 //!
 //! What is right is the authors' code, `inference/model.py`, `engram.py` and `kernel.py` of
 //! `deepseek-ai/DeepSeek-V4.1-Flash-1017` at `08c8657f02291e11b6f6b63e0e16014f8e748518`, which the fixtures run. It is the text
@@ -12,7 +12,6 @@
 
 mod attention;
 mod config;
-mod model;
 mod ngrams;
 mod numpy;
 mod spec;
@@ -27,12 +26,9 @@ pub use attention::{
     compress_rows, fp4_entries, fp4_keys, fp8_rows, output, picks, window,
 };
 pub use config::{Config, ExpertSettings, Layer, NGramSettings, Rotation};
-pub use model::{
-    DeepSeek, DeepSeek4, DeepSeekOps, Experts, HostRouter, Route, hyper, load, routers, uses,
-};
 pub use ngrams::{NGrams, NGramsParams, NGramsWeights};
 pub use spec::{
-    CANDIDATES, DeepSeekChoices, HOME, NGramsSpec, SparseSpec, SparseWidths, catalog, entries_name,
-    picks_name, records, spec,
+    CANDIDATES, DeepSeek, DeepSeekChoices, DeepSeekOps, Experts, HOME, NGramsSpec, Route,
+    SparseSpec, SparseWidths, catalog, entries_name, hyper, picks_name, records, spec,
 };
 pub use tokens::{HashSettings, hash, token_map};

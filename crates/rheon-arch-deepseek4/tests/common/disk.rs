@@ -12,9 +12,7 @@ use rheon_testing::{folder::Folder, values};
 
 use super::{
     fixtures,
-    whole::{
-        ByHand, Model, Runs, by_hand_with, loaded_with, logits_seen, logits_seen_of, profiled,
-    },
+    whole::{Model, Runs, loaded_with, logits_seen, logits_seen_of, profiled},
 };
 
 /// The store of the made-up model's experts on disk, loaded as routes pick them.
@@ -59,16 +57,6 @@ pub fn from_disk<B: Runs>(b: &B, config: &Config, dir: &Path) -> FromDisk<B> {
     let source = fixtures().file("model");
     let map = |map, count| (map, count);
     loaded_with(b, (config, &source), map, store(dir), &opener(dir)).unwrap()
-}
-
-/// The same, loaded by its hand loader.
-pub fn by_hand_from_disk<B: Runs>(
-    b: &B,
-    config: &Config,
-    dir: &Path,
-) -> ByHand<B, Store<B>, DiskRows> {
-    let source = fixtures().file("model");
-    by_hand_with(b, (config, &source), store(dir), &opener(dir)).unwrap()
 }
 
 /// Experts and tables read from disk give every row's logits, and every route and value passed between layers, of resident ones.

@@ -1,7 +1,6 @@
 //! A DeepSeek-V4.1's settings, as its checkpoint's `config.json` has them.
 
-use rheon_core::{DType, Error, ExpertArithmetic, Experts, Profile, RecordArithmetic, Result};
-use rheon_decoder::experts_arithmetic;
+use rheon_core::{DType, Error, Profile, Result};
 use serde::Deserialize;
 
 use crate::CandidateParams;
@@ -111,13 +110,6 @@ pub struct Config {
     pub ends: Vec<u32>,
     /// How the indices' scores round: as the authors' code (`Replay`, read so), or in `f32` (`Native`).
     pub profile: Profile,
-}
-
-/// The decoder's: every layer's routed experts run with the weights as stored, at every step.
-impl<X: Experts> ExpertArithmetic<X> for Config {
-    fn expert_arithmetic(&self, _: u16) -> Vec<RecordArithmetic> {
-        vec![experts_arithmetic()]
-    }
 }
 
 impl Config {

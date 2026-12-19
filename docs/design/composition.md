@@ -173,7 +173,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. DeepSeek-V4.1's
   crate describes its attention (`SparseSpec`: its states its run's uses, its widths and rotation checked before anything is read, its
   output's first products row slices of one matrix, one rotation table a kind of layer) and its n-grams (`NGramsSpec`: their hash, of
-  the token map the spec holds, one host map uploaded once, and a gate taken as the product of two vectors), which its loader loads by.
+  the token map the spec holds, one host map uploaded once, and a gate taken as the product of two vectors), which its spec loads.
   Tensors they read as stored (sinks, the gate's vectors) aren't among their names. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model
   of two kinds of mixers, rheon's and its own.

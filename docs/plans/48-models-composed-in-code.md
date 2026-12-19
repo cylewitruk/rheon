@@ -2,8 +2,8 @@
 
 [Plan 15](15-composable-models.md) set the goal: a model is a list of choices, and a model's crate is a config, names of tensors and a
 preset. The choices are there, and a dense model of pieces with descriptions is made from its description alone, written in code without
-a family's crate, a `config.json` or a folder, and Llama, Qwen3.5 and Qwen4 are their specs. The other families still load their weights by hand, so for
-them a list of choices says what a model is and can't make one. This plan makes one description of each enough to lay it out, load it and run it.
+a family's crate, a `config.json` or a folder, and Llama, Qwen3.5, Qwen4 and DeepSeek-V4.1 are their specs. GLM-5 still loads its weights by
+hand, so for it a list of choices says what a model is and can't make one. This plan makes one description of each enough to lay it out, load it and run it.
 
 ## Asked for
 
@@ -26,7 +26,7 @@ differ.
 | Llama | Yes | None: it is its spec |
 | Qwen3.5 | Yes: two kinds of mixers, routed experts | None: it is its spec, built of its catalog and store, or by the builder, whose loading contract it has of its spec |
 | Qwen4 | Yes: streams, n-grams, a layer that guesses; dense or routed | None: both models are its spec, by the builder's loading contract |
-| DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | Shares the numbering of states and values with its layout. Outputs in slices, a token map, scaled rows on disk |
+| DeepSeek-V4.1 | Yes: a mixer of its own, states and values that layers share | None: it is its spec, of its config and token map, by the builder's loading contract; its attention and n-grams are described in its crate |
 | GLM-5 | Yes: two kinds of mixers, routed experts, a layer that guesses with a residual of its own | Repeats the layout's order, by layer kind; the layer that guesses may come from a checkpoint of its own |
 
 A model of the pieces that have descriptions (two kinds of mixers, attention with gated keys, gated delta, a feed scaled by a gate, routed
@@ -34,7 +34,6 @@ experts, n-grams and a layer that guesses among them), or of pieces of one's own
 ([composition](../design/composition.md#models-composed-in-code)). What still keeps others from it:
 
 - **Pieces without descriptions:** two kinds of mixers that share a state (`Same`). Families load it by hand.
-- **A family's config is given by a file alone:** the builder reads `Family::Config` from `config.json`.
 
 ## Held against unlike models
 
@@ -185,14 +184,6 @@ no buffer, no opened table and no store: what a piece needs beside tensors, as w
 doesn't list matrices a second time: a folder is held against its format by its tensors, as now. Terms for training keep their slots and
 numbers, which are the running pieces' (`parts.N`), or a declaration's (`declared.D`) where several parts run it.
 
-**States.** A part that reads the past writes a state of its own unless it says otherwise: one that reads another part's names it, and so
-for values passed on. `Decoder` checks these as today. A state is a part's that runs, not a parameter's: two passes over one set of
-weights write two.
-
-**Entering and leaving the stream** is held in [composition](../design/composition.md#models-composed-in-code): a part leaves as its
-run says, adding by default, and its kind says what replacing means. Replacing is built with the first model that needs it; Ouro's norm
-between passes is then a part like any other.
-
 **The stream's type** is a setting of the residual's description, the rows' type by default.
 
 **What is stored oddly** is in a piece's description where several families have it, and in a family's own piece where one does: rows of
@@ -225,17 +216,38 @@ sequence goes on from are compared, and not tokens alone.
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 5 | States and values by name, hyper-connections. DeepSeek-V4.1 is its spec | The made-up model's logits and kept states that its loader records, on the CPU and the devices its tests run on (recorded: [status](../status.md#in-progress-and-next)); its tests, with tables on disk and the cut of its checkpoint; its real checkpoint's capture through the builder, bitwise equal to its loader's. It has no migration and no layer that guesses that rheon runs ([plan 37](37-deepseek-v41.md#not-in-this-plan)) |
-| 6 | A family's model given its config in code, `with_config`, a typed value; `override_config` | The same config from a file and from code; a config in code that contradicts the files in a setting the tensors allow refused by `with_config` and taken by `override_config`; one whose shapes or quantization the tensors don't have refused by both |
+| 6 | Ranks of a family's model that is its spec agree on the spec they serve, whatever its config's source; a builder setting skips their agreement ([below](#step-6-ranks-agree-on-the-spec-they-serve)) | Ranks in one process of the made-up `Specced` model, DeepSeek-V4.1 and Qwen4-35B-A3B through its release, each mix of sources (read, given, overridden): read and given agree and give one rank's bytes, as do both overridden alike; overridden on one rank in a setting the served spec reads refused, naming the place; DeepSeek-V4.1's serving rank overridden in an n-gram setting alone agrees; GLM-5 agrees by its folder's `config.json`, as now; with the setting, ranks that differ aren't compared. Every family's tests unchanged |
 
-The design documents and the port-model and new-capability skills change with each step. A step that moves a family onto its spec (5)
-has a record, as [routed experts by spec](../benchmarks/decoder/routed-experts-by-spec.md) and
-[Qwen4 by spec](../benchmarks/decoder/qwen4-by-spec.md) are: what the family's crate lost in
-lines, how much a next family would write, and that no model runs slower or holds more memory than on `main` before the step, beyond
-the spread of repeated runs and the bytes of its resolved spec.
+The design documents and the port-model and new-capability skills change with each step.
 
 What the design holds and what a step builds differ. What a value is, leaving by replacing, new ways to pass values, a stream of
 another type and latent experts are held by the design and built with the first model that needs each.
+
+### Step 6: ranks agree on the spec they serve
+
+A family's model is given its config in code (`with_config`, `override_config`), its config chosen, run and checked once before any
+tensor is opened ([composition](../design/composition.md#builder)). Ranks compare the configs they selected, before options, and the
+rank that routes tells its `config.json` only where it parses as its own. What is left:
+
+- **A family's model that is its spec:** the rank that routes tells the spec a rank that serves runs (`Specced::served` of the config
+  that runs, its home and options, the rows' type its own), as compared (`ComparedChoices`), whether its config was read, given or
+  overridden; one that serves holds it to its own prepared spec (`spec::agree`, naming the first place). `served` keeps the experts'
+  keys, their settings, the routers' order and the whole spec's arithmetic; what it leaves out (a layer that guesses that is off,
+  settings normalized away, DeepSeek-V4.1's n-grams) isn't compared. `FromFolder::shared`, the experts' arithmetic and how they are
+  quantized are compared as now.
+- **Another family's model** (GLM-5): its folder's `config.json`, as now.
+- **The bound** is where ranks are built: `family::Told<Q>` (name for review), its default the document's, implemented for every
+  `Specced` whose choices are `ComparedChoices`, and forwarded by `Release` and every wrapper that forwards `FromFolder`. Building alone
+  asks nothing new.
+- **Validation is the builder's and the tensor loader's,** by levels; the engine checks nothing. `with_config` is the strict level and
+  `override_config` the trusting one. A builder setting skips ranks' agreement (`validation = "trust"`, name for review); by default
+  ranks agree. The handshake keeps its order (`AGREE` before `HAS` and `PLACE`): each rank announces its level in `AGREE`, and ranks
+  whose levels differ are refused there; where both trust, `AGREE` compares nothing else. What keeps tensors safe (shapes and
+  quantization where a tensor is read, experts' records against the catalog) is checked at every level. PR 2 tests ranks of mismatched
+  levels refused, and ranks that both trust agreeing where their specs differ.
+
+Decided by the maintainer on 2026-12-18: ranks of a model that is its spec compare the spec served, whatever its config's source, so
+folders that differ only in what a serving rank doesn't run agree; and the setting above.
 
 ## Not in this plan
 

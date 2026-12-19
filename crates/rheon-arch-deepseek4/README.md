@@ -2,7 +2,7 @@
 
 DeepSeek-V4.1 for rheon: its text model on the decoder, whose attention reads a window of recent rows beside compressed entries
 that an index picks, then routed experts and a shared one; n-gram embeddings before some layers, and several streams joining
-sublayers. Its settings, tensor names, token map, n-grams and choices. Use it to run DeepSeek-V4.1-Flash, whose experts and
+sublayers. Its settings, its model as a spec of them, its own pieces, its token map and n-grams. Use it to run DeepSeek-V4.1-Flash, whose experts and
 n-gram tables are read from disk, by token ids.
 
 ## Where it fits
@@ -53,13 +53,13 @@ let mut ready = Engine::for_model::<DeepSeek4>()
 
 - **A made-up model,** whole: on the CPU against the authors' code, each layer's writes, index, attention and output, and each
   row's logits; with its experts and tables read from disk, the bytes of the model in memory; on Metal (Apple silicon), each
-  layer and the whole near the CPU's, and through the builder the bytes of the engine made by hand; on CUDA, written, its tests
-  waiting for a GPU, as CUDA's kernels have run on none. On the CPU and Metal, in each profile, after each step of a prompt,
-  decodes and a check kept in part, its logits and what each state keeps are held to the bytes its hand loader recorded
-  (`tests/baselines.rs`), its tables from memory and from disk alike. Its model is its spec (`spec`, of its config and token map;
-  `records`, the same layers without n-grams), which the builder and its tests build; its hand loader, beside it, gives the same
-  bytes. Its own pieces are described: its attention and n-grams (`SparseSpec`, `NGramsSpec`, each table's two planes opened apart
-  and joined).
+  layer and the whole near the CPU's, and through the builder the bytes of its spec built directly; on CUDA, written, its tests
+  waiting for a GPU, as CUDA's kernels have run on none. Its model is its spec (`spec`, of its config and token map; `records`, the
+  same layers without n-grams), which the builder and its tests build; its hand loader is gone. On the CPU and Metal, in each
+  profile, after each step of a prompt, decodes and a check kept in part, its logits and what each state keeps are held to the bytes
+  that loader recorded (`tests/baselines.rs`), its tables from memory and from disk alike. Its own pieces are described: its
+  attention and n-grams (`SparseSpec`, `NGramsSpec`, each table's two planes opened apart and joined). What the move cost and saved
+  is [recorded](../../docs/benchmarks/decoder/deepseek4-by-spec.md).
 - **A cut of the real checkpoint** (26 layers of 16 experts): on the CPU, the authors' logits without error where their `f32`
   sums are taken in rheon's order and rheon follows their picks; its own differ at exact ties only.
 - **The whole checkpoint,** DeepSeek-V4.1-Flash-1017: 64 greedy tokens after each of two prompts, by ids, through the builder on

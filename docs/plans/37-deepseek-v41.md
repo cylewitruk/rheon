@@ -14,7 +14,7 @@ than the memory of any host it runs on here, so its experts and n-gram tables ar
 | The op families and their arithmetic | The rustdoc of [the layer families](../design/crates.md#layer-families); [which kernels](../design/backends.md#which-kernel) on Metal, and [on CUDA](../design/backends.md#cuda-backend) |
 | States and values that layers share, carried mixes | [The step IR](../design/execution.md#step-ir) |
 | What is right, where rheon differs and by how much | [Numbers](../design/numbers.md#deepseek-v41) |
-| The checkpoint through the builder, by token ids | `crates/rheon/src/builder/deepseek4.rs` and its preset, `crates/rheon/ready/deepseek4.toml` |
+| The checkpoint through the builder, by token ids, its model its spec (`rheon_arch_deepseek4::spec`) | `crates/rheon/src/builder/deepseek4.rs` (its `Specced`) and its preset, `crates/rheon/ready/deepseek4.toml`; [composition](../design/composition.md#models-composed-in-code) |
 
 On a cut of the real checkpoint, rheon's CPU gives the authors' logits without error where the authors' code adds its `f32` sums in
 rheon's order and rheon follows the authors' picks; its own differ at exact ties only. [The
@@ -110,8 +110,8 @@ Metal reads at most four sources in one read; no family reads more than two.
 
 ## Its wiring in its family's crate
 
-DeepSeek-V4.1's wiring moves into `rheon-arch-deepseek4` as GLM-5's, Llama's and Qwen4's did: its loader generic over the backend,
-its preset with it, `rheon`'s tests of it (`crates/rheon/tests/deepseek4.rs`, `deepseek4_cut.rs`) into the family, and `rheon` without
+DeepSeek-V4.1's wiring moves into `rheon-arch-deepseek4` as GLM-5's, Llama's and Qwen4's did: its family and `Specced`, its preset
+with it, `rheon`'s tests of it (`crates/rheon/tests/deepseek4.rs`, `deepseek4_cut.rs`) into the family, and `rheon` without
 its `deepseek4` feature and dependency. What says the facade still holds it changes with it: [crates](../design/crates.md) (its
 layout and facade, and its tests' exception), and the readmes of `rheon`, `rheon-arch-deepseek4` and `rheon-quant-fp`.
 
