@@ -11,10 +11,8 @@ repository.workspace = true
 testing = [
     "dep:half",
     "dep:rheon-experts",
-    "dep:rheon-quant-fp",
     "dep:rheon-testing",
     "dep:rheon-weights-safetensors",
-    "dep:serde_json",
 ]
 
 [dependencies]
@@ -24,13 +22,13 @@ rheon-decoder.workspace = true
 rheon-experts = { workspace = true, optional = true }
 rheon-layers.workspace = true
 rheon-mixers.workspace = true
-rheon-quant-fp = { workspace = true, optional = true }
+rheon-quant-fp.workspace = true
 rheon-states.workspace = true
 rheon-testing = { workspace = true, optional = true }
 rheon-tokens.workspace = true
 rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 
 [dev-dependencies]
 rheon-arch-deepseek4 = { path = ".", features = ["testing"] }
@@ -38,11 +36,9 @@ half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-fp"] }
 rheon-backend-cuda = { workspace = true, features = ["quant-fp"] }
 rheon-experts.workspace = true
-rheon-quant-fp.workspace = true
 rheon-tokens.workspace = true
 rheon-testing = { workspace = true, features = ["baselines"] }
 rheon-weights-safetensors.workspace = true
-serde_json.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 rheon-experts-ssd.workspace = true

@@ -89,6 +89,7 @@ has one, by `Arc`, so parts may share them.
 
 ## To know
 
-- The families that aren't specs (DeepSeek-V4.1, GLM-5) read their weights by hand, walking their own layouts.
+- The families that aren't specs (DeepSeek-V4.1, GLM-5) read their weights by hand, walking their own layouts; DeepSeek-V4.1's
+  loads its pieces by their descriptions, its own among them, through a `LoadCx`.
 - A model is refused when it is made if its parts don't fit their states, values or the residual's reads.
 - [The crate's documentation](src/lib.rs) has each slot's contract.
