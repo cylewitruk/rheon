@@ -108,9 +108,9 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - **For work the maintainer has chosen to pursue, whose design spans several independently adopted changes.** A design one change
   carries goes straight into `docs/design/` with it. A defect, a small, clear task or a parked idea is an issue instead; a defect
   found in review is fixed in that round where it can be.
-- **Tracked by an issue.** Before a plan lands, it gets a tracker: the issue its work came from, or a new one, titled like any issue
-  and labelled `needs-plan`. The plan links it under its title; when the plan lands, the tracker links the plan and is labelled `plan`
-  instead. Its design stays in the plan.
+- **Tracked by an issue.** Before a plan lands, it gets a tracker: the issue its work came from, or a new one, titled `plan(<area>):`
+  and its name (`plan(sched): several conversations, the main one first`) and labelled `needs-plan`. The plan links it under its
+  title; when the plan lands, the tracker links the plan and is labelled `plan` instead. Its design stays in the plan.
 - **A sub-issue for each step.** Each independently adopted step gets a sub-issue when its design lands, a later one too, titled with
   its step's number (`sched: turns (step 1)`). An existing issue is reused only if it covers exactly that step. Earlier pull requests
   of a step refer to it, and the one that finishes it closes it. A plan without separate steps has its tracker alone.
