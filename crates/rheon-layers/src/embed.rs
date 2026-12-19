@@ -141,6 +141,20 @@ impl NGramHash {
         TensorDesc::new(DType::U32, [self.n.saturating_sub(1)])
     }
 
+    /// Fails unless every row it names is one of tables of `rows` rows: each table's first row and its size within them.
+    pub fn check_rows(&self, rows: u64) -> Result<()> {
+        let mut ends =
+            (self.offsets.iter().zip(&self.sizes)).map(|(offset, size)| offset.checked_add(*size));
+        let within = |end: Option<u64>| end.is_some_and(|end| end <= rows);
+        if self.offsets.len() != self.sizes.len() || !ends.all(within) {
+            return Err(Error::Shape(format!(
+                "tables of {rows} rows, which a hash of sizes {:?} at {:?} reads past",
+                self.sizes, self.offsets
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether the settings fit each other, and every id fits `u32`.
     pub fn check(&self) -> Result<()> {
         let tables = self

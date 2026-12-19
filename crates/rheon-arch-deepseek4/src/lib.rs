@@ -15,6 +15,7 @@ mod config;
 mod model;
 mod ngrams;
 mod numpy;
+mod spec;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod tokens;
@@ -27,8 +28,9 @@ pub use attention::{
 };
 pub use config::{Config, ExpertSettings, Layer, NGramSettings, Rotation};
 pub use model::{
-    DeepSeek, DeepSeek4, DeepSeekOps, Experts, HostRouter, Route, attention, catalog, expert_names,
-    hyper, load, routers, uses,
+    DeepSeek, DeepSeek4, DeepSeekOps, Experts, HostRouter, Route, catalog, expert_names, hyper,
+    load, routers, uses,
 };
 pub use ngrams::{NGrams, NGramsParams, NGramsWeights};
+pub use spec::{NGramsSpec, SparseSpec, SparseWidths};
 pub use tokens::{HashSettings, hash, token_map};

@@ -2,14 +2,13 @@
 //! routes pick them, its n-gram tables' rows read from disk, under the arithmetic its reference is replayed from. The tuning for one
 //! host is [`TUNING`]; each host adds its own paths and room.
 
-use std::{collections::BTreeMap, slice, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use rheon_arch_deepseek4::{Config, DeepSeekOps, token_map};
 use rheon_core::{
     DType, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles, LayerNames,
     Profile, ReadBack, Result, TensorSource,
 };
-use rheon_decoder::spec::OpenTables as _;
 use rheon_experts::Home;
 use rheon_experts_ssd::DiskRows;
 use rheon_layers::moe::{Best, MoeBlock, OnHost, RouteSteps, SqrtSoftplus, Swiglu};
@@ -32,7 +31,7 @@ pub const TUNING: &str = include_str!("../../ready/deepseek4.toml");
 
 /// The model's routed experts, in format `Q`.
 pub type Experts<Q> = rheon_arch_deepseek4::Experts<Q>;
-/// An n-gram table: its values and its scales, each read from disk.
+/// An n-gram table: its values and its scales, each read from disk and joined by the model's description.
 pub type Rows = ScaledRows<DiskRows, DiskRows>;
 /// The model on backend `B`, its matrices in format `Q`, over store `S`, routed on the host.
 pub type Model<B, Q, S> = rheon_arch_deepseek4::DeepSeek<B, Q, S, OnHost, Rows>;
@@ -202,8 +201,8 @@ where
 {
     type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
 
-    /// Each n-gram table's values and scales read from the checkpoint's files by `tables`; the tokens' map they hash read of the folder's
-    /// `tokenizer.json`.
+    /// Each plane of each n-gram table, its values and its scales, read from the checkpoint's files by `tables`; the tokens' map they hash
+    /// read of the folder's `tokenizer.json`.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Prepared<'a, T, Q>,
@@ -212,20 +211,13 @@ where
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let folder = &prepared.folder;
         let (map, count) = token_map_in(folder, tables)?;
-        let plane = |name: &String| (tables.open(slice::from_ref(name))?).ok_or_else(in_memory);
-        let open = |names: &[String]| match names {
-            [values, scales] => ScaledRows::new(plane(values)?, plane(scales)?),
-            _ => Err(Error::InvalidConfig(format!(
-                "an n-gram table of {names:?}"
-            ))),
-        };
         let model = rheon_arch_deepseek4::load(
             backend,
             &prepared.config,
             (&folder.format, &folder.tensors),
             parts,
             |_, _, _| Ok(OnHost),
-            ((&map, count), &open),
+            ((&map.into(), count), tables),
         )?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded::new(model, config, state))

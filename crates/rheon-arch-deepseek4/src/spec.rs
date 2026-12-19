@@ -1,0 +1,572 @@
+//! DeepSeek-V4.1's own pieces, described: its attention ([`SparseSpec`]) and its n-grams ([`NGramsSpec`]), each of a model's config,
+//! loaded by its description as rheon's pieces are.
+
+use std::{fmt, slice, sync::Arc};
+
+use rheon_core::{
+    DType, Error, Profile, QuantFormat, Result, TableRows, TensorSource,
+    ir::{Effect, StateUse},
+};
+use rheon_decoder::{
+    Holds, Tables,
+    spec::{
+        Compared, Describe, LoadCx, LoadMixer, LoadTokens, Named, OpenTables, StateParamsOf,
+        TokensChoice, Value, exact, frequencies, joined, named, ngram_hash,
+    },
+};
+use rheon_layers::{
+    attn::{Frequencies, Scaling, Weighting},
+    base::{BiasedLinear, Embedding, Product},
+    embed::{KeyedGate, NGramHash, NGramIds},
+};
+use rheon_quant_fp::ScaledRows;
+use rheon_states::Recurrent;
+use serde_json::json;
+
+use crate::{
+    Candidates, Config, Groups, HashSettings, IndexParams, IndexWeights, NGrams, NGramsParams,
+    NGramsWeights, OutputParams, OutputWeights, SourceWeights, Sparse, SparseOps, SparseParams,
+    SparseWeights, WindowWeights, WriteParams, hash,
+};
+
+/// [`Sparse`]'s description: its heads, low ranks, window and groups, the role its layer plays among the others, its profile, which
+/// says how its read weighs picks, and the frequencies its kind of layer turns by. Its tensors are named as the authors' checkpoints
+/// name them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SparseSpec {
+    /// Query heads.
+    pub heads: usize,
+    /// Width of the one key-value head.
+    pub head: usize,
+    /// Its last channels, which turn.
+    pub rope: usize,
+    /// Width of the low-rank query.
+    pub q_lora: usize,
+    /// Width of a group's product of the output.
+    pub o_lora: usize,
+    /// Groups of heads of the output.
+    pub groups: usize,
+    /// Rows of the window.
+    pub window: usize,
+    /// Rows of each group that compresses into an entry: 0 for a layer that reads its window alone.
+    pub ratio: usize,
+    /// Of the norms.
+    pub eps: f32,
+    /// The index's heads, the width of its keys, and the entries a row picks.
+    pub index: [usize; 3],
+    /// Whether it writes the entries and keys it reads.
+    pub source: bool,
+    /// Whether it picks the entries it reads by an index of its own.
+    pub indexes: bool,
+    /// What it does with candidate blocks.
+    pub candidates: Candidates,
+    /// Whether it passes its picks on, to later layers.
+    pub passes_picks: bool,
+    /// How its scores and read round.
+    pub profile: Profile,
+    /// What its rows turn by.
+    pub frequencies: Frequencies,
+}
+
+impl SparseSpec {
+    /// Layer `layer`'s of a model of `c`, one of its layers.
+    pub fn of(c: &Config, layer: usize) -> Self {
+        let ratio = c.layers[layer].ratio;
+        let candidates = match c.candidates {
+            Some((at, kept)) if at == layer && c.candidates_read(layer) => Candidates::Writes(kept),
+            _ if c.reads_candidates(layer) => Candidates::Reads,
+            _ => Candidates::None,
+        };
+        Self {
+            heads: c.heads,
+            head: c.head,
+            rope: c.rope,
+            q_lora: c.q_lora,
+            o_lora: c.o_lora,
+            groups: c.groups,
+            window: c.window,
+            ratio,
+            eps: c.eps,
+            index: c.index,
+            source: c.writes_entries(layer),
+            indexes: c.indexes(layer),
+            candidates,
+            passes_picks: c.picks_read(layer),
+            profile: c.profile,
+            frequencies: turned(c, ratio),
+        }
+    }
+
+    /// Its settings, of rows of `dtype`, `hidden` wide. Fails unless its widths fit ([`widths`](Self::widths)).
+    pub fn params(&self, dtype: DType, hidden: usize) -> Result<SparseParams> {
+        let widths = self.widths()?;
+        let [index_heads, key, topk] = self.index;
+        let index = self.indexes.then_some(IndexParams {
+            dtype,
+            heads: index_heads,
+            dim: key,
+            rope: self.rope,
+            ratio: self.ratio,
+            topk,
+            profile: self.profile,
+        });
+        Ok(SparseParams {
+            write: WriteParams {
+                dtype,
+                hidden,
+                head: self.head,
+                rope: self.rope,
+                key,
+                ratio: self.ratio,
+                eps: self.eps,
+            },
+            heads: self.heads,
+            q_lora: self.q_lora,
+            window: self.window,
+            source: self.source,
+            index,
+            topk,
+            candidates: self.candidates,
+            passes_picks: self.passes_picks,
+            output: OutputParams {
+                dtype,
+                groups: self.groups,
+                width: widths.group,
+                rank: self.o_lora,
+                hidden,
+            },
+            // As the authors' kernel reads, or rheon's own.
+            weighting: match self.profile {
+                Profile::Replay => Weighting::Blocks {
+                    slots: 64,
+                    rounded: DType::BF16,
+                },
+                Profile::Native => Weighting::Wide,
+            },
+        })
+    }
+
+    /// The widths of its products, each checked: its heads, a group of them, which must divide them exactly, the groups' products and,
+    /// where it has an index, the index's heads. Fails too unless its frequencies turn its `rope` channels, a positive even number,
+    /// within its head and, where its role makes or reads index keys, within those keys.
+    pub fn widths(&self) -> Result<SparseWidths> {
+        let [index_heads, key, _] = self.index;
+        let heads = self.heads.checked_mul(self.head);
+        let group = heads
+            .filter(|&heads| self.groups > 0 && heads % self.groups == 0)
+            .map(|heads| heads / self.groups);
+        let ranks = self.groups.checked_mul(self.o_lora);
+        let index = (self.indexes)
+            .then(|| index_heads.checked_mul(key).ok_or(()))
+            .transpose();
+        let (Some(heads), Some(group), Some(ranks), Ok(index)) = (heads, group, ranks, index)
+        else {
+            return Err(Error::Shape(format!(
+                "a DeepSeek-V4.1 attention of {} heads of {} in {} groups of rank {}, its index {:?}",
+                self.heads, self.head, self.groups, self.o_lora, self.index
+            )));
+        };
+
+        // Turned channels come in pairs, in the head and in the index keys its role uses.
+        let keyed = self.source || self.indexes;
+        let paired = self.rope > 0 && self.rope.is_multiple_of(2);
+        let fits = self.rope <= self.head && (!keyed || self.rope <= key);
+        if !paired || !fits || self.frequencies.dim != self.rope {
+            return Err(Error::Shape(format!(
+                "a DeepSeek-V4.1 attention turning {} channels by frequencies {} wide, of a head of {} and keys of {key}",
+                self.rope, self.frequencies.dim, self.head
+            )));
+        }
+        Ok(SparseWidths {
+            heads,
+            group,
+            ranks,
+            index,
+        })
+    }
+
+    /// The names of the matrices its role reads, under its own: not its sinks, which are read as they are stored.
+    fn parts(&self) -> Vec<&'static str> {
+        let mut parts = vec!["wq_a", "q_norm", "wq_b", "wkv", "kv_norm", "wo_a", "wo_b"];
+        if self.source {
+            parts.extend(["compressor.wkv", "compressor.norm"]);
+            if self.ratio > 1 {
+                parts.push("compressor.wgate");
+            }
+            parts.extend(["indexer.wk", "indexer.k_norm"]);
+        }
+        if self.indexes {
+            parts.extend(["indexer.wq_b", "indexer.weights_proj"]);
+        }
+        parts
+    }
+}
+
+/// The widths of a [`SparseSpec`]'s products.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparseWidths {
+    /// Its heads': `heads · head`.
+    pub heads: usize,
+    /// A group's of them, of the output: `heads · head / groups`.
+    pub group: usize,
+    /// The groups' products: `groups · o_lora`.
+    pub ranks: usize,
+    /// The index's heads', `heads · key`, where it has an index.
+    pub index: Option<usize>,
+}
+
+/// The frequencies of a layer of `c` of compression `ratio`: its compressed layers' `YaRN`, or plain for a window alone.
+fn turned(c: &Config, ratio: usize) -> Frequencies {
+    let r = c.rotation;
+    if ratio > 0 {
+        Frequencies {
+            dim: c.rope,
+            theta: r.compressed,
+            scaling: Scaling::Yarn {
+                factor: r.factor,
+                original: r.original,
+                beta_fast: r.beta[0],
+                beta_slow: r.beta[1],
+            },
+        }
+    } else {
+        Frequencies {
+            dim: c.rope,
+            theta: r.theta,
+            scaling: Scaling::None,
+        }
+    }
+}
+
+impl Describe for Sparse {
+    type Description = SparseSpec;
+}
+
+/// Its products' and norms', and where its role reads them, its compressor's and index's: not its sinks, read as stored.
+impl Named for SparseSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        (self.parts().into_iter())
+            .map(|part| joined(under, part))
+            .collect()
+    }
+}
+
+/// Its states are its run's uses: its window, which it writes, then the entries and keys it reads, if any, which it writes at a source.
+/// `wo_a` is read as row slices of one matrix, a group's each; its rotation table is that of its kind of layer, shared.
+impl<B: SparseOps<Q>, Q: QuantFormat> LoadMixer<B, Q, Sparse> for SparseSpec {
+    fn states<T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+        uses: &[StateUse],
+    ) -> Result<Vec<StateParamsOf<Sparse, B, Q>>> {
+        let own = self.params(cx.dtype, cx.hidden)?.states()?;
+        let effects: Vec<Effect> = own.iter().map(|&(_, effect)| effect).collect();
+        if !effects
+            .iter()
+            .copied()
+            .eq(uses.iter().map(|used| used.effect))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "a DeepSeek-V4.1 attention of {effects:?} run with {uses:?}"
+            )));
+        }
+        let written = own
+            .into_iter()
+            .filter(|&(_, effect)| effect == Effect::Writes);
+        Ok(written.map(|(params, _)| params).collect())
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(SparseParams, SparseWeights<B::Matrix, B>)> {
+        // Its widths are checked before its table is made or anything is read.
+        let params = self.params(cx.dtype, cx.hidden)?;
+        let widths = self.widths()?;
+        let frequencies = cx.table(&self.frequencies)?;
+        let (l, hidden) = (cx.loader, cx.hidden);
+        let name = |part: &str| joined(Some(name), part);
+        let norm = |part: &str, len| l.tensor(&name(&format!("{part}.weight")), &[len]);
+        let [index_heads, key, _] = self.index;
+        let (heads, head, q_lora, rank) = (self.heads, self.head, self.q_lora, self.o_lora);
+
+        // Each group's product of the output is its rows of one matrix.
+        let wo_a = (0..self.groups)
+            .map(|g| {
+                let shape = [widths.ranks, widths.group];
+                let rows = g * rank..(g + 1) * rank;
+                let matrix = l.rows(&name("wo_a"), shape, slice::from_ref(&rows))?;
+                Ok(Product { matrix, bias: None })
+            })
+            .collect::<Result<_>>()?;
+        let source = self
+            .source
+            .then(|| {
+                let wgate = (self.ratio > 1)
+                    .then(|| l.matrix(&name("compressor.wgate"), head, hidden))
+                    .transpose()?;
+                Ok::<_, Error>(SourceWeights {
+                    wkv: l.matrix(&name("compressor.wkv"), head, hidden)?,
+                    wgate,
+                    norm: norm("compressor.norm", head)?,
+                    wk: l.matrix(&name("indexer.wk"), key, head)?,
+                    k_norm: norm("indexer.k_norm", key)?,
+                })
+            })
+            .transpose()?;
+        let index = (widths.index)
+            .map(|index| {
+                Ok::<_, Error>(IndexWeights {
+                    wq_b: l.product(&name("indexer.wq_b"), [index, q_lora], false)?,
+                    weights_proj: l.matrix(&name("indexer.weights_proj"), index_heads, hidden)?,
+                })
+            })
+            .transpose()?;
+
+        let weights = SparseWeights {
+            wq_a: l.product(&name("wq_a"), [q_lora, hidden], false)?,
+            q_norm: norm("q_norm", q_lora)?,
+            wq_b: l.product(&name("wq_b"), [widths.heads, q_lora], false)?,
+            sink: l.tensor(&name("attn_sink"), &[heads])?,
+            frequencies,
+            window: WindowWeights {
+                wkv: l.product(&name("wkv"), [head, hidden], false)?,
+                norm: norm("kv_norm", head)?,
+            },
+            source,
+            index,
+            output: OutputWeights {
+                wo_a: Groups::new(wo_a),
+                wo_b: l.product(&name("wo_b"), [hidden, widths.ranks], false)?,
+            },
+        };
+        Ok((params, weights))
+    }
+}
+
+/// Its sizes, role, profile and frequencies.
+impl Compared for Sparse {
+    const PIECE: &'static str = "deepseek4_sparse";
+
+    fn compared(desc: &SparseSpec) -> Value {
+        json!({
+            "heads": desc.heads,
+            "head": desc.head,
+            "rope": desc.rope,
+            "q_lora": desc.q_lora,
+            "o_lora": desc.o_lora,
+            "groups": desc.groups,
+            "window": desc.window,
+            "ratio": desc.ratio,
+            "eps": exact(desc.eps),
+            "index": desc.index,
+            "source": desc.source,
+            "indexes": desc.indexes,
+            "candidates": named(&desc.candidates),
+            "passes_picks": desc.passes_picks,
+            "profile": named(&desc.profile),
+            "frequencies": frequencies(&desc.frequencies),
+        })
+    }
+}
+
+/// The planes of an n-gram table, as the authors' checkpoints name them under it: its values, then their scales.
+const PLANES: [&str; 2] = ["weight", "scale"];
+
+/// [`NGrams`]' description: its hash, its tables' rows and width, the streams, its gate's epsilon, and the token map its ids are
+/// mapped by. Its table is `embed`, two planes ([`PLANES`]) each opened alone and joined ([`ScaledRows`]); its keys' and value's
+/// product `wkv`; its gate the product of `q_weight` and `k_weight`, taken when it is loaded.
+#[derive(Clone, PartialEq)]
+pub struct NGramsSpec {
+    /// The hash of the compressed ids.
+    pub hash: NGramHash,
+    /// Rows of its tables, all its heads'.
+    pub rows: usize,
+    /// Width of a row of them.
+    pub width: usize,
+    /// Streams of a row.
+    pub streams: usize,
+    /// Added to the mean squares of the gate.
+    pub eps: f32,
+    /// The compressed id of each token id: one map on the host, which a load uploads once ([`LoadCx::ids`]).
+    pub map: Arc<[u32]>,
+}
+
+impl NGramsSpec {
+    /// The n-gram part before layer `layer` of a model of `c`, if it has one: its ids those of token map `map`, of `count` compressed
+    /// ids. Fails unless that count is the settings' and their pad is a token of the map.
+    pub fn of(c: &Config, (map, count): (&Arc<[u32]>, u32), layer: usize) -> Result<Option<Self>> {
+        let Some(n) = &c.ngrams else {
+            return Ok(None);
+        };
+        let Some(at) = n.layers.iter().position(|&l| l == layer) else {
+            return Ok(None);
+        };
+        if n.compressed != count {
+            return Err(Error::InvalidConfig(format!(
+                "a token map of {count} ids for n-grams of {}",
+                n.compressed
+            )));
+        }
+
+        // A history before the sequence is the pad's compressed id.
+        let fill = (map.get(n.pad as usize).copied())
+            .ok_or_else(|| Error::InvalidConfig("a pad past the token map".into()))?;
+        let settings = HashSettings {
+            n: n.longest,
+            heads: n.heads,
+            base: n.base,
+            vocabulary: u64::from(n.compressed),
+        };
+        let layer = u16::try_from(layer)
+            .map_err(|_| Error::InvalidConfig(format!("n-grams before layer {layer}")))?;
+        Ok(Some(Self {
+            hash: hash(&settings, (layer, at), fill)?,
+            rows: n.rows.get(at).copied().unwrap_or(0),
+            width: n.width,
+            streams: c.streams.0,
+            eps: c.eps,
+            map: Arc::clone(map),
+        }))
+    }
+
+    /// Its part's settings, of rows of `dtype` in streams `hidden` wide.
+    pub fn params(&self, dtype: DType, hidden: usize) -> NGramsParams {
+        NGramsParams {
+            hash: self.hash.clone(),
+            dtype,
+            streams: self.streams,
+            hidden,
+            width: self.width,
+            eps: self.eps,
+        }
+    }
+
+    /// Its tables, named under `name`: each plane opened alone by `open` and joined, refused if either would be read into memory; of
+    /// its rows.
+    fn tables<H: TableRows>(
+        &self,
+        name: &str,
+        open: &impl OpenTables<Rows = H>,
+    ) -> Result<ScaledRows<H, H>> {
+        let plane = |part: &str| {
+            let plane = joined(Some(name), &format!("embed.{part}"));
+            open.open(slice::from_ref(&plane))?.ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "DeepSeek-V4.1's n-gram tables are gathered by the host: {plane} was left to memory"
+                ))
+            })
+        };
+        let [values, scales] = PLANES;
+        let rows = ScaledRows::new(plane(values)?, plane(scales)?)?;
+        if rows.rows() != self.rows as u64 {
+            return Err(Error::InvalidConfig(format!(
+                "n-gram tables of {} rows for {}",
+                rows.rows(),
+                self.rows
+            )));
+        }
+        Ok(rows)
+    }
+}
+
+/// Its map by its length.
+impl fmt::Debug for NGramsSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NGramsSpec")
+            .field("hash", &self.hash)
+            .field("rows", &self.rows)
+            .field("width", &self.width)
+            .field("streams", &self.streams)
+            .field("eps", &self.eps)
+            .field("map", &format_args!("{} ids", self.map.len()))
+            .finish()
+    }
+}
+
+impl<R: 'static> Describe for NGrams<R> {
+    type Description = NGramsSpec;
+}
+
+/// Its tables are rows that the host gathers, of two planes each, as the opener opens them.
+impl<R: 'static> TokensChoice for NGrams<R> {
+    const TABLES: bool = true;
+    type Part<H: TableRows> = NGrams<ScaledRows<H, H>>;
+}
+
+/// Its product's: its gate's vectors are read as they are stored, and its table apart.
+impl Named for NGramsSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        vec![joined(under, "wkv")]
+    }
+
+    fn tables(&self, under: Option<&str>) -> Vec<String> {
+        vec![joined(under, "embed")]
+    }
+}
+
+/// Its state is the hashed history, of the model's kind. Its gate is `f32 [streams, hidden]`, and `wkv` `[(streams + 1) · hidden, ids ·
+/// width]`. A hash that reads past its tables' rows is refused before anything is read.
+impl<B, Q, S, H> LoadTokens<B, Q, S, NGrams<ScaledRows<H, H>>, H> for NGramsSpec
+where
+    B: NGramIds + Embedding<Q> + BiasedLinear<Q> + KeyedGate,
+    Q: QuantFormat,
+    S: Holds<B, Recurrent>,
+    H: TableRows,
+{
+    fn state<T: TensorSource>(&self, cx: &LoadCx<'_, B, Q, T>) -> Result<S::Params> {
+        Ok(S::of(self.params(cx.dtype, cx.hidden).state()))
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+        open: &impl OpenTables<Rows = H>,
+    ) -> Result<(NGramsParams, NGramsWeights<B::Matrix, B, ScaledRows<H, H>>)> {
+        let params = self.params(cx.dtype, cx.hidden);
+        self.hash.check_rows(self.rows as u64)?;
+        let keyed =
+            (self.streams.checked_add(1)).and_then(|streams| streams.checked_mul(cx.hidden));
+        let ids = self.hash.ids().checked_mul(self.width);
+        let (Some(keyed), Some(ids)) = (keyed, ids) else {
+            return Err(Error::Shape(format!(
+                "n-grams of {self:?} in rows {} wide",
+                cx.hidden
+            )));
+        };
+        let tables = self.tables(name, open)?;
+
+        // The gate is the product of two vectors, taken in the first.
+        let (l, gate_shape) = (cx.loader, [self.streams, cx.hidden]);
+        let [wkv, q, k] = ["wkv", "q_weight", "k_weight"].map(|part| joined(Some(name), part));
+        let mut gate = l.values(&q, &gate_shape)?;
+        for (q, k) in gate.iter_mut().zip(l.values(&k, &gate_shape)?) {
+            *q *= k;
+        }
+        let weights = NGramsWeights {
+            tables: Tables::FromHost(tables),
+            map: cx.ids(&self.map)?,
+            wkv: l.product(&wkv, [keyed, ids], false)?,
+            gate: l.f32s(&gate)?,
+        };
+        Ok((params, weights))
+    }
+}
+
+/// Its hash, its tables' sizes, the streams and epsilon, and its token map by its length: not where its tables' rows are.
+impl<R: 'static> Compared for NGrams<R> {
+    const PIECE: &'static str = "deepseek4_ngrams";
+
+    fn compared(desc: &NGramsSpec) -> Value {
+        json!({
+            "hash": ngram_hash(&desc.hash),
+            "rows": desc.rows,
+            "width": desc.width,
+            "streams": desc.streams,
+            "eps": exact(desc.eps),
+            "map": desc.map.len(),
+        })
+    }
+}
