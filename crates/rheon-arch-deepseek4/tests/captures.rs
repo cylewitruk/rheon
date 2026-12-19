@@ -8,6 +8,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{T, authors_cuts, layers, weighting, whole};
+use rheon_arch_deepseek4::{CANDIDATES, Config, HOME, picks_name, records};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     CacheRows, DType,
@@ -37,14 +38,31 @@ fn add(tensors: &mut Tensors, name: String, dtype: DType, bytes: Vec<u8>) {
     tensors.insert(name, (desc, bytes));
 }
 
+/// The number of each value of `c`'s records' spec, by its number there, that these captures were recorded under: each index's picks
+/// by its place among the indices, then the candidates.
+fn recorded_numbers(c: &Config) -> Vec<usize> {
+    let resolved = records(c, HOME).unwrap().resolve().unwrap();
+    let indices: Vec<usize> = (0..c.layers.len()).filter(|&l| c.indexes(l)).collect();
+    (resolved.values().iter())
+        .map(|name| {
+            let picks = indices.iter().position(|&l| picks_name(l) == *name);
+            picks.unwrap_or_else(|| {
+                assert_eq!(name, CANDIDATES);
+                indices.len()
+            })
+        })
+        .collect()
+}
+
 /// Each layer's attention from its own inputs, over the authors' steps and a row a step: the values it passes on (picks and
 /// candidates), what its read gives, its heads' values once those are turned back, and its output.
 fn each_layer<B: Runs>(b: &B, profile: Profile, tensors: &mut Tensors) {
     let c = whole::profiled(profile);
-    let rows = whole::tokens().0.len();
+    let (rows, numbers) = (whole::tokens().0.len(), recorded_numbers(&c));
     for (name, cuts) in [("authors", authors_cuts()), ("rows", (1..=rows).collect())] {
         let ran = layers::run_layers(b, &c, ("model_run", &cuts), weighting(profile));
         for (value, bytes) in ran.passed {
+            let value = numbers[usize::from(value)];
             add(
                 tensors,
                 format!("layers.{name}.passed.{value}"),

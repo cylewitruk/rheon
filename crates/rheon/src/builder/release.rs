@@ -225,6 +225,14 @@ impl<Q: FromFiles, S: Sizes<Model: FromFolder<Q>>> FromFolder<Q> for Release<S> 
         S::Model::prepare(tensors, config, options)
     }
 
+    fn prepare_serving<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (ConfigOf<Self>, &Value),
+        options: &OptionsOf<Self>,
+    ) -> Result<Self::Prepared<'a, T>> {
+        S::Model::prepare_serving(tensors, config, options)
+    }
+
     fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
         S::Model::shared(prepared)
     }

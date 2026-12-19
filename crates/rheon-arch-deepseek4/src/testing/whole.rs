@@ -1,15 +1,19 @@
-//! The made-up DeepSeek-V4.1 whole, on any backend: loading it, its steps, and the invariances it holds to whatever the cuts, checks
-//! and sequences beside.
+//! The made-up DeepSeek-V4.1 whole, on any backend, built of its spec: loading it, its steps, and the invariances it holds to whatever
+//! the cuts, checks and sequences beside. Its hand loader's model beside it ([`by_hand`]), whose bytes its baselines hold the spec's to.
 
 use std::{collections::BTreeMap, fs, sync::Arc};
 
 use rheon_core::{
-    Architecture, Completion as _, Cut, DType, Drive, ExpertCatalog, ExpertKey, ExpertStore,
-    Profile, ReadBack, Routing, Sequence, Step, TableRows, TensorDesc, TensorSource, TensorView,
+    Architecture, Completion as _, Cut, DType, Drive, Error, ExpertCatalog, ExpertKey, ExpertStore,
+    Profile, ReadBack, Result, Routing, Sequence, Step, TableRows, TensorDesc, TensorSource,
+    TensorView,
     ir::{Bindings, Block, Bound, Effect, PlanCtx, Scored, StepPlan, StepShape, ValueKind},
     lower::Arch,
 };
-use rheon_decoder::spec::{LoadCx, LoadMixer as _, OpenTables};
+use rheon_decoder::{
+    Layout, Work,
+    spec::{Built, LoadCx, LoadMixer as _, OpenTables, build_shared},
+};
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
     base::Loader,
@@ -25,9 +29,10 @@ use rheon_testing::{
 use rheon_tokens::Tokens;
 use rheon_weights_safetensors::Safetensors;
 
-use super::{fixtures, ints};
+use super::{attention_uses, fixtures, ints};
 use crate::{
-    Config, DeepSeek, DeepSeekOps, Experts, SparseSpec, SparseState, catalog, load, token_map, uses,
+    Config, DeepSeek, DeepSeekChoices, DeepSeekOps, Experts, HOME, SparseSpec, SparseState,
+    catalog, load, spec, token_map,
 };
 
 /// What a backend runs the whole model with, and reads back.
@@ -41,10 +46,13 @@ impl<B> Runs for B where
 {
 }
 
-/// The made-up model, its experts from store `S`, its n-gram tables' rows `H` gathered by the host: by default every expert resident
-/// and the tables in memory.
-pub type Model<B, S = Resident<B>, H = ScaledRows<HostRows, HostRows>> =
-    DeepSeek<B, BlockFloat, S, OnHost, H>;
+/// The made-up model built of its spec, its experts from store `S`, each plane of its n-gram tables rows `H` that the host gathers:
+/// by default every expert resident and the tables in memory.
+pub type Model<B, S = Resident<B>, H = HostRows> = Built<DeepSeekChoices, B, BlockFloat, S, H>;
+
+/// The same, loaded by its hand loader.
+pub type ByHand<B, S = Resident<B>, H = HostRows> =
+    DeepSeek<B, BlockFloat, S, OnHost, ScaledRows<H, H>>;
 
 /// A sequence of model `A`.
 pub type Seq<B, A = Model<B>> = Sequence<<A as Architecture<B>>::State, B>;
@@ -91,19 +99,34 @@ pub fn loaded<B: Runs>(
     config: &Config,
     map: impl FnOnce(Vec<u32>, u32) -> (Vec<u32>, u32),
     rows: impl Fn(Vec<u8>) -> Vec<u8>,
-) -> rheon_core::Result<Model<B>> {
+) -> Result<Model<B>> {
     let source = Arc::new(fixtures().file("model"));
-    let resident = |b: &B, catalog: &Arc<_>| {
-        let reader = SourceReader::new(Arc::clone(catalog), Arc::clone(&source));
-        let keys = catalog.layers().flat_map(|(layer, experts)| {
-            (0..experts.count()).map(move |e| ExpertKey {
-                layer,
-                expert: u16::try_from(e).unwrap(),
-            })
-        });
-        Resident::load(b, &reader, keys)
-    };
-    loaded_with(b, (config, &source), map, resident, &planes(&*source, rows))
+    let store = |b: &B, catalog: &Arc<_>| resident(b, catalog, &source);
+    loaded_with(b, (config, &*source), map, store, &planes(&*source, rows))
+}
+
+/// The made-up model of `config` on `b` by its hand loader, every expert held, its tables in memory.
+pub fn by_hand<B: Runs>(b: &B, config: &Config) -> ByHand<B> {
+    let source = Arc::new(fixtures().file("model"));
+    let store = |b: &B, catalog: &Arc<_>| resident(b, catalog, &source);
+    let open = planes(&*source, |rows| rows);
+    by_hand_with(b, (config, &*source), store, &open).unwrap()
+}
+
+/// Every expert of `catalog`, held on `b`, read from `source`.
+fn resident<B: Runs>(
+    b: &B,
+    catalog: &Arc<ExpertCatalog<Experts<BlockFloat>>>,
+    source: &Arc<Checkpoint>,
+) -> Result<Resident<B>> {
+    let reader = SourceReader::new(Arc::clone(catalog), Arc::clone(source));
+    let keys = catalog.layers().flat_map(|(layer, experts)| {
+        (0..experts.count()).map(move |e| ExpertKey {
+            layer,
+            expert: u16::try_from(e).unwrap(),
+        })
+    });
+    Resident::load(b, &reader, keys)
 }
 
 /// What opens each plane of a table of `source` as rows the host gathers, of the one tensor its names name, its bytes as `rows` makes
@@ -111,7 +134,7 @@ pub fn loaded<B: Runs>(
 pub fn planes<'s>(
     source: &'s impl TensorSource,
     rows: impl Fn(Vec<u8>) -> Vec<u8> + 's,
-) -> impl Fn(&[String]) -> rheon_core::Result<HostRows> + 's {
+) -> impl Fn(&[String]) -> Result<HostRows> + 's {
     move |names| {
         let view = source.require_any(&names[0])?;
         let width = view.desc().shape[1];
@@ -119,15 +142,46 @@ pub fn planes<'s>(
     }
 }
 
-/// The made-up model of `config` on `b`, its weights from `source`, its token map and count as `map` makes them of the tokenizer's,
-/// its experts from the store that `store` makes of their catalog, each plane of its tables' rows as `open` opens it.
+/// The fixture tokenizer's token map and count, as `map` makes them.
+fn token_map_of(map: impl FnOnce(Vec<u32>, u32) -> (Vec<u32>, u32)) -> Result<(Arc<[u32]>, u32)> {
+    let tokens = Tokens::from_tokenizer_json(fixtures().path("tokenizer.json"))
+        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    let (ids, count) = token_map(&tokens)?;
+    let (ids, count) = map(ids, count);
+    Ok((ids.into(), count))
+}
+
+/// The made-up model of `config` built of its spec on `b`, its weights from `source`, its token map and count as `map` makes them of
+/// the tokenizer's, its experts from the store that `store` makes of their catalog, each plane of its tables' rows as `open` opens it.
 pub fn loaded_with<B: Runs, S, R>(
     b: &B,
-    (config, source): (&Config, &Checkpoint),
+    (config, source): (&Config, &impl TensorSource),
     map: impl FnOnce(Vec<u32>, u32) -> (Vec<u32>, u32),
-    store: impl FnOnce(&B, &Arc<ExpertCatalog<Experts<BlockFloat>>>) -> rheon_core::Result<S>,
+    store: impl FnOnce(&B, &Arc<ExpertCatalog<Experts<BlockFloat>>>) -> Result<S>,
     open: &impl OpenTables<Rows = R>,
-) -> rheon_core::Result<Model<B, S, ScaledRows<R, R>>>
+) -> Result<Model<B, S, R>>
+where
+    S: ExpertStore<B> + Send + Sync + 'static,
+    R: TableRows,
+{
+    let format = super::format();
+    let (map, count) = token_map_of(map)?;
+    let resolved = spec(config, (&map, count), HOME)?.resolve()?;
+    let resolved = Arc::new(resolved.typed(&format, source)?);
+    let catalog = Arc::new(catalog(config, &format, source)?);
+    let store = store(b, &catalog)?;
+    let backend = Arc::new(b.clone());
+    build_shared(resolved, backend, &format, source, (catalog, store), open)
+}
+
+/// The made-up model of `config` on `b` by its hand loader, its weights from `source`, its experts from the store that `store` makes of
+/// their catalog, each plane of its tables' rows as `open` opens it.
+pub fn by_hand_with<B: Runs, S, R>(
+    b: &B,
+    (config, source): (&Config, &impl TensorSource),
+    store: impl FnOnce(&B, &Arc<ExpertCatalog<Experts<BlockFloat>>>) -> Result<S>,
+    open: &impl OpenTables<Rows = R>,
+) -> Result<ByHand<B, S, R>>
 where
     S: ExpertStore<B> + Send + Sync + 'static,
     R: TableRows,
@@ -135,10 +189,7 @@ where
     let format = super::format();
     let catalog = Arc::new(catalog(config, &format, source)?);
     let store = store(b, &catalog)?;
-    let tokens = Tokens::from_tokenizer_json(fixtures().path("tokenizer.json"))
-        .map_err(|e| rheon_core::Error::InvalidConfig(e.to_string()))?;
-    let (ids, count) = token_map(&tokens)?;
-    let (ids, count) = map(ids, count);
+    let (map, count) = token_map_of(|map, count| (map, count))?;
     let routed = |_: &B, _: &ExpertCatalog<Experts<BlockFloat>>, _: &S| Ok(OnHost);
     load(
         Arc::new(b.clone()),
@@ -146,7 +197,7 @@ where
         (&format, source),
         (catalog, store),
         routed,
-        ((&ids.into(), count), open),
+        ((&map, count), open),
     )
 }
 
@@ -216,12 +267,8 @@ pub fn picks_of(route: &Routing) -> Vec<Vec<(u16, f32)>> {
         .collect()
 }
 
-/// The plan of a step of `shape` of `config`'s model `A` on `b`, which scores every row.
-pub fn plan_of<B: Runs, A: Drive<B, Config = Config>>(
-    b: &B,
-    config: &Config,
-    shape: StepShape,
-) -> StepPlan<B> {
+/// The plan of a step of `shape` of model `A` of `config` on `b`, which scores every row.
+pub fn plan_of<B: Runs, A: Drive<B>>(b: &B, config: &A::Config, shape: StepShape) -> StepPlan<B> {
     A::plan(config, shape, &mut PlanCtx::new(b).scoring(Scored::Every)).unwrap()
 }
 
@@ -238,7 +285,7 @@ pub enum At {
 /// `accepted`; staged as a check stages its rows if `checked`. Cut where the model lands, and after every stage if `every`; at each
 /// cut, `watch` is told [`At::Ran`] of the stage before it if `every`, then [`At::Landed`]; and of the last stage once the step is
 /// done, if `every`.
-pub fn step_watched<B: Runs, A: Drive<B, Config = Config>>(
+pub fn step_watched<B: Runs, A: Drive<B>>(
     b: &B,
     (model, plan): (&A, &StepPlan<B>),
     sequences: &mut [&mut Seq<B, A>],
@@ -325,9 +372,9 @@ pub fn step_watched<B: Runs, A: Drive<B, Config = Config>>(
 
 /// The scores of every row of a step of `shape` of `sequences` on `b`, each of its `tokens`, each keeping its first `accepted`;
 /// staged as a check stages its rows if `checked`; and what it decided on its way.
-pub fn step_seen<B: Runs, A: Drive<B, Config = Config>>(
+pub fn step_seen<B: Runs, A: Drive<B>>(
     b: &B,
-    (model, config): (&A, &Config),
+    (model, config): (&A, &A::Config),
     sequences: &mut [&mut Seq<B, A>],
     tokens: &[&[u32]],
     (shape, accepted, checked): (StepShape, &[usize], bool),
@@ -378,9 +425,9 @@ pub fn step_seen<B: Runs, A: Drive<B, Config = Config>>(
 }
 
 /// The scores alone of [`step_seen`].
-pub fn step_of<B: Runs, A: Drive<B, Config = Config>>(
+pub fn step_of<B: Runs, A: Drive<B>>(
     b: &B,
-    model: (&A, &Config),
+    model: (&A, &A::Config),
     sequences: &mut [&mut Seq<B, A>],
     tokens: &[&[u32]],
     shape: (StepShape, &[usize], bool),
@@ -398,9 +445,9 @@ pub fn shape_of(rows: usize) -> StepShape {
 }
 
 /// The scores of every row of `tokens`, a step of `sequence`, which keeps them all.
-pub fn step<B: Runs, A: Drive<B, Config = Config>>(
+pub fn step<B: Runs, A: Drive<B>>(
     b: &B,
-    model: (&A, &Config),
+    model: (&A, &A::Config),
     sequence: &mut Seq<B, A>,
     tokens: &[u32],
 ) -> Vec<f32> {
@@ -423,14 +470,14 @@ pub fn tokens() -> (Vec<u32>, usize) {
 pub fn logits_seen<B: Runs>(b: &B, config: &Config) -> (Vec<f32>, Vec<Seen>) {
     let model = model(b, config);
     let sequence = Sequence::new(model.state().unwrap());
-    logits_seen_of(b, (&model, config), sequence)
+    logits_seen_of(b, (&model, model.config()), sequence)
 }
 
 /// The logits of every row of `model` on `b` over the fixture's tokens, read by `sequence`, a prompt then a token at a time, and what
 /// each step decided.
-pub fn logits_seen_of<B: Runs, A: Drive<B, Config = Config>>(
+pub fn logits_seen_of<B: Runs, A: Drive<B>>(
     b: &B,
-    (model, config): (&A, &Config),
+    (model, config): (&A, &A::Config),
     mut sequence: Seq<B, A>,
 ) -> (Vec<f32>, Vec<Seen>) {
     let (tokens, prompt) = tokens();
@@ -451,17 +498,23 @@ pub fn logits<B: Runs>(b: &B, config: &Config) -> Vec<f32> {
     logits_seen(b, config).0
 }
 
-/// The n-grams' history each part keeps of `sequence`, by its state's number.
-pub fn histories<B: Runs>(b: &B, c: &Config, sequence: &Seq<B>) -> Vec<Vec<u8>> {
-    let n = c.ngrams.as_ref().unwrap();
-    let first = c.layers.len() + (0..c.layers.len()).filter(|&l| c.writes_entries(l)).count();
-    let size = (n.longest - 1) * 4;
-    (0..n.layers.len())
-        .map(|at| match sequence.state().kept(first + at) {
+/// The n-grams' history each part of `layout`, a model of `c`, keeps of `sequence`, in order.
+pub fn histories<B: Runs>(
+    b: &B,
+    (c, layout): (&Config, &Layout),
+    sequence: &Seq<B>,
+) -> Vec<Vec<u8>> {
+    let size = (c.ngrams.as_ref().unwrap().longest - 1) * 4;
+    let tokens = layout.iter().filter_map(|work| match work {
+        Work::Tokens(used) => Some(used.state),
+        _ => None,
+    });
+    tokens
+        .map(|state| match sequence.state().kept(usize::from(state)) {
             Some(KeptPaired::Plain(Or::First(kept))) => {
                 b.read_back(&kept.tensors[0]).unwrap()[kept.slot * size..][..size].to_vec()
             }
-            _ => panic!("no history {at}"),
+            _ => panic!("no history {state}"),
         })
         .collect()
 }
@@ -482,15 +535,19 @@ pub fn caches<B: Runs>(
         .collect()
 }
 
-/// The params of each attention state of the made-up model of `c`, by its number.
-pub fn state_params<B: Runs>(b: &B, c: &Config) -> BTreeMap<u16, StateParams<B>> {
-    state_params_of(b, c, (&super::format(), &fixtures().file("model")))
+/// The params of each attention state of the made-up model of `c`, of `layout`, by its number.
+pub fn state_params<B: Runs>(b: &B, c: &Config, layout: &Layout) -> BTreeMap<u16, StateParams<B>> {
+    state_params_of(
+        b,
+        (c, layout),
+        (&super::format(), &fixtures().file("model")),
+    )
 }
 
-/// The same of a model of `c` whose weights `source` holds in `format`.
+/// The same of a model of `c` and `layout` whose weights `source` holds in `format`.
 pub fn state_params_of<B: Runs>(
     b: &B,
-    c: &Config,
+    (c, layout): (&Config, &Layout),
     (format, source): (&BlockFloat, &impl TensorSource),
 ) -> BTreeMap<u16, StateParams<B>> {
     let loader = Loader {
@@ -500,9 +557,8 @@ pub fn state_params_of<B: Runs>(
     };
     let cx = LoadCx::new(loader, c.dtype, c.hidden);
     let mut states = BTreeMap::new();
-    for layer in 0..c.layers.len() {
+    for (layer, used) in attention_uses(layout).enumerate() {
         // Each state as the description of the layer that writes it says.
-        let used = uses(c, layer).unwrap();
         let made = SparseSpec::of(c, layer).states(&cx, &used.states).unwrap();
         let written = (used.states.iter()).filter(|u| u.effect == Effect::Writes);
         for (u, state) in written.zip(made) {
@@ -523,23 +579,28 @@ pub fn a_prompt_in_pieces_then_decoding_is_the_whole<B: Runs>(b: &B, profile: Pr
     let (tokens, _) = tokens();
     let all = step(
         b,
-        (&model, &c),
+        (&model, model.config()),
         &mut Sequence::new(model.state().unwrap()),
         &tokens,
     );
     let mut pieces = Sequence::new(model.state().unwrap());
     let mut got = Vec::new();
-    let states = state_params(b, &c);
+    let states = state_params(b, &c, model.config().resolved().layout());
     for (from, to) in [(0, 5), (5, 9), (9, 16)] {
-        got.extend(step(b, (&model, &c), &mut pieces, &tokens[from..to]));
+        got.extend(step(
+            b,
+            (&model, model.config()),
+            &mut pieces,
+            &tokens[from..to],
+        ));
         // Its caches are a replay's of the same rows.
         let mut replay = Sequence::new(model.state().unwrap());
-        step(b, (&model, &c), &mut replay, &tokens[..to]);
+        step(b, (&model, model.config()), &mut replay, &tokens[..to]);
         let same = caches(b, &states, &pieces) == caches(b, &states, &replay);
         assert!(same, "{profile:?}, caches after {to} rows");
     }
     for &token in &tokens[16..] {
-        got.extend(step(b, (&model, &c), &mut pieces, &[token]));
+        got.extend(step(b, (&model, model.config()), &mut pieces, &[token]));
     }
     assert_eq!(values::bits(&got), values::bits(&all), "{profile:?}");
 }
@@ -552,25 +613,31 @@ pub fn a_check_kept_in_none_part_or_whole_goes_on_as_a_replay_of_what_it_kept<B:
     let c = profiled(profile);
     let model = model(b, &c);
     let (tokens, _) = tokens();
-    let states = state_params(b, &c);
+    let states = state_params(b, &c, model.config().resolved().layout());
     for kept in [0, 1, 2, 4] {
         let mut checked = Sequence::new(model.state().unwrap());
-        step(b, (&model, &c), &mut checked, &tokens[..9]);
+        step(b, (&model, model.config()), &mut checked, &tokens[..9]);
         // A check of four rows from inside a group, the last two not the prompt's.
         let mut guesses = tokens[9..13].to_vec();
         guesses[2..].iter_mut().for_each(|t| *t = (*t + 7) % 277);
         let check = (StepShape::Verify { draft: 3 }, &[kept][..], true);
-        step_of(b, (&model, &c), &mut [&mut checked], &[&guesses], check);
+        step_of(
+            b,
+            (&model, model.config()),
+            &mut [&mut checked],
+            &[&guesses],
+            check,
+        );
         let mut replayed = Sequence::new(model.state().unwrap());
         let kept_tokens = [&tokens[..9], &guesses[..kept]].concat();
-        step(b, (&model, &c), &mut replayed, &kept_tokens);
+        step(b, (&model, model.config()), &mut replayed, &kept_tokens);
         let same = caches(b, &states, &checked) == caches(b, &states, &replayed);
         assert!(same, "{profile:?}, {kept} kept: caches");
         // Each goes on the same, a token at a time.
         for &token in &tokens[20..26] {
             let (got, want) = (
-                step(b, (&model, &c), &mut checked, &[token]),
-                step(b, (&model, &c), &mut replayed, &[token]),
+                step(b, (&model, model.config()), &mut checked, &[token]),
+                step(b, (&model, model.config()), &mut replayed, &[token]),
             );
             assert_eq!(
                 values::bits(&got),
@@ -588,23 +655,29 @@ pub fn a_check_kept_in_part_keeps_the_n_grams_history_of_a_replay<B: Runs>(
 ) {
     let c = profiled(profile);
     let model = model(b, &c);
+    let layout = model.config().resolved().layout();
     let (tokens, _) = tokens();
     for kept in [0, 1, 2, 4] {
         let mut checked = Sequence::new(model.state().unwrap());
-        step(b, (&model, &c), &mut checked, &tokens[..9]);
+        step(b, (&model, model.config()), &mut checked, &tokens[..9]);
         let check = (StepShape::Verify { draft: 3 }, &[kept][..], true);
         step_of(
             b,
-            (&model, &c),
+            (&model, model.config()),
             &mut [&mut checked],
             &[&tokens[9..13]],
             check,
         );
         let mut replayed = Sequence::new(model.state().unwrap());
-        step(b, (&model, &c), &mut replayed, &tokens[..9 + kept]);
+        step(
+            b,
+            (&model, model.config()),
+            &mut replayed,
+            &tokens[..9 + kept],
+        );
         assert_eq!(
-            histories(b, &c, &checked),
-            histories(b, &c, &replayed),
+            histories(b, (&c, layout), &checked),
+            histories(b, (&c, layout), &replayed),
             "{profile:?}, {kept} kept"
         );
     }
@@ -617,19 +690,20 @@ pub fn branches_from_inside_a_group_go_on_each_as_a_replay_of_its_own<B: Runs>(
 ) {
     let c = profiled(profile);
     let model = model(b, &c);
+    let layout = model.config().resolved().layout();
     let (tokens, _) = tokens();
     let mut whole = Sequence::new(model.state().unwrap());
-    let all = step(b, (&model, &c), &mut whole, &tokens);
+    let all = step(b, (&model, model.config()), &mut whole, &tokens);
     let mut trunk = Sequence::new(model.state().unwrap());
-    step(b, (&model, &c), &mut trunk, &tokens[..9]);
+    step(b, (&model, model.config()), &mut trunk, &tokens[..9]);
     let made = trunk.checkpoint();
     // The trunk goes on with other tokens; a branch from its checkpoint with the fixture's.
     let other = [5, 17, 2, 40];
-    let trunk_rows = step(b, (&model, &c), &mut trunk, &other);
+    let trunk_rows = step(b, (&model, model.config()), &mut trunk, &other);
     let mut replay = Sequence::new(model.state().unwrap());
     let replayed = step(
         b,
-        (&model, &c),
+        (&model, model.config()),
         &mut replay,
         &[&tokens[..9], &other[..]].concat(),
     );
@@ -639,21 +713,21 @@ pub fn branches_from_inside_a_group_go_on_each_as_a_replay_of_its_own<B: Runs>(
         "{profile:?}"
     );
     assert_eq!(
-        histories(b, &c, &trunk),
-        histories(b, &c, &replay),
+        histories(b, (&c, layout), &trunk),
+        histories(b, (&c, layout), &replay),
         "{profile:?}"
     );
     let mut branch = Sequence::new(model.state().unwrap());
     branch.restore(made).ok().unwrap();
-    let rest = step(b, (&model, &c), &mut branch, &tokens[9..]);
+    let rest = step(b, (&model, model.config()), &mut branch, &tokens[9..]);
     assert_eq!(
         values::bits(&rest),
         values::bits(&all[9 * c.vocab..]),
         "{profile:?}"
     );
     assert_eq!(
-        histories(b, &c, &branch),
-        histories(b, &c, &whole),
+        histories(b, (&c, layout), &branch),
+        histories(b, (&c, layout), &whole),
         "{profile:?}"
     );
 }
@@ -665,14 +739,14 @@ pub fn a_later_token_changes_no_earlier_row<B: Runs>(b: &B, profile: Profile) {
     let (mut tokens, _) = tokens();
     let all = step(
         b,
-        (&model, &c),
+        (&model, model.config()),
         &mut Sequence::new(model.state().unwrap()),
         &tokens,
     );
     tokens[20] = (tokens[20] + 1) % 277;
     let changed = step(
         b,
-        (&model, &c),
+        (&model, model.config()),
         &mut Sequence::new(model.state().unwrap()),
         &tokens,
     );
@@ -696,7 +770,12 @@ pub fn rows_beside_rows_of_other_lengths_decode_as_each_alone<B: Runs>(b: &B, pr
     let lengths = [23, 11, 4];
     let made = |length: usize| {
         let mut sequence = Sequence::new(model.state().unwrap());
-        step(b, (&model, &c), &mut sequence, &tokens[..length]);
+        step(
+            b,
+            (&model, model.config()),
+            &mut sequence,
+            &tokens[..length],
+        );
         sequence
     };
     let mut together: Vec<Seq<B>> = lengths.iter().map(|&l| made(l)).collect();
@@ -710,9 +789,9 @@ pub fn rows_beside_rows_of_other_lengths_decode_as_each_alone<B: Runs>(b: &B, pr
         false,
     );
     let mut refs: Vec<&mut Seq<B>> = together.iter_mut().collect();
-    let got = step_of(b, (&model, &c), &mut refs, &rows, shape);
+    let got = step_of(b, (&model, model.config()), &mut refs, &rows, shape);
     for (at, &length) in lengths.iter().enumerate() {
-        let alone = step(b, (&model, &c), &mut made(length), &next[at]);
+        let alone = step(b, (&model, model.config()), &mut made(length), &next[at]);
         assert_eq!(
             values::bits(&got[at * c.vocab..][..c.vocab]),
             values::bits(&alone),

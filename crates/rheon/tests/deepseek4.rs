@@ -1,6 +1,6 @@
-//! DeepSeek-V4.1 through the builder: the made-up model's folder, by ids, gives the bytes of its engine made by hand, on the CPU and on
-//! Metal; and every tensor the family loads of a checkpoint is there, stored as the checkpoint's headers say it is. Given its config in
-//! code, it holds to the tensors it reads, and one that doesn't hold together is refused before they are opened.
+//! DeepSeek-V4.1 through the builder: the made-up model's folder, by ids, gives the bytes of its engine made of its spec and made by
+//! hand, on the CPU and on Metal; and every tensor the family loads of a checkpoint is there, stored as the checkpoint's headers say it
+//! is. Given its config in code, it holds to the tensors it reads, and one that doesn't hold together is refused before they are opened.
 
 #![cfg(all(unix, feature = "backend-cpu", feature = "deepseek4"))]
 
@@ -16,12 +16,13 @@ use std::{
 #[cfg(all(target_os = "macos", feature = "backend-metal"))]
 use rheon::timed;
 use rheon::{
-    Backend, BlockEncoding, DType, Engine, ExpertKey, Experts, Listed, Minifloat, Result,
-    ScaleRule, TensorSource, TensorView,
+    Backend, BlockEncoding, DType, Engine, ExpertCatalog, ExpertKey, ExpertStore, Experts, Listed,
+    Minifloat, Result, ScaleRule, TensorSource, TensorView,
     builder::{
         deepseek4::{DeepSeek4, TUNING},
         store::{self, ExpertFiles, MakeStore, OnDemand},
     },
+    decoder::spec::build_shared,
     deepseek4::{self, Config, Layer},
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
@@ -117,53 +118,111 @@ fn settings(changes: &[&str]) -> Settings {
     layers.settings().unwrap()
 }
 
-/// The made-up model in `dir` made by hand on `backend`: every expert resident, its tables read from disk, on one rank with no pass.
-macro_rules! by_hand {
-    ($backend:expr, $dir:expr) => {{
-        let (backend, dir) = (Arc::new($backend), $dir);
-        let whole = document(dir);
-        let config: Config = serde_json::from_value(whole.clone()).unwrap();
-        let format = BlockFloat::deserialize(&whole["quantization_config"]).unwrap();
-        let tensors = Checkpoint::read(dir).unwrap();
-        let catalog = Arc::new(deepseek4::catalog(&config, &format, &tensors).unwrap());
-        let keys = catalog.layers().flat_map(|(layer, experts)| {
-            (0..experts.count()).map(move |e| ExpertKey {
-                layer,
-                expert: u16::try_from(e).unwrap(),
-            })
-        });
-        let reader = SourceReader::new(Arc::clone(&catalog), &tensors);
-        let store = Resident::load(&*backend, &reader, keys).unwrap();
-        let tokens = Tokens::from_tokenizer_json(dir.join("tokenizer.json")).unwrap();
-        let (map, count) = deepseek4::token_map(&tokens).unwrap();
-        let reading = Reading {
-            window: 4096,
-            threads: 2,
-            budget: 1 << 20,
-        };
-        let open = |names: &[String]| DiskRows::open(dir, names, reading);
-        let model = deepseek4::load(
-            Arc::clone(&backend),
-            &config,
-            (&format, &tensors),
-            (catalog, store),
-            |_, _, _| Ok(OnHost),
-            ((&map.into(), count), &open),
-        )
-        .unwrap();
+/// How the tables are read from disk by the engines made without the builder.
+const READING: Reading = Reading {
+    window: 4096,
+    threads: 2,
+    budget: 1 << 20,
+};
+
+/// The made-up model in `dir`: its config, its format and its tensors.
+fn folder(dir: &Path) -> (Config, BlockFloat, Checkpoint<Vec<u8>>) {
+    let whole = document(dir);
+    let config: Config = serde_json::from_value(whole.clone()).unwrap();
+    let format = BlockFloat::deserialize(&whole["quantization_config"]).unwrap();
+    (config, format, Checkpoint::read(dir).unwrap())
+}
+
+/// Every expert of `catalog` resident on `backend`, read from `tensors`.
+fn resident<B: Backend>(
+    backend: &B,
+    catalog: &Arc<ExpertCatalog<deepseek4::Experts<BlockFloat>>>,
+    tensors: &Checkpoint<Vec<u8>>,
+) -> Resident<B>
+where
+    Resident<B>: ExpertStore<B>,
+{
+    let keys = catalog.layers().flat_map(|(layer, experts)| {
+        (0..experts.count()).map(move |e| ExpertKey {
+            layer,
+            expert: u16::try_from(e).unwrap(),
+        })
+    });
+    let reader = SourceReader::new(Arc::clone(catalog), tensors);
+    Resident::load(backend, &reader, keys).unwrap()
+}
+
+/// The token map of the tokenizer in `dir`, and its count.
+fn token_map_in(dir: &Path) -> (Arc<[u32]>, u32) {
+    let tokens = Tokens::from_tokenizer_json(dir.join("tokenizer.json")).unwrap();
+    let (map, count) = deepseek4::token_map(&tokens).unwrap();
+    (map.into(), count)
+}
+
+/// Each pick of a greedy run of the engine of `$model` on `$backend`, the model in `$dir`: on one rank with no pass.
+macro_rules! greedy {
+    ($backend:expr, $model:expr, $dir:expr) => {{
+        let (backend, model) = ($backend, $model);
         let (config, state) = (model.config().clone(), model.state().unwrap());
         let queue = backend.new_queue().unwrap();
         let settings = EngineSettings {
             chunk: 512,
             picks_on_device: false,
             points: 8,
-            ends: rheon::sample::checkpoint_ends(dir).unwrap(),
+            ends: rheon::sample::checkpoint_ends($dir).unwrap(),
         };
         let mut engine =
             sched_single::Engine::new(backend, model, config, state, queue, (), settings, ())
                 .unwrap()
                 .choosing(Some(OnDevice));
         picks(&mut engine)
+    }};
+}
+
+/// The made-up model in `dir` made by hand on `backend`: every expert resident, its tables read from disk.
+macro_rules! by_hand {
+    ($backend:expr, $dir:expr) => {{
+        let (backend, dir) = (Arc::new($backend), $dir);
+        let (config, format, tensors) = folder(dir);
+        let catalog = Arc::new(deepseek4::catalog(&config, &format, &tensors).unwrap());
+        let store = resident(&*backend, &catalog, &tensors);
+        let open = |names: &[String]| DiskRows::open(dir, names, READING);
+        let (map, count) = token_map_in(dir);
+        let model = deepseek4::load(
+            Arc::clone(&backend),
+            &config,
+            (&format, &tensors),
+            (catalog, store),
+            |_, _, _| Ok(OnHost),
+            ((&map, count), &open),
+        )
+        .unwrap();
+        greedy!(backend, model, dir)
+    }};
+}
+
+/// The made-up model in `dir` built of its spec on `backend`, without the builder: every expert resident, its tables read from disk.
+macro_rules! by_spec {
+    ($backend:expr, $dir:expr) => {{
+        let (backend, dir) = (Arc::new($backend), $dir);
+        let (config, format, tensors) = folder(dir);
+        let catalog = Arc::new(deepseek4::catalog(&config, &format, &tensors).unwrap());
+        let store = resident(&*backend, &catalog, &tensors);
+        let open = |names: &[String]| DiskRows::open(dir, names, READING);
+        let (map, count) = token_map_in(dir);
+        let spec = deepseek4::spec(&config, (&map, count), deepseek4::HOME).unwrap();
+        let resolved = spec.resolve().unwrap().typed(&format, &tensors).unwrap();
+        let (resolved, experts) = (Arc::new(resolved), (catalog, store));
+        let built = build_shared(
+            resolved,
+            Arc::clone(&backend),
+            &format,
+            &tensors,
+            experts,
+            &open,
+        );
+        let model = built.unwrap();
+        greedy!(backend, model, dir)
     }};
 }
 
@@ -193,10 +252,11 @@ const ROOMS: [&[&str]; 2] = [
 ];
 
 #[test]
-fn the_made_up_model_through_the_builder_is_the_model_made_by_hand_on_the_cpu() {
+fn the_made_up_model_through_the_builder_is_its_spec_and_the_model_made_by_hand_on_the_cpu() {
     let made = made_up();
     let want = by_hand!(rheon::cpu::Backend::new(), &made.0);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
+    assert_eq!(by_spec!(rheon::cpu::Backend::new(), &made.0), want);
     for changes in ROOMS {
         let got = built!(rheon::cpu::Backend::new(), &made.0, settings(changes));
         assert_eq!(got, want, "{changes:?}");
@@ -205,10 +265,14 @@ fn the_made_up_model_through_the_builder_is_the_model_made_by_hand_on_the_cpu() 
 
 #[cfg(all(target_os = "macos", feature = "backend-metal"))]
 #[test]
-fn the_made_up_model_through_the_builder_is_the_model_made_by_hand_on_metal() {
+fn the_made_up_model_through_the_builder_is_its_spec_and_the_model_made_by_hand_on_metal() {
     let made = made_up();
     let want = by_hand!(rheon::metal::Backend::new().unwrap(), &made.0);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
+    assert_eq!(
+        by_spec!(rheon::metal::Backend::new().unwrap(), &made.0),
+        want
+    );
     for changes in ROOMS {
         let backend = rheon::metal::Backend::new().unwrap();
         let got = built!(backend, &made.0, settings(changes));
@@ -731,6 +795,70 @@ fn ranks_agree_on_how_products_round_their_inputs() {
             );
         }
     }
+}
+
+/// Two ranks whose `config.json`s say how their weights are quantized in other words, which read as the same format and arithmetic, are
+/// refused, naming what differs.
+#[test]
+fn ranks_whose_files_say_otherwise_how_weights_are_quantized_are_refused() {
+    let routed = made_up();
+    let named = changed(|config| config["quantization_config"]["fmt"] = "e4m3".into());
+    let format = |made: &Made| BlockFloat::deserialize(&document(&made.0)["quantization_config"]);
+    assert_eq!(format(&named).unwrap(), format(&routed).unwrap());
+    let (tensors, theirs) = (
+        Checkpoint::read(&routed.0).unwrap(),
+        Checkpoint::read(&named.0).unwrap(),
+    );
+
+    let (asks, answers) = inproc::link();
+    let (got, served) = thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::for_model::<DeepSeek4>()
+                .with_tensors(Tensors::new(&named.0, &theirs).stored_as::<BlockFloat>())
+                .using_backend(rheon::cpu::Backend::new())
+                .with_settings(settings(&["store.slots=40"]))
+                .serving_over(answers)
+                .serve_experts()
+        });
+        let routed = Engine::for_model::<DeepSeek4>()
+            .with_tensors(Tensors::new(&routed.0, &tensors).stored_as::<BlockFloat>())
+            .using_backend(rheon::cpu::Backend::new())
+            .with_settings(settings(&["store.slots=40"]))
+            .routing_over(asks, |ranks| ranks)
+            .build()
+            .and_then(|ready| ready.finish(Ok(())));
+        (routed, serving.join().unwrap())
+    });
+
+    let why = got.unwrap_err().to_string();
+    assert!(
+        why.contains("settings differ") && why.contains("quantization_config"),
+        "{why}"
+    );
+    assert!(served.is_err());
+}
+
+/// A rank that runs the model reads its folder's tokenizer, whose ids its n-grams hash, whether or not the engine takes text; and reads
+/// its tables from disk. A folder without a tokenizer, or tables left to memory, are refused.
+#[test]
+fn a_rank_that_runs_the_model_reads_its_tokenizer_and_its_tables_from_disk() {
+    let built = |made: &Made, changes: &[&str]| {
+        let tensors = Checkpoint::read(&made.0).unwrap();
+        let built = Engine::for_model::<DeepSeek4>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
+            .using_backend(rheon::cpu::Backend::new())
+            .with_settings(settings(changes))
+            .build();
+        built.and_then(|ready| ready.finish(Ok(())))
+    };
+    let bare = made_up();
+    fs::remove_file(bare.0.join("tokenizer.json")).unwrap();
+    let why = built(&bare, &["store.slots=40"]).unwrap_err().to_string();
+    assert!(why.contains("tokenizer.json"), "{why}");
+
+    let made = made_up();
+    let why = built(&made, &["store.slots=40", "tables.on_disk=false"]).unwrap_err();
+    assert!(why.to_string().contains("left to memory"), "{why}");
 }
 
 /// What the config says routed experts are stored in is what they are, or the folder is refused before a weight is read.

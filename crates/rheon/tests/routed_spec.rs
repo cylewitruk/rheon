@@ -50,6 +50,7 @@ use rheon::{
         self, Config, DTYPE, Lands, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
         Stays, picks, weights,
     },
+    tokens::Tokens,
     transport::inproc,
 };
 use rheon_testing::{steps::step, values};
@@ -724,7 +725,7 @@ impl<const SWAPPED: bool> Family for SpecFamily<SWAPPED> {
     }
 
     fn experts(config: &Config, options: &Options, home: Home) -> Result<Vec<LayerNames>> {
-        let resolved = SpecOfMadeUp::<SWAPPED>::spec(config, options, home)?.resolve()?;
+        let resolved = SpecOfMadeUp::<SWAPPED>::spec(config, options, home, None)?.resolve()?;
         let mut layers: Vec<LayerNames> = (resolved.experts()?.into_iter())
             .map(|(names, _)| names)
             .collect();
@@ -758,11 +759,14 @@ impl<const SWAPPED: bool> family::Model for SpecOfMadeUp<SWAPPED> {
 impl<const SWAPPED: bool> Specced for SpecOfMadeUp<SWAPPED> {
     type Choices = Landing;
 
-    fn spec(config: &Config, _: &Options, _: Home) -> Result<Spec<Landing>> {
+    fn spec(config: &Config, _: &Options, _: Home, _: Option<&Tokens>) -> Result<Spec<Landing>> {
         Ok(reordered(config, [9, 2]).rows(DTYPE))
     }
 
-    fn shared(options: &Options) -> Result<serde_json::Map<String, serde_json::Value>> {
+    fn shared(
+        options: &Options,
+        _: &serde_json::Value,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
         let model = serde_json::to_value(options)
             .map_err(|error| Error::InvalidConfig(error.to_string()))?;
         Ok([("activations".to_owned(), model)].into_iter().collect())
@@ -861,7 +865,7 @@ fn ranks_of_a_model_that_is_its_spec_share_what_its_options_change() {
             assert!(serving.unwrap().answered > 0);
         } else {
             let error = routing.expect_err("refused").to_string();
-            assert!(error.contains("options differ"), "{error}");
+            assert!(error.contains("settings differ"), "{error}");
             assert!(serving.is_err());
         }
     }

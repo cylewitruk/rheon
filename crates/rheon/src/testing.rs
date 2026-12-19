@@ -1174,6 +1174,14 @@ impl<M: FromFolder<Q>, Q: FromFiles> FromFolder<Q> for WithoutRouters<M> {
         M::prepare(tensors, config, options)
     }
 
+    fn prepare_serving<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (ConfigOf<M>, &Value),
+        options: &OptionsOf<M>,
+    ) -> Result<Self::Prepared<'a, T>> {
+        M::prepare_serving(tensors, config, options)
+    }
+
     fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
         M::shared(prepared)
     }

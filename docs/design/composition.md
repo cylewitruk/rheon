@@ -163,7 +163,12 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   its own (`Follows`) says what differs: token parts (none for the dense model), and what follows a mixer (a gated feed, or routed
   experts beside a scaled feed). Where only the experts' records are asked for (`Family::experts`, a migration's catalog), its spec
   declares the layer that guesses' experts without running that layer (`rheon_arch_qwen4::records`), so a layer rheon can't run is
-  neither described nor checked, and its experts are still taken; only the model that runs is checked whole.
+  neither described nor checked, and its experts are still taken; only the model that runs is checked whole. DeepSeek-V4.1's model is
+  its spec of its config and its token map, one host map (`rheon_arch_deepseek4::spec`): each layer its n-grams where it has them,
+  its attention, whose run uses its window, then its group's entries (`entries.{s}`, written at their source, read in the step
+  elsewhere) and passes picks (`picks.{i}`) and candidates by name, then its experts with the shared one beside. Its records' spec
+  declares the same layers without n-grams and reads no token map (`records`): its catalog and `Family::experts` read it, as does a
+  rank that serves.
 - **A piece of one's own** implements `Describe`, `Named` and its slot's loading beside its running trait, in its own crate;
   `examples/composed` composes a mixer of its own so, outside the workspace, and attention with a rotation of its own. DeepSeek-V4.1's
   crate describes its attention (`SparseSpec`: its states its run's uses, its widths and rotation checked before anything is read, its
@@ -250,9 +255,13 @@ serves experts asks for that alone, and of its backend only what runs experts (`
 and `RoutedBackend`, which also chooses tokens, are the routing rank's and a rank alone's. These are implemented once for every
 model composed in code (`Spec<C>`, of `FromSpec`: its catalog of `ExpertCatalog::held`, its routers of `family::gates`, the trunk's
 alone, guessed in the order its parts run their experts, the layer that guesses' last; the loaded model shares its resolved spec by `Arc`, `spec::build_shared`, and is handed what opens its tables), and a
-family's model that is its spec (`Specced`: its choices, its spec of its config, and what of its options changes what the spec computes)
-has them of its spec, its tensors its folder's, ranks sharing its rows' type and those options (under a name of their own) beside its
-config. Its experts' records are read by the names its spec gives them; those its family names (`Family::experts`) tell only how a
+family's model that is its spec (`Specced`: its choices, its spec of its config, and what of its options and its folder's `config.json`
+changes what the spec computes) has them of its spec, its tensors its folder's, ranks sharing its rows' type and those settings (under a
+name of their own) beside its config: DeepSeek-V4.1's `quantization_config`, compared apart from the experts' arithmetic. Preparation
+knows its rank's role: a rank that serves experts prepares the spec it serves by (`FromFolder::prepare_serving`, `Specced::served`, by
+default the model's own), DeepSeek-V4.1's records' spec, which reads no tokenizer and opens no table; a rank that routes, or one
+alone, prepares the whole spec. Where a spec asks (`Specced::TOKENIZER`), it is handed its folder's tokenizer, whether or not the
+engine takes text, and a folder without one is refused. Its experts' records are read by the names its spec gives them; those its family names (`Family::experts`) tell only how a
 folder keeps them. A family's dense model that is its spec (`Specced`, `Kind = Dense`) has `LoadDense` of it, implemented once as a
 dense model composed in code loads (`DenseSpec`, with a layer that guesses or without): Llama's and Qwen4's; a spec that routes to experts isn't loaded so. A release forwards its
 model's order. A `Release` is a model held to the sizes it was released in (`Glm53Flash`, `Qwen4_35B_A3B`): a folder of others is
@@ -262,7 +271,8 @@ refused when the engine is built, naming the first that differs.
 `DeserializeOwned`. A family's model may be given its config in code, a value of its family's `Config`: by `with_config`, which must be
 what its folder's `config.json` reads as, where it has one, or is refused; by `override_config`, whatever that says. The config that
 runs is that one, or the one read, with what the family takes of its options applied once (`Family::running`), and checked once
-(`Family::validate`, its architecture's own, which parsing calls too), before any tensor is opened, on the paths that run it; reading a
+(`Family::validate`, its architecture's own, which parsing calls too), before any tensor is opened, on the paths that run it or
+serve its experts (DeepSeek-V4.1's pins `Profile::Replay` there); reading a
 folder alone (migrations, detection) parses it as before; a release's sizes are checked on it. Neither step changes the tensors: each
 the model reads is held to its shape when it is read, and the format to the folder's files and the call before any is, as for a config
 read. The folder's `config.json`, if there is one, still says how weights are quantized, and is the document a family shares of. A reply
@@ -270,8 +280,8 @@ ends as the folder's files say where the config is the file's (read, or given eq
 `generation_config.json`'s end tokens, else the given config's; the chat format's defaults are read by the same rule. A family's model
 without a folder is composed in code: `Engine::composed` of its spec. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family's model that is
 its spec, as Llama's is, is loaded by the spec of the config it read, and runs with the resolved spec and what loading found
-(`Running`, `Loaded::of_decoder`), the model `Engine::composed` builds of that spec; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's and Qwen4's run
-with their resolved specs.
+(`Running`, `Loaded::of_decoder`), the model `Engine::composed` builds of that spec; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's, Qwen4's
+and DeepSeek-V4.1's run with their resolved specs.
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
 ([above](#models-composed-in-code)), token parts and a layer that guesses among them: the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by

@@ -10,7 +10,6 @@ repository.workspace = true
 # The made-up model, the authors' runs of it, and the model and its layers on any backend, for tests of what runs a model.
 testing = [
     "dep:half",
-    "dep:rheon-experts",
     "dep:rheon-testing",
     "dep:rheon-weights-safetensors",
 ]
@@ -19,7 +18,7 @@ testing = [
 half = { workspace = true, optional = true }
 rheon-core.workspace = true
 rheon-decoder.workspace = true
-rheon-experts = { workspace = true, optional = true }
+rheon-experts.workspace = true
 rheon-layers.workspace = true
 rheon-mixers.workspace = true
 rheon-quant-fp.workspace = true
@@ -35,7 +34,6 @@ rheon-arch-deepseek4 = { path = ".", features = ["testing"] }
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-fp"] }
 rheon-backend-cuda = { workspace = true, features = ["quant-fp"] }
-rheon-experts.workspace = true
 rheon-tokens.workspace = true
 rheon-testing = { workspace = true, features = ["baselines"] }
 rheon-weights-safetensors.workspace = true

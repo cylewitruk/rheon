@@ -1,33 +1,246 @@
-//! DeepSeek-V4.1's own pieces, described: its attention ([`SparseSpec`]) and its n-grams ([`NGramsSpec`]), each of a model's config,
-//! loaded by its description as rheon's pieces are.
+//! DeepSeek-V4.1 as a spec ([`spec`], and its records' [`records`]), and its own pieces, described: its attention ([`SparseSpec`]) and
+//! its n-grams ([`NGramsSpec`]), each of a model's config, loaded by its description as rheon's pieces are.
 
 use std::{fmt, slice, sync::Arc};
 
 use rheon_core::{
-    DType, Error, Profile, QuantFormat, Result, TableRows, TensorSource,
+    CombineOrder, DType, Error, ExpertCatalog, Profile, QuantFormat, Result, TableRows,
+    TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
-    Holds, Tables,
+    Gated, Holds, NoDraft, Table, Tables, part_number,
     spec::{
-        Compared, Describe, LoadCx, LoadMixer, LoadTokens, Named, OpenTables, StateParamsOf,
-        TokensChoice, Value, exact, frequencies, joined, named, ngram_hash,
+        Compared, Composed, Describe, ExpertsSpec, GatedSpec, LoadCx, LoadMixer, LoadTokens, Name,
+        Named, OfScoresSpec, OpenTables, Passed, RouteSpec, RoutedExperts, RouterSpec, RoutesSpec,
+        Spec, StateParamsOf, TableSpec, TokensChoice, UsedState, Value, exact, frequencies, joined,
+        named, ngram_hash,
     },
 };
+use rheon_experts::Home;
 use rheon_layers::{
     attn::{Frequencies, Scaling, Weighting},
     base::{BiasedLinear, Embedding, Product},
     embed::{KeyedGate, NGramHash, NGramIds},
+    ffn::{PickWeight, SwigluArithmetic, SwigluRounding},
+    moe::{Normalize, Swiglu},
+    residual::HyperConnections,
 };
 use rheon_quant_fp::ScaledRows;
 use rheon_states::Recurrent;
 use serde_json::json;
 
 use crate::{
-    Candidates, Config, Groups, HashSettings, IndexParams, IndexWeights, NGrams, NGramsParams,
-    NGramsWeights, OutputParams, OutputWeights, SourceWeights, Sparse, SparseOps, SparseParams,
-    SparseWeights, WindowWeights, WriteParams, hash,
+    Candidates, Config, Experts, Groups, HashSettings, IndexParams, IndexWeights, NGrams,
+    NGramsParams, NGramsWeights, OutputParams, OutputWeights, Route, SourceWeights, Sparse,
+    SparseOps, SparseParams, SparseWeights, WindowWeights, WriteParams, hash, hyper,
 };
+
+/// DeepSeek-V4.1's pieces: its attention, a gated shared expert beside routed ones whose picks weigh their activations, routed on the
+/// host, several streams, table ends, its n-grams, and no layer that guesses.
+pub type DeepSeekChoices =
+    Composed<Sparse, Gated, HyperConnections, Table, NGrams, NoDraft, RoutedExperts<Swiglu, Route>>;
+
+/// Where its checkpoints keep its text model: from the root, its head `head`.
+pub const HOME: Home = Home::new("", "head");
+
+/// The candidates that a layer keeps for later indices to pick inside, by name.
+pub const CANDIDATES: &str = "candidates";
+
+/// The name of the entries and index keys that layer `source` writes, which the layers of its group read.
+pub fn entries_name(source: usize) -> String {
+    format!("entries.{source}")
+}
+
+/// The name of the picks that layer `index` passes on, to the later layers that read by its index.
+pub fn picks_name(index: usize) -> String {
+    format!("picks.{index}")
+}
+
+/// The model of `c`, its n-grams' ids those of token map `map`, of `count` compressed ids ([`token_map`](crate::token_map)); its
+/// tensors named from the root, its head where `home` says. Fails for settings that don't hold together ([`Config::validate`]), where
+/// the token map isn't the n-grams', or for more parts than the decoder numbers.
+pub fn spec(c: &Config, map: (&Arc<[u32]>, u32), home: Home) -> Result<Spec<DeepSeekChoices>> {
+    spec_of(c, Some(map), home)
+}
+
+/// The same layers without n-grams, which read no token map: its experts' records, for a family's catalog and a rank that serves them.
+pub fn records(c: &Config, home: Home) -> Result<Spec<DeepSeekChoices>> {
+    spec_of(c, None, home)
+}
+
+/// The routed experts of a checkpoint of `config`, as its records' spec names them, with gaps for those `source` lacks in `format`.
+/// Reads only their descriptors.
+pub fn catalog<Q: QuantFormat>(
+    config: &Config,
+    format: &Q,
+    source: &impl TensorSource,
+) -> Result<ExpertCatalog<Experts<Q>>> {
+    let experts = records(config, HOME)?.resolve()?.experts()?;
+    ExpertCatalog::held(
+        format,
+        source,
+        (experts.iter()).map(|(names, params)| (names, *params)),
+    )
+}
+
+/// A layer's pieces and what its attention uses and passes, made before anything is declared.
+struct Made {
+    ngrams: Option<NGramsSpec>,
+    sparse: SparseSpec,
+    uses: Vec<UsedState>,
+    passed: Passed,
+}
+
+/// The model of `c`, its n-grams of token map `map` where it is given, else none.
+fn spec_of(
+    c: &Config,
+    map: Option<(&Arc<[u32]>, u32)>,
+    home: Home,
+) -> Result<Spec<DeepSeekChoices>> {
+    c.validate()?;
+
+    // What can fail is made first, a layer at a time, so that declaring layers can't.
+    let made = (0..c.layers.len())
+        .map(|layer| made(c, map, layer))
+        .collect::<Result<Vec<_>>>()?;
+    let parts: usize = (made.iter())
+        .map(|layer| 2 + usize::from(layer.ngrams.is_some()))
+        .sum();
+    if let Some(last) = parts.checked_sub(1) {
+        part_number(last)?;
+    }
+
+    let expert = gated(c);
+    let experts = ExpertsSpec {
+        router: RouterSpec {
+            pick: Some("bias".into()),
+            ..RouterSpec::default()
+        },
+        ..ExpertsSpec::new(expert.clone())
+    };
+    let mut layers = made.into_iter();
+
+    // Each layer as the authors run it: its n-grams, if any, then its attention, then its experts with the shared one beside.
+    let spec = Spec::new(c.hidden)
+        .rows(c.dtype)
+        .routes(routes(c))
+        .joins(hyper(c))
+        .ends(TableSpec {
+            vocab: c.vocab,
+            logits: Some(DType::F32),
+            embedding: Name::under("embed"),
+            head: Name::root(home.head),
+            tied: false,
+        })
+        .layers(c.layers.len(), |layer| {
+            let Some(Made {
+                ngrams,
+                sparse,
+                uses,
+                passed,
+            }) = layers.next()
+            else {
+                return;
+            };
+            if let Some(ngrams) = ngrams {
+                layer.tokens(ngrams, "engram");
+            }
+            layer
+                .mixer(sparse, "attn")
+                .after("attn")
+                .uses(uses)
+                .passes(passed);
+            layer
+                .experts(experts.clone(), "ffn")
+                .beside(expert.clone(), "ffn.shared_experts")
+                .after("ffn");
+        })
+        .last("norm")
+        .stops(&c.ends);
+    Ok(spec)
+}
+
+/// Layer `layer` of `c`: its n-grams, where `map` is given and the layer has them; its attention; its window of its own, then the
+/// entries of its group, which it writes at their source and reads in the step elsewhere; and the values it passes. A layer that picks
+/// by its own index reads the candidates where it picks inside them, and writes its picks, then the candidates, where later layers read
+/// them; another reads the picks of the index it reads by.
+fn made(c: &Config, map: Option<(&Arc<[u32]>, u32)>, layer: usize) -> Result<Made> {
+    let ngrams = map
+        .map(|map| NGramsSpec::of(c, map, layer))
+        .transpose()?
+        .flatten();
+
+    let at = c.layers[layer];
+    let mut uses = vec![UsedState::own()];
+    let mut passed = Passed::default();
+    if at.ratio > 0 {
+        let unread = || {
+            Error::InvalidConfig(format!(
+                "layer {layer} reads entries that no layer before it writes or picks"
+            ))
+        };
+        let source = at.entries.ok_or_else(unread)?;
+        let effect = if c.writes_entries(layer) {
+            Effect::Writes
+        } else {
+            Effect::ReadsStep
+        };
+        uses.push(UsedState::named(&entries_name(source), effect));
+        match at.index.ok_or_else(unread)? {
+            index if index == layer => {
+                if c.reads_candidates(layer) {
+                    passed.reads.push(CANDIDATES.into());
+                }
+                if c.picks_read(layer) {
+                    passed.writes.push(picks_name(layer));
+                }
+                if c.candidates_read(layer) {
+                    passed.writes.push(CANDIDATES.into());
+                }
+            }
+            index => passed.reads.push(picks_name(index)),
+        }
+    }
+
+    Ok(Made {
+        ngrams,
+        sparse: SparseSpec::of(c, layer),
+        uses,
+        passed,
+    })
+}
+
+/// A routed or shared expert of `c`: `w1`, `w3` and `w2`, clamped as it says, its activation rounded once and weighed by its pick.
+fn gated(c: &Config) -> GatedSpec {
+    let arithmetic = SwigluArithmetic {
+        rounding: SwigluRounding::Once,
+        weight: PickWeight::Activation,
+    };
+    GatedSpec {
+        clamp: c.experts.limit,
+        names: ["w1", "w3", "w2"].map(String::from),
+        ..GatedSpec::new(c.experts.inner, arithmetic)
+    }
+}
+
+/// How rows of `c` are routed: by `f32` logits, the picks' weights divided by their sum and scaled, added up by expert.
+fn routes(c: &Config) -> RoutesSpec<RouteSpec<OfScoresSpec>> {
+    RoutesSpec {
+        experts: c.experts.routed,
+        top: c.experts.picked,
+        route: RouteSpec {
+            rounded: false,
+            order: CombineOrder::ExpertId,
+            weigh: OfScoresSpec {
+                normalize: Normalize::Several,
+                epsilon: 1e-20,
+                scale: c.experts.scale,
+                rounded: false,
+            },
+        },
+    }
+}
 
 /// [`Sparse`]'s description: its heads, low ranks, window and groups, the role its layer plays among the others, its profile, which
 /// says how its read weighs picks, and the frequencies its kind of layer turns by. Its tensors are named as the authors' checkpoints

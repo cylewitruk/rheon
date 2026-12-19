@@ -11,8 +11,8 @@ n-gram tables are read from disk, by token ids.
   `rheon::builder::deepseek4::DeepSeek4`, and its preset, `TUNING` (`crates/rheon/ready/deepseek4.toml`, for one 48 GB Apple
   host), are in [`rheon`](../rheon) behind its `deepseek4` feature, until they move here
   ([plan 37](../../docs/plans/37-deepseek-v41.md#its-wiring-in-its-familys-crate)).
-- **Depends on** `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-quant-fp` (its tables' planes, joined),
-  `rheon-states` and `rheon-tokens`; on no backend.
+- **Depends on** `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-experts` (where a checkpoint keeps its text
+  model), `rheon-quant-fp` (its tables' planes, joined), `rheon-states` and `rheon-tokens`; on no backend.
   **Used by** `rheon` (feature `deepseek4`). Its tests run its candidate blocks on Metal and CUDA (`tests/devices.rs`), and so
   dev-depend on those backends.
 - What is right is the authors' code (`inference/model.py`, `engram.py`, `kernel.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1017`
@@ -56,9 +56,10 @@ let mut ready = Engine::for_model::<DeepSeek4>()
   layer and the whole near the CPU's, and through the builder the bytes of the engine made by hand; on CUDA, written, its tests
   waiting for a GPU, as CUDA's kernels have run on none. On the CPU and Metal, in each profile, after each step of a prompt,
   decodes and a check kept in part, its logits and what each state keeps are held to the bytes its hand loader recorded
-  (`tests/baselines.rs`), its tables from memory and from disk alike. Its loader reads its hyper-connections, attention and n-grams
-  by their descriptions (`hyper`, a `HyperSpec`; its own `SparseSpec` and `NGramsSpec`, each table's two planes opened apart and
-  joined), as do its layer tests.
+  (`tests/baselines.rs`), its tables from memory and from disk alike. Its model is its spec (`spec`, of its config and token map;
+  `records`, the same layers without n-grams), which the builder and its tests build; its hand loader, beside it, gives the same
+  bytes. Its own pieces are described: its attention and n-grams (`SparseSpec`, `NGramsSpec`, each table's two planes opened apart
+  and joined).
 - **A cut of the real checkpoint** (26 layers of 16 experts): on the CPU, the authors' logits without error where their `f32`
   sums are taken in rheon's order and rheon follows their picks; its own differ at exact ties only.
 - **The whole checkpoint,** DeepSeek-V4.1-Flash-1017: 64 greedy tokens after each of two prompts, by ids, through the builder on

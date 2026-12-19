@@ -1157,7 +1157,7 @@ fn a_migrations_catalog_takes_every_expert_whatever_kind_the_layer_that_guesses_
             },
         };
         let running = Qwen4Family::running(read.clone(), &guessing);
-        let running = Qwen4Moe::spec(&running, &guessing, opened.home);
+        let running = Qwen4Moe::spec(&running, &guessing, opened.home, None);
         assert_eq!(running.is_ok(), tag == "indexed", "{tag}");
     }
 }

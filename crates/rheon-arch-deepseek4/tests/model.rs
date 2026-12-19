@@ -7,7 +7,7 @@ use std::{assert_matches, fs, sync::Arc};
 
 use common::{compare::logits_within, fixtures, format, whole};
 use rheon_arch_deepseek4::{
-    Config, NGrams, NGramsSpec, Sparse, SparseSpec, SparseState, token_map,
+    Config, HOME, NGrams, NGramsSpec, Sparse, SparseSpec, SparseState, token_map,
 };
 use rheon_backend_cpu::Backend;
 use rheon_core::{
@@ -307,6 +307,20 @@ fn what_layers_share_is_uploaded_once_and_a_run_of_other_uses_is_refused() {
         SparseSpec::of(&c, 7).states(&cx, &writes),
         Err(Error::InvalidConfig(_))
     );
+}
+
+#[test]
+fn a_layer_reading_entries_picked_among_others_is_refused_by_its_spec() {
+    let (c, (map, count)) = (config(usize::MAX), map());
+    let spec = |c: &Config| rheon_arch_deepseek4::spec(c, (&map, count), HOME);
+
+    // Layer 8 picks among layer 6's entries by its own index, and layer 9 reads them by layer 8's picks.
+    spec(&c).unwrap().resolve().unwrap();
+
+    // Layer 5 reading layer 2's entries by layer 4's picks, which are of layer 4's own.
+    let mut mixed = c;
+    mixed.layers[5].entries = Some(2);
+    assert_matches!(spec(&mixed).err(), Some(Error::InvalidConfig(m)) if m.contains("layer 5"));
 }
 
 #[test]

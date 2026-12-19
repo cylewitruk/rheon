@@ -16,9 +16,10 @@ use rheon_quant_fp::BlockFloat;
 use rheon_states::{Access, Held, Place, State};
 use rheon_testing::{baselines::state_bytes, device, values};
 
-use super::{HIDDEN, T, authors_cuts, fixtures, format};
+use super::{HIDDEN, T, attention_uses, authors_cuts, fixtures, format};
 use crate::{
-    Config, Sparse, SparseOps, SparseParams, SparseSpec, SparseState, SparseWeights, output, uses,
+    Config, HOME, Sparse, SparseOps, SparseParams, SparseSpec, SparseState, SparseWeights, output,
+    records,
 };
 
 /// What a backend runs a layer's attention with, and reads back.
@@ -80,10 +81,11 @@ pub struct Ran {
     pub outputs: Vec<(Vec<f32>, Vec<f32>)>,
     /// Each layer's heads' values as its read gives them, before they are turned back.
     pub reads: Vec<Vec<f32>>,
-    /// The bytes of each value that layers pass on (picks, candidates), by its number, each step's after the last's.
+    /// The bytes of each value that layers pass on (picks, candidates), by its number in the model's records' spec, each step's after the
+    /// last's.
     pub passed: BTreeMap<u16, Vec<u8>>,
-    /// The bytes of each state's rows kept after each step (window rows; entries and index keys), by its number: each tensor's,
-    /// oldest first, a step's after the last's.
+    /// The bytes of each state's rows kept after each step (window rows; entries and index keys), by its number in the model's records'
+    /// spec: each tensor's, oldest first, a step's after the last's.
     pub kept: BTreeMap<u16, Vec<Vec<u8>>>,
     /// The same of the raw rows a pooled state keeps of its unfinished group.
     pub raw: BTreeMap<u16, Vec<Vec<u8>>>,
@@ -97,6 +99,9 @@ pub fn run_layers<B: Runs>(
     weighting: Weighting,
 ) -> Ran {
     let layers = layers(b, (c, weighting));
+    // What each layer uses and passes, numbered as its records' spec numbers them.
+    let resolved = records(c, HOME).unwrap().resolve().unwrap();
+    let uses: Vec<_> = attention_uses(resolved.layout()).collect();
     let run = fixtures().file(run);
     let inputs: Vec<_> = (0..c.layers.len())
         .map(|l| run.require(&format!("layers.{l}.input")).unwrap())
@@ -121,8 +126,7 @@ pub fn run_layers<B: Runs>(
         let mut steps: BTreeMap<u16, Staged<B>> = BTreeMap::new();
         let mut values: BTreeMap<u16, B::Buffer> = BTreeMap::new();
         let mut outs = Vec::new();
-        for (layer, (params, weights)) in layers.iter().enumerate() {
-            let used = uses(c, layer).unwrap();
+        for (layer, ((params, weights), used)) in layers.iter().zip(&uses).enumerate() {
             let states = params.states().unwrap();
             for (u, (state, _)) in used.states.iter().zip(&states) {
                 let (_, kept) = kept

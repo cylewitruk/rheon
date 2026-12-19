@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, convert::Infallible, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
-    Activations, Backend, CombineOrder, DType, Error, Expert as _, ExpertCatalog, ExpertStore,
-    LayerNames, QuantFormat, Result, TableRows, TensorSource,
+    Activations, Backend, CombineOrder, DType, Error, ExpertCatalog, ExpertStore, QuantFormat,
+    Result, TableRows, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -257,40 +257,6 @@ fn expert(config: &Config) -> SwigluParams {
             weight: PickWeight::Activation,
         },
     }
-}
-
-/// The routed experts of each layer, as the authors name them.
-pub fn expert_names(config: &Config) -> Result<Vec<LayerNames>> {
-    (0..config.layers.len())
-        .map(|layer| {
-            let experts = (0..config.experts.routed)
-                .map(|e| {
-                    ["w1", "w3", "w2"]
-                        .map(|part| format!("layers.{layer}.ffn.experts.{e}.{part}"))
-                        .into()
-                })
-                .collect();
-            Ok(LayerNames {
-                layer: Numbers::number(layer)?,
-                experts,
-                shapes: Swiglu::shapes(&expert(config)),
-                optional: false,
-            })
-        })
-        .collect()
-}
-
-/// The routed experts of a checkpoint, with gaps for those it lacks. Reads only their descriptors.
-pub fn catalog<Q: QuantFormat>(
-    config: &Config,
-    format: &Q,
-    source: &impl TensorSource,
-) -> Result<ExpertCatalog<Experts<Q>>> {
-    let mut catalog = ExpertCatalog::default();
-    for layer in expert_names(config)? {
-        catalog.add_held(format, source, expert(config), &layer)?;
-    }
-    Ok(catalog)
 }
 
 /// The route of `config`'s experts.

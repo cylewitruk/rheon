@@ -28,9 +28,11 @@ pub use attention::{
 };
 pub use config::{Config, ExpertSettings, Layer, NGramSettings, Rotation};
 pub use model::{
-    DeepSeek, DeepSeek4, DeepSeekOps, Experts, HostRouter, Route, catalog, expert_names, hyper,
-    load, routers, uses,
+    DeepSeek, DeepSeek4, DeepSeekOps, Experts, HostRouter, Route, hyper, load, routers, uses,
 };
 pub use ngrams::{NGrams, NGramsParams, NGramsWeights};
-pub use spec::{NGramsSpec, SparseSpec, SparseWidths};
+pub use spec::{
+    CANDIDATES, DeepSeekChoices, HOME, NGramsSpec, SparseSpec, SparseWidths, catalog, entries_name,
+    picks_name, records, spec,
+};
 pub use tokens::{HashSettings, hash, token_map};
