@@ -43,9 +43,17 @@ truth; read the relevant ones before changing the design or the code.
   it.
 - **Retire an experiment only after verifying it,** by a reader who didn't propose retiring it: every caller found, and the record
   that shows it lost.
-- **Generalize on the second use.** When another family needs a variant of something one family has (an index, a router, a residual
-  kind), extract the shared part into a composable piece named for what it does, and move the first family onto it with its bytes
-  unchanged. Don't copy it into the new family's crate.
+- **Design for alternatives that are known:** decided steps, and public standards, algorithms or implementations whose requirements
+  can be read. A guessed alternative shapes nothing.
+- **Extension points come with their first use.** A capability a user can supply or replace has a public slot, a trait or type
+  parameter, from its first implementation; reuse an existing slot where one fits. A setting that configures a piece is a value, not
+  a slot.
+- **Show that the alternatives fit.** Model the known alternatives, up to three, choosing those that differ most in what they require,
+  and exercise what sets each apart. A real implementation stands in where it is as simple as a mock. They live in tests or checked
+  examples unless one is wanted in its own right, and at least one fills the slot through the public API, as an outside crate would.
+- **Generalize the rest on the second use.** When another family needs a variant of something one family has (an index, a router, a
+  residual kind), extract the shared part into a composable piece named for what it does, and move the first family onto it with its
+  bytes unchanged. Don't copy it into the new family's crate.
 - **DRY and SOLID** in new code. In existing code, propose a refactor rather than starting one unasked.
 - **No unasked limits.** Don't add gates, refusals or caps the design doesn't call for; propose them, with the reason, when they
   matter.

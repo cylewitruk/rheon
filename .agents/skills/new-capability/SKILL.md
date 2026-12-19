@@ -34,6 +34,10 @@ first.
   spec's, implemented once, so a piece adds nothing to the builder. To run over ranks, a piece is also `Compared` (a name it keeps and
   its settings, arithmetic included, never its tensors' names; scores and picks by `ComparedKind`), which building alone never asks.
   `examples/composed` shows one from outside the workspace, and DeepSeek-V4.1's crate a family's own (`SparseSpec`, `NGramsSpec`).
+- **Its slot comes with it,** if a user can supply or replace it, with the known alternatives, where there are any, modelled beside it
+  ([AGENTS.md](../../../AGENTS.md#reuse-and-structure)): in tests or checked examples, each exercising what sets it apart, at least one
+  through the public API only, from an integration test or an example outside the workspace. An empty implementation that only
+  satisfies the bounds shows nothing.
 - **When it changes a shared contract** (core, plans, a `rheon-layers` trait), hold it against three unlike families (for example a plain
   one, one with unusual norms and inputs, one without attention): which would use it, which wouldn't, and why the contract still fits.
   Write that into the plan or design before building.
