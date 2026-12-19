@@ -251,8 +251,36 @@ fn ranks_that_dont_run_the_same_model_both_fail() {
         got.unwrap_err().to_string(),
         served.unwrap_err().to_string(),
     );
-    assert!(got.contains("model settings differ"), "{got}");
-    assert!(served.contains("model settings differ"), "{served}");
+    for why in [got, served] {
+        assert!(
+            why.contains("specs differ at `joins.settings.eps`"),
+            "{why}"
+        );
+    }
+}
+
+/// Its release builds over ranks, each held to its sizes: the made-up folder's are refused on both.
+#[test]
+fn its_release_over_ranks_is_held_to_its_sizes_on_each() {
+    let made = qwen4_folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let built = || {
+        Engine::for_model::<Qwen4_35B_A3B>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+            .using_backend(Backend::new())
+            .with_settings(qwen4_settings(&[]))
+    };
+    let (requester, server) = inproc::link();
+    let (routing, serving) = thread::scope(|scope| {
+        let serving = scope.spawn(|| built().serving_over(server).serve_experts().map(drop));
+        let routing = (built().routing_over(requester, |ranks| ranks).build())
+            .and_then(|ready| ready.finish(Ok(())));
+        (routing, serving.join().unwrap())
+    });
+    for got in [routing, serving] {
+        let why = got.unwrap_err().to_string();
+        assert!(why.contains("not Qwen4-35B-A3B"), "{why}");
+    }
 }
 
 #[test]
@@ -389,8 +417,8 @@ fn ranks_whose_activations_differ_fail_before_descriptions() {
         got.unwrap_err().to_string(),
         served.unwrap_err().to_string(),
     );
-    assert!(got.contains("activations differ"), "{got}");
-    assert!(served.contains("activations differ"), "{served}");
+    assert!(got.contains("rows differ"), "{got}");
+    assert!(served.contains("rows differ"), "{served}");
 }
 
 /// A routing rank whose folder of experts holds none of them takes how they are stored from the other's descriptions: plain, so that no

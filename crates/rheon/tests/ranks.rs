@@ -644,6 +644,16 @@ fn what_ranks_hold_must_agree_and_be_everything() {
             affine_ranks(Rank(&lead.0, &[]), &helpers, placed())
         },
     );
+    // Ranks that trust each other don't compare it: the first that has it describes it, held to the routing rank's format, and they
+    // give one rank's bytes.
+    let want = alone!(Affine, &affine_folder(&four, bits(4), [ALL, ALL]).0);
+    let trust: &[&str] = &["build.validation=trust"];
+    let helpers = [Rank(&one.0, trust), Rank(&other.0, trust)];
+    let (got, served) = affine_ranks(Rank(&lead.0, trust), &helpers, placed());
+    assert_eq!(got.unwrap(), want);
+    for served in served {
+        served.unwrap();
+    }
     let other = affine_folder(&eight, bits(8), [&[1], &[]]);
     refused(
         &["rank 2", "experts of layer 0 differ", "expert 1"],

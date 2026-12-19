@@ -1,9 +1,9 @@
 //! A family and its models: what turns a model's folder into a model. [`Family`] is an architecture, and [`Model`] a model of one,
 //! both apart from any backend and any format of weights; [`LoadDense`] and [`LoadRouted`] are how a model loads on a backend from
 //! tensors in a format, without experts and with them, and [`ExpertSource`] what a model with experts is on any rank, on no backend:
-//! a family's model prepares it of its folder ([`FromFolder`]), and a model composed in code of its spec. A family's model that is
-//! its spec ([`Specced`]), dense or with routed experts, has these of the spec. A [`Release`] is a model of the sizes it was released
-//! in.
+//! a family's model prepares it of its folder ([`FromFolder`]), and a model composed in code of its spec; over ranks, the rank that
+//! routes tells the others which model it runs ([`Told`]). A family's model that is its spec ([`Specced`]), dense or with routed
+//! experts, has these of the spec. A [`Release`] is a model of the sizes it was released in.
 
 use std::{
     collections::BTreeMap,
@@ -17,7 +17,7 @@ use rheon_core::{
 };
 use rheon_decoder::{
     self as decoder, Decoder, DraftJoin, Ends, ExpertPart, Feed, KeptOf, StateOf, TokenPart,
-    spec::{Choices, OpenTables, Spec},
+    spec::{self, Choices, ComparedChoices, OpenTables, Spec},
 };
 use rheon_experts::Home;
 use rheon_experts_ssd::{
@@ -42,7 +42,7 @@ pub use super::{
         Tensors, Unsaid,
     },
 };
-use super::{composed::DenseSpecModel, guesser::Routers};
+use super::{composed::DenseSpecModel, guesser::Routers, parts};
 use crate::migrate::MigrateSettings;
 
 /// An architecture, apart from any backend: what its models share.
@@ -406,7 +406,7 @@ pub trait ExpertSource<Q: FromFiles>: 'static {
 }
 
 /// A family's model with routed experts, prepared of its folder: of its tensors, and of its config as it runs and its `config.json`. What
-/// ranks share beside the config is its own.
+/// ranks share beside the model they run is its own.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a family's model with routed experts stored as `{Q}`",
     note = "a family's model with routed experts implements `rheon::family::FromFolder` beside `ExpertSource`, or `Specced`"
@@ -429,8 +429,93 @@ pub trait FromFolder<Q: FromFiles>: Model + ExpertSource<Q> {
         Self::prepare(tensors, config, options)
     }
 
-    /// The values that ranks must share beside the config and how their experts are quantized.
+    /// The values that ranks must share beside the model they run ([`Told`]) and how their experts are quantized.
     fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value;
+}
+
+/// What the rank that routes tells each rank that serves of a family's model with routed experts, stored in format `Q`, and how one that
+/// serves holds it to its own: asked only where ranks are built. By default its folder's `config.json`, which must read as the config
+/// the rank that routes selected, and is compared with the config each rank that serves selected, before options. A model that is its
+/// spec has it of the spec it serves ([`Specced::served`]), where each of its choices is compared:
+///
+/// ```compile_fail,E0277
+/// # use rheon::{Dense, Result, experts_store::Home, family::{self, Specced, Told}, mixers::Attention, tokens::Tokens};
+/// # use rheon::decoder::{Gated, NoDraft, NoTokens, Table, spec::{Composed, Desc, Describe, RoutedExperts, Spec}};
+/// # use rheon::layers::{moe::{Best, OfScores, Parted, Softmax, Swiglu}, residual::Plain};
+/// # use rheon::testing::{Config, MadeUpFamily, Options};
+/// /// Attention, described as it is, but not compared.
+/// struct Uncompared;
+///
+/// impl Describe for Uncompared {
+///     type Description = Desc<Attention>;
+/// }
+///
+/// type Experts = RoutedExperts<Swiglu, Parted<Softmax, Best, OfScores>>;
+/// type Unranked = Composed<Uncompared, Gated, Plain, Table, NoTokens, NoDraft, Experts>;
+///
+/// struct Mine;
+///
+/// impl family::Model for Mine {
+///     type Family = MadeUpFamily;
+///     type Kind = family::Routed;
+///     # fn tagged(_: &serde_json::Value) -> bool { true }
+/// }
+///
+/// impl Specced for Mine {
+///     type Choices = Unranked;
+///     # fn spec(_: &Config, _: &Options, _: Home, _: Option<&Tokens>) -> Result<Spec<Unranked>> {
+///     #     unimplemented!()
+///     # }
+/// }
+///
+/// fn over_ranks<M: Told<Dense>>() {}
+///
+/// over_ranks::<Mine>();
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "ranks of `{Self}` can't tell each other which model they run",
+    note = "a family's model with routed experts implements `rheon::family::Told`, its methods' defaults comparing its `config.json`; one that is its spec has it where its choices are compared (`ComparedChoices`)"
+)]
+pub trait Told<Q: FromFiles>: FromFolder<Q> {
+    /// What the rank that routes tells of the model it prepared as `prepared`, of the config `chosen`, as `options` say. By default its
+    /// folder's `config.json`: of a config given in code, only where it reads as it.
+    fn told<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        (chosen, options): (&Chosen<ConfigOf<Self>>, &OptionsOf<Self>),
+    ) -> Result<Value> {
+        let _ = (prepared, options);
+        let Chosen {
+            selected,
+            document,
+            file,
+            ..
+        } = chosen;
+        let refused = |why: &str| {
+            Error::InvalidConfig(format!(
+                "the rank that routes tells the others its folder's config.json, {why}"
+            ))
+        };
+        if !*file {
+            if document.is_null() {
+                return Err(refused("which it doesn't have"));
+            }
+            if Self::Family::config(document).ok().as_ref() != Some(selected) {
+                return Err(refused("which doesn't read as its config, given in code"));
+            }
+        }
+        Ok(document.clone())
+    }
+
+    /// Fails unless `theirs`, what the rank that routes told, is the model this rank prepared as `prepared`, of the config `chosen`,
+    /// naming what differs. By default `theirs` must read as the config this rank selected.
+    fn agrees<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        chosen: &Chosen<ConfigOf<Self>>,
+        theirs: &Value,
+    ) -> Result<()> {
+        let _ = prepared;
+        parts::agrees(&Self::Family::config(theirs)?, &chosen.selected)
+    }
 }
 
 /// How a model with routed experts, its matrices stored in format `Q`, loads on backend `B`: the model over any store of its experts,
@@ -510,7 +595,8 @@ pub trait Specced: Model {
     ) -> Result<Spec<Self::Choices>>;
 
     /// The spec that a rank serving its experts prepares, which reads no tokenizer: its experts, their routers and its rows' type, as
-    /// [`spec`](Self::spec) has them. By default its spec, handed no tokenizer.
+    /// [`spec`](Self::spec) has them. Ranks compare it, so it keeps the experts' keys and settings, the routers' order and the whole
+    /// spec's arithmetic; what it leaves out isn't compared. By default its spec, handed no tokenizer.
     fn served(
         config: &ConfigOf<Self>,
         options: &OptionsOf<Self>,
@@ -519,15 +605,16 @@ pub trait Specced: Model {
         Self::spec(config, options, home, None)
     }
 
-    /// What of `options`, and of its folder's `config.json`, `document`, ranks must share beside the config, by name: each that changes
-    /// what the spec computes. By default none.
+    /// What of `options`, and of its folder's `config.json`, `document`, ranks must share beside the spec they serve, by name: each that
+    /// changes what the spec computes. By default none.
     fn shared(options: &OptionsOf<Self>, document: &Value) -> Result<Map<String, Value>> {
         let _ = (options, document);
         Ok(Map::new())
     }
 }
 
-/// A family's model that is its spec, prepared of its folder: what its spec prepared, `P`, and what ranks share beside the config.
+/// A family's model that is its spec, prepared of its folder: what its spec prepared, `P`, and what ranks share beside the spec they
+/// serve.
 pub struct SpeccedSource<P> {
     spec: P,
     shared: Value,
@@ -546,7 +633,7 @@ type SpecPrepared<'a, M, T, Q> =
 
 /// Its spec of its config, of the tensors of its folder, its experts' names its spec's; on a rank that serves, the spec it serves by
 /// ([`Specced::served`]). Ranks share its rows' type and what it says of its options and its folder's `config.json` (under `settings`)
-/// beside its config.
+/// beside the spec they serve.
 impl<Q: FromFiles, M: Specced> FromFolder<Q> for M
 where
     Spec<M::Choices>: FromSpec<Q>,
@@ -575,8 +662,8 @@ where
     }
 }
 
-/// `spec`, `M`'s, prepared of `tensors`, and what ranks share beside the config: its rows' type, and what `M` says of `options` and its
-/// folder's `config.json`, `document`.
+/// `spec`, `M`'s, prepared of `tensors`, and what ranks share beside the spec they serve: its rows' type, and what `M` says of `options`
+/// and its folder's `config.json`, `document`.
 fn prepared<'a, M: Specced, Q: FromFiles, T: TensorSource + 'a>(
     spec: Spec<M::Choices>,
     tensors: Opened<'a, T, Q>,
@@ -660,6 +747,35 @@ where
 
     fn order<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Order {
         <Spec<M::Choices> as Routers<Q>>::order(&prepared.spec)
+    }
+}
+
+/// The spec a rank that serves runs ([`Specced::served`]), as compared ([`ComparedChoices`]): the rank that routes tells that of the
+/// config it runs, its rows' type its own, whether its config was read, given or overridden; one that serves holds it to the spec it
+/// prepared, naming the first place they differ.
+impl<Q: FromFiles, M: Specced<Choices: ComparedChoices>> Told<Q> for M
+where
+    Spec<M::Choices>: FromSpec<Q, Choices = M::Choices>,
+{
+    fn told<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        (chosen, options): (&Chosen<ConfigOf<Self>>, &OptionsOf<Self>),
+    ) -> Result<Value> {
+        let own = <Spec<M::Choices> as FromSpec<Q>>::resolved(&prepared.spec);
+        let mut served = M::served(&chosen.running, options, M::opened(prepared).home)?;
+        if let Some(rows) = own.rows() {
+            served = served.rows(rows);
+        }
+        Ok(M::Choices::compared(&served.resolve()?))
+    }
+
+    fn agrees<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        _: &Chosen<ConfigOf<Self>>,
+        theirs: &Value,
+    ) -> Result<()> {
+        let own = <Spec<M::Choices> as FromSpec<Q>>::resolved(&prepared.spec);
+        spec::agree(&M::Choices::compared(own), theirs)
     }
 }
 

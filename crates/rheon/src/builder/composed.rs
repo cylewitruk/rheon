@@ -398,9 +398,9 @@ where
             let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
             let parts = ((stored, guessing, placing), (&settings.engine, &tables));
             let choices = (experts, self.placed);
-            let source = &ranked.source;
+            let (source, agreement) = (&ranked.source, (&ranked, settings.build.validation));
             routing::<B, Spec<C>, F::Quant, T, L, P, _, S, G>(
-                source, &ranked, parts, made, links, text, choices,
+                source, agreement, parts, made, links, text, choices,
             )
         })
     }
@@ -437,21 +437,21 @@ where
         let made = self.backend.0.prepare(&settings.backend)?;
         let (stored, guessing, linking) = &settings.parts;
         let parts = (stored, guessing, linking);
-        serve(&ranked.source, &ranked, made, parts, link, self.experts)
+        let agreement = (&ranked, settings.build.validation);
+        serve(&ranked.source, agreement, made, parts, link, self.experts)
     }
 }
 
-/// A spec of choices `C` prepared of tensors `T` in format `Q` for a rank among several: what it is on no backend, and how ranks compare
-/// it ([`ComparedChoices`]).
+/// A spec of choices `C` prepared of tensors `T` in format `Q` for a rank among several: what it is on no backend, which ranks compare
+/// ([`ComparedChoices`]).
 struct Ranked<'a, C: ComparedChoices, T: TensorSource + 'a, Q: FromFiles>
 where
     Spec<C>: ExpertSource<Q>,
 {
     source: Source<'a, Spec<C>, Q, T>,
-    tree: Value,
 }
 
-impl<'a, C: ComparedChoices, T: Listed + 'a, Q: FromFiles> Ranked<'a, C, T, Q>
+impl<'a, C: ComparedChoices, T: TensorSource + 'a, Q: FromFiles> Ranked<'a, C, T, Q>
 where
     Spec<C>: FromSpec<Q, Choices = C>,
 {
@@ -459,23 +459,29 @@ where
     fn of(
         spec: Spec<C>,
         tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        T: Listed,
+    {
         let prepared = spec.open(tensors)?;
-        let tree = C::compared(<Spec<C> as FromSpec<Q>>::resolved(&prepared));
         Ok(Self {
             source: Source { prepared },
-            tree,
         })
+    }
+
+    /// Its spec, as ranks compare it.
+    fn tree(&self) -> Value {
+        C::compared(<Spec<C> as FromSpec<Q>>::resolved(&self.source.prepared))
     }
 }
 
 /// Its spec, as ranks compare it; nothing besides.
 impl<'a, C: ComparedChoices, T: TensorSource + 'a, Q: FromFiles> Agreement for Ranked<'a, C, T, Q>
 where
-    Spec<C>: ExpertSource<Q>,
+    Spec<C>: FromSpec<Q, Choices = C>,
 {
-    fn told(&self) -> Result<&Value> {
-        Ok(&self.tree)
+    fn told(&self) -> Result<Value> {
+        Ok(self.tree())
     }
 
     fn shared(&self) -> Value {
@@ -483,7 +489,7 @@ where
     }
 
     fn agrees(&self, theirs: &Value) -> Result<()> {
-        spec::agree(&self.tree, theirs)
+        spec::agree(&self.tree(), theirs)
     }
 }
 

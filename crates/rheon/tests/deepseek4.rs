@@ -22,7 +22,7 @@ use rheon::{
         store::{self, ExpertFiles, MakeStore, OnDemand},
     },
     decoder::spec::build_shared,
-    deepseek4::{self, Config, Layer},
+    deepseek4::{self, Config, Layer, NGramSettings},
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
     family::{ConfigSource, Tensors},
@@ -727,6 +727,80 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
     assert_eq!(got.unwrap(), want);
     let served = served.unwrap();
     assert!(served.answered > 0, "{served:?}");
+}
+
+/// The made-up model of `dir` over two ranks, each its config taken as its source says: what the rank that routes picks, and whether
+/// the one that serves was built.
+fn ranks_of(
+    dir: &Path,
+    (lead, helper): (ConfigSource<Config>, ConfigSource<Config>),
+) -> (Result<Vec<u8>>, Result<()>) {
+    let tensors = Checkpoint::read(dir).unwrap();
+    let builder = || {
+        Engine::for_model::<DeepSeek4>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
+            .using_backend(rheon::cpu::Backend::new())
+            .with_settings(settings(&["store.slots=40"]))
+    };
+    let (asks, answers) = inproc::link();
+    thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            let serving = sourced(builder(), helper).serving_over(answers);
+            serving.serve_experts().map(drop)
+        });
+        let routed = sourced(builder(), lead)
+            .routing_over(asks, |ranks| ranks)
+            .build()
+            .and_then(|mut ready| {
+                let got = picks(ready.engine());
+                ready.finish(Ok(got))
+            });
+        (routed, serving.join().unwrap())
+    })
+}
+
+/// Ranks agree on its records' spec, whatever their configs' sources: read, given and overridden as the file reads, one rank's bytes;
+/// a serving rank overridden in its n-grams alone, which it doesn't run, too; one overridden in a setting its records read, refused by
+/// both, naming it.
+#[test]
+fn ranks_agree_on_its_records_spec_whatever_their_configs_source() {
+    let made = made_up();
+    let want = built!(
+        rheon::cpu::Backend::new(),
+        &made.0,
+        settings(&["store.slots=40"])
+    );
+    let read = read();
+    let ngrams = read.ngrams.clone().unwrap();
+    let padded = Config {
+        ngrams: Some(NGramSettings {
+            pad: ngrams.pad + 1,
+            ..ngrams
+        }),
+        ..read.clone()
+    };
+    for sources in [
+        (ConfigSource::Read, ConfigSource::Given(read.clone())),
+        (ConfigSource::Overridden(read.clone()), ConfigSource::Read),
+        (
+            ConfigSource::Given(read.clone()),
+            ConfigSource::Overridden(padded),
+        ),
+    ] {
+        let (got, served) = ranks_of(&made.0, sources);
+        assert_eq!(got.unwrap(), want);
+        served.unwrap();
+    }
+
+    let eps = Config { eps: 0.25, ..read };
+    let (got, served) = ranks_of(&made.0, (ConfigSource::Read, ConfigSource::Overridden(eps)));
+    for got in [got.map(drop), served] {
+        let why = got.unwrap_err().to_string();
+        assert!(
+            why.contains("specs differ at") && why.contains("eps"),
+            "{why}"
+        );
+    }
 }
 
 /// A copy of the made-up model's folder whose `config.json` is as `change` makes it.

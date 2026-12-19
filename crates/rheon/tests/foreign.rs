@@ -18,7 +18,7 @@ use rheon::{
     experts_store::Home,
     family::{
         self, DiskTables, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded,
-        Migrate, Opened, Reads, Release, Routed, Size, Sizes, Tensors, tagged_as,
+        Migrate, Opened, Reads, Release, Routed, Size, Sizes, Tensors, Told, tagged_as,
     },
     migrate::MigrateSettings,
     predict::Gate,
@@ -140,6 +140,8 @@ where
         json!({"arithmetic": <MadeUpRouted as FromFolder<Q>>::shared(prepared)})
     }
 }
+
+impl<Q: FromFiles> Told<Q> for NestedRouted where MadeUpRouted: FromFolder<Q> {}
 
 impl<Q: FromFiles> Routers<Q> for NestedRouted
 where

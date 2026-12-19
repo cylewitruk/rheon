@@ -13,7 +13,7 @@ use rheon_sample::Fallback;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
-use super::sections::EngineSettings;
+use super::sections::{EngineSettings, Validation};
 
 /// Fails naming `error`, as a setting that doesn't work.
 pub fn failed(error: impl std::fmt::Display) -> Error {
@@ -109,24 +109,32 @@ pub fn alone<X: Experts>(catalog: &ExpertCatalog<X>) -> Placement {
     Placement::by_rule(0, layers.collect::<Vec<_>>(), |_| 0)
 }
 
-/// What the rank that routes and one that serves must share, as the rank that routes tells it: the model's settings as `config.json` has
-/// them; `shared`, an object of the settings both read alike, as the family names them; the arithmetic that the experts' format carries;
-/// and how the experts it has are quantized.
+/// What the rank that routes and one that serves must share, as the rank that routes tells it at the strict level
+/// ([`Validation::Strict`]): the model, as `model` writes it; `shared`, an object of the settings both read alike, as the family names
+/// them; the arithmetic that the experts' format carries; and how the experts it has are quantized.
 pub fn agreement(
-    config: &Value,
+    model: &Value,
     shared: &Value,
     arithmetic: &Numbers,
     quantized: &Quantized,
 ) -> Vec<u8> {
     let all = json!({
-        "config": config, "shared": shared, "arithmetic": arithmetic, "experts": quantized,
+        "validation": Validation::Strict, "model": model, "shared": shared, "arithmetic": arithmetic,
+        "experts": quantized,
     });
     all.to_string().into_bytes()
 }
 
-/// Checks `theirs`, as [`agreement`] wrote it, against this rank's own: the model's settings, as `agrees` reads them (so that
-/// formatting doesn't count), each of `shared`'s settings, the format's `arithmetic`, and how the experts that both have are quantized. Fails
-/// naming the first part that differs.
+/// What the rank that routes tells at the trusting level ([`Validation::Trust`]): its level alone.
+pub fn trusting() -> Vec<u8> {
+    json!({ "validation": Validation::Trust })
+        .to_string()
+        .into_bytes()
+}
+
+/// Checks `theirs`, as [`agreement`] wrote it, against this rank's own, at the strict level: their level, the model, as `agrees` reads
+/// it (so that formatting doesn't count), each of `shared`'s settings, the format's `arithmetic`, and how the experts that both have are
+/// quantized. Fails naming the first part that differs.
 pub fn check(
     theirs: &[u8],
     agrees: impl Fn(&Value) -> Result<()>,
@@ -134,8 +142,8 @@ pub fn check(
     arithmetic: &Numbers,
     quantized: &Quantized,
 ) -> Result<()> {
-    let theirs: Value = serde_json::from_slice(theirs).map_err(failed)?;
-    agrees(&theirs["config"])?;
+    let theirs = levels_agree(theirs, Validation::Strict)?;
+    agrees(&theirs["model"])?;
     let there = Quantized::deserialize(&theirs["experts"]).map_err(failed)?;
     let their_arithmetic = Numbers::deserialize(&theirs["arithmetic"]).map_err(failed)?;
     let (ours, theirs) = (shared.as_object(), theirs["shared"].as_object());
@@ -169,6 +177,25 @@ pub fn check(
         )));
     }
     Ok(())
+}
+
+/// Checks `theirs`, as the rank that routes told it, at the trusting level: their level alone.
+pub fn trusts(theirs: &[u8]) -> Result<()> {
+    levels_agree(theirs, Validation::Trust).map(drop)
+}
+
+/// `theirs`, read, if the level it says is `ours`; else fails naming both.
+fn levels_agree(theirs: &[u8], ours: Validation) -> Result<Value> {
+    let theirs: Value = serde_json::from_slice(theirs).map_err(failed)?;
+    let level = Validation::deserialize(&theirs["validation"]).map_err(failed)?;
+    if level != ours {
+        return Err(Error::InvalidConfig(format!(
+            "the hosts' validation differ: {} here, {} there",
+            json!(ours),
+            json!(level)
+        )));
+    }
+    Ok(theirs)
 }
 
 /// Fails unless `theirs`, another rank's config, as this rank reads it, is this rank's own, `config`.
@@ -241,6 +268,27 @@ mod tests {
         assert!(error.contains("x differ"), "{error}");
         assert!(check(&theirs, same, &more, &NONE, &none).is_err());
         assert!(check(b"not json", same, &shared, &NONE, &none).is_err());
+    }
+
+    #[test]
+    fn hosts_agree_on_their_validation_and_trusting_ones_compare_nothing_else() {
+        let (config, shared, none) = (json!({"hidden": 8}), json!({}), BTreeMap::new());
+        let same = |theirs: &Value| agrees(theirs, &config);
+        let strict = agreement(&config, &shared, &NONE, &none);
+        check(&strict, same, &shared, &NONE, &none).unwrap();
+        trusts(&trusting()).unwrap();
+
+        // Levels that differ are refused, either way, naming both.
+        let error = trusts(&strict).unwrap_err().to_string();
+        assert!(
+            error.contains(r#"validation differ: "trust" here, "strict" there"#),
+            "{error}"
+        );
+        let error = (check(&trusting(), same, &shared, &NONE, &none).unwrap_err()).to_string();
+        assert!(
+            error.contains(r#"validation differ: "strict" here, "trust" there"#),
+            "{error}"
+        );
     }
 
     #[test]

@@ -34,8 +34,8 @@ use serde_json::Value;
 
 use super::{
     family::{
-        ConfigOf, DiskTables, ExpertParts, ExpertSource, Form, FromFolder, LoadDense, LoadRouted,
-        Loaded, Migrate, Model, Opened, OptionsOf, Tensors,
+        Chosen, ConfigOf, DiskTables, ExpertParts, ExpertSource, Form, FromFolder, LoadDense,
+        LoadRouted, Loaded, Migrate, Model, Opened, OptionsOf, Tensors, Told,
     },
     guesser::Routers,
     text::{HasText, HasTokenizer},
@@ -235,6 +235,23 @@ impl<Q: FromFiles, S: Sizes<Model: FromFolder<Q>>> FromFolder<Q> for Release<S> 
 
     fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
         S::Model::shared(prepared)
+    }
+}
+
+impl<Q: FromFiles, S: Sizes<Model: Told<Q>>> Told<Q> for Release<S> {
+    fn told<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        chosen: (&Chosen<ConfigOf<Self>>, &OptionsOf<Self>),
+    ) -> Result<Value> {
+        S::Model::told(prepared, chosen)
+    }
+
+    fn agrees<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        chosen: &Chosen<ConfigOf<Self>>,
+        theirs: &Value,
+    ) -> Result<()> {
+        S::Model::agrees(prepared, chosen, theirs)
     }
 }
 
