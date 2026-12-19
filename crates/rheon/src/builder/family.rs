@@ -37,7 +37,8 @@ pub use super::{
     composed::{DenseSpec, FromSpec, SpecSource},
     release::{Release, Size, Sizes},
     tensors::{
-        Dir, Form, Names, NoFolder, Opened, OpenedExperts, Reads, StoredAs, Tensors, Unsaid,
+        Chosen, ConfigSource, Dir, Form, Names, NoFolder, Opened, OpenedExperts, Reads, StoredAs,
+        Tensors, Unsaid,
     },
 };
 use super::{composed::DenseSpecModel, guesser::Routers};
@@ -58,21 +59,34 @@ pub trait Family {
             .map_err(|error| Error::InvalidConfig(format!("{}'s config: {error}", Self::NAME)))
     }
 
+    /// `config`, read or given, as `options` change it: what a model of it runs, the specs and preparations of which apply no options
+    /// of their own. By default, the same.
+    fn running(config: Self::Config, options: &Self::Options) -> Self::Config {
+        let _ = options;
+        config
+    }
+
+    /// Fails unless `config` holds together: its architecture's own checks, which its parsing makes too. A config that runs is held to
+    /// them before any tensor is opened.
+    fn validate(config: &Self::Config) -> Result<()>;
+
     /// The names that a folder may keep its tensors under. By default, after nothing, an embedding `embed` and a head `head`.
     fn names() -> Names {
         Names::only(Home::new("", "head"), "embed")
     }
 
-    /// The names of the matrices of the routed experts, by layer, that its models of `config`, run as `options` say, load, where the
-    /// family's own names are in `home`; none for models without them. A folder's way of keeping experts is found by them.
+    /// The names of the matrices of the routed experts, by layer, that its models of `config`, as its options change it
+    /// ([`running`](Self::running)), load, where the family's own names are in `home`; none for models without them. A folder's way of
+    /// keeping experts is found by them.
     fn experts(
         config: &Self::Config,
         options: &Self::Options,
         home: Home,
     ) -> Result<Vec<LayerNames>>;
 
-    /// What its models of `config`, run as `options` say, read each tensor as, by the name a folder stores it under: those they never load, such as a vision
-    /// tower's, as [`Reads::Nothing`], which then tell nothing of how the folder is stored. By default, each is part of a matrix.
+    /// What its models of `config`, as its options change it ([`running`](Self::running)), read each tensor as, by the name a folder
+    /// stores it under: those they never load, such as a vision tower's, as [`Reads::Nothing`], which then tell nothing of how the folder
+    /// is stored. By default, each is part of a matrix.
     fn reads(config: &Self::Config, options: &Self::Options) -> impl Fn(&str) -> Reads {
         let _ = (config, options);
         |_: &str| Reads::Matrix
@@ -209,7 +223,9 @@ pub fn cataloged<'a, M: Migrate<Q>, Q: FromFiles, T: Listed>(
     tensors.read_by::<M>()?;
     let (config, whole) = tensors.config::<M>()?;
     let reading = M::migrating(&config, options);
-    let opened = Opened::of::<M>(tensors, (&config, &whole), &reading, true)?;
+    // Run as the migration reads it, not validated: every expert it takes is found, also those the model doesn't run.
+    let running = M::Family::running(config.clone(), &reading);
+    let opened = Opened::of::<M>(tensors, (&running, &whole), &reading, true)?;
     let catalog = M::every_expert(&opened, config, options)?;
     catalog.whole()?;
     Ok((opened, Arc::new(catalog)))
@@ -340,7 +356,8 @@ pub trait LoadDense<B: Backend, Q: FromFiles>: Model {
     /// `config.json` is read as.
     type Model: Drive<B>;
 
-    /// Loads it from `tensors`, whose folder's config is `config`, on `backend`, as `options` say, its tables opened by `tables`.
+    /// Loads it from `tensors` on `backend`, of `config`, the config that runs ([`Family::running`]), as `options` say, its tables
+    /// opened by `tables`.
     fn load<T: TensorSource>(
         backend: Arc<B>,
         tensors: &Opened<'_, T, Q>,
@@ -387,14 +404,14 @@ pub trait ExpertSource<Q: FromFiles>: 'static {
     fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize;
 }
 
-/// A family's model with routed experts, prepared of its folder: of its tensors, and of its `config.json`, as its family reads it and as
-/// it is. What ranks share beside the config is its own.
+/// A family's model with routed experts, prepared of its folder: of its tensors, and of its config as it runs and its `config.json`. What
+/// ranks share beside the config is its own.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a family's model with routed experts stored as `{Q}`",
     note = "a family's model with routed experts implements `rheon::family::FromFolder` beside `ExpertSource`, or `Specced`"
 )]
 pub trait FromFolder<Q: FromFiles>: Model + ExpertSource<Q> {
-    /// Reads `tensors` once, whose folder's `config.json` is `config`, as read and as it is: its config as `options` change it.
+    /// Reads `tensors` once, of `config`: the config that runs ([`Family::running`]), and the folder's `config.json` (null without one).
     fn prepare<'a, T: TensorSource + 'a>(
         tensors: Opened<'a, T, Q>,
         config: (ConfigOf<Self>, &Value),
@@ -465,8 +482,9 @@ pub trait Specced: Model {
     /// Its choices.
     type Choices: Choices;
 
-    /// Its spec of `config`, run as `options` say, its tensors named where `home` says. Its experts' records are read by the names it
-    /// gives them, whatever its family names ([`Family::experts`]), which tell only how a folder keeps them.
+    /// Its spec of `config`, the config that runs ([`Family::running`]), as `options` say, its tensors named where `home` says. Its
+    /// experts' records are read by the names it gives them, whatever its family names ([`Family::experts`]), which tell only how a
+    /// folder keeps them.
     fn spec(
         config: &ConfigOf<Self>,
         options: &OptionsOf<Self>,

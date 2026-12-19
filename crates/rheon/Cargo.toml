@@ -112,6 +112,10 @@ name = "forms"
 required-features = ["testing", "backend-cpu", "quant-mlx"]
 
 [[test]]
+name = "given_config"
+required-features = ["testing", "backend-cpu"]
+
+[[test]]
 name = "made_up"
 required-features = ["testing", "backend-cpu"]
 

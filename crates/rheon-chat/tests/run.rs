@@ -7,7 +7,7 @@ use rheon_chat::{
     Choosing, Conversation, Defaults, Event, Finish, Listen, Raw, Reply, Request, Tool, ToolChoice,
     prepare, prepare_raw, run, run_prepared,
 };
-use rheon_sample::{Limit, Mode, Pick};
+use rheon_sample::{Fallback, Limit, Mode, Pick};
 use serde_json::json;
 use std::{
     env, fs,
@@ -304,17 +304,17 @@ fn a_prompt_that_fills_the_context_gets_no_reply() {
 fn defaults_follow_transformers_and_refuse_malformed_settings() {
     let dir = env::temp_dir().join(format!("rheon-defaults-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let defaults = Defaults::from_folder(&dir).unwrap();
+    let defaults = Defaults::from_folder(&dir, Fallback::ConfigJson).unwrap();
     assert_eq!(defaults.top_k, Some(50));
     fs::write(
         dir.join("generation_config.json"),
         r#"{"do_sample": true, "top_k": 0, "eos_token_id": 9}"#,
     )
     .unwrap();
-    let defaults = Defaults::from_folder(&dir).unwrap();
+    let defaults = Defaults::from_folder(&dir, Fallback::ConfigJson).unwrap();
     assert_eq!(
         (defaults.do_sample, defaults.top_k, defaults.ends.clone()),
-        (true, None, vec![9])
+        (true, None, Some(vec![9]))
     );
     // A request's top-k of 0 keeps every token too.
     let chooser = defaults.resolve(
@@ -333,7 +333,7 @@ fn defaults_follow_transformers_and_refuse_malformed_settings() {
         r#"{"do_sample": "yes"}"#,
     )
     .unwrap();
-    assert!(Defaults::from_folder(&dir).is_err());
+    assert!(Defaults::from_folder(&dir, Fallback::ConfigJson).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
 

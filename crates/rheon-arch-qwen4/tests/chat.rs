@@ -6,7 +6,7 @@ use std::assert_matches;
 use std::{fs, path::Path};
 
 use rheon_arch_qwen4::chat::Qwen4;
-use rheon_chat::{Conversation, Format as _, Settings, testing};
+use rheon_chat::{Conversation, Fallback, Format as _, Settings, testing};
 use serde_json::Value;
 
 fn read(path: &Path) -> Value {
@@ -77,7 +77,7 @@ fn every_conversation_encodes_to_its_authors_ids() {
         fixture["repo"].as_str().unwrap(),
         fixture["revision"].as_str().unwrap(),
     );
-    let format = Qwen4::from_folder(&folder).unwrap();
+    let format = Qwen4::from_folder(&folder, Fallback::ConfigJson).unwrap();
     for (name, conversation, settings) in cases() {
         let Some(ids) = fixture["cases"][&name].get("ids") else {
             continue;
@@ -133,7 +133,7 @@ fn replies_read_as_its_authors_parser_reads_them() {
         fixture["repo"].as_str().unwrap(),
         fixture["revision"].as_str().unwrap(),
     );
-    let format = Qwen4::from_folder(&folder).unwrap();
+    let format = Qwen4::from_folder(&folder, Fallback::ConfigJson).unwrap();
     for (name, case) in fixture["replies"].as_object().unwrap() {
         let ids: Vec<u32> = case["ids"]
             .as_array()

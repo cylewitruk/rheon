@@ -760,7 +760,7 @@ fn text_files_are_the_folders_or_another_and_must_end_as_the_engine_does() {
     let text = Made::new("text");
     made::write_tokens(&text.0);
     let ready = from(&text.0).unwrap();
-    assert_eq!(ready.text().format().defaults().ends, [made::END]);
+    assert_eq!(ready.text().format().defaults().end_ids(), [made::END]);
     ready.finish(Ok(())).unwrap();
     // Ends that aren't the engine's are refused, naming both.
     let other = json!({"eos_token_id": [7]}).to_string();

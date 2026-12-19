@@ -22,6 +22,7 @@ pub use message::{
     ToolCall, ToolResult,
 };
 pub use reply::{Call, Cause, Event, Grammar, Plain, Reader, Region, Reply, Tagged, Tags, Trim};
+pub use rheon_sample::Fallback;
 pub use run::{
     Choosing, Completion, Defaults, Finish, Listen, Prepared, Raw, Report, Request, complete,
     complete_ids, generate, prepare, prepare_raw, run, run_prepared,

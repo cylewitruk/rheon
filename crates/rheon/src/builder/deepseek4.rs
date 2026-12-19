@@ -44,6 +44,18 @@ impl Family for DeepSeek4Family {
     type Config = Config;
     type Options = ();
 
+    /// Pinned to the arithmetic its reference is replayed from.
+    fn running(config: Config, (): &()) -> Config {
+        Config {
+            profile: Profile::Replay,
+            ..config
+        }
+    }
+
+    fn validate(config: &Config) -> Result<()> {
+        config.validate()
+    }
+
     fn experts(config: &Config, (): &(), _: Home) -> Result<Vec<LayerNames>> {
         rheon_arch_deepseek4::expert_names(config)
     }
@@ -83,22 +95,18 @@ impl family::Model for DeepSeek4 {
 /// A folder of DeepSeek-V4.1, read once.
 pub struct Prepared<'a, T, Q> {
     folder: Opened<'a, T, Q>,
-    /// Its config, as `config.json` has it, under [`Profile::Replay`].
+    /// Its config, as it runs.
     config: Config,
     /// What both ranks must share, but the config.
     shared: Value,
 }
 
-/// The model in `folder`, whose `config.json` is `config`, as read and as it is: its config, pinned to the arithmetic its reference is
-/// replayed from. Ranks share the config's `quantization_config`, which says how products round their inputs.
+/// The model in `folder`, of `config`, the config that runs, and the folder's `config.json`, `whole`. Ranks share its
+/// `quantization_config`, which says how products round their inputs.
 fn prepared<'a, T, Q>(
     folder: Opened<'a, T, Q>,
-    (read, whole): (Config, &Value),
+    (config, whole): (Config, &Value),
 ) -> Prepared<'a, T, Q> {
-    let config = Config {
-        profile: Profile::Replay,
-        ..read
-    };
     let shared = json!({"quantization_config": whole["quantization_config"]});
     Prepared {
         folder,

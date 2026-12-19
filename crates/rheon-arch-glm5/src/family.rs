@@ -15,7 +15,7 @@ use rheon::{
         store::{ExpertFiles, MakeStore, Saved},
         text::{HasText, HasTokenizer, tokenizer_json},
     },
-    chat::Result as ChatResult,
+    chat::{Fallback, Result as ChatResult},
     experts_store::{Home, Stacks},
     family::{
         self, DiskTables, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded,
@@ -75,6 +75,18 @@ impl Family for Glm5Family {
     type Config = Config;
     type Options = ModelSettings;
 
+    /// Rounding as its options say, and guessing if they draft.
+    fn running(config: Config, options: &ModelSettings) -> Config {
+        Config {
+            guessing: options.drafts,
+            ..rounding(config, options)
+        }
+    }
+
+    fn validate(config: &Config) -> Result<()> {
+        config.validate()
+    }
+
     /// Wherever a checkpoint keeps its text model, its experts each on their own or stacked as MLX stacks them.
     fn names() -> Names {
         Names {
@@ -115,6 +127,14 @@ impl family::Model for Glm5 {
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &["glm5_next"], &["glm5_next_text"])
+    }
+
+    /// Not guessing, which a folder without a layer that guesses can't: its family names every such layer's experts anyway.
+    fn migrating(_: &Config, options: &ModelSettings) -> ModelSettings {
+        ModelSettings {
+            drafts: false,
+            ..options.clone()
+        }
     }
 }
 
@@ -157,12 +177,10 @@ impl Sizes for Glm53FlashSizes {
 /// A folder of GLM-5, read once.
 pub struct Prepared<'a, T, Q> {
     folder: Opened<'a, T, Q>,
-    /// Its config, with the options' rounding.
+    /// Its config, as it runs: its extra layer's guesses too, if it guesses.
     config: Config,
     /// What both ranks must share, but the config.
     shared: Value,
-    /// Whether the extra layer runs.
-    drafts: bool,
 }
 
 /// `read`, a model's config, rounding as `options` say.
@@ -193,7 +211,7 @@ impl<Q: FromFiles> ExpertSource<Q> for Glm5 {
 
     /// The extra layer's only if it guesses.
     fn runs<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>, key: ExpertKey) -> bool {
-        usize::from(key.layer) < prepared.config.layers.len() || prepared.drafts
+        usize::from(key.layer) < prepared.config.layers.len() || prepared.config.guessing
     }
 
     fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
@@ -210,15 +228,14 @@ impl<Q: FromFiles> ExpertSource<Q> for Glm5 {
 impl<Q: FromFiles> FromFolder<Q> for Glm5 {
     fn prepare<'a, T: TensorSource + 'a>(
         folder: Opened<'a, T, Q>,
-        (read, _): (Config, &Value),
+        (config, _): (Config, &Value),
         options: &ModelSettings,
     ) -> Result<Prepared<'a, T, Q>> {
         let model = serde_json::to_value(options).map_err(failed)?;
         Ok(Prepared {
             folder,
-            config: rounding(read, options),
+            config,
             shared: serde_json::json!({"model": model}),
-            drafts: options.drafts,
         })
     }
 
@@ -256,7 +273,7 @@ where
 {
     type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
 
-    /// With its extra layer if the options say.
+    /// With its extra layer if it guesses.
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Prepared<'a, T, Q>,
@@ -269,9 +286,7 @@ where
             tensors: &prepared.folder.tensors,
             coverage: &coverage,
         };
-        let mut config = prepared.config.clone();
-        config.guessing = prepared.drafts;
-        let model = crate::load(backend, config, source, (catalog, store))?;
+        let model = crate::load(backend, prepared.config.clone(), source, (catalog, store))?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded::new(model, config, state))
     }
@@ -341,14 +356,18 @@ impl HasTokenizer for Glm5 {
     fn tokenizer(dir: &Path) -> ChatResult<Tokens> {
         tokenizer_json(dir)
     }
+
+    fn ends(config: &Config) -> &[u32] {
+        &config.ends
+    }
 }
 
 /// Its text files: its checkpoint's template.
 impl HasText for Glm5 {
     type Format = chat::Glm5;
 
-    fn format(dir: &Path) -> ChatResult<chat::Glm5> {
-        chat::format(dir)
+    fn format(dir: &Path, ends: Fallback<'_>) -> ChatResult<chat::Glm5> {
+        chat::format(dir, ends)
     }
 }
 #[cfg(test)]

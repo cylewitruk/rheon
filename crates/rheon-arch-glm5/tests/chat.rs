@@ -8,7 +8,8 @@ use std::{fs, path::Path};
 
 use rheon_arch_glm5::chat;
 use rheon_chat::{
-    Conversation, DeveloperAs, Format as _, Settings, Template, Templated, special_tokens, testing,
+    Conversation, DeveloperAs, Fallback, Format as _, Settings, Template, Templated,
+    special_tokens, testing,
 };
 use serde_json::{Map, Value};
 
@@ -156,7 +157,7 @@ fn calls_read_back_as_the_template_writes_them() {
         fixture["repo"].as_str().unwrap(),
         fixture["revision"].as_str().unwrap(),
     );
-    let format = chat::format(&folder).unwrap();
+    let format = chat::format(&folder, Fallback::ConfigJson).unwrap();
     // Unambiguous: text as it is, anything else as JSON, as the template writes them.
     let reply = read_reply(
         &format,

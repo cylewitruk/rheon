@@ -1,22 +1,25 @@
 //! Llama through the builder on the CPU: a made-up folder through it gives the bytes of its engine made by hand, and its spec
 //! composed in code the same tokens, ending at its own ends where the folder's replace them; a quantized one says what the same values
-//! plain do, and an escaped one's bytes are the plain one's; a folder of experts is refused.
+//! plain do, and an escaped one's bytes are the plain one's; a folder of experts is refused; and its config given in code holds to the
+//! tensors its model reads.
 
 #![cfg(unix)]
 
-use std::{collections::BTreeMap, fs, sync::Arc};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use rheon::{
-    Backend as _, DType, Dense, Engine, TensorDesc, TensorFile,
+    Backend as _, DType, Dense, Engine, Result, TensorDesc, TensorFile,
     cpu::Backend,
     decoder::spec,
-    family::Tensors,
+    family::{ConfigSource, Tensors},
+    layers::attn::Frequencies,
     quant_mlx::{Affine, AffineParams},
     safetensors::{Checkpoint, Safetensors, write},
     sample::checkpoint_ends,
     sched_single::{self, Settings as EngineSettings},
     testing::{
         forms::{apart, copies, escaped, folder, in_groups, said},
+        given::{Configs, holds_given_config, sourced, stepped},
         picks,
     },
 };
@@ -230,4 +233,102 @@ fn an_escaped_llamas_embedding_gives_its_activations_type() {
     // So in affine, with nothing quantized.
     assert_eq!(says!(&plain.0, Affine), want);
     assert_eq!(says!(&copy.0, Affine), want);
+}
+
+/// The Llama of `dir`, its config taken as `source` says: what it scores and keeps of a prompt, and decodes after it.
+fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
+    let tensors = Checkpoint::read(dir)?;
+    let builder = Engine::for_model::<Llama>()
+        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new());
+    let mut ready = sourced(builder, source).build()?;
+    let model = ready.engine().model();
+    let mut got = stepped(
+        &Backend::new(),
+        (model, model.config()),
+        model.state()?,
+        &PROMPT,
+    );
+    got.extend(picks(ready.engine(), &PROMPT, NEW));
+    ready.finish(Ok(got))
+}
+
+/// Its spec of `config`, composed in code over the tensors of `dir`: the same.
+fn composed(dir: &Path, config: &Config) -> Vec<u8> {
+    let tensors = Checkpoint::read(dir).unwrap();
+    let mut ready = Engine::composed(llama::spec(config).unwrap())
+        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .build()
+        .unwrap();
+    let model = ready.engine().model();
+    let state = model.state().unwrap();
+    let mut got = stepped(&Backend::new(), (model, model.config()), state, &PROMPT);
+    got.extend(picks(ready.engine(), &PROMPT, NEW));
+    ready.finish(Ok(got)).unwrap()
+}
+
+#[test]
+fn a_llama_given_its_config_holds_to_the_tensors_it_reads() {
+    let made = llama_folder();
+    let read: Config =
+        serde_json::from_str(&fs::read_to_string(made.0.join("config.json")).unwrap()).unwrap();
+    let configs = Configs {
+        allowed: Config {
+            frequencies: Frequencies {
+                theta: 500.0,
+                ..read.frequencies
+            },
+            ..read.clone()
+        },
+        shape: Config {
+            intermediate: 48,
+            ..read.clone()
+        },
+        tensor: "model.layers.0.mlp.gate_proj",
+        read: read.clone(),
+    };
+    let taken = holds_given_config(&made.0, &configs, given);
+    assert_eq!(taken, composed(&made.0, &configs.allowed));
+
+    // Fewer layers are taken, the rest unread; more are refused.
+    let fewer = Config {
+        layers: 2,
+        ..read.clone()
+    };
+    let got = given(&made.0, ConfigSource::Overridden(fewer.clone())).unwrap();
+    assert_eq!(got, composed(&made.0, &fewer));
+    let more = Config {
+        layers: 4,
+        ..read.clone()
+    };
+    let refused = given(&made.0, ConfigSource::Overridden(more)).unwrap_err();
+    assert!(refused.to_string().contains("model.layers.3"), "{refused}");
+
+    // Tied over a head of its own that differs, both are read.
+    let want = given(&made.0, ConfigSource::Read).unwrap();
+    let tied = Config {
+        tied: true,
+        ..read.clone()
+    };
+    assert_eq!(
+        given(&made.0, ConfigSource::Overridden(tied)).unwrap(),
+        want
+    );
+
+    // A tensor it never loads, under a loaded layer's name, still says how the folder is stored.
+    let file = Safetensors::read(&made.0.join("model.safetensors")).unwrap();
+    let mut file = file.to_file().unwrap();
+    let extra = TensorDesc::new(DType::U32, [2, 2]);
+    file.tensors.insert(
+        "model.layers.0.mlp.extra.weight".into(),
+        (extra, vec![0; 16]),
+    );
+    let config = fs::read_to_string(made.0.join("config.json")).unwrap();
+    let odd = folder("llama-odd", &config, &file);
+    let refused = given(&odd.0, ConfigSource::Overridden(read)).unwrap_err();
+    assert!(
+        refused.to_string().contains("model.layers.0.mlp.extra"),
+        "{refused}"
+    );
 }

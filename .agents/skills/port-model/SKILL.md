@@ -104,7 +104,8 @@ Review the plan until clean (Review, below) before building, then start if the u
    backend; no feature of `rheon` turns a family on, and the program offers a model by an entry in its list, which names the formats it is
    read in and the preset. The family is generic over the format, names none, and says where checkpoints keep its tensors
    (`Family::names`), the matrices of the experts it loads (`Family::experts`), and which tensors are experts', tables, or never loaded,
-   as a vision tower's (`Family::reads`). A model whose pieces have descriptions is its spec instead: its crate reads its config and makes the spec of it,
+   as a vision tower's (`Family::reads`), each of the config that runs: the family applies its options to its config once
+   (`Family::running`) and checks it with its architecture's own `Config::validate`, which its parser calls too (`Family::validate`). A model whose pieces have descriptions is its spec instead: its crate reads its config and makes the spec of it,
    which also composes in code (`Spec`, `Engine::composed`), dense as Llama's, or with routed experts, built of its catalog and store
    by `spec::build_with`, as Qwen3.5's is; its family's model implements `rheon::family::Specced` (its choices and its spec of its
    config) in place of the builder's loading contract, which it then has of its spec, and runs with the resolved spec; its new pieces are described and loaded by themselves ([composition](../../../docs/design/composition.md#models-composed-in-code)).

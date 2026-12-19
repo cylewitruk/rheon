@@ -83,7 +83,7 @@ impl JsonText {
         Self {
             tokens: tokens(&["<turn>"]),
             defaults: Defaults {
-                ends: vec![TURN],
+                ends: Some(vec![TURN]),
                 ..Defaults::default()
             },
         }
@@ -261,7 +261,7 @@ impl Headed {
                 "<return>",
             ]),
             defaults: Defaults {
-                ends: vec![CALL, RETURN],
+                ends: Some(vec![CALL, RETURN]),
                 ..Defaults::default()
             },
         }
@@ -538,7 +538,7 @@ fn talk<F: Format>(
     let mut engine = Scripted {
         script,
         at: 0,
-        ends: format.defaults().ends.clone(),
+        ends: format.defaults().end_ids().to_vec(),
     };
     let report = run(format, &mut engine, &request, |e| events.push(e)).unwrap();
     let assistant = Reply::from_events(events.clone()).assistant(|n| format!("call_{n}"));
@@ -712,7 +712,7 @@ fn a_candidate_call_s_ids_settle_at_the_end_as_markup_or_text() {
         let mut engine = Scripted {
             script: [&ids[..], &[TURN]].concat(),
             at: 0,
-            ends: format.defaults().ends.clone(),
+            ends: format.defaults().end_ids().to_vec(),
         };
         let mut settled = Settled::default();
         run_prepared(
@@ -768,7 +768,7 @@ fn a_run_stopped_as_its_reader_settles_at_the_end_releases_nothing() {
     let mut engine = Scripted {
         script: [&ids[..], &[TURN]].concat(),
         at: 0,
-        ends: format.defaults().ends.clone(),
+        ends: format.defaults().end_ids().to_vec(),
     };
     let stop = AtomicBool::new(false);
     let mut listen = StopsAtText {
