@@ -24,6 +24,8 @@ pub struct Device<B: Backend> {
     pub copy: Copy<B>,
     /// Overwrites a buffer's contents with bytes that fill it, once nothing uses them.
     pub overwrite: fn(&mut B::Buffer, &[u8]) -> Result<()>,
+    /// The bytes a buffer behind another is a whole number of.
+    pub word: usize,
 }
 
 /// Declares a test for each function named, of the module whose path is in brackets, on what an expression gives: `fn name()` calls
@@ -56,6 +58,9 @@ macro_rules! behind_contract {
             buffers_are_put_behind_the_last_one,
             room_is_given_out_once,
             frozen_handles_read_all_and_forks_share_them,
+            frozen_handles_read_all_whatever_goes_first,
+            a_whole_fork_gives_its_room_back_once_gone,
+            freezing_what_is_not_there_hands_it_back,
         }
     };
 }
@@ -88,6 +93,7 @@ macro_rules! completions_contract {
         $crate::tests_on! {
             [$(#[$attr])*] $device, [$crate::contract::completions]:
             reordered_completions_resolve_independently,
+            a_dropped_signal_abandons_its_completion,
             failed_read_leaves_output_untouched_and_propagates,
             a_failure_midway_keeps_what_ran_and_skips_the_rest,
             waiting_before_the_producer_exists_does_not_block_the_submitter,
@@ -108,14 +114,37 @@ macro_rules! memory_contract {
         $crate::tests_on! {
             [$(#[$attr])*] $device, [$crate::contract::memory]:
             buffers_start_zeroed_and_have_the_length_asked_for,
-            an_overwrite_must_fill_its_buffer,
             writers_and_queued_commands_keep_a_buffer_in_use,
             a_kept_writer_never_tears_a_copy,
-            a_write_waits_for_the_whole_batch,
             a_host_read_never_sees_half_a_copy,
-            queues_that_share_buffers_neither_deadlock_nor_overlap,
             two_writers_do_not_tear,
             a_batch_keeps_values_until_it_resolves,
+        }
+    };
+}
+
+/// Declares the test of [`contract::memory`]($crate::contract::memory) of a backend's own overwrite, on the
+/// [`Device`]($crate::contract::Device) an expression gives, with the attributes after it.
+#[macro_export]
+macro_rules! overwrite_contract {
+    ($device:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::tests_on! {
+            [$(#[$attr])*] $device, [$crate::contract::memory]:
+            an_overwrite_must_fill_its_buffer,
+        }
+    };
+}
+
+/// Declares the tests of [`contract::memory`]($crate::contract::memory) that hold where a batch holds the memory its commands use from
+/// its first command to its last, as `rheon-queue`'s do, on the [`Device`]($crate::contract::Device) an expression gives, each with
+/// the attributes after it.
+#[macro_export]
+macro_rules! held_memory_contract {
+    ($device:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::tests_on! {
+            [$(#[$attr])*] $device, [$crate::contract::memory]:
+            a_write_waits_for_the_whole_batch,
+            queues_that_share_buffers_neither_deadlock_nor_overlap,
         }
     };
 }

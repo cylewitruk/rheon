@@ -963,6 +963,7 @@ dependencies = [
  "half",
  "rheon-core",
  "rheon-layers",
+ "rheon-sample",
  "rheon-states",
  "rheon-weights-safetensors",
 ]

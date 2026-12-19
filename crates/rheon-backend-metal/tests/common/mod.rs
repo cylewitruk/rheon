@@ -11,5 +11,6 @@ pub fn device() -> Device<Backend> {
         backend: Backend::new().unwrap(),
         copy: Batch::copy,
         overwrite: Buffer::overwrite,
+        word: 4,
     }
 }

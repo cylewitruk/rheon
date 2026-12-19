@@ -2,9 +2,11 @@
 #![allow(dead_code, unused_imports, reason = "each test uses a part of it")]
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
-use rheon_core::{Backend as _, DType, Result, TensorDesc};
+use rheon_core::{
+    Backend as _, BufferWriter as _, CacheRows, DType, DeviceBuffer as _, Result, TensorDesc,
+};
 use rheon_layers::base::LowRankRecord;
-use rheon_testing::{device, fixtures, values};
+use rheon_testing::{contract::Device, device, fixtures, values};
 pub use rheon_testing::{
     device::term_usage,
     fixtures::Case,
@@ -13,6 +15,26 @@ pub use rheon_testing::{
         rounded, sigmoid, within,
     },
 };
+
+/// Encodes a copy of a buffer to another of its size, as rows of a byte.
+fn copy(batch: &mut Batch, from: &Buffer, to: &mut Buffer) -> Result<()> {
+    let rows = CacheRows {
+        buffer: from,
+        start: 0,
+        rows: from.byte_len(),
+    };
+    Backend::new().move_rows(batch, 1, &[rows], to)
+}
+
+/// This backend, as the contract's tests take it: its words are bytes, and it overwrites with a writer.
+pub fn device() -> Device<Backend> {
+    Device {
+        backend: Backend::new(),
+        copy,
+        overwrite: |buffer, bytes| buffer.writer().write(0, bytes),
+        word: 1,
+    }
+}
 
 /// Case `case` of this crate's fixture `file`, in the type named.
 pub fn case(file: &str, case: &str, t: (&str, DType)) -> Case {

@@ -6,8 +6,8 @@ keep. Nothing here is part of an engine, and the crate isn't published.
 
 ## Where it fits
 
-A dev-dependency of the backends, the composed-model crates, the families, the facade and the program, and what the `testing`
-features of the facade, GLM-5's and Qwen4's crates bring. It depends on `rheon-core`, `rheon-layers`, `rheon-states` and
+A dev-dependency of the backends, the composed-model crates, the families, the facade and the program, and what crates' `testing`
+features bring: the facade's, the families', the backends', the quantized formats' and the engine's suites'. It depends on `rheon-core`, `rheon-layers`, `rheon-sample`, `rheon-states` and
 `rheon-weights-safetensors`, and with its `baselines` feature on `rheon-decoder`; on no backend, family or chat crate: what runs on a backend is generic over
 `rheon_core::Backend`, and a backend's tests name theirs. A family's own made-up models are behind its crate's `testing` feature,
 and the facade's made-up family behind `rheon`'s. [Numbers](../../docs/design/numbers.md#testing-and-conformance) owns how rheon
@@ -24,7 +24,8 @@ is tested.
 | `baselines` | A model's bytes after each step, as a safetensors file: its scores, and what each state keeps named by the part that writes it (`KeptBytes`; `writers`, behind the `baselines` feature, which brings `rheon-decoder`); a state's kept rows and raw rows apart (`state_bytes`) |
 | `steps` | Steps of any model on any backend, every row scored and routes landed on the host, plans rewritten by passes if given (`step_passed`: experts over ranks); checks that cuts and forks keep bytes |
 | `contract` | A device backend's promises of its buffers, queues and completions, as tests generic over the backend |
-| `tests_on!` | Declares tests written once, generic over the backend, on one backend: the contract's, and the families' device tests |
+| `ops` | Device tests against the CPU of the op families whose devices make the same claims (index, n-grams and gates, residuals, choosing, rotation and reads, rounding in blocks), generic over both backends (`ops::Pair`); a family's macros declare them (`index_ops!`), one ending in `_close_ops!` those that hold only where a device stays within a step or a few of the CPU |
+| `tests_on!` | Declares tests written once, generic over the backend, on one backend: the contract's, the op families', and the families' device tests |
 
 ## How it is used
 
@@ -36,6 +37,15 @@ use rheon_testing::behind_contract;
 behind_contract!(device());
 // Or, in its place, on a device the runner may not have (the same tests, by the same names):
 // behind_contract!(device(), #[ignore = "needs a CUDA device"]);
+```
+
+An op family's device tests against the CPU, as Metal's and CUDA's tests declare them:
+
+```rust,ignore
+// `pair()` gives an `ops::Pair` of the backend and the CPU's.
+rheon_testing::index_ops!(pair());
+// Or, on a device the runner may not have:
+// rheon_testing::index_ops!(pair(), #[ignore = "needs a CUDA device"]);
 ```
 
 A family's tests are written once, generic over the backend, and declared on each device backend with `tests_on!`, as
@@ -70,7 +80,10 @@ The rest is in [the crate's documentation](src/lib.rs).
 ## State
 
 Built and used across the workspace. The contract's four modules (`behind`, `blocks`, `completions`, `memory`) run on Metal on Apple
-silicon; the CPU runs `blocks`; CUDA declares all four, ignored until a CUDA device runs them. Nothing is measured here.
+silicon and on the CPU, whose words are bytes; the CPU leaves out `held_memory_contract!`, as its batches hold their memory a
+command at a time, and `overwrite_contract!`, as it overwrites only with a writer. CUDA declares all of them, ignored until a CUDA
+device runs them. The op families' tests run on Metal, but for `*_close_ops!` and `other_blocks_ops!`, and are declared on CUDA,
+ignored, but for `index_lanes_ops!` (it refuses heads added in lanes), `stream_gate_ops!` and `short_conv_ops!` (it has neither). Nothing is measured here.
 
 ## To know
 

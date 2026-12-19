@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::{assert_matches, path::Path, slice};
+use std::{assert_matches, slice};
 
 use common::{bits, buffer, empty, read, run};
 use half::bf16;
@@ -15,13 +15,11 @@ use rheon_core::{
 use rheon_layers::base::{
     GroupedLinear, GroupedLinearTransposed, Linear, Loader, RoundBlocks as _,
 };
-use rheon_quant_fp::BlockFloat;
+use rheon_quant_fp::{BlockFloat, testing};
 use rheon_weights_safetensors::Safetensors;
 
 fn fixture() -> Safetensors<Vec<u8>> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = dir.join("../rheon-quant-fp/tests/fixtures/block_floats.safetensors");
-    Safetensors::read(&path).unwrap()
+    testing::fixtures().file("block_floats")
 }
 
 fn format(file: &Safetensors<Vec<u8>>) -> BlockFloat {

@@ -56,6 +56,8 @@ mod parts;
 mod residual;
 mod ssm;
 mod term;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use back::Fold;
 pub use base::{Matrix, Stored};

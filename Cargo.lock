@@ -2113,6 +2113,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
+ "rheon-testing",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -2124,6 +2125,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
+ "rheon-testing",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -2205,6 +2207,7 @@ dependencies = [
  "rheon-core",
  "rheon-decoder",
  "rheon-layers",
+ "rheon-sample",
  "rheon-states",
  "rheon-weights-safetensors",
 ]

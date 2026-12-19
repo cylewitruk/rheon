@@ -8,6 +8,8 @@ use std::{
 use rheon_core::{Backend, DType, TensorSource as _, TensorView};
 use rheon_weights_safetensors::Safetensors;
 
+use crate::values;
+
 /// The fixture folder of the crate that calls it; or, of its file `{file}.safetensors`, the tensor `name` as `f32`s.
 #[macro_export]
 macro_rules! fixtures {
@@ -77,9 +79,7 @@ impl Case {
 
     /// Its tensor `name`, of 32-bit integers.
     pub fn ints(&self, name: &str) -> Vec<u32> {
-        let tensor = self.tensor(name);
-        let words = tensor.bytes().as_chunks().0.iter();
-        words.map(|&w| u32::from_le_bytes(w)).collect()
+        values::words(self.tensor(name).bytes())
     }
 
     /// Its tensor `name`, in a buffer.

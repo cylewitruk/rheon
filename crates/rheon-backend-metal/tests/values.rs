@@ -2,10 +2,8 @@
 
 #![cfg(target_os = "macos")]
 
-use std::path::Path;
-
 use half::bf16;
-use rheon_backend_cpu::Backend as Cpu;
+use rheon_backend_cpu::{Backend as Cpu, testing};
 use rheon_core::{
     DType, Dense, DenseMatrix, TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
 };
@@ -17,7 +15,6 @@ use rheon_testing::{
     device::{output, shaped as upload},
     values::{around as values, bits, bytes as as_bytes, floats, near_largest as near},
 };
-use rheon_weights_safetensors::Safetensors;
 
 use both::{Read, metal};
 
@@ -358,11 +355,7 @@ fn f32_products_of_weights_and_rows_of_other_types_are_near_the_cpus() {
 /// The CPU's fixture of the head: `f32` logits of `bf16` rows, two of which tie in `bf16` and stay apart.
 #[test]
 fn f32_products_keep_apart_what_ties_in_bf16() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let file = Safetensors::read(
-        &dir.join("../rheon-backend-cpu/tests/fixtures/deepseek_pieces.safetensors"),
-    )
-    .unwrap();
+    let file = testing::fixtures().file("deepseek_pieces");
     let floats_of = |name: &str| file.require(name).unwrap().to_f32s().unwrap();
     let (x, weight, want) = (
         floats_of("head.x"),
