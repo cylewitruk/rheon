@@ -828,6 +828,7 @@ dependencies = [
  "jiff",
  "minijinja",
  "minijinja-contrib",
+ "regex",
  "rheon-core",
  "rheon-sample",
  "rheon-tokens",

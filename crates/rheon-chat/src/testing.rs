@@ -3,6 +3,9 @@
 //! The format's tokens are every byte, then `<think>`, `</think>`, `<call>`, `</call>` and `<end>` as specials; it encodes a
 //! conversation as its debug text and ends with `<think>` as the generation prefix; a call is `name key=value …`, values JSON. A
 //! folder holds them as a file of ranks ([`RANKS`]).
+//!
+//! It also has what every family's chat tests use: the shared [`conversations`], and a family's [`Fixture`] of its reference's
+//! encodings of them.
 
 #![allow(
     clippy::missing_panics_doc,
@@ -11,7 +14,7 @@
 
 use std::{
     env, fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{atomic::Ordering, mpsc},
 };
 
@@ -22,8 +25,9 @@ use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
 
 use crate::{
-    Conversation, Defaults, Encoded, Format, Grammar, HeaderLimits, Headers, Result, Settings,
-    Tagged, Tags, Tool, ToolChoice, Trim, header_limits,
+    Args, Cause, Conversation, Defaults, DeveloperAs, Encoded, Format, Grammar, HeaderLimits,
+    Headers, Reader as _, Reply, Result, Settings, Tagged, Tags, Template, Tool, ToolChoice, Trim,
+    header_limits, special_tokens,
 };
 
 /// `<think>`.
@@ -413,7 +417,145 @@ impl TokenEngine for Scripted {
 
 /// The conversations every family's chat tests run (`tests/fixtures/conversations.json`): `cases`, and the `tools` they name.
 pub fn conversations() -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conversations.json");
+    read_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conversations.json"))
+}
+
+/// The tools named `name` in [`conversations`].
+pub fn tools(name: &str) -> Vec<Tool> {
+    let defined = &conversations()["tools"][name];
+    Conversation::from_openai(&[], defined.as_array().unwrap())
+        .unwrap()
+        .tools
+}
+
+/// A case of [`conversations`]: its name, its conversation and its settings.
+pub type Case = (String, Conversation, Settings);
+
+/// Each case of [`conversations`], its `settings` read by `settings`.
+pub fn cases(settings: impl Fn(&Value) -> Settings) -> Vec<Case> {
+    let all = conversations();
+    let tools = all["tools"].as_object().unwrap();
+    let cases = all["cases"].as_array().unwrap();
+    cases
+        .iter()
+        .map(|case| {
+            let tools = case["tools"]
+                .as_str()
+                .map_or(&[][..], |name| tools[name].as_array().unwrap());
+            let conversation =
+                Conversation::from_openai(case["messages"].as_array().unwrap(), tools).unwrap();
+            let name = case["name"].as_str().unwrap().to_owned();
+            (name, conversation, settings(&case["settings"]))
+        })
+        .collect()
+}
+
+/// A case's settings passed through as template arguments, as a generator that renders the template passes them.
+pub fn template_args(given: &Value) -> Settings {
+    Settings {
+        template_args: given.as_object().cloned().unwrap_or_default(),
+        ..Settings::default()
+    }
+}
+
+/// The ids of a JSON list.
+pub fn ids(list: &Value) -> Vec<u32> {
+    let list = list.as_array().unwrap();
+    list.iter()
+        .map(|id| u32::try_from(id.as_u64().unwrap()).unwrap())
+        .collect()
+}
+
+/// The reply `ids` after `prompt`, read whole against `tools`: ended by `end` if it is the last id, else by the limit.
+pub fn read_whole<F: Format>(
+    format: &F,
+    prompt: &[u32],
+    ids: &[u32],
+    tools: &[Tool],
+    end: u32,
+) -> Reply {
+    let encoded = Encoded {
+        ids: prompt.to_vec(),
+        prefix: 0,
+    };
+    let mut reader = format.reply(&encoded, tools).unwrap();
+    let (body, cause) = match ids.split_last() {
+        Some((&last, body)) if last == end => (body, Cause::End(last)),
+        _ => (ids, Cause::Limit),
+    };
+
+    let mut events: Vec<_> = body.iter().flat_map(|&id| reader.push(id)).collect();
+    events.extend(reader.end(cause));
+    Reply::from_events(events)
+}
+
+/// A family's chat fixture, `tests/fixtures/chat/` in its crate: `chat.json`, its reference's encoding of each case of
+/// [`conversations`] and the checkpoint it came from; for a family that renders a template, the template and special tokens the
+/// generator saved.
+pub struct Fixture {
+    folder: PathBuf,
+    /// `chat.json`.
+    pub json: Value,
+}
+
+impl Fixture {
+    /// The fixture of the crate in `root`, its `CARGO_MANIFEST_DIR`.
+    pub fn of(root: &str) -> Self {
+        let folder = Path::new(root).join("tests/fixtures/chat");
+        let json = read_json(&folder.join("chat.json"));
+        Self { folder, json }
+    }
+
+    /// The checkpoint's folder in the Hugging Face cache, at the revision the fixture came from.
+    pub fn checkpoint(&self) -> PathBuf {
+        let repo = self.json["repo"].as_str().unwrap();
+        rheon_tokens::cached(repo, self.json["revision"].as_str().unwrap())
+    }
+
+    /// The saved template, with its settings as template arguments by `args` and a developer message seen as `developer`.
+    pub fn template(&self, args: Args, developer: DeveloperAs) -> Template {
+        let source = fs::read_to_string(self.folder.join("chat_template.jinja")).unwrap();
+        Template::new(&source, self.special_tokens(), args, developer).unwrap()
+    }
+
+    /// Checks that the saved special tokens are those transformers passes the cached checkpoint's template.
+    pub fn check_special_tokens(&self) {
+        let config = read_json(&self.checkpoint().join("tokenizer_config.json"));
+        assert_eq!(special_tokens(&config), self.special_tokens());
+    }
+
+    fn special_tokens(&self) -> serde_json::Map<String, Value> {
+        let saved = read_json(&self.folder.join("special_tokens.json"));
+        saved.as_object().unwrap().clone()
+    }
+
+    /// Checks each of `cases` against the reference: `got` of its conversation and settings is the case's `key`, or fails with a
+    /// message that holds the case's `error`.
+    pub fn check(
+        &self,
+        cases: Vec<Case>,
+        key: &str,
+        mut got: impl FnMut(&Conversation, &Settings) -> Result<Value>,
+    ) {
+        for (name, conversation, settings) in cases {
+            let want = &self.json["cases"][&name];
+            match (
+                got(&conversation, &settings),
+                want.get(key),
+                want.get("error"),
+            ) {
+                (Ok(value), Some(expected), None) => assert_eq!(&value, expected, "{name}"),
+                (Err(error), None, Some(message)) => assert!(
+                    error.to_string().contains(message.as_str().unwrap()),
+                    "{name}: {error}"
+                ),
+                (got, _, _) => panic!("{name}: {got:?} against {want}"),
+            }
+        }
+    }
+}
+
+fn read_json(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
 }
 

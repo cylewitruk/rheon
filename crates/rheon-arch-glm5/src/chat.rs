@@ -5,7 +5,8 @@ use std::path::Path;
 
 use rheon_chat::{
     Conversation, Defaults, DeveloperAs, Encoded, Error, Fallback, Format, Grammar, HeaderLimits,
-    Headers, Result, Settings, Tagged, Tags, Templated, Tool, ToolChoice, Trim, header_limits, tag,
+    Headers, JsonOrText, Result, Settings, Tagged, Tags, Templated, Tool, ToolChoice, Trim,
+    Typing as _, header_limits, tag,
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::{Map, Value};
@@ -211,9 +212,9 @@ impl Grammar for Calls {
     /// With a schema type of string, the raw text; otherwise JSON if the text is JSON, else the raw text: the template writes text
     /// as it is and anything else as JSON.
     fn convert(&self, raw: &str, schema: Option<&Value>) -> std::result::Result<Value, String> {
-        if schema.and_then(|s| s.get("type")).and_then(Value::as_str) == Some("string") {
-            return Ok(Value::String(raw.to_owned()));
-        }
-        Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned())))
+        let typing = JsonOrText {
+            text_if_string: true,
+        };
+        typing.value(raw, schema)
     }
 }

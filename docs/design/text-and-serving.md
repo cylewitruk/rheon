@@ -44,16 +44,22 @@ implements `rheon_chat::Format`:
 
 | Family | Encoder | Reader | Arguments | Reasoning settings |
 | ---- | ---- | ---- | ---- | ---- |
-| GLM-5.3-Flash | The checkpoint's template | By ids; the authors publish none | Text where the schema says string, else JSON if it reads as JSON, else text | Always thinks: `low`, `high`, `max` |
-| Qwen4 | A port of the authors' `encoding_qwen4.py`, over their ranked vocabulary | As the authors' parser | JSON if it reads as JSON, else text; no schema | `off` (or `none`), `low`, `high`, `xhigh` |
-| Qwen3.5 | The checkpoint's template | As transformers' fallback for `qwen3_5` | Coerced by the schema, as transformers does | On or off; an effort is refused |
+| GLM-5.3-Flash | The checkpoint's template | By ids; the authors publish none | Text where the schema says string, else JSON if it reads as JSON, else text (`JsonOrText`) | Always thinks: `low`, `high`, `max` |
+| Qwen4 | A port of the authors' `encoding_qwen4.py`, over their ranked vocabulary | As the authors' parser (`FunctionBlocks`) | JSON if it reads as JSON, else text; no schema (`JsonOrText`) | `off` (or `none`), `low`, `high`, `xhigh` |
+| Qwen3.5 | The checkpoint's template | As transformers' fallback for `qwen3_5` (`FunctionBlocks`) | Coerced by the schema, as transformers does (`BySchema`) | On or off; an effort is refused |
 
 Qwen3.5's format isn't joined to its model, which the builder loads. Llama has a tokenizer only. GLM-5.3-Flash's and Qwen3.5's
 templates render no developer message, so one is rendered as a system message.
 
 **Shared pieces,** which a family uses or not: `Templated` (a template and its tokenizer), `Tagged` (a reader of parts bounded by
-tokens), `HeaderLimits` ([tool choice](#tool-choice)) and `json` (JSON and `str()` as Python writes them, which is what encoders
-and templates put in a prompt: key order kept, `1e-05`, `True`).
+tokens), `FunctionBlocks` (a grammar for calls written as `<function=NAME>` and `<parameter=KEY>` blocks), the `Typing` rules
+that read an argument's text as a value (`BySchema`, `JsonOrText`), `HeaderLimits` ([tool choice](#tool-choice)) and `json` (JSON
+and `str()` as Python writes them, which is what encoders and templates put in a prompt: key order kept, `1e-05`, `True`).
+
+- **One grammar, settings for what readers differ in.** `FunctionBlocks` takes where white space goes (`Spacing`), what a name may
+  be (`Names`) and what a key written twice gives (`Repeats`); Qwen3.5 reads `Loose`, `OneLine`, `Each` and Qwen4 `Lines`,
+  `Shortest`, `LastValue`, each as its reference reads it. A family with other markup writes its own `Grammar`, as GLM-5.3-Flash
+  does, and may type its values by a `Typing` rule all the same.
 
 - **A template is data.** `Template` runs it in `minijinja` set up as transformers' environment, with transformers' own `tojson`,
   `raise_exception`, `strftime_now` and `generation` tag. The rendered text is tokenized with control tokens allowed and nothing

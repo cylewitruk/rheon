@@ -8,7 +8,6 @@ repository.workspace = true
 
 [dependencies]
 rheon-tokens.workspace = true
-regex = "1"
 serde_json.workspace = true
 rheon-chat.workspace = true
 rheon-core.workspace = true
