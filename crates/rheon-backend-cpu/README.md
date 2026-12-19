@@ -60,7 +60,7 @@ queue.commit(batch).wait_host()?;
   uses.
 - **Tested** on the CPU, locally and on CI: against the model authors' public code through fixtures, and as the reference that
   Metal's and CUDA's tests compare with (`rheon-testing`'s `ops`); it keeps `rheon-testing`'s contract of buffers, queues and
-  completions, but for a batch holding its memory from its first command to its last and an overwrite of its own. Its `testing` feature gives other crates'
+  completions, but for an overwrite of its own: a batch holds the memory its commands use, between its waits. Its `testing` feature gives other crates'
   tests its fixtures (`testing::fixtures`). Every made-up model runs whole on it. On a cut of DeepSeek-V4.1's real checkpoint its
   logits are the authors' without error where their `f32` sums are taken in rheon's order and it follows their picks (its own
   differ at exact ties), against their code with its kernels replaced by torch functions

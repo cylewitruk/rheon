@@ -10,7 +10,7 @@ use rheon_layers::attn::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, Uses,
     attn::{self, Segment},
     element::Element,
     math::{dot, maximum},
@@ -144,7 +144,7 @@ impl Op {
                 ids,
                 out,
             } => {
-                let ids = ids.map(|ids| ids.to_bytes());
+                let ids = ids.map(|ids| ids.bytes());
                 out.overwrite(&expanded(&index, order, &spans, ids))
             }
         }
@@ -220,18 +220,22 @@ impl PoolKeys for Backend {
         sequences: &[&[CacheRows<'_, Self>]],
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         let blocks = check_pool_keys::<Self>(dtype, index, sequences, out)?;
-        batch.run(Command::Index(Op::Pool {
-            t,
-            index: *index,
-            sequences: sequences
-                .iter()
-                .map(|rows| attn::alias(rows))
-                .zip(blocks)
-                .collect(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Index(Op::Pool {
+                t,
+                index: *index,
+                sequences: sequences
+                    .iter()
+                    .map(|rows| attn::alias(rows, &mut uses))
+                    .zip(blocks)
+                    .collect(),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -319,19 +323,23 @@ impl IndexScores for Backend {
         counts: &[usize],
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         check_index_scores::<Self>(params, queries, weights, sequences, counts, out)?;
-        batch.run(Command::Index(Op::Scores {
-            t,
-            params: *params,
-            queries: attn::alias(slice::from_ref(queries)),
-            weights: attn::alias(slice::from_ref(weights)),
-            sequences: (sequences.iter())
-                .map(|s| (s.rows, attn::alias(&s.keys)))
-                .collect(),
-            counts: counts.to_vec(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Index(Op::Scores {
+                t,
+                params: *params,
+                queries: attn::alias(slice::from_ref(queries), &mut uses),
+                weights: attn::alias(slice::from_ref(weights), &mut uses),
+                sequences: (sequences.iter())
+                    .map(|s| (s.rows, attn::alias(&s.keys, &mut uses)))
+                    .collect(),
+                counts: counts.to_vec(),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -346,18 +354,22 @@ impl RectifiedScores for Backend {
         counts: &[usize],
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         check_rectified_scores::<Self>(params, queries, sequences, counts, out)?;
-        batch.run(Command::Index(Op::Rectified {
-            t,
-            params: *params,
-            queries: attn::alias(slice::from_ref(queries)),
-            sequences: (sequences.iter())
-                .map(|s| (s.rows, attn::alias(&s.keys)))
-                .collect(),
-            counts: counts.to_vec(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Index(Op::Rectified {
+                t,
+                params: *params,
+                queries: attn::alias(slice::from_ref(queries), &mut uses),
+                sequences: (sequences.iter())
+                    .map(|s| (s.rows, attn::alias(&s.keys, &mut uses)))
+                    .collect(),
+                counts: counts.to_vec(),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -372,14 +384,18 @@ impl ExpandBlocks for Backend {
         ids: Option<&Buffer>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         check_expand_blocks::<Self>(index, order, spans, ids, out)?;
-        batch.run(Command::Index(Op::Expand {
-            index: *index,
-            order,
-            spans: spans.to_vec(),
-            ids: ids.map(Buffer::alias),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Index(Op::Expand {
+                index: *index,
+                order,
+                spans: spans.to_vec(),
+                ids: ids.map(|b| b.read_by(&mut uses)),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }

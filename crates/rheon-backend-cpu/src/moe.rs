@@ -19,7 +19,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command, Pinning,
+    Backend, Batch, Buffer, Command, Pinning, Uses,
     base::{self, Loader, Matrix},
     cores,
     element::Element,
@@ -57,7 +57,7 @@ pub struct Route {
 impl Route {
     fn run(self) -> Result<()> {
         let p = &self.params;
-        let (matrix, bias) = (self.matrix.to_f32s(), self.bias.to_f32s());
+        let (matrix, bias) = (self.matrix.f32s(), self.bias.f32s());
         let mut out = Vec::new();
         for x in self.t.read(&self.x).chunks_exact(p.hidden) {
             let scores: Vec<f32> = matrix
@@ -284,9 +284,10 @@ impl Backend {
         list: &Arc<List>,
         arithmetic: &RecordArithmetic,
         router: &RouterParams,
-        [picks, x, out]: [&Buffer; 3],
+        ([picks, x], out): ([&Buffer; 2], &mut Buffer),
         sums: bool,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         if params.arithmetic.weight == PickWeight::Activation {
             return Err(Error::Unsupported(
@@ -300,16 +301,23 @@ impl Backend {
         if !MoeRouted::<Swiglu, Q>::takes(&self, list, arithmetic) {
             return Err(Error::Unsupported("rounded weights of these experts"));
         }
-        batch.run(Command::Moe(Box::new(Op::Routed(Routed {
-            t,
-            arithmetic: SwigluWeights::from(arithmetic),
-            list: Arc::clone(list),
-            router: *router,
-            picks: picks.alias(),
-            x: x.alias(),
-            sums,
-            out: out.alias(),
-        }))));
+        // Which experts it reads, it learns from the route as it runs.
+        for lease in list.leases.iter().flatten() {
+            uses.reads(lease.buffer());
+        }
+        batch.run(
+            Command::Moe(Box::new(Op::Routed(Routed {
+                t,
+                arithmetic: SwigluWeights::from(arithmetic),
+                list: Arc::clone(list),
+                router: *router,
+                picks: picks.read_by(&mut uses),
+                x: x.read_by(&mut uses),
+                sums,
+                out: out.written_by(&mut uses),
+            }))),
+            uses,
+        );
         Ok(())
     }
 }
@@ -391,7 +399,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeRouted<Swiglu, Q> for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         check_routed::<Self>(router, list.leases.len(), picks, x, out)?;
-        let buffers = [picks, x, &*out];
+        let buffers = ([picks, x], out);
         self.routed::<Q>(batch, params, list, arithmetic, router, buffers, true)
     }
 }
@@ -413,7 +421,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeEarly<Swiglu, Q> for Backend {
         outputs: &mut Buffer,
     ) -> Result<()> {
         check_early::<Self>(router, list.leases.len(), picks, x, outputs)?;
-        let buffers = [picks, x, &*outputs];
+        let buffers = ([picks, x], outputs);
         self.routed::<Q>(batch, params, list, arithmetic, router, buffers, false)
     }
 
@@ -429,6 +437,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeEarly<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         // The rest's outputs are weighed as they are combined.
         if params.arithmetic.weight == PickWeight::Activation {
             return Err(Error::Unsupported(
@@ -443,16 +452,19 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeEarly<Swiglu, Q> for Backend {
             MoeExperts::<Swiglu, Q>::moe_experts(
                 self, batch, params, records, arithmetic, x, experts, &mut rest,
             )?;
-            batch.run(Command::Moe(Box::new(Op::Combine(Combine {
-                t: Element::new(params.dtype)?,
-                hidden: params.hidden,
-                route: route.clone(),
-                sources,
-                parts: vec![outputs.alias(), rest.alias()],
-                placed: None,
-                adding: Adding::Weighted,
-                out: out.alias(),
-            }))));
+            batch.run(
+                Command::Moe(Box::new(Op::Combine(Combine {
+                    t: Element::new(params.dtype)?,
+                    hidden: params.hidden,
+                    route: route.clone(),
+                    sources,
+                    parts: vec![outputs.read_by(&mut uses), rest.read_by(&mut uses)],
+                    placed: None,
+                    adding: Adding::Weighted,
+                    out: out.written_by(&mut uses),
+                }))),
+                uses,
+            );
             Ok(())
         })
     }
@@ -483,7 +495,7 @@ struct InArena {
 impl InArena {
     fn read(&self, t: Element) -> Result<Vec<f32>> {
         let size = t.dtype().size_bytes();
-        let word = self.place.to_bytes();
+        let word = self.place.bytes();
         let word = word
             .first_chunk::<4>()
             .ok_or_else(|| Error::Shape("a place without its word".into()))?;
@@ -540,21 +552,25 @@ impl MoeRouter for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         check_router(params, weights, x, out)?;
-        batch.run(Command::Moe(Box::new(Op::Route(Route {
-            t,
-            params: *params,
-            matrix: weights.matrix.alias(),
-            bias: weights.bias.alias(),
-            x: x.alias(),
-            out: out.alias(),
-        }))));
+        batch.run(
+            Command::Moe(Box::new(Op::Route(Route {
+                t,
+                params: *params,
+                matrix: weights.matrix.read_by(&mut uses),
+                bias: weights.bias.read_by(&mut uses),
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }))),
+            uses,
+        );
         Ok(())
     }
 
     fn read_route(&self, params: &RouterParams, route: &Buffer) -> Result<Routing> {
-        params.decode(&route.lock())
+        params.decode(&route.0.seen())
     }
 }
 
@@ -569,6 +585,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let rows = t.rows(x, params.hidden)?;
         for layout in records.layouts() {
@@ -596,20 +613,23 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Swiglu, Q> for Backend {
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .filter_map(|(lease, matrices, picks, weights)| {
-                let record = lease.buffer().alias();
+                let record = lease.buffer().read_by(&mut uses);
                 batch.wait(lease.loaded());
                 batch.retain(lease);
                 (!picks.is_empty()).then_some((record, matrices, picks, weights))
             })
             .collect();
-        batch.run(Command::Moe(Box::new(Op::Experts(Experts {
-            t,
-            params: *params,
-            arithmetic: SwigluWeights::from(arithmetic),
-            x: x.alias(),
-            served,
-            out: out.alias(),
-        }))));
+        batch.run(
+            Command::Moe(Box::new(Op::Experts(Experts {
+                t,
+                params: *params,
+                arithmetic: SwigluWeights::from(arithmetic),
+                x: x.read_by(&mut uses),
+                served,
+                out: out.written_by(&mut uses),
+            }))),
+            uses,
+        );
         Ok(())
     }
 }
@@ -624,21 +644,25 @@ impl MoeCombine for Backend {
         sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         route.validate()?;
         sum.check(activations, route.rows.len())?;
         let t = Element::new(activations.dtype)?;
         check_combine(activations, route, parts, out)?;
         let sources = route.locate(parts.iter().flat_map(|p| p.picks.iter().copied()))?;
-        batch.run(Command::Moe(Box::new(Op::Combine(Combine {
-            t,
-            hidden: activations.width,
-            route: route.clone(),
-            sources,
-            parts: parts.iter().map(|p| p.rows.alias()).collect(),
-            placed: None,
-            adding: sum.into(),
-            out: out.alias(),
-        }))));
+        batch.run(
+            Command::Moe(Box::new(Op::Combine(Combine {
+                t,
+                hidden: activations.width,
+                route: route.clone(),
+                sources,
+                parts: parts.iter().map(|p| p.rows.read_by(&mut uses)).collect(),
+                placed: None,
+                adding: Adding::of(&sum, &mut uses),
+                out: out.written_by(&mut uses),
+            }))),
+            uses,
+        );
         Ok(())
     }
 }
@@ -649,11 +673,12 @@ enum Adding {
     Added(Option<Buffer>),
 }
 
-impl From<Sum<'_, Backend>> for Adding {
-    fn from(sum: Sum<'_, Backend>) -> Self {
+impl Adding {
+    /// How `sum` adds, for a command that reads its shared expert's rows: recorded in `uses`.
+    fn of(sum: &Sum<'_, Backend>, uses: &mut Uses) -> Self {
         match sum {
             Sum::Weighted => Self::Weighted,
-            Sum::Added { shared } => Self::Added(shared.map(Buffer::alias)),
+            Sum::Added { shared } => Self::Added(shared.map(|rows| rows.read_by(uses))),
         }
     }
 }
@@ -670,6 +695,7 @@ impl MoeCombinePlaced for Backend {
         sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         route.validate()?;
         sum.check(activations, route.rows.len())?;
         check_landed(activations, picks, landed)?;
@@ -683,20 +709,23 @@ impl MoeCombinePlaced for Backend {
         // Every check passed: nothing after this fails, so no wait is left behind. Only once the values are there, which says where
         // they are.
         batch.wait(landed.done());
-        batch.run(Command::Moe(Box::new(Op::Combine(Combine {
-            t,
-            hidden: activations.width,
-            route: route.clone(),
-            sources,
-            parts: parts.iter().map(|p| p.rows.alias()).collect(),
-            placed: Some(InArena {
-                arena: landed.arena().clone(),
-                place: landed.place().alias(),
-                values: picks.len() * activations.width,
-            }),
-            adding: sum.into(),
-            out: out.alias(),
-        }))));
+        batch.run(
+            Command::Moe(Box::new(Op::Combine(Combine {
+                t,
+                hidden: activations.width,
+                route: route.clone(),
+                sources,
+                parts: parts.iter().map(|p| p.rows.read_by(&mut uses)).collect(),
+                placed: Some(InArena {
+                    arena: landed.arena().clone(),
+                    place: landed.place().read_by(&mut uses),
+                    values: picks.len() * activations.width,
+                }),
+                adding: Adding::of(&sum, &mut uses),
+                out: out.written_by(&mut uses),
+            }))),
+            uses,
+        );
         batch.keep(landed.hold().clone());
         Ok(())
     }

@@ -6,7 +6,7 @@ use rheon_layers::{
     ssm::{ShortConv, ShortConvParams, check_short_conv},
 };
 
-use crate::{Backend, Batch, Buffer, Command, element::Element, kept::Carried, math::silu};
+use crate::{Backend, Batch, Buffer, Command, Uses, element::Element, kept::Carried, math::silu};
 
 pub struct Op {
     t: Element,
@@ -27,7 +27,7 @@ impl Op {
             sequences,
             out,
         } = self;
-        let (weight, x) = (weight.to_f32s(), t.read(&x));
+        let (weight, x) = (weight.f32s(), t.read(&x));
         let reach = p.reach()?;
         let mut rows = x.chunks_exact(p.channels);
         let mut values = Vec::with_capacity(x.len());
@@ -64,16 +64,23 @@ impl ShortConv for Backend {
         sequences: &mut [KeptTensor<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         check_short_conv::<Self>(params, weight, x, sequences, out)?;
-        batch.run(Command::Conv(Op {
-            t,
-            params: *params,
-            weight: weight.alias(),
-            x: x.alias(),
-            sequences: sequences.iter().map(Carried::new).collect(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Conv(Op {
+                t,
+                params: *params,
+                weight: weight.read_by(&mut uses),
+                x: x.read_by(&mut uses),
+                sequences: sequences
+                    .iter_mut()
+                    .map(|s| Carried::new(s, &mut uses))
+                    .collect(),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }

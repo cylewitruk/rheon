@@ -11,7 +11,7 @@ use rheon_layers::moe::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command, base, cores, element::Element, math::dot, moe::Stored,
+    Backend, Batch, Buffer, Command, Uses, base, cores, element::Element, math::dot, moe::Stored,
 };
 
 pub enum Op {
@@ -114,8 +114,8 @@ impl Op {
                 x,
                 out,
             } => {
-                let (matrix, x) = (matrix.to_f32s(), from.read(&x));
-                let bias = bias.map(|bias| bias.to_f32s());
+                let (matrix, x) = (matrix.f32s(), from.read(&x));
+                let bias = bias.map(|bias| bias.f32s());
                 let bias = |expert: usize| bias.as_ref().map_or(0.0, |b| b[expert]);
                 let mut values = Vec::new();
                 for x in x.chunks_exact(hidden) {
@@ -151,6 +151,7 @@ fn served<Q: QuantFormat<Layout: base::Stored>>(
     matrix: usize,
     arithmetic: Option<WeightArithmetic>,
     [x, out]: [&Buffer; 2],
+    uses: &mut Uses,
 ) -> Result<Vec<(Buffer, Stored, usize)>> {
     check_experts(records, usize::MAX, experts)?;
     let (mut inputs, mut outputs) = (0, 0);
@@ -175,7 +176,7 @@ fn served<Q: QuantFormat<Layout: base::Stored>>(
             }
             inputs += rows * if vector { height } else { width };
             outputs += rows * height;
-            Ok((expert.lease.buffer().alias(), stored, rows))
+            Ok((expert.lease.buffer().read_by(uses), stored, rows))
         })
         .collect::<Result<_>>()?;
     for (buffer, values) in [(x, inputs), (out, outputs)] {
@@ -193,15 +194,19 @@ impl<Q: QuantFormat<Layout: base::Stored>> ExpertSteps<Q> for Backend {
         picks: &[PickId],
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(activations.dtype)?;
         check_take::<Self>(activations, x, picks, out)?;
-        batch.run(Command::Parts(Op::Take {
-            t,
-            width: activations.width,
-            rows: picks.iter().map(|p| p.row).collect(),
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Parts(Op::Take {
+                t,
+                width: activations.width,
+                rows: picks.iter().map(|p| p.row).collect(),
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -216,15 +221,27 @@ impl<Q: QuantFormat<Layout: base::Stored>> ExpertSteps<Q> for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
-        let served = served::<Q>(t, records, experts, matrix, Some(arithmetic), [x, out])?;
-        batch.run(Command::Parts(Op::Product {
+        let served = served::<Q>(
             t,
-            arithmetic,
-            served,
-            x: x.alias(),
-            out: out.alias(),
-        }));
+            records,
+            experts,
+            matrix,
+            Some(arithmetic),
+            [x, out],
+            &mut uses,
+        )?;
+        batch.run(
+            Command::Parts(Op::Product {
+                t,
+                arithmetic,
+                served,
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -238,14 +255,18 @@ impl<Q: QuantFormat<Layout: base::Stored>> ExpertSteps<Q> for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
-        let served = served::<Q>(t, records, experts, matrix, None, [x, out])?;
-        batch.run(Command::Parts(Op::Sum {
-            t,
-            served,
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        let served = served::<Q>(t, records, experts, matrix, None, [x, out], &mut uses)?;
+        batch.run(
+            Command::Parts(Op::Sum {
+                t,
+                served,
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -261,18 +282,22 @@ impl RouteSteps for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let types = [from, to];
         let (from, to) = (Element::new(from)?, Element::new(to)?);
         check_logits::<Self>(types, hidden, matrix, bias, x, out)?;
-        batch.run(Command::Parts(Op::Logits {
-            from,
-            to,
-            hidden,
-            matrix: matrix.alias(),
-            bias: bias.map(Buffer::alias),
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Parts(Op::Logits {
+                from,
+                to,
+                hidden,
+                matrix: matrix.read_by(&mut uses),
+                bias: bias.map(|b| b.read_by(&mut uses)),
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -290,12 +315,16 @@ impl PackedRoutes<Softmax, OfScores> for Backend {
         logits: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         check_finish::<Self, _>(params, logits, out)?;
-        batch.run(Command::Parts(Op::Finish {
-            params: *params,
-            logits: logits.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Parts(Op::Finish {
+                params: *params,
+                logits: logits.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }

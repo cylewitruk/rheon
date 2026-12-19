@@ -369,6 +369,57 @@ mod tests {
         assert_eq!(parts, [[1, 2]]);
     }
 
+    /// A part that runs as it is committed, and fails there, stops its batch: what follows a later wait, which succeeded meanwhile, never
+    /// runs. The part is prepared alone, before both waits resolve, the later one first.
+    #[test]
+    fn a_part_that_fails_as_it_is_committed_stops_its_batch() {
+        /// Parts that run as they are committed, the one with command 1 failing; each part is told as it is prepared.
+        struct Synchronous {
+            prepared: mpsc::Sender<Vec<i32>>,
+            committed: Vec<Vec<i32>>,
+        }
+
+        impl Parts<i32> for Synchronous {
+            type Prepared = Vec<i32>;
+
+            fn prepare(&mut self, part: Vec<i32>) -> Result<Vec<i32>> {
+                self.prepared.send(part.clone()).ok();
+                Ok(part)
+            }
+
+            fn commit(&mut self, part: Vec<i32>, _at: usize) -> Result<Completion> {
+                self.committed.push(part.clone());
+                if part.contains(&1) {
+                    return Err(Error::Unassigned);
+                }
+                Ok(resolved(Ok(())))
+            }
+        }
+
+        let ((a, after_a), (b, after_b)) = (Signal::new(), Signal::new());
+        let steps = vec![
+            Step::Wait(after_a),
+            Step::Run(1),
+            Step::Wait(after_b),
+            Step::Run(2),
+        ];
+        let (tell, told) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut parts = Synchronous {
+                prepared: tell,
+                committed: Vec::new(),
+            };
+            (run(steps, &mut parts), parts.committed)
+        });
+
+        assert_eq!(told.recv().unwrap(), [1]);
+        b.resolve(Ok(()));
+        a.resolve(Ok(()));
+        let (outcome, committed) = worker.join().unwrap();
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_eq!(committed, [[1]]);
+    }
+
     /// What each wait is for is done once the part before it has been submitted.
     #[test]
     fn parts_are_the_commands_between_waits() {

@@ -187,8 +187,9 @@ pub trait BufferWriter: fmt::Debug + Send + Sync + 'static {
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<()>;
 
     /// Lets `fill` write the `len` bytes from `offset` on, where they are, if the backend can. They hold anything before. If it fails, they
-    /// hold anything after. Fails, without calling it, if they don't fit. Meanwhile, `fill` may not use the buffer in another way,
-    /// but other threads may write other bytes of it.
+    /// hold anything after. Fails, without calling it, if they don't fit. Meanwhile, `fill` may use no buffer but through the slice,
+    /// nor wait, itself or through other work, for anything that waits for what it holds: these bytes, or a lock of their memory.
+    /// Other threads may write other bytes of the buffer meanwhile.
     fn write_with(
         &self,
         offset: usize,
@@ -304,7 +305,9 @@ pub trait ReadBack: Backend {
     /// `buffer`'s bytes.
     fn read_back(&self, buffer: &Self::Buffer) -> Result<Vec<u8>>;
 
-    /// Lets `look` read `buffer`'s bytes: where they are if the backend can, else a copy.
+    /// Lets `look` read `buffer`'s bytes: where they are if the backend can, else a copy. Meanwhile, `look` may use no buffer but
+    /// through the slice, nor wait, itself or through other work, for anything that waits for what it holds: these bytes, or a lock
+    /// of their memory.
     fn read_with<T>(&self, buffer: &Self::Buffer, look: impl FnOnce(&[u8]) -> T) -> Result<T> {
         Ok(look(&self.read_back(buffer)?))
     }

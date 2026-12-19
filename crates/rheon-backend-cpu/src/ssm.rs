@@ -12,7 +12,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, Uses,
     base::Matrix,
     element::Element,
     math::{dot, inverse_rms, sigmoid, silu},
@@ -50,10 +50,10 @@ struct Loaded {
 impl Op {
     pub fn run(self) -> Result<()> {
         let loaded = Loaded {
-            conv: self.weights.conv.to_f32s(),
-            decay: self.weights.decay.to_f32s(),
-            bias: self.weights.bias.to_f32s(),
-            norm: self.weights.norm.to_f32s(),
+            conv: self.weights.conv.f32s(),
+            decay: self.weights.decay.f32s(),
+            bias: self.weights.bias.f32s(),
+            norm: self.weights.norm.f32s(),
         };
         let sizes = (self.params.window().numel(), self.params.state().numel());
         let rows = Rows {
@@ -157,6 +157,7 @@ where
         sequences: &mut [DeltaState<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         check_delta(params, weights, x, sequences, out)?;
         let (hidden, heads, width) = (params.hidden, params.heads, params.width());
@@ -185,24 +186,29 @@ where
         ] {
             m.check_arithmetic(t, choice)?;
         }
-        batch.run(Command::Ssm(Box::new(Op {
-            t,
-            params: *params,
-            weights: Weights {
-                inputs: [&w.q, &w.k, &w.v, &w.f_a, &w.g_a, &w.b].map(Matrix::clone),
-                f_b: w.f_b.clone(),
-                g_b: w.g_b.clone(),
-                o: w.o.clone(),
-                conv: w.conv.alias(),
-                decay: w.decay.alias(),
-                bias: w.bias.alias(),
-                norm: w.norm.alias(),
-            },
-            arithmetic: *arithmetic,
-            x: x.alias(),
-            sequences: sequences.iter().map(Sequence::new).collect(),
-            out: out.alias(),
-        })));
+        batch.run(
+            Command::Ssm(Box::new(Op {
+                t,
+                params: *params,
+                weights: Weights {
+                    inputs: [&w.q, &w.k, &w.v, &w.f_a, &w.g_a, &w.b].map(Matrix::clone),
+                    f_b: w.f_b.clone(),
+                    g_b: w.g_b.clone(),
+                    o: w.o.clone(),
+                    conv: w.conv.read_by(&mut uses),
+                    decay: w.decay.read_by(&mut uses),
+                    bias: w.bias.read_by(&mut uses),
+                    norm: w.norm.read_by(&mut uses),
+                },
+                arithmetic: *arithmetic,
+                x: x.read_by(&mut uses),
+                sequences: (sequences.iter_mut())
+                    .map(|s| Sequence::new(s, &mut uses))
+                    .collect(),
+                out: out.written_by(&mut uses),
+            })),
+            uses,
+        );
         Ok(())
     }
 }
@@ -219,14 +225,15 @@ pub struct Sequence {
 }
 
 impl Sequence {
-    pub fn new(s: &DeltaState<'_, Backend>) -> Self {
+    /// `s`, for a command that reads its window and state and writes the next ones: recorded in `uses`.
+    pub fn new(s: &mut DeltaState<'_, Backend>, uses: &mut Uses) -> Self {
         Self {
             rows: s.rows,
-            window: s.window.alias(),
-            state: s.state.alias(),
+            window: s.window.read_by(uses),
+            state: s.state.read_by(uses),
             slot: s.slot,
-            next_window: s.next_window.alias(),
-            next_state: s.next_state.alias(),
+            next_window: s.next_window.written_by(uses),
+            next_state: s.next_state.written_by(uses),
             every_row: s.every_row,
         }
     }

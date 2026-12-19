@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use rheon_layers::base::KeptTensor;
 
-use crate::{Backend, Buffer};
+use crate::{Backend, Buffer, Uses};
 
 /// As [`KeptTensor`] says, but for its first row's place.
 pub struct Carried {
@@ -16,12 +16,13 @@ pub struct Carried {
 }
 
 impl Carried {
-    pub fn new(s: &KeptTensor<'_, Backend>) -> Self {
+    /// `s`, for a command that reads its kept tensor and writes its next: recorded in `uses`.
+    pub fn new(s: &mut KeptTensor<'_, Backend>, uses: &mut Uses) -> Self {
         Self {
             rows: s.rows,
-            kept: s.kept.alias(),
+            kept: s.kept.read_by(uses),
             slot: s.slot,
-            next: s.next.alias(),
+            next: s.next.written_by(uses),
             every_row: s.every_row,
         }
     }

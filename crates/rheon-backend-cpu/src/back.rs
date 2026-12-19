@@ -16,7 +16,7 @@ use rheon_layers::base::{
 use rheon_quant_mlx::Affine;
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, Uses,
     base::{Matrix, same_size},
     element::{Element, decode},
     math::{dot, inverse_rms, sigmoid},
@@ -29,9 +29,10 @@ pub struct Out {
 }
 
 impl Out {
-    pub fn new(contribution: &Contribution<'_, Backend>) -> Self {
+    /// `contribution`, for a command that writes it (or adds to it): recorded in `uses`.
+    pub fn new(contribution: &mut Contribution<'_, Backend>, uses: &mut Uses) -> Self {
         Self {
-            buffer: contribution.out.alias(),
+            buffer: contribution.out.written_by(uses),
             add: contribution.add,
         }
     }
@@ -179,7 +180,7 @@ impl Op {
                 dx,
             } => {
                 let ones = vec![1.0; params.width];
-                let weight = weight.map_or(ones, |weight| weight.to_f32s());
+                let weight = weight.map_or(ones, |weight| weight.f32s());
                 let groups = weight.chunks_exact(params.width).cycle();
                 let (x, dy) = (t.read(&x), read(&dy));
                 let rows = x
@@ -352,15 +353,19 @@ impl TokenStats for Backend {
         [scores, targets]: [&Buffer; 2],
         stats: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         check_stats(t, width, [scores, targets], &[(stats, 2)])?;
-        batch.run(Command::Back(Op::TokenStats {
-            t,
-            width,
-            scores: scores.alias(),
-            targets: targets.alias(),
-            stats: stats.alias(),
-        }));
+        batch.run(
+            Command::Back(Op::TokenStats {
+                t,
+                width,
+                scores: scores.read_by(&mut uses),
+                targets: targets.read_by(&mut uses),
+                stats: stats.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -373,8 +378,9 @@ impl TokenStatsBack for Backend {
         width: usize,
         [scores, targets]: [&Buffer; 2],
         dstats: &Buffer,
-        dscores: Contribution<'_, Self>,
+        mut dscores: Contribution<'_, Self>,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         check_stats(
             t,
@@ -382,14 +388,17 @@ impl TokenStatsBack for Backend {
             [scores, targets],
             &[(dstats, 2), (dscores.out, width)],
         )?;
-        batch.run(Command::Back(Op::TokenStatsBack {
-            t,
-            width,
-            scores: scores.alias(),
-            targets: targets.alias(),
-            dstats: dstats.alias(),
-            dscores: Out::new(&dscores),
-        }));
+        batch.run(
+            Command::Back(Op::TokenStatsBack {
+                t,
+                width,
+                scores: scores.read_by(&mut uses),
+                targets: targets.read_by(&mut uses),
+                dstats: dstats.read_by(&mut uses),
+                dscores: Out::new(&mut dscores, &mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -460,17 +469,18 @@ macro_rules! linear_back {
                 arithmetic: WeightArithmetic,
                 matrix: &Matrix,
                 dy: &Buffer,
-                dx: Contribution<'_, Self>,
+                mut dx: Contribution<'_, Self>,
             ) -> Result<()> {
+                let mut uses = Uses::default();
                 matrix.check_arithmetic(Element::new(dtype)?, arithmetic)?;
                 let rows = gradient_rows(dy, matrix.rows())?;
                 TensorDesc::new(DType::F32, [rows, matrix.cols()]).check_bytes(dx.out.byte_len())?;
                 batch.run(Command::Back(Op::LinearBack {
                     arithmetic,
                     matrix: matrix.clone(),
-                    dy: dy.alias(),
-                    dx: Out::new(&dx),
-                }));
+                    dy: dy.read_by(&mut uses),
+                    dx: Out::new(&mut dx, &mut uses),
+                }), uses);
                 Ok(())
             }
         }
@@ -516,17 +526,21 @@ impl LinearGrad<Running> for Backend {
         dy: &Buffer,
         fold: &mut Fold,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         let rows = t.rows(x, fold.inputs)?;
         TensorDesc::new(DType::F32, [rows, fold.outputs]).check_bytes(dy.byte_len())?;
-        batch.run(Command::Back(Op::LinearGrad {
-            t,
-            outputs: fold.outputs,
-            inputs: fold.inputs,
-            x: x.alias(),
-            dy: dy.alias(),
-            sum: fold.sum.alias(),
-        }));
+        batch.run(
+            Command::Back(Op::LinearGrad {
+                t,
+                outputs: fold.outputs,
+                inputs: fold.inputs,
+                x: x.read_by(&mut uses),
+                dy: dy.read_by(&mut uses),
+                sum: fold.sum.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -537,17 +551,25 @@ impl LinearGrad<Running> for Backend {
 
 impl AddGradient for Backend {
     fn add_gradient(&self, batch: &mut Batch, part: &Buffer, sum: &mut Buffer) -> Result<()> {
-        contribute(batch, part, &Contribution::added(sum))
+        contribute(batch, part, &mut Contribution::added(sum))
     }
 }
 
 /// Encodes `part`, an `f32` gradient, as a contribution of the same size.
-pub fn contribute(batch: &mut Batch, part: &Buffer, out: &Contribution<'_, Backend>) -> Result<()> {
+pub fn contribute(
+    batch: &mut Batch,
+    part: &Buffer,
+    out: &mut Contribution<'_, Backend>,
+) -> Result<()> {
+    let mut uses = Uses::default();
     same_size(Element::F32, &[part, out.out])?;
-    batch.run(Command::Back(Op::Contribute {
-        part: part.alias(),
-        out: Out::new(out),
-    }));
+    batch.run(
+        Command::Back(Op::Contribute {
+            part: part.read_by(&mut uses),
+            out: Out::new(out, &mut uses),
+        }),
+        uses,
+    );
     Ok(())
 }
 
@@ -569,18 +591,22 @@ impl RmsNormBack for Backend {
         weight: &Buffer,
         x: &Buffer,
         dy: &Buffer,
-        dx: Contribution<'_, Self>,
+        mut dx: Contribution<'_, Self>,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = norm_rows(params, x, dy, dx.out)?;
         TensorDesc::new(DType::F32, [params.width]).check_bytes(weight.byte_len())?;
-        batch.run(Command::Back(Op::RmsNorm {
-            t,
-            params: *params,
-            weight: Some(weight.alias()),
-            x: x.alias(),
-            dy: dy.alias(),
-            dx: Out::new(&dx),
-        }));
+        batch.run(
+            Command::Back(Op::RmsNorm {
+                t,
+                params: *params,
+                weight: Some(weight.read_by(&mut uses)),
+                x: x.read_by(&mut uses),
+                dy: dy.read_by(&mut uses),
+                dx: Out::new(&mut dx, &mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -593,8 +619,9 @@ impl RmsNormOnceBack for Backend {
         weight: Option<&Buffer>,
         x: &Buffer,
         dy: &Buffer,
-        dx: Contribution<'_, Self>,
+        mut dx: Contribution<'_, Self>,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = norm_rows(params, x, dy, dx.out)?;
         if let Some(weight) = weight {
             let groups = Element::F32.rows(weight, params.width)?;
@@ -605,14 +632,17 @@ impl RmsNormOnceBack for Backend {
                 )));
             }
         }
-        batch.run(Command::Back(Op::RmsNorm {
-            t,
-            params: *params,
-            weight: weight.map(Buffer::alias),
-            x: x.alias(),
-            dy: dy.alias(),
-            dx: Out::new(&dx),
-        }));
+        batch.run(
+            Command::Back(Op::RmsNorm {
+                t,
+                params: *params,
+                weight: weight.map(|b| b.read_by(&mut uses)),
+                x: x.read_by(&mut uses),
+                dy: dy.read_by(&mut uses),
+                dx: Out::new(&mut dx, &mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -635,17 +665,21 @@ impl ElementwiseBack for Backend {
         op: Unary,
         x: &Buffer,
         dy: &Buffer,
-        dx: Contribution<'_, Self>,
+        mut dx: Contribution<'_, Self>,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         same_count(t, x, dy, &[dx.out])?;
-        batch.run(Command::Back(Op::Unary {
-            t,
-            op,
-            x: x.alias(),
-            dy: dy.alias(),
-            dx: Out::new(&dx),
-        }));
+        batch.run(
+            Command::Back(Op::Unary {
+                t,
+                op,
+                x: x.read_by(&mut uses),
+                dy: dy.read_by(&mut uses),
+                dx: Out::new(&mut dx, &mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -658,18 +692,22 @@ impl ElementwiseBack for Backend {
         dy: &Buffer,
         gradients: [Option<Contribution<'_, Self>>; 2],
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         same_size(t, &[a, b])?;
         let outs: Vec<&Buffer> = gradients.iter().flatten().map(|g| &*g.out).collect();
         same_count(t, a, dy, &outs)?;
-        batch.run(Command::Back(Op::Binary {
-            t,
-            op,
-            a: a.alias(),
-            b: b.alias(),
-            dy: dy.alias(),
-            gradients: gradients.map(|g| g.as_ref().map(Out::new)),
-        }));
+        batch.run(
+            Command::Back(Op::Binary {
+                t,
+                op,
+                a: a.read_by(&mut uses),
+                b: b.read_by(&mut uses),
+                dy: dy.read_by(&mut uses),
+                gradients: gradients.map(|mut g| g.as_mut().map(|c| Out::new(c, &mut uses))),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -682,6 +720,7 @@ impl ElementwiseBack for Backend {
         dy: &Buffer,
         gradients: [Option<Contribution<'_, Self>>; 2],
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         let rows = t.rows(x, width)?;
         TensorDesc::new(dtype, [rows]).check_bytes(scales.byte_len())?;
@@ -690,14 +729,17 @@ impl ElementwiseBack for Backend {
         if let Some(dscales) = dscales {
             TensorDesc::new(DType::F32, [rows]).check_bytes(dscales.out.byte_len())?;
         }
-        batch.run(Command::Back(Op::ScaleRows {
-            t,
-            width,
-            scales: scales.alias(),
-            x: x.alias(),
-            dy: dy.alias(),
-            gradients: gradients.map(|g| g.as_ref().map(Out::new)),
-        }));
+        batch.run(
+            Command::Back(Op::ScaleRows {
+                t,
+                width,
+                scales: scales.read_by(&mut uses),
+                x: x.read_by(&mut uses),
+                dy: dy.read_by(&mut uses),
+                gradients: gradients.map(|mut g| g.as_mut().map(|c| Out::new(c, &mut uses))),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -710,6 +752,7 @@ impl AdamStep for Backend {
         inputs: [&Buffer; 4],
         next: [&mut Buffer; 3],
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let len = inputs[0].byte_len();
         let sizes = inputs
             .iter()
@@ -720,11 +763,14 @@ impl AdamStep for Backend {
                 "an Adam step of tensors of other sizes".into(),
             ));
         }
-        batch.run(Command::Back(Op::Adam {
-            params: *params,
-            inputs: inputs.map(Buffer::alias),
-            next: next.map(|b| b.alias()),
-        }));
+        batch.run(
+            Command::Back(Op::Adam {
+                params: *params,
+                inputs: inputs.map(|b| b.read_by(&mut uses)),
+                next: next.map(|b| b.written_by(&mut uses)),
+            }),
+            uses,
+        );
         Ok(())
     }
 }

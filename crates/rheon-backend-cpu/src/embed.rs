@@ -10,7 +10,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, Uses,
     element::{Element, decode},
     kept::Carried,
     math::{maximum, sigmoid},
@@ -148,16 +148,20 @@ impl KeyedGate for Backend {
         streams: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         check_keyed_gate::<Self>(params, weights, keyed, streams, out)?;
-        batch.run(Command::Embed(Op::Keyed {
-            t,
-            params: *params,
-            weights: weights.alias(),
-            keyed: keyed.alias(),
-            streams: streams.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Embed(Op::Keyed {
+                t,
+                params: *params,
+                weights: weights.read_by(&mut uses),
+                keyed: keyed.read_by(&mut uses),
+                streams: streams.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -212,16 +216,20 @@ impl NGramIds for Backend {
         map: Option<&Buffer>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         check_ngram_ids::<Self>(hash, tokens, sequences, map, out)?;
-        batch.run(Command::Embed(Op::Ids {
-            hash: hash.clone(),
-            tokens: tokens.alias(),
-            map: map.map(Buffer::alias),
-            sequences: (sequences.iter())
-                .map(|s| (s.start, Carried::new(s)))
-                .collect(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Embed(Op::Ids {
+                hash: hash.clone(),
+                tokens: tokens.read_by(&mut uses),
+                map: map.map(|b| b.read_by(&mut uses)),
+                sequences: (sequences.iter_mut())
+                    .map(|s| (s.start, Carried::new(s, &mut uses)))
+                    .collect(),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -236,16 +244,20 @@ impl StreamGate for Backend {
         value: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         check_stream_gate::<Self>(params, keys, streams, value, out)?;
-        batch.run(Command::Embed(Op::Gate {
-            t,
-            params: *params,
-            keys: keys.alias(),
-            streams: streams.alias(),
-            value: value.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Embed(Op::Gate {
+                t,
+                params: *params,
+                keys: keys.read_by(&mut uses),
+                streams: streams.read_by(&mut uses),
+                value: value.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }

@@ -116,7 +116,9 @@ macro_rules! memory_contract {
             buffers_start_zeroed_and_have_the_length_asked_for,
             writers_and_queued_commands_keep_a_buffer_in_use,
             a_kept_writer_never_tears_a_copy,
+            a_write_waits_for_the_whole_batch,
             a_host_read_never_sees_half_a_copy,
+            queues_that_share_buffers_neither_deadlock_nor_overlap,
             two_writers_do_not_tear,
             a_batch_keeps_values_until_it_resolves,
         }
@@ -131,20 +133,6 @@ macro_rules! overwrite_contract {
         $crate::tests_on! {
             [$(#[$attr])*] $device, [$crate::contract::memory]:
             an_overwrite_must_fill_its_buffer,
-        }
-    };
-}
-
-/// Declares the tests of [`contract::memory`]($crate::contract::memory) that hold where a batch holds the memory its commands use from
-/// its first command to its last, as `rheon-queue`'s do, on the [`Device`]($crate::contract::Device) an expression gives, each with
-/// the attributes after it.
-#[macro_export]
-macro_rules! held_memory_contract {
-    ($device:expr $(, #[$attr:meta])* $(,)?) => {
-        $crate::tests_on! {
-            [$(#[$attr])*] $device, [$crate::contract::memory]:
-            a_write_waits_for_the_whole_batch,
-            queues_that_share_buffers_neither_deadlock_nor_overlap,
         }
     };
 }

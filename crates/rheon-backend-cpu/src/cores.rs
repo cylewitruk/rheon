@@ -6,6 +6,9 @@ use std::{
     thread,
 };
 
+#[cfg(debug_assertions)]
+use crate::checked;
+
 /// The least work, in multiplications, that pays for a thread.
 const LEAST: usize = 1 << 19;
 /// Shares a thread takes on average: more than one, as cores are unequal.
@@ -41,10 +44,19 @@ pub fn flat_map<I: Copy + Sync, V: Send, O: IntoIterator<Item = V>>(
             done.push((at, values));
         }
     };
+    // In debug builds, each thread checks its uses against what the caller's part holds.
+    #[cfg(debug_assertions)]
+    let held = checked::current();
+    let shared = || {
+        #[cfg(debug_assertions)]
+        return checked::within(held.clone(), take);
+        #[cfg(not(debug_assertions))]
+        take()
+    };
     let mut done: Vec<(usize, Vec<V>)> = thread::scope(|scope| {
         // A thread the system refuses is done without: the others take its shares.
         let others: Vec<_> = (1..threads)
-            .map_while(|_| thread::Builder::new().spawn_scoped(scope, take).ok())
+            .map_while(|_| thread::Builder::new().spawn_scoped(scope, shared).ok())
             .collect();
         let mut done = take();
         for other in others {
