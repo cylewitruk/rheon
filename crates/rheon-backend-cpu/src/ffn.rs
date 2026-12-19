@@ -12,7 +12,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, Uses,
     back::{Out, silu_slope},
     base::Matrix,
     element::Element,
@@ -97,18 +97,22 @@ impl SwigluActivation for Backend {
         up: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let inner = params.inner(t.rows(gate, params.intermediate)?);
         inner.check_bytes(up.byte_len())?;
         inner.check_bytes(out.byte_len())?;
-        batch.run(Command::Ffn(Op {
-            t,
-            clamp: params.clamp,
-            rounding: params.arithmetic.rounding,
-            gate: gate.alias(),
-            up: up.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Ffn(Op {
+                t,
+                clamp: params.clamp,
+                rounding: params.arithmetic.rounding,
+                gate: gate.read_by(&mut uses),
+                up: up.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -143,8 +147,9 @@ impl SwigluBack for Backend {
         params: &SwigluParams,
         [gate, up]: [&Buffer; 2],
         dy: &Buffer,
-        [dgate, dup]: [Contribution<'_, Self>; 2],
+        [mut dgate, mut dup]: [Contribution<'_, Self>; 2],
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let rows = t.rows(gate, params.intermediate)?;
         params.inner(rows).check_bytes(up.byte_len())?;
@@ -152,16 +157,19 @@ impl SwigluBack for Backend {
         for buffer in [dy, &*dgate.out, &*dup.out] {
             gradients.check_bytes(buffer.byte_len())?;
         }
-        batch.run(Command::FfnBack(Back {
-            t,
-            clamp: params.clamp,
-            rounding: params.arithmetic.rounding,
-            gate: gate.alias(),
-            up: up.alias(),
-            dy: dy.alias(),
-            dgate: Out::new(&dgate),
-            dup: Out::new(&dup),
-        }));
+        batch.run(
+            Command::FfnBack(Back {
+                t,
+                clamp: params.clamp,
+                rounding: params.arithmetic.rounding,
+                gate: gate.read_by(&mut uses),
+                up: up.read_by(&mut uses),
+                dy: dy.read_by(&mut uses),
+                dgate: Out::new(&mut dgate, &mut uses),
+                dup: Out::new(&mut dup, &mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }

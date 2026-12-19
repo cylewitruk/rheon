@@ -15,7 +15,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, Uses,
     attn::{self, Segment},
     back::{Out, slope},
     cores,
@@ -401,7 +401,7 @@ impl Op {
             } => {
                 let (values, gates) = (inputs.read(&values), inputs.read(&gates));
                 let offset =
-                    offset.map_or_else(|| vec![0.0; params.block * params.width], |o| o.to_f32s());
+                    offset.map_or_else(|| vec![0.0; params.block * params.width], |o| o.f32s());
                 let block = params.block * params.width;
                 let pooled: Vec<f32> = (values.chunks_exact(block).zip(gates.chunks_exact(block)))
                     .flat_map(|(v, g)| pooled(&params, v, g, &offset))
@@ -415,9 +415,8 @@ impl Op {
                 mask,
                 out,
             } => {
-                let (scores, counts) =
-                    (scores.to_f32s(), decode(&counts.lock(), u32::from_le_bytes));
-                let mask = mask.map(|mask| mask.to_bytes());
+                let (scores, counts) = (scores.f32s(), decode(&counts.lock(), u32::from_le_bytes));
+                let mask = mask.map(|mask| mask.bytes());
                 let (mut ranked, mut kept, mut words) = (Vec::new(), Vec::new(), Vec::new());
                 for (r, (row, &count)) in
                     scores.chunks_exact(params.places).zip(&counts).enumerate()
@@ -566,7 +565,7 @@ fn turned(
     values: &[f32],
     sign: f32,
 ) -> Vec<f32> {
-    let frequencies = frequencies.to_f32s();
+    let frequencies = frequencies.f32s();
     let places = (spans.iter()).flat_map(|s| (0..s.rows).map(move |j| s.start + params.stride * j));
     values
         .chunks_exact(params.heads * params.dim)
@@ -632,10 +631,10 @@ fn pooled(params: &PoolParams, values: &[f32], gates: &[f32], offset: &[f32]) ->
 fn loaded(steps: &[Step], sink: Option<&Buffer>) -> (Vec<Loaded>, Option<Vec<f32>>) {
     let steps = steps.iter().map(|step| match step {
         Step::Each(op) => Loaded::Each(*op),
-        Step::Offset(buffer) => Loaded::Offset(buffer.to_f32s()),
-        Step::Distance(buffer) => Loaded::Distance(buffer.to_f32s()),
+        Step::Offset(buffer) => Loaded::Offset(buffer.f32s()),
+        Step::Distance(buffer) => Loaded::Distance(buffer.f32s()),
     });
-    (steps.collect(), sink.map(Buffer::to_f32s))
+    (steps.collect(), sink.map(Buffer::f32s))
 }
 
 /// A step with its values, one per head.
@@ -905,7 +904,7 @@ impl Rotate for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        turn(batch, params, frequencies, spans, [x, out], 1.0)
+        turn(batch, params, frequencies, spans, (x, out), 1.0)
     }
 }
 
@@ -919,7 +918,7 @@ impl Unrotate for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        turn(batch, params, frequencies, spans, [x, out], -1.0)
+        turn(batch, params, frequencies, spans, (x, out), -1.0)
     }
 }
 
@@ -929,20 +928,24 @@ fn turn(
     params: &RotateParams,
     frequencies: &Buffer,
     spans: &[Span],
-    [x, out]: [&Buffer; 2],
+    (x, out): (&Buffer, &mut Buffer),
     sign: f32,
 ) -> Result<()> {
+    let mut uses = Uses::default();
     let t = Element::new(params.dtype)?;
     check_rotate::<Backend>(params, frequencies, spans, x, out)?;
-    batch.run(Command::Attend(Op::Rotate {
-        t,
-        params: *params,
-        frequencies: frequencies.alias(),
-        spans: spans.to_vec(),
-        x: x.alias(),
-        out: out.alias(),
-        sign,
-    }));
+    batch.run(
+        Command::Attend(Op::Rotate {
+            t,
+            params: *params,
+            frequencies: frequencies.read_by(&mut uses),
+            spans: spans.to_vec(),
+            x: x.read_by(&mut uses),
+            out: out.written_by(&mut uses),
+            sign,
+        }),
+        uses,
+    );
     Ok(())
 }
 
@@ -957,22 +960,30 @@ impl<S: Sources> Attend<S> for Backend {
         sequences: &[KeyedRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let reads = check_attend::<S, Self>(params, sources, combining, queries, sequences, out)?;
         let mut reads = reads.into_iter();
-        batch.run(Command::Attend(Op::Attend {
-            t,
-            params: *params,
-            steps: steps(combining),
-            sink: combining.sink.map(Buffer::alias),
-            queries: queries.alias(),
-            sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
-            picks: Vec::new(),
-            at: 0,
-            out: out.alias(),
-            norms: None,
-            weighting: Weighting::Wide,
-        }));
+        batch.run(
+            Command::Attend(Op::Attend {
+                t,
+                params: *params,
+                steps: steps(combining, &mut uses),
+                sink: combining.sink.map(|b| b.read_by(&mut uses)),
+                queries: queries.read_by(&mut uses),
+                sequences: keyed(
+                    sequences,
+                    |rows| reads.by_ref().take(rows).collect(),
+                    &mut uses,
+                ),
+                picks: Vec::new(),
+                at: 0,
+                out: out.written_by(&mut uses),
+                norms: None,
+                weighting: Weighting::Wide,
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -994,24 +1005,32 @@ impl<S: Sources> AttendBack<S> for Backend {
         out: &mut Buffer,
         norms: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let reads = check_attend::<S, Self>(params, sources, combining, queries, sequences, out)?;
         let rows = t.rows(queries, params.heads * params.key)?;
         AttendBack::<S>::norms(self, params, rows).check_bytes(norms.byte_len())?;
         let mut reads = reads.into_iter();
-        batch.run(Command::Attend(Op::Attend {
-            t,
-            params: *params,
-            steps: steps(combining),
-            sink: combining.sink.map(Buffer::alias),
-            queries: queries.alias(),
-            sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
-            picks: Vec::new(),
-            at: 0,
-            out: out.alias(),
-            norms: Some(norms.alias()),
-            weighting: Weighting::Wide,
-        }));
+        batch.run(
+            Command::Attend(Op::Attend {
+                t,
+                params: *params,
+                steps: steps(combining, &mut uses),
+                sink: combining.sink.map(|b| b.read_by(&mut uses)),
+                queries: queries.read_by(&mut uses),
+                sequences: keyed(
+                    sequences,
+                    |rows| reads.by_ref().take(rows).collect(),
+                    &mut uses,
+                ),
+                picks: Vec::new(),
+                at: 0,
+                out: out.written_by(&mut uses),
+                norms: Some(norms.written_by(&mut uses)),
+                weighting: Weighting::Wide,
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -1024,8 +1043,9 @@ impl<S: Sources> AttendBack<S> for Backend {
         [queries, norms]: [&Buffer; 2],
         sequences: &[KeyedRows<'_, Self>],
         dy: &Buffer,
-        gradients: AttendGradients<'_, Self>,
+        mut gradients: AttendGradients<'_, Self>,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let saved = [queries, norms];
         let layout = |rows| AttendBack::<S>::norms(self, params, rows);
@@ -1033,26 +1053,33 @@ impl<S: Sources> AttendBack<S> for Backend {
             params, sources, combining, saved, sequences, dy, &gradients, layout,
         )?;
         let mut reads = reads.into_iter();
-        let keyed_gradients = gradients.sequences.iter();
-        batch.run(Command::Attend(Op::AttendBack(Box::new(Back {
-            t,
-            params: *params,
-            steps: steps(combining),
-            sink: combining.sink.map(Buffer::alias),
-            queries: queries.alias(),
-            norms: norms.alias(),
-            sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
-            dy: dy.alias(),
-            dqueries: gradients.queries.as_ref().map(Out::new),
-            keyed: keyed_gradients
-                .map(|g| {
-                    [
-                        g.keys.as_ref().map(Out::new),
-                        g.values.as_ref().map(Out::new),
-                    ]
-                })
-                .collect(),
-        }))));
+        let keyed_gradients = gradients.sequences.iter_mut();
+        batch.run(
+            Command::Attend(Op::AttendBack(Box::new(Back {
+                t,
+                params: *params,
+                steps: steps(combining, &mut uses),
+                sink: combining.sink.map(|b| b.read_by(&mut uses)),
+                queries: queries.read_by(&mut uses),
+                norms: norms.read_by(&mut uses),
+                sequences: keyed(
+                    sequences,
+                    |rows| reads.by_ref().take(rows).collect(),
+                    &mut uses,
+                ),
+                dy: dy.read_by(&mut uses),
+                dqueries: gradients.queries.as_mut().map(|c| Out::new(c, &mut uses)),
+                keyed: keyed_gradients
+                    .map(|g| {
+                        [
+                            g.keys.as_mut().map(|c| Out::new(c, &mut uses)),
+                            g.values.as_mut().map(|c| Out::new(c, &mut uses)),
+                        ]
+                    })
+                    .collect(),
+            }))),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1065,21 +1092,25 @@ impl RotateBack for Backend {
         frequencies: &Buffer,
         spans: &[Span],
         dy: &Buffer,
-        dx: Contribution<'_, Self>,
+        mut dx: Contribution<'_, Self>,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         // Gradients are `f32`, whatever the rows were.
         let gradients = RotateParams {
             dtype: DType::F32,
             ..*params
         };
         check_rotate::<Self>(&gradients, frequencies, spans, dy, dx.out)?;
-        batch.run(Command::Attend(Op::RotateBack {
-            params: *params,
-            frequencies: frequencies.alias(),
-            spans: spans.to_vec(),
-            dy: dy.alias(),
-            dx: Out::new(&dx),
-        }));
+        batch.run(
+            Command::Attend(Op::RotateBack {
+                params: *params,
+                frequencies: frequencies.read_by(&mut uses),
+                spans: spans.to_vec(),
+                dy: dy.read_by(&mut uses),
+                dx: Out::new(&mut dx, &mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1094,18 +1125,19 @@ impl AttendPicked for Backend {
         sources: &[PickedSource<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         check_attend_picked(params, combining, queries, sources, out)?;
         let picks: Vec<Picked> = (sources.iter())
             .map(|source| Picked {
-                sequences: keyed(source.sequences, |_| Vec::new()),
+                sequences: keyed(source.sequences, |_| Vec::new(), &mut uses),
                 given: match source.reads {
                     PickedReads::Listed {
                         picks: (picks, width),
                         order,
                         lengths,
                     } => Given::Listed {
-                        picks: picks.alias(),
+                        picks: picks.read_by(&mut uses),
                         width,
                         order,
                         lengths: lengths.map(<[usize]>::to_vec),
@@ -1118,19 +1150,22 @@ impl AttendPicked for Backend {
             })
             .collect();
         let first = sources.first().map_or(&[][..], |source| source.sequences);
-        batch.run(Command::Attend(Op::Attend {
-            t,
-            params: *params,
-            steps: steps(combining),
-            sink: combining.sink.map(Buffer::alias),
-            queries: queries.buffer.alias(),
-            sequences: keyed(first, |_| Vec::new()),
-            picks,
-            at: queries.start,
-            out: out.alias(),
-            norms: None,
-            weighting: combining.weighting,
-        }));
+        batch.run(
+            Command::Attend(Op::Attend {
+                t,
+                params: *params,
+                steps: steps(combining, &mut uses),
+                sink: combining.sink.map(|b| b.read_by(&mut uses)),
+                queries: queries.buffer.read_by(&mut uses),
+                sequences: keyed(first, |_| Vec::new(), &mut uses),
+                picks,
+                at: queries.start,
+                out: out.written_by(&mut uses),
+                norms: None,
+                weighting: combining.weighting,
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1139,11 +1174,12 @@ impl AttendPicked for Backend {
 fn keyed(
     sequences: &[KeyedRows<'_, Backend>],
     mut reads: impl FnMut(usize) -> Vec<Vec<Range<usize>>>,
+    uses: &mut Uses,
 ) -> Vec<Keyed> {
     (sequences.iter())
         .map(|s| Keyed {
-            keys: attn::alias(&s.keys),
-            values: attn::alias(&s.values),
+            keys: attn::alias(&s.keys, uses),
+            values: attn::alias(&s.values, uses),
             start: s.start,
             rows: s.rows,
             first: s.first,
@@ -1154,12 +1190,12 @@ fn keyed(
 }
 
 /// The steps of `combining`.
-fn steps(combining: &Combining<'_, Backend>) -> Vec<Step> {
+fn steps(combining: &Combining<'_, Backend>, uses: &mut Uses) -> Vec<Step> {
     (combining.steps.iter())
         .map(|step| match step {
             ScoreStep::Each(op) => Step::Each(*op),
-            ScoreStep::Offset(buffer) => Step::Offset(buffer.alias()),
-            ScoreStep::Distance(buffer) => Step::Distance(buffer.alias()),
+            ScoreStep::Offset(buffer) => Step::Offset(buffer.read_by(uses)),
+            ScoreStep::Distance(buffer) => Step::Distance(buffer.read_by(uses)),
         })
         .collect()
 }
@@ -1198,17 +1234,21 @@ impl PoolGated for Backend {
         offset: Option<&Buffer>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let (t, inputs) = (Element::new(params.dtype)?, Element::new(params.inputs)?);
         check_pool_gated::<Self>(params, values, gates, offset, out)?;
-        batch.run(Command::Attend(Op::PoolGated {
-            t,
-            inputs,
-            params: *params,
-            values: values.alias(),
-            gates: gates.alias(),
-            offset: offset.map(Buffer::alias),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Attend(Op::PoolGated {
+                t,
+                inputs,
+                params: *params,
+                values: values.read_by(&mut uses),
+                gates: gates.read_by(&mut uses),
+                offset: offset.map(|b| b.read_by(&mut uses)),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1223,14 +1263,18 @@ impl PickBest for Backend {
         mask: Option<&Buffer>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         check_pick_best::<Self>(params, scores, counts, mask, out)?;
-        batch.run(Command::Attend(Op::PickBest {
-            params: *params,
-            scores: scores.alias(),
-            counts: counts.alias(),
-            mask: mask.map(Buffer::alias),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Attend(Op::PickBest {
+                params: *params,
+                scores: scores.read_by(&mut uses),
+                counts: counts.read_by(&mut uses),
+                mask: mask.map(|b| b.read_by(&mut uses)),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1244,13 +1288,17 @@ impl MaskBlocks for Backend {
         picks: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         check_mask_blocks::<Self>(params, block, picks, out)?;
-        batch.run(Command::Attend(Op::MaskBlocks {
-            params: *params,
-            block,
-            picks: picks.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Attend(Op::MaskBlocks {
+                params: *params,
+                block,
+                picks: picks.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }

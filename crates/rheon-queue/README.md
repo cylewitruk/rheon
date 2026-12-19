@@ -1,15 +1,15 @@
 # rheon-queue
 
-What a GPU backend's queues do apart from encoding commands for their device: batches committed to a worker, which runs each in
-parts, resolved in commit order, who uses which bytes of a memory, freed memory kept for reuse, and panics kept out of drivers. Use it to
+What a backend's queues do apart from running commands on their device: batches committed to a worker, which runs each in parts,
+resolved in commit order, who uses which bytes of a memory, freed memory kept for reuse, and panics kept out of drivers. Use it to
 write a backend without writing these again.
 
 ## Where it fits
 
 A building block of backends, not a slot of `Engine<…>`: it depends only on `rheon-core`, and its users are
 [`rheon-backend-metal`](../rheon-backend-metal/README.md) and [`rheon-backend-cuda`](../rheon-backend-cuda/README.md), whose
-queues are a device queue and its worker each, and [`rheon-backend-cpu`](../rheon-backend-cpu/README.md), whose divided memory
-takes its `access`. It names no device. [Backends](../../docs/design/backends.md#gpu-queues-rheon-queue) owns the subject.
+queues are a device queue and its worker each, and [`rheon-backend-cpu`](../rheon-backend-cpu/README.md), whose queues
+run on its worker, order and grants, and whose memory takes its `access`. It names no device. [Backends](../../docs/design/backends.md#gpu-queues-rheon-queue) owns the subject.
 [The crate's documentation](src/lib.rs) has its API.
 
 | Module | What it does |

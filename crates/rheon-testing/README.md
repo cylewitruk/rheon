@@ -80,8 +80,7 @@ The rest is in [the crate's documentation](src/lib.rs).
 ## State
 
 Built and used across the workspace. The contract's four modules (`behind`, `blocks`, `completions`, `memory`) run on Metal on Apple
-silicon and on the CPU, whose words are bytes; the CPU leaves out `held_memory_contract!`, as its batches hold their memory a
-command at a time, and `overwrite_contract!`, as it overwrites only with a writer. CUDA declares all of them, ignored until a CUDA
+silicon and on the CPU, whose words are bytes; the CPU leaves out `overwrite_contract!`, as it overwrites only with a writer. CUDA declares all of them, ignored until a CUDA
 device runs them. The op families' tests run on Metal, but for `*_close_ops!` and `other_blocks_ops!`, and are declared on CUDA,
 ignored, but for `index_lanes_ops!` (it refuses heads added in lanes), `stream_gate_ops!` and `short_conv_ops!` (it has neither). Nothing is measured here.
 

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers::base::{AddTerm, LowRankBack, LowRankOuts, LowRankProduct, LowRankStacked};
 
-use crate::{Backend, Batch, Buffer, Command, back::Out, element::Element, math::dot};
+use crate::{Backend, Batch, Buffer, Command, Uses, back::Out, element::Element, math::dot};
 
 /// The low-rank operations a thread has encoded, by kind: to show in a measurement where each `x · Aᵀ` was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,7 +110,7 @@ impl Op {
                 out,
             } => low_rank_up(sizes, [&h, &b], scale, &out),
             Self::AddTerm { t, term, out } => {
-                let term = term.to_f32s();
+                let term = term.f32s();
                 let values: Vec<f32> = t
                     .read(&out)
                     .iter()
@@ -132,8 +132,8 @@ impl Op {
                 folds,
                 dx,
             } => {
-                let dys = dy.to_f32s();
-                let (a, b) = (a.to_f32s(), b.to_f32s());
+                let dys = dy.f32s();
+                let (a, b) = (a.f32s(), b.f32s());
                 let rows = dys.len() / outputs;
                 // `x` is read only for `h`.
                 let xs = h.as_ref().map(|_| t.read(&x));
@@ -192,7 +192,7 @@ fn low_rank(
     scale: f32,
     out: &Buffer,
 ) -> Result<()> {
-    let (x, a, b) = (t.read(x), a.to_f32s(), b.to_f32s());
+    let (x, a, b) = (t.read(x), a.f32s(), b.f32s());
     let mut values = Vec::with_capacity(x.len() / inputs * outputs);
     for x in x.chunks_exact(inputs) {
         let low: Vec<f32> = a.chunks_exact(inputs).map(|a| dot(a, x)).collect();
@@ -210,7 +210,7 @@ fn low_rank_down(
 ) -> Result<()> {
     let x = t.read(x);
     let factors: Vec<(Vec<f32>, &Buffer)> =
-        (factors.iter()).map(|(a, _, h)| (a.to_f32s(), h)).collect();
+        (factors.iter()).map(|(a, _, h)| (a.f32s(), h)).collect();
     let mut hs: Vec<Vec<f32>> = factors.iter().map(|_| Vec::new()).collect();
     for x in x.chunks_exact(inputs) {
         for ((a, _), h) in factors.iter().zip(&mut hs) {
@@ -230,7 +230,7 @@ fn low_rank_up(
     scale: f32,
     out: &Buffer,
 ) -> Result<()> {
-    let (h, b) = (h.to_f32s(), b.to_f32s());
+    let (h, b) = (h.f32s(), b.f32s());
     let mut values = Vec::with_capacity(h.len() / rank * outputs);
     for low in h.chunks_exact(rank) {
         values.extend(b.chunks_exact(rank).map(|b| dot(b, low) * scale));
@@ -248,21 +248,25 @@ impl LowRankProduct for Backend {
         (rank, scale): (usize, f32),
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         let inputs = Element::F32.rows(a, rank)?;
         let outputs = Element::F32.rows(b, rank)?;
         let rows = t.rows(x, inputs)?;
         TensorDesc::new(DType::F32, [rows, outputs]).check_bytes(out.byte_len())?;
         count(|c| c.whole += 1);
-        batch.run(Command::Term(Op::LowRank {
-            t,
-            sizes: [inputs, outputs, rank],
-            x: x.alias(),
-            a: a.alias(),
-            b: b.alias(),
-            scale,
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Term(Op::LowRank {
+                t,
+                sizes: [inputs, outputs, rank],
+                x: x.read_by(&mut uses),
+                a: a.read_by(&mut uses),
+                b: b.read_by(&mut uses),
+                scale,
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -276,6 +280,7 @@ impl LowRankStacked for Backend {
         factors: &[(&Buffer, usize)],
         outs: &mut [&mut Buffer],
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         if factors.len() != outs.len() {
             return Err(Error::Shape(format!(
@@ -290,18 +295,21 @@ impl LowRankStacked for Backend {
         let inputs = Element::F32.rows(first, rank)?;
         let rows = t.rows(x, inputs)?;
         let mut all = Vec::with_capacity(factors.len());
-        for (&(a, rank), h) in factors.iter().zip(outs.iter()) {
+        for (&(a, rank), h) in factors.iter().zip(outs.iter_mut()) {
             TensorDesc::new(DType::F32, [rank, inputs]).check_bytes(a.byte_len())?;
             TensorDesc::new(DType::F32, [rows, rank]).check_bytes(h.byte_len())?;
-            all.push((a.alias(), rank, h.alias()));
+            all.push((a.read_by(&mut uses), rank, h.written_by(&mut uses)));
         }
         count(|c| c.down = [c.down[0] + 1, c.down[1] + all.len()]);
-        batch.run(Command::Term(Op::LowRankDown {
-            t,
-            inputs,
-            x: x.alias(),
-            factors: all,
-        }));
+        batch.run(
+            Command::Term(Op::LowRankDown {
+                t,
+                inputs,
+                x: x.read_by(&mut uses),
+                factors: all,
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -313,17 +321,21 @@ impl LowRankStacked for Backend {
         (rank, scale): (usize, f32),
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let outputs = Element::F32.rows(b, rank)?;
         let rows = Element::F32.rows(h, rank)?;
         TensorDesc::new(DType::F32, [rows, outputs]).check_bytes(out.byte_len())?;
         count(|c| c.up += 1);
-        batch.run(Command::Term(Op::LowRankUp {
-            sizes: [outputs, rank],
-            h: h.alias(),
-            b: b.alias(),
-            scale,
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Term(Op::LowRankUp {
+                sizes: [outputs, rank],
+                h: h.read_by(&mut uses),
+                b: b.read_by(&mut uses),
+                scale,
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -336,14 +348,18 @@ impl AddTerm for Backend {
         term: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         let values = t.rows(out, 1)?;
         TensorDesc::new(DType::F32, [values]).check_bytes(term.byte_len())?;
-        batch.run(Command::Term(Op::AddTerm {
-            t,
-            term: term.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Term(Op::AddTerm {
+                t,
+                term: term.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -356,8 +372,9 @@ impl LowRankBack for Backend {
         [x, dy]: [&Buffer; 2],
         [a, b]: [&Buffer; 2],
         (rank, scale): (usize, f32),
-        outs: LowRankOuts<'_, Self>,
+        mut outs: LowRankOuts<'_, Self>,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         let inputs = Element::F32.rows(a, rank)?;
         let outputs = Element::F32.rows(b, rank)?;
@@ -379,21 +396,22 @@ impl LowRankBack for Backend {
         if outs.h.is_some() {
             count(|c| c.back_made += 1);
         }
-        batch.run(Command::Term(Op::LowRankBack {
-            t,
-            sizes: [inputs, outputs, rank],
-            x: x.alias(),
-            dy: dy.alias(),
-            a: a.alias(),
-            b: b.alias(),
-            scale,
-            h: outs.h.as_ref().map(|h| h.alias()),
-            folds: outs
-                .folds
-                .as_ref()
-                .map(|folds| folds.each_ref().map(|b| b.alias())),
-            dx: outs.dx.as_ref().map(Out::new),
-        }));
+        batch.run(
+            Command::Term(Op::LowRankBack {
+                t,
+                sizes: [inputs, outputs, rank],
+                x: x.read_by(&mut uses),
+                dy: dy.read_by(&mut uses),
+                a: a.read_by(&mut uses),
+                b: b.read_by(&mut uses),
+                scale,
+                h: outs.h.as_mut().map(|h| h.written_by(&mut uses)),
+                folds: (outs.folds.as_mut())
+                    .map(|folds| folds.each_mut().map(|b| b.written_by(&mut uses))),
+                dx: outs.dx.as_mut().map(|c| Out::new(c, &mut uses)),
+            }),
+            uses,
+        );
         Ok(())
     }
 }

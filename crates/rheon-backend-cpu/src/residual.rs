@@ -14,7 +14,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, Uses,
     back::contribute,
     cores,
     element::Element,
@@ -99,7 +99,7 @@ impl GatedMix {
         let Self {
             t, w, params: p, ..
         } = self;
-        let (norm, down, up) = (self.norm.to_f32s(), w.read(&self.down), w.read(&self.up));
+        let (norm, down, up) = (self.norm.f32s(), w.read(&self.down), w.read(&self.up));
         let inject = self.inject.as_ref().map(|(weights, _)| w.read(weights));
         let width = p.streams * p.hidden;
         #[expect(clippy::cast_precision_loss, reason = "a handful of streams")]
@@ -171,7 +171,7 @@ impl Op {
                 x,
                 out,
             } => {
-                let weight = weight.to_f32s();
+                let weight = weight.f32s();
                 let values: Vec<f32> = t
                     .read(&x)
                     .chunks_exact(weight.len())
@@ -233,13 +233,9 @@ impl Split {
             arithmetic,
             ..
         } = self.params;
-        let norm = self.norm.to_f32s();
-        let (mix, base, scale) = (
-            self.mix.to_f32s(),
-            self.base.to_f32s(),
-            self.scale.to_f32s(),
-        );
-        let previous = self.previous.as_ref().map(Buffer::to_f32s);
+        let norm = self.norm.f32s();
+        let (mix, base, scale) = (self.mix.f32s(), self.base.f32s(), self.scale.f32s());
+        let previous = self.previous.as_ref().map(Buffer::f32s);
         let width = s * hidden;
         let streams = self.t.read(&self.streams);
         let rows: Vec<_> = streams.chunks_exact(width).enumerate().collect();
@@ -295,7 +291,7 @@ fn merge(
     pre: Option<&Buffer>,
     out: &Buffer,
 ) -> Result<()> {
-    let (weight, pre) = (weight.to_f32s(), pre.map(Buffer::to_f32s));
+    let (weight, pre) = (weight.f32s(), pre.map(Buffer::f32s));
     #[expect(clippy::cast_precision_loss, reason = "a handful of streams")]
     let share = 1.0 / params.streams as f32;
     let (streams, width) = (t.read(streams), params.streams * params.hidden);
@@ -375,7 +371,7 @@ impl Expand {
     fn run(self) -> Result<()> {
         let (t, hidden, s) = (self.t, self.params.hidden, self.params.streams);
         let (streams, output) = (t.read(&self.streams), t.read(&self.output));
-        let (post, comb) = (self.post.to_f32s(), self.comb.to_f32s());
+        let (post, comb) = (self.post.f32s(), self.comb.f32s());
         let rows: Vec<_> = streams.chunks_exact(s * hidden).enumerate().collect();
         let next = cores::flat_map(
             &rows,
@@ -405,16 +401,20 @@ impl Expand {
     }
 }
 
-fn start(batch: &mut Batch, params: &impl Streams, x: &Buffer, streams: &Buffer) -> Result<()> {
+fn start(batch: &mut Batch, params: &impl Streams, x: &Buffer, streams: &mut Buffer) -> Result<()> {
+    let mut uses = Uses::default();
     let t = Element::new(params.dtype())?;
     check_start(params, x, streams)?;
-    batch.run(Command::Residual(Op::Start {
-        t,
-        hidden: params.hidden(),
-        streams: params.count(),
-        x: x.alias(),
-        out: streams.alias(),
-    }));
+    batch.run(
+        Command::Residual(Op::Start {
+            t,
+            hidden: params.hidden(),
+            streams: params.count(),
+            x: x.read_by(&mut uses),
+            out: streams.written_by(&mut uses),
+        }),
+        uses,
+    );
     Ok(())
 }
 
@@ -463,6 +463,7 @@ impl Residual<Plain> for Backend {
         _: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         check_merge(params, norm, streams, out)?;
         if params.rounding == NormRounding::Once {
             let norms = NormParams {
@@ -473,13 +474,16 @@ impl Residual<Plain> for Backend {
             return self.rms_norm_once(batch, &norms, Some(norm), streams, out);
         }
         let t = Element::new(params.dtype)?;
-        batch.run(Command::Residual(Op::Norm {
-            t,
-            eps: params.norm_eps,
-            weight: norm.alias(),
-            x: streams.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Residual(Op::Norm {
+                t,
+                eps: params.norm_eps,
+                weight: norm.read_by(&mut uses),
+                x: streams.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -493,11 +497,11 @@ impl ResidualBack<Plain> for Backend {
         batch: &mut Batch,
         params: &PlainParams,
         dstreams: &Buffer,
-        dx: Contribution<'_, Self>,
+        mut dx: Contribution<'_, Self>,
     ) -> Result<()> {
         // One stream: its gradient is the row's.
         TensorDesc::count_rows(DType::F32, params.hidden, dstreams.byte_len())?;
-        contribute(batch, dstreams, &dx)
+        contribute(batch, dstreams, &mut dx)
     }
 
     fn enter_back(
@@ -529,12 +533,12 @@ impl ResidualBack<Plain> for Backend {
         _: [Option<&Buffer>; 2],
         mix: &Mix<Self>,
         dnext: &Buffer,
-        gradients: [Option<Contribution<'_, Self>>; 2],
+        mut gradients: [Option<Contribution<'_, Self>>; 2],
     ) -> Result<Mix<Self>> {
         check_unit(mix)?;
         TensorDesc::count_rows(DType::F32, params.hidden, dnext.byte_len())?;
         // The next streams are the sum of both.
-        for gradient in gradients.iter().flatten() {
+        for gradient in gradients.iter_mut().flatten() {
             contribute(batch, dnext, gradient)?;
         }
         Ok(Mix::Unit)
@@ -581,8 +585,8 @@ impl Residual<GatedStreams> for Backend {
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
         let rows = check_gated(params, weights, true, streams, input)?;
-        let inject = rheon_core::Backend::alloc_unset(self, &params.inject(rows))?;
-        mix(batch, params, weights, streams, input, Some(&inject))?;
+        let mut inject = rheon_core::Backend::alloc_unset(self, &params.inject(rows))?;
+        mix(batch, params, weights, streams, input, Some(&mut inject))?;
         Ok(Mix::Buffers(vec![inject]))
     }
 
@@ -595,16 +599,20 @@ impl Residual<GatedStreams> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let (_, inject) = check_gated_exit::<Self>(params, streams, output, mix, next)?;
-        batch.run(Command::Residual(Op::Inject {
-            t,
-            params: *params,
-            streams: streams.alias(),
-            output: output.alias(),
-            inject: inject.alias(),
-            next: next.alias(),
-        }));
+        batch.run(
+            Command::Residual(Op::Inject {
+                t,
+                params: *params,
+                streams: streams.read_by(&mut uses),
+                output: output.read_by(&mut uses),
+                inject: inject.read_by(&mut uses),
+                next: next.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -631,22 +639,27 @@ fn mix(
     params: &GatedParams,
     weights: &GatedWeights<Backend>,
     streams: &Buffer,
-    out: &Buffer,
-    inject: Option<&Buffer>,
+    out: &mut Buffer,
+    inject: Option<&mut Buffer>,
 ) -> Result<()> {
+    let mut uses = Uses::default();
     let (t, w) = (Element::new(params.dtype)?, Element::new(weights.stored)?);
     let inject = weights.inject.as_ref().zip(inject);
-    batch.run(Command::Residual(Op::Mix(GatedMix {
-        t,
-        w,
-        params: *params,
-        norm: weights.norm.alias(),
-        down: weights.down.alias(),
-        up: weights.up.alias(),
-        inject: inject.map(|(weights, out)| (weights.alias(), out.alias())),
-        streams: streams.alias(),
-        out: out.alias(),
-    })));
+    batch.run(
+        Command::Residual(Op::Mix(GatedMix {
+            t,
+            w,
+            params: *params,
+            norm: weights.norm.read_by(&mut uses),
+            down: weights.down.read_by(&mut uses),
+            up: weights.up.read_by(&mut uses),
+            inject: inject
+                .map(|(weights, out)| (weights.read_by(&mut uses), out.written_by(&mut uses))),
+            streams: streams.read_by(&mut uses),
+            out: out.written_by(&mut uses),
+        })),
+        uses,
+    );
     Ok(())
 }
 
@@ -670,6 +683,7 @@ impl Residual<HyperConnections> for Backend {
         previous: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let rows = check_enter(params, weights, streams, input)?;
         let reads = params.arithmetic.pre == PreFrom::Previous;
@@ -679,25 +693,28 @@ impl Residual<HyperConnections> for Backend {
             None
         };
         let carries = params.arithmetic.carries_pre();
-        let post = rheon_core::Backend::alloc(self, &params.post(rows))?;
-        let comb = rheon_core::Backend::alloc(self, &params.comb(rows))?;
-        let pre = carries
+        let mut post = rheon_core::Backend::alloc(self, &params.post(rows))?;
+        let mut comb = rheon_core::Backend::alloc(self, &params.comb(rows))?;
+        let mut pre = carries
             .then(|| rheon_core::Backend::alloc(self, &params.post(rows)))
             .transpose()?;
-        batch.run(Command::Residual(Op::Split(Split {
-            t,
-            params: *params,
-            norm: weights.norm.alias(),
-            mix: weights.mix.alias(),
-            base: weights.base.alias(),
-            scale: weights.scale.alias(),
-            streams: streams.alias(),
-            input: input.alias(),
-            post: post.alias(),
-            comb: comb.alias(),
-            pre: pre.as_ref().map(Buffer::alias),
-            previous: previous.map(Buffer::alias),
-        })));
+        batch.run(
+            Command::Residual(Op::Split(Split {
+                t,
+                params: *params,
+                norm: weights.norm.read_by(&mut uses),
+                mix: weights.mix.read_by(&mut uses),
+                base: weights.base.read_by(&mut uses),
+                scale: weights.scale.read_by(&mut uses),
+                streams: streams.read_by(&mut uses),
+                input: input.written_by(&mut uses),
+                post: post.written_by(&mut uses),
+                comb: comb.written_by(&mut uses),
+                pre: pre.as_mut().map(|pre| pre.written_by(&mut uses)),
+                previous: previous.map(|previous| previous.read_by(&mut uses)),
+            })),
+            uses,
+        );
         Ok(Mix::Buffers([post, comb].into_iter().chain(pre).collect()))
     }
 
@@ -710,17 +727,21 @@ impl Residual<HyperConnections> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let (_, [post, comb]) = check_exit(params, streams, output, mix, next)?;
-        batch.run(Command::Residual(Op::Expand(Expand {
-            t,
-            params: *params,
-            streams: streams.alias(),
-            output: output.alias(),
-            post: post.alias(),
-            comb: comb.alias(),
-            next: next.alias(),
-        })));
+        batch.run(
+            Command::Residual(Op::Expand(Expand {
+                t,
+                params: *params,
+                streams: streams.read_by(&mut uses),
+                output: output.read_by(&mut uses),
+                post: post.read_by(&mut uses),
+                comb: comb.read_by(&mut uses),
+                next: next.written_by(&mut uses),
+            })),
+            uses,
+        );
         Ok(())
     }
 
@@ -733,6 +754,7 @@ impl Residual<HyperConnections> for Backend {
         previous: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let rows = check_merge(params, norm, streams, out)?;
         let by_pre = params.arithmetic.merge == Merge::ByPre;
@@ -741,14 +763,17 @@ impl Residual<HyperConnections> for Backend {
         } else {
             None
         };
-        batch.run(Command::Residual(Op::Merge {
-            t,
-            params: *params,
-            weight: norm.alias(),
-            streams: streams.alias(),
-            pre: pre.map(Buffer::alias),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Residual(Op::Merge {
+                t,
+                params: *params,
+                weight: norm.read_by(&mut uses),
+                streams: streams.read_by(&mut uses),
+                pre: pre.map(|pre| pre.read_by(&mut uses)),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }

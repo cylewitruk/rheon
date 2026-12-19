@@ -2,7 +2,8 @@
 
 A backend implements `rheon-core`'s backend traits ([`backend.rs`](../../crates/rheon-core/src/backend.rs)) and the op-family
 traits of `rheon-layers`; a weight format is behind a cargo feature (`quant-mlx`, `quant-fp`). There are three: `backend-cpu` (the
-reference), `backend-metal` and `backend-cuda`. The two GPU backends share everything but encoding through `rheon-queue`. Dispatch
+reference), `backend-metal` and `backend-cuda`. The two GPU backends share everything but encoding through `rheon-queue`, and the CPU
+its worker and grants. Dispatch
 is static: no `dyn` in a backend's traits, and a model that needs an op a backend lacks doesn't compile.
 
 ## What every backend provides
@@ -15,6 +16,7 @@ is static: no `dyn` in a backend's traits, and a model that needs an op a backen
 | `BufferWriter::write_with` | Fills bytes where they are if the backend can (shared memory), else through a staging copy |
 | `Queue` | In order; `commit` never blocks. A failed wait or command skips the rest of its batch; work already submitted behind a failed part may still run, so its outputs aren't known. A stopped queue or a panic fails the batch rather than leaving it unresolved |
 | `Batch` | Records commands; nothing runs until commit. `wait` gates later commands on a completion, `retain` pins a lease until the batch resolves, `atomically` takes back everything a failed recording added |
+| Memory a batch uses | A batch runs in parts, split at its waits for what hasn't succeeded (and on a GPU at its checks and cuts). While a part runs it holds the bytes its commands use, by buffer: what it writes alone, what it only reads beside other readers. The host's reads of bytes a part writes, and its writes of bytes a part uses, wait for it, and it for them, so a host read never sees half of a part and a write never lands inside one. A callback of `read_with` or `write_with` uses no buffer but through the slice it is given, and doesn't wait, itself or through other work, for anything that waits for what the callback holds: its bytes, or a lock of their memory. Other threads may use other bytes meanwhile |
 | `Completion`, `Signal` | One producer each, resolved once. A dropped `Signal` fails with `Error::Abandoned`. Both come from `rheon_core::host` on every backend |
 | `keep_ready` | A residency hint, by buffer: a memory is kept ready while any of its buffers wishes it, and a wish goes with its buffer. It never changes an answer; a backend without such memory does nothing |
 | `Blocks` | Memory that its user divides: `block` makes one (`largest_block` says how large it can be), which starts at a multiple of `COPY_BLOCK`, and `take` gives a part as a buffer like any other. A part starts at a multiple of `RECORD_ALIGN`, may have any length, and has its bytes up to the next such multiple until its last handle, writer or command has gone, or that of anything frozen of it or put behind it. `take` refuses bytes in use (`Error::Pinned`) and ranges that can't be (`Error::Shape`). Safe, as the backend counts every handle's range (`core::host::Reach`) |
@@ -77,13 +79,38 @@ backend has it (`GroupedLinearTransposed`), its transposed form.
 ## CPU backend
 
 `backend-cpu` is the reference: the byte reference for the Portable profile (an option, not built yet) and the accuracy reference for
-the others. Each queue runs its batches on a worker thread; commands are a closed `enum`. Products, attention's reads, experts and
+the others. Each queue runs its batches on `rheon-queue`'s worker, on a thread of its own; commands are a closed `enum`. Products, attention's reads, experts and
 the streams' mixes share their rows (experts, their picks) over the host's cores where the work pays for the threads; a row's
 arithmetic stays on one thread, so its bytes are the same on any number of cores. Activations are `bf16` or `f32`, rows may
 start at any byte, and every family that a GPU backend has, it has too.
 
-- A block's uses wait for each other only where they have bytes in common, by `rheon-queue`'s `Access`, and it is written in place.
-  Other memory is behind one lock each.
+- **Commands say what they use.** A command takes each buffer through its `Uses`, which aliases it for the command and records its
+  use: `read_by` for an input, `written_by` for what the command writes or changes in place. Nothing else aliases a buffer. In debug
+  builds, a command that reaches bytes its part doesn't hold, or writes what it holds to read, panics. A routed layer's
+  command reads only the records of the experts its route picks, which it learns as it runs: it records reads of every expert its
+  list holds when it takes the list. Matrices are the host's,
+  never written once made, and use no buffer. Inside a command, bytes are reached only through the memory's own locks, never
+  through the host's reads and writes below.
+- **A batch holds its memory in parts**, as a GPU queue does, through `rheon-queue`'s worker and order. The worker splits a batch at
+  its waits for what hasn't succeeded; adjacent waits are waited for together, and the first known to fail fails the batch. Each part
+  takes its grants (`Grant::all`) just before it runs, as its queue: one per buffer for its strongest use, buffers told apart by an
+  id of their own and grouped by their memory, on that memory's `Access`. A memory's uses are taken at once, and memories in order of their ids. The part runs
+  its commands in order, then ends its grants, so it never holds memory while its batch waits.
+- **Readers share.** Parts on different queues that only read a buffer, such as a model's weights read by ranks in one process, run
+  together; a part that writes it waits for them, and they for it. Uses are by byte range, so parts that use different bytes of one
+  memory don't wait for each other here.
+- **The host** takes the same `Access` for exactly the bytes it reads or writes (`read_back`, `read_with`, `to_bytes`, a writer's
+  writes), as the host, for as long as it uses them. A host write waits for every part that uses those bytes, a host read for every
+  part that writes them. A callback of `read_with` or `write_with` runs while its bytes are held, as the contract says.
+- **Inside a part**, memory keeps its own locks, taken only while a command touches the bytes: a block's by a second `Access`, only
+  where uses have bytes in common, so it is written in place; other memory behind one lock each, which commands of one memory's
+  different bytes still take in turn; pinned memory by range, with no lock. No command takes a part's `Access`, and the host takes
+  it before a memory's own lock, so the two can't wait for each other in a circle.
+- **Failures.** A batch that is dropped, or a part that never runs, takes no grant. A command that fails ends its part's grants and
+  fails the batch there: the commands and parts after it don't run. A wait that fails ends the batch before the parts after it take
+  anything. A panic unwinds through its grants, ending them, and fails its batch.
+- **What another device writes** is outside: a landed reply in an arena is ordered by the wait for its `Landed::done`, and kept by
+  the hold the batch keeps.
 - It fixes *weight arithmetic* (stored or rounded weights, as declared) and matches a GPU's *reduction* within per-op tolerance. It
   doesn't copy a GPU's order of sums or its `exp`, which aren't portable.
 - GPU tests compare with the CPU within its tolerance as well as with their own fixtures, so a mistake shared with a fixture still
@@ -93,8 +120,8 @@ start at any byte, and every family that a GPU backend has, it has too.
 
 ## GPU queues (`rheon-queue`)
 
-What a GPU queue does apart from encoding for its device is one crate, used by Metal and CUDA alike, and its access to memory by the
-CPU's blocks too:
+What a GPU queue does apart from encoding for its device is one crate, used by Metal and CUDA alike; the CPU's queues use its worker,
+order and grants, and its `Access` for their memory:
 
 - **Worker.** Splits a batch at its waits and checks. A wait for what has already succeeded doesn't split it, so such work runs back to
   back. The part after a wait is encoded while what it waits for runs, and committed once that has succeeded, behind earlier parts that
@@ -104,7 +131,7 @@ CPU's blocks too:
   batch never resolves before the work committed before it. A batch's leases stay held until just before it resolves.
 - **Access and grants.** Who uses which bytes of a memory: a host write waits for every other user, a host read for every writer; uses by
   the same queue never conflict, as the device orders them. A part takes its grants just before it is committed, after its waits, once
-  per memory for its strongest use and in order of memory ids, so queues can't deadlock. The device's completion ends them, without the
+  per allocation for its strongest use, those of a memory at once and memories in order of their ids, so queues can't deadlock. The device's completion ends them, without the
   worker. Uses are in order of their bytes, and only those around a new one are looked at: beside 15,360 of one memory (60 layers of
   256 experts, each read by a table), beginning and ending a layer's 256 took 1.6 ms when every one was, and takes 28 µs (an Apple M4
   Max (64 GB), the ignored test `uses_beside_a_large_stores_reads`).

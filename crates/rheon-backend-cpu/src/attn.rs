@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use rheon_layers::attn::CacheRows;
 
-use crate::{Backend, Buffer, element::Element};
+use crate::{Backend, Buffer, Uses, element::Element};
 
 /// Rows of a cache buffer.
 pub struct Segment {
@@ -93,11 +93,12 @@ pub fn read_rows(t: Element, rows: &[Segment], width: usize, mut at: &[usize]) -
     out
 }
 
-pub fn alias(rows: &[CacheRows<'_, Backend>]) -> Vec<Segment> {
+/// The segments of `rows` that hold any, for a command that reads them: recorded in `uses`.
+pub fn alias(rows: &[CacheRows<'_, Backend>], uses: &mut Uses) -> Vec<Segment> {
     rows.iter()
         .filter(|r| r.rows > 0)
         .map(|r| Segment {
-            buffer: r.buffer.alias(),
+            buffer: r.buffer.read_by(uses),
             start: r.start,
             rows: r.rows,
         })

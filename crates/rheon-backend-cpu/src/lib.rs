@@ -1,7 +1,8 @@
 //! Reference CPU backend.
 //!
-//! Each [`Queue`] runs its batches in commit order on a worker thread. Committing never blocks, so a batch
-//! may wait on a completion whose producer is committed or signalled later. Commands are a closed `enum`;
+//! Each [`Queue`] runs its batches in commit order on a worker thread, in parts between their waits; a part holds the memory its
+//! commands use while it runs. Committing never blocks, so a batch may wait on a completion whose producer is committed or signalled
+//! later. Commands are a closed `enum`;
 //! the execution path has no trait objects. A weight format is behind a cargo feature: `quant-mlx` and
 //! `quant-fp`. Activations are `bf16` or `f32`; buffers are little-endian.
 //!
@@ -14,15 +15,14 @@
 
 use std::{
     alloc::{self, Layout},
+    convert::Infallible,
     fmt,
     ops::{Deref, Range},
-    panic::{self, AssertUnwindSafe},
     ptr::{self, NonNull},
     slice,
     sync::{
         Arc, PoisonError, RwLock, RwLockReadGuard,
         atomic::{AtomicU64, Ordering},
-        mpsc,
     },
     thread,
 };
@@ -31,10 +31,14 @@ use rheon_core::{
     BatchId, Blocks, CacheRows, Error, Frozen, Lease, Pins, QueueId, Result, TensorDesc,
     TensorView,
     backend::{self, DeviceBuffer as _},
-    host::{Outcome, Reach},
+    host::Reach,
     records::COPY_BLOCK,
 };
-use rheon_queue::access::{Access, Held, Use};
+use rheon_queue::{
+    access::{self, Access, Claim, Held, Use, User},
+    grant::{Claimed, Wanted},
+    worker::{Commits, Job, Parts, Step, run_batch, strongest},
+};
 
 pub use rheon_core::host::{Completion, Signal};
 
@@ -42,6 +46,8 @@ mod attend;
 mod attn;
 mod back;
 mod base;
+#[cfg(debug_assertions)]
+mod checked;
 mod conv;
 mod cores;
 mod element;
@@ -80,7 +86,7 @@ impl backend::ReadBack for Backend {
     }
 
     fn read_with<T>(&self, buffer: &Buffer, look: impl FnOnce(&[u8]) -> T) -> Result<T> {
-        Ok(look(&buffer.0.read()))
+        Ok(look(&buffer.0.seen()))
     }
 }
 
@@ -184,6 +190,21 @@ fn zeros(len: usize) -> Result<Vec<u8>> {
 struct Memory {
     bytes: Bytes,
     reach: Reach,
+    /// Who uses which of its bytes: parts of batches, and the host's reads and writes.
+    uses: Access,
+    /// Orders grants: no other memory has it.
+    id: u64,
+}
+
+impl Memory {
+    fn new(bytes: Bytes, reach: Reach) -> Self {
+        Self {
+            bytes,
+            reach,
+            uses: Access::default(),
+            id: access::unique_id(),
+        }
+    }
 }
 
 /// A memory's bytes.
@@ -265,6 +286,8 @@ unsafe impl Sync for Raw {}
 /// Bytes of a memory. No command holds a lock on one part while it takes another's, which may be of the same memory.
 struct Part {
     memory: Arc<Memory>,
+    /// Tells its uses apart from those of other bytes of its memory.
+    id: u64,
     range: Range<usize>,
     /// What the memory counts for it: its range, or for a part of a block, up to where the next may start.
     counted: Range<usize>,
@@ -282,15 +305,45 @@ impl fmt::Debug for Part {
 impl Part {
     /// Bytes `range` of `memory`, which counts them.
     fn new(memory: Arc<Memory>, range: Range<usize>) -> Self {
+        Self::of(memory, range.clone(), range, None)
+    }
+
+    /// Bytes `range` of `memory`, which counts `counted` for them, kept with `owner`.
+    fn of(
+        memory: Arc<Memory>,
+        range: Range<usize>,
+        counted: Range<usize>,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Self {
+        let id = access::unique_id();
+        #[cfg(debug_assertions)]
+        checked::made(id);
         Self {
             memory,
-            counted: range.clone(),
+            id,
             range,
-            _owner: None,
+            counted,
+            _owner: owner,
+        }
+    }
+
+    /// Waits until the host can use bytes `range` of the memory with `mode`, and holds them until what this returns is dropped.
+    fn hold(&self, range: Range<usize>, mode: Use) -> Held<'_> {
+        self.memory.uses.hold(range, mode)
+    }
+
+    /// Its bytes, for the host: held from parts that write them, then locked.
+    fn seen(&self) -> Seen<'_> {
+        let held = self.hold(self.range.clone(), Use::Read);
+        Seen {
+            locked: self.read(),
+            _held: held,
         }
     }
 
     fn read(&self) -> Locked<'_> {
+        #[cfg(debug_assertions)]
+        checked::used(self.id, Use::Read);
         match &self.memory.bytes {
             Bytes::Owned(bytes) => Locked::Held {
                 all: bytes.read().unwrap_or_else(PoisonError::into_inner),
@@ -312,6 +365,8 @@ impl Part {
 
     /// Changes bytes `range` of the memory, which are its own.
     fn change_at<T>(&self, range: &Range<usize>, change: impl FnOnce(&mut [u8]) -> T) -> T {
+        #[cfg(debug_assertions)]
+        checked::used(self.id, Use::Write);
         match &self.memory.bytes {
             Bytes::Owned(bytes) => {
                 let mut all = bytes.write().unwrap_or_else(PoisonError::into_inner);
@@ -340,6 +395,21 @@ impl Part {
         }
         let start = self.range.start + offset;
         Ok(start..start + len)
+    }
+}
+
+impl Claimed for Part {
+    fn memory_id(&self) -> u64 {
+        self.memory.id
+    }
+
+    fn claim(&self, user: User, mode: Use) -> Claim {
+        let bytes = self.range.clone();
+        Claim { user, mode, bytes }
+    }
+
+    fn access(&self) -> &Access {
+        &self.memory.uses
     }
 }
 
@@ -379,7 +449,22 @@ impl Deref for Locked<'_> {
     }
 }
 
-/// Host memory. Not `Clone`: aliases exist only inside this crate, for queued commands.
+/// A part's bytes as the host sees them: no part of a batch writes them meanwhile.
+struct Seen<'a> {
+    /// Dropped first: a lock is never held without the hold.
+    locked: Locked<'a>,
+    _held: Held<'a>,
+}
+
+impl Deref for Seen<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.locked
+    }
+}
+
+/// Host memory. Not `Clone`: aliases exist only inside this crate, for queued commands, which take them through [`Uses`].
 #[derive(Debug)]
 pub struct Buffer(Arc<Part>, backend::BufferId);
 
@@ -401,7 +486,7 @@ impl Buffer {
         let reach = Reach::new(bytes.len());
         reach.add(&range);
         let bytes = Bytes::Owned(RwLock::new(bytes));
-        Self::of(Part::new(Arc::new(Memory { bytes, reach }), range))
+        Self::of(Part::new(Arc::new(Memory::new(bytes, reach)), range))
     }
 
     /// A handle of its own.
@@ -416,23 +501,45 @@ impl Buffer {
         Self::from_bytes(values.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
 
-    /// The contents as `f32`. Trailing bytes short of a whole value are ignored.
+    /// The contents as `f32`, once no part of a batch writes them. Trailing bytes short of a whole value are ignored.
     pub fn to_f32s(&self) -> Vec<f32> {
-        read_f32s(&self.0)
+        f32s(&self.0.seen())
     }
 
-    /// The contents.
+    /// The contents, once no part of a batch writes them.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.0.read().to_vec()
+        self.0.seen().to_vec()
     }
 
-    /// Overwrites the contents with `values`, which must fill the buffer exactly.
+    /// Overwrites the contents with `values`, which must fill the buffer exactly, once no part of a batch uses them.
     pub fn write_f32s(&mut self, values: &[f32]) -> Result<()> {
+        let _held = self.0.hold(self.0.range.clone(), Use::Write);
         write_f32s(&self.0, values)
     }
 
+    /// Its bytes, for a command: its part holds them.
     fn lock(&self) -> Locked<'_> {
         self.0.read()
+    }
+
+    /// Its contents as `f32`, for a command. Trailing bytes short of a whole value are ignored.
+    fn f32s(&self) -> Vec<f32> {
+        f32s(&self.lock())
+    }
+
+    /// Its contents, for a command.
+    fn bytes(&self) -> Vec<u8> {
+        self.lock().to_vec()
+    }
+
+    /// This buffer, for a command that reads it: recorded in `uses`.
+    fn read_by(&self, uses: &mut Uses) -> Self {
+        uses.take(self, Use::Read)
+    }
+
+    /// This buffer, for a command that writes it, or changes it in place: recorded in `uses`.
+    fn written_by(&mut self, uses: &mut Uses) -> Self {
+        uses.take(self, Use::Write)
     }
 
     /// Overwrites the contents with `bytes`, which must fill the buffer exactly.
@@ -453,10 +560,6 @@ impl Buffer {
         let range = self.0.within(offset, bytes.len())?;
         self.0.change_at(&range, |to| to.copy_from_slice(bytes));
         Ok(())
-    }
-
-    fn alias(&self) -> Self {
-        Self(Arc::clone(&self.0), self.1)
     }
 }
 
@@ -492,6 +595,7 @@ impl backend::BufferWriter for Writer {
 
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
         let range = self.0.within(offset, bytes.len())?;
+        let _held = self.0.hold(range.clone(), Use::Write);
         self.0.change_at(&range, |to| to.copy_from_slice(bytes));
         Ok(())
     }
@@ -504,17 +608,19 @@ impl backend::BufferWriter for Writer {
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
         let range = self.0.within(offset, len)?;
+        let _held = self.0.hold(range.clone(), Use::Write);
         if matches!(self.0.memory.bytes, Bytes::Divided(..)) {
             return self.0.change_at(&range, fill);
         }
         let mut bytes = vec![0; len];
         fill(&mut bytes)?;
-        self.write(offset, &bytes)
+        self.0.change_at(&range, |to| to.copy_from_slice(&bytes));
+        Ok(())
     }
 }
 
-fn read_f32s(part: &Part) -> Vec<f32> {
-    part.read()
+fn f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
         .as_chunks::<4>()
         .0
         .iter()
@@ -561,6 +667,9 @@ enum Command {
     Term(term::Op),
     #[cfg(test)]
     Panic,
+    /// Fails.
+    #[cfg(test)]
+    Fail,
 }
 
 impl Command {
@@ -583,19 +692,38 @@ impl Command {
             Self::Term(op) => op.run(),
             #[cfg(test)]
             Self::Panic => panic!("test command"),
+            #[cfg(test)]
+            Self::Fail => Err(Error::Unassigned),
         }
     }
 }
 
-enum Step {
-    Wait(Completion),
-    Run(Box<Command>),
+/// The buffers a command uses, and how: each recorded as the command takes it.
+#[derive(Default)]
+struct Uses(Vec<(Arc<Part>, Use)>);
+
+impl Uses {
+    /// A read of `buffer` that the command makes through what else it holds, such as an expert's record through its lease.
+    fn reads(&mut self, buffer: &Buffer) {
+        self.0.push((Arc::clone(&buffer.0), Use::Read));
+    }
+
+    fn take(&mut self, buffer: &Buffer, mode: Use) -> Buffer {
+        self.0.push((Arc::clone(&buffer.0), mode));
+        Buffer(Arc::clone(&buffer.0), buffer.1)
+    }
+}
+
+/// A command, and the buffers it uses.
+struct Recorded {
+    command: Box<Command>,
+    uses: Uses,
 }
 
 /// Commands for one commit.
 pub struct Batch {
     id: BatchId,
-    steps: Vec<Step>,
+    steps: Vec<Step<Recorded>>,
     leases: Vec<Lease<Backend>>,
     /// Kept until the batch's outcome.
     kept: Vec<Box<dyn Send>>,
@@ -611,26 +739,16 @@ impl Batch {
                 dst.byte_len()
             )));
         }
-        self.steps.push(Step::Run(Box::new(Command::Write {
-            dst: dst.alias(),
-            values,
-        })));
+        let mut uses = Uses::default();
+        let dst = dst.written_by(&mut uses);
+        self.run(Command::Write { dst, values }, uses);
         Ok(())
     }
 
-    fn run(&mut self, command: Command) {
-        self.steps.push(Step::Run(Box::new(command)));
-    }
-
-    /// Runs the steps in order, stopping at the first failure. Unrun commands drop here.
-    fn execute(steps: Vec<Step>) -> Outcome {
-        for step in steps {
-            match step {
-                Step::Wait(completion) => completion.wait_outcome()?,
-                Step::Run(command) => command.run().map_err(Arc::new)?,
-            }
-        }
-        Ok(())
+    /// Records `command`, which uses `uses`.
+    fn run(&mut self, command: Command, uses: Uses) {
+        let command = Box::new(command);
+        self.steps.push(Step::Run(Recorded { command, uses }));
     }
 }
 
@@ -694,10 +812,7 @@ unsafe impl Pins for Backend {
 
     fn pinned(&self, len: usize) -> Result<Pinning> {
         let len = len.max(1);
-        let memory = Memory {
-            bytes: Bytes::Pinned(Raw::zeroed(len)?),
-            reach: Reach::new(len),
-        };
+        let memory = Memory::new(Bytes::Pinned(Raw::zeroed(len)?), Reach::new(len));
         Ok(Pinning(Arc::new(memory)))
     }
 
@@ -721,12 +836,14 @@ unsafe impl Pins for Backend {
             )));
         }
         pinned.0.reach.add(&range);
-        Ok(Buffer::of(Part {
-            memory: Arc::clone(&pinned.0),
-            counted: range.clone(),
+        let owner: Arc<dyn Send + Sync> = Arc::new(owner);
+        let memory = Arc::clone(&pinned.0);
+        Ok(Buffer::of(Part::of(
+            memory,
+            range.clone(),
             range,
-            _owner: Some(Arc::new(owner)),
-        }))
+            Some(owner),
+        )))
     }
 }
 
@@ -747,61 +864,103 @@ impl Blocks for Backend {
     }
 
     fn block(&self, len: usize) -> Result<Block> {
-        let memory = Memory {
-            bytes: Bytes::Divided(Raw::zeroed(len)?, Access::default()),
-            reach: Reach::new(len),
-        };
+        let bytes = Bytes::Divided(Raw::zeroed(len)?, Access::default());
+        let memory = Memory::new(bytes, Reach::new(len));
         Ok(Block(Arc::new(memory)))
     }
 
     fn take(block: &Block, range: Range<usize>) -> Result<Buffer> {
         let counted = block.0.reach.take(&range)?;
-        Ok(Buffer::of(Part {
-            memory: Arc::clone(&block.0),
+        Ok(Buffer::of(Part::of(
+            Arc::clone(&block.0),
             range,
             counted,
-            _owner: None,
-        }))
+            None,
+        )))
     }
 }
+
+/// What a batch holds until it resolves: its leases, and the values it keeps.
+type Pinned = (Vec<Lease<Backend>>, Vec<Box<dyn Send>>);
 
 /// In-order queue backed by a worker thread.
 #[derive(Debug)]
 pub struct Queue {
     id: QueueId,
-    submit: mpsc::Sender<(Batch, Signal)>,
+    commits: Commits<Recorded, Infallible, Pinned>,
 }
 
 impl Queue {
     fn spawn() -> Result<Self> {
-        let (submit, batches) = mpsc::channel::<(Batch, Signal)>();
+        let (commits, jobs) = Commits::new();
+        let user = User::Queue(access::unique_id());
         thread::Builder::new()
             .name("rheon-cpu-queue".into())
             .spawn(move || {
-                for (
-                    Batch {
-                        steps,
-                        leases,
-                        kept,
-                        ..
-                    },
-                    done,
-                ) in batches
-                {
-                    let outcome = panic::catch_unwind(AssertUnwindSafe(|| Batch::execute(steps)))
-                        .unwrap_or_else(|_| {
-                            Err(Arc::new(Error::Backend("CPU command panicked".into())))
-                        });
-                    // Unpin before resolving, so observers of `done` see the slots free.
-                    drop(leases);
-                    drop(kept);
-                    done.resolve(outcome);
+                for Job { steps, owner, .. } in jobs {
+                    run_batch(steps, &mut Running { user }, &owner);
                 }
             })?;
         Ok(Self {
             id: QueueId::unique(),
-            submit,
+            commits,
         })
+    }
+}
+
+/// A queue's worker, running the parts of its batches.
+struct Running {
+    /// Whose their grants are.
+    user: User,
+}
+
+/// A part's commands, and the grants they need, set out.
+struct Prepared {
+    commands: Vec<Command>,
+    wanted: Wanted<Part>,
+    /// What the commands may use, by part id.
+    #[cfg(debug_assertions)]
+    held: Vec<(u64, Use)>,
+}
+
+impl Parts<Recorded> for Running {
+    type Prepared = Prepared;
+
+    fn prepare(&mut self, part: Vec<Recorded>) -> Result<Prepared> {
+        let (mut commands, mut uses) = (Vec::with_capacity(part.len()), Vec::new());
+        for Recorded {
+            command,
+            uses: used,
+        } in part
+        {
+            commands.push(*command);
+            uses.extend(used.0);
+        }
+        let uses = strongest(uses.into_iter().map(|(part, mode)| (part.id, part, mode)));
+        let uses: Vec<_> = uses.collect();
+        Ok(Prepared {
+            commands,
+            #[cfg(debug_assertions)]
+            held: uses.iter().map(|(part, mode)| (part.id, *mode)).collect(),
+            wanted: Wanted::new(self.user, uses),
+        })
+    }
+
+    /// Runs the part's commands in order, holding what they use meanwhile. The first that fails fails the batch here: nothing after
+    /// it runs.
+    fn commit(&mut self, prepared: Prepared, _at: usize) -> Result<Completion> {
+        // Declared first, so dropped last: every grant ends before a part may go, whose owner may run code of its own.
+        let mut parts = Vec::new();
+        let grants = prepared.wanted.grant();
+        parts.extend(grants.iter().map(|grant| Arc::clone(grant.held())));
+        let commands = prepared.commands;
+        let run = || commands.into_iter().try_for_each(Command::run);
+        #[cfg(debug_assertions)]
+        let run = || checked::holding(prepared.held, run);
+        run()?;
+        let (signal, done) = Signal::new();
+        signal.resolve(Ok(()));
+        Ok(done)
     }
 }
 
@@ -820,10 +979,13 @@ impl backend::Queue<Backend> for Queue {
     }
 
     fn commit(&self, batch: Batch) -> Completion {
-        let (signal, done) = Signal::new();
-        // If the worker is gone, the returned batch and its signal drop here and fail `done`.
-        drop(self.submit.send((batch, signal)));
-        done
+        let Batch {
+            id,
+            steps,
+            leases,
+            kept,
+        } = batch;
+        self.commits.commit(id, steps, (leases, kept))
     }
 }
 
@@ -831,7 +993,7 @@ impl backend::Queue<Backend> for Queue {
 mod tests {
     use std::assert_matches;
 
-    use rheon_core::{Completion as _, Queue as _};
+    use rheon_core::{Batch as _, Completion as _, Queue as _};
 
     use super::*;
 
@@ -839,7 +1001,7 @@ mod tests {
     fn panicking_command_fails_its_batch_and_the_queue_keeps_running() {
         let queue = Queue::spawn().unwrap();
         let mut batch = queue.batch();
-        batch.run(Command::Panic);
+        batch.run(Command::Panic, Uses::default());
         assert_matches!(queue.commit(batch).wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Backend(_)));
 
         let mut out = Buffer::from_f32s(&[0.0]);
@@ -847,5 +1009,24 @@ mod tests {
         batch.write_f32s(&mut out, vec![2.0]).unwrap();
         queue.commit(batch).wait_host().unwrap();
         assert_eq!(out.to_f32s(), [2.0]);
+    }
+
+    /// A command that fails stops its batch, though a later wait has succeeded before the earlier one: what follows that wait never
+    /// runs.
+    #[test]
+    fn a_failed_command_stops_its_batch_past_waits_that_succeeded() {
+        let queue = Queue::spawn().unwrap();
+        let ((a, after_a), (b, after_b)) = (Signal::new(), Signal::new());
+        let mut out = Buffer::from_f32s(&[1.0]);
+        let mut batch = queue.batch();
+        batch.wait(&after_a);
+        batch.run(Command::Fail, Uses::default());
+        batch.wait(&after_b);
+        batch.write_f32s(&mut out, vec![2.0]).unwrap();
+        let done = queue.commit(batch);
+        b.resolve(Ok(()));
+        a.resolve(Ok(()));
+        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Unassigned));
+        assert_eq!(out.to_f32s(), [1.0]);
     }
 }

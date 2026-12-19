@@ -23,7 +23,7 @@ use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
 use rheon_sample::{Chooser, Limit, choose_counted};
 
 use crate::{
-    Backend, Batch, Buffer, Command, cores,
+    Backend, Batch, Buffer, Command, Uses, cores,
     element::{Element, decode},
     math::{dot, inverse_rms, layer_norm, rms_norm, unary},
 };
@@ -494,7 +494,7 @@ impl Op {
                 x,
                 out,
             } => {
-                let bias = bias.to_f32s();
+                let bias = bias.f32s();
                 let x = t.read(&x);
                 let rows: Vec<_> = x.chunks_exact(matrix.cols).collect();
                 let values = cores::flat_map(&rows, matrix.work(), |x| {
@@ -511,7 +511,7 @@ impl Op {
                 addend,
                 out,
             } => {
-                let addend = addend.to_f32s();
+                let addend = addend.f32s();
                 let rows = t.read(&x);
                 let rows: Vec<_> = (rows.chunks_exact(matrix.cols))
                     .zip(addend.chunks_exact(matrix.rows))
@@ -567,7 +567,7 @@ impl Op {
                 x,
                 out,
             } => {
-                let weight = weight.to_f32s();
+                let weight = weight.f32s();
                 let values: Vec<f32> = t
                     .read(&x)
                     .chunks_exact(params.width)
@@ -583,7 +583,7 @@ impl Op {
                 out,
             } => {
                 let ones = vec![1.0; params.width];
-                let weight = weight.map_or(ones, |weight| weight.to_f32s());
+                let weight = weight.map_or(ones, |weight| weight.f32s());
                 let groups = weight.chunks_exact(params.width).cycle();
                 let values: Vec<f32> = t
                     .read(&x)
@@ -604,8 +604,8 @@ impl Op {
                 x,
                 out,
             } => {
-                let weight = weight.to_f32s();
-                let bias = bias.map(|bias| bias.to_f32s());
+                let weight = weight.f32s();
+                let bias = bias.map(|bias| bias.f32s());
                 let values: Vec<f32> = t
                     .read(&x)
                     .chunks_exact(params.width)
@@ -619,7 +619,7 @@ impl Op {
                 x,
                 out,
             } => {
-                let values: Vec<f32> = (x.to_f32s().chunks_exact(width))
+                let values: Vec<f32> = (x.f32s().chunks_exact(width))
                     .flat_map(|row| {
                         row.chunks(block).map(|values| {
                             // NaN if any value isn't one; `+0` over `-0`; a missing value is -∞, which changes no maximum.
@@ -959,7 +959,7 @@ macro_rules! matrix_families {
                 x: &Buffer,
                 out: &mut Buffer,
             ) -> Result<()> {
-                biased(batch, dtype, arithmetic, matrix, bias, [x, out])
+                biased(batch, dtype, arithmetic, matrix, bias, (x, out))
             }
         }
 
@@ -1026,17 +1026,21 @@ fn wide(
     x: &Buffer,
     out: &mut Buffer,
 ) -> Result<()> {
+    let mut uses = Uses::default();
     let t = Element::new(dtype)?;
     let rows = t.rows(x, matrix.cols)?;
     TensorDesc::new(DType::F32, [rows, matrix.rows]).check_bytes(out.byte_len())?;
     matrix.check_arithmetic(t, arithmetic)?;
-    batch.run(Command::Base(Op::Wide {
-        t,
-        arithmetic,
-        matrix: matrix.clone(),
-        x: x.alias(),
-        out: out.alias(),
-    }));
+    batch.run(
+        Command::Base(Op::Wide {
+            t,
+            arithmetic,
+            matrix: matrix.clone(),
+            x: x.read_by(&mut uses),
+            out: out.written_by(&mut uses),
+        }),
+        uses,
+    );
     Ok(())
 }
 
@@ -1053,19 +1057,23 @@ fn product(
     x: &Buffer,
     out: &mut Buffer,
 ) -> Result<()> {
+    let mut uses = Uses::default();
     let t = Element::new(dtype)?;
     let [from, to] = matrix.ends(transposed);
     let rows = t.rows(x, from)?;
     TensorDesc::new(dtype, [rows, to]).check_bytes(out.byte_len())?;
     matrix.check_arithmetic(t, arithmetic)?;
-    batch.run(Command::Base(Op::Product {
-        t,
-        arithmetic,
-        transposed,
-        matrix: matrix.clone(),
-        x: x.alias(),
-        out: out.alias(),
-    }));
+    batch.run(
+        Command::Base(Op::Product {
+            t,
+            arithmetic,
+            transposed,
+            matrix: matrix.clone(),
+            x: x.read_by(&mut uses),
+            out: out.written_by(&mut uses),
+        }),
+        uses,
+    );
     Ok(())
 }
 
@@ -1075,8 +1083,9 @@ fn grouped(
     transposed: bool,
     matrices: &[Matrix],
     x: &Buffer,
-    out: &Buffer,
+    out: &mut Buffer,
 ) -> Result<()> {
+    let mut uses = Uses::default();
     let t = Element::new(dtype)?;
     let Some(first) = matrices.first() else {
         return Err(Error::Shape("grouped products of no groups".into()));
@@ -1093,14 +1102,17 @@ fn grouped(
     for matrix in matrices {
         matrix.check_arithmetic(t, arithmetic)?;
     }
-    batch.run(Command::Base(Op::Grouped {
-        t,
-        arithmetic,
-        transposed,
-        matrices: matrices.to_vec(),
-        x: x.alias(),
-        out: out.alias(),
-    }));
+    batch.run(
+        Command::Base(Op::Grouped {
+            t,
+            arithmetic,
+            transposed,
+            matrices: matrices.to_vec(),
+            x: x.read_by(&mut uses),
+            out: out.written_by(&mut uses),
+        }),
+        uses,
+    );
     Ok(())
 }
 
@@ -1110,21 +1122,25 @@ fn biased(
     arithmetic: WeightArithmetic,
     matrix: &Matrix,
     bias: &Buffer,
-    [x, out]: [&Buffer; 2],
+    (x, out): (&Buffer, &mut Buffer),
 ) -> Result<()> {
+    let mut uses = Uses::default();
     let t = Element::new(dtype)?;
     let rows = t.rows(x, matrix.cols)?;
     TensorDesc::new(dtype, [rows, matrix.rows]).check_bytes(out.byte_len())?;
     TensorDesc::new(DType::F32, [matrix.rows]).check_bytes(bias.byte_len())?;
     matrix.check_arithmetic(t, arithmetic)?;
-    batch.run(Command::Base(Op::Biased {
-        t,
-        arithmetic,
-        matrix: matrix.clone(),
-        bias: bias.alias(),
-        x: x.alias(),
-        out: out.alias(),
-    }));
+    batch.run(
+        Command::Base(Op::Biased {
+            t,
+            arithmetic,
+            matrix: matrix.clone(),
+            bias: bias.read_by(&mut uses),
+            x: x.read_by(&mut uses),
+            out: out.written_by(&mut uses),
+        }),
+        uses,
+    );
     Ok(())
 }
 
@@ -1134,21 +1150,25 @@ fn plus(
     arithmetic: WeightArithmetic,
     matrix: &Matrix,
     [x, addend]: [&Buffer; 2],
-    out: &Buffer,
+    out: &mut Buffer,
 ) -> Result<()> {
+    let mut uses = Uses::default();
     let t = Element::new(dtype)?;
     let rows = t.rows(x, matrix.cols)?;
     TensorDesc::new(dtype, [rows, matrix.rows]).check_bytes(out.byte_len())?;
     TensorDesc::new(DType::F32, [rows, matrix.rows]).check_bytes(addend.byte_len())?;
     matrix.check_arithmetic(t, arithmetic)?;
-    batch.run(Command::Base(Op::Plus {
-        t,
-        arithmetic,
-        matrix: matrix.clone(),
-        x: x.alias(),
-        addend: addend.alias(),
-        out: out.alias(),
-    }));
+    batch.run(
+        Command::Base(Op::Plus {
+            t,
+            arithmetic,
+            matrix: matrix.clone(),
+            x: x.read_by(&mut uses),
+            addend: addend.read_by(&mut uses),
+            out: out.written_by(&mut uses),
+        }),
+        uses,
+    );
     Ok(())
 }
 
@@ -1157,17 +1177,21 @@ fn embed(
     dtype: DType,
     matrix: &Matrix,
     tokens: &Buffer,
-    out: &Buffer,
+    out: &mut Buffer,
 ) -> Result<()> {
+    let mut uses = Uses::default();
     let t = Element::new(dtype)?;
     let rows = Element::F32.rows(tokens, 1)?;
     TensorDesc::new(dtype, [rows, matrix.cols]).check_bytes(out.byte_len())?;
-    batch.run(Command::Base(Op::Embed {
-        t,
-        matrix: matrix.clone(),
-        tokens: tokens.alias(),
-        out: out.alias(),
-    }));
+    batch.run(
+        Command::Base(Op::Embed {
+            t,
+            matrix: matrix.clone(),
+            tokens: tokens.read_by(&mut uses),
+            out: out.written_by(&mut uses),
+        }),
+        uses,
+    );
     Ok(())
 }
 
@@ -1179,6 +1203,7 @@ impl CopyRows for Backend {
         from: &[CacheRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let mut total = 0_usize;
         let from = from
             .iter()
@@ -1191,7 +1216,7 @@ impl CopyRows for Backend {
                     Error::Shape(format!("rows {} + {} of a buffer", r.start, r.rows))
                 })?;
                 total = total.saturating_add(part.len());
-                Ok((r.buffer.alias(), part))
+                Ok((r.buffer.read_by(&mut uses), part))
             })
             .collect::<Result<_>>()?;
         if total != out.byte_len() {
@@ -1200,10 +1225,13 @@ impl CopyRows for Backend {
                 out.byte_len()
             )));
         }
-        batch.run(Command::Base(Op::Copy {
-            from,
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::Copy {
+                from,
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1289,15 +1317,19 @@ impl BestTokens for Backend {
         scores: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         let rows = t.rows(scores, width)?;
         TensorDesc::new(DType::U32, [rows]).check_bytes(out.byte_len())?;
-        batch.run(Command::Base(Op::Picks(Picks::Best(Best {
-            t,
-            width,
-            scores: scores.alias(),
-            out: out.alias(),
-        }))));
+        batch.run(
+            Command::Base(Op::Picks(Picks::Best(Best {
+                t,
+                width,
+                scores: scores.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }))),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1317,20 +1349,24 @@ impl ChooseTokens for Backend {
         choosing: Choosing<'_>,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         if t.rows(scores, width)? == 0 {
             return Err(Error::Shape("a choice of no rows".into()));
         }
         TensorDesc::new(DType::U32, [2]).check_bytes(out.byte_len())?;
-        batch.run(Command::Base(Op::Picks(Picks::Choose(Choose {
-            t,
-            width,
-            scores: scores.alias(),
-            chooser: choosing.chooser.clone(),
-            position: choosing.position,
-            counts: choosing.counts.to_vec(),
-            out: out.alias(),
-        }))));
+        batch.run(
+            Command::Base(Op::Picks(Picks::Choose(Choose {
+                t,
+                width,
+                scores: scores.read_by(&mut uses),
+                chooser: choosing.chooser.clone(),
+                position: choosing.position,
+                counts: choosing.counts.to_vec(),
+                out: out.written_by(&mut uses),
+            }))),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1344,16 +1380,20 @@ impl Add for Backend {
         b: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         let len = TensorDesc::new(dtype, [t.rows(a, 1)?]);
         len.check_bytes(b.byte_len())?;
         len.check_bytes(out.byte_len())?;
-        batch.run(Command::Base(Op::Add {
-            t,
-            a: a.alias(),
-            b: b.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::Add {
+                t,
+                a: a.read_by(&mut uses),
+                b: b.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1367,14 +1407,18 @@ impl Elementwise for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         same_size(t, &[x, out])?;
-        batch.run(Command::Base(Op::Unary {
-            t,
-            op,
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::Unary {
+                t,
+                op,
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -1387,15 +1431,19 @@ impl Elementwise for Backend {
         b: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         same_size(t, &[a, b, out])?;
-        batch.run(Command::Base(Op::Binary {
-            t,
-            op,
-            a: a.alias(),
-            b: b.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::Binary {
+                t,
+                op,
+                a: a.read_by(&mut uses),
+                b: b.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -1408,17 +1456,21 @@ impl Elementwise for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         let rows = t.rows(x, width)?;
         TensorDesc::new(dtype, [rows]).check_bytes(scales.byte_len())?;
         same_size(t, &[x, out])?;
-        batch.run(Command::Base(Op::ScaleRows {
-            t,
-            width,
-            scales: scales.alias(),
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::ScaleRows {
+                t,
+                width,
+                scales: scales.read_by(&mut uses),
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1469,13 +1521,17 @@ impl RowBlockMax for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         check_row_block_max::<Self>(width, block, x, out)?;
-        batch.run(Command::Base(Op::RowBlockMax {
-            width,
-            block,
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::RowBlockMax {
+                width,
+                block,
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1489,14 +1545,18 @@ impl RoundBlocks for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         check_round_blocks::<Self>(dtype, encoding, x, out)?;
-        batch.run(Command::Base(Op::RoundBlocks {
-            t,
-            encoding: *encoding,
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::RoundBlocks {
+                t,
+                encoding: *encoding,
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 
@@ -1509,15 +1569,19 @@ impl RoundBlocks for Backend {
         values: &mut Buffer,
         scales: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         check_pack_blocks::<Self>(dtype, encoding, x, values, scales)?;
-        batch.run(Command::Base(Op::PackBlocks {
-            t,
-            encoding: *encoding,
-            x: x.alias(),
-            values: values.alias(),
-            scales: scales.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::PackBlocks {
+                t,
+                encoding: *encoding,
+                x: x.read_by(&mut uses),
+                values: values.written_by(&mut uses),
+                scales: scales.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1531,17 +1595,21 @@ impl RmsNorm for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let rows = t.rows(x, params.width)?;
         params.rows(rows).check_bytes(out.byte_len())?;
         TensorDesc::new(DType::F32, [params.width]).check_bytes(weight.byte_len())?;
-        batch.run(Command::Base(Op::RmsNorm {
-            t,
-            params: *params,
-            weight: weight.alias(),
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::RmsNorm {
+                t,
+                params: *params,
+                weight: weight.read_by(&mut uses),
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1555,6 +1623,7 @@ impl RmsNormOnce for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         let rows = t.rows(x, params.width)?;
         params.rows(rows).check_bytes(out.byte_len())?;
@@ -1564,13 +1633,16 @@ impl RmsNormOnce for Backend {
                 return Err(Error::Shape(format!("{rows} rows of {groups} groups")));
             }
         }
-        batch.run(Command::Base(Op::RmsNormOnce {
-            t,
-            params: *params,
-            weight: weight.map(Buffer::alias),
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::RmsNormOnce {
+                t,
+                params: *params,
+                weight: weight.map(|b| b.read_by(&mut uses)),
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
@@ -1585,16 +1657,20 @@ impl LayerNorm for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         check_layer_norm::<Self>(params, weight, bias, x, out)?;
-        batch.run(Command::Base(Op::LayerNorm {
-            t,
-            params: *params,
-            weight: weight.alias(),
-            bias: bias.map(Buffer::alias),
-            x: x.alias(),
-            out: out.alias(),
-        }));
+        batch.run(
+            Command::Base(Op::LayerNorm {
+                t,
+                params: *params,
+                weight: weight.read_by(&mut uses),
+                bias: bias.map(|b| b.read_by(&mut uses)),
+                x: x.read_by(&mut uses),
+                out: out.written_by(&mut uses),
+            }),
+            uses,
+        );
         Ok(())
     }
 }
