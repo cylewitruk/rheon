@@ -53,7 +53,9 @@ No reference runs the whole checkpoint here, so this shows no distance from the 
   experts (`every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says`, in `crates/rheon/tests/deepseek4.rs`).
 - **Greedy tokens:** through the builder by ids, from its own shards, on a 48 GB Apple silicon host's GPU with 16 GiB of slots,
   64 tokens after each of two prompts (15 and 705 ids) are coherent and answer them
-  (`the_checkpoints_greedy_tokens_are_printed`, same file).
+  (`the_checkpoints_greedy_tokens_are_printed`, same file). It takes the `rheon` program's settings over the tuning: a file, as
+  `--settings`, in `DEEPSEEK_V41_SETTINGS`, then `--set`'s `path=value` changes, separated by white space, in `DEEPSEEK_V41_SET`
+  (`store.gib=24 guesses.ahead=[4,4]`); a value with white space goes in the file.
 
 It came with [#94](https://github.com/cylewitruk/rheon/pull/94) (`7cfc294`); the host's chip wasn't noted. The builder's way of
 reading a folder changed since, and the checkpoint hasn't been opened through it

@@ -12,8 +12,6 @@ use std::{
     thread,
 };
 
-#[cfg(all(target_os = "macos", feature = "backend-metal"))]
-use rheon::timed;
 use rheon::{
     Backend, BlockEncoding, DType, Engine, ExpertCatalog, ExpertKey, ExpertStore, Experts, Listed,
     Minifloat, Result, ScaleRule, TensorSource, TensorView,
@@ -42,6 +40,8 @@ use rheon::{
     safetensors::{self, Laid},
     testing::forms::{apart, copies, in_groups, said},
 };
+#[cfg(all(target_os = "macos", feature = "backend-metal"))]
+use rheon::{builder::sections::RoutedSettings, migrate::MigrateSettings, timed};
 use rheon_testing::folder::Folder as Made;
 #[cfg(all(feature = "quant-mlx", feature = "testing"))]
 use rheon_testing::values;
@@ -619,24 +619,39 @@ fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() 
 }
 
 /// Greedy tokens of the real checkpoint, in the folder `DEEPSEEK_V41_CHECKPOINT` names, after each prompt of `DEEPSEEK_V41_PROMPTS`
-/// (`.tok` files, as `PATH` lists them), on Metal with the experts' store at `DEEPSEEK_V41_STORE_GIB`, each with its timings: an
-/// observation, as no reference runs the whole checkpoint here.
+/// (`.tok` files, as `PATH` lists them), on Metal, each with its timings: an observation, as no reference runs the whole checkpoint
+/// here. Its settings are layered as the `rheon` program's are: the tuning, then the file `DEEPSEEK_V41_SETTINGS` names, as
+/// `--settings` reads it, then each `path=value` of `DEEPSEEK_V41_SET`, separated by white space, as `--set` reads it
+/// (`DEEPSEEK_V41_SET='store.gib=24 guesses.ahead=[4,4]'`). It prints those the model doesn't read, and what its guesser guessed.
 #[cfg(all(target_os = "macos", feature = "backend-metal"))]
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT, and prompts, in DEEPSEEK_V41_PROMPTS"]
 fn the_checkpoints_greedy_tokens_are_printed() {
     let dir = env::var_os("DEEPSEEK_V41_CHECKPOINT").expect("DEEPSEEK_V41_CHECKPOINT");
     let prompts = env::var_os("DEEPSEEK_V41_PROMPTS").expect("DEEPSEEK_V41_PROMPTS");
-    let gib = env::var("DEEPSEEK_V41_STORE_GIB").expect("DEEPSEEK_V41_STORE_GIB");
     let dir = Path::new(&dir);
+
+    // Layered and read as the program does, before the checkpoint is opened.
+    let mut layers = Layers::new().toml(TUNING);
+    if let Some(file) = env::var_os("DEEPSEEK_V41_SETTINGS") {
+        layers = layers.file(Path::new(&file));
+    }
+    let changes = env::var_os("DEEPSEEK_V41_SET")
+        .map(|changes| changes.into_string().expect("DEEPSEEK_V41_SET in Unicode"));
+    for change in changes.as_deref().unwrap_or_default().split_whitespace() {
+        layers = layers.change(change).unwrap();
+    }
+    let mut settings = layers.settings().unwrap();
+    RoutedSettings::<rheon::metal::Backend, DeepSeek4>::read(&mut settings).unwrap();
+    settings.section::<MigrateSettings>().unwrap();
+    eprintln!("unread settings: {:?}", settings.unread());
+
     // SAFETY: nothing changes the checkpoint's files while the test runs.
     let tensors = unsafe { Checkpoint::map(dir) }.unwrap();
-    // Kept awake, as the tuning has it: asleep, the GPU may settle at a lower clock for a whole run, and its times split in two.
-    let store = format!("store.gib={gib}");
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
         .using_backend(rheon::metal::Backend::new().unwrap())
-        .with_settings(settings(&[&store, "host.awake=true"]))
+        .with_settings(settings)
         .build()
         .unwrap();
     let text = Tokens::from_tokenizer_json(dir.join("tokenizer.json")).unwrap();
@@ -654,6 +669,8 @@ fn the_checkpoints_greedy_tokens_are_printed() {
             prompt.len()
         );
     }
+    // Experts guessed, and those of them not loaded yet; none without a guesser.
+    eprintln!("guessed: {:?}", ready.guessed());
     ready.finish(Ok(())).unwrap();
 }
 

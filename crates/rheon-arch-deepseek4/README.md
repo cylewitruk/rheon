@@ -63,10 +63,11 @@ let mut ready = Engine::for_model::<DeepSeek4>()
 - **A cut of the real checkpoint** (26 layers of 16 experts): on the CPU, the authors' logits without error where their `f32`
   sums are taken in rheon's order and rheon follows their picks; its own differ at exact ties only.
 - **The whole checkpoint,** DeepSeek-V4.1-Flash-1017: 64 greedy tokens after each of two prompts, by ids, through the builder on
-  a 48 GB Apple silicon host's GPU (an ignored test of `crates/rheon/tests/deepseek4.rs`, which prints each run's timings); no
-  reference ran it. Not through `rheon`, its speed not measured, and its folder not opened by today's builder
-  ([#130](https://github.com/cylewitruk/rheon/issues/130)). `crates/rheon/tests/deepseek4_capture.rs`, ignored, writes every row's
-  logits of each step of a fixed prompt and the ids read after it through the builder on Metal, to compare two revisions bitwise.
+  a 48 GB Apple silicon host's GPU (an ignored test of `crates/rheon/tests/deepseek4.rs`, which prints each run's timings and
+  takes the program's settings, as [the checkpoint](docs/the-checkpoint.md) says); no reference ran it. Not through `rheon`, its
+  speed not measured, and its folder not opened by today's builder ([#130](https://github.com/cylewitruk/rheon/issues/130)).
+  `crates/rheon/tests/deepseek4_capture.rs`, ignored, writes every row's logits of each step of a fixed prompt and the ids read
+  after it through the builder on Metal, to compare two revisions bitwise.
 - **Open,** in [its plan](https://github.com/cylewitruk/rheon/issues/338): its chat format and serving, the real folder through
   today's builder, its speed, memory and reads, and CUDA. On CUDA it would fail at its first layer of picked attention
   ([#122](https://github.com/cylewitruk/rheon/issues/122)).
