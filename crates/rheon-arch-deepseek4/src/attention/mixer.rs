@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1's attention as a layer of the decoder: each row reads its window and the entries its index picks, in one softmax with
 //! a sink.
 
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use rheon_core::{
     Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
@@ -178,8 +178,8 @@ pub struct SparseWeights<M, B: Backend> {
     pub wq_b: Product<M, B>,
     /// Each head's score of nothing, `f32` `[heads]`.
     pub sink: B::Buffer,
-    /// The frequencies its rows turn by.
-    pub frequencies: B::Buffer,
+    /// The frequencies its rows turn by, a table that layers of its kind share.
+    pub frequencies: Arc<B::Buffer>,
     /// What makes its window rows.
     pub window: WindowWeights<M, B>,
     /// What makes its entries and keys, at a source.

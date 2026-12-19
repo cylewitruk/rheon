@@ -6,11 +6,15 @@ use std::{collections::BTreeMap, fs, sync::Arc};
 use rheon_core::{
     Architecture, Completion as _, Cut, DType, Drive, ExpertCatalog, ExpertKey, ExpertStore,
     Profile, ReadBack, Routing, Sequence, Step, TableRows, TensorDesc, TensorSource, TensorView,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape, ValueKind},
+    ir::{Bindings, Block, Bound, Effect, PlanCtx, Scored, StepPlan, StepShape, ValueKind},
     lower::Arch,
 };
+use rheon_decoder::spec::{LoadCx, LoadMixer as _, OpenTables};
 use rheon_experts::{Resident, SourceReader};
-use rheon_layers::moe::{MoeBlock, OnHost, RouteSteps, Swiglu};
+use rheon_layers::{
+    base::Loader,
+    moe::{MoeBlock, OnHost, RouteSteps, Swiglu},
+};
 use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_states::{KeptPaired, Or, State};
 use rheon_testing::{
@@ -23,7 +27,7 @@ use rheon_weights_safetensors::Safetensors;
 
 use super::{fixtures, ints};
 use crate::{
-    Config, DeepSeek, DeepSeekOps, Experts, SparseState, attention, catalog, load, token_map, uses,
+    Config, DeepSeek, DeepSeekOps, Experts, SparseSpec, SparseState, catalog, load, token_map, uses,
 };
 
 /// What a backend runs the whole model with, and reads back.
@@ -99,28 +103,34 @@ pub fn loaded<B: Runs>(
         });
         Resident::load(b, &reader, keys)
     };
-    let plane = |name: &String| -> rheon_core::Result<HostRows> {
-        let view = source.require_any(name)?;
+    loaded_with(b, (config, &source), map, resident, &planes(&*source, rows))
+}
+
+/// What opens each plane of a table of `source` as rows the host gathers, of the one tensor its names name, its bytes as `rows` makes
+/// them.
+pub fn planes<'s>(
+    source: &'s impl TensorSource,
+    rows: impl Fn(Vec<u8>) -> Vec<u8> + 's,
+) -> impl Fn(&[String]) -> rheon_core::Result<HostRows> + 's {
+    move |names| {
+        let view = source.require_any(&names[0])?;
         let width = view.desc().shape[1];
         Ok(HostRows::new(DType::U8, width, rows(view.bytes().to_vec())))
-    };
-    let open = |names: &[String]| ScaledRows::new(plane(&names[0])?, plane(&names[1])?);
-    loaded_with(b, (config, &source), map, resident, &open)
+    }
 }
 
 /// The made-up model of `config` on `b`, its weights from `source`, its token map and count as `map` makes them of the tokenizer's,
-/// its experts from the store that `store` makes of their catalog, its tables' rows from what `open` makes of each table's names (its
-/// values, then its scales).
-pub fn loaded_with<B: Runs, S, H>(
+/// its experts from the store that `store` makes of their catalog, each plane of its tables' rows as `open` opens it.
+pub fn loaded_with<B: Runs, S, R>(
     b: &B,
     (config, source): (&Config, &Checkpoint),
     map: impl FnOnce(Vec<u32>, u32) -> (Vec<u32>, u32),
     store: impl FnOnce(&B, &Arc<ExpertCatalog<Experts<BlockFloat>>>) -> rheon_core::Result<S>,
-    open: &impl Fn(&[String]) -> rheon_core::Result<H>,
-) -> rheon_core::Result<Model<B, S, H>>
+    open: &impl OpenTables<Rows = R>,
+) -> rheon_core::Result<Model<B, S, ScaledRows<R, R>>>
 where
     S: ExpertStore<B> + Send + Sync + 'static,
-    H: TableRows,
+    R: TableRows,
 {
     let format = super::format();
     let catalog = Arc::new(catalog(config, &format, source)?);
@@ -136,7 +146,7 @@ where
         (&format, source),
         (catalog, store),
         routed,
-        ((&ids, count), open),
+        ((&ids.into(), count), open),
     )
 }
 
@@ -483,12 +493,20 @@ pub fn state_params_of<B: Runs>(
     c: &Config,
     (format, source): (&BlockFloat, &impl TensorSource),
 ) -> BTreeMap<u16, StateParams<B>> {
+    let loader = Loader {
+        backend: b,
+        format,
+        source,
+    };
+    let cx = LoadCx::new(loader, c.dtype, c.hidden);
     let mut states = BTreeMap::new();
     for layer in 0..c.layers.len() {
-        let (params, _) = attention(b, c, (format, source), layer).unwrap();
+        // Each state as the description of the layer that writes it says.
         let used = uses(c, layer).unwrap();
-        for (u, (state, _)) in used.states.iter().zip(params.states().unwrap()) {
-            states.entry(u.state).or_insert(state);
+        let made = SparseSpec::of(c, layer).states(&cx, &used.states).unwrap();
+        let written = (used.states.iter()).filter(|u| u.effect == Effect::Writes);
+        for (u, state) in written.zip(made) {
+            states.insert(u.state, state);
         }
     }
     states

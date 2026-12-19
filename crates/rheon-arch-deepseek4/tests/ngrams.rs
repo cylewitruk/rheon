@@ -2,16 +2,19 @@
 //! multipliers numpy draws, the tables' sizes and offsets, each row's ids over a prompt and then a token at a time, and the part's
 //! streams, its tables in memory or gathered by the host.
 
-use std::sync::Arc;
-
 use half::bf16;
-use rheon_arch_deepseek4::{HashSettings, NGrams, NGramsParams, NGramsWeights, hash, token_map};
+use rheon_arch_deepseek4::{
+    HashSettings, NGrams, NGramsParams, NGramsSpec, NGramsWeights, hash, token_map,
+};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Completion as _, DType, GatherRows as _, Queue as _, TableRows as _, TensorDesc,
     TensorSource, TensorView,
 };
-use rheon_decoder::{Tables, TokenPart};
+use rheon_decoder::{
+    Tables, TokenPart,
+    spec::{LoadCx, LoadTokens},
+};
 use rheon_layers::{
     base::{Loader, NoTerm},
     embed::{KeyedGate as _, KeyedParams},
@@ -24,7 +27,7 @@ use rheon_weights_safetensors::Safetensors;
 
 use rheon_testing::values;
 
-use common::{HIDDEN, T, fixtures, format, steps_apart};
+use common::{HIDDEN, T, fixtures, format, steps_apart, whole};
 
 mod common;
 
@@ -182,8 +185,8 @@ fn each_layers_hash_is_the_authors() {
     }
 }
 
-/// The part before layer 1 of the fixture, its tables in memory or the host's; or, if `second`, its weights with the hash of the
-/// part before layer 3.
+/// The part before layer 1 of the fixture, loaded by its description, its tables in memory or the host's; or, if `second`, its
+/// weights with the hash of the part before layer 3.
 fn part(
     f: &Safetensors<Vec<u8>>,
     (from_host, second): (bool, bool),
@@ -194,25 +197,35 @@ fn part(
     let b = Backend::new();
     let (map, count) = token_map(&made_up()).unwrap();
     let fill = map[2];
-    let rows: usize = hash_of(1, 0, count, fill)
-        .sizes
-        .iter()
-        .map(|&s| usize::try_from(s).unwrap())
-        .sum();
-    let plane = |name: &str, width| {
-        HostRows::new(
-            DType::U8,
-            width,
-            f.require_any(&format!("layers.1.engram.embed.{name}"))
-                .unwrap()
-                .bytes()
-                .to_vec(),
-        )
+    let config = whole::config(usize::MAX);
+    let spec = NGramsSpec::of(&config, (&map.into(), count), 1)
+        .unwrap()
+        .unwrap();
+
+    // Each plane of its tables as the checkpoint stores it, gathered by the host.
+    let open = whole::planes(f, |rows| rows);
+    let format = format();
+    let loader = Loader {
+        backend: &b,
+        format: &format,
+        source: f,
     };
-    let scaled = ScaledRows::new(plane("weight", WIDTH), plane("scale", 1)).unwrap();
-    let tables = if from_host {
-        Tables::FromHost(scaled)
-    } else {
+    let mut cx = LoadCx::new(loader, T, HIDDEN);
+    let (mut params, mut weights) =
+        LoadTokens::<Backend, BlockFloat, Recurrent, Part, HostRows>::load(
+            &spec,
+            &mut cx,
+            "layers.1.engram",
+            &open,
+        )
+        .unwrap();
+    assert_eq!((params.streams, params.width), (STREAMS, WIDTH));
+
+    if !from_host {
+        let Tables::FromHost(scaled) = &weights.tables else {
+            panic!("tables in memory");
+        };
+        let rows = spec.rows;
         let ids: Vec<u64> = (0..rows as u64).collect();
         let mut bytes = vec![0; rows * WIDTH * 2];
         scaled.gather(&ids).unwrap().finish(&mut bytes).unwrap();
@@ -222,54 +235,14 @@ fn part(
         let source = Decoded(TensorDesc::new(DType::BF16, [wanted, WIDTH]), bytes);
         let loader = Loader {
             backend: &b,
-            format: &format(),
+            format: &format,
             source: &source,
         };
-        Tables::InMemory(loader.matrix("tables", wanted, WIDTH).unwrap())
-    };
-    let loader = Loader {
-        backend: &b,
-        format: &format(),
-        source: f,
-    };
-    let wkv = loader
-        .product(
-            "layers.1.engram.wkv",
-            [(STREAMS + 1) * HIDDEN, 4 * WIDTH],
-            false,
-        )
-        .unwrap();
-    let weight = |name: &str| {
-        f.require(&format!("layers.1.engram.{name}"))
-            .unwrap()
-            .to_f32s()
-            .unwrap()
-    };
-    let gate: Vec<f32> = weight("q_weight")
-        .iter()
-        .zip(weight("k_weight"))
-        .map(|(q, k)| q * k)
-        .collect();
-    let map: Vec<u8> = map.iter().flat_map(|m| m.to_le_bytes()).collect();
-    let hash = if second {
-        hash_of(3, 1, count, fill)
-    } else {
-        hash_of(1, 0, count, fill)
-    };
-    let params = NGramsParams {
-        hash,
-        dtype: DType::BF16,
-        streams: STREAMS,
-        hidden: HIDDEN,
-        width: WIDTH,
-        eps: 1e-20,
-    };
-    let weights = NGramsWeights {
-        tables,
-        map: Arc::new(Buffer::from_bytes(map)),
-        wkv,
-        gate: Buffer::from_f32s(&gate),
-    };
+        weights.tables = Tables::InMemory(loader.matrix("tables", wanted, WIDTH).unwrap());
+    }
+    if second {
+        params.hash = hash_of(3, 1, count, fill);
+    }
     (params, weights)
 }
 

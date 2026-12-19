@@ -15,7 +15,7 @@ use rheon_layers::{
     },
     base::{
         BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Product, RmsNormOnce,
-        load::{Loader, check_matrix, row_type},
+        load::{Loader, check_matrix, row_type, u32s},
     },
     ffn::{SwigluParams, SwigluWeights},
     residual::{
@@ -44,8 +44,8 @@ use crate::{
     TableParams, TableWeights, TokenPart, Work, ends::check_logits,
 };
 
-/// What loading has at hand: what reads tensors onto the backend, the model's row type and width, and the rotation tables made so
-/// far, each once.
+/// What loading has at hand: what reads tensors onto the backend, the model's row type and width, and what several parts read, made
+/// once: rotation tables, and arrays of ids.
 pub struct LoadCx<'a, B: Backend, Q, T> {
     /// What reads tensors.
     pub loader: Loader<'a, B, Q, T>,
@@ -54,17 +54,32 @@ pub struct LoadCx<'a, B: Backend, Q, T> {
     /// The rows' width.
     pub hidden: usize,
     tables: Vec<(Frequencies, Arc<B::Buffer>)>,
+    ids: Vec<Uploaded<[u32], B>>,
 }
 
+/// An array on the host, and its upload.
+type Uploaded<T, B> = (Arc<T>, Arc<<B as Backend>::Buffer>);
+
 impl<'a, B: Backend, Q, T> LoadCx<'a, B, Q, T> {
-    /// What reads tensors by `loader` for rows of `dtype`, `hidden` wide, no rotation table made yet.
+    /// What reads tensors by `loader` for rows of `dtype`, `hidden` wide, nothing shared made yet.
     pub const fn new(loader: Loader<'a, B, Q, T>, dtype: DType, hidden: usize) -> Self {
         Self {
             loader,
             dtype,
             hidden,
             tables: Vec::new(),
+            ids: Vec::new(),
         }
+    }
+
+    /// The array `ids` uploaded, `u32`: on the first ask in a load, shared after by every ask with the same `Arc`.
+    pub fn ids(&mut self, ids: &Arc<[u32]>) -> Result<Arc<B::Buffer>> {
+        if let Some((_, uploaded)) = self.ids.iter().find(|(own, _)| Arc::ptr_eq(own, ids)) {
+            return Ok(Arc::clone(uploaded));
+        }
+        let uploaded = Arc::new(u32s(self.loader.backend, ids)?);
+        self.ids.push((Arc::clone(ids), Arc::clone(&uploaded)));
+        Ok(uploaded)
     }
 }
 

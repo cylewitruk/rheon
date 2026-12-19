@@ -9,7 +9,7 @@ pub use rheon_arch_deepseek4::testing::*;
 
 use rheon_backend_cpu::Buffer;
 use rheon_core::{DType, Profile};
-use rheon_layers::attn::{Frequencies, Scaling, Weighting};
+use rheon_layers::attn::Weighting;
 use rheon_testing::values;
 
 /// `values` as a buffer of `bf16`.
@@ -25,29 +25,6 @@ pub fn rows_of(buffer: &Buffer, start: usize, rows: usize, width: usize) -> Vec<
         T,
         &bytes[start * width * size..(start + rows) * width * size],
     )
-}
-
-/// The frequencies of a layer of compression `ratio`: `YaRN` at the compressed layers' theta, plain at the window's.
-pub fn frequencies(ratio: usize) -> Buffer {
-    let table = if ratio > 0 {
-        Frequencies {
-            dim: ROPE,
-            theta: 160_000.0,
-            scaling: Scaling::Yarn {
-                factor: 4.0,
-                original: 16,
-                beta_fast: 32.0,
-                beta_slow: 1.0,
-            },
-        }
-    } else {
-        Frequencies {
-            dim: ROPE,
-            theta: 10_000.0,
-            scaling: Scaling::None,
-        }
-    };
-    Buffer::from_f32s(&table.table())
 }
 
 /// How a profile's read weighs its picks.

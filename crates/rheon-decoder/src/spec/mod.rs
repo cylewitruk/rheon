@@ -31,7 +31,10 @@ mod resolve;
 mod tokens;
 
 pub use build::{Built, Described, Running, build, build_shared, build_with};
-pub use compare::{Compared, ComparedChoices, ComparedKind, Map, Value, agree, exact, tree};
+pub use compare::{
+    Compared, ComparedChoices, ComparedKind, Map, Value, agree, exact, frequencies, named,
+    ngram_hash, tree,
+};
 pub use experts::{
     DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, HostRouter, OfScoresSpec,
     PickBias, RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec,
@@ -1295,7 +1298,7 @@ impl<C: Choices> fmt::Debug for Spec<C> {
 }
 
 /// `part`, under `under` if it is given.
-fn joined(under: Option<&str>, part: &str) -> String {
+pub fn joined(under: Option<&str>, part: &str) -> String {
     match under {
         Some(under) => format!("{under}.{part}"),
         None => part.into(),

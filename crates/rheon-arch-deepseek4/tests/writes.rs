@@ -4,13 +4,13 @@
 
 mod common;
 
-use std::{assert_matches, num::NonZeroUsize};
+use std::{assert_matches, num::NonZeroUsize, sync::Arc};
 
 use rheon_testing::values;
 
 use common::{
-    HEAD, HIDDEN, KEY, RATIOS, ROPE, T, WINDOW, authors_cuts, fixtures, format, frequencies,
-    inputs, rows_of,
+    HEAD, HIDDEN, KEY, RATIOS, ROPE, T, WINDOW, authors_cuts, fixtures, inputs, layers, rows_of,
+    whole,
 };
 
 use half::bf16;
@@ -21,7 +21,6 @@ use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
     Backend as _, CacheRows, Completion as _, DType, Error, Queue as _, TensorSource as _,
 };
-use rheon_layers::base::Loader;
 use rheon_quant_fp::BlockFloat;
 use rheon_states::{
     Access, Held, KeptPooled, KeptRows, Place, Pooled, PooledParams, RowTensor, Rows, RowsParams,
@@ -44,41 +43,17 @@ fn params(ratio: usize) -> WriteParams {
 struct Weights {
     window: WindowWeights<Matrix, Backend>,
     source: Option<SourceWeights<Matrix, Backend>>,
+    frequencies: Arc<Buffer>,
 }
 
+/// Layer `layer`'s writes, of its attention loaded by its description.
 fn weights(f: &Safetensors<Vec<u8>>, layer: usize) -> Weights {
-    let b = Backend::new();
-    let loader = Loader {
-        backend: &b,
-        format: &format(),
-        source: f,
-    };
-    let name = |part: &str| format!("layers.{layer}.attn.{part}");
-    let window = WindowWeights {
-        wkv: loader.product(&name("wkv"), [HEAD, HIDDEN], false).unwrap(),
-        norm: loader.tensor(&name("kv_norm.weight"), &[HEAD]).unwrap(),
-    };
-    let ratio = RATIOS[layer];
-    let source = f
-        .tensor(&format!("{}.weight", name("compressor.wkv")))
-        .map(|_| SourceWeights {
-            wkv: loader
-                .matrix(&name("compressor.wkv"), HEAD, HIDDEN)
-                .unwrap(),
-            wgate: (ratio > 1).then(|| {
-                loader
-                    .matrix(&name("compressor.wgate"), HEAD, HIDDEN)
-                    .unwrap()
-            }),
-            norm: loader
-                .tensor(&name("compressor.norm.weight"), &[HEAD])
-                .unwrap(),
-            wk: loader.matrix(&name("indexer.wk"), KEY, HEAD).unwrap(),
-            k_norm: loader
-                .tensor(&name("indexer.k_norm.weight"), &[KEY])
-                .unwrap(),
-        });
-    Weights { window, source }
+    let (_, weights) = layers::layer(&Backend::new(), &whole::config(usize::MAX), f, layer);
+    Weights {
+        window: weights.window,
+        source: weights.source,
+        frequencies: weights.frequencies,
+    }
 }
 
 /// What a source keeps.
@@ -229,7 +204,7 @@ fn step_all(writers: &mut [&mut Writer], xs: &[&[f32]], accepted: &[usize], chec
     let layer = writers[0].layer;
     let ratio = RATIOS[layer];
     let layer_weights = weights(&fixtures().file("model"), layer);
-    let (written, freqs) = (params(ratio), frequencies(ratio));
+    let (written, freqs) = (params(ratio), &*layer_weights.frequencies);
     let places: Vec<Place> = (writers.iter().zip(xs))
         .map(|(writer, x)| Place {
             start: writer.rows.len() / HEAD,
@@ -243,7 +218,7 @@ fn step_all(writers: &mut [&mut Writer], xs: &[&[f32]], accepted: &[usize], chec
     let x = Buffer::from_bytes(bytes.collect());
     let queue = backend.new_queue().unwrap();
     let mut batch = queue.batch();
-    let window_weights = (&layer_weights.window, &freqs);
+    let window_weights = (&layer_weights.window, freqs);
     let (steps, rows) = window_step(
         writers,
         &places,
@@ -256,7 +231,7 @@ fn step_all(writers: &mut [&mut Writer], xs: &[&[f32]], accepted: &[usize], chec
         .map(|writer| writer.kept.take())
         .collect();
     let (pooled, plain) = source_state(ratio);
-    let source = layer_weights.source.as_ref().map(|source| (source, &freqs));
+    let source = layer_weights.source.as_ref().map(|source| (source, freqs));
     let done = |batch| queue.commit(batch).wait_host().unwrap();
     let next: Vec<Option<Kept>> = match &kept[0] {
         Some(Kept::Pooled(_)) => {
@@ -662,12 +637,12 @@ fn write_with<S: State<Backend>, R>(
 fn writes_into_states_of_other_tensors_or_groups_are_refused() {
     let f = fixtures().file("model");
     let (two, one) = (weights(&f, 2), weights(&f, 6));
-    let freqs = frequencies(2);
+    let freqs = &*two.frequencies;
     // A window of two tensors.
     let mut wide = window_params();
     wide.tensors.push(wide.tensors[0]);
     let windowed = write_with::<Rows, _>(&wide, |b, batch, x, held| {
-        window::<Backend, BlockFloat>(b, batch, &params(2), (&two.window, &freqs), x, held)
+        window::<Backend, BlockFloat>(b, batch, &params(2), (&two.window, freqs), x, held)
     });
     assert_matches!(windowed, Err(Error::InvalidConfig(_)));
     // Groups of four rows for a ratio of two.
@@ -691,7 +666,7 @@ fn writes_into_states_of_other_tensors_or_groups_are_refused() {
             b,
             batch,
             &params(2),
-            (two.source.as_ref().unwrap(), &freqs),
+            (two.source.as_ref().unwrap(), freqs),
             x,
             held,
         )
@@ -704,7 +679,7 @@ fn writes_into_states_of_other_tensors_or_groups_are_refused() {
             b,
             batch,
             &params(2),
-            (one.source.as_ref().unwrap(), &freqs),
+            (one.source.as_ref().unwrap(), freqs),
             x,
             held,
         )
@@ -712,7 +687,7 @@ fn writes_into_states_of_other_tensors_or_groups_are_refused() {
     assert_matches!(each, Err(Error::InvalidConfig(_)));
     // And each as it should be, written.
     let fit = write_with::<Rows, _>(&window_params(), |b, batch, x, held| {
-        window::<Backend, BlockFloat>(b, batch, &params(2), (&two.window, &freqs), x, held)
+        window::<Backend, BlockFloat>(b, batch, &params(2), (&two.window, freqs), x, held)
     });
     assert!(fit.is_ok());
 }

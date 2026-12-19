@@ -7,6 +7,7 @@ use std::fmt;
 use rheon_core::{Error, Result};
 use rheon_layers::{
     attn::{Frequencies, Softmax as Combine, sources::All},
+    embed::NGramHash,
     moe::{
         Best, OfScores, Packed, Parted, Raw, RoundedSoftmax, Sigmoid, Softmax, SqrtSoftplus,
         Swiglu, Table as ByTable,
@@ -233,7 +234,7 @@ fn under(path: &str, key: impl fmt::Display) -> String {
 }
 
 /// A choice of a kind's, as compared: its name.
-fn named(value: &impl fmt::Debug) -> Value {
+pub fn named(value: &impl fmt::Debug) -> Value {
     Value::String(format!("{value:?}"))
 }
 
@@ -356,8 +357,8 @@ impl Compared for GatedGrouped {
     }
 }
 
-/// A rotation's frequencies.
-fn frequencies(desc: &Frequencies) -> Value {
+/// A rotation's frequencies, as compared.
+pub fn frequencies(desc: &Frequencies) -> Value {
     json!({ "dim": desc.dim, "theta": exact(desc.theta), "scaling": named(&desc.scaling) })
 }
 
@@ -509,17 +510,8 @@ impl<R: 'static> Compared for NGrams<R> {
     const PIECE: &'static str = "ngrams";
 
     fn compared(desc: &Self::Description) -> Value {
-        let h = &desc.hash;
         json!({
-            "hash": {
-                "n": h.n,
-                "tables": h.tables,
-                "multipliers": h.multipliers,
-                "sizes": h.sizes,
-                "offsets": h.offsets,
-                "fill": h.fill,
-                "stop": h.stop,
-            },
+            "hash": ngram_hash(&desc.hash),
             "rows": desc.rows,
             "width": desc.width,
             "taps": desc.taps,
@@ -529,6 +521,19 @@ impl<R: 'static> Compared for NGrams<R> {
             "norm": named(&desc.norm),
         })
     }
+}
+
+/// A hash of n-grams, as compared: every setting of it.
+pub fn ngram_hash(hash: &NGramHash) -> Value {
+    json!({
+        "n": hash.n,
+        "tables": hash.tables,
+        "multipliers": hash.multipliers,
+        "sizes": hash.sizes,
+        "offsets": hash.offsets,
+        "fill": hash.fill,
+        "stop": hash.stop,
+    })
 }
 
 /// Its sizes alone: how it picks rows and takes their statistics doesn't change its scores.
