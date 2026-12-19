@@ -309,12 +309,12 @@ impl Dispatch {
     fn encode(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
         encoder.setComputePipelineState(&self.pipeline);
         for (index, view, _) in &self.arguments.buffers {
-            // SAFETY: the view's offset is within its buffer, the part's grants keep other users out until the GPU has
+            // SAFETY: the view's binding is within its buffer, the part's grants keep other users out until the GPU has
             // finished, and the kernel stays within the buffer as `new` requires.
             unsafe {
                 encoder.setBuffer_offset_atIndex(
                     Some(view.allocation().metal()),
-                    view.offset(),
+                    view.binding(),
                     *index,
                 );
             }
