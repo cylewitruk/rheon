@@ -169,15 +169,15 @@ use crate::{
 };
 use composed::ComposedChoices;
 use family::{
-    ConfigOf, DiskTables, ExpertSource, Family as _, Form, FromFolder, LoadDense, LoadRouted,
-    Loaded, Model, Opened, OptionsOf, Tables, Tensors,
+    ConfigOf, DiskTables, ExpertSource, Form, FromFolder, LoadDense, LoadRouted, Loaded, Model,
+    Opened, OptionsOf, Tables, Tensors,
 };
 use guesser::{GuessFor, Lookahead, MakeGuesser, NoGuesses};
 use link::MakeLink;
 pub use link::{MakeLinks, MakeRequesting, MakeServing, Requesting, ServingLink, Unlinked};
 use parts::Ending;
 use placement::{AssignExperts, Held, HelperShare};
-use sections::{DenseSettings, EngineSettings, RoutedSettings};
+use sections::{DenseSettings, EngineSettings, RoutedSettings, Validation};
 pub use store::Store;
 use store::{BySource, ExpertFiles, Faded, Made, MakeStore, OnDemand, Saved};
 use tensors::{Chosen, ConfigSource, Dir};
@@ -565,7 +565,7 @@ where
 impl<M, T, F, B, L, S, G>
     Builder<OfFamily<M>, Tensors<'_, T, F>, Backed<B>, ServingOver<L>, NoText, ExpertChoices<S, G>>
 where
-    M: FromFolder<F::Quant>,
+    M: family::Told<F::Quant>,
     T: Listed,
     F: Form,
     B: Prepare,
@@ -590,7 +590,8 @@ where
         let folder = Folder::<M, F::Quant, T>::serving(&tensors, config, &settings.options)?;
         let made = self.backend.0.prepare(&settings.backend)?;
         let parts = (stored, guessing, linking);
-        serve(&folder.source, &folder, made, parts, link, self.experts)
+        let agreement = (&folder, settings.build.validation);
+        serve(&folder.source, agreement, made, parts, link, self.experts)
     }
 }
 
@@ -1151,7 +1152,7 @@ impl<'a, B, M, T, F, L, P, X, S, G> Build<B, OfFamily<M>, Tensors<'a, T, F>, X, 
     for RoutingOver<L, P>
 where
     B: RoutedBackend<M::Experts>,
-    M: LoadRouted<B, F::Quant> + FromFolder<F::Quant>,
+    M: LoadRouted<B, F::Quant> + family::Told<F::Quant>,
     T: Listed + 'a,
     F: Form,
     L: MakeRequesting<B>,
@@ -1192,9 +1193,9 @@ where
             );
             let parts = ((stored, guessing, placing), (&settings.engine, &tables));
             let choices = (experts, self.placed);
-            let source = &folder.source;
+            let (source, agreement) = (&folder.source, (&folder, settings.build.validation));
             routing::<B, M, F::Quant, T, L, P, _, S, G>(
-                source, &folder, parts, made, links, text, choices,
+                source, agreement, parts, made, links, text, choices,
             )
         })
     }
@@ -1287,21 +1288,30 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q
     }
 
     /// The catalog of every expert, for the rank that routes: it agrees with the ranks that `links` lead to that they run the same
-    /// model, as `agreement` tells them, hears what each has, and takes from them the descriptions of those it lacks, one rank after
-    /// another, the first that fails ending it. And what each of them has.
+    /// model, as `agreement` tells them at the level `validation` says, hears what each has, and takes from them the descriptions of those
+    /// it lacks, one rank after another, the first that fails ending it. And what each of them has.
     fn merged<L: Requests>(
         &self,
-        agreement: &impl Agreement,
+        (agreement, validation): (&impl Agreement, Validation),
         links: &BTreeMap<u16, L>,
     ) -> Result<Merged<M::Experts>> {
         let own = self.own()?;
         let quantized = parallel::quantized(&own)?;
-        let (shared, arithmetic) = (agreement.shared(), self.arithmetic());
-        let agreed = parts::agreement(agreement.told()?, &shared, &arithmetic, &quantized);
+        let agreed = match validation {
+            Validation::Strict => {
+                let (shared, arithmetic) = (agreement.shared(), self.arithmetic());
+                parts::agreement(&agreement.told()?, &shared, &arithmetic, &quantized)
+            }
+            Validation::Trust => parts::trusting(),
+        };
         let mut others = BTreeMap::new();
         for (&rank, link) in links {
             let has = parallel::agree(link, &agreed).and_then(|()| parallel::has(link));
             others.insert(rank, has.map_err(|error| parallel::of_rank(rank, error))?);
+        }
+        // Ranks that trust each other may describe an expert otherwise: the first that has it describes it, held to this rank's format.
+        if validation == Validation::Strict {
+            parallel::peers_agree(&others)?;
         }
         let experts = &M::opened(&self.prepared).experts;
         let (described, by) = parallel::described(links, &quantized, &others, &experts.names)?;
@@ -1379,11 +1389,11 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q
 }
 
 /// What ranks of a model with routed experts must share beside their experts' arithmetic and how those are quantized, as the rank that
-/// routes tells it and a rank that serves checks it: a family's config, as its folder has it, and what its model shares beside it; or a
-/// spec composed in code, as ranks compare it.
+/// routes tells it and a rank that serves checks it: a family's model, as it tells it ([`family::Told`]), and what it shares beside
+/// it; or a spec composed in code, as ranks compare it.
 trait Agreement {
-    /// The model's settings, as the rank that routes tells them. Fails where it has none to tell.
-    fn told(&self) -> Result<&Value>;
+    /// The model, as the rank that routes tells it. Fails where it has nothing to tell.
+    fn told(&self) -> Result<Value>;
 
     /// An object of the settings both read alike, by name.
     fn shared(&self) -> Value;
@@ -1392,10 +1402,11 @@ trait Agreement {
     fn agrees(&self, theirs: &Value) -> Result<()>;
 }
 
-/// A folder of a family's model with routed experts, read once: its config as chosen, which ranks must share as selected, and what
-/// the model prepared of its tensors.
+/// A folder of a family's model with routed experts, read once: its config as chosen, the options it was prepared as, and what the
+/// model prepared of its tensors.
 struct Folder<'a, M: FromFolder<Q>, Q: FromFiles, T: TensorSource + 'a> {
     chosen: Chosen<ConfigOf<M>>,
+    options: OptionsOf<M>,
     source: Source<'a, M, Q, T>,
 }
 
@@ -1437,36 +1448,16 @@ impl<'a, M: FromFolder<Q>, Q: FromFiles, T: Listed + 'a> Folder<'a, M, Q, T> {
         let prepared = prepare(opened, (running.clone(), document), options)?;
         Ok(Self {
             chosen,
+            options: options.clone(),
             source: Source { prepared },
         })
     }
 }
 
-/// Its config as selected, as its folder's `config.json` has it, and what its model shares beside it, its options among it.
-impl<'a, M: FromFolder<Q>, Q: FromFiles, T: TensorSource + 'a> Agreement for Folder<'a, M, Q, T> {
-    /// Of a config given in code, only where the folder's `config.json` reads as it.
-    fn told(&self) -> Result<&Value> {
-        let Chosen {
-            selected,
-            document,
-            file,
-            ..
-        } = &self.chosen;
-        let refused = |why: &str| {
-            Error::InvalidConfig(format!(
-                "the rank that routes tells the others its folder's config.json, {why}"
-            ))
-        };
-        if *file {
-            return Ok(document);
-        }
-        if document.is_null() {
-            return Err(refused("which it doesn't have"));
-        }
-        if M::Family::config(document).ok().as_ref() != Some(selected) {
-            return Err(refused("which doesn't read as its config, given in code"));
-        }
-        Ok(document)
+/// The model, as its family tells it, and what it shares beside it, its options among it.
+impl<'a, M: family::Told<Q>, Q: FromFiles, T: TensorSource + 'a> Agreement for Folder<'a, M, Q, T> {
+    fn told(&self) -> Result<Value> {
+        M::told(&self.source.prepared, (&self.chosen, &self.options))
     }
 
     fn shared(&self) -> Value {
@@ -1474,21 +1465,21 @@ impl<'a, M: FromFolder<Q>, Q: FromFiles, T: TensorSource + 'a> Agreement for Fol
     }
 
     fn agrees(&self, theirs: &Value) -> Result<()> {
-        parts::agrees(&M::Family::config(theirs)?, &self.chosen.selected)
+        M::agrees(&self.source.prepared, &self.chosen, theirs)
     }
 }
 
 /// The rank that routes, of the tensors of `source`, over `links` to the others by number, once connected, that agree with it on what
-/// `agreement` tells them; each expert run where `placed` says, its store and guesser made as `experts` say, of the settings of each,
-/// the placement's and the engine's beside them and what opens its tables; on the backend `made` prepared. Its text `text`, which
-/// `agrees` holds the engine's end ids, read as `ending` says, to.
+/// `agreement` tells them, at the level `validation` says; each expert run where `placed` says, its store and guesser made as `experts`
+/// say, of the settings of each, the placement's and the engine's beside them and what opens its tables; on the backend `made` prepared.
+/// Its text `text`, which `agrees` holds the engine's end ids, read as `ending` says, to.
 #[expect(
     clippy::type_complexity,
     reason = "the rank that routes, as its parts make it"
 )]
 fn routing<'a, B, M, Q, T, L, P, X, S, G>(
     source: &Source<'a, M, Q, T>,
-    agreement: &impl Agreement,
+    agreement: (&impl Agreement, Validation),
     ((stored, guessing, placing), settings): (
         (&S::Settings, &G::Settings, &P::Settings),
         (&EngineSettings, &DiskTables),
@@ -1628,7 +1619,7 @@ pub struct Served {
 /// the serving's failure first, then the hold's.
 fn serve<'a, B, M, Q, T, L, S, G>(
     source: &Source<'a, M, Q, T>,
-    agreement: &impl Agreement,
+    agreement: (&impl Agreement, Validation),
     (backend, hold): (Arc<B>, B::Hold),
     settings: (&S::Settings, &G::Settings, &L::Settings),
     link: L,
@@ -1650,12 +1641,12 @@ where
 }
 
 /// Runs a rank that serves until the rank that routes stops, of the tensors of `source`, which agree with that rank's as `agreement`
-/// checks, on `backend`: everything this rank knows of its own first, then the link that `link` makes with the settings of each; it
-/// makes its store and its guesser as `experts` say once it is told its number and the placement, runs the experts that gives it, and
-/// closes the link at the end.
+/// checks at the level `validation` says, on `backend`: everything this rank knows of its own first, then the link that `link` makes
+/// with the settings of each; it makes its store and its guesser as `experts` say once it is told its number and the placement, runs the
+/// experts that gives it, and closes the link at the end.
 fn serve_on<'a, B, M, Q, T, L, S, G>(
     source: &Source<'a, M, Q, T>,
-    agreement: &impl Agreement,
+    (agreement, validation): (&impl Agreement, Validation),
     backend: &Arc<B>,
     (stored, guessing, linking): (&S::Settings, &G::Settings, &L::Settings),
     link: L,
@@ -1679,14 +1670,15 @@ where
     let link = link.serving(backend, linking)?;
     let marks = Marks::default();
     let (shared, arithmetic) = (agreement.shared(), source.arithmetic());
-    let agree = |theirs: &[u8]| {
-        parts::check(
+    let agree = |theirs: &[u8]| match validation {
+        Validation::Strict => parts::check(
             theirs,
             |told| agreement.agrees(told),
             &shared,
             &arithmetic,
             &quantized,
-        )
+        ),
+        Validation::Trust => parts::trusts(theirs),
     };
     let answers = FromCatalog {
         catalog: &*catalog,

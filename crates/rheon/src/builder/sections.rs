@@ -1,6 +1,6 @@
 //! The sections of the settings, each with its defaults and read by the part it belongs to: how an engine reads and picks, its store
 //! of experts, what reads them and what is kept, what is loaded before a host starts, guessed experts, n-gram tables, the link between
-//! hosts, who runs which expert, and the host; and those that a build reads, together.
+//! hosts, who runs which expert, how ranks are held to each other, and the host; and those that a build reads, together.
 
 use std::{
     path::{Path, PathBuf},
@@ -82,10 +82,13 @@ impl<B: Prepare> ComposedSettings<B> {
 }
 
 /// What the build of a model composed in code, with routed experts, on backend `B` reads of the settings: the engine's, the tables',
-/// the backend's, and `P`, what the parts it is made of read. A family's model reads its options beside them ([`RoutedSettings`]).
+/// the builder's own, the backend's, and `P`, what the parts it is made of read. A family's model reads its options beside them
+/// ([`RoutedSettings`]).
 pub struct ComposedRoutedSettings<B: Prepare, P> {
     /// The engine.
     pub engine: EngineSettings,
+    /// The builder's own.
+    pub build: BuildSettings,
     /// The tables, for a model whose type may have them.
     pub tables: Option<TableSettings>,
     /// Its parts', each its own.
@@ -105,6 +108,7 @@ impl<B: Prepare, P: Sections> ComposedRoutedSettings<B, P> {
     fn sections(settings: &mut Settings, tables: bool) -> Result<Self> {
         Ok(Self {
             engine: settings.section().map_err(failed)?,
+            build: settings.section().map_err(failed)?,
             tables: read_tables(settings, tables)?,
             parts: P::read(settings).map_err(failed)?,
             backend: B::settings(settings, true).map_err(failed)?,
@@ -119,6 +123,8 @@ pub struct RoutedSettings<B: Prepare, M: Model, P = EveryPart> {
     pub options: OptionsOf<M>,
     /// The engine.
     pub engine: EngineSettings,
+    /// The builder's own.
+    pub build: BuildSettings,
     /// The tables, for a model whose type may have them ([`Model::TABLES`]).
     pub tables: Option<TableSettings>,
     /// Its parts', each its own.
@@ -134,6 +140,7 @@ impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
         let options = M::options(settings).map_err(failed)?;
         let ComposedRoutedSettings {
             engine,
+            build,
             tables,
             parts,
             backend,
@@ -141,6 +148,7 @@ impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
         Ok(Self {
             options,
             engine,
+            build,
             tables,
             parts,
             backend,
@@ -228,6 +236,30 @@ impl Default for EngineSettings {
 
 impl Section for EngineSettings {
     const NAME: &'static str = "engine";
+}
+
+/// What the builder holds a build to of its own.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct BuildSettings {
+    /// How ranks are held to each other before they run together; every rank's must be the same.
+    pub validation: Validation,
+}
+
+impl Section for BuildSettings {
+    const NAME: &'static str = "build";
+}
+
+/// How ranks are held to each other before they run together. What keeps tensors safe (each held to its shape and format where it is
+/// read, and experts described by another rank to the catalog) is checked at every level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Validation {
+    /// They agree on the model each runs, what it shares, the experts' arithmetic and how they are quantized.
+    #[default]
+    Strict,
+    /// They compare nothing of the model: whoever runs them answers for it.
+    Trust,
 }
 
 /// The store of experts, but for what reads them ([`SourceSettings`]) and what it keeps ([`FadingSettings`]), which are beside it.

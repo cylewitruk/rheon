@@ -17,7 +17,7 @@ pub mod testing;
 
 pub use hello::{
     Acknowledged, Answers, ExpertTensors, FromCatalog, Has, MatrixTensors, Quantized, Runs, Told,
-    agree, ask, described, differing, has, hear, of_rank, quantized, tell,
+    agree, ask, described, differing, has, hear, of_rank, peers_agree, quantized, tell,
 };
 pub use landing::{Copied, Exchange, Landing, Never, Reads};
 pub use marks::{Mark, Marks};

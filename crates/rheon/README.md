@@ -10,7 +10,8 @@ backend feature, and on the family's crate unless it composes the model in code.
   `sample`, `chat`, `tokens`, `settings`, `transport`, …). A backend, a format and the link between Apple hosts are features.
 - **The builder** (`rheon::builder`, on Unix). `Engine::for_model::<M>()` takes any `M` that implements the contracts in
   `rheon::family` (`Family`, `Model`, `LoadDense`, or `ExpertSource`, `FromFolder` and `LoadRouted`; a rank that serves experts
-  asks for `FromFolder` alone; a model that is its spec, dense or routed, implements `Specced` in their place); text, if asked for,
+  asks for `Told` alone, which extends `FromFolder`, by default comparing its `config.json`; a model that is its spec, dense or routed,
+  implements `Specced` in their place, its ranks agreeing on the spec they serve); text, if asked for,
   needs `rheon::builder::text`'s `HasText` (`with_text`) or `HasTokenizer` (`with_tokenizer`). A family's crate implements them and
   depends on this one: [`rheon-arch-glm5`](../rheon-arch-glm5), [`rheon-arch-qwen4`](../rheon-arch-qwen4),
   [`rheon-arch-llama`](../rheon-arch-llama), [`rheon-arch-qwen35`](../rheon-arch-qwen35). `builder::detect` tells which model of
@@ -89,8 +90,9 @@ let mut ready = Engine::composed(spec)
 ## State
 
 - **Built:** the builder's steps, with choices of store, guesser, link and placement; detection; ranks of any number, of uneven
-  budgets, each holding any part of the experts; a model composed in code, from tensors with or without a folder, alone, or with
-  routed experts over ranks that compare their specs.
+  budgets, each holding any part of the experts, agreeing on the model they run, or trusting each other (`build.validation`); a
+  family's model given its config in code (`with_config`, `override_config`); a model composed in code, from tensors with or without a
+  folder, alone, or with routed experts over ranks that compare their specs.
 - **Tested** over the made-up family on the CPU: an engine through the builder gives the bytes of one made by hand, alone and
   on two to four ranks in one process; a store, a link over TCP, a family and a format written in tests with only what another
   crate could use are taken as the builder's own; every form a folder is read in, and what is refused; a model composed in code
@@ -110,7 +112,7 @@ let mut ready = Engine::composed(spec)
   a backend's preparation out of the facade ([#136](https://github.com/cylewitruk/rheon/issues/136)); the RDMA link in its own
   crate ([#129](https://github.com/cylewitruk/rheon/issues/129)); [#104](https://github.com/cylewitruk/rheon/issues/104),
   [#105](https://github.com/cylewitruk/rheon/issues/105) and [#107](https://github.com/cylewitruk/rheon/issues/107); memory
-  budgets aren't built; a composed model with text waits ([plan 48](../../docs/plans/48-models-composed-in-code.md)).
+  budgets aren't built; a composed model with text waits for the first that needs it ([#268](https://github.com/cylewitruk/rheon/issues/268)).
 
 ## To know
 

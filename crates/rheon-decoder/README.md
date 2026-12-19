@@ -85,8 +85,7 @@ has one, by `Arc`, so parts may share them.
   ranks (`tests/shared_sum.rs`).
   Over ranks, a spec of compared pieces (`Compared`, `ComparedChoices`) is written as a tree of each piece's name and settings, not
   its tensors' names, and `agree` names the first place two ranks' differ.
-- **Open:** ranks of a family's model that is its spec agreeing on the spec they serve
-  ([plan 48](../../docs/plans/48-models-composed-in-code.md)); GLM-5 as its spec.
+- **Open:** GLM-5 as its spec.
 
 ## To know
 

@@ -305,17 +305,9 @@ fn answered<L: Requests>(link: &L, tag: u64, request: &[u8]) -> Result<Vec<u8>> 
     Ok(answer)
 }
 
-/// The tensors of the experts of `names` that this rank doesn't describe, `own` being those it does, as the ranks at the other ends of
-/// `links`, by number, describe them, of which `others` says what each has: an expert's are the first rank's that has it. One that no
-/// rank has is left out. Fails, naming the first, if two of the others describe an expert quantized otherwise; that their own are
-/// quantized as this rank's is [agreed](agree) before. All are named as `names` have them, whatever the ranks that have them call them;
-/// and which rank described each expert is given too.
-pub fn described<L: Requests>(
-    links: &BTreeMap<u16, L>,
-    own: &Quantized,
-    others: &BTreeMap<u16, Has>,
-    names: &[LayerNames],
-) -> Result<(Described, BTreeMap<ExpertKey, u16>)> {
+/// Fails, naming the first, if two of the ranks of which `others` says what each has describe an expert quantized otherwise. That each
+/// one's are quantized as this rank's is [agreed](agree) apart.
+pub fn peers_agree(others: &BTreeMap<u16, Has>) -> Result<()> {
     for (a, first) in others {
         for (b, second) in others.range((Bound::Excluded(a), Bound::Unbounded)) {
             if let Some((key, [one, other])) = differing(&first.described, &second.described) {
@@ -326,6 +318,19 @@ pub fn described<L: Requests>(
             }
         }
     }
+    Ok(())
+}
+
+/// The tensors of the experts of `names` that this rank doesn't describe, `own` being those it does, as the ranks at the other ends of
+/// `links`, by number, describe them, of which `others` says what each has: an expert's are the first rank's that has it. One that no
+/// rank has is left out. Whether ranks describe an expert alike is [`peers_agree`]'s. All are named as `names` have them, whatever the
+/// ranks that have them call them; and which rank described each expert is given too.
+pub fn described<L: Requests>(
+    links: &BTreeMap<u16, L>,
+    own: &Quantized,
+    others: &BTreeMap<u16, Has>,
+    names: &[LayerNames],
+) -> Result<(Described, BTreeMap<ExpertKey, u16>)> {
     let of = |has: &Quantized, layer: u16| -> BTreeSet<u16> {
         let ways = has.get(&layer).into_iter().flatten();
         ways.flat_map(|(_, runs)| ids(runs)).collect()

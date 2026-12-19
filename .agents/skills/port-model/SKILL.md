@@ -114,8 +114,9 @@ Review the plan until clean (Review, below) before building, then start if the u
    kind rheon doesn't run), a records-only spec declares them (`Spec::declare_experts`) and only the running spec is checked whole.
    A family's own pieces are described in its crate, as DeepSeek-V4.1's attention and n-grams are. What its spec needs beside the
    config is an argument of it (DeepSeek-V4.1's token map, of the tokenizer `Specced::TOKENIZER` asks the folder for); a rank that
-   serves prepares the spec it serves (`Specced::served`: DeepSeek-V4.1's records' spec, without n-grams), and what ranks share of
-   the folder beside the config is `Specced::shared`'s.
+   serves prepares the spec it serves (`Specced::served`: DeepSeek-V4.1's records' spec, without n-grams), which ranks compare, and
+   what ranks share of the folder beside it is `Specced::shared`'s. A family's model that isn't its spec runs over ranks by
+   `rheon::family::Told`, whose defaults compare its `config.json`.
 3. **Prove the tests.** For a new test of a bug or an invariance, run it against the code with the bug put back: it must fail.
 4. **Sweep.** Before each round: look for duplicated code the round adds or leaves (a reader copied into a second crate, say) and
    remove it; search the diff, case-insensitively, for private names and local paths; check every scripted edit actually applied

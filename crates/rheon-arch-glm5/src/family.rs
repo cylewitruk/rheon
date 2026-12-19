@@ -19,7 +19,7 @@ use rheon::{
     experts_store::{Home, Stacks},
     family::{
         self, DiskTables, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded,
-        Migrate, Names, Opened, OpenedExperts, Reads, Release, Routed, Size, Sizes, Tensors,
+        Migrate, Names, Opened, OpenedExperts, Reads, Release, Routed, Size, Sizes, Tensors, Told,
         cataloged, tagged_as,
     },
     layers::moe::{Best, MoeBlock, MoeRouter, Sigmoid, Swiglu},
@@ -243,6 +243,9 @@ impl<Q: FromFiles> FromFolder<Q> for Glm5 {
         prepared.shared.clone()
     }
 }
+
+/// Its `config.json`, which the rank that routes must have.
+impl<Q: FromFiles> Told<Q> for Glm5 {}
 
 /// Its routers, for a guesser.
 impl<Q: FromFiles> Routers<Q> for Glm5 {

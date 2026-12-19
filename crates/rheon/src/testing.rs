@@ -68,8 +68,9 @@ use serde_json::{Value, json};
 use crate::builder::{
     Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
     family::{
-        self, ConfigOf, DiskTables, ExpertParts, ExpertSource, Family, FromFolder, LoadDense,
-        LoadRouted, Loaded, Names, Opened, OptionsOf, Reads, Release, Size, Sizes, tagged_as,
+        self, Chosen, ConfigOf, DiskTables, ExpertParts, ExpertSource, Family, FromFolder,
+        LoadDense, LoadRouted, Loaded, Names, Opened, OptionsOf, Reads, Release, Size, Sizes, Told,
+        tagged_as,
     },
     guesser::Routers,
     link::MakeLink,
@@ -1017,6 +1018,9 @@ impl<Q: FromFiles, W: 'static> FromFolder<Q> for MadeUpWith<W> {
     }
 }
 
+/// Its `config.json`.
+impl<Q: FromFiles, W: 'static> Told<Q> for MadeUpWith<W> {}
+
 impl<Q: FromFiles, W: 'static> Routers<Q> for MadeUpWith<W> {
     type Score = Softmax;
     type Pick = Best;
@@ -1184,6 +1188,23 @@ impl<M: FromFolder<Q>, Q: FromFiles> FromFolder<Q> for WithoutRouters<M> {
 
     fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
         M::shared(prepared)
+    }
+}
+
+impl<M: Told<Q>, Q: FromFiles> Told<Q> for WithoutRouters<M> {
+    fn told<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        chosen: (&Chosen<ConfigOf<M>>, &OptionsOf<M>),
+    ) -> Result<Value> {
+        M::told(prepared, chosen)
+    }
+
+    fn agrees<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        chosen: &Chosen<ConfigOf<M>>,
+        theirs: &Value,
+    ) -> Result<()> {
+        M::agrees(prepared, chosen, theirs)
     }
 }
 

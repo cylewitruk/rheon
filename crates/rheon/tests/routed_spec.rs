@@ -3,11 +3,12 @@
 //! builder, over tensors in memory; its experts numbered otherwise, out of order or with gaps, change nothing; a feed beside them is
 //! added to theirs; and what can't be is refused when it is resolved, or when it is built. A guesser's gates rank as the route does,
 //! by the bias it picks by too. A family's model that is its spec, and a release of it, is built from a folder, guessed in the order
-//! it runs its experts; its ranks share what its options change.
+//! it runs its experts; its ranks, whatever its config's source, agree on the spec they serve and what its options change, unless both
+//! trust each other, and a release of it runs over them.
 
 #![cfg(unix)]
 
-use std::{assert_matches, sync::Arc, thread};
+use std::{assert_matches, path::Path, sync::Arc, thread};
 
 use rheon::{
     Backend as _, CombineOrder, DType, Dense, Drive, Engine, Error, ExpertCatalog, ExpertKey,
@@ -30,7 +31,8 @@ use rheon::{
     experts_store::Home,
     experts_store::{Resident, SourceReader},
     family::{
-        self, Family, Names, Reads, Release, Routed, Size, Sizes, Specced, Tensors, tagged_as,
+        self, ConfigSource, Family, Names, Reads, Release, Routed, Size, Sizes, Specced, Tensors,
+        tagged_as,
     },
     layers::{
         attn::{Softmax as Combine, sources::All},
@@ -48,7 +50,9 @@ use rheon::{
     states::{KeptPaired, Paired, Rows, States},
     testing::{
         self, Config, DTYPE, Lands, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
-        Stays, picks, weights,
+        Stays,
+        given::{sourced, without_config},
+        picks, weights,
     },
     tokens::Tokens,
     transport::inproc,
@@ -826,32 +830,32 @@ fn a_release_of_a_model_that_is_its_spec_guesses_in_the_order_it_runs_its_expert
     ready.finish(Ok(())).unwrap();
 }
 
-#[test]
-fn ranks_of_a_model_that_is_its_spec_share_what_its_options_change() {
-    let made = MadeUpRouted::folder();
-    let tensors = Checkpoint::read(&made.0).unwrap();
-    let built = || {
-        Engine::for_model::<SpecOfMadeUp>()
-            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
-    };
-    let mut ready = built().with_settings(preset(&[])).build().unwrap();
-    let want = picks(ready.engine(), &PROMPT, NEW);
-    ready.finish(Ok(())).unwrap();
-
-    // The same config and quantization: alike, the ranks are one; the serving rank's experts clamped otherwise, both refuse, though its
-    // options are shared under the name of the rows' type.
-    for (helper, agree) in [(&[][..], true), (&["model.clamp=0.5"][..], false)] {
+/// The rank that routes and one that serves of `$model`, in one process, each over its folder with its settings and its config
+/// taken as its source says: the routing rank's picks, and what the serving rank did, or why each failed.
+macro_rules! two_ranks {
+    ($model:ty, ($lead:expr, $lead_settings:expr, $lead_source:expr), ($helper:expr, $helper_settings:expr, $helper_source:expr)) => {{
+        let (lead, helper): (&Path, &Path) = ($lead, $helper);
+        let (lead_tensors, helper_tensors) = (
+            Checkpoint::read(lead).unwrap(),
+            Checkpoint::read(helper).unwrap(),
+        );
+        let built = |dir, tensors, settings| {
+            Engine::for_model::<$model>()
+                .with_tensors(Tensors::new(dir, tensors).stored_as::<Dense>())
+                .using_backend(Backend::new())
+                .with_settings(settings)
+        };
         let (requester, server) = inproc::link();
-        let (routing, serving) = thread::scope(|scope| {
+        thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                built()
-                    .with_settings(preset(helper))
-                    .serving_over(server)
-                    .serve_experts()
+                sourced(
+                    built(helper, &helper_tensors, $helper_settings),
+                    $helper_source,
+                )
+                .serving_over(server)
+                .serve_experts()
             });
-            let routing = built()
-                .with_settings(preset(&[]))
+            let routing = sourced(built(lead, &lead_tensors, $lead_settings), $lead_source)
                 .routing_over(requester, |ranks| ranks)
                 .build()
                 .and_then(|mut ready| {
@@ -859,16 +863,195 @@ fn ranks_of_a_model_that_is_its_spec_share_what_its_options_change() {
                     ready.finish(Ok(got))
                 });
             (routing, serving.join().unwrap())
-        });
-        if agree {
-            assert_eq!(routing.unwrap(), want);
-            assert!(serving.unwrap().answered > 0);
-        } else {
-            let error = routing.expect_err("refused").to_string();
-            assert!(error.contains("settings differ"), "{error}");
-            assert!(serving.is_err());
+        })
+    }};
+}
+
+/// What [`SpecOfMadeUp`] alone over `dir` picks, with `settings`, its config taken as `source` says.
+fn spec_alone(dir: &Path, settings: Settings, source: ConfigSource<Config>) -> Vec<u8> {
+    let tensors = Checkpoint::read(dir).unwrap();
+    let builder = Engine::for_model::<SpecOfMadeUp>()
+        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings);
+    let mut ready = sourced(builder, source).build().unwrap();
+    let got = picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(got)).unwrap()
+}
+
+/// Both ranks' errors, as text.
+fn both_refused<T, S>((routing, serving): (Result<T>, Result<S>)) -> [String; 2] {
+    let (Err(routing), Err(serving)) = (routing, serving) else {
+        panic!("both ranks were to be refused");
+    };
+    [routing.to_string(), serving.to_string()]
+}
+
+#[test]
+fn ranks_of_a_model_that_is_its_spec_agree_on_the_spec_they_serve_whatever_its_configs_source() {
+    let made = MadeUpRouted::folder();
+    let bare = without_config(&made.0);
+    let read = Config::routed();
+    let want = spec_alone(&made.0, preset(&[]), ConfigSource::Read);
+
+    // Read, given or overridden as the file reads, the rank that routes without a file of its own: one rank's bytes.
+    for (lead, helper) in [
+        (
+            (&made, ConfigSource::Read),
+            ConfigSource::Given(read.clone()),
+        ),
+        (
+            (&bare, ConfigSource::Given(read.clone())),
+            ConfigSource::Overridden(read.clone()),
+        ),
+        (
+            (&made, ConfigSource::Overridden(read.clone())),
+            ConfigSource::Read,
+        ),
+    ] {
+        let (got, served) = two_ranks!(
+            SpecOfMadeUp,
+            (&lead.0.0, preset(&[]), lead.1),
+            (&made.0, preset(&[]), helper)
+        );
+        assert_eq!(got.unwrap(), want);
+        assert!(served.unwrap().answered > 0);
+    }
+
+    // Both overridden alike: one rank's bytes of that config, which no file says.
+    let clamped = Config {
+        clamp: Some(0.25),
+        ..read.clone()
+    };
+    let want = spec_alone(
+        &made.0,
+        preset(&[]),
+        ConfigSource::Overridden(clamped.clone()),
+    );
+    let (got, served) = two_ranks!(
+        SpecOfMadeUp,
+        (
+            &made.0,
+            preset(&[]),
+            ConfigSource::Overridden(clamped.clone())
+        ),
+        (
+            &made.0,
+            preset(&[]),
+            ConfigSource::Overridden(clamped.clone())
+        )
+    );
+    assert_eq!(got.unwrap(), want);
+    assert!(served.unwrap().answered > 0);
+
+    // One rank overridden in a setting the spec it serves reads: both refuse, naming the place.
+    let refused = both_refused(two_ranks!(
+        SpecOfMadeUp,
+        (&made.0, preset(&[]), ConfigSource::Read),
+        (
+            &made.0,
+            preset(&[]),
+            ConfigSource::Overridden(clamped.clone())
+        )
+    ));
+    for why in refused {
+        assert!(
+            why.contains("specs differ at") && why.contains("clamp"),
+            "{why}"
+        );
+    }
+
+    // The same spec, of the routing rank's options and the serving rank's config: both refuse, as its options are shared too, under a
+    // name the builder's own share takes (`activations`).
+    let refused = both_refused(two_ranks!(
+        SpecOfMadeUp,
+        (&made.0, preset(&["model.clamp=0.25"]), ConfigSource::Read),
+        (&made.0, preset(&[]), ConfigSource::Overridden(clamped))
+    ));
+    for why in refused {
+        assert!(why.contains("settings differ"), "{why}");
+    }
+}
+
+/// A release tells what its model does: ranks overridden alike in what no file says agree, and one overridden alone is refused at the
+/// place in the spec it serves.
+#[test]
+fn a_release_of_a_model_that_is_its_spec_runs_over_ranks() {
+    let made = MadeUpRouted::folder();
+    let clamped = Config {
+        clamp: Some(0.25),
+        ..Config::routed()
+    };
+    let overridden = || ConfigSource::Overridden(clamped.clone());
+    let want = spec_alone(&made.0, preset(&[]), overridden());
+    let (got, served) = two_ranks!(
+        Release<SpecSizes>,
+        (&made.0, preset(&[]), overridden()),
+        (&made.0, preset(&[]), overridden())
+    );
+    assert_eq!(got.unwrap(), want);
+    assert!(served.unwrap().answered > 0);
+
+    let refused = both_refused(two_ranks!(
+        Release<SpecSizes>,
+        (&made.0, preset(&[]), ConfigSource::Read),
+        (&made.0, preset(&[]), overridden())
+    ));
+    for why in refused {
+        assert!(
+            why.contains("specs differ at") && why.contains("clamp"),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn ranks_that_trust_each_other_compare_nothing_and_still_hold_tensors_to_their_shapes() {
+    let made = MadeUpRouted::folder();
+    let read = Config::routed();
+    let clamped = Config {
+        clamp: Some(0.25),
+        ..read.clone()
+    };
+    let trust = || preset(&["build.validation=trust"]);
+
+    // Levels that differ are refused, either way, naming both.
+    for (lead, helper) in [(trust(), preset(&[])), (preset(&[]), trust())] {
+        let refused = both_refused(two_ranks!(
+            SpecOfMadeUp,
+            (&made.0, lead, ConfigSource::Read),
+            (&made.0, helper, ConfigSource::Read)
+        ));
+        for why in refused {
+            assert!(why.contains("validation differ"), "{why}");
         }
     }
+
+    // Both trusting: specs that differ aren't compared.
+    let (got, served) = two_ranks!(
+        SpecOfMadeUp,
+        (&made.0, trust(), ConfigSource::Read),
+        (&made.0, trust(), ConfigSource::Overridden(clamped))
+    );
+    got.unwrap();
+    assert!(served.unwrap().answered > 0);
+
+    // But a rank's experts are still held to the shapes its config reads them at.
+    let wider = Config {
+        inner: read.inner + 8,
+        ..read
+    };
+    let (got, served) = two_ranks!(
+        SpecOfMadeUp,
+        (&made.0, trust(), ConfigSource::Read),
+        (&made.0, trust(), ConfigSource::Overridden(wider))
+    );
+    assert!(got.is_err());
+    let why = served.unwrap_err().to_string();
+    assert!(
+        why.contains(".experts.") && why.contains("not [32, 16]"),
+        "{why}"
+    );
 }
 
 #[test]

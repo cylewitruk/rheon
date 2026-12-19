@@ -127,7 +127,12 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   it is given others; a value of the step is named, written once by a mixer's run and read by later ones (`Passed`). A layer names
   them for the part declared last (`Layer::uses`, `Layer::passes`), and its `LayerParts` keep them, so `layers`, `run` and a layer
   that guesses run each part with what it was declared with; a part run again writes its named states again, which is refused. Names
-  are strings, and values stay untyped. Held: names for each pass.
+  are strings, and values stay untyped. Held: names for each pass; and what a value is (rows that carry a gradient, picks, indices),
+  said apart from which parts write and read it, so that a feed that reads passed values, a token part that writes one, and their
+  backward change no running trait. They come with the first model that needs them, and until then a description that asks for one is
+  refused when the model is built.
+- **The stream's type** (held, built with the first model whose residual is kept otherwise, as Mamba-2's in `f32`) is a setting of the
+  residual's description, the rows' type by default.
 - **Token parts.** A layer may declare a part that reads the step's tokens (`Layer::tokens`). It enters the streams by no weights of its
   own and writes a state of its own; parts and states are numbered in the order they run. Its choice names the part that runs for the
   rows its tables come in (`TokensChoice`). Its runs share its weights, each with a state of its own; given states or passing values,
@@ -250,14 +255,15 @@ that names its family and says what a checkpoint of it can't be without: whether
 of its config, whether a config fits, and whether its experts may have a folder of their own. `LoadDense` or `LoadRouted` is how it
 loads on a backend from tensors in a format, and `HasText` or `HasTokenizer` what its text files hold. A model with routed experts
 is an `ExpertSource` first, on no backend: its tensors read once, its experts' catalog and what records run with; a family's model
-prepares it of its folder, its config as it runs and its `config.json`, and says what ranks share beside the config (`FromFolder`). A rank that
+prepares it of its folder, its config as it runs and its `config.json`, and says what ranks share beside the model they run (`FromFolder`),
+and over ranks how the rank that routes tells which model that is (`family::Told`). A rank that
 serves experts asks for that alone, and of its backend only what runs experts (`ExpertBackend`); `LoadRouted`, the model on a backend,
 and `RoutedBackend`, which also chooses tokens, are the routing rank's and a rank alone's. These are implemented once for every
 model composed in code (`Spec<C>`, of `FromSpec`: its catalog of `ExpertCatalog::held`, its routers of `family::gates`, the trunk's
 alone, guessed in the order its parts run their experts, the layer that guesses' last; the loaded model shares its resolved spec by `Arc`, `spec::build_shared`, and is handed what opens its tables), and a
 family's model that is its spec (`Specced`: its choices, its spec of its config, and what of its options and its folder's `config.json`
 changes what the spec computes) has them of its spec, its tensors its folder's, ranks sharing its rows' type and those settings (under a
-name of their own) beside its config: DeepSeek-V4.1's `quantization_config`, compared apart from the experts' arithmetic. Preparation
+name of their own) beside the spec they serve: DeepSeek-V4.1's `quantization_config`, compared apart from the experts' arithmetic. Preparation
 knows its rank's role: a rank that serves experts prepares the spec it serves by (`FromFolder::prepare_serving`, `Specced::served`, by
 default the model's own), DeepSeek-V4.1's records' spec, which reads no tokenizer and opens no table; a rank that routes, or one
 alone, prepares the whole spec. Where a spec asks (`Specced::TOKENIZER`), it is handed its folder's tokenizer, whether or not the
@@ -293,13 +299,24 @@ source holds them (`Opened::described`); its tables aren't (`Reads::Table`, of `
 place. A family holds a folder to what it reads (`Family::reads`), which may be wider than its spec's names: Llama's reads every tensor
 under a layer's name. Its experts are read from the tensors given (`OnDemand::keeping(Faded).reading(Given)`) unless told otherwise.
 Over ranks, each rank is given a spec of its own and its own tensors, and builds as a family's rank does, of its spec opened as it is
-alone once the others are linked, with no folder's end tokens nor text. What ranks agree on is the routing and serving builds' alone,
-not the loading contract's: for a family's model, the folder's `config.json` of the rank that routes, which must parse as the config it
-selected, before options, and is compared with the config each rank that serves selected; and what its model shares, options among it
-(`FromFolder::shared`); or, for a spec whose choices are
-compared (`ComparedChoices`, which building alone never asks), its spec as compared, sent once by the rank that routes and checked by
-each rank that serves against its own, which names the first difference (`agree`); the experts' arithmetic and how they are quantized
-are checked beside either, as before. A rank whose tensors hold neither end says its rows' type (`Spec::rows`), which is compared.
+alone once the others are linked, with no folder's end tokens nor text.
+
+**What ranks agree on** is the routing and serving builds' alone, not the loading contract's (`family::Told`, asked only where ranks
+are built): for a family's model that is its spec, the spec a rank that serves runs (`Specced::served` of the config that runs, its
+rows' type the routing rank's own) as compared, whether its config was read, given or overridden, so folders that differ only in what
+a serving rank doesn't run (DeepSeek-V4.1's n-grams) agree; for another family's (GLM-5's), the folder's `config.json` of the rank that
+routes, which must parse as the config it selected, before options, and is compared with the config each rank that serves selected;
+and what its model shares, options among it (`FromFolder::shared`). For a model composed in code, whose choices are compared
+(`ComparedChoices`, which building alone never asks), it is its spec as compared. A spec is sent once by the rank that routes and
+checked by each rank that serves against its own, which names the first difference (`agree`); the experts' arithmetic and how they are
+quantized are checked beside it. A rank whose tensors hold neither end says its rows' type (`Spec::rows`), which is compared.
+
+**Validation** is the builder's and the tensor loader's, by levels; the engine checks nothing. Of a config, `with_config` is the strict
+level and `override_config` the trusting one. Of ranks, the builder's setting `build.validation` says: `strict`, by default, agrees as
+above; `trust` compares nothing of the model, whoever runs the ranks answering for it. Each rank says its level first, in what both must
+share, before what it has and the placement; ranks whose levels differ are refused there, and where both trust, nothing else is compared.
+What keeps tensors safe is checked at every level: each tensor held to its shape and the format where it is read, and the experts
+another rank describes to the catalog.
 
 **The form tensors are stored in** (`rheon::builder::tensors`). A call names the format's type, as kernels are chosen by it:
 `stored_as::<Q>()`, with `Dense` for unquantized weights, or `stored_with(numbers)`. The format makes itself from the folder's files
@@ -385,7 +402,8 @@ GPU awake) is finished where the engine ends, by its `finish` or by `serve_exper
 are let go of; a hold that fails, as when a launch to keep the GPU awake did, fails it after the run's own failure.
 
 **Settings** are layers merged into one document (`rheon::settings`), of which each part reads its own section, strictly, with its
-defaults: a family its options, a backend its own, each part chosen its own, and the builder the engine's and the tables' (`builder::sections`), all
+defaults: a family its options, a backend its own, each part chosen its own, and the builder the engine's, the tables' and, with routed
+experts, its own (`build`) (`builder::sections`), all
 before any work. A caller who
 gives none gets one plain rank, but must give what has no default, the room of a routed model's store (`store.gib`). What no part
 reads is listed for the caller. No type carries a preset: one is a file in the family's crate, exported as a constant, and who offers
