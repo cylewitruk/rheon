@@ -85,5 +85,7 @@ disk, the same host) are bitwise equal at `93fc177`'s loading (#241's first revi
 What it shows: no slowdown is found beyond the spread of repeated runs. None is detected from the last pull request against the ones
 before it (−0.68%, the interval reaching +0.07%). Over the whole step decode's interval reaches +2.04%, and `before`'s own runs spread from 69.8
 to 73.1 ms, so a slowdown of up to about 2% is neither found nor ruled out. None is detected in the prompt (+0.04%, −1.27 to +1.35). The largest peak footprint
-observed is 3.05 MB smaller after in decode and 4.70 MB smaller in the prompt. Not measured: escaped copies, two hosts, the dense model on its checkpoint, and what the resolved spec itself holds. Raw
+observed is 3.05 MB smaller after in decode and 4.70 MB smaller in the prompt; a later measurement detects no increase in `main`'s peak over
+its peak before routed experts became a spec ([measured](routed-experts-by-spec.md#where-the-larger-peak-went)). Not measured: escaped copies, two hosts, the dense model on its checkpoint, and what the resolved spec itself holds on it (on
+made-up models, [measured](routed-experts-by-spec.md#where-the-larger-peak-went)). Raw
 results: `qwen4-spec-2026-12-18` and `qwen4-capture-2026-12-18`.
