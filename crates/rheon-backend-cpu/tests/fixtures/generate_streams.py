@@ -2,15 +2,16 @@
 # requires-python = ">=3.12"
 # dependencies = ["torch==2.15.0", "transformers==5.26.0", "numpy", "safetensors"]
 # ///
-"""Runs Qwen4's hyper-connections (`Qwen4ExpTextGatedResidual`) through their authors' public code, on the CPU, in bf16, with made-up
-values.
+"""Runs Qwen4's hyper-connections (`Qwen4ExpTextGatedResidual`) through their authors' public code, on the CPU, in bf16 and in f32,
+with made-up values.
 
     uv run generate_streams.py
 
 Writes `reference_streams.safetensors` beside this file, every tensor as f32 (the bf16 values exactly). `layer.…` is a sublayer's mixer:
 its weights (`norm` as applied, `1 + w`; `down`, `up`, `inject`), the streams `x`, the row the sublayer reads `input`, each stream's
 share of its output `inject_weights`, an output `y` and the streams after it, `next`. `last.…` is the mixer before the head, without
-injection: its weights, and the rows `out` it gives of the same `x`.
+injection: its weights, and the rows `out` it gives of the same `x`. `f32.layer.…` and `f32.last.…` are the same in f32, of values of
+their own, drawn after the bf16 ones'.
 """
 
 import os
@@ -38,7 +39,7 @@ def normal(shape, std):
 config = Qwen4ExpTextConfig(hidden_size=HIDDEN, hc_count=STREAMS, hc_lowrank=RANK, rms_norm_eps=1e-6)
 
 
-def mixer(combine):
+def mixer(combine, dtype=torch.bfloat16):
     module = qwen.Qwen4ExpTextGatedResidual(config, use_combine=combine)
     with torch.no_grad():
         module.hc_norm.weight.copy_(normal(STREAMS * HIDDEN, 0.3))
@@ -46,7 +47,7 @@ def mixer(combine):
         module.input_mix_weight_up.weight.copy_(normal((STREAMS * HIDDEN, RANK), 0.4))
         if combine:
             module.block_inject_weight.weight.copy_(normal((STREAMS, STREAMS * HIDDEN), 0.1))
-    return module.to(torch.bfloat16).eval()
+    return module.to(dtype).eval()
 
 
 def f32(t):
@@ -64,23 +65,28 @@ def weights(name, module):
     return out
 
 
-layer, last = mixer(True), mixer(False)
-# Streams of unlike sizes.
-x = (normal((ROWS, STREAMS, HIDDEN), 1.0) * torch.tensor([0.5, 1.0, 2.0, 4.0])[:, None]).reshape(ROWS, -1).to(torch.bfloat16)
-y = normal((ROWS, HIDDEN), 1.0).to(torch.bfloat16)
-with torch.no_grad():
-    mixed, hyper_input, inject = layer(x)
-    injection = y.unsqueeze(-2) * inject.unsqueeze(-1)
-    after = hyper_input + injection.flatten(-2)
-    out = last(x)
+def case(prefix, dtype):
+    """A sublayer's mixer and the last, of values drawn now, in `dtype`; their tensors under `prefix`."""
+    layer, last = mixer(True, dtype), mixer(False, dtype)
+    # Streams of unlike sizes.
+    x = (normal((ROWS, STREAMS, HIDDEN), 1.0) * torch.tensor([0.5, 1.0, 2.0, 4.0])[:, None]).reshape(ROWS, -1).to(dtype)
+    y = normal((ROWS, HIDDEN), 1.0).to(dtype)
+    with torch.no_grad():
+        mixed, hyper_input, inject = layer(x)
+        injection = y.unsqueeze(-2) * inject.unsqueeze(-1)
+        after = hyper_input + injection.flatten(-2)
+        out = last(x)
+    tensors = weights("layer", layer) | weights("last", last) | {
+        "layer.x": f32(x),
+        "layer.input": f32(mixed),
+        "layer.inject_weights": f32(inject),
+        "layer.y": f32(y),
+        "layer.next": f32(after),
+        "last.out": f32(out),
+    }
+    return {prefix + name: tensor for name, tensor in tensors.items()}
 
-tensors = weights("layer", layer) | weights("last", last) | {
-    "layer.x": f32(x),
-    "layer.input": f32(mixed),
-    "layer.inject_weights": f32(inject),
-    "layer.y": f32(y),
-    "layer.next": f32(after),
-    "last.out": f32(out),
-}
+
+tensors = case("", torch.bfloat16) | case("f32.", torch.float32)
 save_file(tensors, str(Path(__file__).with_name("reference_streams.safetensors")))
 print({k: tuple(v.shape) for k, v in tensors.items()})

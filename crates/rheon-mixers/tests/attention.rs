@@ -1,17 +1,17 @@
 //! Qwen4's attention layer, with its index, against its authors' public code: `fixtures/generate_attention.py` records that. And the
 //! layer in pieces against the whole.
 
-use std::{ops::Range, path::Path, slice, sync::Arc};
+use std::{assert_matches, ops::Range, path::Path, slice, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, Queue as _, Result, TensorDesc, TensorSource as _,
-    TensorView, WeightArithmetic, ir::StepShape,
+    Backend as _, Completion as _, DType, Dense, Error, Queue as _, Result, TensorDesc,
+    TensorSource as _, TensorView, WeightArithmetic, ir::StepShape,
 };
 use rheon_layers::{
     attn::{
-        AttendParams, CacheRows, Channels, Pairs, PoolKeys as _, PooledIndex, Rotate as _,
-        RotateParams, Softmax, Span, UNPICKED,
+        AttendParams, BlockOrder, CacheRows, Channels, Pairs, PoolKeys as _, PooledIndex,
+        Rotate as _, RotateParams, Softmax, Span, UNPICKED,
     },
     base::{Loader, NoTerm, NormParams, Product, RmsNormOnce as _},
 };
@@ -21,6 +21,7 @@ use rheon_mixers::{
     IndexedWeights, Mixer, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, pick_places,
 };
 use rheon_states::{Access, Held, Place, State};
+use rheon_testing::values::bits;
 use rheon_weights_safetensors::Safetensors;
 
 type Layer = Attention<GatedGrouped, Indexed, Softmax, RmsHeads, PartialRotary>;
@@ -185,7 +186,18 @@ type LayerState = <Layer as Mixer<Backend, Dense>>::State;
 
 /// The layer's output for every row, each reading `topk` rows of blocks at most, run in steps that begin at `cuts`.
 fn run(case: &Case, topk: usize, cuts: &[usize]) -> Result<Vec<f32>> {
-    let (params, weights, state) = layer(case, topk);
+    run_with(case, topk, (cuts, ROWS), |_| {})
+}
+
+/// As [`run`], of the first `rows` rows, its weights changed by `change`.
+fn run_with(
+    case: &Case,
+    topk: usize,
+    (cuts, rows): (&[usize], usize),
+    change: impl FnOnce(&mut Weights),
+) -> Result<Vec<f32>> {
+    let (params, mut weights, state) = layer(case, topk);
+    change(&mut weights);
     let b = Backend::new();
     <Layer as Mixer<Backend, Dense>>::check(
         &params,
@@ -194,7 +206,7 @@ fn run(case: &Case, topk: usize, cuts: &[usize]) -> Result<Vec<f32>> {
         rheon_core::ir::Passing::NONE,
     )?;
     let mut kept: Kept = LayerState::empty(&b, &state)?;
-    let ends = cuts.iter().copied().chain([ROWS]);
+    let ends = cuts.iter().copied().chain([rows]);
     let mut all = Vec::new();
     for (start, end) in [0].into_iter().chain(cuts.iter().copied()).zip(ends) {
         let at = Place {
@@ -291,9 +303,35 @@ fn the_layer_in_pieces_is_the_whole() {
         let each: Vec<usize> = (1..ROWS).collect();
         for cuts in [&[5, 13, 18][..], &[4, 8, 9], &each] {
             let pieces = run(&case, INDEX.index.topk, cuts).unwrap();
-            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&pieces), bits(&whole), "{t:?} {cuts:?}");
         }
+    }
+}
+
+#[test]
+fn a_step_whose_rows_see_no_more_blocks_than_they_keep_asks_nothing_of_the_index() {
+    // Rows through place 10 see at most the two blocks they keep; the row at 11 sees three.
+    let fits = 11;
+    let i = &INDEX.index;
+    assert!(!i.ranks(fits - 1, BlockOrder::ByPlace) && i.ranks(fits, BlockOrder::ByPlace));
+    for t in TYPES {
+        let case = Case::new(t);
+        let whole = run(&case, i.topk, &[]).unwrap();
+        // Index queries twice as wide as the index's, which any use of them refuses.
+        let wrong = |weights: &mut Weights| {
+            weights.reading.queries =
+                case.matrix("q_proj", [2 * HEADS * HEAD, HIDDEN], 0..2 * i.heads * i.dim);
+        };
+
+        // A step of the rows that fit, with the wrong index queries, then the rest: the bytes of the whole, which picks.
+        let fitted = run_with(&case, i.topk, (&[], fits), wrong).unwrap();
+        assert_eq!(bits(&fitted), bits(&whole[..fits * HIDDEN]), "{t:?}");
+        let pieces = run(&case, i.topk, &[fits]).unwrap();
+        assert_eq!(bits(&pieces), bits(&whole), "{t:?}");
+
+        // A step whose last row ranks uses them.
+        let refused = run_with(&case, i.topk, (&[], fits + 1), wrong);
+        assert_matches!(refused, Err(Error::Shape(_)), "{t:?}");
     }
 }
 

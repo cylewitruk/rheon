@@ -264,6 +264,35 @@ fn without_a_budget_a_row_reads_its_unfinished_block_alone() {
 }
 
 #[test]
+fn a_row_that_doesnt_rank_reads_the_places_unranked_gives() {
+    for order in [BlockOrder::ByPlace, BlockOrder::ByScore] {
+        for (topk, block, tail) in [
+            (8, 4, true),
+            (8, 4, false),
+            (0, 4, true),
+            (0, 2, true),
+            (6, 3, true),
+            (2, 1, false),
+        ] {
+            let index = PooledIndex {
+                topk,
+                block,
+                tail,
+                ..INDEX
+            };
+            // A sequence's rows from its first through its last that doesn't rank, or 40.
+            let rows = (0..40).take_while(|&p| !index.ranks(p, order)).count();
+            let spans = [Span { start: 0, rows }];
+            let mut out = empty(&TensorDesc::new(DType::U32, [rows, index.picks()]));
+            run(|b, batch| b.expand_blocks(batch, &index, order, &spans, None, &mut out));
+
+            let want: Vec<Vec<usize>> = (0..rows).map(|p| index.unranked(p).collect()).collect();
+            assert_eq!(places(&out, index.picks()), want, "{order:?} {index:?}");
+        }
+    }
+}
+
+#[test]
 fn scores_are_divided_as_the_authors_divide_them() {
     // Two sums apart by one step whose scores, divided by `√2`, are not; the earlier, smaller one wins then.
     #[expect(

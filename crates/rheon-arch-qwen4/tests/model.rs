@@ -5,8 +5,10 @@
 use std::{
     assert_matches,
     cell::Cell,
-    fs,
-    sync::{Arc, Mutex},
+    fs, io,
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use rheon_arch_qwen4::{Config, Experts, FeedKind, LayerKind, hash, names, spec};
@@ -14,8 +16,8 @@ use rheon_arch_qwen35::Route as Parted;
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture as _, Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft,
-    Drive, ExpertArithmetic, Queue as _, RecordArithmetic, Sequence, Step, TensorSource,
-    TensorView, best_token,
+    Drive, Error, ExpertArithmetic, GatherRows, Queue as _, RecordArithmetic, Result, Sequence,
+    Step, TableRows, TensorSource, TensorView, best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
@@ -31,7 +33,7 @@ use rheon_states::{KeptPaired, Or};
 use rheon_weights_safetensors::Safetensors;
 use serde_json::Value;
 
-use rheon_testing::host::HostRows;
+use rheon_testing::host::{Copied, HostRows};
 
 /// The model with experts, its tables' rows the host's if it was loaded so.
 type WithRows = Moe<Backend, HostRows>;
@@ -51,12 +53,23 @@ fn cut(mut config: Config, layers: usize) -> Config {
 mod common;
 
 use common::{
-    Asked, Moe, Plain, Routing, Source, bits, config, dense_on, document, fixture, guessing,
-    guessing_config, loaded, moe, off, resident, resolved, routed, run, source, tokens,
+    Asked, Moe, Plain, Routing, Source, bits, config, dense_on, document, encode, fixture,
+    guessing, guessing_config, loaded, moe, off, resident, resolved, routed, run, source, tokens,
 };
 
 fn dense(source: &Source, config: &Config) -> Plain {
     dense_on(&Arc::new(Backend::new()), config, &**source).unwrap()
+}
+
+/// The shape of a step of `tokens` of one sequence: a decode of one, else a prompt.
+const fn shape_of(tokens: &[u32]) -> StepShape {
+    if tokens.len() == 1 {
+        StepShape::Decode { sequences: 1 }
+    } else {
+        StepShape::Prefill {
+            tokens: tokens.len(),
+        }
+    }
 }
 
 /// The scores of every row of `tokens`, read as one step.
@@ -65,13 +78,7 @@ fn step<A: Drive<Backend>>(
     sequence: &mut Sequence<A::State, Backend>,
     tokens: &[u32],
 ) -> Vec<f32> {
-    let shape = if tokens.len() == 1 {
-        StepShape::Decode { sequences: 1 }
-    } else {
-        StepShape::Prefill {
-            tokens: tokens.len(),
-        }
-    };
+    let shape = shape_of(tokens);
     run(
         model,
         sequence,
@@ -439,6 +446,130 @@ fn opened_as(source: &Source, tensors: &impl TensorSource, names: &[Vec<String>]
     );
 }
 
+/// Where gathers of [`Failing`] rows fail.
+#[derive(Clone, Copy, Debug)]
+enum Fails {
+    /// When asked for.
+    Asked,
+    /// When waited for, as a read that failed does.
+    Read,
+}
+
+/// A layer's rows as the host gathers them, whose gathers fail where `fails` says, while it says.
+struct Failing {
+    /// The rows.
+    rows: HostRows,
+    /// Where gathers fail, if they do.
+    fails: Arc<Mutex<Option<Fails>>>,
+}
+
+/// A gather of [`Failing`] rows.
+enum FailingGather {
+    /// Of rows, while gathers don't fail.
+    Rows(Copied),
+    /// One whose read failed.
+    Fails,
+}
+
+impl TableRows for Failing {
+    type Gather = FailingGather;
+
+    fn rows(&self) -> u64 {
+        self.rows.rows()
+    }
+
+    fn values(&self) -> (DType, usize) {
+        self.rows.values()
+    }
+
+    fn gather(&self, ids: &[u64]) -> Result<FailingGather> {
+        match *self.fails.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(Fails::Asked) => Err(Error::Unsupported("rows asked for while failing")),
+            Some(Fails::Read) => Ok(FailingGather::Fails),
+            None => self.rows.gather(ids).map(FailingGather::Rows),
+        }
+    }
+}
+
+impl GatherRows for FailingGather {
+    fn finish(self, out: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Rows(rows) => rows.finish(out),
+            Self::Fails => Err(Error::Io(io::Error::other("a read of rows failed"))),
+        }
+    }
+}
+
+/// Encodes a step of `tokens` after `sequence`'s, which fails; its error. The step is dropped unsubmitted, and the batches it committed
+/// before it failed are waited for, a minute at most.
+fn failed_step<A: Drive<Backend>>(
+    model: (&A, &A::Config),
+    sequence: &mut Sequence<A::State, Backend>,
+    tokens: &[u32],
+) -> Error {
+    let shape = (shape_of(tokens), Scored::Every);
+    let Err(error) = encode(model, sequence, tokens, shape, Asked::default()) else {
+        panic!("a step whose rows fail encoded");
+    };
+
+    let waited = Instant::now();
+    while sequence.is_busy() {
+        assert!(
+            waited.elapsed() < Duration::from_mins(1),
+            "a failed step's batches unresolved"
+        );
+        thread::yield_now();
+    }
+    error
+}
+
+#[test]
+fn a_step_whose_rows_fail_to_be_read_publishes_nothing() {
+    let source = source("moe");
+    let (config, tokens) = (config("moe"), tokens(&source));
+    let fails = Arc::new(Mutex::new(None));
+    let open = |names: &[String]| {
+        let rows = HostRows::of(&*source, names)?;
+        let fails = Arc::clone(&fails);
+        Ok(Failing { rows, fails })
+    };
+    let backend = Arc::new(Backend::new());
+    let held = resident(&*backend, &config, &source).unwrap();
+    let tensors = (&Dense, &*source);
+    let model =
+        routed::<Parted, OnHost, _, _, _, _>(backend, &config, tensors, held, &open).unwrap();
+    let at_hand = (&model, model.config());
+
+    // The scores of a prompt, then of decoding a token at a time.
+    let prompt = 9;
+    let mut straight = Sequence::new(model.state().unwrap());
+    let mut want = step(at_hand, &mut straight, &tokens[..prompt]);
+    for &token in &tokens[prompt..prompt + 2] {
+        want.extend(step(at_hand, &mut straight, &[token]));
+    }
+
+    // Each step fails, its rows asked for or read, once, before it runs: the sequence is where it was, and goes on as if it hadn't.
+    for failing in [Fails::Asked, Fails::Read] {
+        let mut sequence = Sequence::new(model.state().unwrap());
+        let mut got = Vec::new();
+        let mut at = 0;
+        for length in [prompt, 1, 1] {
+            let rows = &tokens[at..at + length];
+            *fails.lock().unwrap() = Some(failing);
+            let error = failed_step(at_hand, &mut sequence, rows);
+            match failing {
+                Fails::Asked => assert_matches!(error, Error::Unsupported(_), "{at}"),
+                Fails::Read => assert_matches!(error, Error::Io(_), "{at}"),
+            }
+            assert_eq!(sequence.position(), at, "{failing:?} at {at}");
+            *fails.lock().unwrap() = None;
+            got.extend(step(at_hand, &mut sequence, rows));
+            at += length;
+        }
+        assert_eq!(bits(&got), bits(&want), "{failing:?}");
+    }
+}
+
 #[test]
 fn an_opener_is_asked_for_each_layers_tables_in_order_and_only_then_are_rows_the_hosts() {
     let source = source("moe");
@@ -480,7 +611,7 @@ struct FirstOnly<'a, T> {
 impl<T: TensorSource> OpenTables for FirstOnly<'_, T> {
     type Rows = HostRows;
 
-    fn open(&self, names: &[String]) -> rheon_core::Result<Option<HostRows>> {
+    fn open(&self, names: &[String]) -> Result<Option<HostRows>> {
         let first = self.asked.replace(self.asked.get() + 1) == 0;
         first.then(|| HostRows::of(self.tensors, names)).transpose()
     }

@@ -34,9 +34,10 @@ pub type Mixer = Either<GatedDelta, IndexedAttention>;
 - **Built:** the mixers above; LoRA terms on `Attention`'s products, while `GatedDelta`, one kernel, takes none yet; and
   `Attention`'s backward (`MixerBack`) for grouped and gated keys.
   `Indexed` runs where its index's pieces are: the CPU and Metal. Its picks are `best_blocks`, which scores a step's rows in groups
-  and keeps their best by parts one chooses: a scorer (`Rectified`, Qwen4's; `Weighted`, GLM-5's) and a selector (`Best`).
+  and keeps their best by parts one chooses: a scorer (`Rectified`, Qwen4's; `Weighted`, GLM-5's) and a selector (`Best`). A call
+  where no row ranks reads each row's places as ranges and makes no index queries.
 - **Tested** on the CPU: Qwen4's attention layer with its index against its authors' public code, and the layer in pieces against
-  the whole (`tests/attention.rs`); a scorer and a selector of a test's own through `best_blocks` (`tests/picks.rs`); attention's backward against autograd in `torch` and numerical gradients
+  the whole, a step where no row ranks the bytes of one that picks, asking nothing of the index's queries (`tests/attention.rs`); a scorer and a selector of a test's own through `best_blocks` (`tests/picks.rs`); attention's backward against autograd in `torch` and numerical gradients
   (`tests/attention_back.rs`). Through the models that use it, on Metal, and on CUDA with the CPU in the device's place only.
 - **Measured:** the scan of Qwen4's index on Metal, with that family
   ([parts on Metal](../rheon-arch-qwen4/docs/parts-on-metal.md)).

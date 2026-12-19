@@ -32,6 +32,8 @@ mod pool;
 mod rotate;
 pub mod sources;
 
+use std::ops::Range;
+
 use rheon_core::{
     Backend, DType, DeviceBuffer as _, Error, Profile, Result, TensorDesc, WeightArithmetic,
 };
@@ -215,6 +217,15 @@ impl PooledIndex {
             0
         };
         blocks * self.block + unfinished
+    }
+
+    /// The places that the row at `place` reads if it doesn't [rank](Self::ranks), ascending, as [`ExpandBlocks`] lists them: its
+    /// first complete blocks, then, if it reads its unfinished block, that block's places through `place`. With no blocks kept, that
+    /// block's alone.
+    pub const fn unranked(&self, place: usize) -> Range<usize> {
+        let reads = self.reads(place);
+        let end = if self.tail { place + 1 } else { reads };
+        end - reads..end
     }
 
     /// Whether the row at `place` ranks its blocks, and reads those it keeps in `order`, if it keeps any (`topk ≥ block`):
