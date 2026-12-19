@@ -67,10 +67,10 @@ dropped), going back, and choosing on the device. Its own tests are two. What it
 follow-ups, stopped reads, checks, limits, choices on the device), and for a model that guesses its next token by `drafting_suite!`,
 and by `right_guess_suite!` for one whose guesses come right (GLM-5's alone). `rheon` runs it over the made-up family's models, and GLM-5's, Qwen4's and Llama's tests over their own
 made-up models, on the CPU; the builder's engines run on it too, on Metal and on real checkpoints. It isn't measured apart from the engines it
-runs. Open: memory budgets ([plan 2](../../docs/plans/02-plain-engine.md)), branches ([plan
-4](../../docs/plans/04-turns-and-prefixes.md)), the device's decision of a check in it
-([#177](https://github.com/cylewitruk/rheon/issues/177)), several conversations at once ([plan
-50](../../docs/plans/50-shared-engine.md)).
+runs. Open: memory budgets ([plain engine and memory](https://github.com/cylewitruk/rheon/issues/282)), branches
+([turns, shared starts and forks](https://github.com/cylewitruk/rheon/issues/288)), the device's decision of a check in it
+([#177](https://github.com/cylewitruk/rheon/issues/177)), several conversations at once
+([#160](https://github.com/cylewitruk/rheon/issues/160)).
 
 ## To know
 

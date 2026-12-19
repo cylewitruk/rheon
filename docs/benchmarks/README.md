@@ -2,7 +2,7 @@
 
 rheon's measured records, a folder a subject. What measures a model itself, how far it is from its authors' code, its checkpoint and its own
 parts, is in its family's crate (`crates/rheon-arch-*/docs/`), whose readme also lists what was measured on that model under a
-subject here. A plan's measured sections move into one of these, whole, in the change that closes the plan or cuts it down.
+subject here. What a plan's step measures moves into one of these in the change that finishes the step.
 
 | Subject | Holds |
 | ---- | ---- |

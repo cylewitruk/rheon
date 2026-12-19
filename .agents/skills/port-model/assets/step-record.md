@@ -20,7 +20,7 @@ adoption, so a fresh session can resume without asking again. -->
 
 | | |
 | ---- | ---- |
-| Plan | <docs/plans/NN-name.md> |
+| Plan | <its tracker issue> |
 | Accepted base | <commit, or "staged" plus the latest backup's name> |
 | Last adopted | <step, review round, verdict> |
 | Reviewer saw | <which final edits the reviewer saw; any applied after, by agreement> |

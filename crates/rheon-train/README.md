@@ -53,8 +53,9 @@ is bitwise one that never stopped ([measured](../../docs/benchmarks/training/a-l
 [training](../../docs/benchmarks/training/README.md)). No Metal or CUDA backend implements `AddGradient` or `AdamStep`, so
 training runs on the CPU alone.
 
-Open, in [plan 35](../../docs/plans/35-backward.md): sequences longer than a step and replays (step 5), then experts, and the
-[checks steps 1 to 4 left](../../docs/plans/35-backward.md#checks-that-steps-1-to-4-left). No real checkpoint has been trained.
+Open, in [backward passes](https://github.com/cylewitruk/rheon/issues/322):
+[sequences longer than a step and replays](https://github.com/cylewitruk/rheon/issues/323), then experts, and the checks that what is
+built left, each in its step. No real checkpoint has been trained.
 
 ## To know
 

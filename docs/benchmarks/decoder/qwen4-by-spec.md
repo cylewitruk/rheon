@@ -1,7 +1,7 @@
 # Qwen4 by spec
 
 What making both of Qwen4's models its spec cost and saved: the lines its crate lost, and what a next family of several models
-writes. The change is plan 48's step 4, from `93fc177` (before it) to `4950ce4` (#241, #242, #244, #245 and the pull request that made
+writes. The change runs from `93fc177` (before it) to `4950ce4` (#241, #242, #244, #245 and the pull request that made
 Qwen4 its spec); #234, #235, #239, #240 and #243, between them, touched neither Qwen4's crate nor the decoder, though #240 and #243
 changed how a full store of experts chooses what to evict, so speed is measured against `93fc177` with those two applied
 ([below](#speed-and-memory)).

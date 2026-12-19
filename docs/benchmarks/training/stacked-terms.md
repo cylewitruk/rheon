@@ -23,6 +23,6 @@ an Apple silicon host (its chip wasn't noted), in release; no revision was noted
 | `Stacked<LowRank>`, `h` kept | 1367.5 ms | 1360.6 ms | 1370.9 ms | 92.92 MiB | 20, 16 (40), 80, 18 | 40 |
 
 - **Stacking alone changes nothing measurable on the CPU:** one product for a group's `A`s is the same work in one pass. What it saves in
-  launches is a GPU's, and [not measured](../../plans/35-backward.md#order): only the CPU has the kernels.
+  launches is a GPU's, and [not measured](https://github.com/cylewitruk/rheon/issues/328): only the CPU has the kernels.
 - **Keeping `h` makes an update 1.9% faster** (the median, the arms' ranges apart) at the same peak, as each kept `h` stands for two `x ·
   Aᵀ`: the forward made again, and the backward's.

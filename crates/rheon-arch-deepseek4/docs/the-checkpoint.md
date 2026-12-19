@@ -58,4 +58,4 @@ No reference runs the whole checkpoint here, so this shows no distance from the 
 It came with [#94](https://github.com/cylewitruk/rheon/pull/94) (`7cfc294`); the host's chip wasn't noted. The builder's way of
 reading a folder changed since, and the checkpoint hasn't been opened through it
 ([#130](https://github.com/cylewitruk/rheon/issues/130)). Its speed isn't measured
-([open](../../../docs/plans/37-deepseek-v41.md#measured)).
+([open](https://github.com/cylewitruk/rheon/issues/341)).

@@ -1,8 +1,9 @@
 # Pruning and training
 
 rheon trains LoRA terms on a made-up Llama, on the CPU. The backward of routed experts, recurrent layers and other residuals,
-sequences longer than a step, pruned models and direct training aren't built: [plan 35](../plans/35-backward.md) has the design of
-training's rest, and the sections below marked so are constraints that everything else must leave room for.
+sequences longer than a step, pruned models and direct training aren't built:
+[backward passes](https://github.com/cylewitruk/rheon/issues/322) has the design of training's rest, and the sections below marked so are
+constraints that everything else must leave room for.
 
 | | Built | Where |
 | ---- | ---- | ---- |
@@ -23,7 +24,7 @@ What training promises of gradients and updates, beside [the forward's](numbers.
 | **Repeatable** | Every byte, for the same data, settings, chunk length, version and hardware |
 | **Independent** | Every byte, on qualified paths and for a fixed chunk length, whatever the values backward reads are kept, recomputed or spilled; whatever stores hold weights and parameters (resident, on demand, read from disk) and whatever they keep; in either order of work (by sequence or by layer, on qualified kernels); and for any number of ranks and any placement |
 | **Not independent of the chunk length** | Another length sums a parameter's gradient in another grouping |
-| **Forward unchanged** | An engine that trains, with no trainable terms or with each at its identity (LoRA's `B` zero), gives the plain engine's bytes. For a term that reads the base output, and for a zero bias given to a product that had none, only where a test shows it, per layout and profile ([terms](#terms); biases in [plan 35](../plans/35-backward.md#trainable-base-weights)) |
+| **Forward unchanged** | An engine that trains, with no trainable terms or with each at its identity (LoRA's `B` zero), gives the plain engine's bytes. For a term that reads the base output, and for a zero bias given to a product that had none, only where a test shows it, per layout and profile ([terms](#terms); biases in [trainable base weights](https://github.com/cylewitruk/rheon/issues/336)) |
 
 *Native* and *Replay* are qualified apart, per backend. A forward `Exact` claim says nothing of a backward's sums, which claim their
 own.
@@ -68,7 +69,7 @@ Not built.
 - **Expert leases are taken again for the backward pass;** its picks are known, so its reads can be planned. A step can keep
   values and commit nothing to its sequence.
 - **Across ranks,** the owning peer gets the rows, their unweighted output gradients and the picks' weights, and returns each
-  pick's input gradient and weight gradient ([plan 35](../plans/35-backward.md#experts-from-disk-on-several-hosts)). Today's expert
+  pick's input gradient and weight gradient ([#326](https://github.com/cylewitruk/rheon/issues/326)). Today's expert
   exchange (`Block::Exchange`) carries rows forward only.
 
 Of these, the trainer has adapters of the whole model; parameter stores, a layer alone, replays, and the backward of experts aren't
@@ -86,7 +87,9 @@ nothing.
   next chunk gives. So a chunk whose targets are all masked still has a backward when a later chunk reads what it wrote.
 - **It goes only as far as a parameter.** A stage has a backward if a gradient reaches it and it lies below a trainable parameter
   (`ParamUse`), also through what an earlier chunk's parameters gave a kept state. The forward values that those backwards read are
-  listed for the caller to keep, also values from below the lowest parameter.
+  listed for the caller to keep, also values from below the lowest parameter. A stage names what it adds to as a set (`ParamUse`): a
+  part's own (`Part`), a declaration's (`Declared`), a layer's routed experts', known only once a route lands (`Experts`), the rows of a
+  table that the step's tokens name (`Rows`), and the head's (`Ends`).
 - **Sums have one order.** A value that several stages read gets a gradient from each, summed by a `Block::GradSum` in the order
   backward visits its readers in the plan before passes: by each stage's place there (`Stage::origin`), latest first, a seed before
   all. A pass gives what it puts in a block's place that block's place, so the order doesn't depend on how experts are placed. Stages
@@ -98,7 +101,8 @@ nothing.
   Its stages can't be lowered yet.
 - **States.** A backward stage reads a state as the forward's step left it, and never writes it. Its block says which states' gradients
   it adds to or reads (`GradientUse`): a stage that read what the step wrote adds to that gradient, and the stage that wrote it takes the
-  sum.
+  sum. A state's gradient types are its `StateBack<B>` (`rheon-states`): today `Written`, the `f32` gradient of what one sequence's step
+  wrote, which `Rows` and `Either` implement.
 - **What is inside a block stays there:** its backward makes a gate or attention's weights again from its operands.
 
 **Lowering.** A model that makes statistics implements `Stats<B>`, and one whose stages' backwards run, `Trains<B>: Stats<B>`; a pass's
@@ -122,7 +126,8 @@ base)`. It belongs to the product, not to a weight format, so the base matrix ke
 - **A layer with terms** runs its products one by one with them, or, in a backend's fused form, its base products grouped as that
   form groups them and the terms after (Metal's feed-forward layer). With no term it is the plain layer.
 
-**In a model.** Each kind of part names a slot for each of its products (`type Terms<R>`), each an optional record. `Decoder` has slots on
+**In a model.** Each kind of part names a slot for each of its products (`type Terms<R>`), each an optional record, and its calls
+take them lent (`Terms<&T::Record>`), so a record held elsewhere fits the same calls. `Decoder` has slots on
 attention (its index's products too), feeds (also the one beside routed experts), n-grams, the head, and the layer that guesses with its
 join; `Glm5` on its dense layers, shared experts, head and join. Whole kernels (`GatedDelta`, GLM-5's attention), routed experts and routers take none.
 

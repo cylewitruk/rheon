@@ -241,6 +241,8 @@ same arithmetic, which give each row the same bytes.
 - Attention that reads keys where they lie (`Attend`, and `AttendPicked` of one source, read `Wide`) sums leaves of 32 places, merged
   in pairs as a tree that the row's reads alone shape, so a prompt, a decoded row and any cut of the keys' buffers give a row the same
   bytes.
+- **Steps from scores to weights** (`ScoreStep`: a function of each score, an offset, or a slope times distance, per head) are a list
+  that attention's kernel reads and applies in the same launch, at most four; more are refused.
 - **Reads by blocks.** `AttendPicked` of up to four sources reads `Blocks` (of 64 slots only), and `Wide` of more than one source, by a
   kernel that steps through a row's blocks in order (`ReadForm`). 8 heads of one key head go together where a key head has a multiple
   of 8, channels go in 8s and the GPU's threadgroup memory holds them; else `Blocks` goes a head at a time, and `Wide` by the tree. Heads together give a row the same bytes

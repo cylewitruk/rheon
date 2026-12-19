@@ -66,7 +66,7 @@ queue.commit(batch).wait_host()?;
 - **Measured:** gradients and updates ([training records](../../docs/benchmarks/training/README.md)); against the authors' code in
   each family's records ([benchmarks](../../docs/benchmarks/README.md)).
 - **Open:** whether *Portable*, the CPU's bytes on every tested GPU, becomes a profile
-  ([plan 0](../../docs/plans/00-numbers-and-speed.md#the-arithmetic-contract)).
+  ([the arithmetic contract](https://github.com/cylewitruk/rheon/issues/274)).
 
 ## To know
 

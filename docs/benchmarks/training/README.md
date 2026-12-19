@@ -2,7 +2,7 @@
 
 Gradients against their references, and an update's time, on the CPU but where a record says Metal. How it works is in
 [training](../../design/training.md); what isn't measured yet, real checkpoints first, is in
-[plan 35](../../plans/35-backward.md#measuring).
+[backward passes' plan](https://github.com/cylewitruk/rheon/issues/330).
 
 | Record | What was measured |
 | ---- | ---- |
