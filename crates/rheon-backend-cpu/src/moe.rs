@@ -13,8 +13,8 @@ use rheon_layers::{
     moe::{
         ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced,
         MoeEarly, MoeExperts, MoeRouted, MoeRouter, PickRows, RouterParams, RouterWeights, Sum,
-        Swiglu, check_early, check_experts, check_landed, check_list, check_rest, check_routed,
-        check_router, swiglu_record,
+        Swiglu, check_combine, check_early, check_experts, check_landed, check_list, check_rest,
+        check_routed, check_router, swiglu_record,
     },
 };
 
@@ -627,15 +627,7 @@ impl MoeCombine for Backend {
         route.validate()?;
         sum.check(activations, route.rows.len())?;
         let t = Element::new(activations.dtype)?;
-        t.rows(out, activations.width)?;
-        activations
-            .rows(route.rows.len())
-            .check_bytes(out.byte_len())?;
-        for part in parts {
-            activations
-                .rows(part.picks.len())
-                .check_bytes(part.rows.byte_len())?;
-        }
+        check_combine(activations, route, parts, out)?;
         let sources = route.locate(parts.iter().flat_map(|p| p.picks.iter().copied()))?;
         batch.run(Command::Moe(Box::new(Op::Combine(Combine {
             t,
@@ -682,15 +674,7 @@ impl MoeCombinePlaced for Backend {
         sum.check(activations, route.rows.len())?;
         check_landed(activations, picks, landed)?;
         let t = Element::new(activations.dtype)?;
-        t.rows(out, activations.width)?;
-        activations
-            .rows(route.rows.len())
-            .check_bytes(out.byte_len())?;
-        for part in parts {
-            activations
-                .rows(part.picks.len())
-                .check_bytes(part.rows.byte_len())?;
-        }
+        check_combine(activations, route, parts, out)?;
         if landed.place().byte_len() < 4 {
             return Err(Error::Shape("a place without its word".into()));
         }

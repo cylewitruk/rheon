@@ -119,11 +119,11 @@ impl backend::Backend for Backend {
     type Signal = Signal;
 
     fn alloc(&self, desc: &TensorDesc) -> Result<Buffer> {
-        self.allocate(byte_len(desc)?, 0, true)
+        self.allocate(desc.try_byte_len()?, 0, true)
     }
 
     fn alloc_unset(&self, desc: &TensorDesc) -> Result<Buffer> {
-        self.allocate(byte_len(desc)?, 0, false)
+        self.allocate(desc.try_byte_len()?, 0, false)
     }
 
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
@@ -145,11 +145,11 @@ impl backend::Backend for Backend {
     }
 
     fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
-        self.allocate(byte_len(desc)?, room, true)
+        self.allocate(desc.try_byte_len()?, room, true)
     }
 
     fn alloc_after(&self, before: &Buffer, desc: &TensorDesc) -> Result<Option<Buffer>> {
-        let next = before.0.after(byte_len(desc)?);
+        let next = before.0.after(desc.try_byte_len()?);
         Ok(next.map(|next| Buffer(Arc::new(next))))
     }
 
@@ -196,11 +196,6 @@ impl Blocks for Backend {
     fn take(block: &Block, range: Range<usize>) -> Result<Buffer> {
         Ok(Buffer(Arc::new(block.take(&range)?)))
     }
-}
-
-fn byte_len(desc: &TensorDesc) -> Result<usize> {
-    let len = desc.checked_byte_len();
-    len.ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))
 }
 
 /// Commands for one commit.

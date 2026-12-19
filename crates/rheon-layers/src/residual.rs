@@ -8,8 +8,8 @@ use std::fmt;
 
 use rheon_core::{Backend, Batch as _, DType, DeviceBuffer, Error, Result, TensorDesc, ir::Mix};
 
-use crate::base::Contribution;
 pub use crate::base::NormRounding;
+use crate::base::{Add, Contribution};
 
 /// A kind of residual.
 pub trait ResidualKind: 'static {
@@ -418,6 +418,28 @@ pub fn check_merge<D: DeviceBuffer>(
     check_start(params, out, streams)
 }
 
+/// Fails unless `mix` is a [`Plain`] residual's, which is nothing.
+pub fn check_unit<B: Backend>(mix: &Mix<B>) -> Result<()> {
+    match mix {
+        Mix::Unit => Ok(()),
+        Mix::Buffers(_) => Err(Error::Shape("a plain residual has no mix".into())),
+    }
+}
+
+/// A [`Plain`] residual's [`exit`](Residual::exit): `next = streams + output`.
+pub fn plain_exit<B: Add>(
+    backend: &B,
+    batch: &mut B::Batch,
+    params: &PlainParams,
+    [streams, output]: [&B::Buffer; 2],
+    mix: &Mix<B>,
+    next: &mut B::Buffer,
+) -> Result<()> {
+    check_unit(mix)?;
+    check_start(params, output, streams)?;
+    backend.add(batch, params.dtype, streams, output, next)
+}
+
 /// Checks the sizes of a [`HyperConnections`] call of [`Residual::enter`], before anything is encoded. Returns the number of rows.
 pub fn check_enter<B: Backend>(
     params: &HyperParams,
@@ -458,6 +480,27 @@ pub fn check_exit<'a, B: Backend>(
     params.post(rows).check_bytes(post.byte_len())?;
     params.comb(rows).check_bytes(comb.byte_len())?;
     Ok((rows, [post, comb]))
+}
+
+/// Checks the sizes of a [`GatedStreams`] call of [`Residual::exit`], before anything is encoded. Returns the number of rows, and the
+/// mix's injection.
+pub fn check_gated_exit<'a, B: Backend>(
+    params: &GatedParams,
+    streams: &B::Buffer,
+    output: &B::Buffer,
+    mix: &'a Mix<B>,
+    next: &B::Buffer,
+) -> Result<(usize, &'a B::Buffer)> {
+    let rows = check_start(params, output, streams)?;
+    params.streams(rows).check_bytes(next.byte_len())?;
+    let Mix::Buffers(mix) = mix else {
+        return Err(Error::Shape("gated streams need their mix".into()));
+    };
+    let [inject] = &mix[..] else {
+        return Err(Error::Shape("a gated mix is its injection".into()));
+    };
+    params.inject(rows).check_bytes(inject.byte_len())?;
+    Ok((rows, inject))
 }
 
 impl Default for HyperArithmetic {

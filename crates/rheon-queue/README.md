@@ -1,7 +1,7 @@
 # rheon-queue
 
-What a GPU backend's queues do apart from encoding commands for their device: the worker that runs a batch in parts, batches
-resolved in commit order, who uses which bytes of a memory, freed memory kept for reuse, and panics kept out of drivers. Use it to
+What a GPU backend's queues do apart from encoding commands for their device: batches committed to a worker, which runs each in
+parts, resolved in commit order, who uses which bytes of a memory, freed memory kept for reuse, and panics kept out of drivers. Use it to
 write a backend without writing these again.
 
 ## Where it fits
@@ -14,7 +14,7 @@ takes its `access`. It names no device. [Backends](../../docs/design/backends.md
 
 | Module | What it does |
 | ---- | ---- |
-| `worker` | Runs a batch in parts between its waits and checks: each encoded early, committed once its waits succeed |
+| `worker` | Runs a batch in parts between its waits and checks: each encoded early, committed once its waits succeed; `Commits` sends batches to it |
 | `order` | Resolves a queue's batches in commit order, whatever order they finish in, each with its own first error |
 | `access`, `grant` | Who uses which bytes of a memory; a part's hold on them, from its commit until its device finishes |
 | `freed` | Memories nobody uses any more, kept by size up to a limit, oldest first |
@@ -27,20 +27,22 @@ As `rheon-backend-cuda`'s queue does (`src/queue.rs`): the backend encodes and c
 batch.
 
 ```rust,ignore
-use rheon_queue::worker::{Parts, run};
+use rheon_queue::worker::{Commits, Job, Parts, run_batch};
 
 impl Parts<Command> for Encoding<'_> {
     type Prepared = Prepared;
     fn prepare(&mut self, part: Vec<Command>) -> Result<Prepared> { … }
-    fn commit(&mut self, prepared: Prepared) -> Result<Completion> { … }
+    fn commit(&mut self, prepared: Prepared, at: usize) -> Result<Completion> { … }
 }
 
-// On the worker thread, for each committed batch:
-let outcome = rheon_queue::contain(|| run(steps, &mut parts)).unwrap_or_else(panicked);
-match outcome {
-    Ok(()) => owner.ran(),
-    Err(error) => owner.fail_at(parts.committed, error),
-}
+// The queue commits batches; its worker thread runs each.
+let (commits, jobs) = Commits::new();
+thread::spawn(move || {
+    for Job { steps, owner, .. } in jobs {
+        run_batch(steps, &mut Encoding { owner: &owner, … }, &owner);
+    }
+});
+let done = commits.commit(batch.id, batch.steps, (batch.leases, batch.kept));
 ```
 
 ## State
@@ -50,8 +52,6 @@ match outcome {
 - **Measured:** looking only at the uses around a new one, beginning and ending a layer's 256 reads of a memory beside 15,360
   standing ones takes 28 µs, against 1.6 ms when every use was looked at, on an Apple M4 Max (64 GB) (the ignored test
   `uses_beside_a_large_stores_reads`; recorded in [Backends](../../docs/design/backends.md#gpu-queues-rheon-queue)).
-- **Open:** whether GPU plumbing that Metal and CUDA both write moves here
-  ([#134](https://github.com/cylewitruk/rheon/issues/134)).
 
 ## To know
 

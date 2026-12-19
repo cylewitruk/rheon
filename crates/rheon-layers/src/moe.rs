@@ -17,12 +17,13 @@ mod routed;
 
 pub use crate::base::{Binary, Elementwise, Unary};
 pub use cuts::{RouteBoundary, RoutedBlock, RoutedParts, boundaries};
-pub use parts::{ByParts, ExpertSteps, Formula, Steps, Values};
+pub use parts::{ByParts, ExpertSteps, Formula, Steps, Values, check_take};
 pub use route::{
     Best, DeviceRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores, OfScoresParams,
     Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, Raw, RoundedSoftmax,
     RouteSteps, Routes, Score, Sigmoid, Softmax, SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
-    check_packed, check_route_sizes, packed_router, parted_rows, router_values,
+    check_finish, check_logits, check_packed, check_route_sizes, packed_router, parted_rows,
+    router_values,
 };
 pub use routed::{
     ExactMoeRouted, ExactRouted, Kept, Listed, Lists, MakeRouted, MoeEarly, MoeRouted, OnHost,
@@ -503,6 +504,25 @@ impl<'a, B: Backend> Sum<'a, B> {
             Self::Weighted | Self::Added { shared: None } => Ok(()),
         }
     }
+}
+
+/// Checks a combine's buffers before anything is encoded: `out` holds a row of `activations` for each row of `route`, one at least, and
+/// each of `parts` one for each of its picks.
+pub fn check_combine<B: Backend>(
+    activations: &Activations,
+    route: &Routing,
+    parts: &[PickRows<'_, B>],
+    out: &B::Buffer,
+) -> Result<()> {
+    TensorDesc::count_rows(activations.dtype, activations.width, out.byte_len())?;
+    activations
+        .rows(route.rows.len())
+        .check_bytes(out.byte_len())?;
+    for part in parts {
+        let held = activations.rows(part.picks.len());
+        held.check_bytes(part.rows.byte_len())?;
+    }
+    Ok(())
 }
 
 /// Restores per-pick outputs to their places in the route and combines them.

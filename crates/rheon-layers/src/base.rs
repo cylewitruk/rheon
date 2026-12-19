@@ -323,6 +323,18 @@ pub trait Embedding<Q: QuantFormat>: Linear<Q> {
     }
 }
 
+/// Fails unless each of `tokens`, `u32`s, is below `limit`: rows of a matrix of `limit` rows.
+pub fn check_tokens(tokens: &[u8], limit: usize) -> Result<()> {
+    for token in tokens.as_chunks().0 {
+        let token = u32::from_le_bytes(*token);
+        if usize::try_from(token).is_ok_and(|token| token < limit) {
+            continue;
+        }
+        return Err(Error::Shape(format!("token {token} of {limit}")));
+    }
+    Ok(())
+}
+
 /// Copies of rows.
 pub trait CopyRows: Backend {
     /// Encodes the rows of `from`, each `width` bytes wide, one after another into `out`, which they fill, bit for bit.

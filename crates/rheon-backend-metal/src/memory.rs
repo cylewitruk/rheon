@@ -20,7 +20,7 @@ use rheon_queue::{
 };
 
 use crate::{
-    Backend, byte_len,
+    Backend,
     ready::{Ready, Wish},
 };
 
@@ -206,7 +206,7 @@ impl Allocation {
 
     /// Allocates a zeroed tensor.
     pub fn for_desc(backend: &Backend, desc: &TensorDesc) -> Result<Self> {
-        Self::new(backend, byte_len(desc)?)
+        Self::new(backend, desc.try_byte_len()?)
     }
 
     /// Tells these bytes from others.

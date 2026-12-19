@@ -1,17 +1,26 @@
-//! A queue's worker: runs a batch's steps in parts between its waits and checks.
+//! A queue's worker: runs a batch's steps in parts between its waits and checks, and the commits that bring it batches.
 
-use std::{collections::BTreeMap, convert::Infallible, mem, sync::Arc};
-
-use rheon_core::{
-    Error, Result,
-    backend::Completion as _,
-    host::{Completion, Outcome},
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    fmt, mem,
+    sync::{Arc, mpsc},
 };
 
-use crate::access::Use;
+use rheon_core::{
+    BatchId, Error, Result,
+    backend::Completion as _,
+    host::{Completion, Outcome, Signal},
+};
 
-/// A check that the worker runs on the host once the commands before it have succeeded, before it encodes those after it. [`run`]
-/// doesn't contain a panic in it: its caller does.
+use crate::{
+    access::Use,
+    contain,
+    order::{Order, Owner},
+};
+
+/// A check that the worker runs on the host once the commands before it have succeeded, before it encodes those after it. A panic in
+/// it fails the batch, as [`run_batch`] contains it.
 pub trait HostCheck {
     /// Runs the check.
     ///
@@ -41,17 +50,17 @@ pub enum Step<C, K = Infallible> {
 
 /// Encodes parts of commands, and commits them.
 ///
-/// [`run`] returns once every part is committed, not once the device has finished them. Until it has, the batch must stay
+/// [`run_batch`] returns once every part is committed, not once the device has finished them. Until it has, the batch must stay
 /// unresolved: whoever commits a part keeps a share in its batch until the part has finished, and fails the batch there if the part
-/// fails. A panic in [`prepare`](Self::prepare) or [`commit`](Self::commit) fails the batch; one in
-/// [`after_waits`](Self::after_waits) is for `run`'s caller to contain.
+/// fails. A panic in any of its methods fails the batch, as [`run_batch`] contains it.
 pub trait Parts<C> {
     /// A part, encoded but not committed. Dropped, it is never run.
     type Prepared;
     /// Encodes `part`.
     fn prepare(&mut self, part: Vec<C>) -> Result<Self::Prepared>;
-    /// Commits what was prepared, once nothing else uses what it uses, and returns its completion.
-    fn commit(&mut self, prepared: Self::Prepared) -> Result<Completion>;
+    /// Commits what was prepared, the batch's `at`th part, once nothing else uses what it uses, and returns its completion. A part
+    /// that fails afterwards fails the batch at `at`.
+    fn commit(&mut self, prepared: Self::Prepared, at: usize) -> Result<Completion>;
     /// The next part committed is the one after `waits`, by their place among the batch's waits.
     fn after_waits(&mut self, _waits: &[usize]) {}
 
@@ -64,7 +73,7 @@ pub trait Parts<C> {
 
 /// `f`'s result, a panic as a failure.
 fn contained<T>(f: impl FnOnce() -> Result<T>) -> std::result::Result<T, Arc<Error>> {
-    crate::contain(|| f().map_err(Arc::new)).unwrap_or_else(|| Err(panic()))
+    contain(|| f().map_err(Arc::new)).unwrap_or_else(|| Err(panic()))
 }
 
 /// `result`, unless a part in `running` fails: that comes first.
@@ -78,10 +87,28 @@ fn after_running<T>(
     result
 }
 
+/// Parts, and how many of them have been committed: the place of the next.
+struct Counted<'a, P> {
+    parts: &'a mut P,
+    committed: usize,
+}
+
+impl<P> Counted<'_, P> {
+    /// Commits `prepared` as the next part. It counts even if committing fails, so that its failure comes after every part before.
+    fn commit<C>(&mut self, prepared: P::Prepared) -> Result<Completion>
+    where
+        P: Parts<C>,
+    {
+        let at = self.committed;
+        self.committed += 1;
+        self.parts.commit(prepared, at)
+    }
+}
+
 /// Commits `part`, if there is any, after `running`, and returns its completion.
-fn commit<C>(
+fn commit<C, P: Parts<C>>(
     part: &mut Vec<C>,
-    parts: &mut impl Parts<C>,
+    parts: &mut Counted<'_, P>,
     running: &mut Vec<Completion>,
 ) -> std::result::Result<Option<Completion>, Arc<Error>> {
     if part.is_empty() {
@@ -89,7 +116,7 @@ fn commit<C>(
     }
     let part = mem::take(part);
     let committed = contained(|| {
-        let prepared = parts.prepare(part)?;
+        let prepared = parts.parts.prepare(part)?;
         parts.commit(prepared)
     });
     after_running(committed, running).map(Some)
@@ -118,7 +145,10 @@ fn failed(completion: &Completion) -> bool {
 /// fails, their outputs aren't known. They are dropped if a wait, or what is before them, fails first. Failures are reported in
 /// batch order, encoding's last; of adjacent waits, the first known to have failed. Commands after a wait for what has already
 /// failed aren't encoded.
-pub fn run<C, K: HostCheck, P: Parts<C>>(steps: Vec<Step<C, K>>, parts: &mut P) -> Outcome {
+fn run<C, K: HostCheck, P: Parts<C>>(
+    steps: Vec<Step<C, K>>,
+    parts: &mut Counted<'_, P>,
+) -> Outcome {
     let (mut part, mut steps) = (Vec::new(), steps.into_iter().peekable());
     // The parts committed, in order, not known to have succeeded yet.
     let mut running: Vec<Completion> = Vec::new();
@@ -160,10 +190,10 @@ pub fn run<C, K: HostCheck, P: Parts<C>>(steps: Vec<Step<C, K>>, parts: &mut P) 
                 }
                 let known = waits.iter().any(failed);
                 let prepared =
-                    (!after.is_empty() && !known).then(|| contained(|| parts.prepare(after)));
+                    (!after.is_empty() && !known).then(|| contained(|| parts.parts.prepare(after)));
                 // What runs fails before what is waited for, if at all: a wait for what never comes doesn't hold that up, and nor does
                 // a failure of everything.
-                let failure = parts.failure();
+                let failure = parts.parts.failure();
                 let mut watched = running.clone();
                 watched.extend(failure.iter().cloned());
                 if !Completion::wait_all(&waits, &watched) {
@@ -178,7 +208,7 @@ pub fn run<C, K: HostCheck, P: Parts<C>>(steps: Vec<Step<C, K>>, parts: &mut P) 
                 running.retain(|done| !succeeded(done));
                 if let Some(prepared) = prepared {
                     let prepared = after_running(prepared, &mut running)?;
-                    parts.after_waits(&unresolved);
+                    parts.parts.after_waits(&unresolved);
                     let committed = contained(|| parts.commit(prepared));
                     let committed = after_running(committed, &mut running)?;
                     running.push(committed);
@@ -196,6 +226,67 @@ pub fn run<C, K: HostCheck, P: Parts<C>>(steps: Vec<Step<C, K>>, parts: &mut P) 
     Ok(())
 }
 
+/// Runs a committed batch's `steps` with `parts`, in parts between its waits and checks, and tells `owner` how that went: every part committed, or a failure
+/// after every part committed, a panic as one. Whoever commits a part fails the batch if the part fails.
+pub fn run_batch<C, K: HostCheck, P>(
+    steps: Vec<Step<C, K>>,
+    parts: &mut impl Parts<C>,
+    owner: &Owner<P>,
+) {
+    let mut parts = Counted {
+        parts,
+        committed: 0,
+    };
+    let outcome = contain(|| run(steps, &mut parts)).unwrap_or_else(|| Err(panic()));
+    match outcome {
+        Ok(()) => owner.ran(),
+        Err(error) => owner.fail_at(parts.committed, error),
+    }
+}
+
+/// A committed batch, as its queue's worker takes it: its steps, and its share in how it resolves.
+pub struct Job<C, K, P> {
+    /// The batch's identity.
+    pub id: BatchId,
+    /// What it runs.
+    pub steps: Vec<Step<C, K>>,
+    /// Its share in how it resolves, for [`run_batch`].
+    pub owner: Owner<P>,
+}
+
+/// A queue's committing side: sends batches to its worker, and resolves them in the order they were committed, each holding `P` until
+/// then.
+pub struct Commits<C, K, P> {
+    submit: mpsc::Sender<Job<C, K, P>>,
+    order: Arc<Order<P>>,
+}
+
+impl<C, K, P> Commits<C, K, P> {
+    /// A queue's committing side, and the jobs for its worker.
+    pub fn new() -> (Self, mpsc::Receiver<Job<C, K, P>>) {
+        let (submit, jobs) = mpsc::channel();
+        let order = Order::new();
+        (Self { submit, order }, jobs)
+    }
+
+    /// Commits batch `id`, of `steps`, which holds `pinned` until it resolves, and returns its completion.
+    pub fn commit(&self, id: BatchId, steps: Vec<Step<C, K>>, pinned: P) -> Completion {
+        let (signal, done) = Signal::new();
+        let sent = self.order.add(signal, pinned, |owner| {
+            self.submit.send(Job { id, steps, owner })
+        });
+        // If the worker is gone, the job comes back, and dropping its owner fails `done`.
+        drop(sent);
+        done
+    }
+}
+
+impl<C, K, P> fmt::Debug for Commits<C, K, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Commits").finish_non_exhaustive()
+    }
+}
+
 /// A function that commits a part, for tests: preparing a part only keeps it.
 #[cfg(test)]
 impl<C, F: FnMut(Vec<C>) -> Result<Completion>> Parts<C> for F {
@@ -205,7 +296,7 @@ impl<C, F: FnMut(Vec<C>) -> Result<Completion>> Parts<C> for F {
         Ok(part)
     }
 
-    fn commit(&mut self, part: Vec<C>) -> Result<Completion> {
+    fn commit(&mut self, part: Vec<C>, _at: usize) -> Result<Completion> {
         self(part)
     }
 }
@@ -236,16 +327,27 @@ mod tests {
     };
 
     use rheon_core::{
-        Error, Result,
+        BatchId, Error, Result,
         backend::Completion as _,
         host::{Completion, Outcome, Signal},
     };
 
-    use super::{Parts, run, strongest, succeeded};
-    use crate::access::Use;
+    use super::{Commits, Counted, Parts, run as run_counted, run_batch, strongest, succeeded};
+    use crate::{access::Use, order::Owner};
 
     /// Steps of numbered commands, without checks.
     type Step = super::Step<i32>;
+
+    /// Runs `steps` with `parts`, counting its parts from the first.
+    fn run(steps: Vec<Step>, parts: &mut impl Parts<i32>) -> Outcome {
+        run_counted(
+            steps,
+            &mut Counted {
+                parts,
+                committed: 0,
+            },
+        )
+    }
 
     fn resolved(outcome: Outcome) -> Completion {
         let (signal, done) = Signal::new();
@@ -382,7 +484,7 @@ mod tests {
             }
         }
 
-        fn commit(&mut self, part: Vec<i32>) -> Result<Completion> {
+        fn commit(&mut self, part: Vec<i32>, _at: usize) -> Result<Completion> {
             let done = self
                 .commits
                 .iter()
@@ -689,7 +791,7 @@ mod tests {
             fn prepare(&mut self, part: Vec<i32>) -> Result<Vec<i32>> {
                 Ok(part)
             }
-            fn commit(&mut self, _part: Vec<i32>) -> Result<Completion> {
+            fn commit(&mut self, _part: Vec<i32>, _at: usize) -> Result<Completion> {
                 Ok(resolved(Ok(())))
             }
             fn failure(&self) -> Option<Completion> {
@@ -717,6 +819,122 @@ mod tests {
         });
         assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
         assert_eq!(parts, [[1]]);
+    }
+
+    /// A committed batch's parts are told their places, and a failure to commit one fails the batch after those before it.
+    #[test]
+    fn a_committed_batch_runs_and_fails_at_its_part() {
+        struct Placed(Vec<usize>);
+        impl Parts<i32> for Placed {
+            type Prepared = Vec<i32>;
+            fn prepare(&mut self, part: Vec<i32>) -> Result<Vec<i32>> {
+                Ok(part)
+            }
+            fn commit(&mut self, part: Vec<i32>, at: usize) -> Result<Completion> {
+                self.0.push(at);
+                if part == [3] {
+                    return Err(Error::Backend("third".into()));
+                }
+                Ok(resolved(Ok(())))
+            }
+        }
+        let (commits, jobs) = Commits::<i32, _, ()>::new();
+        let cut = |part: i32| [Step::Run(part), Step::Cut];
+        let steps = |parts: &[i32]| parts.iter().copied().flat_map(cut).collect();
+
+        // Every part committed.
+        let done = commits.commit(BatchId::unique(), steps(&[1, 2]), ());
+        let job = jobs.recv().unwrap();
+        let mut placed = Placed(Vec::new());
+        run_batch(job.steps, &mut placed, &job.owner);
+        drop(job.owner);
+        done.wait_host().unwrap();
+        assert_eq!(placed.0, [0, 1]);
+
+        // The third fails to commit.
+        let done = commits.commit(BatchId::unique(), steps(&[1, 2, 3, 4]), ());
+        let job = jobs.recv().unwrap();
+        let mut placed = Placed(Vec::new());
+        run_batch(job.steps, &mut placed, &job.owner);
+        drop(job.owner);
+        assert!(failed_for(&done.wait_outcome(), "third"));
+        assert_eq!(placed.0, [0, 1, 2]);
+    }
+
+    /// A part that fails once committed fails its batch at its place, before a later part that failed to commit; and the batch
+    /// resolves only once the part has finished.
+    #[test]
+    fn a_committed_part_fails_its_batch_at_its_place() {
+        struct Sharing {
+            owner: Owner<()>,
+            running: Option<Owner<()>>,
+        }
+        impl Parts<i32> for Sharing {
+            type Prepared = Vec<i32>;
+            fn prepare(&mut self, part: Vec<i32>) -> Result<Vec<i32>> {
+                Ok(part)
+            }
+            fn commit(&mut self, part: Vec<i32>, at: usize) -> Result<Completion> {
+                if part == [2] {
+                    return Err(Error::Backend("second".into()));
+                }
+                assert_eq!(at, 0);
+                self.running = Some(self.owner.clone());
+                Ok(resolved(Ok(())))
+            }
+        }
+        let (commits, jobs) = Commits::<i32, _, ()>::new();
+        let steps = vec![Step::Run(1), Step::Cut, Step::Run(2)];
+        let done = commits.commit(BatchId::unique(), steps, ());
+        let job = jobs.recv().unwrap();
+        let mut parts = Sharing {
+            owner: job.owner.clone(),
+            running: None,
+        };
+        run_batch(job.steps, &mut parts, &job.owner);
+        drop((job.owner, parts.owner));
+
+        // The first part is still running.
+        assert!(done.poll().is_none());
+        let running = parts.running.take().unwrap();
+        running.fail_at(0, Arc::new(Error::Backend("first".into())));
+        drop(running);
+        assert!(failed_for(&done.wait_outcome(), "first"));
+    }
+
+    /// A part whose commit fails after it took its place, and that is still running, fails its batch at that place: what it reports
+    /// once it has finished comes before the commit's error.
+    #[test]
+    fn a_part_that_failed_to_commit_keeps_its_place() {
+        struct Partial {
+            owner: Owner<()>,
+            running: Option<(usize, Owner<()>)>,
+        }
+        impl Parts<i32> for Partial {
+            type Prepared = Vec<i32>;
+            fn prepare(&mut self, part: Vec<i32>) -> Result<Vec<i32>> {
+                Ok(part)
+            }
+            fn commit(&mut self, _part: Vec<i32>, at: usize) -> Result<Completion> {
+                self.running = Some((at, self.owner.clone()));
+                Err(Error::Backend("enqueue".into()))
+            }
+        }
+        let (commits, jobs) = Commits::<i32, _, ()>::new();
+        let done = commits.commit(BatchId::unique(), vec![Step::Run(1)], ());
+        let job = jobs.recv().unwrap();
+        let mut parts = Partial {
+            owner: job.owner.clone(),
+            running: None,
+        };
+        run_batch(job.steps, &mut parts, &job.owner);
+        drop((job.owner, parts.owner));
+
+        assert!(done.poll().is_none());
+        let (at, running) = parts.running.take().unwrap();
+        running.fail_at(at, Arc::new(Error::Backend("device".into())));
+        drop(running);
+        assert!(failed_for(&done.wait_outcome(), "device"));
     }
 
     #[test]

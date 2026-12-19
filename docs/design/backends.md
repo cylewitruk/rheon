@@ -98,7 +98,8 @@ CPU's blocks too:
 
 - **Worker.** Splits a batch at its waits and checks. A wait for what has already succeeded doesn't split it, so such work runs back to
   back. The part after a wait is encoded while what it waits for runs, and committed once that has succeeded, behind earlier parts that
-  may still run. Failures are reported in batch order.
+  may still run. Failures are reported in batch order. A queue's `Commits` send its batches to the worker, each with its share in how
+  it resolves; the worker tells each part its place in the batch, which a failure of the part reports.
 - **Order.** Batches resolve in commit order, each with its own first error; an earlier batch's error isn't inherited, and an empty
   batch never resolves before the work committed before it. A batch's leases stay held until just before it resolves.
 - **Access and grants.** Who uses which bytes of a memory: a host write waits for every other user, a host read for every writer; uses by

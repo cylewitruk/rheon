@@ -90,10 +90,7 @@ impl backend::Backend for Backend {
     type Signal = Signal;
 
     fn alloc(&self, desc: &TensorDesc) -> Result<Buffer> {
-        let len = desc
-            .checked_byte_len()
-            .ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
-        Ok(Buffer::from_bytes(zeros(len)?))
+        Ok(Buffer::from_bytes(zeros(desc.try_byte_len()?)?))
     }
 
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
@@ -120,8 +117,7 @@ impl backend::Backend for Backend {
     }
 
     fn alloc_after(&self, before: &Buffer, desc: &TensorDesc) -> Result<Option<Buffer>> {
-        let len = desc.checked_byte_len();
-        let len = len.ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
+        let len = desc.try_byte_len()?;
         let (memory, start) = (&before.0.memory, before.0.range.end);
         // Pinned memory is the other device's beyond its parts.
         if matches!(memory.bytes, Bytes::Pinned(_)) {

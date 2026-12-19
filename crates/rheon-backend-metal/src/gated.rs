@@ -2,12 +2,9 @@
 //! and the mean. A launch less (each threadgroup of `down` norming its rows itself) and a single launch (a threadgroup per tile
 //! of channels computing all of the low-rank values itself) were measured too; both were slower in every case.
 
-use rheon_core::{
-    Batch as _, DeviceBuffer as _, Error, Result, TensorDesc, backend::Backend as _, ir::Mix,
-};
+use rheon_core::{Batch as _, Error, Result, TensorDesc, backend::Backend as _, ir::Mix};
 use rheon_layers::residual::{
-    ExactResidual, GatedParams, GatedStreams, GatedWeights, Residual, Streams as _, check_gated,
-    check_start,
+    ExactResidual, GatedParams, GatedStreams, GatedWeights, Residual, check_gated, check_gated_exit,
 };
 
 use crate::{
@@ -236,15 +233,7 @@ impl Residual<GatedStreams> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
-        let rows = check_start(params, output, streams)?;
-        params.streams(rows).check_bytes(next.byte_len())?;
-        let Mix::Buffers(mix) = mix else {
-            return Err(Error::Shape("gated streams need their mix".into()));
-        };
-        let [inject] = &mix[..] else {
-            return Err(Error::Shape("a gated mix is its injection".into()));
-        };
-        params.inject(rows).check_bytes(inject.byte_len())?;
+        let (rows, inject) = check_gated_exit::<Self>(params, streams, output, mix, next)?;
         let scalar = Scalar::new(params.dtype)?;
         let launch = Launch {
             kernel: Kernel::new(Family::Residual, "gated_inject", &[scalar.to_string()]),

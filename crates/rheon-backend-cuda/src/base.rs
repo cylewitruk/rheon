@@ -12,7 +12,7 @@ use rheon_layers::base::{
     Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, Elementwise, Embedding,
     ExactGroupedLinear, ExactLinear, GroupedLinear, GroupedLinearTransposed, LayerNorm, Linear,
     LowRankProduct, NormParams, Operation, Read, RmsNorm, RmsNormOnce, Unary, Usage,
-    check_layer_norm,
+    check_layer_norm, check_tokens,
 };
 use rheon_queue::worker::HostCheck;
 
@@ -461,13 +461,7 @@ pub struct Tokens {
 impl Tokens {
     fn run(&self) -> Result<()> {
         let bytes = self.written.read()?;
-        for token in bytes.as_chunks().0 {
-            let token = u32::from_le_bytes(*token);
-            if usize::try_from(token).is_ok_and(|token| token < self.limit) {
-                continue;
-            }
-            return Err(Error::Shape(format!("token {token} of {}", self.limit)));
-        }
+        check_tokens(&bytes, self.limit)?;
         self.checked.write(0, &bytes)
     }
 }
