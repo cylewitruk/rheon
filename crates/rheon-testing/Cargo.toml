@@ -16,6 +16,7 @@ half.workspace = true
 rheon-core.workspace = true
 rheon-decoder = { workspace = true, optional = true }
 rheon-layers.workspace = true
+rheon-sample.workspace = true
 rheon-states.workspace = true
 rheon-weights-safetensors.workspace = true
 

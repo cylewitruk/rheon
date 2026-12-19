@@ -15,6 +15,8 @@
 #![forbid(unsafe_code)]
 
 mod table;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use table::{ScaledGather, ScaledRows};
 

@@ -37,6 +37,13 @@ pub fn reordered_completions_resolve_independently<B: ReadBack>(device: &Device<
     assert_eq!(read_bytes(backend, &out), [1]);
 }
 
+/// A signal dropped before it completes abandons its completion.
+pub fn a_dropped_signal_abandons_its_completion<B: ReadBack>(device: &Device<B>) {
+    let (read, loaded) = device.backend.host_completion().unwrap();
+    drop(read);
+    assert_matches!(loaded.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Abandoned));
+}
+
 /// Failed read leaves output untouched and propagates.
 pub fn failed_read_leaves_output_untouched_and_propagates<B: ReadBack>(device: &Device<B>) {
     let backend = &device.backend;
@@ -115,25 +122,37 @@ pub fn waiting_before_the_producer_exists_does_not_block_the_submitter<B: ReadBa
     assert_eq!(read_bytes(backend, &out), [1]);
 }
 
-/// Queued batches resolve after their queue is dropped.
+/// Queued batches resolve after their queue is dropped: the one waiting on a dropped signal fails, and those behind it, empty or
+/// not, run once the worker is free.
 pub fn queued_batches_resolve_after_their_queue_is_dropped<B: ReadBack>(device: &Device<B>) {
     let backend = &device.backend;
-    let queue = backend.new_queue().unwrap();
-    let (read, loaded) = backend.host_completion().unwrap();
     let one = upload_bytes(backend, &[1]);
-    let mut out = backend.alloc(&desc(1)).unwrap();
-    let mut blocked = queue.batch();
-    blocked.wait(&loaded);
-    let done1 = queue.commit(blocked);
-    let mut behind = queue.batch();
-    (device.copy)(&mut behind, &one, &mut out).unwrap();
-    let done2 = queue.commit(behind);
-    drop(queue);
-    drop(read);
-    assert_matches!(done1.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Abandoned));
-    // The queue is in order: the batch behind it still runs once the worker is free.
-    done2.wait_host().unwrap();
-    assert_eq!(read_bytes(backend, &out), [1]);
+    // An empty batch right behind the one that fails, then one that copies; and the other way round.
+    for empty_first in [true, false] {
+        let queue = backend.new_queue().unwrap();
+        let (read, loaded) = backend.host_completion().unwrap();
+        let mut out = backend.alloc(&desc(1)).unwrap();
+        let mut blocked = queue.batch();
+        blocked.wait(&loaded);
+        let done = queue.commit(blocked);
+        let copy = |queue: &B::Queue, out: &mut B::Buffer| {
+            let mut behind = queue.batch();
+            (device.copy)(&mut behind, &one, out).unwrap();
+            queue.commit(behind)
+        };
+        let behind = if empty_first {
+            [queue.commit(queue.batch()), copy(&queue, &mut out)]
+        } else {
+            [copy(&queue, &mut out), queue.commit(queue.batch())]
+        };
+        drop(queue);
+        drop(read);
+        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Abandoned));
+        for done in behind {
+            done.wait_host().unwrap();
+        }
+        assert_eq!(read_bytes(backend, &out), [1], "empty first {empty_first}");
+    }
 }
 
 /// Commands run in order within and across batches.

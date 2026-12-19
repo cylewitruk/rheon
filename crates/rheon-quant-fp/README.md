@@ -34,7 +34,7 @@ let values = matrix.values().unwrap();
 - **Tested** on the CPU against DeepSeek-V4.1's public code (`tests/fixtures/generate.py`): decoded values, the model's three
   roundings in blocks and their packing here; products against the same fixture in the CPU's and Metal's tests (Metal on Apple
   silicon); CUDA's against the CPU, with the CPU in the device's place only. Tables of rows are tested where they are read
-  (`rheon-experts-ssd`, `rheon-arch-deepseek4`).
+  (`rheon-experts-ssd`, `rheon-arch-deepseek4`). Its `testing` feature gives other crates' tests its fixtures (`testing::fixtures`).
 - **Measured:** products of small floats on Metal, with DeepSeek-V4.1's family
   ([products on Metal](../rheon-arch-deepseek4/docs/products-on-metal.md)).
 - **Open:** NVFP4 and other block formats are planned, not built ([crates](../../docs/design/crates.md#crate-layout)).

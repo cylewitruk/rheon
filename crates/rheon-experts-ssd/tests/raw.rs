@@ -3,7 +3,7 @@
 
 #![cfg(unix)]
 
-use std::{assert_matches, collections::BTreeMap, fs, path::Path, slice, sync::Arc};
+use std::{assert_matches, collections::BTreeMap, fs, slice, sync::Arc};
 
 use rheon_core::{
     Activations, DType, Error, Expert, ExpertCatalog, ExpertKey, GatherRows as _, Set,
@@ -11,7 +11,7 @@ use rheon_core::{
 };
 use rheon_experts::{Reader as _, SourceReader};
 use rheon_experts_ssd::{DiskRows, Disks, Reading, Safetensors};
-use rheon_quant_fp::{BlockFloat, ScaledRows};
+use rheon_quant_fp::{BlockFloat, ScaledRows, testing};
 use rheon_weights_safetensors::{Checkpoint, Laid, header};
 
 mod common;
@@ -39,8 +39,7 @@ impl Expert for Ffn {
 /// A folder holding `rheon-quant-fp`'s fixture, a checkpoint in DeepSeek-V4.1's stored types.
 fn checkpoint(name: &str) -> TempDir {
     let dir = TempDir::new(name);
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../rheon-quant-fp/tests/fixtures/block_floats.safetensors");
+    let fixture = testing::fixtures().path("block_floats.safetensors");
     fs::copy(fixture, dir.path().join("model.safetensors")).unwrap();
     dir
 }

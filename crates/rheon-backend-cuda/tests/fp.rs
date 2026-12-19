@@ -2,7 +2,6 @@
 
 use std::assert_matches;
 
-use encodings::{BF16_MAX, model_encodings};
 use rheon_core::{
     Backend, BlockEncoding, DType, Dense, DenseMatrix, Error, HostMatrix as _, Layout as _,
     ReadBack, Result, TensorDesc, TensorView, WeightArithmetic,
@@ -11,10 +10,9 @@ use rheon_layers::base::{BiasedLinear, Embedding, GroupedLinear, Linear};
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
 use rheon_testing::{
     device::{output, upload},
+    ops::blocks::{BF16_MAX, model_encodings},
     values::{bytes, group_of, pattern, within_steps as same},
 };
-
-mod encodings;
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;

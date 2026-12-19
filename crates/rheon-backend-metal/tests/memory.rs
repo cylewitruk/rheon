@@ -9,11 +9,13 @@ use rheon_backend_metal::Backend;
 use rheon_core::{
     Backend as _, Completion as _, DType, DeviceBuffer as _, Error, Frozen, Queue as _, TensorDesc,
 };
-use rheon_testing::memory_contract;
+use rheon_testing::{held_memory_contract, memory_contract, overwrite_contract};
 
 mod common;
 
 memory_contract!(device());
+held_memory_contract!(device());
+overwrite_contract!(device());
 
 /// A pinned buffer's memory stays where it is, and isn't given to another buffer, after the buffer is dropped; one that shares its
 /// memory isn't pinned.

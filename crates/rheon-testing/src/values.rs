@@ -31,6 +31,12 @@ pub fn floats(dtype: DType, bytes: &[u8]) -> Vec<f32> {
     TensorView::new(desc, bytes).unwrap().to_f32s().unwrap()
 }
 
+/// The 32-bit words in `bytes`.
+pub fn words(bytes: &[u8]) -> Vec<u32> {
+    let words = bytes.as_chunks().0.iter();
+    words.map(|&w| u32::from_le_bytes(w)).collect()
+}
+
 /// The bits of each value.
 pub fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
@@ -153,6 +159,9 @@ pub fn hashed(count: usize, seed: u64) -> Vec<f32> {
         })
         .collect()
 }
+
+/// A maker of `count` made-up values, from a seed, of a size it is given.
+pub type Made = fn(usize, usize, f32) -> Vec<f32>;
 
 /// `count` values around zero, up to `most`, from `seed`.
 pub fn around(count: usize, seed: usize, most: f32) -> Vec<f32> {

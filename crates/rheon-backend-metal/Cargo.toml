@@ -47,10 +47,11 @@ objc2-metal = { workspace = true, features = [
 
 [dev-dependencies]
 half.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["quant-fp", "quant-mlx"] }
+rheon-backend-cpu = { workspace = true, features = ["quant-fp", "quant-mlx", "testing"] }
 rheon-experts.workspace = true
 rheon-mixers.workspace = true
-rheon-quant-fp.workspace = true
+rheon-quant-fp = { workspace = true, features = ["testing"] }
+rheon-quant-mlx = { workspace = true, features = ["testing"] }
 rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true

@@ -3,8 +3,6 @@
 
 #![cfg(target_os = "macos")]
 
-use std::path::Path;
-
 use half::bf16;
 use rheon_backend_metal::{Backend, Form, Matrix, product_in, tiles};
 use rheon_core::{
@@ -12,7 +10,7 @@ use rheon_core::{
     TensorSource as _, TensorView, WeightArithmetic,
 };
 use rheon_layers::base::{GroupedLinear, Linear};
-use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
+use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors, testing};
 use rheon_testing::{
     device::{run, shaped as upload},
     values::{around as values, floats},
@@ -26,9 +24,7 @@ mod both;
 const FORMS: [Form; 1] = [Form::Packed];
 
 fn fixture() -> Safetensors<Vec<u8>> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    Safetensors::read(&dir.join("../rheon-quant-fp/tests/fixtures/block_floats.safetensors"))
-        .unwrap()
+    testing::fixtures().file("block_floats")
 }
 
 fn format(file: &Safetensors<Vec<u8>>) -> BlockFloat {
