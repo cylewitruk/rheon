@@ -5,11 +5,10 @@
 
 use std::{collections::HashSet, fmt::Write as _, fs, path::Path};
 
-use regex::Regex;
 use rheon_chat::{
     Arguments, Assistant, Content, Conversation, Defaults, Encoded, Error, Fallback, Format,
-    Grammar, HeaderLimits, Headers, Message, Part, Piece, Result, Settings, Tagged, Tags, Tool,
-    ToolChoice, ToolResult, Trim, header_limits,
+    FunctionBlocks, HeaderLimits, Headers, JsonOrText, Message, Names, Part, Piece, Repeats,
+    Result, Settings, Spacing, Tagged, Tags, Tool, ToolChoice, ToolResult, Trim, header_limits,
     json::{dumps, py_lstrip, py_rstrip, py_strip},
     tag,
 };
@@ -83,7 +82,7 @@ impl Qwen4 {
             whitespace: Headers::whitespace_ids(&tokens),
             tokens,
             tags,
-            calls: Calls::new(),
+            calls: calls(),
             defaults: Defaults::from_folder(folder, ends)?,
         })
     }
@@ -205,48 +204,14 @@ impl Format for Qwen4 {
 /// Qwen4's calls, read as its authors' `parse_assistant_response_ids` reads them: the ids between the call's tokens decoded, then
 /// `<function=NAME>` and `<parameter=KEY>` blocks by their regular expressions; each value JSON if it reads as JSON, else text, with
 /// no schema.
-#[derive(Clone, Debug)]
-pub struct Calls {
-    call: Regex,
-    parameter: Regex,
-}
+pub type Calls = FunctionBlocks<JsonOrText>;
 
-impl Calls {
-    fn new() -> Self {
-        Self {
-            call: Regex::new(r"(?s)\A\r?\n<function=(.*?)>\r?\n(.*?)</function>\r?\n\z")
-                .unwrap_or_else(|_| unreachable!()),
-            parameter: Regex::new(r"(?s)(?:\A|\r?\n)<parameter=(.*?)>\r?\n(.*?)\r?\n</parameter>")
-                .unwrap_or_else(|_| unreachable!()),
-        }
-    }
-}
-
-impl Grammar for Calls {
-    fn parse(
-        &self,
-        tokens: &Tokens,
-        ids: &[u32],
-    ) -> std::result::Result<(String, Vec<(String, String)>), String> {
-        let text = tokens.decode(ids);
-        let call = self
-            .call
-            .captures(&text)
-            .ok_or("invalid tool-call function/parameter markup")?;
-        let mut arguments: Vec<(String, String)> = Vec::new();
-        for parameter in self.parameter.captures_iter(&call[2]) {
-            // A repeated key keeps its first place and its last value, as a Python dict does.
-            match arguments.iter_mut().find(|(key, _)| *key == parameter[1]) {
-                Some((_, value)) => parameter[2].clone_into(value),
-                None => arguments.push((parameter[1].to_owned(), parameter[2].to_owned())),
-            }
-        }
-        Ok((call[1].to_owned(), arguments))
-    }
-
-    fn convert(&self, raw: &str, _schema: Option<&Value>) -> std::result::Result<Value, String> {
-        Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned())))
-    }
+fn calls() -> Calls {
+    let typing = JsonOrText {
+        text_if_string: false,
+    };
+    FunctionBlocks::new(Spacing::Lines, Names::Shortest, Repeats::LastValue, typing)
+        .malformed_as("invalid tool-call function/parameter markup")
 }
 
 /// The effort a request's thinking settings resolve to, by the authors' table; a conflict is refused. `OpenAI`'s `none` is the

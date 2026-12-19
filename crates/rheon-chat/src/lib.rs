@@ -8,6 +8,7 @@
 
 use std::{fmt, fs, path::Path};
 
+mod blocks;
 pub mod json;
 mod message;
 mod reply;
@@ -16,7 +17,9 @@ mod template;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod tool;
+mod typing;
 
+pub use blocks::{FunctionBlocks, Names, Repeats, Spacing};
 pub use message::{
     Arguments, Assistant, Content, Conversation, Message, Part, Phase, Piece, Settings, Tool,
     ToolCall, ToolResult,
@@ -31,6 +34,7 @@ pub use template::{Args, DeveloperAs, Template};
 pub use tool::{
     HeaderLimits, Headers, Limits, ToolChoice, header_limits, opens_reasoning, permitted,
 };
+pub use typing::{BySchema, JsonOrText, Typing};
 
 use rheon_tokens::Tokens;
 

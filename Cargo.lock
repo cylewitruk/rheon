@@ -1849,7 +1849,6 @@ name = "rheon-arch-qwen35"
 version = "0.1.0"
 dependencies = [
  "half",
- "regex",
  "rheon",
  "rheon-backend-cpu",
  "rheon-backend-cuda",
@@ -1876,7 +1875,6 @@ dependencies = [
 name = "rheon-arch-qwen4"
 version = "0.1.0"
 dependencies = [
- "regex",
  "rheon",
  "rheon-arch-qwen35",
  "rheon-arch-qwen4",
@@ -1982,6 +1980,7 @@ dependencies = [
  "jiff",
  "minijinja",
  "minijinja-contrib",
+ "regex",
  "rheon-chat",
  "rheon-core",
  "rheon-sample",
