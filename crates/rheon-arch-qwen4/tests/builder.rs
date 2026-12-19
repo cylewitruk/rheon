@@ -594,7 +594,7 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
         stacks: stacks(),
     };
     let home = names::<Affine>(&stacked).unwrap();
-    let spec = Qwen4Moe::spec(&running, &options, home).unwrap();
+    let spec = Qwen4Moe::spec(&running, &options, home, None).unwrap();
     let mut ready = Engine::composed(spec)
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .using_backend(Backend::new())

@@ -6,6 +6,7 @@ use rheon::{
     decoder::spec::Spec,
     experts_store::Home,
     family::{self, Family, Names, Reads, Routed, Specced, tagged_as},
+    tokens::Tokens,
 };
 use serde_json::Value;
 
@@ -69,7 +70,12 @@ impl family::Model for Qwen35 {
 impl Specced for Qwen35 {
     type Choices = Qwen35Choices;
 
-    fn spec(config: &Config, (): &(), home: Home) -> Result<Spec<Qwen35Choices>> {
+    fn spec(
+        config: &Config,
+        (): &(),
+        home: Home,
+        _: Option<&Tokens>,
+    ) -> Result<Spec<Qwen35Choices>> {
         spec(config, home)
     }
 }

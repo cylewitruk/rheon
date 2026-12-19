@@ -10,6 +10,7 @@ use std::iter;
 
 use half::bf16;
 use rheon_core::{BlockEncoding, DType, Minifloat, ScaleRule, TensorSource as _};
+use rheon_decoder::{Layout, Uses, Work};
 use rheon_quant_fp::{BlockFloat, INPUT_FLOOR};
 use rheon_testing::{fixtures::Fixtures, values};
 use rheon_weights_safetensors::Safetensors;
@@ -80,6 +81,14 @@ pub fn authors_cuts() -> Vec<usize> {
     let prompt = usize::try_from(ints(&r, "prompt")[0]).unwrap();
     let tokens = ints(&r, "tokens").len();
     iter::once(prompt).chain(prompt + 1..=tokens).collect()
+}
+
+/// What each layer's attention of `layout` uses, in order.
+pub fn attention_uses(layout: &Layout) -> impl Iterator<Item = &Uses> {
+    layout.iter().filter_map(|work| match work {
+        Work::Mixer(uses) => Some(uses),
+        _ => None,
+    })
 }
 
 /// How many `bf16` values lie between `a` and `b`, both `bf16`, counting from one to the next.

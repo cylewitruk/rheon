@@ -81,7 +81,10 @@ use rheon::{
         deepseek4::{DeepSeek4, DeepSeek4Family, TUNING},
         sections::EngineSettings,
     },
-    deepseek4::{Config, uses},
+    decoder::spec::{Resolved, Running},
+    deepseek4::{
+        CANDIDATES, Config, DeepSeekChoices, HOME, entries_name, picks_name, spec, token_map,
+    },
     family::{Family as _, Tensors},
     ir::{Bindings, Block, Bound, Mix, StepPlan, ValueId, ValueKind},
     layers::{
@@ -91,6 +94,7 @@ use rheon::{
     quant_fp::BlockFloat,
     safetensors::{Checkpoint, Mmap, Safetensors},
     settings::{Layers, Settings},
+    tokens::Tokens,
 };
 use rheon_states::{Or, RowTensor};
 use rheon_testing::{baselines::StateBytes, values};
@@ -274,12 +278,13 @@ enum Role {
     Logits,
 }
 
-/// A model of the cut on backend `B`.
+/// A model of the cut on backend `B`, built of its spec.
 trait CutModel<B: Runs>:
-    rheon::Drive<B, Config = Config, State = <Model<B> as Architecture<B>>::State> + Sized
+    rheon::Drive<B, Config = Running<DeepSeekChoices>, State = <Model<B> as Architecture<B>>::State>
+    + Sized
 {
-    /// Its settings.
-    fn model_config(&self) -> &Config;
+    /// What it runs with: its resolved spec, among it.
+    fn model_config(&self) -> &Running<DeepSeekChoices>;
     /// A sequence of it, empty.
     fn fresh(&self) -> Seq<B, Self>;
     /// Its route's settings.
@@ -289,7 +294,7 @@ trait CutModel<B: Runs>:
 macro_rules! cut_model {
     ($($backend:ty),*) => {$(
         impl CutModel<$backend> for RoutedModel<$backend, DeepSeek4, BlockFloat, Checkpoint<Mmap>> {
-            fn model_config(&self) -> &Config {
+            fn model_config(&self) -> &Running<DeepSeekChoices> {
                 self.config()
             }
 
@@ -334,10 +339,23 @@ fn cut_document() -> Json {
     serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
 }
 
+/// The cut's settings, as its `config.json` has them.
+fn cut_config() -> Config {
+    DeepSeek4Family::config(&cut_document()).unwrap()
+}
+
+/// The cut's spec of its settings `c` and its tokenizer, resolved: numbered as the model built of it is.
+fn cut_spec(c: &Config) -> Resolved<DeepSeekChoices> {
+    let tokenizer = path("DEEPSEEK_V41_CUT").join("tokenizer.json");
+    let (map, count) = token_map(&Tokens::from_tokenizer_json(tokenizer).unwrap()).unwrap();
+    let spec = spec(c, (&map.into(), count), HOME).unwrap();
+    spec.resolve().unwrap()
+}
+
 /// The cut's folder, and the settings it's built with: every expert held, none staying.
 fn cut_settings() -> (PathBuf, Settings) {
     let dir = path("DEEPSEEK_V41_CUT");
-    let counted = DeepSeek4Family::config(&cut_document()).unwrap();
+    let counted = cut_config();
     let experts = counted.layers.len() * counted.experts.routed;
     let changes = [
         format!("store.slots={experts}"),
@@ -358,22 +376,25 @@ fn metal() -> rheon::metal::Backend {
     rheon::metal::Backend::new().unwrap()
 }
 
-/// The values a model of `c` passes, in the order of its plan: of each layer that picks, its picks if a later layer reads them, then
-/// its candidates if a later index reads them.
-fn passed(c: &Config) -> Vec<Role> {
-    (0..c.layers.len())
-        .filter(|&l| c.indexes(l))
-        .flat_map(|l| {
-            let picks = c.picks_read(l).then_some(Role::Picks(l));
-            picks
-                .into_iter()
-                .chain(c.candidates_read(l).then_some(Role::Candidates(l)))
-        })
-        .collect()
+/// The values that `resolved`, a spec of a model of `c`, passes, in the order of its plan, which is that of their numbers: each layer's
+/// picks, by its name, and the candidates.
+fn passed(c: &Config, resolved: &Resolved<DeepSeekChoices>) -> Vec<Role> {
+    let role = |name: &String| {
+        if name == CANDIDATES {
+            return Role::Candidates(c.candidates.unwrap().0);
+        }
+        let picker = (0..c.layers.len()).find(|&l| picks_name(l) == *name);
+        Role::Picks(picker.unwrap())
+    };
+    resolved.values().iter().map(role).collect()
 }
 
-/// The roles of the values of `plan`, a step of a model of `c`.
-fn roles<B: rheon::Backend>(plan: &StepPlan<B>, c: &Config) -> BTreeMap<ValueId, Role> {
+/// The roles of the values of `plan`, a step of a model of `c` and of `resolved`.
+fn roles<B: rheon::Backend>(
+    plan: &StepPlan<B>,
+    c: &Config,
+    resolved: &Resolved<DeepSeekChoices>,
+) -> BTreeMap<ValueId, Role> {
     let stages = plan.stages();
     let outputs = || {
         stages
@@ -381,7 +402,8 @@ fn roles<B: rheon::Backend>(plan: &StepPlan<B>, c: &Config) -> BTreeMap<ValueId,
             .flat_map(|stage| stage.outputs.iter().copied())
     };
     let of = |kind| outputs().filter(move |&value| plan.kind(value) == Some(kind));
-    let mut roles: BTreeMap<ValueId, Role> = of(ValueKind::Passed).zip(passed(c)).collect();
+    let mut roles: BTreeMap<ValueId, Role> =
+        of(ValueKind::Passed).zip(passed(c, resolved)).collect();
     roles.extend(
         of(ValueKind::Route)
             .enumerate()
@@ -466,14 +488,14 @@ fn read<B: Runs, A: CutModel<B>>(
     tokens: &[u32],
     watch: &mut impl Watch<B>,
 ) -> Vec<f32> {
-    let c = model.model_config();
+    let (c, running) = (&cut_config(), model.model_config());
     let mut sequence = model.fresh();
     let (mut logits, mut start) = (Vec::new(), 0);
     for rows in tokens.chunks(chunk) {
         let count = rows.len();
-        let plan = plan_of::<B, A>(b, c, shape_of(count));
+        let plan = plan_of::<B, A>(b, running, shape_of(count));
         let step = Chunk {
-            roles: roles(&plan, c),
+            roles: roles(&plan, c, running.resolved()),
             plan: &plan,
             start,
             rows: count,
@@ -1215,7 +1237,7 @@ fn recorded<B: Runs, A: CutModel<B>>(
     prompt: &Prompt,
     follow: Follow<'_>,
 ) -> Ran {
-    let c = model.0.model_config();
+    let c = &cut_config();
     let reference = prompt.layers(c);
     let route = model.0.routing();
     let mut record = Record::new((c, route), prompt, &reference, follow);
@@ -1664,7 +1686,7 @@ fn compared<B: Runs, A: CutModel<B>>(
     bounds: Option<&Bounds>,
 ) -> Compared {
     let ran = recorded(b, model, prompt, Follow::Selections(Some(answers)));
-    let layers = layers(model.0.model_config(), prompt, &ran, bounds);
+    let layers = layers(&cut_config(), prompt, &ran, bounds);
     Compared { ran, layers }
 }
 
@@ -1675,10 +1697,7 @@ fn the_bounds_are_measured_on_a_prompt_apart_and_frozen() {
     let answers = Answers::read();
     let (c, compared) = on_cut!(cpu(), |b, model, chunk| {
         let how = (&calibrating, &answers);
-        (
-            model.model_config().clone(),
-            compared(&b, (model, chunk), how, None),
-        )
+        (cut_config(), compared(&b, (model, chunk), how, None))
     });
     ask(&compared.ran.requests);
     let (ran, layers) = (&compared.ran, &compared.layers);
@@ -1791,7 +1810,7 @@ fn the_cpu_reads_each_prompt_as_the_reference_within_the_calibrated_bounds() {
         let all: Vec<Compared> = (prompts.iter())
             .map(|p| compared(&b, (model, chunk), (p, &answers), Some(&bounds)))
             .collect();
-        (model.model_config().clone(), all)
+        (cut_config(), all)
     });
     let requests: Vec<Request> = (compared.iter())
         .flat_map(|s| s.ran.requests.iter().cloned())
@@ -1978,16 +1997,17 @@ impl<B: Runs> Watch<B> for Followed<'_, '_, '_> {
     }
 }
 
-/// The cut's settings and the params of its attention's states.
-fn states() -> (Config, States) {
+/// The cut's settings, its spec, and the params of its attention's states, numbered as the spec numbers them.
+fn states() -> (Config, Resolved<DeepSeekChoices>, States) {
     let (dir, _) = cut_settings();
     let document = cut_document();
     let c = DeepSeek4Family::config(&document).unwrap();
+    let resolved = cut_spec(&c);
     let format = BlockFloat::deserialize(&document["quantization_config"]).unwrap();
     // SAFETY: nothing changes the cut's files while the test runs.
     let tensors = unsafe { Checkpoint::map(&dir) }.unwrap();
-    let states = state_params_of(&cpu(), &c, (&format, &tensors));
-    (c, states)
+    let states = state_params_of(&cpu(), (&c, resolved.layout()), (&format, &tensors));
+    (c, resolved, states)
 }
 
 /// The tensors of `bf16` that an attention state of `params` keeps, each by its name and its width: not the raw rows of a group begun,
@@ -2102,6 +2122,8 @@ impl Staged {
 /// Feeds each stage of a read the outputs that `kept` kept of the stage before, once it has compared its own with them.
 struct Fed<'k> {
     c: &'k Config,
+    /// The spec of the model, which numbers its states.
+    resolved: &'k Resolved<DeepSeekChoices>,
     /// The reference's records of each layer, for its scores.
     reference: Vec<Recorded>,
     kept: &'k Keep<'k>,
@@ -2502,7 +2524,8 @@ impl<B: Runs> Watch<B> for Fed<'_> {
             }
         }
         for (layer, picks, counts) in mem::take(&mut self.picks) {
-            let state = uses(self.c, layer).unwrap().states[1].state;
+            let source = self.c.layers[layer].entries.unwrap();
+            let state = self.resolved.state(&entries_name(source)).unwrap();
             let (_, width) = tensors_of(&kept.states[&state])[1];
             let keys = ours[&state].0[1].chunks(width * 2);
             let theirs = kept.caches[&rows][&state].0[1].chunks(width * 2);
@@ -2522,7 +2545,7 @@ fn fed_stage_by_stage(prompts: &[Prompt], bounds: Option<&Staged>) -> (Staged, V
     if root.exists() {
         fs::remove_dir_all(&root).unwrap();
     }
-    let (c, states) = states();
+    let (c, resolved, states) = states();
     let kept: Vec<Keep<'_>> = on_cut!(cpu(), |b, model, chunk| {
         (prompts.iter())
             .map(|p| {
@@ -2574,6 +2597,7 @@ fn fed_stage_by_stage(prompts: &[Prompt], bounds: Option<&Staged>) -> (Staged, V
             .map(|(p, kept)| {
                 let mut fed = Fed {
                     c: &c,
+                    resolved: &resolved,
                     reference: p.layers(&c),
                     kept,
                     bounds,
@@ -2710,7 +2734,7 @@ fn metal_chained_against_the_reference_is_reported() {
     let prompts = prompts_of("DEEPSEEK_V41_CUT_RUNS", ORDERED, &calibrated);
     let (c, ran) = on_cut!(metal(), |b, model, chunk| {
         let ran = chained(&b, (model, chunk), &prompts);
-        (model.model_config().clone(), ran)
+        (cut_config(), ran)
     });
     let file = path("DEEPSEEK_V41_CUT_REPORT");
     report_chained(&c, &prompts, &ran, &calibrated.bounds, &file);
@@ -2723,7 +2747,7 @@ fn the_cpu_against_the_reference_in_torchs_order_is_reported() {
     let prompts = prompts_of("DEEPSEEK_V41_CUT_TORCH_RUNS", TORCH, &calibrated);
     let (c, ran) = on_cut!(cpu(), |b, model, chunk| {
         let ran = chained(&b, (model, chunk), &prompts);
-        (model.model_config().clone(), ran)
+        (cut_config(), ran)
     });
     let file = path("DEEPSEEK_V41_CUT_TORCH_REPORT");
     report_chained(&c, &prompts, &ran, &calibrated.bounds, &file);

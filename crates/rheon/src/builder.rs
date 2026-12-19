@@ -587,7 +587,7 @@ where
         let (stored, guessing, linking) = &settings.parts;
         tensors.read_by::<M>()?;
         let OfFamily(config) = self.model;
-        let folder = Folder::<M, F::Quant, T>::of(&tensors, config, &settings.options)?;
+        let folder = Folder::<M, F::Quant, T>::serving(&tensors, config, &settings.options)?;
         let made = self.backend.0.prepare(&settings.backend)?;
         let parts = (stored, guessing, linking);
         serve(&folder.source, &folder, made, parts, link, self.experts)
@@ -1400,18 +1400,41 @@ struct Folder<'a, M: FromFolder<Q>, Q: FromFiles, T: TensorSource + 'a> {
 }
 
 impl<'a, M: FromFolder<Q>, Q: FromFiles, T: Listed + 'a> Folder<'a, M, Q, T> {
-    /// That of `tensors`, of the config `config` selects, prepared as `options` say.
+    /// That of `tensors`, of the config `config` selects, prepared as `options` say, to run the model: alone, or routing to other ranks.
     fn of(
         tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
         config: ConfigSource<ConfigOf<M>>,
         options: &OptionsOf<M>,
+    ) -> Result<Self> {
+        Self::read(tensors, (config, options), M::prepare)
+    }
+
+    /// The same, to serve its experts ([`FromFolder::prepare_serving`]).
+    fn serving(
+        tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+        config: ConfigSource<ConfigOf<M>>,
+        options: &OptionsOf<M>,
+    ) -> Result<Self> {
+        Self::read(tensors, (config, options), M::prepare_serving)
+    }
+
+    /// That of `tensors`, of the config `config` selects, chosen and checked before any tensor is opened, prepared by `prepare` as
+    /// `options` say.
+    fn read(
+        tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+        (config, options): (ConfigSource<ConfigOf<M>>, &OptionsOf<M>),
+        prepare: impl FnOnce(
+            Opened<'a, T, Q>,
+            (ConfigOf<M>, &Value),
+            &OptionsOf<M>,
+        ) -> Result<M::Prepared<'a, T>>,
     ) -> Result<Self> {
         let chosen = tensors.chosen::<M>(config, options)?;
         let Chosen {
             running, document, ..
         } = &chosen;
         let opened = Opened::of::<M>(tensors, (running, document), options, true)?;
-        let prepared = M::prepare(opened, (running.clone(), document), options)?;
+        let prepared = prepare(opened, (running.clone(), document), options)?;
         Ok(Self {
             chosen,
             source: Source { prepared },

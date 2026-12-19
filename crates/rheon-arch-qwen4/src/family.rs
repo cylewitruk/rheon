@@ -250,12 +250,17 @@ impl Sizes for Qwen4_35BSizes {
 impl Specced for Qwen4Moe {
     type Choices = Qwen4Choices;
 
-    fn spec(config: &Config, _: &Options, home: Home) -> Result<Spec<Qwen4Choices>> {
+    fn spec(
+        config: &Config,
+        _: &Options,
+        home: Home,
+        _: Option<&Tokens>,
+    ) -> Result<Spec<Qwen4Choices>> {
         spec::spec(config, home)
     }
 
     /// The `model` section, which says whether it guesses.
-    fn shared(options: &Options) -> Result<Map<String, Value>> {
+    fn shared(options: &Options, _: &Value) -> Result<Map<String, Value>> {
         let model = serde_json::to_value(&options.model).map_err(failed)?;
         Ok(Map::from_iter([("model".into(), model)]))
     }
@@ -265,7 +270,12 @@ impl Specced for Qwen4Moe {
 impl Specced for Qwen4 {
     type Choices = DenseChoices;
 
-    fn spec(config: &Config, _: &Options, home: Home) -> Result<Spec<DenseChoices>> {
+    fn spec(
+        config: &Config,
+        _: &Options,
+        home: Home,
+        _: Option<&Tokens>,
+    ) -> Result<Spec<DenseChoices>> {
         spec::spec(config, home)
     }
 }

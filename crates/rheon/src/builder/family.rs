@@ -29,6 +29,7 @@ use rheon_mixers::Mixer;
 use rheon_predict::{Gate, Order};
 use rheon_settings::{self as settings, Sections, Settings};
 use rheon_states::States;
+use rheon_tokens::Tokens;
 use serde::{Deserialize as _, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -418,6 +419,16 @@ pub trait FromFolder<Q: FromFiles>: Model + ExpertSource<Q> {
         options: &OptionsOf<Self>,
     ) -> Result<Self::Prepared<'a, T>>;
 
+    /// Reads `tensors` once, as [`prepare`](Self::prepare) does, on a rank that serves its experts to the rank that routes, which needs
+    /// of the model only what runs them and what ranks share. By default as `prepare` does.
+    fn prepare_serving<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (ConfigOf<Self>, &Value),
+        options: &OptionsOf<Self>,
+    ) -> Result<Self::Prepared<'a, T>> {
+        Self::prepare(tensors, config, options)
+    }
+
     /// The values that ranks must share beside the config and how their experts are quantized.
     fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value;
 }
@@ -463,7 +474,9 @@ pub trait LoadRouted<B: Backend, Q: FromFiles>: ExpertSource<Q> {
 ///
 /// impl Specced for Wrong {
 ///     type Choices = Routing;
-///     # fn spec(_: &Config, _: &Options, _: Home) -> Result<Spec<Routing>> { unimplemented!() }
+///     # fn spec(_: &Config, _: &Options, _: Home, _: Option<&rheon::tokens::Tokens>) -> Result<Spec<Routing>> {
+///     #     unimplemented!()
+///     # }
 /// }
 ///
 /// # fn on<B>()
@@ -482,18 +495,34 @@ pub trait Specced: Model {
     /// Its choices.
     type Choices: Choices;
 
-    /// Its spec of `config`, the config that runs ([`Family::running`]), as `options` say, its tensors named where `home` says. Its
-    /// experts' records are read by the names it gives them, whatever its family names ([`Family::experts`]), which tell only how a
-    /// folder keeps them.
+    /// Whether its spec reads its folder's tokenizer (`tokenizer.json`), which the folder must then have. By default not.
+    const TOKENIZER: bool = false;
+
+    /// Its spec of `config`, the config that runs ([`Family::running`]), as `options` say, its tensors named where `home` says, handed
+    /// its folder's tokenizer where it reads one ([`TOKENIZER`](Self::TOKENIZER)), whether or not the engine takes text. Its experts'
+    /// records are read by the names it gives them, whatever its family names ([`Family::experts`]), which tell only how a folder keeps
+    /// them.
     fn spec(
         config: &ConfigOf<Self>,
         options: &OptionsOf<Self>,
         home: Home,
+        tokenizer: Option<&Tokens>,
     ) -> Result<Spec<Self::Choices>>;
 
-    /// What of `options` ranks must share beside the config, by name: each that changes what the spec computes. By default none.
-    fn shared(options: &OptionsOf<Self>) -> Result<Map<String, Value>> {
-        let _ = options;
+    /// The spec that a rank serving its experts prepares, which reads no tokenizer: its experts, their routers and its rows' type, as
+    /// [`spec`](Self::spec) has them. By default its spec, handed no tokenizer.
+    fn served(
+        config: &ConfigOf<Self>,
+        options: &OptionsOf<Self>,
+        home: Home,
+    ) -> Result<Spec<Self::Choices>> {
+        Self::spec(config, options, home, None)
+    }
+
+    /// What of `options`, and of its folder's `config.json`, `document`, ranks must share beside the config, by name: each that changes
+    /// what the spec computes. By default none.
+    fn shared(options: &OptionsOf<Self>, document: &Value) -> Result<Map<String, Value>> {
+        let _ = (options, document);
         Ok(Map::new())
     }
 }
@@ -515,29 +544,68 @@ impl<P> SpeccedSource<P> {
 type SpecPrepared<'a, M, T, Q> =
     <Spec<<M as Specced>::Choices> as ExpertSource<Q>>::Prepared<'a, T>;
 
-/// Its spec of its config, of the tensors of its folder, its experts' names its spec's; ranks share its rows' type and what its options
-/// say of what it computes (under `options`) beside its config.
+/// Its spec of its config, of the tensors of its folder, its experts' names its spec's; on a rank that serves, the spec it serves by
+/// ([`Specced::served`]). Ranks share its rows' type and what it says of its options and its folder's `config.json` (under `settings`)
+/// beside its config.
 impl<Q: FromFiles, M: Specced> FromFolder<Q> for M
 where
     Spec<M::Choices>: FromSpec<Q>,
 {
     fn prepare<'a, T: TensorSource + 'a>(
         tensors: Opened<'a, T, Q>,
-        (config, _): (ConfigOf<Self>, &Value),
+        (config, document): (ConfigOf<Self>, &Value),
         options: &OptionsOf<Self>,
     ) -> Result<Self::Prepared<'a, T>> {
-        let options_shared = Value::Object(M::shared(options)?);
-        let spec = M::spec(&config, options, tensors.home)?.prepare(tensors)?;
-        let rows = <Spec<M::Choices> as FromSpec<Q>>::resolved(&spec).rows();
-        // The options' under a name of their own, which none of theirs can take the place of.
-        let shared =
-            serde_json::json!({"activations": format!("{rows:?}"), "options": options_shared});
-        Ok(SpeccedSource { spec, shared })
+        let tokenizer = tokenizer::<M, _, _>(&tensors)?;
+        let spec = M::spec(&config, options, tensors.home, tokenizer.as_ref())?;
+        prepared::<M, _, _>(spec, tensors, options, document)
+    }
+
+    fn prepare_serving<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        (config, document): (ConfigOf<Self>, &Value),
+        options: &OptionsOf<Self>,
+    ) -> Result<Self::Prepared<'a, T>> {
+        let spec = M::served(&config, options, tensors.home)?;
+        prepared::<M, _, _>(spec, tensors, options, document)
     }
 
     fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
         prepared.shared.clone()
     }
+}
+
+/// `spec`, `M`'s, prepared of `tensors`, and what ranks share beside the config: its rows' type, and what `M` says of `options` and its
+/// folder's `config.json`, `document`.
+fn prepared<'a, M: Specced, Q: FromFiles, T: TensorSource + 'a>(
+    spec: Spec<M::Choices>,
+    tensors: Opened<'a, T, Q>,
+    options: &OptionsOf<M>,
+    document: &Value,
+) -> Result<SpeccedSource<SpecPrepared<'a, M, T, Q>>>
+where
+    Spec<M::Choices>: FromSpec<Q>,
+{
+    let settings = Value::Object(M::shared(options, document)?);
+    let spec = spec.prepare(tensors)?;
+    let rows = <Spec<M::Choices> as FromSpec<Q>>::resolved(&spec).rows();
+    // The model's settings under a name of their own, which none of theirs can take the place of.
+    let shared = serde_json::json!({"activations": format!("{rows:?}"), "settings": settings});
+    Ok(SpeccedSource { spec, shared })
+}
+
+/// The tokenizer of the folder of `tensors`, where `M`'s spec reads one ([`Specced::TOKENIZER`]). Fails for tensors without a folder,
+/// and for a folder without one.
+fn tokenizer<M: Specced, T, Q>(tensors: &Opened<'_, T, Q>) -> Result<Option<Tokens>> {
+    if !M::TOKENIZER {
+        return Ok(None);
+    }
+    let file = tensors.folder()?.join("tokenizer.json");
+    let tokenizer = Tokens::from_tokenizer_json(&file).map_err(|error| {
+        let name = M::Family::NAME;
+        Error::InvalidConfig(format!("{name}'s spec reads {}: {error}", file.display()))
+    })?;
+    Ok(Some(tokenizer))
 }
 
 /// Its spec's.
@@ -609,7 +677,8 @@ where
         options: &OptionsOf<Self>,
         tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model>> {
-        let resolved = M::spec(&config, options, tensors.home)?.resolve()?;
+        let tokenizer = tokenizer::<M, _, _>(tensors)?;
+        let resolved = M::spec(&config, options, tensors.home, tokenizer.as_ref())?.resolve()?;
         let (format, source) = (&tensors.format, &tensors.tensors);
         <Spec<M::Choices> as DenseSpec<B, Q>>::load(resolved, backend, format, source, tables)
     }

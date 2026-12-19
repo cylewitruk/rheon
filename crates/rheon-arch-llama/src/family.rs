@@ -71,7 +71,7 @@ impl Specced for Llama {
     type Choices = LlamaChoices;
 
     /// Its spec, its tensors under `model.` and `lm_head`, its family's one home.
-    fn spec(config: &Config, (): &(), _: Home) -> Result<Spec<LlamaChoices>> {
+    fn spec(config: &Config, (): &(), _: Home, _: Option<&Tokens>) -> Result<Spec<LlamaChoices>> {
         crate::spec(config)
     }
 }
