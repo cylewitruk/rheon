@@ -1,14 +1,14 @@
 //! Residuals.
 
 use rheon_core::{
-    Batch as _, DType, Error, Result, TensorDesc, TensorView, backend::Backend as _, ir::Mix,
+    Batch as _, DType, Result, TensorDesc, TensorView, backend::Backend as _, ir::Mix,
 };
 use rheon_layers::{
-    base::{Add as _, NormParams, RmsNorm as _, RmsNormOnce as _},
+    base::{NormParams, RmsNorm as _, RmsNormOnce as _},
     residual::{
         ExactResidual, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
         Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams, WriteBack, check_enter,
-        check_exit, check_merge, check_start, previous_pre,
+        check_exit, check_merge, check_start, plain_exit, previous_pre,
     },
 };
 
@@ -83,11 +83,7 @@ impl Residual<Plain> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
-        let Mix::Unit = mix else {
-            return Err(Error::Shape("a plain residual has no mix".into()));
-        };
-        check_start(params, output, streams)?;
-        self.add(batch, params.dtype, streams, output, next)
+        plain_exit(self, batch, params, [streams, output], mix, next)
     }
 
     fn merge(
@@ -427,15 +423,15 @@ impl<'a> Layer<'a> {
 mod tests {
     use std::assert_matches;
 
-    use rheon_core::{Backend as _, Queue as _};
+    use rheon_core::{Backend as _, Error, Queue as _};
 
     use crate::buffer;
 
     use rheon_layers::residual::HyperArithmetic;
 
     use super::{
-        Backend, Batch, Buffer, DType, Error, HyperConnections, HyperParams, HyperWeights, Mix,
-        Residual, Result, Streams as _, Use,
+        Backend, Batch, Buffer, DType, HyperConnections, HyperParams, HyperWeights, Mix, Residual,
+        Result, Streams as _, Use,
     };
 
     const PARAMS: HyperParams = HyperParams {

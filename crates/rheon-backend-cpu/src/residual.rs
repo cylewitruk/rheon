@@ -2,14 +2,14 @@
 
 use std::array;
 
-use rheon_core::{DType, DeviceBuffer as _, Error, Result, TensorDesc, ir::Mix};
+use rheon_core::{DType, DeviceBuffer as _, Result, TensorDesc, ir::Mix};
 use rheon_layers::{
-    base::{Add as _, Contribution, NormParams, RmsNormOnce as _, RmsNormOnceBack as _},
+    base::{Contribution, NormParams, RmsNormOnce as _, RmsNormOnceBack as _},
     residual::{
         ExactResidual, GatedParams, GatedStreams, GatedWeights, HyperConnections, HyperParams,
         HyperWeights, Merge, MixesFrom, NormRounding, Plain, PlainParams, PlainWeights, PreFrom,
         Residual, ResidualBack, Streams, WriteBack, check_enter, check_exit, check_gated,
-        check_merge, check_start, previous_pre,
+        check_gated_exit, check_merge, check_start, check_unit, plain_exit, previous_pre,
     },
 };
 
@@ -451,9 +451,7 @@ impl Residual<Plain> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
-        unit(mix)?;
-        check_start(params, output, streams)?;
-        self.add(batch, params.dtype, streams, output, next)
+        plain_exit(self, batch, params, [streams, output], mix, next)
     }
 
     fn merge(
@@ -489,14 +487,6 @@ impl Residual<Plain> for Backend {
 /// Every row is computed on its own, in a fixed order.
 impl ExactResidual<Plain> for Backend {}
 
-/// Fails unless `mix` is a plain residual's, which is nothing.
-fn unit(mix: &Mix<Backend>) -> Result<()> {
-    match mix {
-        Mix::Unit => Ok(()),
-        Mix::Buffers(_) => Err(Error::Shape("a plain residual has no mix".into())),
-    }
-}
-
 impl ResidualBack<Plain> for Backend {
     fn start_back(
         &self,
@@ -520,7 +510,7 @@ impl ResidualBack<Plain> for Backend {
         dmix: Option<&Mix<Self>>,
         dstreams: Contribution<'_, Self>,
     ) -> Result<()> {
-        dmix.map_or(Ok(()), unit)?;
+        dmix.map_or(Ok(()), check_unit)?;
         if let Some(dinput) = dinput {
             return self.merge_back(batch, params, &weights.norm, streams, dinput, dstreams);
         }
@@ -541,7 +531,7 @@ impl ResidualBack<Plain> for Backend {
         dnext: &Buffer,
         gradients: [Option<Contribution<'_, Self>>; 2],
     ) -> Result<Mix<Self>> {
-        unit(mix)?;
+        check_unit(mix)?;
         TensorDesc::count_rows(DType::F32, params.hidden, dnext.byte_len())?;
         // The next streams are the sum of both.
         for gradient in gradients.iter().flatten() {
@@ -606,15 +596,7 @@ impl Residual<GatedStreams> for Backend {
         next: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        let rows = check_start(params, output, streams)?;
-        params.streams(rows).check_bytes(next.byte_len())?;
-        let Mix::Buffers(mix) = mix else {
-            return Err(Error::Shape("gated streams need their mix".into()));
-        };
-        let [inject] = &mix[..] else {
-            return Err(Error::Shape("a gated mix is its injection".into()));
-        };
-        params.inject(rows).check_bytes(inject.byte_len())?;
+        let (_, inject) = check_gated_exit::<Self>(params, streams, output, mix, next)?;
         batch.run(Command::Residual(Op::Inject {
             t,
             params: *params,

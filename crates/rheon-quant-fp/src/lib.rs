@@ -379,7 +379,59 @@ pub enum BlockLayout {
     Dense(DenseLayout),
 }
 
+/// How a quantized [`BlockLayout`]'s values share their scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scaling {
+    /// The values' element type.
+    pub element: Minifloat,
+    /// Values of a row that share a scale.
+    pub block: usize,
+    /// Rows that share a row of scales.
+    pub shared: usize,
+    /// Rows of the first shared row of scales before the first row.
+    pub offset: usize,
+}
+
+impl Scaling {
+    /// The scale codes of `rows` rows of `cols` values, `cols / block` a row, from `stored`, the layout's scales, of which rows may
+    /// share one row.
+    ///
+    /// # Panics
+    ///
+    /// If `stored` doesn't hold them.
+    pub fn row_scales(&self, stored: &[u8], rows: usize, cols: usize) -> impl Iterator<Item = u8> {
+        let per_row = cols / self.block;
+        (0..rows).flat_map(move |row| {
+            let at = (self.offset + row) / self.shared * per_row;
+            stored[at..at + per_row].iter().copied()
+        })
+    }
+}
+
 impl BlockLayout {
+    /// How its values share their scales; `None` for unquantized ones.
+    pub const fn scaling(&self) -> Option<Scaling> {
+        match *self {
+            Self::Fp8 {
+                block: [block_rows, block_cols],
+                offset,
+                ..
+            } => Some(Scaling {
+                element: Minifloat::E4M3,
+                block: block_cols,
+                shared: block_rows,
+                offset,
+            }),
+            Self::Fp4 { block, .. } => Some(Scaling {
+                element: Minifloat::E2M1,
+                block,
+                shared: 1,
+                offset: 0,
+            }),
+            Self::Dense(_) => None,
+        }
+    }
+
     /// How a product with its matrices rounds its input; `None` for unquantized ones.
     pub const fn inputs(&self) -> Option<BlockEncoding> {
         match self {
@@ -586,16 +638,8 @@ impl BlockTensors<'_> {
     /// multiplies each block's sum by its scales, so that a large scale meets the sum, not each element.
     pub fn split(&self) -> Option<Split> {
         let [rows, cols] = self.shape;
-        // The element type, the block, and the first row of each scale row and how many rows share it.
-        let (element, block, offset, shared) = match self.layout {
-            BlockLayout::Fp8 {
-                block: [block_rows, block_cols],
-                offset,
-                ..
-            } => (Minifloat::E4M3, block_cols, offset, block_rows),
-            BlockLayout::Fp4 { block, .. } => (Minifloat::E2M1, block, 0, 1),
-            BlockLayout::Dense(_) => return None,
-        };
+        let scaling = self.layout.scaling()?;
+        let (element, block) = (scaling.element, scaling.block);
         if cols == 0 {
             return Some(Split {
                 elements: Vec::new(),
@@ -604,15 +648,8 @@ impl BlockTensors<'_> {
                 cols,
             });
         }
-        let per_row = cols / block;
-        let codes = self.parts[1].bytes();
-        let scales = (0..rows)
-            .flat_map(|row| {
-                let at = (offset + row) / shared * per_row;
-                codes[at..at + per_row]
-                    .iter()
-                    .map(|&code| Minifloat::E8M0.decode(code))
-            })
+        let scales = (scaling.row_scales(self.parts[1].bytes(), rows, cols))
+            .map(|code| Minifloat::E8M0.decode(code))
             .collect();
         let values: Vec<f32> = (0..=u8::MAX).map(|code| element.decode(code)).collect();
         let elements = (element.codes(self.parts[0].bytes()))

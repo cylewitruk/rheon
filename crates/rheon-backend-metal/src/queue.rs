@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     mem,
     ptr::NonNull,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::Duration,
 };
@@ -25,11 +25,12 @@ use rheon_core::{
     backend::{self, DeviceBuffer as _},
     host::Outcome,
 };
+use rheon_layers::base::check_tokens;
 pub use rheon_queue::kept::Kept;
 use rheon_queue::{
     access::{self, Use, User},
-    order::{Order, Owner},
-    worker::{self, HostCheck, Parts, run, strongest},
+    order::Owner,
+    worker::{self, Commits, HostCheck, Job, Parts, run_batch, strongest},
 };
 
 use crate::{
@@ -189,13 +190,7 @@ impl HostCheck for Check {
     /// Checks and copies the tokens.
     fn run(&self) -> Result<()> {
         let bytes = self.tokens.read();
-        for token in bytes.as_chunks().0 {
-            let token = u32::from_le_bytes(*token);
-            if usize::try_from(token).is_ok_and(|token| token < self.limit) {
-                continue;
-            }
-            return Err(Error::Shape(format!("token {token} of {}", self.limit)));
-        }
+        check_tokens(&bytes, self.limit)?;
         self.checked.write(0, &bytes)
     }
 }
@@ -262,8 +257,6 @@ impl backend::Batch<Backend> for Batch {
     }
 }
 
-type Job = (BatchId, Vec<Step>, Owner<Pins>);
-
 /// When each batch's command buffers were committed and run.
 type Times = Arc<Mutex<HashMap<BatchId, Vec<Ran>>>>;
 
@@ -300,8 +293,7 @@ pub fn host_time() -> f64 {
 #[derive(Debug)]
 pub struct Queue {
     id: QueueId,
-    submit: mpsc::Sender<Job>,
-    order: Arc<Order<Pins>>,
+    commits: Commits<Command, Check, Pins>,
     times: Option<Times>,
 }
 
@@ -341,33 +333,21 @@ pub fn spawn(
         times: times.clone(),
         sink,
     };
-    let (submit, jobs) = mpsc::channel::<Job>();
+    let (commits, jobs) = Commits::new();
     thread::Builder::new()
         .name("rheon-metal-queue".into())
         .spawn(move || {
-            for (id, steps, owner) in jobs {
+            for Job { id, steps, owner } in jobs {
                 let mut parts = Encoding {
                     worker: &worker,
                     id,
                     owner: &owner,
-                    committed: 0,
                     waited: Vec::new(),
                 };
-                let outcome =
-                    rheon_queue::contain(|| run(steps, &mut parts)).unwrap_or_else(panicked);
-                match outcome {
-                    Ok(()) => owner.ran(),
-                    // After every part committed: one of those that fails comes first.
-                    Err(error) => owner.fail_at(parts.committed, error),
-                }
+                run_batch(steps, &mut parts, &owner);
             }
         })?;
-    Ok(Queue {
-        id,
-        submit,
-        order: Order::new(),
-        times,
-    })
+    Ok(Queue { id, commits, times })
 }
 
 impl backend::Queue<Backend> for Queue {
@@ -391,22 +371,12 @@ impl backend::Queue<Backend> for Queue {
             leases,
             kept,
         } = batch;
-        let (signal, done) = Signal::new();
-        let sent = self.order.add(signal, (leases, kept), |owner| {
-            self.submit.send((id, steps, owner))
-        });
-        // If the worker is gone, the batch comes back, and dropping its owner fails `done`.
-        drop(sent);
-        done
+        self.commits.commit(id, steps, (leases, kept))
     }
 }
 
 fn panicked() -> Outcome {
-    Err(panic())
-}
-
-fn panic() -> Arc<Error> {
-    Arc::new(Error::Backend("Metal worker panicked".into()))
+    Err(Arc::new(Error::Backend("Metal worker panicked".into())))
 }
 
 struct Worker {
@@ -429,8 +399,6 @@ struct Encoding<'a> {
     worker: &'a Worker,
     id: BatchId,
     owner: &'a Owner<Pins>,
-    /// Parts committed so far.
-    committed: usize,
     /// The waits that the next part committed is after, if its times are kept.
     waited: Vec<usize>,
 }
@@ -478,7 +446,7 @@ impl Parts<Command> for Encoding<'_> {
         }
     }
 
-    fn commit(&mut self, encoded: Encoded) -> Result<Completion> {
+    fn commit(&mut self, encoded: Encoded, at: usize) -> Result<Completion> {
         let Encoded {
             commands,
             wanted,
@@ -498,8 +466,6 @@ impl Parts<Command> for Encoding<'_> {
             launches: part.iter().filter_map(Command::launched).collect(),
             steps,
         });
-        let at = self.committed;
-        self.committed += 1;
         autoreleasepool(|_| {
             on_completed(&commands, held, times, signal, (self.owner.clone(), at));
             commands.commit();

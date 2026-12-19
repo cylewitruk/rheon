@@ -591,6 +591,26 @@ pub trait PackedRoutes<S: Score, W: Weigh>: RouteSteps {
     ) -> Result<()>;
 }
 
+/// Checks a [`RouteSteps::logits`] call before anything is encoded, and returns its rows and experts: `x` holds rows of `hidden`
+/// values of the first type, one at least, `matrix` an `f32` row of `hidden` for each expert, `out` the experts' logits for each row in
+/// the second type, and `bias`, if any, an `f32` for each expert.
+pub fn check_logits<B: Backend>(
+    [from, to]: [DType; 2],
+    hidden: usize,
+    matrix: &B::Buffer,
+    bias: Option<&B::Buffer>,
+    x: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<[usize; 2]> {
+    let rows = TensorDesc::count_rows(from, hidden, x.byte_len())?;
+    let experts = TensorDesc::count_rows(DType::F32, hidden, matrix.byte_len())?;
+    TensorDesc::new(to, [rows, experts]).check_bytes(out.byte_len())?;
+    if let Some(bias) = bias {
+        TensorDesc::new(DType::F32, [experts]).check_bytes(bias.byte_len())?;
+    }
+    Ok([rows, experts])
+}
+
 /// Checks the sizes of a route of rows to `top` of `experts` each: `1 <= top <= experts <= 65,536`, as experts are numbered by a `u16`.
 pub fn check_route_sizes(experts: usize, top: usize) -> Result<()> {
     if top == 0 || top > experts || experts > 1 << 16 {
@@ -599,6 +619,21 @@ pub fn check_route_sizes(experts: usize, top: usize) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Checks a [`PackedRoutes::finish`] call before anything is encoded, and returns its rows: `logits` holds rows of the experts'
+/// logits, one at least, and `out` a packed route of as many rows.
+pub fn check_finish<B: Backend, W: fmt::Debug>(
+    params: &PartedParams<W>,
+    logits: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<usize> {
+    check_packed(params)?;
+    let rows = TensorDesc::count_rows(params.logits, params.experts, logits.byte_len())?;
+    packed_router(params)
+        .route(rows)
+        .check_bytes(out.byte_len())?;
+    Ok(rows)
 }
 
 /// Checks a [`Packed`] route's sizes ([`check_route_sizes`]).

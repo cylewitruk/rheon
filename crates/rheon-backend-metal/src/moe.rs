@@ -10,9 +10,9 @@ use rheon_layers::{
     moe::{
         ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced, MoeExperts,
         MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams,
-        RouterWeights, Softmax, Sum, Swiglu, check_experts, check_landed, check_packed,
-        check_router, experts_then_combine, packed_router, pick_order, pick_weights,
-        served_decodes, swiglu_record,
+        RouterWeights, Softmax, Sum, Swiglu, check_combine, check_experts, check_finish,
+        check_landed, check_router, experts_then_combine, pick_order, pick_weights, served_decodes,
+        swiglu_record,
     },
 };
 #[cfg(feature = "quant-mlx")]
@@ -213,11 +213,7 @@ impl PackedRoutes<Softmax, OfScores> for Backend {
         logits: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        check_packed(params)?;
-        let rows = TensorDesc::count_rows(params.logits, params.experts, logits.byte_len())?;
-        packed_router(params)
-            .route(rows)
-            .check_bytes(out.byte_len())?;
+        let rows = check_finish::<Self, _>(params, logits, out)?;
         let weigh = &params.weigh;
         // A softmax's scores are `f32`, so its weights are rounded to that, then to their own type.
         let to = Scalar::new(weigh.to.unwrap_or(DType::F32))?;
@@ -437,14 +433,7 @@ fn combine(
     sum.check(activations, route.rows.len())?;
     let (dtype, hidden) = (activations.dtype, activations.width);
     let scalar = Scalar::new(dtype)?;
-    TensorDesc::count_rows(dtype, hidden, out.byte_len())?;
-    activations
-        .rows(route.rows.len())
-        .check_bytes(out.byte_len())?;
-    for part in parts {
-        let held = activations.rows(part.picks.len());
-        held.check_bytes(part.rows.byte_len())?;
-    }
+    check_combine(activations, route, parts, out)?;
     let placed = placed.filter(|placed| !placed.picks.is_empty());
     let arena_values = match placed {
         Some(placed) if placed.place.byte_len() >= 4 => {

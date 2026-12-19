@@ -15,13 +15,12 @@ use std::{
 use rheon_core::{
     BatchId, Error, Lease, QueueId, Result,
     backend::{self, DeviceBuffer as _},
-    host::Outcome,
 };
 pub use rheon_queue::kept::Kept;
 use rheon_queue::{
     access::{self, Use, User},
-    order::{Order, Owner},
-    worker::{self, Parts, run, strongest},
+    order::Owner,
+    worker::{self, Commits, Job, Parts, run_batch, strongest},
 };
 
 use crate::{
@@ -188,14 +187,11 @@ impl backend::Batch<Backend> for Batch {
     }
 }
 
-type Job = (BatchId, Vec<Step>, Owner<Pins>);
-
 /// In-order queue: a stream, and a worker that puts batches on it.
 #[derive(Debug)]
 pub struct Queue {
     id: QueueId,
-    submit: mpsc::Sender<Job>,
-    order: Arc<Order<Pins>>,
+    commits: Commits<Command, Check, Pins>,
     /// Makes recording the next part's event fail, once.
     #[cfg(test)]
     fail_event: Arc<std::sync::atomic::AtomicBool>,
@@ -205,7 +201,7 @@ pub struct Queue {
 pub fn spawn(device: &Arc<Device>) -> Result<Queue> {
     let stream = Stream::new(device)?;
     let user = User::Queue(access::unique_id());
-    let (submit, jobs) = mpsc::channel::<Job>();
+    let (commits, jobs) = Commits::new();
     let (finished, finishing) = mpsc::channel::<Submitted>();
     let (started, starting) = mpsc::channel::<Result<()>>();
     #[cfg(test)]
@@ -236,23 +232,16 @@ pub fn spawn(device: &Arc<Device>) -> Result<Queue> {
             if !ok {
                 return;
             }
-            for (_id, steps, owner) in jobs {
+            for Job { steps, owner, .. } in jobs {
                 let mut parts = Encoding {
                     stream: &stream,
                     user,
                     owner: &owner,
                     finished: &finished,
-                    committed: 0,
                     #[cfg(test)]
                     fail_event: &fail,
                 };
-                let outcome =
-                    rheon_queue::contain(|| run(steps, &mut parts)).unwrap_or_else(panicked);
-                match outcome {
-                    Ok(()) => owner.ran(),
-                    // After every part committed: one of those that fails comes first.
-                    Err(error) => owner.fail_at(parts.committed, error),
-                }
+                run_batch(steps, &mut parts, &owner);
             }
         })?;
     for _ in 0..2 {
@@ -262,8 +251,7 @@ pub fn spawn(device: &Arc<Device>) -> Result<Queue> {
     }
     Ok(Queue {
         id: QueueId::unique(),
-        submit,
-        order: Order::new(),
+        commits,
         #[cfg(test)]
         fail_event,
     })
@@ -290,18 +278,8 @@ impl backend::Queue<Backend> for Queue {
             leases,
             kept,
         } = batch;
-        let (signal, done) = Signal::new();
-        let sent = self.order.add(signal, (leases, kept), |owner| {
-            self.submit.send((id, steps, owner))
-        });
-        // If the worker is gone, the batch comes back, and dropping its owner fails `done`.
-        drop(sent);
-        done
+        self.commits.commit(id, steps, (leases, kept))
     }
-}
-
-fn panicked() -> Outcome {
-    Err(Arc::new(Error::Backend("CUDA worker panicked".into())))
 }
 
 /// What a part holds until the device has finished it: its memory, and its commands.
@@ -391,8 +369,6 @@ struct Encoding<'a> {
     user: User,
     owner: &'a Owner<Pins>,
     finished: &'a mpsc::Sender<Submitted>,
-    /// Parts committed so far.
-    committed: usize,
     #[cfg(test)]
     fail_event: &'a std::sync::atomic::AtomicBool,
 }
@@ -444,7 +420,7 @@ impl Parts<Command> for Encoding<'_> {
         Some(self.stream.device().failure())
     }
 
-    fn commit(&mut self, prepared: Prepared) -> Result<Completion> {
+    fn commit(&mut self, prepared: Prepared, at: usize) -> Result<Completion> {
         let Prepared { part, wanted } = prepared;
         // Dropping kept values may have bound another context on this thread.
         self.stream.device().bind()?;
@@ -469,8 +445,6 @@ impl Parts<Command> for Encoding<'_> {
             Err(error) => return Err(enqueued.err().unwrap_or(error)),
         };
         let (signal, done) = Signal::new();
-        let at = self.committed;
-        self.committed += 1;
         let submitted = Submitted {
             event,
             held: Some(retiring.take()),

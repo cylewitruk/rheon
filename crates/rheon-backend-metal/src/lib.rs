@@ -205,7 +205,10 @@ impl backend::Backend for Backend {
     }
 
     fn alloc_unset(&self, desc: &TensorDesc) -> Result<Buffer> {
-        Ok(Buffer(Arc::new(Allocation::unset(self, byte_len(desc)?)?)))
+        Ok(Buffer(Arc::new(Allocation::unset(
+            self,
+            desc.try_byte_len()?,
+        )?)))
     }
 
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
@@ -232,12 +235,12 @@ impl backend::Backend for Backend {
     }
 
     fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
-        let len = byte_len(desc)?;
+        let len = desc.try_byte_len()?;
         Ok(Buffer(Arc::new(Allocation::with_room(self, len, room)?)))
     }
 
     fn alloc_after(&self, before: &Buffer, desc: &TensorDesc) -> Result<Option<Buffer>> {
-        let next = before.0.after(byte_len(desc)?);
+        let next = before.0.after(desc.try_byte_len()?);
         Ok(next.map(|next| Buffer(Arc::new(next))))
     }
 
@@ -266,11 +269,6 @@ impl backend::Backend for Backend {
     ) -> Result<()> {
         rheon_layers::base::CopyRows::copy_rows(self, batch, width, from, out)
     }
-}
-
-fn byte_len(desc: &TensorDesc) -> Result<usize> {
-    let len = desc.checked_byte_len();
-    len.ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))
 }
 
 /// Commands for one commit.
