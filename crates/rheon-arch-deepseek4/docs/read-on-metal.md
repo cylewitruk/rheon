@@ -64,4 +64,4 @@ rows. A cache cut into segments is joined by a copy each call, once where keys a
 at 131,072 entries, 4.4 ms of a decoded row.
 
 **Not measured:** `Blocks` over grown caches; `Wide` over them for 4 sequences and 512 rows
-([open](../../../docs/plans/37-deepseek-v41.md#not-yet-measured-or-shown)).
+([open](https://github.com/cylewitruk/rheon/issues/344)).

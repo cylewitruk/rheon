@@ -46,7 +46,7 @@ let mut ready = Engine::for_model::<Glm5>()
 - **Measured:** launches, products, palettes, escaped matrices and rows in place
   ([backends' records](../../docs/benchmarks/backends/README.md)); DeepSeek-V4.1's pieces with
   [its family](../rheon-arch-deepseek4/README.md#measured).
-- **Open:** tiled products for prompt speed ([Qwen4's plan](../../docs/plans/28-qwen4.md#matrix-products-of-many-rows)); kernels
+- **Open:** tiled products for prompt speed ([Qwen4's plan](https://github.com/cylewitruk/rheon/issues/314)); kernels
   compiled ahead of time and waits on the device ([roadmap](../../docs/roadmap.md#remaining-work-by-area)).
 
 ## To know

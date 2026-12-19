@@ -10,7 +10,7 @@ n-gram tables are read from disk, by token ids.
 - **For the builder, through the facade:** this crate doesn't depend on `rheon`. Its family and model for the builder,
   `rheon::builder::deepseek4::DeepSeek4`, and its preset, `TUNING` (`crates/rheon/ready/deepseek4.toml`, for one 48 GB Apple
   host), are in [`rheon`](../rheon) behind its `deepseek4` feature, until they move here
-  ([plan 37](../../docs/plans/37-deepseek-v41.md#its-wiring-in-its-familys-crate)).
+  ([#345](https://github.com/cylewitruk/rheon/issues/345)).
 - **Depends on** `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-experts` (where a checkpoint keeps its text
   model), `rheon-quant-fp` (its tables' planes, joined), `rheon-states` and `rheon-tokens`; on no backend.
   **Used by** `rheon` (feature `deepseek4`). Its tests run its candidate blocks on Metal and CUDA (`tests/devices.rs`), and so
@@ -21,7 +21,7 @@ n-gram tables are read from disk, by token ids.
   Not the checkpoint's vision encoder, nor its layers that guess a block of tokens.
 
 [Numbers](../../docs/design/numbers.md#deepseek-v41) owns where it differs from them, and
-[plan 37](../../docs/plans/37-deepseek-v41.md) what is open; the rest is in [the crate's documentation](src/lib.rs).
+[its plan](https://github.com/cylewitruk/rheon/issues/338) what is open; the rest is in [the crate's documentation](src/lib.rs).
 
 | Reads | How |
 | ---- | ---- |
@@ -67,7 +67,7 @@ let mut ready = Engine::for_model::<DeepSeek4>()
   reference ran it. Not through `rheon`, its speed not measured, and its folder not opened by today's builder
   ([#130](https://github.com/cylewitruk/rheon/issues/130)). `crates/rheon/tests/deepseek4_capture.rs`, ignored, writes every row's
   logits of each step of a fixed prompt and the ids read after it through the builder on Metal, to compare two revisions bitwise.
-- **Open,** in [plan 37](../../docs/plans/37-deepseek-v41.md#open-in-order): its chat format and serving, the real folder through
+- **Open,** in [its plan](https://github.com/cylewitruk/rheon/issues/338): its chat format and serving, the real folder through
   today's builder, its speed, memory and reads, and CUDA. On CUDA it would fail at its first layer of picked attention
   ([#122](https://github.com/cylewitruk/rheon/issues/122)).
 
@@ -75,7 +75,7 @@ let mut ready = Engine::for_model::<DeepSeek4>()
 
 DeepSeek-V4.1's device work on Metal, measured alone, and its distance from the authors' code: the made-up model's, and that of a cut
 of the real checkpoint. The whole checkpoint has run by token ids; its speed isn't
-[measured yet](../../docs/plans/37-deepseek-v41.md#measured).
+[measured yet](https://github.com/cylewitruk/rheon/issues/341).
 
 Its own records are in [`docs/`](docs); the others were measured on it under a [subject](../../docs/benchmarks/README.md).
 
@@ -95,5 +95,7 @@ Its own records are in [`docs/`](docs); the others were measured on it under a [
   authors' code is settled until the kernels' replacements are checked against the kernels' outputs.
 - **The authors' code reads a prompt from place 0, then a token a step;** it is held to rheon there, and prompts cut elsewhere
   are compared within rheon.
+- **Its route lands on the host** (`Parted`): its router picks by a bias, which `Packed` doesn't take, and Metal's route on the
+  device is `Softmax` alone.
 - **`testing`** adds the made-up model with the authors' runs of it, its layers and the whole on any backend, and how their outputs
   are compared with the authors', for tests of what runs a model.

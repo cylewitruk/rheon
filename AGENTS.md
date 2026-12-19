@@ -93,11 +93,11 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - Tests that need a device say so: `#[ignore = "needs a CUDA device"]` for CUDA, `#![cfg(target_os = "macos")]` for Metal.
   Without the device, check the test itself by running it once with the CPU backend in the device's place. A test has
   passed only where it ran; say where.
-- Design changes go into `docs/design/` first, or a plan in `docs/plans/` when they span several independently adopted changes,
+- Design changes go into `docs/design/` first, or a plan's issues when they span several independently adopted changes,
   and are reviewed until clean before implementation.
-- A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and any open plan it
-  affects, with it. What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), or for a model itself
-  in its family's crate's `docs/`; status links it, as does the design that uses its conclusion.
+- A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md) with it, and closes the
+  plan step it finishes. What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), or for a model
+  itself in its family's crate's `docs/`; status links it, as does the design that uses its conclusion.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
 - Issues: a title that starts with its area (`experts: …`), and a label for each area it touches, by namespace (`arch:`,
   `backend:`, `attention:`, `experts:`, `quant:`, `area:`), `waits:` for what it waits on, and its kind (`bug`, `enhancement`,
@@ -108,25 +108,30 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - **For work the maintainer has chosen to pursue, whose design spans several independently adopted changes.** A design one change
   carries goes straight into `docs/design/` with it. A defect, a small, clear task or a parked idea is an issue instead; a defect
   found in review is fixed in that round where it can be.
-- **Tracked by an issue.** Before a plan lands, it gets a tracker: the issue its work came from, or a new one, titled `plan(<area>):`
-  and its name (`plan(sched): several conversations, the main one first`) and labelled `needs-plan`. The plan links it under its
-  title; when the plan lands, the tracker links the plan and is labelled `plan` instead. Its design stays in the plan.
-- **A sub-issue for each step.** Each independently adopted step gets a sub-issue when its design lands, a later one too, titled to
-  stand alone (`sched: conversations take turns`); the tracker's list keeps the steps' order. An existing issue is reused only if it
-  covers exactly that step. Earlier pull requests
-  of a step refer to it, and the one that finishes it closes it. A plan without separate steps has its tracker alone.
-- **Holds only what is open.** When a step is accepted, its shared contracts and bounds move into `docs/design/`, its measurements into
-  records, and the step leaves the plan and its order; the other steps keep their numbers. A plan keeps no "as built" history.
+- **Lives in issues.** A plan is a tracker issue labelled `plan` and titled `plan(<area>):` and its name (`plan(sched): several
+  conversations, the main one first`), with a sub-issue for each independently adopted step, titled to stand alone (`sched:
+  conversations take turns`). The tracker's body holds what spans steps: the goal, constraints, shared decisions, dependencies and
+  what is left out. A step's body holds its whole current design and what shows it done. The sub-issue list holds the order and the
+  progress; a body repeats neither. An existing issue becomes a step only if it covers exactly that step. Work chosen from an issue
+  keeps that issue as its tracker, labelled `needs-plan` until its design is reviewed. A plan without separate steps has its tracker
+  alone.
+- **The repository holds what is built.** `docs/design/` describes what exists; a plan describes what is meant to change. Where they
+  disagree, the code and `docs/design/` hold until the change lands. Read a plan's issues when a task names them: the step assigned,
+  its tracker, and a dependency the step names. Never read every plan.
+- **Reviewed as text.** A design is reviewed until clean before it is built; the review keeps the text it read. Comments hold
+  discussion and findings, and what is accepted goes back into the body. Fetch a body again before editing it; if it changed since you
+  read it, reconcile first.
+- **Holds only what is open.** The pull request that finishes a step moves its shared contracts and bounds into `docs/design/`, its
+  measurements into records, updates status, and closes the step; a step's earlier pull requests refer to it. The tracker's body
+  changes after a merge only when a decision that spans steps changed. Closed issues keep their bodies.
 - **Waiting is an issue's job.** A step that waits on something nobody has (a device, a checkpoint), its main work built without it,
-  leaves the plan. Its sub-issue stays open, labelled for what it waits on (`waits:cuda` for a CUDA device), with the design it still
-  needs in short form and what could still be built meanwhile. When the wait ends, the maintainer decides whether it returns to a plan.
-- **Closed** when every designed step is accepted, when its steps all wait, or when the maintainer drops it. The file is deleted, and
-  links to it move in the same change. Its tracker closes, linking the plan's last revision: as completed when every step was
-  accepted, otherwise as not planned, naming what is left and its issues. Waiting steps' sub-issues stay open, and dropped ones close
-  as not planned. Other work still wanted goes into one issue, new or existing, a checklist that links that revision; dropped work
-  goes nowhere.
-- **Numbered once.** A new plan takes the number after the highest ever used, closed plans included, so a number in history means
-  one plan. If another branch's plan lands with that number first, renumber yours, and the links to it, before it lands.
+  stays open, labelled for what it waits on (`waits:cuda` for a CUDA device), its body cut to the design it still needs and what
+  could be built meanwhile. When the wait ends, the maintainer decides whether it goes on.
+- **Closed** when every step is closed, when its steps all wait, or when the maintainer drops it: as completed when every step was
+  accepted, otherwise as not planned, naming what is left. Dropped steps close as not planned. Text in the repository that presents
+  the plan as open changes with it.
+- **Linked absolutely.** Bodies link files as `https://github.com/cylewitruk/rheon/blob/main/…` and plans and steps by their issues.
+  Plans have no numbers.
 - **Not cited from code.** Code and its comments don't name plans or their steps.
 
 ## Skills

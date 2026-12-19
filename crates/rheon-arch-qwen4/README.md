@@ -71,8 +71,8 @@ room, with `--experts DIR` for a folder of experts ([`rheon-cli`](../rheon-cli))
   the authors' greedy pick after each of a prompt's 33 tokens and the next 10 decoded. `tests/checkpoint.rs`, ignored, writes the
   scores of a fixed prompt (the trunk's head) and of each token decoded after it (both heads) through the builder, to compare two
   revisions bitwise. Its 4-bit experts are written by `examples/qwen4` (`qwen4-quantize`), until a migration quantizes.
-- **Open:** [plan 28](../../docs/plans/28-qwen4.md) (tiled products for prompts, a comparison with llama.cpp, what wasn't
-  measured); whether escaped experts become the preset's ([#128](https://github.com/cylewitruk/rheon/issues/128)); an MLX
+- **Open:** [its plan](https://github.com/cylewitruk/rheon/issues/313) (tiled products for prompts, a comparison with llama.cpp,
+  what wasn't measured); whether escaped experts become the preset's ([#128](https://github.com/cylewitruk/rheon/issues/128)); an MLX
   conversion's norms ([#114](https://github.com/cylewitruk/rheon/issues/114)).
 
 ## Measured

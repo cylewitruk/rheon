@@ -1,7 +1,7 @@
 # DeepSeek-V4.1 by spec
 
 What making DeepSeek-V4.1 its spec cost and saved: the lines its crate and its builder adapter lost or gained, what moved where, and
-what a next family with pieces of its own writes. The change is plan 48's step 5, from `72a19f1` (#253, which holds the baselines and
+what a next family with pieces of its own writes. The change runs from `72a19f1` (#253, which holds the baselines and
 the checkpoint's capture) to `600c57b` (its hand loader gone, and what was left only for it), over #254, #260, #263, #264 and the pull request that made
 it its spec. `600c57b` also holds #262 (a family's config given in code), which touched DeepSeek-V4.1's config and adapter; its lines are
 told apart below.

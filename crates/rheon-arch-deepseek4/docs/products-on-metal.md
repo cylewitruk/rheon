@@ -89,4 +89,4 @@ the accumulator, in order, bit for bit: 3.84 million values of three spreads; a 
 are taken only on a GPU that a probe finds so ([which kernel](../../../docs/design/backends.md#which-kernel)).
 
 **Not measured:** experts gathered as a route picks them, rows with repeated and distinct experts. Their sizes are timed here as
-plain products, and their launches counted ([open](../../../docs/plans/37-deepseek-v41.md#not-yet-measured-or-shown)).
+plain products, and their launches counted ([open](https://github.com/cylewitruk/rheon/issues/344)).

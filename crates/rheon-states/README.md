@@ -48,7 +48,7 @@ other.restore(fork.clone()).unwrap();
 - **Measured:** rows kept in place took one attention layer after 128,000 rows from 5.55 to 1.83 ms on an Apple M4 Pro (48 GB)
   ([rows in place](../../docs/benchmarks/backends/rows-in-place.md)).
 - **Open:** caches paged per tensor, and whether to back them with files
-  ([composable KV caches](../../docs/plans/41-kv-cache.md)).
+  ([composable KV caches](https://github.com/cylewitruk/rheon/issues/346)).
 
 ## To know
 

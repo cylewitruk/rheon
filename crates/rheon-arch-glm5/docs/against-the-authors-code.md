@@ -8,7 +8,7 @@ of rheon: it came with [#3](https://github.com/cylewitruk/rheon/pull/3), and the
 [Numbers](../../../docs/design/numbers.md#differences-from-the-authors-code).
 
 These models have 8 to 12 keys a row, where GLM-5.3-Flash has 2,048, and with more keys roundings weigh differently: the record
-says nothing of [real sizes](../../../docs/plans/00-numbers-and-speed.md#real-checkpoints-over-long-contexts).
+says nothing of [real sizes](https://github.com/cylewitruk/rheon/issues/271).
 
 | Compared | Result |
 | ---- | ---- |

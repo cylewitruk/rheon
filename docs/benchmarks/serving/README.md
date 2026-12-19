@@ -1,7 +1,7 @@
 # Benchmarks: serving
 
 `rheon serve` under agent harnesses. No speed is measured yet: the record below is of runs that completed.
-[Agent benchmarks](../../plans/31-agent-benchmarks.md) plans the measurements.
+[Agent benchmarks](https://github.com/cylewitruk/rheon/issues/316) plans the measurements.
 
 | Record | What was measured |
 | ---- | ---- |

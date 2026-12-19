@@ -48,7 +48,7 @@ OpenAI's API (`async-openai`) over a socket. The requests that pinned agent harn
 completed tool turns on Qwen4 and GLM-5.3-Flash, on one Apple silicon host and on two
 ([recorded](../../docs/benchmarks/serving/agent-harnesses.md)); their pinned configurations are in [harnesses](docs/harnesses.md).
 Its speed under load is not measured, and concurrent conversations are
-[open](../../docs/plans/31-agent-benchmarks.md#concurrent-conversations).
+[open](https://github.com/cylewitruk/rheon/issues/359).
 
 ## To know
 

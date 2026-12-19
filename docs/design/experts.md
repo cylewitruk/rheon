@@ -12,7 +12,9 @@ An expert is one record, so a lease is one buffer (`rheon_core::records`):
   disk must match.
 - **Catalog.** An `ExpertCatalog` holds, per layer, its experts' settings and each expert's layout and tensor names. It is built from
   tensor descriptors alone, before any store or model exists, and refuses an expert whose matrices don't have the kind's shapes.
-  Experts of one layer may be stored differently. One made of a folder that holds some experts only has gaps at the others' numbers.
+  Experts of one layer may be stored differently: backends run a layer's unlike layouts in one call, deciding once for each layout
+  how its matrices are read, and the CPU's tests hold each expert to its bytes alone, by both ways of running experts and over ranks.
+  One made of a folder that holds some experts only has gaps at the others' numbers.
 - **One catalog.** The store's reader, the model and expert parallelism share one catalog: the model exposes it
   (`Architecture::experts`), passes receive it, and the families find each expert's layout by its lease's whole key, so a lease of
   another layer is refused.
@@ -40,7 +42,8 @@ The slot-lifetime rule, enforced by ownership (`rheon_core::experts`):
 - **Lease.** `ExpertStore::request` returns leases pinned from the moment of the request, so picks in one request each
   get their own slot and nothing goes stale between request and use. The buffer is exposed read-only. Backends offer
   no public way to clone buffer handles (a compile-fail doctest checks the CPU `Buffer`), and ops take outputs as
-  `&mut`, so a leased buffer is never an output.
+  `&mut`, so a leased buffer is never an output. A store with no free slot for an expert that a request demands fails it with
+  `Error::Pinned`; guesses with no room are left out.
 - **Retention.** Dropping an unsubmitted lease unpins the slot. Submitted work moves its leases into the batch (into an
   op, or `Batch::retain`), which drops them after its last command, before its completion resolves.
 - **Failed reads.** Each lease carries its load's completion. A failed read fails every batch that waits on it, and
@@ -59,7 +62,7 @@ any experts of a layer whatever their sizes, each in one piece:
 | Store or reader | What it does |
 | ---- | ---- |
 | `Resident` | Every expert loaded once, and kept |
-| `OnDemand<B, R, K>` | A fixed number of slots, loaded when asked for, with rule `K` for what stays |
+| `OnDemand<B, R, K>` | A fixed number of slots, loaded when asked for, with rule `K` for what stays. It finds a loaded expert's slot by its key, without walking the slots |
 | `Reader` | Where records come from: `SourceReader` over any `TensorSource` (which may be a mapped checkpoint), which has an expert if its source holds the record's tensors, and is sized by the largest of those; `MemoryReader` |
 | `Disks` (`rheon-experts-ssd`) | Reads records from a checkpoint's files (past the system's cache on macOS, as whole blocks on Apple silicon), from one copy or several, plain or contiguous |
 | `Hosted<R>` | A host-memory tier between a device store and a reader from disk, for devices with memory of their own |
