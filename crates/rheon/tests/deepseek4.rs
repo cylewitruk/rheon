@@ -9,7 +9,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs, mem,
     path::Path,
-    slice,
     sync::{Arc, Mutex, PoisonError},
     thread,
 };
@@ -28,7 +27,7 @@ use rheon::{
     experts_store::{Resident, SourceReader},
     family::{ConfigSource, Tensors},
     layers::{base::OnDevice, moe::OnHost},
-    quant_fp::{BlockFloat, INPUT_FLOOR, ScaledRows},
+    quant_fp::{BlockFloat, INPUT_FLOOR},
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Settings as EngineSettings},
@@ -142,15 +141,14 @@ macro_rules! by_hand {
             threads: 2,
             budget: 1 << 20,
         };
-        let plane = |name: &String| DiskRows::open(dir, slice::from_ref(name), reading);
-        let open = |names: &[String]| ScaledRows::new(plane(&names[0])?, plane(&names[1])?);
+        let open = |names: &[String]| DiskRows::open(dir, names, reading);
         let model = deepseek4::load(
             Arc::clone(&backend),
             &config,
             (&format, &tensors),
             (catalog, store),
             |_, _, _| Ok(OnHost),
-            ((&map, count), &open),
+            ((&map.into(), count), &open),
         )
         .unwrap();
         let (config, state) = (model.config().clone(), model.state().unwrap());

@@ -1,7 +1,7 @@
 //! The made-up DeepSeek-V4.1 with its experts and n-gram tables read from disk, as the checkpoint stores them: the bytes of the model
 //! with every expert resident and its tables in memory.
 
-use std::{fs, path::Path, slice, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 
 use rheon_arch_deepseek4::{Config, Experts};
 use rheon_core::{Profile, Sequence};
@@ -42,8 +42,7 @@ pub fn from_disk<B: Runs>(b: &B, config: &Config, dir: &Path) -> FromDisk<B> {
         threads: 2,
         budget: 1 << 10,
     };
-    let plane = |name: &String| DiskRows::open(dir, slice::from_ref(name), reading);
-    let open = |names: &[String]| ScaledRows::new(plane(&names[0])?, plane(&names[1])?);
+    let open = |names: &[String]| DiskRows::open(dir, names, reading);
     loaded_with(
         b,
         (config, &source),

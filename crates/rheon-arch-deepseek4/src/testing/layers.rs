@@ -4,9 +4,13 @@
 use std::collections::BTreeMap;
 
 use rheon_core::{
-    Backend, Completion as _, Queue as _, ReadBack, TensorDesc, TensorSource as _, ir::Effect,
+    Backend, Completion as _, Queue as _, ReadBack, TensorDesc, TensorSource, ir::Effect,
 };
-use rheon_layers::{attn::Weighting, base::Linear};
+use rheon_decoder::spec::{LoadCx, LoadMixer as _};
+use rheon_layers::{
+    attn::Weighting,
+    base::{Linear, Loader},
+};
 use rheon_mixers::Passed;
 use rheon_quant_fp::BlockFloat;
 use rheon_states::{Access, Held, Place, State};
@@ -14,7 +18,7 @@ use rheon_testing::{baselines::state_bytes, device, values};
 
 use super::{HIDDEN, T, authors_cuts, fixtures, format};
 use crate::{
-    Config, Sparse, SparseOps, SparseParams, SparseState, SparseWeights, attention, output, uses,
+    Config, Sparse, SparseOps, SparseParams, SparseSpec, SparseState, SparseWeights, output, uses,
 };
 
 /// What a backend runs a layer's attention with, and reads back.
@@ -25,24 +29,36 @@ impl<B: SparseOps<BlockFloat> + ReadBack> Runs for B {}
 type Params<B> = <SparseState as State<B>>::Params;
 type Kept<B> = <SparseState as State<B>>::Kept;
 type Staged<B> = <SparseState as State<B>>::Step;
-type Layer<B> = (
+/// A layer's attention: its settings and weights.
+pub type Layer<B> = (
     SparseParams,
     SparseWeights<<B as Linear<BlockFloat>>::Matrix, B>,
 );
+
+/// Layer `layer`'s attention of `c` on `b`, its weights in `source`, loaded by its description ([`SparseSpec`]).
+pub fn layer<B: Runs>(b: &B, c: &Config, source: &impl TensorSource, layer: usize) -> Layer<B> {
+    let format = format();
+    let loader = Loader {
+        backend: b,
+        format: &format,
+        source,
+    };
+    let mut cx = LoadCx::new(loader, c.dtype, c.hidden);
+    let name = format!("layers.{layer}.attn");
+    SparseSpec::of(c, layer).load(&mut cx, &name).unwrap()
+}
 
 /// Each layer's attention of `c`, its read's weights as `weighting` says.
 pub fn layers<B: Runs>(b: &B, (c, weighting): (&Config, Weighting)) -> Vec<Layer<B>> {
     let f = fixtures().file("model");
     (0..c.layers.len())
         .map(|l| {
-            let (params, weights) = attention(b, c, (&format(), &f), l).unwrap();
-            (
-                SparseParams {
-                    weighting,
-                    ..params
-                },
-                weights,
-            )
+            let (params, weights) = layer(b, c, &f, l);
+            let params = SparseParams {
+                weighting,
+                ..params
+            };
+            (params, weights)
         })
         .collect()
 }

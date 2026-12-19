@@ -227,20 +227,6 @@ impl NGramsSpec {
         }
     }
 
-    /// Fails unless every row its hash names is one of its tables': each table's first row and its size within them.
-    fn check_rows(&self) -> Result<()> {
-        let h = &self.hash;
-        let ends = (h.offsets.iter().zip(&h.sizes)).map(|(offset, size)| offset.checked_add(*size));
-        let within = |end: Option<u64>| end.is_some_and(|end| end <= self.rows as u64);
-        if h.offsets.len() != h.sizes.len() || !ends.into_iter().all(within) {
-            return Err(Error::Shape(format!(
-                "tables of {} rows, which a hash of sizes {:?} at {:?} reads past",
-                self.rows, h.sizes, h.offsets
-            )));
-        }
-        Ok(())
-    }
-
     /// Fails unless each buffer of its hash that `source` keeps under `name` is the hash's: `i64`, one dimension, its values.
     fn check_hash(&self, source: &impl TensorSource, name: &str) -> Result<()> {
         let Some(kept) = &self.names.hash else {
@@ -375,7 +361,7 @@ where
     ) -> Result<(NGramsParams, NGramsWeights<B::Matrix, B, H>)> {
         let params = self.params(cx.dtype, cx.hidden);
         let (embedding, wide) = params.widths()?;
-        self.check_rows()?;
+        self.hash.check_rows(self.rows as u64)?;
         self.check_hash(cx.loader.source, name)?;
         let tables = self.tables(cx, name, open)?;
 
