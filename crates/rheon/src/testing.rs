@@ -11,6 +11,7 @@
 
 #[cfg(feature = "quant-mlx")]
 pub mod forms;
+pub mod given;
 #[cfg(feature = "quant-mlx")]
 pub mod paletted;
 
@@ -26,7 +27,7 @@ use std::{
     time::Instant,
 };
 
-use rheon_chat::testing as made;
+use rheon_chat::{Fallback, testing as made};
 use rheon_core::{
     Activations, Backend, CombineOrder, DType, Dense as Stored, Error, Expert as _,
     ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore, Experts as ExpertSet,
@@ -804,6 +805,14 @@ impl Family for MadeUpFamily {
     type Config = Config;
     type Options = Options;
 
+    fn running(config: Config, options: &Options) -> Config {
+        options.applied(config)
+    }
+
+    fn validate(config: &Config) -> Result<()> {
+        config.validate()
+    }
+
     /// After nothing, an embedding `embed` and a head `head`; its experts each on their own, or stacked as MLX stacks them.
     fn names() -> Names {
         Names {
@@ -863,10 +872,9 @@ impl<B: Ops<Q>, Q: FromFiles> LoadDense<B, Q> for MadeUp {
         backend: Arc<B>,
         tensors: &Opened<'_, T, Q>,
         config: Config,
-        options: &Options,
+        _: &Options,
         _: &DiskTables,
     ) -> Result<Loaded<B, Self::Model>> {
-        let config = options.applied(config);
         let model = load_dense(backend, config, &tensors.format, &tensors.tensors)?;
         let (config, state) = (model.config().clone(), model.state()?);
         Ok(Loaded::new(model, config, state))
@@ -876,6 +884,10 @@ impl<B: Ops<Q>, Q: FromFiles> LoadDense<B, Q> for MadeUp {
 impl HasTokenizer for MadeUp {
     fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens> {
         made::tokens_in(dir)
+    }
+
+    fn ends(config: &Config) -> &[u32] {
+        &config.ends
     }
 }
 
@@ -948,7 +960,7 @@ pub type MadeUpRelease = Release<RoutedSizes>;
 /// A folder of the model with routed experts, read once.
 pub struct Prepared<'a, T, Q> {
     folder: Opened<'a, T, Q>,
-    /// Its config, as the options change it.
+    /// Its config, as it runs.
     config: Config,
     /// What both ranks must share, but the config.
     shared: Value,
@@ -989,13 +1001,13 @@ impl<Q: FromFiles, W: 'static> ExpertSource<Q> for MadeUpWith<W> {
 impl<Q: FromFiles, W: 'static> FromFolder<Q> for MadeUpWith<W> {
     fn prepare<'a, T: TensorSource + 'a>(
         folder: Opened<'a, T, Q>,
-        (read, _): (Config, &Value),
+        (config, _): (Config, &Value),
         options: &Options,
     ) -> Result<Prepared<'a, T, Q>> {
         let model = serde_json::to_value(options).map_err(failed)?;
         Ok(Prepared {
             folder,
-            config: options.applied(read),
+            config,
             shared: json!({"model": model}),
         })
     }
@@ -1184,12 +1196,16 @@ impl<W: 'static> HasTokenizer for MadeUpWith<W> {
     fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens> {
         made::tokens_in(dir)
     }
+
+    fn ends(config: &Config) -> &[u32] {
+        &config.ends
+    }
 }
 
 impl<W: 'static> HasText for MadeUpWith<W> {
     type Format = made::Made;
 
-    fn format(dir: &Path) -> rheon_chat::Result<made::Made> {
-        made::Made::from_folder(dir)
+    fn format(dir: &Path, ends: Fallback<'_>) -> rheon_chat::Result<made::Made> {
+        made::Made::from_folder(dir, ends)
     }
 }

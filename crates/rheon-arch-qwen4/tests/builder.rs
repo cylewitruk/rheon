@@ -1,6 +1,7 @@
 //! Qwen4 through the builder on the CPU: a made-up folder through it gives the bytes of its engine made by hand; two Qwen4 ranks in one
 //! process, of uneven budgets and with the routing rank holding part of its experts, give one rank's; ranks that don't run the same
-//! model fail, both of them, before descriptions are taken; one without experts builds from its preset.
+//! model fail, both of them, before descriptions are taken; one without experts builds from its preset. Given its config in code, each
+//! holds to the tensors it reads, guesses as its options say, and a release to its sizes.
 
 #![cfg(unix)]
 
@@ -19,19 +20,23 @@ use rheon::{
     decoder::spec::{InMemory, build_shared},
     experts_ssd::DiskRows,
     experts_store::{Resident, SourceReader, Stacked},
-    family::Tensors,
-    layers::base::OnDevice,
+    family::{ConfigSource, Family as _, Model as _, Specced as _, Tensors},
+    layers::{attn::Frequencies, base::OnDevice},
     quant_mlx::Affine,
     safetensors::{Checkpoint, Safetensors, write},
     sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
     settings::{Layers, Settings},
-    testing::{Seen, Watched, picks},
+    testing::{
+        Seen, Watched,
+        given::{Configs, holds_given_config, sourced, stepped},
+        picks,
+    },
     transport::inproc,
 };
 use rheon_arch_qwen4::{
     Config, DenseChoices, FeedKind, Qwen4Choices, catalog,
-    family::{DENSE, Qwen4, Qwen4Moe, TUNING},
+    family::{DENSE, Qwen4, Qwen4_35B_A3B, Qwen4Family, Qwen4Moe, TUNING},
     names, spec, stacks,
     testing::{folder as qwen4_folder, folder_of as qwen4_folder_of},
 };
@@ -527,4 +532,123 @@ fn a_qwen4_whose_device_picks_its_heads_best_tokens_reads_what_the_host_picks() 
     let on_host = run("engine.picks_on_device=false");
     assert!(on_host.len() > 4, "{on_host:?}");
     assert_eq!(run("engine.picks_on_device=true"), on_host);
+}
+
+/// The configs of the suite of a config given in code, of the folder `dir`.
+fn given_configs(dir: &Path) -> Configs<'static, Config> {
+    let read: Config =
+        serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    Configs {
+        allowed: Config {
+            frequencies: Frequencies {
+                theta: 500.0,
+                ..read.frequencies
+            },
+            ..read.clone()
+        },
+        shape: Config {
+            hidden: read.hidden + 8,
+            ..read.clone()
+        },
+        // Whichever of layer 0's matrices is read first.
+        tensor: "model.layers.0.",
+        read,
+    }
+}
+
+/// Qwen4 `$model` of `$dir` alone, with `$settings`, its config taken as `$source` says: what it scores and keeps of a prompt, and
+/// decodes after it.
+macro_rules! given {
+    ($model:ty, $dir:expr, $settings:expr, $source:expr) => {{
+        let tensors = Checkpoint::read($dir)?;
+        let builder = Engine::for_model::<$model>()
+            .with_tensors(Tensors::new($dir, &tensors).stored_as::<Affine>())
+            .using_backend(Backend::new())
+            .with_settings($settings);
+        let mut ready = sourced(builder, $source).build()?;
+        let model = ready.engine().model();
+        let (config, state) = (model.config(), model.state()?);
+        let mut got = stepped(&Backend::new(), (model, config), state, &PROMPT);
+        got.extend(picks(ready.engine(), &PROMPT, NEW));
+        ready.finish(Ok(got))
+    }};
+}
+
+#[test]
+fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_options_say() {
+    let made = qwen4_folder();
+    let routed = |changes: &'static [&str]| {
+        move |dir: &Path, source| given!(Qwen4Moe, dir, qwen4_settings(changes), source)
+    };
+    let configs = given_configs(&made.0);
+    let taken = holds_given_config(&made.0, &configs, routed(&[]));
+
+    // What it takes is its spec of that config, composed in code.
+    let mut settings = qwen4_settings(&[]);
+    let options = Qwen4Moe::options(&mut settings).unwrap();
+    let running = Qwen4Family::running(configs.allowed.clone(), &options);
+    // Its experts read from the tensors given, which it shares.
+    let tensors = Arc::new(Checkpoint::read(&made.0).unwrap());
+    let stacked = Stacked {
+        source: &*tensors,
+        stacks: stacks(),
+    };
+    let home = names::<Affine>(&stacked).unwrap();
+    let spec = Qwen4Moe::spec(&running, &options, home).unwrap();
+    let mut ready = Engine::composed(spec)
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
+        .with_settings(qwen4_settings(&[]))
+        .build()
+        .unwrap();
+    let model = ready.engine().model();
+    let (config, state) = (model.config(), model.state().unwrap());
+    let mut composed = stepped(&Backend::new(), (model, config), state, &PROMPT);
+    composed.extend(picks(ready.engine(), &PROMPT, NEW));
+    ready.finish(Ok(())).unwrap();
+    assert_eq!(composed, taken);
+
+    // The options say whether it guesses, whatever the config does.
+    let read = given_configs(&made.0).read;
+    let insisting = Config {
+        guessing: true,
+        ..read.clone()
+    };
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let drafts = |guessing: &str| {
+        let changes = [format!("model.guessing={guessing}")];
+        let changes: Vec<&str> = changes.iter().map(String::as_str).collect();
+        let mut ready = Engine::for_model::<Qwen4Moe>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+            .using_backend(Backend::new())
+            .with_settings(qwen4_settings(&changes))
+            .override_config(insisting.clone())
+            .build()
+            .unwrap();
+        let draft = ready.engine().model().config().resolved().draft().is_some();
+        ready.finish(Ok(draft)).unwrap()
+    };
+    assert!(!drafts("false"));
+    assert!(drafts("true"));
+
+    // A release of other sizes is refused, its config overridden or not.
+    let release = |source| given!(Qwen4_35B_A3B, &made.0, qwen4_settings(&[]), source);
+    for source in [ConfigSource::Read, ConfigSource::Overridden(read)] {
+        let refused = release(source).unwrap_err().to_string();
+        assert!(refused.contains("not Qwen4-35B-A3B"), "{refused}");
+    }
+}
+
+#[test]
+fn qwen4_without_experts_given_its_config_holds_to_the_tensors_it_reads() {
+    let made = qwen4_folder_of("dense", |_| false);
+    let dense = |dir: &Path, source| {
+        given!(
+            Qwen4,
+            dir,
+            Layers::new().toml(DENSE).settings().unwrap(),
+            source
+        )
+    };
+    holds_given_config(&made.0, &given_configs(&made.0), dense);
 }

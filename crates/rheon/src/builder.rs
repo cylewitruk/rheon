@@ -1,5 +1,5 @@
-//! The builder: [`Engine::for_model`] starts one for a model, whose steps collect its tensors, a backend, settings, text files and a
-//! rank's role among several; `build` (or `serve_experts`, for a rank that serves) does the work, in the order it must happen. A model
+//! The builder: [`Engine::for_model`] starts one for a model, whose steps collect its tensors, a backend, settings, text files, its config
+//! if not its folder's (`with_config`, `override_config`) and a rank's role among several; `build` (or `serve_experts`, for a rank that serves) does the work, in the order it must happen. A model
 //! is a type that implements the contracts in [`family`] and [`text`], in a crate of its family; [`detect`] tells which of a list of
 //! them a folder is; the ranks it puts together are in [`ranks`](crate::ranks). [`Engine::composed`] starts one for a model composed
 //! in code, with routed experts or without and without text, from tensors with or without a folder, alone or, with routed experts,
@@ -139,7 +139,6 @@ pub mod text;
 use std::{
     collections::BTreeMap,
     iter,
-    marker::PhantomData,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -176,20 +175,21 @@ use family::{
 use guesser::{GuessFor, Lookahead, MakeGuesser, NoGuesses};
 use link::MakeLink;
 pub use link::{MakeLinks, MakeRequesting, MakeServing, Requesting, ServingLink, Unlinked};
+use parts::Ending;
 use placement::{AssignExperts, Held, HelperShare};
 use sections::{DenseSettings, EngineSettings, RoutedSettings};
 pub use store::Store;
 use store::{BySource, ExpertFiles, Faded, Made, MakeStore, OnDemand, Saved};
-use tensors::Dir;
+use tensors::{Chosen, ConfigSource, Dir};
 use text::{Answer, Chat, FromText, FromTokenizer, HasText, HasTokenizer, Raw};
 
 /// The engine a builder makes: [`Engine::for_model`] for a family's model, [`Engine::composed`] for one composed in code.
 pub struct Engine;
 
 impl Engine {
-    /// A builder of an engine for the model `M`, with no step taken.
+    /// A builder of an engine for the model `M`, with no step taken: its config is its folder's unless given.
     pub fn for_model<M: Model>() -> Builder<OfFamily<M>, Unset, Unset, Alone> {
-        Self::building(OfFamily(PhantomData), OnDemand::default())
+        Self::building(OfFamily(ConfigSource::Read), OnDemand::default())
     }
 
     /// A builder of an engine for the model that `spec` describes, with no step taken. Its experts, if it has them, are read from the
@@ -219,8 +219,8 @@ impl Engine {
     }
 }
 
-/// A family's model `M`, which its folder's `config.json` describes: what [`Engine::for_model`] builds.
-pub struct OfFamily<M>(PhantomData<fn() -> M>);
+/// A family's model `M`, and where its config comes from: its folder's `config.json`, or code. What [`Engine::for_model`] builds.
+pub struct OfFamily<M: Model>(ConfigSource<ConfigOf<M>>);
 
 /// A builder for the model `M` ([`OfFamily`] or a [`Spec`]), with its tensors `T`, its backend `Bk`, its rank's role `R`, its text files
 /// `X` and what is chosen about its experts, `E`, each collected but not yet used. A dense model has no use for the last.
@@ -303,14 +303,14 @@ pub struct ServingOver<L>(L);
 /// No text files: the engine takes ids.
 pub struct NoText;
 
-/// What a builder reads of model `M`'s text files once its folder is prepared, and holds the engine's end ids to once the model is
+/// What a builder reads of model `M`'s text files once its config is chosen, and holds the engine's end ids to once the model is
 /// loaded.
 pub trait TextFiles<M: Model> {
     /// What it reads.
     type Text;
 
-    /// Reads it, from the model's folder `model` unless it names another.
-    fn read(self, model: &Path) -> Result<Self::Text>;
+    /// Reads it, from the model's folder `model` unless it names another, its end tokens as `config` says.
+    fn read(self, model: &Path, config: &Chosen<ConfigOf<M>>) -> Result<Self::Text>;
 
     /// Fails unless `text` agrees with `ends`, the engine's end ids: the settings' if given, else the model's.
     fn agrees(text: &Self::Text, ends: &[u32]) -> Result<()>;
@@ -319,7 +319,7 @@ pub trait TextFiles<M: Model> {
 impl<M: Model> TextFiles<M> for NoText {
     type Text = ();
 
-    fn read(self, _: &Path) -> Result<()> {
+    fn read(self, _: &Path, _: &Chosen<ConfigOf<M>>) -> Result<()> {
         Ok(())
     }
 
@@ -411,6 +411,29 @@ pub trait HasExperts {}
 impl HasExperts for Routed {}
 
 impl HasExperts for RoutedKind {}
+
+impl<M: Model, T, Bk, R, X, E> Builder<OfFamily<M>, T, Bk, R, X, E> {
+    /// Runs the model of `config`, which its folder's `config.json`, if it has one, must read as: else the build fails, and
+    /// `override_config` takes it. Its tensors are held to it as they are read, as to a config read.
+    #[must_use]
+    pub fn with_config(self, config: ConfigOf<M>) -> Self {
+        self.configured(ConfigSource::Given(config))
+    }
+
+    /// Runs the model of `config`, whatever its folder's `config.json` says, which still says how its weights are quantized. Its
+    /// tensors are held to it as they are read, as to a config read.
+    #[must_use]
+    pub fn override_config(self, config: ConfigOf<M>) -> Self {
+        self.configured(ConfigSource::Overridden(config))
+    }
+
+    fn configured(self, source: ConfigSource<ConfigOf<M>>) -> Self {
+        Self {
+            model: OfFamily(source),
+            ..self
+        }
+    }
+}
 
 impl<M: Model, T, Bk, R, X> Builder<OfFamily<M>, T, Bk, R, X> {
     /// Chooses what holds the model's experts on this rank and what guesses them: `choose` is given the builder's own choices.
@@ -504,11 +527,11 @@ impl<M, T, Bk, R, X, E> Builder<M, T, Bk, R, X, E> {
         self
     }
 
-    /// Builds the engine: each part reads its settings; reads and checks the config, and prepares the folder; reads the text files;
-    /// prepares the backend; for a model with routed experts, makes the catalog and opens what they are read from, places them, makes
-    /// the store for those this rank runs, loading first and keeping what its settings say, and makes the guesser; loads the model, and
-    /// checks that the engine's end ids are the chat format's; makes the engine. A dense model's config is read once the backend is
-    /// prepared, so its text files are read first. The rank that routes prepares the backend and links to the others first, then
+    /// Builds the engine: each part reads its settings; chooses the config, read or given, and checks the one that runs, then prepares
+    /// the folder; reads the text files; prepares the backend; for a model with routed experts, makes the catalog and opens what they are
+    /// read from, places them, makes the store for those this rank runs, loading first and keeping what its settings say, and makes the
+    /// guesser; loads the model, and checks that the engine's end ids are the chat format's; makes the engine. A dense model's folder is
+    /// opened once the backend is prepared, so its text files are read first. The rank that routes prepares the backend and links to the others first, then
     /// reads its folder, agrees with each, hears which experts each has and takes the descriptions of those it lacks, and once its
     /// engine is made tells each its number and the placement; any failure once it is linked lets every other rank go. A model
     /// composed in code is built as [`composed`] says.
@@ -563,7 +586,8 @@ where
             RoutedSettings::<B, M, (S::Settings, G::Settings, L::Settings)>::read(&mut settings)?;
         let (stored, guessing, linking) = &settings.parts;
         tensors.read_by::<M>()?;
-        let folder = Folder::<M, F::Quant, T>::of(&tensors, &settings.options)?;
+        let OfFamily(config) = self.model;
+        let folder = Folder::<M, F::Quant, T>::of(&tensors, config, &settings.options)?;
         let made = self.backend.0.prepare(&settings.backend)?;
         let parts = (stored, guessing, linking);
         serve(&folder.source, &folder, made, parts, link, self.experts)
@@ -664,8 +688,9 @@ pub trait Kind<'a, B, M: Model, T, F, X, E> {
     /// What it builds alone.
     type Ready;
 
-    /// Builds it.
+    /// Builds it, of the config `config` selects.
     fn alone(
+        config: ConfigSource<ConfigOf<M>>,
         backend: B,
         tensors: Tensors<'a, T, F>,
         settings: Settings,
@@ -689,14 +714,14 @@ where
 
     fn build(
         self,
-        _: OfFamily<M>,
+        OfFamily(config): OfFamily<M>,
         backend: B,
         tensors: Tensors<'a, T, F>,
         settings: Settings,
         text: X,
         experts: E,
     ) -> Result<Self::Ready> {
-        M::Kind::alone(backend, tensors, settings, text, experts)
+        M::Kind::alone(config, backend, tensors, settings, text, experts)
     }
 }
 
@@ -779,6 +804,7 @@ where
     type Ready = ReadyDense<B, M, F::Quant, X::Text>;
 
     fn alone(
+        config: ConfigSource<ConfigOf<M>>,
         backend: B,
         tensors: Tensors<'a, T, F>,
         mut settings: Settings,
@@ -786,16 +812,22 @@ where
         _: E,
     ) -> Result<Self::Ready> {
         let settings = DenseSettings::<B, M>::read(&mut settings)?;
+        let options = &settings.options;
         tensors.read_by::<M>()?;
-        let text = text.read(tensors.dir)?;
+        let chosen = tensors.chosen::<M>(config, options)?;
+        let text = text.read(tensors.dir, &chosen)?;
         let tables = sections::opener(settings.tables.as_ref(), Some(tensors.dir))?;
         let (backend, hold) = backend.prepare(&settings.backend)?;
-        let (config, whole) = tensors.config::<M>()?;
-        let opened = Opened::of::<M>(&tensors, (&config, &whole), &settings.options, false)?;
-        let options = &settings.options;
-        let loaded = M::load(Arc::clone(&backend), &opened, config, options, &tables)?;
-        let engine_settings = parts::engine_settings(&settings.engine, Some(tensors.dir))?;
-        X::agrees(&text, engine_settings.ends_for(loaded.model.ends()))?;
+
+        let ending = chosen.ending(tensors.dir);
+        let Chosen {
+            running, document, ..
+        } = chosen;
+        let opened = Opened::of::<M>(&tensors, (&running, &document), options, false)?;
+        let loaded = M::load(Arc::clone(&backend), &opened, running, options, &tables)?;
+        let model_ends = loaded.model.ends();
+        let engine_settings = parts::engine_settings(&settings.engine, ending, model_ends)?;
+        X::agrees(&text, engine_settings.ends_for(model_ends))?;
         let on_device = settings.engine.choose_on_device;
         let loaded = (loaded, &tables);
         ReadyOn::new((backend, hold), loaded, (engine_settings, on_device), text)
@@ -1033,6 +1065,7 @@ where
     type Ready = ReadyAlone<B, M, F::Quant, T, X::Text, S, G>;
 
     fn alone(
+        config: ConfigSource<ConfigOf<M>>,
         backend: B,
         tensors: Tensors<'a, T, F>,
         mut settings: Settings,
@@ -1042,11 +1075,11 @@ where
         let settings = RoutedSettings::<B, M, (S::Settings, G::Settings)>::read(&mut settings)?;
         tensors.read_by::<M>()?;
         let tables = sections::opener(settings.tables.as_ref(), Some(tensors.dir))?;
-        let folder = Folder::<M, F::Quant, T>::of(&tensors, &settings.options)?;
-        let text = text.read(tensors.dir)?;
+        let folder = Folder::<M, F::Quant, T>::of(&tensors, config, &settings.options)?;
+        let text = text.read(tensors.dir, &folder.chosen)?;
         let made = backend.prepare(&settings.backend)?;
         let text = (
-            Some(tensors.dir),
+            folder.chosen.ending(tensors.dir),
             text,
             X::agrees as fn(&_, &[u32]) -> Result<()>,
         );
@@ -1061,15 +1094,15 @@ where
 }
 
 /// A rank alone, of the tensors of `source`, on the backend `made` prepared, its store and its guesser made as `experts` say, of the
-/// settings of each, the engine's beside them and what opens its tables; its text `text`, of the folder `dir`, if it has one, which
-/// `agrees` holds the engine's end ids to.
+/// settings of each, the engine's beside them and what opens its tables; its text `text`, which `agrees` holds the engine's end ids,
+/// read as `ending` says, to.
 #[expect(clippy::type_complexity, reason = "a rank alone, as its parts make it")]
 fn rank_alone<'a, B, M, Q, T, X, S, G>(
     source: &Source<'a, M, Q, T>,
     (backend, hold): (Arc<B>, B::Hold),
     experts: ExpertChoices<S, G>,
     ((stored, guessing), settings): (&(S::Settings, G::Settings), (&EngineSettings, &DiskTables)),
-    (dir, text, agrees): (Option<&Path>, X, fn(&X, &[u32]) -> Result<()>),
+    (ending, text, agrees): (Ending<'_>, X, fn(&X, &[u32]) -> Result<()>),
 ) -> Result<ReadyAlone<B, M, Q, T, X, S, G>>
 where
     B: RoutedBackend<M::Experts>,
@@ -1100,7 +1133,7 @@ where
     let (routing, tables) = engine::<B, M, _, T, Unlinked, S, G>(
         &host,
         &source.prepared,
-        (dir, |ends: &[u32]| agrees(&text, ends)),
+        (ending, |ends: &[u32]| agrees(&text, ends)),
         parts,
         settings,
     )?;
@@ -1136,7 +1169,7 @@ where
 
     fn build(
         self,
-        _: OfFamily<M>,
+        OfFamily(config): OfFamily<M>,
         backend: B,
         tensors: Tensors<'a, T, F>,
         mut settings: Settings,
@@ -1150,10 +1183,10 @@ where
         let made = backend.prepare(&settings.backend)?;
         over_links(made, self.links, linking, |made, links| {
             tensors.read_by::<M>()?;
-            let folder = Folder::<M, F::Quant, T>::of(&tensors, &settings.options)?;
-            let text = text.read(tensors.dir)?;
+            let folder = Folder::<M, F::Quant, T>::of(&tensors, config, &settings.options)?;
+            let text = text.read(tensors.dir, &folder.chosen)?;
             let text = (
-                Some(tensors.dir),
+                folder.chosen.ending(tensors.dir),
                 text,
                 X::agrees as fn(&_, &[u32]) -> Result<()>,
             );
@@ -1264,7 +1297,7 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q
         let own = self.own()?;
         let quantized = parallel::quantized(&own)?;
         let (shared, arithmetic) = (agreement.shared(), self.arithmetic());
-        let agreed = parts::agreement(agreement.told(), &shared, &arithmetic, &quantized);
+        let agreed = parts::agreement(agreement.told()?, &shared, &arithmetic, &quantized);
         let mut others = BTreeMap::new();
         for (&rank, link) in links {
             let has = parallel::agree(link, &agreed).and_then(|()| parallel::has(link));
@@ -1349,8 +1382,8 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q
 /// routes tells it and a rank that serves checks it: a family's config, as its folder has it, and what its model shares beside it; or a
 /// spec composed in code, as ranks compare it.
 trait Agreement {
-    /// The model's settings, as the rank that routes tells them.
-    fn told(&self) -> &Value;
+    /// The model's settings, as the rank that routes tells them. Fails where it has none to tell.
+    fn told(&self) -> Result<&Value>;
 
     /// An object of the settings both read alike, by name.
     fn shared(&self) -> Value;
@@ -1359,32 +1392,58 @@ trait Agreement {
     fn agrees(&self, theirs: &Value) -> Result<()>;
 }
 
-/// A folder of a family's model with routed experts, read once: its `config.json`, as its family reads it and as it is, which ranks must
-/// share, and what the model prepared of its tensors.
+/// A folder of a family's model with routed experts, read once: its config as chosen, which ranks must share as selected, and what
+/// the model prepared of its tensors.
 struct Folder<'a, M: FromFolder<Q>, Q: FromFiles, T: TensorSource + 'a> {
-    config: ConfigOf<M>,
-    whole: Value,
+    chosen: Chosen<ConfigOf<M>>,
     source: Source<'a, M, Q, T>,
 }
 
 impl<'a, M: FromFolder<Q>, Q: FromFiles, T: Listed + 'a> Folder<'a, M, Q, T> {
-    /// That of `tensors`, prepared as `options` say.
-    fn of(tensors: &Tensors<'a, T, impl Form<Quant = Q>>, options: &OptionsOf<M>) -> Result<Self> {
-        let (config, whole) = tensors.config::<M>()?;
-        let opened = Opened::of::<M>(tensors, (&config, &whole), options, true)?;
-        let prepared = M::prepare(opened, (config.clone(), &whole), options)?;
+    /// That of `tensors`, of the config `config` selects, prepared as `options` say.
+    fn of(
+        tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+        config: ConfigSource<ConfigOf<M>>,
+        options: &OptionsOf<M>,
+    ) -> Result<Self> {
+        let chosen = tensors.chosen::<M>(config, options)?;
+        let Chosen {
+            running, document, ..
+        } = &chosen;
+        let opened = Opened::of::<M>(tensors, (running, document), options, true)?;
+        let prepared = M::prepare(opened, (running.clone(), document), options)?;
         Ok(Self {
-            config,
-            whole,
+            chosen,
             source: Source { prepared },
         })
     }
 }
 
-/// Its config, as its folder has it, and what its model shares beside it.
+/// Its config as selected, as its folder's `config.json` has it, and what its model shares beside it, its options among it.
 impl<'a, M: FromFolder<Q>, Q: FromFiles, T: TensorSource + 'a> Agreement for Folder<'a, M, Q, T> {
-    fn told(&self) -> &Value {
-        &self.whole
+    /// Of a config given in code, only where the folder's `config.json` reads as it.
+    fn told(&self) -> Result<&Value> {
+        let Chosen {
+            selected,
+            document,
+            file,
+            ..
+        } = &self.chosen;
+        let refused = |why: &str| {
+            Error::InvalidConfig(format!(
+                "the rank that routes tells the others its folder's config.json, {why}"
+            ))
+        };
+        if *file {
+            return Ok(document);
+        }
+        if document.is_null() {
+            return Err(refused("which it doesn't have"));
+        }
+        if M::Family::config(document).ok().as_ref() != Some(selected) {
+            return Err(refused("which doesn't read as its config, given in code"));
+        }
+        Ok(document)
     }
 
     fn shared(&self) -> Value {
@@ -1392,14 +1451,14 @@ impl<'a, M: FromFolder<Q>, Q: FromFiles, T: TensorSource + 'a> Agreement for Fol
     }
 
     fn agrees(&self, theirs: &Value) -> Result<()> {
-        parts::agrees(&M::Family::config(theirs)?, &self.config)
+        parts::agrees(&M::Family::config(theirs)?, &self.chosen.selected)
     }
 }
 
 /// The rank that routes, of the tensors of `source`, over `links` to the others by number, once connected, that agree with it on what
 /// `agreement` tells them; each expert run where `placed` says, its store and guesser made as `experts` say, of the settings of each,
-/// the placement's and the engine's beside them and what opens its tables; on the backend `made` prepared. Its text `text`, of the
-/// folder `dir`, if it has one, which `agrees` holds the engine's end ids to.
+/// the placement's and the engine's beside them and what opens its tables; on the backend `made` prepared. Its text `text`, which
+/// `agrees` holds the engine's end ids, read as `ending` says, to.
 #[expect(
     clippy::type_complexity,
     reason = "the rank that routes, as its parts make it"
@@ -1413,7 +1472,7 @@ fn routing<'a, B, M, Q, T, L, P, X, S, G>(
     ),
     (backend, hold): (Arc<B>, B::Hold),
     links: &BTreeMap<u16, Arc<L::Link>>,
-    (dir, text, agrees): (Option<&Path>, X, fn(&X, &[u32]) -> Result<()>),
+    (ending, text, agrees): (Ending<'_>, X, fn(&X, &[u32]) -> Result<()>),
     (experts, placed): (ExpertChoices<S, G>, P),
 ) -> Result<ReadyRouted<B, M, Q, T, L::Link, X, S, G>>
 where
@@ -1452,7 +1511,7 @@ where
     let (routing, tables) = engine::<B, M, _, T, L::Link, S, G>(
         &host,
         &source.prepared,
-        (dir, |ends: &[u32]| agrees(&text, ends)),
+        (ending, |ends: &[u32]| agrees(&text, ends)),
         (placement, links.clone(), guesses.clone()),
         settings,
     )?;
@@ -1468,8 +1527,8 @@ where
     })
 }
 
-/// The model and the engine of the rank that routes, of the model in `dir`, if it has a folder, over `links` to the others, by
-/// `placement`, guessing with `guesses`, once `agrees` passes the engine's end ids, its tables opened by `tables`; and what they read.
+/// The model and the engine of the rank that routes, its end tokens read as `ending` says, over `links` to the others, by `placement`,
+/// guessing with `guesses`, once `agrees` passes the engine's end ids, its tables opened by `tables`; and what they read.
 #[expect(
     clippy::type_complexity,
     reason = "the routing rank, as its parts make it"
@@ -1477,7 +1536,7 @@ where
 fn engine<'a, B, M, Q, T, L, S, G>(
     host: &Host<B, M::Experts, S::Store>,
     prepared: &M::Prepared<'a, T>,
-    (dir, agrees): (Option<&Path>, impl FnOnce(&[u32]) -> Result<()>),
+    (ending, agrees): (Ending<'_>, impl FnOnce(&[u32]) -> Result<()>),
     (placement, links, guesses): (
         Placement,
         BTreeMap<u16, Arc<L>>,
@@ -1505,7 +1564,7 @@ where
         config,
         state,
     } = M::load(Arc::clone(&host.backend), prepared, parts, tables)?;
-    let engine_settings = parts::engine_settings(settings, dir)?;
+    let engine_settings = parts::engine_settings(settings, ending, model.ends())?;
     agrees(engine_settings.ends_for(model.ends()))?;
     let queue = host.backend.new_queue()?;
     let slot = settings.choose_on_device.then_some(OnDevice);

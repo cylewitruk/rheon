@@ -19,6 +19,10 @@ impl Family for Qwen35Family {
     type Config = Config;
     type Options = ();
 
+    fn validate(config: &Config) -> Result<()> {
+        config.validate()
+    }
+
     /// Wherever a checkpoint keeps its text model; its experts stacked as MLX stacks them, or each on its own.
     fn names() -> Names {
         Names {

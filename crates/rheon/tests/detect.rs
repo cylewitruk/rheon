@@ -54,6 +54,10 @@ impl Family for RefusingFamily {
         Err(Error::InvalidConfig("a config it refuses".into()))
     }
 
+    fn validate(config: &Config) -> Result<()> {
+        config.validate()
+    }
+
     fn experts(_: &Config, (): &(), _: Home) -> Result<Vec<LayerNames>> {
         Ok(Vec::new())
     }
@@ -78,6 +82,10 @@ impl Family for Another {
     const NAME: &'static str = "another";
     type Config = Config;
     type Options = ();
+
+    fn validate(config: &Config) -> Result<()> {
+        config.validate()
+    }
 
     fn experts(_: &Config, (): &(), _: Home) -> Result<Vec<LayerNames>> {
         Ok(Vec::new())

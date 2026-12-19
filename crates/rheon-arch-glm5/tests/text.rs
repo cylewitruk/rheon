@@ -367,7 +367,7 @@ fn ends_from_the_text_models_config_are_the_formats_too() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = chatting(&made, &tensors);
     assert_eq!(ready.engine().ends(), want);
-    assert_eq!(ready.text().format().defaults().ends, want);
+    assert_eq!(ready.text().format().defaults().end_ids(), want);
 }
 
 #[test]

@@ -25,6 +25,10 @@ impl Family for LlamaFamily {
     type Config = Config;
     type Options = ();
 
+    fn validate(config: &Config) -> Result<()> {
+        config.validate()
+    }
+
     fn names() -> Names {
         Names::only(Home::new("model.", "lm_head"), "embed_tokens")
     }
@@ -76,6 +80,10 @@ impl Specced for Llama {
 impl HasTokenizer for Llama {
     fn tokenizer(dir: &Path) -> chat::Result<Tokens> {
         tokenizer_json(dir)
+    }
+
+    fn ends(config: &Config) -> &[u32] {
+        &config.ends
     }
 }
 

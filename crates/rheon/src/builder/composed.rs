@@ -90,7 +90,8 @@ use super::{
         Tensors,
     },
     guesser::{MakeGuesser, Routers},
-    over_links, parts,
+    over_links,
+    parts::{self, Ending},
     placement::AssignExperts,
     rank_alone, routing,
     sections::{self, ComposedRoutedSettings, ComposedSettings},
@@ -234,7 +235,7 @@ where
         )?;
 
         // No folder's end tokens: the spec's alone.
-        let engine = parts::engine_settings(&settings.engine, None)?;
+        let engine = parts::engine_settings(&settings.engine, Ending::Own, &[])?;
         let on_device = settings.engine.choose_on_device;
         ReadyOn::new((backend, hold), (loaded, &tables), (engine, on_device), ())
     }
@@ -344,7 +345,7 @@ where
         };
         let made = backend.prepare(&settings.backend)?;
         // No folder's end tokens nor text: the spec's stops alone.
-        let text = (None, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
+        let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
         let parts = (&settings.parts, (&settings.engine, &tables));
         rank_alone(&source, made, experts, parts, text)
     }
@@ -394,7 +395,7 @@ where
         let made = backend.prepare(&settings.backend)?;
         over_links(made, self.links, linking, |made, links| {
             let ranked = Ranked::of(spec, &tensors)?;
-            let text = (None, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
+            let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
             let parts = ((stored, guessing, placing), (&settings.engine, &tables));
             let choices = (experts, self.placed);
             let source = &ranked.source;
@@ -473,8 +474,8 @@ impl<'a, C: ComparedChoices, T: TensorSource + 'a, Q: FromFiles> Agreement for R
 where
     Spec<C>: ExpertSource<Q>,
 {
-    fn told(&self) -> &Value {
-        &self.tree
+    fn told(&self) -> Result<&Value> {
+        Ok(&self.tree)
     }
 
     fn shared(&self) -> Value {

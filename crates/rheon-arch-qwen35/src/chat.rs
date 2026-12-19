@@ -5,8 +5,8 @@ use std::path::Path;
 
 use regex::Regex;
 use rheon_chat::{
-    Conversation, Defaults, DeveloperAs, Encoded, Error, Format, Grammar, HeaderLimits, Headers,
-    Result, Settings, Tagged, Tags, Templated, Tool, ToolChoice, Trim, header_limits, tag,
+    Conversation, Defaults, DeveloperAs, Encoded, Error, Fallback, Format, Grammar, HeaderLimits,
+    Headers, Result, Settings, Tagged, Tags, Templated, Tool, ToolChoice, Trim, header_limits, tag,
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::{Map, Value};
@@ -25,7 +25,7 @@ pub struct Qwen35 {
 pub fn format(folder: &Path) -> Result<Qwen35> {
     Qwen35::new(
         Templated::from_folder(folder, args, DeveloperAs::System)?,
-        Defaults::from_folder(folder)?,
+        Defaults::from_folder(folder, Fallback::ConfigJson)?,
     )
 }
 
@@ -85,7 +85,7 @@ impl Format for Qwen35 {
         };
         header_limits(
             &self.tags,
-            &self.defaults.ends,
+            self.defaults.end_ids(),
             &self.whitespace,
             &encoded.ids,
             (choice, tools, parallel),

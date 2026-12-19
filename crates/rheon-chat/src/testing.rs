@@ -17,7 +17,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rheon_core::{Error as EngineError, Result as EngineResult};
-use rheon_sample::{Chooser, Likely, Limit, Logprobs, Pick, Read, Reading, TokenEngine};
+use rheon_sample::{Chooser, Fallback, Likely, Limit, Logprobs, Pick, Read, Reading, TokenEngine};
 use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
 
@@ -118,12 +118,11 @@ impl Made {
         Self::of(tokens(), vec![END])
     }
 
-    /// The format of the text files in `dir`: its tokens' file, ending replies where the folder's settings say, or with `<end>` if
-    /// they name no ends.
-    pub fn from_folder(dir: &Path) -> Result<Self> {
-        let ends = Defaults::from_folder(dir)?.ends;
-        let ends = if ends.is_empty() { vec![END] } else { ends };
-        Ok(Self::of(tokens_in(dir)?, ends))
+    /// The format of the text files in `dir`: its tokens' file, ending replies where the folder's settings say, `fallback` after
+    /// `generation_config.json`, or with `<end>` if they say none.
+    pub fn from_folder(dir: &Path, fallback: Fallback<'_>) -> Result<Self> {
+        let ends = Defaults::from_folder(dir, fallback)?.ends;
+        Ok(Self::of(tokens_in(dir)?, ends.unwrap_or_else(|| vec![END])))
     }
 
     /// The format over `tokens`, ending replies with `ends`.
@@ -132,7 +131,7 @@ impl Made {
             whitespace: Headers::whitespace_ids(&tokens),
             tokens,
             defaults: Defaults {
-                ends,
+                ends: Some(ends),
                 ..Defaults::default()
             },
         }
@@ -181,7 +180,7 @@ impl Format for Made {
     ) -> Result<Option<HeaderLimits>> {
         header_limits(
             &TAGS,
-            &self.defaults.ends,
+            self.defaults.end_ids(),
             &self.whitespace,
             &encoded.ids,
             (choice, tools, parallel),

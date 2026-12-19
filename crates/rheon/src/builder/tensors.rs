@@ -18,12 +18,12 @@ use std::{borrow::Cow, collections::BTreeMap, ops::Range, path::Path};
 
 use rheon_core::{Error, Files, FromFiles, LayerNames, Listed, QuantFormat, Result, TensorSource};
 use rheon_experts::{Home, Stacked, Stacks, Ways};
-use rheon_sample::settings;
+use rheon_sample::{Fallback, settings};
 use serde_json::Value;
 
 use super::{
     family::{ConfigOf, Family as _, Model, OptionsOf},
-    parts::failed,
+    parts::{Ending, failed},
 };
 
 /// A model's tensors, which the caller has opened: mapping them is a promise that they don't change, which only the caller can
@@ -198,11 +198,98 @@ impl<T, F> Tensors<'_, T, F> {
 
     /// The folder's `config.json`, as model `M`'s family reads it and as it is. Fails unless `M` is of the sizes it says.
     pub fn config<M: Model>(&self) -> Result<(ConfigOf<M>, Value)> {
-        let whole = settings(self.dir, "config.json")?
-            .ok_or_else(|| failed(format!("{} has no config.json", self.dir.display())))?;
+        let whole = settings(self.dir, "config.json")?.ok_or_else(|| self.no_config())?;
         let config = M::Family::config(&whole)?;
         M::check(&config)?;
         Ok((config, whole))
+    }
+
+    /// The config of model `M` that `source` selects and the one that runs, as `options` change it, with the folder's `config.json`, if
+    /// it has one: before any tensor is opened. Fails if the folder's `config.json` isn't JSON, if it isn't what [`ConfigSource::Given`]
+    /// gives, or if the config that runs doesn't hold together ([`Family::validate`](super::family::Family::validate)) or isn't of the sizes `M` is released in.
+    pub fn chosen<M: Model>(
+        &self,
+        source: ConfigSource<ConfigOf<M>>,
+        options: &OptionsOf<M>,
+    ) -> Result<Chosen<ConfigOf<M>>> {
+        let document = settings(self.dir, "config.json")?;
+        let (selected, file) = match (source, &document) {
+            (ConfigSource::Read, Some(whole)) => (M::Family::config(whole)?, true),
+            (ConfigSource::Read, None) => return Err(self.no_config()),
+            (ConfigSource::Given(given), Some(whole)) => {
+                let read = M::Family::config(whole);
+                if read.as_ref().ok() != Some(&given) {
+                    return Err(failed(format!(
+                        "the config given isn't what {}'s config.json reads as: `override_config` takes one that differs",
+                        self.dir.display()
+                    )));
+                }
+                (given, true)
+            }
+            (ConfigSource::Given(given), None) | (ConfigSource::Overridden(given), _) => {
+                (given, false)
+            }
+        };
+
+        let running = M::Family::running(selected.clone(), options);
+        M::Family::validate(&running)?;
+        M::check(&running)?;
+        Ok(Chosen {
+            selected,
+            running,
+            document: document.unwrap_or_default(),
+            file,
+        })
+    }
+
+    /// That the folder has no `config.json`, where one is read.
+    fn no_config(&self) -> Error {
+        failed(format!("{} has no config.json", self.dir.display()))
+    }
+}
+
+/// Where a family's model takes its config from.
+#[derive(Clone, Debug)]
+pub enum ConfigSource<C> {
+    /// Its folder's `config.json`.
+    Read,
+    /// This, which its folder's `config.json`, if it has one, must read as.
+    Given(C),
+    /// This, whatever its folder's `config.json` says.
+    Overridden(C),
+}
+
+/// A family's model's config, as chosen for a run ([`Tensors::chosen`]).
+#[derive(Clone, Debug)]
+pub struct Chosen<C> {
+    /// The config selected, before options: read, or given in code.
+    pub selected: C,
+    /// The config that runs: the selected one, as the options change it.
+    pub running: C,
+    /// The folder's `config.json`, or null without one: what says how its weights are quantized.
+    pub document: Value,
+    /// Whether the selected config is the file's: read, or given as it reads.
+    pub file: bool,
+}
+
+impl<C> Chosen<C> {
+    /// What a reply's end tokens are where `generation_config.json` names none: the file's, of a config that is; else `given`, the
+    /// model's own.
+    pub const fn fallback<'e>(&self, given: &'e [u32]) -> Fallback<'e> {
+        if self.file {
+            Fallback::ConfigJson
+        } else {
+            Fallback::Given(given)
+        }
+    }
+
+    /// Where an engine of a model of the folder `dir` reads its end tokens.
+    pub const fn ending<'d>(&self, dir: &'d Path) -> Ending<'d> {
+        if self.file {
+            Ending::Files(dir)
+        } else {
+            Ending::Given(dir)
+        }
     }
 }
 
@@ -311,8 +398,8 @@ pub struct OpenedExperts<'a, T, Q> {
 }
 
 impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
-    /// `tensors`, of model `M` run as `options` say, whose folder's `config.json` is `config`, as its family reads it and as it is; its
-    /// experts among them if `routed`. Fails, naming the matrix, if one that the model reads lacks a part, or isn't stored as the format holds it, or as the
+    /// `tensors`, of model `M` of `config`, the config that runs, as `options` say, whose folder's `config.json` is `whole` (null without
+    /// one); its experts among them if `routed`. Fails, naming the matrix, if one that the model reads lacks a part, or isn't stored as the format holds it, or as the
     /// files or the call say; and if a config describes a quantization that none of its folder's matrices is in. Reads descriptors alone.
     pub fn of<M: Model>(
         tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
@@ -735,7 +822,7 @@ impl_forms_tuple!(A, B);
 impl_forms_tuple!(A, B, C);
 impl_forms_tuple!(A, B, C, D);
 
-/// What `visit` gives for the format of the list `L` that `tensors`, of model `M`, its config `config`, run as `options` say, are in: the one a caller names,
+/// What `visit` gives for the format of the list `L` that `tensors`, of model `M`, its config `config` as read, run as `options` say, are in: the one a caller names,
 /// `given`; else the first that holds each of the matrices that the model reads, and some of them quantized, if any is. Fails if none does, or if a folder of
 /// experts of their own holds none and no other matrix is quantized, which tells nothing of how they are stored.
 pub fn find_form<M, L, V, T>(
@@ -768,7 +855,8 @@ where
         })?;
         return Ok(L::visit(at, visit));
     }
-    let (names, read_as) = (M::Family::names(), M::Family::reads(config, options));
+    let running = M::Family::running(config.clone(), options);
+    let (names, read_as) = (M::Family::names(), M::Family::reads(&running, options));
     let mut folders = vec![(
         Folder::of(tensors.dir, tensors.source, &names, &read_as),
         vec![Reads::Matrix],

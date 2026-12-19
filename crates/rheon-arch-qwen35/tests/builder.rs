@@ -1,17 +1,17 @@
 //! Qwen3.5 through the builder on the CPU: a made-up checkpoint's folder through it, its loading contract its spec's, gives the logits
 //! and the tokens of the model its `load` builds, whether its experts all stay or are read as routes pick them and guessed ahead, and
 //! so does one as MLX's converter writes it in 4 bits; tied ends take the head from the embedding, whatever else is stored; and two
-//! ranks of it in one process, of uneven budgets, give one rank's tokens.
+//! ranks of it in one process, of uneven budgets, give one rank's tokens. Given its config in code, it holds to the tensors it reads.
 
 #![cfg(unix)]
 
 use std::{fs, path::Path, sync::Arc, thread};
 
 use rheon::{
-    Backend as _, Dense, Engine, ExpertKey, QuantFormat, Sequence,
+    Backend as _, Dense, Engine, ExpertKey, QuantFormat, Result, Sequence,
     cpu::Backend,
     experts_store::{Resident, SourceReader, Stacked},
-    family::Tensors,
+    family::{ConfigSource, Tensors},
     layers::{
         base::{BiasedLinear, Embedding},
         ffn::FeedForward,
@@ -23,7 +23,10 @@ use rheon::{
     sample::checkpoint_ends,
     sched_single::{self, Settings as EngineSettings},
     settings::{Layers, Settings},
-    testing::picks,
+    testing::{
+        given::{Configs, holds_given_config, sourced, stepped},
+        picks,
+    },
     transport::inproc,
 };
 use rheon_arch_qwen35::{Config, Qwen35, catalog, family, load, stacks};
@@ -268,4 +271,42 @@ fn tied_ends_take_the_head_from_the_embedding_whatever_else_is_stored() {
     let want = built!(Dense, &tied.0);
     assert_eq!(built!(Dense, &headless.0), want);
     assert_ne!(built!(Dense, &made().0), want);
+}
+
+/// The model of `dir`, its config taken as `source` says: what it scores and keeps of a prompt, and decodes after it.
+fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
+    let tensors = Checkpoint::read(dir)?;
+    let builder = Engine::for_model::<family::Qwen35>()
+        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(&[]));
+    let mut ready = sourced(builder, source).build()?;
+    let model = ready.engine().model();
+    let mut got = stepped(
+        &Backend::new(),
+        (model, model.config()),
+        model.state()?,
+        &PROMPT,
+    );
+    got.extend(picks(ready.engine(), &PROMPT, NEW));
+    ready.finish(Ok(got))
+}
+
+#[test]
+fn given_its_config_in_code_it_holds_to_the_tensors_it_reads() {
+    let made = made();
+    let read = config(&made.0);
+    let configs = Configs {
+        allowed: Config {
+            norm_eps: 0.25,
+            ..read.clone()
+        },
+        shape: Config {
+            vocab: read.vocab + 8,
+            ..read.clone()
+        },
+        tensor: "embed_tokens",
+        read,
+    };
+    holds_given_config(&made.0, &configs, given);
 }

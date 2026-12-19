@@ -10,16 +10,33 @@ use serde_json::Value;
 /// object, or an id that isn't one, is an error.
 pub fn checkpoint_ends(folder: &Path) -> Result<Option<Vec<u32>>> {
     let generation = settings(folder, "generation_config.json")?.unwrap_or(Value::Null);
-    ends_after(folder, &generation)
+    ends_after(folder, &generation, Fallback::ConfigJson)
 }
 
-/// The end tokens given the checkpoint's `generation_config.json` already read (or null): its own, else `config.json`'s, else its
-/// `text_config`'s.
-pub fn ends_after(folder: &Path, generation: &Value) -> Result<Option<Vec<u32>>> {
+/// What a checkpoint's end tokens are where its `generation_config.json` names none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback<'a> {
+    /// `config.json`'s own, else its `text_config`'s: of a config that is the folder's.
+    ConfigJson,
+    /// These, of a config given in code: the model's own.
+    Given(&'a [u32]),
+}
+
+/// The end tokens given the checkpoint's `generation_config.json` already read (or null): its own, else `fallback`'s. Empty ends (`[]`)
+/// are said, and end nowhere; absent ones pass to the next.
+pub fn ends_after(
+    folder: &Path,
+    generation: &Value,
+    fallback: Fallback<'_>,
+) -> Result<Option<Vec<u32>>> {
     if let Some(ids) = ends_in(generation, "generation_config.json")? {
         return Ok(Some(ids));
     }
-    match settings(folder, "config.json")? {
+    let given = match fallback {
+        Fallback::Given(ends) => return Ok(Some(ends.to_vec())),
+        Fallback::ConfigJson => settings(folder, "config.json")?,
+    };
+    match given {
         Some(config) => match ends_in(&config, "config.json")? {
             Some(ids) => Ok(Some(ids)),
             None => ends_in(&config["text_config"], "config.json's text_config"),
@@ -104,6 +121,31 @@ mod tests {
         assert!(checkpoint_ends(&dir).is_err());
         fs::write(dir.join("generation_config.json"), "[]").unwrap();
         assert!(checkpoint_ends(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_given_configs_ends_come_after_generation_configs_and_empty_ones_are_said() {
+        let dir = env::temp_dir().join(format!("rheon-given-ends-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"eos_token_id": 5}"#).unwrap();
+        let given = Fallback::Given(&[8]);
+        assert_eq!(
+            ends_after(&dir, &Value::Null, given).unwrap(),
+            Some(vec![8])
+        );
+        assert_eq!(
+            ends_after(&dir, &Value::Null, Fallback::Given(&[])).unwrap(),
+            Some(vec![])
+        );
+
+        // Generation's win, even none.
+        let generation = serde_json::json!({"eos_token_id": [7]});
+        assert_eq!(ends_after(&dir, &generation, given).unwrap(), Some(vec![7]));
+        let generation = serde_json::json!({"eos_token_id": []});
+        assert_eq!(ends_after(&dir, &generation, given).unwrap(), Some(vec![]));
+        let config = Fallback::ConfigJson;
+        assert_eq!(ends_after(&dir, &generation, config).unwrap(), Some(vec![]));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
