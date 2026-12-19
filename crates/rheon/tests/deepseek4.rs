@@ -1,6 +1,5 @@
-//! DeepSeek-V4.1 through the builder: the made-up model's folder, by ids, gives the bytes of its engine made of its spec and made by
-//! hand, on the CPU and on Metal; and every tensor the family loads of a checkpoint is there, stored as the checkpoint's headers say it
-//! is. Given its config in code, it holds to the tensors it reads, and one that doesn't hold together is refused before they are opened.
+//! DeepSeek-V4.1 through the builder: the made-up model's folder, by ids, gives the bytes of its engine made of its spec, on the CPU
+//! and on Metal; and every tensor the family loads of a checkpoint is there, stored as the checkpoint's headers say it is. Given its config in code, it holds to the tensors it reads, and one that doesn't hold together is refused before they are opened.
 
 #![cfg(all(unix, feature = "backend-cpu", feature = "deepseek4"))]
 
@@ -27,7 +26,7 @@ use rheon::{
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
     family::{ConfigSource, Tensors},
-    layers::{base::OnDevice, moe::OnHost},
+    layers::base::OnDevice,
     quant_fp::{BlockFloat, INPUT_FLOOR},
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
@@ -179,28 +178,6 @@ macro_rules! greedy {
     }};
 }
 
-/// The made-up model in `dir` made by hand on `backend`: every expert resident, its tables read from disk.
-macro_rules! by_hand {
-    ($backend:expr, $dir:expr) => {{
-        let (backend, dir) = (Arc::new($backend), $dir);
-        let (config, format, tensors) = folder(dir);
-        let catalog = Arc::new(deepseek4::catalog(&config, &format, &tensors).unwrap());
-        let store = resident(&*backend, &catalog, &tensors);
-        let open = |names: &[String]| DiskRows::open(dir, names, READING);
-        let (map, count) = token_map_in(dir);
-        let model = deepseek4::load(
-            Arc::clone(&backend),
-            &config,
-            (&format, &tensors),
-            (catalog, store),
-            |_, _, _| Ok(OnHost),
-            ((&map, count), &open),
-        )
-        .unwrap();
-        greedy!(backend, model, dir)
-    }};
-}
-
 /// The made-up model in `dir` built of its spec on `backend`, without the builder: every expert resident, its tables read from disk.
 macro_rules! by_spec {
     ($backend:expr, $dir:expr) => {{
@@ -252,11 +229,10 @@ const ROOMS: [&[&str]; 2] = [
 ];
 
 #[test]
-fn the_made_up_model_through_the_builder_is_its_spec_and_the_model_made_by_hand_on_the_cpu() {
+fn the_made_up_model_through_the_builder_is_its_spec_on_the_cpu() {
     let made = made_up();
-    let want = by_hand!(rheon::cpu::Backend::new(), &made.0);
+    let want = by_spec!(rheon::cpu::Backend::new(), &made.0);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
-    assert_eq!(by_spec!(rheon::cpu::Backend::new(), &made.0), want);
     for changes in ROOMS {
         let got = built!(rheon::cpu::Backend::new(), &made.0, settings(changes));
         assert_eq!(got, want, "{changes:?}");
@@ -265,14 +241,10 @@ fn the_made_up_model_through_the_builder_is_its_spec_and_the_model_made_by_hand_
 
 #[cfg(all(target_os = "macos", feature = "backend-metal"))]
 #[test]
-fn the_made_up_model_through_the_builder_is_its_spec_and_the_model_made_by_hand_on_metal() {
+fn the_made_up_model_through_the_builder_is_its_spec_on_metal() {
     let made = made_up();
-    let want = by_hand!(rheon::metal::Backend::new().unwrap(), &made.0);
+    let want = by_spec!(rheon::metal::Backend::new().unwrap(), &made.0);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
-    assert_eq!(
-        by_spec!(rheon::metal::Backend::new().unwrap(), &made.0),
-        want
-    );
     for changes in ROOMS {
         let backend = rheon::metal::Backend::new().unwrap();
         let got = built!(backend, &made.0, settings(changes));
@@ -659,10 +631,12 @@ fn the_checkpoints_greedy_tokens_are_printed() {
     let dir = Path::new(&dir);
     // SAFETY: nothing changes the checkpoint's files while the test runs.
     let tensors = unsafe { Checkpoint::map(dir) }.unwrap();
+    // Kept awake, as the tuning has it: asleep, the GPU may settle at a lower clock for a whole run, and its times split in two.
+    let store = format!("store.gib={gib}");
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
         .using_backend(rheon::metal::Backend::new().unwrap())
-        .with_settings(settings(&[&format!("store.gib={gib}")]))
+        .with_settings(settings(&[&store, "host.awake=true"]))
         .build()
         .unwrap();
     let text = Tokens::from_tokenizer_json(dir.join("tokenizer.json")).unwrap();

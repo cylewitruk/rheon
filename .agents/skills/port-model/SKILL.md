@@ -112,6 +112,10 @@ Review the plan until clean (Review, below) before building, then start if the u
    A family of several models writes one spec function for all, generic over a choice of its own that says what differs, as Qwen4's
    (`Follows`) does for its dense and routed models; where a migration takes experts the model doesn't run (a layer that guesses of a
    kind rheon doesn't run), a records-only spec declares them (`Spec::declare_experts`) and only the running spec is checked whole.
+   A family's own pieces are described in its crate, as DeepSeek-V4.1's attention and n-grams are. What its spec needs beside the
+   config is an argument of it (DeepSeek-V4.1's token map, of the tokenizer `Specced::TOKENIZER` asks the folder for); a rank that
+   serves prepares the spec it serves (`Specced::served`: DeepSeek-V4.1's records' spec, without n-grams), and what ranks share of
+   the folder beside the config is `Specced::shared`'s.
 3. **Prove the tests.** For a new test of a bug or an invariance, run it against the code with the bug put back: it must fail.
 4. **Sweep.** Before each round: look for duplicated code the round adds or leaves (a reader copied into a second crate, say) and
    remove it; search the diff, case-insensitively, for private names and local paths; check every scripted edit actually applied

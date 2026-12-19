@@ -52,7 +52,7 @@ family differ. "All backends" is CPU, Metal and CUDA; CUDA's kernels haven't run
 | Experts picked by the token itself | DeepSeek-V4 | Built. No model uses it |
 | Experts picked by sigmoid | DeepSeek-V3, GLM-5, MiniMax-M2 | Built, all backends. GLM-5 |
 | Experts picked by the root of softplus, with a bias to pick by | DeepSeek-V4.1 | Built, on the host. DeepSeek-V4.1, in its spec |
-| Shared experts | DeepSeek, GLM-5, Kimi, Qwen | Built, plain (GLM-5), in the routed experts' `f32` sum (DeepSeek-V4.1) and gated (Qwen3.5, Qwen4) |
+| Shared experts | DeepSeek, GLM-5, Kimi, Qwen | Built, plain (GLM-5), in the routed experts' `f32` sum (DeepSeek-V4.1, in its spec) and gated (Qwen3.5, Qwen4) |
 | **Around the layers** | | |
 | Embeddings that are also the head | Gemma, small Llama and Qwen | Built |
 | Scaled embeddings, squashed scores | Gemma | Not built |

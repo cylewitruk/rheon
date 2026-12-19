@@ -28,12 +28,12 @@ first.
   implemented by the description for the piece it makes ([composition](../../../docs/design/composition.md#models-composed-in-code)); a residual kind names its last merge's
   matrices apart if they differ from an entry's (`NamedShortcut`), and a norm stored less one says so (`NormWeight`). A family that
   loads by hand loads a described piece through a `LoadCx` of its own, rather than a helper of its own, until it is its spec, as Qwen4
-  is. A kind of routed expert describes itself by `DescribesExpert`, a
+  and DeepSeek-V4.1 are. A kind of routed expert describes itself by `DescribesExpert`, a
   route by `RouteChoice` (with what it scores and picks by, as a guesser ranks) and `RouteOn`, and a way to run experts from routes
   on the device by `MakeRouted`; what is known of them before loading knows no backend, and the builder's loading contract is the
   spec's, implemented once, so a piece adds nothing to the builder. To run over ranks, a piece is also `Compared` (a name it keeps and
   its settings, arithmetic included, never its tensors' names; scores and picks by `ComparedKind`), which building alone never asks.
-  `examples/composed` shows one from outside the workspace.
+  `examples/composed` shows one from outside the workspace, and DeepSeek-V4.1's crate a family's own (`SparseSpec`, `NGramsSpec`).
 - **When it changes a shared contract** (core, plans, a `rheon-layers` trait), hold it against three unlike families (for example a plain
   one, one with unusual norms and inputs, one without attention): which would use it, which wouldn't, and why the contract still fits.
   Write that into the plan or design before building.

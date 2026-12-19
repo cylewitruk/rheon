@@ -1,25 +1,22 @@
 //! The made-up DeepSeek-V4.1's bytes, as its hand loader recorded them, in each profile, on the CPU and on Metal: after each step, its
 //! logits and what each state keeps, named by the part that writes it and the state's place among that part's uses. A prompt, three
-//! decodes, a check kept in part and two decodes after it; built of its spec and by its hand loader alike, its n-gram tables gathered
-//! by the host from memory and read from disk alike.
+//! decodes, a check kept in part and two decodes after it; built of its spec, its n-gram tables gathered by the host from memory and
+//! read from disk alike.
 
 // The tables read from disk need Unix.
 #![cfg(unix)]
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use common::{disk, fixtures, whole};
-use rheon_arch_deepseek4::DeepSeek4;
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{Drive, Profile, ReadBack};
-use rheon_decoder::{Layout, Model as _};
-use rheon_quant_fp::{BlockFloat, ScaledRows};
+use rheon_decoder::Layout;
 use rheon_states::States;
 use rheon_testing::{
     baselines::{self, KeptBytes, Named, Naming, Read},
-    host::HostRows,
     recorded::Recorded,
 };
 
@@ -91,56 +88,30 @@ where
     baselines::baseline(b, model, empty, &reads(&t, &other), &naming(layout))
 }
 
-/// The bytes of the decoder `$model`, as `$m`, of the layout `$layout`, over the fixture's [`reads`].
-macro_rules! bytes_of {
-    ($b:expr, $model:expr, |$m:ident| $layout:expr) => {{
-        let $m = $model;
-        of($b, (&$m, $m.config()), $m.state().unwrap(), $layout)
-    }};
-}
-
-/// `named`, by name.
-fn by_name(named: &Named) -> BTreeMap<&str, &[u8]> {
-    (named.iter())
-        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
-        .collect()
-}
-
-/// The bytes of the made-up model in `profile` on `b`: built of its spec, its tables gathered by the host from memory, then read from
-/// disk; then by its hand loader, from each: the same. Each name is once, and each state is there.
+/// The bytes of the made-up model in `profile` on `b`, built of its spec: its n-gram tables gathered by the host from memory, then read
+/// from disk, the same. Each name is once, and each state is there.
 fn bytes<B: whole::Runs>(b: &B, profile: Profile) -> Vec<u8> {
     let c = whole::profiled(profile);
-    let folder = disk::checkpoint();
-    let by_hand = DeepSeek4::<BlockFloat, ScaledRows<HostRows, HostRows>>::layout(&c).unwrap();
 
-    let from_host = bytes_of!(b, whole::model(b, &c), |m| m.config().resolved().layout());
-    let others = [
-        ("its spec, tables from disk", {
-            let model = disk::from_disk(b, &c, folder.path());
-            bytes_of!(b, model, |m| m.config().resolved().layout())
-        }),
-        ("its hand loader, tables from the host", {
-            bytes_of!(b, whole::by_hand(b, &c), |m| &by_hand)
-        }),
-        ("its hand loader, tables from disk", {
-            let model = disk::by_hand_from_disk(b, &c, folder.path());
-            bytes_of!(b, model, |m| &by_hand)
-        }),
-    ];
-    // By name: a state's place in the list is its number, which isn't the same in each.
-    let want = by_name(&from_host);
-    for (arm, named) in &others {
-        assert!(
-            by_name(named) == want,
-            "{profile:?}: {arm} give other bytes"
-        );
-    }
+    let model = whole::model(b, &c);
+    let layout = model.config().resolved().layout();
+    let from_host = of(b, (&model, model.config()), model.state().unwrap(), layout);
+    let from_disk = {
+        let folder = disk::checkpoint();
+        let model = disk::from_disk(b, &c, folder.path());
+        let layout = model.config().resolved().layout();
+        of(b, (&model, model.config()), model.state().unwrap(), layout)
+    };
+    assert!(
+        from_host == from_disk,
+        "{profile:?}: tables from disk give other bytes"
+    );
 
     let names: BTreeSet<&str> = from_host.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names.len(), from_host.len(), "{profile:?}: a name twice");
 
     // Every state is kept after each step, under its writer's name.
-    let writers = naming(&by_hand).writers;
+    let writers = naming(layout).writers;
     for step in 0..STEPS {
         for writer in writers.values() {
             let under = format!("steps.{step}.{writer}.");

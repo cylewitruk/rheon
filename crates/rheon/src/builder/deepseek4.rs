@@ -3,9 +3,9 @@
 //! prepares its records' spec, which reads no tokenizer and opens no table. The tuning for one host is [`TUNING`]; each host adds its
 //! own paths and room.
 
-use rheon_arch_deepseek4::{Config, DeepSeekChoices, records, spec, token_map};
+use rheon_arch_deepseek4::{Config, DeepSeek, DeepSeekChoices, records, spec, token_map};
 use rheon_core::{Error, LayerNames, Profile, Result};
-use rheon_decoder::spec::{Built, Spec};
+use rheon_decoder::spec::Spec;
 use rheon_experts::Home;
 use rheon_experts_ssd::DiskRows;
 use rheon_tokens::Tokens;
@@ -19,7 +19,7 @@ pub const TUNING: &str = include_str!("../../ready/deepseek4.toml");
 /// The model's routed experts, in format `Q`.
 pub type Experts<Q> = rheon_arch_deepseek4::Experts<Q>;
 /// The model on backend `B`, its matrices in format `Q`, over store `S`, its n-gram tables' rows read from disk.
-pub type Model<B, Q, S> = Built<DeepSeekChoices, B, Q, S, DiskRows>;
+pub type Model<B, Q, S> = DeepSeek<B, Q, S, DiskRows>;
 
 /// DeepSeek-V4.1's family: it has no options.
 pub struct DeepSeek4Family;
