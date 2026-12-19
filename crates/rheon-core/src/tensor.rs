@@ -48,6 +48,12 @@ impl TensorDesc {
             .try_fold(self.dtype.size_bytes(), |len, &dim| len.checked_mul(dim))
     }
 
+    /// The same, failing if it overflows: for memory to allocate.
+    pub fn try_byte_len(&self) -> Result<usize> {
+        let len = self.checked_byte_len();
+        len.ok_or_else(|| Error::Shape(format!("{self:?} is too large")))
+    }
+
     /// Rows of `width` values of type `dtype` in `len` bytes. Fails unless they fill them and there is at least one.
     pub fn count_rows(dtype: DType, width: usize, len: usize) -> Result<usize> {
         let row = width.checked_mul(dtype.size_bytes()).unwrap_or(0);

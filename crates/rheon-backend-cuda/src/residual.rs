@@ -3,16 +3,16 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Error, Result,
+    Result,
     backend::{Backend as _, Batch as _},
     ir::Mix,
 };
 use rheon_layers::{
-    base::{Add as _, NormParams},
+    base::NormParams,
     residual::{
         ExactResidual, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
         Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams, WriteBack, check_enter,
-        check_exit, check_merge, check_start, previous_pre,
+        check_exit, check_merge, check_start, plain_exit, previous_pre,
     },
 };
 
@@ -151,11 +151,7 @@ impl Residual<Plain> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
-        let Mix::Unit = mix else {
-            return Err(Error::Shape("a plain residual has no mix".into()));
-        };
-        check_start(params, output, streams)?;
-        self.add(batch, params.dtype, streams, output, next)
+        plain_exit(self, batch, params, [streams, output], mix, next)
     }
 
     fn merge(

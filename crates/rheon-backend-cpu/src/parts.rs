@@ -6,7 +6,8 @@ use rheon_core::{
 };
 use rheon_layers::moe::{
     Best, ExpertRows, ExpertSteps, OfScores, OfScoresParams, PackedRoutes, PartedParams,
-    RouteSteps, Softmax, check_experts, check_packed, packed_router, parted_rows,
+    RouteSteps, Softmax, check_experts, check_finish, check_logits, check_take, packed_router,
+    parted_rows,
 };
 
 use crate::{
@@ -193,11 +194,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> ExpertSteps<Q> for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(activations.dtype)?;
-        let rows = t.rows(x, activations.width)?;
-        activations.rows(picks.len()).check_bytes(out.byte_len())?;
-        if let Some(pick) = picks.iter().find(|p| p.row >= rows) {
-            return Err(Error::Shape(format!("{pick:?} of {rows} rows")));
-        }
+        check_take::<Self>(activations, x, picks, out)?;
         batch.run(Command::Parts(Op::Take {
             t,
             width: activations.width,
@@ -264,13 +261,9 @@ impl RouteSteps for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let types = [from, to];
         let (from, to) = (Element::new(from)?, Element::new(to)?);
-        let rows = from.rows(x, hidden)?;
-        let experts = Element::F32.rows(matrix, hidden)?;
-        TensorDesc::new(to.dtype(), [rows, experts]).check_bytes(out.byte_len())?;
-        if let Some(bias) = bias {
-            TensorDesc::new(DType::F32, [experts]).check_bytes(bias.byte_len())?;
-        }
+        check_logits::<Self>(types, hidden, matrix, bias, x, out)?;
         batch.run(Command::Parts(Op::Logits {
             from,
             to,
@@ -297,11 +290,7 @@ impl PackedRoutes<Softmax, OfScores> for Backend {
         logits: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        check_packed(params)?;
-        let rows = TensorDesc::count_rows(params.logits, params.experts, logits.byte_len())?;
-        packed_router(params)
-            .route(rows)
-            .check_bytes(out.byte_len())?;
+        check_finish::<Self, _>(params, logits, out)?;
         batch.run(Command::Parts(Op::Finish {
             params: *params,
             logits: logits.alias(),

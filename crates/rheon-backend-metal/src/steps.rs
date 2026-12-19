@@ -1,7 +1,7 @@
 //! A route's logits, for a route whose steps are on the host.
 
-use rheon_core::{DType, Result, TensorDesc, backend::DeviceBuffer as _};
-use rheon_layers::moe::RouteSteps;
+use rheon_core::{DType, Result};
+use rheon_layers::moe::{RouteSteps, check_logits};
 
 use crate::{
     Backend, Batch, Buffer,
@@ -20,12 +20,7 @@ impl RouteSteps for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let types = [Scalar::F32, Scalar::new(from)?, Scalar::new(to)?];
-        let rows = TensorDesc::count_rows(from, hidden, x.byte_len())?;
-        let experts = TensorDesc::count_rows(DType::F32, hidden, matrix.byte_len())?;
-        TensorDesc::new(to, [rows, experts]).check_bytes(out.byte_len())?;
-        if let Some(bias) = bias {
-            TensorDesc::new(DType::F32, [experts]).check_bytes(bias.byte_len())?;
-        }
+        let [rows, experts] = check_logits::<Self>([from, to], hidden, matrix, bias, x, out)?;
         let sizes = [hidden, experts, rows];
         // SAFETY: the sizes are checked.
         unsafe { base::summed(self, batch, types, sizes, view(matrix), bias, x, out) }

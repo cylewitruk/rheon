@@ -13,6 +13,22 @@ use crate::{
     moe::{ExpertRows, MoeCombine, RunsExperts, Swiglu, check_experts, pick_order},
 };
 
+/// Checks an [`ExpertSteps::take`] call before anything is encoded, and returns the rows of `x`: `x` holds rows of `activations`, one
+/// at least, each pick names one of them, and `out` holds a row for each pick.
+pub fn check_take<B: Backend>(
+    activations: &Activations,
+    x: &B::Buffer,
+    picks: &[PickId],
+    out: &B::Buffer,
+) -> Result<usize> {
+    let rows = TensorDesc::count_rows(activations.dtype, activations.width, x.byte_len())?;
+    activations.rows(picks.len()).check_bytes(out.byte_len())?;
+    if let Some(pick) = picks.iter().find(|p| p.row >= rows) {
+        return Err(Error::Shape(format!("{pick:?} of {rows} rows")));
+    }
+    Ok(rows)
+}
+
 /// The steps that experts with matrices in format `Q` are made of, besides [`Elementwise`]'s. `T` is the type of activations.
 pub trait ExpertSteps<Q: QuantFormat>: Elementwise {
     /// Encodes row `picks[i].row` of `x` as row `i` of `out`.

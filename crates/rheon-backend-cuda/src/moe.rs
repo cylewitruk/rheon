@@ -13,8 +13,9 @@ use rheon_layers::{
     ffn::SwigluParams,
     moe::{
         ExactMoe, ExactRouter, ExpertRows, ExpertSteps, MoeBlock, MoeCombine, MoeExperts,
-        MoeRouter, PickRows, RouteSteps, RouterParams, RouterWeights, Sum, Swiglu, check_experts,
-        check_router, pick_order, pick_weights, served_decodes, swiglu_record,
+        MoeRouter, PickRows, RouteSteps, RouterParams, RouterWeights, Sum, Swiglu, check_combine,
+        check_experts, check_logits, check_router, check_take, pick_order, pick_weights,
+        served_decodes, swiglu_record,
     },
 };
 
@@ -125,11 +126,7 @@ impl<Q: QuantFormat<Layout: Stored>> ExpertSteps<Q> for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(activations.dtype)?;
-        let rows = t.rows(x, activations.width)?;
-        activations.rows(picks.len()).check_bytes(out.byte_len())?;
-        if let Some(pick) = picks.iter().find(|p| p.row >= rows) {
-            return Err(Error::Shape(format!("{pick:?} of {rows} rows")));
-        }
+        check_take::<Self>(activations, x, picks, out)?;
         let len = row_bytes(t, activations.width);
         let copies = picks.iter().enumerate().map(|(at, pick)| Command::Copy {
             from: Arc::clone(&x.0),
@@ -308,15 +305,7 @@ impl MoeCombine for Backend {
         route.validate()?;
         sum.check(activations, route.rows.len())?;
         let t = Element::new(activations.dtype)?;
-        t.rows(out, activations.width)?;
-        activations
-            .rows(route.rows.len())
-            .check_bytes(out.byte_len())?;
-        for part in parts {
-            activations
-                .rows(part.picks.len())
-                .check_bytes(part.rows.byte_len())?;
-        }
+        check_combine(activations, route, parts, out)?;
         let sources = route.locate(parts.iter().flat_map(|p| p.picks.iter().copied()))?;
         let (mut starts, mut from, mut weights) = (vec![0_u32], Vec::new(), Vec::new());
         for (row, (picked, sources)) in route.rows.iter().zip(&sources).enumerate() {
@@ -439,13 +428,9 @@ impl RouteSteps for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let types = [from, to];
         let (from, to) = (Element::new(from)?, Element::new(to)?);
-        let rows = from.rows(x, hidden)?;
-        let experts = Element::F32.rows(matrix, hidden)?;
-        TensorDesc::new(to.dtype(), [rows, experts]).check_bytes(out.byte_len())?;
-        if let Some(bias) = bias {
-            TensorDesc::new(DType::F32, [experts]).check_bytes(bias.byte_len())?;
-        }
+        let [rows, experts] = check_logits::<Self>(types, hidden, matrix, bias, x, out)?;
         let name = match (from, to) {
             (Element::F32, Element::F32) => "logits_f32_f32",
             (Element::F32, Element::Bf16) => "logits_f32_bf16",

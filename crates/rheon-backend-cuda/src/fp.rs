@@ -7,7 +7,7 @@ use rheon_core::{
     Minifloat, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic, backend::Backend as _,
 };
 use rheon_layers::base::{Operation, Usage};
-use rheon_quant_fp::{BlockLayout, BlockTensors};
+use rheon_quant_fp::{BlockLayout, BlockTensors, Scaling};
 
 use crate::{
     Backend, Batch,
@@ -97,52 +97,22 @@ impl Blocks {
     }
 }
 
-/// What a quantized layout's matrices are, as the kernels read them.
-struct Quantized {
-    /// The weights' element type.
-    weights: Minifloat,
-    /// Values of a row that share a scale.
-    block: usize,
-    /// Rows that share a scale, and the first's place among them.
-    shared: usize,
-    offset: usize,
-    inputs: BlockEncoding,
-}
-
-/// What `layout`'s matrices are; `None` if they're dense. Fails unless their products round their input.
-fn quantized(layout: BlockLayout) -> Result<Option<Quantized>> {
-    let (weights, block, shared, offset, inputs) = match layout {
-        BlockLayout::Dense(_) => return Ok(None),
-        BlockLayout::Fp8 {
-            block: [block_rows, block_cols],
-            offset,
-            inputs,
-        } => (Minifloat::E4M3, block_cols, block_rows, offset, inputs),
-        BlockLayout::Fp4 { block, inputs } => (Minifloat::E2M1, block, 1, 0, inputs),
+/// How `layout`'s values share their scales, and how their products round their input; `None` if they're dense. Fails unless their
+/// products round their input.
+fn quantized(layout: BlockLayout) -> Result<Option<(Scaling, BlockEncoding)>> {
+    let Some(scaling) = layout.scaling() else {
+        return Ok(None);
     };
-    let inputs = inputs.ok_or(Error::Unsupported(
+    let inputs = layout.inputs().ok_or(Error::Unsupported(
         "products of small floats that don't round their input, on CUDA",
     ))?;
-    Ok(Some(Quantized {
-        weights,
-        block,
-        shared,
-        offset,
-        inputs,
-    }))
+    Ok(Some((scaling, inputs)))
 }
 
 /// The matrix of `tensors`: quantized ones with a scale for each run of a row, others as dense ones.
 pub fn matrix(backend: &Backend, tensors: &BlockTensors<'_>) -> Result<Matrix> {
     let [rows, cols] = tensors.shape();
-    let Some(Quantized {
-        weights,
-        block,
-        shared,
-        offset,
-        inputs,
-    }) = quantized(tensors.layout())?
-    else {
+    let Some((scaling, inputs)) = quantized(tensors.layout())? else {
         let dense = DenseTensors::from(DenseMatrix::new(tensors.parts()[0].clone())?);
         return base::dense(backend, &dense);
     };
@@ -150,14 +120,8 @@ pub fn matrix(backend: &Backend, tensors: &BlockTensors<'_>) -> Result<Matrix> {
         return Err(Error::Shape(format!("an empty [{rows}, {cols}] matrix")));
     }
     inputs.packed(cols)?;
-    let runs = cols / block;
     let stored = tensors.parts()[1].bytes();
-    let scales: Vec<u8> = (0..rows)
-        .flat_map(|row| {
-            let at = (offset + row) / shared * runs;
-            stored[at..at + runs].iter().copied()
-        })
-        .collect();
+    let scales: Vec<u8> = scaling.row_scales(stored, rows, cols).collect();
     let upload = |bytes: &[u8]| -> Result<Place> {
         let view = TensorView::new(TensorDesc::new(DType::U8, [bytes.len()]), bytes)?;
         Ok(Place::owned(backend.upload(&view)?.0))
@@ -165,8 +129,8 @@ pub fn matrix(backend: &Backend, tensors: &BlockTensors<'_>) -> Result<Matrix> {
     let blocks = Blocks {
         codes: upload(tensors.parts()[0].bytes())?,
         scales: upload(&scales)?,
-        weights,
-        block,
+        weights: scaling.element,
+        block: scaling.block,
         inputs,
     };
     Ok(Matrix::new(Values::Blocks(blocks), rows, cols))
@@ -180,20 +144,13 @@ impl Stored for BlockLayout {
         shape: [usize; 2],
         parts: &[RecordPart],
     ) -> Result<Matrix> {
-        let Some(Quantized {
-            weights,
-            block,
-            shared,
-            inputs,
-            ..
-        }) = quantized(*self)?
-        else {
+        let Some((scaling, inputs)) = quantized(*self)? else {
             let Self::Dense(layout) = self else {
                 unreachable!("a layout without quantized matrices is dense")
             };
             return layout.matrix(record, shape, parts);
         };
-        if shared != 1 {
+        if scaling.shared != 1 {
             return Err(shared_refused());
         }
         let [rows, cols] = shape;
@@ -209,8 +166,8 @@ impl Stored for BlockLayout {
         let blocks = Blocks {
             codes: Place::new(record, &parts[0])?,
             scales: Place::new(record, &parts[1])?,
-            weights,
-            block,
+            weights: scaling.element,
+            block: scaling.block,
             inputs,
         };
         Ok(Matrix::new(Values::Blocks(blocks), rows, cols))
@@ -226,13 +183,13 @@ impl Stored for BlockLayout {
 
     /// Forward products, gathered experts' and groups' read quantized matrices as stored, of weights as stored.
     fn reads(&self, backend: &Backend, usage: Usage) -> Result<()> {
-        let Some(quantized) = quantized(*self)? else {
+        let Some((scaling, _)) = quantized(*self)? else {
             let Self::Dense(layout) = self else {
                 unreachable!("a layout without quantized matrices is dense")
             };
             return layout.reads(backend, usage);
         };
-        if quantized.shared != 1 {
+        if scaling.shared != 1 {
             return Err(shared_refused());
         }
         Element::new(usage.dtype)?;
