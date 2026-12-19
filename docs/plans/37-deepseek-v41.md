@@ -1,5 +1,7 @@
 # DeepSeek-V4.1
 
+Tracked in [#338](https://github.com/cylewitruk/rheon/issues/338).
+
 DeepSeek-V4.1-Flash is a model of routed experts in FP4 and most else in FP8 ([some in `bf16` and
 `f32`](../../crates/rheon-arch-deepseek4/docs/the-checkpoint.md)), whose attention reads a window of recent
 rows beside compressed entries that an index picks, with n-gram embeddings before some layers. Its real checkpoint is larger

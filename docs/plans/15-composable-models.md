@@ -1,5 +1,7 @@
 # Composable models
 
+Tracked in [#300](https://github.com/cylewitruk/rheon/issues/300).
+
 A model is a list of choices, and a ready-made model is a named list. What goes together is checked by types. Anyone can replace one
 choice, or add their own, from their own crate. What isn't chosen costs nothing, and a new choice is fast without a kernel of its own
 wherever that is possible.

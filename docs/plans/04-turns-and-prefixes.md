@@ -1,5 +1,7 @@
 # Turns, shared starts and forks
 
+Tracked in [#288](https://github.com/cylewitruk/rheon/issues/288).
+
 Step 4 of the [roadmap](../roadmap.md). A coding agent sends its whole conversation again on every turn, and its helpers start
 from the same instructions. Most of it was read before. This plan says what more is reused, what is kept, and what is dropped.
 

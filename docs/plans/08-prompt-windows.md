@@ -1,5 +1,7 @@
 # Prompt windows
 
+Tracked in [#299](https://github.com/cylewitruk/rheon/issues/299).
+
 Step 8 of the [roadmap](../roadmap.md), and tried right after step 3. A long prompt is cut into chunks. Today each chunk goes through the whole model before the next one starts. This plan takes several chunks through the model *together, one layer at a time*. Such a group is a **window**.
 
 **Needs first:** the [plain engine](02-plain-engine.md).

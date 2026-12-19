@@ -1,5 +1,7 @@
 # <Model or family>
 
+Tracked in [#<tracker>](https://github.com/cylewitruk/rheon/issues/<tracker>).
+
 <!-- Copy to docs/plans/NN-<name>.md, with NN the number after the highest ever used on main, closed plans included. Delete the
 comments. Write in the repository's plain style: short sentences, tables, no narrative. The plan holds only what is open: an adopted
 step leaves it, its shared contracts moved into docs/design/ and its measurements into records; it closes, and a waiting step leaves

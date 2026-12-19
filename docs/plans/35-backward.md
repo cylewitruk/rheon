@@ -1,5 +1,7 @@
 # Backward passes
 
+Tracked in [#322](https://github.com/cylewitruk/rheon/issues/322).
+
 Training with rheon: the gradient of an objective for each trainable parameter, walked back through the same blocks, on the same
 backends, stores and hosts as inference. That holds for a model held in memory and for one whose experts are read from disk on several
 unequal hosts. The first use is LoRA and QLoRA, but nothing in the machinery names them: terms on products (LoRA, DoRA, VeRA),
