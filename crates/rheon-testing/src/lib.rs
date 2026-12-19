@@ -1,5 +1,5 @@
-//! What rheon's tests share that no family or model owns: values and checks, buffers of any backend, folders, recorded bytes and a
-//! device backend's contract. Nothing here is part of an engine.
+//! What rheon's tests share that no family or model owns: values and checks, buffers of any backend, folders, recorded bytes, a
+//! device backend's contract and each op family's device tests against the CPU. Nothing here is part of an engine.
 //!
 //! It depends on no backend, family or chat crate: what runs on a backend is generic over [`rheon_core::Backend`], and a
 //! backend's tests name theirs. A family's own fixtures are behind its crate's `testing` feature.
@@ -17,6 +17,7 @@ pub mod fixtures;
 pub mod folder;
 pub mod grown;
 pub mod host;
+pub mod ops;
 pub mod prompts;
 pub mod recorded;
 pub mod steps;

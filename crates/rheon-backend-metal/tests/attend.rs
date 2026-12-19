@@ -2,156 +2,29 @@
 
 #![cfg(target_os = "macos")]
 
-use rheon_backend_cpu::Backend as Cpu;
-use std::{assert_matches, path::Path};
+use rheon_backend_cpu::{Backend as Cpu, testing};
+use std::assert_matches;
 
 use rheon_core::{CacheRows, DType, Error, TensorDesc, TensorSource as _};
 use rheon_layers::attn::{
-    Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource,
-    PoolGated, PoolKeys, PoolParams, PooledIndex, RotateParams, ScoreStep, Span, SumFrom, UNPICKED,
-    Unrotate, Weighting, sources::All,
+    Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, PoolKeys, PooledIndex,
+    ScoreStep, UNPICKED, Weighting, sources::All,
 };
 
 use rheon_backend_metal::{Backend as Metal, ReadForm, attend_picked_in, tiles};
 use rheon_testing::{
+    attn_ops,
     device::{output, run, shaped as upload},
     values::{around as values, floats, near_largest as near, same},
 };
-use rheon_weights_safetensors::Safetensors;
 
-use both::{Read, metal};
+use both::{Read, metal, pair};
 
 mod both;
 
+attn_ops!(pair());
+
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
-
-/// `x` turned by `p`, or turned back if `back`.
-#[expect(clippy::cast_precision_loss, reason = "small sizes")]
-fn turn<B: Read + Unrotate>(
-    backend: &B,
-    p: &RotateParams,
-    spans: &[Span],
-    x: &[f32],
-    back: bool,
-) -> Vec<u8> {
-    let rows: usize = spans.iter().map(|s| s.rows).sum();
-    let width = p.heads * p.dim;
-    let frequencies: Vec<f32> = (0..p.rotated / 2)
-        .map(|i| 10000_f32.powf(-2.0 * i as f32 / p.rotated as f32))
-        .collect();
-    let frequencies = upload(backend, DType::F32, &[p.rotated / 2], &frequencies);
-    let x = upload(backend, p.dtype, &[rows, width], x);
-    output(
-        backend,
-        &TensorDesc::new(p.dtype, [rows, width]),
-        |batch, out| {
-            if back {
-                backend.unrotate(batch, p, &frequencies, spans, &x, out)
-            } else {
-                backend.rotate(batch, p, &frequencies, spans, &x, out)
-            }
-        },
-    )
-    .unwrap()
-}
-
-#[test]
-fn rotations_agree_with_the_cpus() {
-    let (cpu, metal) = (Cpu::new(), metal());
-    let spans = [
-        Span { start: 0, rows: 3 },
-        Span {
-            start: 4093,
-            rows: 5,
-        },
-        Span { start: 17, rows: 0 },
-        Span { start: 9, rows: 1 },
-    ];
-    let ways = [
-        (Channels::First, Pairs::Halves),
-        (Channels::Last, Pairs::Adjacent),
-        (Channels::First, Pairs::Adjacent),
-        (Channels::Last, Pairs::Halves),
-    ];
-    for (dtype, (channels, pairs), back) in TYPES
-        .into_iter()
-        .flat_map(|dtype| ways.map(|way| (dtype, way)))
-        .flat_map(|(dtype, way)| [false, true].map(|back| (dtype, way, back)))
-    {
-        // Whole heads, a part of each (Qwen's, DeepSeek's), and keys that stand for blocks.
-        for (heads, dim, rotated, stride) in [
-            (2, 8, 8, 1),
-            (3, 32, 8, 1),
-            (1, 128, 64, 1),
-            (2, 512, 64, 1),
-            (2, 16, 16, 64),
-        ] {
-            let p = RotateParams {
-                dtype,
-                heads,
-                dim,
-                rotated,
-                stride,
-                channels,
-                pairs,
-            };
-            let x = values(9 * heads * dim, dim, 2.0);
-            let [got, want] = [
-                turn(&metal, &p, &spans, &x, back),
-                turn(&cpu, &p, &spans, &x, back),
-            ];
-            let name = format!(
-                "{dtype:?}, {heads} heads of {dim}, {rotated} of {channels:?} by {pairs:?} turned, \
-                 every {stride}, back {back}"
-            );
-            // Channels that don't turn are copied.
-            let turned: Vec<usize> = (0..rotated / 2)
-                .flat_map(|i| <[usize; 2]>::from(p.pair(i)))
-                .collect();
-            let size = dtype.size_bytes();
-            for (at, (g, w)) in got.chunks(size).zip(want.chunks(size)).enumerate() {
-                if !turned.contains(&(at % dim)) {
-                    same(&format!("{name}, channel {at}"), g, w, dtype);
-                }
-            }
-            let tolerance = if dtype == DType::F32 {
-                1e-5
-            } else {
-                1.0 / 128.0
-            };
-            near(
-                &name,
-                &floats(dtype, &got),
-                &floats(dtype, &want),
-                tolerance,
-            );
-        }
-    }
-}
-
-#[test]
-fn a_rows_rotation_does_not_depend_on_the_others() {
-    let metal = metal();
-    let p = RotateParams {
-        dtype: DType::BF16,
-        heads: 2,
-        dim: 64,
-        rotated: 32,
-        stride: 1,
-        channels: Channels::First,
-        pairs: Pairs::Halves,
-    };
-    let x = values(6 * 128, 5, 2.0);
-    let all = turn(&metal, &p, &[Span { start: 10, rows: 6 }], &x, false);
-    let last = turn(
-        &metal,
-        &p,
-        &[Span { start: 14, rows: 2 }],
-        &x[4 * 128..],
-        false,
-    );
-    assert_eq!(&all[4 * 128 * 2..], last.as_slice());
-}
 
 /// The pooled keys of sequences whose rows are in segments of `cuts` rows each, of `rows` in all, the segments in buffers of their own
 /// or one after another in one.
@@ -245,87 +118,6 @@ fn pooled_keys_are_the_cpus() {
                     dtype,
                 );
             }
-        }
-    }
-}
-
-/// `blocks` blocks of `values` and `gates` pooled by `params`, with `offset` if given, by `record`.
-fn gated<B: Read + PoolGated>(
-    backend: &B,
-    params: &PoolParams,
-    blocks: usize,
-    [values, gates]: [&[f32]; 2],
-    offset: Option<&[f32]>,
-    record: impl FnOnce(
-        &mut B::Batch,
-        [&B::Buffer; 2],
-        Option<&B::Buffer>,
-        &mut B::Buffer,
-    ) -> rheon_core::Result<()>,
-) -> rheon_core::Result<Vec<u8>> {
-    let rows = blocks * params.block;
-    let (v, g) = (
-        upload(backend, params.inputs, &[rows, params.width], values),
-        upload(backend, params.inputs, &[rows, params.width], gates),
-    );
-    let o = offset.map(|o| upload(backend, DType::F32, &[params.block, params.width], o));
-    let out = TensorDesc::new(params.dtype, [blocks, params.width]);
-    output(backend, &out, |batch, out| {
-        record(batch, [&v, &g], o.as_ref(), out)
-    })
-}
-
-/// Every pooling: values and gates of `T` or `f32`, with offsets or none, from `-0` or `+0`, blocks of two rows and four: near the
-/// CPU's, and a channel of `-0` values the zero its sum starts from on both.
-#[test]
-fn gated_pools_are_near_the_cpus() {
-    let (cpu, metal) = (Cpu::new(), metal());
-    let width = 12;
-    for (dtype, inputs, block, offset, from) in TYPES
-        .into_iter()
-        .flat_map(|t| [(t, t), (t, DType::F32)])
-        .flat_map(|(t, i)| [2, 4].map(|b| (t, i, b)))
-        .flat_map(|(t, i, b)| [true, false].map(|o| (t, i, b, o)))
-        .flat_map(|(t, i, b, o)| [SumFrom::Negative, SumFrom::Positive].map(|f| (t, i, b, o, f)))
-    {
-        let blocks = 5;
-        let mut v = values(blocks * block * width, 1, 2.0);
-        for row in 0..blocks * block {
-            v[row * width] = -0.0;
-        }
-        let (g, o) = (values(v.len(), 2, 4.0), values(block * width, 3, 1.0));
-        let params = PoolParams {
-            dtype,
-            inputs,
-            width,
-            block,
-            from,
-        };
-        let offset = offset.then_some(&o[..]);
-        let name = format!("{params:?} {}", offset.is_some());
-        let want = gated(
-            &cpu,
-            &params,
-            blocks,
-            [&v, &g],
-            offset,
-            |batch, [v, g], o, out| cpu.pool_gated(batch, &params, v, g, o, out),
-        )
-        .unwrap();
-        let got = gated(
-            &metal,
-            &params,
-            blocks,
-            [&v, &g],
-            offset,
-            |batch, [v, g], o, out| metal.pool_gated(batch, &params, v, g, o, out),
-        )
-        .unwrap();
-        let (got, want) = (floats(dtype, &got), floats(dtype, &want));
-        near(&name, &got, &want, 1e-2);
-        for (got, want) in got.iter().zip(&want).step_by(width) {
-            let zero = from.zero().to_bits();
-            assert_eq!([got.to_bits(), want.to_bits()], [zero; 2], "{name}");
         }
     }
 }
@@ -1687,9 +1479,7 @@ fn ordered(value: f32) -> i32 {
 
 #[test]
 fn the_references_read_is_every_forms_within_a_step_of_its_definition() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../rheon-backend-cpu/tests/fixtures/deepseek_pieces.safetensors");
-    let file = Safetensors::read(&path).unwrap();
+    let file = testing::fixtures().file("deepseek_pieces");
     let floats_of = |name: &str| file.require(name).unwrap().to_f32s().unwrap();
     let picks_of = |name: &str| -> (Vec<u32>, usize) {
         let bytes = file.require(name).unwrap().bytes();

@@ -16,6 +16,8 @@
 #![forbid(unsafe_code)]
 
 pub mod palette;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 use std::{borrow::Cow, collections::BTreeMap, fmt, iter, ops::Range, slice};
 

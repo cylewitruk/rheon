@@ -1,30 +1,11 @@
 //! Blocks of memory that their user divides.
 
-use rheon_backend_cpu::{Backend, Batch, Buffer};
-use rheon_core::{
-    Backend as _, Blocks as _, BufferWriter as _, CacheRows, DeviceBuffer as _, Result,
-    records::COPY_BLOCK,
-};
-use rheon_testing::{blocks_contract, contract::Device};
+use common::device;
+use rheon_backend_cpu::Backend;
+use rheon_core::{Blocks as _, BufferWriter as _, DeviceBuffer as _, records::COPY_BLOCK};
+use rheon_testing::blocks_contract;
 
-/// Encodes a copy of a buffer to another of its size, as rows of a byte.
-fn copy(batch: &mut Batch, from: &Buffer, to: &mut Buffer) -> Result<()> {
-    let rows = CacheRows {
-        buffer: from,
-        start: 0,
-        rows: from.byte_len(),
-    };
-    Backend::new().move_rows(batch, 1, &[rows], to)
-}
-
-/// This backend, as the contract's tests take it.
-fn device() -> Device<Backend> {
-    Device {
-        backend: Backend::new(),
-        copy,
-        overwrite: |buffer, bytes| buffer.writer().write(0, bytes),
-    }
-}
+mod common;
 
 blocks_contract!(device());
 

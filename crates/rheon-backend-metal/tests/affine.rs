@@ -11,16 +11,12 @@ use rheon_core::{
     WeightArithmetic::{self, Fused, Rounded, Stored},
 };
 use rheon_layers::base::Linear;
-use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
+use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight, testing};
 use rheon_weights_safetensors::Safetensors;
 
 type File = Safetensors<&'static [u8]>;
 
 const MLX: &[u8] = include_bytes!("fixtures/mlx_affine.safetensors");
-const ONE: &[u8] =
-    include_bytes!("../../rheon-quant-mlx/tests/fixtures/mlx_affine_gpu.safetensors");
-const MANY: &[u8] =
-    include_bytes!("../../rheon-quant-mlx/tests/fixtures/mlx_affine_gpu_many.safetensors");
 
 const BF16_CASES: [&str; 27] = [
     "8x64.4.64.bf16",
@@ -78,7 +74,12 @@ fn open(bytes: &'static [u8]) -> File {
 }
 
 /// The matrix called `name`, with its bits and group size.
-fn tensors<'a>(file: &'a File, name: &str, bits: u8, group: usize) -> AffineTensors<'a> {
+fn tensors<'a, S: AsRef<[u8]>>(
+    file: &'a Safetensors<S>,
+    name: &str,
+    bits: u8,
+    group: usize,
+) -> AffineTensors<'a> {
     let get = |part: &str| file.get(&format!("{name}.{part}")).unwrap();
     let params = AffineParams::new(bits, group).unwrap();
     let (weight, scales, biases) = (get("weight"), get("scales"), get("biases"));
@@ -94,7 +95,7 @@ fn tensors<'a>(file: &'a File, name: &str, bits: u8, group: usize) -> AffineTens
 }
 
 /// The matrix of a case, whose name says its bits and group size.
-fn case<'a>(file: &'a File, name: &str) -> AffineTensors<'a> {
+fn case<'a, S: AsRef<[u8]>>(file: &'a Safetensors<S>, name: &str) -> AffineTensors<'a> {
     let mut parts = name.split('.').skip(1);
     let bits = parts.next().unwrap().parse().unwrap();
     let group = parts.next().unwrap().parse().unwrap();
@@ -205,7 +206,7 @@ fn rounded_products_equal_mlxs_for_many_rows() {
 #[test]
 fn products_equal_the_cpu_crates_gpu_fixtures() {
     let backend = Backend::new().unwrap();
-    let file = open(ONE);
+    let file = testing::fixtures().file("mlx_affine_gpu");
     for name in ["8x64", "8x128", "24x512", "64x512"] {
         let tensors = tensors(&file, name, 4, 64);
         let get = |part: &str| file.get(&format!("{name}.{part}")).unwrap();
@@ -220,7 +221,7 @@ fn products_equal_the_cpu_crates_gpu_fixtures() {
             same(&format!("{name}, {what}"), &got, &get(want));
         }
     }
-    let file = open(MANY);
+    let file = testing::fixtures().file("mlx_affine_gpu_many");
     for bits in [4, 8] {
         let name = format!("back.{bits}");
         let tensors = tensors(&file, &name, bits, 64);

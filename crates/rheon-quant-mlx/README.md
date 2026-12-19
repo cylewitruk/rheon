@@ -48,7 +48,7 @@ let read = AffineWeight::new(&weight, &scales, &biases, params)?.dequantize();
 - **Tested** on the CPU: the layout, the codes MLX packed, and products against what MLX computes, on a GPU, for one row and many
   (`tests/fixtures`, 2 to 8 bits; 3 to 6 bits in groups of 64 for rounded weights); paletted products bitwise equal to
   the plain matrix's. The backends hold their products to these, Metal on Apple silicon and CUDA with the CPU in the device's place
-  only.
+  only. Its `testing` feature gives other crates' tests its fixtures (`testing::fixtures`).
 - **Measured:** paletted copies, on GLM-5.3-Flash and Qwen4 ([experts' records](../../docs/benchmarks/experts/README.md)), and
   palettes decoded before products on Metal ([backends' records](../../docs/benchmarks/backends/README.md)).
 

@@ -9,6 +9,8 @@ repository.workspace = true
 [features]
 quant-fp = ["dep:rheon-quant-fp"]
 quant-mlx = ["dep:rheon-quant-mlx"]
+# Its fixtures, for other crates' tests.
+testing = ["dep:rheon-testing"]
 
 [dependencies]
 half.workspace = true
@@ -18,9 +20,11 @@ rheon-quant-fp = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
 rheon-queue.workspace = true
 rheon-sample.workspace = true
+rheon-testing = { workspace = true, optional = true }
 
 [dev-dependencies]
 half.workspace = true
+rheon-quant-fp = { workspace = true, features = ["testing"] }
 rheon-experts.workspace = true
 rheon-mixers.workspace = true
 rheon-testing.workspace = true
