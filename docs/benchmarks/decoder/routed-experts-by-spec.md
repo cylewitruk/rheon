@@ -84,8 +84,9 @@ Answers: the same ids in every run of a case, trial runs included (`same-ids.py`
 report's `settings` and `unread`).
 
 What it shows: no slowdown of Qwen4 is found; both intervals include zero, decode's within ±0.33% and the prompt's within −0.63 to
-+0.29%. Its peak footprint is a little larger after, in all eight pairs, by 3 to 20 MB. Not measured: Qwen3.5, the dense paths, two
-hosts, and what the resolved spec itself holds. Raw results: `qwen4-routed-spec-2026-12-17`.
++0.29%. Its peak footprint is a little larger after, in all eight pairs, by 3 to 20 MB; what held it isn't known, and a later
+measurement detects no increase on `main` ([below](#where-the-larger-peak-went)). Not measured: Qwen3.5, the dense paths and two hosts.
+Raw results: `qwen4-routed-spec-2026-12-17`.
 
 ### How it was run
 
@@ -122,3 +123,47 @@ done
 
 Per run: `jq .turns[0].ms_after_8` (decode) or `jq .turns[0].prompt_s` (prompt) of its report, and the `peak memory footprint` line
 of its `.time`. Ids: `python3 -I .agents/skills/bench-protocol/scripts/same-ids.py A.tok B.tok` for every run against the first.
+
+## Where the larger peak went
+
+Peak footprint of `rheon run --greedy` built alone at `72fbc49` (before), `a806d05` (after) and `72a19f1` (`main` after
+[Qwen4 became wholly its spec](qwen4-by-spec.md), and after other changes since, such as shorter keep-awake launches). Measured on an
+Apple M4 Max (64 GB), one heavy run at a time, macOS 27.2, on 2026-12-19, Metal, Qwen4's fixed `Native`
+arithmetic; the file cache not purged; every run at `nice -n 20`. Unlike the runs above: another host, experts read as stored rather than
+from escaped copies, caches not purged.
+
+- **Real:** Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B@849378c8`, `bf16`), read as stored from an external disk.
+- **Made-up:** its text tensors' names, shapes and files, laid out by the authors' code (`transformers` 5.26.0) from its `config.json`:
+  routed experts and n-gram tables zero, every other tensor random as the fixtures' generator scales it.
+- Both: 24 GiB for experts, its layer that guesses on, `01-short` (33 ids), 512 tokens.
+
+A trial run of each, discarded, then rounds of all three in rotating order: four on the real checkpoint, six on the made-up one. A
+difference is the mean over rounds of the later revision's peak footprint (`/usr/bin/time -l`) minus the earlier's, in MB, with its 95%
+interval (Student's t).
+
+| Checkpoint | `a806d05` − `72fbc49` | `72a19f1` − `72fbc49` | `72a19f1` − `a806d05` | `72a19f1`'s median (GB) |
+| ---- | ---- | ---- | ---- | ---- |
+| Real | +3.20 (−0.50 to +6.89) | +0.50 (−2.63 to +3.62) | −2.70 (−3.92 to −1.49) | 32.4999 |
+| Made-up | +2.32 (−0.34 to +4.98) | −0.72 (−2.85 to +1.41) | −3.04 (−6.54 to +0.47) | 32.5025 |
+
+Answers: the same ids in every run of a checkpoint, trials included. The most threads sampled in a run (`ps -M`, every 0.5 s, not
+necessarily at its peak), on the real checkpoint: 35 at `72fbc49`, 36 to 38 at `a806d05`, 36 at `72a19f1`.
+
+What each piece holds, on made-up Qwen4s of the fixture's shapes through the builder (layer 0 copied into new layers, experts into new
+experts, routers' rows tiled; hidden width 32, not varied), at 40 layers of 256 experts and the layer that guesses: Qwen4's tuning,
+`store.gib=1`, a slot for every expert, its layer that guesses on; with guessing ahead, also `load.stay=false` and
+`guesses.ahead=[4, 2]`. Host heap counted by a global allocator in a test, `72a19f1` against `72fbc49`:
+
+- On the CPU, after building: +0.39 MB; at its peak while building: +0.69 MB; the same with guessing ahead. Of it, the store's eviction
+  state (#240, #243) is 0.31 MB, and the resolved spec (its declarations, parts and resolution) +57 KB over the model it replaced; these
+  grow with layers and experts, not with the hidden width. The catalog, the experts' names and the routers' `f32` copies, the model's and
+  the guessers', are the same size at both (the routers' grow with the hidden width).
+- On Metal, eight alternating pairs: its resources (`MTLDevice.currentAllocatedSize`) the same, 35.42 MB; the footprint after building,
+  the difference of medians −0.80 MB, within the 6 MB spread of one revision's runs.
+- At `a806d05` the counted heap is `72fbc49`'s to the byte. Code: `__TEXT` 0.11 MB larger at `a806d05` and 0.36 MB at `72a19f1`, the
+  same `__DATA`.
+
+What it shows: the larger peak after the change is seen again here (3.2 MB on the checkpoint, its interval reaching just below zero),
+and `72a19f1`'s is 2.7 MB smaller than `a806d05`'s (−3.92 to −1.49), with no increase found over `72fbc49`'s (+0.50 MB, up to +3.62).
+The test's counted heap shows none of it at `a806d05`; what held it isn't named. Not measured:
+escaped copies, two hosts, the prompt. Raw results: `qwen4-footprint-2026-12-19`.

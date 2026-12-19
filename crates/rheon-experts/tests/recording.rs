@@ -158,6 +158,45 @@ fn until(mut done: impl FnMut() -> bool) {
 }
 
 #[test]
+fn a_lease_is_ready_when_its_load_ended() {
+    // One thread that reads, held up: the lease's load hasn't ended.
+    let (gated, recording, store) = store(4, 1);
+    gated.close();
+    let leases = ask(&store, &[1], Priority::Demand).unwrap();
+    let tag = leases[0].tag().unwrap();
+    assert_eq!(recording.ready(tag), None);
+
+    gated.open();
+    leases[0].loaded().wait_host().unwrap();
+    let ready = recording.ready(tag).unwrap();
+    assert!(ready <= Instant::now());
+
+    // A later lease of the same expert is bound to the load that had ended: ready as it was.
+    let again = ask(&store, &[1], Priority::Demand).unwrap();
+    assert_eq!(recording.ready(again[0].tag().unwrap()), Some(ready));
+}
+
+#[test]
+fn a_load_noted_ended_twice_is_ready_at_the_earlier() {
+    let recording = Recording::new();
+    let call = recording::Call::Stay { layer: 0 };
+    let leased = [recording::Leased {
+        expert: 1,
+        load: 9,
+        tag: 5,
+        ended: false,
+    }];
+    recording.call(Instant::now(), call, Ok(&leased));
+    let (earlier, later) = (Instant::now(), Instant::now() + Duration::from_millis(1));
+
+    // Reported later first.
+    recording.ending(later, 9);
+    recording.ending(earlier, 9);
+    assert_eq!(recording.ready(5), Some(earlier));
+    assert_eq!(recording.ready(6), None);
+}
+
+#[test]
 fn a_recording_notes_calls_loads_and_each_lease_let_go_of() {
     let (_, recording, store) = store(4, 0);
     let first = {
