@@ -1,5 +1,7 @@
 # Several conversations, the main one first
 
+Tracked in [#160](https://github.com/cylewitruk/rheon/issues/160).
+
 A coding agent sometimes starts two to four small helper agents. Today [the server](../design/text-and-serving.md#the-server) runs
 one request at a time, so a helper's reply holds up the main conversation's next turn whole. This plan lets several conversations
 share one engine, step by step and then in one step, without the main one feeling slow, and every conversation's ids, scores and

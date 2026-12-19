@@ -1,5 +1,7 @@
 # Qwen4
 
+Tracked in [#313](https://github.com/cylewitruk/rheon/issues/313).
+
 Qwen4 keeps Qwen3.5's layers (gated delta attention, attention with an output gate, routed experts with a shared expert) and adds
 four things: hyper-connections of a new kind, attention that reads the rows an index picks, n-gram embeddings before some layers,
 and a layer that guesses the token after next.

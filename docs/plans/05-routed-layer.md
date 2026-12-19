@@ -1,5 +1,7 @@
 # One routed layer, from router to result
 
+Tracked in [#293](https://github.com/cylewitruk/rheon/issues/293).
+
 Step 5 of the [roadmap](../roadmap.md). For each token and layer, the GPU picks experts, the CPU finds or loads them, and the GPU
 computes them. In the prototype this call took about 2 ms per host, for 0.15 ms of weight traffic. This plan makes it cheaper, one
 change at a time. Every byte stays the same, and each change can be switched off.

@@ -1,5 +1,7 @@
 # Composable KV caches
 
+Tracked in [#346](https://github.com/cylewitruk/rheon/issues/346).
+
 Long conversations grow attention state even when a layer reads only a few old entries per token. A fork can keep a large
 allocation alive for a small shared prefix. Both are reasons to change where rheon keeps the rows. The model still owns
 what each row means, which rows a query reads, and the arithmetic that consumes them.

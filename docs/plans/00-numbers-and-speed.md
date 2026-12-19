@@ -1,5 +1,7 @@
 # Numbers and speed
 
+Tracked in [#270](https://github.com/cylewitruk/rheon/issues/270).
+
 Step 0 of the [roadmap](../roadmap.md): right answers that anyone can check, the same however the work is scheduled, and faster
 than MLX and the reference prototype in every way that matters to a user, for models that fit in memory and for bigger ones.
 

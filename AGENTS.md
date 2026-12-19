@@ -108,14 +108,23 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - **For work the maintainer has chosen to pursue, whose design spans several independently adopted changes.** A design one change
   carries goes straight into `docs/design/` with it. A defect, a small, clear task or a parked idea is an issue instead; a defect
   found in review is fixed in that round where it can be.
+- **Tracked by an issue.** Before a plan lands, it gets a tracker: the issue its work came from, or a new one, titled `plan(<area>):`
+  and its name (`plan(sched): several conversations, the main one first`) and labelled `needs-plan`. The plan links it under its
+  title; when the plan lands, the tracker links the plan and is labelled `plan` instead. Its design stays in the plan.
+- **A sub-issue for each step.** Each independently adopted step gets a sub-issue when its design lands, a later one too, titled to
+  stand alone (`sched: conversations take turns`); the tracker's list keeps the steps' order. An existing issue is reused only if it
+  covers exactly that step. Earlier pull requests
+  of a step refer to it, and the one that finishes it closes it. A plan without separate steps has its tracker alone.
 - **Holds only what is open.** When a step is accepted, its shared contracts and bounds move into `docs/design/`, its measurements into
   records, and the step leaves the plan and its order; the other steps keep their numbers. A plan keeps no "as built" history.
 - **Waiting is an issue's job.** A step that waits on something nobody has (a device, a checkpoint), its main work built without it,
-  leaves the plan for one issue labelled for what it waits on (`waits:cuda` for a CUDA device), with the design it still needs in
-  short form and what could still be built meanwhile. When the wait ends, the maintainer decides whether it becomes a plan again.
+  leaves the plan. Its sub-issue stays open, labelled for what it waits on (`waits:cuda` for a CUDA device), with the design it still
+  needs in short form and what could still be built meanwhile. When the wait ends, the maintainer decides whether it returns to a plan.
 - **Closed** when every designed step is accepted, when its steps all wait, or when the maintainer drops it. The file is deleted, and
-  links to it move in the same change. Work still wanted goes into one issue, new or existing, a checklist that links the plan's last
-  revision; dropped work goes nowhere.
+  links to it move in the same change. Its tracker closes, linking the plan's last revision: as completed when every step was
+  accepted, otherwise as not planned, naming what is left and its issues. Waiting steps' sub-issues stay open, and dropped ones close
+  as not planned. Other work still wanted goes into one issue, new or existing, a checklist that links that revision; dropped work
+  goes nowhere.
 - **Numbered once.** A new plan takes the number after the highest ever used, closed plans included, so a number in history means
   one plan. If another branch's plan lands with that number first, renumber yours, and the links to it, before it lands.
 - **Not cited from code.** Code and its comments don't name plans or their steps.

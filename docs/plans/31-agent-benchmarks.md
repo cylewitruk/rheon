@@ -1,5 +1,7 @@
 # Agent benchmarks
 
+Tracked in [#316](https://github.com/cylewitruk/rheon/issues/316).
+
 rheon's numbers so far come from single prompts: a fixed prompt, a fixed number of tokens, timed. Agent workloads differ: long
 conversations re-sent every turn, tool calls that must parse, prompts that grow to tens of thousands of tokens, and time spent outside
 the model. This plan measures models and rheon in those workloads, through public harnesses and benchmarks, over the

@@ -93,7 +93,8 @@ An order that has worked, each step ending in a test that shows something; drop 
 7. Reading from disk, if the model needs it: the same bytes, reads hidden or not, measured.
 8. The real checkpoint on each topology in scope: greedy tokens against the authors' code where it fits; measured.
 
-Review the plan until clean (Review, below) before building, then start if the user has said to.
+Review the plan until clean (Review, below) before building, then start if the user has said to. Its tracker exists before it lands,
+and each step gets a sub-issue when its design lands ([a plan's life](../../../AGENTS.md#a-plans-life)).
 
 ## Each step
 
@@ -131,10 +132,10 @@ Review the plan until clean (Review, below) before building, then start if the u
    into [numbers](../../../docs/design/numbers.md); what was measured into a record ([where records
    go](../../../docs/benchmarks/README.md): the family crate's `docs/` for the model itself, `docs/benchmarks/<subject>/` for a shared
    part); and what was built and where its tests ran into the family crate's readme state. Update
-   [`docs/status.md`](../../../docs/status.md). Then remove the step from the plan and its order, keeping the other steps' numbers.
-   Back up the round (a patch, plus new untracked files) and check the backup applies, then mark it accepted the way the user's
-   workflow does (for example, staging it). Update the [step record](assets/step-record.md) beside the backup, so a fresh session can
-   resume.
+   [`docs/status.md`](../../../docs/status.md). Then remove the step from the plan and its order, keeping the other steps' numbers;
+   the pull request that finishes the step closes its sub-issue. Back up the round (a patch, plus new untracked files) and check the
+   backup applies, then mark it accepted the way the user's workflow does (for example, staging it). Update the [step
+   record](assets/step-record.md) beside the backup, so a fresh session can resume.
 8. **Next.** Go on if the user has said to; otherwise report and wait. When reporting, say which final edits the reviewer saw.
 
 If a step's design has to change while building it (an order, a deferral), say so in the next round, with the reason, and let the
@@ -181,6 +182,6 @@ there is none.
 
 Run the real checkpoint (bench-protocol), record the numbers in the family crate's `docs/`, listed in its readme and linked from
 status, and make sure no doc still credits an older tool for numbers rheon now produces. Then the plan closes, or a step that waits
-moves to an issue, as [a plan's life](../../../AGENTS.md#a-plans-life) says. Before a pull request, check the plan's number against
-current `main` (renumber it and its links if another plan took it first) and run every CI job locally. If CI fails where local runs
-passed, compare what differs: a crate or job the local run skipped, or the runner's hardware (its GPU's NaN payloads, subnormals).
+stays open as its sub-issue, as [a plan's life](../../../AGENTS.md#a-plans-life) says. Before a pull request, check the plan's number
+against current `main` (renumber it and its links if another plan took it first) and run every CI job locally. If CI fails where local
+runs passed, compare what differs: a crate or job the local run skipped, or the runner's hardware (its GPU's NaN payloads, subnormals).

@@ -1,5 +1,7 @@
 # Plain engine and memory
 
+Tracked in [#282](https://github.com/cylewitruk/rheon/issues/282).
+
 Step 2 of the [roadmap](../roadmap.md): one conversation on one host, from a checkpoint to tokens, with its memory sized to a
 budget.
 
