@@ -471,6 +471,16 @@ impl View {
     pub fn offset(&self) -> usize {
         self.allocation.start() + self.offset
     }
+
+    /// Where the view is bound: at its offset, or for a part of no bytes at its allocation's start, as Metal binds no buffer at its
+    /// end. A kernel must not depend on an empty part's address.
+    pub fn binding(&self) -> usize {
+        if self.len == Some(0) {
+            self.allocation.start()
+        } else {
+            self.offset()
+        }
+    }
 }
 
 /// The whole allocation.
@@ -647,6 +657,26 @@ mod tests {
         #[expect(clippy::reversed_empty_ranges, reason = "refused")]
         for range in [0..13, 13..13, 3..2] {
             assert_matches!(part.range(&range), Err(Error::Shape(_)), "{range:?}");
+        }
+    }
+
+    #[test]
+    fn parts_of_no_bytes_bind_at_their_allocations_start() {
+        // The second half of an allocation, so that it starts within its Metal buffer.
+        let backend = Backend::new().unwrap();
+        let whole = Allocation::new(&backend, 32).unwrap();
+        let view = View::from(Arc::new(whole.part(16..32).unwrap()));
+        let start = view.offset();
+        assert!(start >= 16);
+
+        let part = view.clone().part(DType::F32, 1, 2);
+        assert_eq!(part.binding(), start + 4);
+
+        // Empty, at the end and before it.
+        for skipped in [4, 2] {
+            let empty = view.clone().part(DType::F32, skipped, 0);
+            assert_eq!(empty.offset(), start + skipped * 4);
+            assert_eq!(empty.binding(), start, "{skipped}");
         }
     }
 
