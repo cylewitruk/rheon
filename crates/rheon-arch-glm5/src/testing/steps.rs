@@ -225,6 +225,11 @@ impl Made {
         }
     }
 
+    /// Its tensors, under their names.
+    pub fn tensors(&self) -> &TensorFile {
+        &self.tensors
+    }
+
     /// The catalog of its routed experts, for `config`.
     pub fn catalog(&self, config: &Config) -> Arc<ExpertCatalog<Packed>> {
         assert_eq!(config.dtype, self.dtype);
@@ -476,6 +481,12 @@ pub fn experts_of(config: &Config) -> impl Iterator<Item = ExpertKey> + use<> {
     (1..layers).flat_map(|layer| (0..EXPERTS).map(move |expert| ExpertKey { layer, expert }))
 }
 
+/// The 24 ids that the recorded guesses read, of the model's vocabulary.
+pub fn guessed_tokens() -> Vec<u32> {
+    let tokens = (0..24).map(|i: usize| (i * 7 + i * i + i / 5) % VOCAB);
+    tokens.map(|token| u32::try_from(token).unwrap()).collect()
+}
+
 /// Steps with the layer that guesses, over `tokens` (24): a prompt in two chunks, a check that keeps part of its rows, two decoded
 /// tokens, a check that keeps every row, and a decoded token after it. Each is its tokens, the rows it keeps and the token after
 /// them, if known.
@@ -507,6 +518,9 @@ pub trait Runs: Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + ReadBac
 impl<B: Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + ReadBack> Runs for B {}
 /// One of the model's sequences.
 pub type Seq<B> = Sequence<State<B>, B>;
+
+/// Outputs of a step's blocks, each with its tag: an attention layer's, its sublayer.
+pub type Outputs = Vec<(u16, Vec<u8>)>;
 
 /// A model, and a queue that its steps run on.
 pub struct Engine<
@@ -618,7 +632,10 @@ where
         tokens: &[&[u32]],
         accepted: &[usize],
     ) -> Result<Ran> {
-        self.step_after(shape, sequences, tokens, accepted, None)
+        let lower = (Arch(&self.model),);
+        let (ran, _) =
+            self.step_lowered(shape, sequences, (tokens, accepted, None), &lower, |_| None)?;
+        Ok(ran)
     }
 
     /// A step of `tokens` for `sequence` that keeps the first `kept`, after which `next` is read; without it, a prompt chunk.
@@ -629,29 +646,45 @@ where
         kept: usize,
         next: Option<u32>,
     ) -> Result<Ran> {
+        let (ran, _) = self.guess_watching(sequence, (tokens, kept, next), |_| None)?;
+        Ok(ran)
+    }
+
+    /// The same, and what each attention layer, the trunk's and the one that guesses, gave, by sublayer: the whole of each output,
+    /// every row the layer read (the layer that guesses may read one more than the step's tokens, the row that waited).
+    pub fn guess_attending(
+        &self,
+        sequence: &mut Seq<B>,
+        tokens: &[u32],
+        kept: usize,
+        next: Option<u32>,
+    ) -> Result<(Ran, Outputs)> {
+        let attention = |block: &Block| match block {
+            Block::Attention { sublayer, .. } => Some(*sublayer),
+            _ => None,
+        };
+        self.guess_watching(sequence, (tokens, kept, next), attention)
+    }
+
+    /// [`guess`](Self::guess), and the outputs of the blocks that `watch` tags.
+    fn guess_watching(
+        &self,
+        sequence: &mut Seq<B>,
+        (tokens, kept, next): (&[u32], usize, Option<u32>),
+        watch: impl Fn(&Block) -> Option<u16>,
+    ) -> Result<(Ran, Outputs)> {
         let shape = match (next, tokens.len()) {
             (None, rows) => StepShape::Prefill { tokens: rows },
             (Some(_), 1) => StepShape::Decode { sequences: 1 },
             (Some(_), rows) => StepShape::Verify { draft: rows - 1 },
         };
         let after = super::successors(self.model.config(), sequence.state(), tokens, kept, next)?;
-        self.step_after(shape, &mut [sequence], &[tokens], &[kept], Some(&after))
-    }
-
-    /// The same, with the tokens after the rows that the layer that guesses pairs, if there is one.
-    fn step_after(
-        &self,
-        shape: StepShape,
-        sequences: &mut [&mut Seq<B>],
-        tokens: &[&[u32]],
-        accepted: &[usize],
-        after: Option<&[u32]>,
-    ) -> Result<Ran> {
         self.step_lowered(
             shape,
-            sequences,
-            (tokens, accepted, after),
+            &mut [sequence],
+            (&[tokens], &[kept], Some(&after)),
             &(Arch(&self.model),),
+            watch,
         )
     }
 
@@ -673,22 +706,37 @@ where
             backend: &*self.backend,
             held: RefCell::default(),
         };
-        let ran = self.step_lowered(shape, sequences, (tokens, accepted, None), &(&copying,))?;
+        let (ran, _) = self.step_lowered(
+            shape,
+            sequences,
+            (tokens, accepted, None),
+            &(&copying,),
+            |_| None,
+        )?;
         let held = copying.held.into_inner();
         let held = held.iter().map(|copy| self.backend.read_back(copy));
         Ok((ran, held.collect::<Result<_>>()?))
     }
 
-    /// A step lowered by `lower`.
+    /// A step lowered by `lower`, and the outputs of the blocks that `watch` tags, kept past their last reader and read once it has
+    /// run.
     fn step_lowered<W: Lower<B, State<B>>>(
         &self,
         shape: StepShape,
         sequences: &mut [&mut Seq<B>],
         (tokens, accepted, after): (&[&[u32]], &[usize], Option<&[u32]>),
         lower: &W,
-    ) -> Result<Ran> {
+        watch: impl Fn(&Block) -> Option<u16>,
+    ) -> Result<(Ran, Outputs)> {
         let plan = self.plan(shape);
         let mut values = Bindings::new(&plan);
+        let watched: Vec<_> = (plan.stages().iter())
+            .filter_map(|stage| Some((watch(&stage.block)?, stage.outputs[0])))
+            .collect();
+        for &(_, value) in &watched {
+            values.keep(value);
+        }
+
         values.bind(
             plan.inputs()[0],
             Bound::Buffer(load::u32s(&*self.backend, &tokens.concat())?),
@@ -732,12 +780,17 @@ where
         let heads = plan.stages().iter().filter(|s| s.block == Block::Head);
         let read = |buffer| self.backend.read_back(buffer);
         let mut heads = heads.map(|s| values.buffer(s.outputs[0]).and_then(read));
-        Ok(Ran {
+        let ran = Ran {
             logits: heads.next().expect("the model's head")?,
             guess: heads.next().transpose()?,
             commits,
             segments,
-        })
+        };
+
+        let watched = watched
+            .into_iter()
+            .map(|(tag, value)| Ok((tag, values.buffer(value).and_then(read)?)));
+        Ok((ran, watched.collect::<Result<_>>()?))
     }
 
     /// The logits of a step of one sequence, which keeps all its tokens.

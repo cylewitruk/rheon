@@ -59,12 +59,6 @@ fn naming(config: &Config) -> Naming {
     }
 }
 
-/// The ids read, of the model's vocabulary.
-fn tokens() -> Vec<u32> {
-    let tokens = (0..24).map(|i: usize| (i * 7 + i * i + i / 5) % made::VOCAB);
-    tokens.map(|token| u32::try_from(token).unwrap()).collect()
-}
-
 /// A step of `tokens`, of which it keeps `kept` rows, after which `next` is read, as the model reads it: with no token after its rows,
 /// a prompt whose last row waits; with one, a decoded token or a check.
 fn read((tokens, kept, next): (&[u32], usize, Option<u32>)) -> Read<'_> {
@@ -101,7 +95,7 @@ fn bytes<B: Runs>(backend: Arc<B>, profile: Profile) -> Vec<u8> {
     let engine: Engine<B, OnDemandStore<B>, OnHost> = Engine::on_demand(backend, config, &made, 12);
     let model = engine.model();
     let (b, of) = (engine.backend(), (model, model.config()));
-    let t = tokens();
+    let t = made::guessed_tokens();
     let steps = steps(&t);
 
     // The sequence, its first step, and a fork of it there; then the sequence's other steps.
