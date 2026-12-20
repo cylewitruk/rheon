@@ -6,6 +6,7 @@ use rheon_core::{Backend, Result};
 pub mod behind;
 pub mod blocks;
 pub mod completions;
+pub mod feeds;
 pub mod memory;
 pub mod norms;
 pub mod picked;
@@ -176,6 +177,19 @@ macro_rules! norms_contract {
             rms_norms_are_the_same_alone_and_among_others,
             rms_norms_once_are_the_same_alone_and_among_others,
             layer_norms_are_the_same_alone_and_among_others,
+        }
+    };
+}
+
+/// Declares the tests of [`contract::feeds`]($crate::contract::feeds) on the backend an expression gives, each with the attributes
+/// after it.
+#[macro_export]
+macro_rules! feeds_contract {
+    ($backend:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::tests_on! {
+            [$(#[$attr])*] $backend, [$crate::contract::feeds]:
+            a_rows_feed_is_the_same_alone_and_among_others,
+            a_rows_feed_with_terms_is_the_same_alone_and_among_others,
         }
     };
 }

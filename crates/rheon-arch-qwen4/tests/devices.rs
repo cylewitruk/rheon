@@ -680,8 +680,9 @@ mod metal {
 
     use rheon_backend_cpu::Backend as Cpu;
     use rheon_backend_metal::Backend;
+    use rheon_core::capability::ExactOn;
 
-    use super::{common::tokens, config, read_kind, source};
+    use super::{Moe, Plain, common::tokens, config, read_kind, source};
 
     /// The backend the tests run on.
     fn metal() -> Backend {
@@ -700,6 +701,15 @@ mod metal {
         routes_finished_on_the_device_give_the_same_bytes_landed_or_not,
         layers_whose_quantized_experts_all_stay_route_on_the_device_with_the_bytes_of_landing,
         a_paletted_copy_gives_the_plain_bytes,
+    }
+
+    /// Both models its tests run claim it on Metal, as their cut tests show: the dense one, and the one with experts routed on the
+    /// host. Its packed route claims nothing.
+    #[test]
+    fn the_models_are_exact() {
+        fn exact<A: ExactOn<Backend>>() {}
+        exact::<Plain<Backend>>();
+        exact::<Moe<Backend>>();
     }
 
     /// Each model's scores on Metal and the CPU, a prompt then decoded tokens, as recorded.
