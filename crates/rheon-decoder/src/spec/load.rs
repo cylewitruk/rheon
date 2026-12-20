@@ -232,6 +232,9 @@ pub trait LoadEnds<B: Backend, Q: QuantFormat, E: Ends<B, Q>>: Named + RowType {
     /// Fails unless its settings fit rows of `dtype`: asked before anything is loaded.
     fn check(&self, dtype: DType) -> Result<()>;
 
+    /// Tokens in its vocabulary.
+    fn vocab(&self) -> usize;
+
     /// Its settings and weights, its names under `prefix`.
     fn load<T: TensorSource>(
         &self,
@@ -1813,6 +1816,10 @@ where
             logits: self.logits,
         };
         check_logits(&params, false)
+    }
+
+    fn vocab(&self) -> usize {
+        self.vocab
     }
 
     fn load<T: TensorSource>(

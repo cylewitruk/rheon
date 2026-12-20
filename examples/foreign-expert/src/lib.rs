@@ -5,7 +5,10 @@
 
 use std::{
     marker::PhantomData,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use rheon_arch_glm5::{Config, GlmExperts, GlmRoute, Parts};
@@ -104,7 +107,7 @@ type Way = Parted<Sigmoid, Table, OfScores>;
 
 impl<B: RouteSteps> Routes<B> for ByWord {
     type Params = PartedParams<OfScoresParams>;
-    type Weights = PartedWeights<B, Vec<u16>>;
+    type Weights = PartedWeights<B, Arc<[u16]>>;
 
     const TOKENS: bool = true;
 

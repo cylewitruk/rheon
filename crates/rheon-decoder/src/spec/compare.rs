@@ -23,7 +23,7 @@ pub use serde_json::{Map, Value};
 
 use super::{
     Choices, Declaration, Desc, Describe, ExpertsChoice, ExpertsSpec, GatedSpec, GroupedSpec,
-    Resolved, RouteSpec,
+    Resolved, RouteSpec, TokenTable,
 };
 use crate::{
     Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table, Work,
@@ -44,7 +44,7 @@ pub trait Compared: Describe {
     fn compared(desc: &Self::Description) -> Value;
 }
 
-/// What a piece without a description is named by where it is compared: a route's scores and picks.
+/// What a piece without a description is named by where it is compared: a route's scores.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no name to be compared by",
     label = "this doesn't implement `ComparedKind`"
@@ -290,9 +290,18 @@ kinds!(
     SqrtSoftplus => "sqrt_softplus",
     Softmax => "softmax",
     RoundedSoftmax => "rounded_softmax",
-    Best => "best",
-    ByTable => "table",
 );
+
+compared_alone!(Best => "best");
+
+/// Its length, as a token map's: not its entries, of which there may be millions.
+impl Compared for ByTable {
+    const PIECE: &'static str = "table";
+
+    fn compared(desc: &TokenTable) -> Value {
+        json!({ "entries": desc.entries().len() })
+    }
+}
 
 /// The arm it is, and that arm's piece.
 impl<A: Compared, C: Compared> Compared for Either<A, C> {
@@ -568,17 +577,17 @@ impl<K: Compared, R: Describe, W: 'static, E: 'static> Compared
 }
 
 /// A route of scores `S` and picks `P`, weighed by `W`.
-fn route<S: ComparedKind, P: ComparedKind, W: Compared>(desc: &RouteSpec<Desc<W>>) -> Value {
+fn route<S: ComparedKind, P: Compared, W: Compared>(desc: &RouteSpec<Desc<W>, Desc<P>>) -> Value {
     json!({
         "score": S::PIECE,
-        "pick": P::PIECE,
+        "pick": tree::<P>(&desc.pick),
         "weigh": tree::<W>(&desc.weigh),
         "rounded": desc.rounded,
         "order": named(&desc.order),
     })
 }
 
-impl<S: ComparedKind, P: ComparedKind, W: Compared> Compared for Parted<S, P, W> {
+impl<S: ComparedKind, P: Compared, W: Compared> Compared for Parted<S, P, W> {
     const PIECE: &'static str = "parted";
 
     fn compared(desc: &Self::Description) -> Value {
@@ -586,7 +595,7 @@ impl<S: ComparedKind, P: ComparedKind, W: Compared> Compared for Parted<S, P, W>
     }
 }
 
-impl<S: ComparedKind, P: ComparedKind, W: Compared> Compared for Packed<S, P, W> {
+impl<S: ComparedKind, P: Compared, W: Compared> Compared for Packed<S, P, W> {
     const PIECE: &'static str = "packed";
 
     fn compared(desc: &Self::Description) -> Value {

@@ -18,7 +18,7 @@ use rheon_layers::{
     moe::{
         Best, MakeRouted, MoeCombine, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
         PackedRoutes, Parted, PartedParams, PartedWeights, Pick, RouteSteps, Routes, RunsExperts,
-        Score, Swiglu, Table, Weigh, router_values,
+        Score, Swiglu, Table, Weigh, check_route_sizes, router_values,
     },
 };
 
@@ -213,9 +213,16 @@ pub trait RouteChoice: Describe {
     /// The type of its logits, as `desc` describes it, for rows of `rows`.
     fn logits(desc: &Self::Description, rows: DType) -> DType;
 
-    /// What its picks depend on, of the bias that its router names to pick by ([`RouterSpec::pick`]), if any. Fails for a bias where it
-    /// picks by the scores alone.
-    fn pick(bias: Option<Vec<f32>>) -> Result<<Self::Pick as Pick>::Weights>;
+    /// Fails unless what its picks depend on, as `desc` describes them, picks for rows of `sizes`: asked once, before the decoder's
+    /// weights are uploaded.
+    fn check(desc: &Self::Description, sizes: PickSizes) -> Result<()>;
+
+    /// What its picks depend on, as `desc` describes them and of the bias that its router names to pick by ([`RouterSpec::pick`]), if
+    /// any. Fails for a bias where it takes none.
+    fn pick(
+        desc: &Self::Description,
+        bias: Option<Vec<f32>>,
+    ) -> Result<<Self::Pick as Pick>::Weights>;
 
     /// Its settings, as `desc` describes it, for rows `rows` routed to `top` of `experts` each.
     fn settings(
@@ -226,34 +233,35 @@ pub trait RouteChoice: Describe {
     ) -> Self::Settings;
 }
 
-/// How a route's weights are made on backend `B` of its router's matrix and what its picks depend on ([`RouteChoice::pick`]). The best
-/// by score have them:
+/// How a route's weights are made on backend `B` of its router's matrix and what its picks depend on ([`RouteChoice::pick`]). A route
+/// whose picks land on the host has them, the best by score or by a table of tokens:
 ///
 /// ```
 /// use rheon_backend_cpu::Backend;
 /// use rheon_decoder::spec::RouteOn;
-/// use rheon_layers::moe::{Best, OfScores, Parted, Softmax};
+/// use rheon_layers::moe::{Best, OfScores, Parted, Softmax, Table};
 ///
 /// fn weights<R: RouteOn<Backend>>() {}
 ///
 /// weights::<Parted<Softmax, Best, OfScores>>();
+/// weights::<Parted<Softmax, Table, OfScores>>();
 /// ```
 ///
-/// A pick by a table of tokens, say, has none:
+/// A packed route, finished on the device, picks the best by score alone:
 ///
 /// ```compile_fail,E0277
 /// use rheon_backend_cpu::Backend;
 /// use rheon_decoder::spec::RouteOn;
-/// use rheon_layers::moe::{OfScores, Parted, Softmax, Table};
+/// use rheon_layers::moe::{OfScores, Packed, Softmax, Table};
 ///
 /// fn weights<R: RouteOn<Backend>>() {}
 ///
-/// weights::<Parted<Softmax, Table, OfScores>>();
+/// weights::<Packed<Softmax, Table, OfScores>>();
 /// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` makes no router's weights of a spec on `{B}`",
     label = "this doesn't implement `RouteOn<{B}>`",
-    note = "`Parted` and `Packed` routes that pick the best by score do, on a backend that runs them"
+    note = "`Parted` routes do, and `Packed` routes that pick the best by score, on a backend that runs them"
 )]
 pub trait RouteOn<B: Backend>:
     RouteChoice + Routes<B, Params = <Self as RouteChoice>::Settings>
@@ -262,24 +270,60 @@ pub trait RouteOn<B: Backend>:
     fn weights(matrix: B::Buffer, pick: <Self::Pick as Pick>::Weights) -> Self::Weights;
 }
 
-/// [`Parted`]'s and [`Packed`]'s description: where their logits round, the order in which a row's picks are added up, and how picks
-/// are weighed.
+/// [`Parted`]'s and [`Packed`]'s description: where their logits round, the order in which a row's picks are added up, how picks are
+/// weighed, and what they pick by besides the scores, as their kind of pick describes it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RouteSpec<W> {
+pub struct RouteSpec<W, P = ()> {
     /// Whether logits are rounded to the rows' type; else they are `f32`.
     pub rounded: bool,
     /// The order in which a row's picks are added up.
     pub order: CombineOrder,
     /// How picks are weighed.
     pub weigh: W,
+    /// What they pick by besides the scores: nothing for the best by score, a table for one by tokens ([`TokenTable`]).
+    pub pick: P,
 }
 
-impl<S: 'static, P: 'static, W: Describe> Describe for Parted<S, P, W> {
-    type Description = RouteSpec<Desc<W>>;
+impl<S: 'static, P: Describe, W: Describe> Describe for Parted<S, P, W> {
+    type Description = RouteSpec<Desc<W>, Desc<P>>;
 }
 
-impl<S: 'static, P: 'static, W: Describe> Describe for Packed<S, P, W> {
-    type Description = RouteSpec<Desc<W>>;
+impl<S: 'static, P: Describe, W: Describe> Describe for Packed<S, P, W> {
+    type Description = RouteSpec<Desc<W>, Desc<P>>;
+}
+
+/// The best by score pick by nothing else a description says: a bias, if any, is their router's ([`RouterSpec::pick`]).
+impl Describe for Best {
+    type Description = ();
+}
+
+/// A pick by a table of tokens is described by its table.
+impl Describe for Table {
+    type Description = TokenTable;
+}
+
+/// A table of each token's experts, `top` a token, in the order of tokens, as [`Table`] picks by it: its owner's, made as its owner
+/// chooses, and shared by every part that the route routes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TokenTable(Arc<[u16]>);
+
+impl TokenTable {
+    /// The table of `experts`, `top` for each token, the first token's first.
+    pub fn given(experts: impl Into<Arc<[u16]>>) -> Self {
+        Self(experts.into())
+    }
+
+    /// Its entries, `top` for each token.
+    pub fn entries(&self) -> &[u16] {
+        &self.0
+    }
+}
+
+/// Its length, not its entries, of which there may be millions.
+impl fmt::Debug for TokenTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TokenTable({} entries)", self.0.len())
+    }
 }
 
 /// How picks are weighed, of a description, for rows of a type.
@@ -316,19 +360,19 @@ impl WeighChoice for OfScores {
     }
 }
 
-/// The refusal of a bias to pick by, to a route that picks by the scores alone.
-fn scores_alone() -> Error {
-    Error::InvalidConfig("a bias to pick by, for a route that picks by the scores alone".into())
+/// The refusal of a bias to pick by, to a route that takes none.
+fn no_bias() -> Error {
+    Error::InvalidConfig("a bias to pick by, for a route that takes none".into())
 }
 
 /// The type of the logits of a route that [`RouteSpec`] describes, for rows of `rows`: theirs if it rounds them, else `f32`.
-fn logits_of<W>(desc: &RouteSpec<W>, rows: DType) -> DType {
+fn logits_of<W, P>(desc: &RouteSpec<W, P>, rows: DType) -> DType {
     if desc.rounded { rows } else { DType::F32 }
 }
 
 /// The settings of a route that [`RouteSpec`] describes.
-fn parted<W: WeighChoice>(
-    desc: &RouteSpec<Desc<W>>,
+fn parted<W: WeighChoice, P>(
+    desc: &RouteSpec<Desc<W>, P>,
     rows: Activations,
     [experts, top]: [usize; 2],
 ) -> PartedParams<W::Params> {
@@ -343,99 +387,150 @@ fn parted<W: WeighChoice>(
     }
 }
 
-/// Picks by its scores, and by a bias too where its picks take one and its router names one.
-impl<S: Score, P: PickBias, W: WeighChoice> RouteChoice for Parted<S, P, W> {
+/// Picks as its kind of pick does: the best by score, and by a bias too where its router names one, or by a table of tokens.
+impl<S: Score, P: PickChoice, W: WeighChoice> RouteChoice for Parted<S, P, W> {
     type Score = S;
     type Pick = P;
     type Settings = PartedParams<W::Params>;
 
     const PICKS_BY_BIAS: bool = P::BY_BIAS;
 
-    fn logits(desc: &RouteSpec<Desc<W>>, rows: DType) -> DType {
+    fn logits(desc: &RouteSpec<Desc<W>, Desc<P>>, rows: DType) -> DType {
         logits_of(desc, rows)
     }
 
-    fn pick(bias: Option<Vec<f32>>) -> Result<P::Weights> {
-        P::of_bias(bias)
+    fn check(desc: &RouteSpec<Desc<W>, Desc<P>>, sizes: PickSizes) -> Result<()> {
+        P::check(&desc.pick, sizes)
+    }
+
+    fn pick(desc: &RouteSpec<Desc<W>, Desc<P>>, bias: Option<Vec<f32>>) -> Result<P::Weights> {
+        P::weights(&desc.pick, bias)
     }
 
     fn settings(
-        desc: &RouteSpec<Desc<W>>,
+        desc: &RouteSpec<Desc<W>, Desc<P>>,
         rows: Activations,
         experts: usize,
         top: usize,
     ) -> Self::Settings {
-        parted::<W>(desc, rows, [experts, top])
+        parted::<W, _>(desc, rows, [experts, top])
     }
 }
 
 /// Picks by its scores alone, which a packed route can't have otherwise: a bias to pick by is refused.
-impl<S: Score, P: PickBias, W: WeighChoice> RouteChoice for Packed<S, P, W> {
+impl<S: Score, P: PickChoice, W: WeighChoice> RouteChoice for Packed<S, P, W> {
     type Score = S;
     type Pick = P;
     type Settings = PartedParams<W::Params>;
 
     const PICKS_BY_BIAS: bool = false;
 
-    fn logits(desc: &RouteSpec<Desc<W>>, rows: DType) -> DType {
+    fn logits(desc: &RouteSpec<Desc<W>, Desc<P>>, rows: DType) -> DType {
         logits_of(desc, rows)
     }
 
-    fn pick(bias: Option<Vec<f32>>) -> Result<P::Weights> {
+    fn check(desc: &RouteSpec<Desc<W>, Desc<P>>, sizes: PickSizes) -> Result<()> {
+        P::check(&desc.pick, sizes)
+    }
+
+    fn pick(desc: &RouteSpec<Desc<W>, Desc<P>>, bias: Option<Vec<f32>>) -> Result<P::Weights> {
         match bias {
-            None => P::of_bias(None),
-            Some(_) => Err(scores_alone()),
+            None => P::weights(&desc.pick, None),
+            Some(_) => Err(no_bias()),
         }
     }
 
     fn settings(
-        desc: &RouteSpec<Desc<W>>,
+        desc: &RouteSpec<Desc<W>, Desc<P>>,
         rows: Activations,
         experts: usize,
         top: usize,
     ) -> Self::Settings {
-        parted::<W>(desc, rows, [experts, top])
+        parted::<W, _>(desc, rows, [experts, top])
     }
 }
 
-/// How a kind of pick takes a bias its router names ([`RouterSpec::pick`]): what its picks depend on, of one or none.
-pub trait PickBias: Pick {
-    /// Whether it takes one.
+/// What a kind of pick depends on in a spec: what its description says, and a bias its router names ([`RouterSpec::pick`]) where it
+/// takes one.
+pub trait PickChoice: Pick + Describe {
+    /// Whether it takes a bias.
     const BY_BIAS: bool;
 
-    /// What its picks depend on, of `bias`. Fails for a bias where it takes none.
-    fn of_bias(bias: Option<Vec<f32>>) -> Result<Self::Weights>;
+    /// Fails unless what `desc` says picks for rows of `sizes`: none by default.
+    fn check(desc: &Self::Description, sizes: PickSizes) -> Result<()> {
+        let _ = (desc, sizes);
+        Ok(())
+    }
+
+    /// What its picks depend on, of `desc` and `bias`. Fails for a bias where it takes none.
+    fn weights(desc: &Self::Description, bias: Option<Vec<f32>>) -> Result<Self::Weights>;
+}
+
+/// What a route's picks are asked to pick for: rows routed to `top` of `experts` each, of tokens below `vocab`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickSizes {
+    /// Experts in each part.
+    pub experts: usize,
+    /// Experts a row picks.
+    pub top: usize,
+    /// Tokens in the vocabulary.
+    pub vocab: usize,
 }
 
 /// Added to the scores for the choice alone, or nothing.
-impl PickBias for Best {
+impl PickChoice for Best {
     const BY_BIAS: bool = true;
 
-    fn of_bias(bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
+    fn weights((): &(), bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
         Ok(bias.unwrap_or_default())
     }
 }
 
-/// A table of each token's experts, which no bias sets.
-impl PickBias for Table {
+/// The table its description holds, shared, which no bias sets.
+impl PickChoice for Table {
     const BY_BIAS: bool = false;
 
-    fn of_bias(bias: Option<Vec<f32>>) -> Result<Vec<u16>> {
+    /// Fails for a table not of whole tokens' picks, of fewer tokens than the vocabulary, or that names an expert past the last.
+    fn check(table: &TokenTable, sizes: PickSizes) -> Result<()> {
+        let PickSizes {
+            experts,
+            top,
+            vocab,
+        } = sizes;
+        check_route_sizes(experts, top)?;
+
+        let entries = table.entries();
+        if !entries.len().is_multiple_of(top) || entries.len() / top < vocab {
+            return Err(Error::InvalidConfig(format!(
+                "a table of {} entries, for {vocab} tokens that pick {top} experts each",
+                entries.len()
+            )));
+        }
+        if let Some(past) = entries.iter().find(|&&e| usize::from(e) >= experts) {
+            return Err(Error::InvalidConfig(format!(
+                "a table that picks expert {past} of {experts}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn weights(table: &TokenTable, bias: Option<Vec<f32>>) -> Result<Arc<[u16]>> {
         match bias {
-            None => Ok(Vec::new()),
-            Some(_) => Err(scores_alone()),
+            None => Ok(Arc::clone(&table.0)),
+            Some(_) => Err(no_bias()),
         }
     }
 }
 
 /// Every expert eligible.
-impl<B, S, W> RouteOn<B> for Parted<S, Best, W>
+impl<B, S, P, W> RouteOn<B> for Parted<S, P, W>
 where
     B: RouteSteps,
     S: Score,
+    P: PickChoice,
     W: WeighChoice,
 {
-    fn weights(matrix: B::Buffer, pick: Vec<f32>) -> PartedWeights<B, Vec<f32>> {
+    fn weights(matrix: B::Buffer, pick: P::Weights) -> PartedWeights<B, P::Weights> {
         PartedWeights {
             matrix,
             bias: None,
@@ -742,9 +837,13 @@ pub trait ExpertsOn<B: Backend, Q: QuantFormat, S>: ExpertsChoice {
     /// The decoder's part they are.
     type Part: ExpertPart<B, Q>;
 
-    /// Fails unless `input` is what `resolved` describes: asked before anything is uploaded.
-    fn check<C: Choices<Experts = Self>>(resolved: &Resolved<C>, input: &Self::Input)
-    -> Result<()>;
+    /// Fails unless `input` is what `resolved` describes, for a model of `vocab` tokens: asked before the decoder's weights are
+    /// uploaded.
+    fn check<C: Choices<Experts = Self>>(
+        resolved: &Resolved<C>,
+        input: &Self::Input,
+        vocab: usize,
+    ) -> Result<()>;
 
     /// Fails unless they run as `resolved` describes them, every one here, as a model built alone runs them: asked before the
     /// decoder's weights are uploaded. Where they run over ranks, each rank asks it of those it runs.
@@ -762,7 +861,7 @@ impl<B: Backend, Q: QuantFormat> ExpertsOn<B, Q, ()> for NoExperts {
     type Input = ();
     type Part = Self;
 
-    fn check<C: Choices<Experts = Self>>(_: &Resolved<C>, (): &()) -> Result<()> {
+    fn check<C: Choices<Experts = Self>>(_: &Resolved<C>, (): &(), _: usize) -> Result<()> {
         Ok(())
     }
 
@@ -793,11 +892,13 @@ where
     type Input = (Arc<ExpertCatalog<Set<K, Q, E>>>, S);
     type Part = Routed<B, Set<K, Q, E>, R, S, W::Runner>;
 
-    /// Fails unless the catalog holds every expert of each part, as many as the spec routes to and of the settings it describes, and
-    /// unless the route picks by a bias where a part that runs names one.
+    /// Fails unless the catalog holds every expert of each part, as many as the spec routes to and of the settings it describes, unless
+    /// the route picks by a bias where a part that runs names one, and unless what its picks depend on picks for its rows of tokens
+    /// below `vocab` ([`RouteChoice::check`]).
     fn check<C: Choices<Experts = Self>>(
         resolved: &Resolved<C>,
         (catalog, _): &Self::Input,
+        vocab: usize,
     ) -> Result<()> {
         let biased = || {
             resolved
@@ -805,8 +906,15 @@ where
                 .any(|declared| declared.piece.router.pick.is_some())
         };
         if !R::PICKS_BY_BIAS && biased() {
-            return Err(scores_alone());
+            return Err(no_bias());
         }
+        let spec = resolved.routes()?;
+        let sizes = PickSizes {
+            experts: spec.experts,
+            top: spec.top,
+            vocab,
+        };
+        R::check(&spec.route, sizes)?;
 
         catalog.whole()?;
         let (rows, experts) = (resolved.activations()?, resolved.routes()?.experts);
@@ -855,7 +963,7 @@ where
         let loader = &cx.loader;
         let mut gates = BTreeMap::new();
         resolved.each_router(loader.format, loader.source, |key, router| {
-            let pick = R::pick(router.pick)?;
+            let pick = R::pick(&spec.route, router.pick)?;
             gates.insert(key, R::weights(loader.f32s(&router.matrix)?, pick));
             Ok(())
         })?;

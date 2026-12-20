@@ -116,7 +116,7 @@ fn a_choice_by_score_or_by_token_matches_the_authors_code() {
         same_routes(&case, &got);
 
         let case = recorded("table", dtype);
-        let table: Vec<u16> = case
+        let table: Arc<[u16]> = case
             .ints("tid2eid")
             .iter()
             .map(|&e| u16::try_from(e).unwrap())
@@ -262,7 +262,7 @@ fn tokens_of_other_rows_are_refused() {
     let weights = PartedWeights {
         matrix: empty(&TensorDesc::new(DType::F32, [EXPERTS, HIDDEN])),
         bias: None,
-        pick: vec![0; VOCAB],
+        pick: Arc::from([0; VOCAB]),
         eligible: Vec::new(),
     };
     let route = empty(&<Way as Routes<Backend>>::route(&params, 2));

@@ -108,6 +108,7 @@ fn routes() -> RoutesSpec<RouteSpec<OfScoresSpec>> {
                 scale: 1.0,
                 rounded: false,
             },
+            pick: (),
         },
     }
 }

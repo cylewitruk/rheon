@@ -295,6 +295,7 @@ fn routes(c: &Config) -> RoutesSpec<RouteSpec<OfScoresSpec>> {
                 scale: c.experts.scale,
                 rounded: false,
             },
+            pick: (),
         },
     }
 }

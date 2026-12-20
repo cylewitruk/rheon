@@ -749,7 +749,8 @@ mod tests {
 
     #[test]
     fn a_route_by_token_is_not_guessed() {
-        let gate = Gate::<Raw, Table>::new(vec![1.0, 0.0], 2, DType::F32, vec![0, 1]).unwrap();
+        let gate =
+            Gate::<Raw, Table>::new(vec![1.0, 0.0], 2, DType::F32, Arc::from([0, 1])).unwrap();
         assert_eq!(gate.best(&[1.0], 1), [0_u16; 0]);
     }
 
