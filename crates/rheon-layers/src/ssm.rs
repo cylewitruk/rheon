@@ -442,6 +442,13 @@ pub trait GatedDelta<Q: QuantFormat>: Linear<Q> {
 /// requires.
 pub trait ExactGatedDelta<Q: QuantFormat>: GatedDelta<Q> {}
 
+/// A convolution's weights stored channel by channel, `[channels, taps]`, read tap by tap: `[taps, channels]`, as its layers read them.
+pub fn tap_major(channels: &[f32], taps: usize) -> Vec<f32> {
+    (0..taps)
+        .flat_map(|tap| channels.iter().skip(tap).step_by(taps).copied())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -459,6 +466,13 @@ mod tests {
         gate: OutputGate::Silu,
         norm_eps: 1e-6,
     };
+
+    #[test]
+    fn convolutions_are_read_tap_by_tap() {
+        // Two channels of three taps.
+        let channels = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(tap_major(&channels, 3), [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    }
 
     #[test]
     fn sizes_that_are_zero_uneven_or_too_large_are_refused() {

@@ -13,6 +13,7 @@ use std::{
 
 use rheon_arch_glm5::testing::steps::{
     self as made, Engine, Format, LAYERS, Made, OnDemandStore, VOCAB, config, guessing_steps,
+    tokens,
 };
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
@@ -56,12 +57,6 @@ const KINDS: [(DType, Format); 4] = [
     (DType::F32, Format::FourBit),
     (DType::BF16, Format::FourBit),
 ];
-
-/// Tokens that don't repeat soon.
-fn tokens(count: usize) -> Vec<u32> {
-    let tokens = (0..count).map(|i| (i * 7 + i * i + i / 5) % VOCAB);
-    tokens.map(|token| u32::try_from(token).unwrap()).collect()
-}
 
 /// How far a row of `dtype` may be from the CPU's, relative to its largest.
 fn part(dtype: DType) -> f32 {

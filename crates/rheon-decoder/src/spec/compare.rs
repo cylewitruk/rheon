@@ -6,7 +6,7 @@ use std::fmt;
 
 use rheon_core::{Error, Result};
 use rheon_layers::{
-    attn::{Frequencies, Softmax as Combine, sources::All},
+    attn::{Frequencies, PooledIndex, Softmax as Combine, sources::All},
     embed::NGramHash,
     moe::{
         Best, Fused, OfScores, Packed, Parted, Raw, RoundedSoftmax, Sigmoid, Softmax, SqrtSoftplus,
@@ -396,14 +396,24 @@ impl Compared for RmsHeads {
     }
 }
 
+/// A pooled index, as compared: each of its sizes, and whether a row reads its unfinished block.
+pub fn pooled_index(index: &PooledIndex) -> Value {
+    json!({
+        "heads": index.heads,
+        "dim": index.dim,
+        "topk": index.topk,
+        "block": index.block,
+        "tail": index.tail,
+    })
+}
+
 /// Its index, the frequencies it turns by, and its norms.
 impl Compared for Indexed {
     const PIECE: &'static str = "indexed";
 
     fn compared(desc: &Self::Description) -> Value {
-        let i = &desc.index;
         json!({
-            "index": { "heads": i.heads, "dim": i.dim, "topk": i.topk, "block": i.block, "tail": i.tail },
+            "index": pooled_index(&desc.index),
             "frequencies": frequencies(&desc.frequencies),
             "eps": exact(desc.eps),
             "norm": named(&desc.norm),
@@ -808,6 +818,10 @@ mod tests {
             };
             tree::<GatedStreams>(&spec)
         };
+        // The index, each of its settings by name.
+        let index = json!({ "heads": 2, "dim": 4, "topk": 4, "block": 2, "tail": true });
+        assert_eq!(indexed(NormWeight::AsApplied)["settings"]["index"], index);
+
         let both = [NormWeight::AsApplied, NormWeight::LessOne];
         for [applied, less_one] in [both.map(heads), both.map(indexed), both.map(streams)] {
             agree(&applied, &sent(&applied)).unwrap();

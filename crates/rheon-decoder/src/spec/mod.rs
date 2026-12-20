@@ -39,7 +39,7 @@ mod tokens;
 pub use build::{Built, Described, Running, build, build_shared, build_with};
 pub use compare::{
     Compared, ComparedChoices, ComparedKind, Map, Value, agree, exact, frequencies, named,
-    ngram_hash, tree,
+    ngram_hash, pooled_index, tree,
 };
 pub use experts::{
     DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, FusedSpec, HostRouter,

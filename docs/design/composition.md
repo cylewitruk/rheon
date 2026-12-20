@@ -189,7 +189,11 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   the token map the spec holds, one host map uploaded once, and a gate taken as the product of two vectors), which its spec loads.
   Tensors they read as stored (sinks, the gate's vectors) aren't among their names. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model
-  of two kinds of mixers, rheon's and its own.
+  of two kinds of mixers, rheon's and its own. GLM-5's crate describes its two attentions (`DeltaSpec`, `LatentSpec`), each with the
+  weights its profile chooses in its description and its sizes checked before its own loading reads anything: ranks read off their
+  matrices (the delta's two apart; the latent query's, checked against the description's if it has one), each head's key and value
+  maps row views of one matrix, and the index's gate read as stored, never quantized, and not among its names. Its hand loader loads
+  each layer's attention by its description.
 - **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W, E>`,
   their kind (`Swiglu`, described as a gated feed is, or one's own: `DescribesExpert`), their route, the way they run where routes
   stay on the device (`MakeRouted`: `OnHost`, `Listed`, which makes `Lists` of the backend, the catalog and the store, or `Early`, which
@@ -242,7 +246,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
   nor where a table's rows are. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
   in the tree; a token map by its length. A family's own pieces write their trees by the same helpers (`exact`, `named`,
-  `frequencies`, `ngram_hash`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,
+  `frequencies`, `ngram_hash`, `pooled_index`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,
   how their router is read and whether it picks by a bias, not how they run nor whether a checkpoint may lack them. A spec of compared
   choices (`ComparedChoices`, every slot's piece and the experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
   with their key, token parts among them) and each part it runs, with its states and values numbered, not named: naming a state

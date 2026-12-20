@@ -20,6 +20,7 @@ pub mod testing;
 pub use choices::Choices;
 pub use config::{AttentionKind, Config, FeedForwardKind};
 pub use glm::{Glm, Kept, LayerState, State, StateCheckpoint, StateParams};
+pub use mixers::{DeltaSpec, LatentSpec};
 pub use model::{
     Checkpoint, Glm5, Glm5Ops, GlmExperts, GlmRoute, GlmRouted, HOME, HostRouter, Parts, Preset,
     catalog, expert_names, load, load_routed, routers,
