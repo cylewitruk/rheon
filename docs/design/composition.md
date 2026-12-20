@@ -108,7 +108,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   `f32`); hyper-connections (`HyperConnections`: their streams, rounds, epsilons and arithmetic, a carried `pre` among them; an
   entry's norm and mixes named by patterns of the entry's last segment, beside it, `{}_norm` and `hc_{}_fn` by default; the last
   merge a norm); n-grams (`NGrams`: their hash, their tables whole or in shards, which loading finds, and the hash's buffers a checkpoint may
-  keep, checked where held); a join of the streams and the next token's embedding (`StreamJoin`, whose residual is the trunk's); table
+  keep, checked where held); a join of the streams and the next token's embedding (`StreamJoin`, whose residual is the trunk's), and
+  one of the row and the embedding side by side (`ConcatJoin`, whose residual is its own, plain, rounding as its description says); table
   ends. A norm kept less one (`w`, applied as `1 + w`) is said by the description that reads it
   (`NormWeight::LessOne`); none is by default. The rows' type and width aren't a piece's, so no description holds them. An index,
   the attention it picks for and a layer that guesses share one rotation table (`LoadCx::table`, by frequencies).
@@ -143,7 +144,9 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   rows its tables come in (`TokensChoice`). Its runs share its weights, each with a state of its own; given states or passing values,
   it is refused. A hash that reads past its tables' rows is refused before that part's tensors are read (`NGramHash::check_rows`).
 - **A layer that guesses** (`Spec::draft`): its join, a name its tensors are under (from the root, or under the prefix), its layers,
-  each part run once in order, and its last merge. Its declarations are its own, apart from the trunk's and the trunk's `declared()`;
+  each part run once in order, and its last merge. A layer of it named with nothing (`layer("")`) has its tensors under the layer that
+  guesses' own name, as a piece named with nothing has the layer's. Its join's description may describe a residual of its own
+  (`ConcatJoinSpec`: plain, rounding as it says). Its declarations are its own, apart from the trunk's and the trunk's `declared()`;
   its layers are numbered after the trunk's, as their experts are in the store. Resolving lays it out after the trunk
   (`Resolved::draft`, the decoder's `DraftLayout`), its states after the trunk's and the waiting row's last, refusing one that reads the past other than in its first part, over
   pairs of its own, by the decoder's own rule (`DraftLayout::check`): it names no state and passes no value; the model borrows it

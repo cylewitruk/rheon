@@ -1,20 +1,24 @@
 //! Hyper-connections described: the tensors an entry names beside it, by default or by patterns of one's own, and the last merge's
 //! norm; sizes refused before anything is read; their settings and the mixes their residual reads, of the description; and a model
-//! composed of them, under each way of reading mixes, which gives the logits and kept rows of the same model built by hand.
+//! composed of them, under each way of reading mixes, which gives the logits and kept rows of the same model built by hand; and over
+//! them, a layer that guesses joined by two rows side by side, as GLM-5's is, of a plain residual of its own, which guesses as the
+//! same model built by hand, its tensors named as GLM-5's are.
 
 use std::{assert_matches, sync::Arc};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    DType, Dense, Error, TensorFile,
+    DType, Dense, Drive, Error, Sequence, TensorFile, WeightArithmetic,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
-    Decoder, Gated, Layout, Loaded, Model, NoDraft, NoTokens, Part, Table, Work,
+    ConcatJoin, ConcatJoinParams, ConcatJoinWeights, Decoder, DraftJoin, DraftLayout, Gated,
+    Layout, Loaded, LoadedDraft, Model, NoDraft, NoTokens, Part, Table, Work,
     spec::{
-        self, AttentionSpec, ComparedChoices as _, Composed, DescribesShortcut as _, GatedSpec,
-        GroupedSpec, HeadSizes, HyperSpec, LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadShortcut,
-        Name, Running, Spec, TableSpec, build,
+        self, AttentionSpec, Choices, ComparedChoices as _, Composed, ConcatJoinSpec,
+        DescribesShortcut as _, GatedSpec, GatedStreamsSpec, GroupedSpec, HeadSizes, HyperSpec,
+        LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, Name, NamedJoin as _, PlainSpec,
+        Running, Spec, TableSpec, build, joined,
     },
 };
 use rheon_layers::{
@@ -23,15 +27,19 @@ use rheon_layers::{
     ffn::SwigluArithmetic,
     residual::{
         HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixReads, MixesFrom,
-        NormRounding, PreFrom, Streams as _, WriteBack,
+        NormRounding, PlainParams, PlainWeights, PreFrom, Streams as _, WriteBack,
     },
 };
 use rheon_mixers::Attention;
+use rheon_testing::steps::step;
 
 mod made;
 
 /// Attention and a gated feed, joined by hyper-connections.
 type Hyper = Composed<Attention, Gated, HyperConnections>;
+
+/// [`Hyper`], with a layer that guesses joined by two rows side by side.
+type SideBySide = Composed<Attention, Gated, HyperConnections, Table, NoTokens, ConcatJoin>;
 
 const HIDDEN: usize = 8;
 const INNER: usize = 16;
@@ -41,6 +49,17 @@ const ROUNDS: usize = 4;
 const LAYERS: u16 = 2;
 /// A sublayer's mixes: `pre`, `post` and `comb`.
 const MIXES: usize = (2 + STREAMS) * STREAMS;
+
+/// GLM-5's prefix of its text model's tensors.
+const WITHIN: &str = "model.language_model";
+/// The layer that guesses' name, after the trunk's layers.
+const DRAFT: &str = "layers.2";
+/// The epsilon of the join's norms, apart from its residual's so that each is known by where it lands.
+const JOIN_EPS: f32 = 1e-6;
+/// The epsilon of the layer that guesses' residual.
+const RESIDUAL_EPS: f32 = 1e-3;
+/// The prompt that a model that guesses reads.
+const PROMPT: [u32; 5] = [1, 4, 7, 2, 9];
 
 /// DeepSeek-V4.1's arithmetic: `pre` carried from part to part and to the merge, mixes from the raw streams, rounded once.
 const CARRIED: HyperArithmetic = HyperArithmetic {
@@ -72,7 +91,8 @@ fn hyper(arithmetic: HyperArithmetic) -> HyperSpec {
     }
 }
 
-fn attention() -> AttentionSpec<GroupedSpec, (), (), (), Frequencies> {
+/// Attention whose rows are turned `shift` places past their own.
+fn attention(shift: usize) -> AttentionSpec<GroupedSpec, (), (), (), Frequencies> {
     AttentionSpec {
         heads: HeadSizes {
             heads: 2,
@@ -81,7 +101,7 @@ fn attention() -> AttentionSpec<GroupedSpec, (), (), (), Frequencies> {
             value: 4,
             scale: 0.5,
         },
-        shift: 0,
+        shift,
         keys: GroupedSpec::default(),
         reading: (),
         combine: (),
@@ -109,23 +129,51 @@ fn ends() -> TableSpec {
 }
 
 /// A layer of attention and a feed, each entering the streams by its own word, as DeepSeek-V4.1's layers do.
-fn spec(arithmetic: HyperArithmetic) -> Spec<Hyper> {
-    Spec::<Hyper>::new(HIDDEN)
+fn spec<C>(arithmetic: HyperArithmetic) -> Spec<C>
+where
+    C: Choices<Mixer = Attention, Feed = Gated, Shortcut = HyperConnections, Ends = Table>,
+{
+    Spec::new(HIDDEN)
         .joins(hyper(arithmetic))
         .ends(ends())
         .layers(LAYERS.into(), |layer| {
-            layer.mixer(attention(), "attn").after("attn");
+            layer.mixer(attention(0), "attn").after("attn");
             layer.feed(feed(), "ffn").after("ffn");
         })
         .last("norm")
 }
 
-/// Every tensor of [`spec`]'s model, as DeepSeek-V4.1 names them.
-fn weights() -> TensorFile {
+/// The join of [`guessing`], its epsilons [`JOIN_EPS`] and [`RESIDUAL_EPS`].
+fn join() -> ConcatJoinSpec {
+    let mut join = ConcatJoinSpec::new(JOIN_EPS);
+    join.residual.eps = RESIDUAL_EPS;
+    join
+}
+
+/// [`spec`]'s model under GLM-5's prefix, its rows `bf16`, and after its layers, a layer that guesses joined as `join` says, under
+/// its own name as GLM-5's is: attention over pairs, then a feed, each entering by its own norm, and a norm before the head.
+fn guessing(arithmetic: HyperArithmetic, join: ConcatJoinSpec) -> Spec<SideBySide> {
+    let draft = |draft: &mut spec::Drafting<SideBySide>| {
+        draft.layer("", |layer| {
+            layer
+                .mixer(attention(1), "self_attn")
+                .after("input_layernorm");
+            layer.feed(feed(), "mlp").after("post_attention_layernorm");
+        });
+        draft.last("shared_head.norm");
+    };
+    spec(arithmetic)
+        .rows(DType::BF16)
+        .within(WITHIN)
+        .draft(join, Name::under(DRAFT), draft)
+}
+
+/// Every tensor of [`spec`]'s model, as DeepSeek-V4.1 names them, under `within` but for the ends.
+fn weights(within: Option<&str>) -> TensorFile {
     let mut file = TensorFile::default();
     let put = made::put;
     for layer in 0..LAYERS {
-        let at = format!("layers.{layer}");
+        let at = joined(within, &format!("layers.{layer}"));
         for (product, shape) in [
             ("q_proj", [8, HIDDEN]),
             ("k_proj", [4, HIDDEN]),
@@ -152,9 +200,43 @@ fn weights() -> TensorFile {
             put(&mut file, &format!("{at}.hc_{part}_scale"), &[3]);
         }
     }
-    put(&mut file, "norm.weight", &[HIDDEN]);
+    put(&mut file, &joined(within, "norm.weight"), &[HIDDEN]);
     put(&mut file, "embed.weight", &[VOCAB, HIDDEN]);
     put(&mut file, "head.weight", &[VOCAB, HIDDEN]);
+    file
+}
+
+/// Every tensor of [`guessing`]'s model: [`weights`] under GLM-5's prefix, and its layer that guesses', its join, residual and parts
+/// named as GLM-5 names them, its made-up attention's products not.
+fn guessing_weights() -> TensorFile {
+    let mut file = weights(Some(WITHIN));
+    let put = made::put;
+    let at = format!("{WITHIN}.{DRAFT}");
+    for norm in [
+        "enorm",
+        "hnorm",
+        "input_layernorm",
+        "post_attention_layernorm",
+        "shared_head.norm",
+    ] {
+        put(&mut file, &format!("{at}.{norm}.weight"), &[HIDDEN]);
+    }
+    put(
+        &mut file,
+        &format!("{at}.eh_proj.weight"),
+        &[HIDDEN, 2 * HIDDEN],
+    );
+    for (product, shape) in [
+        ("self_attn.q_proj", [8, HIDDEN]),
+        ("self_attn.k_proj", [4, HIDDEN]),
+        ("self_attn.v_proj", [4, HIDDEN]),
+        ("self_attn.o_proj", [HIDDEN, 8]),
+        ("mlp.gate_proj", [INNER, HIDDEN]),
+        ("mlp.up_proj", [INNER, HIDDEN]),
+        ("mlp.down_proj", [HIDDEN, INNER]),
+    ] {
+        put(&mut file, &format!("{at}.{product}.weight"), &shape);
+    }
     file
 }
 
@@ -192,7 +274,7 @@ impl Model for ByHand {
     }
 }
 
-/// The residual's settings, written out.
+/// The residual's settings, written out, of rows of `f32`.
 const fn settings(arithmetic: HyperArithmetic) -> HyperParams {
     HyperParams {
         dtype: DType::F32,
@@ -218,11 +300,23 @@ fn loading<'a>(
     LoadCx::new(loader, DType::F32, HIDDEN)
 }
 
-/// [`ByHand`] of `file`: its attention, feeds and ends loaded by their descriptions, its residual's weights read by their names.
-fn by_hand(arithmetic: HyperArithmetic, file: &TensorFile) -> Decoder<ByHand, Backend> {
-    let backend = Arc::new(Backend::new());
+/// The trunk of [`spec`]'s model, a model `M` of its choices, its residual of `shortcut`'s settings, without a layer that guesses: its
+/// attention, feeds and ends loaded from `file` by their descriptions, under `within`, its residual's weights read by their names.
+fn loaded<M>(shortcut: HyperParams, within: Option<&str>, file: &TensorFile) -> Loaded<M, Backend>
+where
+    M: Model<
+            Quant = Dense,
+            Mixer = Attention,
+            Feed = Gated,
+            Tokens = NoTokens,
+            Shortcut = HyperConnections,
+            Ends = Table,
+        >,
+    M::Join: DraftJoin<Backend, Dense>,
+{
+    let backend = Backend::new();
     let loader = Loader {
-        backend: &*backend,
+        backend: &backend,
         format: &Dense,
         source: file,
     };
@@ -234,15 +328,15 @@ fn by_hand(arithmetic: HyperArithmetic, file: &TensorFile) -> Decoder<ByHand, Ba
         scale: tensor(&format!("{at}.hc_{part}_scale"), &[3]),
     };
 
-    let mut cx = LoadCx::new(loader, DType::F32, HIDDEN);
+    let mut cx = LoadCx::new(loader, shortcut.dtype, HIDDEN);
     let (mut states, mut parts) = (Vec::new(), Vec::new());
     for layer in 0..LAYERS {
-        let at = format!("layers.{layer}");
+        let at = joined(within, &format!("layers.{layer}"));
         let used = StateUse {
             state: layer,
             effect: Effect::Writes,
         };
-        let attention = attention();
+        let attention = attention(0);
         states.extend(LoadMixer::<_, _, Attention>::states(&attention, &cx, &[used]).unwrap());
         let attended =
             LoadMixer::<_, _, Attention>::load(&attention, &mut cx, &format!("{at}.attn"));
@@ -257,20 +351,145 @@ fn by_hand(arithmetic: HyperArithmetic, file: &TensorFile) -> Decoder<ByHand, Ba
         let (params, weights) = fed.unwrap();
         parts.push(Part::feed(params, weights, joins(&at, "ffn")));
     }
-    let model = Loaded {
+    Loaded {
         states,
         parts,
-        shortcut: settings(arithmetic),
-        last: tensor("norm.weight", &[HIDDEN]),
+        shortcut,
+        last: tensor(&joined(within, "norm.weight"), &[HIDDEN]),
         ends: LoadEnds::<_, _, Table>::load(&ends(), &mut cx, None).unwrap(),
         draft: None,
+    }
+}
+
+/// [`ByHand`] of `file`, rows of `f32`.
+fn by_hand(arithmetic: HyperArithmetic, file: &TensorFile) -> Decoder<ByHand, Backend> {
+    let model = loaded(settings(arithmetic), None, file);
+    Decoder::new(Arc::new(Backend::new()), arithmetic, model).unwrap()
+}
+
+/// [`guessing`]'s model, written by hand: [`ByHand`], and a layer that guesses joined by two rows side by side, of a plain residual
+/// of its own.
+struct Guessing;
+
+impl Model for Guessing {
+    type Config = HyperArithmetic;
+    type Quant = Dense;
+    type Mixer = Attention;
+    type Feed = Gated;
+    type Tokens = NoTokens;
+    type Shortcut = HyperConnections;
+    type Ends = Table;
+    type Join = ConcatJoin;
+
+    fn layout(arithmetic: &HyperArithmetic) -> rheon_core::Result<Layout> {
+        ByHand::layout(arithmetic)
+    }
+
+    fn mix_reads(arithmetic: &HyperArithmetic) -> MixReads {
+        ByHand::mix_reads(arithmetic)
+    }
+
+    /// Attention over pairs, writing a state after the trunk's, then a feed.
+    fn draft(_: &HyperArithmetic) -> rheon_core::Result<Option<DraftLayout>> {
+        Ok(Some(DraftLayout {
+            parts: vec![Work::Mixer(pairs().into()), Work::Feed(())],
+            waiting: LAYERS + 1,
+        }))
+    }
+}
+
+/// The state that [`Guessing`]'s attention writes, over pairs.
+const fn pairs() -> StateUse {
+    StateUse {
+        state: LAYERS,
+        effect: Effect::Writes,
+    }
+}
+
+/// [`Guessing`] of `file`, rows of `bf16`: [`loaded`]'s trunk, and its layer that guesses' weights read by GLM-5's names, its
+/// attention and feed loaded by their descriptions.
+fn guessing_by_hand(arithmetic: HyperArithmetic, file: &TensorFile) -> Decoder<Guessing, Backend> {
+    let dtype = DType::BF16;
+    let shortcut = HyperParams {
+        dtype,
+        ..settings(arithmetic)
     };
-    Decoder::new(backend, arithmetic, model).unwrap()
+    let trunk = loaded::<Guessing>(shortcut, Some(WITHIN), file);
+
+    let backend = Backend::new();
+    let loader = Loader {
+        backend: &backend,
+        format: &Dense,
+        source: file,
+    };
+    let at = |name: &str| format!("{WITHIN}.{DRAFT}.{name}");
+    let norm = |name: &str| {
+        loader
+            .tensor(&at(&format!("{name}.weight")), &[HIDDEN])
+            .unwrap()
+    };
+    let entry = |name: &str| PlainWeights { norm: norm(name) };
+    let join = (
+        ConcatJoinParams {
+            dtype,
+            hidden: HIDDEN,
+            eps: JOIN_EPS,
+        },
+        ConcatJoinWeights {
+            embed_norm: norm("enorm"),
+            row_norm: norm("hnorm"),
+            join: loader.matrix(&at("eh_proj"), HIDDEN, 2 * HIDDEN).unwrap(),
+        },
+    );
+    let last = norm("shared_head.norm");
+
+    let mut cx = LoadCx::new(loader, dtype, HIDDEN);
+    let attention = attention(1);
+    let states = LoadMixer::<_, _, Attention>::states(&attention, &cx, &[pairs()]).unwrap();
+    let attended = LoadMixer::<_, _, Attention>::load(&attention, &mut cx, &at("self_attn"));
+    let (params, weights) = attended.unwrap();
+    let attended = Part::mixer(pairs().into(), params, weights, entry("input_layernorm"));
+    let (params, weights) = LoadFeed::<_, _, Gated>::load(&feed(), &mut cx, &at("mlp")).unwrap();
+    let fed = Part::feed(params, weights, entry("post_attention_layernorm"));
+
+    let draft = LoadedDraft {
+        states,
+        parts: vec![attended, fed],
+        shortcut: PlainParams {
+            dtype,
+            hidden: HIDDEN,
+            norm_eps: RESIDUAL_EPS,
+            rounding: NormRounding::Twice,
+        },
+        join,
+        last,
+    };
+    let model = Loaded {
+        draft: Some(draft),
+        ..trunk
+    };
+    Decoder::new(Arc::new(Backend::new()), arithmetic, model).unwrap()
+}
+
+/// The bits of the scores of each head that `model`, of `config`, gives from its empty `state`: [`PROMPT`] read, then a token decoded,
+/// guessed after with the next.
+fn guessed<A: Drive<Backend>>(model: &A, config: &A::Config, state: A::State) -> Vec<u32> {
+    let backend = Backend::new();
+    let mut sequence = Sequence::new(state);
+    let mut scores = step(&backend, (model, config), &mut sequence, &PROMPT, None);
+    scores.extend(step(
+        &backend,
+        (model, config),
+        &mut sequence,
+        &[3],
+        Some(5),
+    ));
+    scores.into_iter().map(f32::to_bits).collect()
 }
 
 #[test]
 fn an_entry_names_its_norm_and_mixes_beside_it_and_the_last_merge_its_norm() {
-    let names: Vec<String> = spec(CARRIED)
+    let names: Vec<String> = spec::<Hyper>(CARRIED)
         .resolve()
         .unwrap()
         .names()
@@ -353,7 +572,7 @@ fn an_entry_of_no_streams_or_of_more_than_a_number_holds_is_refused_before_anyth
 #[test]
 fn the_mixes_a_composed_residual_reads_are_its_descriptions() {
     for arithmetic in arithmetics() {
-        let resolved = Arc::new(spec(arithmetic).resolve().unwrap());
+        let resolved = Arc::new(spec::<Hyper>(arithmetic).resolve().unwrap());
         let reads = <spec::Described<Hyper, Dense>>::mix_reads(&Running::from(resolved));
         assert_eq!(reads, settings(arithmetic).mix_reads(), "{arithmetic:?}");
     }
@@ -368,12 +587,12 @@ fn the_mixes_a_composed_residual_reads_are_its_descriptions() {
 
 #[test]
 fn a_model_composed_of_hyper_connections_is_the_one_built_by_hand() {
-    let file = weights();
+    let file = weights(None);
     let mut each = Vec::new();
     for arithmetic in arithmetics() {
         // A residual that reads mixes is built.
         let composed = build(
-            spec(arithmetic).resolve().unwrap(),
+            spec::<Hyper>(arithmetic).resolve().unwrap(),
             Arc::new(Backend::new()),
             &Dense,
             &file,
@@ -411,4 +630,160 @@ fn ranks_compare_a_specs_hyper_connections() {
     spec::agree(&carried, &carried.clone()).unwrap();
     let error = spec::agree(&entries, &carried).unwrap_err();
     assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `joins.settings.arithmetic.merge`: \"Mean\" here, \"ByPre\" there"));
+}
+
+#[test]
+fn a_model_composed_with_a_join_side_by_side_guesses_as_the_one_built_by_hand() {
+    // A layer that guesses beside a merge that reads the last mix is refused, so the arithmetics whose merge doesn't: GLM-5's, the
+    // default, and `pre` carried to entries alone.
+    let file = guessing_weights();
+    let arithmetics = arithmetics().into_iter();
+    for arithmetic in arithmetics.filter(|arithmetic| arithmetic.merge != Merge::ByPre) {
+        let built = |join| {
+            let resolved = guessing(arithmetic, join).resolve().unwrap();
+            build(resolved, Arc::new(Backend::new()), &Dense, &file).unwrap()
+        };
+
+        // The bits of both heads' scores, the layer that guesses scoring the decoded token.
+        let composed = built(join());
+        let own = guessed(&composed, composed.config(), composed.state().unwrap());
+        let hand = guessing_by_hand(arithmetic, &file);
+        let want = guessed(&hand, hand.config(), hand.state().unwrap());
+        assert_eq!(own.len(), (PROMPT.len() + 2) * VOCAB);
+        assert_eq!(own, want, "{arithmetic:?}");
+
+        // Its residual rounding once guesses otherwise; the trunk scores as before.
+        let mut once = join();
+        once.residual.rounding = NormRounding::Once;
+        let rounded = built(once);
+        let other = guessed(&rounded, rounded.config(), rounded.state().unwrap());
+        let (trunk, guess) = other.split_at(other.len() - VOCAB);
+        assert_eq!(trunk, &own[..own.len() - VOCAB], "{arithmetic:?}");
+        assert_ne!(guess, &own[own.len() - VOCAB..], "{arithmetic:?}");
+    }
+}
+
+#[test]
+fn a_join_side_by_side_is_made_with_one_epsilon_a_residual_rounding_twice_and_stored_weights() {
+    let join = ConcatJoinSpec::new(JOIN_EPS);
+
+    assert_eq!(join.eps, JOIN_EPS);
+    assert_eq!(join.residual.eps, JOIN_EPS);
+    assert_eq!(join.residual.rounding, NormRounding::Twice);
+    assert_eq!(join.weights, WeightArithmetic::Stored);
+    assert_eq!(join.names, ["enorm", "hnorm", "eh_proj"].map(String::from));
+}
+
+#[test]
+fn a_join_side_by_side_loads_its_epsilon_and_its_residuals_apart() {
+    let resolved = guessing(HyperArithmetic::DEFAULT, join())
+        .resolve()
+        .unwrap();
+    let (backend, file) = (Backend::new(), guessing_weights());
+    let loaded = spec::load(&resolved, &backend, &Dense, &file, &spec::InMemory).unwrap();
+    let draft = loaded.draft.unwrap();
+
+    assert_eq!(
+        draft.join.0,
+        ConcatJoinParams {
+            dtype: DType::BF16,
+            hidden: HIDDEN,
+            eps: JOIN_EPS,
+        }
+    );
+    assert_eq!(
+        draft.shortcut,
+        PlainParams {
+            dtype: DType::BF16,
+            hidden: HIDDEN,
+            norm_eps: RESIDUAL_EPS,
+            rounding: NormRounding::Twice,
+        }
+    );
+}
+
+#[test]
+fn a_join_side_by_side_names_its_tensors_under_the_layer_that_guesses_own() {
+    let names: Vec<String> = guessing(HyperArithmetic::DEFAULT, join())
+        .resolve()
+        .unwrap()
+        .names()
+        .into_iter()
+        .collect();
+
+    // The trunk's under the prefix, but for the ends.
+    let mut want = vec!["embed".to_owned(), "head".into(), format!("{WITHIN}.norm")];
+    for layer in 0..LAYERS {
+        let at = format!("{WITHIN}.layers.{layer}");
+        let products = ["q", "k", "v", "o"].map(|p| format!("attn.{p}_proj"));
+        let feed = ["gate", "up", "down"].map(|p| format!("ffn.{p}_proj"));
+        let mut own: Vec<String> = products.into_iter().chain(feed).collect();
+        for part in ["attn", "ffn"] {
+            own.push(format!("{part}_norm"));
+            own.extend(["fn", "base", "scale"].map(|m| format!("hc_{part}_{m}")));
+        }
+        want.extend(own.into_iter().map(|name| format!("{at}.{name}")));
+    }
+
+    // The layer that guesses', its join, residual and parts named as GLM-5 names them (its made-up attention's products not), under
+    // its own name, none a level below it.
+    let products = ["q", "k", "v", "o"].map(|p| format!("self_attn.{p}_proj"));
+    let feed = ["gate", "up", "down"].map(|p| format!("mlp.{p}_proj"));
+    let own = [
+        "enorm",
+        "hnorm",
+        "eh_proj",
+        "input_layernorm",
+        "post_attention_layernorm",
+        "shared_head.norm",
+    ]
+    .map(String::from);
+    let drafted = products.into_iter().chain(feed).chain(own);
+    want.extend(drafted.map(|name| format!("{WITHIN}.{DRAFT}.{name}")));
+    want.sort();
+    assert_eq!(names, want);
+
+    // An entry and the last merge are its own plain norm, whatever the trunk's: not hyper-connections', nor a last merge of three
+    // matrices.
+    let streams = GatedStreamsSpec::new(STREAMS, 2, 1e-6);
+    let hyper = hyper(CARRIED);
+    assert_eq!(join().entry_names(&hyper, Some("x")), ["x"]);
+    assert_eq!(join().last_names(&hyper, Some("x")), ["x"]);
+    assert_eq!(join().entry_names(&streams, Some("x")), ["x"]);
+    assert_eq!(join().last_names(&streams, Some("x")), ["x"]);
+}
+
+#[test]
+fn a_join_side_by_side_is_compared_with_its_residual() {
+    let compared =
+        |join| SideBySide::compared(&guessing(HyperArithmetic::DEFAULT, join).resolve().unwrap());
+    let own = compared(join());
+    assert_eq!(own["draft"]["join"]["piece"], "concat_join");
+    spec::agree(&own, &compared(join())).unwrap();
+
+    // Its norms' epsilon, its residual's, and where its residual rounds, each apart.
+    let residual = |change: fn(&mut PlainSpec)| {
+        let mut join = join();
+        change(&mut join.residual);
+        join
+    };
+    let changed = [
+        (
+            ConcatJoinSpec {
+                eps: RESIDUAL_EPS,
+                ..join()
+            },
+            "eps",
+        ),
+        (residual(|r| r.eps = JOIN_EPS), "residual.settings.eps"),
+        (
+            residual(|r| r.rounding = NormRounding::Once),
+            "residual.settings.rounding",
+        ),
+    ];
+    for (join, at) in changed {
+        let error = spec::agree(&own, &compared(join)).unwrap_err();
+        let at = format!("at `draft.join.settings.{at}`");
+        assert_matches!(error, Error::InvalidConfig(m) if m.contains(&at), "{at}");
+    }
 }

@@ -25,7 +25,9 @@ use rheon_mixers::{
     PartialRotary, RmsHeads, Rotary,
 };
 
-use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table};
+use crate::{
+    ConcatJoin, Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table,
+};
 
 mod build;
 mod compare;
@@ -816,6 +818,84 @@ impl JoinChoice for StreamJoin {
     }
 }
 
+/// [`ConcatJoin`]'s description: the epsilon of its norms, its own residual, the weights its product uses, and its tensors' names under
+/// the layer that guesses'.
+///
+/// A backend without that plain residual builds no model of it, whatever the trunk's residual:
+///
+/// ```compile_fail,E0277
+/// use std::sync::Arc;
+///
+/// use rheon_core::{Dense, Result, TensorSource};
+/// use rheon_decoder::{
+///     ConcatJoin, Ends, Feed, Gated, NoTokens, Table,
+///     spec::{
+///         AttentionSpec, Composed, ConcatJoinSpec, GatedSpec, GroupedSpec, HyperSpec, LoadEnds, LoadFeed, LoadJoin, LoadMixer,
+///         LoadShortcut, Resolved, TableSpec, build,
+///     },
+/// };
+/// use rheon_layers::{
+///     attn::Frequencies,
+///     base::{CopyRows, Linear, RmsNorm},
+///     residual::{HyperConnections, Residual},
+/// };
+/// use rheon_mixers::{Attention, Mixer};
+///
+/// type Joined = Composed<Attention, Gated, HyperConnections, Table, NoTokens, ConcatJoin>;
+///
+/// fn built<B>(resolved: Resolved<Joined>, backend: Arc<B>, source: &impl TensorSource) -> Result<()>
+/// where
+///     B: Linear<Dense> + RmsNorm + CopyRows + Residual<HyperConnections>,
+///     Attention: Mixer<B, Dense>,
+///     Gated: Feed<B, Dense>,
+///     Table: Ends<B, Dense>,
+///     AttentionSpec<GroupedSpec, (), (), (), Frequencies>: LoadMixer<B, Dense, Attention>,
+///     GatedSpec: LoadFeed<B, Dense, Gated>,
+///     HyperSpec: LoadShortcut<B, Dense, HyperConnections>,
+///     TableSpec: LoadEnds<B, Dense, Table>,
+///     ConcatJoinSpec: LoadJoin<B, Dense, ConcatJoin, HyperConnections>,
+/// {
+///     build(resolved, backend, &Dense, source).map(drop)
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConcatJoinSpec {
+    /// The norms' epsilon.
+    pub eps: f32,
+    /// Of its residual, which is its own.
+    pub residual: PlainSpec,
+    /// The weights that its product uses.
+    pub weights: WeightArithmetic,
+    /// The embedding's norm's, the row's norm's and the product's.
+    pub names: [String; 3],
+}
+
+impl ConcatJoinSpec {
+    /// Its norms and residual of epsilon `eps`, the residual rounding twice, its product's weights as stored, named as GLM-5's and
+    /// DeepSeek-V3's checkpoints name them: `enorm`, `hnorm` and `eh_proj`.
+    pub fn new(eps: f32) -> Self {
+        Self {
+            eps,
+            residual: PlainSpec {
+                eps,
+                rounding: NormRounding::Twice,
+            },
+            weights: WeightArithmetic::Stored,
+            names: ["enorm", "hnorm", "eh_proj"].map(String::from),
+        }
+    }
+}
+
+impl Describe for ConcatJoin {
+    type Description = ConcatJoinSpec;
+}
+
+impl JoinChoice for ConcatJoin {
+    fn arithmetic(desc: &ConcatJoinSpec) -> RecordArithmetic {
+        [desc.weights].into()
+    }
+}
+
 /// A tensor's name: under the spec's prefix ([`Spec::within`]), or from the checkpoint's root, as many heads are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
@@ -847,6 +927,15 @@ impl Name {
         Self {
             path: format!("{}.{part}", self.path),
             from_root: self.from_root,
+        }
+    }
+
+    /// `part` under it, or itself if `part` is empty.
+    fn part(&self, part: &str) -> Self {
+        if part.is_empty() {
+            self.clone()
+        } else {
+            self.child(part)
         }
     }
 }
@@ -1549,15 +1638,15 @@ pub struct Drafting<C: Choices> {
 }
 
 impl<C: Choices> Drafting<C> {
-    /// Declares a layer of it, its names under `name` under the layer that guesses', its parts as `layer` declares them; runs each
-    /// once, in order, after those declared before.
+    /// Declares a layer of it, its names under `name` under the layer that guesses', or under the layer that guesses' own if `name` is
+    /// empty, its parts as `layer` declares them; runs each once, in order, after those declared before.
     pub fn layer(&mut self, name: &str, layer: impl FnOnce(&mut Layer<'_, C>)) -> &mut Self {
         let drafted = &mut self.drafted;
         let mut declaring = Layer {
             declared: &mut drafted.declared,
             id: self.id,
             number: self.number,
-            prefix: drafted.name.child(name),
+            prefix: drafted.name.part(name),
             runs: Vec::new(),
         };
         layer(&mut declaring);
@@ -1588,20 +1677,20 @@ pub struct Layer<'s, C: Choices> {
 impl<C: Choices> Layer<'_, C> {
     /// Declares a mixer `piece`, its tensors named `name` under the layer's.
     pub fn mixer(&mut self, piece: Desc<C::Mixer>, name: &str) -> &mut Self {
-        let declared = declared(piece, self.named(name), None);
+        let declared = declared(piece, self.prefix.part(name), None);
         self.push::<MixerOf>(Declaration::Mixer(declared))
     }
 
     /// Declares a feed `piece`, its tensors named `name` under the layer's.
     pub fn feed(&mut self, piece: Desc<C::Feed>, name: &str) -> &mut Self {
-        let declared = declared(piece, self.named(name), None);
+        let declared = declared(piece, self.prefix.part(name), None);
         self.push::<FeedOf>(Declaration::Feed(declared))
     }
 
     /// Declares a part `piece` that reads the step's tokens, its tensors named `name` under the layer's. It writes a state of its own
     /// and enters the streams by no weights of its own.
     pub fn tokens(&mut self, piece: Desc<C::Tokens>, name: &str) -> &mut Self {
-        let declared = declared(piece, self.named(name), None);
+        let declared = declared(piece, self.prefix.part(name), None);
         self.push::<TokensOf>(Declaration::Tokens(declared))
     }
 
@@ -1614,7 +1703,7 @@ impl<C: Choices> Layer<'_, C> {
         let key = u16::try_from(self.number).expect("fewer than 2¹⁶ layers");
         let declared = DeclaredExperts {
             piece,
-            name: self.named(name),
+            name: self.prefix.part(name),
             entry: None,
             key,
             beside: None,
@@ -1628,7 +1717,7 @@ impl<C: Choices> Layer<'_, C> {
     ///
     /// If the part declared last isn't experts.
     pub fn beside(&mut self, feed: Desc<C::Feed>, name: &str) -> &mut Self {
-        let name = self.named(name);
+        let name = self.prefix.part(name);
         let last = self
             .runs
             .last()
@@ -1645,15 +1734,6 @@ impl<C: Choices> Layer<'_, C> {
         let handle: Handle<K> = declare(self.declared, self.id, declaration);
         self.runs.push(Run::of(handle.into()));
         self
-    }
-
-    /// `name` under the layer's name, or the layer's own if it is empty.
-    fn named(&self, name: &str) -> Name {
-        if name.is_empty() {
-            self.prefix.clone()
-        } else {
-            self.prefix.child(name)
-        }
     }
 
     /// Names the weights by which the part declared last enters the streams, under the layer's name.

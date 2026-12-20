@@ -26,7 +26,8 @@ use super::{
     GroupedSpec, Resolved, RouteSpec, TokenTable,
 };
 use crate::{
-    Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table, Work,
+    ConcatJoin, Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin,
+    Table, Work,
 };
 
 /// What piece it is and what it computes, written for another rank to compare. Asked only of a model run over ranks.
@@ -512,6 +513,19 @@ impl Compared for StreamJoin {
 
     fn compared(desc: &Self::Description) -> Value {
         json!({ "streams": desc.streams, "eps": exact(desc.eps), "norm": named(&desc.norm) })
+    }
+}
+
+/// Its norms, its residual, which is its own, and its product's weights.
+impl Compared for ConcatJoin {
+    const PIECE: &'static str = "concat_join";
+
+    fn compared(desc: &Self::Description) -> Value {
+        json!({
+            "eps": exact(desc.eps),
+            "residual": tree::<Plain>(&desc.residual),
+            "weights": named(&desc.weights),
+        })
     }
 }
 

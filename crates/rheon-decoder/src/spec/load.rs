@@ -14,7 +14,7 @@ use rheon_layers::{
         RectifiedScores, Rotate, Softmax, sources::All,
     },
     base::{
-        BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Product, RmsNormOnce,
+        BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Product, RmsNorm, RmsNormOnce,
         load::{Loader, check_matrix, row_type, u32s},
     },
     ffn::{SwigluParams, SwigluWeights},
@@ -33,15 +33,16 @@ use rheon_mixers::{
 use rheon_states::{PooledParams, Recurrent, RecurrentParams, Rows, State};
 
 use super::{
-    AttentionSpec, Choices, Declaration, Desc, DescribesShortcut, GatedDeltaSpec, GatedGroupedSpec,
-    GatedSpec, GatedStreamsSpec, GroupedSpec, HyperSpec, IndexedSpec, LoadTokens, Name, Named,
-    NamedJoin, NamedShortcut, NormWeight, OpenTables, PlainSpec, Resolved, RmsHeadsSpec,
-    ScaledSpec, StreamJoinSpec, TableSpec, TokenPartOf, joined,
+    AttentionSpec, Choices, ConcatJoinSpec, Declaration, Desc, DescribesShortcut, GatedDeltaSpec,
+    GatedGroupedSpec, GatedSpec, GatedStreamsSpec, GroupedSpec, HyperSpec, IndexedSpec, LoadTokens,
+    Name, Named, NamedJoin, NamedShortcut, NormWeight, OpenTables, PlainSpec, Resolved,
+    RmsHeadsSpec, ScaledSpec, StreamJoinSpec, TableSpec, TokenPartOf, joined,
 };
 use crate::{
-    DraftJoin, Ends, Feed, Gated, GatedWeights, Layout, Never, NoDraft, NoFeed, Picking, Scaled,
-    ScaledParams, ScaledWeights, StreamJoin, StreamJoinParams, StreamJoinWeights, Table,
-    TableParams, TableWeights, TokenPart, Work, ends::check_logits,
+    ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, Ends, Feed, Gated, GatedWeights,
+    Layout, Never, NoDraft, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights, StreamJoin,
+    StreamJoinParams, StreamJoinWeights, Table, TableParams, TableWeights, TokenPart, Work,
+    ends::check_logits,
 };
 
 /// What loading has at hand: what reads tensors onto the backend, the model's row type and width, and what several parts read, made
@@ -1561,6 +1562,83 @@ where
         name: &str,
     ) -> Result<K::Last<B>> {
         trunk.last(cx, name)
+    }
+}
+
+impl ConcatJoinSpec {
+    /// The embedding's norm's, the row's norm's and the product's names, under `under`.
+    fn named(&self, under: Option<&str>) -> [String; 3] {
+        self.names.each_ref().map(|part| joined(under, part))
+    }
+}
+
+/// Its norms' and its product's.
+impl Named for ConcatJoinSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.named(under).into()
+    }
+}
+
+/// Its residual is its own, named as its description names it, whatever the trunk's.
+impl NamedJoin for ConcatJoinSpec {
+    fn entry_names<S: NamedShortcut>(&self, _: &S, under: Option<&str>) -> Vec<String> {
+        self.residual.names(under)
+    }
+
+    fn last_names<S: NamedShortcut>(&self, _: &S, under: Option<&str>) -> Vec<String> {
+        self.residual.last_names(under)
+    }
+}
+
+/// Its norms' weights are `{name}.weight`, stored as they are applied, a row each; its product is `[hidden, 2 · hidden]`. Its residual
+/// is its own, loaded by its description, whatever the trunk's.
+impl<B, Q, K> LoadJoin<B, Q, ConcatJoin, K> for ConcatJoinSpec
+where
+    B: Linear<Q> + RmsNorm + CopyRows,
+    Q: QuantFormat,
+    K: ResidualKind,
+{
+    fn params<D: LoadShortcut<B, Q, K>>(&self, _: &D, dtype: DType, hidden: usize) -> PlainParams {
+        self.residual.params(dtype, hidden)
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(ConcatJoinParams, ConcatJoinWeights<B::Matrix, B>)> {
+        let hidden = cx.hidden;
+        let [embed_norm, row_norm, join] = self.named(Some(name));
+        let norm = NormWeight::AsApplied;
+        let weights = ConcatJoinWeights {
+            embed_norm: norm.load(cx, &embed_norm, hidden)?,
+            row_norm: norm.load(cx, &row_norm, hidden)?,
+            join: cx.loader.matrix(&join, hidden, 2 * hidden)?,
+        };
+        let params = ConcatJoinParams {
+            dtype: cx.dtype,
+            hidden,
+            eps: self.eps,
+        };
+        Ok((params, weights))
+    }
+
+    fn entry<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        _: &D,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<PlainWeights<B>> {
+        LoadShortcut::<B, Q, Plain>::entry(&self.residual, cx, name)
+    }
+
+    fn last<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        _: &D,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<B::Buffer> {
+        LoadShortcut::<B, Q, Plain>::last(&self.residual, cx, name)
     }
 }
 
