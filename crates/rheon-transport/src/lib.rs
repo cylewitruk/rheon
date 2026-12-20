@@ -11,7 +11,12 @@
 mod group;
 pub mod inproc;
 
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{
+    ops::Range,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 pub use group::Group;
 use rheon_core::{DeviceBuffer, Frozen, Landed, Pins, Result};
@@ -34,9 +39,16 @@ pub trait Requests: Send + Sync {
     /// does a request that the peer couldn't answer, and one on a link that failed or stopped.
     fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize>;
 
-    /// Tells the peer that no more requests come: those sent before are still served, and one submitted after fails at once, as a link
-    /// that is [lost](rheon_core::Error::Lost). Stopping again does nothing.
-    fn stop(&self) -> Result<()>;
+    /// Tells the peer that no more requests come, by `until` if given, else by the link's own patience: those sent before are still
+    /// served, and one submitted after fails at once, as a link that is [lost](rheon_core::Error::Lost). Stopping again does nothing.
+    fn stop(&self, until: Option<Instant>) -> Result<()>;
+
+    /// Ends whatever fails with this link, at once, for `why`: a link that shares its fate with others (a set of links between several
+    /// ranks) fails all of them, on every rank, so that none waits for a rank that has failed. Called before a failed rank cleans up.
+    /// By default nothing: a link of its own fails its peer's waits when it is dropped.
+    fn abort(&self, why: &str) {
+        let _ = why;
+    }
 }
 
 /// A request that was received.
@@ -80,8 +92,29 @@ impl<R: Requests + ?Sized> Requests for Arc<R> {
         (**self).wait(ticket, into, until)
     }
 
-    fn stop(&self) -> Result<()> {
-        (**self).stop()
+    fn stop(&self, until: Option<Instant>) -> Result<()> {
+        (**self).stop(until)
+    }
+
+    fn abort(&self, why: &str) {
+        (**self).abort(why);
+    }
+}
+
+/// What `held` holds, once nothing else holds it, waiting until `until` if given, else for as long as that takes; `held` back if it was
+/// still held then. For a link that is closed once the threads that use it let go of it.
+pub fn once_free<T>(mut held: Arc<T>, until: Option<Instant>) -> std::result::Result<T, Arc<T>> {
+    loop {
+        match Arc::try_unwrap(held) {
+            Ok(owned) => return Ok(owned),
+            Err(shared) if until.is_some_and(|until| Instant::now() >= until) => {
+                return Err(shared);
+            }
+            Err(shared) => {
+                held = shared;
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 }
 

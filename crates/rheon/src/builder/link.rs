@@ -128,7 +128,7 @@ impl Requests for Unlinked {
         match *self {}
     }
 
-    fn stop(&self) -> Result<()> {
+    fn stop(&self, _: Option<Instant>) -> Result<()> {
         match *self {}
     }
 }

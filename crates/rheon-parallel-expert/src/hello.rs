@@ -504,7 +504,7 @@ fn tell_by<L: Requests>(
                     outcome = Err(of_rank(rank, error));
                     for link in links.values() {
                         // One that can't be told to stop has gone.
-                        drop(link.stop());
+                        drop(link.stop(None));
                     }
                 }
                 (Err(_), _) => {}
@@ -1003,7 +1003,7 @@ mod tests {
             Ok(into.len())
         }
 
-        fn stop(&self) -> Result<()> {
+        fn stop(&self, _: Option<Instant>) -> Result<()> {
             *self.stops() += 1;
             self.stopped.notify_all();
             Ok(())

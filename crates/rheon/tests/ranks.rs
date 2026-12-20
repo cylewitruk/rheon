@@ -848,8 +848,8 @@ impl Requests for Frail {
         self.link.wait(ticket, into, until)
     }
 
-    fn stop(&self) -> Result<()> {
-        self.link.stop()
+    fn stop(&self, until: Option<Instant>) -> Result<()> {
+        self.link.stop(until)
     }
 }
 

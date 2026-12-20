@@ -231,9 +231,9 @@ where
         Arc::clone(&self.marks)
     }
 
-    /// Tells every other rank that no more requests come. Every link is told; the first failure is returned.
-    pub fn stop(&self) -> Result<()> {
-        let stopped = self.links.values().map(Requests::stop);
+    /// Tells every other rank that no more requests come, by `until` if given. Every link is told; the first failure is returned.
+    pub fn stop(&self, until: Option<Instant>) -> Result<()> {
+        let stopped = self.links.values().map(|link| link.stop(until));
         stopped.fold(Ok(()), Result::and)
     }
 }

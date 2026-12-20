@@ -1118,13 +1118,13 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jaccl-rs"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0c66a00f2adf99fddbcf0da62bf2e3a754ded2e542d83194641bf75b38e3648"
+version = "0.3.1"
+source = "git+https://github.com/cylewitruk/jaccl-rs.git?rev=7aa0e78ebd5511fad97c04248331fbeb190ad84e1ec854887867257dc4d13b7c#7aa0e78ebd5511fad97c04248331fbeb190ad84e1ec854887867257dc4d13b7c"
 dependencies = [
  "bytemuck",
  "half",
  "libc",
+ "libloading",
  "librdma-rs",
  "num-complex",
  "serde_json",
@@ -1212,21 +1212,22 @@ dependencies = [
 
 [[package]]
 name = "librdma-rs"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d02b7e7565892db450bfc4f781b10587fc3dfa1d05443f0ffad26b97b323f93"
+checksum = "d6bb54ac104525bc488c8132e95ec67b085c43732d31f033b7eca15ba499303a"
 dependencies = [
  "arrayvec",
  "bitflags",
  "libc",
  "librdma-sys",
+ "rustc-hash",
 ]
 
 [[package]]
 name = "librdma-sys"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4b06f2558cc073d1a26ff436be0fd0d32801dab92c25f567350e9c9ccd8530"
+checksum = "6dc3ba8ece890d235be893bd2fbd2d32251d0ced97e5cb8bf94052072134c7c8"
 dependencies = [
  "libc",
  "libloading",

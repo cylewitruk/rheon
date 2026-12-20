@@ -43,7 +43,7 @@ rheon-transport-jaccl = { path = "crates/rheon-transport-jaccl" }
 block2 = "0.6.2"
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"] }
 half = "2.7"
-jaccl-rs = "0.3.0"
+jaccl-rs = { git = "https://github.com/cylewitruk/jaccl-rs.git", rev = "7aa0e78ebd5511fad97c04248331fbeb190ad84e1ec854887867257dc4d13b7c" }
 libc = "0.2.191"
 memmap2 = "0.9.12"
 objc2 = "0.6.3"

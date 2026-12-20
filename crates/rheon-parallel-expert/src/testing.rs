@@ -470,7 +470,7 @@ fn answered<L: Requests, T>(
     servers: Vec<thread::JoinHandle<T>>,
 ) -> Vec<T> {
     for link in links.values() {
-        link.stop().unwrap();
+        link.stop(None).unwrap();
     }
     servers.into_iter().map(|s| s.join().unwrap()).collect()
 }

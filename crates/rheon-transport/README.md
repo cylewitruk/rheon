@@ -8,7 +8,7 @@ over a network rheon doesn't have.
 
 | Trait | What it is | Implemented by |
 | ---- | ---- | ---- |
-| `Requests` | The asking end: `submit` a tagged request with its reply's size and a deadline, `wait` for the reply into a buffer, `stop` | `inproc::Requester`, `rheon-transport-jaccl`'s `Link`, [`tcp.rs`](../rheon/tests/tcp.rs)' `Asks` |
+| `Requests` | The asking end: `submit` a tagged request with its reply's size and a deadline, `wait` for the reply into a buffer, `stop`, `abort` | `inproc::Requester`, `rheon-transport-jaccl`'s `Link`, [`tcp.rs`](../rheon/tests/tcp.rs)' `Asks` |
 | `Serves`, `Request` | The serving end: `next` request, `reply` or `fail` | `inproc::Server`, `Link`, [`tcp.rs`](../rheon/tests/tcp.rs)' `Answers` |
 | `Lands`, `ServesInPlace` | Replies landing in a backend's pinned memory where the device reads them, and requests read where they landed | `rheon-transport-jaccl`'s link without copies |
 | `Group` | Ranks that gather each one's part by tag and deadline, in the ranks' order; sums of `f32` made from a gather | `inproc::group` |
@@ -37,7 +37,7 @@ thread::spawn(move || {
 });
 let ticket = requester.submit(1, &[1, 2], 2, None)?;
 let len = requester.wait(ticket, &mut into, None)?;
-requester.stop()?;
+requester.stop(None)?;
 ```
 
 The rest is in [the crate's documentation](src/lib.rs).
