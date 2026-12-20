@@ -184,7 +184,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   of two kinds of mixers, rheon's and its own.
 - **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W, E>`,
   their kind (`Swiglu`, described as a gated feed is, or one's own: `DescribesExpert`), their route, the way they run where routes
-  stay on the device (`MakeRouted`: `OnHost`, or `Listed`, which makes `Lists` of the backend, the catalog and the store), and how a
+  stay on the device (`MakeRouted`: `OnHost`, `Listed`, which makes `Lists` of the backend, the catalog and the store, or `Early`, which
+  makes `Kept`, starting a layer early with the experts its store keeps), and how a
   block of them runs (`RunsExperts`: `Own`, the backend's kernels, by default, or `ByParts`, as their kind's `Formula` says, for a
   kind no backend runs; its routes land on the host, and what its steps can't run is refused when built, by each rank of the experts it runs, `RunsExperts::check`). The catalog and the store hold them as that way runs them (`Set<K, Q, E>`), and
   ranks don't compare it, as it changes nothing they compute. How rows are
@@ -194,14 +195,17 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   and a feed beside it on the same rows if it has one (`Layer::beside`); a layer's experts are numbered in the store as the layer is,
   or as their declaration says (`Spec::declare_experts`), and that number is `ExpertKey`'s layer. Resolving refuses experts without
   the spec's routes, routes to none of the experts or to more than there are (or than a `u16` numbers), two parts of one number, or
-  one run twice. A route makes its router's weights by `RouteOn`, of its matrix and what its picks depend on, which it makes of its
+  one run twice. A route makes its router's weights by `RouteOn`, on the backend as the route keeps them, failing where it does, of its
+  settings, its matrix and what its picks depend on, which it makes of its
   description and the bias, if any (`RouteChoice::pick`, by its kind of pick's `PickChoice`), the bias read as stored, not as a matrix:
   the best by score take one, and a packed route, which picks by its scores alone (`RouteChoice::PICKS_BY_BIAS`), refuses one that a
   part that runs names before the decoder's weights are uploaded, as a guesser's gates do. A route that picks by a table of tokens on
   the host (`Parted<S, Table, W>`) is described with its table (`RouteSpec::pick`, a `TokenTable`), whose entries are its owner's,
   made as it chooses; loading shares it among the parts, refusing before the decoder's weights are uploaded one not of whole tokens' picks, of
   fewer tokens than the ends' vocabulary (`LoadEnds::vocab`) or that names an expert past the last, and a bias. A guesser has no token: it has no gates of such a route and guesses nothing of it, and no table is made for it.
-  Ranks compare a table by its length. A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires: their
+  Ranks compare a table by its length. The fused route (`Fused`: a sigmoid of `f32` logits, the best by score and the bias its router
+  names, finished on the device; `FusedSpec`) is a spec route too, as `Parted` can't feed `Listed` or `Early` and `Packed` takes no
+  bias to pick by: loading uploads its bias, of zeros where its router names none. A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires: their
   description says so without a rows' type (`DescribesExpert::weighs`, as `Expert::weighs` of its settings), and `Running`'s one
   constructor keeps those keys, so a running config made alone plans as a built one does. What is known of them before anything is
   loaded knows no backend: the rows' type, said or that of the first of the ends' tables a source holds (`Resolved::typed`,
@@ -303,7 +307,7 @@ and the family's loading, checkpoint reading, settings and detection kept. It ta
 same. The family builds its preset's spec of its config, as it does today, and the builder runs it as the choices asked for
 (`Spec::chosen`, which moves each description over unchanged). Alike promises only that: the same descriptions. A piece of one's
 own must read the tensors those describe as the preset's piece does, by the same names and shapes, and gives the preset's bytes only
-where it computes as that piece does; an experts' runner (`MakeRouted`: `Listed`, the preset's, `OnHost`, or a crate's own) does, as each
+where it computes as that piece does; an experts' runner (`MakeRouted`: `Listed`, the preset's, `OnHost`, `Early`, or a crate's own) does, as each
 is exact. Whether a model reads tables is its choices' (`family::has_tables`), and a migration copies the checkpoint's records,
 whatever its choices. Ranks compare each piece as it is (`Compared`): choices that run experts otherwise agree, and a route
 described the same but of another kind (`Parted` for `Packed`) doesn't. A piece described otherwise isn't alike, and is a model

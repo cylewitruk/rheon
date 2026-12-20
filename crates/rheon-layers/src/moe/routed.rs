@@ -319,7 +319,7 @@ pub trait RunsRouted<B: Backend, X: Experts, R: Routes<B>>: Send + Sync + 'stati
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't run experts `{X}` routed by `{R}` on `{B}`",
     label = "this doesn't implement `MakeRouted<{B}, {X}, {R}>`",
-    note = "`OnHost` runs them on any backend, from routes on the host; `Listed` from routes on the device, on a backend that routes there"
+    note = "`OnHost` runs them on any backend, from routes on the host; `Listed` and `Early` from routes on the device, on a backend that routes there"
 )]
 pub trait MakeRouted<B: Backend, X: Experts, R: Routes<B>>: 'static {
     /// What runs them.
@@ -607,4 +607,25 @@ where
     X: Experts<By = Own>,
     R: DeviceRoutes<B>,
 {
+}
+
+/// Layers start early from their route on the device, with the experts that their store keeps ([`Kept`]); the host reads every route.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Early;
+
+impl<B, X, R> MakeRouted<B, X, R> for Early
+where
+    B: MoeEarly<X::Kind, X::Quant>,
+    X: Experts<By = Own>,
+    R: DeviceRoutes<B>,
+{
+    type Runner = Kept<B, X>;
+
+    fn runner(
+        backend: &B,
+        catalog: &ExpertCatalog<X>,
+        store: &impl ExpertStore<B>,
+    ) -> Result<Kept<B, X>> {
+        Kept::new(backend, catalog, store)
+    }
 }

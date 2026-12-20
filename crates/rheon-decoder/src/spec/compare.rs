@@ -9,7 +9,7 @@ use rheon_layers::{
     attn::{Frequencies, Softmax as Combine, sources::All},
     embed::NGramHash,
     moe::{
-        Best, OfScores, Packed, Parted, Raw, RoundedSoftmax, Sigmoid, Softmax, SqrtSoftplus,
+        Best, Fused, OfScores, Packed, Parted, Raw, RoundedSoftmax, Sigmoid, Softmax, SqrtSoftplus,
         Swiglu, Table as ByTable,
     },
     residual::{GatedStreams, HyperConnections, Plain},
@@ -22,8 +22,8 @@ use serde_json::json;
 pub use serde_json::{Map, Value};
 
 use super::{
-    Choices, Declaration, Desc, Describe, ExpertsChoice, ExpertsSpec, GatedSpec, GroupedSpec,
-    Resolved, RouteSpec, TokenTable,
+    Choices, Declaration, Desc, Describe, ExpertsChoice, ExpertsSpec, FusedSpec, GatedSpec,
+    GroupedSpec, Resolved, RouteSpec, TokenTable,
 };
 use crate::{
     Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table, Work,
@@ -600,6 +600,18 @@ impl<S: ComparedKind, P: Compared, W: Compared> Compared for Packed<S, P, W> {
 
     fn compared(desc: &Self::Description) -> Value {
         route::<S, P, W>(desc)
+    }
+}
+
+impl Compared for Fused {
+    const PIECE: &'static str = "fused";
+
+    fn compared(desc: &FusedSpec) -> Value {
+        json!({
+            "normalize": named(&desc.normalize),
+            "scale": exact(desc.scale),
+            "order": named(&desc.order),
+        })
     }
 }
 

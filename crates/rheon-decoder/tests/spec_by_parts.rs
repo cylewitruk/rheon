@@ -5,40 +5,36 @@ use std::sync::Arc;
 
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Activations, Architecture as _, CombineOrder, DType, Dense, Drive, Expert, ExpertCatalog,
-    ExpertKey, QuantFormat, Records, Result, Set, TensorDesc, TensorFile,
+    Activations, Architecture as _, CombineOrder, Dense, Expert, ExpertCatalog, ExpertKey,
+    QuantFormat, Records, Result, Set, TensorDesc, TensorFile,
     ir::{PlanCtx, StepShape},
 };
 use rheon_decoder::{
-    Decoder, Gated, Layout, Loaded, Model, NoDraft, NoTokens, Part, Routed, Table, TableParams,
-    TableWeights, Work,
+    Decoder, Gated, NoDraft, NoTokens, Routed, Table,
     spec::{
-        self, Composed, Describe, DescribesExpert, ExpertsSpec, Name, Named, OfScoresSpec,
-        PlainSpec, RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Running, Spec, TableSpec,
-        build_with,
+        self, Composed, Describe, DescribesExpert, Named, OfScoresSpec, RouteSpec, RoutedExperts,
+        RoutesSpec, Running, Spec, build_with,
     },
 };
-use rheon_experts::{Resident, SourceReader};
+use rheon_experts::Resident;
 use rheon_layers::{
     moe::{
         Best, Binary, ByParts, ExpertSteps, Formula, Normalize, OfScores, OfScoresParams, OnHost,
         Parted, PartedParams, PartedWeights, Softmax, Steps, Unary, Values,
     },
-    residual::{NormRounding, Plain, PlainParams, PlainWeights},
+    residual::Plain,
 };
 use rheon_mixers::Attention;
-use rheon_testing::steps;
 
-use made::{Probe, matrix_of, typed, values};
+use made::{
+    alone::{self, Alone, COUNT, HIDDEN, T},
+    typed, values,
+};
 
 mod made;
 
-const T: DType = DType::BF16;
-const HIDDEN: usize = 8;
 const INNER: usize = 6;
-const COUNT: usize = 4;
 const TOP: usize = 2;
-const VOCAB: usize = 12;
 const PROMPT: [u32; 6] = [3, 1, 4, 5, 9, 2];
 const DECODED: [u32; 2] = [7, 11];
 
@@ -113,25 +109,7 @@ type Mine = Set<Shifted, Dense, ByParts>;
 
 type Route = Parted<Softmax, Best, OfScores>;
 
-/// One layer, of experts alone.
-struct Block;
-
-impl Model for Block {
-    type Config = ();
-    type Quant = Dense;
-    type Mixer = Probe;
-    type Feed = Gated;
-    type Tokens = NoTokens;
-    type Shortcut = Plain;
-    type Ends = Table;
-    type Join = NoDraft;
-
-    fn layout((): &()) -> Result<Layout> {
-        Ok(vec![Work::Experts(0, None)])
-    }
-}
-
-type Toy = Decoder<Block, Backend, Routed<Backend, Mine, Route, Resident<Backend>>>;
+type Toy = Decoder<Alone, Backend, Routed<Backend, Mine, Route, Resident<Backend>>>;
 
 /// The toy's model composed in code, its experts run by parts: attention is a choice it makes no part of.
 type Choices = Composed<
@@ -161,12 +139,6 @@ fn records(file: &mut TensorFile, under: &str) {
                 .insert(name, (TensorDesc::new(T, shape), bytes));
         }
     }
-}
-
-/// Every expert of `catalog`, loaded from `file`.
-fn held(catalog: &Arc<ExpertCatalog<Mine>>, file: &TensorFile) -> Resident<Backend> {
-    let reader = SourceReader::new(Arc::clone(catalog), file);
-    Resident::load(&Backend::new(), &reader, catalog.keys()).unwrap()
 }
 
 /// The toy made by hand: its catalog of records named `0.{e}.{part}`, its route and router, its norms and its table.
@@ -211,62 +183,24 @@ fn by_hand() -> Toy {
         order: CombineOrder::ExpertId,
     };
     let router = PartedWeights {
-        matrix: Buffer::from_f32s(&values(COUNT * HIDDEN, 50)),
+        matrix: Buffer::from_f32s(&alone::router()),
         bias: None,
         pick: Vec::new(),
         eligible: Vec::new(),
     };
     let made = Routed {
-        store: held(&catalog, &file),
+        store: alone::held(&catalog, &file),
         catalog,
         route,
         routers: [(0, router)].into(),
         routed: OnHost,
     };
 
-    let embedding = Arc::new(matrix_of(T, VOCAB, HIDDEN, 7));
-    let loaded = Loaded {
-        states: Vec::new(),
-        parts: vec![Part::experts(
-            0,
-            None,
-            PlainWeights {
-                norm: Buffer::from_f32s(&[1.0; HIDDEN]),
-            },
-        )],
-        shortcut: PlainParams {
-            dtype: T,
-            hidden: HIDDEN,
-            norm_eps: 1e-6,
-            rounding: NormRounding::Once,
-        },
-        last: Buffer::from_f32s(&[1.0; HIDDEN]),
-        ends: (
-            TableParams {
-                dtype: T,
-                vocab: VOCAB,
-                logits: None,
-            },
-            TableWeights {
-                head: Arc::clone(&embedding),
-                embedding,
-            },
-        ),
-        draft: None,
-    };
-    Decoder::with_experts(Arc::new(Backend::new()), (), loaded, made).unwrap()
+    Decoder::with_experts(Arc::new(Backend::new()), (), alone::loaded(), made).unwrap()
 }
 
-/// The toy described: its experts' records under `layers.0.experts`, its router `layers.0.router`.
+/// The toy described.
 fn described() -> Spec<Choices> {
-    let experts = ExpertsSpec {
-        router: RouterSpec {
-            name: "router".into(),
-            rounded: false,
-            pick: None,
-        },
-        ..ExpertsSpec::new(ShiftedSpec { inner: INNER })
-    };
     let route = RouteSpec {
         rounded: true,
         order: CombineOrder::ExpertId,
@@ -278,53 +212,18 @@ fn described() -> Spec<Choices> {
         },
         pick: (),
     };
-    let embedding = Name::root("embed");
-    Spec::new(HIDDEN)
-        .routes(RoutesSpec {
-            experts: COUNT,
-            top: TOP,
-            route,
-        })
-        .joins(PlainSpec {
-            eps: 1e-6,
-            rounding: NormRounding::Once,
-        })
-        .ends(TableSpec {
-            vocab: VOCAB,
-            logits: None,
-            embedding: embedding.clone(),
-            head: embedding,
-            tied: true,
-        })
-        .layers(1, |layer| {
-            layer.experts(experts.clone(), "").after("norm");
-        })
-        .last("norm")
+    let routes = RoutesSpec {
+        experts: COUNT,
+        top: TOP,
+        route,
+    };
+    alone::described(routes, ShiftedSpec { inner: INNER }, None)
 }
 
 /// The toy's tensors as [`described`] names them.
 fn tensors() -> TensorFile {
-    let mut file = TensorFile::default();
+    let mut file = alone::tensors();
     records(&mut file, "layers.0.experts.");
-    let mut put = |name: &str, dtype, shape: &[usize], values: &[f32]| {
-        let tensor = (TensorDesc::new(dtype, shape), typed(dtype, values));
-        file.tensors.insert(name.into(), tensor);
-    };
-    put(
-        "layers.0.router.weight",
-        DType::F32,
-        &[COUNT, HIDDEN],
-        &values(COUNT * HIDDEN, 50),
-    );
-    for norm in ["layers.0.norm.weight", "norm.weight"] {
-        put(norm, DType::F32, &[HIDDEN], &[1.0; HIDDEN]);
-    }
-    put(
-        "embed.weight",
-        T,
-        &[VOCAB, HIDDEN],
-        &values(VOCAB * HIDDEN, 7),
-    );
     file
 }
 
@@ -336,7 +235,7 @@ fn composed(file: &TensorFile) -> Result<Built> {
         catalog.add_held(&Dense, file, params, &names)?;
     }
     let catalog = Arc::new(catalog);
-    let store = held(&catalog, file);
+    let store = alone::held(&catalog, file);
     build_with(
         resolved,
         Arc::new(Backend::new()),
@@ -346,24 +245,24 @@ fn composed(file: &TensorFile) -> Result<Built> {
     )
 }
 
-/// The bits of `model`'s scores after its prompt, then after each token decoded, a step each, from a state that `start` makes.
-fn scores<A: Drive<Backend>>(model: (&A, &A::Config), start: impl Fn(&A) -> A::State) -> Vec<u32> {
-    let tokens: Vec<u32> = PROMPT.iter().chain(&DECODED).copied().collect();
-    let cuts = [PROMPT.len(), 1, 1];
-    let read = steps::read(start, &Backend::new(), model, (&tokens, &cuts));
-    read.into_iter().map(f32::to_bits).collect()
-}
-
 #[test]
 fn experts_of_a_kind_of_its_own_composed_in_code_run_by_parts_as_by_hand() {
     let model = composed(&tensors()).unwrap();
     let toy = by_hand();
 
-    let ran = scores((&model, model.config()), |model| model.state().unwrap());
+    let ran = alone::scores(
+        (&model, model.config()),
+        |model| model.state().unwrap(),
+        [&PROMPT, &DECODED],
+    );
     assert_ne!(ran, Vec::<u32>::new());
     assert_eq!(
         ran,
-        scores((&toy, toy.config()), |toy| toy.state().unwrap())
+        alone::scores(
+            (&toy, toy.config()),
+            |toy| toy.state().unwrap(),
+            [&PROMPT, &DECODED]
+        )
     );
 
     // Each record's vector counts: without it, the scores differ.
@@ -374,12 +273,9 @@ fn experts_of_a_kind_of_its_own_composed_in_code_run_by_parts_as_by_hand() {
         }
     }
     let unshifted = composed(&unshifted).unwrap();
-    assert_ne!(
-        scores((&unshifted, unshifted.config()), |model| model
-            .state()
-            .unwrap()),
-        ran
-    );
+    let start = |model: &Built| model.state().unwrap();
+    let unshifted = alone::scores((&unshifted, unshifted.config()), start, [&PROMPT, &DECODED]);
+    assert_ne!(unshifted, ran);
 
     // A running config made alone plans as the built one does.
     let backend = Backend::new();

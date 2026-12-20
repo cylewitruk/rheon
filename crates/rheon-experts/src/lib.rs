@@ -11,6 +11,8 @@ pub mod recording;
 mod resident;
 mod stacked;
 mod store;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use counts::Fading;
 pub use hosted::Hosted;

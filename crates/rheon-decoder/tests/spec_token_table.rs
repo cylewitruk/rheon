@@ -6,41 +6,38 @@ use std::{assert_matches, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    CombineOrder, DType, Dense, Drive, Error, ExpertCatalog, Result, Sequence, TensorDesc,
-    TensorFile,
+    CombineOrder, Dense, Drive, Error, ExpertCatalog, Result, Sequence,
     ir::{Block, PlanCtx, StepShape, ValueKind},
     lower::Arch,
 };
 use rheon_decoder::{
-    Decoder, Gated, Landing, Layout, Loaded, Model, Never, NoDraft, NoTokens, Part, Routed, Table,
-    TableParams, TableWeights, Work,
+    Decoder, Gated, Landing, Never, NoDraft, NoTokens, Routed, Table,
     spec::{
-        self, ComparedChoices as _, Composed, ExpertsSpec, GatedSpec, Name, OfScoresSpec,
-        PlainSpec, RouteChoice as _, RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec,
-        TableSpec, TokenTable, build_with,
+        self, ComparedChoices as _, Composed, GatedSpec, OfScoresSpec, RouteChoice as _, RouteSpec,
+        RoutedExperts, RoutesSpec, Spec, TokenTable, build_with,
     },
 };
-use rheon_experts::{Resident, SourceReader};
+use rheon_experts::Resident;
 use rheon_layers::{
-    ffn::{SwigluArithmetic, SwigluParams},
+    ffn::SwigluArithmetic,
     moe::{
         Normalize, OfScores, OfScoresParams, OnHost, Parted, PartedParams, PartedWeights, Sigmoid,
         Swiglu, Table as ByTable,
     },
-    residual::{NormRounding, Plain, PlainParams, PlainWeights},
+    residual::Plain,
 };
 use rheon_mixers::Attention;
 
-use made::{Experts, How, Probe, expert_tensors, experts, matrix_of, run, store, typed, values};
+use made::{
+    Experts, How,
+    alone::{self, Alone, COUNT, HIDDEN, T, VOCAB},
+    experts, run, store,
+};
 
 mod made;
 
-const T: DType = DType::BF16;
-const HIDDEN: usize = 8;
 const INNER: usize = 4;
-const COUNT: usize = 4;
 const TOP: usize = 2;
-const VOCAB: usize = 12;
 const PROMPT: [u32; 3] = [3, 1, 4];
 
 /// Picks by the token's table: each token's experts those after its number.
@@ -58,45 +55,16 @@ fn table() -> Arc<[u16]> {
     (0..VOCAB).flat_map(experts_of).collect()
 }
 
-/// One layer, of experts alone.
-struct Block1;
-
-impl Model for Block1 {
-    type Config = ();
-    type Quant = Dense;
-    type Mixer = Probe;
-    type Feed = Gated;
-    type Tokens = NoTokens;
-    type Shortcut = Plain;
-    type Ends = Table;
-    type Join = NoDraft;
-
-    fn layout((): &()) -> Result<Layout> {
-        Ok(vec![Work::Experts(0, None)])
-    }
-}
-
-type Toy = Decoder<Block1, Backend, Routed<Backend, Experts, Route, Resident<Backend>>>;
+type Toy = Decoder<Alone, Backend, Routed<Backend, Experts, Route, Resident<Backend>>>;
 
 /// The toy's model composed in code: attention is a choice it makes no part of.
 type Choices =
     Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, Route>>;
 type Built = spec::Built<Choices, Backend, Dense, Resident<Backend>>;
 
-fn swiglu() -> SwigluParams {
-    SwigluParams {
-        dtype: T,
-        hidden: HIDDEN,
-        intermediate: INNER,
-        clamp: None,
-        stacked: false,
-        arithmetic: SwigluArithmetic::DEFAULT,
-    }
-}
-
 /// The toy made by hand, its router's picks the table's.
 fn by_hand() -> Toy {
-    let catalog = experts(swiglu(), COUNT);
+    let catalog = experts(alone::swiglu(INNER), COUNT);
     let route = PartedParams {
         dtype: T,
         logits: T,
@@ -112,7 +80,7 @@ fn by_hand() -> Toy {
         order: CombineOrder::ExpertId,
     };
     let router = PartedWeights {
-        matrix: Buffer::from_f32s(&values(COUNT * HIDDEN, 50)),
+        matrix: Buffer::from_f32s(&alone::router()),
         bias: None,
         pick: table(),
         eligible: Vec::new(),
@@ -125,37 +93,7 @@ fn by_hand() -> Toy {
         routed: OnHost,
     };
 
-    let embedding = Arc::new(matrix_of(T, VOCAB, HIDDEN, 7));
-    let loaded = Loaded {
-        states: Vec::new(),
-        parts: vec![Part::experts(
-            0,
-            None,
-            PlainWeights {
-                norm: Buffer::from_f32s(&[1.0; HIDDEN]),
-            },
-        )],
-        shortcut: PlainParams {
-            dtype: T,
-            hidden: HIDDEN,
-            norm_eps: 1e-6,
-            rounding: NormRounding::Once,
-        },
-        last: Buffer::from_f32s(&[1.0; HIDDEN]),
-        ends: (
-            TableParams {
-                dtype: T,
-                vocab: VOCAB,
-                logits: None,
-            },
-            TableWeights {
-                head: Arc::clone(&embedding),
-                embedding,
-            },
-        ),
-        draft: None,
-    };
-    Decoder::with_experts(Arc::new(Backend::new()), (), loaded, made).unwrap()
+    Decoder::with_experts(Arc::new(Backend::new()), (), alone::loaded(), made).unwrap()
 }
 
 /// The toy's route, described, picking by `table`.
@@ -173,84 +111,30 @@ fn route(table: TokenTable) -> RouteSpec<OfScoresSpec, TokenTable> {
     }
 }
 
-/// The toy described, its route picking by `table`: its experts' records under `layers.0.experts`, its router `layers.0.router`.
+/// The toy described, its route picking by `table`.
 fn described(table: TokenTable) -> Spec<Choices> {
-    let experts = ExpertsSpec {
-        router: RouterSpec {
-            name: "router".into(),
-            rounded: false,
-            pick: None,
-        },
-        ..ExpertsSpec::new(GatedSpec {
-            names: ["gate", "up", "down"].map(String::from),
-            ..GatedSpec::new(INNER, SwigluArithmetic::DEFAULT)
-        })
+    let routes = RoutesSpec {
+        experts: COUNT,
+        top: TOP,
+        route: route(table),
     };
-    let embedding = Name::root("embed");
-    Spec::new(HIDDEN)
-        .routes(RoutesSpec {
-            experts: COUNT,
-            top: TOP,
-            route: route(table),
-        })
-        .joins(PlainSpec {
-            eps: 1e-6,
-            rounding: NormRounding::Once,
-        })
-        .ends(TableSpec {
-            vocab: VOCAB,
-            logits: None,
-            embedding: embedding.clone(),
-            head: embedding,
-            tied: true,
-        })
-        .layers(1, |layer| {
-            layer.experts(experts.clone(), "").after("norm");
-        })
-        .last("norm")
-}
-
-/// The toy's tensors as [`described`] names them.
-fn tensors() -> TensorFile {
-    let mut file = TensorFile::default();
-    for (name, tensor) in expert_tensors(&swiglu(), COUNT).tensors {
-        let record = name.strip_prefix("0.").unwrap();
-        file.tensors
-            .insert(format!("layers.0.experts.{record}"), tensor);
-    }
-    let mut put = |name: &str, dtype, shape: &[usize], values: &[f32]| {
-        let tensor = (TensorDesc::new(dtype, shape), typed(dtype, values));
-        file.tensors.insert(name.into(), tensor);
+    let expert = GatedSpec {
+        names: ["gate", "up", "down"].map(String::from),
+        ..GatedSpec::new(INNER, SwigluArithmetic::DEFAULT)
     };
-    put(
-        "layers.0.router.weight",
-        DType::F32,
-        &[COUNT, HIDDEN],
-        &values(COUNT * HIDDEN, 50),
-    );
-    for norm in ["layers.0.norm.weight", "norm.weight"] {
-        put(norm, DType::F32, &[HIDDEN], &[1.0; HIDDEN]);
-    }
-    put(
-        "embed.weight",
-        T,
-        &[VOCAB, HIDDEN],
-        &values(VOCAB * HIDDEN, 7),
-    );
-    file
+    alone::described(routes, expert, None)
 }
 
 /// The model that [`described`] describes, picking by `table`, its experts all held.
 fn composed(table: TokenTable) -> Result<Built> {
-    let file = tensors();
+    let file = alone::swiglu_tensors(&alone::swiglu(INNER));
     let resolved = described(table).resolve()?.typed(&Dense, &file)?;
     let mut catalog: ExpertCatalog<Experts> = ExpertCatalog::default();
     for (names, params) in resolved.experts()? {
         catalog.add_held(&Dense, &file, params, &names)?;
     }
     let catalog = Arc::new(catalog);
-    let reader = SourceReader::new(Arc::clone(&catalog), &file);
-    let store = Resident::load(&Backend::new(), &reader, catalog.keys())?;
+    let store = alone::held(&catalog, &file);
     build_with(
         resolved,
         Arc::new(Backend::new()),

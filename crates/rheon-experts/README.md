@@ -71,3 +71,4 @@ Open: a replay clock that reacts
 - **Guesses can be left out:** a request at `Priority::Prefetch` skips experts there is no room for, and one whose lease is gone
   before its read begins may not be read.
 - A recording holds expert numbers and times, no text or tokens, but it comes from somebody's session.
+- **`testing`** holds fixtures for other crates' tests: a rule that keeps every expert (`testing::KeepAll`).

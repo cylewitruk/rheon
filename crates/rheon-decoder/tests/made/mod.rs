@@ -3,6 +3,8 @@
 
 #![allow(dead_code, reason = "each test uses some of it")]
 
+pub mod alone;
+
 use std::{cell::RefCell, sync::Arc};
 
 use half::bf16;

@@ -86,7 +86,9 @@ has one, by `Arc`, so parts may share them.
   kind with a vector beside its matrices gives the scores of the model made by hand (`tests/spec_by_parts.rs`), and SwiGLU's run so
   through the builder those of its own kernels. A route by a table of tokens its description holds (`Parted<S, Table, W>`,
   `TokenTable`) gives the hand-built route's picks and scores, whole and token by token, for several sequences and a router told other
-  tokens (`tests/spec_token_table.rs`); a guesser guesses nothing of it.
+  tokens (`tests/spec_token_table.rs`); a guesser guesses nothing of it. The fused route with a bias (`Fused`, `FusedSpec`) gives the
+  hand-built route's bytes whether its experts run from routes on the host, listed on the device or started early (`OnHost`, `Listed`,
+  `Early`; `tests/spec_fused_route.rs`), and started early through the builder.
   Over ranks, a spec of compared pieces (`Compared`, `ComparedChoices`) is written as a tree of each piece's name and settings, not
   its tensors' names, and `agree` names the first place two ranks' differ.
 - **Open:** GLM-5 as its spec.
