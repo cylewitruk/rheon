@@ -1,17 +1,25 @@
-//! An expert and a way to pick that rheon doesn't have, for a model that it does. Nothing of rheon is changed for them.
+//! An expert, a way to pick and a way to run experts that rheon doesn't have, for models that it does. Nothing of rheon is changed
+//! for them.
 
 #![forbid(unsafe_code)]
 
+use std::{
+    marker::PhantomData,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 use rheon_arch_glm5::{Config, GlmExperts, GlmRoute, Parts};
 use rheon_core::{
-    Activations, Dense, Expert, ExpertParams, Experts, QuantFormat, RecordArithmetic, Records,
-    Result, Routing, TensorDesc, TensorSource, WeightArithmetic,
+    Activations, Backend, Dense, Expert, ExpertCatalog, ExpertParams, ExpertStore, Experts,
+    LayerExperts, QuantFormat, RecordArithmetic, Records, Result, Routing, TensorDesc,
+    TensorSource, WeightArithmetic,
 };
 use rheon_layers::{
     ffn::SwigluWeights,
     moe::{
-        Binary, ByParts, ExpertSteps, Formula, Normalize, OfScores, OfScoresParams, Parted,
-        PartedParams, PartedWeights, RouteSteps, Routes, Sigmoid, Steps, Table, Unary, Values,
+        Binary, ByParts, ExactRouted, ExpertRows, ExpertSteps, Formula, Listed, MakeRouted,
+        Normalize, OfScores, OfScoresParams, Parted, PartedParams, PartedWeights, RouteSteps,
+        Routes, RunsRouted, Sigmoid, Started, Steps, Table, Unary, Values,
     },
 };
 
@@ -191,4 +199,113 @@ pub struct MyParts;
 impl Parts for MyParts {
     type Experts = Mine;
     type Route = ByWord;
+}
+
+/// Blocks of experts that a [`Counted`] runner has run, in this process.
+static BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs experts as `W` does from routes that stay on the device, and counts the blocks it runs ([`Counted::blocks`]): a way to run
+/// them of one's own, which a family's model takes as one of its choices.
+pub struct Counted<W = Listed>(PhantomData<fn() -> W>);
+
+impl Counted {
+    /// The blocks run so far, by every [`Counted`] runner of this process.
+    pub fn blocks() -> u64 {
+        BLOCKS.load(Ordering::Relaxed)
+    }
+}
+
+impl<B: Backend, X: Experts, R: Routes<B>, W: MakeRouted<B, X, R>> MakeRouted<B, X, R>
+    for Counted<W>
+{
+    type Runner = CountedRunner<W::Runner>;
+
+    fn runner(
+        backend: &B,
+        catalog: &ExpertCatalog<X>,
+        store: &impl ExpertStore<B>,
+    ) -> Result<Self::Runner> {
+        W::runner(backend, catalog, store).map(CountedRunner)
+    }
+}
+
+/// What a [`Counted`] makes: the runner it wraps.
+pub struct CountedRunner<N>(N);
+
+impl<B: Backend, X: Experts, R: Routes<B>, N: RunsRouted<B, X, R>> RunsRouted<B, X, R>
+    for CountedRunner<N>
+{
+    type Start = N::Start;
+
+    fn start(
+        &self,
+        backend: &B,
+        store: &impl ExpertStore<B>,
+        layer: u16,
+        records: &LayerExperts<X>,
+        arithmetic: &RecordArithmetic,
+        route: &R::Params,
+        rows: usize,
+    ) -> Result<Option<N::Start>> {
+        (self.0).start(backend, store, layer, records, arithmetic, route, rows)
+    }
+
+    fn early(
+        &self,
+        start: N::Start,
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &ExpertParams<X>,
+        arithmetic: &RecordArithmetic,
+        route: &R::Params,
+        picks: &B::Buffer,
+        x: &B::Buffer,
+    ) -> Result<Started<B>> {
+        (self.0).early(start, backend, batch, params, arithmetic, route, picks, x)
+    }
+
+    fn rest(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        records: &LayerExperts<X>,
+        arithmetic: &RecordArithmetic,
+        x: &B::Buffer,
+        route: &Routing,
+        outputs: &B::Buffer,
+        experts: Vec<ExpertRows<B>>,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        (self.0).rest(
+            backend, batch, records, arithmetic, x, route, outputs, experts, out,
+        )
+    }
+
+    fn takes(&self, backend: &B, layer: u16, arithmetic: &RecordArithmetic) -> bool {
+        self.0.takes(backend, layer, arithmetic)
+    }
+
+    fn block(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        layer: u16,
+        params: &ExpertParams<X>,
+        arithmetic: &RecordArithmetic,
+        route: &R::Params,
+        picks: &B::Buffer,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        BLOCKS.fetch_add(1, Ordering::Relaxed);
+        (self.0).block(
+            backend, batch, layer, params, arithmetic, route, picks, x, out,
+        )
+    }
+}
+
+/// As exact as the runner it wraps.
+impl<B: Backend, X: Experts, R: Routes<B>, N: ExactRouted<B, X, R>> ExactRouted<B, X, R>
+    for CountedRunner<N>
+{
 }

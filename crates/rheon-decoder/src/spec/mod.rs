@@ -134,6 +134,78 @@ pub trait Choices: 'static {
     type Experts: ExpertsChoice;
 }
 
+/// Choices alike `P`: each slot described as `P`'s is, its experts of the same kind and routed by a route described the same. A spec of
+/// `P` is a spec of them ([`Spec::chosen`]): the same descriptions, and nothing more. What a piece does with its description is its
+/// own: it must read the tensors it describes as `P`'s piece does, by the same names and shapes, and gives `P`'s bytes only if it
+/// computes as that piece does.
+///
+/// Choices whose experts run otherwise are alike:
+///
+/// ```
+/// use rheon_decoder::{
+///     Gated, NoDraft, NoTokens, Table,
+///     spec::{Alike, Choices, Composed, RoutedExperts},
+/// };
+/// use rheon_layers::{
+///     moe::{Best, Listed, OfScores, OnHost, Packed, Softmax, Swiglu},
+///     residual::Plain,
+/// };
+/// use rheon_mixers::Attention;
+///
+/// type Route = Packed<Softmax, Best, OfScores>;
+/// type Of<W> = Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, Route, W>>;
+///
+/// fn alike<P: Choices, C: Alike<P>>() {}
+/// alike::<Of<Listed>, Of<OnHost>>();
+/// ```
+///
+/// Choices with a piece described otherwise aren't, as a feed where `P` has none:
+///
+/// ```compile_fail
+/// use rheon_decoder::{Gated, NoFeed};
+/// use rheon_decoder::spec::{Alike, Choices, Composed};
+/// use rheon_mixers::Attention;
+///
+/// fn alike<P: Choices, C: Alike<P>>() {}
+/// alike::<Composed<Attention, NoFeed>, Composed<Attention, Gated>>();
+/// ```
+pub trait Alike<P: Choices>:
+    Choices<
+        Mixer: Describe<Description = Desc<P::Mixer>>,
+        Feed: Describe<Description = Desc<P::Feed>>,
+        Tokens: Describe<Description = Desc<P::Tokens>>,
+        Shortcut: Describe<Description = Desc<P::Shortcut>>,
+        Ends: Describe<Description = Desc<P::Ends>>,
+        Join: Describe<Description = Desc<P::Join>>,
+        Experts: Describe<Description = Desc<P::Experts>>
+                     + ExpertsChoice<
+            Kind = <P::Experts as ExpertsChoice>::Kind,
+            Route: Describe<Description = Desc<<P::Experts as ExpertsChoice>::Route>>,
+        >,
+    >
+{
+}
+
+/// Any choices that meet the trait's bounds, which an impl repeats.
+impl<P, C> Alike<P> for C
+where
+    P: Choices,
+    C: Choices<
+            Mixer: Describe<Description = Desc<P::Mixer>>,
+            Feed: Describe<Description = Desc<P::Feed>>,
+            Tokens: Describe<Description = Desc<P::Tokens>>,
+            Shortcut: Describe<Description = Desc<P::Shortcut>>,
+            Ends: Describe<Description = Desc<P::Ends>>,
+            Join: Describe<Description = Desc<P::Join>>,
+            Experts: Describe<Description = Desc<P::Experts>>
+                         + ExpertsChoice<
+                Kind = <P::Experts as ExpertsChoice>::Kind,
+                Route: Describe<Description = Desc<<P::Experts as ExpertsChoice>::Route>>,
+            >,
+        >,
+{
+}
+
 /// The choices named, and the plain ones for the rest.
 ///
 /// A piece without a description can't be one, so no spec holds it:
@@ -1018,6 +1090,49 @@ struct Drafted<C: Choices> {
     declared: Vec<Declaration<C>>,
     runs: Vec<Run>,
     last: Option<String>,
+}
+
+impl<P: Choices> Spec<P> {
+    /// This spec, of choices `C` alike its own: every description moved over unchanged.
+    pub fn chosen<C: Alike<P>>(self) -> Spec<C> {
+        Spec {
+            id: self.id,
+            hidden: self.hidden,
+            rows: self.rows,
+            routes: self.routes,
+            shortcut: self.shortcut,
+            ends: self.ends,
+            last: self.last,
+            within: self.within,
+            stops: self.stops,
+            declared: self.declared.into_iter().map(Declaration::chosen).collect(),
+            runs: self.runs,
+            draft: self.draft.map(|draft| Drafted {
+                join: draft.join,
+                name: draft.name,
+                declared: draft
+                    .declared
+                    .into_iter()
+                    .map(Declaration::chosen)
+                    .collect(),
+                runs: draft.runs,
+                last: draft.last,
+            }),
+            layers: self.layers,
+        }
+    }
+}
+
+impl<P: Choices> Declaration<P> {
+    /// This declaration, of choices `C` alike its own.
+    fn chosen<C: Alike<P>>(self) -> Declaration<C> {
+        match self {
+            Self::Mixer(declared) => Declaration::Mixer(declared),
+            Self::Feed(declared) => Declaration::Feed(declared),
+            Self::Experts(declared) => Declaration::Experts(declared),
+            Self::Tokens(declared) => Declaration::Tokens(declared),
+        }
+    }
 }
 
 impl<C: Choices> Spec<C> {

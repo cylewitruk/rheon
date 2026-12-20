@@ -17,7 +17,7 @@ use rheon_core::{
 };
 use rheon_decoder::{
     self as decoder, Decoder, DraftJoin, Ends, ExpertPart, Feed, KeptOf, StateOf, TokenPart,
-    spec::{self, Choices, ComparedChoices, OpenTables, Spec},
+    spec::{self, Choices, ComparedChoices, OpenTables, Spec, TokensChoice},
 };
 use rheon_experts::Home;
 use rheon_experts_ssd::{
@@ -92,6 +92,11 @@ pub trait Family {
         let _ = (config, options);
         |_: &str| Reads::Matrix
     }
+}
+
+/// Whether a model of choices `C` may have parts that read tables ([`Model::TABLES`] of one that is its spec).
+pub const fn has_tables<C: Choices>() -> bool {
+    <C::Tokens as TokensChoice>::TABLES
 }
 
 /// A model of a family, apart from any backend: what a checkpoint of it can't be without.

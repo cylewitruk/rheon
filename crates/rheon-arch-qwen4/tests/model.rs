@@ -11,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rheon_arch_qwen4::{Config, Experts, FeedKind, LayerKind, hash, names, spec};
+use rheon_arch_qwen4::{
+    Config, Experts, FeedKind, LayerKind, Qwen4Choices, Route, hash, names, spec,
+};
 use rheon_arch_qwen35::Route as Parted;
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
@@ -23,7 +25,7 @@ use rheon_core::{
 };
 use rheon_decoder::{
     Work,
-    spec::{Declaration, OpenTables, Running},
+    spec::{ComparedChoices, Declaration, OpenTables, Running, Spec},
 };
 use rheon_layers::{
     base::{Embedding, Loader},
@@ -711,6 +713,25 @@ fn an_opener_may_take_one_layers_rows_from_the_host_and_read_anothers_into_memor
         );
         assert_eq!(scores, want, "reversed: {reversed}");
     }
+}
+
+/// `spec` as ranks compare it.
+fn compared<C: ComparedChoices>(spec: Spec<C>) -> Value {
+    C::compared(&spec.resolve().unwrap())
+}
+
+/// Ranks agree on Qwen4's spec as choices that run its experts otherwise make it, and not as choices that route its rows otherwise.
+#[test]
+fn ranks_agree_on_choices_that_run_experts_otherwise_but_not_on_another_route() {
+    let config = config("moe");
+    let home = names::<Dense>(&*source("moe")).unwrap();
+    let preset = || spec::<Qwen4Choices>(&config, home).unwrap();
+
+    let on_host = preset().chosen::<Qwen4Choices<Route, OnHost>>();
+    assert_eq!(compared(on_host), compared(preset()));
+
+    let parted = preset().chosen::<Routing>();
+    assert_ne!(compared(parted), compared(preset()));
 }
 
 /// N-grams listed twice before one layer, as a config given in code may, declare one part there, the first's, and the layers after

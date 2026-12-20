@@ -30,7 +30,8 @@ What needs Unix says so with `cfg`; CI checks that the rest of the workspace bui
 | Facade | `rheon` | The engine's pieces, re-exported. `rheon::builder` holds the builder (`rheon::Engine::for_model`) over the contracts of a family and its models (`rheon::family`), which a family's crate implements; detection over a list of models (`rheon::builder::detect`); what makes an engine's parts (`rheon::builder::{store, guesser, link, placement}`), which a crate of one's own implements; and the routing and serving ranks they are put together from (`rheon::ranks`, on every target). It depends on no family. Cargo features for backends and formats |
 
 `rheon` (`cli`) replaces the programs written for each family. `examples/qwen4`, a workspace member, quantizes a Qwen4 checkpoint's experts (`qwen4-quantize`) until a migration writes them.
-`examples/foreign-expert`, outside the workspace, is a crate that brings its own expert and its own way to pick; `examples/composed`,
+`examples/foreign-expert`, outside the workspace, is a crate that brings its own expert, its own way to pick and its own way to
+run experts; `examples/composed`,
 outside it too, composes models in code, one with a mixer of its own.
 
 Planned, not built: more formats (GGUF, NVFP4), a `Topology`, a TCP transport, data,
@@ -79,7 +80,7 @@ What it is, how it is used and its state, a readme a crate; a crate's other docs
 | [`rheon-weights-safetensors`](../../crates/rheon-weights-safetensors/README.md) | Safetensors files and checkpoints for rheon: read into memory, memory-mapped, or only their headers; and written, whole or not at all. |
 | [`bench`](../../bench/README.md) | Parts of models as benchmarks for `rheon-bench`'s driver: the kinds of cases (what makes their inputs and checks their outputs), rheon's engines and MLX's, the settings files that compare them, two programs that replay what a real store or copy did, and the prompt sets that whole-model measurements read. |
 | [`composed`](../../examples/composed/README.md) | A crate outside rheon's workspace that composes models in code, over weights in memory: one of rheon's own pieces, and one with a mixer rheon doesn't have, with nothing of rheon changed. |
-| [`foreign-expert`](../../examples/foreign-expert/README.md) | A crate outside rheon's workspace that brings an expert and a way to pick that rheon doesn't have, and runs them in a model rheon does have, GLM-5, with nothing of rheon changed. |
+| [`foreign-expert`](../../examples/foreign-expert/README.md) | A crate outside rheon's workspace that brings an expert, a way to pick and a way to run experts that rheon doesn't have, and runs them in models rheon does have, GLM-5 and Qwen4, with nothing of rheon changed. |
 | [`qwen4`](../../examples/qwen4/README.md) | `qwen4-quantize`, the one program that quantizes: it writes a Qwen4 checkpoint's routed experts, the layer that guesses' too, in MLX's affine format, as a folder of their own. |
 
 ### Tests

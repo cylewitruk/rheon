@@ -3,12 +3,14 @@
 //! prepares its records' spec, which reads no tokenizer and opens no table. The tuning for one host is [`TUNING`]; each host adds its
 //! own paths and room.
 
+use std::marker::PhantomData;
+
 use rheon::{
     Error, LayerNames, Profile, Result,
-    decoder::spec::Spec,
+    decoder::spec::{Alike, Spec},
     experts_ssd::DiskRows,
     experts_store::Home,
-    family::{self, Family, Reads, Routed, Specced, tagged_as},
+    family::{self, Family, Reads, Routed, Specced, has_tables, tagged_as},
     tokens::Tokens,
 };
 use serde_json::{Map, Value};
@@ -66,14 +68,14 @@ impl Family for DeepSeek4Family {
     }
 }
 
-/// DeepSeek-V4.1's text model.
-pub struct DeepSeek4;
+/// DeepSeek-V4.1's text model, of choices `C` alike its own ([`DeepSeekChoices`]).
+pub struct DeepSeek4<C = DeepSeekChoices>(PhantomData<fn() -> C>);
 
 /// Its n-gram tables are read as the builder's `tables` settings say: from disk, which they must be.
-impl family::Model for DeepSeek4 {
+impl<C: Alike<DeepSeekChoices>> family::Model for DeepSeek4<C> {
     type Family = DeepSeek4Family;
     type Kind = Routed;
-    const TABLES: bool = true;
+    const TABLES: bool = has_tables::<C>();
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &["deepseek_v41"], &["deepseek_v41_text"])
@@ -83,26 +85,21 @@ impl family::Model for DeepSeek4 {
 /// Its spec of its config, its n-grams hashing the ids of its folder's tokenizer, read whether or not the engine takes text; on any
 /// backend that has its layers, its matrices in any format that they read. Ranks share its `config.json`'s `quantization_config`,
 /// which says how products round their inputs.
-impl Specced for DeepSeek4 {
-    type Choices = DeepSeekChoices;
+impl<C: Alike<DeepSeekChoices>> Specced for DeepSeek4<C> {
+    type Choices = C;
     const TOKENIZER: bool = true;
 
-    fn spec(
-        config: &Config,
-        (): &(),
-        home: Home,
-        tokenizer: Option<&Tokens>,
-    ) -> Result<Spec<DeepSeekChoices>> {
+    fn spec(config: &Config, (): &(), home: Home, tokenizer: Option<&Tokens>) -> Result<Spec<C>> {
         let tokenizer = tokenizer.ok_or_else(|| {
             Error::InvalidConfig("DeepSeek-V4.1's n-grams hash its tokenizer's ids".into())
         })?;
         let (map, count) = token_map(tokenizer)?;
-        spec(config, (&map.into(), count), home)
+        Ok(spec(config, (&map.into(), count), home)?.chosen())
     }
 
     /// Its records' spec: the same layers without n-grams.
-    fn served(config: &Config, (): &(), home: Home) -> Result<Spec<DeepSeekChoices>> {
-        records(config, home)
+    fn served(config: &Config, (): &(), home: Home) -> Result<Spec<C>> {
+        Ok(records(config, home)?.chosen())
     }
 
     fn shared((): &(), document: &Value) -> Result<Map<String, Value>> {
@@ -134,7 +131,7 @@ mod tests {
     #[test]
     fn it_is_tagged_as_the_checkpoint_and_its_text_model() {
         let tagged = |outer: &str, inner: &str| {
-            DeepSeek4::tagged(&json!({"model_type": outer, "text_config": {"model_type": inner}}))
+            <DeepSeek4>::tagged(&json!({"model_type": outer, "text_config": {"model_type": inner}}))
         };
         assert!(tagged("deepseek_v41", "deepseek_v41_text"));
         assert!(!tagged("deepseek_v41", "qwen4_moe_text"));

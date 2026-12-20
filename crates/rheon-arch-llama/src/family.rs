@@ -2,15 +2,15 @@
 //! loading contract is its spec's. Its chat format isn't ported, so it takes raw text only. It has no preset: each part's defaults are
 //! its settings.
 
-use std::path::Path;
+use std::{marker::PhantomData, path::Path};
 
 use rheon::{
     LayerNames, Result,
     builder::text::{HasTokenizer, tokenizer_json},
     chat,
-    decoder::spec::Spec,
+    decoder::spec::{Alike, Spec},
     experts_store::Home,
-    family::{self, Dense, Family, Names, Reads, Specced, tagged_as},
+    family::{self, Dense, Family, Names, Reads, Specced, has_tables, tagged_as},
     tokens::Tokens,
 };
 use serde_json::Value;
@@ -53,31 +53,32 @@ impl Family for LlamaFamily {
     }
 }
 
-/// Llama, of any size.
-pub struct Llama;
+/// Llama, of any size, of choices `C` alike its own ([`LlamaChoices`]).
+pub struct Llama<C = LlamaChoices>(PhantomData<fn() -> C>);
 
-impl family::Model for Llama {
+impl<C: Alike<LlamaChoices>> family::Model for Llama<C> {
     type Family = LlamaFamily;
     type Kind = Dense;
+    const TABLES: bool = has_tables::<C>();
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &["llama"], &[])
     }
 }
 
-/// Its spec of its config, which it loads by and runs with; on any backend that has its layers, its weights in any format that they
-/// read.
-impl Specced for Llama {
-    type Choices = LlamaChoices;
+/// Its spec of its config, which it loads by and runs with, of its choices; by default on any backend that has its layers, its weights
+/// in any format that they read.
+impl<C: Alike<LlamaChoices>> Specced for Llama<C> {
+    type Choices = C;
 
     /// Its spec, its tensors under `model.` and `lm_head`, its family's one home.
-    fn spec(config: &Config, (): &(), _: Home, _: Option<&Tokens>) -> Result<Spec<LlamaChoices>> {
-        crate::spec(config)
+    fn spec(config: &Config, (): &(), _: Home, _: Option<&Tokens>) -> Result<Spec<C>> {
+        Ok(crate::spec(config)?.chosen())
     }
 }
 
 /// Its text files: a `tokenizer.json`.
-impl HasTokenizer for Llama {
+impl<C: Alike<LlamaChoices>> HasTokenizer for Llama<C> {
     fn tokenizer(dir: &Path) -> chat::Result<Tokens> {
         tokenizer_json(dir)
     }

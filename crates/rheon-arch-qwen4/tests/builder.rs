@@ -613,7 +613,7 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
 
     // What it takes is its spec of that config, composed in code.
     let mut settings = qwen4_settings(&[]);
-    let options = Qwen4Moe::options(&mut settings).unwrap();
+    let options = <Qwen4Moe>::options(&mut settings).unwrap();
     let running = Qwen4Family::running(configs.allowed.clone(), &options);
     // Its experts read from the tensors given, which it shares.
     let tensors = Arc::new(Checkpoint::read(&made.0).unwrap());
@@ -622,7 +622,7 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
         stacks: stacks(),
     };
     let home = names::<Affine>(&stacked).unwrap();
-    let spec = Qwen4Moe::spec(&running, &options, home, None).unwrap();
+    let spec = <Qwen4Moe>::spec(&running, &options, home, None).unwrap();
     let mut ready = Engine::composed(spec)
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .using_backend(Backend::new())
