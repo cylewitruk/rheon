@@ -58,6 +58,9 @@ const KINDS: [(DType, Format); 4] = [
     (DType::BF16, Format::FourBit),
 ];
 
+/// The kinds whose dense layer's gate and up are laid out apart.
+const MIXED: [(DType, Format); 2] = [(DType::F32, Format::Mixed), (DType::BF16, Format::Mixed)];
+
 /// How far a row of `dtype` may be from the CPU's, relative to its largest.
 fn part(dtype: DType) -> f32 {
     if dtype == DType::F32 {
@@ -99,7 +102,7 @@ fn shape(range: &Range<usize>, draft: bool) -> StepShape {
 }
 
 fn logits_agree_with_the_cpus<B: Runs>(device: &Device<B>) {
-    for (dtype, format) in KINDS {
+    for (dtype, format) in KINDS.into_iter().chain(MIXED) {
         for &profile in device.profiles {
             let made = Made::new(dtype, format);
             let config = || config(dtype).with_profile(profile);
@@ -708,12 +711,15 @@ mod recordings {
 
     use rheon_arch_glm5::{
         Config, Glm5, Preset,
-        testing::steps::{self as made, Engine, Made, OnDemandStore, config},
+        testing::{
+            loaded,
+            steps::{self as made, Engine, Format, LAYERS, Made, OnDemandStore, config},
+        },
     };
     use rheon_backend_cpu::Backend as Cpu;
     use rheon_backend_cuda::Backend as Cuda;
     use rheon_core::{
-        Backend, Dense,
+        Backend, DType, Dense,
         Profile::{Native, Replay},
         capability::ExactOn,
     };
@@ -721,7 +727,7 @@ mod recordings {
     use rheon_layers::moe::OnHost;
     use rheon_quant_mlx::Affine;
 
-    use super::{KINDS, Runs, guessing_steps, pieces, shape, tokens};
+    use super::{KINDS, MIXED, Runs, guessing_steps, pieces, shape, tokens};
 
     /// Checks bytes against those recorded under a name, without the backend's.
     pub trait Check: Fn(&str, &[u8]) {}
@@ -733,10 +739,14 @@ mod recordings {
         rheon_testing::recorded!().check(&format!("{name}_cpu"), got);
     }
 
-    /// Each kind's logits in both profiles, over a prompt in pieces, a draft and decoded tokens, on `backend`.
-    pub fn logits<B: Runs>(backend: impl Fn() -> Arc<B>, check: impl Check) {
+    /// Each of `kinds`' logits in both profiles, over a prompt in pieces, a draft and decoded tokens, on `backend`.
+    pub fn logits<B: Runs>(
+        kinds: &[(DType, Format)],
+        backend: impl Fn() -> Arc<B>,
+        check: impl Check,
+    ) {
         let tokens = tokens(40);
-        for (dtype, format) in KINDS {
+        for &(dtype, format) in kinds {
             for profile in [Replay, Native] {
                 let made = Made::new(dtype, format);
                 let config = config(dtype).with_profile(profile);
@@ -764,7 +774,28 @@ mod recordings {
 
     #[test]
     fn logits_are_those_recorded() {
-        logits(|| Arc::new(Cpu::new()), on_cpu);
+        logits(&KINDS, || Arc::new(Cpu::new()), on_cpu);
+    }
+
+    #[test]
+    fn logits_of_feeds_laid_out_apart_are_those_recorded() {
+        logits(&MIXED, || Arc::new(Cpu::new()), on_cpu);
+    }
+
+    /// The mixed kinds' dense layer is run apart, their shared experts stacked; every 4-bit one's stacked.
+    #[test]
+    fn feeds_are_stacked_where_gate_and_up_are_laid_out_alike() {
+        for (dtype, format) in MIXED.into_iter().chain([(DType::BF16, Format::FourBit)]) {
+            let made = Made::new(dtype, format);
+            let engine = engine(Arc::new(Cpu::new()), config(dtype), &made);
+
+            let stacked: Vec<bool> = (0..LAYERS)
+                .map(|layer| u16::try_from(layer).unwrap())
+                .map(|layer| loaded::feed_forward(engine.model(), layer).unwrap().stacked)
+                .collect();
+            let alike = format != Format::Mixed;
+            assert_eq!(stacked, [alike, true, true, true], "{dtype:?}, {format:?}");
+        }
     }
 
     #[test]
@@ -831,7 +862,7 @@ mod metal {
     use rheon_core::Profile::{Native, Replay};
 
     use super::{
-        Device,
+        Device, KINDS, MIXED,
         recordings::{guesses, logits},
     };
 
@@ -864,7 +895,12 @@ mod metal {
 
     #[test]
     fn logits_are_those_recorded() {
-        logits(|| metal().backend(), on_metal);
+        logits(&KINDS, || metal().backend(), on_metal);
+    }
+
+    #[test]
+    fn logits_of_feeds_laid_out_apart_are_those_recorded() {
+        logits(&MIXED, || metal().backend(), on_metal);
     }
 
     #[test]
