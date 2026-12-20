@@ -1,11 +1,13 @@
 //! Qwen3.5 for the builder: its family, and its model with experts, [`Qwen35`], which is its spec ([`Specced`]): its loading contract
 //! is its spec's, its experts read past the system's cache as routes pick them, alone. Its matrices are in any format, the experts' too.
 
+use std::marker::PhantomData;
+
 use rheon::{
     LayerNames, Result,
-    decoder::spec::Spec,
+    decoder::spec::{Alike, Spec},
     experts_store::Home,
-    family::{self, Family, Names, Reads, Routed, Specced, tagged_as},
+    family::{self, Family, Names, Reads, Routed, Specced, has_tables, tagged_as},
     tokens::Tokens,
 };
 use serde_json::Value;
@@ -55,27 +57,23 @@ impl Family for Qwen35Family {
     }
 }
 
-/// Qwen3.5 with experts, of any size.
-pub struct Qwen35;
+/// Qwen3.5 with experts, of any size, of choices `C` alike its own ([`Qwen35Choices`]).
+pub struct Qwen35<C = Qwen35Choices>(PhantomData<fn() -> C>);
 
-impl family::Model for Qwen35 {
+impl<C: Alike<Qwen35Choices>> family::Model for Qwen35<C> {
     type Family = Qwen35Family;
     type Kind = Routed;
+    const TABLES: bool = has_tables::<C>();
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &["qwen3_5_moe"], &["qwen3_5_moe_text"])
     }
 }
 
-impl Specced for Qwen35 {
-    type Choices = Qwen35Choices;
+impl<C: Alike<Qwen35Choices>> Specced for Qwen35<C> {
+    type Choices = C;
 
-    fn spec(
-        config: &Config,
-        (): &(),
-        home: Home,
-        _: Option<&Tokens>,
-    ) -> Result<Spec<Qwen35Choices>> {
-        spec(config, home)
+    fn spec(config: &Config, (): &(), home: Home, _: Option<&Tokens>) -> Result<Spec<C>> {
+        Ok(spec(config, home)?.chosen())
     }
 }

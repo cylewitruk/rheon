@@ -67,8 +67,7 @@ use rheon_decoder::{
         self, Built, Choices, ComparedChoices, DenseKind, Desc, Describe, Described,
         DescribesExpert, DraftKind, ExpertsChoice, LoadEnds, LoadFeed, LoadJoin, LoadMixer,
         LoadShortcut, LoadTokens, Map, Named, NamedJoin, NamedShortcut, Resolved, RouteChoice,
-        RouteOn, RoutedExperts, RoutedKind, RowType, Spec, SpecState, TokenPartOf, TokensChoice,
-        Value,
+        RouteOn, RoutedExperts, RoutedKind, RowType, Spec, SpecState, TokenPartOf, Value,
     },
 };
 use rheon_experts_ssd::DiskRows;
@@ -87,7 +86,7 @@ use super::{
     RoutedModel, RoutingOver, Served, ServingOver, Slot, Source,
     family::{
         self, DiskTables, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Opened, Reads,
-        Tensors,
+        Tensors, has_tables,
     },
     guesser::{MakeGuesser, Routers},
     over_links,
@@ -298,11 +297,6 @@ where
         let model = spec::build_shared(resolved, backend, format, source, (), tables)?;
         Loaded::of_decoder(model)
     }
-}
-
-/// Whether a model of choices `C` may have parts that read tables, whose settings it reads then.
-const fn has_tables<C: Choices>() -> bool {
-    <C::Tokens as TokensChoice>::TABLES
 }
 
 impl<'a, B, C, T, F, D, S, G> SpecKind<'a, B, C, T, F, D, ExpertChoices<S, G>> for RoutedKind

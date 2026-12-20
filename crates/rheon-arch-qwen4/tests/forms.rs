@@ -335,8 +335,8 @@ fn a_copy_of_experts_alone_is_read_by_itself() {
             ..MigrateSettings::default()
         };
         let options = Options::default();
-        Qwen4Moe::migrate(&tensors, &options, &settings, &copy, None).unwrap();
-        Qwen4Moe::verify(&tensors, &options, &settings, &copy).unwrap();
+        <Qwen4Moe>::migrate(&tensors, &options, &settings, &copy, None).unwrap();
+        <Qwen4Moe>::verify(&tensors, &options, &settings, &copy).unwrap();
         let written = Checkpoint::read(&copy).unwrap();
         let palettes = written.names().any(|name| name.ends_with(".palette"));
         assert_eq!(palettes, encoding.is_some());
@@ -383,7 +383,7 @@ fn an_escaped_copy_of_experts_alone_is_read_by_itself() {
         ..MigrateSettings::default()
     };
     let tensors = Tensors::new(&whole.0, &read).stored_as::<Dense>();
-    Qwen4Moe::migrate(&tensors, &Options::default(), &settings_of, &copy, None).unwrap();
+    <Qwen4Moe>::migrate(&tensors, &Options::default(), &settings_of, &copy, None).unwrap();
     let written = Checkpoint::read(&copy).unwrap();
     assert!(written.names().any(|name| name.ends_with(".fractions")));
     let dense = run!(
@@ -761,8 +761,8 @@ fn a_copy_of_experts_of_mixed_numbers_alone_is_read_by_itself() {
                 ..MigrateSettings::default()
             };
             let options = Options::default();
-            Qwen4Moe::migrate(&tensors, &options, &settings, &copy, None).unwrap();
-            Qwen4Moe::verify(&tensors, &options, &settings, &copy).unwrap();
+            <Qwen4Moe>::migrate(&tensors, &options, &settings, &copy, None).unwrap();
+            <Qwen4Moe>::verify(&tensors, &options, &settings, &copy).unwrap();
             assert_eq!(says(&copy).unwrap(), want, "{encoding}");
         }
     }
@@ -809,7 +809,7 @@ fn ranks_whose_copies_hold_experts_of_other_numbers_run_them_together() {
             _ => settings.exclude.clone_from(&first),
         }
         let copy = beside.0.join(tag);
-        Qwen4Moe::migrate(&tensors, &Options::default(), &settings, &copy, None).unwrap();
+        <Qwen4Moe>::migrate(&tensors, &Options::default(), &settings, &copy, None).unwrap();
         copy
     });
     let [first, others] = &copies;
@@ -892,9 +892,9 @@ fn a_copy_with_weights_opens_wherever_its_folder_keeps_the_model() {
                 ..MigrateSettings::default()
             };
             let options = Options::default();
-            let wrote = Qwen4Moe::migrate(&opened, &options, &settings, &copy, None);
+            let wrote = <Qwen4Moe>::migrate(&opened, &options, &settings, &copy, None);
             wrote.expect(&case);
-            Qwen4Moe::verify(&opened, &options, &settings, &copy).expect(&case);
+            <Qwen4Moe>::verify(&opened, &options, &settings, &copy).expect(&case);
             assert_eq!(bytes!(Dense, &copy), want, "{case}");
             assert_eq!(every_tensor(&copy).tensors, each.tensors, "{case}");
         }
@@ -950,7 +950,7 @@ fn a_copy_of_experts_serves_a_model_kept_elsewhere() {
         let beside = Folder::new("qwen4-elsewhere");
         let copy = beside.0.join("copy");
         let migrate = MigrateSettings::default();
-        Qwen4Moe::migrate(&opened, &Options::default(), &migrate, &copy, None).unwrap();
+        <Qwen4Moe>::migrate(&opened, &Options::default(), &migrate, &copy, None).unwrap();
         for to in PREFIXES {
             let case = format!("{from} beside {to}");
             let model = folder("qwen4-second", &config, &moved(&file, to));
@@ -1017,7 +1017,7 @@ fn a_stacked_folder_and_its_unstacked_copy_stand_in_for_each_other() {
             ..MigrateSettings::default()
         };
         let copy = beside.0.join("copy");
-        let wrote = Qwen4Moe::migrate(&opened, &options, &with_weights, &copy, None).unwrap();
+        let wrote = <Qwen4Moe>::migrate(&opened, &options, &with_weights, &copy, None).unwrap();
         assert!(wrote.experts.len() > 1);
         for (model, other) in [(&original.0, &copy), (&copy, &original.0)] {
             let case = format!("{tag}: {} beside {}", other.display(), model.display());
@@ -1036,7 +1036,7 @@ fn a_stacked_folder_and_its_unstacked_copy_stand_in_for_each_other() {
                 ..MigrateSettings::default()
             };
             let again = beside.0.join(format!("again-{}", model == &copy));
-            let wrote_again = Qwen4Moe::migrate(&opened, &options, &named, &again, None);
+            let wrote_again = <Qwen4Moe>::migrate(&opened, &options, &named, &again, None);
             assert_eq!(wrote_again.expect(&case).experts, wrote.experts, "{case}");
         }
         // A folder that holds none of them names none.
@@ -1047,7 +1047,7 @@ fn a_stacked_folder_and_its_unstacked_copy_stand_in_for_each_other() {
             ..MigrateSettings::default()
         };
         let empty = beside.0.join("empty");
-        let got = Qwen4Moe::migrate(&opened, &options, &named, &empty, None);
+        let got = <Qwen4Moe>::migrate(&opened, &options, &named, &empty, None);
         let why = got.unwrap_err().to_string();
         assert!(why.contains(none.0.to_str().unwrap()), "{why}");
         assert!(why.contains("none of the experts"), "{why}");
@@ -1096,7 +1096,7 @@ fn a_layer_that_guesses_counts_as_read_where_it_is_loaded() {
     let opened = Tensors::new(&mixed.0, &tensors);
     let (read, _) = opened.config::<Qwen4Moe>().unwrap();
     let found = |guessing: &str| {
-        let options = Qwen4Moe::options(&mut layers(guessing)).unwrap();
+        let options = <Qwen4Moe>::options(&mut layers(guessing)).unwrap();
         find_form::<Qwen4Moe, (Dense,), _, _>(&opened, (&read, &options), None, Name)
     };
     assert_eq!(found("false").unwrap(), "dense");
@@ -1106,9 +1106,9 @@ fn a_layer_that_guesses_counts_as_read_where_it_is_loaded() {
     let opened = Tensors::new(&whole.0, &tensors).stored_as::<Dense>();
     let beside = Folder::new("qwen4-guesses");
     let manifests = ["true", "false"].map(|guessing| {
-        let options = Qwen4Moe::options(&mut layers(guessing)).unwrap();
+        let options = <Qwen4Moe>::options(&mut layers(guessing)).unwrap();
         let (to, settings) = (beside.0.join(guessing), MigrateSettings::default());
-        let wrote = Qwen4Moe::migrate(&opened, &options, &settings, &to, None).unwrap();
+        let wrote = <Qwen4Moe>::migrate(&opened, &options, &settings, &to, None).unwrap();
         wrote.experts
     });
     assert_eq!(manifests[0], manifests[1]);
@@ -1157,7 +1157,7 @@ fn a_migrations_catalog_takes_every_expert_whatever_kind_the_layer_that_guesses_
             },
         };
         let running = Qwen4Family::running(read.clone(), &guessing);
-        let running = Qwen4Moe::spec(&running, &guessing, opened.home, None);
+        let running = <Qwen4Moe>::spec(&running, &guessing, opened.home, None);
         assert_eq!(running.is_ok(), tag == "indexed", "{tag}");
     }
 }
@@ -1194,7 +1194,7 @@ fn a_release_migrates_the_layer_that_guesses_as_its_model_does() {
     let beside = Folder::new("qwen4-released");
     let (options, settings) = (Options::default(), MigrateSettings::default());
     let [model, release] = ["model", "release"].map(|name| beside.0.join(name));
-    let model = Qwen4Moe::migrate(&opened, &options, &settings, &model, None).unwrap();
+    let model = <Qwen4Moe>::migrate(&opened, &options, &settings, &model, None).unwrap();
     let release = Release::<MadeSizes>::migrate(&opened, &options, &settings, &release, None);
     assert_eq!(release.unwrap().experts, model.experts);
 }

@@ -289,6 +289,20 @@ its spec, as Llama's is, is loaded by the spec of the config it read, and runs w
 (`Running`, `Loaded::of_decoder`), the model `Engine::composed` builds of that spec; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's, Qwen4's
 and DeepSeek-V4.1's run with their resolved specs.
 
+**A family's choices.** A family's model that is its spec takes its choices as a type parameter, its preset the default
+(`Qwen4Moe<C = Qwen4Choices>`, `Qwen4<C = DenseChoices>`, `Qwen35<C>`, `Llama<C>`, `DeepSeek4<C>`), so that one piece can be replaced
+and the family's loading, checkpoint reading, settings and detection kept. It takes any choices alike its preset
+(`spec::Alike<P>`): each slot described as the preset's is (`Desc`), its experts of the same kind and routed by a route described the
+same. The family builds its preset's spec of its config, as it does today, and the builder runs it as the choices asked for
+(`Spec::chosen`, which moves each description over unchanged). Alike promises only that: the same descriptions. A piece of one's
+own must read the tensors those describe as the preset's piece does, by the same names and shapes, and gives the preset's bytes only
+where it computes as that piece does; an experts' runner (`MakeRouted`: `Listed`, the preset's, `OnHost`, or a crate's own) does, as each
+is exact. Whether a model reads tables is its choices' (`family::has_tables`), and a migration copies the checkpoint's records,
+whatever its choices. Ranks compare each piece as it is (`Compared`): choices that run experts otherwise agree, and a route
+described the same but of another kind (`Parted` for `Packed`) doesn't. A piece described otherwise isn't alike, and is a model
+composed in code (`Engine::composed`) or a family of its own. GLM-5's model isn't its spec yet; it takes its choices the same way
+once it is.
+
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
 ([above](#models-composed-in-code)), token parts and a layer that guesses among them: the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by
 its experts' kind (`SpecKind`), and text, which needs a family, is a family's alone; `with_experts`, `routing_over` and `serving_over`

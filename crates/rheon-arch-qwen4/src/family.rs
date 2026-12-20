@@ -6,7 +6,7 @@
 //!
 //! The rank that serves runs a share of every layer's experts, spread evenly; the rank that routes runs the rest and everything else.
 
-use std::path::Path;
+use std::{marker::PhantomData, path::Path};
 
 use rheon::{
     ExpertCatalog, FromFiles, LayerNames, Result, TensorSource,
@@ -15,11 +15,11 @@ use rheon::{
         text::{HasText, HasTokenizer},
     },
     chat::{Fallback, Result as ChatResult},
-    decoder::spec::Spec,
+    decoder::spec::{Alike, Spec},
     experts_store::Home,
     family::{
         self, Dense, Family, Migrate, Names, Opened, Reads, Release, Routed, Size, Sizes, Specced,
-        tagged_as,
+        has_tables, tagged_as,
     },
     settings::{self, Section, Sections, Settings},
     tokens::Tokens,
@@ -164,15 +164,15 @@ pub enum Auto {
     Auto,
 }
 
-/// Qwen4 with experts, of any size.
-pub struct Qwen4Moe;
+/// Qwen4 with experts, of any size, of choices `C` alike its own ([`Qwen4Choices`]).
+pub struct Qwen4Moe<C = Qwen4Choices>(PhantomData<fn() -> C>);
 
 /// Its n-gram tables are read as the builder's `tables` settings say.
-impl family::Model for Qwen4Moe {
+impl<C: Alike<Qwen4Choices>> family::Model for Qwen4Moe<C> {
     type Family = Qwen4Family;
     type Kind = Routed;
     const OWN_EXPERTS: bool = true;
-    const TABLES: bool = true;
+    const TABLES: bool = has_tables::<C>();
 
     fn tagged(document: &Value) -> bool {
         tagged_as(
@@ -195,12 +195,13 @@ impl family::Model for Qwen4Moe {
     }
 }
 
-/// Qwen4 without experts, of any size.
-pub struct Qwen4;
+/// Qwen4 without experts, of any size, of choices `C` alike its own ([`DenseChoices`]).
+pub struct Qwen4<C = DenseChoices>(PhantomData<fn() -> C>);
 
-impl family::Model for Qwen4 {
+impl<C: Alike<DenseChoices>> family::Model for Qwen4<C> {
     type Family = Qwen4Family;
     type Kind = Dense;
+    const TABLES: bool = has_tables::<C>();
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &["qwen4"], &["qwen4_text"])
@@ -245,18 +246,13 @@ impl Sizes for Qwen4_35BSizes {
     }
 }
 
-/// Its spec of its config, which it loads by and runs with; on any backend that has its layers, routing on the device and running a
-/// layer's experts from the route there, its matrices in any format that they read.
-impl Specced for Qwen4Moe {
-    type Choices = Qwen4Choices;
+/// Its spec of its config, which it loads by and runs with, of its choices; by default on any backend that has its layers, routing on
+/// the device and running a layer's experts from the route there, its matrices in any format that they read.
+impl<C: Alike<Qwen4Choices>> Specced for Qwen4Moe<C> {
+    type Choices = C;
 
-    fn spec(
-        config: &Config,
-        _: &Options,
-        home: Home,
-        _: Option<&Tokens>,
-    ) -> Result<Spec<Qwen4Choices>> {
-        spec::spec(config, home)
+    fn spec(config: &Config, _: &Options, home: Home, _: Option<&Tokens>) -> Result<Spec<C>> {
+        Ok(spec::spec::<Qwen4Choices>(config, home)?.chosen())
     }
 
     /// The `model` section, which says whether it guesses.
@@ -266,17 +262,12 @@ impl Specced for Qwen4Moe {
     }
 }
 
-/// Its spec of its config; on any backend that has its layers, its matrices in any format that they read.
-impl Specced for Qwen4 {
-    type Choices = DenseChoices;
+/// Its spec of its config, of its choices; by default on any backend that has its layers, its matrices in any format that they read.
+impl<C: Alike<DenseChoices>> Specced for Qwen4<C> {
+    type Choices = C;
 
-    fn spec(
-        config: &Config,
-        _: &Options,
-        home: Home,
-        _: Option<&Tokens>,
-    ) -> Result<Spec<DenseChoices>> {
-        spec::spec(config, home)
+    fn spec(config: &Config, _: &Options, home: Home, _: Option<&Tokens>) -> Result<Spec<C>> {
+        Ok(spec::spec::<DenseChoices>(config, home)?.chosen())
     }
 }
 
@@ -298,7 +289,8 @@ fn running(mut read: Config, guessing: Guessing) -> Config {
     read
 }
 
-impl<Q: FromFiles> Migrate<Q> for Qwen4Moe {
+/// Of the checkpoint's records, as its authors store them, whatever its choices.
+impl<Q: FromFiles, C: Alike<Qwen4Choices>> Migrate<Q> for Qwen4Moe<C> {
     type Experts = Experts<Q>;
 
     /// Its spec's records: the layer that guesses' too, where the checkpoint has one, whether or not the engine guesses or runs a layer of
@@ -321,8 +313,8 @@ impl<Q: FromFiles> Migrate<Q> for Qwen4Moe {
 
 /// Qwen4's text files, for each of its models: its authors' encoder over their tokenizer.
 macro_rules! qwen4_text {
-    ($($model:ty),*) => {$(
-        impl HasTokenizer for $model {
+    ($($model:ident: $preset:ty),*) => {$(
+        impl<C: Alike<$preset>> HasTokenizer for $model<C> {
             fn tokenizer(dir: &Path) -> ChatResult<Tokens> {
                 chat::tokens(dir)
             }
@@ -332,7 +324,7 @@ macro_rules! qwen4_text {
             }
         }
 
-        impl HasText for $model {
+        impl<C: Alike<$preset>> HasText for $model<C> {
             type Format = chat::Qwen4;
 
             fn format(dir: &Path, ends: Fallback<'_>) -> ChatResult<chat::Qwen4> {
@@ -342,7 +334,7 @@ macro_rules! qwen4_text {
     )*};
 }
 
-qwen4_text!(Qwen4Moe, Qwen4);
+qwen4_text!(Qwen4Moe: Qwen4Choices, Qwen4: DenseChoices);
 
 #[cfg(test)]
 mod tests {
@@ -489,7 +481,7 @@ mod tests {
         other["text_config"]["num_experts"] = 512.into();
         other["text_config"]["num_experts_per_tok"] = 10.into();
         let other = config(&other);
-        assert!(Qwen4Moe::fits(&other) && !Qwen4_35B_A3B::fits(&other));
+        assert!(<Qwen4Moe>::fits(&other) && !Qwen4_35B_A3B::fits(&other));
         let error = Qwen4_35B_A3B::check(&other).unwrap_err().to_string();
         let named = "not Qwen4-35B-A3B: its num_experts is 256, and this config's 512";
         assert!(error.contains(named), "{error}");
