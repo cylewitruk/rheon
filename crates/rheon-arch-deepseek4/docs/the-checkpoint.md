@@ -1,7 +1,7 @@
 # The checkpoint
 
 What `deepseek-ai/DeepSeek-V4.1-Flash-1017` holds, read from its settings and its 48 shards' headers at revision
-`08c8657f02291e11b6f6b63e0e16014f8e748518`, and the one time rheon has run it whole. The base `DeepSeek-V4.1-Flash` at
+`08c8657f02291e11b6f6b63e0e16014f8e748518`, and rheon's first run of it whole. The base `DeepSeek-V4.1-Flash` at
 `314113f8a7dadb388215396ba5fbee2c610a04d6` has the same inference files, settings, tokenizer and tensor names.
 
 ## Its settings
@@ -57,5 +57,5 @@ No reference runs the whole checkpoint here, so this shows no distance from the 
 
 It came with [#94](https://github.com/cylewitruk/rheon/pull/94) (`7cfc294`); the host's chip wasn't noted. The builder's way of
 reading a folder changed since, and the checkpoint hasn't been opened through it
-([#130](https://github.com/cylewitruk/rheon/issues/130)). Its speed isn't measured
-([open](https://github.com/cylewitruk/rheon/issues/341)).
+([#130](https://github.com/cylewitruk/rheon/issues/130)). Its speed is [measured](speed-on-one-host.md) through the same test;
+its reads [aren't yet](https://github.com/cylewitruk/rheon/issues/341).

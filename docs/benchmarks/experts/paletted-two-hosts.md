@@ -57,7 +57,8 @@ six blocks of B and C, swapped back, A three times; the serving rank's file cach
 - **The same 128 token ids and 54 of 73 drafts in all 18 runs.** Every piece went straight into its slot, in every arm.
 
 Later, with the same settings, the same build decoded at a median of 93.6 ms a token over three runs: memory pressure on the routing
-host is the likely reason ([`rheon` against the examples](../text/rheon-against-the-examples.md)).
+host is the likely reason ([`rheon` against the examples](../text/rheon-against-the-examples.md)). Measured again at `a1e5fa9`
+at equal budgets of 36 and 33 GiB, paletted copies took 13.05% less time a token than plain ones ([record](paletted-two-hosts-again.md)).
 
 **Where it went.** One diagnostic run of each arm (`host.gpu_times` and store recordings on both ranks; 97.4, 90.3 and 83.5 ms a
 token with them on), joined layer by layer as for the estimate; per token over all 128 tokens:
