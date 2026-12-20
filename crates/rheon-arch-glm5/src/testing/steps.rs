@@ -519,6 +519,21 @@ pub fn experts_of(config: &Config) -> impl Iterator<Item = ExpertKey> + use<> {
     (1..layers).flat_map(|layer| (0..EXPERTS).map(move |expert| ExpertKey { layer, expert }))
 }
 
+/// Steps with the layer that guesses, over `tokens` (24): a prompt in two chunks, a check that keeps part of its rows, two decoded
+/// tokens, a check that keeps every row, and a decoded token after it. Each is its tokens, the rows it keeps and the token after
+/// them, if known.
+pub fn guessing_steps(tokens: &[u32]) -> [(&[u32], usize, Option<u32>); 7] {
+    [
+        (&tokens[..9], 9, None),
+        (&tokens[9..20], 11, None),
+        (&tokens[20..23], 2, Some(5)),
+        (&[5], 1, Some(tokens[23])),
+        (&tokens[23..], 1, Some(3)),
+        (&[3, 9], 2, Some(11)),
+        (&[11], 1, Some(4)),
+    ]
+}
+
 /// A prompt of `tokens`, or one decoded.
 pub const fn shape(tokens: usize) -> StepShape {
     match tokens {
@@ -601,6 +616,16 @@ where
             model: model.unwrap(),
             backend,
         }
+    }
+
+    /// The model.
+    pub const fn model(&self) -> &Model<B, S, D> {
+        &self.model
+    }
+
+    /// The backend it runs on.
+    pub fn backend(&self) -> &B {
+        &self.backend
     }
 
     /// A sequence that holds nothing yet.

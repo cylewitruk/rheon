@@ -201,16 +201,27 @@ where
     A: Drive<B, State = States<B, S>>,
 {
     let mut sequence = Sequence::new(empty);
+    steps_of(backend, model, &mut sequence, reads, naming, 0)
+}
+
+/// The bytes of `model` after each of `reads` of `sequence`, as [`baseline`] names them, its steps numbered from `first`: for a
+/// sequence a test has led somewhere first, as a fork of another.
+pub fn steps_of<B, A, S>(
+    backend: &B,
+    model: (&A, &A::Config),
+    sequence: &mut Sequence<States<B, S>, B>,
+    reads: &[Read<'_>],
+    naming: &Naming,
+    first: usize,
+) -> Named
+where
+    B: ReadBack,
+    S: KeptBytes<B>,
+    A: Drive<B, State = States<B, S>>,
+{
     let mut named = Vec::new();
-    for (at, read) in reads.iter().enumerate() {
-        let scores = steps::step_as(
-            backend,
-            model,
-            &mut sequence,
-            read.tokens,
-            read.next,
-            read.kept,
-        );
+    for (at, read) in (first..).zip(reads) {
+        let scores = steps::step_as(backend, model, sequence, read.tokens, read.next, read.kept);
         let scores: Vec<u8> = scores.iter().flat_map(|v| v.to_le_bytes()).collect();
         named.push((format!("steps.{at}.{}", naming.scores), scores));
 

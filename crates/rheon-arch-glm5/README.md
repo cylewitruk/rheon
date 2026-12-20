@@ -49,11 +49,15 @@ From a folder: `rheon run --model DIR --prompt prompt.txt`, with a host's `--set
   have run on none. Through the builder on the CPU: alone, and on three and four ranks in one process that each hold part of the
   experts, one rank's bytes; read unquantized and under MLX's names, the same bytes. The engine's suites run over it on the CPU
   (`tests/engine.rs`): the scheduler's, over it and over the one whose layer 3 guesses; ranks, guesses on ranks and backwards on
-  ranks; and what a request needs of a guessed store.
+  ranks; and what a request needs of a guessed store. Its bytes after each step, logits and every state, with its layer that guesses,
+  a check kept in part and a fork, are recorded in each profile on the CPU and Metal (`tests/baselines.rs`).
 - **The real checkpoint:** GLM-5.3-Flash, MLX's 4-bit conversion, larger than either host's memory, experts read from disk: alone
   on a 48 GB Apple silicon host, and on two linked by Thunderbolt RDMA (an Apple M4 Max (64 GB) routing, an Apple M4 Pro (48 GB)
-  serving), through `rheon run` on two hosts and `rheon serve` on one and two. Since the builder took tensors in any format, its
-  folder hasn't been opened again ([#130](https://github.com/cylewitruk/rheon/issues/130)).
+  serving), through `rheon run` on two hosts and `rheon serve` on one and two. `tests/capture.rs`, ignored, writes every step's logits
+  of a fixed prompt through the builder on two hosts, to compare two revisions bitwise; two runs of `8b6d2f9` gave the same file
+  ([its record](docs/the-capture.md)).
+  Its tokens against the code before the builder took tensors in any format aren't compared
+  ([#130](https://github.com/cylewitruk/rheon/issues/130)).
 - **Open:** [#130](https://github.com/cylewitruk/rheon/issues/130) and guessing ahead's next steps ([#159](https://github.com/cylewitruk/rheon/issues/159)).
 
 ## Measured
@@ -65,6 +69,7 @@ Its own records are in [`docs/`](docs); the others were measured on it under a [
 | Record | What was measured |
 | ---- | ---- |
 | [The trial's baseline, and each step against it](../../docs/benchmarks/two-hosts/from-the-trial.md) | The trial program on two hosts and on one (step 0), then the engine at each step against it: ms a token, guesses right, rounds, and the first step after a prompt |
+| [The capture](docs/the-capture.md) | GLM-5.3-Flash's every step's logits through the builder on two hosts, at `8b6d2f9`: what made the file, and its digest |
 | [Differences from the authors' code](docs/against-the-authors-code.md) | Made-up GLM-5 models on the CPU against the authors' code: each stage in `f32` and `bf16`, shortcuts, routes and picks, and latent attention's largest difference in a row; what each difference in calculating does |
 | [A raw exchange](../../docs/benchmarks/two-hosts/an-exchange.md#messages-alone) | An 8 KiB request and a 36 KiB reply between the hosts: round trips with full and sized slots, copied and from registered memory, against what an exchange costs in the trial program |
 | [The lean exchange on two hosts](../../docs/benchmarks/two-hosts/an-exchange.md#decoding) | 128 tokens after the short prompt, sized slots for decoded rows: plain decoding and guessing with copies, then without copies and with the GPU picking the best tokens; ms a token and where an exchange's time goes |
