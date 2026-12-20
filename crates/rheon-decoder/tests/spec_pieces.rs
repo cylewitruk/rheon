@@ -1,7 +1,7 @@
 //! Pieces of two kinds of mixers, described: gated delta attention, whose convolution is stored channel by channel, attention whose
 //! queries' matrix holds its gates, with norms of heads and a rotation of part of each, and a feed scaled by a gate; and n-grams before
 //! some layers, their tables whole or in shards. A model of them loaded from its spec is the model built by hand of the same tensors,
-//! its tables in memory or rows the host gathers.
+//! its tables in memory or rows the host gathers. A gated feed's gate and up stacked as described, or as a checkpoint lays them out.
 
 use std::{
     assert_matches,
@@ -21,10 +21,10 @@ use rheon_decoder::{
     NGramsWeights, NoDraft, Part, Scaled, ScaledParams, ScaledWeights, Table, TableParams,
     TableWeights, Tables, Work,
     spec::{
-        self, AttentionSpec, ComparedChoices as _, Composed, GatedDeltaNames, GatedDeltaSpec,
-        GatedGroupedSpec, GatedSpec, GroupedSpec, HeadSizes, InMemory, Layer, LoadCx,
-        LoadKeys as _, LoadMixer, LoadTokens, NGramsSpec, Name, Passed, PlainSpec, RmsHeadsSpec,
-        ScaledSpec, Spec, TableSpec, UsedState, build, build_shared, load,
+        self, AttentionSpec, ComparedChoices as _, Composed, GateUp, GatedDeltaNames,
+        GatedDeltaSpec, GatedGroupedSpec, GatedSpec, GroupedSpec, HeadSizes, InMemory, Layer,
+        LoadCx, LoadFeed, LoadKeys as _, LoadMixer, LoadTokens, NGramsSpec, Name, Passed,
+        PlainSpec, RmsHeadsSpec, ScaledSpec, Spec, TableSpec, UsedState, build, build_shared, load,
     },
 };
 use rheon_layers::{
@@ -713,6 +713,47 @@ fn a_model_of_two_kinds_of_mixers_and_a_scaled_feed_is_the_model_built_by_hand()
     });
     every_state_kept(&ours);
     assert_eq!(ours, theirs);
+}
+
+#[test]
+fn a_gated_feed_is_stacked_as_described_or_as_laid_out() {
+    // A feed whose gate and up are stored alike, `f32`, then apart, its gate `bf16`.
+    let mut alike = TensorFile::default();
+    for (product, shape) in [
+        ("gate_proj", [INNER, HIDDEN]),
+        ("up_proj", [INNER, HIDDEN]),
+        ("down_proj", [HIDDEN, INNER]),
+    ] {
+        put(&mut alike, &format!("mlp.{product}.weight"), &shape);
+    }
+    let mut apart = alike.clone();
+    made::retype(&mut apart, "mlp.gate_proj.weight", DType::BF16);
+
+    let backend = Backend::new();
+    let stacked = |gate_up, file: &TensorFile| {
+        let loader = Loader {
+            backend: &backend,
+            format: &Dense,
+            source: file,
+        };
+        let mut cx = LoadCx::new(loader, T, HIDDEN);
+        let feed = GatedSpec {
+            gate_up,
+            ..GatedSpec::new(INNER, SwigluArithmetic::DEFAULT)
+        };
+        let (params, _) = LoadFeed::<_, _, Gated>::load(&feed, &mut cx, "mlp").unwrap();
+        params.stacked
+    };
+
+    // As described whatever the checkpoint stores; as laid out, where gate and up are stored alike.
+    for (gate_up, want) in [
+        (GateUp::Apart, [false, false]),
+        (GateUp::Stacked, [true, true]),
+        (GateUp::AsLaidOut, [true, false]),
+    ] {
+        let got = [&alike, &apart].map(|file| stacked(gate_up, file));
+        assert_eq!(got, want, "{gate_up:?}");
+    }
 }
 
 /// Fails unless every state kept something at every step, and the scores are finite.

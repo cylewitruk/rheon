@@ -14,6 +14,7 @@ pub mod family;
 mod glm;
 pub mod mixers;
 mod model;
+pub mod spec;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 

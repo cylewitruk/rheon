@@ -4,13 +4,13 @@ use std::{collections::BTreeMap, marker::PhantomData, ops::Deref, sync::Arc};
 
 use rheon_core::{
     Backend, DType, Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertParams, ExpertStore,
-    Experts, HostMatrix as _, LayerNames, QuantFormat, RecordArithmetic, Result, Set, TensorSource,
+    Experts, LayerNames, QuantFormat, RecordArithmetic, Result, Set, TensorSource,
     WeightArithmetic,
 };
 use rheon_decoder::{
-    ConcatJoinParams, ConcatJoinWeights, Decoder, GatedWeights, Loaded, LoadedDraft, Model as _,
-    Part, Routed, TableParams, TableWeights,
-    spec::{LoadCx, LoadMixer as _},
+    ConcatJoinParams, ConcatJoinWeights, Decoder, Gated, GatedWeights, Loaded, LoadedDraft,
+    Model as _, Part, Routed, TableParams, TableWeights,
+    spec::{DescribesShortcut as _, HyperSpec, LoadCx, LoadFeed, LoadMixer as _, LoadShortcut},
 };
 use rheon_experts::Home;
 use rheon_layers::{
@@ -39,6 +39,7 @@ use crate::{
     choices::Choices,
     glm::{number, writes},
     mixers::{self, DeltaLayer, LatentLayer, LatentParts},
+    spec,
 };
 
 /// Where its tensors' names are, as its authors have them.
@@ -205,51 +206,16 @@ impl<'a, B, Q, T> Deref for Loader<'a, B, Q, T> {
 }
 
 impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
-    /// A feed-forward layer. The reference stacks its gate and up into one matrix, if they have one layout.
-    fn swiglu(
+    /// How sublayer `part` (`attn` or `ffn`) of the layer named `layer` enters the streams, loaded by `hyper`, its description.
+    fn residual(
         &self,
-        name: &str,
-        params: SwigluParams,
-    ) -> Result<(SwigluParams, SwigluWeights<B::Matrix>)> {
-        let (hidden, inner) = (params.hidden, params.intermediate);
-        let [gate, up, down] = ["gate", "up", "down"].map(|part| format!("{name}.{part}_proj"));
-        let layout = |name: &str| {
-            let stored = self.format.matrix(self.source, name, Some(hidden))?;
-            Ok::<_, Error>(stored.layout())
-        };
-        let params = SwigluParams {
-            stacked: layout(&gate)? == layout(&up)?,
-            ..params
-        };
-        let weights = SwigluWeights {
-            gate: self.matrix(&gate, inner, hidden)?,
-            up: self.matrix(&up, inner, hidden)?,
-            down: self.matrix(&down, hidden, inner)?,
-        };
-        Ok((params, weights))
-    }
-
-    fn residual(&self, p: &Config, layer: &str, part: &str, norm: &str) -> Result<HyperWeights<B>> {
-        let mixes = p.hyper().mixes();
-        let width = p.streams * p.hidden;
-        Ok(HyperWeights {
-            norm: self.tensor(&format!("{layer}.{norm}.weight"), &[p.hidden])?,
-            mix: self.tensor(&format!("{layer}.hc_{part}_fn"), &[mixes, width])?,
-            base: self.tensor(&format!("{layer}.hc_{part}_base"), &[mixes])?,
-            scale: self.tensor(&format!("{layer}.hc_{part}_scale"), &[3])?,
-        })
-    }
-
-    /// Layer `layer`'s dense layer, or its shared experts, if it has either.
-    fn feed(&self, p: &Config, layer: usize) -> Result<Option<FeedOf<B::Matrix, B>>> {
-        let name = format!("{PREFIX}layers.{layer}.mlp");
-        let parent = match (p.kinds(layer).1, p.shared_experts) {
-            (FeedForwardKind::Dense, _) => name,
-            (FeedForwardKind::Experts, 0) => return Ok(None),
-            (FeedForwardKind::Experts, _) => format!("{name}.shared_experts"),
-        };
-        let (params, weights) = self.swiglu(&parent, p.feed_forward(layer))?;
-        Ok(Some((params, GatedWeights::Plain(weights))))
+        c: &Config,
+        hyper: &HyperSpec,
+        layer: &str,
+        part: &str,
+    ) -> Result<HyperWeights<B>> {
+        let mut cx = LoadCx::new(self.0, c.dtype, c.hidden);
+        LoadShortcut::<_, _, HyperConnections>::entry(hyper, &mut cx, &format!("{layer}.{part}"))
     }
 
     /// Layer `layer`'s router, if it has experts.
@@ -296,6 +262,28 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
             join: self.matrix(&format!("{name}.eh_proj"), p.hidden, 2 * p.hidden)?,
         };
         Ok(((params, weights), norm("shared_head.norm")?))
+    }
+}
+
+impl<B, Q, T> Loader<'_, B, Q, T>
+where
+    B: FeedForward<Q> + BiasedLinear<Q>,
+    Q: QuantFormat,
+    T: TensorSource,
+{
+    /// Layer `layer`'s dense layer, or its shared experts, if it has either, loaded by its description.
+    fn feed(&self, c: &Config, layer: usize) -> Result<Option<FeedOf<B::Matrix, B>>> {
+        let kind = c.kinds(layer).1;
+        let Some(feed) = spec::feed(c, kind) else {
+            return Ok(None);
+        };
+        let name = format!("{PREFIX}layers.{layer}.mlp");
+        let name = match kind {
+            FeedForwardKind::Dense => name,
+            FeedForwardKind::Experts => format!("{name}.shared_experts"),
+        };
+        let mut cx = LoadCx::new(self.0, c.dtype, c.hidden);
+        LoadFeed::<_, _, Gated>::load(&feed, &mut cx, &name).map(Some)
     }
 }
 
@@ -576,6 +564,7 @@ where
         check_experts::<P::Experts>(c, &catalog, layer)?;
     }
     let (trunk, drafting) = (own.loader(&*backend), drafts.loader(&*backend));
+    let hyper = spec::hyper(c);
 
     // Each layer's attention and what follows it, with their hyper-connections, and the routers of those with experts.
     let mut parts = Vec::with_capacity(2 * layers);
@@ -583,8 +572,8 @@ where
     for layer in 0..layers {
         let name = format!("{PREFIX}layers.{layer}");
         let residuals = [
-            trunk.residual(c, &name, "attn", "input_layernorm")?,
-            trunk.residual(c, &name, "ffn", "post_attention_layernorm")?,
+            trunk.residual(c, &hyper, &name, "attn")?,
+            trunk.residual(c, &hyper, &name, "ffn")?,
         ];
         let (both, gate) = layer_parts::<B, P, _, _>(&trunk, c, layer, residuals)?;
         parts.extend(both);
@@ -637,7 +626,7 @@ where
     let loaded = Loaded {
         states,
         parts,
-        shortcut: c.hyper(),
+        shortcut: hyper.params(c.dtype, hidden),
         last: trunk.tensor(&format!("{PREFIX}norm.weight"), &[hidden])?,
         ends,
         draft,

@@ -162,19 +162,23 @@ pub enum Format {
     Dense,
     /// MLX's affine quantization, to 4 bits.
     FourBit,
+    /// The same, but for the dense layer's up, stored as it is: its gate and up are laid out apart, the shared experts' alike.
+    Mixed,
 }
 
 impl Format {
     /// The format its matrices are read in: MLX's affine one, quantized as stored.
     pub fn affine(self) -> Affine {
-        let default = match self {
-            Self::Dense => None,
-            Self::FourBit => Some(AffineParams::new(4, GROUP).unwrap()),
+        let four = Some(AffineParams::new(4, GROUP).unwrap());
+        let (default, overrides) = match self {
+            Self::Dense => (None, BTreeMap::new()),
+            Self::FourBit => (four, BTreeMap::new()),
+            Self::Mixed => {
+                let up = format!("{PREFIX}layers.0.mlp.up_proj");
+                (four, BTreeMap::from([(up, None)]))
+            }
         };
-        Affine {
-            default,
-            overrides: BTreeMap::new(),
-        }
+        Affine { default, overrides }
     }
 }
 
@@ -215,7 +219,7 @@ impl Made {
     pub fn new(dtype: DType, format: Format) -> Self {
         let mut made = Writer {
             dtype,
-            format,
+            format: format.affine(),
             tensors: TensorFile::default(),
         };
         made.all();
@@ -322,7 +326,7 @@ impl Reader for Failing {
 /// Writes a model's weights.
 struct Writer {
     dtype: DType,
-    format: Format,
+    format: Affine,
     tensors: TensorFile,
 }
 
@@ -354,7 +358,9 @@ impl Writer {
 
     fn matrix(&mut self, name: &str, [rows, cols]: [usize; 2]) {
         let weight = format!("{name}.weight");
-        if self.format == Format::Dense {
+        // As it is, unless the format says it is quantized.
+        let said = self.format.overrides.get(name);
+        if said.map_or(self.format.default, |said| *said).is_none() {
             return self.plain(&weight, &[rows, cols]);
         }
         let mut numbers = Numbers::new(name);

@@ -57,8 +57,9 @@ has one, by `Arc`, so parts may share them.
   each state its writer, names numbered (`Resolved`) and refused where they don't resolve (`tests/spec_load.rs`), and loads each declaration once onto a backend (`load`): two kinds
   of mixers (`Either`), grouped attention of plain or gated keys, over all rows or those an index picks, with or without norms of
   heads, turned whole, in part or not, gated delta attention, a gated feed and one scaled by a gate, plain residuals, gated streams,
-  hyper-connections (`HyperSpec`, whose `pre` may be carried, the mixes their residual reads worked out once of the description:
-  a made-up model of them equals one built by hand, `tests/spec_hyper.rs`), n-grams and table ends, norms stored as applied or less one. A layer's token part (`Layer::tokens`) writes a state of its own and
+  hyper-connections (`HyperSpec`, whose `pre` may be carried, the mixes their residual reads worked out once of the description,
+  an entry's norm named by pattern or apart: a made-up model of them equals one built by hand, `tests/spec_hyper.rs`), a gated feed's
+  gate and up apart, stacked or as the checkpoint lays them out (`GateUp`, `tests/spec_pieces.rs`), n-grams and table ends, norms stored as applied or less one. A layer's token part (`Layer::tokens`) writes a state of its own and
   enters the streams by no weights; what opens its tables is handed to loading (`OpenTables`), which reads them into memory or takes
   rows the host gathers. A model of them equals one built by hand of the same tensors, its tables in memory or the host's
   (`tests/spec_pieces.rs`), and Qwen4's models are built of them, its bytes unchanged. A layer that

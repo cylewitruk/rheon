@@ -443,7 +443,7 @@ fn gated(desc: &GatedSpec) -> Value {
     json!({
         "intermediate": desc.intermediate,
         "clamp": desc.clamp.map(exact),
-        "stacked": desc.stacked,
+        "gate_up": named(&desc.gate_up),
         "arithmetic": named(&desc.arithmetic),
         "biased": desc.biased,
         "weights": named(&desc.weights),
@@ -664,7 +664,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::spec::{GatedStreamsSpec, HyperSpec, IndexedSpec, NormWeight, RmsHeadsSpec};
+    use crate::spec::{GateUp, GatedStreamsSpec, HyperSpec, IndexedSpec, NormWeight, RmsHeadsSpec};
 
     /// A piece of one's own whose settings hold a `piece`.
     struct Claims;
@@ -750,6 +750,29 @@ mod tests {
             let there = sent(&tree::<Gated>(&gated(Some(theirs))));
             let error = agree(&here, &there).unwrap_err();
             assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `settings.clamp`"));
+        }
+    }
+
+    #[test]
+    fn a_gated_feeds_stacking_is_compared_as_described() {
+        let gated = |gate_up| {
+            tree::<Gated>(&GatedSpec {
+                gate_up,
+                ..GatedSpec::new(8, SwigluArithmetic::DEFAULT)
+            })
+        };
+        let choices = [GateUp::Apart, GateUp::Stacked, GateUp::AsLaidOut];
+        for here in choices {
+            agree(&gated(here), &sent(&gated(here))).unwrap();
+        }
+
+        // Each pair of choices differs at the choice, not at what a checkpoint lays out.
+        for (at, here) in choices.into_iter().enumerate() {
+            for there in choices.into_iter().skip(at + 1) {
+                let error = agree(&gated(here), &sent(&gated(there))).unwrap_err();
+                let path = format!("at `settings.gate_up`: \"{here:?}\" here, \"{there:?}\" there");
+                assert_matches!(error, Error::InvalidConfig(m) if m.contains(&path));
+            }
         }
     }
 

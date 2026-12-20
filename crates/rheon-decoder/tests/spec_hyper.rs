@@ -1,10 +1,11 @@
-//! Hyper-connections described: the tensors an entry names beside it, by default or by patterns of one's own, and the last merge's
-//! norm; sizes refused before anything is read; their settings and the mixes their residual reads, of the description; and a model
-//! composed of them, under each way of reading mixes, which gives the logits and kept rows of the same model built by hand; and over
-//! them, a layer that guesses joined by two rows side by side, as GLM-5's is, of a plain residual of its own, which guesses as the
-//! same model built by hand, its tensors named as GLM-5's are.
+//! Hyper-connections described: the tensors an entry names beside it, by default, by patterns of one's own, or its norm named apart,
+//! and the last merge's norm; sizes refused before anything is read; their settings and the mixes their residual reads, of the
+//! description; and a model composed of them, under each way of reading mixes, which gives the logits and kept rows of the same model
+//! built by hand, also named as GLM-5 names it, its feeds stacked as laid out; and over them, a layer that guesses joined by two rows
+//! side by side, as GLM-5's is, of a plain residual of its own, which guesses as the same model built by hand, its tensors named as
+//! GLM-5's are.
 
-use std::{assert_matches, sync::Arc};
+use std::{assert_matches, collections::BTreeMap, sync::Arc};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
@@ -16,15 +17,15 @@ use rheon_decoder::{
     Layout, Loaded, LoadedDraft, Model, NoDraft, NoTokens, Part, Table, Work,
     spec::{
         self, AttentionSpec, Choices, ComparedChoices as _, Composed, ConcatJoinSpec,
-        DescribesShortcut as _, GatedSpec, GatedStreamsSpec, GroupedSpec, HeadSizes, HyperSpec,
-        LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, Name, NamedJoin as _, PlainSpec,
-        Running, Spec, TableSpec, build, joined,
+        DescribesShortcut as _, GateUp, GatedSpec, GatedStreamsSpec, GroupedSpec, HeadSizes,
+        HyperSpec, LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, Name, NamedJoin as _,
+        PlainSpec, Running, Spec, TableSpec, build, joined,
     },
 };
 use rheon_layers::{
     attn::{Frequencies, Scaling},
     base::load::Loader,
-    ffn::SwigluArithmetic,
+    ffn::{SwigluArithmetic, SwigluParams},
     residual::{
         HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixReads, MixesFrom,
         NormRounding, PlainParams, PlainWeights, PreFrom, Streams as _, WriteBack,
@@ -91,6 +92,44 @@ fn hyper(arithmetic: HyperArithmetic) -> HyperSpec {
     }
 }
 
+/// The norms GLM-5 names apart, by the entry they belong to.
+const GLM_NORMS: [(&str, &str); 2] = [
+    ("attn", "input_layernorm"),
+    ("ffn", "post_attention_layernorm"),
+];
+
+/// How a model's entries name their norms: by the pattern, as DeepSeek-V4.1's do, or apart, as GLM-5's do.
+#[derive(Clone, Copy, Debug)]
+enum Naming {
+    Pattern,
+    Apart,
+}
+
+impl Naming {
+    /// The norm of entry `part`, `attn` or `ffn`.
+    fn norm(self, part: &str) -> String {
+        let apart = GLM_NORMS.iter().find(|(entry, _)| *entry == part);
+        match (self, apart) {
+            (Self::Apart, Some((_, norm))) => (*norm).into(),
+            _ => format!("{part}_norm"),
+        }
+    }
+
+    /// [`hyper`], its entries' norms named so.
+    fn hyper(self, arithmetic: HyperArithmetic) -> HyperSpec {
+        let norms = match self {
+            Self::Pattern => BTreeMap::new(),
+            Self::Apart => {
+                BTreeMap::from(GLM_NORMS.map(|(entry, norm)| (entry.into(), norm.into())))
+            }
+        };
+        HyperSpec {
+            norms,
+            ..hyper(arithmetic)
+        }
+    }
+}
+
 /// Attention whose rows are turned `shift` places past their own.
 fn attention(shift: usize) -> AttentionSpec<GroupedSpec, (), (), (), Frequencies> {
     AttentionSpec {
@@ -133,12 +172,20 @@ fn spec<C>(arithmetic: HyperArithmetic) -> Spec<C>
 where
     C: Choices<Mixer = Attention, Feed = Gated, Shortcut = HyperConnections, Ends = Table>,
 {
+    spec_of(hyper(arithmetic), &feed())
+}
+
+/// The same, joined by `hyper`, its feeds `feed`.
+fn spec_of<C>(hyper: HyperSpec, feed: &GatedSpec) -> Spec<C>
+where
+    C: Choices<Mixer = Attention, Feed = Gated, Shortcut = HyperConnections, Ends = Table>,
+{
     Spec::new(HIDDEN)
-        .joins(hyper(arithmetic))
+        .joins(hyper)
         .ends(ends())
         .layers(LAYERS.into(), |layer| {
             layer.mixer(attention(0), "attn").after("attn");
-            layer.feed(feed(), "ffn").after("ffn");
+            layer.feed(feed.clone(), "ffn").after("ffn");
         })
         .last("norm")
 }
@@ -150,8 +197,9 @@ fn join() -> ConcatJoinSpec {
     join
 }
 
-/// [`spec`]'s model under GLM-5's prefix, its rows `bf16`, and after its layers, a layer that guesses joined as `join` says, under
-/// its own name as GLM-5's is: attention over pairs, then a feed, each entering by its own norm, and a norm before the head.
+/// [`spec`]'s model under GLM-5's prefix, its norms named as GLM-5's, its rows `bf16`, and after its layers, a layer that guesses joined
+/// as `join` says, under its own name as GLM-5's is: attention over pairs, then a feed, each entering by its own norm, and a norm before
+/// the head.
 fn guessing(arithmetic: HyperArithmetic, join: ConcatJoinSpec) -> Spec<SideBySide> {
     let draft = |draft: &mut spec::Drafting<SideBySide>| {
         draft.layer("", |layer| {
@@ -162,14 +210,14 @@ fn guessing(arithmetic: HyperArithmetic, join: ConcatJoinSpec) -> Spec<SideBySid
         });
         draft.last("shared_head.norm");
     };
-    spec(arithmetic)
+    spec_of(Naming::Apart.hyper(arithmetic), &feed())
         .rows(DType::BF16)
         .within(WITHIN)
         .draft(join, Name::under(DRAFT), draft)
 }
 
-/// Every tensor of [`spec`]'s model, as DeepSeek-V4.1 names them, under `within` but for the ends.
-fn weights(within: Option<&str>) -> TensorFile {
+/// Every tensor of [`spec`]'s model, its norms named as `naming` says, under `within` but for the ends.
+fn weights(within: Option<&str>, naming: Naming) -> TensorFile {
     let mut file = TensorFile::default();
     let put = made::put;
     for layer in 0..LAYERS {
@@ -190,7 +238,8 @@ fn weights(within: Option<&str>) -> TensorFile {
             put(&mut file, &format!("{at}.ffn.{product}.weight"), &shape);
         }
         for part in ["attn", "ffn"] {
-            put(&mut file, &format!("{at}.{part}_norm.weight"), &[HIDDEN]);
+            let norm = naming.norm(part);
+            put(&mut file, &format!("{at}.{norm}.weight"), &[HIDDEN]);
             put(
                 &mut file,
                 &format!("{at}.hc_{part}_fn"),
@@ -206,10 +255,10 @@ fn weights(within: Option<&str>) -> TensorFile {
     file
 }
 
-/// Every tensor of [`guessing`]'s model: [`weights`] under GLM-5's prefix, and its layer that guesses', its join, residual and parts
-/// named as GLM-5 names them, its made-up attention's products not.
+/// Every tensor of [`guessing`]'s model: [`weights`] under GLM-5's prefix, its norms named as GLM-5's, and its layer that guesses', its
+/// join, residual and parts named as GLM-5 names them, its made-up attention's products not.
 fn guessing_weights() -> TensorFile {
-    let mut file = weights(Some(WITHIN));
+    let mut file = weights(Some(WITHIN), Naming::Apart);
     let put = made::put;
     let at = format!("{WITHIN}.{DRAFT}");
     for norm in [
@@ -301,8 +350,14 @@ fn loading<'a>(
 }
 
 /// The trunk of [`spec`]'s model, a model `M` of its choices, its residual of `shortcut`'s settings, without a layer that guesses: its
-/// attention, feeds and ends loaded from `file` by their descriptions, under `within`, its residual's weights read by their names.
-fn loaded<M>(shortcut: HyperParams, within: Option<&str>, file: &TensorFile) -> Loaded<M, Backend>
+/// attention, feeds and ends loaded from `file` by their descriptions, under `within`, each layer's feed stacked as `stacked` says, its
+/// residual's weights read by their names, its norms named as `naming` says.
+fn loaded<M>(
+    shortcut: HyperParams,
+    (within, naming): (Option<&str>, Naming),
+    stacked: [bool; LAYERS as usize],
+    file: &TensorFile,
+) -> Loaded<M, Backend>
 where
     M: Model<
             Quant = Dense,
@@ -322,7 +377,7 @@ where
     };
     let tensor = |name: &str, shape: &[usize]| loader.tensor(name, shape).unwrap();
     let joins = |at: &str, part: &str| HyperWeights {
-        norm: tensor(&format!("{at}.{part}_norm.weight"), &[HIDDEN]),
+        norm: tensor(&format!("{at}.{}.weight", naming.norm(part)), &[HIDDEN]),
         mix: tensor(&format!("{at}.hc_{part}_fn"), &[MIXES, STREAMS * HIDDEN]),
         base: tensor(&format!("{at}.hc_{part}_base"), &[MIXES]),
         scale: tensor(&format!("{at}.hc_{part}_scale"), &[3]),
@@ -349,6 +404,10 @@ where
         ));
         let fed = LoadFeed::<_, _, Gated>::load(&feed(), &mut cx, &format!("{at}.ffn"));
         let (params, weights) = fed.unwrap();
+        let params = SwigluParams {
+            stacked: stacked[usize::from(layer)],
+            ..params
+        };
         parts.push(Part::feed(params, weights, joins(&at, "ffn")));
     }
     Loaded {
@@ -363,7 +422,12 @@ where
 
 /// [`ByHand`] of `file`, rows of `f32`.
 fn by_hand(arithmetic: HyperArithmetic, file: &TensorFile) -> Decoder<ByHand, Backend> {
-    let model = loaded(settings(arithmetic), None, file);
+    let model = loaded(
+        settings(arithmetic),
+        (None, Naming::Pattern),
+        [false; 2],
+        file,
+    );
     Decoder::new(Arc::new(Backend::new()), arithmetic, model).unwrap()
 }
 
@@ -414,7 +478,7 @@ fn guessing_by_hand(arithmetic: HyperArithmetic, file: &TensorFile) -> Decoder<G
         dtype,
         ..settings(arithmetic)
     };
-    let trunk = loaded::<Guessing>(shortcut, Some(WITHIN), file);
+    let trunk = loaded::<Guessing>(shortcut, (Some(WITHIN), Naming::Apart), [false; 2], file);
 
     let backend = Backend::new();
     let loader = Loader {
@@ -558,6 +622,54 @@ fn an_entry_named_by_patterns_of_ones_own_loads_by_them() {
 }
 
 #[test]
+fn an_entry_names_its_norm_apart_by_its_last_segment() {
+    // GLM-5's: `attn` and `ffn` name their norms apart; their mixes, and an entry not listed, follow the patterns.
+    let glm = Naming::Apart.hyper(CARRIED);
+    let beside = |hyper: &HyperSpec, entry| spec::Named::names(hyper, Some(entry));
+    let want = [
+        "layers.0.input_layernorm",
+        "layers.0.hc_attn_fn",
+        "layers.0.hc_attn_base",
+        "layers.0.hc_attn_scale",
+    ];
+    assert_eq!(beside(&glm, "layers.0.attn"), want);
+    let ffn = beside(&glm, "layers.0.ffn");
+    assert_eq!(ffn[0], "layers.0.post_attention_layernorm");
+    assert_eq!(beside(&glm, "layers.0.other")[0], "layers.0.other_norm");
+
+    // A norm named apart beside patterns of one's own, which name the rest.
+    let own = HyperSpec {
+        names: ["{}.norm", "{}.mix", "mixes.{}.base", "mixes.{}.scale"].map(String::from),
+        norms: BTreeMap::from([("attn".into(), "attention_norm".into())]),
+        ..hyper(CARRIED)
+    };
+    let want = [
+        "layers.0.attention_norm",
+        "layers.0.attn.mix",
+        "layers.0.mixes.attn.base",
+        "layers.0.mixes.attn.scale",
+    ];
+    assert_eq!(beside(&own, "layers.0.attn"), want);
+    assert_eq!(beside(&own, "layers.0.ffn")[0], "layers.0.ffn.norm");
+
+    // A spec names each layer's norms apart, and none by the pattern.
+    let resolved = spec_of::<Hyper>(glm, &feed()).resolve().unwrap();
+    let names = resolved.names();
+    for layer in 0..LAYERS {
+        for norm in ["input_layernorm", "post_attention_layernorm"] {
+            assert!(
+                names.contains(&format!("layers.{layer}.{norm}")),
+                "{layer} {norm}"
+            );
+        }
+    }
+    assert!(
+        !names.iter().any(|name| name.ends_with("_norm")),
+        "{names:?}"
+    );
+}
+
+#[test]
 fn an_entry_of_no_streams_or_of_more_than_a_number_holds_is_refused_before_anything_is_read() {
     let (backend, file) = (Backend::new(), TensorFile::default());
     let mut cx = loading(&backend, &file);
@@ -587,7 +699,7 @@ fn the_mixes_a_composed_residual_reads_are_its_descriptions() {
 
 #[test]
 fn a_model_composed_of_hyper_connections_is_the_one_built_by_hand() {
-    let file = weights(None);
+    let file = weights(None, Naming::Pattern);
     let mut each = Vec::new();
     for arithmetic in arithmetics() {
         // A residual that reads mixes is built.
@@ -617,6 +729,48 @@ fn a_model_composed_of_hyper_connections_is_the_one_built_by_hand() {
 }
 
 #[test]
+fn a_model_named_per_entry_its_feeds_stacked_as_laid_out_is_the_one_built_by_hand() {
+    // Named as GLM-5 names it: layer 0's gate and up stored alike, layer 1's apart, its gate `bf16`.
+    let mut file = weights(None, Naming::Apart);
+    made::retype(&mut file, "layers.1.ffn.gate_proj.weight", DType::BF16);
+    let laid_out = GatedSpec {
+        gate_up: GateUp::AsLaidOut,
+        ..feed()
+    };
+
+    for arithmetic in arithmetics() {
+        let resolved = spec_of::<Hyper>(Naming::Apart.hyper(arithmetic), &laid_out)
+            .resolve()
+            .unwrap();
+        let composed = build(resolved, Arc::new(Backend::new()), &Dense, &file).unwrap();
+
+        // Each feed stacked as its layout says.
+        let stacked: Vec<bool> = (composed.loaded().parts.iter())
+            .filter_map(|part| match &part.work {
+                Work::Feed((params, _)) => Some(params.stacked),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stacked, [true, false], "{arithmetic:?}");
+
+        // The same scores and kept rows at every step as the model built by hand, of those names and flags.
+        let hand = loaded(
+            settings(arithmetic),
+            (None, Naming::Apart),
+            [true, false],
+            &file,
+        );
+        let hand = Decoder::<ByHand, _>::new(Arc::new(Backend::new()), arithmetic, hand).unwrap();
+        let states = usize::from(LAYERS);
+        assert_eq!(
+            made::steps(&composed, states),
+            made::steps(&hand, states),
+            "{arithmetic:?}"
+        );
+    }
+}
+
+#[test]
 fn ranks_compare_a_specs_hyper_connections() {
     let [plain, entries, _, carried] =
         arithmetics().map(|arithmetic| Hyper::compared(&spec(arithmetic).resolve().unwrap()));
@@ -625,6 +779,14 @@ fn ranks_compare_a_specs_hyper_connections() {
         entries["joins"]["settings"]["arithmetic"]["pre"],
         "Previous"
     );
+
+    // Tensors' names aren't compared: a spec whose norms are named apart agrees with one named by pattern.
+    let apart = Hyper::compared(
+        &spec_of(Naming::Apart.hyper(CARRIED), &feed())
+            .resolve()
+            .unwrap(),
+    );
+    spec::agree(&carried, &apart).unwrap();
 
     // Specs alike but for how the head reads the streams.
     spec::agree(&carried, &carried.clone()).unwrap();
@@ -719,7 +881,7 @@ fn a_join_side_by_side_names_its_tensors_under_the_layer_that_guesses_own() {
         let feed = ["gate", "up", "down"].map(|p| format!("ffn.{p}_proj"));
         let mut own: Vec<String> = products.into_iter().chain(feed).collect();
         for part in ["attn", "ffn"] {
-            own.push(format!("{part}_norm"));
+            own.push(Naming::Apart.norm(part));
             own.extend(["fn", "base", "scale"].map(|m| format!("hc_{part}_{m}")));
         }
         want.extend(own.into_iter().map(|name| format!("{at}.{name}")));

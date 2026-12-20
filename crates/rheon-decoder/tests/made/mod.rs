@@ -32,6 +32,7 @@ use rheon_layers::{
 };
 use rheon_mixers::{Attention, Mixer, Passed, UsedStates};
 use rheon_states::{Access, KeptPaired, Paired, Rows, RowsParams, States};
+use rheon_testing::values::floats;
 
 /// A feed that gives its input.
 pub struct Echo;
@@ -478,6 +479,17 @@ pub fn put(file: &mut TensorFile, name: &str, shape: &[usize]) {
         .collect();
     file.tensors
         .insert(name.into(), (TensorDesc::new(DType::F32, shape), bytes));
+}
+
+/// Tensor `name` of `file`, made-up `f32`s, stored as `dtype` instead.
+pub fn retype(file: &mut TensorFile, name: &str, dtype: DType) {
+    let (desc, bytes) = &file.tensors[name];
+    let values = floats(DType::F32, bytes);
+    let tensor = (
+        TensorDesc::new(dtype, desc.shape.clone()),
+        typed(dtype, &values),
+    );
+    file.tensors.insert(name.into(), tensor);
 }
 
 /// What a sequence of a model of attention and gated feeds keeps.

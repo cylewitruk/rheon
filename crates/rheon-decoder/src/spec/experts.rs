@@ -750,7 +750,8 @@ impl Describe for Swiglu {
     type Description = GatedSpec;
 }
 
-/// Without biases, which an expert's record doesn't hold.
+/// Without biases, which an expert's record doesn't hold, and stacked or apart as described: experts' settings are their part's, whatever
+/// each record's layout, so not as laid out.
 impl DescribesExpert<Swiglu> for GatedSpec {
     fn params(&self, rows: Activations) -> Result<SwigluParams> {
         if self.biased {
@@ -758,12 +759,15 @@ impl DescribesExpert<Swiglu> for GatedSpec {
                 "experts have biased products, which an expert's record doesn't hold".into(),
             ));
         }
+        let stacked = self.gate_up.fixed().ok_or_else(|| {
+            Error::InvalidConfig("experts whose gate and up are stacked as laid out".into())
+        })?;
         Ok(SwigluParams {
             dtype: rows.dtype,
             hidden: rows.width,
             intermediate: self.intermediate,
             clamp: self.clamp,
-            stacked: self.stacked,
+            stacked,
             arithmetic: self.arithmetic,
         })
     }
