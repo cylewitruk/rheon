@@ -5,7 +5,7 @@
 #     "huggingface_hub>=1,<2", "tokenizers==0.23.2",
 # ]
 # ///
-"""Runs layers' attention of the authors' DeepSeek-V4.1 on a cut again, with rheon's picks: what `deepseek4_cut.rs` asks.
+"""Runs layers' attention of the authors' DeepSeek-V4.1 on a cut again, with rheon's picks: what `tests/cut.rs` asks.
 
     uv run cut_attend.py REFERENCE DIR [--threads N]
 

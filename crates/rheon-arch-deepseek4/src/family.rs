@@ -3,21 +3,23 @@
 //! prepares its records' spec, which reads no tokenizer and opens no table. The tuning for one host is [`TUNING`]; each host adds its
 //! own paths and room.
 
-use rheon_arch_deepseek4::{Config, DeepSeek, DeepSeekChoices, records, spec, token_map};
-use rheon_core::{Error, LayerNames, Profile, Result};
-use rheon_decoder::spec::Spec;
-use rheon_experts::Home;
-use rheon_experts_ssd::DiskRows;
-use rheon_tokens::Tokens;
+use rheon::{
+    Error, LayerNames, Profile, Result,
+    decoder::spec::Spec,
+    experts_ssd::DiskRows,
+    experts_store::Home,
+    family::{self, Family, Reads, Routed, Specced, tagged_as},
+    tokens::Tokens,
+};
 use serde_json::{Map, Value};
 
-use super::family::{self, Family, Reads, Routed, Specced, tagged_as};
+use crate::{Config, DeepSeek, DeepSeekChoices, records, spec, token_map};
 
 /// The tuning, in TOML: the first of the settings' layers.
-pub const TUNING: &str = include_str!("../../ready/deepseek4.toml");
+pub const TUNING: &str = include_str!("../presets/deepseek4.toml");
 
 /// The model's routed experts, in format `Q`.
-pub type Experts<Q> = rheon_arch_deepseek4::Experts<Q>;
+pub type Experts<Q> = crate::Experts<Q>;
 /// The model on backend `B`, its matrices in format `Q`, over store `S`, its n-gram tables' rows read from disk.
 pub type Model<B, Q, S> = DeepSeek<B, Q, S, DiskRows>;
 
@@ -117,15 +119,12 @@ mod tests {
 
     use super::{family::Model as _, *};
 
-    #[cfg(feature = "backend-cpu")]
     #[test]
     fn the_tuning_reads_with_nothing_left_over() {
-        use rheon_settings::Layers;
-
-        use crate::builder::sections::RoutedSettings;
+        use rheon::{builder::sections::RoutedSettings, cpu, settings::Layers};
 
         let mut settings = Layers::new().toml(TUNING).settings().unwrap();
-        let read = RoutedSettings::<rheon_backend_cpu::Backend, DeepSeek4>::read(&mut settings);
+        let read = RoutedSettings::<cpu::Backend, DeepSeek4>::read(&mut settings);
         let read = read.unwrap();
         assert_eq!(settings.unread(), [""; 0]);
         assert_eq!(read.tables.unwrap().on_disk, Some(true));

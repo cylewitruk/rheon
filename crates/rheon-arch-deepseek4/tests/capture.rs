@@ -5,19 +5,19 @@
 //! `DEEPSEEK_V41_CHECKPOINT` is the checkpoint's folder, `DEEPSEEK_V41_SETTINGS` a host's settings layered over the tuning (the
 //! store's `store.gib` and `store.sources`), and `DEEPSEEK_V41_CAPTURE` the file written, which must not be there yet.
 
-#![cfg(all(target_os = "macos", feature = "deepseek4", feature = "backend-metal"))]
+#![cfg(target_os = "macos")]
 
 use std::{env, iter, path::PathBuf};
 
 use rheon::{
     DType, Drive as _, Engine, Sequence, TensorDesc, TensorFile,
-    builder::deepseek4::{DeepSeek4, TUNING},
     family::Tensors,
     metal,
     quant_fp::BlockFloat,
     safetensors::{Checkpoint, save_new},
     settings::Layers,
 };
+use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 use rheon_testing::{prompts, steps};
 
 /// Ids read: the prompt, then each after it, one a step.

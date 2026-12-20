@@ -118,29 +118,3 @@ mod staying {
     #[cfg(all(feature = "backend-metal", target_os = "macos"))]
     stays_on!(rheon::metal::Backend, Dense);
 }
-
-/// DeepSeek-V4.1's model on a backend, the same way.
-#[cfg(feature = "deepseek4")]
-macro_rules! deepseek4_builds_on {
-    ($backend:ty, $form:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
-            loads_routed::<
-                $backend,
-                rheon::builder::deepseek4::DeepSeek4,
-                rheon::quant_fp::BlockFloat,
-            >();
-            let ids = Engine::for_model::<rheon::builder::deepseek4::DeepSeek4>()
-                .with_tensors(folder.stored_as::<rheon::quant_fp::BlockFloat>())
-                .using_backend(backend)
-                .build()?;
-            ids.finish(Ok(()))
-        };
-    };
-}
-
-#[cfg(all(feature = "deepseek4", feature = "backend-cpu"))]
-deepseek4_builds_on!(rheon::cpu::Backend, rheon::quant_fp::BlockFloat);
-#[cfg(all(feature = "deepseek4", feature = "backend-cuda"))]
-deepseek4_builds_on!(rheon::cuda::Backend, rheon::quant_fp::BlockFloat);
-#[cfg(all(feature = "deepseek4", feature = "backend-metal", target_os = "macos"))]
-deepseek4_builds_on!(rheon::metal::Backend, rheon::quant_fp::BlockFloat);

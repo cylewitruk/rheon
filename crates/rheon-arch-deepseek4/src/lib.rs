@@ -6,12 +6,15 @@
 //!
 //! A layer is an attention of its own ([`Sparse`]), then routed experts whose picks weigh their activations and one shared
 //! expert, added in one `f32` sum; the n-gram parts ([`NGrams`]) come before some layers, between sublayers. Several streams join
-//! them by the previous sublayer's `pre` ([`hyper`]), and the head's logits are `f32`.
+//! them by the previous sublayer's `pre` ([`hyper`]), and the head's logits are `f32`. On Unix, [`family`] is the model for the
+//! builder.
 
 #![forbid(unsafe_code)]
 
 mod attention;
 mod config;
+#[cfg(unix)]
+pub mod family;
 mod ngrams;
 mod numpy;
 mod spec;

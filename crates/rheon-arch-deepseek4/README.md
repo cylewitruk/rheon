@@ -7,13 +7,11 @@ n-gram tables are read from disk, by token ids.
 
 ## Where it fits
 
-- **For the builder, through the facade:** this crate doesn't depend on `rheon`. Its family and model for the builder,
-  `rheon::builder::deepseek4::DeepSeek4`, and its preset, `TUNING` (`crates/rheon/ready/deepseek4.toml`, for one 48 GB Apple
-  host), are in [`rheon`](../rheon) behind its `deepseek4` feature, until they move here
-  ([#345](https://github.com/cylewitruk/rheon/issues/345)).
-- **Depends on** `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-experts` (where a checkpoint keeps its text
+- **For the builder** (Unix): its family and model, `family::DeepSeek4`, and its preset, `family::TUNING`
+  (`presets/deepseek4.toml`, for one 48 GB Apple host). Add this crate beside [`rheon`](../rheon), with `rheon`'s `quant-fp`.
+- **Depends on** [`rheon`](../rheon) (Unix), `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-experts` (where a checkpoint keeps its text
   model), `rheon-quant-fp` (its tables' planes, joined), `rheon-states` and `rheon-tokens`; on no backend.
-  **Used by** `rheon` (feature `deepseek4`). Its tests run its candidate blocks on Metal and CUDA (`tests/devices.rs`), and so
+  **Used by** the benchmark's programs (`bench`). Its tests run its candidate blocks on Metal and CUDA (`tests/devices.rs`), and so
   dev-depend on those backends.
 - What is right is the authors' code (`inference/model.py`, `engram.py`, `kernel.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1017`
   at `08c8657f`). The fixtures run `model.py` and `engram.py` with `kernel.py`'s six TileLang kernels replaced by torch functions
@@ -25,19 +23,19 @@ n-gram tables are read from disk, by token ids.
 
 | Reads | How |
 | ---- | ---- |
-| Releases | A `config.json` tagged `deepseek_v41`, with `deepseek_v41_text` under `text_config` (the facade's family) |
+| Releases | A `config.json` tagged `deepseek_v41`, with `deepseek_v41_text` under `text_config` (`family::DeepSeek4`) |
 | Formats | As the checkpoint stores them: routed experts in FP4 and most else in FP8, with block scales (`rheon-quant-fp`'s `BlockFloat`); n-gram tables as small floats with scales, read from disk. A made-up model in MLX's `Affine` says what its values say, its inputs not rounded |
 | Chat format | None yet: the engine takes ids. Its tokenizer is read for the n-grams' token map |
 
 ## How it is used
 
-From `crates/rheon/tests/deepseek4.rs`, with the facade's features `deepseek4` and `backend-cpu`:
+From `tests/builder.rs`, with `rheon`'s features `backend-cpu` and `quant-fp`:
 
 ```rust,ignore
 use rheon::{
-    Engine, builder::deepseek4::{DeepSeek4, TUNING}, cpu::Backend, family::Tensors, quant_fp::BlockFloat,
-    safetensors::Checkpoint, settings::Layers,
+    Engine, cpu::Backend, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint, settings::Layers,
 };
+use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 
 let tensors = Checkpoint::read(&dir)?;
 let mut ready = Engine::for_model::<DeepSeek4>()
@@ -63,11 +61,11 @@ let mut ready = Engine::for_model::<DeepSeek4>()
 - **A cut of the real checkpoint** (26 layers of 16 experts): on the CPU, the authors' logits without error where their `f32`
   sums are taken in rheon's order and rheon follows their picks; its own differ at exact ties only.
 - **The whole checkpoint,** DeepSeek-V4.1-Flash-1017: 64 greedy tokens after each of two prompts, by ids, through the builder on
-  a 48 GB Apple silicon host's GPU (an ignored test of `crates/rheon/tests/deepseek4.rs`, which prints each run's timings and
+  a 48 GB Apple silicon host's GPU (an ignored test of `tests/builder.rs`, which prints each run's timings and
   takes the program's settings, as [the checkpoint](docs/the-checkpoint.md) says); no reference ran it. On an Apple M4 Pro (48 GB)
   with 16 GiB of slots it decodes at about 526 to 556 ms a token, close to an Apple M4 Max (64 GB)
   ([measured](docs/speed-on-one-host.md)). Not through `rheon`, and its folder not opened by today's builder
-  ([#130](https://github.com/cylewitruk/rheon/issues/130)). `crates/rheon/tests/deepseek4_capture.rs`, ignored, writes every row's
+  ([#130](https://github.com/cylewitruk/rheon/issues/130)). `tests/capture.rs`, ignored, writes every row's
   logits of each step of a fixed prompt and the ids read after it through the builder on Metal, to compare two revisions bitwise.
 - **Open,** in [its plan](https://github.com/cylewitruk/rheon/issues/338): its chat format and serving, the real folder through
   today's builder, its reads and its speed through `rheon`, and CUDA. On CUDA it would fail at its first layer of picked attention

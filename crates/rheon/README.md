@@ -20,8 +20,7 @@ backend feature, and on the family's crate unless it composes the model in code.
   (`builder::{store, guesser, link, placement}`) is a contract that a crate of one's own may implement.
 - **Ranks** (`rheon::ranks`, on every target): the rank that routes and the ranks that serve experts to it, which the builder
   puts together. `rheon::migrate` (Unix) is a migration's settings and checks; `rheon::timed` times decoding.
-- **Depends on** every engine crate, and on no family but DeepSeek-V4.1 (feature `deepseek4`). **Depended on by** the family
-  crates and [`rheon-cli`](../rheon-cli).
+- **Depends on** every engine crate, and on no family. **Depended on by** the family crates and [`rheon-cli`](../rheon-cli).
 
 [Composition](../../docs/design/composition.md#builder) owns the builder, [Crates](../../docs/design/crates.md) the layout and
 [Cluster](../../docs/design/cluster.md) the ranks. The rest is in [the crate's documentation](src/lib.rs).
@@ -33,7 +32,6 @@ backend feature, and on the family's crate unless it composes the model in code.
 | `quant-mlx` | `rheon::quant_mlx` (MLX's `Affine`), on each backend that is on |
 | `quant-fp` | `rheon::quant_fp` (FP8 and FP4 in blocks, `BlockFloat`), on each backend that is on |
 | `transport-apple-rdma` | `rheon::transport_jaccl` and `builder::metal::AppleRdma`, the link over Thunderbolt RDMA; brings `backend-metal` |
-| `deepseek4` | `rheon::deepseek4` and `builder::deepseek4` (DeepSeek-V4.1 and its preset, `ready/deepseek4.toml`); brings `quant-fp` |
 | `testing` | `rheon::testing` (Unix): a made-up family that belongs to none, for tests of what builds and runs any model |
 
 ## How it is used
@@ -99,17 +97,16 @@ let mut ready = Engine::composed(spec)
   gives the logits and tokens of the same spec built by hand, its n-grams' tables in memory or read from its folder's files as the
   `tables` settings say, and Llama's spec, composed, its family's tokens up to the ends that its folder gives in place of the
   model's; a spec's router that picks by a bias gives a guesser gates that rank by it as the route does. On Metal (Apple
-  silicon): the arena store on two ranks, and DeepSeek-V4.1's made-up model. The engine's suites (`tests/engine.rs`) run over the
+  silicon): the arena store on two ranks. The engine's suites (`tests/engine.rs`) run over the
   made-up models made by hand: the scheduler's, ranks over in-process links and, with `transport-apple-rdma`, JACCL's links in one
   process (copied and landing), backwards on ranks, and the guesser's own over a routed model of four layers. On CUDA, `tests/backends.rs` only compiles each
-  model's builder: `rheon-backend-cuda`'s kernels have run on no GPU.
+  made-up model's builder: `rheon-backend-cuda`'s kernels have run on no GPU.
 - **Real checkpoints:** of those rheon has run, only Qwen4-35B-A3B's folder has been opened by today's builder; GLM-5.3-Flash's,
   DeepSeek-V4.1's and two hosts over RDMA wait ([#130](https://github.com/cylewitruk/rheon/issues/130)).
 - **Measured:** the builder's engines against the trial program they replaced
   ([from the trial](../../docs/benchmarks/two-hosts/from-the-trial.md)); the rest is indexed in
   [benchmarks](../../docs/benchmarks/README.md).
-- **Open:** DeepSeek-V4.1's wiring moves into its family's crate ([#345](https://github.com/cylewitruk/rheon/issues/345));
-  a backend's preparation out of the facade ([#136](https://github.com/cylewitruk/rheon/issues/136)); the RDMA link in its own
+- **Open:** a backend's preparation out of the facade ([#136](https://github.com/cylewitruk/rheon/issues/136)); the RDMA link in its own
   crate ([#129](https://github.com/cylewitruk/rheon/issues/129)); [#104](https://github.com/cylewitruk/rheon/issues/104),
   [#105](https://github.com/cylewitruk/rheon/issues/105) and [#107](https://github.com/cylewitruk/rheon/issues/107); memory
   budgets aren't built; a composed model with text waits for the first that needs it ([#268](https://github.com/cylewitruk/rheon/issues/268)).
@@ -118,7 +115,6 @@ let mut ready = Engine::composed(spec)
 
 - **Unix only:** `builder`, `Engine`, `family`, `migrate` and `testing`. CI checks that the rest builds on Windows.
 - **No feature turns a family on,** and a family turns on no format: add the family's crate, and the format the folder is in.
-  DeepSeek-V4.1 is the exception, behind `deepseek4`.
 - **What can't work doesn't compile:** a builder without tensors or a backend, experts or ranks for a dense model or one
   composed in code, a chat format for a model with only a tokenizer, text on a rank that serves, a family's model over tensors
   without a folder. The doctests hold each as a compile-fail check.

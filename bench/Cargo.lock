@@ -1079,13 +1079,17 @@ dependencies = [
 name = "rheon-arch-deepseek4"
 version = "0.1.0"
 dependencies = [
+ "rheon",
  "rheon-core",
  "rheon-decoder",
+ "rheon-experts",
  "rheon-layers",
  "rheon-mixers",
+ "rheon-quant-fp",
  "rheon-states",
  "rheon-tokens",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1166,6 +1170,7 @@ dependencies = [
  "jiff",
  "minijinja",
  "minijinja-contrib",
+ "regex",
  "rheon-core",
  "rheon-sample",
  "rheon-tokens",
