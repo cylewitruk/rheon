@@ -142,11 +142,10 @@ fn guessing() -> Spec<Guessing> {
     })
 }
 
-/// [`trunk`], and the layer that guesses' experts declared from the root, run nowhere: what a migration takes.
+/// [`trunk`], and the layer that guesses' experts declared from the root for their records alone: what a migration takes.
 fn records_only() -> Spec<Guessing> {
     let mut spec = trunk();
-    let (name, entry) = ("mtp.layers.0.mlp", "mtp.layers.0.mlp_hyper_connection");
-    spec.declare_experts(experts(), Name::root(name), Name::root(entry), 1);
+    spec.declare_records(experts(), Name::root("mtp.layers.0.mlp"), 1);
     spec
 }
 
@@ -225,6 +224,11 @@ fn a_layer_that_guesses_is_laid_out_after_the_trunk_its_states_after_theirs() {
 
     let mut twice = guessing();
     twice.declare_experts(experts(), Name::under("x"), Name::under("x_norm"), 1);
+    let error = twice.resolve().unwrap_err();
+    assert_matches!(error, Error::InvalidConfig(m) if m.contains("two declarations of experts numbered 1"));
+    // Experts declared for their records alone are numbered apart from the layer that guesses' too.
+    let mut twice = guessing();
+    twice.declare_records(experts(), Name::under("x"), 1);
     let error = twice.resolve().unwrap_err();
     assert_matches!(error, Error::InvalidConfig(m) if m.contains("two declarations of experts numbered 1"));
 }
@@ -328,6 +332,7 @@ fn every_declared_expert_is_a_record_run_or_not_and_known_before_the_rows_type()
     typed.each_router(&Dense, &source, each).unwrap();
     assert_eq!(routed, [0]);
     assert_eq!(typed.experts_order(), [0]);
+    assert!(!typed.names().iter().any(|name| name.starts_with("mtp.")));
 }
 
 #[test]

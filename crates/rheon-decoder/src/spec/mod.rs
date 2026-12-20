@@ -47,9 +47,9 @@ pub use compare::{
     ngram_hash, pooled_index, tree,
 };
 pub use experts::{
-    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, FusedSpec, HostRouter,
-    OfScoresSpec, PickChoice, PickSizes, RouteChoice, RouteOn, RouteSpec, RoutedExperts,
-    RoutedKind, RouterSpec, RoutesSpec, TokenTable, WeighChoice,
+    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, HostRouter, OfScoresSpec,
+    PickChoice, PickSizes, RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec,
+    RoutesSpec, TokenTable, WeighChoice,
 };
 pub use load::{
     DraftKind, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys, LoadMixer,
@@ -1117,7 +1117,36 @@ pub enum Declaration<C: Choices> {
     Experts(DeclaredExperts<Desc<C::Experts>, Desc<C::Feed>>),
     /// What adds to the streams from the step's tokens, which enters them by no weights of its own.
     Tokens(Declared<Desc<C::Tokens>>),
+    /// Routed experts declared for their records alone ([`Spec::declare_records`]).
+    Records(DeclaredRecords<Desc<C::Experts>>),
 }
+
+impl<C: Choices> Declaration<C> {
+    /// The routed experts it declares, to run or for their records alone; none for another kind.
+    fn experts(&self) -> Option<ExpertsDeclared<'_, Desc<C::Experts>>> {
+        let (piece, name, key) = match self {
+            Self::Experts(declared) => (&declared.piece, &declared.name, declared.key),
+            Self::Records(declared) => (&declared.piece, &declared.name, declared.key),
+            Self::Mixer(_) | Self::Feed(_) | Self::Tokens(_) => return None,
+        };
+        Some(ExpertsDeclared { piece, name, key })
+    }
+}
+
+/// Routed experts declared, to run or for their records alone: what their records are of.
+struct ExpertsDeclared<'d, D> {
+    piece: &'d D,
+    name: &'d Name,
+    key: u16,
+}
+
+impl<D> Clone for ExpertsDeclared<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D> Copy for ExpertsDeclared<'_, D> {}
 
 impl<C: Choices> Clone for Declaration<C> {
     fn clone(&self) -> Self {
@@ -1126,6 +1155,7 @@ impl<C: Choices> Clone for Declaration<C> {
             Self::Feed(declared) => Self::Feed(declared.clone()),
             Self::Experts(declared) => Self::Experts(declared.clone()),
             Self::Tokens(declared) => Self::Tokens(declared.clone()),
+            Self::Records(declared) => Self::Records(declared.clone()),
         }
     }
 }
@@ -1137,6 +1167,7 @@ impl<C: Choices> fmt::Debug for Declaration<C> {
             Self::Feed(declared) => f.debug_tuple("Feed").field(declared).finish(),
             Self::Experts(declared) => f.debug_tuple("Experts").field(declared).finish(),
             Self::Tokens(declared) => f.debug_tuple("Tokens").field(declared).finish(),
+            Self::Records(declared) => f.debug_tuple("Records").field(declared).finish(),
         }
     }
 }
@@ -1148,6 +1179,7 @@ impl<C: Choices> PartialEq for Declaration<C> {
             (Self::Feed(a), Self::Feed(b)) => a == b,
             (Self::Experts(a), Self::Experts(b)) => a == b,
             (Self::Tokens(a), Self::Tokens(b)) => a == b,
+            (Self::Records(a), Self::Records(b)) => a == b,
             _ => false,
         }
     }
@@ -1179,6 +1211,17 @@ pub struct DeclaredExperts<D, F> {
     pub key: u16,
     /// The feed beside them, on the same rows, whose output is added to theirs.
     pub beside: Option<Beside<F>>,
+}
+
+/// Routed experts declared for their records alone: their description, the name of their tensors, and their number in the store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclaredRecords<D> {
+    /// The experts.
+    pub piece: D,
+    /// Their tensors' name, the prefix of their records'.
+    pub name: Name,
+    /// Their number in the store.
+    pub key: u16,
 }
 
 /// A feed beside routed experts: its description and its tensors' name.
@@ -1456,6 +1499,7 @@ impl<P: Choices> Declaration<P> {
             Self::Feed(declared) => Declaration::Feed(declared),
             Self::Experts(declared) => Declaration::Experts(declared),
             Self::Tokens(declared) => Declaration::Tokens(declared),
+            Self::Records(declared) => Declaration::Records(declared),
         }
     }
 }
@@ -1595,6 +1639,15 @@ impl<C: Choices> Spec<C> {
             key,
             beside: None,
         }))
+    }
+
+    /// Declares routed experts `piece` for their records alone, their tensors named `name`, numbered `key` in the store: their records
+    /// are taken wherever experts are asked for, as a migration takes them, and a catalog may lack them where `piece` says they are
+    /// optional. No part runs them, and the decoder loads nothing of them: no router, no entry into the streams, no feed beside them. A
+    /// store may still hold them, as experts its rank owns.
+    pub fn declare_records(&mut self, piece: Desc<C::Experts>, name: Name, key: u16) {
+        let records = DeclaredRecords { piece, name, key };
+        self.declared.push(Declaration::Records(records));
     }
 
     fn declare<K>(&mut self, declaration: Declaration<C>) -> Handle<K> {
@@ -1884,6 +1937,7 @@ impl<C: Choices> Layer<'_, C> {
             Declaration::Feed(declared) => declared.entry = entry,
             Declaration::Experts(declared) => declared.entry = entry,
             Declaration::Tokens(_) => panic!("a part of tokens enters the streams by no weights"),
+            Declaration::Records(_) => unreachable!("a layer runs no records alone"),
         }
         self
     }

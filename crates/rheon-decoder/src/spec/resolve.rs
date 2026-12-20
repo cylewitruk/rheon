@@ -339,6 +339,8 @@ impl<C: Choices> Resolved<C> {
                 }
                 (pieces, declared.entry.as_ref())
             }
+            // Nothing: their records are the catalog's.
+            Declaration::Records(_) => (Vec::new(), None),
         }
     }
 
@@ -455,13 +457,15 @@ impl Weights {
             weights.join = C::Join::arithmetic(&draft.join);
         }
 
-        // Experts by key, which names one declaration of them, the layer that guesses' among them.
+        // Experts by key, which names one declaration of them, run or for their records alone, the layer that guesses' among them.
         let drafted = draft.into_iter().flat_map(|draft| &draft.declarations);
-        for declaration in declarations.iter().chain(drafted) {
-            if let Declaration::Experts(experts) = declaration {
-                let chosen = C::Experts::arithmetic(&experts.piece);
-                weights.experts.insert(experts.key, chosen);
-            }
+        let experts = declarations
+            .iter()
+            .chain(drafted)
+            .filter_map(Declaration::experts);
+        for experts in experts {
+            let chosen = C::Experts::arithmetic(experts.piece);
+            weights.experts.insert(experts.key, chosen);
         }
         weights
     }
@@ -773,13 +777,13 @@ fn experts_run<C: Choices>(
 }
 
 /// Fails for a declaration without the name of its entry into the streams: every one that loads enters them by weights of its own, but
-/// a part of tokens, which enters them by none.
+/// a part of tokens, which enters them by none, and experts declared for their records alone, of which the decoder loads nothing.
 fn check_entries<C: Choices>(declared: &[Declaration<C>]) -> Result<()> {
     let entries = declared.iter().map(|declaration| match declaration {
         Declaration::Mixer(declared) => Some(&declared.entry),
         Declaration::Feed(declared) => Some(&declared.entry),
         Declaration::Experts(declared) => Some(&declared.entry),
-        Declaration::Tokens(_) => None,
+        Declaration::Tokens(_) | Declaration::Records(_) => None,
     });
     match entries
         .into_iter()
@@ -792,16 +796,14 @@ fn check_entries<C: Choices>(declared: &[Declaration<C>]) -> Result<()> {
     }
 }
 
-/// Fails for declarations of experts without the spec's routes, or two of them numbered alike in the store.
+/// Fails for declarations of experts, run or for their records alone, without the spec's routes, or two of them numbered alike in the
+/// store.
 fn check_experts<'d, C: Choices>(
     declared: impl Iterator<Item = &'d Declaration<C>>,
     routed: bool,
 ) -> Result<()> {
     let mut keys = BTreeSet::new();
-    for declaration in declared {
-        let Declaration::Experts(experts) = declaration else {
-            continue;
-        };
+    for experts in declared.filter_map(Declaration::experts) {
         if !routed {
             return Err(Error::InvalidConfig(
                 "a spec without its routes of its experts".into(),

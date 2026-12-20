@@ -101,7 +101,7 @@ pub trait Follows:
         after: &Self::After,
     ) -> &'a mut Layer<'s, Self>;
 
-    /// Declares the layer that guesses' experts, numbered `key`, from the root and run nowhere; none for the dense one.
+    /// Declares the layer that guesses' experts for their records alone, numbered `key`, from the root; none for the dense one.
     fn declare_draft_experts(spec: &mut Spec<Self>, after: &Self::After, key: u16);
 }
 
@@ -164,8 +164,7 @@ where
     }
 
     fn declare_draft_experts(spec: &mut Spec<Self>, after: &WithExperts, key: u16) {
-        let (name, entry) = (Name::root(DRAFT_FEED), Name::root(DRAFT_FEED_ENTRY));
-        spec.declare_experts(after.experts.clone(), name, entry, key);
+        spec.declare_records(after.experts.clone(), Name::root(DRAFT_FEED), key);
     }
 }
 
@@ -203,9 +202,8 @@ impl Follows for DenseChoices {
 /// Where a checkpoint keeps its layer that guesses, from the root.
 const DRAFT: &str = "mtp";
 
-/// The feed of the layer that guesses, and its entry into the streams, from the root.
+/// The feed of the layer that guesses, from the root.
 const DRAFT_FEED: &str = "mtp.layers.0.mlp";
-const DRAFT_FEED_ENTRY: &str = "mtp.layers.0.mlp_hyper_connection";
 
 /// What a spec has of the layer that guesses.
 #[derive(Clone, Copy)]

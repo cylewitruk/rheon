@@ -80,7 +80,9 @@ has one, by `Arc`, so parts may share them.
   declaration says; `build_with` makes them of their catalog and store, and the made-up model of them composed so gives the logits
   and kept rows of the one made by hand, built by hand or alone through the builder
   ([`rheon/tests/routed_spec.rs`](../rheon/tests/routed_spec.rs)). What the builder asks of them before loading knows no backend:
-  every declared part's records' names, run or not, before the rows' type is known (`Resolved::records`, `layer_names`); the
+  every declared part's records' names, run or not, before the rows' type is known (`Resolved::records`, `layer_names`), experts
+  declared for their records alone among them (`Spec::declare_records`), which no part runs and the decoder loads nothing of (a store may still hold them), and a catalog may lack where they
+  are optional, or else holds whole (`tests/spec_records.rs`); the
   routers of the trunk's parts on the host, with the bias each picks by if it names one, which a guesser reads (`Resolved::routers`),
   where loading routes every part that runs, the layer that guesses' last (`each_router`, `experts_order`); and what a route ranks and
   picks by (`RouteChoice`). A feed beside experts is in their sum where their description weighs their picks
@@ -89,8 +91,8 @@ has one, by `Arc`, so parts may share them.
   kind with a vector beside its matrices gives the scores of the model made by hand (`tests/spec_by_parts.rs`), and SwiGLU's run so
   through the builder those of its own kernels. A route by a table of tokens its description holds (`Parted<S, Table, W>`,
   `TokenTable`) gives the hand-built route's picks and scores, whole and token by token, for several sequences and a router told other
-  tokens (`tests/spec_token_table.rs`); a guesser guesses nothing of it. The fused route with a bias (`Fused`, `FusedSpec`) gives the
-  hand-built route's bytes whether its experts run from routes on the host, listed on the device or started early (`OnHost`, `Listed`,
+  tokens (`tests/spec_token_table.rs`); a guesser guesses nothing of it. The fused route with a bias (`Fused`, described as `Parted`'s and
+  `Packed`'s routes are, refusing what its kernel doesn't do, and alike them in a spec) gives the hand-built route's bytes whether its experts run from routes on the host, listed on the device or started early (`OnHost`, `Listed`,
   `Early`; `tests/spec_fused_route.rs`), and started early through the builder.
   A model composed in code is exact (`ExactModel`) where each piece it chose claims `ExactPiece`, as rheon's pieces do beside their
   descriptions and a piece of one's own does in its crate; its decoder, dense or routed, is `ExactOn` where its experts' part, `B`'s

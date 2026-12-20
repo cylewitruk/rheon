@@ -363,6 +363,8 @@ pub enum LoadedDeclaration<
     Experts(Option<FeedOf<C::Feed, B, Q>>, K::Weights<B>),
     /// A token part's, and whether the host gathers its tables' rows.
     Tokens(TokensLoaded<C, B, Q, H>, bool),
+    /// Nothing, of experts declared for their records alone: it keeps their place among the declarations.
+    Records,
 }
 
 /// The settings and weights of feed `F`.
@@ -627,6 +629,7 @@ where
                 .load(cx, &declared.name.full(prefix), &opening)?;
             LoadedDeclaration::Tokens(loaded, opening.opened.get())
         }
+        Declaration::Records(_) => LoadedDeclaration::Records,
     })
 }
 
