@@ -20,3 +20,5 @@ pub mod ffn;
 pub mod moe;
 pub mod residual;
 pub mod ssm;
+#[cfg(feature = "testing")]
+pub mod testing;

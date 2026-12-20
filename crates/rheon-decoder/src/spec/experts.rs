@@ -16,9 +16,10 @@ use rheon_layers::{
     base::{Add, Linear, load},
     ffn::SwigluParams,
     moe::{
-        Best, MakeRouted, MoeCombine, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
-        PackedRoutes, Parted, PartedParams, PartedWeights, Pick, RouteSteps, Routes, RunsExperts,
-        Score, Swiglu, Table, Weigh, check_route_sizes, router_values,
+        Best, Fused, MakeRouted, MoeCombine, MoeRouter, Normalize, OfScores, OfScoresParams,
+        OnHost, Own, Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, RouteSteps,
+        RouterParams, RouterWeights, Routes, RunsExperts, Score, Sigmoid, Swiglu, Table, Weigh,
+        check_route_sizes, router_values,
     },
 };
 
@@ -78,7 +79,51 @@ impl ExpertsChoice for NoExperts {
 /// built::<RoutedExperts<Swiglu, Parted<Softmax, Best, OfScores>, OnHost, ByParts>>();
 /// ```
 ///
-/// What runs experts from routes that stay on the device runs the backend's own kernels:
+/// What runs experts from routes that stay on the device, listed or started early, takes routes finished there, the fused one's
+/// say:
+///
+/// ```
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::Dense;
+/// use rheon_decoder::spec::{ExpertsOn, RoutedExperts};
+/// use rheon_experts::Resident;
+/// use rheon_layers::moe::{Early, Fused, Listed, Swiglu};
+///
+/// fn built<X: ExpertsOn<Backend, Dense, Resident<Backend>>>() {}
+///
+/// built::<RoutedExperts<Swiglu, Fused, Listed>>();
+/// built::<RoutedExperts<Swiglu, Fused, Early>>();
+/// ```
+///
+/// Not a route whose picks land on the host, listed:
+///
+/// ```compile_fail,E0277
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::Dense;
+/// use rheon_decoder::spec::{ExpertsOn, RoutedExperts};
+/// use rheon_experts::Resident;
+/// use rheon_layers::moe::{Best, Listed, OfScores, Parted, Softmax, Swiglu};
+///
+/// fn built<X: ExpertsOn<Backend, Dense, Resident<Backend>>>() {}
+///
+/// built::<RoutedExperts<Swiglu, Parted<Softmax, Best, OfScores>, Listed>>();
+/// ```
+///
+/// Or started early:
+///
+/// ```compile_fail,E0277
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::Dense;
+/// use rheon_decoder::spec::{ExpertsOn, RoutedExperts};
+/// use rheon_experts::Resident;
+/// use rheon_layers::moe::{Best, Early, OfScores, Parted, Softmax, Swiglu};
+///
+/// fn built<X: ExpertsOn<Backend, Dense, Resident<Backend>>>() {}
+///
+/// built::<RoutedExperts<Swiglu, Parted<Softmax, Best, OfScores>, Early>>();
+/// ```
+///
+/// And it runs the backend's own kernels, listed:
 ///
 /// ```compile_fail,E0277
 /// use rheon_backend_cpu::Backend;
@@ -90,6 +135,20 @@ impl ExpertsChoice for NoExperts {
 /// fn built<X: ExpertsOn<Backend, Dense, Resident<Backend>>>() {}
 ///
 /// built::<RoutedExperts<Swiglu, Packed<Softmax, Best, OfScores>, Listed, ByParts>>();
+/// ```
+///
+/// Or started early:
+///
+/// ```compile_fail,E0277
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::Dense;
+/// use rheon_decoder::spec::{ExpertsOn, RoutedExperts};
+/// use rheon_experts::Resident;
+/// use rheon_layers::moe::{ByParts, Early, Fused, Swiglu};
+///
+/// fn built<X: ExpertsOn<Backend, Dense, Resident<Backend>>>() {}
+///
+/// built::<RoutedExperts<Swiglu, Fused, Early, ByParts>>();
 /// ```
 pub struct RoutedExperts<K, R, W = OnHost, E = Own>(PhantomData<Picked<K, R, W, E>>);
 
@@ -261,13 +320,19 @@ pub trait RouteChoice: Describe {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` makes no router's weights of a spec on `{B}`",
     label = "this doesn't implement `RouteOn<{B}>`",
-    note = "`Parted` routes do, and `Packed` routes that pick the best by score, on a backend that runs them"
+    note = "`Parted` routes do, `Packed` routes that pick the best by score and the `Fused` one, on a backend that runs them"
 )]
 pub trait RouteOn<B: Backend>:
     RouteChoice + Routes<B, Params = <Self as RouteChoice>::Settings>
 {
-    /// The weights of a router of `matrix`, `[experts, hidden]` in `f32`, picking by `pick`.
-    fn weights(matrix: B::Buffer, pick: <Self::Pick as Pick>::Weights) -> Self::Weights;
+    /// The weights of a router of `matrix`, `[experts, hidden]` in `f32` on the host, picking by `pick`, for rows routed as `settings`
+    /// say: uploaded to `backend` as the route keeps them. Fails where the backend does.
+    fn weights(
+        backend: &B,
+        settings: &Self::Settings,
+        matrix: &[f32],
+        pick: <Self::Pick as Pick>::Weights,
+    ) -> Result<Self::Weights>;
 }
 
 /// [`Parted`]'s and [`Packed`]'s description: where their logits round, the order in which a row's picks are added up, how picks are
@@ -530,13 +595,18 @@ where
     P: PickChoice,
     W: WeighChoice,
 {
-    fn weights(matrix: B::Buffer, pick: P::Weights) -> PartedWeights<B, P::Weights> {
-        PartedWeights {
-            matrix,
+    fn weights(
+        backend: &B,
+        _: &Self::Settings,
+        matrix: &[f32],
+        pick: P::Weights,
+    ) -> Result<PartedWeights<B, P::Weights>> {
+        Ok(PartedWeights {
+            matrix: load::f32s(backend, matrix)?,
             bias: None,
             pick,
             eligible: Vec::new(),
-        }
+        })
     }
 }
 
@@ -547,13 +617,87 @@ where
     S: Score,
     W: WeighChoice,
 {
-    fn weights(matrix: B::Buffer, pick: Vec<f32>) -> PartedWeights<B, Vec<f32>> {
-        PartedWeights {
-            matrix,
+    fn weights(
+        backend: &B,
+        _: &Self::Settings,
+        matrix: &[f32],
+        pick: Vec<f32>,
+    ) -> Result<PartedWeights<B, Vec<f32>>> {
+        Ok(PartedWeights {
+            matrix: load::f32s(backend, matrix)?,
             bias: None,
             pick,
             eligible: Vec::new(),
+        })
+    }
+}
+
+/// [`Fused`]'s description: how its picks are weighed and added up. Its scores are a sigmoid of `f32` logits, and its picks the best by
+/// score and the bias its router names, if any.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FusedSpec {
+    /// When a row's weights are divided by their sum.
+    pub normalize: Normalize,
+    /// Multiplies them.
+    pub scale: f32,
+    /// The order in which a row's picks are added up.
+    pub order: CombineOrder,
+}
+
+impl Describe for Fused {
+    type Description = FusedSpec;
+}
+
+/// The backend's own router, finished on the device.
+impl RouteChoice for Fused {
+    type Score = Sigmoid;
+    type Pick = Best;
+    type Settings = RouterParams;
+
+    const PICKS_BY_BIAS: bool = true;
+
+    fn logits(_: &FusedSpec, _: DType) -> DType {
+        DType::F32
+    }
+
+    fn check(_: &FusedSpec, _: PickSizes) -> Result<()> {
+        Ok(())
+    }
+
+    fn pick(_: &FusedSpec, bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
+        Best::weights(&(), bias)
+    }
+
+    fn settings(desc: &FusedSpec, rows: Activations, experts: usize, top: usize) -> RouterParams {
+        RouterParams {
+            dtype: rows.dtype,
+            hidden: rows.width,
+            experts,
+            top,
+            normalize: desc.normalize,
+            scale: desc.scale,
+            order: desc.order,
         }
+    }
+}
+
+/// Its matrix and bias uploaded: a bias of zeros where its router names none.
+impl<B: MoeRouter> RouteOn<B> for Fused {
+    fn weights(
+        backend: &B,
+        settings: &RouterParams,
+        matrix: &[f32],
+        bias: Vec<f32>,
+    ) -> Result<RouterWeights<B>> {
+        let bias = if bias.is_empty() {
+            vec![0.0; settings.experts]
+        } else {
+            bias
+        };
+        Ok(RouterWeights {
+            matrix: load::f32s(backend, matrix)?,
+            bias: load::f32s(backend, &bias)?,
+        })
     }
 }
 
@@ -964,7 +1108,8 @@ where
         let mut gates = BTreeMap::new();
         resolved.each_router(loader.format, loader.source, |key, router| {
             let pick = R::pick(&spec.route, router.pick)?;
-            gates.insert(key, R::weights(loader.f32s(&router.matrix)?, pick));
+            let weights = R::weights(loader.backend, &route, &router.matrix, pick)?;
+            gates.insert(key, weights);
             Ok(())
         })?;
 

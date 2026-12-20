@@ -26,8 +26,8 @@ pub use route::{
     router_values,
 };
 pub use routed::{
-    ExactMoeRouted, ExactRouted, Kept, Listed, Lists, MakeRouted, MoeEarly, MoeRouted, OnHost,
-    RunsRouted, Started, check_early, check_list, check_rest, check_routed,
+    Early, ExactMoeRouted, ExactRouted, Kept, Listed, Lists, MakeRouted, MoeEarly, MoeRouted,
+    OnHost, RunsRouted, Started, check_early, check_list, check_rest, check_routed,
 };
 
 use std::{collections::BTreeSet, ptr};

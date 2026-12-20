@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Fixtures for tests of other crates: a way to run experts that counts what it runs from routes on the device.
+testing = []
+
 [dependencies]
 rheon-core.workspace = true
 rheon-sample.workspace = true

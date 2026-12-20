@@ -36,9 +36,9 @@ pub use compare::{
     ngram_hash, tree,
 };
 pub use experts::{
-    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, HostRouter, OfScoresSpec,
-    PickChoice, PickSizes, RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec,
-    RoutesSpec, TokenTable, WeighChoice,
+    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, FusedSpec, HostRouter,
+    OfScoresSpec, PickChoice, PickSizes, RouteChoice, RouteOn, RouteSpec, RoutedExperts,
+    RoutedKind, RouterSpec, RoutesSpec, TokenTable, WeighChoice,
 };
 pub use load::{
     DraftKind, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys, LoadMixer,

@@ -16,7 +16,8 @@ serde_json.workspace = true
 [dev-dependencies]
 half.workspace = true
 rheon-backend-cpu.workspace = true
-rheon-experts.workspace = true
+rheon-experts = { workspace = true, features = ["testing"] }
+rheon-layers = { workspace = true, features = ["testing"] }
 rheon-parallel-expert.workspace = true
 rheon-transport.workspace = true
 rheon-testing.workspace = true

@@ -16,20 +16,20 @@ use rheon::{
     builder::{
         composed::FromSpec,
         guesser::Routers,
-        store::{Faded, OnDemand},
+        store::{Faded, Given, OnDemand},
     },
     cpu::Backend,
     decoder::{
         Gated, NoDraft, NoTokens, Table, Work,
         spec::{
             AttentionSpec, Choices, Composed, Declaration, Describe, ExpertsOn, ExpertsSpec,
-            GatedSpec, GroupedSpec, HeadSizes, Name, OfScoresSpec, Passed, PlainSpec, Resolved,
-            RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec, TableSpec, TokenTable,
-            UsedState, build_with,
+            FusedSpec, GatedSpec, GroupedSpec, HeadSizes, Name, OfScoresSpec, Passed, PlainSpec,
+            Resolved, RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec, TableSpec,
+            TokenTable, UsedState, build_with,
         },
     },
     experts_store::Home,
-    experts_store::{Resident, SourceReader},
+    experts_store::{Resident, SourceReader, testing::KeepAll},
     family::{
         self, ConfigSource, Family, Names, Reads, Release, Routed, Size, Sizes, Specced, Tensors,
         tagged_as,
@@ -38,10 +38,11 @@ use rheon::{
         attn::{Softmax as Combine, sources::All},
         ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
         moe::{
-            Best, ByParts, Listed, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
-            Parted, PartedParams, Softmax, Swiglu, Table as ByTable, parted_rows,
+            Best, ByParts, Early, Fused, Listed, Normalize, OfScores, OfScoresParams, OnHost, Own,
+            Packed, Parted, PartedParams, Softmax, Swiglu, Table as ByTable, parted_rows,
         },
         residual::{NormRounding, Plain},
+        testing::{self as counted, Counting},
     },
     mixers::{Attention, Grouped, NoNorms, NoRotation},
     safetensors::Checkpoint,
@@ -77,6 +78,12 @@ type InParts = Picked<Parted<Softmax, Best, OfScores>, OnHost, ByParts>;
 
 /// Routes that land on the host, each token's experts its table's.
 type Tabled = Picked<Parted<Softmax, ByTable, OfScores>, OnHost>;
+
+/// The fused route, landed on the host.
+type FusedLanding = Picked<Fused, OnHost>;
+
+/// The fused route, layers started early from it, counted.
+type FusedEarly = Picked<Fused, Counting<Early>>;
 
 /// The experts of a made-up model, in `Dense`.
 type Experts = Set<Swiglu, Dense, Own>;
@@ -164,6 +171,17 @@ impl<S: 'static> Route for Packed<S, Best, OfScores> {
     }
 }
 
+/// The fused route, finished on the device: its scores a sigmoid, whatever the made-up route's.
+impl Route for Fused {
+    fn described(route: RouteSpec<OfScoresSpec>, _: &Config) -> FusedSpec {
+        FusedSpec {
+            normalize: route.weigh.normalize,
+            scale: route.weigh.scale,
+            order: route.order,
+        }
+    }
+}
+
 /// A made-up table: each token's experts those after its number.
 impl<S: 'static> Route for Parted<S, ByTable, OfScores> {
     fn described(
@@ -180,8 +198,8 @@ impl<S: 'static> Route for Parted<S, ByTable, OfScores> {
     }
 }
 
-/// Routes `R` to `top` of `experts` of the made-up model of `c`, scored by a softmax of logits of the rows' type, their weights divided
-/// by their sum.
+/// Routes `R` to `top` of `experts` of the made-up model of `c`, their weights divided by their sum; where `R` is described as `Parted`'s
+/// and `Packed`'s are, scored by a softmax of logits of the rows' type.
 fn routes<R: Route>(c: &Config) -> RoutesSpec<R::Description> {
     let route = RouteSpec {
         rounded: true,
@@ -665,6 +683,28 @@ fn a_route_by_a_table_of_tokens_is_guessed_nothing_of_and_runs_through_the_build
         guessed.is_none_or(|[guessed, _]| guessed == 0),
         "{guessed:?}"
     );
+}
+
+#[test]
+fn layers_started_early_from_the_fused_route_through_the_builder_are_the_ones_built_by_hand() {
+    let c = Config::routed();
+    let file = Arc::new(with_bias(&weights(&c), &c));
+    let every = c.layers * c.experts;
+
+    // Picking by a bias besides its scores. Built by hand, its routes landed on the host; through the builder, its experts read from
+    // the tensors given and kept, layers started early with them.
+    let want = composed(spec_of::<FusedLanding, _, _, _>(&c, &picking(&c)), &file).unwrap();
+    let mut ready = Engine::composed(spec_of::<FusedEarly, _, _, _>(&c, &picking(&c)))
+        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_experts(|experts| experts.cached_in(OnDemand::keeping(KeepAll).reading(Given)))
+        .with_settings(settings(every, &[]))
+        .build()
+        .unwrap();
+    let model = ready.engine().model();
+    assert_eq!(steps(model, model.config(), model.state().unwrap()), want);
+    ready.finish(Ok(())).unwrap();
+    assert!(counted::started() > 0);
 }
 
 #[test]
@@ -1406,8 +1446,8 @@ fn a_bias_to_pick_by_changes_a_routes_picks_and_a_packed_route_that_runs_refuses
     let picked = composed(spec_of::<Landing, _, _, _>(&c, &picking(&c)), &file).unwrap();
     assert_ne!(plain, picked);
 
-    // A route that stays on the device picks by its scores alone: refused before the bias is read, and before the decoder's weights
-    // are uploaded.
+    // A packed route, finished on the device, picks by its scores alone: refused before the bias is read, and before the decoder's
+    // weights are uploaded.
     let unread = weights(&c);
     let got = composed(spec_of::<Staying, _, _, _>(&c, &picking(&c)), &unread).map(drop);
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("takes none"));
