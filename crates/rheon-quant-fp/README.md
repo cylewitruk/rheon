@@ -8,8 +8,7 @@ run checkpoints stored like DeepSeek-V4.1's.
 
 `BlockFloat` is a `QuantFormat` of `rheon-core`: the `Q` of the op families' `Linear<Q>`, made from a config's
 `quantization_config` (`FromFiles`). `ScaledRows` reads a table of such rows behind `rheon-core`'s `TableRows`, as DeepSeek-V4.1's
-n-gram tables are. Each backend reads it behind its `quant-fp` feature, as does the facade (`rheon::quant_fp`), whose `deepseek4`
-feature turns it on. It depends on `rheon-core` alone, besides `half` and `serde`. [The crate's documentation](src/lib.rs) has the
+n-gram tables are. Each backend reads it behind its `quant-fp` feature, as does the facade (`rheon::quant_fp`). It depends on `rheon-core` alone, besides `half` and `serde`. [The crate's documentation](src/lib.rs) has the
 layouts and the order of a product's sums.
 
 ## How it is used

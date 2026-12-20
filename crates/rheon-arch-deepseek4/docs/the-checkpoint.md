@@ -50,7 +50,7 @@ Counted from the sizes above, not measured in a run:
 No reference runs the whole checkpoint here, so this shows no distance from the authors' code.
 
 - **Every tensor the family asks for** is there, stored as the table says: the checkpoint mapped on the CPU, with 8 slots for
-  experts (`every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says`, in `crates/rheon/tests/deepseek4.rs`).
+  experts (`every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says`, in `tests/builder.rs`).
 - **Greedy tokens:** through the builder by ids, from its own shards, on a 48 GB Apple silicon host's GPU with 16 GiB of slots,
   64 tokens after each of two prompts (15 and 705 ids) are coherent and answer them
   (`the_checkpoints_greedy_tokens_are_printed`, same file). It takes the `rheon` program's settings over the tuning: a file, as

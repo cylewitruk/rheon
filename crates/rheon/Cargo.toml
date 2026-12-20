@@ -26,13 +26,10 @@ quant-fp = [
 ]
 # The link between Apple hosts over Thunderbolt RDMA, for ranks on Metal: `rheon-transport-jaccl`, and the Metal backend.
 transport-apple-rdma = ["backend-metal", "dep:rheon-transport-jaccl"]
-# A family's model, and what the builder takes of it.
-deepseek4 = ["quant-fp", "dep:rheon-arch-deepseek4"]
 # A made-up family that belongs to none, for tests of what builds and runs any model, on any backend; and the engine's suites, which a
 # model's tests declare.
 testing = [
     "dep:rheon-testing",
-    "rheon-arch-deepseek4?/testing",
     "rheon-chat/testing",
     "rheon-parallel-expert/testing",
     "rheon-predict/testing",
@@ -44,7 +41,6 @@ testing = [
 rheon-core.workspace = true
 rheon-backend-cpu = { workspace = true, optional = true }
 rheon-backend-cuda = { workspace = true, optional = true }
-rheon-arch-deepseek4 = { workspace = true, optional = true }
 rheon-layers.workspace = true
 rheon-experts.workspace = true
 rheon-quant-mlx = { workspace = true, optional = true }

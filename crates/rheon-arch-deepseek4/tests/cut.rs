@@ -51,18 +51,13 @@
 //! CPU's read in the test's scratch directory before Metal reads them:
 //!
 //! ```text
-//! cargo nextest run --release -p rheon --all-features --test deepseek4_cut --run-ignored only -j 1 \
+//! cargo nextest run --release -p rheon-arch-deepseek4 --test cut --run-ignored only -j 1 \
 //!     -E 'test(bounds_are_measured)'
-//! cargo nextest run --release -p rheon --all-features --test deepseek4_cut --run-ignored only -j 1 \
+//! cargo nextest run --release -p rheon-arch-deepseek4 --test cut --run-ignored only -j 1 \
 //!     -E 'not test(bounds_are_measured)'
 //! ```
 
-#![cfg(all(
-    target_os = "macos",
-    feature = "backend-cpu",
-    feature = "backend-metal",
-    feature = "deepseek4"
-))]
+#![cfg(target_os = "macos")]
 
 use std::{
     assert_matches,
@@ -76,15 +71,8 @@ use std::{
 
 use rheon::{
     Architecture, DType, Engine, Result, Routing, TensorDesc, TensorView,
-    builder::{
-        ReadyAlone, RoutedModel,
-        deepseek4::{DeepSeek4, DeepSeek4Family, TUNING},
-        sections::EngineSettings,
-    },
+    builder::{ReadyAlone, RoutedModel, sections::EngineSettings},
     decoder::spec::{Resolved, Running},
-    deepseek4::{
-        CANDIDATES, Config, DeepSeekChoices, HOME, entries_name, picks_name, spec, token_map,
-    },
     family::{Family as _, Tensors},
     ir::{Bindings, Block, Bound, Mix, StepPlan, ValueId, ValueKind},
     layers::{
@@ -101,7 +89,7 @@ use rheon_testing::{baselines::StateBytes, values};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value as Json, json};
 
-use rheon::deepseek4::testing::{
+use rheon_arch_deepseek4::testing::{
     T,
     compare::{
         allowance_among, allowance_needed, block_scores, kept_blocks, logits_share, logits_within,
@@ -112,6 +100,11 @@ use rheon::deepseek4::testing::{
         At, Model, Runs, Seq, StateParams, caches, chose_alike, picks_of, plan_of, shape_of,
         state_params_of, step_watched,
     },
+};
+use rheon_arch_deepseek4::{
+    CANDIDATES, Config, DeepSeekChoices, HOME, entries_name,
+    family::{DeepSeek4, DeepSeek4Family, TUNING},
+    picks_name, spec, token_map,
 };
 
 /// Rows of a checked prompt allowed past `E`, each with its cap as a share of the row's largest logit: `(prompt, row, cap)`.

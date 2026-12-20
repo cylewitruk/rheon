@@ -1736,7 +1736,6 @@ dependencies = [
  "half",
  "jaccl-rs",
  "rheon",
- "rheon-arch-deepseek4",
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",
@@ -1769,6 +1768,7 @@ name = "rheon-arch-deepseek4"
 version = "0.1.0"
 dependencies = [
  "half",
+ "rheon",
  "rheon-arch-deepseek4",
  "rheon-backend-cpu",
  "rheon-backend-cuda",

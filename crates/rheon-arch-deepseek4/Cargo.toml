@@ -1,6 +1,6 @@
 [package]
 name = "rheon-arch-deepseek4"
-description = "DeepSeek-V4.1 for rheon: its settings, the names of its tensors, its token map and n-grams, and its choices."
+description = "DeepSeek-V4.1 for rheon: its settings, the names of its tensors, its token map and n-grams, and its choices; and its family and model for the builder."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -29,12 +29,16 @@ rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true
 
+# The builder's family; the builder is Unix-only.
+[target.'cfg(unix)'.dependencies]
+rheon.workspace = true
+
 [dev-dependencies]
+rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-fp", "quant-mlx", "testing"] }
 rheon-arch-deepseek4 = { path = ".", features = ["testing"] }
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-fp"] }
 rheon-backend-cuda = { workspace = true, features = ["quant-fp"] }
-rheon-tokens.workspace = true
 rheon-testing = { workspace = true, features = ["baselines"] }
 rheon-weights-safetensors.workspace = true
 
@@ -42,6 +46,7 @@ rheon-weights-safetensors.workspace = true
 rheon-experts-ssd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+rheon = { workspace = true, features = ["backend-metal"] }
 rheon-backend-metal = { workspace = true, features = ["quant-fp"] }
 
 [lints]

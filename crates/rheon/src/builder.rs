@@ -120,8 +120,6 @@
 //! ```
 
 pub mod composed;
-#[cfg(feature = "deepseek4")]
-pub mod deepseek4;
 pub mod detect;
 pub mod family;
 pub mod guesser;

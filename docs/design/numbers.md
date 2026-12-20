@@ -187,7 +187,7 @@ checkpoint](../../crates/rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md), 
   bit; each row's logits after each layer within 10^-6 of its largest, a row past it only with its difference traced and explained (one
   is, held to 6 · 10^-5), and the best token the same where theirs is clear; `Native`'s picks by the score-error rule. Metal's whole
   model has the CPU's routes, picks and candidates, and logits within `1 / 16` of the CPU's largest. The cut's bounds, most twice what
-  another prompt measures and some with a floor or fixed (`rheon/tests/deepseek4_cut.rs`, run by hand), changed their form twice after earlier ones failed
+  another prompt measures and some with a floor or fixed (`rheon-arch-deepseek4/tests/cut.rs`, run by hand), changed their form twice after earlier ones failed
   on the prompts they check, so they [describe Metal's distance more than they test it](../../crates/rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md#metal-against-rheons-cpu-stage-by-stage).
 - Fixtures are made by `generate*.py` scripts beside each crate's tests, which import the authors' code and copy none. A
   capture is used once two captures of the same run are bitwise equal. Captured tensors of real models stay out of this

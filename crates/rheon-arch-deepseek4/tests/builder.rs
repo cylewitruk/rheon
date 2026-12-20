@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1 through the builder: the made-up model's folder, by ids, gives the bytes of its engine made of its spec, on the CPU
 //! and on Metal; and every tensor the family loads of a checkpoint is there, stored as the checkpoint's headers say it is. Given its config in code, it holds to the tensors it reads, and one that doesn't hold together is refused before they are opened.
 
-#![cfg(all(unix, feature = "backend-cpu", feature = "deepseek4"))]
+#![cfg(unix)]
 
 use std::{
     borrow::Cow,
@@ -15,12 +15,8 @@ use std::{
 use rheon::{
     Backend, BlockEncoding, DType, Engine, ExpertCatalog, ExpertKey, ExpertStore, Experts, Listed,
     Minifloat, Result, ScaleRule, TensorSource, TensorView,
-    builder::{
-        deepseek4::{DeepSeek4, TUNING},
-        store::{self, ExpertFiles, MakeStore, OnDemand},
-    },
+    builder::store::{self, ExpertFiles, MakeStore, OnDemand},
     decoder::spec::build_shared,
-    deepseek4::{self, Config, Layer, NGramSettings},
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
     family::{ConfigSource, Tensors},
@@ -33,17 +29,19 @@ use rheon::{
     testing::given::{Configs, holds_given_config, sourced, stepped, without_config},
     transport::inproc,
 };
-#[cfg(all(feature = "quant-mlx", feature = "testing"))]
 use rheon::{
     Dense, HostMatrix as _, QuantFormat as _, TensorDesc, TensorFile,
     quant_mlx::{Affine, AffineParams},
     safetensors::{self, Laid},
     testing::forms::{apart, copies, in_groups, said},
 };
-#[cfg(all(target_os = "macos", feature = "backend-metal"))]
+#[cfg(target_os = "macos")]
 use rheon::{builder::sections::RoutedSettings, migrate::MigrateSettings, timed};
+use rheon_arch_deepseek4::{
+    self as deepseek4, Config, Layer, NGramSettings,
+    family::{DeepSeek4, TUNING},
+};
 use rheon_testing::folder::Folder as Made;
-#[cfg(all(feature = "quant-mlx", feature = "testing"))]
 use rheon_testing::values;
 use rheon_tokens::Tokens;
 use serde::Deserialize as _;
@@ -54,7 +52,7 @@ const PROMPT: [u32; 10] = [0, 17, 5, 230, 41, 9, 100, 3, 77, 12];
 /// Tokens decoded after it, at most.
 const NEW: usize = 12;
 /// Tokens decoded after each prompt of the real checkpoint's, at most.
-#[cfg(all(target_os = "macos", feature = "backend-metal"))]
+#[cfg(target_os = "macos")]
 const OBSERVED: usize = 64;
 /// The most likely tokens reported with each pick.
 const TOP: u8 = 4;
@@ -239,7 +237,7 @@ fn the_made_up_model_through_the_builder_is_its_spec_on_the_cpu() {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "backend-metal"))]
+#[cfg(target_os = "macos")]
 #[test]
 fn the_made_up_model_through_the_builder_is_its_spec_on_metal() {
     let made = made_up();
@@ -254,15 +252,12 @@ fn the_made_up_model_through_the_builder_is_its_spec_on_metal() {
 
 /// The most a log probability may differ between the model in affine and over the same values plain, its activations in `bf16`: chosen
 /// before it was run, as four steps of `bf16` at a logit between 8 and 16.
-#[cfg(all(feature = "quant-mlx", feature = "testing"))]
 const LIMIT: f32 = 0.25;
 
 /// A tensor's type without a `DType`, its shape and its bytes.
-#[cfg(all(feature = "quant-mlx", feature = "testing"))]
 type Raw<'a> = (&'a str, &'a [usize], &'a [u8]);
 
 /// `file`, then `raw`'s tensors, by name, as a folder of `config`.
-#[cfg(all(feature = "quant-mlx", feature = "testing"))]
 fn folder_with(tag: &str, config: &str, file: &TensorFile, raw: &[(String, Raw<'_>)]) -> Made {
     let typed = (file.tensors.iter()).map(|(name, (desc, bytes))| {
         let laid = Laid::new(name.as_str(), desc, 0..0);
@@ -298,7 +293,6 @@ fn folder_with(tag: &str, config: &str, file: &TensorFile, raw: &[(String, Raw<'
 
 /// The made-up model with the values of its matrices quantized in affine, which round no product's input, says what the same values
 /// say plain: the model's own code over unquantized matrices, whose products round none either. Its tables stay as they are.
-#[cfg(all(feature = "quant-mlx", feature = "testing"))]
 #[test]
 fn in_affine_it_says_what_its_values_say_without_rounded_inputs() {
     let made = made_up();
@@ -584,7 +578,6 @@ fn every_tensor_the_family_loads_of_the_made_up_checkpoint_is_stored_as_its_form
 }
 
 /// One more matrix in a layer than the model loads is told: that the form of each is looked at loads none.
-#[cfg(all(feature = "quant-mlx", feature = "testing"))]
 #[test]
 fn a_tensor_that_is_looked_at_and_not_loaded_is_told() {
     let made = made_up();
@@ -623,7 +616,7 @@ fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() 
 /// here. Its settings are layered as the `rheon` program's are: the tuning, then the file `DEEPSEEK_V41_SETTINGS` names, as
 /// `--settings` reads it, then each `path=value` of `DEEPSEEK_V41_SET`, separated by white space, as `--set` reads it
 /// (`DEEPSEEK_V41_SET='store.gib=24 guesses.ahead=[4,4]'`). It prints those the model doesn't read, and what its guesser guessed.
-#[cfg(all(target_os = "macos", feature = "backend-metal"))]
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT, and prompts, in DEEPSEEK_V41_PROMPTS"]
 fn the_checkpoints_greedy_tokens_are_printed() {
