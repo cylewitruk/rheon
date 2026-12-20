@@ -819,6 +819,7 @@ dependencies = [
  "rheon-layers",
  "rheon-queue",
  "rheon-sample",
+ "rheon-settings",
 ]
 
 [[package]]
@@ -840,6 +841,7 @@ name = "rheon-core"
 version = "0.1.0"
 dependencies = [
  "half",
+ "rheon-settings",
  "serde",
  "serde_json",
 ]

@@ -12,7 +12,7 @@ wrong type is an error, never a silent default.
 
 It knows nothing of rheon's engine and depends on no other rheon crate. The facade re-exports it as `rheon::settings`, and the
 builder's `with_settings` step takes a `Settings`: each part reads its own section there (the builder's are in
-`rheon::builder::sections`; GLM-5's and Qwen4's model sections are in their crates' `family` modules). `rheon-cli` layers presets,
+`rheon::builder::sections`, a backend's in `rheon_core::prepare`; GLM-5's and Qwen4's model sections are in their crates' `family` modules). `rheon-cli` layers presets,
 files and the command line's changes; `rheon-bench` reads its cases with it. [Composition](../../docs/design/composition.md#builder)
 owns how the builder uses it.
 

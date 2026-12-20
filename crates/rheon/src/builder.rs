@@ -28,7 +28,7 @@
 //! ```
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, builder::Prepare, layers::base::{BestTokens, ChooseTokens}, testing::{MadeUp, Ops}};
+//! # use rheon::{Engine, prepare::Prepare, layers::base::{BestTokens, ChooseTokens}, testing::{MadeUp, Ops}};
 //! # fn no_tensors(backend: impl Prepare + Ops + BestTokens + ChooseTokens) {
 //! let ready = Engine::for_model::<MadeUp>().using_backend(backend).build();
 //! # }
@@ -108,7 +108,7 @@
 //! And a rank that serves experts builds no engine:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+//! # use rheon::{Dense, Engine, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
 //! # use rheon::{testing::{MadeUpRouted, RoutedOps}, transport::inproc::Server};
 //! # fn serving<B: Prepare + RoutedOps>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) {
 //! let ready = Engine::for_model::<MadeUpRouted>()
@@ -124,7 +124,7 @@ pub mod detect;
 pub mod family;
 pub mod guesser;
 pub mod link;
-#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+#[cfg(all(feature = "transport-apple-rdma", target_os = "macos"))]
 pub mod metal;
 pub mod parts;
 pub mod placement;
@@ -146,6 +146,7 @@ use rheon_core::{
     Architecture, Backend, Drive, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore,
     Experts, FromFiles, Layered, Listed, Numbers, ReadBack, Result, SequenceState, TensorSource,
     ir::{Scored, StepShape},
+    prepare::{Hold as _, Prepare},
 };
 use rheon_decoder::spec::{Choices, ExpertsChoice, RoutedKind, Spec};
 use rheon_experts::Recording;
@@ -157,7 +158,7 @@ use rheon_layers::{
 use rheon_parallel_expert::{self as parallel, FromCatalog, Has, Marks, Placement, Told};
 use rheon_predict::Accuracy;
 use rheon_sample::TokenEngine;
-use rheon_settings::{self as settings, Settings};
+use rheon_settings::Settings;
 use rheon_transport::Requests;
 use serde_json::{Map, Value, json};
 
@@ -590,50 +591,6 @@ where
         let parts = (stored, guessing, linking);
         let agreement = (&folder, settings.build.validation);
         serve(&folder.source, agreement, made, parts, link, self.experts)
-    }
-}
-
-/// A backend the builder prepares, once its settings are read: what it keeps while it runs, such as a hold that keeps it awake.
-pub trait Prepare: Backend + Sized {
-    /// What it keeps, finished where the engine ends.
-    type Hold: Hold;
-    /// Its settings.
-    type Settings;
-
-    /// Reads them, for a model with routed experts if `experts`.
-    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<Self::Settings>;
-
-    /// Prepares it as `settings` say.
-    fn prepare(self, settings: &Self::Settings) -> Result<(Arc<Self>, Self::Hold)>;
-}
-
-/// What a backend keeps while an engine runs on it, from its [preparation](Prepare): ended with the engine, saying how it went.
-pub trait Hold {
-    /// Ends it: fails if what it did while held did, as a hold that keeps a device awake fails if a launch did.
-    fn finish(self) -> Result<()>;
-
-    /// Ends it after a run that came to `outcome`: the run's failure first, then its own.
-    fn after<R>(self, outcome: Result<R>) -> Result<R>
-    where
-        Self: Sized,
-    {
-        let held = self.finish();
-        let outcome = outcome?;
-        held.map(|()| outcome)
-    }
-}
-
-/// Nothing kept.
-impl Hold for () {
-    fn finish(self) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// Kept if asked for.
-impl<H: Hold> Hold for Option<H> {
-    fn finish(self) -> Result<()> {
-        self.map_or(Ok(()), H::finish)
     }
 }
 
@@ -1993,74 +1950,5 @@ where
 
     fn recording(&self) -> Option<Arc<Recording>> {
         Self::recording(self)
-    }
-}
-
-/// The CPU needs nothing prepared.
-#[cfg(feature = "backend-cpu")]
-impl Prepare for rheon_backend_cpu::Backend {
-    type Hold = ();
-    type Settings = sections::BackendSettings;
-
-    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<Self::Settings> {
-        sections::BackendSettings::read(settings, experts)
-    }
-
-    fn prepare(self, _: &Self::Settings) -> Result<(Arc<Self>, ())> {
-        Ok((Arc::new(self), ()))
-    }
-}
-
-/// CUDA keeps the freed memory that the settings name.
-#[cfg(feature = "backend-cuda")]
-impl Prepare for rheon_backend_cuda::Backend {
-    type Hold = ();
-    type Settings = sections::BackendSettings;
-
-    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<Self::Settings> {
-        sections::BackendSettings::read(settings, experts)
-    }
-
-    fn prepare(self, settings: &Self::Settings) -> Result<(Arc<Self>, ())> {
-        self.keep_freed(settings.keep_freed()?);
-        Ok((Arc::new(self), ()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{assert_matches, cell::Cell};
-
-    use super::*;
-
-    /// A hold that fails with its reason when finished, if it has one, and marks that it was.
-    struct Failing<'a>(Option<&'static str>, &'a Cell<bool>);
-
-    impl Hold for Failing<'_> {
-        fn finish(self) -> Result<()> {
-            self.1.set(true);
-            self.0.map_or(Ok(()), |why| Err(Error::Backend(why.into())))
-        }
-    }
-
-    #[test]
-    fn a_hold_ends_after_the_run_and_the_runs_failure_comes_first() {
-        let finished = Cell::new(false);
-
-        // A hold that ends well leaves the run's outcome alone.
-        assert_matches!(Failing(None, &finished).after(Ok(7)), Ok(7));
-        assert_matches!(().after(Ok(7)), Ok(7));
-        assert_matches!(None::<Failing<'_>>.after(Ok(7)), Ok(7));
-
-        // One that fails fails a run that didn't, with its reason.
-        let failed = Some(Failing(Some("a launch failed"), &finished)).after(Ok(7));
-        assert_matches!(failed, Err(Error::Backend(why)) if why == "a launch failed");
-
-        // A run that failed says its own failure, and the hold is finished all the same.
-        finished.set(false);
-        let run = Err(Error::InvalidConfig("the run".into()));
-        let failed: Result<()> = Failing(Some("a launch failed"), &finished).after(run);
-        assert_matches!(failed, Err(Error::InvalidConfig(why)) if why == "the run");
-        assert!(finished.get());
     }
 }

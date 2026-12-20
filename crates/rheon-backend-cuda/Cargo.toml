@@ -14,6 +14,7 @@ quant-mlx = ["dep:rheon-quant-mlx"]
 cudarc.workspace = true
 half.workspace = true
 rheon-core.workspace = true
+rheon-settings.workspace = true
 rheon-layers.workspace = true
 rheon-sample.workspace = true
 rheon-quant-fp = { workspace = true, optional = true }

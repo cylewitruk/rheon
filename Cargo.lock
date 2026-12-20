@@ -1912,6 +1912,7 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
+ "rheon-settings",
  "rheon-testing",
  "rheon-transport",
  "rheon-weights-safetensors",
@@ -1932,6 +1933,7 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
+ "rheon-settings",
  "rheon-states",
  "rheon-testing",
 ]
@@ -1954,6 +1956,7 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
+ "rheon-settings",
  "rheon-testing",
  "rheon-weights-safetensors",
  "serde_json",
@@ -2008,6 +2011,7 @@ name = "rheon-core"
 version = "0.1.0"
 dependencies = [
  "half",
+ "rheon-settings",
  "serde",
  "serde_json",
 ]

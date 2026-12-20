@@ -28,7 +28,7 @@ backend feature, and on the family's crate unless it composes the model in code.
 | Feature | Brings |
 | ---- | ---- |
 | `backend-cpu`, `backend-cuda` | `rheon::cpu`, `rheon::cuda` |
-| `backend-metal` | `rheon::metal` and `builder::metal`, on macOS |
+| `backend-metal` | `rheon::metal`, on macOS |
 | `quant-mlx` | `rheon::quant_mlx` (MLX's `Affine`), on each backend that is on |
 | `quant-fp` | `rheon::quant_fp` (FP8 and FP4 in blocks, `BlockFloat`), on each backend that is on |
 | `transport-apple-rdma` | `rheon::transport_jaccl` and `builder::metal::AppleRdma`, the link over Thunderbolt RDMA; brings `backend-metal` |
@@ -106,7 +106,7 @@ let mut ready = Engine::composed(spec)
 - **Measured:** the builder's engines against the trial program they replaced
   ([from the trial](../../docs/benchmarks/two-hosts/from-the-trial.md)); the rest is indexed in
   [benchmarks](../../docs/benchmarks/README.md).
-- **Open:** a backend's preparation out of the facade ([#136](https://github.com/cylewitruk/rheon/issues/136)); the RDMA link in its own
+- **Open:** the RDMA link in its own
   crate ([#129](https://github.com/cylewitruk/rheon/issues/129)); [#104](https://github.com/cylewitruk/rheon/issues/104),
   [#105](https://github.com/cylewitruk/rheon/issues/105) and [#107](https://github.com/cylewitruk/rheon/issues/107); memory
   budgets aren't built; a composed model with text waits for the first that needs it ([#268](https://github.com/cylewitruk/rheon/issues/268)).

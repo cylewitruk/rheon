@@ -7,7 +7,10 @@ use std::{
     result,
 };
 
-use rheon_core::{Error, Result};
+use rheon_core::{
+    Error, Result,
+    prepare::{Prepare, bytes},
+};
 use rheon_experts_ssd::Reading;
 use rheon_settings::{self as settings, Section, Sections, Settings};
 use serde::{
@@ -16,9 +19,8 @@ use serde::{
 };
 
 use super::{
-    Prepare,
     family::{DiskTables, Model, OptionsOf},
-    parts::{bytes, failed},
+    parts::failed,
 };
 use crate::migrate;
 
@@ -511,88 +513,6 @@ impl Section for PlacementSettings {
     const NAME: &'static str = "placement";
 }
 
-/// The host.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-pub struct HostSettings {
-    /// Whether the GPU is kept from sleeping between steps.
-    pub awake: bool,
-    /// Microseconds each launch that keeps the GPU awake is meant to take. A step may wait for the one that runs.
-    pub awake_launch_us: u64,
-    /// A file on this host to write every command buffer's times to, as it completes, for diagnostics; none writes nothing.
-    pub gpu_times: Option<PathBuf>,
-    /// Rows an expert from which a forward product decodes escaped weights first instead of reading them in place; none reads them in
-    /// place. Measured per host class.
-    pub escaped_decoded_from: Option<usize>,
-}
-
-impl Default for HostSettings {
-    fn default() -> Self {
-        Self {
-            awake: false,
-            awake_launch_us: 50,
-            gpu_times: None,
-            escaped_decoded_from: None,
-        }
-    }
-}
-
-impl Section for HostSettings {
-    const NAME: &'static str = "host";
-}
-
-/// The freed memory that a backend keeps.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-pub struct FreedSettings {
-    /// MiB of freed memory kept for reuse.
-    pub keep_freed_mib: usize,
-}
-
-impl Default for FreedSettings {
-    fn default() -> Self {
-        Self {
-            keep_freed_mib: 1024,
-        }
-    }
-}
-
-/// Beside the store's own.
-impl Section for FreedSettings {
-    const NAME: &'static str = "store";
-}
-
-/// What every backend here reads of the settings, so that one file of them serves each, whatever it makes use of.
-#[derive(Clone, Debug)]
-pub struct BackendSettings {
-    /// The host.
-    pub host: HostSettings,
-    /// MiB of freed memory kept for reuse.
-    pub keep_freed_mib: usize,
-}
-
-impl BackendSettings {
-    /// Reads them: freed memory is kept beside a store alone, so for a model without `experts` none is, and the store's section stays
-    /// unread.
-    pub fn read(settings: &mut Settings, experts: bool) -> settings::Result<Self> {
-        let host = settings.section()?;
-        let keep_freed_mib = if experts {
-            settings.section::<FreedSettings>()?.keep_freed_mib
-        } else {
-            0
-        };
-        Ok(Self {
-            host,
-            keep_freed_mib,
-        })
-    }
-
-    /// Bytes of freed memory kept for reuse.
-    pub fn keep_freed(&self) -> Result<usize> {
-        bytes(self.keep_freed_mib, 1 << 20)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{assert_matches, path::Path};
@@ -600,21 +520,7 @@ mod tests {
     use rheon_core::Error;
     use rheon_settings::Layers;
 
-    use super::{BackendSettings, HostSettings, TableSettings, opener};
-
-    fn host(layers: Layers) -> HostSettings {
-        let mut settings = layers.settings().unwrap();
-        BackendSettings::read(&mut settings, false).unwrap().host
-    }
-
-    /// The launches that keep the GPU awake take 50 µs unless a change says otherwise.
-    #[test]
-    fn awake_launches_are_a_setting() {
-        assert_eq!(host(Layers::new()).awake_launch_us, 50);
-
-        let changed = Layers::new().change("host.awake_launch_us=500").unwrap();
-        assert_eq!(host(changed).awake_launch_us, 500);
-    }
+    use super::{TableSettings, opener};
 
     /// Tables of a model whose tensors have a folder are read from its files unless the settings say otherwise; of one without, into
     /// memory, and said to be on disk, refused.

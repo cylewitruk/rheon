@@ -1,49 +1,8 @@
-//! What is Metal's: the backend prepared as the host's settings say (GPU times, the hold that keeps it awake, the memory it keeps), and
-//! with `transport-apple-rdma`, the link between hosts over Thunderbolt RDMA.
+//! What is Metal's in the builder: the link between hosts over Thunderbolt RDMA.
 
-use std::{sync::Arc, time::Duration};
-
-use rheon_backend_metal::{Awake, Backend};
-use rheon_core::{Error, Result};
-use rheon_settings::{self as settings, Settings};
-
-use super::{Hold, Prepare, sections::BackendSettings};
-#[cfg(feature = "transport-apple-rdma")]
 pub use link::{AppleRdma, Link};
 
-impl Prepare for Backend {
-    type Hold = Option<Awake>;
-    type Settings = BackendSettings;
-
-    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<BackendSettings> {
-        BackendSettings::read(settings, experts)
-    }
-
-    fn prepare(self, settings: &BackendSettings) -> Result<(Arc<Self>, Self::Hold)> {
-        let host = &settings.host;
-        let mut backend = self.with_escaped_decoded_from(host.escaped_decoded_from);
-        if let Some(path) = &host.gpu_times {
-            backend = backend.with_gpu_times(path)?;
-        }
-        let backend = Arc::new(backend);
-        backend.keep_freed(settings.keep_freed()?);
-        let launch = Duration::from_micros(host.awake_launch_us);
-        let awake = (host.awake)
-            .then(|| backend.keep_awake(launch))
-            .transpose()?;
-        Ok((backend, awake))
-    }
-}
-
-/// Keeping the GPU awake ends with the engine: a launch that failed fails it, as the run's times aren't then what was asked for.
-impl Hold for Awake {
-    fn finish(self) -> Result<()> {
-        Self::finish(self).map_err(|e| Error::Backend(format!("the GPU wasn't kept awake: {e}")))
-    }
-}
-
 /// The link between hosts over Thunderbolt RDMA.
-#[cfg(feature = "transport-apple-rdma")]
 mod link {
     use std::{
         sync::{
@@ -202,79 +161,5 @@ mod link {
                 assert_eq!(config.coordinator(), Some("10.0.0.1:4000"));
             }
         }
-    }
-}
-
-/// Of a catalog's experts, which ones a rank runs with its weights' choices: those of the paletted affine format.
-#[cfg(all(test, feature = "quant-mlx"))]
-mod tests {
-    use std::assert_matches;
-
-    use rheon_core::{
-        DType, Error,
-        WeightArithmetic::{Fused, Rounded, Stored},
-    };
-
-    use super::*;
-    use crate::{builder::parts::reads, testing::paletted as fixture};
-
-    /// Expert 1 of two is paletted: products read it with any weights, decoded where they don't read it in place. Both need activations
-    /// of their scales' type, which Metal reads.
-    #[test]
-    fn a_rank_runs_paletted_experts_with_any_weights_and_fails_for_scales_it_does_not_read() {
-        let backend = Backend::new().unwrap();
-        let catalog = fixture::experts(DType::BF16);
-        let all = || fixture::KEYS;
-        reads(
-            &backend,
-            &catalog,
-            all(),
-            &fixture::flat(&[Fused, Stored, Rounded]),
-        )
-        .unwrap();
-        // Scales that Metal doesn't read, and scales of another type than the activations.
-        for (scales, first) in [(DType::F16, "e0.gate"), (DType::F32, "e0.gate")] {
-            let catalog = fixture::experts(scales);
-            let got = reads(&backend, &catalog, all(), &fixture::flat(&[Fused]));
-            let Err(Error::InvalidConfig(message)) = got else {
-                panic!("{got:?}")
-            };
-            assert!(message.starts_with(first), "{scales:?}: {message}");
-            let got = reads(
-                &backend,
-                &catalog,
-                [fixture::KEYS[1]],
-                &fixture::flat(&[Fused]),
-            );
-            assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("Paletted"), "{scales:?}");
-        }
-    }
-
-    /// Records of five matrices, the second and fourth plain and the others paletted, each with its own weights.
-    #[test]
-    fn records_of_both_kinds_run_with_their_own_choices() {
-        let backend = Backend::new().unwrap();
-        let matrices = ["gate", "bias_a", "up", "bias_b", "down"];
-        let paletted = |name: &str| !name.contains("bias");
-        let catalog = fixture::catalog_of::<fixture::Five>((), &matrices, DType::BF16, &paletted);
-        let as_it_runs = fixture::Every(vec![[Fused, Stored, Rounded, Stored, Fused].into()]);
-        reads(&backend, &catalog, fixture::KEYS, &as_it_runs).unwrap();
-    }
-}
-
-/// The launches that keep the GPU awake.
-#[cfg(test)]
-mod awake {
-    use std::time::Duration;
-
-    use rheon_backend_metal::Awake;
-
-    use crate::builder::sections::HostSettings;
-
-    /// The setting's default is the backend's.
-    #[test]
-    fn launches_take_the_backends_length_unless_set() {
-        let launch = Duration::from_micros(HostSettings::default().awake_launch_us);
-        assert_eq!(launch, Awake::LAUNCH);
     }
 }

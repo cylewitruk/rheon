@@ -20,8 +20,8 @@ use rheon::builder::metal::AppleRdma;
 use rheon::{
     Architecture, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
     builder::{
-        DenseEngine, MakeRequesting, MakeServing, Prepare, RoutedBackend, RoutedEngine,
-        RoutedModel, Slot, Unlinked,
+        DenseEngine, MakeRequesting, MakeServing, RoutedBackend, RoutedEngine, RoutedModel, Slot,
+        Unlinked,
         detect::{self, Visit},
         sections::{DenseSettings, RoutedSettings},
         tensors::{Forms, VisitForm, find_form},
@@ -38,6 +38,7 @@ use rheon::{
         moe::RunsExperts,
     },
     migrate::MigrateSettings,
+    prepare::Prepare,
     quant_mlx::Affine,
     safetensors::{Checkpoint, Mmap},
     sample::Fallback,

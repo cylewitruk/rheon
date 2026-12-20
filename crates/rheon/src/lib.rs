@@ -12,7 +12,7 @@
 //! | Feature | Module | Crate |
 //! | ---- | ---- | ---- |
 //! | `backend-cpu` | [`cpu`] | `rheon-backend-cpu`, prepared by the builder |
-//! | `backend-metal` | [`metal`], `builder::metal` (macOS) | `rheon-backend-metal`, prepared by the builder |
+//! | `backend-metal` | [`metal`] (macOS) | `rheon-backend-metal`, prepared by the builder |
 //! | `backend-cuda` | [`cuda`] | `rheon-backend-cuda`, prepared by the builder |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx`, on each backend that is there |
 //! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp`, on each backend that is there |
