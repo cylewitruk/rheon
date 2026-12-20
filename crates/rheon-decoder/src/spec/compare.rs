@@ -418,7 +418,7 @@ impl Compared for GatedDelta {
     }
 }
 
-/// A gated feed's or a SwiGLU expert's sizes and arithmetic.
+/// A gated feed's or a SwiGLU expert's sizes, arithmetic and weights.
 fn gated(desc: &GatedSpec) -> Value {
     json!({
         "intermediate": desc.intermediate,
@@ -426,6 +426,7 @@ fn gated(desc: &GatedSpec) -> Value {
         "stacked": desc.stacked,
         "arithmetic": named(&desc.arithmetic),
         "biased": desc.biased,
+        "weights": named(&desc.weights),
     })
 }
 

@@ -9,8 +9,8 @@ use std::{
 };
 
 use rheon_core::{
-    Activations, Backend, CombineOrder, DType, Error, Expert, ExpertCatalog, ExpertStore,
-    LayerNames, QuantFormat, Result, Set, TensorSource,
+    Activations, Backend, CombineOrder, DType, Error, Expert, ExpertArithmetic, ExpertCatalog,
+    ExpertStore, Experts, LayerNames, QuantFormat, RecordArithmetic, Result, Set, TensorSource,
 };
 use rheon_layers::{
     base::{Add, Linear, load},
@@ -26,7 +26,7 @@ use super::{
     Choices, Declaration, DeclaredExperts, Desc, Describe, GatedSpec, LoadCx, Named, Resolved,
     joined,
 };
-use crate::{ExpertPart, Layout, Never, NoExperts, Routed, Work};
+use crate::{ExpertPart, Layout, Never, NoExperts, ProductsOf, Routed, Work};
 
 /// What [`ExpertsChoice::Kind`] is for a model without routed experts.
 #[derive(Debug)]
@@ -51,6 +51,10 @@ pub trait ExpertsChoice: Describe {
     /// Whether experts that `desc` describes apply each pick's weight themselves, as [`Expert::weighs`] says of their settings: then a
     /// feed beside them is a term of their sum.
     fn weighs(desc: &Self::Description) -> bool;
+
+    /// The weights that the matrices of a record of experts that `desc` describes use, as it chooses them
+    /// ([`DescribesExpert::arithmetic`]): what a serving rank is told.
+    fn arithmetic(desc: &Self::Description) -> RecordArithmetic;
 }
 
 impl ExpertsChoice for NoExperts {
@@ -58,6 +62,10 @@ impl ExpertsChoice for NoExperts {
     type Route = Self;
 
     fn weighs(desc: &Never) -> bool {
+        match *desc {}
+    }
+
+    fn arithmetic(desc: &Never) -> RecordArithmetic {
         match *desc {}
     }
 }
@@ -113,6 +121,10 @@ where
 
     fn weighs(desc: &ExpertsSpec<Desc<K>>) -> bool {
         desc.expert.weighs()
+    }
+
+    fn arithmetic(desc: &ExpertsSpec<Desc<K>>) -> RecordArithmetic {
+        desc.expert.arithmetic()
     }
 }
 
@@ -486,6 +498,12 @@ pub trait DescribesExpert<K: Expert>: Named {
     fn weighs(&self) -> bool {
         false
     }
+
+    /// The weights that its record's matrices use, a choice for each in the record's order: its own choices, mapped to the matrices
+    /// they are for, a vector stored beside them left as stored. By default, every matrix as stored.
+    fn arithmetic(&self) -> RecordArithmetic {
+        RecordArithmetic::default()
+    }
 }
 
 /// A SwiGLU expert is described as a gated feed is.
@@ -513,6 +531,11 @@ impl DescribesExpert<Swiglu> for GatedSpec {
 
     fn weighs(&self) -> bool {
         self.arithmetic.weighs()
+    }
+
+    /// Gate's, up's and down's, as a feed's.
+    fn arithmetic(&self) -> RecordArithmetic {
+        self.record()
     }
 }
 
@@ -679,6 +702,43 @@ where
             let record = format!("{under}.{}.{expert}", piece.records);
             piece.expert.names(Some(&record))
         })
+    }
+}
+
+/// Each layer's routed experts, of the spec's kind `K` however they are stored and run, use the weights their description chooses,
+/// whatever the step ([`Resolved::arithmetic`]). Experts of that kind are told them:
+///
+/// ```
+#[doc = include_str!("kind.txt")]
+/// use rheon_core::{ExpertArithmetic, RecordArithmetic};
+///
+/// fn told(resolved: &Resolved<Of<Mine>>) -> Vec<RecordArithmetic> {
+///     ExpertArithmetic::<Set<Mine, Dense, Own>>::expert_arithmetic(resolved, 0)
+/// }
+/// ```
+///
+/// Those of another kind, whose records the choices aren't laid out for, aren't:
+///
+/// ```compile_fail,E0271
+#[doc = include_str!("kind.txt")]
+/// use rheon_core::{ExpertArithmetic, RecordArithmetic};
+///
+/// fn told(resolved: &Resolved<Of<Mine>>) -> Vec<RecordArithmetic> {
+///     ExpertArithmetic::<Set<Swiglu, Dense, Own>>::expert_arithmetic(resolved, 0)
+/// }
+/// ```
+impl<C, K, R, W, E, X> ExpertArithmetic<X> for Resolved<C>
+where
+    C: Choices<Experts = RoutedExperts<K, R, W, E>>,
+    K: Expert + Describe,
+    Desc<K>: DescribesExpert<K>,
+    R: Describe,
+    W: 'static,
+    E: 'static,
+    X: Experts<Kind = K>,
+{
+    fn expert_arithmetic(&self, layer: u16) -> Vec<RecordArithmetic> {
+        vec![self.arithmetic(ProductsOf::Experts(layer))]
     }
 }
 

@@ -16,7 +16,10 @@ use rheon_core::{
     lower::{Arch, Lower},
     sequence::Cut,
 };
-use rheon_decoder::{Decoder, Feed, Gated, Model, NGramsParams, NoDraft, NoTokens, Table};
+use rheon_decoder::{
+    Decoder, DraftJoin, Ends, ExpertPart, Feed, Gated, KeptOf, Model, NGramsParams, NoDraft,
+    NoTokens, ProductsOf, StateOf, Table, TokenPart,
+};
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
     base::{CopyRows, Keep, Linear, Product, Term},
@@ -530,4 +533,45 @@ where
         ran.push((step.scores(), kept(&sequence, states)));
     }
     ran
+}
+
+/// A model whose sequences start empty.
+pub trait Fresh: Drive<Backend> {
+    fn fresh(&self) -> Self::State;
+}
+
+impl<M: Model, E: ExpertPart<Backend, M::Quant>> Fresh for Decoder<M, Backend, E>
+where
+    Self: Drive<Backend, State = States<Backend, KeptOf<M, Backend>>>,
+    M::Mixer: Mixer<Backend, M::Quant>,
+    M::Feed: Feed<Backend, M::Quant>,
+    M::Tokens: TokenPart<Backend, M::Quant, StateOf<M, Backend>>,
+    M::Ends: Ends<Backend, M::Quant>,
+    M::Join: DraftJoin<Backend, M::Quant>,
+{
+    fn fresh(&self) -> Self::State {
+        self.state().unwrap()
+    }
+}
+
+/// The weights each of `plan`'s stages uses that the model chooses: for a feed of a part, or experts of a layer.
+pub fn weights(plan: &StepPlan<Backend>) -> Vec<(ProductsOf, RecordArithmetic)> {
+    let stages = plan.stages().iter();
+    let each = stages.flat_map(|stage| match &stage.block {
+        Block::FeedForward {
+            sublayer,
+            arithmetic,
+        } => vec![(ProductsOf::Feed(*sublayer), arithmetic.clone())],
+        Block::Moe {
+            layer, arithmetic, ..
+        }
+        | Block::MoeLocal {
+            layer, arithmetic, ..
+        }
+        | Block::Exchange {
+            layer, arithmetic, ..
+        } => vec![(ProductsOf::Experts(*layer), arithmetic.clone())],
+        _ => Vec::new(),
+    });
+    each.collect()
 }
