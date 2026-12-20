@@ -55,6 +55,9 @@ For supported models and settings. What anyone plugs in has the promises its tes
   attention rounds `Once` for every row.
   Native attention that rounds `Staged` is refused (`rheon_layers::attn`).
 - In `Replay`, GLM-5's products use their weights as stored.
+- A model composed in code chooses its products' weights in its descriptions, which its family's spec builder makes of the profile
+  ([composition](composition.md#models-composed-in-code)). Qwen3.5's, Qwen4's, Llama's and DeepSeek-V4.1's keep them stored in
+  both profiles.
 - A backend may support one profile only: the CUDA backend answers `Unsupported` for replays.
 - *Constraint, not built:* profiles carry no version yet. Saved state and measurements that outlive a process must name the
   arithmetic, and the hardware profile, they were made with.

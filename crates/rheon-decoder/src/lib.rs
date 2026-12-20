@@ -104,6 +104,7 @@ pub trait Model: Send + Sync + 'static {
     /// The weights that the products of `of` use in a step of `shape`, a choice for each in its record's order: a reference may
     /// round weights by how many rows a step has. By default, as stored. A model that chooses others for its routed experts says
     /// every choice a step may make in its config's [`ExpertArithmetic`](rheon_core::ExpertArithmetic), which serving ranks check.
+    /// A model composed in code chooses them in its pieces' descriptions ([`spec::Resolved::arithmetic`]).
     fn arithmetic(config: &Self::Config, shape: StepShape, of: ProductsOf) -> RecordArithmetic {
         let _ = (config, shape, of);
         RecordArithmetic::default()
