@@ -1,18 +1,21 @@
 //! The program on the CPU, on made-up folders: every input and output, `.tok` files both ways, the end id among the output ids;
-//! detection; roles a family refuses; `serve` answering a request; `migrate` then `verify` for each family with routed experts.
+//! detection; roles a family refuses; `serve` answering a request; `migrate` then `verify` for each family with routed experts; ranks
+//! over a routed set, with one that only forwards.
 
 #![cfg(unix)]
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs,
     io::{Read as _, Write as _},
     net::TcpStream,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
 };
 
+use jaccl_rs::fake::Fabric;
 use rheon::{
     DType, TensorDesc, TensorView, cpu,
     quant_mlx::AffineParams,
@@ -28,8 +31,9 @@ use rheon_arch_qwen4::{
     family::{Qwen4, Qwen4Moe},
     testing::folder_of as qwen4_folder_of,
 };
-use rheon_cli::{Failure, Io, Listed as _, args, family_of, main_on, tok};
+use rheon_cli::{Failure, FromEnv, Io, Linking, Listed as _, args, family_of, main_on, relay, tok};
 use rheon_testing::folder::Folder as Made;
+use rheon_transport_jaccl::{Routed, builder::OnFabric, in_process_ranks};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -41,6 +45,11 @@ struct Ran {
 
 /// The program, on the CPU, with `args` and `stdin`.
 fn program(args: &[&str], stdin: &str) -> Ran {
+    program_linked::<FromEnv>(args, stdin)
+}
+
+/// The program, on the CPU, with `args` and `stdin`, its ranks linked as `K` finds.
+fn program_linked<K: Linking>(args: &[&str], stdin: &str) -> Ran {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let mut io = Io {
         stdin: &mut stdin.as_bytes(),
@@ -49,8 +58,11 @@ fn program(args: &[&str], stdin: &str) -> Ran {
         stop: None,
         listening: None,
     };
-    let outcome = args::read(args.iter().map(|&arg| arg.to_owned()))
-        .and_then(|command| main_on::<cpu::Backend>(&command, &mut io));
+    let outcome =
+        args::read(args.iter().map(|&arg| arg.to_owned())).and_then(|command| match &command {
+            args::Command::Relay(given) => relay::<K>(given, &mut io),
+            _ => main_on::<cpu::Backend, K>(&command, &mut io),
+        });
     drop(stderr);
     Ran {
         outcome,
@@ -491,7 +503,7 @@ fn serve_answers_a_chat_completion() {
         ];
         args.extend(GLM5);
         let command = args::read(args.iter().map(|&arg| arg.to_owned())).unwrap();
-        main_on::<cpu::Backend>(&command, &mut io)
+        main_on::<cpu::Backend, FromEnv>(&command, &mut io)
     });
     let address = address.recv().unwrap();
     let body = json!({"model": "made", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 2, "temperature": 0}).to_string();
@@ -1091,7 +1103,7 @@ fn serve_refused_for_its_files_leaves_nothing_behind() {
         args.extend(GLM5);
         args.extend(["--traces", at(&traces), "--set", &record]);
         let command = args::read(args.iter().map(|&arg| arg.to_owned())).unwrap();
-        main_on::<cpu::Backend>(&command, &mut io)
+        main_on::<cpu::Backend, FromEnv>(&command, &mut io)
     };
     // The recording and the traces in one file not made yet: refused, and the file isn't left there.
     let refused = serve(&traces, None, None).unwrap_err().to_string();
@@ -1114,4 +1126,126 @@ fn serve_refused_for_its_files_leaves_nothing_behind() {
         server.join().unwrap().unwrap();
     });
     assert!(traces.exists());
+}
+
+thread_local! {
+    /// The routed set of the rank on this thread, until the program takes it.
+    static HERE: RefCell<Option<(Routed, OnFabric)>> = const { RefCell::new(None) };
+}
+
+/// The routed set each rank's thread was given, on the in-process fabric.
+struct Here;
+
+impl Linking for Here {
+    type Connects = OnFabric;
+
+    fn routed() -> Result<Option<(Routed, OnFabric)>, Failure> {
+        Ok(HERE.with(|here| here.borrow().clone()))
+    }
+}
+
+/// Ranks of the program over a routed set give the ids of a lone rank: a lead, a helper beside it, and one reached through a rank that
+/// only forwards, which reads no model.
+#[test]
+fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
+    let made = glm5(&TEXT_FILES);
+    let out = Made::new("routed");
+    let input = out.0.join("in.tok");
+    tok::write(&input, &[261, 263, 100, 101]).unwrap();
+    let ids = |name: &str| out.0.join(name);
+    let run = |got: &Path| -> Vec<String> {
+        let mut args = vec![
+            "run".to_owned(),
+            "--model".to_owned(),
+            at(&made.0).to_owned(),
+        ];
+        args.extend(GLM5.map(str::to_owned));
+        for arg in [
+            "--input-tokens",
+            at(&input),
+            "--greedy",
+            "--max-tokens",
+            "6",
+            "--output-tokens",
+            at(got),
+        ] {
+            args.push(arg.to_owned());
+        }
+        args
+    };
+    let alone = ids("alone.tok");
+    let args = run(&alone);
+    program(&args.iter().map(String::as_str).collect::<Vec<_>>(), "")
+        .outcome
+        .unwrap();
+
+    // The lead (rank 0) asks rank 1 beside it and rank 3 through rank 2, which only forwards; every expert runs on a helper.
+    let routed = ids("routed.tok");
+    let mut lead = run(&routed);
+    lead.extend(["--role", "lead", "--set", "placement.helper_share=1.0"].map(str::to_owned));
+    let mut helper = run(&ids("unused.tok"));
+    helper.extend(["--role", "helper"].map(str::to_owned));
+    let relayed = ["relay".to_owned()];
+    let fabric = Arc::new(Fabric::default());
+    let on = OnFabric(Arc::clone(&fabric));
+    let reports = [1, 3].map(|rank| ids(&format!("helper-{rank}.json")));
+    #[cfg(target_os = "linux")]
+    let (lead_report, lead_report_path) = (ids("lead.json"), ids("lead.json"));
+    let report_files = reports.clone();
+    let ranks = in_process_ranks(&fabric, 4, &[(0, 1), (0, 2), (2, 3)], move |config| {
+        let rank = config.rank();
+        let (peers, mut args): (Vec<usize>, Vec<String>) = match rank {
+            0 => (vec![1, 3], lead.clone()),
+            2 => (vec![], relayed.to_vec()),
+            _ => (vec![0], helper.clone()),
+        };
+        if let Some(report) = report_files.get(rank / 2).filter(|_| rank % 2 == 1) {
+            args.extend(["--report".to_owned(), at(report).to_owned()]);
+        }
+        // On Linux, the lead keeps a CPU of its own for its router, when it has two.
+        #[cfg(target_os = "linux")]
+        if rank == 0 && rheon_transport_jaccl::affinity::allowed()?.len() > 1 {
+            let cpu = rheon_transport_jaccl::affinity::allowed()?[0];
+            args.extend(["--set".to_owned(), format!("link.router_cpu={cpu}")]);
+            args.extend(["--report".to_owned(), at(&lead_report_path).to_owned()]);
+        }
+        HERE.with(|here| *here.borrow_mut() = Some((Routed::new(config, 1, peers), on.clone())));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let ran = program_linked::<Here>(&args, "");
+        Ok((ran.outcome.map_err(|error| error.to_string()), ran.stdout))
+    });
+    for (rank, ran) in ranks.unwrap().into_iter().enumerate() {
+        let (outcome, stdout) = ran.unwrap();
+        outcome.unwrap_or_else(|error| panic!("rank {rank}: {error}"));
+        if rank == 2 {
+            assert_eq!(
+                serde_json::from_str::<Value>(&stdout).unwrap()["relayed"],
+                true
+            );
+        }
+    }
+    // Each helper ran experts: none was left for the lead.
+    for path in &reports {
+        let served = report(path)["rank"]["served"].as_u64().unwrap();
+        assert!(served > 0, "{}: {served}", path.display());
+    }
+    // The CPU kept for the lead's router: its own threads run on the rest, and the router there, as each read them back.
+    #[cfg(target_os = "linux")]
+    {
+        let cpus = rheon_transport_jaccl::affinity::allowed().unwrap();
+        if cpus.len() > 1 {
+            let lead = report(&lead_report);
+            assert_eq!(
+                lead["affinity"],
+                json!({"router_cpu": cpus[0], "rank_cpus": cpus[1..]})
+            );
+            for rank in ["1", "2"] {
+                let link = &lead["link"]["exchanges"]["ranks"][rank];
+                assert_eq!(link["router_cpus"], json!([cpus[0]]), "{link}");
+            }
+        }
+    }
+    let said = tok::read(&routed).unwrap();
+    assert_ne!(said.len(), 0);
+    assert_eq!(said, tok::read(&alone).unwrap());
 }

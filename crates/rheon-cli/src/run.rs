@@ -677,7 +677,7 @@ pub fn helped(
     let rank = json!({
         "served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
         "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place,
-        "room": served.room,
+        "room": served.room, "link": served.link,
     });
     let report = head.report(json!({"rank": rank}));
     match file {
@@ -881,6 +881,7 @@ mod tests {
             settings: Value::Null,
             unread: Value::Null,
             files: Files::default(),
+            affinity: Value::Null,
         };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let mut io = Io {

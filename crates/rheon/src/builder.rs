@@ -1590,6 +1590,8 @@ pub struct Served {
     pub in_place: u64,
     /// The store's room: its slots, and bytes of each.
     pub room: [usize; 2],
+    /// What its link reported of itself.
+    pub link: Value,
 }
 
 /// Runs a rank that serves until the rank that routes stops, as [`serve_on`] does, on the backend `made` prepared, then ends what it kept:
@@ -1681,7 +1683,7 @@ where
         make,
         Some(&marks),
     );
-    let in_place = link.in_place();
+    let (in_place, link_report) = (link.in_place(), link.report());
     // A rank that failed lets every other go at once, rather than at its deadlines.
     if let Err(error) = &served {
         link.abort(&error.to_string());
@@ -1703,6 +1705,7 @@ where
         reads,
         in_place,
         room: S::room(&store),
+        link: link_report,
     })
 }
 

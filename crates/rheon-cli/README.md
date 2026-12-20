@@ -36,6 +36,7 @@ rheon migrate --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as 
               [--set path=value]...
 rheon verify  --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
               [--set path=value]...
+rheon relay   [--settings HOST.toml] [--set path=value]...
 ```
 
 Command lines from `tests/program.rs`, each with the made-up model's `--set`s:
@@ -54,15 +55,26 @@ rheon migrate --model DIR --experts EXPERTS --to COPY --set store.gib=1
 `serve` listens on `127.0.0.1:8000` unless told, and answers `/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
 `/v1/models` and `/health`. On two hosts, the serving host runs `rheon run --role helper` and the routing host `run` or `serve`
 with `--role lead`; on macOS they link over Thunderbolt RDMA as JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`,
-`JACCL_COORDINATOR`). A model's roles are built for one backend together, so the program offers a model only on a backend that runs
+`JACCL_COORDINATOR`).
+
+Over a routed set, on any number of hosts of either platform, every rank of the graph is started with `JACCL_RS_ROUTED=1`, `jaccl-rs`'s
+`JACCL_RANK`, `JACCL_IBV_DEVICES` (the physical graph) and `JACCL_COORDINATOR` (rank 0's address on the management network), and
+`RHEON_ROUTED_GENERATION`, the same on every rank and changed between attempts. `RHEON_ROUTED_PEERS` lists a rank's logical peers by
+`jaccl-rs` rank: the lead's, the helpers it asks, in the order it numbers them; each helper's, the lead's; a rank that only forwards
+names none and runs `rheon relay`, which reads no model. `link.router_cpu` keeps a CPU for the set's router on Linux, out of the
+rank's own threads; `link.mapped`, `link.routed_frames` and `link.measure` are the set's too. Ranks of mixed platforms keep
+`build.validation` strict, as trusting skips the agreement on arithmetic.
+
+A model's roles are built for one backend together, so the program offers a model only on a backend that runs
 all of it, even for a helper, which the builder asks for its experts' ops alone.
 
 ## State
 
 - **Built:** the four commands; chat, raw and ids paths; `.tok` files both ways (ids one a line, or a JSON array); a versioned
-  report with the build's revision; detection; every role.
+  report with the build's revision; detection; every role, over a two-host link or a routed set; `relay`.
 - **Tested** on the CPU over made-up folders (`tests/program.rs`): every input and output, detection, the roles a model refuses,
-  `serve` answering a request, and `migrate` then `verify` for GLM-5 and Qwen4 with experts.
+  `serve` answering a request, `migrate` then `verify` for GLM-5 and Qwen4 with experts, and a lead, two helpers and a relay over a
+  routed set in one process giving one rank's ids (on Linux too, a router's CPU kept apart).
 - **Real checkpoints, on Metal (Apple silicon):** Qwen4-35B-A3B `bf16` on one 48 GB host and on two, and GLM-5.3-Flash in 4 bits
   on two, give the ids and guesses of the programs it replaced. In elapsed time (decode's per token, the prompt's whole) every mean
   difference from them is below zero; only Qwen4's prompt on one host is shown to be within ±1%, the other five comparisons are
@@ -76,9 +88,12 @@ all of it, even for a helper, which the builder asks for its experts' ops alone.
 
 ## To know
 
-- **Platforms.** On macOS every command runs on Metal. On other Unix only `run`, alone, of a dense model, on the CPU; the rest is
-  refused. Off Unix the program exits at once, as the builder isn't there.
-- **Roles.** A dense model runs alone. `serve` is `alone` or `lead`; a helper runs `rheon run --role helper`.
+- **Platforms.** On macOS every command runs on Metal. On other Unix `run`, alone, of a dense model, on the CPU, and any rank over a
+  routed set (`JACCL_RS_ROUTED`), on the CPU; the rest is refused. `relay` runs anywhere. Off Unix the program exits at once, as the builder isn't there.
+- **Roles.** A dense model runs alone. `serve` is `alone` or `lead`; a helper runs `rheon run --role helper`; a rank that only
+  forwards runs `rheon relay`.
+- **Reports.** `serve` writes a line to standard error when it listens, and one with what its links counted (for a lead) when it
+  ends; `relay` writes one line to standard output when the set has closed.
 - **Settings** are layered: the model's preset, then `--settings HOST.toml`, then each `--set`, in order. A host adds its own
   `store.gib` and `store.sources`. The report lists what nothing read.
 - **What can fail early does:** input is read and outputs are opened before the engine is built; an output that is one of the

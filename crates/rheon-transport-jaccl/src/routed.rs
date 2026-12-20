@@ -72,13 +72,17 @@ impl Routed {
     }
 
     /// As JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`, `JACCL_COORDINATOR`), with the peers and generation of
-    /// `RHEON_ROUTED_PEERS` (ranks, by commas) and `RHEON_ROUTED_GENERATION`.
+    /// `RHEON_ROUTED_PEERS` (ranks, by commas; none if unset, as a rank that only forwards has) and `RHEON_ROUTED_GENERATION`.
     pub fn from_env() -> Result<Self> {
         let config = Config::from_env().map_err(failed)?;
         let var = |name: &str| {
             env::var(name).map_err(|_| Error::InvalidConfig(format!("{name} isn't set")))
         };
-        let peers = var("RHEON_ROUTED_PEERS")?;
+        let peers = match env::var("RHEON_ROUTED_PEERS") {
+            Ok(peers) => peers,
+            Err(env::VarError::NotPresent) => String::new(),
+            Err(error) => return Err(Error::InvalidConfig(format!("RHEON_ROUTED_PEERS: {error}"))),
+        };
         let peers = (peers
             .split(',')
             .map(str::trim)
@@ -124,7 +128,8 @@ impl Routed {
         self
     }
 
-    /// On Linux, runs the set's router on `cpu`, which the thread that connects may run on.
+    /// On Linux, runs the set's router on `cpu`, one of the process's CPUs: kept for it by [`keep_for_router`](crate::affinity::keep_for_router)
+    /// before the rank started its other threads, or not.
     #[must_use]
     pub const fn router_cpu(mut self, cpu: usize) -> Self {
         self.router_cpu = Some(cpu);
@@ -156,9 +161,14 @@ impl Routed {
             builder = builder.peer(peer as u64, options(self.frames, slots(self.frames))?);
         }
         let cx = SetupContext::new(Some(until), None);
+        // The CPUs the router runs on, as it reads them back once set.
+        let router = Arc::new(Mutex::new(None));
         let set = match self.router_cpu {
             None => builder.connect_routed(backend, &cx),
-            Some(cpu) => builder.connect_routed_with_init(backend, &cx, move || pin(cpu)),
+            Some(cpu) => {
+                let read = Arc::clone(&router);
+                builder.connect_routed_with_init(backend, &cx, move || pin(cpu, &read))
+            }
         };
         let set = set.map_err(|error| Error::Lost(format!("rank {rank}'s routed set: {error}")))?;
         let shared = Arc::new(Shared {
@@ -172,6 +182,7 @@ impl Routed {
             peers: self.peers,
             taken: Mutex::default(),
             measured: None,
+            router: router.lock().unwrap_or_else(PoisonError::into_inner).take(),
         };
         if let Some(measuring) = self.measuring {
             let measured = set.measure(measuring, until);
@@ -184,19 +195,36 @@ impl Routed {
     /// fault. `jaccl-rs`'s close can't be interrupted, so after a fault it is left on its thread, holding the set, until the process
     /// exits.
     pub fn relay(self) -> Result<()> {
+        self.forwards_only()?;
         self.connect()?.relay()
+    }
+
+    /// Fails unless this rank only forwards: it has no logical peers.
+    pub fn forwards_only(&self) -> Result<()> {
+        if self.peers.is_empty() {
+            return Ok(());
+        }
+        Err(Error::InvalidConfig(format!(
+            "a rank that only forwards has no logical peers: {:?}",
+            self.peers
+        )))
     }
 }
 
-/// Pins the calling thread, the router, to `cpu`.
+/// Sets the calling thread, the router, onto `cpu`, which may lie outside the CPUs it started with ([`affinity`](crate::affinity)), and
+/// keeps what it runs on after in `read`.
 #[cfg(target_os = "linux")]
-fn pin(cpu: usize) -> jaccl_rs::Result<()> {
-    jaccl_rs::affinity::pin_current(cpu)
+fn pin(cpu: usize, read: &Mutex<Option<Vec<usize>>>) -> jaccl_rs::Result<()> {
+    let config = |error: Error| jaccl_rs::Error::Config(error.to_string());
+    crate::affinity::set(&[cpu]).map_err(config)?;
+    *read.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some(crate::affinity::allowed().map_err(config)?);
+    Ok(())
 }
 
 /// Elsewhere a router isn't pinned.
 #[cfg(not(target_os = "linux"))]
-fn pin(_: usize) -> jaccl_rs::Result<()> {
+fn pin(_: usize, _: &Mutex<Option<Vec<usize>>>) -> jaccl_rs::Result<()> {
     Err(jaccl_rs::Error::Config(
         "a router's CPU is chosen on Linux only".into(),
     ))
@@ -236,6 +264,8 @@ pub struct Set<P: JacclLink + 'static = RdmaLink> {
     peers: Vec<usize>,
     taken: Mutex<BTreeSet<usize>>,
     measured: Option<Measured>,
+    /// The CPUs its router runs on, read back once set, if it was set onto one.
+    router: Option<Vec<usize>>,
 }
 
 impl<P: JacclLink + 'static> Set<P> {
@@ -258,6 +288,11 @@ impl<P: JacclLink + 'static> Set<P> {
     /// What measuring the pairs found, if they were measured.
     pub const fn measured(&self) -> Option<&Measured> {
         self.measured.as_ref()
+    }
+
+    /// The CPUs its router runs on, read back once it was set onto one; none if it wasn't.
+    pub fn router_cpus(&self) -> Option<&[usize]> {
+        self.router.as_deref()
     }
 
     /// The link to logical peer `peer`, once.
@@ -294,6 +329,7 @@ impl<P: JacclLink + 'static> Set<P> {
             shared: Some(Arc::clone(shared)),
             rank: peer as u64,
             measured,
+            router: self.router.clone(),
         };
         Ok(Link::over(
             crate::Channels {
@@ -391,12 +427,19 @@ pub struct Peer<P: JacclLink> {
     rank: u64,
     /// The peer's times, if the set measured them when it started.
     measured: Option<PeerTimes>,
+    /// The CPUs the set's router runs on, if it was set onto one.
+    router: Option<Vec<usize>>,
 }
 
 impl<P: JacclLink + 'static> PeerLink<P> {
     /// The peer's times, if the set measured them when it started.
     pub fn measured(&self) -> Option<PeerTimes> {
         self.channels.large.measured
+    }
+
+    /// The CPUs its set's router runs on, if it was set onto one.
+    pub fn router_cpus(&self) -> Option<&[usize]> {
+        self.channels.large.router.as_deref()
     }
 }
 
@@ -1138,6 +1181,29 @@ mod tests {
             }
         });
         assert_eq!(fabric.live_links(), 0);
+    }
+
+    /// On Linux, a router set onto a CPU runs there, as its set reads back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_router_runs_on_the_cpu_it_was_given() {
+        let Some(&cpu) = crate::affinity::allowed().unwrap().first() else {
+            return;
+        };
+        let fabric = Arc::new(Fabric::default());
+        let made = in_process_routed(&fabric, 2, &[(0, 1)], move |config| {
+            let rank = config.rank();
+            Routed::new(config, 1, [1 - rank]).router_cpu(cpu)
+        });
+        let sets: Vec<_> = made.unwrap().into_iter().map(Result::unwrap).collect();
+        for set in &sets {
+            assert_eq!(set.router_cpus(), Some(&[cpu][..]));
+        }
+        thread::scope(|scope| {
+            for set in sets {
+                scope.spawn(move || set.close(soon()).unwrap());
+            }
+        });
     }
 
     /// Measured at start, every rank has times for each of its peers, wherever they are and whoever measures at once; unasked,

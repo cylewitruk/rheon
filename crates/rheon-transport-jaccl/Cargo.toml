@@ -14,6 +14,9 @@ rheon-core.workspace = true
 rheon-transport.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [features]
 # Links in one process, on jaccl-rs's in-process transport: for tests without RDMA hardware.
 fake = ["jaccl-rs/fake"]

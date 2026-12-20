@@ -253,8 +253,9 @@ none is lost. The options override the conversation's file, which overrides the 
   model is read from, or another output, is refused before any file is emptied.
 - **The model's ends and the format's must agree,** as sets, or a chat engine isn't built.
 - **Roles.** `alone`, `lead` (the rank that routes) and `helper` (a rank that serves experts, `run` only); a dense model runs
-  alone.
-- **Platforms.** macOS runs every command on Metal. Other Unix only `run`, alone, of a dense model on the CPU. The program is Unix-only.
+  alone. `relay` is a rank of a routed set that only forwards, and reads no model.
+- **Platforms.** macOS runs every command on Metal. Other Unix `run`, alone, of a dense model on the CPU, and a lead or helper over a
+  routed set (`JACCL_RS_ROUTED`) on the CPU. The program is Unix-only.
 
 ## What is checked
 

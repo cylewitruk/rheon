@@ -294,6 +294,8 @@ pub struct PeerCounts {
     pub traffic: Arc<Traffic>,
     /// Its peer's times, measured when the set started.
     pub measured: Option<PeerTimes>,
+    /// The CPUs its set's router runs on, read back, if it was set onto one.
+    pub router_cpus: Option<Vec<usize>>,
 }
 
 impl<B: Backend, P: JacclLink + 'static> Requesting<B> for PeerLink<P> {
@@ -304,6 +306,7 @@ impl<B: Backend, P: JacclLink + 'static> Requesting<B> for PeerLink<P> {
         Some(Arc::new(PeerCounts {
             traffic: Arc::clone(self.traffic()),
             measured: self.measured(),
+            router_cpus: self.router_cpus().map(<[usize]>::to_vec),
         }))
     }
 
@@ -315,7 +318,8 @@ impl<B: Backend, P: JacclLink + 'static> Requesting<B> for PeerLink<P> {
             json!({"round_trip_us_p50_p99": micros, "bytes_per_second": times.bytes_per_second})
         });
         json!({"requests": n(&traffic.requests), "replies": n(&traffic.replies), "failures": n(&traffic.failures),
-            "sent_bytes": n(&traffic.sent), "received_bytes": n(&traffic.received), "measured": measured})
+            "sent_bytes": n(&traffic.sent), "received_bytes": n(&traffic.received), "measured": measured,
+            "router_cpus": counts.router_cpus})
     }
 
     fn close(self, until: Option<Instant>) -> Result<()> {
@@ -328,6 +332,10 @@ impl<B: Backend, P: JacclLink + 'static> ServingLink<B> for PeerLink<P> {
 
     fn in_place(&self) -> u64 {
         0
+    }
+
+    fn report(&self) -> Value {
+        json!({"router_cpus": self.router_cpus()})
     }
 
     fn close(self, until: Option<Instant>) -> Result<()> {

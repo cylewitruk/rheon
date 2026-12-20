@@ -203,7 +203,8 @@ jobs:
           RHEON_DIRECT_READS: "1"
           TMPDIR: ${{ runner.temp }}
 
-  # The program on Linux: `run` of a made-up dense folder alone on the CPU, and the program's other tests there.
+  # The program on Linux: `run` of a made-up dense folder alone on the CPU, ranks over a routed set, and the program's other tests
+  # there; and the routed links' own tests.
   linux-program:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -217,8 +218,10 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest
-      - run: cargo clippy -p rheon-cli --all-targets -- -D warnings
+      - run: cargo clippy -p rheon-cli -p rheon-transport-jaccl --all-targets --all-features -- -D warnings
       - run: cargo nextest run -p rheon-cli --no-fail-fast
+      # Links over routed sets and a router's CPU kept apart, which only Linux runs.
+      - run: cargo nextest run -p rheon-transport-jaccl --all-features --no-fail-fast
 
   # The workspace on a target that isn't Unix, built and linted only: what is Unix-only is left out by its own `cfg`, the rest must
   # build.

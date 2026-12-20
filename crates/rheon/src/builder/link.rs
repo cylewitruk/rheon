@@ -110,6 +110,11 @@ pub trait ServingLink<B: Backend>: Serves + Sized {
     /// Requests read where they landed, so far.
     fn in_place(&self) -> u64;
 
+    /// What it reports of itself; nothing by default.
+    fn report(&self) -> Value {
+        Value::Null
+    }
+
     /// Closes it, by `until` if given.
     fn close(self, until: Option<Instant>) -> Result<()>;
 }

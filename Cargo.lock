@@ -1999,6 +1999,7 @@ name = "rheon-cli"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "jaccl-rs",
  "rheon",
  "rheon-arch-glm5",
  "rheon-arch-llama",
@@ -2255,6 +2256,7 @@ name = "rheon-transport-jaccl"
 version = "0.1.0"
 dependencies = [
  "jaccl-rs",
+ "libc",
  "rheon",
  "rheon-backend-cpu",
  "rheon-core",

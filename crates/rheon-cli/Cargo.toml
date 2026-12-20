@@ -19,18 +19,23 @@ rheon-arch-glm5.workspace = true
 rheon-arch-llama.workspace = true
 rheon-arch-qwen4.workspace = true
 rheon-serve = { path = "../rheon-serve" }
+rheon-transport-jaccl.workspace = true
 serde_json.workspace = true
 tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rheon = { workspace = true, features = ["backend-metal"] }
-rheon-transport-jaccl.workspace = true
 
 [dev-dependencies]
 rheon = { workspace = true, features = ["testing"] }
 rheon-arch-glm5 = { workspace = true, features = ["testing"] }
 rheon-arch-qwen4 = { workspace = true, features = ["testing"] }
 rheon-testing.workspace = true
+
+# Ranks over a routed set in one process; Unix-only, as `jaccl-rs` is.
+[target.'cfg(unix)'.dev-dependencies]
+jaccl-rs = { workspace = true, features = ["fake"] }
+rheon-transport-jaccl = { workspace = true, features = ["fake"] }
 
 [lints]
 workspace = true
