@@ -15,7 +15,6 @@ pub mod given;
 #[cfg(feature = "quant-mlx")]
 pub mod paletted;
 pub mod recording;
-#[cfg(feature = "backend-cpu")]
 pub mod steps;
 
 use std::{

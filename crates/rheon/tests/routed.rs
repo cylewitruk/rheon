@@ -56,7 +56,13 @@ macro_rules! gave {
         let ready = &mut $ready;
         let engine = ready.engine();
         let (model, passes) = (engine.model(), engine.passes());
-        let stepped = stepped((model, model.config()), model.state()?, passes, &STEPS);
+        let stepped = stepped(
+            engine.backend(),
+            (model, model.config()),
+            model.state()?,
+            passes,
+            &STEPS,
+        );
         let said = $run(
             &mut |step| match step {
                 Step::Read => {

@@ -65,7 +65,8 @@ identical in every case.
 | Rank 2 (macOS) | identical, on the Pro and the Max | 11 of 29, on Linux | 67 of 432 | 2.8e-6 |
 | Rank 3 (Linux) | identical | 7 of 16, on macOS | 21 of 160 | 2.2e-6 |
 
-Two findings, observed apart: the CPU backend's experts give different bits on Linux and macOS; and the routing rank's output differs
+Two findings, observed apart: the CPU backend's experts give different bits on Linux and macOS
+([#430](https://github.com/cylewitruk/rheon/issues/430)); and the routing rank's output differs
 from the Max's alone (`alone` false in every run), while it is the same in every run. Its references here are each serving rank's
 replay on its own platform and the runs against each other.
 

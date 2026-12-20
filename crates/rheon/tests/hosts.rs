@@ -2,8 +2,8 @@
 //! rank asks three serving ranks, one reached through another, for experts placed only on them. Each layer's whole route is recorded on
 //! the routing rank, and each serving rank must have been asked exactly for its picks of it, step by step, and nothing when it had none;
 //! what each end recorded must match; the routing rank's logits, kept rows, tokens and log probabilities must be one rank's; and each
-//! serving rank's record, replayed to the same model alone, must give the same bytes. On hosts the same ranks run from the environment
-//! (`hosts_rank`, `hosts_replay`).
+//! serving rank's record, replayed to the same model alone, must give the same bytes. Each rank runs on the CPU or, on macOS, on Metal.
+//! On hosts the same ranks run from the environment (`hosts_rank`, `hosts_replay`).
 
 #![cfg(unix)]
 
@@ -60,6 +60,43 @@ const MAPPED: &str = "link.mapped=[true,true]";
 /// How long a run of ranks may take, in one process, before the test gives up on it.
 const WATCHDOG: Duration = Duration::from_secs(120);
 
+/// The backend a rank runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum On {
+    Cpu,
+    #[cfg(all(feature = "backend-metal", target_os = "macos"))]
+    Metal,
+}
+
+impl On {
+    /// As `RHEON_HARNESS_BACKEND` says: `cpu`, the default, or `metal`.
+    fn from_env() -> Self {
+        match env::var("RHEON_HARNESS_BACKEND").as_deref() {
+            Err(_) | Ok("cpu") => Self::Cpu,
+            #[cfg(all(feature = "backend-metal", target_os = "macos"))]
+            Ok("metal") => Self::Metal,
+            Ok(other) => panic!("a backend {other:?}"),
+        }
+    }
+}
+
+/// `$body` with `$backend` a new backend of the kind `$on` names.
+macro_rules! on {
+    ($on:expr, $backend:ident => $body:expr) => {
+        match $on {
+            On::Cpu => {
+                let $backend = cpu::Backend::new();
+                $body
+            }
+            #[cfg(all(feature = "backend-metal", target_os = "macos"))]
+            On::Metal => {
+                let $backend = rheon::metal::Backend::new().unwrap();
+                $body
+            }
+        }
+    };
+}
+
 /// The made-up routed model picking three of its six experts a row, its weights made the same on every host.
 fn model() -> Folder {
     let config = Config {
@@ -85,7 +122,7 @@ fn placement() -> Placement {
 /// [`PROMPTS`].
 type Gave = (Stepped, Vec<Said>);
 
-/// An engine of the made-up routed model whose model can be stepped by hand through its passes on the CPU.
+/// An engine of the made-up routed model whose model can be stepped by hand through its passes on its backend.
 trait Gives: TokenEngine {
     /// Each of [`STEPS`], taken on a sequence of its own.
     fn stepped(&mut self) -> Result<Stepped>;
@@ -97,15 +134,15 @@ macro_rules! gives {
         impl Gives for $engine {
             fn stepped(&mut self) -> Result<Stepped> {
                 let (model, passes) = (self.model(), self.passes());
-                Ok(stepped((model, model.config()), model.state()?, passes, &STEPS))
+                Ok(stepped(self.backend(), (model, model.config()), model.state()?, passes, &STEPS))
             }
         }
     )+};
 }
 
-/// The routing rank's engine, its links' physical ones `P`.
-type Split<P> = RoutedEngine<
-    cpu::Backend,
+/// The routing rank's engine on backend `B`, its links' physical ones `P`.
+type Split<B, P> = RoutedEngine<
+    B,
     MadeUpRouted,
     Dense,
     Checkpoint<Vec<u8>>,
@@ -114,10 +151,19 @@ type Split<P> = RoutedEngine<
     RouteRecorder,
 >;
 
+/// The engine of one rank alone on backend `B`.
+type Alone<B> = RoutedEngine<B, MadeUpRouted, Dense, Checkpoint<Vec<u8>>, Unlinked>;
+
 gives!(
-    Split<FakeLink>,
-    Split<RdmaLink>,
-    RoutedEngine<cpu::Backend, MadeUpRouted, Dense, Checkpoint<Vec<u8>>, Unlinked>
+    Split<cpu::Backend, FakeLink>,
+    Split<cpu::Backend, RdmaLink>,
+    Alone<cpu::Backend>
+);
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+gives!(
+    Split<rheon::metal::Backend, FakeLink>,
+    Split<rheon::metal::Backend, RdmaLink>,
+    Alone<rheon::metal::Backend>
 );
 
 /// What `engine` gives, stepping by hand first if `steps`.
@@ -134,18 +180,20 @@ fn gave(engine: &mut impl Gives, steps: bool) -> Result<Gave> {
     Ok((stepped, said.collect::<Result<_>>()?))
 }
 
-/// What the model gives alone.
-fn alone(dir: &Path) -> Gave {
+/// What the model gives alone, on the backend `on` names.
+fn alone(dir: &Path, on: On) -> Gave {
     let tensors = Checkpoint::read(dir).unwrap();
-    let mut ready = Engine::for_model::<MadeUpRouted>()
-        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(cpu::Backend::new())
-        .with_settings(settings(&[]))
-        .build()
-        .unwrap();
-    let gave = gave(ready.engine(), true).unwrap();
-    ready.finish(Ok(())).unwrap();
-    gave
+    on!(on, backend => {
+        let mut ready = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+            .using_backend(backend)
+            .with_settings(settings(&[]))
+            .build()
+            .unwrap();
+        let gave = gave(ready.engine(), true).unwrap();
+        ready.finish(Ok(())).unwrap();
+        gave
+    })
 }
 
 /// What a rank came to.
@@ -169,51 +217,54 @@ enum Role {
     Forwards,
 }
 
-/// Runs this rank of the graph as `role` says, over the routed set `routed` connected by `connects`, its model in `dir`; on Linux, its
-/// links receiving and staging in memory the driver maps if `mapped`.
-fn rank<C>(routed: Routed, connects: &C, dir: &Path, role: Role, mapped: bool) -> Result<Came>
-where
-    C: Connects + Clone,
-    Split<C::Link>: Gives,
-{
-    let tensors = Checkpoint::read(dir)?;
-    let changes: &[&str] = if mapped { &[MAPPED] } else { &[] };
-    let builder = || {
-        Engine::for_model::<MadeUpRouted>()
-            .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-            .using_backend(cpu::Backend::new())
-            .with_settings(settings(changes))
+/// Runs this rank of the graph on the backend `$on` names, as `$role` says, over the routed set `$routed` connected by `$connects`, its
+/// model in `$dir`; on Linux, its links receiving and staging in memory the driver maps if `$mapped`: what it came to.
+macro_rules! rank {
+    ($on:expr, $routed:expr, $connects:expr, $dir:expr, $role:expr, $mapped:expr $(,)?) => {
+        (|| -> Result<Came> {
+            let (on, routed, connects, dir, role, mapped): (On, Routed, _, &Path, Role, bool) =
+                ($on, $routed, $connects, $dir, $role, $mapped);
+            if let Role::Forwards = role {
+                routed.forwards_only()?;
+                let routed = routed.mapped(mapped, mapped);
+                Connects::connect(&mut connects.clone(), routed)?.relay()?;
+                return Ok(Came::Forwarded);
+            }
+            let tensors = Checkpoint::read(dir)?;
+            let changes: &[&str] = if mapped { &[MAPPED] } else { &[] };
+            on!(on, backend => {
+                let builder = Engine::for_model::<MadeUpRouted>()
+                    .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+                    .using_backend(backend)
+                    .with_settings(settings(changes));
+                match role {
+                    Role::Routes(steps) => {
+                        let (links, records): (Vec<_>, Vec<_>) = RoutedRdma::peers_by(routed, connects.clone())
+                            .into_iter()
+                            .map(Recording::new)
+                            .unzip();
+                        let (placed, recorder) = (placed(), RouteRecorder::default());
+                        let mut ready = builder
+                            .with_experts(|experts| experts.guessed_by(recorder.clone()))
+                            .routing_over(links, |ranks| ranks.placed_by(placed))
+                            .build()?;
+                        let gave = gave(ready.engine(), steps);
+                        let (gave, _) = Ready::finish(ready, gave)?;
+                        let records = records.iter().map(recording::exchanged).collect();
+                        Ok(Came::Routed(gave, recorder.routes(), records))
+                    }
+                    Role::Serves(number, refusing) => {
+                        let link = RoutedRdma::peers_by(routed, connects.clone()).remove(0);
+                        let (link, record) = Recording::new(link);
+                        let link = link.refusing(refusing, number);
+                        builder.serving_over(link).serve_experts()?;
+                        Ok(Came::Served(recording::exchanged(&record)))
+                    }
+                    Role::Forwards => unreachable!("forwarded above"),
+                }
+            })
+        })()
     };
-    match role {
-        Role::Routes(steps) => {
-            let (links, records): (Vec<_>, Vec<_>) = RoutedRdma::peers_by(routed, connects.clone())
-                .into_iter()
-                .map(Recording::new)
-                .unzip();
-            let (placed, recorder) = (placed(), RouteRecorder::default());
-            let mut ready = builder()
-                .with_experts(|experts| experts.guessed_by(recorder.clone()))
-                .routing_over(links, |ranks| ranks.placed_by(placed))
-                .build()?;
-            let gave = gave(ready.engine(), steps);
-            let (gave, _) = Ready::finish(ready, gave)?;
-            let records = records.iter().map(recording::exchanged).collect();
-            Ok(Came::Routed(gave, recorder.routes(), records))
-        }
-        Role::Serves(number, refusing) => {
-            let link = RoutedRdma::peers_by(routed, connects.clone()).remove(0);
-            let (link, record) = Recording::new(link);
-            let link = link.refusing(refusing, number);
-            builder().serving_over(link).serve_experts()?;
-            Ok(Came::Served(recording::exchanged(&record)))
-        }
-        Role::Forwards => {
-            routed.forwards_only()?;
-            let routed = routed.mapped(mapped, mapped);
-            connects.clone().connect(routed)?.relay()?;
-            Ok(Came::Forwarded)
-        }
-    }
 }
 
 /// The role of `jaccl-rs`'s rank `rank` in the graph, and its logical peers: a serving rank refuses what `refusing` doesn't give it.
@@ -307,18 +358,19 @@ fn records_agree(routing: &[Vec<Exchanged>], serving: &[(u16, Vec<Exchanged>)]) 
     }
 }
 
-/// Replays `record` to a rank that serves alone, of the model in `dir`: the record it makes.
-fn replayed(dir: &Path, record: &[Exchanged]) -> Vec<Exchanged> {
+/// Replays `record` to a rank that serves alone on the backend `on` names, of the model in `dir`: the record it makes.
+fn replayed(dir: &Path, record: &[Exchanged], on: On) -> Vec<Exchanged> {
     let tensors = Checkpoint::read(dir).unwrap();
     let (asks, answers) = inproc::link();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<MadeUpRouted>()
+            on!(on, backend => Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-                .using_backend(cpu::Backend::new())
+                .using_backend(backend)
                 .with_settings(settings(&[]))
                 .serving_over(answers)
                 .serve_experts()
+                .map(drop))
         });
         let again = recording::replay(&asks, record).unwrap();
         asks.stop(None).unwrap();
@@ -327,17 +379,29 @@ fn replayed(dir: &Path, record: &[Exchanged]) -> Vec<Exchanged> {
     })
 }
 
-/// The ranks of the graph in one process, each serving rank refusing what `refusing` doesn't give it, the routing rank stepping by hand
-/// first if `steps`; within [`WATCHDOG`].
-fn in_process(dir: &Path, refusing: &Placement, steps: bool) -> Vec<Result<Came>> {
+/// The ranks of the graph in one process, each on the backend `on` gives its rank, each serving rank refusing what `refusing` doesn't
+/// give it, the routing rank stepping by hand first if `steps`; within [`WATCHDOG`].
+fn in_process(
+    dir: &Path,
+    refusing: &Placement,
+    steps: bool,
+    on: fn(usize) -> On,
+) -> Vec<Result<Came>> {
     let (dir, refusing) = (dir.to_path_buf(), refusing.clone());
     let (came, coming) = mpsc::channel();
     thread::spawn(move || {
         let fabric = Arc::new(Fabric::default());
-        let on = OnFabric(Arc::clone(&fabric));
+        let fabric_of = OnFabric(Arc::clone(&fabric));
         let ranks = in_process_ranks(&fabric, 4, &EDGES, move |config| {
             let (role, peers) = role_of(config.rank(), &refusing, steps);
-            rank(Routed::new(config, 1, peers), &on, &dir, role, false)
+            rank!(
+                on(config.rank()),
+                Routed::new(config, 1, peers),
+                &fabric_of,
+                &dir,
+                role,
+                false,
+            )
         });
         drop(came.send(ranks.unwrap()));
     });
@@ -345,21 +409,18 @@ fn in_process(dir: &Path, refusing: &Placement, steps: bool) -> Vec<Result<Came>
     came.unwrap_or_else(|error| panic!("ranks that didn't end: {error}"))
 }
 
-#[test]
-fn every_byte_of_every_exchange_is_the_one_ranks_in_one_process() {
-    let model = model();
-    let want = alone(&model.0);
+/// Runs the graph in one process, each rank on the backend `on` gives it, and checks every exchange: each serving rank was asked
+/// exactly for its picks of each route, the cases the routes held, both ends' records, and each serving rank's record replayed alone on
+/// its backend. What the routing rank gave.
+fn every_exchange_checked(dir: &Path, on: fn(usize) -> On) -> Gave {
     let mut serving = Vec::new();
     let mut routing = None;
-    for (rank, came) in in_process(&model.0, &placement(), true)
+    for (rank, came) in in_process(dir, &placement(), true, on)
         .into_iter()
         .enumerate()
     {
         match came.unwrap_or_else(|error| panic!("rank {rank}: {error}")) {
-            Came::Routed(gave, routes, records) => {
-                assert_eq!(gave, want);
-                routing = Some((routes, records));
-            }
+            Came::Routed(gave, routes, records) => routing = Some((gave, routes, records)),
             Came::Served(record) => {
                 let number = SERVING.iter().position(|&serving| serving == rank).unwrap() + 1;
                 serving.push((u16::try_from(number).unwrap(), record));
@@ -367,7 +428,7 @@ fn every_byte_of_every_exchange_is_the_one_ranks_in_one_process() {
             Came::Forwarded => unreachable!("no rank only forwards here"),
         }
     }
-    let (routes, records) = routing.unwrap();
+    let (gave, routes, records) = routing.unwrap();
     records_agree(&records, &serving);
 
     // Each serving rank was asked exactly for its picks of each route, and for nothing where it had none.
@@ -411,8 +472,37 @@ fn every_byte_of_every_exchange_is_the_one_ranks_in_one_process() {
 
     // Each serving rank's record, replayed to it alone, gives the same bytes.
     for (number, record) in &serving {
-        assert_eq!(&replayed(&model.0, record), record, "rank {number} alone");
+        let on = on(SERVING[usize::from(*number) - 1]);
+        assert_eq!(&replayed(dir, record, on), record, "rank {number} alone");
     }
+    gave
+}
+
+#[test]
+fn every_byte_of_every_exchange_is_the_one_ranks_in_one_process() {
+    let model = model();
+    let gave = every_exchange_checked(&model.0, |_| On::Cpu);
+    assert_eq!(gave, alone(&model.0, On::Cpu));
+}
+
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+#[test]
+fn every_byte_of_every_exchange_is_the_one_ranks_in_one_process_on_metal() {
+    let model = model();
+    let gave = every_exchange_checked(&model.0, |_| On::Metal);
+    assert_eq!(gave, alone(&model.0, On::Metal));
+}
+
+/// The routing rank and the second serving rank on Metal, the others on the CPU, as on hosts of both platforms: every exchange is
+/// checked, and each serving rank's record replays on its own backend.
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+#[test]
+fn every_exchange_is_checked_with_ranks_on_metal_and_the_cpu() {
+    let model = model();
+    every_exchange_checked(
+        &model.0,
+        |rank| if rank % 2 == 0 { On::Metal } else { On::Cpu },
+    );
 }
 
 #[test]
@@ -427,7 +517,7 @@ fn a_rank_asked_for_an_expert_it_refuses_fails_every_rank() {
     // Every serving rank believes it runs nothing: the first expert asked of one fails it, and so every rank.
     let nothing = Placement::new(0, (0..).zip([vec![0; 6], vec![0; 6]]).collect());
     let mut refused = false;
-    for (rank, came) in in_process(&model.0, &nothing, false)
+    for (rank, came) in in_process(&model.0, &nothing, false, |_| On::Cpu)
         .into_iter()
         .enumerate()
     {
@@ -442,7 +532,7 @@ fn a_rank_asked_for_an_expert_it_refuses_fails_every_rank() {
 
 /// One rank of the harness on a host, as the environment says: `RHEON_HARNESS_ROLE` (`routes`, `serves` or `forwards`),
 /// `RHEON_HARNESS_NUMBER` (a serving rank's number, from 1), `RHEON_HARNESS_OUT` (a folder for the records), `RHEON_HARNESS_MAPPED`
-/// (Linux: `1` for receives and staging the driver maps), with `jaccl-rs`'s rank, devices and coordinator, `RHEON_ROUTED_PEERS` and
+/// (Linux: `1` for receives and staging the driver maps), `RHEON_HARNESS_BACKEND` (`cpu` or, on macOS, `metal`), with `jaccl-rs`'s rank, devices and coordinator, `RHEON_ROUTED_PEERS` and
 /// `RHEON_ROUTED_GENERATION`. Every rank writes what it recorded first; the routing rank then writes what it gave, and whether that is
 /// what the model gives alone here, and checks that each link's requests are what its routes asked for.
 #[test]
@@ -460,15 +550,16 @@ fn hosts_rank() {
     };
     let mapped = env::var("RHEON_HARNESS_MAPPED").is_ok_and(|mapped| mapped == "1");
     let set = Routed::from_env().unwrap().setup(Duration::from_secs(600));
-    match rank(set, &Rdma, &model.0, role, mapped).unwrap() {
+    let on = On::from_env();
+    match rank!(on, set, &Rdma, &model.0, role, mapped).unwrap() {
         Came::Routed(gave, routes, records) => {
             for (number, record) in (1..).zip(&records) {
                 recording::write(&out.join(format!("routing-{number}.rec")), record).unwrap();
             }
-            let alone = alone(&model.0) == gave;
+            let alone = alone(&model.0, on) == gave;
             let (stepped, said) = &gave;
-            let written =
-                json!({"said": said, "stepped": stepped, "alone": alone, "mapped": mapped});
+            let on = format!("{on:?}");
+            let written = json!({"said": said, "stepped": stepped, "alone": alone, "mapped": mapped, "on": on});
             fs::write(out.join("gave.json"), written.to_string()).unwrap();
             for (number, record) in (1..).zip(&records) {
                 assert_eq!(
@@ -486,7 +577,7 @@ fn hosts_rank() {
             let number = var("RHEON_HARNESS_NUMBER");
             recording::write(&out.join(format!("serving-{number}.rec")), &record).unwrap();
             println!(
-                "serving {number}: {} messages, mapped: {mapped}",
+                "serving {number}: {} messages, mapped: {mapped}, on: {on:?}",
                 record.len()
             );
         }
@@ -495,7 +586,7 @@ fn hosts_rank() {
 }
 
 /// A serving rank's record (`RHEON_HARNESS_RECORD`) compared with the routing rank's of its link (`RHEON_HARNESS_ROUTING`), then
-/// replayed to the same model alone on this host and compared byte for byte.
+/// replayed to the same model alone on this host, on the backend `RHEON_HARNESS_BACKEND` names, and compared byte for byte.
 #[test]
 #[ignore = "needs records from hosts_rank"]
 fn hosts_replay() -> Result<()> {
@@ -505,9 +596,10 @@ fn hosts_replay() -> Result<()> {
     let routing = recording::read(Path::new(&var("RHEON_HARNESS_ROUTING")?))?;
     records_agree(&[routing], &[(1, record.clone())]);
     let model = model();
-    assert_eq!(replayed(&model.0, &record), record);
+    let on = On::from_env();
+    assert_eq!(replayed(&model.0, &record, on), record);
     println!(
-        "{} messages the same at both ends, and replayed alone",
+        "{} messages the same at both ends, and replayed alone on {on:?}",
         record.len()
     );
     Ok(())
