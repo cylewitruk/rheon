@@ -124,8 +124,6 @@ pub mod detect;
 pub mod family;
 pub mod guesser;
 pub mod link;
-#[cfg(all(feature = "transport-apple-rdma", target_os = "macos"))]
-pub mod metal;
 pub mod parts;
 pub mod placement;
 pub mod release;

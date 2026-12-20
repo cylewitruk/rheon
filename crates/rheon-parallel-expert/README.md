@@ -67,8 +67,7 @@ ranks_suite!(MyModel);
 Built, on any number of ranks. Tested on the CPU over `rheon-transport`'s in-process links: 2 to 4 ranks give one rank's bytes,
 also with experts stored in different ways on different ranks (`tests/weights.rs`), the handshake (`tests/hello.rs`), the
 backward of a split layer (`tests/backward.rs`), and stopping (`tests/stop.rs`); the builder's tests run 3 and 4 ranks of uneven
-budgets. Its suites run over `rheon`'s made-up routed model (also over JACCL's links in one process, with copies and landing,
-under `transport-apple-rdma`), GLM-5's and Qwen4's made-up models; the backward suite also over `rheon`'s dense model and
+budgets. Its suites run over `rheon`'s made-up routed model (also over JACCL's links in one process, with copies and landing), GLM-5's and Qwen4's made-up models; the backward suite also over `rheon`'s dense model and
 Llama's. Run on two Apple silicon
 hosts over Thunderbolt for GLM-5.3-Flash and Qwen4-35B-A3B. Measured: [one
 exchange](../../docs/benchmarks/two-hosts/an-exchange.md), [the split, with copies and

@@ -96,8 +96,9 @@ capability on and off. A capability that does change arithmetic is off unless as
   the per-feature clippy job exactly as the CI workflow does.
 - A dependency only some targets have (`cfg(unix)`) stays behind that target in every crate that pulls it in; check another target
   builds.
-- A new crate of the engine's pieces is re-exported by the `rheon` facade; a backend, a format or a transport behind a feature
-  named for its crate.
+- A new crate of the engine's pieces is re-exported by the `rheon` facade; a backend or a format behind a feature named for its
+  crate. A crate that implements the builder's contracts (a family, a transport's link) depends on `rheon` instead, and is added
+  beside it.
 
 ## 7. Done
 

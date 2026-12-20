@@ -1,6 +1,6 @@
 //! The engine's suites on the CPU over the made-up family's models made by hand, dense and with routed experts, which are no
-//! model's: the plain engine over each; ranks in one process, over channels and, with the link between Apple hosts, over its
-//! links in one process; backwards on ranks; and a guesser of experts four layers deep.
+//! model's: the plain engine over each; ranks in one process, over channels and over the RDMA link, its two ends in one
+//! process; backwards on ranks; and a guesser of experts four layers deep.
 
 #![cfg(unix)]
 
@@ -242,8 +242,7 @@ mod deeper {
     needed_suite!(Deeper);
 }
 
-/// Ranks over the link between Apple hosts, its two ends in one process.
-#[cfg(feature = "transport-apple-rdma")]
+/// Ranks over the RDMA link, its two ends in one process.
 mod jaccl {
     use std::sync::{Arc, atomic::Ordering};
 
@@ -254,8 +253,8 @@ mod jaccl {
             landing_suite, links_suite,
             testing::{Links, landing::Landed},
         },
-        transport_jaccl::{self as jaccl, Link, Slots, Zero},
     };
+    use rheon_transport_jaccl::{self as jaccl, Link, Slots, Zero};
 
     use super::MadeUpRouted;
 

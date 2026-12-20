@@ -24,8 +24,6 @@ quant-fp = [
     "rheon-backend-metal?/quant-fp",
     "rheon-backend-cuda?/quant-fp",
 ]
-# The link between Apple hosts over Thunderbolt RDMA, for ranks on Metal: `rheon-transport-jaccl`, and the Metal backend.
-transport-apple-rdma = ["backend-metal", "dep:rheon-transport-jaccl"]
 # A made-up family that belongs to none, for tests of what builds and runs any model, on any backend; and the engine's suites, which a
 # model's tests declare.
 testing = [
@@ -34,7 +32,6 @@ testing = [
     "rheon-parallel-expert/testing",
     "rheon-predict/testing",
     "rheon-sched-single/testing",
-    "rheon-transport-jaccl?/fake",
 ]
 
 [dependencies]
@@ -56,7 +53,6 @@ rheon-tokens.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-testing = { workspace = true, optional = true }
 rheon-transport.workspace = true
-rheon-transport-jaccl = { workspace = true, optional = true }
 rheon-predict.workspace = true
 rheon-experts-ssd.workspace = true
 rheon-weights-safetensors.workspace = true
@@ -74,6 +70,7 @@ rheon-testing.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 jaccl-rs.workspace = true
+rheon-transport-jaccl = { workspace = true, features = ["fake"] }
 
 [[test]]
 name = "arena"
