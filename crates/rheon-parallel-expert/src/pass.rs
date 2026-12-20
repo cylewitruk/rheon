@@ -145,7 +145,7 @@ where
                         } => {
                             // The combine waits for the reply to land; a failure fails it.
                             if M::wait(&links[&peer], landing, Some(until)).is_ok() {
-                                marks.add(Mark::Answer, rows, sent);
+                                marks.answered(peer, rows, 0, sent);
                             }
                             continue;
                         }
@@ -156,7 +156,7 @@ where
                     let outcome = job.writer.write_with(0, job.len, |into| {
                         let ticket = ticket.take().ok_or(Error::Unsupported("a second claim"))?;
                         let got = link.wait(ticket, into, Some(job.until))?;
-                        claimed = Some(marks.add(Mark::Answer, job.rows, job.sent));
+                        claimed = Some(marks.answered(peer, job.rows, got, job.sent));
                         if got == into.len() {
                             Ok(())
                         } else {

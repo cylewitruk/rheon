@@ -1952,6 +1952,7 @@ where
         Ok(json!({
             "read_bytes": self.read(), "reads": self.reads(), "room": self.room(),
             "marks_count_us": marks.means(), "layers_asked_ready_late": marks.layers(),
+            "answered_peer_rows_bytes_ns": marks.exchanges(),
             "landings_per_decode_and_check": self.landings()?, "tables": table_report(self.table_reads()),
             "guessed_new": self.guessed(), "accuracy": self.accuracy(),
         }))

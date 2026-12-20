@@ -1,5 +1,6 @@
 //! Where exchanges spend their time, summed apart for decoded rows (two at most, as in a check) and for longer ones such as prompts:
-//! for finding what a step waits for. Each mark is the time between two points; some overlap others' work.
+//! for finding what a step waits for. Each mark is the time between two points; some overlap others' work. Each answer is also kept
+//! whole ([`Answered`]), for its spread by peer.
 
 use std::{
     collections::BTreeMap,
@@ -58,12 +59,17 @@ impl Mark {
 /// The most rows that count as decoded.
 const DECODED: usize = 2;
 
+/// One exchange as the rank that routes saw it: the rank asked, the rows, the reply's bytes (0 for one that landed without a copy),
+/// and the nanoseconds from the request sent to its reply in the step's rows.
+pub type Answered = (u16, usize, usize, u64);
+
 /// How often each mark was taken, and how long it took in all: for decoded rows, then for longer ones. Also, of decoded rows, each
 /// layer's experts asked for, how many of them were loaded already, and how many were guessed but not loaded yet.
 #[derive(Debug, Default)]
 pub struct Marks {
     times: [[(AtomicU64, AtomicU64); Mark::ALL.len()]; 2],
     layers: Mutex<BTreeMap<u16, [u64; 3]>>,
+    answered: Mutex<Vec<Answered>>,
 }
 
 impl Marks {
@@ -77,6 +83,23 @@ impl Marks {
         now
     }
 
+    /// As [`add`](Self::add) of [`Mark::Answer`], keeping the exchange too: of `rows` rows, asked of `peer`, its reply `bytes`.
+    pub fn answered(&self, peer: u16, rows: usize, bytes: usize, sent: Instant) -> Instant {
+        let now = self.add(Mark::Answer, rows, sent);
+        let nanos = u64::try_from((now - sent).as_nanos()).unwrap_or(u64::MAX);
+        let mut answered = self.answered.lock().unwrap_or_else(PoisonError::into_inner);
+        answered.push((peer, rows, bytes, nanos));
+        now
+    }
+
+    /// Every exchange answered since the last [`clear`](Self::clear), in the order answered.
+    pub fn exchanges(&self) -> Vec<Answered> {
+        self.answered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Forgets what was taken: for leaving out the first steps.
     pub fn clear(&self) {
         for (count, total) in self.times.iter().flatten() {
@@ -84,6 +107,10 @@ impl Marks {
             total.store(0, Ordering::Relaxed);
         }
         self.layers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.answered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -153,5 +180,26 @@ mod tests {
         assert_eq!(marks.layers(), [(3, 24, 4, 2), (4, 4, 2, 1)]);
         marks.clear();
         assert_eq!(marks.layers(), []);
+    }
+
+    #[test]
+    fn each_answer_is_kept_with_its_peer_until_cleared() {
+        let marks = Marks::default();
+        let sent = Instant::now();
+        marks.answered(2, 1, 4096, sent);
+        marks.answered(1, 3, 0, sent);
+
+        let answered = marks.exchanges();
+        let kept: Vec<_> = answered.iter().map(|&(peer, rows, bytes, _)| (peer, rows, bytes)).collect();
+        assert_eq!(kept, [(2, 1, 4096), (1, 3, 0)]);
+        // Each also counts as an answer of its class.
+        let answers: Vec<_> = (marks.means().into_iter())
+            .filter(|&(name, ..)| name == "answer")
+            .map(|(_, decoded, count, ..)| (decoded, count))
+            .collect();
+        assert_eq!(answers, [(true, 1), (false, 1)]);
+
+        marks.clear();
+        assert_eq!(marks.exchanges(), []);
     }
 }
