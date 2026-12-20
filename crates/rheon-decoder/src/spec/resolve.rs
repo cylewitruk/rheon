@@ -7,21 +7,21 @@ use std::{
 };
 
 use rheon_core::{
-    Activations, DType, Error, ExpertArithmetic, Experts, QuantFormat, RecordArithmetic, Result,
-    TensorSource,
+    Activations, DType, Error, QuantFormat, RecordArithmetic, Result, TensorSource,
     ir::{Effect, StateUse},
 };
 
 use rheon_layers::moe::check_route_sizes;
 
 use super::{
-    Choices, Declaration, Desc, Drafted, Name, Named, NamedJoin, NamedShortcut, PartKind, PartRef,
-    Passed, RoutesOf, RowType, Run, Spec, StateRef, UsedState,
+    Choices, Declaration, Desc, Drafted, ExpertsChoice as _, FeedChoice as _, JoinChoice as _,
+    Name, Named, NamedJoin, NamedShortcut, PartKind, PartRef, Passed, RoutesOf, RowType, Run, Spec,
+    StateRef, UsedState,
 };
-use crate::{DraftLayout, Layout, Uses, Work, experts_arithmetic, part_number};
+use crate::{DraftLayout, Layout, ProductsOf, Uses, Work, part_number};
 
 /// A spec, resolved: the parts it runs as the decoder's layout, the declaration each runs, which part writes each state, the numbers of
-/// its named states and values, and its settings. It knows no backend; loading borrows it.
+/// its named states and values, the weights its products use, and its settings. It knows no backend; loading borrows it.
 pub struct Resolved<C: Choices> {
     hidden: usize,
     rows: Option<DType>,
@@ -38,6 +38,16 @@ pub struct Resolved<C: Choices> {
     states: BTreeMap<String, u16>,
     values: Vec<String>,
     draft: Option<ResolvedDraft<C>>,
+    weights: Weights,
+}
+
+/// The weights that a resolved spec's products use, as its descriptions choose them: each part's feed's, by the part's number, stored
+/// for a part without one; each part of experts', by key; and the join's.
+#[derive(Default)]
+struct Weights {
+    feeds: Vec<RecordArithmetic>,
+    experts: BTreeMap<u16, RecordArithmetic>,
+    join: RecordArithmetic,
 }
 
 /// A spec's layer that guesses, resolved: how it joins the trunk, the name its tensors are under, its declarations, its parts as the
@@ -146,6 +156,20 @@ impl<C: Choices> Resolved<C> {
     pub fn every_declaration(&self) -> impl Iterator<Item = &Declaration<C>> {
         let drafted = self.draft.iter().flat_map(|draft| &draft.declarations);
         self.declarations.iter().chain(drafted)
+    }
+
+    /// The weights that the products of `of` use, as its descriptions choose them, a choice for each in their record's order: of a
+    /// part's feed, its own or the one beside its experts, by the part's number, the layer that guesses' after the trunk's; of the
+    /// experts numbered `layer`, as their records lay them out ([`ExpertsChoice::arithmetic`](super::ExpertsChoice::arithmetic)); of
+    /// the join. As stored for products it doesn't have.
+    pub fn arithmetic(&self, of: ProductsOf) -> RecordArithmetic {
+        let weights = &self.weights;
+        let chosen = match of {
+            ProductsOf::Feed(part) => weights.feeds.get(usize::from(part)),
+            ProductsOf::Experts(layer) => weights.experts.get(&layer),
+            ProductsOf::Join => Some(&weights.join),
+        };
+        chosen.cloned().unwrap_or_default()
     }
 
     /// Its rows' width.
@@ -336,13 +360,6 @@ impl<C: Choices> Resolved<C> {
     }
 }
 
-/// Its routed experts run with their weights as stored, as the decoder's do unless a model chooses others.
-impl<C: Choices, X: Experts> ExpertArithmetic<X> for Resolved<C> {
-    fn expert_arithmetic(&self, _: u16) -> Vec<RecordArithmetic> {
-        vec![experts_arithmetic()]
-    }
-}
-
 impl<C: Choices> fmt::Debug for Resolved<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Resolved")
@@ -400,6 +417,7 @@ impl<C: Choices> Spec<C> {
         let draft = (self.draft)
             .map(|draft| draft.resolve(layout.len(), numbering.next))
             .transpose()?;
+        let weights = Weights::of(&self.declared, (&layout, &declared), draft.as_ref());
         Ok(Resolved {
             hidden: self.hidden,
             rows: self.rows,
@@ -416,7 +434,56 @@ impl<C: Choices> Spec<C> {
             states: numbering.states,
             values: numbering.values.into_names(),
             draft,
+            weights,
         })
+    }
+}
+
+impl Weights {
+    /// Those that `declarations` choose, run by the trunk's parts of `layout` as `declared` says, and by the parts of `draft`, if
+    /// there is one, after them.
+    fn of<C: Choices>(
+        declarations: &[Declaration<C>],
+        (layout, declared): (&Layout, &[u32]),
+        draft: Option<&ResolvedDraft<C>>,
+    ) -> Self {
+        let mut weights = Self::default();
+        weights.feeds_of(declarations, layout, declared);
+        if let Some(draft) = draft {
+            let (parts, declared) = (&draft.layout.parts, &draft.declared);
+            weights.feeds_of(&draft.declarations, parts, declared);
+            weights.join = C::Join::arithmetic(&draft.join);
+        }
+
+        // Experts by key, which names one declaration of them, the layer that guesses' among them.
+        let drafted = draft.into_iter().flat_map(|draft| &draft.declarations);
+        for declaration in declarations.iter().chain(drafted) {
+            if let Declaration::Experts(experts) = declaration {
+                let chosen = C::Experts::arithmetic(&experts.piece);
+                weights.experts.insert(experts.key, chosen);
+            }
+        }
+        weights
+    }
+
+    /// Adds the weights of the feed of each of the parts of `layout`, numbered on from those it has, each running its declaration of
+    /// `declarations` as `declared` says.
+    fn feeds_of<C: Choices>(
+        &mut self,
+        declarations: &[Declaration<C>],
+        layout: &Layout,
+        declared: &[u32],
+    ) {
+        let parts = layout.iter().zip(declared);
+        let feeds = parts.map(|(work, &at)| match (work, &declarations[at as usize]) {
+            (Work::Feed(()), Declaration::Feed(feed)) => C::Feed::arithmetic(&feed.piece),
+            (Work::Experts(..), Declaration::Experts(experts)) => match &experts.beside {
+                Some(beside) => C::Feed::arithmetic(&beside.feed),
+                None => RecordArithmetic::default(),
+            },
+            _ => RecordArithmetic::default(),
+        });
+        self.feeds.extend(feeds);
     }
 }
 

@@ -1,5 +1,9 @@
 //! Models described in code: each piece by a description that knows no backend or format, every learned weight by a declaration
 //! apart from where it runs, and a model by the parts it runs, in order, each a declaration's.
+//!
+//! A spec carries no profile. The weights a piece's products use are a choice in its description, which a family's spec builder makes
+//! of its settings' profile, as stored by default: a feed's ([`FeedChoice`]), an expert's as its record lays them out
+//! ([`DescribesExpert::arithmetic`]), and a join's ([`JoinChoice`]). Ranks compare them, and a serving rank is told its experts'.
 
 use std::{
     fmt,
@@ -7,10 +11,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use rheon_core::{DType, Error, Result, ir::Effect};
+use rheon_core::{DType, Error, RecordArithmetic, Result, WeightArithmetic, ir::Effect};
 use rheon_layers::{
     attn::{Frequencies, PooledIndex, Softmax, sources::All},
-    ffn::SwigluArithmetic,
+    ffn::{SwigluArithmetic, SwigluWeights},
     residual::{
         GatedStreams, HyperArithmetic, HyperConnections, NormRounding, Plain, ResidualKind,
     },
@@ -120,18 +124,69 @@ pub enum NormWeight {
 pub trait Choices: 'static {
     /// What reads the past.
     type Mixer: Describe;
-    /// What else a layer does.
-    type Feed: Describe;
+    /// What else a layer does: a [`FeedChoice`].
+    type Feed: FeedChoice;
     /// What adds to the streams from the step's tokens: [`NoTokens`], or a [`TokensChoice`] of one's own.
     type Tokens: TokensChoice;
     /// How a part's output joins the stream.
     type Shortcut: Describe;
     /// From tokens to the first stream, and from the last to scores.
     type Ends: Describe;
-    /// How a layer that guesses joins the trunk.
-    type Join: Describe;
+    /// How a layer that guesses joins the trunk: a [`JoinChoice`].
+    type Join: JoinChoice;
     /// Routed experts: [`NoExperts`] for a dense model, or [`RoutedExperts`].
     type Experts: ExpertsChoice;
+}
+
+/// A feed whose description chooses the weights of its products.
+///
+/// A piece described, but no choice of feed, isn't one:
+///
+/// ```compile_fail,E0277
+/// use rheon_decoder::spec::{Composed, Describe, Spec};
+/// use rheon_mixers::Attention;
+///
+/// struct Mine;
+///
+/// impl Describe for Mine {
+///     type Description = ();
+/// }
+///
+/// let spec = Spec::<Composed<Attention, Mine>>::new(64);
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a choice of feed",
+    label = "this doesn't implement `FeedChoice`"
+)]
+pub trait FeedChoice: Describe {
+    /// The weights that its products use, as `desc` chooses them, a choice for each in their record's order.
+    fn arithmetic(desc: &Self::Description) -> RecordArithmetic;
+}
+
+/// A join of a layer that guesses whose description chooses the weights of its products.
+///
+/// A piece described, but no choice of join, isn't one:
+///
+/// ```compile_fail,E0277
+/// use rheon_decoder::{Gated, NoTokens, Table, spec::{Composed, Describe, Spec}};
+/// use rheon_layers::residual::Plain;
+/// use rheon_mixers::Attention;
+///
+/// struct Mine;
+///
+/// impl Describe for Mine {
+///     type Description = ();
+/// }
+///
+/// let spec = Spec::<Composed<Attention, Gated, Plain, Table, NoTokens, Mine>>::new(64);
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a choice of join",
+    label = "this doesn't implement `JoinChoice`"
+)]
+pub trait JoinChoice: Describe {
+    /// The weights that its products use, as `desc` chooses them, a choice for each in their record's order.
+    fn arithmetic(desc: &Self::Description) -> RecordArithmetic;
 }
 
 /// Choices alike `P`: each slot described as `P`'s is, its experts of the same kind and routed by a route described the same. A spec of
@@ -233,11 +288,11 @@ type Slots<M, F, S, E, T, J, X> = fn() -> (M, F, S, E, T, J, X);
 impl<M, F, S, E, T, J, X> Choices for Composed<M, F, S, E, T, J, X>
 where
     M: Describe,
-    F: Describe,
+    F: FeedChoice,
     S: Describe,
     E: Describe,
     T: TokensChoice,
-    J: Describe,
+    J: JoinChoice,
     X: ExpertsChoice,
 {
     type Mixer = M;
@@ -255,12 +310,24 @@ impl Describe for NoFeed {
     type Description = Never;
 }
 
+impl FeedChoice for NoFeed {
+    fn arithmetic(desc: &Never) -> RecordArithmetic {
+        match *desc {}
+    }
+}
+
 impl Describe for NoTokens {
     type Description = Never;
 }
 
 impl Describe for NoDraft {
     type Description = Never;
+}
+
+impl JoinChoice for NoDraft {
+    fn arithmetic(desc: &Never) -> RecordArithmetic {
+        match *desc {}
+    }
 }
 
 impl Describe for NoExperts {
@@ -516,13 +583,15 @@ pub struct GatedSpec {
     pub arithmetic: SwigluArithmetic,
     /// Whether its products have biases.
     pub biased: bool,
+    /// The weights that its products use, each of them.
+    pub weights: WeightArithmetic,
     /// Gate's, up's and down's names.
     pub names: [String; 3],
 }
 
 impl GatedSpec {
-    /// Of width `intermediate`, its products `gate_proj`, `up_proj` and `down_proj`, without biases, apart, rounding as
-    /// `arithmetic` says.
+    /// Of width `intermediate`, its products `gate_proj`, `up_proj` and `down_proj`, without biases, apart, of their weights as
+    /// stored, rounding as `arithmetic` says.
     pub fn new(intermediate: usize, arithmetic: SwigluArithmetic) -> Self {
         Self {
             intermediate,
@@ -530,13 +599,31 @@ impl GatedSpec {
             stacked: false,
             arithmetic,
             biased: false,
+            weights: WeightArithmetic::Stored,
             names: ["gate_proj", "up_proj", "down_proj"].map(String::from),
         }
+    }
+
+    /// The weights that its products use, in their record's order: gate, up, down.
+    fn record(&self) -> RecordArithmetic {
+        let weights = self.weights;
+        SwigluWeights {
+            gate: weights,
+            up: weights,
+            down: weights,
+        }
+        .into()
     }
 }
 
 impl Describe for Gated {
     type Description = GatedSpec;
+}
+
+impl FeedChoice for Gated {
+    fn arithmetic(desc: &GatedSpec) -> RecordArithmetic {
+        desc.record()
+    }
 }
 
 /// [`Scaled`]'s description: its feed's, under a name of its own, and its gate's name, both under the part's.
@@ -552,6 +639,13 @@ pub struct ScaledSpec<D> {
 
 impl<F: Describe> Describe for Scaled<F> {
     type Description = ScaledSpec<Desc<F>>;
+}
+
+/// Its feed's: its gate's weights are as stored.
+impl<F: FeedChoice> FeedChoice for Scaled<F> {
+    fn arithmetic(desc: &Self::Description) -> RecordArithmetic {
+        F::arithmetic(&desc.feed)
+    }
 }
 
 /// [`Plain`]'s settings, the model's for every part. Each part's norm is named where the part is declared.
@@ -713,6 +807,13 @@ impl StreamJoinSpec {
 
 impl Describe for StreamJoin {
     type Description = StreamJoinSpec;
+}
+
+/// Its products' weights as stored.
+impl JoinChoice for StreamJoin {
+    fn arithmetic(_: &StreamJoinSpec) -> RecordArithmetic {
+        RecordArithmetic::default()
+    }
 }
 
 /// A tensor's name: under the spec's prefix ([`Spec::within`]), or from the checkpoint's root, as many heads are.

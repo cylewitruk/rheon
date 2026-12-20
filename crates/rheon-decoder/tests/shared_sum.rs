@@ -8,8 +8,8 @@ use std::{assert_matches, collections::BTreeMap, mem, sync::Arc, thread};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Activations, Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense,
-    Drive, Error, Expert as _, ExpertCatalog, Picks, Priority, Queue as _, RecordArithmetic,
-    Result, Sequence, TensorDesc, TensorFile, WeightArithmetic,
+    Error, Expert as _, ExpertCatalog, Picks, Priority, Queue as _, RecordArithmetic, Result,
+    Sequence, TensorDesc, TensorFile, WeightArithmetic,
     ir::{Block, PlanCtx, StepPlan, StepShape},
     lower::{Arch, Lower},
     pass::{self, Pass as _},
@@ -39,7 +39,8 @@ use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_transport::inproc;
 
 use made::{
-    Experts, How, Probe, Ran, expert_tensors, experts, matrix_of, run, shape, store, typed, values,
+    Experts, Fresh, How, Probe, Ran, expert_tensors, experts, matrix_of, run, shape, store, typed,
+    values, weights,
 };
 
 mod made;
@@ -221,23 +222,6 @@ fn plan(toy: &Toy) -> StepPlan<Backend> {
     let backend = Backend::new();
     let shape = shape(1, PROMPT.len(), false);
     Toy::plan(toy.config(), shape, &mut PlanCtx::new(&backend)).unwrap()
-}
-
-/// A model whose sequences start empty.
-trait Fresh: Drive<Backend> {
-    fn fresh(&self) -> Self::State;
-}
-
-impl Fresh for Toy {
-    fn fresh(&self) -> Self::State {
-        self.state().unwrap()
-    }
-}
-
-impl Fresh for Built {
-    fn fresh(&self) -> Self::State {
-        self.state().unwrap()
-    }
 }
 
 /// The prompt's step of `model`, lowered by `lowerers`, every value kept.
@@ -576,28 +560,6 @@ fn a_shared_term_of_other_rows_than_its_experts_is_refused_whole_and_split() {
     let split = split(&toy, plan(&toy));
     toy.accepts(&split).unwrap();
     assert_matches!(toy.accepts(&miswired(split)), Err(Error::InvalidConfig(_)));
-}
-
-/// The weights each of `plan`'s stages uses that the model chooses: for a feed of a part, or experts of a layer.
-fn weights(plan: &StepPlan<Backend>) -> Vec<(ProductsOf, RecordArithmetic)> {
-    let stages = plan.stages().iter();
-    let each = stages.flat_map(|stage| match &stage.block {
-        Block::FeedForward {
-            sublayer,
-            arithmetic,
-        } => vec![(ProductsOf::Feed(*sublayer), arithmetic.clone())],
-        Block::Moe {
-            layer, arithmetic, ..
-        }
-        | Block::MoeLocal {
-            layer, arithmetic, ..
-        }
-        | Block::Exchange {
-            layer, arithmetic, ..
-        } => vec![(ProductsOf::Experts(*layer), arithmetic.clone())],
-        _ => Vec::new(),
-    });
-    each.collect()
 }
 
 /// `plan`, its `nth` experts' sum and the shared expert added after it fused into one stage.
