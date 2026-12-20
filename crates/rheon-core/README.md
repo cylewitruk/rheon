@@ -1,20 +1,21 @@
 # rheon-core
 
 The contracts every rheon engine is built from: element types, tensors and their sources, errors, the step plan and its values,
-the backend, expert stores and leases, sequence state, models and capabilities. Depend on it to write a part of an engine that any
+the backend and how it is prepared for an engine, expert stores and leases, sequence state, models and capabilities. Depend on it to write a part of an engine that any
 backend, model or store can be paired with.
 
 ## Where it fits
 
 Every other rheon crate but `rheon-settings`, `rheon-tokens` and `rheon-bench` depends on it, directly or through the facade; it
-depends on no rheon crate (only `half`, `serde` and `serde_json`). The facade re-exports all of it at `rheon::`. It holds no op
+depends on `rheon-settings` alone among rheon crates, for the settings a backend is prepared by (and on `half`, `serde` and
+`serde_json`). The facade re-exports all of it at `rheon::`. It holds no op
 families (those are `rheon-layers`') and no kernels.
 [Execution](../../docs/design/execution.md#core-traits) owns the traits and the step plan,
 [Experts](../../docs/design/experts.md#expert-slots-and-leases) the slot and lease rules.
 
 | To replace or add | Implement | Example |
 | ---- | ---- | ---- |
-| A device | `Backend`, with its `Queue`, `Batch`, `DeviceBuffer`, `Completion` and `Signal` | `rheon-backend-cpu` |
+| A device | `Backend`, with its `Queue`, `Batch`, `DeviceBuffer`, `Completion` and `Signal`; `prepare::Prepare` for the builder | `rheon-backend-cpu` |
 | A model | `Architecture` and `Drive` (and `SequenceState` for its state) | any `rheon-arch-*`, or `rheon-decoder`'s `Decoder` |
 | An expert kind | `Expert`, `Experts` | [`examples/foreign-expert`](../../examples/foreign-expert/src/lib.rs) |
 | A store of experts | `ExpertStore`, over `Slot`, `Fill` and `Lease` | [an arena](../rheon/tests/arena.rs), from scratch |

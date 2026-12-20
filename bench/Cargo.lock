@@ -1119,6 +1119,7 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
+ "rheon-settings",
 ]
 
 [[package]]
@@ -1132,6 +1133,7 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
+ "rheon-settings",
 ]
 
 [[package]]
@@ -1148,6 +1150,7 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
+ "rheon-settings",
  "serde_json",
 ]
 
@@ -1182,6 +1185,7 @@ name = "rheon-core"
 version = "0.1.0"
 dependencies = [
  "half",
+ "rheon-settings",
  "serde",
  "serde_json",
 ]

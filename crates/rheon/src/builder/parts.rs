@@ -20,13 +20,6 @@ pub fn failed(error: impl std::fmt::Display) -> Error {
     Error::InvalidConfig(error.to_string())
 }
 
-/// `count` units of `bytes` each, if that many fit.
-pub fn bytes(count: usize, unit: usize) -> Result<usize> {
-    count
-        .checked_mul(unit)
-        .ok_or_else(|| Error::InvalidConfig(format!("{count} of {unit} bytes")))
-}
-
 /// Where an engine's end tokens are read, beside its model's own.
 #[derive(Clone, Copy, Debug)]
 pub enum Ending<'a> {
@@ -348,5 +341,63 @@ mod tests {
         holds(&placement, 0, |_| true).unwrap();
         let got = holds(&placement, 0, |key| key.expert == 0);
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("rank 0"));
+    }
+
+    /// Of a catalog's experts, which ones a rank runs with its weights' choices: those of the paletted affine format.
+    #[cfg(all(feature = "backend-metal", feature = "quant-mlx", target_os = "macos"))]
+    mod on_metal {
+        use std::assert_matches;
+
+        use rheon_backend_metal::Backend;
+        use rheon_core::{
+            DType, Error,
+            WeightArithmetic::{Fused, Rounded, Stored},
+        };
+
+        use crate::{builder::parts::reads, testing::paletted as fixture};
+
+        /// Expert 1 of two is paletted: products read it with any weights, decoded where they don't read it in place. Both need activations
+        /// of their scales' type, which Metal reads.
+        #[test]
+        fn a_rank_runs_paletted_experts_with_any_weights_and_fails_for_scales_it_does_not_read() {
+            let backend = Backend::new().unwrap();
+            let catalog = fixture::experts(DType::BF16);
+            let all = || fixture::KEYS;
+            reads(
+                &backend,
+                &catalog,
+                all(),
+                &fixture::flat(&[Fused, Stored, Rounded]),
+            )
+            .unwrap();
+            // Scales that Metal doesn't read, and scales of another type than the activations.
+            for (scales, first) in [(DType::F16, "e0.gate"), (DType::F32, "e0.gate")] {
+                let catalog = fixture::experts(scales);
+                let got = reads(&backend, &catalog, all(), &fixture::flat(&[Fused]));
+                let Err(Error::InvalidConfig(message)) = got else {
+                    panic!("{got:?}")
+                };
+                assert!(message.starts_with(first), "{scales:?}: {message}");
+                let got = reads(
+                    &backend,
+                    &catalog,
+                    [fixture::KEYS[1]],
+                    &fixture::flat(&[Fused]),
+                );
+                assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("Paletted"), "{scales:?}");
+            }
+        }
+
+        /// Records of five matrices, the second and fourth plain and the others paletted, each with its own weights.
+        #[test]
+        fn records_of_both_kinds_run_with_their_own_choices() {
+            let backend = Backend::new().unwrap();
+            let matrices = ["gate", "bias_a", "up", "bias_b", "down"];
+            let paletted = |name: &str| !name.contains("bias");
+            let catalog =
+                fixture::catalog_of::<fixture::Five>((), &matrices, DType::BF16, &paletted);
+            let as_it_runs = fixture::Every(vec![[Fused, Stored, Rounded, Stored, Fused].into()]);
+            reads(&backend, &catalog, fixture::KEYS, &as_it_runs).unwrap();
+        }
     }
 }

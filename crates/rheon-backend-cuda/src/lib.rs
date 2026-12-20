@@ -31,6 +31,7 @@ mod latent;
 mod matrix;
 mod memory;
 mod moe;
+mod prepare;
 mod queue;
 mod residual;
 mod ssm;

@@ -46,7 +46,7 @@ mod macos {
     use rheon::ExpertKey;
     use rheon::{
         builder::{
-            Prepare as _, Store,
+            Store,
             sections::{LoadSettings, OnDemandSettings},
             store::OnDemand,
         },
@@ -56,6 +56,7 @@ mod macos {
         },
         family::{Model as _, Tensors},
         metal::{Awake, Backend},
+        prepare::Prepare as _,
         quant_mlx::Affine,
         safetensors::{Checkpoint, Mmap},
         settings::{Layers, Sections as _},

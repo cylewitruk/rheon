@@ -46,7 +46,7 @@ use std::{
 
 use rheon_core::{
     Backend, Completion as _, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, Priority,
-    Result, TensorSource,
+    Result, TensorSource, prepare::bytes,
 };
 use rheon_experts::{
     self as experts, Fading, Keep, Reader, Recording, SourceReader, Stacked, Ways,
@@ -55,7 +55,7 @@ use rheon_experts_ssd::{self as ssd, Origin as _, Reads, Source, contiguous};
 use rheon_settings::Sections;
 
 use super::{
-    parts::{bytes, failed},
+    parts::failed,
     sections::{FadingSettings, OnDemandSettings, SourceSettings, StoreSettings},
 };
 

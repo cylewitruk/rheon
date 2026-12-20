@@ -336,7 +336,7 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// alone serves them:
 ///
 /// ```
-/// # use rheon::{Dense, Engine, Result, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, Engine, Result, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::{testing::{ExpertOps, MadeUpRouted}, transport::inproc::Server};
 /// # fn serving<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) -> Result<()>
 /// # where
@@ -354,7 +354,7 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// and builds no model, which asks for the ops of every layer:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, Engine, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, Engine, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::testing::{ExpertOps, MadeUpRouted};
 /// # fn alone<B: Prepare + ExpertOps>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
 /// let ready = Engine::for_model::<MadeUpRouted>()
@@ -367,7 +367,7 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// A backend that doesn't run the experts themselves serves none, though it combines and reads them:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, Engine, ReadBack, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, ReadBack, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::{layers::{base::Reads, moe::MoeCombine}, testing::MadeUpRouted, transport::inproc::Server};
 /// # fn serving<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server)
 /// # where
@@ -1057,7 +1057,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// can, as can none:
 ///
 /// ```
-/// # use rheon::{Dense, DenseLayout, Engine, Result, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, Result, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
 /// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) -> Result<()>
@@ -1076,7 +1076,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// `Lookahead`, which reads them, can't, whether the builder takes it unless told otherwise:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, Engine, builder::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
 /// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
@@ -1093,7 +1093,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// or is told to:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, Engine, builder::{Prepare, guesser::Lookahead}, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, builder::guesser::Lookahead, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
 /// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)

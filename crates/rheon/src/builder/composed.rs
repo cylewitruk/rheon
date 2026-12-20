@@ -39,7 +39,7 @@
 //! And a family's model, which its folder's `config.json` describes, isn't built from tensors without one:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, TensorFile, builder::Prepare, family::Tensors};
+//! # use rheon::{Dense, Engine, TensorFile, prepare::Prepare, family::Tensors};
 //! # use rheon::{layers::base::{BestTokens, ChooseTokens}, testing::{MadeUp, Ops}};
 //! # fn folderless(backend: impl Prepare + Ops + BestTokens + ChooseTokens, file: &TensorFile) {
 //! let ready = Engine::for_model::<MadeUp>()
@@ -59,7 +59,7 @@ use std::{
 use rheon_core::{
     Architecture, Backend, Drive, Error, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey,
     ExpertStore, Experts, FromFiles, Listed, QuantFormat, ReadBack, Result, SequenceState, Set,
-    TensorSource,
+    TensorSource, prepare::Prepare,
 };
 use rheon_decoder::{
     Decoder, DraftJoin, Ends, Feed, NoExperts, TokenPart,
@@ -83,7 +83,7 @@ use rheon_settings::Settings;
 
 use super::{
     Agreement, Alone, Backed, Build, Builder, EngineOn, ExpertBackend, ExpertChoices, HasExperts,
-    MakeRequesting, MakeServing, NoText, Prepare, ReadyAlone, ReadyOn, ReadyRouted, RoutedBackend,
+    MakeRequesting, MakeServing, NoText, ReadyAlone, ReadyOn, ReadyRouted, RoutedBackend,
     RoutedModel, RoutingOver, Served, ServingOver, Slot, Source,
     family::{
         self, DiskTables, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Opened, Reads,

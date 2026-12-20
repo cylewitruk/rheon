@@ -29,6 +29,7 @@ pub mod pass;
     reason = "declares an `unsafe` trait and an `unsafe` method; nothing here is `unsafe` code"
 )]
 pub mod pins;
+pub mod prepare;
 pub mod quant;
 pub mod records;
 pub mod sequence;

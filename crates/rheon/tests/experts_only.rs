@@ -11,7 +11,7 @@ use rheon::{
     Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Error, Lease, QueueId,
     ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
-    builder::{Hold, Prepare, Served, sections::BackendSettings},
+    builder::Served,
     cpu,
     family::Tensors,
     layers::{
@@ -19,6 +19,7 @@ use rheon::{
         ffn::SwigluParams,
         moe::{ExpertRows, MoeBlock, MoeCombine, MoeExperts, PickRows, Sum, Swiglu},
     },
+    prepare::{BackendSettings, Hold, Prepare},
     safetensors::Checkpoint,
     settings::{self, Layers, Settings},
     testing::{MadeUpRouted, ROUTED_PRESET, picks, serves_experts},

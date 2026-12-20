@@ -15,6 +15,7 @@ testing = ["dep:rheon-testing"]
 [dependencies]
 half.workspace = true
 rheon-core.workspace = true
+rheon-settings.workspace = true
 rheon-layers.workspace = true
 rheon-quant-fp = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
