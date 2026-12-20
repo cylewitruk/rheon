@@ -63,10 +63,10 @@ has one, by `Arc`, so parts may share them.
   rows the host gathers. A model of them equals one built by hand of the same tensors, its tables in memory or the host's
   (`tests/spec_pieces.rs`), and Qwen4's models are built of them, its bytes unchanged. A layer that
   guesses (`Spec::draft`) has declarations of its own, named under a name from the root or the prefix, and is laid out after the
-  trunk, joined as its join's description says (`LoadJoin`, `StreamJoinSpec`); the model borrows its layout (`Model::draft_ref`)
-  (`tests/spec_draft.rs`, `tests/spec_load.rs`). Its products' weights are chosen in its descriptions, stored by default (`FeedChoice`,
-  `DescribesExpert::arithmetic`, `JoinChoice`): the plan records them as a model made by hand does, and a serving rank is told its
-  experts', however their records lay them out (`tests/spec_weights.rs`). `build` makes the
+  trunk, joined as its join's description says (`LoadJoin`, `StreamJoinSpec`, `ConcatJoinSpec`); the model borrows its layout
+  (`Model::draft_ref`) (`tests/spec_draft.rs`, `tests/spec_load.rs`, `tests/spec_hyper.rs`). Its products' weights are chosen in
+  its descriptions, stored by default (`FeedChoice`, `DescribesExpert::arithmetic`, `JoinChoice`): the plan records them as a model
+  made by hand does, and a serving rank is told its experts', however their records lay them out (`tests/spec_weights.rs`). `build` makes the
   resolved spec a decoder of `Described` choices, whose settings are the resolved spec and what loading found (`Running`), and whose
   layout each step borrows; the parts that run one declaration
   share its weights by `Arc`, and the engine shares the resolved spec with it. Llama, Qwen3.5, Qwen4 and DeepSeek-V4.1 are their specs, and layers

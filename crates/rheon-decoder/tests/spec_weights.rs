@@ -14,14 +14,14 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_decoder::{
-    Decoder, DraftLayout, Gated, Layout, Loaded, Model, NoDraft, NoTokens, Part, ProductsOf,
-    Routed, StreamJoin, Table, Work,
+    ConcatJoin, Decoder, DraftLayout, Gated, Layout, Loaded, Model, NoDraft, NoTokens, Part,
+    ProductsOf, Routed, StreamJoin, Table, Work,
     spec::{
-        self, AttentionSpec, ComparedChoices as _, Composed, Desc, Describe, DescribesExpert,
-        ExpertsOn as _, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes, InMemory, JoinChoice,
-        Layer, LoadCx, LoadedDeclaration, Name, Named, OfScoresSpec, PlainSpec, Resolved,
-        RouteSpec, RoutedExperts, RoutesSpec, Running, Spec, StreamJoinSpec, TableSpec, build_with,
-        load,
+        self, AttentionSpec, ComparedChoices as _, Composed, ConcatJoinSpec, Desc, Describe,
+        DescribesExpert, ExpertsOn as _, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes, InMemory,
+        JoinChoice, Layer, LoadCx, LoadedDeclaration, Name, Named, OfScoresSpec, PlainSpec,
+        Resolved, RouteSpec, RoutedExperts, RoutesSpec, Running, Spec, StreamJoinSpec, TableSpec,
+        build_with, load,
     },
 };
 use rheon_experts::{Resident, SourceReader};
@@ -331,6 +331,28 @@ fn the_layer_that_guesses_takes_its_shared_feeds_and_its_joins_weights_from_thei
         streams.arithmetic(ProductsOf::Join),
         RecordArithmetic::default()
     );
+}
+
+#[test]
+fn a_join_side_by_side_uses_the_weights_its_description_chooses() {
+    let resolved = |weights| {
+        let join = ConcatJoinSpec {
+            weights,
+            ..ConcatJoinSpec::new(1e-6)
+        };
+        guessing::<ConcatJoin>(join).resolve().unwrap()
+    };
+
+    // Its one product's, as stored or fused.
+    for weights in [Stored, Fused] {
+        let arithmetic = resolved(weights).arithmetic(ProductsOf::Join);
+        assert_eq!(arithmetic, RecordArithmetic::from([weights]), "{weights:?}");
+    }
+
+    // Ranks whose joins choose otherwise disagree.
+    let compared = |weights| Joined::<ConcatJoin>::compared(&resolved(weights));
+    let error = spec::agree(&compared(Stored), &compared(Fused)).unwrap_err();
+    assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `draft.join.settings.weights`"));
 }
 
 #[test]
