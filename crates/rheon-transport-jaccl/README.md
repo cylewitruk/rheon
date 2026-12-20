@@ -1,7 +1,7 @@
 # rheon-transport-jaccl
 
-The link between two ranks on two Apple silicon hosts over Thunderbolt RDMA, through `jaccl-rs`'s channels; rheon has no verbs
-code of its own. Use it to split a model's experts between two such hosts. It builds on Unix only, as `jaccl-rs` does.
+The link between two ranks on two hosts over Thunderbolt RDMA, through `jaccl-rs`'s channels (Apple silicon hosts, with the
+`jaccl-rs` it takes); rheon has no verbs code of its own. Use it to split a model's experts between two such hosts. It builds on Unix only, as `jaccl-rs` does.
 
 ## Where it fits
 
@@ -11,11 +11,10 @@ each way; `Link::connect_zero_copy` makes the small channel's link a `Lands` and
 registered memory, replies landing in the backend's pinned memory (core's `Pins`) where the device reads them, requests read where
 they landed.
 
-The builder makes it through `AppleRdma` (`from_env`, or `direct` with a device and the routing end's address), today in the
-facade as `rheon::builder::metal::AppleRdma` behind its `transport-apple-rdma` feature, on macOS with the Metal backend, its slots
-read from the `link` settings. [#129](https://github.com/cylewitruk/rheon/issues/129) moves `AppleRdma` into this crate. A link of
+The builder makes it through `builder::ThunderboltRdma` (`from_env`, or `direct` with a device and the routing end's address), at either
+end, on any backend that pins memory and combines replies where they landed, its slots read from the `link` settings. A link of
 one's own implements the same traits instead: [`tcp.rs`](../rheon/tests/tcp.rs) is one over TCP. It depends on `jaccl-rs`,
-`rheon-core` and `rheon-transport`. [Cluster](../../docs/design/cluster.md#transport) and its [without
+[`rheon`](../rheon) (for the builder's link traits), `rheon-core`, `rheon-transport` and `serde_json`. [Cluster](../../docs/design/cluster.md#transport) and its [without
 copies](../../docs/design/cluster.md#without-copies) own the subject.
 
 ## How it is used
@@ -47,7 +46,8 @@ when a registered range can be reused, queue queries after a stall, reply slot s
 
 ## To know
 
-- **Two ranks, one link.** Each channel takes a queue pair and Apple's RDMA gives a process three, so a rank reaches one other.
+- **Two ranks, one link.** Each channel takes a queue pair of the provider's budget for a process, so a link takes two with its
+  small channel (one without), and a rank reaches one other.
 - **Slots are frames of 4 KiB.** The builder's defaults (`link.large_frames`, `link.small_frames`) give 33 a slot on the large
   channel, and 5 for a request and 9 for a reply on the small one. 32 receive slots land replies, with 30 credits; a reply of two
   slots, and what finds no credit, is copied.

@@ -355,16 +355,16 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
     .with_experts(|experts| experts
         .cached_in(OnDemand::keeping(Faded))
         .guessed_by(Lookahead))
-    .routing_over(AppleRdma::from_env(), |ranks| ranks.placed_by(HelperShare))
+    .routing_over(ThunderboltRdma::from_env(), |ranks| ranks.placed_by(HelperShare))
 // the rank that serves
-    .serving_over(AppleRdma::direct("rdma_en5", "10.0.0.1:4000"))
+    .serving_over(ThunderboltRdma::direct("rdma_en5", "10.0.0.1:4000"))
 ```
 
 | Part | Contract (`rheon::builder`) | Unless told otherwise | Its settings |
 | ---- | ---- | ---- | ---- |
 | The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `OnDemand`, over a reader (`MakeReader`: `Disks`, a family's; or `Given`, a composed model's) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
 | What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
-| The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | None: a rank alone. `inproc`'s two ends make themselves; `AppleRdma` (`builder::metal`) makes either end, from JACCL's environment or from a device and the routing end's address | `link` |
+| The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | None: a rank alone. `inproc`'s two ends make themselves; `ThunderboltRdma` (`rheon_transport_jaccl::builder`) makes either end, from JACCL's environment or from a device and the routing end's address | `link` |
 | Who runs which expert | `placement::AssignExperts`, on the rank that routes | `HelperShare` | `placement` |
 
 A store is made in two phases. Its sources are opened first, which says what experts the rank holds. Once the placement is known, the

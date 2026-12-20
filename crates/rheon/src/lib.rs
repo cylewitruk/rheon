@@ -16,7 +16,6 @@
 //! | `backend-cuda` | [`cuda`] | `rheon-backend-cuda`, prepared by the builder |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx`, on each backend that is there |
 //! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp`, on each backend that is there |
-//! | `transport-apple-rdma` | [`transport_jaccl`], `builder::metal::AppleRdma` (macOS) | `rheon-transport-jaccl`: the link between Apple hosts over Thunderbolt RDMA, for ranks on Metal; brings `backend-metal` |
 //! | `testing` | `testing` (Unix) | A made-up family that belongs to none, for tests of what builds and runs any model, on any backend |
 
 #![forbid(unsafe_code)]
@@ -58,6 +57,4 @@ pub use rheon_settings as settings;
 pub use rheon_states as states;
 pub use rheon_tokens as tokens;
 pub use rheon_transport as transport;
-#[cfg(feature = "transport-apple-rdma")]
-pub use rheon_transport_jaccl as transport_jaccl;
 pub use rheon_weights_safetensors as safetensors;

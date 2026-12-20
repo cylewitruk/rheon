@@ -7,7 +7,7 @@ backend feature, and on the family's crate unless it composes the model in code.
 ## Where it fits
 
 - **Re-exports.** `rheon-core` at the root; the other crates as modules (`layers`, `decoder`, `experts_store`, `experts_ssd`,
-  `sample`, `chat`, `tokens`, `settings`, `transport`, …). A backend, a format and the link between Apple hosts are features.
+  `sample`, `chat`, `tokens`, `settings`, `transport`, …). A backend and a format are features.
 - **The builder** (`rheon::builder`, on Unix). `Engine::for_model::<M>()` takes any `M` that implements the contracts in
   `rheon::family` (`Family`, `Model`, `LoadDense`, or `ExpertSource`, `FromFolder` and `LoadRouted`; a rank that serves experts
   asks for `Told` alone, which extends `FromFolder`, by default comparing its `config.json`; a model that is its spec, dense or routed,
@@ -20,7 +20,8 @@ backend feature, and on the family's crate unless it composes the model in code.
   (`builder::{store, guesser, link, placement}`) is a contract that a crate of one's own may implement.
 - **Ranks** (`rheon::ranks`, on every target): the rank that routes and the ranks that serve experts to it, which the builder
   puts together. `rheon::migrate` (Unix) is a migration's settings and checks; `rheon::timed` times decoding.
-- **Depends on** every engine crate, and on no family. **Depended on by** the family crates and [`rheon-cli`](../rheon-cli).
+- **Depends on** every engine crate, and on no family or transport over hardware. **Depended on by** the family crates,
+  [`rheon-transport-jaccl`](../rheon-transport-jaccl) and [`rheon-cli`](../rheon-cli).
 
 [Composition](../../docs/design/composition.md#builder) owns the builder, [Crates](../../docs/design/crates.md) the layout and
 [Cluster](../../docs/design/cluster.md) the ranks. The rest is in [the crate's documentation](src/lib.rs).
@@ -31,7 +32,6 @@ backend feature, and on the family's crate unless it composes the model in code.
 | `backend-metal` | `rheon::metal`, on macOS |
 | `quant-mlx` | `rheon::quant_mlx` (MLX's `Affine`), on each backend that is on |
 | `quant-fp` | `rheon::quant_fp` (FP8 and FP4 in blocks, `BlockFloat`), on each backend that is on |
-| `transport-apple-rdma` | `rheon::transport_jaccl` and `builder::metal::AppleRdma`, the link over Thunderbolt RDMA; brings `backend-metal` |
 | `testing` | `rheon::testing` (Unix): a made-up family that belongs to none, for tests of what builds and runs any model |
 
 ## How it is used
@@ -98,7 +98,7 @@ let mut ready = Engine::composed(spec)
   `tables` settings say, and Llama's spec, composed, its family's tokens up to the ends that its folder gives in place of the
   model's; a spec's router that picks by a bias gives a guesser gates that rank by it as the route does. On Metal (Apple
   silicon): the arena store on two ranks. The engine's suites (`tests/engine.rs`) run over the
-  made-up models made by hand: the scheduler's, ranks over in-process links and, with `transport-apple-rdma`, JACCL's links in one
+  made-up models made by hand: the scheduler's, ranks over in-process links and JACCL's links in one
   process (copied and landing), backwards on ranks, and the guesser's own over a routed model of four layers. On CUDA, `tests/backends.rs` only compiles each
   made-up model's builder: `rheon-backend-cuda`'s kernels have run on no GPU.
 - **Real checkpoints:** of those rheon has run, only Qwen4-35B-A3B's folder has been opened by today's builder; GLM-5.3-Flash's,
@@ -106,8 +106,7 @@ let mut ready = Engine::composed(spec)
 - **Measured:** the builder's engines against the trial program they replaced
   ([from the trial](../../docs/benchmarks/two-hosts/from-the-trial.md)); the rest is indexed in
   [benchmarks](../../docs/benchmarks/README.md).
-- **Open:** the RDMA link in its own
-  crate ([#129](https://github.com/cylewitruk/rheon/issues/129)); [#104](https://github.com/cylewitruk/rheon/issues/104),
+- **Open:** [#104](https://github.com/cylewitruk/rheon/issues/104),
   [#105](https://github.com/cylewitruk/rheon/issues/105) and [#107](https://github.com/cylewitruk/rheon/issues/107); memory
   budgets aren't built; a composed model with text waits for the first that needs it ([#268](https://github.com/cylewitruk/rheon/issues/268)).
 

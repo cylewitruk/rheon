@@ -8,7 +8,7 @@ it to run a model on a Mac's GPU, alone or as one of several hosts.
 It fills the backend slot of `Engine<…>` (the builder's `using_backend`). It implements `rheon-core`'s backend traits and the op
 families of [`rheon-layers`](../rheon-layers/README.md) for its own `Backend`; its queues are a Metal command queue each and a
 worker from [`rheon-queue`](../rheon-queue/README.md). The facade re-exports it as `rheon::metal`, behind `rheon`'s
-`backend-metal` feature, which its `transport-apple-rdma` turns on too. [Backends](../../docs/design/backends.md#metal-backend)
+`backend-metal` feature. [Backends](../../docs/design/backends.md#metal-backend)
 owns the subject: memory, queues, which kernel a product takes and Replay's rules. [The crate's documentation](src/lib.rs) has its
 API.
 

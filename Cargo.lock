@@ -2002,6 +2002,7 @@ dependencies = [
  "rheon-arch-qwen4",
  "rheon-serve",
  "rheon-testing",
+ "rheon-transport-jaccl",
  "serde_json",
  "tokio",
 ]
@@ -2251,10 +2252,12 @@ name = "rheon-transport-jaccl"
 version = "0.1.0"
 dependencies = [
  "jaccl-rs",
+ "rheon",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-transport",
  "rheon-transport-jaccl",
+ "serde_json",
 ]
 
 [[package]]

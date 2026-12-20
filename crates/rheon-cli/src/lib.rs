@@ -15,8 +15,6 @@ use std::{
     sync::mpsc,
 };
 
-#[cfg(target_os = "macos")]
-use rheon::builder::metal::AppleRdma;
 use rheon::{
     Architecture, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
     builder::{
@@ -48,6 +46,8 @@ use rheon::{
 use rheon_arch_glm5::family::{self as glm5, Glm5};
 use rheon_arch_llama::family::Llama;
 use rheon_arch_qwen4::family::{self as qwen4, Qwen4, Qwen4Moe};
+#[cfg(target_os = "macos")]
+use rheon_transport_jaccl::builder::ThunderboltRdma;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -159,14 +159,14 @@ impl Platform for cpu::Backend {
 
 #[cfg(target_os = "macos")]
 impl Platform for rheon::metal::Backend {
-    type Link = AppleRdma;
+    type Link = ThunderboltRdma;
 
     fn make() -> rheon::Result<Self> {
         Self::new()
     }
 
-    fn link() -> Option<AppleRdma> {
-        Some(AppleRdma::from_env())
+    fn link() -> Option<ThunderboltRdma> {
+        Some(ThunderboltRdma::from_env())
     }
 
     fn writes(settings: &Self::Settings) -> Vec<(&'static str, PathBuf)> {

@@ -9,6 +9,7 @@
 // Only where memory is given to jaccl-rs and parts of it are cut (`zero`).
 #![deny(unsafe_code)]
 
+pub mod builder;
 #[allow(
     unsafe_code,
     reason = "memory given to jaccl-rs, and parts of it as buffers"
@@ -32,7 +33,7 @@ pub use zero::{ARENA_SLOTS, Copies, Counts, InSlot, Landing, Mode, On, ReplyHold
 const FRAME: usize = 4096;
 /// Bytes of a channel's header in each slot.
 const SLOT_HEADER: usize = 64;
-/// Receive slots of each channel: 31 slots of up to 33 frames fit Apple's 1,023 frames of posted receives.
+/// Receive slots of each channel: 31 slots of up to 33 frames fit the provider's 1,023 frames of posted receives.
 const SLOTS: usize = 31;
 /// The largest message either end receives.
 const LARGEST: usize = 256 << 20;
