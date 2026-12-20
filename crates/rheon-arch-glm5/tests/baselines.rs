@@ -95,7 +95,7 @@ fn bytes<B: Runs>(backend: Arc<B>, profile: Profile) -> Vec<u8> {
     let engine: Engine<B, OnDemandStore<B>, OnHost> = Engine::on_demand(backend, config, &made, 12);
     let model = engine.model();
     let (b, of) = (engine.backend(), (model, model.config()));
-    let t = made::guessed_tokens();
+    let t = made::tokens(24);
     let steps = steps(&t);
 
     // The sequence, its first step, and a fork of it there; then the sequence's other steps.

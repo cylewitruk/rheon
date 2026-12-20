@@ -1,16 +1,20 @@
 //! What GLM-5's layers read the past by: delta attention, lowered whole, and latent attention with its index, by shared parts
 //! ([`latent_by_parts`]); each with its products' weights chosen by the profile, and its attention's rounding by the step's rows.
+//! Each is described ([`DeltaSpec`], [`LatentSpec`]), apart from any backend or format, and loaded by its description.
 
-use std::{num::NonZeroUsize, sync::Arc};
+use std::num::NonZeroUsize;
 
 use rheon_core::{
     Error, Profile, QuantFormat, Result,
     ir::{Effect, Passing, StepShape},
 };
 use rheon_layers::{
-    attn::{Chunk, IndexState, LatentState, LatentWeights, PooledIndex, Rounding},
+    attn::{
+        Chunk, IndexState, LatentArithmetic, LatentParams, LatentState, LatentWeights, PooledIndex,
+        Rounding,
+    },
     base::{CopyRows, SlotVisit, Term},
-    ssm::{DeltaAttention, DeltaWeights},
+    ssm::{DeltaArithmetic, DeltaAttention, DeltaParams, DeltaWeights},
 };
 use rheon_mixers::{
     Mixer, MixerLayer, MixerSlots, Passed, UsedStates, delta_state, one_use, one_use_mut,
@@ -21,10 +25,12 @@ use rheon_states::{
     RowsParams,
 };
 
-use crate::{Choices, Config};
+use crate::config::{fits, sized};
 
+mod described;
 mod parts;
 
+pub use described::{DeltaSpec, LatentSpec, attention};
 #[cfg(any(test, feature = "testing"))]
 pub use parts::latent_places;
 pub use parts::{LatentParts, latent_by_parts};
@@ -39,11 +45,32 @@ const DECODE_ROWS: usize = 16;
 #[derive(Clone, Copy, Debug)]
 pub struct Delta;
 
-/// Settings of a [`Delta`] layer: the model's.
-#[derive(Clone, Debug, PartialEq)]
+/// Settings of a [`Delta`] layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaLayer {
-    /// The model's settings.
-    pub config: Arc<Config>,
+    /// Sizes.
+    pub params: DeltaParams,
+    /// Where it rounds, and which weights its products use.
+    pub arithmetic: DeltaArithmetic,
+}
+
+impl DeltaLayer {
+    /// What it keeps: its window, then its recurrence. Fails if its sizes do ([`DeltaSpec::check`]).
+    pub fn state(&self) -> Result<RecurrentParams> {
+        let p = &self.params;
+        delta_sizes(p.heads, p.dim, p.taps)?;
+        Ok(RecurrentParams {
+            tensors: vec![p.window(), p.state()],
+        })
+    }
+}
+
+/// Fails unless delta attention of `heads` heads `dim` wide, its convolution of `taps`, has sizes from 1 to 2²⁰, and its
+/// convolution's and its recurrence's bytes fit.
+fn delta_sizes(heads: usize, dim: usize, taps: usize) -> Result<()> {
+    sized("delta attention", &[heads, dim, taps])?;
+    fits(&[3, taps, heads, dim])?;
+    fits(&[heads, dim, dim])
 }
 
 /// GLM-5's latent attention, with its index, over its latents beside its index's keys, gates and pooled keys: each layer run by
@@ -51,43 +78,92 @@ pub struct DeltaLayer {
 #[derive(Clone, Copy, Debug)]
 pub struct Latent;
 
-/// Settings of a [`Latent`] layer: the model's.
-#[derive(Clone, Debug, PartialEq)]
+/// Settings of a [`Latent`] layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LatentLayer {
-    /// The model's settings.
-    pub config: Arc<Config>,
+    /// Sizes, and its index.
+    pub params: LatentParams,
+    /// Where it rounds, and which weights its products use.
+    pub arithmetic: LatentArithmetic,
 }
 
-/// What a [`Delta`] layer of a model of `config` keeps.
-pub fn delta_params(config: &Config) -> RecurrentParams {
-    RecurrentParams {
-        tensors: vec![config.delta.window(), config.delta.state()],
+impl LatentLayer {
+    /// What it keeps: its latents, and its index's keys and gates of each row and pooled keys of each block. Fails without an index,
+    /// or if its sizes do ([`LatentSpec::check`]).
+    pub fn state(&self) -> Result<(RowsParams, PooledParams)> {
+        let p = &self.params;
+        let index = p
+            .index
+            .ok_or_else(|| Error::InvalidConfig("latent attention without an index".into()))?;
+        latent_sizes(p.hidden, [p.heads, p.query, p.value, p.latent], &index)?;
+
+        let row = |width| RowTensor {
+            dtype: p.dtype,
+            width,
+        };
+        let block = NonZeroUsize::new(index.block)
+            .ok_or_else(|| Error::InvalidConfig("an index of empty blocks".into()))?;
+        let latents = RowsParams {
+            tensors: vec![row(p.latent)],
+            window: None,
+        };
+        let pooled = PooledParams::of(vec![row(index.dim); 2], vec![row(index.dim)], block);
+        Ok((latents, pooled))
+    }
+
+    /// How the rows of a step of `shape`, from `start` in their sequence, `rows` of them, are taken.
+    ///
+    /// In the native profile, every row rounds once. In replays, a decoded or verified row, or one of a prompt chunk of up to
+    /// 16 tokens, rounds once if its keys are chosen by the index. Everything else, dense rows and longer prompt chunks, rounds in
+    /// stages.
+    pub fn chunks(&self, shape: StepShape, start: usize, rows: usize) -> Vec<Chunk> {
+        if self.arithmetic.profile == Profile::Native {
+            return vec![Chunk {
+                rows,
+                rounding: Rounding::Once,
+            }];
+        }
+        if matches!(shape, StepShape::Prefill { tokens } if tokens > DECODE_ROWS) {
+            return vec![Chunk {
+                rows,
+                rounding: Rounding::Staged,
+            }];
+        }
+        (0..rows)
+            .map(|r| {
+                let sparse = (self.params.index).is_some_and(|i| start + r + 1 > i.topk);
+                Chunk {
+                    rows: 1,
+                    rounding: if sparse {
+                        Rounding::Once
+                    } else {
+                        Rounding::Staged
+                    },
+                }
+            })
+            .collect()
     }
 }
 
-/// What a [`Latent`] layer of a model of `config` keeps: its latents, and its index's keys and gates of each row and pooled keys of
-/// each block.
-pub fn latent_params(config: &Config) -> Result<(RowsParams, PooledParams)> {
-    let index = index(config)?;
-    let row = |width| RowTensor {
-        dtype: config.dtype,
-        width,
-    };
-    let block = NonZeroUsize::new(index.block)
-        .ok_or_else(|| Error::InvalidConfig("an index of empty blocks".into()))?;
-    let latents = RowsParams {
-        tensors: vec![row(config.latent.latent)],
-        window: None,
-    };
-    let pooled = PooledParams::of(vec![row(index.dim); 2], vec![row(index.dim)], block);
-    Ok((latents, pooled))
-}
-
-fn index(config: &Config) -> Result<PooledIndex> {
-    config
-        .latent
-        .index
-        .ok_or_else(|| Error::InvalidConfig("latent attention without an index".into()))
+/// Fails unless latent attention of rows `hidden` wide, of `heads` heads of queries, values and latents of those widths, with
+/// `index`, has sizes from 1 to 2²⁰, an index that ranks whole blocks, and products and pooled keys whose bytes fit.
+fn latent_sizes(
+    hidden: usize,
+    [heads, query, value, latent]: [usize; 4],
+    index: &PooledIndex,
+) -> Result<()> {
+    let i = index;
+    let sizes = [
+        hidden, heads, query, value, latent, i.heads, i.dim, i.topk, i.block,
+    ];
+    sized("latent attention", &sizes)?;
+    fits(&[heads, query + value, latent])?;
+    fits(&[i.heads, i.dim, hidden])?;
+    fits(&[i.block, i.dim])?;
+    if !i.topk.is_multiple_of(i.block) {
+        return Err(Error::InvalidConfig(format!("an index of {index:?}")));
+    }
+    Ok(())
 }
 
 /// Fails unless a layer that passes nothing writes the one state it uses, of `own`'s settings.
@@ -134,7 +210,7 @@ where
         states: &[(&RecurrentParams, Effect)],
         passing: Passing,
     ) -> Result<()> {
-        writes_own(states, passing, &delta_params(&params.config))
+        writes_own(states, passing, &params.state()?)
     }
 
     fn encode<T: Term<B>>(
@@ -148,17 +224,15 @@ where
         _: &mut Passed<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()> {
-        let c = &*params.config;
-        let arithmetic = Choices::new(c).delta();
         let mut sequences = one_use_mut(states)?
             .iter_mut()
             .map(|held| delta_state(held.reborrow()))
             .collect::<Result<Vec<_>>>()?;
         backend.delta_attention(
             batch,
-            &c.delta,
+            &params.params,
             weights,
-            &arithmetic,
+            &params.arithmetic,
             x,
             &mut sequences,
             out,
@@ -210,7 +284,7 @@ where
         states: &[(&(RowsParams, PooledParams), Effect)],
         passing: Passing,
     ) -> Result<()> {
-        writes_own(states, passing, &latent_params(&params.config)?)
+        writes_own(states, passing, &params.state()?)
     }
 
     fn encode<T: Term<B>>(
@@ -225,20 +299,17 @@ where
         out: &mut B::Buffer,
     ) -> Result<()> {
         // Each sequence's caches, as `latent_cache` holds them, its rows in the chunks the step's shape gives.
-        let c = &*params.config;
-        let arithmetic = Choices::new(c).latent();
         let mut sequences = Vec::new();
         for held in one_use_mut(states)? {
-            let chunks = |at: Place| chunks(c, shape, at.start, at.rows);
+            let chunks = |at: Place| params.chunks(shape, at.start, at.rows);
             sequences.push(latent_cache(held.reborrow(), (backend, batch), chunks)?);
         }
-        let latent = &c.latent;
         latent_by_parts(
             backend,
             batch,
-            latent,
+            &params.params,
             weights,
-            &arithmetic,
+            &params.arithmetic,
             x,
             &mut sequences,
             out,
@@ -299,36 +370,4 @@ pub fn latent_cache<'a, B: CopyRows>(
             next_pooled,
         }),
     })
-}
-
-/// How the rows of a step of `shape`, from `start` in their sequence, `rows` of them, are taken by a model of `config`.
-///
-/// In the native profile, every row rounds once. In replays, a decoded or verified row, or one of a short prompt chunk,
-/// rounds once if its keys are chosen by the index. Everything else, dense rows and longer prompt chunks, rounds in stages.
-fn chunks(config: &Config, shape: StepShape, start: usize, rows: usize) -> Vec<Chunk> {
-    if config.profile == Profile::Native {
-        return vec![Chunk {
-            rows,
-            rounding: Rounding::Once,
-        }];
-    }
-    if matches!(shape, StepShape::Prefill { tokens } if tokens > DECODE_ROWS) {
-        return vec![Chunk {
-            rows,
-            rounding: Rounding::Staged,
-        }];
-    }
-    (0..rows)
-        .map(|r| {
-            let sparse = config.latent.index.is_some_and(|i| start + r + 1 > i.topk);
-            Chunk {
-                rows: 1,
-                rounding: if sparse {
-                    Rounding::Once
-                } else {
-                    Rounding::Staged
-                },
-            }
-        })
-        .collect()
 }

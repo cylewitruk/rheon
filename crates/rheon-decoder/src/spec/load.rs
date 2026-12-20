@@ -22,7 +22,7 @@ use rheon_layers::{
         GatedParams, GatedStreams, GatedWeights as StreamWeights, HyperConnections, HyperParams,
         HyperWeights, Plain, PlainParams, PlainWeights, ResidualKind,
     },
-    ssm::{GatedDeltaParams, GatedDeltaWeights},
+    ssm::{self, GatedDeltaParams, GatedDeltaWeights},
 };
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer,
@@ -1359,9 +1359,7 @@ where
 
         // Stored channel by channel; read tap by tap.
         let conv = loader.values(&format!("{conv}.weight"), &[channels, taps])?;
-        let conv: Vec<f32> = (0..taps)
-            .flat_map(|tap| conv.iter().skip(tap).step_by(taps).copied())
-            .collect();
+        let conv = ssm::tap_major(&conv, taps);
 
         let heads = [p.value_heads];
         let weights = GatedDeltaWeights {

@@ -165,7 +165,8 @@ pub enum Format {
 }
 
 impl Format {
-    fn affine(self) -> Affine {
+    /// The format its matrices are read in: MLX's affine one, quantized as stored.
+    pub fn affine(self) -> Affine {
         let default = match self {
             Self::Dense => None,
             Self::FourBit => Some(AffineParams::new(4, GROUP).unwrap()),
@@ -481,9 +482,9 @@ pub fn experts_of(config: &Config) -> impl Iterator<Item = ExpertKey> + use<> {
     (1..layers).flat_map(|layer| (0..EXPERTS).map(move |expert| ExpertKey { layer, expert }))
 }
 
-/// The 24 ids that the recorded guesses read, of the model's vocabulary.
-pub fn guessed_tokens() -> Vec<u32> {
-    let tokens = (0..24).map(|i: usize| (i * 7 + i * i + i / 5) % VOCAB);
+/// `count` ids of the model's vocabulary that don't repeat soon: the first 24 are those the recorded guesses read.
+pub fn tokens(count: usize) -> Vec<u32> {
+    let tokens = (0..count).map(|i| (i * 7 + i * i + i / 5) % VOCAB);
     tokens.map(|token| u32::try_from(token).unwrap()).collect()
 }
 

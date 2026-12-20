@@ -49,7 +49,7 @@ fn name(form: &str, step: usize, sublayer: u16) -> String {
 
 /// The outputs of the model in `profile` on `backend`, each form's, after each of [`made::guessing_steps`].
 fn bytes<B: Runs>(backend: &Arc<B>, profile: Profile) -> Vec<u8> {
-    let tokens = made::guessed_tokens();
+    let tokens = made::tokens(24);
     let steps = made::guessing_steps(&tokens);
     // Each attention layer's sublayer, the trunk's and then the one that guesses.
     let sublayers: Vec<u16> = (0..=LAYERS)
