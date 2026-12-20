@@ -115,8 +115,9 @@ none; a rank with none only forwards (`Set::relay`).
   round trips of a small message and the rate of a large one over the path the set chose. They price paths, not edges, and are data
   that nothing reads yet.
 - **On hosts,** a routing rank and three serving ranks on four hosts of both platforms, one reached through another, were asked exactly
-  as their routes say, both ends agreeing byte for byte, with ordinary or mapped Linux buffers and with ranks renumbered
-  ([record](../benchmarks/routed-hosts/every-byte-on-four-hosts.md)); the CPU backend's experts give different bits on Linux and macOS.
+  as their routes say, both ends agreeing byte for byte, on the CPU or with the Macs on Metal, with ordinary or mapped Linux buffers and
+  with ranks renumbered ([record](../benchmarks/routed-hosts/every-byte-on-four-hosts.md)); the CPU backend's experts give different
+  bits on Linux and macOS, and Metal's differ from the CPU's.
 
 ## Not built
 
