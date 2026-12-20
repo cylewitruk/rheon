@@ -36,10 +36,10 @@ use rheon::{
     },
     layers::{
         attn::{Softmax as Combine, sources::All},
-        ffn::{SwigluArithmetic, SwigluParams},
+        ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
         moe::{
-            Best, Listed, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed, Parted,
-            PartedParams, Softmax, Swiglu, parted_rows,
+            Best, ByParts, Listed, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
+            Parted, PartedParams, Softmax, Swiglu, parted_rows,
         },
         residual::{NormRounding, Plain},
     },
@@ -62,15 +62,18 @@ use rheon_testing::{steps::step, values};
 /// The made-up model's attention: every head a query's and a key's, without places.
 type Made = Attention<Grouped, All, Combine, NoNorms, NoRotation>;
 
-/// Its choices, its experts routed by `R` and run as `W` says.
-type Picked<R, W> =
-    Composed<Made, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, R, W>>;
+/// Its choices, its experts routed by `R`, run as `W` says, each block as `E` does.
+type Picked<R, W, E = Own> =
+    Composed<Made, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, R, W, E>>;
 
 /// Routes that land on the host.
 type Landing = Picked<Parted<Softmax, Best, OfScores>, OnHost>;
 
 /// Routes that stay on the device, where a layer's experts all stay.
 type Staying = Picked<Packed<Softmax, Best, OfScores>, Listed>;
+
+/// Routes that land on the host, the experts run by parts.
+type InParts = Picked<Parted<Softmax, Best, OfScores>, OnHost, ByParts>;
 
 /// The experts of a made-up model, in `Dense`.
 type Experts = Set<Swiglu, Dense, Own>;
@@ -160,11 +163,12 @@ fn routes([experts, top]: [usize; 2]) -> RoutesSpec<RouteSpec<OfScoresSpec>> {
 
 /// The made-up model of `c`, of choices `C` whose route `R` is described as [`Parted`]'s and [`Packed`]'s are, with nothing declared
 /// yet: its routes, joins and ends.
-fn bare<C, R, W>(c: &Config) -> Spec<C>
+fn bare<C, R, W, E>(c: &Config) -> Spec<C>
 where
-    C: Choices<Experts = RoutedExperts<Swiglu, R, W>, Shortcut = Plain, Ends = Table>,
+    C: Choices<Experts = RoutedExperts<Swiglu, R, W, E>, Shortcut = Plain, Ends = Table>,
     R: Describe<Description = RouteSpec<OfScoresSpec>>,
     W: 'static,
+    E: 'static,
 {
     Spec::new(c.hidden)
         .routes(routes([c.experts, c.top]))
@@ -183,21 +187,33 @@ where
 }
 
 /// The made-up model of `c`, each layer's attention and then its experts, named as the layer is, numbered in the store as it is.
-fn spec<C, R, W>(c: &Config) -> Spec<C>
+fn spec<C, R, W, E>(c: &Config) -> Spec<C>
 where
-    C: Choices<Mixer = Made, Experts = RoutedExperts<Swiglu, R, W>, Shortcut = Plain, Ends = Table>,
+    C: Choices<
+            Mixer = Made,
+            Experts = RoutedExperts<Swiglu, R, W, E>,
+            Shortcut = Plain,
+            Ends = Table,
+        >,
     R: Describe<Description = RouteSpec<OfScoresSpec>>,
     W: 'static,
+    E: 'static,
 {
     spec_of(c, &experts(c))
 }
 
 /// [`spec`]'s model, each layer's experts described as `experts`.
-fn spec_of<C, R, W>(c: &Config, experts: &ExpertsSpec<GatedSpec>) -> Spec<C>
+fn spec_of<C, R, W, E>(c: &Config, experts: &ExpertsSpec<GatedSpec>) -> Spec<C>
 where
-    C: Choices<Mixer = Made, Experts = RoutedExperts<Swiglu, R, W>, Shortcut = Plain, Ends = Table>,
+    C: Choices<
+            Mixer = Made,
+            Experts = RoutedExperts<Swiglu, R, W, E>,
+            Shortcut = Plain,
+            Ends = Table,
+        >,
     R: Describe<Description = RouteSpec<OfScoresSpec>>,
     W: 'static,
+    E: 'static,
 {
     bare(c).layers(c.layers, |layer| {
         layer.mixer(attention(c), "attn").after("attn_norm");
@@ -206,11 +222,15 @@ where
 }
 
 /// The catalog of `resolved`'s experts that `source` holds, as its spec names them, of the rows of the type `source` stores.
-fn catalog<C, R, W>(resolved: &Resolved<C>, source: &TensorFile) -> Arc<ExpertCatalog<Experts>>
+fn catalog<C, R, W, E>(
+    resolved: &Resolved<C>,
+    source: &TensorFile,
+) -> Arc<ExpertCatalog<Set<Swiglu, Dense, E>>>
 where
-    C: Choices<Experts = RoutedExperts<Swiglu, R, W>>,
+    C: Choices<Experts = RoutedExperts<Swiglu, R, W, E>>,
     R: Describe,
     W: 'static,
+    E: 'static,
 {
     let mut catalog = ExpertCatalog::default();
     for (names, params) in resolved.experts().unwrap() {
@@ -220,7 +240,10 @@ where
 }
 
 /// Every expert of `catalog`, loaded from `source`, and held.
-fn resident(catalog: &Arc<ExpertCatalog<Experts>>, source: &TensorFile) -> Resident<Backend> {
+fn resident<E: 'static>(
+    catalog: &Arc<ExpertCatalog<Set<Swiglu, Dense, E>>>,
+    source: &TensorFile,
+) -> Resident<Backend> {
     let reader = SourceReader::new(Arc::clone(catalog), source);
     Resident::load(&Backend::new(), &reader, catalog.keys()).unwrap()
 }
@@ -264,25 +287,26 @@ fn by_hand<W: testing::Routing<Backend, Dense>>(source: &TensorFile) -> Stepped 
 }
 
 /// What the model that `spec` describes gives and keeps, its experts all held.
-fn composed<C, R, W>(spec: Spec<C>, source: &TensorFile) -> Result<Stepped>
+fn composed<C, R, W, E>(spec: Spec<C>, source: &TensorFile) -> Result<Stepped>
 where
     C: Choices<
             Mixer = Made,
             Feed = Gated,
             Tokens = NoTokens,
             Join = NoDraft,
-            Experts = RoutedExperts<Swiglu, R, W>,
+            Experts = RoutedExperts<Swiglu, R, W, E>,
             Shortcut = Plain,
             Ends = Table,
         >,
-    RoutedExperts<Swiglu, R, W>: ExpertsOn<
+    RoutedExperts<Swiglu, R, W, E>: ExpertsOn<
             Backend,
             Dense,
             Resident<Backend>,
-            Input = (Arc<ExpertCatalog<Experts>>, Resident<Backend>),
+            Input = (Arc<ExpertCatalog<Set<Swiglu, Dense, E>>>, Resident<Backend>),
         >,
     R: Describe,
     W: 'static,
+    E: 'static,
 {
     let resolved = spec.resolve()?.typed(&Dense, source)?;
     let catalog = catalog(&resolved, source);
@@ -303,17 +327,17 @@ fn a_model_with_routed_experts_composed_in_code_is_the_one_made_by_hand() {
         want.iter()
             .all(|(scores, kept)| !scores.is_empty() && !kept.is_empty())
     );
-    assert_eq!(composed(spec::<Landing, _, _>(&c), &file).unwrap(), want);
+    assert_eq!(composed(spec::<Landing, _, _, _>(&c), &file).unwrap(), want);
 
     // Routes that stay on the device, where every expert of a layer does.
     let want = by_hand::<Stays>(&file);
-    assert_eq!(composed(spec::<Staying, _, _>(&c), &file).unwrap(), want);
+    assert_eq!(composed(spec::<Staying, _, _, _>(&c), &file).unwrap(), want);
 }
 
 #[test]
 fn experts_numbered_out_of_order_or_with_gaps_change_nothing() {
     let (c, file) = (Config::routed(), weights(&Config::routed()));
-    let want = composed(spec::<Landing, _, _>(&c), &file).unwrap();
+    let want = composed(spec::<Landing, _, _, _>(&c), &file).unwrap();
 
     // Each layer's experts declared apart, the first numbered 9 and the second 2.
     for keys in [[9, 2], [4, 7]] {
@@ -407,8 +431,8 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
     let every = c.layers * c.experts;
 
     // Its experts read from the tensors given, all held, routes landing on the host and staying on the device: logits and kept rows.
-    let want = composed(spec::<Landing, _, _>(&c), &file).unwrap();
-    let mut ready = Engine::composed(spec::<Landing, _, _>(&c))
+    let want = composed(spec::<Landing, _, _, _>(&c), &file).unwrap();
+    let mut ready = Engine::composed(spec::<Landing, _, _, _>(&c))
         .with_tensors(Tensors::of(&file).stored_as::<Dense>())
         .using_backend(Backend::new())
         .with_settings(settings(every, &[]))
@@ -418,8 +442,8 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
     assert_eq!(steps(model, model.config(), model.state().unwrap()), want);
     ready.finish(Ok(())).unwrap();
 
-    let want = composed(spec::<Staying, _, _>(&c), &file).unwrap();
-    let mut ready = Engine::composed(spec::<Staying, _, _>(&c))
+    let want = composed(spec::<Staying, _, _, _>(&c), &file).unwrap();
+    let mut ready = Engine::composed(spec::<Staying, _, _, _>(&c))
         .with_tensors(Tensors::of(&file).stored_as::<Dense>())
         .using_backend(Backend::new())
         .with_settings(settings(every, &[]))
@@ -431,7 +455,7 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
 
     // Its tokens, every expert held, then room for a layer's and one more, read as routes pick them and guessed ahead in the order
     // the spec runs them, numbered out of order.
-    let want = picked_by_hand(spec::<Landing, _, _>(&c), &file);
+    let want = picked_by_hand(spec::<Landing, _, _, _>(&c), &file);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
     let picked = |spec: Spec<Landing>, slots, changes: &[&str]| {
         let mut ready = Engine::composed(spec)
@@ -444,7 +468,7 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
         let guessed = ready.guessed();
         ready.finish(Ok((got, guessed))).unwrap()
     };
-    assert_eq!(picked(spec::<Landing, _, _>(&c), every, &[]).0, want);
+    assert_eq!(picked(spec::<Landing, _, _, _>(&c), every, &[]).0, want);
     let guessing = ["load.stay=false", "guesses.ahead=[1]"];
     let (got, guessed) = picked(reordered(&c, [9, 2]), c.experts + 1, &guessing);
     assert_eq!(got, want);
@@ -455,10 +479,123 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
 }
 
 #[test]
+fn experts_run_by_parts_are_carried_through_the_builder_and_its_catalog() {
+    let c = Config::routed();
+    let file = Arc::new(weights(&c));
+    let every = c.layers * c.experts;
+
+    // Built by hand of its spec: SwiGLU's steps round as its kernels do here, so it gives what the model made by hand does.
+    let want = composed(spec::<InParts, _, _, _>(&c), &file).unwrap();
+    assert_eq!(want, by_hand::<Lands>(&file));
+
+    // Through the builder, every expert held.
+    let built = |slots, changes: &[&str]| {
+        Engine::composed(spec::<InParts, _, _, _>(&c))
+            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings(slots, changes))
+            .build()
+            .unwrap()
+    };
+    let mut ready = built(every, &[]);
+    let model = ready.engine().model();
+    assert_eq!(steps(model, model.config(), model.state().unwrap()), want);
+    let held = picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(())).unwrap();
+
+    // Read as routes pick them into room for a layer's and one more, and guessed ahead.
+    let mut ready = built(c.experts + 1, &["load.stay=false", "guesses.ahead=[1]"]);
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), held);
+    let guessed = ready.guessed();
+    ready.finish(Ok(())).unwrap();
+    assert!(
+        guessed.is_some_and(|[guessed, _]| guessed > 0),
+        "{guessed:?}"
+    );
+}
+
+#[test]
+fn experts_run_by_parts_of_settings_their_steps_cant_run_are_refused_when_built() {
+    let c = Config::routed();
+    let file = Arc::new(weights(&c));
+    let every = c.layers * c.experts;
+
+    // Their activation rounding once, or weighing its pick: refused naming the layer, by hand and through the builder.
+    for (rounding, weight) in [
+        (SwigluRounding::Once, PickWeight::Output),
+        (SwigluRounding::Twice, PickWeight::Activation),
+    ] {
+        let mut described = experts(&c);
+        described.expert.arithmetic = SwigluArithmetic { rounding, weight };
+        let refused = composed(spec_of::<InParts, _, _, _>(&c, &described), &file);
+        assert_matches!(refused, Err(Error::InvalidConfig(m)) if m.contains("layer 0's experts"), "{rounding:?}");
+
+        let built = Engine::composed(spec_of::<InParts, _, _, _>(&c, &described))
+            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings(every, &[]))
+            .build()
+            .map(drop);
+        assert_matches!(built, Err(Error::InvalidConfig(m)) if m.contains("layer 0's experts"), "{rounding:?}");
+
+        // Their own kernels run them.
+        composed(spec_of::<Landing, _, _, _>(&c, &described), &file).unwrap();
+    }
+}
+
+#[test]
+fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_cant_run() {
+    let c = Config::routed();
+    let file = Arc::new(weights(&c));
+    let every = c.layers * c.experts;
+    let mut described = experts(&c);
+    described.expert.arithmetic = SwigluArithmetic {
+        rounding: SwigluRounding::Once,
+        weight: PickWeight::Output,
+    };
+    // Every expert the serving rank's, where there is one.
+    macro_rules! built {
+        ($spec:expr) => {
+            Engine::composed($spec)
+                .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+                .using_backend(Backend::new())
+                .with_settings(settings(every, &["placement.helper_share=1.0"]))
+        };
+    }
+
+    // Alone, its own kernels run them.
+    let mut ready = built!(spec_of::<Landing, _, _, _>(&c, &described))
+        .build()
+        .unwrap();
+    let want = picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(())).unwrap();
+
+    // The rank that routes would run them by parts, but every one is the serving rank's, which runs them with its own kernels.
+    let (requester, server) = inproc::link();
+    let (routing, serving) = thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            built!(spec_of::<Landing, _, _, _>(&c, &described))
+                .serving_over(server)
+                .serve_experts()
+        });
+        let routing = built!(spec_of::<InParts, _, _, _>(&c, &described))
+            .routing_over(requester, |ranks| ranks)
+            .build()
+            .and_then(|mut ready| {
+                let got = picks(ready.engine(), &PROMPT, NEW);
+                ready.finish(Ok(got))
+            });
+        (routing, serving.join().unwrap())
+    });
+    assert_eq!(routing.unwrap(), want);
+    assert!(serving.unwrap().answered > 0);
+}
+
+#[test]
 fn experts_without_a_folder_arent_read_from_disks() {
     let c = Config::routed();
     let file = Arc::new(weights(&c));
-    let got = Engine::composed(spec::<Landing, _, _>(&c))
+    let got = Engine::composed(spec::<Landing, _, _, _>(&c))
         .with_tensors(Tensors::of(&file).stored_as::<Dense>())
         .using_backend(Backend::new())
         .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded)))
@@ -470,7 +607,7 @@ fn experts_without_a_folder_arent_read_from_disks() {
 
 /// [`spec`]'s model, but each layer's experts declared apart and numbered as `keys` say, in the order the layers run.
 fn reordered(c: &Config, keys: [u16; 2]) -> Spec<Landing> {
-    let mut spec = bare::<Landing, _, _>(c);
+    let mut spec = bare::<Landing, _, _, _>(c);
     let layers = spec.declare_layers(c.layers, |layer| {
         layer.mixer(attention(c), "attn").after("attn_norm");
     });
@@ -520,9 +657,9 @@ fn with_shared(file: &TensorFile, c: &Config, nothing: bool) -> TensorFile {
 #[test]
 fn a_feed_beside_experts_adds_to_theirs() {
     let (c, file) = (Config::routed(), weights(&Config::routed()));
-    let alone = composed(spec::<Landing, _, _>(&c), &file).unwrap();
+    let alone = composed(spec::<Landing, _, _, _>(&c), &file).unwrap();
     let beside = |file: &TensorFile| {
-        let spec = bare::<Landing, _, _>(&c).layers(c.layers, |layer| {
+        let spec = bare::<Landing, _, _, _>(&c).layers(c.layers, |layer| {
             layer.mixer(attention(&c), "attn").after("attn_norm");
             layer
                 .experts(experts(&c), "")
@@ -570,7 +707,7 @@ fn what_cant_be_routed_is_refused() {
     refused(unrouted, "routes of its experts");
 
     // Two parts numbered alike.
-    let mut twice = bare::<Landing, _, _>(&c);
+    let mut twice = bare::<Landing, _, _, _>(&c);
     for key in [3, 3] {
         let experts = twice.declare_experts(
             experts(&c),
@@ -583,7 +720,7 @@ fn what_cant_be_routed_is_refused() {
     refused(twice, "two declarations of experts numbered 3");
 
     // One part run twice.
-    let mut again = bare::<Landing, _, _>(&c);
+    let mut again = bare::<Landing, _, _, _>(&c);
     let experts_once = again.declare_experts(
         experts(&c),
         Name::under("layers.0"),
@@ -599,7 +736,7 @@ fn what_cant_be_routed_is_refused() {
 
     // Routes to none of the experts, to more than there are, or to more than a `u16` numbers.
     for sizes in [[6, 0], [6, 7], [1 << 17, 2]] {
-        let got = spec::<Landing, _, _>(&c)
+        let got = spec::<Landing, _, _, _>(&c)
             .routes(routes(sizes))
             .resolve()
             .map(drop);
@@ -607,7 +744,7 @@ fn what_cant_be_routed_is_refused() {
     }
 
     // Experts given states.
-    let mut given = bare::<Landing, _, _>(&c);
+    let mut given = bare::<Landing, _, _, _>(&c);
     let part = given.declare_experts(
         experts(&c),
         Name::under("layers.0"),
@@ -619,7 +756,7 @@ fn what_cant_be_routed_is_refused() {
     refused(given, "is given states");
 
     // Experts of biased products, which a record doesn't hold: when what is known of them is asked.
-    let biased = bare::<Landing, _, _>(&c).layers(1, |layer| {
+    let biased = bare::<Landing, _, _, _>(&c).layers(1, |layer| {
         let mut experts = experts(&c);
         experts.expert.biased = true;
         layer.experts(experts, "").after("feed_norm");
@@ -642,7 +779,7 @@ fn what_cant_be_routed_is_refused() {
 fn rows_are_typed_by_either_table_or_said() {
     let c = Config::routed();
     let file = weights(&c);
-    let resolved = || spec::<Landing, _, _>(&c).resolve().unwrap();
+    let resolved = || spec::<Landing, _, _, _>(&c).resolve().unwrap();
 
     // The embedding's type; the head's, where there is no embedding; none where neither is, unless the spec says it.
     assert_eq!(resolved().typed(&Dense, &file).unwrap().rows(), Some(DTYPE));
@@ -655,7 +792,7 @@ fn rows_are_typed_by_either_table_or_said() {
     headless.tensors.remove("head.weight");
     let got = resolved().typed(&Dense, &headless).map(drop);
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("`Spec::rows`"));
-    let said = spec::<Landing, _, _>(&c).rows(DTYPE).resolve().unwrap();
+    let said = spec::<Landing, _, _, _>(&c).rows(DTYPE).resolve().unwrap();
     assert_eq!(said.typed(&Dense, &headless).unwrap().rows(), Some(DTYPE));
 }
 
@@ -663,7 +800,7 @@ fn rows_are_typed_by_either_table_or_said() {
 fn a_catalog_other_than_the_spec_describes_is_refused() {
     let (c, file) = (Config::routed(), weights(&Config::routed()));
     let typed = || {
-        let resolved = spec::<Landing, _, _>(&c).resolve().unwrap();
+        let resolved = spec::<Landing, _, _, _>(&c).resolve().unwrap();
         resolved.typed(&Dense, &file).unwrap()
     };
     let built = |catalog: ExpertCatalog<Experts>| {
@@ -1133,7 +1270,7 @@ fn a_guessers_gates_rank_as_the_route_does_by_the_bias_it_picks_by_too() {
     let c = Config::routed();
     let file = Arc::new(with_bias(&weights(&c), &c));
     let tensors = Tensors::of(&file).stored_as::<Dense>();
-    let prepared = FromSpec::open(spec_of::<Landing, _, _>(&c, &picking(&c)), &tensors).unwrap();
+    let prepared = FromSpec::open(spec_of::<Landing, _, _, _>(&c, &picking(&c)), &tensors).unwrap();
     let gates = <Spec<Landing> as Routers<Dense>>::routers(&prepared).unwrap();
 
     // Each layer's gate picks for each row what the route does of its router and bias, which changes what some rows pick.
@@ -1160,7 +1297,7 @@ fn a_guessers_gates_rank_as_the_route_does_by_the_bias_it_picks_by_too() {
 #[test]
 fn a_bias_is_read_as_stored_and_a_matrix_under_its_name_is_none_the_spec_reads() {
     let c = Config::routed();
-    let resolved = spec_of::<Landing, _, _>(&c, &picking(&c))
+    let resolved = spec_of::<Landing, _, _, _>(&c, &picking(&c))
         .resolve()
         .unwrap();
     let names = resolved.names();
@@ -1175,7 +1312,7 @@ fn a_bias_is_read_as_stored_and_a_matrix_under_its_name_is_none_the_spec_reads()
     }
     let file = Arc::new(file);
     let tensors = Tensors::of(&file).stored_as::<Dense>();
-    FromSpec::open(spec_of::<Landing, _, _>(&c, &picking(&c)), &tensors).unwrap();
+    FromSpec::open(spec_of::<Landing, _, _, _>(&c, &picking(&c)), &tensors).unwrap();
 }
 
 #[test]
@@ -1184,18 +1321,18 @@ fn a_bias_to_pick_by_changes_a_routes_picks_and_a_packed_route_that_runs_refuses
     let file = with_bias(&weights(&c), &c);
 
     // Picking by a bias, the made-up model scores otherwise.
-    let plain = composed(spec::<Landing, _, _>(&c), &file).unwrap();
-    let picked = composed(spec_of::<Landing, _, _>(&c, &picking(&c)), &file).unwrap();
+    let plain = composed(spec::<Landing, _, _, _>(&c), &file).unwrap();
+    let picked = composed(spec_of::<Landing, _, _, _>(&c, &picking(&c)), &file).unwrap();
     assert_ne!(plain, picked);
 
     // A route that stays on the device picks by its scores alone: refused before the bias is read, and before the decoder's weights
     // are uploaded.
     let unread = weights(&c);
-    let got = composed(spec_of::<Staying, _, _>(&c, &picking(&c)), &unread).map(drop);
+    let got = composed(spec_of::<Staying, _, _, _>(&c, &picking(&c)), &unread).map(drop);
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("by the scores alone"));
 
     // Experts declared and run nowhere, only records, may name one.
-    let mut records = spec::<Staying, _, _>(&c);
+    let mut records = spec::<Staying, _, _, _>(&c);
     let (name, entry) = (Name::under("layers.0"), Name::under("layers.0.feed_norm"));
     records.declare_experts(picking(&c), name, entry, 5);
     composed(records, &unread).unwrap();

@@ -82,7 +82,9 @@ has one, by `Arc`, so parts may share them.
   where loading routes every part that runs, the layer that guesses' last (`each_router`, `experts_order`); and what a route ranks and
   picks by (`RouteChoice`). A feed beside experts is in their sum where their description weighs their picks
   (`DescribesExpert::weighs`): the made-up model so, its router picking by a bias, equals the one built by hand, alone and over two
-  ranks (`tests/shared_sum.rs`).
+  ranks (`tests/shared_sum.rs`). Experts of a kind of one's own run by parts (`RoutedExperts<K, R, OnHost, ByParts>`): a made-up
+  kind with a vector beside its matrices gives the scores of the model made by hand (`tests/spec_by_parts.rs`), and SwiGLU's run so
+  through the builder those of its own kernels.
   Over ranks, a spec of compared pieces (`Compared`, `ComparedChoices`) is written as a tree of each piece's name and settings, not
   its tensors' names, and `agree` names the first place two ranks' differ.
 - **Open:** GLM-5 as its spec.

@@ -1304,20 +1304,32 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q
         make.open(files, settings)
     }
 
-    /// Makes the store of the experts that `rank` runs by `placement`, of what was `opened`: fails unless it holds each of them, and the
-    /// backend reads those that the model runs.
-    fn store<B: Backend + Reads<ExpertLayout<M::Experts>>, S: MakeStore<B, M::Experts, T>>(
+    /// Makes the store of the experts that `rank` runs by `placement`, of what was `opened`: fails unless it holds each of them, the
+    /// backend reads those that the model runs, and their way of running runs them.
+    fn store<B, S>(
         &self,
         (backend, catalog): (&Arc<B>, &ExpertCatalog<M::Experts>),
         opened: S::Opened,
         (placement, rank): (&Placement, u16),
         settings: &S::Settings,
-    ) -> Result<Made<S::Store>> {
+    ) -> Result<Made<S::Store>>
+    where
+        B: Backend + Reads<ExpertLayout<M::Experts>> + MoeCombine,
+        S: MakeStore<B, M::Experts, T>,
+        <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
+    {
         parts::holds(placement, rank, |key| S::has(&opened, key))?;
         let owned: Vec<ExpertKey> = placement.keys_of(rank).collect();
-        let runs = owned.iter().copied();
-        let runs = runs.filter(|&key| M::runs(&self.prepared, key));
-        parts::reads(&**backend, catalog, runs, M::arithmetic(&self.prepared))?;
+        let runs: Vec<ExpertKey> = (owned.iter().copied())
+            .filter(|&key| M::runs(&self.prepared, key))
+            .collect();
+        parts::reads(
+            &**backend,
+            catalog,
+            runs.iter().copied(),
+            M::arithmetic(&self.prepared),
+        )?;
+        parts::runs::<B, M::Experts>(catalog, &runs)?;
         S::make(opened, backend, &owned, settings)
     }
 
