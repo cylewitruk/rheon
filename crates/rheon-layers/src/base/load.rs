@@ -116,6 +116,12 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         Ok(stored.shape()[0])
     }
 
+    /// How matrix `name`, of `cols` columns, is stored. Reads only its tensors' descriptors.
+    pub fn layout(&self, name: &str, cols: usize) -> Result<Q::Layout> {
+        let stored = self.format.matrix(self.source, name, Some(cols))?;
+        Ok(stored.layout())
+    }
+
     /// `values` as a buffer of `f32`.
     pub fn f32s(&self, values: &[f32]) -> Result<B::Buffer> {
         f32s(self.backend, values)

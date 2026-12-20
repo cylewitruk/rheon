@@ -5,7 +5,7 @@
 use std::{fs, path::Path, sync::Arc};
 
 use half::bf16;
-use rheon_arch_qwen35::{Config, Qwen35, catalog, load, spec, stacks};
+use rheon_arch_qwen35::{Config, Qwen35, catalog, load, names, spec, stacks};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Completion as _, Dense, Drive, ExpertKey, QuantFormat, Sequence, Step,
@@ -13,6 +13,7 @@ use rheon_core::{
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
+use rheon_decoder::Work;
 use rheon_experts::{Home, Resident, SourceReader, Stacked};
 use rheon_parallel_expert::{backward_suite, testing::Trained};
 use rheon_quant_mlx::Affine;
@@ -205,6 +206,30 @@ impl Trained for Whole {
 }
 
 backward_suite!(Whole);
+
+/// Every layer's routed experts stacked, as described; the shared expert beside them apart.
+#[test]
+fn routed_experts_are_stacked_and_the_shared_one_apart() {
+    let (source, config) = (source(), config());
+    let resolved = spec(&config, names::<Dense>(&source).unwrap())
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let experts = resolved.experts().unwrap();
+    assert_eq!(experts.len(), config.layers.len());
+    for (names, params) in &experts {
+        assert!(params.stacked, "{}", names.layer);
+    }
+
+    let model = model(&source, config.layers.len());
+    let shared: Vec<bool> = (model.loaded().parts.iter())
+        .filter_map(|part| match &part.work {
+            Work::Experts(_, Some((params, _))) => Some(params.feed.stacked),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shared, vec![false; config.layers.len()]);
+}
 
 #[test]
 fn each_first_part_of_the_layers_is_the_authors() {

@@ -198,6 +198,39 @@ fn a_model_with_experts_reads_also_as_qwen4_exp() {
 }
 
 #[test]
+fn routed_experts_are_stacked_and_other_feeds_apart() {
+    // Every layer's part of routed experts, then the layer that guesses', each stacked as described.
+    let (moe_source, guessing) = (source("moe"), guessing_config());
+    let resolved = resolved::<Routing, _>(&guessing, &Dense, &*moe_source).unwrap();
+    let experts = resolved.experts().unwrap();
+    let keys: Vec<u16> = experts.iter().map(|(names, _)| names.layer).collect();
+    let trunk = u16::try_from(guessing.layers.len()).unwrap();
+    assert_eq!(keys, (0..=trunk).collect::<Vec<_>>());
+    for (names, params) in &experts {
+        assert!(params.stacked, "{}", names.layer);
+    }
+
+    // The shared experts beside them, and the dense model's feeds, apart.
+    let model = moe(&moe_source, &config("moe"));
+    let shared: Vec<bool> = (model.loaded().parts.iter())
+        .filter_map(|part| match &part.work {
+            Work::Experts(_, Some((params, _))) => Some(params.feed.stacked),
+            _ => None,
+        })
+        .collect();
+    let dense_model = dense(&source("dense"), &config("dense"));
+    let feeds: Vec<bool> = (dense_model.loaded().parts.iter())
+        .filter_map(|part| match &part.work {
+            Work::Feed((params, _)) => Some(params.stacked),
+            _ => None,
+        })
+        .collect();
+    for apart in [shared, feeds] {
+        assert!(!apart.is_empty() && apart.iter().all(|&stacked| !stacked));
+    }
+}
+
+#[test]
 fn a_prompt_in_pieces_then_decoding_is_the_whole() {
     let source = source("moe");
     let tokens = tokens(&source);

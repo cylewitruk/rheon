@@ -1177,6 +1177,13 @@ where
             ));
         }
         let [gate, up, down] = self.named(Some(name));
+
+        // Stacked as described, or where gate and up are stored in one layout.
+        let stacked = match self.gate_up.fixed() {
+            Some(stacked) => stacked,
+            None => cx.loader.layout(&gate, hidden)? == cx.loader.layout(&up, hidden)?,
+        };
+
         let product = |name: &str, shape| cx.loader.product(name, shape, self.biased);
         let weights = SwigluWeights {
             gate: product(&gate, [inner, hidden])?,
@@ -1188,7 +1195,7 @@ where
             hidden,
             intermediate: inner,
             clamp: self.clamp,
-            stacked: self.stacked,
+            stacked,
             arithmetic: self.arithmetic,
         };
         let weights = if self.biased {
@@ -1771,14 +1778,19 @@ impl GatedStreamsSpec {
 }
 
 impl HyperSpec {
-    /// The names of entry `entry`'s norm, mixing matrix, offsets and scales: each pattern of the entry's last segment, under what the
-    /// entry is under.
+    /// The names of entry `entry`'s norm, mixing matrix, offsets and scales, under what the entry is under: the norm named apart for the
+    /// entry's last segment, if it is, and otherwise each pattern of that segment.
     fn beside(&self, entry: &str) -> [String; 4] {
         let (under, word) = match entry.rsplit_once('.') {
             Some((under, word)) => (Some(under), word),
             None => (None, entry),
         };
-        (self.names.each_ref()).map(|pattern| joined(under, &pattern.replace("{}", word)))
+        let [norm, mix, base, scale] = &self.names;
+        let expand = |pattern: &str| pattern.replace("{}", word);
+
+        // The norm named apart, if it is; else by its pattern.
+        let norm = (self.norms.get(word)).map_or_else(|| expand(norm), String::clone);
+        [norm, expand(mix), expand(base), expand(scale)].map(|name| joined(under, &name))
     }
 }
 

@@ -1,7 +1,7 @@
 //! Weights chosen in a spec: each piece's description says which weights its products use, the plan records them for each stage as
 //! a model made by hand with the same choices does, the layer that guesses' shared feed and join among them, its bytes are that
 //! model's, a plan altered to other weights is refused, serving ranks are told the experts' choice as their records lay it out, and
-//! ranks whose descriptions choose otherwise disagree.
+//! ranks whose descriptions choose otherwise disagree. Experts stacked as each record lays them out are refused.
 
 use std::{assert_matches, borrow::Cow, slice, sync::Arc};
 
@@ -18,10 +18,10 @@ use rheon_decoder::{
     ProductsOf, Routed, StreamJoin, Table, Work,
     spec::{
         self, AttentionSpec, ComparedChoices as _, Composed, ConcatJoinSpec, Desc, Describe,
-        DescribesExpert, ExpertsOn as _, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes, InMemory,
-        JoinChoice, Layer, LoadCx, LoadedDeclaration, Name, Named, OfScoresSpec, PlainSpec,
-        Resolved, RouteSpec, RoutedExperts, RoutesSpec, Running, Spec, StreamJoinSpec, TableSpec,
-        build_with, load,
+        DescribesExpert, ExpertsOn as _, ExpertsSpec, GateUp, GatedSpec, GroupedSpec, HeadSizes,
+        InMemory, JoinChoice, Layer, LoadCx, LoadedDeclaration, Name, Named, OfScoresSpec,
+        PlainSpec, Resolved, RouteSpec, RoutedExperts, RoutesSpec, Running, Spec, StreamJoinSpec,
+        TableSpec, build_with, load,
     },
 };
 use rheon_experts::{Resident, SourceReader};
@@ -661,6 +661,46 @@ where
     Desc<K>: DescribesExpert<K>,
 {
     ExpertArithmetic::<Set<K, Dense, Own>>::expert_arithmetic(resolved, 0)
+}
+
+#[test]
+fn experts_stacked_as_laid_out_are_refused() {
+    let rows = Activations {
+        dtype: DType::F32,
+        width: HIDDEN,
+    };
+    let expert = |gate_up| GatedSpec {
+        gate_up,
+        ..gated(INNER, Stored)
+    };
+
+    // Stacked or apart as described; not as each record lays them out.
+    for (gate_up, stacked) in [(GateUp::Apart, false), (GateUp::Stacked, true)] {
+        let params = DescribesExpert::<Swiglu>::params(&expert(gate_up), rows).unwrap();
+        assert_eq!(params.stacked, stacked, "{gate_up:?}");
+    }
+    let refused = DescribesExpert::<Swiglu>::params(&expert(GateUp::AsLaidOut), rows);
+    assert_matches!(refused, Err(Error::InvalidConfig(m)) if m.contains("stacked as laid out"));
+
+    // A model of them, its rows' type said, is refused before the decoder reads a tensor: none is there to read.
+    let spec = layers::<StreamJoin>(Stored).layers(1, |layer| {
+        layer
+            .experts(ExpertsSpec::new(expert(GateUp::AsLaidOut)), "")
+            .after("norm");
+    });
+    let resolved = spec.resolve().unwrap();
+    let file = TensorFile::default();
+    let catalog = Arc::new(ExpertCatalog::<Experts>::default());
+    let reader = SourceReader::new(Arc::clone(&catalog), &file);
+    let store = Resident::load(&Backend::new(), &reader, []).unwrap();
+    let built = build_with(
+        resolved,
+        Arc::new(Backend::new()),
+        &Dense,
+        &file,
+        (catalog, store),
+    );
+    assert_matches!(built.map(drop), Err(Error::InvalidConfig(m)) if m.contains("stacked as laid out"));
 }
 
 #[test]

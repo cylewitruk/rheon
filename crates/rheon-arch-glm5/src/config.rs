@@ -5,7 +5,6 @@ use rheon_layers::{
     attn::{LatentParams, PooledIndex},
     ffn::{SwigluArithmetic, SwigluParams},
     moe::{Normalize, RouterParams},
-    residual::{HyperArithmetic, HyperParams},
     ssm::DeltaParams,
 };
 use serde::{Deserialize, Deserializer};
@@ -100,19 +99,6 @@ pub struct Config {
 }
 
 impl Config {
-    /// Hyper-connection settings.
-    pub const fn hyper(&self) -> HyperParams {
-        HyperParams {
-            dtype: self.dtype,
-            hidden: self.hidden,
-            streams: self.streams,
-            norm_eps: self.norm_eps,
-            mix_eps: self.mix_eps,
-            rounds: self.rounds,
-            arithmetic: HyperArithmetic::DEFAULT,
-        }
-    }
-
     /// A SwiGLU of the model, `intermediate` wide between its projections, whose gate and up are separate products.
     pub const fn swiglu(&self, intermediate: usize) -> SwigluParams {
         SwigluParams {
@@ -125,11 +111,6 @@ impl Config {
         }
     }
 
-    /// The feed-forward layer of `layer`: the dense one, or the shared experts.
-    pub fn feed_forward(&self, layer: usize) -> SwigluParams {
-        self.feed_forward_of(self.kinds(layer).1)
-    }
-
     /// The kinds of `layer`, of the model's own or, after them, of those that guess.
     ///
     /// # Panics
@@ -140,14 +121,6 @@ impl Config {
             Some(draft) => self.drafts[draft],
             None => self.layers[layer],
         }
-    }
-
-    /// The same of a layer of kind `kind`.
-    fn feed_forward_of(&self, kind: FeedForwardKind) -> SwigluParams {
-        self.swiglu(match kind {
-            FeedForwardKind::Dense => self.intermediate,
-            FeedForwardKind::Experts => self.expert_intermediate * self.shared_experts,
-        })
     }
 }
 

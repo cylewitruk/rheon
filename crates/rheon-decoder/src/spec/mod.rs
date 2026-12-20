@@ -6,6 +6,7 @@
 //! ([`DescribesExpert::arithmetic`]), and a join's ([`JoinChoice`]). Ranks compare them, and a serving rank is told its experts'.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     marker::PhantomData,
     sync::atomic::{AtomicU64, Ordering},
@@ -579,8 +580,8 @@ pub struct GatedSpec {
     pub intermediate: usize,
     /// Limit on the activation's inputs, if any.
     pub clamp: Option<f32>,
-    /// Whether gate and up are one product of both widths, as a reference may compute them.
-    pub stacked: bool,
+    /// Whether gate and up are one product of both widths, as a reference may compute them: apart, stacked, or as laid out.
+    pub gate_up: GateUp,
     /// Where its activation rounds.
     pub arithmetic: SwigluArithmetic,
     /// Whether its products have biases.
@@ -598,7 +599,7 @@ impl GatedSpec {
         Self {
             intermediate,
             clamp: None,
-            stacked: false,
+            gate_up: GateUp::Apart,
             arithmetic,
             biased: false,
             weights: WeightArithmetic::Stored,
@@ -615,6 +616,31 @@ impl GatedSpec {
             down: weights,
         }
         .into()
+    }
+}
+
+/// How a gated feed's gate and up are computed: apart, or as one product of both widths, as a reference may. How a backend groups
+/// their products' terms may depend on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GateUp {
+    /// Apart.
+    #[default]
+    Apart,
+    /// Stacked, however they are stored.
+    Stacked,
+    /// Stacked where the checkpoint stores both in one layout, else apart: read when the feed is loaded. Not for routed experts, whose
+    /// settings are their part's, whatever each record's layout.
+    AsLaidOut,
+}
+
+impl GateUp {
+    /// Whether they are stacked, where it says so without the checkpoint.
+    pub const fn fixed(self) -> Option<bool> {
+        match self {
+            Self::Apart => Some(false),
+            Self::Stacked => Some(true),
+            Self::AsLaidOut => None,
+        }
     }
 }
 
@@ -753,11 +779,13 @@ pub struct HyperSpec {
     /// Patterns of the names of an entry's norm (its weight `{name}.weight`), its mixing matrix, its mixes' offsets and their scales
     /// (each a tensor of that name).
     pub names: [String; 4],
+    /// Norms named apart, by the last segment of the entry they belong to, beside it. Any other entry's norm is named by its pattern.
+    pub norms: BTreeMap<String, String>,
 }
 
 impl HyperSpec {
     /// Of `streams`, balanced in `rounds`, norms of epsilon `norm_eps` and mixes of `mix_eps`, of the default arithmetic, named as
-    /// DeepSeek-V4.1's checkpoints name them: `{}_norm`, `hc_{}_fn`, `hc_{}_base` and `hc_{}_scale`.
+    /// DeepSeek-V4.1's checkpoints name them: `{}_norm`, `hc_{}_fn`, `hc_{}_base` and `hc_{}_scale`, no norm apart.
     pub fn new(streams: usize, rounds: usize, norm_eps: f32, mix_eps: f32) -> Self {
         Self {
             streams,
@@ -766,6 +794,7 @@ impl HyperSpec {
             mix_eps,
             arithmetic: HyperArithmetic::DEFAULT,
             names: ["{}_norm", "hc_{}_fn", "hc_{}_base", "hc_{}_scale"].map(String::from),
+            norms: BTreeMap::new(),
         }
     }
 }

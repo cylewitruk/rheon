@@ -103,11 +103,17 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   (`GatedGrouped`, each head's gates beside its queries in one matrix), over all rows or those an index picks (`Indexed`: its
   queries' and key's rows of one matrix, turned by the attention's frequencies and their table), with or without RMS norms of heads
   (`RmsHeads`), turned whole, in part (`PartialRotary`) or not; gated delta attention (`GatedDelta`), its convolution stored channel
-  by channel; a gated feed, and one scaled by a gate of its own (`Scaled`); plain residuals, and gated streams (`GatedStreams`: an
+  by channel; a gated feed, its gate and up apart, stacked, or stacked where the checkpoint stores both in exactly one layout, read
+  at load (`GateUp`): a logical grouping, the matrices two either way, which can change how Metal groups a product's sums, and so
+  its bytes, depending on the product and its shape (stored and fused affine products ignore it, and biased feeds don't run grouped);
+  the CPU and CUDA ignore it; routed experts' are apart or stacked, as described, since
+  their settings are their part's, not each record's, and as laid out is refused (`DescribesExpert::params`); and one scaled by a gate
+  of its own (`Scaled`); plain residuals, and gated streams (`GatedStreams`: an
   entry's mixer injects, the last merge's doesn't; its matrices kept in their type where they share one the backends take, else
   `f32`); hyper-connections (`HyperConnections`: their streams, rounds, epsilons and arithmetic, a carried `pre` among them; an
-  entry's norm and mixes named by patterns of the entry's last segment, beside it, `{}_norm` and `hc_{}_fn` by default; the last
-  merge a norm); n-grams (`NGrams`: their hash, their tables whole or in shards, which loading finds, and the hash's buffers a checkpoint may
+  entry's norm and mixes named by patterns of the entry's last segment, beside it, `{}_norm` and `hc_{}_fn` by default, or its norm
+  named apart by that segment (`norms`: `attn` → `input_layernorm`), the rest by the patterns; the last merge a norm, named as
+  given, not beside an entry); n-grams (`NGrams`: their hash, their tables whole or in shards, which loading finds, and the hash's buffers a checkpoint may
   keep, checked where held); a join of the streams and the next token's embedding (`StreamJoin`, whose residual is the trunk's), and
   one of the row and the embedding side by side (`ConcatJoin`, whose residual is its own, plain, rounding as its description says); table
   ends. A norm kept less one (`w`, applied as `1 + w`) is said by the description that reads it
@@ -193,7 +199,9 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   weights its profile chooses in its description and its sizes checked before its own loading reads anything: ranks read off their
   matrices (the delta's two apart; the latent query's, checked against the description's if it has one), each head's key and value
   maps row views of one matrix, and the index's gate read as stored, never quantized, and not among its names. Its hand loader loads
-  each layer's attention by its description.
+  each layer's attention by its description, and its hyper-connections' entries and its dense layers and shared experts by theirs
+  (`spec::hyper`: each sublayer's norm named apart; `spec::feed`: its gate and up stacked as laid out, as the authors' code stacks
+  them, its products of the profile's weights).
 - **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W, E>`,
   their kind (`Swiglu`, described as a gated feed is, or one's own: `DescribesExpert`), their route, the way they run where routes
   stay on the device (`MakeRouted`: `OnHost`, `Listed`, which makes `Lists` of the backend, the catalog and the store, or `Early`, which
@@ -244,7 +252,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
-  nor where a table's rows are. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
+  nor where a table's rows are; a gated feed's stacking as described, not as a checkpoint lays it out, which sets only how the rank
+  that runs the feed groups it, and serving ranks run routed experts alone, never as laid out. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
   in the tree; a token map by its length. A family's own pieces write their trees by the same helpers (`exact`, `named`,
   `frequencies`, `ngram_hash`, `pooled_index`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,
   how their router is read and whether it picks by a bias, not how they run nor whether a checkpoint may lack them. A spec of compared
