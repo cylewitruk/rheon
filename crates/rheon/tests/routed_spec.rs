@@ -24,8 +24,8 @@ use rheon::{
         spec::{
             AttentionSpec, Choices, Composed, Declaration, Describe, ExpertsOn, ExpertsSpec,
             GatedSpec, GroupedSpec, HeadSizes, Name, OfScoresSpec, Passed, PlainSpec, Resolved,
-            RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec, TableSpec, UsedState,
-            build_with,
+            RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec, TableSpec, TokenTable,
+            UsedState, build_with,
         },
     },
     experts_store::Home,
@@ -39,7 +39,7 @@ use rheon::{
         ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
         moe::{
             Best, ByParts, Listed, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
-            Parted, PartedParams, Softmax, Swiglu, parted_rows,
+            Parted, PartedParams, Softmax, Swiglu, Table as ByTable, parted_rows,
         },
         residual::{NormRounding, Plain},
     },
@@ -74,6 +74,9 @@ type Staying = Picked<Packed<Softmax, Best, OfScores>, Listed>;
 
 /// Routes that land on the host, the experts run by parts.
 type InParts = Picked<Parted<Softmax, Best, OfScores>, OnHost, ByParts>;
+
+/// Routes that land on the host, each token's experts its table's.
+type Tabled = Picked<Parted<Softmax, ByTable, OfScores>, OnHost>;
 
 /// The experts of a made-up model, in `Dense`.
 type Experts = Set<Swiglu, Dense, Own>;
@@ -142,8 +145,44 @@ fn experts(c: &Config) -> ExpertsSpec<GatedSpec> {
     }
 }
 
-/// Routes to `top` of `experts`, the best of a softmax of logits of the rows' type, their weights divided by their sum.
-fn routes([experts, top]: [usize; 2]) -> RoutesSpec<RouteSpec<OfScoresSpec>> {
+/// A route described as [`Parted`]'s and [`Packed`]'s are, of their settings and what it picks by besides its scores.
+trait Route: Describe {
+    /// It, of `route`'s settings, for the made-up model of `c`.
+    fn described(route: RouteSpec<OfScoresSpec>, c: &Config) -> Self::Description;
+}
+
+/// The best by score pick by nothing else.
+impl<S: 'static> Route for Parted<S, Best, OfScores> {
+    fn described(route: RouteSpec<OfScoresSpec>, _: &Config) -> RouteSpec<OfScoresSpec> {
+        route
+    }
+}
+
+impl<S: 'static> Route for Packed<S, Best, OfScores> {
+    fn described(route: RouteSpec<OfScoresSpec>, _: &Config) -> RouteSpec<OfScoresSpec> {
+        route
+    }
+}
+
+/// A made-up table: each token's experts those after its number.
+impl<S: 'static> Route for Parted<S, ByTable, OfScores> {
+    fn described(
+        route: RouteSpec<OfScoresSpec>,
+        c: &Config,
+    ) -> RouteSpec<OfScoresSpec, TokenTable> {
+        let entries = (0..c.vocab * c.top).map(|at| u16::try_from(at % c.experts).unwrap());
+        RouteSpec {
+            rounded: route.rounded,
+            order: route.order,
+            weigh: route.weigh,
+            pick: TokenTable::given(entries.collect::<Vec<_>>()),
+        }
+    }
+}
+
+/// Routes `R` to `top` of `experts` of the made-up model of `c`, scored by a softmax of logits of the rows' type, their weights divided
+/// by their sum.
+fn routes<R: Route>(c: &Config) -> RoutesSpec<R::Description> {
     let route = RouteSpec {
         rounded: true,
         order: CombineOrder::ExpertId,
@@ -153,11 +192,12 @@ fn routes([experts, top]: [usize; 2]) -> RoutesSpec<RouteSpec<OfScoresSpec>> {
             scale: 1.0,
             rounded: true,
         },
+        pick: (),
     };
     RoutesSpec {
-        experts,
-        top,
-        route,
+        experts: c.experts,
+        top: c.top,
+        route: R::described(route, c),
     }
 }
 
@@ -166,12 +206,12 @@ fn routes([experts, top]: [usize; 2]) -> RoutesSpec<RouteSpec<OfScoresSpec>> {
 fn bare<C, R, W, E>(c: &Config) -> Spec<C>
 where
     C: Choices<Experts = RoutedExperts<Swiglu, R, W, E>, Shortcut = Plain, Ends = Table>,
-    R: Describe<Description = RouteSpec<OfScoresSpec>>,
+    R: Route,
     W: 'static,
     E: 'static,
 {
     Spec::new(c.hidden)
-        .routes(routes([c.experts, c.top]))
+        .routes(routes::<R>(c))
         .joins(PlainSpec {
             eps: 1e-5,
             rounding: NormRounding::Twice,
@@ -195,7 +235,7 @@ where
             Shortcut = Plain,
             Ends = Table,
         >,
-    R: Describe<Description = RouteSpec<OfScoresSpec>>,
+    R: Route,
     W: 'static,
     E: 'static,
 {
@@ -211,7 +251,7 @@ where
             Shortcut = Plain,
             Ends = Table,
         >,
-    R: Describe<Description = RouteSpec<OfScoresSpec>>,
+    R: Route,
     W: 'static,
     E: 'static,
 {
@@ -592,6 +632,42 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
 }
 
 #[test]
+fn a_route_by_a_table_of_tokens_is_guessed_nothing_of_and_runs_through_the_builder() {
+    let c = Config::routed();
+    let file = Arc::new(weights(&c));
+    let every = c.layers * c.experts;
+
+    // A guesser has no token: it has no gates of the route, and no table is made for it.
+    let tensors = Tensors::of(&file).stored_as::<Dense>();
+    let prepared = FromSpec::open(spec::<Tabled, _, _, _>(&c), &tensors).unwrap();
+    let gates = <Spec<Tabled> as Routers<Dense>>::routers(&prepared).unwrap();
+    assert_eq!(gates.len(), 0);
+
+    // Through the builder, every expert held; then read as routes pick them, guesses asked for, none made.
+    let built = |slots, changes: &[&str]| {
+        Engine::composed(spec::<Tabled, _, _, _>(&c))
+            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings(slots, changes))
+            .build()
+            .unwrap()
+    };
+    let mut ready = built(every, &[]);
+    let want = picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(())).unwrap();
+    assert_ne!(want, picked_by_hand(spec::<Landing, _, _, _>(&c), &file));
+
+    let mut ready = built(c.experts + 1, &["load.stay=false", "guesses.ahead=[1]"]);
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    let guessed = ready.guessed();
+    ready.finish(Ok(())).unwrap();
+    assert!(
+        guessed.is_none_or(|[guessed, _]| guessed == 0),
+        "{guessed:?}"
+    );
+}
+
+#[test]
 fn experts_without_a_folder_arent_read_from_disks() {
     let c = Config::routed();
     let file = Arc::new(weights(&c));
@@ -735,12 +811,17 @@ fn what_cant_be_routed_is_refused() {
     refused(again, "runs twice");
 
     // Routes to none of the experts, to more than there are, or to more than a `u16` numbers.
-    for sizes in [[6, 0], [6, 7], [1 << 17, 2]] {
+    for [experts, top] in [[6, 0], [6, 7], [1 << 17, 2]] {
+        let sized = Config {
+            experts,
+            top,
+            ..c.clone()
+        };
         let got = spec::<Landing, _, _, _>(&c)
-            .routes(routes(sizes))
+            .routes(routes::<Parted<Softmax, Best, OfScores>>(&sized))
             .resolve()
             .map(drop);
-        assert_matches!(got, Err(Error::Shape(m)) if m.contains("a route of rows to"), "{sizes:?}");
+        assert_matches!(got, Err(Error::Shape(m)) if m.contains("a route of rows to"), "{experts}, {top}");
     }
 
     // Experts given states.
@@ -1329,7 +1410,7 @@ fn a_bias_to_pick_by_changes_a_routes_picks_and_a_packed_route_that_runs_refuses
     // are uploaded.
     let unread = weights(&c);
     let got = composed(spec_of::<Staying, _, _, _>(&c, &picking(&c)), &unread).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("by the scores alone"));
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("takes none"));
 
     // Experts declared and run nowhere, only records, may name one.
     let mut records = spec::<Staying, _, _, _>(&c);

@@ -194,10 +194,14 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   and a feed beside it on the same rows if it has one (`Layer::beside`); a layer's experts are numbered in the store as the layer is,
   or as their declaration says (`Spec::declare_experts`), and that number is `ExpertKey`'s layer. Resolving refuses experts without
   the spec's routes, routes to none of the experts or to more than there are (or than a `u16` numbers), two parts of one number, or
-  one run twice. A route makes its router's weights by `RouteOn`, of its matrix and what its picks depend on, which it makes of the
-  bias, if any (`RouteChoice::pick`), which is read as stored, not as a matrix: the best by score take one, and a packed route, which
-  picks by its scores alone (`RouteChoice::PICKS_BY_BIAS`), refuses one that a part that runs names before the decoder's weights are
-  uploaded, as a guesser's gates do. A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires: their
+  one run twice. A route makes its router's weights by `RouteOn`, of its matrix and what its picks depend on, which it makes of its
+  description and the bias, if any (`RouteChoice::pick`, by its kind of pick's `PickChoice`), the bias read as stored, not as a matrix:
+  the best by score take one, and a packed route, which picks by its scores alone (`RouteChoice::PICKS_BY_BIAS`), refuses one that a
+  part that runs names before the decoder's weights are uploaded, as a guesser's gates do. A route that picks by a table of tokens on
+  the host (`Parted<S, Table, W>`) is described with its table (`RouteSpec::pick`, a `TokenTable`), whose entries are its owner's,
+  made as it chooses; loading shares it among the parts, refusing before the decoder's weights are uploaded one not of whole tokens' picks, of
+  fewer tokens than the ends' vocabulary (`LoadEnds::vocab`) or that names an expert past the last, and a bias. A guesser has no token: it has no gates of such a route and guesses nothing of it, and no table is made for it.
+  Ranks compare a table by its length. A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires: their
   description says so without a rows' type (`DescribesExpert::weighs`, as `Expert::weighs` of its settings), and `Running`'s one
   constructor keeps those keys, so a running config made alone plans as a built one does. What is known of them before anything is
   loaded knows no backend: the rows' type, said or that of the first of the ends' tables a source holds (`Resolved::typed`,
@@ -226,7 +230,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
   nor where a table's rows are. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
   in the tree; a token map by its length. A family's own pieces write their trees by the same helpers (`exact`, `named`,
-  `frequencies`, `ngram_hash`). A route's scores and picks have no description and are named alone (`ComparedKind`); routed experts write their expert,
+  `frequencies`, `ngram_hash`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,
   how their router is read and whether it picks by a bias, not how they run nor whether a checkpoint may lack them. A spec of compared
   choices (`ComparedChoices`, every slot's piece and the experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
   with their key, token parts among them) and each part it runs, with its states and values numbered, not named: naming a state

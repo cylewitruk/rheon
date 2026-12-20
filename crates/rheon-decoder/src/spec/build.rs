@@ -286,8 +286,8 @@ where
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
     Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
-    // The experts are what the spec describes before anything is uploaded.
-    C::Experts::check(&resolved, &experts)?;
+    // The experts are what the spec describes before the decoder's weights are uploaded.
+    C::Experts::check(&resolved, &experts, resolved.ends().vocab())?;
     let spec = load(&resolved, &*backend, format, source, open)?;
 
     // The experts' part, of the rows the rest is loaded for.

@@ -37,8 +37,8 @@ pub use compare::{
 };
 pub use experts::{
     DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, HostRouter, OfScoresSpec,
-    PickBias, RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec, RoutesSpec,
-    WeighChoice,
+    PickChoice, PickSizes, RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec,
+    RoutesSpec, TokenTable, WeighChoice,
 };
 pub use load::{
     DraftKind, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys, LoadMixer,

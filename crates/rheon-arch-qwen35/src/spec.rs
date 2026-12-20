@@ -209,6 +209,7 @@ pub const fn routes(
                 scale: 1.0,
                 rounded: true,
             },
+            pick: (),
         },
     }
 }

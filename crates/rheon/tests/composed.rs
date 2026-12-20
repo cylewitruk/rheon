@@ -151,6 +151,7 @@ fn routed() -> Spec<Routedlike> {
             scale: 1.0,
             rounded: false,
         },
+        pick: (),
     };
     let experts = ExpertsSpec::new(GatedSpec::new(INNER, SwigluArithmetic::DEFAULT));
     bare(&[])
