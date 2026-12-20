@@ -10,8 +10,6 @@ use rheon_layers::{
 };
 use serde::{Deserialize, Deserializer};
 
-use crate::ProductLimits;
-
 pub const NO_TAIL: &str = "an index that leaves out the unfinished block";
 
 /// A layer's attention.
@@ -75,8 +73,6 @@ pub struct Config {
     pub query_rank: Option<usize>,
     /// Where layers round. A checkpoint doesn't say.
     pub profile: Profile,
-    /// When the weights of a product are rounded first, in replays. A checkpoint doesn't say; without limits they never are.
-    pub limits: Option<ProductLimits>,
     /// Tokens that end a reply (`eos_token_id`); none if the document has none.
     pub ends: Vec<u32>,
 }
@@ -508,7 +504,6 @@ impl TryFrom<Document> for Config {
             },
             query_rank: t.q_lora_rank,
             profile: Profile::Replay,
-            limits: None,
             ends: t.ends.clone(),
         };
         config.validate()?;
@@ -519,11 +514,6 @@ impl TryFrom<Document> for Config {
 impl Config {
     /// Checks that the settings make sense together, so that nothing computed from them divides by zero or overflows.
     pub fn validate(&self) -> Result<()> {
-        if self.profile == Profile::Native && self.limits.is_some() {
-            return Err(Error::InvalidConfig(
-                "product limits belong to replays".into(),
-            ));
-        }
         let other = match self.profile {
             Profile::Native => Normalize::Several,
             Profile::Replay => Normalize::Always,

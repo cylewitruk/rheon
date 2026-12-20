@@ -7,19 +7,19 @@
 #![forbid(unsafe_code)]
 
 pub mod chat;
+mod choices;
 mod config;
 #[cfg(unix)]
 pub mod family;
 mod glm;
-mod limits;
 pub mod mixers;
 mod model;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use choices::Choices;
 pub use config::{AttentionKind, Config, FeedForwardKind};
 pub use glm::{Glm, Kept, LayerState, State, StateCheckpoint, StateParams};
-pub use limits::{Choices, Coverage, ExpertLimits, ProductLimits};
 pub use model::{
     Checkpoint, Glm5, Glm5Ops, GlmExperts, GlmRoute, GlmRouted, HOME, HostRouter, Parts, Preset,
     catalog, expert_names, load, load_routed, routers,

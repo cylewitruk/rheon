@@ -93,9 +93,10 @@ The headline numbers are in [status](../../docs/status.md#latest-numbers).
 ## To know
 
 - **Arithmetic.** `model.profile` is `native` (rheon's own rounding) through the builder, or `replay`, as the engine its runs
-  are replayed from; a `Config` read alone is `Replay`. CUDA has `Native` only. Where `Native` differs from the authors' code:
-  [Numbers](../../docs/design/numbers.md#differences-from-the-authors-code). The model claims exactness (`ExactOn`) where its
-  backend's families do.
+  are replayed from; a `Config` read alone is `Replay`. `Native` fuses forward products but heads' maps (keys and values) and the
+  index gate; `Replay` stores every product's weights (`Choices`). CUDA has `Native` only. Where `Native` differs from the authors'
+  code: [Numbers](../../docs/design/numbers.md#differences-from-the-authors-code). The model claims exactness (`ExactOn`) where
+  its backend's families do.
 - **The preset is for two Apple hosts:** each host adds its own `store.gib` and `store.sources`. Its copies are paletted, so
   migrating a folder whose experts aren't quantized needs `--set migrate.encoding=plain`.
 - **Sublayers are numbered** `2 · layer` for attention and `2 · layer + 1` for the feed-forward layer or experts.

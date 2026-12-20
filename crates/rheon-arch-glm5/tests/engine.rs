@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use rheon_arch_glm5::{
-    Checkpoint, Config, Coverage, Glm5, Preset, routers,
+    Checkpoint, Config, Glm5, Preset, routers,
     testing::{
         self as made, HIDDEN, VOCAB,
         loaded::{
@@ -96,7 +96,6 @@ fn shared(config: &Config, drafts: bool) -> Sharing<Tiny> {
     let checkpoint = Checkpoint {
         format: &Dense,
         tensors: &weights,
-        coverage: &Coverage::default(),
     };
     let mut config = config.clone();
     config.guessing = drafts;

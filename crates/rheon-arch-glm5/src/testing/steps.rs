@@ -15,8 +15,8 @@ use std::{
 };
 
 use crate::{
-    AttentionKind, Checkpoint, Config, Coverage, FeedForwardKind, Glm5, Glm5Ops, Parts, Preset,
-    State, catalog,
+    AttentionKind, Checkpoint, Config, FeedForwardKind, Glm5, Glm5Ops, Parts, Preset, State,
+    catalog,
 };
 use rheon_core::{
     Architecture, Backend, CacheRows, Commit, Cut, DType, Drive as _, Error, ExpertCatalog,
@@ -31,7 +31,7 @@ use rheon_layers::{
     base::{CopyRows, load},
     moe::{Fused, MoeBlock, MoeRouter, OnHost, RunsRouted, Swiglu},
 };
-use rheon_quant_mlx::{Affine, AffineLayout, AffineParams};
+use rheon_quant_mlx::{Affine, AffineParams};
 use rheon_states::Or;
 use rheon_weights_safetensors::write;
 
@@ -125,34 +125,6 @@ const HIDDEN: usize = 64;
 const EXPERTS: u16 = 6;
 const GROUP: usize = 32;
 const PREFIX: &str = "model.language_model.";
-
-/// Loads the model of `config` from `made`: the limits of its own layers covering `made`'s layouts, those of its layer that guesses
-/// covering `drafts`.
-pub fn load_covered<B: Runs>(
-    backend: Arc<B>,
-    config: Config,
-    made: &Made,
-    drafts: &Coverage<AffineLayout>,
-) -> Result<()> {
-    let catalog = made.catalog(&config);
-    let store = OnDemand::new(Arc::clone(&backend), 12, made.reader(&config))?;
-    let (format, own) = (made.format.affine(), made.coverage());
-    let checkpoint = |coverage| Checkpoint {
-        format: &format,
-        tensors: &made.tensors,
-        coverage,
-    };
-    let sources = (checkpoint(&own), checkpoint(drafts));
-    let routed = |_: &B, _: &ExpertCatalog<Packed>, _: &OnDemandStore<B>| Ok(OnHost);
-    let model = crate::load_routed::<_, Preset<Affine>, _, _>(
-        backend,
-        config,
-        sources,
-        (catalog, store),
-        routed,
-    );
-    model.map(|_| ())
-}
 
 /// `config`, guessing further ahead with its first layer that guesses.
 pub fn guessing(mut config: Config) -> Config {
@@ -250,21 +222,6 @@ impl Made {
             dtype,
             format,
             tensors: Arc::new(made.tensors),
-        }
-    }
-
-    /// The layout of its quantized matrices, for each kind of product, so that product limits cover them: none if it has none.
-    pub fn coverage(&self) -> Coverage<AffineLayout> {
-        let layouts: Vec<_> = (self.format.affine().default.into_iter())
-            .map(|params| AffineLayout::Quantized {
-                params,
-                scales: self.dtype,
-            })
-            .collect();
-        Coverage {
-            forward: layouts.clone(),
-            transposed: layouts.clone(),
-            experts: layouts,
         }
     }
 
@@ -598,11 +555,10 @@ where
         routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
     ) -> Self {
         let catalog = made.catalog(&config);
-        let (format, coverage) = (made.format.affine(), made.coverage());
+        let format = made.format.affine();
         let source = Checkpoint {
             format: &format,
             tensors: &made.tensors,
-            coverage: &coverage,
         };
         let model = crate::load_routed(
             Arc::clone(&backend),

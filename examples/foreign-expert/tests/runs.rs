@@ -3,7 +3,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use foreign_expert::{Mine, MyParts, Squared, SquaredParams, experts_of};
-use rheon_arch_glm5::{Checkpoint, Config, Coverage, Glm5};
+use rheon_arch_glm5::{Checkpoint, Config, Glm5};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Activations, Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense,
@@ -297,7 +297,6 @@ fn a_whole_model_runs_with_the_crates_own_parts() {
     let checkpoint = Checkpoint {
         format: &Dense,
         tensors: &weights,
-        coverage: &Coverage::default(),
     };
     let model: Model = rheon_arch_glm5::load(
         Arc::new(Backend::new()),

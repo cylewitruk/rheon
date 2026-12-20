@@ -26,7 +26,7 @@ As `tests/runs.rs` makes a GLM-5 of these parts, its experts read on demand:
 
 ```rust,ignore
 use foreign_expert::{Mine, MyParts};
-use rheon_arch_glm5::{Checkpoint, Coverage, Glm5};
+use rheon_arch_glm5::{Checkpoint, Glm5};
 
 type Store = OnDemand<Backend, SourceReader<Mine, Weights>>;
 type Model = Glm5<Backend, MyParts, Store>;
@@ -36,7 +36,7 @@ let catalog: Arc<ExpertCatalog<Mine>> =
 let reader = SourceReader::new(Arc::clone(&catalog), weights.clone());
 let store = OnDemand::new(Arc::new(Backend::new()), SLOTS, reader)?;
 let backend = Arc::new(Backend::new());
-let checkpoint = Checkpoint { format: &Dense, tensors: &weights, coverage: &Coverage::default() };
+let checkpoint = Checkpoint { format: &Dense, tensors: &weights };
 let model: Model = rheon_arch_glm5::load(backend, config, checkpoint, (catalog, store))?;
 ```
 

@@ -712,13 +712,13 @@ mod recordings {
     use std::{ops::Range, sync::Arc};
 
     use rheon_arch_glm5::{
-        Config, ExpertLimits, Glm5, Preset, ProductLimits,
+        Config, Glm5, Preset,
         testing::steps::{self as made, Engine, Made, OnDemandStore, config},
     };
     use rheon_backend_cpu::Backend as Cpu;
     use rheon_backend_cuda::Backend as Cuda;
     use rheon_core::{
-        Backend, DType, Dense,
+        Backend, Dense,
         Profile::{Native, Replay},
         capability::ExactOn,
     };
@@ -726,7 +726,7 @@ mod recordings {
     use rheon_layers::moe::OnHost;
     use rheon_quant_mlx::Affine;
 
-    use super::{Format, KINDS, Runs, VOCAB, guessing_steps, pieces, shape, tokens};
+    use super::{KINDS, Runs, guessing_steps, pieces, shape, tokens};
 
     /// Checks bytes against those recorded under a name, without the backend's.
     pub trait Check: Fn(&str, &[u8]) {}
@@ -751,36 +751,6 @@ mod recordings {
         }
     }
 
-    /// Four-bit logits and guesses of a replay with product limits, on `backend`. Their long chunks round some products' weights, the
-    /// join's among them, so they aren't those of a replay without limits.
-    pub fn limited_logits<B: Runs>(backend: impl Fn() -> Arc<B>, check: impl Check) {
-        let (dtype, format) = (DType::BF16, Format::FourBit);
-        let tokens = tokens(60);
-        let made = Made::new(dtype, format);
-        let replay = || config(dtype).with_profile(Replay);
-        let drafting = || made::drafting(dtype).with_profile(Replay);
-        let engine = |config| engine(backend(), config, &made);
-
-        // Without the layer that guesses.
-        let limited = over(&engine(limited(replay())), &tokens, limited_pieces());
-        let unlimited = over(&engine(replay()), &tokens, limited_pieces());
-        // A 16-row chunk keeps a decode step's weights; one of 17 rows rounds the experts', and one of 21 more.
-        let rows = |range: Range<usize>| range.start * VOCAB * 2..range.end * VOCAB * 2;
-        assert_eq!(limited[rows(0..16)], unlimited[rows(0..16)]);
-        assert_ne!(limited[rows(16..33)], unlimited[rows(16..33)]);
-        assert_ne!(limited[rows(33..54)], unlimited[rows(33..54)]);
-        check("glm5_limits_BF16_FourBit_Replay", &limited);
-
-        // With it: the join's product is rounded in the long chunk too, which only the check after it reads.
-        let limited = guessed(
-            &engine(made::guessing(self::limited(drafting()))),
-            limited_steps(&tokens),
-        );
-        let unlimited = guessed(&engine(made::guessing(drafting())), limited_steps(&tokens));
-        assert_ne!(limited, unlimited, "limits that round nothing pin nothing");
-        check("glm5_limits_guesses_BF16_FourBit_Replay", &limited);
-    }
-
     /// Each kind's logits and guesses with the layer that guesses, in both profiles, over [`guessing_steps`], on `backend`.
     pub fn guesses<B: Runs>(backend: impl Fn() -> Arc<B>, check: impl Check) {
         let tokens = tokens(24);
@@ -800,11 +770,6 @@ mod recordings {
     #[test]
     fn logits_are_those_recorded() {
         logits(|| Arc::new(Cpu::new()), on_cpu);
-    }
-
-    #[test]
-    fn limited_logits_are_those_recorded() {
-        limited_logits(|| Arc::new(Cpu::new()), on_cpu);
     }
 
     #[test]
@@ -863,47 +828,6 @@ mod recordings {
         }
         logits
     }
-
-    /// Limits under which, in the made-up model, a 16-row chunk keeps a decode step's weights; a 17-row one rounds routed
-    /// experts' (34 picks among 6) and stores every other product's; and a 21-row one rounds the weights of products 128 wide or
-    /// narrower (the join's among them), of the keys and of routed experts, and stores those of wider ones (delta's stacked
-    /// inputs).
-    fn limits() -> ProductLimits {
-        ProductLimits {
-            forward: vec![(128, 18)],
-            wide: 1 << 20,
-            transposed: 18,
-            experts: ExpertLimits {
-                sorted: 32,
-                picks: 32,
-                per_expert: 4,
-            },
-        }
-    }
-
-    /// `config` with [`limits`].
-    fn limited(mut config: Config) -> Config {
-        config.limits = Some(limits());
-        config
-    }
-
-    /// Chunks of 16, 17 and 21 rows, a draft, and two decoded tokens: which of 60 tokens each step reads, and whether it is a draft.
-    fn limited_pieces() -> impl Iterator<Item = (Range<usize>, bool)> {
-        let pieces = [
-            (0..16, false),
-            (16..33, false),
-            (33..54, false),
-            (54..58, true),
-        ];
-        pieces
-            .into_iter()
-            .chain((58..60).map(|at| (at..at + 1, false)))
-    }
-
-    /// With the layer that guesses: a 21-row chunk of `tokens` and a check, as [`guessed`] takes them.
-    fn limited_steps(tokens: &[u32]) -> [(&[u32], usize, Option<u32>); 2] {
-        [(&tokens[..21], 21, None), (&tokens[21..24], 2, Some(5))]
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -913,7 +837,7 @@ mod metal {
 
     use super::{
         Device,
-        recordings::{guesses, limited_logits, logits},
+        recordings::{guesses, logits},
     };
 
     /// Metal, in both profiles.
@@ -946,11 +870,6 @@ mod metal {
     #[test]
     fn logits_are_those_recorded() {
         logits(|| metal().backend(), on_metal);
-    }
-
-    #[test]
-    fn limited_logits_are_those_recorded() {
-        limited_logits(|| metal().backend(), on_metal);
     }
 
     #[test]
