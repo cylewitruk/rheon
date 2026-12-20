@@ -4,7 +4,8 @@
 use std::{borrow::Cow, convert::Infallible, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
-    Activations, Backend, DType, Error, QuantFormat, Result, TableRows, TensorSource,
+    Activations, Backend, DType, Error, QuantFormat, RecordArithmetic, Result, TableRows,
+    TensorSource, ir::StepShape,
 };
 use rheon_layers::{
     base::{Linear, load::Loader},
@@ -19,7 +20,7 @@ use super::{
 };
 use crate::{
     Decoder, DraftJoin, DraftLayout, Ends, Feed, Layout, Loaded, LoadedDraft, Model, NoExperts,
-    Part, TokenPart, Work, part_number,
+    Part, ProductsOf, TokenPart, Work, part_number,
 };
 
 /// The model that a spec of choices `C` describes, its weights stored in format `Q`, its token parts' tables in memory or of rows `H`
@@ -142,6 +143,11 @@ where
 
     fn shared_in_sum(config: &Running<C>, layer: u16) -> bool {
         config.shared_in_sum(layer)
+    }
+
+    /// As its descriptions choose them ([`Resolved::arithmetic`]), whatever the step's shape.
+    fn arithmetic(config: &Running<C>, _: StepShape, of: ProductsOf) -> RecordArithmetic {
+        config.resolved.arithmetic(of)
     }
 
     /// The trunk's rows, which its routers read, once their type is known: a spec is built typed.

@@ -94,6 +94,11 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   (`LoadCx::new`) to load described pieces among its own. The running traits (`Mixer`, `Feed`, …) don't change for it. A shortcut's settings are its
   description's, without a backend (`DescribesShortcut`, which `LoadShortcut` extends), so the mixes a composed model's residual
   reads (`Model::mix_reads`) come of the same arithmetic, worked out once when it is built (`Running`), not each step.
+- **A spec chooses its products' weights** in its descriptions, as a model made by hand does in `Model::arithmetic`: it carries no
+  profile, so a family's spec builder makes the choice of its config's. A feed's (`FeedChoice`: a gated feed's `GatedSpec::weights`,
+  a scaled feed's its inner feed's, its gate stored), an expert's, mapped to the matrices its record lays out, vectors beside them
+  stored (`DescribesExpert::arithmetic`), and a join's (`JoinChoice`); every one stored by default. `Resolved::arithmetic` indexes
+  them once, by part, key and join: the plan's, and what a serving rank is told (`ExpertArithmetic`). Ranks compare them.
 - **Pieces with descriptions:** two kinds of mixers, `Either<A, C>`, by `Or` of theirs; attention of plain or gated keys
   (`GatedGrouped`, each head's gates beside its queries in one matrix), over all rows or those an index picks (`Indexed`: its
   queries' and key's rows of one matrix, turned by the attention's frequencies and their table), with or without RMS norms of heads
