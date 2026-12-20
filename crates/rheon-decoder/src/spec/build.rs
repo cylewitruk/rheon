@@ -221,7 +221,7 @@ where
 
 /// The decoder that `resolved` describes, on `backend`, its weights read from `source` in `format`, its routed experts made of
 /// `experts` as their choice says ([`ExpertsOn`]): nothing for a model without them, their catalog and store for one with them, which
-/// must hold what it describes. Each
+/// must hold what it describes, and which their way of running must run ([`ExpertsOn::runs`]). Each
 /// declaration is loaded once, and every part that runs it shares its weights and those of its entry into the streams. The decoder's
 /// settings are `resolved`, its rows' type known, held once by `Arc`, and its token parts' tables are read into memory. Its layer that
 /// guesses, if it has one, is loaded as its join says ([`LoadJoin`]), after the trunk.
@@ -251,11 +251,14 @@ where
     Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
     let resolved = Arc::new(resolved.typed(format, source)?);
+    // Built alone, it runs every expert itself.
+    C::Experts::runs(&resolved)?;
     build_shared(resolved, backend, format, source, experts, &InMemory)
 }
 
 /// The same of `resolved`, its rows' type known ([`Resolved::typed`]), shared with whoever else holds it, its layer that guesses too, if
-/// it has one; its token parts' tables' rows those `open` opens, which the host gathers, else read into memory.
+/// it has one; its token parts' tables' rows those `open` opens, which the host gathers, else read into memory. Whether their way of
+/// running runs its experts is the caller's to ask, of those it runs ([`ExpertsOn::runs`] for all of them).
 pub fn build_shared<C, B, Q, S, T, O>(
     resolved: Arc<Resolved<C>>,
     backend: Arc<B>,
