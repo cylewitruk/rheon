@@ -33,9 +33,9 @@ use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId};
 pub use jaccl_rs::{Config, RdmaBackend, RdmaLink, RoutedLink};
 use rheon_core::{Error, Pins, Result};
 use rheon_transport::{Requests, Serves, once_free};
-#[cfg(feature = "fake")]
-pub use routed::in_process_routed;
 pub use routed::{Measured, Measuring, Peer, PeerLink, PeerTimes, Routed, Set};
+#[cfg(feature = "fake")]
+pub use routed::{in_process_ranks, in_process_routed};
 pub use zero::{ARENA_SLOTS, Copies, Counts, InSlot, Landing, Mode, On, ReplyHold, Zero};
 
 /// Bytes of a frame, which slots are made of.
@@ -76,9 +76,9 @@ pub trait Holds<L: JacclLink>: Send + Sync + 'static {
     /// Fails the channel, and everything that shares its fate, for `why`.
     fn abort(&self, why: &str);
 
-    /// What to do when the link is dropped before it was closed, for `why`: nothing, by default, as a channel of its own closes when
-    /// it is dropped.
-    fn unclosed(&self, why: &str) {
+    /// Fails what shares the channel's fate with this link, for `why`, when the link gives up (it is aborted, or dropped before it
+    /// closed): nothing, by default, as a channel of its own fails its peer's waits when it goes.
+    fn give_up(&self, why: &str) {
         let _ = why;
     }
 }
@@ -111,7 +111,7 @@ struct Channels<L: JacclLink, H = Own<L>> {
     large: H,
     small: Option<Small<L>>,
     /// What the link has carried, on either channel.
-    traffic: Traffic,
+    traffic: Arc<Traffic>,
 }
 
 impl<L: JacclLink + 'static, H: Holds<L>> Channels<L, H> {
@@ -376,7 +376,7 @@ impl<L: JacclLink + 'static, Z: Mode<L>> Link<L, Z> {
         let channels = Channels {
             large: Own(large),
             small,
-            traffic: Traffic::default(),
+            traffic: Arc::default(),
         };
         Ok(Self::over(channels, mode))
     }
@@ -397,7 +397,7 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Link<L, Z, H> {
     }
 
     /// What it has carried so far.
-    pub fn traffic(&self) -> &Traffic {
+    pub fn traffic(&self) -> &Arc<Traffic> {
         &self.channels.traffic
     }
 
@@ -453,7 +453,7 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Drop for Link<L, Z, H> {
         if !self.closed {
             self.channels
                 .large
-                .unclosed("a link was dropped before it closed");
+                .give_up("a link was dropped before it closed");
         }
     }
 }
@@ -554,7 +554,7 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Requests for Link<L, Z, H>
     }
 
     fn abort(&self, why: &str) {
-        self.channels.abort(why);
+        self.channels.large.give_up(why);
     }
 }
 
@@ -740,6 +740,10 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Serves for Link<L, Z, H> {
 
     fn fail(&self, request: Request<L, H>, why: &str) -> Result<()> {
         request.answer(FAILED, why.as_bytes())
+    }
+
+    fn abort(&self, why: &str) {
+        self.channels.large.give_up(why);
     }
 }
 

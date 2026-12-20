@@ -1,32 +1,35 @@
-//! The link over Thunderbolt RDMA for rheon's builder, at either end: [`ThunderboltRdma`] makes it, its small channel without copies, on any
-//! backend that pins memory and combines replies where they landed.
+//! Links over Thunderbolt RDMA for rheon's builder, at either end: [`ThunderboltRdma`] makes a link between two ranks, its small channel
+//! without copies, on any backend that pins memory and combines replies where they landed; [`RoutedRdma`] makes a rank's links over a
+//! routed set, on any backend.
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
+use jaccl_rs::Link as JacclLink;
 use rheon::{
-    Result,
+    Backend, Error, Result,
     builder::{
         MakeRequesting, MakeServing, Requesting, ServingLink, link::MakeLink, parts::failed,
         sections::LinkSettings,
     },
     layers::moe::MoeCombinePlaced,
-    parallel_expert::Landing,
+    parallel_expert::{Copied, Landing},
+    ranks::SHUTDOWN,
 };
 use serde_json::{Value, json};
 
-use crate::{Config, Counts, Link, RdmaBackend, RdmaLink, Slots, Zero};
+use crate::{
+    Config, Counts, Link, Measuring, PeerLink, PeerTimes, RdmaBackend, RdmaLink, Routed, Set,
+    Slots, Traffic, Zero,
+};
 
 /// A link to the other host over Thunderbolt RDMA, its small channel without copies landing in backend `B`'s memory.
 pub type RdmaZero<B> = Link<RdmaLink, Zero<B, RdmaLink>>;
-
-/// How long closing a link may take.
-const CLOSING: Duration = Duration::from_secs(10);
 
 /// The link's slots, as `settings` say.
 const fn slots(settings: &LinkSettings) -> Slots {
@@ -129,8 +132,8 @@ impl<B: MoeCombinePlaced> Requesting<B> for RdmaZero<B> {
             "moved_to_large": n(&counts.moved), "parts_lost": n(&counts.lost)})
     }
 
-    fn close(self) -> Result<()> {
-        Self::close(self, Some(Instant::now() + CLOSING))
+    fn close(self, until: Option<Instant>) -> Result<()> {
+        Self::close(self, until)
     }
 }
 
@@ -141,8 +144,194 @@ impl<B: MoeCombinePlaced> ServingLink<B> for RdmaZero<B> {
         Self::counts(self).map_or(0, |counts| counts.in_place.load(Ordering::Relaxed))
     }
 
-    fn close(self) -> Result<()> {
-        Self::close(self, Some(Instant::now() + CLOSING))
+    fn close(self, until: Option<Instant>) -> Result<()> {
+        Self::close(self, until)
+    }
+}
+
+/// How a rank's routed set is connected: over Thunderbolt RDMA ([`Rdma`]), or on another `jaccl-rs` backend.
+pub trait Connects: Send + 'static {
+    /// The physical links it opens.
+    type Link: JacclLink + 'static;
+
+    /// Connects the set `routed` describes, with every other rank of its graph.
+    fn connect(&mut self, routed: Routed) -> Result<Set<Self::Link>>;
+}
+
+/// Over Thunderbolt RDMA.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rdma;
+
+impl Connects for Rdma {
+    type Link = RdmaLink;
+
+    fn connect(&mut self, routed: Routed) -> Result<Set<RdmaLink>> {
+        routed.connect()
+    }
+}
+
+/// On `jaccl-rs`'s in-process fabric, for tests.
+#[cfg(feature = "fake")]
+#[derive(Clone)]
+pub struct OnFabric(pub Arc<jaccl_rs::fake::Fabric>);
+
+#[cfg(feature = "fake")]
+impl Connects for OnFabric {
+    type Link = jaccl_rs::fake::FakeLink;
+
+    fn connect(&mut self, routed: Routed) -> Result<Set<jaccl_rs::fake::FakeLink>> {
+        routed.connect_on(&mut self.0.backend())
+    }
+}
+
+/// What a rank's values share: the set, once the first of them connects it, and how many of them haven't been made or dropped.
+struct Connection<C: Connects> {
+    unconnected: Option<(Routed, C)>,
+    set: Option<Set<C::Link>>,
+    left: usize,
+}
+
+/// Makes one of a rank's links over its routed set, at either end, on any backend: [`RoutedRdma::peers`] gives one for each of the
+/// rank's logical peers, in the order the builder numbers ranks. The first that the builder makes connects the set, with the link
+/// settings it is given; each takes its own link from it; the set's handle is closed once every one is made or dropped.
+pub struct RoutedRdma<C: Connects = Rdma> {
+    connection: Arc<Mutex<Connection<C>>>,
+    peer: usize,
+}
+
+impl RoutedRdma {
+    /// One for each of `routed`'s logical peers, in its order, over Thunderbolt RDMA.
+    pub fn peers(routed: Routed) -> Vec<Self> {
+        Self::peers_by(routed, Rdma)
+    }
+}
+
+impl<C: Connects> RoutedRdma<C> {
+    /// One for each of `routed`'s logical peers, in its order, connected by `connects`.
+    pub fn peers_by(routed: Routed, connects: C) -> Vec<Self> {
+        let peers = routed.peers().to_vec();
+        let connection = Arc::new(Mutex::new(Connection {
+            unconnected: Some((routed, connects)),
+            set: None,
+            left: peers.len(),
+        }));
+        let each = peers.into_iter().map(|peer| Self {
+            connection: Arc::clone(&connection),
+            peer,
+        });
+        each.collect()
+    }
+
+    /// The link to its peer, connecting the set first if no other has, as `settings` say.
+    fn link(self, settings: &LinkSettings) -> Result<PeerLink<C::Link>> {
+        let mut connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if connection.set.is_none() {
+            let (routed, mut connects) = (connection.unconnected.take())
+                .ok_or_else(|| Error::Lost("the routed set failed to connect".into()))?;
+            let mut routed = (routed.frames(settings.routed_frames))
+                .mapped(settings.mapped[0], settings.mapped[1]);
+            if settings.measure {
+                routed = routed.measured(Measuring::default());
+            }
+            if let Some(cpu) = settings.router_cpu {
+                routed = routed.router_cpu(cpu);
+            }
+            connection.set = Some(connects.connect(routed)?);
+        }
+        let set = connection
+            .set
+            .as_ref()
+            .ok_or_else(|| failed("no routed set"))?;
+        set.link(self.peer)
+    }
+}
+
+/// Its set's handle closes with the last of a rank's values, made or not.
+impl<C: Connects> Drop for RoutedRdma<C> {
+    fn drop(&mut self) {
+        let mut connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        connection.left = connection.left.saturating_sub(1);
+        if connection.left == 0
+            && let Some(set) = connection.set.take()
+        {
+            // The links taken hold the set, so closing its handle only lets go of it; if they have closed already, this closes the set,
+            // with every other rank, by a rank's shutdown deadline.
+            drop(set.close(Some(Instant::now() + SHUTDOWN)));
+        }
+    }
+}
+
+impl<C: Connects> MakeLink for RoutedRdma<C> {
+    type Settings = LinkSettings;
+}
+
+impl<B: Backend, C: Connects> MakeRequesting<B> for RoutedRdma<C> {
+    type Link = PeerLink<C::Link>;
+
+    fn requesting(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Self::Link> {
+        self.link(settings)
+    }
+}
+
+impl<B: Backend, C: Connects> MakeServing<B> for RoutedRdma<C> {
+    type Link = PeerLink<C::Link>;
+
+    fn serving(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Self::Link> {
+        self.link(settings)
+    }
+}
+
+/// What a link over a routed set reports: what it carried, and its peer's times if they were measured.
+#[derive(Debug)]
+pub struct PeerCounts {
+    /// What it carried.
+    pub traffic: Arc<Traffic>,
+    /// Its peer's times, measured when the set started.
+    pub measured: Option<PeerTimes>,
+}
+
+impl<B: Backend, P: JacclLink + 'static> Requesting<B> for PeerLink<P> {
+    type Exchange = Copied;
+    type Counts = PeerCounts;
+
+    fn counts(&self) -> Option<Arc<PeerCounts>> {
+        Some(Arc::new(PeerCounts {
+            traffic: Arc::clone(self.traffic()),
+            measured: self.measured(),
+        }))
+    }
+
+    fn report(counts: &PeerCounts) -> Value {
+        let n = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        let traffic = &counts.traffic;
+        let measured = counts.measured.map(|times| {
+            let micros = times.round_trip.map(|time| time.as_secs_f64() * 1e6);
+            json!({"round_trip_us_p50_p99": micros, "bytes_per_second": times.bytes_per_second})
+        });
+        json!({"requests": n(&traffic.requests), "replies": n(&traffic.replies), "failures": n(&traffic.failures),
+            "sent_bytes": n(&traffic.sent), "received_bytes": n(&traffic.received), "measured": measured})
+    }
+
+    fn close(self, until: Option<Instant>) -> Result<()> {
+        Self::close(self, until)
+    }
+}
+
+impl<B: Backend, P: JacclLink + 'static> ServingLink<B> for PeerLink<P> {
+    type Reads = Copied;
+
+    fn in_place(&self) -> u64 {
+        0
+    }
+
+    fn close(self, until: Option<Instant>) -> Result<()> {
+        Self::close(self, until)
     }
 }
 

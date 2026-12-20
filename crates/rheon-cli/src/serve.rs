@@ -12,6 +12,7 @@ use std::{
 };
 
 use rheon::{
+    Error,
     builder::{Ready, text::ends_agree},
     chat::Format,
     sample::{Chooser, Limit, Pick, Read, Reading, TokenEngine},
@@ -102,10 +103,9 @@ pub fn made<R: Ready>(
     let mut ready = build(&tensors)?;
     let agreed = ends_agree(ready.engine().ends(), ends, text);
     if let Err(error) = agreed {
-        return match ready.finish(Ok(())) {
-            Ok(_) => Err(error.into()),
-            Err(finishing) => Err(format!("{error}; then finishing it: {finishing}").into()),
-        };
+        // Finished as failed, so that other ranks are let go at once; this failure is what it returns.
+        drop(ready.finish(Err::<(), _>(Error::InvalidConfig(error.to_string()))));
+        return Err(error.into());
     }
     Ok((ready, tensors))
 }
@@ -169,6 +169,7 @@ where
         Ok((mut ready, tensors)) => Ok(Served {
             ends: ready.engine().ends().to_vec(),
             ready: Some(ready),
+            lost: None,
             finished,
             _tensors: tensors,
         }),
@@ -211,6 +212,8 @@ where
 struct Served<R: Ready> {
     ready: Option<R>,
     ends: Vec<u32>,
+    /// The first failure that left the engine unable to go on, if one did: it finishes as failed.
+    lost: Option<String>,
     finished: mpsc::Sender<Result<(), String>>,
     _tensors: Mapped,
 }
@@ -222,15 +225,27 @@ impl<R: Ready> Served<R> {
             .expect("an engine until it is dropped")
             .engine()
     }
+
+    /// `result`, keeping its failure if it left the engine unable to go on.
+    fn kept<T>(&mut self, result: rheon::Result<T>) -> rheon::Result<T> {
+        if let Err(error) = &result
+            && error.is_lost()
+        {
+            self.lost.get_or_insert_with(|| error.to_string());
+        }
+        result
+    }
 }
 
 impl<R: Ready> TokenEngine for Served<R> {
     fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> rheon::Result<Read> {
-        self.engine().read(ids, chooser, limit)
+        let read = self.engine().read(ids, chooser, limit);
+        self.kept(read)
     }
 
     fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> rheon::Result<Pick> {
-        self.engine().decode(chooser, limit)
+        let picked = self.engine().decode(chooser, limit);
+        self.kept(picked)
     }
 
     fn ends(&self) -> &[u32] {
@@ -244,17 +259,24 @@ impl<R: Ready> TokenEngine for Served<R> {
         limit: &Limit,
         how: Reading<'_>,
     ) -> rheon::Result<Read> {
-        self.engine().read_with(ids, chooser, limit, how)
+        let read = self.engine().read_with(ids, chooser, limit, how);
+        self.kept(read)
     }
 }
 
 impl<R: Ready> Drop for Served<R> {
     fn drop(&mut self) {
         if let Some(ready) = self.ready.take() {
-            let finished = (ready.finish(Ok(())))
+            let panicked = thread::panicking();
+            let ran = match (&self.lost, panicked) {
+                (_, true) => Err(Error::Backend("the engine panicked".into())),
+                (Some(lost), false) => Err(Error::Lost(lost.clone())),
+                (None, false) => Ok(()),
+            };
+            let finished = (ready.finish(ran))
                 .map(drop)
                 .map_err(|error| error.to_string());
-            let outcome = if thread::panicking() {
+            let outcome = if panicked {
                 Err("the engine panicked".to_owned())
             } else {
                 finished

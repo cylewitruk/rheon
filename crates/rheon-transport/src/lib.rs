@@ -73,6 +73,12 @@ pub trait Serves: Send {
 
     /// Answers `request` with a failure: the peer's wait for it fails with `why`.
     fn fail(&self, request: Self::Request, why: &str) -> Result<()>;
+
+    /// Ends whatever fails with this link, at once, for `why`, as [`Requests::abort`] does: for a rank that serves and has failed. By
+    /// default nothing.
+    fn abort(&self, why: &str) {
+        let _ = why;
+    }
 }
 
 impl<R: Requests + ?Sized> Requests for Arc<R> {

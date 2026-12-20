@@ -32,11 +32,10 @@ use rheon::{
     parallel_expert::Copied,
     quant_mlx::{Affine, AffineParams},
     safetensors::Checkpoint,
-    settings::{Layers, Settings},
     testing::{
-        self, Config, MadeUpRouted, ROUTED, ROUTED_PRESET, Seen, Watched, folder_of,
+        self, Config, MadeUpRouted, ROUTED, Seen, Watched, Written, folder_of,
         forms::{Said, copies, folder, in_groups, paletted, said, stacked},
-        weights,
+        routed_settings as settings, weights,
     },
     transport::{Requests, inproc},
 };
@@ -55,14 +54,6 @@ const SOON: Duration = Duration::from_secs(9);
 /// A rank: the folder it reads and the settings it changes.
 #[derive(Clone, Copy)]
 struct Rank<'a>(&'a Path, &'a [&'a str]);
-
-/// The made-up family's preset with each of `changes`.
-fn settings(changes: &[&str]) -> Settings {
-    let layers = (changes.iter()).try_fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
-        layers.change(change)
-    });
-    layers.unwrap().settings().unwrap()
-}
 
 /// What the model in `$dir` says alone, its tensors in the form `$form`.
 macro_rules! alone {
@@ -225,24 +216,12 @@ fn ranks_of_any_number_holding_any_parts_are_one() {
     }
 }
 
-/// A placement written out.
-#[derive(Clone)]
-struct Written([Vec<u16>; 2]);
-
-impl AssignExperts for Written {
-    type Settings = ();
-
-    fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
-        Ok((0..).zip(self.0).collect())
-    }
-}
-
 #[test]
 fn each_rank_runs_what_is_placed_on_its_number() {
     let whole = MadeUpRouted::folder();
     let want = alone!(Dense, &whole.0);
     // Two experts for rank 1, six for rank 2, three for rank 3, and one for the routing rank.
-    let placed = Written([vec![2, 1, 2, 3, 2, 0], vec![2, 2, 3, 1, 3, 2]]);
+    let placed = Written(vec![vec![2, 1, 2, 3, 2, 0], vec![2, 2, 3, 1, 3, 2]]);
     let rank = Rank(&whole.0, &["load.preload=true"]);
     let (got, served) = ranks(rank, &[rank; 3], placed);
     assert_eq!(got.unwrap(), want);
@@ -437,7 +416,7 @@ fn affine_ranks(
         Affine,
         lead,
         helpers,
-        |ranks| ranks.placed_by(Written(placed)),
+        |ranks| ranks.placed_by(Written(placed.into())),
         |asks: Vec<inproc::Requester>| asks
     )
 }
@@ -606,7 +585,7 @@ fn what_ranks_hold_must_agree_and_be_everything() {
         },
     );
     // A strategy names a rank that isn't there, gives a rank what its disks lack, or leaves an expert out.
-    let written = |first: [u16; 6], second: &[u16]| Written([first.into(), second.into()]);
+    let written = |first: [u16; 6], second: &[u16]| Written(vec![first.into(), second.into()]);
     for (placed, why) in [
         (
             written([0, 1, 2, 0, 3, 0], &[0; 6]),
@@ -861,7 +840,7 @@ impl<B: Backend> Requesting<B> for Frail {
         None
     }
 
-    fn close(self) -> Result<()> {
+    fn close(self, _: Option<Instant>) -> Result<()> {
         Ok(())
     }
 }

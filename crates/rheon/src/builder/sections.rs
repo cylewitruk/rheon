@@ -485,6 +485,14 @@ pub struct LinkSettings {
     pub large_frames: usize,
     /// The small link's, for requests and for replies, if there is one.
     pub small_frames: Option<[usize; 2]>,
+    /// Frames of 4 KiB in each receive slot of a link over a routed set.
+    pub routed_frames: usize,
+    /// Whether a routed set measures every pair of its logical peers when it starts; every rank must say the same.
+    pub measure: bool,
+    /// On Linux, whether a routed set receives into memory the driver maps, and stages its sends there.
+    pub mapped: [bool; 2],
+    /// On Linux, the CPU a routed set's router runs on, if chosen.
+    pub router_cpu: Option<usize>,
 }
 
 impl Default for LinkSettings {
@@ -492,6 +500,10 @@ impl Default for LinkSettings {
         Self {
             large_frames: 33,
             small_frames: Some([5, 9]),
+            routed_frames: 17,
+            measure: false,
+            mapped: [false; 2],
+            router_cpu: None,
         }
     }
 }

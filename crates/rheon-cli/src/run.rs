@@ -12,6 +12,7 @@ use std::{
 };
 
 use rheon::{
+    Error,
     builder::{
         Ready, Served,
         text::{Chat, Raw},
@@ -629,8 +630,8 @@ where
     finish(ready, ran, &mut out, head)
 }
 
-/// Ends `ready` after a run that came to `ran`: its counters, then its link's once it has ended; writes the ids and the report. The
-/// run's failure first.
+/// Ends `ready` after a run that came to `ran`, told of its failure so that it lets the other ranks go at once: its counters, then its
+/// link's once it has ended; writes the ids and the report. The run's failure first.
 fn finish<R: Ready>(
     mut ready: R,
     ran: Result<(), Failure>,
@@ -638,7 +639,8 @@ fn finish<R: Ready>(
     head: &Head,
 ) -> Result<(), Failure> {
     let rank = ready.report();
-    let (finished, link) = match ready.finish(Ok(())) {
+    let outcome = (ran.as_ref().map(drop)).map_err(|failure| Error::Backend(failure.to_string()));
+    let (finished, link) = match ready.finish(outcome) {
         Ok(((), link)) => (Ok(()), link),
         Err(error) => (Err(error), Value::Null),
     };

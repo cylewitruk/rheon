@@ -10,7 +10,8 @@
   but for a share, and spreads the rest over the ranks that hold it. An expert given to a rank that lacks it is refused on the routing
   rank, and a serving rank checks what it is given too.
 - **The builder links any number of ranks.** `routing_over` takes what makes one link, or a list of them, whose ranks are numbered in
-  its order from 1. Over RDMA a rank reaches one other.
+  its order from 1. Over a two-host RDMA link a rank reaches one other; over a routed set (`RoutedRdma`), one value per logical peer,
+  sharing the rank's set, which the first that the builder makes connects.
 - **Nothing assumes two ranks.** Tests run 2, 3 and 4 ranks emulated in one process, with several placement rules, and
   require the single rank's tokens. Each rank has its own store and rule of what to keep: expert-cache budgets are
   what each host has left after its resident share, so they are usually unequal.
@@ -104,7 +105,11 @@ none; a rank with none only forwards (`Set::relay`).
   segmented.
 - **One failure domain.** An abort, a reply's deadline that passes, or a link or set dropped unclosed fails every link of the set on
   every rank. A physical message lost on a forwarded hop fails at its wait's deadline: `jaccl-rs` doesn't detect it there.
-- **Closing.** The set closes, collectively, once its handle and every link taken from it are closed, by one deadline. A rank that
+- **Closing.** The set closes, collectively, once its handle and every link taken from it are closed, by one deadline.
+- **In the builder,** a rank's ends of its routed links share its set; a rank ends by one shutdown deadline (60 s) for stopping its
+  links, waiting for their holders and closing them, and a rank that fails aborts its links first: the routing rank when it gives up,
+  when its handshake fails or when its run failed (the program tells `finish` so), and a serving rank whose loop failed. Over a routed
+  set that ends every rank at once. A rank that
   only forwards ends when every rank has closed, or with the first fault.
 - **Measured at start,** if every rank asks: each pair of logical peers, in one order on every rank, the lower rank asking first,
   round trips of a small message and the rate of a large one over the path the set chose. They price paths, not edges, and are data

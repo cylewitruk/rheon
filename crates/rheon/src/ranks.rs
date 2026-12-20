@@ -25,8 +25,8 @@ use rheon_parallel_expert::{
 use rheon_sched_single::{Engine, Settings};
 use rheon_transport::{Requests, Serves, once_free};
 
-/// How long stopping waits for the links to be let go of.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// How long a rank's shutdown may take: stopping its links, waiting for them to be let go of, and closing them.
+pub const SHUTDOWN: Duration = Duration::from_secs(60);
 
 /// The engine of a rank that routes, with its experts split by a placement, its replies coming back as `M` says, choosing by slot
 /// `C`.
@@ -135,27 +135,42 @@ where
     })
 }
 
-/// Stops every link of `links` that isn't stopped yet, so that the ranks at their other ends return, and closes each with `close` once nothing else holds it,
-/// for a rank that routes that failed before it ran. Whatever stopping and closing come to, `error` is returned.
+/// Aborts every link of `links` for `error` and stops each that isn't stopped yet, so that the ranks at their other ends return at
+/// once, and closes each with `close` once nothing else holds it, for a rank that routes that failed before it ran. Whatever that
+/// comes to, `error` is returned.
 pub fn give_up<L: Requests, T>(
     links: impl IntoIterator<Item = Arc<L>>,
-    close: impl Fn(L) -> Result<()>,
+    close: impl Fn(L, Option<Instant>) -> Result<()>,
     error: Error,
 ) -> Result<T> {
+    let until = Instant::now() + SHUTDOWN;
     let links: Vec<_> = links.into_iter().collect();
+    let why = error.to_string();
     for link in &links {
-        drop(link.stop(None));
+        link.abort(&why);
+    }
+    for link in &links {
+        drop(link.stop(Some(until)));
     }
     for link in links {
-        drop(close_when_free(link, &close));
+        drop(close_when_free(link, until, &close));
     }
     Err(error)
 }
 
-/// Closes `link` with `close` once nothing else holds it, waiting at most [`PATIENCE`].
-fn close_when_free<L>(link: Arc<L>, close: impl Fn(L) -> Result<()>) -> Result<()> {
-    let owned = once_free(link, Some(Instant::now() + PATIENCE));
-    close(owned.map_err(|_| Error::Backend("a link that is still used".into()))?)
+/// Closes `link` with `close` by `until`, once nothing else holds it.
+fn close_when_free<L: Requests>(
+    link: Arc<L>,
+    until: Instant,
+    close: impl Fn(L, Option<Instant>) -> Result<()>,
+) -> Result<()> {
+    let owned = once_free(link, Some(until)).map_err(|held| {
+        // Still held, so not closed: what shares its fate mustn't wait for it.
+        let why = "a link still used when it was to close";
+        held.abort(why);
+        Error::Backend(why.into())
+    })?;
+    close(owned, Some(until))
 }
 
 impl<B, A, L, S, G, M, C> Routing<B, A, L, S, G, M, C>
@@ -175,18 +190,29 @@ where
         &self.marks
     }
 
-    /// Ends the rank after a run that came to `outcome`: tells every other rank that no more requests come, and closes each link
-    /// with `close` once the engine has let go of it. Every step is tried; the first failure is returned, the run's first, then the
-    /// stop's, then the closes'.
-    pub fn finish<T>(self, outcome: Result<T>, close: impl Fn(L) -> Result<()>) -> Result<T> {
+    /// Ends the rank after a run that came to `outcome`: aborts every link first if the run failed, so that no other rank waits for
+    /// it; tells every other rank that no more requests come, and closes each link with `close` once the engine has let go of it, all by
+    /// one deadline. Every step is tried; the first failure is returned, the run's first, then the stop's, then the closes'.
+    pub fn finish<T>(
+        self,
+        outcome: Result<T>,
+        close: impl Fn(L, Option<Instant>) -> Result<()>,
+    ) -> Result<T> {
+        let until = Instant::now() + SHUTDOWN;
         let Self { engine, links, .. } = self;
+        if let Err(error) = &outcome {
+            let why = error.to_string();
+            for link in links.values() {
+                link.abort(&why);
+            }
+        }
         let stopped = (links.values())
-            .map(|link| link.stop(None))
+            .map(|link| link.stop(Some(until)))
             .fold(Ok(()), Result::and);
         // The pass's threads that wait for replies let go of the links once the engine is gone.
         drop(engine);
         let closed = (links.into_values())
-            .map(|link| close_when_free(link, &close))
+            .map(|link| close_when_free(link, until, &close))
             .fold(Ok(()), Result::and);
         let outcome = outcome?;
         stopped?;

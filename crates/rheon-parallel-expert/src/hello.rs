@@ -453,7 +453,7 @@ where
 
 /// Tells the ranks at the other ends of `links` their numbers, each its own, and the placement, all at once, then waits until each is
 /// ready to serve, and returns what each acknowledged. At the first failure there is, of a rank that can't be told or can't get ready, every link is
-/// [stopped](Requests::stop); it is returned, naming the rank, once each rank has answered or failed, so one that is getting ready ends
+/// [aborted](Requests::abort) and [stopped](Requests::stop); it is returned, naming the rank, once each rank has answered or failed, so one that is getting ready ends
 /// that first.
 pub fn tell<L: Requests>(
     links: &BTreeMap<u16, L>,
@@ -501,11 +501,16 @@ fn tell_by<L: Requests>(
                     acknowledged.insert(rank, one);
                 }
                 (Ok(_), Err(error)) => {
-                    outcome = Err(of_rank(rank, error));
+                    let error = of_rank(rank, error);
+                    let why = error.to_string();
+                    // Every rank ends at once; then each is told to stop, which one that has gone can't be.
                     for link in links.values() {
-                        // One that can't be told to stop has gone.
-                        drop(link.stop(None));
+                        link.abort(&why);
                     }
+                    for link in links.values() {
+                        drop(link.stop(until));
+                    }
+                    outcome = Err(error);
                 }
                 (Err(_), _) => {}
             }

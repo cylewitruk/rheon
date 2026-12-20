@@ -628,7 +628,11 @@ fn fails_after_linking(
     assert_eq!(flags, [true; 3]);
     let served = served.unwrap_err().to_string();
     assert!(served.contains("stopped first"), "{served}");
-    got.unwrap_err().to_string()
+    let got = got.unwrap_err().to_string();
+    // Aborted first, for the routing rank's own failure, so that a link shared with other ranks lets them go at once.
+    let aborted = seen.aborted.lock().unwrap().clone();
+    assert_eq!(aborted.as_deref(), Some(&*got));
+    got
 }
 
 #[test]
