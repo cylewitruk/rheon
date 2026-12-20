@@ -67,6 +67,7 @@ use std::{
     fs, mem,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use rheon::{
@@ -869,7 +870,7 @@ impl<'r> Record<'r> {
         let (logits, experts) = (&self.logits[&layer], self.route.experts);
         let mut route = got.clone();
         for &row in rows {
-            let table: Vec<u16> = want[row]
+            let table: Arc<[u16]> = want[row]
                 .iter()
                 .map(|&e| u16::try_from(e).unwrap())
                 .collect();

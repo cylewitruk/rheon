@@ -16,7 +16,7 @@ use rheon::{
         Gated, NoDraft, NoTokens, Table,
         spec::{
             AttentionSpec, Composed, Describe, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes,
-            OfScoresSpec, RouteSpec, RoutedExperts, RoutesSpec, Spec,
+            OfScoresSpec, RouteSpec, RoutedExperts, RoutesSpec, Spec, TokenTable,
         },
     },
     family::Tensors,
@@ -62,10 +62,31 @@ type Sigmoided = Parted<Sigmoid, Best, OfScores>;
 /// A softmax, but picked by a table of tokens.
 type Tabled = Parted<Softmax, ByTable, OfScores>;
 
-/// A route described as [`Parted`]'s is.
-trait Route: Describe<Description = RouteSpec<OfScoresSpec>> {}
+/// A route described as [`Parted`]'s is, of its settings and what it picks by besides its scores.
+trait Route: Describe {
+    /// It, of `route`'s settings.
+    fn described(route: RouteSpec<OfScoresSpec>) -> Self::Description;
+}
 
-impl<R: Describe<Description = RouteSpec<OfScoresSpec>>> Route for R {}
+/// The best by score pick by nothing else.
+impl<S: 'static> Route for Parted<S, Best, OfScores> {
+    fn described(route: RouteSpec<OfScoresSpec>) -> RouteSpec<OfScoresSpec> {
+        route
+    }
+}
+
+/// A made-up table: each token's experts those after its number.
+impl<S: 'static> Route for Parted<S, ByTable, OfScores> {
+    fn described(route: RouteSpec<OfScoresSpec>) -> RouteSpec<OfScoresSpec, TokenTable> {
+        let entries = (0..VOCAB * TOP).map(|at| u16::try_from(at % EXPERTS).unwrap());
+        RouteSpec {
+            rounded: route.rounded,
+            order: route.order,
+            weigh: route.weigh,
+            pick: TokenTable::given(entries.collect::<Vec<_>>()),
+        }
+    }
+}
 
 /// Experts in each layer.
 const EXPERTS: usize = 6;
@@ -151,11 +172,12 @@ fn spec<R: Route>(differs: Differs) -> Spec<Routed<R>> {
             scale: 1.3,
             rounded: false,
         },
+        pick: (),
     };
     let routes = RoutesSpec {
         experts: EXPERTS,
         top: TOP,
-        route,
+        route: R::described(route),
     };
     let mut layers = 0..;
     let spec = made::bare().routes(routes).within(differs.within);

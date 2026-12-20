@@ -3,7 +3,7 @@
 //! are guessed by their places in it, and their guesses held until they ask. Each test needs four layers with a router numbered one
 //! after another; a guesser counts its distances by layer number unless it is given an order.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use rheon_core::{DType, ExpertKey, Guesses as _};
 use rheon_layers::moe::{Raw, Table};
@@ -66,7 +66,7 @@ pub fn routes_by_token_guess_nothing<S: Subject>(subject: &S) {
     let width = subject.row().len();
     let gates: BTreeMap<u16, Gate<Raw, Table>> = (layers(subject).into_iter())
         .map(|(layer, experts)| {
-            let table: Vec<u16> = (0..u16::try_from(experts).unwrap()).collect();
+            let table: Arc<[u16]> = (0..u16::try_from(experts).unwrap()).collect();
             let weight = vec![0.5; experts * width];
             (
                 layer,

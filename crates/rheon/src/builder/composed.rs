@@ -73,7 +73,7 @@ use rheon_decoder::{
 use rheon_experts_ssd::DiskRows;
 use rheon_layers::{
     base::{Add, BestTokens, ChoosingOn, Linear},
-    moe::{MakeRouted, MoeCombine, RunsExperts},
+    moe::{MakeRouted, MoeCombine, Pick, RunsExperts},
     residual::{Residual, ResidualKind},
 };
 use rheon_mixers::Mixer;
@@ -698,15 +698,21 @@ where
     type Score = R::Score;
     type Pick = R::Pick;
 
+    /// None for a route that picks by tokens: a guesser has none, and guesses nothing of it.
     fn routers<'a, T: TensorSource + 'a>(
         prepared: &SpecSource<'a, C, T, Q>,
     ) -> Result<BTreeMap<u16, Gate<R::Score, R::Pick>>> {
+        if <R::Pick as Pick>::TOKENS {
+            return Ok(BTreeMap::new());
+        }
+
         let (resolved, opened) = (&prepared.resolved, &prepared.opened);
         let (spec, rows) = (resolved.routes()?, resolved.activations()?);
         let routers = resolved
             .routers(&opened.format, &opened.tensors)?
             .into_iter();
-        let routers = routers.map(|(key, router)| Ok((key, router.matrix, R::pick(router.pick)?)));
+        let routers = routers
+            .map(|(key, router)| Ok((key, router.matrix, R::pick(&spec.route, router.pick)?)));
         let logits = R::logits(&spec.route, rows.dtype);
         family::gates(routers, spec.experts, logits)
     }

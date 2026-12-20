@@ -1,6 +1,6 @@
 //! Ways to route rows to experts.
 
-use std::{cmp::Ordering, fmt, marker::PhantomData};
+use std::{cmp::Ordering, fmt, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
     Activations, Backend, CombineOrder, DType, DeviceBuffer as _, Error, HostMatrix as _,
@@ -341,13 +341,13 @@ impl Pick for Best {
 pub struct Table;
 
 impl Pick for Table {
-    /// `top` experts for each token.
-    type Weights = Vec<u16>;
+    /// `top` experts for each token, shared by every layer that picks by them.
+    type Weights = Arc<[u16]>;
 
     const TOKENS: bool = true;
 
     fn pick(
-        table: &Vec<u16>,
+        table: &Arc<[u16]>,
         top: usize,
         scores: &[f32],
         eligible: impl Fn(usize) -> bool,
@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn a_table_picks_by_token_in_its_order() {
-        let table = vec![2, 0, 1, 2, 0, 1];
+        let table = Arc::from([2, 0, 1, 2, 0, 1]);
         let pick =
             |eligible: fn(usize) -> bool, token| Table::pick(&table, 2, &[0.0; 3], eligible, token);
         assert_eq!(pick(ALL, Some(0)).unwrap(), [2, 0]);
@@ -766,7 +766,7 @@ mod tests {
         assert_matches!(pick(ALL, Some(3)), Err(Error::Shape(_)));
         assert_matches!(pick(ALL, None), Err(Error::Shape(_)));
         assert_matches!(
-            Table::pick(&vec![9], 1, &[0.0; 3], ALL, Some(0)),
+            Table::pick(&Arc::from([9]), 1, &[0.0; 3], ALL, Some(0)),
             Err(Error::Shape(_))
         );
     }

@@ -3,11 +3,10 @@
 
 use std::sync::Arc;
 
-use rheon_backend_cpu::{Backend, Buffer, Matrix};
+use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Activations, Architecture as _, CombineOrder, DType, Dense, DenseMatrix, Drive, Expert,
-    ExpertCatalog, ExpertKey, QuantFormat, Records, Result, Set, TensorDesc, TensorFile,
-    TensorView,
+    Activations, Architecture as _, CombineOrder, DType, Dense, Drive, Expert, ExpertCatalog,
+    ExpertKey, QuantFormat, Records, Result, Set, TensorDesc, TensorFile,
     ir::{PlanCtx, StepShape},
 };
 use rheon_decoder::{
@@ -21,7 +20,6 @@ use rheon_decoder::{
 };
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
-    base::Linear,
     moe::{
         Best, Binary, ByParts, ExpertSteps, Formula, Normalize, OfScores, OfScoresParams, OnHost,
         Parted, PartedParams, PartedWeights, Softmax, Steps, Unary, Values,
@@ -31,7 +29,7 @@ use rheon_layers::{
 use rheon_mixers::Attention;
 use rheon_testing::steps;
 
-use made::{Probe, typed, values};
+use made::{Probe, matrix_of, typed, values};
 
 mod made;
 
@@ -226,7 +224,7 @@ fn by_hand() -> Toy {
         routed: OnHost,
     };
 
-    let embedding = Arc::new(matrix(VOCAB, HIDDEN, 7));
+    let embedding = Arc::new(matrix_of(T, VOCAB, HIDDEN, 7));
     let loaded = Loaded {
         states: Vec::new(),
         parts: vec![Part::experts(
@@ -259,13 +257,6 @@ fn by_hand() -> Toy {
     Decoder::with_experts(Arc::new(Backend::new()), (), loaded, made).unwrap()
 }
 
-/// A matrix of the rows' type, of made-up values seeded by `seed`.
-fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
-    let bytes = typed(T, &values(rows * cols, seed));
-    let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
-    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
-}
-
 /// The toy described: its experts' records under `layers.0.experts`, its router `layers.0.router`.
 fn described() -> Spec<Choices> {
     let experts = ExpertsSpec {
@@ -285,6 +276,7 @@ fn described() -> Spec<Choices> {
             scale: 1.5,
             rounded: true,
         },
+        pick: (),
     };
     let embedding = Name::root("embed");
     Spec::new(HIDDEN)

@@ -5,11 +5,11 @@
 
 use std::{assert_matches, collections::BTreeMap, mem, sync::Arc, thread};
 
-use rheon_backend_cpu::{Backend, Buffer, Matrix};
+use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Activations, Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense,
-    DenseMatrix, Drive, Error, Expert as _, ExpertCatalog, Picks, Priority, Queue as _,
-    RecordArithmetic, Result, Sequence, TensorDesc, TensorFile, TensorView, WeightArithmetic,
+    Drive, Error, Expert as _, ExpertCatalog, Picks, Priority, Queue as _, RecordArithmetic,
+    Result, Sequence, TensorDesc, TensorFile, WeightArithmetic,
     ir::{Block, PlanCtx, StepPlan, StepShape},
     lower::{Arch, Lower},
     pass::{self, Pass as _},
@@ -25,7 +25,7 @@ use rheon_decoder::{
 };
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
-    base::{Add as _, Linear},
+    base::Add as _,
     ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights},
     moe::{
         Best, MoeCombine as _, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed, Parted,
@@ -38,7 +38,9 @@ use rheon_mixers::Attention;
 use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_transport::inproc;
 
-use made::{Experts, How, Probe, Ran, expert_tensors, experts, run, shape, store, typed, values};
+use made::{
+    Experts, How, Probe, Ran, expert_tensors, experts, matrix_of, run, shape, store, typed, values,
+};
 
 mod made;
 
@@ -114,12 +116,6 @@ type Choices =
     Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, Route>>;
 type Built = spec::Built<Choices, Backend, Dense, Resident<Backend>>;
 
-fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
-    let bytes = typed(T, &values(rows * cols, seed));
-    let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
-    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
-}
-
 /// `SwiGLUs` that round once, and weigh their picks on the activation if `weigh`.
 fn swiglu(intermediate: usize, weigh: bool) -> SwigluParams {
     SwigluParams {
@@ -178,15 +174,15 @@ fn picking(config: Config, bias: Vec<f32>) -> Result<Toy> {
         routers: [(0, router)].into(),
         routed: OnHost,
     };
-    let embedding = Arc::new(matrix(VOCAB, HIDDEN, 7));
+    let embedding = Arc::new(matrix_of(T, VOCAB, HIDDEN, 7));
     let loaded = Loaded {
         states: Vec::new(),
         parts: (0..=usize::from(config[2]))
             .map(|at| {
                 let shared = GatedWeights::Plain(SwigluWeights {
-                    gate: matrix(SHARED, HIDDEN, 60 + 3 * at),
-                    up: matrix(SHARED, HIDDEN, 61 + 3 * at),
-                    down: matrix(HIDDEN, SHARED, 62 + 3 * at),
+                    gate: matrix_of(T, SHARED, HIDDEN, 60 + 3 * at),
+                    up: matrix_of(T, SHARED, HIDDEN, 61 + 3 * at),
+                    down: matrix_of(T, HIDDEN, SHARED, 62 + 3 * at),
                 });
                 let shared = (at == 0 || !config[3]).then(|| (swiglu(SHARED, false), shared));
                 Part::experts(
@@ -791,6 +787,21 @@ fn gated(intermediate: usize, weigh: bool) -> GatedSpec {
     }
 }
 
+/// The toy's route, described.
+fn route() -> RouteSpec<OfScoresSpec> {
+    RouteSpec {
+        rounded: true,
+        order: CombineOrder::ExpertId,
+        weigh: OfScoresSpec {
+            normalize: Normalize::Always,
+            epsilon: 0.0,
+            scale: 1.5,
+            rounded: true,
+        },
+        pick: (),
+    }
+}
+
 /// The toy's model of one use of its layer, described: its experts weigh their own picks if `weigh`, and its router picks by `bias`
 /// besides the scores where it is said. Whether the shared expert is in the sum isn't said.
 fn described(weigh: bool, bias: Option<&str>) -> Spec<Choices> {
@@ -802,22 +813,12 @@ fn described(weigh: bool, bias: Option<&str>) -> Spec<Choices> {
         },
         ..ExpertsSpec::new(gated(INNER, weigh))
     };
-    let route = RouteSpec {
-        rounded: true,
-        order: CombineOrder::ExpertId,
-        weigh: OfScoresSpec {
-            normalize: Normalize::Always,
-            epsilon: 0.0,
-            scale: 1.5,
-            rounded: true,
-        },
-    };
     let embedding = Name::root("embed");
     Spec::new(HIDDEN)
         .routes(RoutesSpec {
             experts: COUNT,
             top: 2,
-            route,
+            route: route(),
         })
         .joins(PlainSpec {
             eps: 1e-6,
@@ -966,10 +967,11 @@ fn the_sum_takes_a_shared_expert_where_its_experts_weigh_and_running_configs_pla
 #[test]
 fn a_packed_route_refuses_a_bias_to_pick_by() {
     type PackedRoute = Packed<Softmax, Best, OfScores>;
-    assert_eq!(PackedRoute::pick(None).unwrap(), Vec::<f32>::new());
-    let refused = PackedRoute::pick(Some(bias()));
-    assert_matches!(refused, Err(Error::InvalidConfig(m)) if m.contains("by the scores alone"));
-    assert_eq!(Route::pick(Some(bias())).unwrap(), bias());
+    let pick = |bias| PackedRoute::pick(&route(), bias);
+    assert_eq!(pick(None).unwrap(), Vec::<f32>::new());
+    let refused = pick(Some(bias()));
+    assert_matches!(refused, Err(Error::InvalidConfig(m)) if m.contains("takes none"));
+    assert_eq!(Route::pick(&route(), Some(bias())).unwrap(), bias());
 }
 
 #[test]

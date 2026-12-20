@@ -180,6 +180,7 @@ fn spec() -> Spec<Newer> {
                 scale: 1.0,
                 rounded: false,
             },
+            pick: (),
         },
     };
     let streams = GatedStreamsSpec {
