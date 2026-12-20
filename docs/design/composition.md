@@ -182,9 +182,12 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   Tensors they read as stored (sinks, the gate's vectors) aren't among their names. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model
   of two kinds of mixers, rheon's and its own.
-- **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W>`,
-  their kind (`Swiglu`, described as a gated feed is, or one's own: `DescribesExpert`), their route and the way they run where routes
-  stay on the device (`MakeRouted`: `OnHost`, or `Listed`, which makes `Lists` of the backend, the catalog and the store). How rows are
+- **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W, E>`,
+  their kind (`Swiglu`, described as a gated feed is, or one's own: `DescribesExpert`), their route, the way they run where routes
+  stay on the device (`MakeRouted`: `OnHost`, or `Listed`, which makes `Lists` of the backend, the catalog and the store), and how a
+  block of them runs (`RunsExperts`: `Own`, the backend's kernels, by default, or `ByParts`, as their kind's `Formula` says, for a
+  kind no backend runs; its routes land on the host, and what its steps can't run is refused when built, by each rank of the experts it runs, `RunsExperts::check`). The catalog and the store hold them as that way runs them (`Set<K, Q, E>`), and
+  ranks don't compare it, as it changes nothing they compute. How rows are
   routed is the spec's, for every part (`Spec::routes`: experts in each, how many a row picks, the route's settings, `RouteChoice`). A
   part of them (`ExpertsSpec`) has each expert's description, the names of its records and its router (whose weights may be rounded to
   the rows' type, and which may name a bias it picks by alone, `RouterSpec::pick`, `f32 [experts]` under its name, read on the host),

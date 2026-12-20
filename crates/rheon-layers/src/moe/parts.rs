@@ -10,6 +10,7 @@ use rheon_core::{
 
 use crate::{
     base::{Binary, Elementwise, Unary},
+    ffn::SwigluParams,
     moe::{ExpertRows, MoeCombine, RunsExperts, Swiglu, check_experts, pick_order},
 };
 
@@ -180,6 +181,12 @@ impl<B: ExpertSteps<Q>, Q: QuantFormat, R: Records<Q::Layout>> Steps<'_, B, Q, R
 
 /// An expert as steps, written once for every backend that has them.
 pub trait Formula: Expert {
+    /// Fails for settings its steps can't run: none by default.
+    fn check(params: &Self::Params) -> Result<()> {
+        let _ = params;
+        Ok(())
+    }
+
     /// Records what the experts make of `x`, one row per pick.
     fn encode<B: ExpertSteps<Q>, Q: QuantFormat, R: Records<Q::Layout>>(
         steps: &mut Steps<'_, B, Q, R>,
@@ -189,13 +196,17 @@ pub trait Formula: Expert {
 }
 
 impl Formula for Swiglu {
+    /// Steps round to `T` each: the activation can't round once, nor weigh its pick.
+    fn check(params: &SwigluParams) -> Result<()> {
+        params.arithmetic.check_default()
+    }
+
     fn encode<B: ExpertSteps<Q>, Q: QuantFormat, R: Records<Q::Layout>>(
         steps: &mut Steps<'_, B, Q, R>,
         params: &Self::Params,
         x: &Values<B>,
     ) -> Result<Values<B>> {
-        // Steps round to `T` each: the activation can't round once, nor weigh its pick.
-        params.arithmetic.check_default()?;
+        Self::check(params)?;
         let (mut gate, mut up) = (steps.product(0, x)?, steps.product(1, x)?);
         if let Some(limit) = params.clamp {
             let clamp = |low| Unary::Clamp {
@@ -220,6 +231,11 @@ where
     X::Kind: Formula,
     B: ExpertSteps<X::Quant> + MoeCombine,
 {
+    /// As the kind's [`Formula::check`].
+    fn check(params: &ExpertParams<X>) -> Result<()> {
+        X::Kind::check(params)
+    }
+
     fn experts(
         backend: &B,
         batch: &mut B::Batch,

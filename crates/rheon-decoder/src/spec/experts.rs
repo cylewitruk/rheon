@@ -40,7 +40,7 @@ pub enum RoutedKind {}
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a choice of routed experts",
     label = "this doesn't implement `ExpertsChoice`",
-    note = "`NoExperts` for a model without them, or `RoutedExperts<K, R, W>`: their kind, route and way to run"
+    note = "`NoExperts` for a model without them, or `RoutedExperts<K, R, W, E>`: their kind, route and ways to run"
 )]
 pub trait ExpertsChoice: Describe {
     /// [`DenseKind`] or [`RoutedKind`].
@@ -62,22 +62,51 @@ impl ExpertsChoice for NoExperts {
     }
 }
 
-/// Routed experts of kind `K`, rows routed to them by `R`, run as `W` says where routes stay on the device: one choice for the model.
-pub struct RoutedExperts<K, R, W = OnHost>(PhantomData<Picked<K, R, W>>);
+/// Routed experts of kind `K`, rows routed to them by `R`, run as `W` says where routes stay on the device, each block of them run as
+/// `E` says: by the backend's own kernels ([`Own`]), or by parts for a kind of one's own ([`ByParts`](rheon_layers::moe::ByParts)).
+/// One choice for the model. Experts run by parts land their routes on the host; their steps run on the backend:
+///
+/// ```
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::Dense;
+/// use rheon_decoder::spec::{ExpertsOn, RoutedExperts};
+/// use rheon_experts::Resident;
+/// use rheon_layers::moe::{Best, ByParts, OfScores, OnHost, Parted, Softmax, Swiglu};
+///
+/// fn built<X: ExpertsOn<Backend, Dense, Resident<Backend>>>() {}
+///
+/// built::<RoutedExperts<Swiglu, Parted<Softmax, Best, OfScores>, OnHost, ByParts>>();
+/// ```
+///
+/// What runs experts from routes that stay on the device runs the backend's own kernels:
+///
+/// ```compile_fail,E0277
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::Dense;
+/// use rheon_decoder::spec::{ExpertsOn, RoutedExperts};
+/// use rheon_experts::Resident;
+/// use rheon_layers::moe::{Best, ByParts, Listed, OfScores, Packed, Softmax, Swiglu};
+///
+/// fn built<X: ExpertsOn<Backend, Dense, Resident<Backend>>>() {}
+///
+/// built::<RoutedExperts<Swiglu, Packed<Softmax, Best, OfScores>, Listed, ByParts>>();
+/// ```
+pub struct RoutedExperts<K, R, W = OnHost, E = Own>(PhantomData<Picked<K, R, W, E>>);
 
 /// [`RoutedExperts`]' choices, as a type.
-type Picked<K, R, W> = fn() -> (K, R, W);
+type Picked<K, R, W, E> = fn() -> (K, R, W, E);
 
-impl<K: Describe, R: Describe, W: 'static> Describe for RoutedExperts<K, R, W> {
+impl<K: Describe, R: Describe, W: 'static, E: 'static> Describe for RoutedExperts<K, R, W, E> {
     type Description = ExpertsSpec<Desc<K>>;
 }
 
-impl<K, R, W> ExpertsChoice for RoutedExperts<K, R, W>
+impl<K, R, W, E> ExpertsChoice for RoutedExperts<K, R, W, E>
 where
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
     R: Describe,
     W: 'static,
+    E: 'static,
 {
     type Kind = RoutedKind;
     type Route = R;
@@ -490,13 +519,14 @@ impl DescribesExpert<Swiglu> for GatedSpec {
 /// The experts of kind `K` of a part, as a catalog takes them: their records' names, and their settings.
 pub type ExpertsOfPart<K> = (LayerNames, <K as Expert>::Params);
 
-impl<C, K, R, W> Resolved<C>
+impl<C, K, R, W, E> Resolved<C>
 where
-    C: Choices<Experts = RoutedExperts<K, R, W>>,
+    C: Choices<Experts = RoutedExperts<K, R, W, E>>,
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
     R: Describe,
     W: 'static,
+    E: 'static,
 {
     /// Each declared part of experts, by key, run or not, the layer that guesses' too: its records' names, under its name and the spec's
     /// prefix unless that is from the root, and its settings; what a catalog of them is made of. Fails for a spec whose rows' type isn't
@@ -683,8 +713,8 @@ where
 }
 
 /// How the experts of a spec of these choices are made on backend `B`, their matrices in format `Q`, of a store `S` of them: none for a
-/// model without them; else of their catalog and their store, routers read and uploaded, run as their way says. Experts of a kind that
-/// the backend runs are built:
+/// model without them; else of their catalog and their store, routers read and uploaded, run as their way says. Experts run by the
+/// backend's own kernels ([`Own`]) are built of a kind that the backend runs:
 ///
 /// ```
 #[doc = include_str!("kind.txt")]
@@ -693,7 +723,7 @@ where
 /// }
 /// ```
 ///
-/// Those of a kind that it doesn't run aren't:
+/// Nor of a kind that it doesn't run, which may run by parts if it is written in steps:
 ///
 /// ```compile_fail,E0277
 #[doc = include_str!("kind.txt")]
@@ -716,6 +746,10 @@ pub trait ExpertsOn<B: Backend, Q: QuantFormat, S>: ExpertsChoice {
     fn check<C: Choices<Experts = Self>>(resolved: &Resolved<C>, input: &Self::Input)
     -> Result<()>;
 
+    /// Fails unless they run as `resolved` describes them, every one here, as a model built alone runs them: asked before the
+    /// decoder's weights are uploaded. Where they run over ranks, each rank asks it of those it runs.
+    fn runs<C: Choices<Experts = Self>>(resolved: &Resolved<C>) -> Result<()>;
+
     /// The part of `resolved`'s experts, of `input`, its routers read by `cx`.
     fn part<C: Choices<Experts = Self>, T: TensorSource>(
         resolved: &Resolved<C>,
@@ -732,6 +766,10 @@ impl<B: Backend, Q: QuantFormat> ExpertsOn<B, Q, ()> for NoExperts {
         Ok(())
     }
 
+    fn runs<C: Choices<Experts = Self>>(_: &Resolved<C>) -> Result<()> {
+        Ok(())
+    }
+
     fn part<C: Choices<Experts = Self>, T: TensorSource>(
         _: &Resolved<C>,
         (): (),
@@ -741,19 +779,19 @@ impl<B: Backend, Q: QuantFormat> ExpertsOn<B, Q, ()> for NoExperts {
     }
 }
 
-impl<B, Q, S, K, R, W> ExpertsOn<B, Q, S> for RoutedExperts<K, R, W>
+impl<B, Q, S, K, R, W, E> ExpertsOn<B, Q, S> for RoutedExperts<K, R, W, E>
 where
     B: Linear<Q> + MoeCombine + Add,
     Q: QuantFormat,
     S: ExpertStore<B> + Send + Sync + 'static,
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
-    Own: RunsExperts<B, Set<K, Q, Own>>,
     R: RouteOn<B, Params: Send + Sync, Weights: Send + Sync>,
-    W: MakeRouted<B, Set<K, Q, Own>, R>,
+    W: MakeRouted<B, Set<K, Q, E>, R>,
+    E: RunsExperts<B, Set<K, Q, E>>,
 {
-    type Input = (Arc<ExpertCatalog<Set<K, Q, Own>>>, S);
-    type Part = Routed<B, Set<K, Q, Own>, R, S, W::Runner>;
+    type Input = (Arc<ExpertCatalog<Set<K, Q, E>>>, S);
+    type Part = Routed<B, Set<K, Q, E>, R, S, W::Runner>;
 
     /// Fails unless the catalog holds every expert of each part, as many as the spec routes to and of the settings it describes, and
     /// unless the route picks by a bias where a part that runs names one.
@@ -783,6 +821,18 @@ where
                     layer.params(),
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Fails unless the way they run runs those of each part that runs ([`RunsExperts::check`]).
+    fn runs<C: Choices<Experts = Self>>(resolved: &Resolved<C>) -> Result<()> {
+        let rows = resolved.activations()?;
+        for declared in resolved.experts_run() {
+            let params = params_of::<K, _>(declared, rows)?;
+            E::check(&params).map_err(|error| {
+                Error::InvalidConfig(format!("layer {}'s experts: {error}", declared.key))
+            })?;
         }
         Ok(())
     }

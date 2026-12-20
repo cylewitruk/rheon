@@ -644,6 +644,12 @@ pub fn experts_then_combine<B: MoeCombine>(
     label = "this doesn't implement `RunsExperts<{B}, {X}>`"
 )]
 pub trait RunsExperts<B: MoeCombine, X: Experts>: 'static {
+    /// Fails for experts of `params` that it can't run, asked when a model of them is built: none by default.
+    fn check(params: &ExpertParams<X>) -> Result<()> {
+        let _ = params;
+        Ok(())
+    }
+
     /// As [`MoeExperts::moe_experts`].
     #[expect(clippy::too_many_arguments, reason = "the operands of a block")]
     fn experts(

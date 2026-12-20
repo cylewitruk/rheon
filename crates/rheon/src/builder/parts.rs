@@ -7,7 +7,10 @@ use rheon_core::{
     Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertLayout, Experts, Numbers,
     RecordArithmetic, Result,
 };
-use rheon_layers::{base::Reads, moe::check_reads};
+use rheon_layers::{
+    base::Reads,
+    moe::{MoeCombine, RunsExperts, check_reads},
+};
 use rheon_parallel_expert::{Placement, Quantized, differing};
 use rheon_sample::Fallback;
 use serde::Deserialize as _;
@@ -90,6 +93,25 @@ pub fn reads<B: Reads<ExpertLayout<X>>, X: Experts>(
                 ))
             })?;
         }
+    }
+    Ok(())
+}
+
+/// Fails if the experts of a layer of `catalog` that `keys` name, those a rank runs, are of settings that their way of running refuses
+/// ([`RunsExperts::check`]), naming the layer.
+pub fn runs<B: MoeCombine, X: Experts<By: RunsExperts<B, X>>>(
+    catalog: &ExpertCatalog<X>,
+    keys: &[ExpertKey],
+) -> Result<()> {
+    let mut last = None;
+    for layer in keys.iter().map(|key| key.layer) {
+        // A layer's keys are asked of once in a row.
+        if last.replace(layer) == Some(layer) {
+            continue;
+        }
+        let params = catalog.layer(layer)?.params();
+        X::By::check(params)
+            .map_err(|error| Error::InvalidConfig(format!("layer {layer}'s experts: {error}")))?;
     }
     Ok(())
 }

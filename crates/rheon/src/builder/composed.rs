@@ -73,7 +73,7 @@ use rheon_decoder::{
 use rheon_experts_ssd::DiskRows;
 use rheon_layers::{
     base::{Add, BestTokens, ChoosingOn, Linear},
-    moe::{MakeRouted, MoeCombine, Own, RunsExperts},
+    moe::{MakeRouted, MoeCombine, RunsExperts},
     residual::{Residual, ResidualKind},
 };
 use rheon_mixers::Mixer;
@@ -523,7 +523,7 @@ fn reads<Q: QuantFormat>(
 /// forwards to ([`Specced`](family::Specced)).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a spec of routed experts stored as `{Q}` that the builder loads",
-    note = "a spec's choices route to experts of a kind described as its records hold them (`RoutedExperts<K, R, W>`, `DescribesExpert<K>`), its ends typing its rows (`RowType`)"
+    note = "a spec's choices route to experts of a kind described as its records hold them (`RoutedExperts<K, R, W, E>`, `DescribesExpert<K>`), its ends typing its rows (`RowType`)"
 )]
 pub trait FromSpec<Q: FromFiles>: ExpertSource<Q> + Sized {
     /// The choices of the spec.
@@ -570,16 +570,17 @@ impl<'a, C: Choices, T, Q> SpecSource<'a, C, T, Q> {
 
 /// Every expert of each part that its spec declares, which the catalog describes as its records' names and the settings its expert's
 /// description gives.
-impl<Q, C, K, R, W> ExpertSource<Q> for Spec<C>
+impl<Q, C, K, R, W, E> ExpertSource<Q> for Spec<C>
 where
     Q: FromFiles,
-    C: Choices<Experts = RoutedExperts<K, R, W>>,
+    C: Choices<Experts = RoutedExperts<K, R, W, E>>,
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
     R: RouteChoice,
     W: 'static,
+    E: 'static,
 {
-    type Experts = Set<K, Q, Own>;
+    type Experts = Set<K, Q, E>;
     type Prepared<'a, T: TensorSource + 'a> = SpecSource<'a, C, T, Q>;
 
     fn opened<'p, 'a, T: TensorSource + 'a>(
@@ -620,14 +621,15 @@ where
     }
 }
 
-impl<Q, C, K, R, W> FromSpec<Q> for Spec<C>
+impl<Q, C, K, R, W, E> FromSpec<Q> for Spec<C>
 where
     Q: FromFiles,
-    C: Choices<Experts = RoutedExperts<K, R, W>>,
+    C: Choices<Experts = RoutedExperts<K, R, W, E>>,
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
     R: RouteChoice,
     W: 'static,
+    E: 'static,
     Desc<C::Mixer>: Named,
     Desc<C::Feed>: Named,
     Desc<C::Tokens>: Named,
@@ -683,14 +685,15 @@ where
 
 /// The router of each part of the trunk, and the bias it picks by, read as its description says, ranking as the spec's route does;
 /// every part in the order the spec runs them, the layer that guesses' last, which isn't guessed.
-impl<Q, C, K, R, W> Routers<Q> for Spec<C>
+impl<Q, C, K, R, W, E> Routers<Q> for Spec<C>
 where
     Q: FromFiles,
-    C: Choices<Experts = RoutedExperts<K, R, W>>,
+    C: Choices<Experts = RoutedExperts<K, R, W, E>>,
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
     R: RouteChoice,
     W: 'static,
+    E: 'static,
 {
     type Score = R::Score;
     type Pick = R::Pick;
@@ -714,7 +717,7 @@ where
 }
 
 /// The decoder its spec describes, over any store of its experts, its tables' rows read from disk if the builder's settings say so.
-impl<B, Q, C, K, R, W> LoadRouted<B, Q> for Spec<C>
+impl<B, Q, C, K, R, W, E> LoadRouted<B, Q> for Spec<C>
 where
     B: Linear<Q>
         + Residual<C::Shortcut>
@@ -723,12 +726,12 @@ where
         + Add
         + ReadBack,
     Q: FromFiles,
-    C: Choices<Shortcut: ResidualKind, Join: DraftJoin<B, Q>, Experts = RoutedExperts<K, R, W>>,
+    C: Choices<Shortcut: ResidualKind, Join: DraftJoin<B, Q>, Experts = RoutedExperts<K, R, W, E>>,
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
-    Own: RunsExperts<B, Set<K, Q, Own>>,
     R: RouteChoice + RouteOn<B, Params: Send + Sync, Weights: Send + Sync>,
-    W: MakeRouted<B, Set<K, Q, Own>, R>,
+    W: MakeRouted<B, Set<K, Q, E>, R>,
+    E: RunsExperts<B, Set<K, Q, E>>,
     C::Mixer: Mixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
@@ -745,7 +748,7 @@ where
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &SpecSource<'a, C, T, Q>,
-        experts: ExpertParts<Set<K, Q, Own>, S>,
+        experts: ExpertParts<Set<K, Q, E>, S>,
         tables: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let (resolved, opened) = (Arc::clone(&prepared.resolved), &prepared.opened);
