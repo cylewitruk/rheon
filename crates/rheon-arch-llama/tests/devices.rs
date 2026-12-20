@@ -262,21 +262,17 @@ macro_rules! on_each_device {
 
 #[cfg(target_os = "macos")]
 mod metal {
+    use rheon_arch_llama::Llama;
     use rheon_backend_metal::Backend;
     use rheon_core::{Dense, capability::ExactOn};
-    use rheon_decoder::{
-        Decoder, NoFeed,
-        spec::{Composed, Described},
-    };
-    use rheon_mixers::Attention;
 
     on_each_device!(Backend::new().unwrap());
 
-    /// Its attention claims it on Metal, as its cut tests show; its gated feed doesn't yet.
+    /// The model claims it on Metal, as its cut tests show.
     #[test]
-    fn attention_alone_is_exact() {
+    fn the_model_is_exact() {
         fn exact<A: ExactOn<Backend>>() {}
-        exact::<Decoder<Described<Composed<Attention, NoFeed>, Dense>, Backend>>();
+        exact::<Llama<Backend, Dense>>();
     }
 }
 

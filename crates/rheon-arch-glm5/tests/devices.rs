@@ -858,8 +858,14 @@ mod recordings {
 
 #[cfg(target_os = "macos")]
 mod metal {
+    use rheon_arch_glm5::{Glm5, Preset};
     use rheon_backend_metal::Backend;
-    use rheon_core::Profile::{Native, Replay};
+    use rheon_core::{
+        Dense,
+        Profile::{Native, Replay},
+        capability::ExactOn,
+    };
+    use rheon_experts::Resident;
 
     use super::{
         Device, KINDS, MIXED,
@@ -891,6 +897,14 @@ mod metal {
         [] metal(), [super::listed]:
         a_replays_short_prompts_equal_decoding,
         every_way_to_run_experts_gives_the_same,
+    }
+
+    /// The model is exact on Metal with dense weights, the products of its cut tests' unquantized format. Not in `Affine`: Metal
+    /// claims no exact product of quantized matrices.
+    #[test]
+    fn the_model_is_exact_in_dense() {
+        fn exact<A: ExactOn<Backend>>() {}
+        exact::<Glm5<Backend, Preset<Dense>, Resident<Backend>>>();
     }
 
     #[test]
