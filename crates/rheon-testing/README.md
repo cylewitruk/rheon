@@ -23,7 +23,7 @@ is tested.
 | `grown`, `host` | A term made outside `rheon_layers::base`; a made-up table whose rows the host gathers from memory |
 | `baselines` | A model's bytes after each step, as a safetensors file: its scores, and what each state keeps named by the part that writes it (`KeptBytes`; `writers`, behind the `baselines` feature, which brings `rheon-decoder`); a state's kept rows and raw rows apart (`state_bytes`) |
 | `steps` | Steps of any model on any backend, every row scored and routes landed on the host, plans rewritten by passes if given (`step_passed`: experts over ranks); checks that cuts and forks keep bytes |
-| `contract` | A device backend's promises of its buffers, queues and completions, as tests generic over the backend |
+| `contract` | A device backend's promises of its buffers, queues and completions, and of norms of rows, each row's the same alone as among others (`norms_contract!`), as tests generic over the backend |
 | `ops` | Device tests against the CPU of the op families whose devices make the same claims (index, n-grams and gates, residuals, choosing, rotation and reads, rounding in blocks), generic over both backends (`ops::Pair`); a family's macros declare them (`index_ops!`), one ending in `_close_ops!` those that hold only where a device stays within a step or a few of the CPU |
 | `tests_on!` | Declares tests written once, generic over the backend, on one backend: the contract's, the op families', and the families' device tests |
 
@@ -81,7 +81,7 @@ The rest is in [the crate's documentation](src/lib.rs).
 
 Built and used across the workspace. The contract's four modules (`behind`, `blocks`, `completions`, `memory`) run on Metal on Apple
 silicon and on the CPU, whose words are bytes; the CPU leaves out `overwrite_contract!`, as it overwrites only with a writer. CUDA declares all of them, ignored until a CUDA
-device runs them. The op families' tests run on Metal, but for `*_close_ops!` and `other_blocks_ops!`, and are declared on CUDA,
+device runs them. `norms_contract!` runs on the CPU and Metal, and is declared on CUDA, ignored; `grouped_norms_contract!` (a row of weights for each group) runs on the CPU and Metal, as CUDA takes one row. The op families' tests run on Metal, but for `*_close_ops!` and `other_blocks_ops!`, and are declared on CUDA,
 ignored, but for `index_lanes_ops!` (it refuses heads added in lanes), `stream_gate_ops!` and `short_conv_ops!` (it has neither). Nothing is measured here.
 
 ## To know

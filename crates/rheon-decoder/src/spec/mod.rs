@@ -12,14 +12,17 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use rheon_core::{DType, Error, RecordArithmetic, Result, WeightArithmetic, ir::Effect};
+use rheon_core::{
+    Backend, DType, Error, QuantFormat, RecordArithmetic, Result, WeightArithmetic, ir::Effect,
+};
 use rheon_layers::{
     attn::{Frequencies, PooledIndex, Softmax, sources::All},
-    ffn::{SwigluArithmetic, SwigluWeights},
+    base::ExactLinear,
+    ffn::{ExactFeedForward, SwigluArithmetic, SwigluWeights},
     residual::{
         GatedStreams, HyperArithmetic, HyperConnections, NormRounding, Plain, ResidualKind,
     },
-    ssm::{GatedDeltaArithmetic, OutputGate},
+    ssm::{ExactGatedDelta, GatedDeltaArithmetic, OutputGate},
 };
 use rheon_mixers::{
     Attention, Either, GatedDelta, GatedGrouped, Grouped, Indexed, NoNorms, NoRotation, Or,
@@ -27,7 +30,8 @@ use rheon_mixers::{
 };
 
 use crate::{
-    ConcatJoin, Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table,
+    ConcatJoin, Copied, ExactPiece, Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled,
+    StreamJoin, Table, Whole,
 };
 
 mod build;
@@ -319,9 +323,15 @@ impl FeedChoice for NoFeed {
     }
 }
 
+/// It runs nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoFeed {}
+
 impl Describe for NoTokens {
     type Description = Never;
 }
+
+/// It runs nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoTokens {}
 
 impl Describe for NoDraft {
     type Description = Never;
@@ -333,13 +343,29 @@ impl JoinChoice for NoDraft {
     }
 }
 
+/// It runs nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoDraft {}
+
 impl Describe for NoExperts {
     type Description = Never;
 }
 
+/// It runs nothing: it owns no blocks and makes no cuts.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoExperts {}
+
 /// The description of the kind a mixer is.
 impl<A: Describe, C: Describe> Describe for Either<A, C> {
     type Description = Or<Desc<A>, Desc<C>>;
+}
+
+/// Both of its kinds claim it.
+impl<B, Q, A, C> ExactPiece<B, Q> for Either<A, C>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: ExactPiece<B, Q>,
+    C: ExactPiece<B, Q>,
+{
 }
 
 /// The sizes of attention's heads, and what scores are scaled by.
@@ -387,6 +413,19 @@ where
     type Description = AttentionSpec<Desc<K>, Desc<A>, Desc<C>, Desc<N>, Desc<R>>;
 }
 
+/// Each of its pieces claims it.
+impl<B, Q, K, A, C, N, R> ExactPiece<B, Q> for Attention<K, A, C, N, R>
+where
+    B: Backend,
+    Q: QuantFormat,
+    K: ExactPiece<B, Q>,
+    A: ExactPiece<B, Q>,
+    C: ExactPiece<B, Q>,
+    N: ExactPiece<B, Q>,
+    R: ExactPiece<B, Q>,
+{
+}
+
 /// [`Grouped`]'s products: their names under the layer's, whether they have biases, and whether the layer makes keys of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupedSpec {
@@ -413,31 +452,52 @@ impl Describe for Grouped {
     type Description = GroupedSpec;
 }
 
+/// Its products give each row alone, biased or not.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for Grouped {}
+
 impl Describe for All {
     type Description = ();
 }
+
+/// A row's read sums in an order fixed by the row's own reads ([`Attend`](rheon_layers::attn::Attend)).
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for All {}
 
 impl Describe for Softmax {
     type Description = ();
 }
 
+/// Each row's weights of its own scores.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for Softmax {}
+
 impl Describe for NoNorms {
     type Description = ();
 }
 
+/// It does nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoNorms {}
+
 impl Describe for NoRotation {
     type Description = ();
 }
+
+/// It does nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoRotation {}
 
 /// Its frequencies, of which loading makes the table that layers share.
 impl Describe for Rotary {
     type Description = Frequencies;
 }
 
+/// A row turns by its place alone.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for Rotary {}
+
 /// Its frequencies, of which loading makes the table that layers share: it turns as many channels of a head as they are wide.
 impl Describe for PartialRotary {
     type Description = Frequencies;
 }
+
+/// A row turns by its place alone.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for PartialRotary {}
 
 /// [`GatedGrouped`]'s description: [`Grouped`]'s, each head's gates stored in the queries' matrix, a head's queries and then its gates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -449,6 +509,9 @@ pub struct GatedGroupedSpec {
 impl Describe for GatedGrouped {
     type Description = GatedGroupedSpec;
 }
+
+/// Its products give each row alone, biased or not; its gates act on each row.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for GatedGrouped {}
 
 /// [`RmsHeads`]' description.
 #[derive(Clone, Debug, PartialEq)]
@@ -475,6 +538,9 @@ impl RmsHeadsSpec {
 impl Describe for RmsHeads {
     type Description = RmsHeadsSpec;
 }
+
+/// Each head of a row is normed alone, its sum in an order fixed by its width ([`RmsNormOnce`](rheon_layers::base::RmsNormOnce)).
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for RmsHeads {}
 
 /// [`Indexed`]'s description: its index, the attention's frequencies, of which as many channels of an index head turn, the epsilon and
 /// storage of its norms, and its tensors' names under the attention's.
@@ -509,6 +575,9 @@ impl IndexedSpec {
 impl Describe for Indexed {
     type Description = IndexedSpec;
 }
+
+/// Its products give each row alone, a row scores and picks blocks of its own reads, and ties go to the earlier block.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for Indexed {}
 
 /// [`GatedDelta`]'s description: its sizes but its rows', which are the spec's, where it rounds, and its tensors' names.
 #[derive(Clone, Debug, PartialEq)]
@@ -572,6 +641,9 @@ impl Default for GatedDeltaNames {
 impl Describe for GatedDelta {
     type Description = GatedDeltaSpec;
 }
+
+/// One kernel, whose sequences don't depend on each other nor on how their rows are cut.
+impl<B: ExactGatedDelta<Q>, Q: QuantFormat> ExactPiece<B, Q> for GatedDelta {}
 
 /// [`Gated`]'s description.
 #[derive(Clone, Debug, PartialEq)]
@@ -654,6 +726,9 @@ impl FeedChoice for Gated {
     }
 }
 
+/// Its feed-forward and its biased products give each row alone.
+impl<B: ExactFeedForward<Q> + ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for Gated {}
+
 /// [`Scaled`]'s description: its feed's, under a name of its own, and its gate's name, both under the part's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaledSpec<D> {
@@ -674,6 +749,15 @@ impl<F: FeedChoice> FeedChoice for Scaled<F> {
     fn arithmetic(desc: &Self::Description) -> RecordArithmetic {
         F::arithmetic(&desc.feed)
     }
+}
+
+/// Its feed claims it, and its gate is a product of each row.
+impl<B, Q, F> ExactPiece<B, Q> for Scaled<F>
+where
+    B: ExactLinear<Q>,
+    Q: QuantFormat,
+    F: ExactPiece<B, Q>,
+{
 }
 
 /// [`Plain`]'s settings, the model's for every part. Each part's norm is named where the part is declared.
@@ -847,6 +931,9 @@ impl JoinChoice for StreamJoin {
     }
 }
 
+/// Its products give each row alone; it norms and joins each row alone.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for StreamJoin {}
+
 /// [`ConcatJoin`]'s description: the epsilon of its norms, its own residual, the weights its product uses, and its tensors' names under
 /// the layer that guesses'.
 ///
@@ -925,6 +1012,9 @@ impl JoinChoice for ConcatJoin {
     }
 }
 
+/// Its product gives each row alone; it norms and joins each row alone.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for ConcatJoin {}
+
 /// A tensor's name: under the spec's prefix ([`Spec::within`]), or from the checkpoint's root, as many heads are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
@@ -987,6 +1077,22 @@ pub struct TableSpec {
 impl<P: 'static, S: 'static> Describe for Table<P, S> {
     type Description = TableSpec;
 }
+
+/// A token's row is looked up alone, its head's products give each row alone, and its picking claims it.
+impl<B, Q, P, S> ExactPiece<B, Q> for Table<P, S>
+where
+    B: ExactLinear<Q>,
+    Q: QuantFormat,
+    P: ExactPiece<B, Q>,
+    S: 'static,
+{
+}
+
+/// It picks no rows.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for Whole {}
+
+/// It copies the rows it picks.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for Copied {}
 
 // ---- declarations ----
 

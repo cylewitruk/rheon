@@ -10,6 +10,7 @@ use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Completion as _, Dense, Drive, ExpertKey, QuantFormat, Sequence, Step,
     TensorSource as _, best_token,
+    capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
@@ -256,8 +257,10 @@ fn each_first_part_of_the_layers_is_the_authors() {
 
 #[test]
 fn a_prompt_in_pieces_then_decoding_is_the_whole() {
+    fn exact<A: ExactOn<Backend>>(_: &A) {}
     let source = source();
     let (tokens, model) = (tokens(&source), model(&source, 4));
+    exact(&model);
     let at_hand = (&model, model.config(), 4);
     let mut whole = Sequence::new(model.state().unwrap());
     let all = step(at_hand, &mut whole, &tokens);

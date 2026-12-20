@@ -7,6 +7,7 @@ use std::sync::Arc;
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     CombineOrder, DType, Dense, ExpertCatalog, ExpertStore, Result, TensorDesc, TensorFile,
+    capability::ExactOn,
 };
 use rheon_decoder::{
     Decoder, Gated, NoDraft, NoTokens, Routed, Table,
@@ -161,6 +162,46 @@ where
     let model = composed::<W, S>(pick).unwrap();
     let start = |model: &Built<W, S>| model.state().unwrap();
     alone::scores((&model, model.config()), start, [&PROMPT, &DECODED])
+}
+
+/// The bits of every row's scores of the model composed in code, its experts held in `S` and run as `W` says, the prompt and the
+/// decoded tokens read in steps of each of `cuts`.
+fn cut<W, S>(cuts: &[&[usize]]) -> Vec<Vec<u32>>
+where
+    W: 'static,
+    S: Holds,
+    RoutedExperts<Swiglu, Fused, W>:
+        ExpertsOn<Backend, Dense, S, Input = (Arc<ExpertCatalog<Experts>>, S)>,
+{
+    let model = composed::<W, S>(Some("bias")).unwrap();
+    let start = |model: &Built<W, S>| model.state().unwrap();
+    let tokens: Vec<u32> = PROMPT.iter().chain(&DECODED).copied().collect();
+    (cuts.iter())
+        .map(|cuts| alone::scores_cut((&model, model.config()), start, (&tokens, cuts)))
+        .collect()
+}
+
+#[test]
+fn a_fused_route_composed_in_code_gives_each_row_alone_however_a_prompt_is_cut() {
+    fn exact<A: ExactOn<Backend>>() {}
+    exact::<Built<OnHost, Resident<Backend>>>();
+    exact::<Built<Listed, Resident<Backend>>>();
+    exact::<Built<Early, Keeping>>();
+
+    // Whole, then decoded; in pieces; a token a step; all at once.
+    let cuts: [&[usize]; 4] = [&[5, 1, 1], &[2, 3, 1, 1], &[1; 7], &[7]];
+    let ways = [
+        ("on the host", cut::<OnHost, Resident<Backend>>(&cuts)),
+        ("listed", cut::<Listed, Resident<Backend>>(&cuts)),
+        ("early", cut::<Early, Keeping>(&cuts)),
+    ];
+    for (way, read) in ways {
+        let whole = &read[0];
+        assert_ne!(*whole, Vec::<u32>::new());
+        for (pieces, scores) in cuts.iter().zip(&read) {
+            assert_eq!(scores, whole, "{way}, {pieces:?}");
+        }
+    }
 }
 
 #[test]

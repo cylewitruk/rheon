@@ -12,7 +12,7 @@ It depends on the facade, `rheon`, by path, and uses only what it exports.
 
 | Type | Is | Plugs in through |
 | ---- | ---- | ---- |
-| `Shift` | Token shift in its general form, `out = W · [x_t, x_{t−1}]` of a `[hidden, 2·hidden]` matrix, zero before a sequence's first row; it keeps a sequence's last row | `rheon::mixers::Mixer`, with a `Rows` state of window 2, copies of rows and one product |
+| `Shift` | Token shift in its general form, `out = W · [x_t, x_{t−1}]` of a `[hidden, 2·hidden]` matrix, zero before a sequence's first row; it keeps a sequence's last row | `rheon::mixers::Mixer`, with a `Rows` state of window 2, copies of rows and one product; it claims exact mode where the backend's products do (`rheon::decoder::ExactPiece`) |
 | `ShiftSpec` | Its description: its matrix's name, which ranks don't compare, so `Shift` is compared by its name alone | `rheon::decoder::spec::{Describe, Named, LoadMixer, Compared}` |
 | `Interleaved` | Rotary of adjacent channels, `2i` with `2i + 1`, where rheon's `Rotary` pairs halves; attention's rotation in `Attention<Grouped, All, Softmax, NoNorms, Interleaved>` | `rheon::mixers::Rotation`, with the backend's `Rotate` |
 | `InterleavedSpec` | Its description: its frequencies, whose table layers share | `rheon::decoder::spec::{Describe, Named, LoadRotation}` |
@@ -52,8 +52,8 @@ Tested on the CPU, in CI (the `outside` job, on macOS: format, clippy, tests and
 
 - `Shift` alone gives its product by hand bit for bit, on values exact in any order, over sequences of other histories in one step,
   and keeps each sequence's last row.
-- A model of shifts gives the same scores of every row and keeps the same rows however a prompt is cut, and two sequences in one step
-  give and keep what each does alone.
+- A model of shifts is exact on the CPU by its pieces' claims, `Shift`'s among them, and gives the same scores of every row and keeps
+  the same rows however a prompt is cut, and two sequences in one step give and keep what each does alone.
 - A model of rheon's attention and gated feed, composed in code, generates through the engine the best token of each row's scores,
   the same when built again.
 - A model whose attention turns heads by `Interleaved` gives the scores of rheon's `Rotary` over the same weights with each head's

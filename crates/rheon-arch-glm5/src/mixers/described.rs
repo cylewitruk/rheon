@@ -5,16 +5,19 @@ use rheon_core::{
     DType, DenseMatrix, Error, HostMatrix as _, QuantFormat, Result, TensorSource,
     ir::{Effect, StateUse},
 };
-use rheon_decoder::spec::{
-    Compared, Describe, LoadCx, LoadMixer, Named, Value, exact, joined, named, pooled_index,
+use rheon_decoder::{
+    ExactPiece,
+    spec::{
+        Compared, Describe, LoadCx, LoadMixer, Named, Value, exact, joined, named, pooled_index,
+    },
 };
 use rheon_layers::{
     attn::{IndexWeights, LatentArithmetic, LatentParams, LatentWeights, PooledIndex},
     base::{
-        Linear,
+        ExactGroupedLinear, ExactLinear, Linear,
         load::{Loader, check_matrix},
     },
-    ssm::{self, DeltaArithmetic, DeltaAttention, DeltaParams, DeltaWeights},
+    ssm::{self, DeltaArithmetic, DeltaAttention, DeltaParams, DeltaWeights, ExactDeltaAttention},
 };
 use rheon_mixers::{Or, one_use};
 use rheon_states::{PooledParams, RecurrentParams, RowsParams};
@@ -182,9 +185,16 @@ impl Describe for Delta {
     type Description = DeltaSpec;
 }
 
+/// One kernel, whose sequences don't depend on each other nor on how their rows are cut.
+impl<B: ExactDeltaAttention<Q>, Q: QuantFormat> ExactPiece<B, Q> for Delta {}
+
 impl Describe for Latent {
     type Description = LatentSpec;
 }
+
+/// Its products give each row alone, grouped or not; its other parts read a row's own latents and picks, in a fixed order. A replay's
+/// rounding by a step's rows is arithmetic chosen by the step, outside the claim.
+impl<B: ExactLinear<Q> + ExactGroupedLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for Latent {}
 
 /// Its products, its convolutions and its output norm: not its decays or their biases, read as stored.
 impl Named for DeltaSpec {

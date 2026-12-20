@@ -1,6 +1,7 @@
 //! A mixer that rheon doesn't have, [`Shift`], which a model composed in code runs as it runs rheon's own. Nothing of rheon is
 //! changed for it: it describes itself ([`Describe`], [`Named`]), loads itself ([`LoadMixer`]) and runs ([`Mixer`]) with ops that
-//! backends have, and is compared with another rank's ([`Compared`]) when a model of it runs over ranks.
+//! backends have, is compared with another rank's ([`Compared`]) when a model of it runs over ranks, and claims exact mode
+//! ([`ExactPiece`]) where the backend's products give each row alone.
 //! [`Interleaved`] replaces one piece of rheon's attention so: its rotation.
 //!
 //! # A piece the backend lacks
@@ -43,9 +44,12 @@ use std::num::NonZeroUsize;
 use rheon::{
     Backend, CacheRows, DType, Error, QuantFormat, Result, TensorDesc, TensorSource,
     WeightArithmetic,
-    decoder::spec::{Compared, Describe, LoadCx, LoadMixer, Named, Value},
+    decoder::{
+        ExactPiece,
+        spec::{Compared, Describe, LoadCx, LoadMixer, Named, Value},
+    },
     ir::{Effect, Passing, StateUse, StepShape},
-    layers::base::{CopyRows, Linear, Term},
+    layers::base::{CopyRows, ExactLinear, Linear, Term},
     mixers::{self, Mixer, MixerLayer, Passed, UsedStates},
     states::{RowTensor, Rows, RowsParams},
 };
@@ -97,6 +101,9 @@ impl ShiftParams {
 impl Describe for Shift {
     type Description = ShiftSpec;
 }
+
+/// Each row's output is a product over its own row and the one before it in its sequence, which its state keeps.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for Shift {}
 
 /// Compared with another rank's by its name alone: it has no setting but its matrix's name.
 impl Compared for Shift {

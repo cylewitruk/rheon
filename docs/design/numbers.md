@@ -65,8 +65,23 @@ For supported models and settings. What anyone plugs in has the promises its tes
 ## Qualification
 
 - **Exact traits** record that a family's kernels give a row the same result whatever other rows, or how many, share the
-  call. `ExactOn` (`rheon-core`) is the engine-level bound; families claim `ExactLinear`, `ExactFeedForward`, `ExactResidual`,
-  `ExactMoe`, `ExactRoutes` and others in their modules of `rheon-layers`. Fixtures prove the claim; the trait only records it.
+  call. `ExactOn` (`rheon-core`) is the engine-level bound; families claim `ExactLinear` (biased products too), `ExactFeedForward`,
+  `ExactResidual`, `ExactMoe`, `ExactRoutes` and others in their modules of `rheon-layers`. Fixtures prove the claim; the trait only
+  records it.
+- **A piece claims it too** (`ExactPiece`, `rheon-decoder`): under fixed arithmetic and the same history, the rows it writes and the
+  states it updates don't depend on the rows beside it nor on how a prompt is cut, where the backend's families it runs claim theirs. A
+  model composed in code is exact (`ExactModel`) where each piece it chose claims it, and its decoder (`ExactOn`) where its experts'
+  part, residuals and terms do too, dense or routed. A model made by hand claims `ExactModel` itself. Arithmetic chosen by a step's
+  shape isn't part of any claim: GLM-5's latent attention claims it, yet its replays round by a step's rows (below), so Independent
+  stays a `Native` claim, qualified per path and host.
+- **Where it is claimed:** a type's claim isn't a device's qualification; tests that compare bytes are. On the CPU, `ExactOn` holds for
+  Llama, Qwen3.5 and dense Qwen4, each with cut tests that compare bytes, and for GLM-5 by its own claim. CUDA's families claim exact
+  forms too, and GLM-5 is `ExactOn` there by a type check, but those are claims of code that compiles, not qualified on a device;
+  dense Qwen4 isn't `ExactOn` CUDA, whose gated streams claim nothing. On Metal, models of dense weights without a gated feed, as attention alone
+  (`Composed<Attention, NoFeed>`): Metal's feed-forward claims nothing yet, though the cut tests through it pass. The Qwen4 preset
+  with experts has an exact model (`ExactModel`), but its decoder isn't `ExactOn`: that also asks its experts' part to claim it, its
+  way to run (`ExactExperts`), its route (`ExactRoutes`) and its runner (`ExactRouted`), `B`'s residuals (`ExactResidual`) and its
+  terms (`ExactTerm`), and its packed route claims nothing. DeepSeek-V4.1's model isn't exact: its attention claims nothing.
 - **Tests decide where it is qualified:** which shapes, widths and hosts. A host is qualified for an operation if it gives
   the same bytes as the others that may do it. Two kinds of GPU may qualify for experts and not for attention; being qualified
   for experts doesn't allow moving a whole conversation there. Work goes where it is placed either way; qualification is

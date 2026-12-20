@@ -206,7 +206,7 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 | **Adapters** | None; LoRA, as a term beside a product (`LowRank`), with a trainer on the CPU ([Training](training.md)). Other kinds: not built |
 | **Activation type** | `bf16`, `f32`. `f16`: not built |
 | **Arithmetic** | `Replay`: CPU, Metal. `Native`: built; CUDA has only this. Which weights a product uses: stored, rounded, fused, chosen by the model for a step's shape (`Model::arithmetic`). A portable profile: not built |
-| **Exact claims** | Traits that record that a part is deterministic and independent of the batch: `ExactOn` for a model on a backend (GLM-5's), `Exact*` for op families. A mode that refuses what isn't claimed: not built |
+| **Exact claims** | Traits that record that a part is deterministic and independent of the batch and of cuts: `ExactOn` for a model on a backend (GLM-5's, Llama's, Qwen3.5's and dense Qwen4's on the CPU), `ExactPiece` for a model's pieces, of which a model composed in code is exact, `Exact*` for op families. A mode that refuses what isn't claimed: not built |
 | **Observer** | None, hooks on each step (`Observe`), marks of the exchanges between ranks |
 | **Backend** | CPU, Metal, CUDA. One's own |
 
