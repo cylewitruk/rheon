@@ -1,25 +1,29 @@
 //! A made-up model composed in code routed by the fused route (a sigmoid router with a bias it picks by, finished on the device): it
 //! gives the bytes of the same route made by hand whichever way its experts run, from routes landed on the host (`OnHost`), listed on
-//! the device (`Listed`), or started early (`Early`), each of which runs its experts so.
+//! the device (`Listed`), or started early (`Early`), each of which runs its experts so. It is described as the route in parts is, a spec
+//! of either one of the other, which ranks tell apart, and refuses what its kernel doesn't do.
 
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    CombineOrder, DType, Dense, ExpertCatalog, ExpertStore, Result, TensorDesc, TensorFile,
+    CombineOrder, DType, Dense, Error, ExpertCatalog, ExpertStore, Result, TensorDesc, TensorFile,
     capability::ExactOn,
 };
 use rheon_decoder::{
     Decoder, Gated, NoDraft, NoTokens, Routed, Table,
     spec::{
-        self, Composed, ExpertsOn, FusedSpec, GatedSpec, RoutedExperts, RoutesSpec, Spec,
-        build_with,
+        self, ComparedChoices, Composed, ExpertsOn, GatedSpec, OfScoresSpec, PickSizes,
+        RouteChoice as _, RouteSpec, RoutedExperts, RoutesSpec, Spec, build_with,
     },
 };
 use rheon_experts::{OnDemand, Resident, SourceReader, testing::KeepAll};
 use rheon_layers::{
     ffn::SwigluArithmetic,
-    moe::{Early, Fused, Listed, Normalize, OnHost, RouterParams, RouterWeights, Swiglu},
+    moe::{
+        Best, Early, Fused, Listed, Normalize, OfScores, OnHost, Parted, ROUTER_EPSILON,
+        RouterParams, RouterWeights, Sigmoid, Swiglu,
+    },
     residual::Plain,
     testing::{self as counted, Counting},
 };
@@ -65,10 +69,14 @@ impl Holds for Keeping {
 /// The model made by hand, its routes landed on the host.
 type Toy = Decoder<Alone, Backend, Routed<Backend, Experts, Fused, Resident<Backend>, OnHost>>;
 
-/// The model composed in code, its experts run as `W` says.
-type Choices<W> =
-    Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, Fused, W>>;
+/// The model composed in code, routed by `R`, its experts run as `W` says.
+type RoutedBy<R, W> =
+    Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, R, W>>;
+type Choices<W> = RoutedBy<Fused, W>;
 type Built<W, S> = spec::Built<Choices<W>, Backend, Dense, S>;
+
+/// The route that the fused one computes, in parts.
+type InParts = Parted<Sigmoid, Best, OfScores>;
 
 /// What the router picks by besides its scores.
 fn bias() -> Vec<f32> {
@@ -101,16 +109,27 @@ fn by_hand() -> Toy {
     Decoder::with_experts(Arc::new(Backend::new()), (), alone::loaded(), made).unwrap()
 }
 
+/// The hand-made route, described: its weights divided by their sum and the kernel's epsilon, scaled, nothing rounded.
+fn route() -> RouteSpec<OfScoresSpec> {
+    RouteSpec {
+        rounded: false,
+        order: CombineOrder::ExpertId,
+        weigh: OfScoresSpec {
+            normalize: Normalize::Always,
+            epsilon: ROUTER_EPSILON,
+            scale: 2.5,
+            rounded: false,
+        },
+        pick: (),
+    }
+}
+
 /// The model described, its router picking by `pick` besides its scores, if named.
 fn described<W: 'static>(pick: Option<&str>) -> Spec<Choices<W>> {
     let routes = RoutesSpec {
         experts: COUNT,
         top: TOP,
-        route: FusedSpec {
-            normalize: Normalize::Always,
-            scale: 2.5,
-            order: CombineOrder::ExpertId,
-        },
+        route: route(),
     };
     let expert = GatedSpec {
         names: ["gate", "up", "down"].map(String::from),
@@ -127,15 +146,41 @@ where
     RoutedExperts<Swiglu, Fused, W>:
         ExpertsOn<Backend, Dense, S, Input = (Arc<ExpertCatalog<Experts>>, S)>,
 {
+    built(described::<W>(pick))
+}
+
+/// The made-up model's tensors, a bias to pick by among them.
+fn tensors() -> TensorFile {
     let mut file = alone::swiglu_tensors(&alone::swiglu(INNER));
     let bias = (
         TensorDesc::new(DType::F32, [COUNT]),
         typed(DType::F32, &bias()),
     );
     file.tensors.insert("layers.0.router.bias".into(), bias);
-    let file = Arc::new(file);
+    file
+}
 
-    let resolved = described::<W>(pick).resolve()?.typed(&Dense, &*file)?;
+/// The model that `spec` describes, of [`tensors`], its experts held in `S`.
+fn built<W, S>(spec: Spec<Choices<W>>) -> Result<Built<W, S>>
+where
+    W: 'static,
+    S: Holds,
+    RoutedExperts<Swiglu, Fused, W>:
+        ExpertsOn<Backend, Dense, S, Input = (Arc<ExpertCatalog<Experts>>, S)>,
+{
+    built_of(spec, tensors())
+}
+
+/// The model that `spec` describes, of `file`, its experts held in `S`.
+fn built_of<W, S>(spec: Spec<Choices<W>>, file: TensorFile) -> Result<Built<W, S>>
+where
+    W: 'static,
+    S: Holds,
+    RoutedExperts<Swiglu, Fused, W>:
+        ExpertsOn<Backend, Dense, S, Input = (Arc<ExpertCatalog<Experts>>, S)>,
+{
+    let file = Arc::new(file);
+    let resolved = spec.resolve()?.typed(&Dense, &*file)?;
     let mut catalog = ExpertCatalog::default();
     for (names, params) in resolved.experts()? {
         catalog.add_held(&Dense, &*file, params, &names)?;
@@ -229,4 +274,93 @@ fn a_fused_route_composed_in_code_is_the_one_made_by_hand_whichever_way_its_expe
 
     // The bias it picks by counts: a router that names none picks by its scores alone.
     assert_ne!(ran::<OnHost, Resident<Backend>>(None), want);
+}
+
+#[test]
+fn a_fused_route_is_described_as_the_route_in_parts_and_ranks_tell_them_apart() {
+    // A spec of either is one of the other, every description moved over unchanged.
+    let fused = described::<OnHost>(Some("bias"));
+    let parted = fused.chosen::<RoutedBy<InParts, OnHost>>();
+    assert_eq!(parted.routes_of().unwrap().route, route());
+    let again = parted.chosen::<Choices<OnHost>>();
+    assert_eq!(again.routes_of().unwrap().route, route());
+
+    // Ranks of the two disagree, naming the route.
+    let fused = <Choices<OnHost> as ComparedChoices>::compared(&again.resolve().unwrap());
+    let parted = described::<OnHost>(Some("bias")).chosen::<RoutedBy<InParts, OnHost>>();
+    let parted =
+        <RoutedBy<InParts, OnHost> as ComparedChoices>::compared(&parted.resolve().unwrap());
+    let error = spec::agree(&fused, &parted).unwrap_err().to_string();
+    assert!(error.contains("routes.route.piece"), "{error}");
+    assert!(
+        error.contains("\"fused\" here, \"parted\" there"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_fused_route_refuses_what_its_kernel_does_not_do() {
+    let sizes = PickSizes {
+        experts: COUNT,
+        top: TOP,
+        vocab: alone::VOCAB,
+    };
+    Fused::check(&route(), sizes).unwrap();
+
+    // Logits rounded to the rows' type, weights rounded so, or an epsilon of another sum.
+    let refused = [
+        (
+            "logits rounded",
+            RouteSpec {
+                rounded: true,
+                ..route()
+            },
+        ),
+        (
+            "weights rounded",
+            RouteSpec {
+                weigh: OfScoresSpec {
+                    rounded: true,
+                    ..route().weigh
+                },
+                ..route()
+            },
+        ),
+        (
+            "an epsilon other",
+            RouteSpec {
+                weigh: OfScoresSpec {
+                    epsilon: 0.0,
+                    ..route().weigh
+                },
+                ..route()
+            },
+        ),
+    ];
+    for (why, desc) in refused {
+        let got = Fused::check(&desc, sizes);
+        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(why), "{why}");
+    }
+
+    // Asked before the decoder's weights are read: a missing one is refused otherwise, but the route first.
+    let rounded = || {
+        described::<OnHost>(Some("bias")).routes(RoutesSpec {
+            experts: COUNT,
+            top: TOP,
+            route: RouteSpec {
+                rounded: true,
+                ..route()
+            },
+        })
+    };
+    let got = built::<OnHost, Resident<Backend>>(rounded()).map(drop);
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("logits rounded"));
+
+    let mut lacking = tensors();
+    lacking.tensors.remove("norm.weight").unwrap();
+    let lacks = built_of::<OnHost, Resident<Backend>>(described(Some("bias")), lacking.clone());
+    let lacks = lacks.map(drop).unwrap_err().to_string();
+    assert!(lacks.contains("norm.weight"), "{lacks}");
+    let got = built_of::<OnHost, Resident<Backend>>(rounded(), lacking).map(drop);
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("logits rounded"));
 }

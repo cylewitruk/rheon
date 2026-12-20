@@ -359,31 +359,36 @@ where
     C::Feed: Feed<B, Q>,
     TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
 {
-    // A token part enters the streams by none.
+    // A token part enters the streams by none; experts declared for their records alone keep their place, and no part runs them.
     let declarations: Vec<_> = (declarations.into_iter())
         .map(|declaration| match declaration {
-            LoadedDeclaration::Mixer(params, weights, entry) => (
+            LoadedDeclaration::Mixer(params, weights, entry) => Some((
                 Work::Mixer((params, Arc::new(weights))),
                 Some(Arc::new(entry)),
-            ),
-            LoadedDeclaration::Feed(params, weights, entry) => (
+            )),
+            LoadedDeclaration::Feed(params, weights, entry) => Some((
                 Work::Feed((params, Arc::new(weights))),
                 Some(Arc::new(entry)),
-            ),
+            )),
             LoadedDeclaration::Experts(beside, entry) => {
                 let beside = beside.map(|(params, weights)| (params, Arc::new(weights)));
-                (Work::Experts(0, beside), Some(Arc::new(entry)))
+                Some((Work::Experts(0, beside), Some(Arc::new(entry))))
             }
             LoadedDeclaration::Tokens((params, weights), from_host) => {
-                (Work::Tokens((params, Arc::new(weights), from_host)), None)
+                Some((Work::Tokens((params, Arc::new(weights), from_host)), None))
             }
+            LoadedDeclaration::Records => None,
         })
         .collect();
 
     let mut parts = Vec::with_capacity(layout.len());
     for (at, (work, &declared)) in layout.iter().zip(declared).enumerate() {
         let at = first + at;
-        let (declaration, entry) = &declarations[declared as usize];
+        let Some((declaration, entry)) = &declarations[declared as usize] else {
+            return Err(Error::InvalidConfig(format!(
+                "part {at} runs declaration {declared}, of experts' records alone"
+            )));
+        };
         let work = match (work, declaration) {
             (Work::Mixer(uses), Work::Mixer((params, weights))) => {
                 Work::Mixer((uses.clone(), params.clone(), Arc::clone(weights)))

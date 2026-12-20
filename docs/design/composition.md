@@ -213,7 +213,13 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   part of them (`ExpertsSpec`) has each expert's description, the names of its records and its router (whose weights may be rounded to
   the rows' type, and which may name a bias it picks by alone, `RouterSpec::pick`, `f32 [experts]` under its name, read on the host),
   and a feed beside it on the same rows if it has one (`Layer::beside`); a layer's experts are numbered in the store as the layer is,
-  or as their declaration says (`Spec::declare_experts`), and that number is `ExpertKey`'s layer. Resolving refuses experts without
+  or as their declaration says (`Spec::declare_experts`), and that number is `ExpertKey`'s layer. Experts may be declared for their
+  records alone (`Spec::declare_records`, a declaration of its own kind: Qwen4's layer that guesses where it doesn't run): taken
+  wherever experts are asked for, their weights chosen and told as any experts' are, numbered apart from every other part's, while no
+  part runs them and the decoder loads nothing of them, no router, no entry into the streams, no feed beside them, and declares no
+  layer, run or state; a store may still hold them as experts its rank owns, and `Listed` list them on the device. A
+  catalog may lack them whole where they are optional, as it may any optional experts that no part runs; one that has them holds them whole and of their settings, as it holds experts
+  that run, which it must have. Resolving refuses experts without
   the spec's routes, routes to none of the experts or to more than there are (or than a `u16` numbers), two parts of one number, or
   one run twice. A route makes its router's weights by `RouteOn`, on the backend as the route keeps them, failing where it does, of its
   settings, its matrix and what its picks depend on, which it makes of its
@@ -224,8 +230,11 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   made as it chooses; loading shares it among the parts, refusing before the decoder's weights are uploaded one not of whole tokens' picks, of
   fewer tokens than the ends' vocabulary (`LoadEnds::vocab`) or that names an expert past the last, and a bias. A guesser has no token: it has no gates of such a route and guesses nothing of it, and no table is made for it.
   Ranks compare a table by its length. The fused route (`Fused`: a sigmoid of `f32` logits, the best by score and the bias its router
-  names, finished on the device; `FusedSpec`) is a spec route too, as `Parted` can't feed `Listed` or `Early` and `Packed` takes no
-  bias to pick by: loading uploads its bias, of zeros where its router names none. A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires: their
+  names, finished on the device) is a spec route too, as `Parted` can't feed `Listed` or `Early` and `Packed` takes no
+  bias to pick by: loading uploads its bias, of zeros where its router names none. It is described as `Parted`'s and `Packed`'s
+  routes are (`RouteSpec<OfScoresSpec>`), so that choices routed by any of the three that pick the best by score and weigh by their scores (`Best`, `OfScores`) are alike, and refuses, before the decoder's
+  weights are uploaded, what its kernel doesn't do: logits or weights rounded to the rows' type, or an epsilon other than the
+  kernel's (`ROUTER_EPSILON`). Ranks compare it as the route it computes, under a name of its own. A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires: their
   description says so without a rows' type (`DescribesExpert::weighs`, as `Expert::weighs` of its settings), and `Running`'s one
   constructor keeps those keys, so a running config made alone plans as a built one does. What is known of them before anything is
   loaded knows no backend: the rows' type, said or that of the first of the ends' tables a source holds (`Resolved::typed`,
@@ -240,8 +249,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   its own beside its declaration's key, in the order a step runs them; it is carried with the step's identity, named by a request to
   a peer, and counts their use (picks, guesses, loads).
   A part of experts is named by a `Name`, under the prefix or from the root, as the ends are (`Spec::declare_experts` takes one), for
-  its records and its router alike. Experts are walked three ways: every declared part's records, run or not, as a migration takes
-  them (`Resolved::experts`, `records`, and `layer_names`, of their width alone, `DescribesExpert::shapes`, before the rows' type is
+  its records and its router alike. Experts are walked three ways: every declared part's records, run or not or declared for their
+  records alone, as a migration takes them (`Resolved::experts`, `records`, and `layer_names`, of their width alone, `DescribesExpert::shapes`, before the rows' type is
   known); the routers of every part that runs, the layer that guesses' too, which loading routes by (`each_router`) and the builder holds
   against the format (`Resolved::names`, `runs_experts`); and the trunk's
   routers alone, which a guesser reads (`Resolved::routers`). Their order is the run order, the layer that guesses' last
@@ -263,7 +272,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   that runs the feed groups it, and serving ranks run routed experts alone, never as laid out. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
   in the tree; a token map by its length. A family's own pieces write their trees by the same helpers (`exact`, `named`,
   `frequencies`, `ngram_hash`, `pooled_index`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,
-  how their router is read and whether it picks by a bias, not how they run nor whether a checkpoint may lack them. A spec of compared
+  how their router is read and whether it picks by a bias, not how they run nor whether a checkpoint may lack them; experts declared
+  for their records alone by their expert and key alone (`ExpertsChoice::expert`), apart from experts declared to run. A spec of compared
   choices (`ComparedChoices`, every slot's piece and the experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
   with their key, token parts among them) and each part it runs, with its states and values numbered, not named: naming a state
   another way changes no arithmetic. `agree` names the first place two such differ, by its path, a setting that one lacks among

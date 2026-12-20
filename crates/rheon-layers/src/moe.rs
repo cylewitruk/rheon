@@ -158,9 +158,12 @@ pub struct RouterWeights<B: Backend> {
     pub bias: B::Buffer,
 }
 
+/// What [`MoeRouter`] adds to the sum of a row's weights before dividing by it.
+pub const ROUTER_EPSILON: f32 = 1e-20;
+
 /// Routes rows to experts, in `f32`: the scores of a row are `sigmoid(matrix · x)`. Its picks are the `top` experts with
 /// the highest `score + bias`, the lower id first among equals, in that order. Their weights are their scores without
-/// bias, divided by `sum + 1e-20` if [normalized](RouterParams::normalize), times the scale.
+/// bias, divided by `sum + ROUTER_EPSILON` ([`ROUTER_EPSILON`]) if [normalized](RouterParams::normalize), times the scale.
 pub trait MoeRouter: Backend {
     /// Encodes the route of the rows of `x` into `out`, as [`RouterParams::route`] describes it.
     fn route(

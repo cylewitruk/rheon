@@ -22,8 +22,8 @@ use serde_json::json;
 pub use serde_json::{Map, Value};
 
 use super::{
-    Choices, Declaration, Desc, Describe, ExpertsChoice, ExpertsSpec, FusedSpec, GatedSpec,
-    GroupedSpec, Resolved, RouteSpec, TokenTable,
+    Choices, Declaration, Desc, Describe, ExpertsChoice, ExpertsSpec, GatedSpec, GroupedSpec,
+    Resolved, RouteSpec, TokenTable,
 };
 use crate::{
     ConcatJoin, Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin,
@@ -104,7 +104,7 @@ where
             Shortcut: Compared,
             Ends: Compared,
             Join: Compared,
-            Experts: Compared + ExpertsChoice<Route: Compared>,
+            Experts: Compared + ExpertsChoice<Route: Compared, Expert: Compared>,
         >,
 {
     fn compared(resolved: &Resolved<Self>) -> Value {
@@ -134,10 +134,16 @@ where
     }
 }
 
-/// Each of `declared`'s pieces, as compared: experts with their key.
+/// Each of `declared`'s pieces, as compared: experts with their key; those declared for their records alone by their expert alone, as
+/// no part runs their router.
 fn declarations<C>(declared: &[Declaration<C>]) -> Vec<Value>
 where
-    C: Choices<Mixer: Compared, Feed: Compared, Tokens: Compared, Experts: Compared>,
+    C: Choices<
+            Mixer: Compared,
+            Feed: Compared,
+            Tokens: Compared,
+            Experts: Compared + ExpertsChoice<Expert: Compared>,
+        >,
 {
     (declared.iter())
         .map(|declaration| match declaration {
@@ -155,6 +161,13 @@ where
             }
             Declaration::Tokens(declared) => {
                 json!({ "tokens": tree::<C::Tokens>(&declared.piece) })
+            }
+            Declaration::Records(declared) => {
+                let expert = C::Experts::expert(&declared.piece);
+                json!({
+                    "records": tree::<<C::Experts as ExpertsChoice>::Expert>(expert),
+                    "key": declared.key,
+                })
             }
         })
         .collect()
@@ -628,15 +641,12 @@ impl<S: ComparedKind, P: Compared, W: Compared> Compared for Packed<S, P, W> {
     }
 }
 
+/// As the route it computes, a sigmoid's best picks weighed of their scores; named apart, as its kernel isn't that route's parts.
 impl Compared for Fused {
     const PIECE: &'static str = "fused";
 
-    fn compared(desc: &FusedSpec) -> Value {
-        json!({
-            "normalize": named(&desc.normalize),
-            "scale": exact(desc.scale),
-            "order": named(&desc.order),
-        })
+    fn compared(desc: &Self::Description) -> Value {
+        route::<Sigmoid, Best, OfScores>(desc)
     }
 }
 
