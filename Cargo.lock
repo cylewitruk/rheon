@@ -1814,6 +1814,7 @@ dependencies = [
  "rheon-testing",
  "rheon-tokens",
  "rheon-transport",
+ "rheon-transport-jaccl",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
