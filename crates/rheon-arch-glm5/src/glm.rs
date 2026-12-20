@@ -1,4 +1,4 @@
-//! GLM-5 as the decoder's model: its choice for each slot, its layout and its arithmetic by the step's shape.
+//! GLM-5 as the decoder's model: its choice for each slot, its layout, and its products' weights by the profile.
 
 use std::marker::PhantomData;
 
@@ -100,12 +100,12 @@ impl<P: Parts> Model for Glm<P> {
         &config.ends
     }
 
-    /// As [`Choices`] has them for the step's shape.
-    fn arithmetic(config: &Config, shape: StepShape, of: ProductsOf) -> RecordArithmetic {
-        let choices = Choices::new(config, shape);
+    /// As [`Choices`] has them, whatever the step's shape.
+    fn arithmetic(config: &Config, _: StepShape, of: ProductsOf) -> RecordArithmetic {
+        let choices = Choices::new(config);
         match of {
-            ProductsOf::Feed(part) => choices.feed_forward(usize::from(part / 2)).into(),
-            ProductsOf::Experts(_) => P::Experts::arithmetic(choices.experts()),
+            ProductsOf::Feed(_) => choices.swiglu().into(),
+            ProductsOf::Experts(_) => P::Experts::arithmetic(choices.swiglu()),
             ProductsOf::Join => [choices.join()].into(),
         }
     }

@@ -21,7 +21,7 @@ use rheon::{
 };
 use rheon_arch_glm5::{
     family::{Glm5, MigrateSettings, ModelSettings, REFERENCE},
-    testing::{document, folder as glm5_folder, limited},
+    testing::{document, folder as glm5_folder},
 };
 use rheon_testing::{folder::Folder, values};
 use serde_json::{Value, json};
@@ -508,30 +508,6 @@ fn a_copy_of_stacks_with_weights_goes_by_the_configs_entries_for_them() {
         let written = Checkpoint::read(&copy).unwrap();
         assert!(written.metadata().all(BTreeMap::is_empty), "{encoding}");
     }
-}
-
-/// Product limits given in code over experts quantized in 4 bits, which the builder's coverage doesn't hold, are refused.
-#[test]
-fn product_limits_given_in_code_dont_cover_quantized_experts() {
-    let (file, mut config) = wide();
-    let four = AffineParams::new(4, 32).unwrap();
-    let [quantized, _] = copies(&file, four, DType::BF16, |name| {
-        name.contains(".mlp.experts.")
-    });
-    config["quantization"] = json!({"bits": 4, "group_size": 32});
-    let made = folder("glm5-limited", &config.to_string(), &quantized);
-    let tensors = Checkpoint::read(&made.0).unwrap();
-    let (read, _) = Tensors::new(&made.0, &tensors).config::<Glm5>().unwrap();
-    let replay = layers().change("model.profile=\"replay\"").unwrap();
-    let got = Engine::for_model::<Glm5>()
-        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
-        .with_settings(replay.settings().unwrap())
-        .override_config(limited(read))
-        .build()
-        .map(drop);
-    let refused = got.unwrap_err().to_string();
-    assert!(refused.contains("product limits don't cover"), "{refused}");
 }
 
 /// Options that guess, over a folder without a layer that guesses, migrate and verify its experts; a model run so is refused.

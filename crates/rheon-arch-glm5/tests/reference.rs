@@ -4,9 +4,7 @@
 
 use std::{cell::RefCell, collections::HashMap, path::Path, sync::Arc};
 
-use rheon_arch_glm5::{
-    AttentionKind, Checkpoint, Config, Coverage, Glm5, Parts, Preset, State, catalog,
-};
+use rheon_arch_glm5::{AttentionKind, Checkpoint, Config, Glm5, Parts, Preset, State, catalog};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture as _, Backend as _, DType, Dense, Drive as _, ExpertCatalog, Profile, Result,
@@ -111,7 +109,6 @@ impl Run {
         let source = Checkpoint {
             format: &Dense,
             tensors: &checkpoint,
-            coverage: &Coverage::default(),
         };
         rheon_arch_glm5::load(
             Arc::new(Backend::new()),

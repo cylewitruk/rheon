@@ -39,8 +39,6 @@ Not built.
 - **An expert has an id and an index.** The id is the one it had before pruning; the index is where the checkpoint keeps it.
   Routes, leases, placement and combine order (`CombineOrder::ExpertId`) use ids. The catalog maps ids to indices, and the
   router maps its rows to ids before it chooses, since ties go to the lower id. Without a map, the two are the same.
-- **Product limits** use the number of experts the reference stacked, which a mask may keep. A compact checkpoint records it
-  per layer, and GLM-5's `Choices` must read it there instead of from the config.
 - **Choosing what to prune** reads scores and output sizes from a calibration run through an observer that changes no output.
 
 ## What can be trained
@@ -228,7 +226,7 @@ State and caches depend on the model that made them. Today that is checked by `A
 (`States::belong_to`), so only within one process, and an `ExpertKey` is a layer and an expert number.
 
 - Each version of a model needs an identity that lasts, covering its architecture, config and choices, weights, expert map,
-  mask, adapters, hooks that change answers (in order) and product limits.
+  mask, adapters and hooks that change answers (in order).
 - Saved state of another identity is refused, and expert stores keep identities apart. Copies such as repacked records name
   the identity they were made from, and are rebuilt when it doesn't match.
 - Built of this: a model's terms carry a name and revision, its base's and their own (`Adapted`), and an update gives the model a new

@@ -1100,7 +1100,7 @@ where
             }
             if !self.weighs_as_chosen(stage, plan.shape(), &made) {
                 return Err(Error::InvalidConfig(format!(
-                    "plan stage {at} ({:?}) uses weights other than those the model's limits choose for a step of {:?}",
+                    "plan stage {at} ({:?}) uses weights other than those the model chooses for a step of {:?}",
                     stage.block,
                     plan.shape()
                 )));

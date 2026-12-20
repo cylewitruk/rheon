@@ -1,16 +1,11 @@
 //! Weights, step plans and their lowering.
 
-use std::{
-    collections::BTreeMap,
-    marker::PhantomData,
-    ops::{Deref, Range},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, marker::PhantomData, ops::Deref, sync::Arc};
 
 use rheon_core::{
-    Backend, DType, DenseMatrix, Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertLayout,
-    ExpertParams, ExpertStore, Experts, HostMatrix as _, LayerNames, Layout as _, QuantFormat,
-    RecordArithmetic, RecordLayout, Records as _, Result, Set, TensorSource, WeightArithmetic,
+    Backend, DType, DenseMatrix, Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertParams,
+    ExpertStore, Experts, HostMatrix as _, LayerNames, QuantFormat, RecordArithmetic, Result, Set,
+    TensorSource, WeightArithmetic,
 };
 use rheon_decoder::{
     ConcatJoinParams, ConcatJoinWeights, Decoder, GatedWeights, Loaded, LoadedDraft, Model as _,
@@ -39,9 +34,9 @@ use rheon_mixers::Or;
 use rheon_states::{PooledParams, RecurrentParams, RowsParams};
 
 use crate::{
-    AttentionKind, Config, Coverage, FeedForwardKind, Glm,
+    AttentionKind, Config, FeedForwardKind, Glm,
+    choices::Choices,
     glm::{number, writes},
-    limits::Choices,
     mixers::{DeltaLayer, LatentLayer, LatentParts, delta_params, latent_params},
 };
 
@@ -105,22 +100,14 @@ pub trait GlmExperts: Experts {
     /// What the matrices of the expert that a checkpoint calls `name` are called, in the order of its record.
     fn names(name: &str) -> Vec<String>;
 
-    /// The choice for each matrix of a record, from those for the products of the model's own experts, which limits give in
-    /// replays.
+    /// The choice for each matrix of a record, from those for the products of the model's own experts.
     fn arithmetic(choices: SwigluWeights<WeightArithmetic>) -> RecordArithmetic;
 }
 
-/// Each kind of step's choices for its routed experts, as experts `X` lay them out in their records: the same for every layer.
+/// The profile's choice for routed experts, as experts `X` lay it out in their records: the same for every layer and step.
 impl<X: GlmExperts> ExpertArithmetic<X> for Config {
     fn expert_arithmetic(&self, _: u16) -> Vec<RecordArithmetic> {
-        let mut all: Vec<RecordArithmetic> = Vec::new();
-        for choices in Choices::experts_of_every_step(self) {
-            let record = X::arithmetic(choices);
-            if !all.contains(&record) {
-                all.push(record);
-            }
-        }
-        all
+        vec![X::arithmetic(Choices::new(self).swiglu())]
     }
 }
 
@@ -241,110 +228,6 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         Ok((params, weights))
     }
 
-    /// Checks that the limits in `p` were measured for the checkpoint's matrices, and that products which the reference
-    /// stacks have one layout.
-    fn covered<X: Experts<Quant = Q>>(
-        &self,
-        p: &Config,
-        catalog: &ExpertCatalog<X>,
-        coverage: &Coverage<Q::Layout>,
-        (layers, matrices): (Range<usize>, &[&str]),
-    ) -> Result<()> {
-        if p.dtype != DType::BF16 {
-            return Err(Error::Unsupported(
-                "product limits unless activations are bf16",
-            ));
-        }
-        let check = |name: &str, layout: &Q::Layout, covered: &[Q::Layout]| {
-            if !layout.quantized() || covered.contains(layout) {
-                Ok(())
-            } else {
-                Err(Error::InvalidConfig(format!(
-                    "product limits don't cover {name}, stored as {layout:?}"
-                )))
-            }
-        };
-        let layout =
-            |name: &str| Ok::<_, Error>(self.format.matrix(self.source, name, None)?.layout());
-        let forward = |name: &str| check(name, &layout(name)?, &coverage.forward);
-        // Matrices that the reference stacks into one.
-        let stacked = |names: &[String]| -> Result<()> {
-            let first = layout(&names[0])?;
-            for name in names {
-                forward(name)?;
-                if layout(name)? != first {
-                    return Err(Error::InvalidConfig(format!(
-                        "product limits need one layout for {} and {name}",
-                        names[0]
-                    )));
-                }
-            }
-            Ok(())
-        };
-        matrices.iter().try_for_each(|name| forward(name))?;
-        for layer in layers {
-            let (kind, mlp) = &p.kinds(layer);
-            let name = format!("{PREFIX}layers.{layer}");
-            if layer >= p.layers.len() {
-                forward(&format!("{name}.eh_proj"))?;
-            }
-            let of = |parent: &str, parts: &[&str]| -> Vec<String> {
-                parts
-                    .iter()
-                    .map(|p| format!("{name}.{parent}.{p}"))
-                    .collect()
-            };
-            let attention = |parts: &[&str]| of("self_attn", parts);
-            let separate = match kind {
-                AttentionKind::Delta => {
-                    let inputs = [
-                        "q_proj", "k_proj", "v_proj", "f_a_proj", "g_a_proj", "b_proj",
-                    ];
-                    stacked(&attention(&inputs))?;
-                    attention(&["f_b_proj", "g_b_proj", "o_proj"])
-                }
-                AttentionKind::Latent => {
-                    // Its rows are key matrices, which are used transposed, and value matrices.
-                    let kv = format!("{name}.self_attn.kv_b_proj");
-                    check(&kv, &layout(&kv)?, &coverage.transposed)?;
-                    attention(&[
-                        "q_a_proj",
-                        "q_b_proj",
-                        "kv_a_proj_with_mqa",
-                        "kv_b_proj",
-                        "o_proj",
-                        "indexer.wq_b",
-                        "indexer.wk",
-                        "indexer.weights_proj",
-                    ])
-                }
-            };
-            separate.iter().try_for_each(|name| forward(name))?;
-            let parent = match (mlp, p.shared_experts) {
-                (FeedForwardKind::Dense, _) => Some("mlp"),
-                (FeedForwardKind::Experts, 0) => None,
-                (FeedForwardKind::Experts, _) => Some("mlp.shared_experts"),
-            };
-            if let Some(parent) = parent {
-                stacked(&of(parent, &["gate_proj", "up_proj"]))?;
-                forward(&format!("{name}.{parent}.down_proj"))?;
-            }
-            if *mlp == FeedForwardKind::Experts {
-                let at = u16::try_from(layer)
-                    .map_err(|_| Error::InvalidConfig("too many layers".into()))?;
-                let layouts = catalog.layer(at)?.layouts();
-                for matrix in layouts.iter().flat_map(RecordLayout::matrices) {
-                    check(
-                        &format!("{name}.mlp.experts"),
-                        &matrix.layout,
-                        &coverage.experts,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn residual(&self, p: &Config, layer: &str, part: &str, norm: &str) -> Result<HyperWeights<B>> {
         let mixes = p.hyper().mixes();
         let width = p.streams * p.hidden;
@@ -400,7 +283,6 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         };
         let params = DeltaLayer {
             config: Arc::clone(p),
-            ranks: [f, g],
         };
         Ok((params, weights))
     }
@@ -467,7 +349,6 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         };
         let params = LatentLayer {
             config: Arc::clone(p),
-            rank,
         };
         Ok((params, weights))
     }
@@ -733,15 +614,12 @@ pub type GlmRouted<B, P, S, D = OnHost> =
 /// ```
 pub type Glm5<B, P, S, D = OnHost, T = NoTerm> = Decoder<Glm<P>, B, GlmRouted<B, P, S, D>, T>;
 
-/// A checkpoint's tensors of a GLM-5 made of parts `P`: how they are stored, where they are, and the layouts that its product limits
-/// were measured for.
+/// A checkpoint's tensors of a GLM-5 made of parts `P`: how they are stored, and where they are.
 pub struct Checkpoint<'a, P: Parts, T> {
     /// How its matrices are stored.
     pub format: &'a Quant<P>,
     /// Its tensors.
     pub tensors: &'a T,
-    /// The layouts that limits cover.
-    pub coverage: &'a Coverage<ExpertLayout<P::Experts>>,
 }
 
 impl<P: Parts, T> Clone for Checkpoint<'_, P, T> {
@@ -764,8 +642,7 @@ impl<'a, P: Parts, T> Checkpoint<'a, P, T> {
 }
 
 /// Loads GLM-5 from `source`, with its layer that guesses if `config` turns guessing on. Its routed experts are those of `catalog`, held
-/// by `store`; none is read here. If `config` has limits, the source's coverage says which layouts they were measured for, and a
-/// checkpoint with others is refused.
+/// by `store`; none is read here.
 pub fn load<B, P, S>(
     backend: Arc<B>,
     config: Config,
@@ -784,8 +661,8 @@ where
     })
 }
 
-/// The same, its own layers from `own` and its layer that guesses, if any, from `drafts`, each checked against its own coverage, its
-/// experts run from a route on the device by what `routed` makes of the backend, the catalog and the store.
+/// The same, its own layers from `own` and its layer that guesses, if any, from `drafts`, its experts run from a route on the device
+/// by what `routed` makes of the backend, the catalog and the store.
 pub fn load_routed<B, P, S, D>(
     backend: Arc<B>,
     config: Config,
@@ -814,10 +691,6 @@ where
         check_experts::<P::Experts>(c, &catalog, layer)?;
     }
     let (trunk, drafting) = (own.loader(&*backend), drafts.loader(&*backend));
-    if c.limits.is_some() {
-        trunk.covered(c, &catalog, own.coverage, (0..layers, &[HOME.head][..]))?;
-        drafting.covered(c, &catalog, drafts.coverage, (drafted.clone(), &[][..]))?;
-    }
 
     // Each layer's attention and what follows it, with their hyper-connections, and the routers of those with experts.
     let mut parts = Vec::with_capacity(2 * layers);

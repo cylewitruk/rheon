@@ -51,9 +51,10 @@ For supported models and settings. What anyone plugs in has the promises its tes
   reads `Wide`.
 - DeepSeek-V4.1's roundings to FP8 (products' inputs, window rows) and to FP4 (entries, the index's queries and keys) are the model's
   own in both profiles: it was made with them.
-- In `Native`, GLM-5's forward products are `Fused`, except those of heads' maps, and attention rounds `Once` for every row.
+- In `Native`, GLM-5's forward products are `Fused`, except those of heads' maps and the index's gate, which isn't quantized, and
+  attention rounds `Once` for every row.
   Native attention that rounds `Staged` is refused (`rheon_layers::attn`).
-- Rounded weights and product limits belong to replays. A native config with product limits is refused.
+- In `Replay`, GLM-5's products use their weights as stored.
 - A backend may support one profile only: the CUDA backend answers `Unsupported` for replays.
 - *Constraint, not built:* profiles carry no version yet. Saved state and measurements that outlive a process must name the
   arithmetic, and the hardware profile, they were made with.

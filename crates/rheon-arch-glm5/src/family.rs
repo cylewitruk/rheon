@@ -32,7 +32,7 @@ use serde_json::Value;
 
 pub use rheon::migrate::MigrateSettings;
 
-use crate::{Checkpoint, Config, Coverage, FeedForwardKind, Glm5Ops, Parts, Preset, chat};
+use crate::{Checkpoint, Config, FeedForwardKind, Glm5Ops, Parts, Preset, chat};
 
 /// The reference's tuning of GLM-5.3-Flash on two Apple hosts, in TOML: the first of the settings' layers.
 pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
@@ -283,11 +283,9 @@ where
         (catalog, store): ExpertParts<Experts<Q>, S>,
         _: &DiskTables,
     ) -> Result<Loaded<B, Self::Model<S>>> {
-        let coverage = Coverage::default();
         let source = Checkpoint {
             format: &prepared.folder.format,
             tensors: &prepared.folder.tensors,
-            coverage: &coverage,
         };
         let model = crate::load(backend, prepared.config.clone(), source, (catalog, store))?;
         let (config, state) = (model.config().clone(), model.state()?);

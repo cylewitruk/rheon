@@ -2,12 +2,10 @@
 
 use std::sync::Arc;
 
-use crate::{
-    Checkpoint, Config, Coverage, Glm5, Glm5Ops, Kept, Parts, Preset, State, mixers::latent_cache,
-};
+use crate::{Checkpoint, Config, Glm5, Glm5Ops, Kept, Parts, Preset, State, mixers::latent_cache};
 use rheon_core::{
-    Architecture, Backend, Commit, DType, Dense, Drive as _, Error, ExpertCatalog, ExpertLayout,
-    ExpertStore, Experts, Profile, ReadBack, Result, Sequence, Step, TensorFile,
+    Architecture, Backend, Commit, DType, Dense, Drive as _, Error, ExpertCatalog, ExpertStore,
+    Experts, Profile, ReadBack, Result, Sequence, Step, TensorFile,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape, ValueId},
     lower::{Arch, Lower},
 };
@@ -107,22 +105,15 @@ where
     let catalog = catalog_of(&config);
     let (dense, weights) = (Dense, weights());
     let experts = store(Arc::clone(&catalog), weights.clone(), SLOTS);
-    let coverage = Coverage::default();
     let source = Checkpoint {
         format: &dense,
         tensors: &weights,
-        coverage: &coverage,
     };
     crate::load(Arc::new(B::default()), config, source, (catalog, experts)).unwrap()
 }
 
-/// The model of `config` with guessing on, its own layers from the made-up weights and its layer that guesses from `drafts`,
-/// whose limits cover `coverage`.
-pub fn guessing_with<B>(
-    mut config: Config,
-    drafts: &TensorFile,
-    coverage: &Coverage<ExpertLayout<Routed>>,
-) -> Result<Model<B>>
+/// The model of `config` with guessing on, its own layers from the made-up weights and its layer that guesses from `drafts`.
+pub fn guessing_with<B>(mut config: Config, drafts: &TensorFile) -> Result<Model<B>>
 where
     B: Loads,
 {
@@ -130,13 +121,11 @@ where
     let weights = weights();
     let catalog = Arc::new(crate::catalog(&config, &Dense, &weights)?);
     let store = store(Arc::clone(&catalog), weights.clone(), SLOTS);
-    let own = Coverage::default();
-    let checkpoint = |tensors, coverage| Checkpoint {
+    let checkpoint = |tensors| Checkpoint {
         format: &Dense,
         tensors,
-        coverage,
     };
-    let sources = (checkpoint(&weights, &own), checkpoint(drafts, coverage));
+    let sources = (checkpoint(&weights), checkpoint(drafts));
     let routed = |_: &B, _: &ExpertCatalog<Routed>, _: &Store<B>| Ok(OnHost);
     crate::load_routed(
         Arc::new(B::default()),
@@ -187,11 +176,9 @@ where
     if let Some(recording) = recording {
         store = store.with_recording(recording);
     }
-    let coverage = Coverage::default();
     let source = Checkpoint {
         format: &Dense,
         tensors: weights,
-        coverage: &coverage,
     };
     crate::load(Arc::new(B::default()), config, source, (catalog, store)).unwrap()
 }

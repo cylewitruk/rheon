@@ -1,8 +1,7 @@
 //! GLM-5 through the builder on the CPU: experts loaded first, and those that stay, change no byte; and, two ranks in one process, a
 //! routing rank that fails once it has linked, for a folder of experts it doesn't read or for text files that end at other ids than
 //! its engine, lets the other rank go; and three and four ranks that hold parts of its experts give one rank's bytes. Given its
-//! config in code, it holds to the tensors it reads, its product limits a setting of replays, and ends as its folder's files say of a
-//! config that is theirs.
+//! config in code, it holds to the tensors it reads, and ends as its folder's files say of a config that is theirs.
 
 #![cfg(unix)]
 
@@ -33,8 +32,7 @@ use rheon_arch_glm5::{
     Config,
     family::{Glm5, REFERENCE},
     testing::{
-        TEXT_FILES, folder as glm5_folder, guessing_folder, limited,
-        text_folder as glm5_text_folder,
+        TEXT_FILES, folder as glm5_folder, guessing_folder, text_folder as glm5_text_folder,
     },
 };
 use rheon_testing::{fixtures, folder::Folder};
@@ -318,7 +316,7 @@ fn read(dir: &Path) -> Config {
     serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap()
 }
 
-/// A prompt longer than a step that keeps each row's arithmetic: where product limits apply.
+/// A prompt longer than a step that keeps each row's arithmetic.
 const LONG: [u32; 20] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5, 9, 10, 2, 4, 6, 8, 1, 3, 5, 7];
 
 #[test]
@@ -340,36 +338,6 @@ fn glm5_given_its_config_holds_to_the_tensors_it_reads() {
     holds_given_config(&glm5.0, &configs, |dir, source| {
         given(dir, &[], &LONG, source)
     });
-}
-
-#[test]
-fn product_limits_are_a_setting_of_replays() {
-    let glm5 = glm5_folder();
-    let limited = limited(read(&glm5.0));
-    let replay = ["model.profile=\"replay\""];
-
-    // Taken in replays, over its unquantized matrices, by a prompt where they apply.
-    let tensors = Checkpoint::read(&glm5.0).unwrap();
-    let mut ready = Engine::for_model::<Glm5>()
-        .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
-        .with_settings(given_settings(&replay))
-        .override_config(limited.clone())
-        .build()
-        .unwrap();
-    let loaded = ready.engine().model().config().limits.clone();
-    picks(ready.engine(), &LONG, 8);
-    ready.finish(Ok(())).unwrap();
-    assert_eq!(loaded, limited.limits);
-
-    // Refused in rheon's own rounding before any tensor is read: of a folder without one.
-    let none = Folder::new("glm5-none");
-    let source = ConfigSource::Overridden(limited.clone());
-    let refused = given(&none.0, &[], &LONG, source).unwrap_err().to_string();
-    assert!(
-        refused.contains("product limits belong to replays"),
-        "{refused}"
-    );
 }
 
 #[test]

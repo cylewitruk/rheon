@@ -1,5 +1,5 @@
 //! What GLM-5's layers read the past by: delta attention, lowered whole, and latent attention with its index, by shared parts
-//! ([`latent_by_parts`]); each with its products' weights and its rounding chosen by the step's shape.
+//! ([`latent_by_parts`]); each with its products' weights chosen by the profile, and its attention's rounding by the step's rows.
 
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -21,7 +21,7 @@ use rheon_states::{
     RowsParams,
 };
 
-use crate::{Choices, Config, limits::DECODE_ROWS};
+use crate::{Choices, Config};
 
 mod parts;
 
@@ -29,17 +29,21 @@ mod parts;
 pub use parts::latent_places;
 pub use parts::{LatentParts, latent_by_parts};
 
+/// Tokens of a prompt chunk up to which each row keeps the arithmetic of a decode step.
+///
+/// The rows of a longer chunk have the arithmetic of the whole chunk. So such a chunk has to be accepted whole: running
+/// part of it again, after a checkpoint, is another chunk and may give other bits.
+const DECODE_ROWS: usize = 16;
+
 /// GLM-5's delta attention, over a [`Recurrent`] state of its window and its recurrence.
 #[derive(Clone, Copy, Debug)]
 pub struct Delta;
 
-/// Settings of a [`Delta`] layer: the model's, and the ranks its decay and output gate go through.
+/// Settings of a [`Delta`] layer: the model's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeltaLayer {
     /// The model's settings.
     pub config: Arc<Config>,
-    /// The ranks of the decay and of the output gate.
-    pub ranks: [usize; 2],
 }
 
 /// GLM-5's latent attention, with its index, over its latents beside its index's keys, gates and pooled keys: each layer run by
@@ -47,13 +51,11 @@ pub struct DeltaLayer {
 #[derive(Clone, Copy, Debug)]
 pub struct Latent;
 
-/// Settings of a [`Latent`] layer: the model's, and the rank its query goes down to.
+/// Settings of a [`Latent`] layer: the model's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LatentLayer {
     /// The model's settings.
     pub config: Arc<Config>,
-    /// The rank of the query.
-    pub rank: usize,
 }
 
 /// What a [`Delta`] layer of a model of `config` keeps.
@@ -140,15 +142,14 @@ where
         batch: &mut B::Batch,
         params: &DeltaLayer,
         (weights, (), _): MixerLayer<'_, '_, '_, B, Q, Self, T>,
-        shape: StepShape,
+        _: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, Recurrent>,
         _: &mut Passed<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()> {
         let c = &*params.config;
-        let [decay, gate] = params.ranks;
-        let arithmetic = Choices::new(c, shape).delta(decay, gate);
+        let arithmetic = Choices::new(c).delta();
         let mut sequences = one_use_mut(states)?
             .iter_mut()
             .map(|held| delta_state(held.reborrow()))
@@ -225,7 +226,7 @@ where
     ) -> Result<()> {
         // Each sequence's caches, as `latent_cache` holds them, its rows in the chunks the step's shape gives.
         let c = &*params.config;
-        let arithmetic = Choices::new(c, shape).latent(params.rank);
+        let arithmetic = Choices::new(c).latent();
         let mut sequences = Vec::new();
         for held in one_use_mut(states)? {
             let chunks = |at: Place| chunks(c, shape, at.start, at.rows);

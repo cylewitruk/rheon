@@ -387,36 +387,13 @@ rheon declares the first; the second is matched within the CPU's tolerance, so e
   each chunk's choices.
 - **Experts** are resolved against the intact chunk (sorted or not, picks per expert, gate, up and down apart), and each expert's rows
   keep that choice through every split.
-- **Recorded, not derived.** The rules are data from the reference that made a capture, independent of the device. A product they don't
-  cover is unsupported in Replay. Runs with different rules are different settings.
 - **Carried as values.** `Linear` takes one `WeightArithmetic` for all rows of a call; families with several products take one each
   (`SwigluWeights<WeightArithmetic>`, `LatentArithmetic`, `DeltaArithmetic`); expert blocks hold a `RecordArithmetic`, one choice per
   matrix of a record, in record order, without knowing what the matrices mean.
 - **Chosen before work is split or fused.** The plan holds each block's choices; a pass that splits or fuses a block copies them, and
   `Lower::accepts` and `Architecture::accepts` refuse a plan whose choices differ from the model's before anything is encoded.
 
-The limits are the architecture's: GLM-5's are `ProductLimits` in `rheon-arch-glm5`, outside its checkpoint config (`None`: stored
-weights everywhere). GLM-5's loader checks that every quantized matrix has a layout measured for each kind of product it is used in, with
-`bf16` activations, and that stacked products share a layout. Decode, verify and chunks of up to 16 rows are stored; longer chunks ask
-the limits with their rows. A model on the decoder gives its choices for a step's shape (`rheon_decoder::Model::arithmetic`): each
-feed-forward part's, each layer of routed experts', and the join's of the layer that guesses, as stored by default. The decoder plans
-with them, and its `accepts` checks them after expert parallelism's rewrites.
-
-**Measured switches.** MLX 0.32.4 on one Apple silicon GPU, random tables, groups of 64, `bf16`. At least 99.7% of values equal exact
-sums with the weights this table names; with the other weights, 50 to 67% do.
-
-| Product | Weights are rounded from | Measured on |
-| ---- | ---- | ---- |
-| Forward, both widths ≤ 2048 | 13 rows | two per-head shapes, 4-bit |
-| Forward, both ≤ 4096, one > 2048 | 15 rows | eight shapes at 4 bits, three at 8 |
-| Forward, a width > 4096 | 13 rows | seven shapes, 4-bit |
-| Transposed | 4 rows | six shapes and two per-head at 4 bits, one at 8 |
-| Gathered, one row a pick, sorted | 4 picks per stacked expert | stacks of 4 and 8, 4-bit |
-| Gathered, one row a pick, unsorted | never, up to 64 picks | the same |
-| Gathered, several rows an expert | the forward limits | the same |
-
-- Forward products were compared on their first 512 outputs. MLX's code also asks for 16 sorted picks in all; the stacks measured can't
-  tell that limit from the other.
-- MLX splits some forward products of many rows along their inputs, and adds calls of 2 to 12 rows in another order than one row. Each
-  changes under 0.1% of values; the weights stay the same.
-- Not measured: other chips, other group sizes, real weights.
+A model on the decoder gives its choices for a step's shape (`rheon_decoder::Model::arithmetic`): each feed-forward part's, each layer
+of routed experts', and the join's of the layer that guesses, as stored by default. The decoder plans with them, and its `accepts`
+checks them after expert parallelism's rewrites. GLM-5's replays store every product's weights, whatever the step; from how many rows
+MLX rounds them instead is [a record](../benchmarks/backends/mlx-weight-switches.md).

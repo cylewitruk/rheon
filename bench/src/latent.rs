@@ -416,7 +416,7 @@ mod metal {
                 .index
                 .ok_or_else(|| Error::new("a layer without an index"))?;
             let (shape, start) = (shape(case)?, case.history);
-            let arithmetic = Choices::new(&config, shape).latent(case.rank);
+            let arithmetic = Choices::new(&config).latent();
 
             // Each sequence's held caches, its segments of the inputs' rows.
             let file = open(&folder.join("cache.safetensors"))?;

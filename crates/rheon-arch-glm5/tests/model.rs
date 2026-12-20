@@ -13,8 +13,8 @@ use std::{
 };
 
 use rheon_arch_glm5::{
-    AttentionKind, Checkpoint, Choices, Config, Coverage, ExpertLimits, FeedForwardKind, Glm5,
-    GlmExperts, Parts, Preset, ProductLimits, State,
+    AttentionKind, Checkpoint, Choices, Config, FeedForwardKind, Glm5, GlmExperts, Parts, Preset,
+    State,
 };
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
@@ -54,7 +54,6 @@ use rheon_arch_glm5::testing::{
         self, Routed, TOKENS, catalog, catalog_of, config, decode, delta_of, drafting, latent_of,
         plan, plan_scoring, sequence, step, step_of,
     },
-    steps,
 };
 
 type Store = loaded::Store<Backend>;
@@ -242,28 +241,26 @@ fn a_prompt_scored_at_its_last_row_gives_that_rows_scores() {
     assert_eq!(decode(&model, &mut none, &[9, 2]), after);
 }
 
-/// Its weights are loaded on request, and its experts are in the catalog if the checkpoint has them.
+/// Its weights are loaded on request, from a source of its own that needn't have the model's others, and its experts are in the
+/// catalog if the checkpoint has them.
 #[test]
 fn layers_that_guess_are_loaded_on_request() {
     let config = drafting(DType::F32);
     assert_eq!((config.layers.len(), config.drafts.len()), (3, 1));
     assert_eq!(config_reads_layers(&catalog_of(&config)), [1, 2, 3]);
     assert_eq!(config_reads_layers(&catalog()), [1, 2]);
-    let loaded = loaded::guessing_with::<Backend>(config, &made::weights(), &Coverage::default());
+    let mut alone = made::weights();
+    alone.tensors.retain(|name, _| name.contains("layers.3."));
+    let loaded = loaded::guessing_with::<Backend>(config, &alone);
     assert!(loaded.is_ok());
     // Without its weights, or for a model that has none.
     let mut missing = made::weights();
     missing
         .tensors
         .retain(|name, _| !name.contains("layers.3.eh_proj"));
-    let refused =
-        loaded::guessing_with::<Backend>(drafting(DType::F32), &missing, &Coverage::default());
+    let refused = loaded::guessing_with::<Backend>(drafting(DType::F32), &missing);
     assert_matches!(refused.map(|_| ()), Err(Error::InvalidConfig(_)));
-    let none = loaded::guessing_with::<Backend>(
-        loaded::config(DType::F32),
-        &made::weights(),
-        &Coverage::default(),
-    );
+    let none = loaded::guessing_with::<Backend>(loaded::config(DType::F32), &made::weights());
     assert_matches!(none.map(|_| ()), Err(Error::InvalidConfig(_)));
 }
 
@@ -387,7 +384,6 @@ fn layers_whose_experts_stay_go_on() {
                 keys.flat_map(|(layer, n)| (0..n).map(move |expert| ExpertKey { layer, expert }));
             let store = Resident::load(&backend, &reader, keys).unwrap();
             let shared = Arc::new(backend);
-            let coverage = Coverage::default();
             let fast: Finding = rheon_arch_glm5::load_routed(
                 shared,
                 config,
@@ -395,12 +391,10 @@ fn layers_whose_experts_stay_go_on() {
                     Checkpoint {
                         format: &Dense,
                         tensors: &made::weights(),
-                        coverage: &coverage,
                     },
                     Checkpoint {
                         format: &Dense,
                         tensors: &made::weights(),
-                        coverage: &coverage,
                     },
                 ),
                 (catalog, store),
@@ -473,12 +467,10 @@ fn layers_that_start_early_give_the_same() {
             let rule = Noting(below, Arc::clone(&told));
             let shared = Arc::new(backend);
             let store = OnDemand::with_rule(Arc::clone(&shared), slots, reader, rule).unwrap();
-            let coverage = Coverage::default();
             let weights = made::weights();
             let checkpoint = Checkpoint {
                 format: &Dense,
                 tensors: &weights,
-                coverage: &coverage,
             };
             let sources = (checkpoint, checkpoint);
             let model: Early =
@@ -653,7 +645,6 @@ fn layers_that_stop_and_those_that_go_on_mix() {
         Resident::load(&backend, &reader, keys).unwrap(),
     );
     let shared = Arc::new(backend);
-    let coverage = Coverage::default();
     let model: Finding = rheon_arch_glm5::load_routed(
         shared,
         config,
@@ -661,12 +652,10 @@ fn layers_that_stop_and_those_that_go_on_mix() {
             Checkpoint {
                 format: &Dense,
                 tensors: &made::weights(),
-                coverage: &coverage,
             },
             Checkpoint {
                 format: &Dense,
                 tensors: &made::weights(),
-                coverage: &coverage,
             },
         ),
         (catalog, store),
@@ -734,7 +723,6 @@ fn parts_give_what_the_kernels_give() {
             Checkpoint {
                 format: &Dense,
                 tensors: &made::weights(),
-                coverage: &Coverage::default(),
             },
             (catalog, store),
         )
@@ -914,7 +902,6 @@ fn a_missing_weight_is_named() {
         Checkpoint {
             format: &Dense,
             tensors: &weights,
-            coverage: &Coverage::default(),
         },
         (catalog(), loaded::experts::<Backend>()),
     );
@@ -1215,7 +1202,6 @@ fn a_catalog_made_for_other_settings_is_refused() {
             Checkpoint {
                 format: &Dense,
                 tensors: &made::weights(),
-                coverage: &Coverage::default(),
             },
             (
                 catalog_of(&self::config(DType::F32)),
@@ -1259,34 +1245,18 @@ impl GlmExperts for Longer {
     }
 }
 
-/// A config states, for experts whose records hold fixed stored vectors between their matrices, each step's choice where it goes.
+/// A config states, for experts whose records hold fixed stored vectors between their matrices, the profile's choice where it goes.
 #[test]
 fn experts_arithmetic_follows_their_records() {
-    let [fused, rounded, stored] = [
-        WeightArithmetic::Fused,
-        WeightArithmetic::Rounded,
-        WeightArithmetic::Stored,
-    ];
+    let (fused, stored) = (WeightArithmetic::Fused, WeightArithmetic::Stored);
     let native = config(DType::BF16).with_profile(Profile::Native);
+
     let longer = ExpertArithmetic::<Longer>::expert_arithmetic(&native, 1);
     let as_it_runs = RecordArithmetic::from([fused, stored, fused, stored, fused]);
     assert_eq!(longer, [as_it_runs]);
+
     let own = ExpertArithmetic::<Routed>::expert_arithmetic(&native, 1);
     assert_eq!(own, [RecordArithmetic::from([fused; 3])]);
-    let mut replay = config(DType::BF16).with_profile(Profile::Replay);
-    replay.limits = Some(ProductLimits {
-        forward: Vec::new(),
-        wide: 13,
-        transposed: 4,
-        experts: ExpertLimits {
-            sorted: 64,
-            picks: 16,
-            per_expert: 1,
-        },
-    });
-    let longer = ExpertArithmetic::<Longer>::expert_arithmetic(&replay, 1);
-    let all_rounded = RecordArithmetic::from([rounded, stored, rounded, stored, rounded]);
-    assert_eq!(longer, [RecordArithmetic::default(), all_rounded]);
 }
 
 struct LongerParts;
@@ -1300,17 +1270,7 @@ impl Parts for LongerParts {
 #[test]
 fn choices_reach_the_matrices_that_the_expert_names() {
     type Mine = Glm5<Backend, LongerParts, OnDemand<Backend, SourceReader<Longer, Weights>>>;
-    let mut config = config(DType::BF16);
-    config.limits = Some(ProductLimits {
-        forward: Vec::new(),
-        wide: 13,
-        transposed: 4,
-        experts: ExpertLimits {
-            sorted: 2,
-            picks: 2,
-            per_expert: 1,
-        },
-    });
+    let config = config(DType::BF16).with_profile(Profile::Native);
     let catalog: Arc<ExpertCatalog<Longer>> =
         Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &made::weights()).unwrap());
     let reader = SourceReader::new(Arc::clone(&catalog), made::weights());
@@ -1320,7 +1280,6 @@ fn choices_reach_the_matrices_that_the_expert_names() {
         Checkpoint {
             format: &Dense,
             tensors: &made::weights(),
-            coverage: &Coverage::default(),
         },
         (
             catalog,
@@ -1329,23 +1288,24 @@ fn choices_reach_the_matrices_that_the_expert_names() {
     )
     .unwrap();
     let backend = Backend::new();
-    let shape = StepShape::Prefill { tokens: 40 };
+    let shape = StepShape::Prefill { tokens: 4 };
     let mut plan = Mine::plan(&config, shape, &mut PlanCtx::new(&backend)).unwrap();
-    let (rounded, stored) = (WeightArithmetic::Rounded, WeightArithmetic::Stored);
+    let (fused, stored) = (WeightArithmetic::Fused, WeightArithmetic::Stored);
     let mut found = 0;
     for stage in plan.stages() {
         if let Block::Moe { arithmetic, .. } = &stage.block {
             let choices = [0, 1, 2, 3, 4].map(|matrix| arithmetic.at(matrix));
-            assert_eq!(choices, [rounded, stored, rounded, stored, rounded]);
+            assert_eq!(choices, [fused, stored, fused, stored, fused]);
             found += 1;
         }
     }
     assert!(found > 0);
     model.accepts(&plan).unwrap();
+
     // The model's own experts' choices are for others.
     for stage in plan.stages_mut() {
         if let Block::Moe { arithmetic, .. } = &mut stage.block {
-            *arithmetic = [rounded; 3].into();
+            *arithmetic = [fused; 3].into();
         }
     }
     assert_matches!(model.accepts(&plan), Err(Error::InvalidConfig(_)));
@@ -1364,7 +1324,6 @@ fn the_rank_of_the_query_is_checked_if_it_is_given() {
             Checkpoint {
                 format: &Dense,
                 tensors: &made::weights(),
-                coverage: &Coverage::default(),
             },
             (catalog(), loaded::experts::<Backend>()),
         );
@@ -1525,7 +1484,6 @@ fn weights_with_swapped_axes_are_refused() {
             Checkpoint {
                 format: &Dense,
                 tensors: &weights,
-                coverage: &Coverage::default(),
             },
             (catalog(), loaded::experts::<Backend>()),
         );
@@ -1541,7 +1499,6 @@ fn weights_with_swapped_axes_are_refused() {
         Checkpoint {
             format: &Dense,
             tensors: &weights,
-            coverage: &Coverage::default(),
         },
         (catalog(), loaded::experts::<Backend>()),
     );
@@ -1566,7 +1523,6 @@ fn a_decay_offset_may_be_flat_or_by_head() {
             Checkpoint {
                 format: &Dense,
                 tensors: &weights,
-                coverage: &Coverage::default(),
             },
             (catalog(), loaded::experts::<Backend>()),
         )
@@ -1587,7 +1543,6 @@ fn a_decay_offset_may_be_flat_or_by_head() {
         Checkpoint {
             format: &Dense,
             tensors: &weights,
-            coverage: &Coverage::default(),
         },
         (catalog(), loaded::experts::<Backend>()),
     );
@@ -1605,7 +1560,6 @@ fn settings_changed_after_parsing_are_checked_when_loading() {
             Checkpoint {
                 format: &Dense,
                 tensors: &made::weights(),
-                coverage: &Coverage::default(),
             },
             (catalog(), loaded::experts::<Backend>()),
         )
@@ -1647,7 +1601,6 @@ fn a_matrix_on_its_side_is_refused_even_with_one_row() {
             Checkpoint {
                 format: &Dense,
                 tensors: &weights,
-                coverage: &Coverage::default(),
             },
             (catalog(), loaded::experts::<Backend>()),
         )
@@ -1775,13 +1728,12 @@ mod quantized {
     use std::{
         borrow::Cow,
         ops::Range,
-        slice,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
     use rheon_core::{ExpertKey, RecordArithmetic, WeightArithmetic};
     use rheon_experts::Reader;
-    use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineWeight};
+    use rheon_quant_mlx::{Affine, AffineParams, AffineWeight};
 
     use super::*;
 
@@ -1859,7 +1811,6 @@ mod quantized {
     /// The model with `format` weights from `weights`, room for `slots` experts, and a count of the records it reads.
     fn load(
         config: Config,
-        coverage: &Coverage<AffineLayout>,
         format: &Affine,
         weights: Weights,
         slots: u32,
@@ -1878,7 +1829,6 @@ mod quantized {
             Checkpoint {
                 format,
                 tensors: &weights,
-                coverage,
             },
             (catalog, store),
         )?;
@@ -1889,14 +1839,7 @@ mod quantized {
     }
 
     fn model(t: DType, slots: u32) -> (Quantized, Arc<AtomicUsize>) {
-        load(
-            config(t),
-            &Coverage::default(),
-            &format(),
-            quantized(),
-            slots,
-        )
-        .unwrap()
+        load(config(t), &format(), quantized(), slots).unwrap()
     }
 
     /// Runs `tokens` after `sequence`, as a step of `shape`, and returns their logits.
@@ -2016,7 +1959,7 @@ mod quantized {
             default: None,
             ..format()
         };
-        let (dense, _) = load(config(t), &Coverage::default(), &plain, full, 5).unwrap();
+        let (dense, _) = load(config(t), &plain, full, 5).unwrap();
         let floats = |bytes: Vec<u8>| -> Vec<f32> {
             bytes
                 .as_chunks()
@@ -2039,7 +1982,7 @@ mod quantized {
     fn gates_and_ups_of_one_layout_are_stacked() {
         let stacked = |format: &Affine, weights| {
             let config = config(DType::F32);
-            let (model, _) = load(config, &Coverage::default(), format, weights, 5).unwrap();
+            let (model, _) = load(config, format, weights, 5).unwrap();
             assert_eq!(loaded::feed_forward(&model, 2), None);
             [0, 1].map(|layer| loaded::feed_forward(&model, layer).unwrap().stacked)
         };
@@ -2082,35 +2025,6 @@ mod quantized {
     }
 
     const EXPERT: &str = "model.language_model.layers.1.mlp.experts.3";
-
-    /// Limits that this small model reaches: everything rounds from 17 rows, and experts from 34 picks.
-    fn limited() -> Config {
-        let mut config = config(DType::BF16);
-        config.limits = Some(ProductLimits {
-            forward: Vec::new(),
-            wide: 13,
-            transposed: 4,
-            experts: ExpertLimits {
-                sorted: 34,
-                picks: 16,
-                per_expert: 4,
-            },
-        });
-        config
-    }
-
-    const LAYOUT: fn() -> AffineLayout = || AffineLayout::Quantized {
-        params: AffineParams::new(4, GROUP).unwrap(),
-        scales: DType::BF16,
-    };
-
-    fn coverage() -> Coverage<AffineLayout> {
-        Coverage {
-            forward: vec![LAYOUT()],
-            transposed: vec![LAYOUT()],
-            experts: vec![LAYOUT()],
-        }
-    }
 
     /// The weights of a model whose matrices have values of both signs, so that each has an effect on the logits.
     fn centered() -> Weights {
@@ -2216,7 +2130,7 @@ mod quantized {
     fn unclamped(mut config: Config, names: &[String]) -> Quantized {
         config.clamp = None;
         let (format, weights) = copied(names);
-        let loaded = load(config, &coverage(), &format, weights, u32::from(EXPERTS));
+        let loaded = load(config, &format, weights, u32::from(EXPERTS));
         loaded.unwrap().0
     }
 
@@ -2228,65 +2142,18 @@ mod quantized {
     }
 
     #[test]
-    fn a_long_chunk_uses_rounded_weights_everywhere_but_in_the_head() {
-        let (rounding, storing) = (
-            unclamped(limited(), &[]),
-            unclamped(config(DType::BF16), &[]),
-        );
-        let long: Vec<_> = prompts(17)
-            .map(|tokens| {
-                (
-                    prompt(&rounding, &tokens),
-                    prompt(&storing, &tokens),
-                    tokens,
-                )
-            })
-            .collect();
-        // Without limits, a long chunk doesn't round its weights.
-        assert!(long.iter().any(|(rounded, stored, _)| rounded != stored));
-        let shown = shown();
-        // Each set alone, then all at once.
-        for names in choices().iter().chain([&choices().concat()]) {
-            let copy = unclamped(limited(), names);
-            let storing = unclamped(config(DType::BF16), names);
-            let mut changed = false;
-            for (rounded, stored, tokens) in &long {
-                assert_eq!(prompt(&copy, tokens), *rounded, "{names:?}");
-                changed = prompt(&storing, tokens) != *stored;
-                if changed {
-                    break;
-                }
-            }
-            // So the comparison above can tell the two choices apart.
-            assert!(
-                changed || !shown.contains(names),
-                "{names:?} changes nothing"
-            );
-        }
-        let head = unclamped(limited(), &["lm_head".into()]);
-        assert!(
-            long.iter()
-                .any(|(rounded, _, tokens)| prompt(&head, tokens) != *rounded)
-        );
-    }
-
-    #[test]
     fn a_short_chunk_equals_its_rows_decoded_one_by_one() {
-        let (limited_model, plain) = (
-            unclamped(limited(), &[]),
-            unclamped(config(DType::BF16), &[]),
-        );
+        let plain = unclamped(config(DType::BF16), &[]);
         let short: Vec<_> = prompts(16)
             .map(|tokens| (decode(&plain, &tokens), tokens))
             .collect();
         for (one_by_one, tokens) in &short {
-            assert_eq!(prompt(&limited_model, tokens), *one_by_one);
             assert_eq!(prompt(&plain, tokens), *one_by_one);
-            assert_eq!(decode(&limited_model, tokens), *one_by_one);
         }
+
         // Replacing weights by their rounded copies changes the chunk, so it doesn't round them.
         for names in shown() {
-            let copy = unclamped(limited(), &names);
+            let copy = unclamped(config(DType::BF16), &names);
             let mut pairs = short.iter();
             assert!(
                 pairs.any(|(one_by_one, t)| prompt(&copy, t) != *one_by_one),
@@ -2297,90 +2164,50 @@ mod quantized {
 
     #[test]
     fn a_plan_holds_the_choices_of_its_blocks() {
-        // Below the limit for experts, so that the routed ones differ from the shared ones.
-        let mut fewer = limited();
-        fewer.limits.as_mut().unwrap().experts.sorted = 35;
-        let few = Choices::new(&fewer, StepShape::Prefill { tokens: 17 });
-        assert_ne!(few.experts(), few.feed_forward(1));
         let backend = Backend::new();
-        for (config, rows) in [(limited(), 16), (limited(), 17), (fewer, 17)] {
-            let shape = StepShape::Prefill { tokens: rows };
-            let plan = Quantized::plan(&config, shape, &mut PlanCtx::new(&backend)).unwrap();
-            let choices = Choices::new(&config, shape);
-            let mut found = Vec::new();
-            for stage in plan.stages() {
-                match &stage.block {
-                    Block::FeedForward {
-                        sublayer,
-                        arithmetic,
-                    } => {
-                        let layer = usize::from(sublayer / 2);
-                        assert_eq!(*arithmetic, choices.feed_forward(layer).into());
-                        found.push(*sublayer);
+        let native = config(DType::BF16).with_profile(Profile::Native);
+        for config in [config(DType::BF16), native] {
+            let choices = Choices::new(&config).swiglu().into();
+            for shape in [
+                StepShape::Prefill { tokens: 17 },
+                StepShape::Decode { sequences: 1 },
+            ] {
+                let plan = Quantized::plan(&config, shape, &mut PlanCtx::new(&backend)).unwrap();
+                let mut found = Vec::new();
+                for stage in plan.stages() {
+                    match &stage.block {
+                        Block::FeedForward {
+                            sublayer,
+                            arithmetic,
+                        } => {
+                            assert_eq!(*arithmetic, choices);
+                            found.push(*sublayer);
+                        }
+                        Block::Moe {
+                            layer, arithmetic, ..
+                        } => {
+                            assert_eq!(*arithmetic, choices);
+                            found.push(100 + layer);
+                        }
+                        _ => {}
                     }
-                    Block::Moe {
-                        layer, arithmetic, ..
-                    } => {
-                        assert_eq!(*arithmetic, choices.experts().into());
-                        found.push(100 + layer);
-                    }
-                    _ => {}
                 }
+                assert_eq!(found, [1, 101, 3], "{:?} {shape:?}", config.profile);
             }
-            assert_eq!(found, [1, 101, 3]);
         }
     }
 
     #[test]
-    fn limits_apply_only_to_what_they_cover() {
-        let with = |config: Config, coverage: &Coverage<AffineLayout>, names: &[String]| {
-            let (format, weights) = copied(names);
-            load(config, coverage, &format, weights, 5).map(drop)
-        };
-        with(limited(), &coverage(), &[]).unwrap();
-        // Each kind of product on its own.
-        let all = coverage();
-        for uncovered in [
-            Coverage {
-                forward: Vec::new(),
-                ..all.clone()
-            },
-            Coverage {
-                transposed: Vec::new(),
-                ..all.clone()
-            },
-            Coverage {
-                experts: Vec::new(),
-                ..all.clone()
-            },
-        ] {
-            let got = with(limited(), &uncovered, &[]);
-            assert_matches!(got, Err(Error::InvalidConfig(_)), "{uncovered:?}");
-            with(config(DType::BF16), &uncovered, &[]).unwrap();
-        }
-        let got = with(limited().with_dtype(DType::F32), &all, &[]);
-        assert_matches!(got, Err(Error::Unsupported(_)));
-        with(config(DType::F32), &all, &[]).unwrap();
-        // Part of a stack, which the reference can't stack.
-        for part in ["self_attn.k_proj", "mlp.up_proj"] {
-            let name = format!("model.language_model.layers.0.{part}");
-            let got = with(limited(), &all, slice::from_ref(&name));
-            assert_matches!(got, Err(Error::InvalidConfig(e)) if e.contains(part), "{part}");
-            with(config(DType::BF16), &all, &[name]).unwrap();
-        }
-        // Unquantized matrices need no coverage.
-        with(limited(), &all, &choices().concat()).unwrap();
-    }
-
-    #[test]
-    fn a_plan_made_with_other_limits_is_refused() {
+    fn a_plan_made_in_the_other_profile_is_refused() {
         let backend = Backend::new();
-        let tokens: Vec<u32> = vec![1; 17];
-        let shape = StepShape::Prefill { tokens: 17 };
-        let (with, without) = (limited(), config(DType::BF16));
-        let pairs = [(&with, &without), (&without, &with)];
-        for (own, other) in pairs {
-            let loaded = load(own.clone(), &coverage(), &format(), quantized(), 5);
+        let tokens: Vec<u32> = vec![1; 4];
+        let shape = StepShape::Prefill { tokens: 4 };
+        let (replay, native) = (
+            config(DType::BF16),
+            config(DType::BF16).with_profile(Profile::Native),
+        );
+        for (own, other) in [(&replay, &native), (&native, &replay)] {
+            let loaded = load(own.clone(), &format(), quantized(), 5);
             let model = loaded.unwrap().0;
             let mut sequence = Sequence::new(model.state().unwrap());
             let foreign = Quantized::plan(other, shape, &mut PlanCtx::new(&backend)).unwrap();
@@ -2394,12 +2221,14 @@ mod quantized {
                 )
                 .unwrap();
             let mut step = Step::new(&queue);
-            step.stage(&mut sequence, 17).unwrap();
+            step.stage(&mut sequence, tokens.len()).unwrap();
             let got = step.encode(&foreign, &(Arch(&model),), &mut values, &[&sequence]);
-            assert_matches!(got, Err(Error::InvalidConfig(e)) if e.contains("limits"));
+            assert_matches!(got, Err(Error::InvalidConfig(e)) if e.contains("weights"));
+
             // Nothing was encoded, so the same step takes the model's own plan; its routers aren't read here.
             let own_plan = Quantized::plan(own, shape, &mut PlanCtx::new(&backend)).unwrap();
             model.accepts(&own_plan).unwrap();
+
             // A pass that loses a choice is refused too.
             let mut lost = own_plan;
             for stage in lost.stages_mut() {
@@ -2414,7 +2243,7 @@ mod quantized {
 
     fn other_choice(of: &RecordArithmetic) -> RecordArithmetic {
         if *of == RecordArithmetic::default() {
-            RecordArithmetic::from([WeightArithmetic::Rounded; 3])
+            RecordArithmetic::from([WeightArithmetic::Fused; 3])
         } else {
             RecordArithmetic::default()
         }
@@ -2595,49 +2424,6 @@ fn guesses_do_not_depend_on_how_a_prompt_is_cut() {
     ] {
         assert_eq!(read(cuts), decoded, "{cuts:?}");
     }
-}
-
-/// With limits, four-bit weights of the extra layer are checked against its own coverage: one that doesn't cover its join is
-/// refused, its model's own covering everything, and the same with it covered is taken.
-#[test]
-fn layers_that_guess_are_held_to_their_own_coverage() {
-    let made = steps::Made::new(DType::BF16, steps::Format::FourBit);
-    let mut config = steps::guessing(steps::drafting(DType::BF16).with_profile(Profile::Replay));
-    config.limits = Some(ProductLimits {
-        forward: Vec::new(),
-        wide: 13,
-        transposed: 4,
-        experts: ExpertLimits {
-            sorted: 34,
-            picks: 16,
-            per_expert: 4,
-        },
-    });
-    let load =
-        |drafts| steps::load_covered(Arc::new(Backend::new()), config.clone(), &made, drafts);
-    let (none, covered) = (Coverage::default(), made.coverage());
-    assert_matches!(load(&none), Err(Error::InvalidConfig(e)) if e.contains("eh_proj"));
-    load(&covered).unwrap();
-}
-
-/// With limits, the extra layer's weights are checked on their own: its source needn't have the model's others.
-#[test]
-fn layers_that_guess_load_alone_with_limits() {
-    let mut config = drafting(DType::BF16);
-    config.limits = Some(ProductLimits {
-        forward: Vec::new(),
-        wide: 13,
-        transposed: 4,
-        experts: ExpertLimits {
-            sorted: 34,
-            picks: 16,
-            per_expert: 4,
-        },
-    });
-    let mut alone = made::weights();
-    alone.tensors.retain(|name, _| name.contains("layers.3."));
-    let loaded = loaded::guessing_with::<Backend>(config, &alone, &Coverage::default());
-    assert!(loaded.is_ok());
 }
 
 /// A check that keeps some of its rows guesses as they would, read a token at a time, and leaves the same state.
@@ -3268,7 +3054,6 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
         Checkpoint {
             format: &Dense,
             tensors: &partial,
-            coverage: &Coverage::default(),
         },
         (Arc::new(learned), Arc::clone(&store)),
     )
@@ -4124,11 +3909,9 @@ mod escaped {
             let source = Layered(&self.own, &self.described);
             let backend = Arc::new(Backend::new());
             let catalog = self.catalog();
-            let coverage = Coverage::default();
             let checkpoint = Checkpoint {
                 format: &Dense,
                 tensors: &source,
-                coverage: &coverage,
             };
             let mut config = config();
             config.guessing = true;

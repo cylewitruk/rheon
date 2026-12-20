@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use rheon_core::{Backend, DType, Result, TensorDesc, TensorFile, TensorView};
 
-use crate::{Config, ExpertLimits, ProductLimits, State};
+use crate::{Config, State};
 use rheon_weights_safetensors::write;
 use serde_json::{Value, json};
 
@@ -48,24 +48,6 @@ pub const EXPERTS: u16 = 5;
 /// The model's fixtures: its runs, its template and the text fixtures.
 pub fn fixtures() -> Fixtures {
     rheon_testing::fixtures!()
-}
-
-/// `config` with product limits that round every product's weights in a step that doesn't keep each row's arithmetic.
-pub fn limited(config: Config) -> Config {
-    let limits = ProductLimits {
-        forward: Vec::new(),
-        wide: 1,
-        transposed: 1,
-        experts: ExpertLimits {
-            sorted: 0,
-            picks: 0,
-            per_expert: 0,
-        },
-    };
-    Config {
-        limits: Some(limits),
-        ..config
-    }
 }
 
 /// Delta attention and a dense layer, then both kinds of attention with experts.
