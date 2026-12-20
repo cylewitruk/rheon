@@ -14,7 +14,7 @@ or configuration is checked when the engine is made, and numerical promises are 
 | `ExpertParallel` (`rheon-parallel-expert`): experts run on the rank that owns them; activations travel | links that send requests (`L: Requests`), a store for this rank's experts (`S: ExpertStore<B>`), a backend that combines (`MoeCombine`) and runs the model's experts; its lowerer takes only the experts it was made for | the model has experts; a link to every rank the placement names |
 | `Lookahead` (`rheon-predict`): guesses later layers' experts | a store (`S: ExpertStore<B>`) | the routers of the layers it guesses |
 | Guessing ahead with the model's own layer | the model drives drafts (`Drive<B>`, its `Draft`) | |
-| Exact arithmetic | the model is exact on this backend (`A: ExactOn<B>`), which its crate implements where `B` has the exact form of every family it uses | |
+| Exact arithmetic | the model is exact on this backend (`A: ExactOn<B>`), which whoever composes it implements where its pieces and the exact forms of `B`'s families it uses claim it | |
 | A model's experts | its experts are run by something that runs them on `B` (`RunsExperts<B, X>`); a composed model's parts implement `Mixer`, `Feed`, `Ends`, `TokenPart`, `DraftJoin` or `ExpertPart` for `B` and its format | |
 | A piece of a model composed in code | its description loads it on `B` in its format (`LoadMixer`, `LoadFeed`, `LoadShortcut`, `LoadEnds`), and it runs there ([below](#models-composed-in-code)) | the spec, when it is resolved; settings, shapes and tensors, when it is loaded |
 
@@ -29,8 +29,8 @@ Rules:
   only records that a crate claims a property; fixtures prove it.
 - **Each documented invalid combination has a compile-fail test** (doctests with `compile_fail`, run by
   `cargo test --doc`): a model without an MTP head, a state without `Persist`, a model without `ExactOn`, a store
-  without `Hinted`, a pass that lowers other experts than the model's, routes or picks that don't claim exactness, and a piece of a
-  model composed in code that the backend lacks.
+  without `Hinted`, a pass that lowers other experts than the model's, routes, picks or pieces that don't claim exactness, and a piece
+  of a model composed in code that the backend lacks.
 - **Sizes and counts are runtime data.** The number of ranks, expert ownership, pool and cache sizes, storage devices,
   chunk length and the number of saved points come from configuration, validated when the engine is made.
 - **Composition invariance.** Under a fixed model, expert mask and [arithmetic profile](numbers.md), on paths and hosts
@@ -248,6 +248,13 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   (`experts_order`), for step boundaries and leases.
   Held, not built: experts narrower than the trunk. Their part says their width and projections, stages of the plan before and after
   `Moe`; the router and a shared feed read the trunk, and the shared feed is added after the projection up.
+- **Exact by its pieces.** A piece claims that it gives each row alone on `B` in `Q` (`ExactPiece<B, Q>`, in `rheon-decoder`), bounded
+  by the exact forms of `B`'s families it runs; one claim for every role its type fills, attention's pieces among them, beside its
+  description, or in its own crate for a piece of one's own. A model composed in code is exact (`ExactModel`) where its mixer, feed,
+  token part, ends and join claim it; its decoder (`ExactOn`), dense or routed, where its experts' part does too (`NoExperts` always;
+  routed experts where their way to run claims `ExactExperts`, their route `ExactRoutes` and their runner `ExactRouted`), `B`'s
+  residuals of the trunk's kind and the layer that guesses' (`ExactResidual`), and its terms (`ExactTerm`). A model made by hand claims
+  `ExactModel` itself, as its arithmetic may round by a step's shape. What the claim excludes: [Numbers](numbers.md#qualification).
 - **Ranks compare specs** by a trait of the chosen piece over its description (`Compared`), asked only of a model run over ranks: a
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every

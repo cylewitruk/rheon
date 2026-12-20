@@ -7,6 +7,7 @@ pub mod behind;
 pub mod blocks;
 pub mod completions;
 pub mod memory;
+pub mod norms;
 pub mod picked;
 
 /// Encodes a copy of a buffer to another of its size.
@@ -161,6 +162,32 @@ macro_rules! picked_contract {
             mixed_sources_in_blocks_read_ranges_as_listed,
             wrong_ranges_are_refused,
             an_oversized_row_is_read_or_refused,
+        }
+    };
+}
+
+/// Declares the tests of [`contract::norms`]($crate::contract::norms) on the backend an expression gives, each with the attributes
+/// after it.
+#[macro_export]
+macro_rules! norms_contract {
+    ($backend:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::tests_on! {
+            [$(#[$attr])*] $backend, [$crate::contract::norms]:
+            rms_norms_are_the_same_alone_and_among_others,
+            rms_norms_once_are_the_same_alone_and_among_others,
+            layer_norms_are_the_same_alone_and_among_others,
+        }
+    };
+}
+
+/// Declares the test of [`contract::norms`]($crate::contract::norms) for norms whose weights are a row for each group, on the backend
+/// an expression gives, with the attributes after it: for a backend that takes such weights.
+#[macro_export]
+macro_rules! grouped_norms_contract {
+    ($backend:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::tests_on! {
+            [$(#[$attr])*] $backend, [$crate::contract::norms]:
+            grouped_rms_norms_once_are_the_same_alone_and_among_others,
         }
     };
 }

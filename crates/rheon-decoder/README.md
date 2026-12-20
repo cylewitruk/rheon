@@ -92,6 +92,11 @@ has one, by `Arc`, so parts may share them.
   tokens (`tests/spec_token_table.rs`); a guesser guesses nothing of it. The fused route with a bias (`Fused`, `FusedSpec`) gives the
   hand-built route's bytes whether its experts run from routes on the host, listed on the device or started early (`OnHost`, `Listed`,
   `Early`; `tests/spec_fused_route.rs`), and started early through the builder.
+  A model composed in code is exact (`ExactModel`) where each piece it chose claims `ExactPiece`, as rheon's pieces do beside their
+  descriptions and a piece of one's own does in its crate; its decoder, dense or routed, is `ExactOn` where its experts' part, `B`'s
+  residuals and its terms claim it too: dense and routed made-up
+  models hold it on the CPU (`tests/spec_exact.rs`), the fused route's bytes are the same however a prompt is cut whichever way its
+  experts run, and a mixer of one's own that claims it gives the same bytes however a prompt is cut (`tests/spec_load.rs`).
   Over ranks, a spec of compared pieces (`Compared`, `ComparedChoices`) is written as a tree of each piece's name and settings, not
   its tensors' names, and `agree` names the first place two ranks' differ.
 - **Open:** GLM-5 as its spec.

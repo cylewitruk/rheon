@@ -294,7 +294,8 @@ impl<M, B: Backend> Product<M, B> {
     }
 }
 
-/// Products whose rows don't depend on the other rows of the call, as exact mode requires.
+/// Products whose rows don't depend on the other rows of the call, as exact mode requires: each of [`Linear`]'s, and, where the
+/// backend has them, those with a bias ([`BiasedLinear`]). An embedding's rows are looked up by row ([`Embedding::embed`]).
 pub trait ExactLinear<Q: QuantFormat>: Linear<Q> {}
 
 /// Token embeddings: rows of a matrix.
@@ -427,7 +428,8 @@ impl NormParams {
 
 /// Root-mean-square normalization.
 pub trait RmsNorm: Backend {
-    /// Encodes `T(weight · T(x / sqrt(mean(x²) + eps)))` for each row of `x`. `weight` is `f32`.
+    /// Encodes `T(weight · T(x / sqrt(mean(x²) + eps)))` for each row of `x`. `weight` is `f32`. A row's sum is in an order fixed by
+    /// the width alone, so a row is the same whatever else is in the call.
     fn rms_norm(
         &self,
         batch: &mut Self::Batch,
@@ -492,7 +494,8 @@ impl<B: Backend> KeptTensor<'_, B> {
 /// Root-mean-square normalization that rounds once, and may have no weight.
 pub trait RmsNormOnce: Backend {
     /// Encodes `T(x / sqrt(mean(x²) + eps) · weight)` for each row of `x`. `weight` is `f32`: one row, or `k` rows, of which row `i`
-    /// of `x` takes row `i % k`, as groups of a wider row each have their own; `x` has a multiple of `k` rows.
+    /// of `x` takes row `i % k`, as groups of a wider row each have their own; `x` has a multiple of `k` rows. A row's sum is in an
+    /// order fixed by the width alone, so a row is the same whatever else is in the call.
     fn rms_norm_once(
         &self,
         batch: &mut Self::Batch,
@@ -507,7 +510,7 @@ pub trait RmsNormOnce: Backend {
 pub trait LayerNorm: Backend {
     /// Encodes `T(weight · ((x − mean) · inverse) + bias)` for each row of `x`, `inverse = (variance + eps)^-1/2`, rounded once: the
     /// row's mean and population variance (divided by the width) in `f32`. `weight` and `bias` are `f32`, a value per channel; without a
-    /// bias nothing is added.
+    /// bias nothing is added. A row's sums are in an order fixed by the width alone, so a row is the same whatever else is in the call.
     fn layer_norm(
         &self,
         batch: &mut Self::Batch,

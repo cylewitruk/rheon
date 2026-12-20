@@ -20,6 +20,7 @@ use rheon_core::{
     Architecture as _, Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft,
     Drive, Error, ExpertArithmetic, GatherRows, Queue as _, RecordArithmetic, Result, Sequence,
     Step, TableRows, TensorSource, TensorView, best_token,
+    capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
@@ -230,25 +231,42 @@ fn routed_experts_are_stacked_and_other_feeds_apart() {
     }
 }
 
+/// The bits of every row's scores of `tokens` read by `model` whole, and in pieces then decoded, from states that `start` makes.
+fn whole_and_in_pieces<A: Drive<Backend>>(
+    model: (&A, &A::Config),
+    start: impl Fn(&A) -> A::State,
+    tokens: &[u32],
+) -> [Vec<u32>; 2] {
+    let all = step(model, &mut Sequence::new(start(model.0)), tokens);
+    let mut pieces = Sequence::new(start(model.0));
+    // Cuts inside blocks of the index, and on and beside end tokens (at 7, 8 and 15).
+    let mut parts = step(model, &mut pieces, &tokens[..5]);
+    parts.extend(step(model, &mut pieces, &tokens[5..8]));
+    parts.extend(step(model, &mut pieces, &tokens[8..15]));
+    for &token in &tokens[15..] {
+        parts.extend(step(model, &mut pieces, &[token]));
+    }
+    [bits(&all), bits(&parts)]
+}
+
 #[test]
 fn a_prompt_in_pieces_then_decoding_is_the_whole() {
     let source = source("moe");
-    let tokens = tokens(&source);
     let model = moe(&source, &config("moe"));
-    let all = step(
-        (&model, model.config()),
-        &mut Sequence::new(model.state().unwrap()),
-        &tokens,
-    );
-    let mut pieces = Sequence::new(model.state().unwrap());
-    // Cuts inside blocks of the index, and on and beside end tokens (at 7, 8 and 15).
-    let mut parts = step((&model, model.config()), &mut pieces, &tokens[..5]);
-    parts.extend(step((&model, model.config()), &mut pieces, &tokens[5..8]));
-    parts.extend(step((&model, model.config()), &mut pieces, &tokens[8..15]));
-    for &token in &tokens[15..] {
-        parts.extend(step((&model, model.config()), &mut pieces, &[token]));
-    }
-    assert_eq!(bits(&parts), bits(&all));
+    let start = |model: &Moe| model.state().unwrap();
+    let [all, parts] = whole_and_in_pieces((&model, model.config()), start, &tokens(&source));
+    assert_eq!(parts, all);
+}
+
+#[test]
+fn a_dense_prompt_in_pieces_then_decoding_is_the_whole() {
+    fn exact<A: ExactOn<Backend>>(_: &A) {}
+    let source = source("dense");
+    let model = dense(&source, &config("dense"));
+    exact(&model);
+    let start = |model: &Plain| model.state().unwrap();
+    let [all, parts] = whole_and_in_pieces((&model, model.config()), start, &tokens(&source));
+    assert_eq!(parts, all);
 }
 
 #[test]

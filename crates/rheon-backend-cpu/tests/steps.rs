@@ -122,6 +122,50 @@ fn biases_are_added_before_the_rounding() {
 }
 
 #[test]
+fn a_rows_biased_product_is_the_same_alone_and_among_rows_that_cores_share() {
+    for t in NAMED_TYPES {
+        let case = Step::new("biased", t);
+        let (outputs, inputs) = (10, 12);
+        let (weight, bias) = (
+            matrix(outputs, inputs, &case.floats("weight")),
+            case.f32s("bias"),
+        );
+        // Work for several cores, and a count that doesn't share out evenly.
+        let rows = (1 << 21) / (outputs * inputs) + 3;
+        let x = values(case.dtype, rows * inputs, 7);
+
+        let product = |batch: &mut Batch, x: &[f32]| {
+            let mut out = empty(&TensorDesc::new(case.dtype, [x.len() / inputs, outputs]));
+            let x = buffer(case.dtype, x);
+            let arithmetic = WeightArithmetic::Stored;
+            BiasedLinear::<Dense>::matmul_biased(
+                &Backend::new(),
+                batch,
+                case.dtype,
+                arithmetic,
+                &weight,
+                &bias,
+                &x,
+                &mut out,
+            )
+            .map(|()| out)
+        };
+        let (together, alone) = run(|_, batch| {
+            let together = product(batch, &x)?;
+            let alone: Vec<Buffer> = (x.chunks_exact(inputs))
+                .map(|row| product(batch, row))
+                .collect::<Result<_>>()?;
+            Ok((together, alone))
+        });
+
+        let alone: Vec<f32> = (alone.iter())
+            .flat_map(|out| read(case.dtype, out))
+            .collect();
+        assert_eq!(bits(&read(case.dtype, &together)), bits(&alone), "{}", t.0);
+    }
+}
+
+#[test]
 fn norms_are_the_authors() {
     for t in NAMED_TYPES {
         let params = NormParams {
