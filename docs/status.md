@@ -4,8 +4,9 @@ What runs today, the latest numbers, and what is being worked on. The [roadmap](
 [design](design/overview.md) says how rheon is built. A change that finishes, starts, drops or measures something updates this page.
 
 *Last checked: 2026-12-13, against `main` at `7cfc294`: what runs against the crates and their tests, and each number a plan
-records against that plan. The figures recorded only on this page (from Qwen4's layer that guesses with `bf16` read from disk to a
-launch's cost) have no record to check against; the [benchmarks](benchmarks/README.md) index the records and name those figures.*
+records against that plan. The latest numbers were measured again on 2026-12-20, at `a1e5fa9` (DeepSeek-V4.1's at `a9eb09e`'s tree). The figures recorded only on this
+page (the 64 GB host's layer that guesses with `bf16` read from disk, the n-gram tables' rows and sampled replies' cost) have no
+record to check against; the [benchmarks](benchmarks/README.md) index the records and name those figures.*
 
 ## What runs
 
@@ -15,7 +16,7 @@ launch's cost) have no record to check against; the [benchmarks](benchmarks/READ
 | Qwen3.5 with experts | Made-up, whole | Made-up, whole | Made-up, whole; not run on a GPU yet | Not yet |
 | Qwen4 | Made-up, whole, with its layer that guesses | Made-up, whole | No | Qwen4-35B-A3B, `bf16` or 4 bits, on one host or two; `bf16` through `rheon` on both |
 | Llama | Made-up, whole | Made-up, whole; through the builder and `rheon` built, not shown by a test | Made-up, whole; not run on a GPU yet | Not yet |
-| DeepSeek-V4.1 | Made-up, whole; a cut of the real checkpoint | Made-up, whole; a cut of the real checkpoint | Made-up, whole; not run on a GPU yet | DeepSeek-V4.1-Flash-1017, greedy tokens by ids on one Apple silicon host; not yet through `rheon`, its speed not measured |
+| DeepSeek-V4.1 | Made-up, whole; a cut of the real checkpoint | Made-up, whole; a cut of the real checkpoint | Made-up, whole; not run on a GPU yet | DeepSeek-V4.1-Flash-1017, greedy tokens by ids on one Apple silicon host, its speed [measured](../crates/rheon-arch-deepseek4/docs/speed-on-one-host.md) through its test; not yet through `rheon` |
 
 | Capability | State |
 | ---- | ---- |
@@ -28,31 +29,68 @@ launch's cost) have no record to check against; the [benchmarks](benchmarks/READ
 
 ## Latest numbers
 
-Greedy decoding on two Apple silicon hosts (64 and 48 GB) linked by Thunderbolt. Each row names its engine and workload.
+Greedy decoding on Apple silicon: an Apple M4 Max (64 GB) and an Apple M4 Pro (48 GB), alone or linked by Thunderbolt. Each row
+names its engine, workload and record. Measured again on 2026-12-20 at `a1e5fa9` (DeepSeek-V4.1's test at `a9eb09e`'s
+tree) unless it says it is earlier; Qwen4 on two hosts wasn't measured again
+([#132](https://github.com/cylewitruk/rheon/issues/132)).
 
-**GLM-5.3-Flash, 4 bits** (169 GiB, larger than both hosts' memory), experts read from disk, on two hosts:
+**GLM-5.3-Flash, 4 bits** (169 GiB, larger than both hosts' memory), experts read from disk, on two hosts through `rheon run`: the
+64 GB host routing, the 48 GB host serving; a 283-token prompt, 128 tokens, its preset (the model's own guesses and experts guessed
+ahead), four runs an arm, alternating ([measured](benchmarks/experts/paletted-two-hosts-again.md)).
 
-| Engine and workload | Decode |
-| ---- | ---- |
-| `rheon::ready::glm5_flash` (now the builder's GLM-5), a 283-token prompt, 128 tokens, guesses on | 109.0 to 109.1 ms a token (about 9.2 tokens a second), 54 of 73 guesses right; the reference's tokens. With aligned reads, a median of 98.3 ms (10.2 tokens a second) against 112.8 in the same alternating runs ([measured](benchmarks/experts/aligned-reads.md#in-the-engine)) |
-| The trial program it replaced, 24 prompts of 26 to 2,277 tokens, all capabilities on against all off | 104.3 ± 6.1 against 219.3 ± 8.4 ms a token (2.1 times) |
-
-On the 48 GB host alone, every expert from its disks, the same prompt, 128 tokens, its own guesser of tokens off: 271 to 295 ms a token
-guessing experts, against 315 to 321 without; the same tokens ([measured](benchmarks/experts/guesses-on-one-host.md)).
-
-**Qwen4-35B-A3B** through the builder, by its adapter (`rheon_arch_qwen4::family` now): a 33-token prompt, 512 tokens, timed over the last 128, three runs an arm.
-
-| Setup | Decode | With its layer that guesses |
+| Copies of its experts, budgets routing / serving | Decode | Prompt, cold |
 | ---- | ---- | ---- |
-| One host, `bf16`, experts read from disk | 25 tokens a second | |
-| Two hosts, `bf16`, all experts held | 35 tokens a second | 45 tokens a second |
-| One host, 4 bits, all experts held, the route on the device | 58 tokens a second | 70 tokens a second, 86% of guesses right |
+| Paletted, 36 / 33 GiB | 85.5 to 85.9 ms a token (median 85.8, about 11.7 tokens a second), 54 of 73 guesses right; the reference's tokens | 11.6 to 12.4 s |
+| Plain contiguous, 36 / 33 GiB | 98.5 to 98.7 ms a token (median 98.6) | 12.7 to 13.4 s |
 
-Prompt speed, on a 2,266-token prompt with guessing off and the route on the host: 118 tokens a second on one host with `bf16`
-read from disk, 325 on two hosts holding `bf16`, 316 on one host holding 4 bits. Every arm of a precision and route gives the same
-tokens on one host and on two; the route on the device first parts from the host's at token 104 for `bf16` and 219 for 4 bits
-(Metal's `exp` and summing order aren't the host's). On one host with `bf16` read from disk, guessing experts gains little (41.4
-against 42.1 ms a token), as the store already holds 97% of what is asked for, so its tuning leaves it off. Against the authors'
+Paletted copies take 13.05% less time a token than plain ones at equal budgets (12.78 to 13.32%) and 8.4% less to read the prompt.
+At the routing host's earlier budget of 40 GiB its process peaked at 51.3 GB beside other applications, and both kinds decoded at
+125.5 to 139.3 ms a token: not comparable with the earlier record, which kept no peak (the same record). Earlier figures, each from another
+comparison and build: 109.0 ms a token for the first engine ([measured](benchmarks/two-hosts/from-the-trial.md)), 98.3 with aligned
+reads ([measured](benchmarks/experts/aligned-reads.md#in-the-engine)), 83.4 with paletted copies at 40 GiB
+([measured](benchmarks/experts/paletted-two-hosts.md)) and 93 through `rheon` later at that budget
+([measured](benchmarks/text/rheon-against-the-examples.md)). The trial program it replaced, earlier, over 24 prompts of 26 to 2,277
+tokens: 104.3 ± 6.1 ms a token with every capability on against 219.3 ± 8.4 with all off, 2.1 times
+([measured](benchmarks/experts/what-each-piece-is-worth.md#24-prompts-all-on-against-all-off-with-power)).
+
+On the 48 GB host alone, earlier, every expert from its disks, the same prompt, 128 tokens, its own guesser of tokens off: 271 to 295
+ms a token guessing experts, against 315 to 321 without; the same tokens ([measured](benchmarks/experts/guesses-on-one-host.md)).
+
+**DeepSeek-V4.1-Flash-1017** on the 48 GB host alone, through its greedy test (`rheon run` doesn't open its folder yet), as stored,
+read from one disk, 64 tokens after a 15-token prompt and after a 2,192-token one, three runs an arm
+([measured](../crates/rheon-arch-deepseek4/docs/speed-on-one-host.md)):
+
+| Slots for experts | Decode, after the short prompt and the long one | Prompts | Peak memory |
+| ---- | ---- | ---- | ---- |
+| 16 GiB | 525.5 and 555.8 ms a token (medians) | 9.6 s cold, 234.2 s | 29.1 GB |
+| 20 GiB | 455.4 and 504.2 ms a token | 9.7 s, 229.7 s | 33.5 GB |
+
+The same ids as on the 64 GB host, whose medians at 16 GiB (another build, unpaired) are 3% lower in decode and 6% lower in the long
+prompt. Guessing experts ahead ([8, 6, 4, 2]) isn't shown to pay: decode 0 to 7% slower, two of four intervals above zero. What its path lacks: a copy on a second disk or in
+another layout, as `rheon migrate` doesn't know the family yet; a budget above 20 GiB; its reads.
+
+Found while preparing these runs: `rheon migrate` refuses a paletted folder named by `migrate.experts_of`, seen writing GLM-5.3-Flash's
+plain routing folder from its paletted one; naming its experts (`migrate.experts`) works around it
+([#370](https://github.com/cylewitruk/rheon/issues/370)).
+
+**Qwen4-35B-A3B** on the 48 GB host alone through `rheon run`: a 33-token prompt, 512 tokens, timed over the last 128, three runs
+an arm ([measured](../crates/rheon-arch-qwen4/docs/streamed-and-held-on-one-host.md)).
+
+| Experts | Decode | With its layer that guesses |
+| ---- | ---- | ---- |
+| `bf16`, read from escaped copies on two disks, 24 GiB | 49.3 ms a token (20.3 tokens a second) | 38.1 ms (26.3 tokens a second), 239 of 271 guesses right |
+| 4 bits, every expert held, the route on the device | 28.0 ms (35.7 tokens a second) | 20.8 ms (48.1 tokens a second), 237 of 274 right |
+
+Prompt speed, on a 2,266-token prompt after a one-token warm-up, guessing off, the route on the host: 150 tokens a second with
+`bf16` read from disk, 266 holding 4 bits. Peak memory 32.2 to 33.1 GB with `bf16`, 27.7 to 28.2 with 4 bits.
+
+Earlier, at builds before escaped experts and shared reads, not measured again: on the 64 GB host alone, `bf16` read from disk at
+25 tokens a second, 4 bits held at 58, and 70 with its layer that guesses, and prompts of 118 and 316 tokens a second; on two hosts
+holding `bf16`, 35 and 45 tokens a second and prompts of 325 ([one host and two](../crates/rheon-arch-qwen4/docs/one-host-and-two.md),
+[the route on the device](../crates/rheon-arch-qwen4/docs/route-on-the-device.md)). Every arm of a precision and route gave the
+same tokens on one host and on two; the route on the device first parts from the host's at token 104 for `bf16` and 219 for 4 bits
+(Metal's `exp` and summing order aren't the host's). On the 64 GB host with `bf16` read from disk (38 GiB), guessing experts gained
+little (41.4 against 42.1 ms a token), as the store already held 97% of what was asked for, so its tuning leaves it off. Against the authors'
 code, Qwen4 cut to four layers gives transformers' greedy pick after each of the prompt's 33 tokens and the same next 10 decoded
 tokens; the 11th parts where the authors' two best logits are 0.023 apart ([measured](../crates/rheon-arch-qwen4/docs/against-the-authors-code.md#a-cut-of-the-real-checkpoint)). Long contexts (8k tokens and more) haven't been measured.
 
@@ -62,28 +100,30 @@ before). Sampled replies don't check guesses, but every decode step still runs t
 it, which a quick check put at 18% on one host and 15% on two; leaving the layer out of those steps means keeping its own state
 whole (its cache and the row waiting for its next token), so it waits for a measurement of where those steps' time goes.
 
-With `bf16` read from disk on one host, the layer that guesses gains at both host classes' tunings, ms a token after the first
-eight rounds, four runs an arm: 31.4 to 32.3 against 38.7 to 39.3 on the 64 GB host (38 GiB), 53.8 to 54.6 against 67.8 to 68.2 on the
-48 GB one (24 GiB, copies on two disks); the 33-token prompt, 512 tokens. Launches of 50 µs that keep the GPU awake, the default
-now, took the 48 GB host's decode at its later tuning from 46.49 to 42.43 ms a token against 500 µs, its prompts level
-([measured](benchmarks/backends/keep-awake-launch-length.md)).
+On the 64 GB host alone, earlier, `bf16` read from disk at its tuning (38 GiB), ms a token after the first eight rounds, four runs
+an arm: 31.4 to 32.3 with its layer that guesses against 38.7 to 39.3 without (recorded only here). Launches of 50 µs that keep the
+GPU awake, the default now, took the 48 GB host's decode at its tuning then from 46.49 to 42.43 ms a token against 500 µs, its
+prompts level ([measured](benchmarks/backends/keep-awake-launch-length.md)).
 
-The n-gram tables' rows, read with the file cache bypassed and kept in rheon's own cache (512 MiB a table), cost little. On the 48 GB
-host, its file cache purged before each of three runs, whole runs counted: the 33-token prompt and 512 tokens asked for 9,176 rows in
+Earlier: the n-gram tables' rows, read with the file cache bypassed and kept in rheon's own cache
+(512 MiB a table), cost little. On the 48 GB host, its file cache purged before each of three runs, whole runs counted: the 33-token prompt and 512 tokens asked for 9,176 rows in
 273 gathers, 16% already in memory, and gathers waited 9 to 48 ms for reads in all, against about 28 s; the 2,266-token prompt (after a
 one-token warm-up) and 32 tokens asked for 33,848 rows and waited 0.46 s, against 20.2 s for the timed prompt alone. A table
 holds far more rows than were asked, so none was dropped: every row read was the first ask for it, and a different keeping rule
 wouldn't change these reads. Reading a prompt's rows sooner could hide at most the time gathers waited.
 
-Where decode's time goes there, from every command buffer's GPU times (`host.gpu_times`), guessing on, over a window of 400 tokens'
-time (400 × the ms a token) ending at the last buffer's end: 53.4 ms a token, 25.4 of them inside the engine's command buffers (1,505
-launches in 23 buffers) and 28.0 outside them. Of that 28.0, 24.7 came before buffers that had to wait, when the host reached them, for
-something not done yet (experts still being read, the store's waits), and 3.3 before buffers that didn't. A buffer started about 30
-µs after it was committed. With guessing off: 68.3 ms, 37.0 inside buffers, 25.5 before buffers that waited, 5.8 before others.
-The GPU time of a command buffer of 32 × 32 `gemv`s of one row, over their count, on that host (the ignored test `launch_cost`): 3.4
-to 7.4 µs a launch when each reads the one before (10 to 1,000 launches), 0.2 to 0.4 when none does (10 to 1,000).
+Where decode's time goes on the 48 GB host, `bf16` read from disk as above, from every command buffer's GPU times
+(`host.gpu_times`), one diagnostic run each, over a window of 128 × the ms a token after the first eight, ending at the last
+buffer's end ([measured](benchmarks/backends/where-decode-time-goes.md)):
+with guessing on, 40.0 ms a token, 25.8 of them inside the engine's command buffers (749 launches in 24.7 buffers) and 14.2 idle
+before them, 9.6 before buffers that had to wait for something not done yet (experts still being read, n-gram rows) and 4.6
+before others. With guessing off: 50.9 ms, 35.2 inside buffers (1,340 launches in 44.2 buffers), 8.9 idle before buffers that
+waited and 6.8 before others. Over a window of 400 tokens' time, the idle time before buffers that waited is 10.4 ms a token against an earlier 24.7
+(at 53.4 ms a token), and the time inside buffers level (25.2 against 25.4). The GPU time of a command buffer of 32 × 32 `gemv`s of
+one row, over their count, on that host (the ignored test `launch_cost`): 3.0 to 7.1 µs a launch when each reads the one before (10
+to 1,000 launches), 0.2 to 0.4 when none does.
 
-Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 to 25.6 ms a token choosing on the device, against
+Earlier, sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 to 25.6 ms a token choosing on the device, against
 28.5 to 29.2 with the host choosing and 37.3 to 42.5 with the host sorting the whole row as before; the same ids
 ([measured](benchmarks/text/sampled-picks.md)).
 
@@ -95,7 +135,7 @@ Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 
 | [Qwen4](https://github.com/cylewitruk/rheon/issues/313) | Built, and runs on its real checkpoint ([records](../crates/rheon-arch-qwen4/README.md#measured)); next: tiled products for prompt speed, a comparison with llama.cpp, and what wasn't measured (energy, landing alone, long contexts, and its index's queries left out where every block fits, built: [#166](https://github.com/cylewitruk/rheon/issues/166)) |
 | [Qwen3.5 with experts](https://github.com/cylewitruk/rheon/issues/165) | Runs made-up on the CPU and Metal, and through the builder on the CPU; next: the real 35B, `rheon run` listing it, and the comparison with MLX on the same files |
 | [CUDA](https://github.com/cylewitruk/rheon/issues/170) | Written and tested on the CPU's terms; its 167 device tests, 137 in its crate (one of them needs two GPUs) and 30 of the families' models, wait for a GPU, then what memory of its own changes, and a real model |
-| [DeepSeek-V4.1](https://github.com/cylewitruk/rheon/issues/338) | Runs whole, made-up, on the CPU and Metal, and its real checkpoint by token ids on one host; on a cut of that, the CPU's logits are the authors' without error, with their `f32` sums taken in rheon's order and their picks followed (rheon's own differ at exact ties only; [records](../crates/rheon-arch-deepseek4/README.md#measured), [where it differs](design/numbers.md#deepseek-v41)). On CUDA it is written, and run on no device. Its model is its spec, its hand loader gone: the made-up model's logits and kept states after each step that loader recorded hold on the CPU and Metal in both profiles ([baselines](../crates/rheon-arch-deepseek4/tests/fixtures/baselines/README.md)), and its checkpoint's capture is bitwise the loader's ([record](benchmarks/decoder/deepseek4-by-spec.md)). Next: its chat format and serving, its real folder through [today's builder](https://github.com/cylewitruk/rheon/issues/130), then its speed, memory and reads |
+| [DeepSeek-V4.1](https://github.com/cylewitruk/rheon/issues/338) | Runs whole, made-up, on the CPU and Metal, and its real checkpoint by token ids on one host; on a cut of that, the CPU's logits are the authors' without error, with their `f32` sums taken in rheon's order and their picks followed (rheon's own differ at exact ties only; [records](../crates/rheon-arch-deepseek4/README.md#measured), [where it differs](design/numbers.md#deepseek-v41)). On CUDA it is written, and run on no device. Its model is its spec, its hand loader gone: the made-up model's logits and kept states after each step that loader recorded hold on the CPU and Metal in both profiles ([baselines](../crates/rheon-arch-deepseek4/tests/fixtures/baselines/README.md)), and its checkpoint's capture is bitwise the loader's ([record](benchmarks/decoder/deepseek4-by-spec.md)). Its speed and peak memory on the 48 GB host, through its test ([record](../crates/rheon-arch-deepseek4/docs/speed-on-one-host.md)). Next: its chat format and serving, its real folder through [today's builder](https://github.com/cylewitruk/rheon/issues/130), then [its reads and its speed through `rheon`](https://github.com/cylewitruk/rheon/issues/341), and copies on a second disk once `rheon migrate` knows the family |
 | [Backward passes](https://github.com/cylewitruk/rheon/issues/322) | Built ([how it works](design/training.md), [records](benchmarks/training/README.md)): backward plans derived from forward ones; LoRA as terms on a model's products, on the CPU and Metal, and on CUDA with the CPU in the device's place; the CPU's backward of what a Llama needs; and a trainer (`rheon-train`): LoRA on a made-up Llama on the CPU, one sequence a step, its gradients and an Adam update within 10^-5 and 10^-6 of its authors' code in `torch`, every factor near numerical gradients, stopping and going on bitwise a run that never stopped, also from a save whose folder failed to sync; the gated feed's and attention's gradients in `bf16` within 2e-2 of autograd in `f32`, and Qwen3.5's backward plan over one, two and three ranks. Next: [replays and sequences longer than a step](https://github.com/cylewitruk/rheon/issues/323), then experts; and the checks that what is built left, each in its step |
 | Planned | [Qwen3.8-Flash-Next](https://github.com/cylewitruk/rheon/issues/306), whose layers Qwen4 brought; [agent benchmarks](https://github.com/cylewitruk/rheon/issues/316); [several conversations, the main one first](https://github.com/cylewitruk/rheon/issues/160), after the agent benchmarks' queueing measurements; [composable KV caches](https://github.com/cylewitruk/rheon/issues/346), paging resident state, and NVMe backing only if read traces and landing costs say so; [loaded picks first](https://github.com/cylewitruk/rheon/issues/167), a parked experiment; quantizing in `rheon migrate`, which alone will quantize |
 
@@ -109,11 +149,11 @@ Built, and measured where a row says so. What a plan leaves open is in the plan;
 | [The CPU's batches hold their memory](design/backends.md#cpu-backend) | Built: each command records the buffers it reads and writes, and each part of a batch, between its waits, holds them through `rheon-queue`'s grants, as a GPU queue does; the host's reads and writes wait for it. The CPU passes the whole buffer contract but a backend's own overwrite. About 0.1 µs a command: a layer's step 0.2% slower, batches of 32 tiny commands from 11 to 14 µs ([measured](benchmarks/backends/cpu-batches-hold-memory.md)) |
 | [A failed read, from another source](design/experts.md#expert-streaming) | Built: a piece whose read fails at a source with an I/O error is read again whole from each other source holding the expert, until one serves it; with every source failed, the error names each one's folder and cause, or is the one source's own where only one holds the expert. Tested on the CPU backend on macOS; fault overhead and demand tails not measured |
 | Every affine width | Done: MLX's affine weights at 3, 5 and 6 bits as well as 1, 2, 4 and 8, each row one stream of bits, on the CPU and Metal ([backends](design/backends.md#kernels)), and read so on CUDA, not run on a GPU. MLX's kernels give MLX's bytes on one Apple silicon GPU (MLX 0.32.4), rheon's own agree with them or the CPU as at other widths, and a made-up model's log probabilities at 3 and 6 bits are its plain values' within the limits on both. Left: [timing each width](https://github.com/cylewitruk/rheon/issues/236), and [Qwen3.8's mixed checkpoint](https://github.com/cylewitruk/rheon/issues/312) |
-| The reduce round | Done: shared test support (`rheon-testing`, and `testing` features with each crate's fixtures), experiments retired after they were verified, crates folded (`rheon-layers`, core's `pass`, `rheon-transport`'s `inproc`), Llama's, GLM-5's and Qwen4's wiring moved into their crates, chat formats' call grammar and argument typing shared in `rheon-chat`, a readme for every crate, 24 plans closed and 14 cut down to what is open. Then: device tests against the CPU that Metal and CUDA repeated written once (`rheon_testing::ops`), the CPU in the buffer contract, and fixtures read through their owners' `testing` features. Left: [the headline numbers measured again](https://github.com/cylewitruk/rheon/issues/132), [test support](https://github.com/cylewitruk/rheon/issues/133) for the families whose devices make different claims, and [merges and splits](https://github.com/cylewitruk/rheon/issues/134) weighed; of those, the queue plumbing that Metal and CUDA both wrote is in `rheon-queue`, and the argument checks the backends repeated are in the crates that own their operands |
+| The reduce round | Done: shared test support (`rheon-testing`, and `testing` features with each crate's fixtures), experiments retired after they were verified, crates folded (`rheon-layers`, core's `pass`, `rheon-transport`'s `inproc`), Llama's, GLM-5's and Qwen4's wiring moved into their crates, chat formats' call grammar and argument typing shared in `rheon-chat`, a readme for every crate, 24 plans closed and 14 cut down to what is open. Then: device tests against the CPU that Metal and CUDA repeated written once (`rheon_testing::ops`), the CPU in the buffer contract, and fixtures read through their owners' `testing` features. Left: of [the headline numbers measured again](https://github.com/cylewitruk/rheon/issues/132), measured on 2026-12-20 but Qwen4 on two hosts; [test support](https://github.com/cylewitruk/rheon/issues/133) for the families whose devices make different claims, and [merges and splits](https://github.com/cylewitruk/rheon/issues/134) weighed; of those, the queue plumbing that Metal and CUDA both wrote is in `rheon-queue`, and the argument checks the backends repeated are in the crates that own their operands |
 | The plan audit | Done: nine plans closed, their contracts moved to the design (guessing ahead's pairs and decision, training's promises, a Native qualification) and their measurements to records ([guessing ahead](../crates/rheon-arch-glm5/docs/guessing-ahead.md), [loaded picks first](benchmarks/experts/loaded-picks-estimate.md)); twelve cut to what is open. What they left is in one issue each: [#156](https://github.com/cylewitruk/rheon/issues/156) to [#168](https://github.com/cylewitruk/rheon/issues/168), four of them parked ideas (helpers, saving, what may change answers, loaded picks first) |
 | [Families depend up](design/crates.md#tests) | Built: the builder knows no family and is behind no feature, over a made-up family its own tests run on; GLM-5's, Llama's and Qwen4's wiring in their crates; the engine's suites, each family's device tests in its crate, and core's tests over a stand-in backend. Left: DeepSeek-V4.1's wiring ([#345](https://github.com/cylewitruk/rheon/issues/345)), and backends listed once, which the program needs before it offers one that lacks some model's ops ([remaining work](roadmap.md#remaining-work-by-area)) |
 | [From the trial into rheon](benchmarks/two-hosts/from-the-trial.md) | Done: the builder's engines give the trial program's tokens at its speed, the small channel between hosts without copies ([measured](benchmarks/two-hosts/split-over-two-hosts.md#without-copies-against-copied)); the first step after a prompt costs one cold round (about 60 to 240 ms more than the next) |
-| [Paletted scales and biases](design/experts.md#palettes) | Built: a copy whose experts keep each distinct scale and bias once, every product reading it with the plain matrix's bytes on the CPU and Metal (on every real expert of GLM-5.3, on both hosts) and on CUDA, whose tests wait for a GPU. On two hosts GLM-5.3-Flash decodes 12.8% faster with it (95.4 to 83.4 ms a token) and reads prompts 6.9% faster, the same tokens; over 24 other prompts 12.6% and 8.6% ([measured](benchmarks/experts/paletted-two-hosts.md)). Its preset migrates to it. Qwen4's 4-bit experts grow 5.6% and run 3.5% slower than from a plain copy ([measured](benchmarks/experts/paletted-qwen4.md)). Ranks of paletted and plain copies give one rank's tokens, on the CPU. |
+| [Paletted scales and biases](design/experts.md#palettes) | Built: a copy whose experts keep each distinct scale and bias once, every product reading it with the plain matrix's bytes on the CPU and Metal (on every real expert of GLM-5.3, on both hosts) and on CUDA, whose tests wait for a GPU. On two hosts GLM-5.3-Flash decodes faster with it at equal budgets, the same tokens ([latest numbers](#latest-numbers)); over 24 other prompts, earlier, 12.6% and prompts 8.6% ([measured](benchmarks/experts/paletted-two-hosts.md)). Its preset migrates to it. Qwen4's 4-bit experts grow 5.6% and run 3.5% slower than from a plain copy ([measured](benchmarks/experts/paletted-qwen4.md)). Ranks of paletted and plain copies give one rank's tokens, on the CPU. |
 | [Aligned reads and contiguous copies](design/experts.md#contiguous-copies) | Built and measured: the store's recording and a replay on the real store; aligned reads, 24% off the mean wait in the replay and 15% more tokens a second on two Apple silicon hosts, on there ([measured](benchmarks/experts/aligned-reads.md)) and off on Linux until [a Linux host measures them](https://github.com/cylewitruk/rheon/issues/127); composed sources (`store.sources`) and origins; the `migrate` tool (contiguous experts, optionally a whole model folder; checksums opt-in, several threads: 164 GiB in under 2 minutes). With contiguous copies on both hosts, decode was 2% faster than with the routing host's plain folder (95.3 against 97.2 ms a token, before and after; [measured](benchmarks/experts/contiguous-copies.md)), so they stay opt-in; reading whole records was slower and is off unless set. Qwen4 `bf16` on one 48 GB host: a copy decodes 6% and reads prompts 21% faster than the checkpoint, and on two disks 23% and 76%; on two hosts, preloaded, copies start 27% sooner ([measured](benchmarks/experts/copies-qwen4.md)) |
 | [The builder's steps](design/composition.md#builder) | Built: models apart from their families, settings read by the part they belong to, tensors in any format rheon has held against their files, a step for what keeps experts, one for other ranks and what each of them holds, and memory that a store divides; a store reads experts from its folder's files or from the tensors it is given (`Given`), the same bytes alone and over ranks, stacked or in a folder of their own. Left: the link over RDMA into its own crate ([#129](https://github.com/cylewitruk/rheon/issues/129)), and GLM-5.3-Flash's and DeepSeek-V4.1's real folders and two hosts through it ([#130](https://github.com/cylewitruk/rheon/issues/130)) |
 | [Escaped experts](design/experts.md#escaped-matrices) | Built: the codec, escaped copies a migration writes and verify checks; Metal reads escaped experts in place, decodes first for other products and for an expert's own launch of 32 rows or more, and routes dense experts on the device; CUDA decodes first (its tests wait for a CUDA device); ranks of plain and escaped experts give one plain rank's bytes. A call's dense experts in one launch made Qwen4 `bf16` decode 1.2 to 2.0% faster ([measured](benchmarks/backends/dense-experts-together.md)). Escaped copies at the budget's slots against plain, Qwen4 `bf16` ([measured](benchmarks/experts/escaped-experts.md#through-the-engine)): on the 48 GB host alone, 14.1% less time a token and 14.9% less a prompt; on the 64 GB host alone, 9.4% and 36.2% less; on two hosts at 24 GiB each, 10.6% and 9.2% less; two hosts holding every expert take 9.2% and 25% more, so they stay plain. Left: the mixed prompts, which decide the preset ([#128](https://github.com/cylewitruk/rheon/issues/128)) |
@@ -122,7 +162,7 @@ Built, and measured where a row says so. What a plan leaves open is in the plan;
 | [Models composed in code](design/composition.md#models-composed-in-code) | Done: a model described once in Rust is laid out, loaded and run from that, alone or over ranks, and Llama, Qwen3.5, Qwen4 and DeepSeek-V4.1 are their specs; a family's model is given its config in code ([builder](design/composition.md#builder): `with_config` holds it to its folder's file, `override_config` doesn't), run and checked once before a tensor is opened; ranks of a family's model that is its spec agree on the spec they serve, whatever its config's source, and ranks that both trust each other (`build.validation`) compare nothing of the model, its tensors still held to their shapes, on the CPU. Left, for the first model that needs each ([#268](https://github.com/cylewitruk/rheon/issues/268)): what a value is, leaving the stream by replacing, new ways to pass values, a stream of another type, latent experts, two kinds of mixers that share a state, and a composed model with text |
 | [Text in, text out](design/text-and-serving.md) | Done |
 | [An OpenAI-compatible server](design/text-and-serving.md#the-server) | Done: Chat Completions whole and streamed, usage, log probabilities, cancellation and back-pressure, tool calls and every tool choice over several turns, models, health, refusals and the queue; Responses whole and streamed, with held responses and sealed reasoning; on a made-up model. `rheon serve`, and Codex CLI over Responses, Pi and mini-swe-agent over Chat Completions completing tool turns on Qwen4 (served by the program `rheon serve` replaced) and GLM-5.3-Flash, on one host and two; a lost peer stops the engine and health ([recorded](benchmarks/serving/agent-harnesses.md)). Text completions, whole and streamed, of a raw prompt of text or ids, with legacy log probabilities. Telemetry: a line per request with its label, times to each generated id, settings, reuse and call counts, also when cancelled or failed |
-| [From a folder, text in and out](design/text-and-serving.md#the-program) | Done: the builder (`rheon::Engine`) over a family contract (`rheon::family`), with Qwen4 (with experts and dense), GLM-5 and Llama as families: GLM-5 and Qwen4 give the ready-made engines' bytes on Metal, and made-up Llama and Qwen4 folders their engines made by hand on the CPU, alone and on ranks of uneven budgets (Llama's path on Metal is built, not shown); text through it (chat, raw and ids), GLM-5's and Qwen4's conversations their authors' ids; the `rheon` program (`run`, `serve`, `migrate`, `verify`), detecting a folder's family, on Metal the same ids, guesses and link counts as the examples it replaced, every difference's mean below zero, Qwen4's prompt on one host within ±1% and the other five intervals inconclusive ([measured](benchmarks/text/rheon-against-the-examples.md)); the `reference` and `mixed` prompt sets in `bench/prompts`, and the measuring skill's scripts over `rheon`. GLM-5 decoded at 93 ms a token there against the [paletted copies' record](benchmarks/experts/paletted-two-hosts.md)'s 83.4, as that record's own build did by then; a budget control implicates memory pressure on the routing host. The examples are gone but `qwen4-quantize` |
+| [From a folder, text in and out](design/text-and-serving.md#the-program) | Done: the builder (`rheon::Engine`) over a family contract (`rheon::family`), with Qwen4 (with experts and dense), GLM-5 and Llama as families: GLM-5 and Qwen4 give the ready-made engines' bytes on Metal, and made-up Llama and Qwen4 folders their engines made by hand on the CPU, alone and on ranks of uneven budgets (Llama's path on Metal is built, not shown); text through it (chat, raw and ids), GLM-5's and Qwen4's conversations their authors' ids; the `rheon` program (`run`, `serve`, `migrate`, `verify`), detecting a folder's family, on Metal the same ids, guesses and link counts as the examples it replaced, every difference's mean below zero, Qwen4's prompt on one host within ±1% and the other five intervals inconclusive ([measured](benchmarks/text/rheon-against-the-examples.md)); the `reference` and `mixed` prompt sets in `bench/prompts`, and the measuring skill's scripts over `rheon`. GLM-5 decoded at 93 ms a token there against the [paletted copies' record](benchmarks/experts/paletted-two-hosts.md)'s 83.4, as that record's own build did by then; a budget control implicated memory pressure on the routing host, and it was measured again at 36 GiB ([latest numbers](#latest-numbers)). The examples are gone but `qwen4-quantize` |
 | [Shared reads](design/backends.md#which-kernel) | Built and measured: dense forward products of three rows or more read each weight once for up to 8 rows, `gemv`'s bytes; Qwen4 `bf16` prompts 9 to 25% faster (16% on the 48 GB host with the final build), decode within 1% on the 48 GB host and two hosts ([measured](benchmarks/backends/shared-reads.md#through-the-engine)) |
 | [GLM-5's sparse attention by parts](design/ready-made.md#reading-the-past) | Built and measured: GLM-5 on the decoder, its latent attention composed of shared parts with every recorded byte kept, and the backends' whole latent ops removed. On Metal the parts met their bar against both forms of the whole op, no case more than 5% slower and ahead on segmented decode at long histories, four sequences and Replay's long prompts ([measured](benchmarks/backends/latent-attention-by-parts.md)), with launches that keep the GPU awake 50 µs, the default since ([measured](benchmarks/backends/keep-awake-launch-length.md)); Metal's copies after a launch stay blits, kernels there were [slower](benchmarks/backends/copies-after-a-launch.md). Left: latent keys as a `Keys` choice ([families](design/families.md#where-we-lean-towards-the-first-models)) |
 

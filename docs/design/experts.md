@@ -298,7 +298,7 @@ escape whose exponent is stored apart (`rheon_core::escaped`). Every output is b
 
 ## Why: measured
 
-GLM-5.3-Flash in 4 bits (169 GB) decoding on two Apple silicon hosts linked by Thunderbolt, each reading its experts
+GLM-5.3-Flash in 4 bits (169 GiB) decoding on two Apple silicon hosts linked by Thunderbolt, each reading its experts
 from its own SSD, greedy, in ms a token, unless noted.
 
 | Decision | Effect |
@@ -312,7 +312,7 @@ from its own SSD, greedy, in ms a token, unless noted.
 | Each row of a check gets its own guesses, four layers ahead (8, 6, 4, 2 experts) | 109.4–109.5 to 106.1–108.1, the same text ([measured](../benchmarks/experts/where-loading-waits.md)) |
 | Starting with the experts already loaded (`MoeEarly`) | 8 layers on one GPU: 24 to 27% less time, and the same with none loaded ([measured](../benchmarks/backends/chain-of-layers.md#starting-early-from-a-list-as-built)). Not with real loads, and in no ready-made engine |
 | What each piece is worth, one off at a time | All on 104.4–107.1, all off 177–183. GPU kept awake +45, router guesses +21, the model's own guesses +12, second disk +8, pieces +6, each row's guesses +4 ([measured](../benchmarks/experts/what-each-piece-is-worth.md)) |
-| Scales and biases stored as a palette, 7.7% more experts in the same room ([measured](../benchmarks/experts/paletted-two-hosts.md)) | 95.4 to 83.4 (prompts 6.9% faster), the same text; at equal room, 89.8 from smaller reads alone |
+| Scales and biases stored as a palette, 7.7% more experts in the same room ([measured](../benchmarks/experts/paletted-two-hosts.md), [again](../benchmarks/experts/paletted-two-hosts-again.md)) | 98.6 to 85.8 at equal budgets of 36 and 33 GiB (13.05% less time a token, 8.4% less prompt time), the same text; earlier 95.5 to 83.4 at 40 and 33 GiB, and 89.8 at equal slots |
 | 24 prompts of other kinds, all on against all off | 104.3 ± 6.1 against 219.3 ± 8.4 (2.12×; short prompts 2.18×), the same text in every pair; 2.71 against 2.37 J a token ([measured](../benchmarks/experts/what-each-piece-is-worth.md#24-prompts-all-on-against-all-off-with-power)) |
 
 How often a later layer's router, on an earlier layer's rows, names a row's 8 experts of 288: 70.6, 61.2, 55.3 and

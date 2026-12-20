@@ -64,19 +64,20 @@ let mut ready = Engine::for_model::<DeepSeek4>()
   sums are taken in rheon's order and rheon follows their picks; its own differ at exact ties only.
 - **The whole checkpoint,** DeepSeek-V4.1-Flash-1017: 64 greedy tokens after each of two prompts, by ids, through the builder on
   a 48 GB Apple silicon host's GPU (an ignored test of `crates/rheon/tests/deepseek4.rs`, which prints each run's timings and
-  takes the program's settings, as [the checkpoint](docs/the-checkpoint.md) says); no reference ran it. Not through `rheon`, its
-  speed not measured, and its folder not opened by today's builder ([#130](https://github.com/cylewitruk/rheon/issues/130)).
-  `crates/rheon/tests/deepseek4_capture.rs`, ignored, writes every row's logits of each step of a fixed prompt and the ids read
-  after it through the builder on Metal, to compare two revisions bitwise.
+  takes the program's settings, as [the checkpoint](docs/the-checkpoint.md) says); no reference ran it. On an Apple M4 Pro (48 GB)
+  with 16 GiB of slots it decodes at about 526 to 556 ms a token, close to an Apple M4 Max (64 GB)
+  ([measured](docs/speed-on-one-host.md)). Not through `rheon`, and its folder not opened by today's builder
+  ([#130](https://github.com/cylewitruk/rheon/issues/130)). `crates/rheon/tests/deepseek4_capture.rs`, ignored, writes every row's
+  logits of each step of a fixed prompt and the ids read after it through the builder on Metal, to compare two revisions bitwise.
 - **Open,** in [its plan](https://github.com/cylewitruk/rheon/issues/338): its chat format and serving, the real folder through
-  today's builder, its speed, memory and reads, and CUDA. On CUDA it would fail at its first layer of picked attention
+  today's builder, its reads and its speed through `rheon`, and CUDA. On CUDA it would fail at its first layer of picked attention
   ([#122](https://github.com/cylewitruk/rheon/issues/122)).
 
 ## Measured
 
 DeepSeek-V4.1's device work on Metal, measured alone, and its distance from the authors' code: the made-up model's, and that of a cut
-of the real checkpoint. The whole checkpoint has run by token ids; its speed isn't
-[measured yet](https://github.com/cylewitruk/rheon/issues/341).
+of the real checkpoint. The whole checkpoint has run by token ids, and its speed and memory were measured on one host through its
+test; its reads [aren't yet](https://github.com/cylewitruk/rheon/issues/341).
 
 Its own records are in [`docs/`](docs); the others were measured on it under a [subject](../../docs/benchmarks/README.md).
 
@@ -87,6 +88,7 @@ Its own records are in [`docs/`](docs); the others were measured on it under a [
 | [The index on Metal](docs/index-on-metal.md) | Its pieces alone: scores of up to 1,048,576 entries, picks by counting against a threshold, masked and not, candidates and gated pools |
 | [A made-up model against the authors' code](docs/against-the-authors-code.md) | On the CPU: each part alone, every layer's writes, scores and attention, and each row's logits, in `Replay`; of `Native`, its read and its index, each apart; and [Metal against the CPU](docs/against-the-authors-code.md#metal-against-the-cpu) |
 | [A cut of the real checkpoint](docs/a-cut-of-the-checkpoint.md) | 26 layers of 16 experts with the real weights, prompts of 15 and 1,200 ids: the CPU against the authors' code, also where candidate blocks are left out; Metal against the CPU [stage by stage](docs/a-cut-of-the-checkpoint.md#metal-against-rheons-cpu-stage-by-stage); and Metal [run through](docs/a-cut-of-the-checkpoint.md#run-through-reported), reported |
+| [Its speed on one host](docs/speed-on-one-host.md) | The whole checkpoint on a 48 GB host alone through its greedy test, at 16 and 20 GiB of slots, experts guessed ahead and not: prompt seconds, ms a token, peak memory, the ids |
 | [The checkpoint](docs/the-checkpoint.md) | Its settings and sizes; and, observed [whole](docs/the-checkpoint.md#run-whole-observed) on a 48 GB host, no reference running it: its tensors as stored, and 64 greedy tokens after prompts of 15 and 705 ids |
 
 ## To know

@@ -50,7 +50,7 @@ Beside the order, more models and backends:
 | [CUDA](https://github.com/cylewitruk/rheon/issues/170) | Written; waits for a GPU: its device tests, then a real model |
 | [Qwen3.8-Flash-Next](https://github.com/cylewitruk/rheon/issues/306) | Planned. Its layers are Qwen4's, which are built; its checkpoint is not read yet |
 | [Qwen4](https://github.com/cylewitruk/rheon/issues/313) | Runs its real checkpoint; next tiled products and a comparison with llama.cpp |
-| [DeepSeek-V4.1](https://github.com/cylewitruk/rheon/issues/338) | Runs its real checkpoint by token ids on one host, and a cut of it as the authors' code does; next its chat format and serving, then its measurements |
+| [DeepSeek-V4.1](https://github.com/cylewitruk/rheon/issues/338) | Runs its real checkpoint by token ids on one host, its speed on that host measured through its test, and a cut of it as the authors' code does; next its chat format and serving, then its reads and speed through `rheon` |
 | [Text in, text out](design/text-and-serving.md) | Done: tokenizers, chat formats, reading replies, choosing tokens, stopping |
 | [An OpenAI-compatible server](design/text-and-serving.md#the-server) | Done: Chat Completions, Responses, text completions, Models and every function-tool choice, and `rheon serve` with agent harnesses on Qwen4 and GLM-5.3-Flash; telemetry to each generated token. What it left is under [remaining work](#remaining-work-by-area) |
 | [From a folder, text in and out](design/text-and-serving.md#the-program) | Done: the builder, from a model folder, over a family contract; text prompts and replies by default; one program, `rheon`, in place of the model-specific examples, which are gone |
