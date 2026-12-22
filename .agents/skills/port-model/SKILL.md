@@ -94,35 +94,47 @@ An order that has worked, each step ending in a test that shows something; drop 
 
 Review the plan until clean (Review, below) before building, then start if the user has said to.
 
+## Family integration
+
+- **Place the family.** Keep its model, builder adapter (`family` module) and preset in its `rheon-arch-*` crate.
+  It depends on `rheon`, stays generic over formats and names no backend. Register the model, supported formats and
+  preset in the program's list. Keep family selection out of `rheon` features and platform code in backends.
+- **Resolve the running configuration.** Implement [`Family`](../../../crates/rheon/src/builder/family.rs). Apply
+  options once in `Family::running`. Share `Config::validate` between parser and `Family::validate`. Check tensor names
+  (`names`), expert matrices (`experts`) and which tensors are experts', tables or unused (`reads`).
+- **Build the spec.** Where pieces have descriptions, implement `rheon::family::Specced` and reuse the spec's loading
+  contract. See [Qwen3.5](../../../crates/rheon-arch-qwen35/src/spec.rs) for routed experts built with
+  `spec::build_with`, a catalog and a store. Follow [new-capability](../new-capability/SKILL.md#pieces-in-a-composed-model)
+  for descriptions, arithmetic and rank comparison. Keep family-specific pieces in the family crate.
+  Share the spec function across variants where possible, as
+  [Qwen4](../../../crates/rheon-arch-qwen4/src/spec.rs) does with `Follows`.
+- **Allow replacement through the preset.** For a spec-based family, default the model's choices to its preset.
+  Accept `C: Alike<P>` and use `Spec::chosen`, as in [Qwen3.5](../../../crates/rheon-arch-qwen35/src/family.rs).
+  Check tensor names, shapes and behavior separately. `Alike` checks compatible descriptions and expert kind.
+  For different descriptions use [`Engine::composed` or a separate family](../../../docs/design/composition.md#builder).
+- **Check what each rank needs.** A spec that needs the folder's tokenizer requests it via `Specced::TOKENIZER`.
+  Ranks compare the serving spec (`Specced::served`) and shared settings (`Specced::shared`). For a hand-loaded
+  model with routed experts, implement `Told` for rank agreement. If migration needs experts the model never runs,
+  use [`Spec::declare_records`](../../../crates/rheon-decoder/src/spec/mod.rs) so the decoder loads no router or
+  stream entry for them. Validate the running spec in full.
+- **Qualify the port.** Exercise the production loader for each format in scope. Check
+  [exactness at each level](../new-capability/SKILL.md#5-composition-invariance) and report which combinations of
+  backend, format, arithmetic and hardware the tests cover. Keep made-up model results separate from real checkpoints.
+
 ## Each step
 
 1. **Design.** If the step's body isn't exact enough to implement, write its design into it first and review that. While a design
    is open, advance only work an accepted design already covers.
-2. **Build.** Reuse before writing. Keep platform specifics in backends, model specifics in the `arch-*` crate: its model, and
-   its family and models for the builder in the crate's `family` module, with a preset. That crate depends on `rheon` and names no
-   backend; no feature of `rheon` turns a family on, and the program offers a model by an entry in its list, which names the formats it is
-   read in and the preset. The family is generic over the format, names none, and says where checkpoints keep its tensors
-   (`Family::names`), the matrices of the experts it loads (`Family::experts`), and which tensors are experts', tables, or never loaded,
-   as a vision tower's (`Family::reads`), each of the config that runs: the family applies its options to its config once
-   (`Family::running`) and checks it with its architecture's own `Config::validate`, which its parser calls too (`Family::validate`). A model whose pieces have descriptions is its spec instead: its crate reads its config and makes the spec of it,
-   which also composes in code (`Spec`, `Engine::composed`), dense as Llama's, or with routed experts, built of its catalog and store
-   by `spec::build_with`, as Qwen3.5's is; its family's model implements `rheon::family::Specced` (its choices and its spec of its
-   config) in place of the builder's loading contract, which it then has of its spec, and runs with the resolved spec; its new pieces are described and loaded by themselves ([composition](../../../docs/design/composition.md#models-composed-in-code)).
-   A family of several models writes one spec function for all, generic over a choice of its own that says what differs, as Qwen4's
-   (`Follows`) does for its dense and routed models; where a migration takes experts the model doesn't run (a layer that guesses of a
-   kind rheon doesn't run), a records-only spec declares them (`Spec::declare_experts`) and only the running spec is checked whole.
-   A family's own pieces are described in its crate, as DeepSeek-V4.1's attention and n-grams are. What its spec needs beside the
-   config is an argument of it (DeepSeek-V4.1's token map, of the tokenizer `Specced::TOKENIZER` asks the folder for); a rank that
-   serves prepares the spec it serves (`Specced::served`: DeepSeek-V4.1's records' spec, without n-grams), which ranks compare, and
-   what ranks share of the folder beside it is `Specced::shared`'s. A family's model that isn't its spec runs over ranks by
-   `rheon::family::Told`, whose defaults compare its `config.json`.
+2. **Build.** Follow the [family integration steps](#family-integration). Before changing how an existing model runs,
+   [preserve its bytes](../reference-fixtures/SKILL.md#preserving-existing-bytes) on the original path. Compare the
+   replacement on the same steps, including retained state, before retiring the old path.
 3. **Prove the tests.** For a new test of a bug or an invariance, run it against the code with the bug put back: it must fail.
 4. **Sweep.** Before each round: look for duplicated code the round adds or leaves (a reader copied into a second crate, say) and
    remove it; search the diff, case-insensitively, for private names and local paths; check every scripted edit actually applied
    (an edit anchored on text that a formatter reflowed fails silently).
-5. **Gates.** Run the checks defined by the repository's current CI workflows (`.github/workflows/`), all of them, including jobs
-   for crates outside the main workspace: formatting, clippy with all features and with each feature alone and none, tests, doctests. Code under `cfg(unix)` or a target needs a
-   check on another target too. Device tests follow `AGENTS.md`: say where each ran.
+5. **Gates.** Check the [current CI jobs](../../../.github/workflows/ci.yml), including crates outside the workspace.
+   Run formatting, Clippy with all features, each alone and none, nextest and doctests. Check target-specific code
+   on the affected platforms. Report where each check ran and what still needs another runner or device.
 6. **Review.** Send the round (Review, below). Close each finding by a fix, a supported dispute, or an explicit deferral the user or
    reviewer accepted. Resubmit substantive fixes until the reviewer adopts the round; note any final edits the reviewer agreed could
    go in without another pass.
@@ -179,5 +191,6 @@ there is none.
 
 Run the real checkpoint (bench-protocol), record the numbers in the family crate's `docs/`, listed in its readme and linked from
 status, and make sure no doc still credits an older tool for numbers rheon now produces. Then the plan closes, or a step that waits
-stays open, as [a plan's life](../../../AGENTS.md#a-plans-life) says. Before a pull request, run every CI job locally. If CI fails where local
-runs passed, compare what differs: a crate or job the local run skipped, or the runner's hardware (its GPU's NaN payloads, subnormals).
+stays open, as [a plan's life](../../../AGENTS.md#a-plans-life) says. Before a pull request, run each CI check available locally.
+Identify checks that need another runner. If CI fails where local runs passed, compare job and crate coverage and
+check hardware differences such as GPU NaN payloads and subnormal handling.

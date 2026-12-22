@@ -21,9 +21,10 @@ Who decides what:
 | ---- | ---- |
 | What the model computes | Its authors' public code, at a pinned version; never another engine's bytes |
 | What compressed weights mean | The format's own definition |
-| Where values round, in which order sums run | rheon's arithmetic profile, named with its version in plans, saved states and measurements |
+| Where values round, in which order sums run | rheon's declared arithmetic, including the profile, product weights and op-specific choices |
 
-A numerical claim is proven by a fixture; types prove only structure.
+Profiles have no version yet. Record the actual arithmetic and hardware with saved state and measurements.
+A fixture proves a numerical claim on the paths it exercises. See [qualification](../../../docs/design/numbers.md#qualification).
 
 ## Generators
 
@@ -34,7 +35,26 @@ A numerical claim is proven by a fixture; types prove only structure.
 - Import the authors' modules and run them; don't re-implement the model in the script. Offline (`HF_HUB_OFFLINE=1`), one thread,
   deterministic algorithms, seeded generators.
 - The docstring says what is written and why each size was chosen.
-- Commit the outputs (small safetensors and JSON). Record the reference version in the fixture.
+- Commit small synthetic outputs (safetensors and JSON) with the reference version. Keep captured tensors from real
+  checkpoints outside the repository.
+- Read local fixtures with [`rheon_testing::fixtures!`](../../../crates/rheon-testing/src/fixtures.rs). For another crate's
+  fixtures use its `testing` feature and accessor, as in [the CPU backend](../../../crates/rheon-backend-cpu/src/testing.rs).
+
+## Preserving existing bytes
+
+Before replacing a loader or implementation, capture the working path on a made-up model. Keep this regression check
+separate from the comparison with the authors' code.
+
+- Use [`rheon_testing::baselines`](../../../crates/rheon-testing/src/baselines.rs) to collect each step's scores and retained
+  state by name. Include partial acceptance and a fork where applicable. [GLM-5](../../../crates/rheon-arch-glm5/tests/baselines.rs)
+  keeps separate captures per profile and backend. Enable the `baselines` feature of `rheon-testing` when using
+  `baselines::writers` to name decoder states.
+- **Capture and verify separately.** [`Recorded`](../../../crates/rheon-testing/src/recorded.rs) overwrites expectations
+  whenever `RHEON_RECORD` is set, even to `0`. Scope it to the intended capture test on the original path. Unset it and
+  repeat that path to confirm the bytes, then check the replacement against the same files. Compare safetensors by named
+  tensors with `check_tensors` or `check_gpu_tensors`.
+- On another GPU kind, report the skipped recorded-byte assertion. Still exercise accuracy and repeatability, and
+  compare whole and split runs under fixed arithmetic. The GPU helper only handles the recorded comparison.
 
 ## Made-up models
 
@@ -87,13 +107,15 @@ Bounds earlier ports used, as examples, not defaults:
 
 ## Invariances
 
-Choose checks at the level that owns the promise, byte for byte on their own backend:
+Check repeatability for the same run. Test independence under fixed arithmetic on each backend that claims it.
+A Replay cut that changes rounding falls outside that claim.
 
-- **Every model:** a prompt read whole and in pieces with uneven cuts; decoding token by token against several rows checked at once,
+- **Model and state:** a prompt read whole and in pieces with uneven cuts; decoding token by token against several rows checked at once,
   kept in full and in part, then a fork; causality (a later token changes no earlier output); a sequence alone against the same
   sequence beside one of another length, its outputs and retained state byte for byte.
-- **Each optional execution capability** (guessing ahead, prefetch, a store): on and off, the model's tokens unchanged (composition
-  invariance). Parts the checkpoint's settings turn on are the model, not options.
+- **Each optional execution capability** (guessing ahead, prefetch, a store): on qualified paths with fixed arithmetic,
+  require identical committed token ids on and off. Compare logits and retained state directly wherever their bytes
+  are promised. Keep the checkpoint's own model options fixed.
 - **Placement and parallelism:** several emulated ranks with varying counts and uneven budgets, against one.
 - **Budgets, windows and blocks:** just below, at and past each edge.
 - **Recurrent state** (Mamba-like, delta layers): state carried over long runs and across cuts, against one pass.
@@ -108,6 +130,9 @@ empty and single-row inputs.
 
 ## Device tests
 
+- Share CPU comparisons through [`rheon_testing::ops`](../../../crates/rheon-testing/src/ops.rs) and on-device
+  invariance, buffer and queue tests through [`rheon_testing::contract`](../../../crates/rheon-testing/src/contract.rs).
+  Use different output fills to expose unwritten bytes and values that distinguish alternative reduction orders.
 - Follow `AGENTS.md`: mark them, and without the device check the test itself once with the CPU backend in the device's place. Say
   where each test ran.
 - A test that waits on another thread has a deadline, and releases what it holds before asserting, so a regression fails instead of

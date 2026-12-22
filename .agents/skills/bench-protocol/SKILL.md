@@ -9,21 +9,27 @@ A number without its workload, revision and spread isn't evidence.
 
 ## Before timing
 
+- **Recover the baseline.** Find the best known settings and matching revision in
+  [the measurement records](../../../docs/benchmarks/README.md) or the family crate's docs. Reproduce the workload,
+  checkpoint, arithmetic, cache state and timing window. Explain any differences before comparing.
 - **Same answers where they're owed.** Arms owe identical tokens when they share the checkpoint (or converted artifact), the token
   ids, the settings and the arithmetic profile, on paths and hosts qualified for the operations being moved (a host qualified for one
   operation isn't qualified for another); check that before comparing times. Equal token ids show equal tokens; a claim about logits
   or state bytes needs a direct comparison of those. A change of arithmetic (another rounding order, a route finished elsewhere) may
   part later in a long reply: qualify it apart, against the reference, not by equality with the old arm.
 - **The intended path.** Confirm each arm runs what it claims with a counter or a trace (landings, reads, launches), not only its
-  settings.
-- **Measure alternatives alone before choosing.** For new device work, time each candidate form on the real sizes (one launch against
-  several, fused against apart) and keep the winner, or one per shape where the measurements cross; remove what never wins. A
-  measurement of one part has three pieces: a generator of inputs, an independent checker appropriate to the output (`f64`
-  arithmetic, exact bytes), and the engine under test; a result counts only once checked. `bench/` holds such programs;
-  `crates/rheon-bench` holds the driver that runs and pairs them. Use the real layout of the data (scattered segments, not one contiguous block), and measure
-  production shapes at their actual occupancy.
-- **Nothing else on the machine.** Confirm the GPU is idle; no compiling and no other GPU or disk work during timing runs. Short
-  correctness tests may run beside long non-timing jobs.
+  settings. Stop early if the observed path differs.
+- **Measure alternatives alone before choosing.** In `bench/`, pair the engine with an input generator and an
+  independent checker appropriate to the output (such as `f64` arithmetic or exact bytes). Compare launch counts
+  and fusion at production shapes, layouts and occupancy. Reproduce how segments are scattered.
+- **Match the GPU workload.** For isolated kernels, rotate large weights beyond GPU cache and match decode's clocks
+  and [keep-awake settings](../../../docs/benchmarks/backends/keep-awake-launch-length.md).
+- **Check the winner in the engine.** Exercise both sides of dispatch thresholds in decode and prefill where they
+  occur. [Shared reads](../../../docs/benchmarks/backends/shared-reads.md) tied at small row counts in the prototype
+  but slowed one decode workload. Keep the winner, or one per shape where measurements cross. Follow
+  [the retirement rule](../../../AGENTS.md#reuse-and-structure) before removing experiments.
+- **Reserve the hosts and links.** Confirm the GPU is idle before timing. Keep compilation and unrelated GPU,
+  link and disk work out of the timing window.
 - **Pilot first.** One short run of each arm to catch a broken arm before the long ones.
 - **Hardware is data.** Describe each host by its chip and memory (for example "an Apple M4 Max (64 GB)"), never by a private
   name.
@@ -41,8 +47,14 @@ those other families already use, not only the one expected to win:
 | Optional capabilities | Each on and off (guessing ahead, prefetch, pieces) |
 | Batch | One sequence; several |
 
-Include the fair baseline for each claim: one host reading from disk is the baseline for several hosts holding everything; all
-capabilities off is the baseline for an ablation ladder (all on, then one off at a time).
+Choose a control for the [claim](../../../docs/design/numbers.md#measure-first).
+
+- For a model that fits in memory, compare with MLX on the same host. For one that exceeds memory, use the
+  reference prototype if it runs the same case, or rheon's earlier engine. Identify comparisons that cannot run.
+- For a capability, change only that capability on the same hardware with the same starting cache. For an ablation,
+  include all off, all on and each capability removed in turn from all on.
+- For placement, compare one host and several. If the change also lets more weights fit, report the combined gain
+  and isolate the effect of residency before crediting the link or kernel.
 
 ## Runs
 
@@ -57,11 +69,25 @@ capabilities off is the baseline for an ablation ladder (all on, then one off at
 - When a result surprises, add a control that isolates one cause before explaining it.
 - One prompt is an anecdote: say so, and use a prompt set of several lengths and kinds for claims.
 
+### Paired component runs
+
+Use [`rheon-bench`](../../../crates/rheon-bench/README.md) for paired blocks. Compare an engine with itself first
+to choose warm-up and block count. The driver balances both orders by seed and runs each pair on the same samples.
+
+- One block is one observation. Divide the second named engine's median time by the first's, whichever ran first.
+  The [statistics](../../../crates/rheon-bench/src/stats.rs) use the log of each block's ratio and convert the mean
+  and its 95% interval back to ratios. Name both engines and the `run.worth` threshold. Use
+  `rheon-bench ratios <folder>` for unrounded values.
+- Compare elapsed time until the host knows the result is ready. Keep instrumented GPU and phase times diagnostic.
+  The [harness](../../../docs/design/numbers.md#the-harness) can compare unchecked cases. Label them as such and
+  establish correctness separately before drawing a conclusion.
+
 ## Prompt sets
 
 Name prompts by set and name, from [`bench/prompts`](../../../bench/prompts/README.md): `reference` (Qwen4's short and long prompts,
 the decode and prompt workloads of its measurements) and `mixed` (24 prompts of other kinds, 26 to 2,277 ids). A prompt is its text;
-a `NN-name.FAMILY.tok` beside it holds the ids earlier measurements read, the replay input that keeps a run comparable with them.
+a `NN-name.FAMILY.tok` beside it holds the ids earlier measurements read. Record which input you used. For example,
+formatting the `mixed` texts for GLM-5 adds a system turn absent from the kept ids. Use `--ids glm5` to replay those runs.
 
 - [`scripts/run-set.sh`](scripts/run-set.sh) `SET OUT [--ids FAMILY] -- ARGS…` runs each prompt through `rheon run ARGS…`, as text or
   as its kept ids, into a new run folder: each reply's ids (`NN-name.tok`) and report (`NN-name.json`), and its content, calls and
@@ -72,13 +98,13 @@ a `NN-name.FAMILY.tok` beside it holds the ids earlier measurements read, the re
 
 ## Results
 
-One folder per comparison session, never changed afterwards. The driver in `crates/rheon-bench` writes this layout for the programs
-in `bench/`; a runner of other measurements (a whole model on real hardware, whose program prints its results) collects the same
-layout itself:
+Use a new folder per comparison and leave it unchanged afterwards. The component driver writes the layout below.
+For whole models, `run-set.sh` runs one arm. The caller schedules repetitions, records the same run metadata and the
+actual order of runs, and keeps each arm's raw reports and ids alongside the comparison.
 
 | File | Holds |
 | ---- | ---- |
-| `run.json` | Everything but the times, and the format version of the whole set: the settings, and any that nothing read; the source commit ("dirty" if uncommitted); the SHA-256 of each program named by its path; the host at the start and the end (best effort: class, OS, versions, load, memory, power, thermal state); the cases; whether every block was tried |
+| `run.json` | Everything but the times, and the format version of the whole set: the settings, and any that nothing read; the source revision when available (with a dirty suffix for tracked changes); the SHA-256 of each program named by its path (bare names on `PATH` are omitted); the host at the start and the end (best effort: class, OS, versions, load, memory, power, thermal state); the cases; whether every block was tried |
 | `blocks.jsonl` | One line per side of a paired block, in the order they ran: which case and side, whether it went first, what it ran, its samples or why it failed, and the host's state before it |
 | `outputs/` | Samples kept from a separate correctness pass, when a checker is configured |
 | `report.md` | The comparison, made from the files above; it can be made again |
@@ -93,7 +119,7 @@ Write each result as a record in [`docs/benchmarks/<subject>/`](../../../docs/be
 itself (its distance from its authors' code, its checkpoint, its own parts), in its family's crate's `docs/`: a file named for what it
 measures, listed in the subject's `README.md` or the crate's. Use [the results template](assets/results.md) (one form for a whole
 model, one for a component): the workload or case, the hardware by chip, memory and topology, the source and checkpoint revisions, the
-arithmetic profile, settings that differ from the defaults, the table of arms with ranges, and what it shows and what isn't measured
+profile and arithmetic choices, settings that differ from the defaults, the table of arms with ranges, and what it shows and what isn't measured
 yet. In the same change, [`docs/status.md`](../../../docs/status.md) gives its number with a link to it, and an open plan step that
 still depends on it links it. In published docs, name raw results by a public-safe identifier; keep private run-folder names in the
 step record. Credit the whole path's gain until a control isolates the cause.

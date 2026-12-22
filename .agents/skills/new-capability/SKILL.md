@@ -20,20 +20,6 @@ first.
   implementations in the backends; a mixer, residual or decoder part in `rheon-mixers`, `rheon_layers::residual`, `rheon-decoder`;
   stores, predictors, transports, parallelism and schedulers in their own crates. Model-specific constants and orders stay in the
   `arch-*` crate, passed in as values.
-- **A piece a model composed in code holds** (a mixer, a feed, a residual kind, ends, a token part, a join) has a description beside its
-  running trait: `Describe` and `Named` for what it is and the tensors it names (and the tables it reads, `Named::tables`), and its
-  slot's loading (`LoadMixer`, `LoadFeed`, `LoadShortcut`, `LoadEnds`, `LoadTokens`, a token part's choice naming its running part
-  for the rows its tables come in, `TokensChoice`; `LoadJoin` and `NamedJoin`, a join's and its layer's residual, by the trunk's
-  description or its own; attention's pieces `LoadKeys`, `LoadReading`, `LoadHeadNorms`, `LoadRotation`),
-  implemented by the description for the piece it makes ([composition](../../../docs/design/composition.md#models-composed-in-code)); a residual kind names its last merge's
-  matrices apart if they differ from an entry's (`NamedShortcut`), and a norm stored less one says so (`NormWeight`). A family that
-  loads by hand loads a described piece through a `LoadCx` of its own, rather than a helper of its own, until it is its spec, as Qwen4
-  and DeepSeek-V4.1 are. A kind of routed expert describes itself by `DescribesExpert`, a
-  route by `RouteChoice` (with what it scores and picks by, as a guesser ranks) and `RouteOn`, and a way to run experts from routes
-  on the device by `MakeRouted`; what is known of them before loading knows no backend, and the builder's loading contract is the
-  spec's, implemented once, so a piece adds nothing to the builder. To run over ranks, a piece is also `Compared` (a name it keeps and
-  its settings, arithmetic included, never its tensors' names; scores and picks by `ComparedKind`), which building alone never asks.
-  `examples/composed` shows one from outside the workspace, and DeepSeek-V4.1's crate a family's own (`SparseSpec`, `NGramsSpec`).
 - **Its slot comes with it,** if a user can supply or replace it, with the known alternatives, where there are any, modelled beside it
   ([AGENTS.md](../../../AGENTS.md#reuse-and-structure)): in tests or checked examples, each exercising what sets it apart, at least one
   through the public API only, from an integration test or an example outside the workspace. An empty implementation that only
@@ -43,10 +29,29 @@ first.
   Write that into the plan or design before building.
 - **A plan pass** names its lowerer, so composing passes composes their lowerers; the rewritten plan is validated, and every stage
   checked to be owned by some lowerer, before anything is encoded.
-
 - **A part the builder takes** (a store, reader or keep rule, a guesser, a link, what assigns experts) also has what makes it:
   implement the contract in `rheon::builder::{store, guesser, link, placement}`, with a settings section of its own. Nothing in the
   builder changes for it, and `crates/rheon/tests/choices.rs` shows one of each from outside.
+
+### Pieces in a composed model
+
+Follow the [composition contracts](../../../docs/design/composition.md#models-composed-in-code) and
+[the outside example](../../../examples/composed/src/lib.rs). Keep the builder independent of each new piece.
+
+- **Describe and load.** Implement `Describe` for the piece. Its backend-independent description names tensors and
+  tables (`Named`, `Named::tables`) and implements its slot's loader (`LoadMixer`, `LoadFeed`, `LoadShortcut`, `LoadEnds`,
+  `LoadTokens` or `LoadJoin`). Reuse `LoadCx` even when a family still loads other pieces by hand.
+- **Check the slot's extra requirements.** Attention has separate loaders for keys, reading, head norms and rotation.
+  Token parts use `TokensChoice`. Check `NamedJoin` for the draft residual, `NamedShortcut` for a distinct last merge
+  and `NormWeight` for a norm stored less one.
+- **Carry arithmetic in descriptions.** The family translates its profile into product choices. Trace `FeedChoice`,
+  `JoinChoice` and `DescribesExpert::arithmetic` through `Resolved::arithmetic`. Check the resulting choices per matrix,
+  including what a serving rank receives.
+- **Separate the expert, route and runner.** See `DescribesExpert`, `RouteChoice` and `RouteOn`, and `MakeRouted` for
+  running experts from device routes. Keep ranking for guesses consistent with the route.
+- **For multiple ranks**, implement `Compared` with a stable name and the settings that affect agreement, including
+  arithmetic. Omit checkpoint tensor names. [Routes](../../../crates/rheon-decoder/src/spec/compare.rs) use
+  `ComparedKind` for scoring and `Compared` for picking and weighting. Test agreement and a meaningful mismatch.
 
 ## 2. Requirements as bounds
 
@@ -90,6 +95,15 @@ engine. Test it on the CPU backend, with emulated ranks of varying counts and un
 capability on and off. A capability that does change arithmetic is off unless asked for, and is qualified against the reference
 ([reference-fixtures](../reference-fixtures/SKILL.md)).
 
+For [exact composition](../../../crates/rheon-decoder/src/exact.rs), check each level under fixed arithmetic.
+
+- Bound `ExactPiece<B, Q>` by the backend's exact claims for the operations the piece uses. Before claiming it, test
+  each row's output and retained state alone, batched and across cuts using
+  [reference fixtures](../reference-fixtures/SKILL.md#invariances).
+- A composed model gets `ExactModel` through its mixer, feed, token part, ends and join. The decoder's `ExactOn` also
+  needs its experts, residuals and terms. For routed experts trace `ExactExperts`, `ExactRoutes` and `ExactRouted`.
+- Test that a missing claim prevents the bound. Qualify the actual paths on the hardware they ship on.
+
 ## 6. Features and gating
 
 - A capability behind a cargo feature compiles and lints with that feature alone and with none, not only with all features: run
@@ -105,6 +119,7 @@ capability on and off. A capability that does change arithmetic is off unless as
 - Tests: its contract against the CPU reference; composition invariance; compile-fail doctests; build-time errors.
 - Measured, if it's an optimization: kept only if its effect is measured in rheon and it changes no answer
   ([bench-protocol](../bench-protocol/SKILL.md)).
+- A new crate has a README. Document the contract in [the design](../../../docs/design/overview.md).
 - [`docs/status.md`](../../../docs/status.md) updated, and any doc that tracks which needs of model families are built or which
   ready-made parts exist.
 - Reviewed against [the review checklist](../port-model/references/review-checklist.md), especially composition, gating and wasted
