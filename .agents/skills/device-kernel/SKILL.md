@@ -1,99 +1,48 @@
 ---
 name: device-kernel
-description: Add or change a GPU kernel in a rheon backend (Metal, CUDA) for an op whose contract and CPU implementation exist - numerics under the arithmetic profile, launch and indexing rules, registering the source, format gating, device tests and measuring alternative forms. Use when implementing an op on a GPU backend, porting a kernel between backends, optimizing a kernel, or debugging a device result that differs from the CPU.
+description: Implement, port, optimize or debug a Rheon Metal or CUDA kernel for an existing op. Use new-capability first if the contract or CPU implementation is missing.
 ---
 
-# A device kernel
+# Device kernels
 
-Read [`AGENTS.md`](../../../AGENTS.md), [Numbers](../../../docs/design/numbers.md) and the relevant
-[backend](../../../docs/design/backends.md) first. An op's contract is its trait in its family's module of `rheon-layers`.
-Trace the arithmetic the caller selects down to the launch, including the profile, weight arithmetic and op-specific rounding.
-Profiles have no version yet. Record the arithmetic and hardware alongside results.
+Trace the public `rheon-layers` op from its caller to the CPU implementation. Identify the selected profile,
+weight arithmetic, rounding points and reduction order. State which outputs must match the CPU byte for byte,
+which have error bounds and which must stay identical across cuts on the device.
 
-## 1. Before writing
+Read the relevant backend before choosing a kernel or copying compiler flags.
 
-- **Start from the contract and CPU implementation.** If either is missing, add it first
-  ([new-capability](../new-capability/SKILL.md)), with fixtures against the authors' code
-  ([reference-fixtures](../reference-fixtures/SKILL.md)).
-- **Look for a kernel that already does most of it** in this backend or another. Extend a suitable reduction or specialize an
-  existing kernel, for example with a Metal function constant.
-- **Decide what each output promises.** The authors' code decides accuracy. Compare with the CPU within the op's bounds or
-  byte for byte where required (Portable paths, gathers, integer work). Separately identify what must stay byte-identical
-  on the device when a call is cut or batched. Set accuracy limits before measuring and check them on held-out inputs.
-- **Measure competing forms** with an independent checker ([bench-protocol](../bench-protocol/SKILL.md)). Use production
-  shapes, layouts and occupancy. Rotate large weights beyond cache. Time decode and prompts separately. Check the
-  crossover in the engine. A [tie in isolation](../../../docs/benchmarks/backends/shared-reads.md) can hide a decode regression.
-  Keep the winner, or one per shape where measurements cross.
+- [Metal](references/metal.md) covers MLX ports, contraction, bindings, tile selection and shader validation.
+- [CUDA](references/cuda.md) covers per-op support, compilation and device memory.
 
-## 2. Where it goes
+## Implement
 
-Trace a comparable kernel through the backend's `src/kernels.rs`, compilation and launch. Op families are always compiled.
-Gate only code that needs a weight format's crate behind its feature (`quant-mlx`, `quant-fp`). Keep device details in the
-backend. Check the assembled source and compiler options for contraction, subnormal handling and math precision.
+1. Find a comparable kernel. Trace its registration through `src/kernels.rs`, assembled source and launch.
+   Gate only dependencies on weight formats behind `quant-mlx` or `quant-fp`.
+2. Preserve each logical chunk's declared arithmetic through batching, including Replay's shape-dependent choices.
+   For CPU-exact transcendentals, share the implementation or prove equality over the inputs used.
+   Encode tie and NaN order explicitly. Check scores and weights against their own bounds.
+3. Reuse operand checks from `rheon-layers`. Reject unsupported arithmetic, layout, dtype or size at recording.
+   Use `Batch::atomically` if failure could leave partial work. Validate ids and picks before indexing. Fail the batch
+   on invalid values. If the host checks a copy, consume that copy.
+4. Check strides, intermediate products and last-row offsets before narrowing. Use 64 bits unless smaller offsets
+   provably fit. Keep idle lanes from forming invalid pointers. Give each output one writer, size scratch for the
+   launch and make every thread reach group barriers before reading shared results.
+5. Declare reads and writes, including indirect buffers. Keep them alive through completion and mutable bindings
+   separate in flight. [Grants](../../../docs/design/backends.md#gpu-queues-rheon-queue) exclude conflicting access.
+   Declare waits on the batch. The queue worker commits dependent work on the host once producers succeed.
+   Preserve demand reads and exchanges. Extra round trips can leave the GPU idle and lower its clock.
 
-On Metal, include template arguments and function constants in the pipeline identity. Check `needs_simd` and
-`reads_addresses`. Use the existing `base::tiles` probe for 8 × 8 matrix arithmetic. Keep the pinned MLX headers intact
-and follow the [patch and notice rules](../../../docs/design/backends.md#kernels).
+## Verify
 
-## 3. Numerics
-
-- **Preserve rounding points and reduction order.** Metal's safe math can still fuse a multiply and add. In rheon's own
-  Metal kernels set `#pragma METAL fp contract(off)` per file and use explicit `fma` where required. Ports such as
-  [`gemv_rows`](../../../crates/rheon-backend-metal/kernels/rows.metal) keep MLX's contraction under either profile.
-  Compile them after the MLX headers without adding that pragma. [Replay](../../../docs/design/backends.md#replay-on-metal)
-  also pins the dispatch recipe.
-- **Check [CUDA](../../../crates/rheon-backend-cuda/README.md#state) support per op.** Latent attention refuses Replay,
-  while index scoring handles both profiles. NVRTC contraction is off here. Use `fmaf` for fused `f32` operations.
-- **Check device functions.** For CPU byte equality, share an implementation of functions such as `exp`, `log` and `tanh`
-  or prove equality over the inputs used. Otherwise state and test the error bound.
-- **Make selections deterministic.** Encode the tie and NaN rules explicitly so scheduling cannot decide a pick.
-  For example, block scores rank NaNs last and ties by lower position. Check scores and weights against their own bounds.
-- **Check exceptional values.** `max` and `min` may drop NaNs and a GPU may flush subnormals. NaN payloads can differ
-  across devices. Compare NaNs by class unless the contract fixes canonical bits, then emit and test those bits.
-
-## 4. Launches
-
-- **Keep the arithmetic declared for each logical chunk**, including Replay's shape-dependent choices, through splits
-  and batching. On independent paths, changing the tile, batch composition or buffer offset must preserve each row's bytes.
-- **Validate at recording time.** Reuse operand checks from `rheon-layers`. Reject unsupported arithmetic, layouts,
-  dtypes and sizes. Use `Batch::atomically` where a failed recording could leave partial work.
-- **Check data-dependent indices** before use. Fail the batch on an invalid token id or pick without reading at that
-  index. If the host checks a copy, consume that checked copy.
-- **Check offsets before narrowing.** Include intermediate products, strides and the last row. Use 64-bit offsets or
-  prove the full range fits a narrower kernel. Keep even unused lanes from forming pointers past the data. On Metal,
-  express empty slices with a zero-length `View::part` so dispatch binds at the allocation's start. Ignore that address.
-- **Check partial tiles.** Give each output one writer, size shared scratch for the launch and synchronize before threads
-  read each other's writes. Every thread in the group must reach each group barrier, including lanes with no data.
-- **Declare reads and writes**, including buffers reached through addresses. Keep them alive through completion.
-  [Queue grants](../../../docs/design/backends.md#gpu-queues-rheon-queue) exclude conflicting accesses across queues and
-  the host. Order dependencies with waits. Keep mutable bindings separate for encodings in flight. Metal places barriers
-  by byte range, so stay within `View::bytes()` and write only to `Use::Write` buffers.
-- **Keep required host waits**, including demand reads and exchanges. Extra round trips can leave the GPU idle and lower
-  its clock. Match the engine's [keep-awake settings](../../../docs/benchmarks/backends/keep-awake-launch-length.md) when timing.
-
-## 5. Tests
-
-- **Exercise public entry points.** Reuse or extend [`rheon_testing::ops`](../../../crates/rheon-testing/src/ops.rs) for comparisons
-  with the CPU. Vary dtypes, alignments, offsets, empty inputs, uneven sizes and both sides of each dispatch threshold.
-  Cover ties, NaNs, ±∞, ±0 and subnormals where applicable. Use inputs that distinguish modes. Test invalid operands,
-  unsupported requests and rollback after a recording error.
-- **Test independence on the device.** Extend the [shared contracts](../../../crates/rheon-testing/src/contract.rs).
-  Compare rows alone, together and in cuts across dispatch thresholds. Use different output fills to expose unwritten bytes.
-  For order-sensitive reductions, check that reversing the sum changes some `f32` fixture bytes, as in
-  [feeds](../../../crates/rheon-testing/src/contract/feeds.rs). An `Exact*` trait records the claim. Only tests qualify a path and host.
-- **At the state owner**, where independence is claimed, compare output and state bytes across prompt cuts, with
-  sequences together and apart, and with launches apart. Exercise forks, rejected checks and a step that fails to publish.
-- **Check bounds directly** at buffer ends and padding. [Metal shader validation](../../../docs/design/backends.md#kernels)
-  has missed overreads and increased threadgroup memory use. One pipeline gave wrong results under validation alone.
-  Compare with an uninstrumented run.
-- **Mark device tests** with `#![cfg(target_os = "macos")]` for Metal or `#[ignore = "needs a CUDA device"]` for CUDA.
-  Without the device, substitute the CPU to check each test. Say where each passed. Keep device tests off
-  a GPU running benchmarks.
-
-## 6. Done
-
-- Run Clippy on all targets with all backend features, each alone and none. Check the backend builds without the device.
-- Compare with the forms replaced. Record results per [bench-protocol](../bench-protocol/SKILL.md#recording) and link
-  them from [status](../../../docs/status.md). Retire losing experiments after an independent reader verifies all callers
-  and the measurement showing each lost.
-- Use the [review checklist](../port-model/references/review-checklist.md) for numerics, overflow, gating, concurrency and wasted work.
+- Test public calls with [shared CPU comparisons](../../../crates/rheon-testing/src/ops.rs) and
+  [device contracts](../../../crates/rheon-testing/src/contract.rs). Cover unsupported modes, rollback, dtypes,
+  misalignment, empty and partial tiles, both sides of dispatch thresholds, ties, ±0, infinities, NaNs and subnormals.
+  Check NaNs by class unless canonical bits are required.
+- On independent paths compare output and state bytes alone, batched, at different offsets and across cuts.
+  Use different fills to catch unwritten outputs. For order-sensitive reductions verify that reversing a sum changes
+  fixture bytes in `f32`, as in [feeds](../../../crates/rheon-testing/src/contract/feeds.rs).
+  At the state owner test forks, rejected checks and failed publication.
+- Follow [device test rules](../../../AGENTS.md#working-in-this-repo). Report actual hardware coverage.
+  An `Exact*` bound alone cannot qualify a device.
+- When choosing implementations, [measure](../bench-protocol/SKILL.md) isolated forms and verify dispatch
+  crossovers in the engine. Keep tests off a GPU being timed.
