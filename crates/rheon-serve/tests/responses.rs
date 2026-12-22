@@ -313,6 +313,18 @@ async fn items_follow_the_runner_s_runs_and_a_cut_marks_what_it_cut() {
 }
 
 #[tokio::test]
+async fn a_call_s_numbers_are_the_ones_written() {
+    let text = "</think><call>find a=99999999999999999999 b=[907.3038322028689,-9223372036854775808]</call><end>";
+    let mut request = with_tools(asking(json!("hi")));
+    request["max_output_tokens"] = json!(256);
+    let reply = both(text, &request).await;
+    assert_eq!(
+        reply["output"][0]["arguments"],
+        r#"{"a": "99999999999999999999", "b": [907.3038322028689, -9223372036854775808]}"#
+    );
+}
+
+#[tokio::test]
 async fn a_call_s_item_and_log_probabilities_of_visible_text() {
     let response = both(
         "</think><call>find q=1</call><end>",
