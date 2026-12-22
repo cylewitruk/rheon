@@ -6,7 +6,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fs::{self, File},
     io::{self, BufWriter, Read as _},
     num::NonZero,
@@ -1553,16 +1553,49 @@ fn not_a_model(dir: &Path) -> Error {
 }
 
 /// The experts of `catalog` that the folder in `dir` holds, which keeps them in one of `ways`: such as a
-/// rank's current folder, for a migration of its share. Fails if it holds none.
+/// rank's current folder, for a migration of its share. A copy holds those its manifest names, in whichever encoding, which must be
+/// those whose matrices its experts' shards hold. Fails if it holds none, or a copy names one the catalog hasn't.
 pub fn experts_of<X: Experts>(
     catalog: &Arc<ExpertCatalog<X>>,
     dir: &Path,
     ways: &Ways,
 ) -> Result<Vec<ExpertKey>> {
-    let disks = Disks::new(Arc::clone(catalog))
-        .kept(ways)
-        .with(Source::open(dir)?)?;
-    let held: Vec<ExpertKey> = catalog.keys().filter(|&key| disks.has(key)).collect();
+    let held: Vec<ExpertKey> = match Source::open(dir)? {
+        Source::Contiguous(copy) => {
+            let (places, manifest) = (copy.places(), copy.manifest());
+            check_shards(dir, places, manifest)?;
+            let named: BTreeSet<[u16; 2]> = manifest.experts.iter().copied().collect();
+            let declared: Vec<ExpertKey> = (catalog.keys())
+                .filter(|key| named.contains(&[key.layer, key.expert]))
+                .collect();
+            if declared.len() != named.len() {
+                return Err(refused(dir, "it holds experts the catalog hasn't"));
+            }
+
+            // The experts whose matrices its experts' shards hold, as named there, whatever their tensors.
+            let shards: HashSet<&str> = manifest.shards.iter().map(|s| s.name.as_str()).collect();
+            let matrices: HashSet<&str> = (places.tensors())
+                .filter(|(_, file)| shards.contains(places.files()[*file].as_str()))
+                .filter_map(|(name, _)| X::Quant::matrix_of(name))
+                .collect();
+            let there = housed(catalog, &found_in_copy(catalog, (places, manifest), ways));
+            let whole = |key: &ExpertKey| {
+                (there.matrices(*key))
+                    .is_ok_and(|names| names.iter().all(|name| matrices.contains(name.as_str())))
+            };
+            if !catalog.keys().filter(whole).eq(declared.iter().copied()) {
+                return Err(refused(
+                    dir,
+                    "its manifest names other experts than its shards hold",
+                ));
+            }
+            declared
+        }
+        source @ Source::Safetensors(_) => {
+            let disks = Disks::new(Arc::clone(catalog)).kept(ways).with(source)?;
+            catalog.keys().filter(|&key| disks.has(key)).collect()
+        }
+    };
     if held.is_empty() {
         return Err(Error::InvalidConfig(format!(
             "{} holds none of the experts",

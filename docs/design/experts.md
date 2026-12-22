@@ -177,7 +177,8 @@ is worth it where experts' reads matter: decode 2% faster for GLM-5.3-Flash on t
   staging folder, several shards at once, and publishes it with one rename that refuses to replace anything. The next run removes
   what a writer that died left behind, if it proves to be this tool's. The files are the same for any number of threads.
 - **What is taken** is every expert, a list (`migrate.experts`) or what another folder holds (`experts_of`), less `exclude`; with
-  `migrate.weights`, the model's other tensors and files too, byte for byte.
+  `migrate.weights`, the model's other tensors and files too, byte for byte. A copy holds the experts its manifest names, in any
+  encoding, if its shards hold their matrices; one it names that the catalog hasn't is refused.
 - **Opening reads headers, not payloads:** that the shards, the index and the experts are what the manifest declares and the
   catalog lays out, each tensor of its type and shape. Between sources, a shard that two origins both name must have the same
   length, header and known checksum. That doesn't prove equal weights: a fine-tune in files of other names passes, and so does a

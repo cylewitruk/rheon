@@ -134,6 +134,16 @@ impl Contiguous {
     pub fn origin(&self) -> &[Sum] {
         &self.manifest.source
     }
+
+    /// Its manifest.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Its tensors' places.
+    pub fn places(&self) -> &Places {
+        &self.places
+    }
 }
 
 impl Origin for Contiguous {
