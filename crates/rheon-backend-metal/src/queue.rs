@@ -38,7 +38,7 @@ use crate::{
     barrier::Running,
     dispatch::{Dispatch, Flag, Found},
     memory::{Allocation, Grant, Wanted},
-    noted::Sink,
+    noted::Lines,
     ready::Ready,
 };
 
@@ -318,7 +318,7 @@ pub fn spawn(
     device: &ProtocolObject<dyn MTLDevice>,
     ready: &Ready,
     notes: bool,
-    sink: Option<Arc<Sink>>,
+    sink: Option<Lines>,
 ) -> Result<Queue> {
     let metal = device
         .newCommandQueue()
@@ -384,7 +384,7 @@ struct Worker {
     user: User,
     id: QueueId,
     times: Option<Times>,
-    sink: Option<Arc<Sink>>,
+    sink: Option<Lines>,
 }
 
 impl Worker {
@@ -459,7 +459,7 @@ impl Parts<Command> for Encoding<'_> {
         let waited = mem::take(&mut self.waited);
         let times = self.worker.notes().then(|| Noting {
             times: self.worker.times.clone(),
-            sink: (self.worker.sink.as_ref()).map(|sink| (Arc::clone(sink), self.worker.id)),
+            sink: (self.worker.sink.as_ref()).map(|sink| (sink.clone(), self.worker.id)),
             id: self.id,
             committed: host_time(),
             waited,
@@ -521,7 +521,7 @@ impl Held {
 /// and [`Ran`]'s fields but the GPU's times.
 struct Noting {
     times: Option<Times>,
-    sink: Option<(Arc<Sink>, QueueId)>,
+    sink: Option<(Lines, QueueId)>,
     id: BatchId,
     committed: f64,
     waited: Vec<usize>,
