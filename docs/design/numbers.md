@@ -67,7 +67,8 @@ For supported models and settings. What anyone plugs in has the promises its tes
 - **Exact traits** record that a family's kernels give a row the same result whatever other rows, or how many, share the
   call. `ExactOn` (`rheon-core`) is the engine-level bound; families claim `ExactLinear` (biased products too), `ExactFeedForward`,
   `ExactResidual`, `ExactMoe`, `ExactRoutes` and others in their modules of `rheon-layers`. Fixtures prove the claim; the trait only
-  records it.
+  records it. Experts run by parts are exact where their formula takes the same steps for every call (`ExactFormula`) and the
+  backend's steps are (`ExactExpertSteps`): the CPU claims them; CUDA has the steps and claims nothing of them until a device shows it.
 - **A piece claims it too** (`ExactPiece`, `rheon-decoder`): under fixed arithmetic and the same history, the rows it writes and the
   states it updates don't depend on the rows beside it nor on how a prompt is cut, where the backend's families it runs claim theirs. A
   model composed in code is exact (`ExactModel`) where each piece it chose claims it, and its decoder (`ExactOn`) where its experts'

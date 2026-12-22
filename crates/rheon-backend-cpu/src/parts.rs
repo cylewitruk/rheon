@@ -5,9 +5,9 @@ use rheon_core::{
     backend::DeviceBuffer as _,
 };
 use rheon_layers::moe::{
-    Best, ExpertRows, ExpertSteps, OfScores, OfScoresParams, PackedRoutes, PartedParams,
-    RouteSteps, Softmax, check_experts, check_finish, check_logits, check_take, packed_router,
-    parted_rows,
+    Best, ExactExpertSteps, ExpertRows, ExpertSteps, OfScores, OfScoresParams, PackedRoutes,
+    PartedParams, RouteSteps, Softmax, check_experts, check_finish, check_logits, check_take,
+    packed_router, parted_rows,
 };
 
 use crate::{
@@ -270,6 +270,9 @@ impl<Q: QuantFormat<Layout: base::Stored>> ExpertSteps<Q> for Backend {
         Ok(())
     }
 }
+
+/// Every row is computed on its own, in a fixed order.
+impl<Q: QuantFormat<Layout: base::Stored>> ExactExpertSteps<Q> for Backend {}
 
 impl RouteSteps for Backend {
     fn logits(

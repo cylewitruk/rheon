@@ -7,6 +7,7 @@ use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Activations, Architecture as _, CombineOrder, Dense, Expert, ExpertCatalog, ExpertKey,
     QuantFormat, Records, Result, Set, TensorDesc, TensorFile,
+    capability::ExactOn,
     ir::{PlanCtx, StepShape},
 };
 use rheon_decoder::{
@@ -19,8 +20,8 @@ use rheon_decoder::{
 use rheon_experts::Resident;
 use rheon_layers::{
     moe::{
-        Best, Binary, ByParts, ExpertSteps, Formula, Normalize, OfScores, OfScoresParams, OnHost,
-        Parted, PartedParams, PartedWeights, Softmax, Steps, Unary, Values,
+        Best, Binary, ByParts, ExactFormula, ExpertSteps, Formula, Normalize, OfScores,
+        OfScoresParams, OnHost, Parted, PartedParams, PartedWeights, Softmax, Steps, Unary, Values,
     },
     residual::Plain,
 };
@@ -61,6 +62,9 @@ impl Expert for Shifted {
         p.rows
     }
 }
+
+/// The same steps for every call, as the cut test shows.
+impl ExactFormula for Shifted {}
 
 impl Formula for Shifted {
     fn encode<B: ExpertSteps<Q>, Q: QuantFormat, R: Records<Q::Layout>>(
@@ -288,4 +292,22 @@ fn experts_of_a_kind_of_its_own_composed_in_code_run_by_parts_as_by_hand() {
         Built::plan(&alone, shape, &mut PlanCtx::new(&backend)).unwrap(),
     );
     assert_eq!(built.stages(), alone.stages());
+}
+
+#[test]
+fn experts_run_by_parts_give_each_row_alone_however_a_prompt_is_cut() {
+    fn exact<A: ExactOn<Backend>>(_: &A) {}
+    let model = composed(&tensors()).unwrap();
+    exact(&model);
+
+    let tokens: Vec<u32> = PROMPT.iter().chain(&DECODED).copied().collect();
+    let start = |model: &Built| model.state().unwrap();
+    let read = |cuts: &[usize]| alone::scores_cut((&model, model.config()), start, (&tokens, cuts));
+
+    // Whole, then decoded; in pieces; a token a step; all at once.
+    let whole = read(&[6, 1, 1]);
+    assert_ne!(whole, Vec::<u32>::new());
+    for cuts in [&[2, 4, 1, 1][..], &[1; 8], &[8]] {
+        assert_eq!(read(cuts), whole, "{cuts:?}");
+    }
 }
