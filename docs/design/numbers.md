@@ -76,15 +76,15 @@ For supported models and settings. What anyone plugs in has the promises its tes
   shape isn't part of any claim: GLM-5's latent attention claims it, yet its replays round by a step's rows (below), so Independent
   stays a `Native` claim, qualified per path and host.
 - **Where it is claimed:** a type's claim isn't a device's qualification; tests that compare bytes are. On the CPU, `ExactOn` holds for
-  Llama, Qwen3.5 and dense Qwen4, each with cut tests that compare bytes, and for GLM-5 by its own claim. CUDA's families claim exact
+  Llama, Qwen3.5 and Qwen4, dense and with experts, each with cut tests that compare bytes, and for GLM-5 by its own claim. CUDA's families claim exact
   forms too, and GLM-5 is `ExactOn` there by a type check, but those are claims of code that compiles, not qualified on a device;
   dense Qwen4 isn't `ExactOn` CUDA, whose gated streams claim nothing. On Metal, `ExactOn` holds for models of dense weights, gated
-  feeds included: Llama, Qwen3.5, dense Qwen4 and Qwen4 with experts routed on the host, each with cut tests that compare bytes, and
-  GLM-5 by a type check, its cut tests running the same products on unquantized matrices read as `Affine`. Not in `Affine`: a
-  rounded product's parts depend on the number of rows, so Metal claims no `ExactLinear<Affine>`. The Qwen4 preset with experts
-  has an exact model (`ExactModel`), but its decoder isn't `ExactOn`: that also asks its experts' part to claim it, its way to run
-  (`ExactExperts`), its route (`ExactRoutes`) and its runner (`ExactRouted`), `B`'s residuals (`ExactResidual`) and its terms
-  (`ExactTerm`), and its packed route claims nothing. DeepSeek-V4.1's model isn't exact: its attention claims nothing.
+  feeds included: Llama, Qwen3.5 and Qwen4, dense and with experts, routed on the host or by the preset's packed route, each with cut
+  tests that compare bytes, and GLM-5 by a type check, its cut tests running the same products on unquantized matrices read as
+  `Affine`. Not in `Affine`: a rounded product's parts depend on the number of rows, so Metal claims no `ExactLinear<Affine>`. A
+  decoder with experts also asks its experts' part to claim it, its way to run (`ExactExperts`), its route (`ExactRoutes`; a packed one
+  where the backend claims `ExactPackedRoutes`, as the CPU and Metal do) and its runner (`ExactRouted`), `B`'s residuals
+  (`ExactResidual`) and its terms (`ExactTerm`). DeepSeek-V4.1's model isn't exact: its attention claims nothing.
 - **Shared tests of the claims:** `rheon-testing`'s contract checks a backend's norms (`norms_contract!`) and feed-forward layers
   (`feeds_contract!`) row by row, byte for byte, in every kernel the backend picks; in `f32` its values give other bytes when a
   layer's sums are reversed along either width, in every shape and layout tested.

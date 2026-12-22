@@ -5,9 +5,9 @@ use rheon_core::{
     backend::DeviceBuffer as _,
 };
 use rheon_layers::moe::{
-    Best, ExactExpertSteps, ExpertRows, ExpertSteps, OfScores, OfScoresParams, PackedRoutes,
-    PartedParams, RouteSteps, Softmax, check_experts, check_finish, check_logits, check_take,
-    packed_router, parted_rows,
+    Best, ExactExpertSteps, ExactPackedRoutes, ExpertRows, ExpertSteps, OfScores, OfScoresParams,
+    PackedRoutes, PartedParams, RouteSteps, Softmax, check_experts, check_finish, check_logits,
+    check_take, packed_router, parted_rows,
 };
 
 use crate::{
@@ -331,3 +331,6 @@ impl PackedRoutes<Softmax, OfScores> for Backend {
         Ok(())
     }
 }
+
+/// Every row is routed on its own, in a fixed order.
+impl ExactPackedRoutes<Softmax, OfScores> for Backend {}

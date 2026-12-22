@@ -8,11 +8,11 @@ use rheon_layers::{
     base::{Operation, Usage},
     ffn::SwigluParams,
     moe::{
-        ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced, MoeExperts,
-        MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams,
-        RouterWeights, Softmax, Sum, Swiglu, check_combine, check_experts, check_finish,
-        check_landed, check_router, experts_then_combine, pick_order, pick_weights, served_decodes,
-        swiglu_record,
+        ExactMoe, ExactPackedRoutes, ExactRouter, ExpertRows, MoeBlock, MoeCombine,
+        MoeCombinePlaced, MoeExperts, MoeRouter, OfScores, OfScoresParams, PackedRoutes,
+        PartedParams, PickRows, RouterParams, RouterWeights, Softmax, Sum, Swiglu, check_combine,
+        check_experts, check_finish, check_landed, check_router, experts_then_combine, pick_order,
+        pick_weights, served_decodes, swiglu_record,
     },
 };
 #[cfg(feature = "quant-mlx")]
@@ -557,6 +557,9 @@ impl ExactMoe<Swiglu, Dense> for Backend {}
 
 /// Every row goes through the same launches' arithmetic, whatever is beside it.
 impl ExactRouter for Backend {}
+
+/// Every row has a group of its own, which reads that row's logits alone.
+impl ExactPackedRoutes<Softmax, OfScores> for Backend {}
 
 /// As for [`Dense`].
 #[cfg(feature = "quant-mlx")]
