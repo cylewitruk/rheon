@@ -118,6 +118,35 @@ fn replies_read_as_its_authors_parser_reads_them() {
 }
 
 #[test]
+#[ignore = "needs Qwen4's tokenizer files in the Hugging Face cache"]
+fn a_calls_numbers_are_the_ones_written_or_its_text() {
+    let format = Qwen4::from_folder(&fixture().checkpoint(), Fallback::ConfigJson).unwrap();
+    let tokens = format.tokens();
+    let end = tokens.added("<|im_end|>").unwrap();
+    let prompt = tokens.encode("<think>", Specials::Allowed).unwrap();
+    let text = "</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\n99999999999999999999\n</parameter>\n\
+                <parameter=days>\n99999999999999999999\n</parameter>\n<parameter=where>\n{\"lat\": 907.3038322028689}\n\
+                </parameter>\n</function>\n</tool_call>";
+    let mut ids = tokens.encode(text, Specials::Allowed).unwrap();
+    ids.push(end);
+    let reply = testing::read_whole(&format, &prompt, &ids, &testing::tools("weather"), end);
+    let call = reply.calls().next().unwrap();
+
+    // Past 64 bits stays text whatever the schema says, as the authors' parser reads JSON without one; the call says so.
+    let big = "99999999999999999999";
+    assert_eq!(
+        Value::Object(call.arguments.clone()),
+        json!({"city": big, "days": big, "where": {"lat": 907.303_832_202_868_9}})
+    );
+    for key in ["city", "days"] {
+        let argument = format!("argument {key:?}: ");
+        let refused =
+            (call.problems.iter()).any(|p| p.starts_with(&argument) && p.contains("whole number"));
+        assert!(refused, "{key}: {:?}", call.problems);
+    }
+}
+
+#[test]
 fn openai_s_none_effort_is_the_authors_off() {
     let conversation =
         Conversation::from_openai(&[json!({"role": "user", "content": "hi"})], &[]).unwrap();

@@ -1,8 +1,8 @@
 //! A made-up chat format and an engine that follows a script, for testing what runs conversations without a model.
 //!
 //! The format's tokens are every byte, then `<think>`, `</think>`, `<call>`, `</call>` and `<end>` as specials; it encodes a
-//! conversation as its debug text and ends with `<think>` as the generation prefix; a call is `name key=value …`, values JSON. A
-//! folder holds them as a file of ranks ([`RANKS`]).
+//! conversation as its debug text and ends with `<think>` as the generation prefix; a call is `name key=value …`, values JSON or
+//! text. A folder holds them as a file of ranks ([`RANKS`]).
 //!
 //! It also has what every family's chat tests use: the shared [`conversations`], and a family's [`Fixture`] of its reference's
 //! encodings of them.
@@ -26,8 +26,8 @@ use serde_json::Value;
 
 use crate::{
     Args, Cause, Conversation, Defaults, DeveloperAs, Encoded, Format, Grammar, HeaderLimits,
-    Headers, Reader as _, Reply, Result, Settings, Tagged, Tags, Template, Tool, ToolChoice, Trim,
-    header_limits, special_tokens,
+    Headers, JsonOrText, Reader as _, Reply, Result, Settings, Tagged, Tags, Template, Tool,
+    ToolChoice, Trim, Typing as _, header_limits, special_tokens,
 };
 
 /// `<think>`.
@@ -75,7 +75,7 @@ pub fn tokens() -> Tokens {
     tokens
 }
 
-/// `name key=value …` inside a call; values JSON.
+/// `name key=value …` inside a call; values JSON, else text ([`JsonOrText`]).
 #[derive(Clone)]
 pub struct Simple;
 
@@ -98,8 +98,8 @@ impl Grammar for Simple {
         Ok((name, arguments))
     }
 
-    fn convert(&self, raw: &str, _schema: Option<&Value>) -> std::result::Result<Value, String> {
-        serde_json::from_str(raw).map_err(|_| "not JSON".to_owned())
+    fn convert(&self, raw: &str, schema: Option<&Value>) -> std::result::Result<Value, String> {
+        JsonOrText::default().value(raw, schema)
     }
 }
 

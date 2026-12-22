@@ -1989,6 +1989,7 @@ dependencies = [
  "rheon-core",
  "rheon-sample",
  "rheon-tokens",
+ "serde",
  "serde_json",
 ]
 

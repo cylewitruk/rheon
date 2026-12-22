@@ -95,6 +95,21 @@ async fn each_way_a_reply_with_calls_ends_is_its_finish_reason() {
 }
 
 #[tokio::test]
+async fn a_call_s_numbers_are_the_ones_written() {
+    let mut request = with_tools(asking(&hi()));
+    request["max_completion_tokens"] = json!(256);
+    // The largest integer held, one past it, alone and inside a list, one that is text, and a float of 16 digits.
+    let text = "</think><call>find a=18446744073709551615 b=18446744073709551616 c=[1,-9223372036854775809] \
+                d=\"99999999999999999999\" e=907.3038322028689</call><end>";
+    let reply = both(text, &request).await;
+    let arguments = r#"{"a": 18446744073709551615, "b": "18446744073709551616", "c": "[1,-9223372036854775809]", "d": "99999999999999999999", "e": 907.3038322028689}"#;
+    assert_eq!(
+        calls_of(&reply["choices"][0]),
+        [("find".to_owned(), arguments.to_owned())]
+    );
+}
+
+#[tokio::test]
 async fn call_markup_with_no_tools_offered_stays_text() {
     // A history with a call and its result, and no tools offered now.
     let call = json!({"id": "call_7", "type": "function", "function": {"name": "find", "arguments": "{\"q\": 1}"}});
