@@ -2055,6 +2055,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
+ "rheon-layers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-weights-safetensors",
