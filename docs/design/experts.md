@@ -168,7 +168,8 @@ is worth it where experts' reads matter: decode 2% faster for GLM-5.3-Flash on t
 
 - **Still safetensors.** Each record starts on a 16 KiB boundary, its tensors placed as in a slot. As the format allows no gaps,
   what lies between is `U8` padding tensors under a reserved name, which other readers see. Shards end at records, and an index
-  names each tensor's shard.
+  names each tensor's shard. A matrix kept as it is keeps its tensors' names, types and shapes, also types without a `DType`
+  (FP8's and FP4's), so its format reads a model folder from the copy's files alone.
 - **The manifest** names the experts held, each shard's length and header hash, the encodings used, and the *origin*: the shards
   of the checkpoint the weights came from. A copy of a copy names the first one's origin. It holds checksums of every file and
   record, or none: they are off unless asked for, as they take most of the time. An unknown version, codec or encoding is refused.
@@ -178,8 +179,9 @@ is worth it where experts' reads matter: decode 2% faster for GLM-5.3-Flash on t
 - **What is taken** is every expert, a list (`migrate.experts`) or what another folder holds (`experts_of`), less `exclude`; with
   `migrate.weights`, the model's other tensors and files too, byte for byte.
 - **Opening reads headers, not payloads:** that the shards, the index and the experts are what the manifest declares and the
-  catalog lays out. Between sources, a shard that two origins both name must have the same length, header and known checksum. That
-  doesn't prove equal weights: a fine-tune in files of other names passes, and so does a file changed in place.
+  catalog lays out, each tensor of its type and shape. Between sources, a shard that two origins both name must have the same
+  length, header and known checksum. That doesn't prove equal weights: a fine-tune in files of other names passes, and so does a
+  file changed in place.
 - **Verify reads everything:** each record as its source and encoding give it, the padding, and for a model folder its other
   tensors and files. Without checksums, the same change to both the source and the copy isn't seen, nor one to a tensor that
   wasn't copied.
