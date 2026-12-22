@@ -7,5 +7,7 @@ The steps are a prompt of 9 rows, three decodes, a check of three rows of which 
 gathered by the host from memory and read from disk give the same file.
 
 They were recorded, with `RHEON_RECORD=1`, with the hand loader of revision `ec93601`, with the pinned toolchain, on the CPU
-(`*_cpu`, which hold anywhere) and on an Apple silicon host's GPU (`*_metal`, which hold only on the kind named in `gpu.txt`). They
-are apart from `../recorded`, whose GPU kind they would otherwise write over.
+(`*_cpu`, which hold anywhere) and on an Apple silicon host's GPU (`*_metal`, which hold only on the kind named in `gpu.txt`). When the
+made-up tokenizer's special tokens moved to their own ids, which changes the model's n-grams, and one token of the prompt changed, as
+the earlier prompt then had ties, the same loader (at `72a19f1`), which still gave the earlier bytes on the earlier fixtures, recorded
+them again. They are apart from `../recorded`, whose GPU kind they would otherwise write over.

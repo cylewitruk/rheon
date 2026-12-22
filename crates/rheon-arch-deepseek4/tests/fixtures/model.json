@@ -102,7 +102,7 @@
   "engram_n_heads": 2,
   "engram_head_dim": 32,
   "engram_pad_token_id": 2,
-  "engram_compressed_vocab_size": 237,
+  "engram_compressed_vocab_size": 236,
   "num_nextn_predict_layers": 0,
   "dspark_block_size": 0,
   "dspark_noise_token_id": 0,
