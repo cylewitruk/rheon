@@ -160,6 +160,8 @@ never the name encoded alone, as an id may cross its edges.
 | Allowed functions | As `auto` or `required`, with their headers only |
 | `parallel_tool_calls: false`, with any | Headers are limited under `auto` too, so that no other call can come first |
 
+Without tools, Responses' `auto`, its default, is `none`; Chat Completions refuses any choice but `none`.
+
 A requirement is met by a closed call that could be read. Until then stop strings aren't matched, so only the limit can cut the
 reply short.
 
