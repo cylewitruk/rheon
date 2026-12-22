@@ -315,6 +315,13 @@ impl<T: TensorSource> TensorSource for Option<T> {
             .map_or(Cow::Borrowed(name), |source| source.stored(name))
     }
 
+    fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
+        match self {
+            Some(source) => source.called(name),
+            None => vec![Cow::Borrowed(name), Cow::Borrowed(name)],
+        }
+    }
+
     fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
         self.as_ref()?.raw(name)
     }
@@ -518,6 +525,41 @@ mod tests {
         assert_eq!(layered.stored("w"), "1:w");
         assert_eq!(layered.stored("n"), "2:n");
         assert_eq!(layered.stored("b"), "2:b");
+    }
+
+    /// Three names for every matrix: its own, one stored and one more.
+    struct Aliased;
+
+    impl TensorSource for Aliased {
+        fn tensor(&self, _: &str) -> Option<TensorView<'_>> {
+            None
+        }
+
+        fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
+            Cow::Owned(format!("stored.{name}"))
+        }
+
+        fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
+            vec![
+                Cow::Borrowed(name),
+                self.stored(name),
+                Cow::Owned(format!("also.{name}")),
+            ]
+        }
+    }
+
+    #[test]
+    fn an_optional_source_is_called_as_the_one_it_holds() {
+        let own = Aliased.called("m");
+        assert_eq!(own, ["m", "stored.m", "also.m"]);
+        assert_eq!(Some(Aliased).called("m"), own);
+
+        // Absent, as a source of no names of its own; beside a second one, before it.
+        assert_eq!(None::<Aliased>.called("m"), ["m", "m"]);
+        let layered = Layered(Some(Aliased), Marked::new(2, &[], &[])).called("m");
+        assert_eq!(layered, ["m", "stored.m", "also.m", "m", "2:m"]);
+        let behind = Layered(None::<Aliased>, Some(Aliased)).called("m");
+        assert_eq!(behind, ["m", "m", "m", "stored.m", "also.m"]);
     }
 
     #[test]
