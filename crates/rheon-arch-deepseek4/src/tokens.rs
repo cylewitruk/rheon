@@ -24,9 +24,12 @@ pub fn token_map(tokens: &Tokens) -> Result<(Vec<u32>, u32)> {
         Normal::Replace(SPACE.into(), " ".into()),
     ])
     .map_err(tokenizer)?;
+    // As many as the authors' `len(tokenizer)`: past a gap in the ids, fewer than the highest id.
+    let len = tokens.count();
+    let count = u32::try_from(len).map_err(|_| too_many())?;
     let mut keys = std::collections::HashMap::new();
-    let mut map = Vec::with_capacity(tokens.len());
-    for id in 0..u32::try_from(tokens.len()).map_err(|_| too_many())? {
+    let mut map = Vec::with_capacity(len);
+    for id in 0..count {
         let text = tokens.decode_kept(&[id]).map_err(tokenizer)?;
         let key = if text.contains('\u{fffd}') {
             let spelling = tokens.spelling(id).map_err(tokenizer)?;
