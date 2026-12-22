@@ -4,6 +4,10 @@
 //! (Python's `json.dumps`, no HTML escaping), `raise_exception`, `strftime_now`, `dict` and a restricted `namespace`; Python's
 //! string and mapping methods and `str()` of values; the `generation` tag renders its body unchanged, as at inference.
 
+use jiff::{
+    Zoned,
+    fmt::strtime::{BrokenDownTime, Config},
+};
 use minijinja::{
     Environment, Error as JinjaError, ErrorKind, State, UndefinedBehavior, Value,
     syntax::SyntaxConfig, value::Kwargs,
@@ -388,14 +392,22 @@ fn raw_end(source: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// transformers' `strftime_now`: `datetime.now().strftime(format)`, a local time without a zone, so `%z` and `%Z` give nothing.
-fn strftime_now(format: &str) -> String {
+/// transformers' `strftime_now`: `datetime.now().strftime(format)`, a local time without a zone, so `%z`, `%:z` and `%Z` give
+/// nothing and `%s` the seconds since the epoch. A directive it can't print is written as it is (jiff's lenient formatting; what
+/// Python writes depends on its C library); a failure to print is an error of the template.
+fn strftime_now(format: &str) -> std::result::Result<String, JinjaError> {
+    let now = Zoned::now();
     let mut naive = String::new();
     let mut chars = format.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '%' {
             match chars.next() {
                 Some('z' | 'Z') => {}
+                Some(':') if chars.peek() == Some(&'z') => {
+                    chars.next();
+                }
+                // Seconds since the epoch, which a time without a zone can't give.
+                Some('s') => naive.push_str(&now.timestamp().as_second().to_string()),
                 Some(next) => {
                     naive.push('%');
                     naive.push(next);
@@ -406,7 +418,15 @@ fn strftime_now(format: &str) -> String {
             naive.push(c);
         }
     }
-    jiff::Zoned::now().datetime().strftime(&naive).to_string()
+    let lenient = Config::new().lenient(true);
+    BrokenDownTime::from(now.datetime())
+        .to_string_with_config(&lenient, &naive)
+        .map_err(|e| {
+            JinjaError::new(
+                ErrorKind::InvalidOperation,
+                format!("strftime_now({format:?}): {e}"),
+            )
+        })
 }
 
 #[cfg(test)]
@@ -421,6 +441,32 @@ mod tests {
         template
             .render(&Conversation::default(), &Settings::default(), false)
             .unwrap()
+    }
+
+    #[test]
+    fn directives_that_cant_be_printed_are_written_as_they_are_and_the_template_renders_on() {
+        let source = "{{ strftime_now(format) }}";
+        let template =
+            Template::new(source, Map::new(), |_| Ok(Map::new()), DeveloperAs::System).unwrap();
+        let rendering = |format: &str| {
+            let mut settings = Settings::default();
+            settings
+                .template_args
+                .insert("format".into(), json!(format));
+            template.render(&Conversation::default(), &settings, false)
+        };
+
+        // Unknown directives, one cut short, and one that needs a zone the time hasn't.
+        for (format, written) in [("%J", "%J"), ("[%Q]", "[%Q]"), ("%", "%")] {
+            assert_eq!(rendering(format).unwrap(), written, "{format}");
+        }
+        let cut = rendering("%Y-%").unwrap();
+        assert!(cut.len() == 6 && cut.ends_with("-%"), "{cut}");
+        assert_eq!(rendering("%Y").unwrap().len(), 4);
+        let before = Zoned::now().timestamp().as_second();
+        let seconds: i64 = rendering("%s").unwrap().parse().unwrap();
+        let after = Zoned::now().timestamp().as_second();
+        assert!((before..=after).contains(&seconds), "{seconds}");
     }
 
     #[test]
@@ -454,7 +500,9 @@ mod tests {
         );
         // A comment naming a function is no use of it.
         assert_eq!(render("{# strftime_now #}ok"), "ok");
-        assert_eq!(strftime_now("[%z%Z]"), "[]");
+        assert_eq!(strftime_now("[%z%:z%Z]").unwrap(), "[]");
+        assert_eq!(strftime_now("%%z %%:z").unwrap(), "%z %:z");
+        assert_eq!(strftime_now("100%%").unwrap(), "100%");
         assert_eq!(
             render("{% raw %}{% generation %}{% endraw %}"),
             "{% generation %}"
