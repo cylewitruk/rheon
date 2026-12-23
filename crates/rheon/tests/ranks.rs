@@ -6,6 +6,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    fs,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -21,7 +22,7 @@ use rheon::{
     builder::{
         MakeRequesting, Ready, Requesting, Served,
         link::MakeLink,
-        placement::{AssignExperts, Held, HelperShare, Owners},
+        placement::{AssignExperts, ByUse, Held, HelperShare, Owners},
         sections::PlacementSettings,
         store::{Faded, Given, OnDemand},
     },
@@ -332,6 +333,50 @@ fn a_report_holds_each_answer_and_how_often_each_expert_was_picked() {
     }
 }
 
+/// What one run's report counts places the next: the same tokens, the most used experts where there was room for them.
+#[test]
+fn a_run_is_placed_by_what_another_counted() {
+    let whole = MadeUpRouted::folder();
+    let want = alone!(Dense, &whole.0);
+    let all = Rank(&whole.0, &["placement.helper_share=1.0"]);
+    let reported = |lead: Rank<'_>| {
+        let (got, served) = over_ranks!(
+            Dense,
+            lead,
+            &[Rank(&whole.0, &[]); 2],
+            |ranks| ranks.placed_by(ByUse),
+            |asks| asks,
+            |dir: &Path| Checkpoint::read(dir).unwrap(),
+            |experts| experts,
+            |ready| (
+                said(ready.engine(), &PROMPT, NEW),
+                Ready::report(&mut ready).unwrap()
+            )
+        );
+        let (said, report) = got.unwrap();
+        assert_eq!(said, want);
+        let answered: Vec<usize> = (served.into_iter())
+            .map(|served| served.unwrap().answered)
+            .collect();
+        (report["picks_layer_expert_count"].clone(), answered)
+    };
+    // Without counts, the two that serve share every expert.
+    let (picks, answered) = reported(all);
+    assert!(answered.iter().all(|&count| count > 0), "{answered:?}");
+
+    // With room on the first of them for every expert that was used, it alone is asked.
+    let folder = Folder::new("uses");
+    let path = folder.path().join("uses.json");
+    fs::write(&path, picks.to_string()).unwrap();
+    let uses = format!("placement.uses={:?}", path.to_str().unwrap());
+    let room = picks.as_array().unwrap().len();
+    let rooms = format!("placement.rooms=[0, {room}]");
+    let (again, answered) = reported(Rank(&whole.0, &[all.1[0], &uses, &rooms]));
+    assert_eq!(again, picks);
+    assert!(answered[0] > 0);
+    assert_eq!(answered[1], 0);
+}
+
 /// Gives each expert to the rank that holds it and has been given the fewest, and checks what it is told that they hold.
 #[derive(Clone)]
 struct Fewest(Vec<Held>);
@@ -420,6 +465,7 @@ fn shared(held: &[Held], share: f64) -> Owners {
     let catalog = testing::catalog(&config, &Dense, &weights(&config)).unwrap();
     let settings = PlacementSettings {
         helper_share: share,
+        ..PlacementSettings::default()
     };
     HelperShare.assign(&catalog, held, &settings).unwrap()
 }
