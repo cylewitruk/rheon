@@ -96,7 +96,7 @@ fn replies_land_where_a_place_says_and_requests_are_read_where_they_landed() {
     }
     assert_eq!(asks.counts().unwrap().landed.load(Ordering::Relaxed), 3);
     drop(kept);
-    asks.stop().unwrap();
+    asks.stop(None).unwrap();
     assert_eq!(serving.join().unwrap(), 3);
 }
 
@@ -122,7 +122,7 @@ fn a_request_without_a_free_part_or_a_fit_is_left_to_copy() {
     // The parts are free again once their replies are in.
     let (landing, _placed) = land(&asks, 5).unwrap();
     asks.wait_landed(landing, until()).unwrap();
-    asks.stop().unwrap();
+    asks.stop(None).unwrap();
     serving.join().unwrap();
 }
 
@@ -157,7 +157,7 @@ fn replies_held_take_every_credit_until_one_is_let_go() {
             .all(|(placed, n)| landed(placed) == reply(&request(n)))
     );
     drop((held, placed));
-    asks.stop().unwrap();
+    asks.stop(None).unwrap();
     serving.join().unwrap();
 }
 
@@ -174,7 +174,7 @@ fn a_reply_that_fails_fails_its_landing_with_its_reason() {
     let (landing, _placed) = land(&asks, 9).unwrap();
     let failed = asks.wait_landed(landing, until()).unwrap_err();
     assert!(failed.to_string().contains("no such expert"), "{failed}");
-    asks.stop().unwrap();
+    asks.stop(None).unwrap();
     drop(serving.join().unwrap());
 }
 
@@ -226,7 +226,7 @@ fn a_reply_held_past_the_links_end_is_let_go_after() {
     });
     let (landing, placed) = land(&asks, 5).unwrap();
     asks.wait_landed(landing, until()).unwrap();
-    asks.stop().unwrap();
+    asks.stop(None).unwrap();
     serving.join().unwrap();
     asks.close(until()).unwrap();
     drop(placed);

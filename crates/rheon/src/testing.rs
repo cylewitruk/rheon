@@ -736,9 +736,9 @@ impl Requests for Watched {
         self.0.wait(ticket, into, until)
     }
 
-    fn stop(&self) -> Result<()> {
+    fn stop(&self, until: Option<Instant>) -> Result<()> {
         self.1.stopped.store(true, Ordering::Relaxed);
-        self.0.stop()
+        self.0.stop(until)
     }
 }
 

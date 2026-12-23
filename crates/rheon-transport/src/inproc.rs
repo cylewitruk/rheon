@@ -116,7 +116,7 @@ impl Requests for Requester {
         Ok(reply.len())
     }
 
-    fn stop(&self) -> Result<()> {
+    fn stop(&self, _: Option<Instant>) -> Result<()> {
         let to = self
             .to
             .lock()
@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(requester.wait(a, &mut into, None).unwrap(), 2);
         assert_eq!(into[..2], [2, 3]);
         assert_matches!(requester.wait(b, &mut into, None), Err(Error::Backend(why)) if why == "no");
-        requester.stop().unwrap();
+        requester.stop(None).unwrap();
         serving.join().unwrap();
         // The serving end is gone: a request fails, and the link is lost.
         assert_matches!(requester.submit(3, &[], 0, None), Err(Error::Lost(_)));
@@ -416,8 +416,8 @@ mod tests {
     fn a_stopped_link_takes_no_further_request() {
         let (requester, server) = link();
         let before = requester.submit(1, &[1], 1, None).unwrap();
-        requester.stop().unwrap();
-        requester.stop().unwrap();
+        requester.stop(None).unwrap();
+        requester.stop(None).unwrap();
         assert_matches!(requester.submit(2, &[2], 1, None), Err(Error::Lost(_)));
         let request = server.next(None).unwrap().unwrap();
         server.reply(request, &[3]).unwrap();

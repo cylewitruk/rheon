@@ -59,7 +59,7 @@ where
         drop(engine);
         let landed: u64 = asking.values().map(|link| K::landed(link)).sum();
         for link in asking.values() {
-            link.stop().unwrap();
+            link.stop(None).unwrap();
         }
         let in_place: Vec<u64> = servers.into_iter().map(|s| s.join().unwrap()).collect();
         assert!(landed > 0, "{ranks} ranks");

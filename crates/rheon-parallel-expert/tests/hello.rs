@@ -270,7 +270,7 @@ fn hosts_that_disagree_or_lack_what_is_needed_both_fail() {
         agree(&requester, b"same").unwrap();
         let described = learned(&requester, (&Dense, tensors), names).unwrap();
         let learned = described.len();
-        requester.stop().unwrap();
+        requester.stop(None).unwrap();
         assert_eq!(serving.join().unwrap().unwrap(), None);
         (
             learned,
@@ -426,7 +426,7 @@ fn stacked_experts_keep_their_own_quantization_when_described() {
     let described = learned(&requester, (&format, &empty), &names).unwrap();
     let got = catalog(&format, &Layered(&empty, described), &names);
     assert!(same(&got, &want));
-    requester.stop().unwrap();
+    requester.stop(None).unwrap();
     assert_eq!(serving.join().unwrap().unwrap(), None);
 }
 
@@ -559,7 +559,7 @@ fn raw_tensors_are_described_with_their_types() {
         expert: 1,
     };
     assert_eq!(got.raw_types(key).unwrap(), want.raw_types(key).unwrap());
-    requester.stop().unwrap();
+    requester.stop(None).unwrap();
     assert_eq!(serving.join().unwrap().unwrap(), None);
 }
 
@@ -590,7 +590,7 @@ fn described_by_a_peer(
     agree(&requester, b"").unwrap();
     let described = learned(&requester, (format, &empty), names).unwrap();
     let got = catalog(format, &Layered(&empty, described), names);
-    requester.stop().unwrap();
+    requester.stop(None).unwrap();
     assert_eq!(serving.join().unwrap().unwrap(), None);
     got
 }

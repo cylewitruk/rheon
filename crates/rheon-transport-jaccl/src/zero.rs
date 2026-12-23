@@ -23,7 +23,7 @@ use rheon_core::{
 };
 use rheon_transport::{Lands, Lengths, Sending, ServesInPlace, Writer};
 
-use crate::{ANSWERED, Channels, FAILED, Link, Request, failed};
+use crate::{ANSWERED, Channels, FAILED, Link, Request, Traffic, failed};
 
 /// Receive slots of a small channel whose messages land in an arena.
 pub const ARENA_SLOTS: usize = 32;
@@ -393,6 +393,8 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
                 return Err(channels.fault(error));
             }
         };
+        Traffic::count(&channels.traffic.requests, 1);
+        Traffic::count(&channels.traffic.sent, lengths.request);
         let landing = Landing {
             channels: Arc::clone(channels),
             zero: Arc::clone(zero),
@@ -440,7 +442,10 @@ fn land<L: JacclLink + 'static, B: Pins>(
                 return Err(channels.fault(error));
             }
         };
+        let traffic = &channels.traffic;
+        Traffic::count(&traffic.received, lease.len());
         if lease.tag() == FAILED {
+            Traffic::count(&traffic.failures, 1);
             return Err(Error::Backend(String::from_utf8_lossy(&lease).into_owned()));
         }
         let Lengths { reply, value, .. } = landing.lengths;
@@ -463,6 +468,7 @@ fn land<L: JacclLink + 'static, B: Pins>(
             .unwrap_or_else(PoisonError::into_inner) = Some(lease);
         landing.place.write(0, &index.to_ne_bytes())?;
         landing.zero.counts.landed.fetch_add(1, Ordering::Relaxed);
+        Traffic::count(&traffic.replies, 1);
         Ok(())
     }
 }

@@ -5,7 +5,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -24,7 +23,7 @@ use rheon_parallel_expert::{
     Placement, Reads, Told,
 };
 use rheon_sched_single::{Engine, Settings};
-use rheon_transport::{Requests, Serves};
+use rheon_transport::{Requests, Serves, once_free};
 
 /// How long stopping waits for the links to be let go of.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -145,7 +144,7 @@ pub fn give_up<L: Requests, T>(
 ) -> Result<T> {
     let links: Vec<_> = links.into_iter().collect();
     for link in &links {
-        drop(link.stop());
+        drop(link.stop(None));
     }
     for link in links {
         drop(close_when_free(link, &close));
@@ -154,20 +153,9 @@ pub fn give_up<L: Requests, T>(
 }
 
 /// Closes `link` with `close` once nothing else holds it, waiting at most [`PATIENCE`].
-fn close_when_free<L>(mut link: Arc<L>, close: impl Fn(L) -> Result<()>) -> Result<()> {
-    let until = Instant::now() + PATIENCE;
-    loop {
-        match Arc::try_unwrap(link) {
-            Ok(owned) => return close(owned),
-            Err(_) if Instant::now() >= until => {
-                return Err(Error::Backend("a link that is still used".into()));
-            }
-            Err(shared) => {
-                link = shared;
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
+fn close_when_free<L>(link: Arc<L>, close: impl Fn(L) -> Result<()>) -> Result<()> {
+    let owned = once_free(link, Some(Instant::now() + PATIENCE));
+    close(owned.map_err(|_| Error::Backend("a link that is still used".into()))?)
 }
 
 impl<B, A, L, S, G, M, C> Routing<B, A, L, S, G, M, C>
@@ -193,7 +181,7 @@ where
     pub fn finish<T>(self, outcome: Result<T>, close: impl Fn(L) -> Result<()>) -> Result<T> {
         let Self { engine, links, .. } = self;
         let stopped = (links.values())
-            .map(Requests::stop)
+            .map(|link| link.stop(None))
             .fold(Ok(()), Result::and);
         // The pass's threads that wait for replies let go of the links once the engine is gone.
         drop(engine);

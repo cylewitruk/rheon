@@ -54,8 +54,10 @@
 ## Transport
 
 `rheon-transport` is the portable contract: `Requests` (submit a tagged request with its reply size and an optional
-deadline, then wait for the reply into a caller buffer) and `Serves` (next request, `reply`, `fail`). Every reply is
-waited for with a deadline. A link that was stopped still serves what was sent before, and takes no further request.
+deadline, then wait for the reply into a caller buffer, `stop` by a deadline, `abort`) and `Serves` (next request, `reply`, `fail`).
+Every reply is waited for with a deadline. A link that was stopped still serves what was sent before, and takes no further request.
+`abort` ends a link at once: one that shares its fate with others (a routed set's) fails them all, on every rank, so that a rank that
+fails can let every other go without waiting for their deadlines.
 
 For ranks that all take part in the same operation it has another contract, `Group`: a rank knows its number and how many there
 are, gives its bytes to a tagged gather and waits by a deadline for every rank's, in the ranks' order. A sum is made of a gather:
@@ -66,7 +68,7 @@ transport's. A part given after its deadline ends the group, as does a wait that
 | Where | Link |
 | ---- | ---- |
 | `rheon-transport`'s `inproc` module | Both ends in one process over channels, copying bytes. Parallelism tests run on it, on the CPU backend, with any rank count. Dropping the serving end fails waiting requests |
-| `rheon-transport-jaccl` | Two ranks on two hosts over `jaccl-rs` channels on Thunderbolt RDMA; rheon owns no verbs code. Either end takes messages of up to 256 MiB. One channel for everything and, if asked for, one with small slots for decoded rows' requests and replies. The channel for everything copies bytes once each way; the small one, connected without copies (`Link::connect_zero_copy`), sends requests from registered memory, lands replies in pinned memory where the device reads them, and reads requests where they landed; the serving rank's replies are still copied into their send slots, as is an exchange that doesn't fit a small slot. If one channel stops, the other is aborted, so a ticket fails rather than waits. Its `fake` feature runs on `jaccl-rs`'s in-process transport, for tests without RDMA. Its `builder::ThunderboltRdma` makes either end for the builder |
+| `rheon-transport-jaccl` | Two ranks on two hosts over `jaccl-rs` channels on Thunderbolt RDMA; rheon owns no verbs code. Either end takes messages of up to 256 MiB. One channel for everything and, if asked for, one with small slots for decoded rows' requests and replies. The channel for everything copies bytes once each way; the small one, connected without copies (`Link::connect_zero_copy`), sends requests from registered memory, lands replies in pinned memory where the device reads them, and reads requests where they landed; the serving rank's replies are still copied into their send slots, as is an exchange that doesn't fit a small slot. If one channel stops, the other is aborted, so a ticket fails rather than waits. Its `fake` feature runs on `jaccl-rs`'s in-process transport, for tests without RDMA. Its `builder::ThunderboltRdma` makes either end for the builder. Over [a routed set](#over-a-routed-set), ranks of a sparse graph of any size, on Apple silicon and Linux |
 
 ### Without copies
 
@@ -88,6 +90,25 @@ Slots are sized in frames of 4 KiB; the presets have 5 for a request and 9 for a
 GLM-5.3-Flash's. An exchange of an 8 KiB request and a 36 KiB reply took 14.5 µs without copies and 20.8 with
 ([measured](../benchmarks/two-hosts/an-exchange.md)), and decoding on two hosts about 1 ms a token less, within what runs vary by
 ([measured](../benchmarks/two-hosts/split-over-two-hosts.md#without-copies-against-copied)).
+
+### Over a routed set
+
+`rheon-transport-jaccl`'s `Routed` is one rank's `jaccl-rs` routed channel set: each rank opens queue pairs only to its physical
+neighbours (the device matrix), and one polling thread per rank, its router, forwards what passes through. Who talks to whom is given
+apart from the graph: a rank's logical peers, in the order the caller numbers them. Every rank of the graph connects, with peers or
+none; a rank with none only forwards (`Set::relay`).
+
+- **A link per logical peer** (`Set::link`, once each), behind the same `Requests` and `Serves` as the two-host link and the same
+  code: a routed link holds its peer's channel in the shared set rather than its own. It copies, and has one channel: slots of 17
+  frames by default hold a decoded row's request and reply in one segment, and every hop keeps 32 slots posted; larger messages are
+  segmented.
+- **One failure domain.** An abort, a reply's deadline that passes, or a link or set dropped unclosed fails every link of the set on
+  every rank. A physical message lost on a forwarded hop fails at its wait's deadline: `jaccl-rs` doesn't detect it there.
+- **Closing.** The set closes, collectively, once its handle and every link taken from it are closed, by one deadline. A rank that
+  only forwards ends when every rank has closed, or with the first fault.
+- **Measured at start,** if every rank asks: each pair of logical peers, in one order on every rank, the lower rank asking first,
+  round trips of a small message and the rate of a large one over the path the set chose. They price paths, not edges, and are data
+  that nothing reads yet.
 
 ## Not built
 

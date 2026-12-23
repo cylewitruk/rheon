@@ -212,7 +212,7 @@ impl Requests for Asks {
         Ok(got)
     }
 
-    fn stop(&self) -> Result<()> {
+    fn stop(&self, _: Option<Instant>) -> Result<()> {
         let _sending = lock(&self.waiting);
         if !self.stopped.swap(true, Ordering::Relaxed) {
             // One that has gone has stopped.
@@ -529,7 +529,7 @@ fn a_stopped_link_takes_no_further_request() {
     let backend = Arc::new(cpu::Backend::new());
     let asks = To(address, None).requesting(&backend, &settings).unwrap();
     let before = asks.submit(1, &[1], 1, None);
-    asks.stop().unwrap();
+    asks.stop(None).unwrap();
     let late = asks.submit(2, &[2], 1, None).map(drop);
     assert!(late.is_err_and(|error| error.is_lost()));
     // What was sent before is still there to be served.

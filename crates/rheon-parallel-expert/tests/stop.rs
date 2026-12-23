@@ -45,10 +45,10 @@ impl Requests for Link {
         }
     }
 
-    fn stop(&self) -> Result<()> {
+    fn stop(&self, until: Option<Instant>) -> Result<()> {
         match self {
             Self::Broken => Err(Error::Backend("broken".into())),
-            Self::Working(link) => link.stop(),
+            Self::Working(link) => link.stop(until),
         }
     }
 }
@@ -60,7 +60,7 @@ fn stopping_tells_every_rank_after_one_fails() {
     let backend = Arc::new(Backend::new());
     let pass: ExpertParallel<Backend, Set<Swiglu, Dense, Own>, Link, ()> =
         ExpertParallel::new(backend, Placement::default(), links, ());
-    assert_matches!(pass.stop(), Err(Error::Backend(_)));
+    assert_matches!(pass.stop(None), Err(Error::Backend(_)));
     let soon = Instant::now() + Duration::from_secs(5);
     assert_matches!(server.next(Some(soon)), Ok(None));
 }
