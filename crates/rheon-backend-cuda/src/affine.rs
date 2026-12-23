@@ -1,5 +1,4 @@
-//! Matrices in MLX's affine format: packed values, and scales and biases in their stored type, or a palette of them that products
-//! decode first.
+//! Matrices in MLX's affine format: packed values, and scales and biases in their stored type, or a palette of them.
 
 use std::sync::Arc;
 
@@ -8,10 +7,10 @@ use rheon_core::{
     backend::Backend as _,
 };
 use rheon_layers::base::{Operation, Usage};
-use rheon_quant_mlx::{AffineLayout, AffineParams, AffineTensors, palette};
+use rheon_quant_mlx::{AffineLayout, AffineParams, AffineTensors, fused, palette};
 
 use crate::{
-    Backend, Batch,
+    Backend, Batch, Buffer, Candidate,
     base::{Element, Family, kernel, record, u64_of},
     kernels::{Arg, Launch},
     matrix::{Kind, Matrix, Place, Stored, Values},
@@ -26,6 +25,101 @@ const MATMUL_TRANSPOSED: Family = Family::new(
 );
 /// Embeddings of rows.
 pub const EMBED: Family = Family::new("affine_embed_f32", "affine_embed_bf16");
+
+/// Eligibility depends only on the matrix and the requested arithmetic.
+pub fn tiled(backend: &Backend, t: Element, arithmetic: WeightArithmetic, matrix: &Matrix) -> bool {
+    backend.candidate == Candidate::Projections
+        && t == Element::Bf16
+        && arithmetic == WeightArithmetic::Fused
+        && matrix.rows() > 0
+        && matrix.cols() > 0
+        && fused::tiled(matrix.rows(), matrix.cols())
+        && matches!(matrix.values(), Values::Affine(p) if p.params.bits() == 4 && p.kind == Kind::Bf16)
+}
+
+/// Rows that share the preparation buffer, across all groups of the projection.
+fn capacity(budget: Option<usize>, rows: usize, groups: usize, inputs: usize) -> Result<usize> {
+    let per_row = TensorDesc::new(DType::F32, [groups, inputs / fused::VALUES, fused::TERMS])
+        .checked_byte_len()
+        .ok_or_else(|| Error::Shape("packed row size overflow".into()))?;
+    let capacity = budget.map_or(rows, |bytes| rows.min(bytes / per_row));
+    if capacity == 0 && rows != 0 {
+        return Err(Error::Shape(format!(
+            "packed row needs {per_row} scratch bytes"
+        )));
+    }
+    Ok(capacity)
+}
+
+/// Prepare each window once and issue one product for all its groups.
+pub fn projections(
+    backend: &Backend,
+    batch: &mut Batch,
+    matrices: &[Matrix],
+    [x, out]: [Arg; 2],
+    bias: Option<&Buffer>,
+    rows: usize,
+) -> Result<Launch> {
+    let groups = matrices.len();
+    let (inputs, outputs) = (matrices[0].cols(), matrices[0].rows());
+    let mut words = Vec::with_capacity(groups * 5);
+    let mut held = Vec::with_capacity(groups * 3);
+    for matrix in matrices {
+        let Values::Affine(packed) = matrix.values() else {
+            return Err(Error::Unsupported(
+                "a packed projection without affine weights",
+            ));
+        };
+        let (first, second, packing) = packed.pairs();
+        let parts = [&packed.values, first, second];
+        words.extend(parts.map(Place::address));
+        words.extend([u64_of(packed.params.group_size()), packing]);
+        held.extend(parts.map(Place::held));
+    }
+
+    let capacity = capacity(backend.packed_scratch, rows, groups, inputs)?;
+    let terms = backend.alloc_unset(&TensorDesc::new(
+        DType::F32,
+        [capacity, groups, inputs / fused::VALUES, fused::TERMS],
+    ))?;
+    let matrices = table(backend, &words)?;
+    let mut start = 0;
+    loop {
+        let count = capacity.min(rows - start);
+        let chunks = u64_of(count * groups * (inputs / fused::VALUES));
+        let prep = Launch::over(
+            &backend.device,
+            kernel(backend, "warp_prepare")?,
+            chunks,
+            vec![
+                x.shifted(start * groups * inputs * 2),
+                Arg::Out(Arc::clone(&terms.0)),
+                Arg::U64(chunks),
+            ],
+        )?;
+        let mut args = vec![
+            Arg::In(Arc::clone(&terms.0)),
+            Arg::In(Arc::clone(&matrices.0)),
+            bias.map_or(Arg::Null, |b| Arg::In(Arc::clone(&b.0))),
+            out.shifted(start * groups * outputs * 2),
+        ];
+        args.extend([count, groups, inputs, outputs].map(|n| Arg::U64(u64_of(n))));
+        args.extend(held.iter().cloned());
+        let blocks = count.div_ceil(4) * groups * (outputs / 8);
+        let launch = Launch::rows(
+            &backend.device,
+            kernel(backend, "warp_linear")?,
+            u64_of(blocks),
+            args,
+        )?;
+        record(batch, prep);
+        start += count;
+        if start == rows {
+            return Ok(launch);
+        }
+        record(batch, launch);
+    }
+}
 
 /// A quantized matrix on the device.
 #[derive(Debug)]
@@ -424,7 +518,21 @@ mod tests {
     use rheon_layers::base::{Embedding, Linear};
     use rheon_quant_mlx::{Affine, AffineParams, palette::Palette};
 
+    use super::capacity;
     use crate::Backend;
+
+    /// Each group needs nine F32 terms per eight inputs, including in a tail window.
+    #[test]
+    fn projection_scratch() {
+        let row = 3 * (256 / 8) * 9 * 4;
+        let fit = |budget| capacity(budget, 7, 3, 256);
+        assert_eq!(fit(None).unwrap(), 7);
+        assert_eq!(fit(Some(9 * row)).unwrap(), 7);
+        assert_eq!(fit(Some(3 * row - 1)).unwrap(), 2);
+        assert_eq!(fit(Some(row)).unwrap(), 1);
+        assert_matches!(fit(Some(row - 1)), Err(Error::Shape(_)));
+        assert_eq!(capacity(Some(0), 0, 3, 256).unwrap(), 0);
+    }
 
     /// A matrix `q` of `[8, 64]` at 4 bits in groups of 32, `bf16` scales, and the same as `p` with a palette.
     #[derive(Default)]
@@ -516,7 +624,7 @@ mod tests {
             )
             .unwrap();
             let before = batch.steps.len();
-            backend.kernels.break_kernel(broken);
+            backend.kernels.break_kernel(Some(broken));
             let got = if broken == "affine_matmul_bf16" {
                 Linear::<Affine>::matmul(
                     &backend,

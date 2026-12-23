@@ -36,6 +36,7 @@ name = "pool"
 path = "src/bin/pool.rs"
 
 [dependencies]
+rheon-backend-cuda = { path = "../crates/rheon-backend-cuda", features = ["quant-mlx"] }
 half = "2.7"
 libc = "0.2.191"
 memmap2 = "0.9.12"

@@ -104,6 +104,7 @@ dependencies = [
  "rheon-arch-deepseek4",
  "rheon-arch-glm5",
  "rheon-backend-cpu",
+ "rheon-backend-cuda",
  "rheon-backend-metal",
  "rheon-bench",
  "rheon-core",
@@ -1134,6 +1135,7 @@ dependencies = [
  "rheon-queue",
  "rheon-sample",
  "rheon-settings",
+ "serde",
 ]
 
 [[package]]
@@ -1177,6 +1179,7 @@ dependencies = [
  "rheon-core",
  "rheon-sample",
  "rheon-tokens",
+ "serde",
  "serde_json",
 ]
 

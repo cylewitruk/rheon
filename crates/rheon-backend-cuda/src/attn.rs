@@ -17,7 +17,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer,
+    Backend, Batch, Buffer, Candidate,
     base::{Check, Element, Family, launch_over, launch_warps, native, record, u64_of, unary_args},
     kernels::{Arg, Launch},
     latent,
@@ -302,6 +302,9 @@ fn read_launches(
         denominator = Some(totals);
         let family = Family::new("block_weights_f32", "block_weights_bf16");
         launch_warps(backend, t, family, heads, args)?
+    } else if backend.candidate == Candidate::Attention {
+        let family = Family::new("warp_weights_f32", "warp_weights_bf16");
+        launch_warps(backend, t, family, heads, args)?
     } else {
         launch_over(backend, t, ATTEND_WEIGHTS, heads, args)?
     };
@@ -512,15 +515,15 @@ impl Backend {
         let row_spans: Vec<u64> = (picked[0].sequences.iter().zip(&sequences))
             .flat_map(|(s, &(_, rows))| std::iter::repeat_n(s.spans[0], rows))
             .collect();
-        let tables = [table(self, &row_spans)?, counts, table(self, &at)?];
+        let tables = [table(self, &row_spans)?, counts];
         let (own, width) = (&picked[0], source.reads.width());
         let picks = Arc::clone(&own.picks);
         let picks = Arg::At(picks, (first - own.origin) * width * size_of::<u32>());
         let check = Picked {
-            blocks: None,
             sources: picked,
             sequences,
             at: first,
+            blocks: None,
             tables: None,
             counts: Some(Arc::clone(&tables[1].0)),
         };
@@ -530,14 +533,15 @@ impl Backend {
             (params.heads, params.key, params.scale),
             rows_of,
             (tables, picks, width),
-            weights,
+            (&at, weights),
             &held,
             rows,
         )?;
         // The check first: a wrong pick fails the batch before anything is read by it.
         batch.steps.push(Step::Check(Check::Picked(check)));
         batch.steps.extend(steps);
-        for launch in launches {
+        record(batch, launches.0);
+        if let Some(launch) = launches.1 {
             record(batch, launch);
         }
         Ok(())

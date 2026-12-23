@@ -12,6 +12,7 @@ use std::{
 };
 
 use memmap2::Mmap;
+use rheon_backend_cuda::WarpExperts;
 #[cfg(target_os = "macos")]
 use rheon_backend_metal::Ran;
 use rheon_bench::{
@@ -20,15 +21,18 @@ use rheon_bench::{
 };
 use rheon_core::{
     Backend, Batch as _, BatchId, CombineOrder, Completion as _, ExpertCatalog, ExpertKey,
-    ExpertStore, Experts, Picks, Priority, Queue as _, RecordArithmetic, TensorDesc, TensorView,
-    WeightArithmetic,
+    ExpertStore, Experts, Picks, Priority, Queue as _, ReadBack, RecordArithmetic, Records,
+    TensorDesc, TensorView, WeightArithmetic,
 };
 use rheon_experts::{OnDemand, Reader, SourceReader};
 use rheon_layers::{
     ffn::{SwigluArithmetic, SwigluParams},
-    moe::{MoeCombine, MoeRouter, Normalize, RouterParams, RunsExperts, Swiglu, request},
+    moe::{
+        ByParts, MoeCombine, MoeRouter, Normalize, Own, RouterParams, RunsExperts, Swiglu, request,
+        swiglu_record,
+    },
 };
-use rheon_quant_mlx::{Affine, AffineParams};
+use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, fused::task::Matrices};
 use rheon_weights_safetensors::{Safetensors, write};
 use serde_json::json;
 
@@ -40,21 +44,18 @@ use crate::{
 /// A backend that may say when its device ran a batch.
 pub trait Timed: Backend {
     /// A queue that notes it.
-    fn timed_queue(&self) -> rheon_core::Result<Self::Queue>;
-
-    /// When the batch of `id` ran, which has completed.
-    fn ran(queue: &Self::Queue, id: BatchId) -> Device;
-}
-
-impl Timed for rheon_backend_cpu::Backend {
     fn timed_queue(&self) -> rheon_core::Result<Self::Queue> {
         self.new_queue()
     }
 
+    /// Device time when the queue can report it.
     fn ran(_: &Self::Queue, _: BatchId) -> Device {
         Device::Unknown
     }
 }
+
+impl Timed for rheon_backend_cpu::Backend {}
+impl Timed for rheon_backend_cuda::Backend {}
 
 #[cfg(target_os = "macos")]
 impl Timed for rheon_backend_metal::Backend {
@@ -122,25 +123,6 @@ pub fn phases(times: &mut Times, started: f64, ran: &[Ran], done: f64) {
     times.add("completion", nanos(done - end));
 }
 
-/// A buffer whose bytes the host can read once nothing writes them.
-pub trait OutBytes {
-    /// Its bytes.
-    fn out_bytes(&self) -> Vec<u8>;
-}
-
-impl OutBytes for rheon_backend_cpu::Buffer {
-    fn out_bytes(&self) -> Vec<u8> {
-        self.to_bytes()
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl OutBytes for rheon_backend_metal::Buffer {
-    fn out_bytes(&self) -> Vec<u8> {
-        self.to_bytes()
-    }
-}
-
 /// Counts reads, so that a run can show that it had none.
 struct Counted<R> {
     reader: R,
@@ -182,6 +164,35 @@ struct Ready<B: Backend, X: Experts> {
     out: Option<(usize, B::Buffer)>,
 }
 
+/// Runner-specific checks on a case before the benchmark loads any record.
+pub trait BenchProducts {
+    /// Reject unsupported products during preparation, outside the sample loop.
+    fn check_products(
+        _params: &SwigluParams,
+        _arithmetic: &RecordArithmetic,
+        _records: &impl Records<AffineLayout>,
+    ) -> rheon_core::Result<()> {
+        Ok(())
+    }
+}
+
+impl BenchProducts for Own {}
+impl BenchProducts for ByParts {}
+
+impl<const G: bool, const F: bool> BenchProducts for WarpExperts<G, F> {
+    fn check_products(
+        params: &SwigluParams,
+        arithmetic: &RecordArithmetic,
+        records: &impl Records<AffineLayout>,
+    ) -> rheon_core::Result<()> {
+        Self::check_arithmetic(arithmetic)?;
+        for layout in records.layouts() {
+            Matrices::new(swiglu_record(params, layout)?, layout.size())?;
+        }
+        Ok(())
+    }
+}
+
 /// Experts of `X` on backend `B`, all loaded. Every sample reads its route, finds the experts, and runs the block, as a step of the
 /// engine does.
 pub struct RheonExperts<B: Backend, X: Experts> {
@@ -189,6 +200,7 @@ pub struct RheonExperts<B: Backend, X: Experts> {
     device: &'static str,
     backend: Arc<B>,
     timed: bool,
+    fused: bool,
     ready: Option<Ready<B, X>>,
 }
 
@@ -200,8 +212,17 @@ impl<B: Backend, X: Experts> RheonExperts<B, X> {
             device,
             backend: Arc::new(backend),
             timed: false,
+            fused: false,
             ready: None,
         }
+    }
+
+    /// The same, its products with stored weights summed in the order the backend chooses by the matrix alone
+    /// ([`WeightArithmetic::Fused`]), as the engine's native profile runs them: what a row adds up is the same however many share the call.
+    #[must_use]
+    pub const fn fused(mut self) -> Self {
+        self.fused = true;
+        self
     }
 
     /// The same, also taking named pieces and the device's times, which cost some. It's marked `diagnostic` in the settings.
@@ -214,10 +235,9 @@ impl<B: Backend, X: Experts> RheonExperts<B, X> {
 
 impl<B, X> RheonExperts<B, X>
 where
-    B: MoeRouter + MoeCombine + Timed,
-    B::Buffer: OutBytes,
+    B: MoeRouter + MoeCombine + Timed + ReadBack,
     X: Experts<Kind = Swiglu, Quant = Affine>,
-    X::By: RunsExperts<B, X>,
+    X::By: RunsExperts<B, X> + BenchProducts,
 {
     fn load(&self, case: &Case, folder: &Path) -> rheon_core::Result<Ready<B, X>> {
         let path = folder.join("weights.safetensors");
@@ -232,6 +252,7 @@ where
             stacked: false,
             arithmetic: SwigluArithmetic::DEFAULT,
         };
+        X::By::check(&params)?;
         let stored = AffineParams::new(case.weights.bits, case.weights.group)?;
         let format = Affine {
             default: Some(stored),
@@ -242,6 +263,13 @@ where
             .collect();
         let mut catalog = ExpertCatalog::<X>::default();
         catalog.add(&format, &source, 0, params, &names)?;
+        let choice = match (case.weight_rounding.as_str(), self.fused) {
+            ("rounded", _) => WeightArithmetic::Rounded,
+            (_, true) => WeightArithmetic::Fused,
+            _ => WeightArithmetic::Stored,
+        };
+        let arithmetic = RecordArithmetic::from([choice; 3]);
+        X::By::check_products(&params, &arithmetic, catalog.layer(0)?)?;
         let catalog = Arc::new(catalog);
         let reads = Arc::new(AtomicU64::new(0));
         let reader = Counted {
@@ -277,11 +305,6 @@ where
             self.backend.upload(&view)
         });
         let routes = routes.collect::<rheon_core::Result<_>>()?;
-        let choice = if case.weight_rounding == "rounded" {
-            WeightArithmetic::Rounded
-        } else {
-            WeightArithmetic::Stored
-        };
         let before = reads.load(Ordering::Relaxed);
         Ok(Ready {
             catalog,
@@ -293,7 +316,7 @@ where
             },
             params,
             router,
-            arithmetic: RecordArithmetic::from([choice; 3]),
+            arithmetic,
             trace,
             rows,
             routes,
@@ -385,10 +408,9 @@ fn refused(case: &protocol::Case) -> Result<Case, NotRun> {
 
 impl<B, X> Engine for RheonExperts<B, X>
 where
-    B: MoeRouter + MoeCombine + Timed,
-    B::Buffer: OutBytes,
+    B: MoeRouter + MoeCombine + Timed + ReadBack,
     X: Experts<Kind = Swiglu, Quant = Affine>,
-    X::By: RunsExperts<B, X>,
+    X::By: RunsExperts<B, X> + BenchProducts,
 {
     fn hello(&self) -> Hello {
         let version = env!("CARGO_PKG_VERSION").to_owned();
@@ -409,6 +431,7 @@ where
         })?;
         let layout = ready.catalog.size();
         let what = json!({
+            "product": format!("{:?}", ready.arithmetic.at(0)),
             "way": std::any::type_name::<X::By>().rsplit("::").next(),
             "record_bytes": layout,
             "experts_loaded": said.sizes.experts,
@@ -440,7 +463,7 @@ where
         let out = ready.out.as_ref().filter(|out| out.0 == id);
         let (_, out) = out.ok_or_else(|| Error::new(format!("sample {id} wasn't the last")))?;
         let desc = TensorDesc::new(ready.params.dtype, [ready.trace.rows, ready.params.hidden]);
-        let bytes = out.out_bytes();
+        let bytes = self.backend.read_back(out).map_err(told)?;
         let view = TensorView::new(desc, &bytes).map_err(told)?;
         let file = write([("out", view)], &BTreeMap::new()).map_err(told)?;
         Ok(std::fs::write(to, file)?)

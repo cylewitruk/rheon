@@ -47,6 +47,8 @@ jobs:
         with:
           build-warnings: warn
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check the qualification runner without a GPU
+        run: python3 -m unittest discover -s crates/rheon-backend-cuda/tools
       - name: Exercise scalar CUDA source on the host
         run: |
           c++ -std=c++20 -ffp-contract=off crates/rheon-backend-cuda/tools/base-host.cpp -o "$RUNNER_TEMP/base-host"
@@ -58,6 +60,8 @@ jobs:
         run: >-
           cargo nextest run --locked --all-features -p rheon-arch-qwen4 -p rheon-arch-deepseek4
           --test devices --run-ignored only -E 'test(/^reference::/)'
+      - name: Simulate warp and forward kernels on the host
+        run: bash crates/rheon-backend-cuda/tools/check-warp.sh
       - name: Cache pinned NVIDIA archives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

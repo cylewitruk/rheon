@@ -1,0 +1,48 @@
+# Resident 4-bit experts. Compare single changes separately, including a self-pair for noise.
+compare = [
+    ["warp", "warp"], ["serial", "warp"], ["warp", "grouped"],
+    ["warp", "fused"], ["grouped", "grouped-fused"], ["fused", "grouped-fused"],
+]
+
+[engine.serial]
+command = ["bench/target/release/engine", "cuda", "serial", "1073741824"]
+
+[engine.warp]
+command = ["bench/target/release/engine", "cuda", "warp", "1073741824"]
+
+[engine.grouped]
+command = ["bench/target/release/engine", "cuda", "grouped", "1073741824"]
+
+[engine.fused]
+command = ["bench/target/release/engine", "cuda", "fused", "1073741824"]
+
+[engine.grouped-fused]
+command = ["bench/target/release/engine", "cuda", "grouped-fused", "1073741824"]
+
+[kind.routed-experts]
+generate = ["bench/target/release/experts", "generate"]
+check = ["bench/target/release/experts", "check", "0.03"]
+
+[run]
+blocks = 10
+settle_ms = 2000
+
+[[case]]
+name = "cuda-experts"
+kind = "routed-experts"
+samples = { warm_up = 160, timed = 160, gap_us = 0 }
+
+[case.with]
+sizes = { hidden = 4096, inner = 2048, experts = 64, top = 8, rows = 1 }
+formula = "swiglu-1"
+clamp = 1.5
+activations = "bf16"
+weights = { bits = 4, group = 64, scales = "bf16" }
+# No weight rounding. All five engines request the native Fused product order.
+weight_rounding = "stored"
+combine = "by-id-1"
+picks = "any"
+seed = 1
+
+[case.sweep]
+"with.sizes.rows" = [1, 2, 8, 32]

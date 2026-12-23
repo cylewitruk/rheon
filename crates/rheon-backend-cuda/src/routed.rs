@@ -154,6 +154,8 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     }
 
     fn takes(&self, list: &List, arithmetic: &RecordArithmetic) -> bool {
+        // Landed records use read_launch directly, including under Projections.
+        // Fused therefore uses the stored order here too. WarpExperts is a separate runner.
         list.table.device.is_some()
             && (0..3)
                 .all(|i| arithmetic.at(i) != WeightArithmetic::Rounded || list.table.rounded[i])

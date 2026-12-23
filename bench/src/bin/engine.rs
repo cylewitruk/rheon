@@ -18,21 +18,48 @@ use std::{
     process::ExitCode,
 };
 
+use bench_experts::{BenchProducts, RheonExperts, RheonRows};
 #[cfg(target_os = "macos")]
 use bench_experts::{
     Flags, Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan,
     copies::RheonCopies, latent::RheonLatent,
 };
-use bench_experts::{RheonExperts, RheonRows};
+use rheon_backend_cuda::{Backend as Cuda, WarpExperts};
 use rheon_bench::{Error, Result, serve};
 use rheon_core::Set;
-use rheon_layers::moe::{ByParts, Own, Swiglu};
+use rheon_layers::moe::{ByParts, Own, RunsExperts, Swiglu};
 use rheon_quant_mlx::Affine;
 
 type Kernels = Set<Swiglu, Affine, Own>;
 type Steps = Set<Swiglu, Affine, ByParts>;
 
-fn run(which: Option<&str>, keeps: Option<&str>, more: Option<&str>, flags: &[&str]) -> Result<()> {
+/// Serve one statically selected CUDA runner with the same memory reuse and arithmetic settings.
+fn cuda<R: BenchProducts + RunsExperts<Cuda, Set<Swiglu, Affine, R>>>(backend: Cuda) -> Result<()> {
+    let mut engine =
+        RheonExperts::<_, Set<Swiglu, Affine, R>>::new("rheon", "CUDA", backend).fused();
+    serve(&mut engine, stdin().lock(), stdout().lock())
+}
+
+fn run(which: Option<&str>, keeps: Option<&str>, flags: &[&str]) -> Result<()> {
+    let more = flags.first().copied();
+    if which == Some("cuda") {
+        let backend = Cuda::new().map_err(|e| Error::new(e.to_string()))?;
+        if let Some(bytes) = more {
+            backend.keep_freed(
+                bytes
+                    .parse()
+                    .map_err(|e| Error::new(format!("{bytes}: {e}")))?,
+            );
+        }
+        return match keeps {
+            Some("serial") => cuda::<Own>(backend),
+            Some("warp") => cuda::<WarpExperts<false, false>>(backend),
+            Some("grouped") => cuda::<WarpExperts<true, false>>(backend),
+            Some("fused") => cuda::<WarpExperts<false, true>>(backend),
+            Some("grouped-fused") => cuda::<WarpExperts<true, true>>(backend),
+            _ => Err(Error::new(format!("no CUDA expert arm {keeps:?}"))),
+        };
+    }
     let (input, output) = (stdin().lock(), stdout().lock());
     let cpu = rheon_backend_cpu::Backend::new;
     match which {
@@ -184,7 +211,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let arg = |at: usize| args.get(at).map(String::as_str);
     let flags: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
-    match run(arg(0), arg(1), arg(2), &flags) {
+    match run(arg(0), arg(1), &flags) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

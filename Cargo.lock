@@ -1939,6 +1939,7 @@ dependencies = [
  "rheon-settings",
  "rheon-states",
  "rheon-testing",
+ "serde",
 ]
 
 [[package]]

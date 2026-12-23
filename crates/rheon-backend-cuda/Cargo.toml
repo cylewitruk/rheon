@@ -13,6 +13,7 @@ quant-mlx = ["dep:rheon-quant-mlx"]
 [dependencies]
 cudarc.workspace = true
 half.workspace = true
+serde = { workspace = true, features = ["derive"] }
 rheon-core.workspace = true
 rheon-settings.workspace = true
 rheon-layers.workspace = true
@@ -22,6 +23,7 @@ rheon-quant-mlx = { workspace = true, optional = true }
 rheon-queue.workspace = true
 
 [dev-dependencies]
+rheon-quant-mlx = { workspace = true, features = ["testing"] }
 rheon-states.workspace = true
 rheon-testing.workspace = true
 rheon-experts.workspace = true

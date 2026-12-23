@@ -18,6 +18,8 @@ mod affine;
 mod attn;
 mod base;
 mod blocks;
+#[cfg(all(test, feature = "quant-mlx"))]
+mod candidates;
 mod choose;
 mod device;
 mod embed;
@@ -32,12 +34,15 @@ mod matrix;
 mod memory;
 mod moe;
 mod prepare;
+mod projections;
 mod ptx;
 mod queue;
 mod residual;
 mod routed;
 mod ssm;
 mod tables;
+#[cfg(feature = "quant-mlx")]
+mod warp;
 
 use std::{ops::Range, sync::Arc};
 
@@ -49,12 +54,39 @@ use rheon_core::{
     records::COPY_BLOCK,
 };
 use rheon_queue::freed::Freed;
+use serde::{Deserialize, Serialize};
 
 pub use device::Traffic;
 pub use matrix::{Matrix, Stored};
 pub use memory::Block;
+pub use prepare::CudaSettings;
 pub use queue::Queue;
 pub use rheon_core::host::{Completion, Signal};
+#[cfg(feature = "quant-mlx")]
+pub use warp::WarpExperts;
+
+/// One family of kernels to compare with the default on the same device.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Candidate {
+    /// Existing kernels.
+    #[default]
+    Control,
+    /// Packed affine products and batched dense maps.
+    Projections,
+    /// Share each dense weight across four independent forward rows.
+    Rows,
+    /// Score ordinary attention in parallel within a head.
+    Attention,
+    /// Warp norms and greedy token selection.
+    Reductions,
+    /// Score index keys with heads in parallel.
+    Index,
+    /// Stream one latent head per warp.
+    Stream,
+    /// Stream up to two heads sharing each latent.
+    Paired,
+}
 
 /// The CUDA backend, on one device.
 #[derive(Clone, Debug)]
@@ -62,6 +94,8 @@ pub struct Backend {
     device: Arc<Device>,
     freed: Arc<Freed<Raw>>,
     kernels: Arc<kernels::Kernels>,
+    candidate: Candidate,
+    packed_scratch: Option<usize>,
 }
 
 impl Backend {
@@ -76,9 +110,26 @@ impl Backend {
             device: Device::new(ordinal)?,
             freed: Arc::default(),
             kernels: Arc::default(),
+            candidate: Candidate::Control,
+            packed_scratch: None,
         };
         device::contained(|| backend.kernels.prewarm(&backend.device))?;
         Ok(backend)
+    }
+
+    /// Select an experimental family for this handle. Existing clones keep their choice.
+    #[must_use]
+    pub fn with_candidate(mut self, candidate: Candidate) -> Self {
+        self.candidate = candidate;
+        self
+    }
+
+    /// Bound temporary F32 terms and activation sums of each packed call, in bytes.
+    /// A call requiring more than the budget for a single row or pick fails before submission.
+    #[must_use]
+    pub fn with_packed_scratch(mut self, bytes: usize) -> Self {
+        self.packed_scratch = Some(bytes);
+        self
     }
 
     /// Keeps device memory that is freed, to be used for buffers of the same size: at most `most` bytes, for this backend and its
