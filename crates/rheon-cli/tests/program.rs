@@ -11,6 +11,7 @@ use std::{
     io::{Read as _, Write as _},
     net::TcpStream,
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, mpsc},
     thread,
 };
@@ -742,12 +743,28 @@ fn a_folders_form_is_told_by_its_tensors_or_named() {
     refused(&gone, &["model.bits is gone", "the files say"]);
 }
 
+/// Explicit CUDA cannot fall back to another backend on builds without it.
+#[cfg(not(all(target_os = "linux", feature = "backend-cuda")))]
+#[test]
+fn cuda_requires_an_enabled_linux_build() {
+    for verb in ["run", "serve"] {
+        let refused = Command::new(env!("CARGO_BIN_EXE_rheon"))
+            .args([verb, "--model", ".", "--backend", "cuda"])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8(refused.stderr)
+                .unwrap()
+                .contains("requires a Linux build")
+        );
+    }
+}
+
 /// The program itself, off macOS: a dense family's ids alone, on the CPU.
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn the_program_runs_a_dense_family_alone() {
-    use std::process::Command;
-
     let dense = qwen4_folder_of("dense", |_| false);
     let out = Made::new("out");
     let (input, got) = (out.0.join("in.tok"), out.0.join("got.tok"));

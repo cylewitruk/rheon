@@ -24,6 +24,12 @@ copies](../../docs/design/cluster.md#without-copies) own the subject.
 Over a routed set (`Routed`), each rank connects once, with every other rank of the graph, and takes from its `Set` a `PeerLink` to
 each logical peer, which implements the same traits and copies. A rank with no logical peers only forwards (`Set::relay`).
 
+The builder also offers `CopiedRdma` for a direct pair. It uses `Link::connect` with
+the same slots and environment as `ThunderboltRdma::from_env()`, copying both channels
+through host memory on this rank. Its peer can choose direct placement independently.
+Use it at both ends through the builder API for the direct copied baseline.
+The Linux `tb_uc` driver uses `/dev/tbuc-…@local-IPv4` entries in `JACCL_IBV_DEVICES`.
+
 ## How it is used
 
 On each host, as JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`, `JACCL_COORDINATOR`); `asks` is whether this end

@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+backend-cuda = ["rheon/backend-cuda"]
+
 [[bin]]
 name = "rheon"
 path = "src/main.rs"
