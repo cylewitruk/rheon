@@ -26,6 +26,13 @@ __device__ __forceinline__ float load_bf16(const void* p, u64 i) { return bf16_v
 __device__ __forceinline__ void store_bf16(void* p, u64 i, float v) { ((u16*)p)[i] = bf16_of(v); }
 __device__ __forceinline__ float round_bf16(float v) { return bf16_value(bf16_of(v)); }
 
+// `v` rounded to `T` if `replay`, else as it is.
+#define REPLAYED(T)                                                                                                               \
+    __device__ __forceinline__ float replayed_##T(float v, u32 replay) { return replay ? round_##T(v) : v; }
+
+REPLAYED(f32)
+REPLAYED(bf16)
+
 // NVRTC has no <math.h>.
 #ifndef INFINITY
 #define INFINITY __uint_as_float(0x7f800000u)
@@ -226,7 +233,8 @@ __device__ __forceinline__ float wide_bf16(double v) { return round_bf16(to_odd(
     }                                                                                                                             \
     /* One block a row. Its first thread finds 1 / sqrt(mean(x^2) + eps), the sum from -0 in order; then every thread writes */  \
     /* values: T(w T(x inverse)) if `twice`, else T(x inverse w), w being 1 if there is none. */                                 \
-    extern "C" __global__ void rms_norm_##T(const void* x, const float* w, void* out, u64 width, float eps, u32 twice) {          \
+    extern "C" __global__ void rms_norm_##T(const void* x, const float* w, void* out, u64 width, float eps,                       \
+                                            u32 twice, u64 groups) {                                                              \
         __shared__ float inverse;                                                                                                 \
         u64 row = blockIdx.x;                                                                                                     \
         const u64 start = row * width;                                                                                            \
@@ -236,12 +244,13 @@ __device__ __forceinline__ float wide_bf16(double v) { return round_bf16(to_odd(
                 float v = load_##T(x, start + k);                                                                                 \
                 sum += v * v;                                                                                                     \
             }                                                                                                                     \
-            inverse = 1.0f / sqrtf(sum / (float)width + eps);                                                                     \
+            inverse = 1.0f / __fsqrt_rn(sum / (float)width + eps);                                                                \
         }                                                                                                                         \
         __syncthreads();                                                                                                          \
+        const u64 weight_start = groups == 1 ? 0 : (row % groups) * width;                                                        \
         for (u64 k = threadIdx.x; k < width; k += blockDim.x) {                                                                   \
             float v = load_##T(x, start + k) * inverse;                                                                           \
-            float weight = w ? w[k] : 1.0f;                                                                                       \
+            float weight = w ? w[weight_start + k] : 1.0f;                                                                        \
             store_##T(out, start + k, twice ? weight * round_##T(v) : v * weight);                                                \
         }                                                                                                                         \
     }
@@ -265,7 +274,7 @@ FAMILIES(bf16)
             float d = load_##T(x, at + c) - mean;                                                                                 \
             squares += d * d;                                                                                                     \
         }                                                                                                                         \
-        float inverse = 1.0f / sqrtf(squares / (float)width + eps);                                                               \
+        float inverse = 1.0f / __fsqrt_rn(squares / (float)width + eps);                                                          \
         for (u64 c = 0; c < width; ++c) {                                                                                         \
             float value = weight[c] * ((load_##T(x, at + c) - mean) * inverse);                                                   \
             store_##T(out, at + c, bias ? value + bias[c] : value);                                                               \
@@ -295,14 +304,22 @@ __device__ __forceinline__ bool before(float a, u32 ia, float b, u32 ib) {
     return ia < ib;
 }
 
-// One thread a row picks the `top` experts by `score + bias`, in order, and writes their ids, then their weights: the scores
-// without bias, divided by their sum (added in pick order, from the first) + 1e-20 if `normalize`, times `scale`.
-extern "C" __global__ void router_picks(const float* scores, const float* bias, u32* out, u64 rows, u64 experts, u64 top,
-                                        u32 normalize, float scale) {
-    u64 r = index();
-    if (r >= rows) return;
-    const float* row = scores + r * experts;
-    u32* ids = out + r * 2 * top;
+// Round once to a supported stored type, returning an f32.
+__device__ __forceinline__ float round_kind(float value, u32 kind) {
+    if (kind == KIND_BF16) return round_bf16(value);
+    if (kind != KIND_F16) return value;
+#ifdef __CUDA_ARCH__
+    u16 bits;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(bits) : "f"(value));
+    return f16_value(bits);
+#else
+    return (float)(_Float16)value;
+#endif
+}
+
+// Select in descending score order, then normalize and scale in that order.
+__device__ void select_picks(const float* row, const float* bias, u32* ids, u64 experts, u64 top,
+                             u32 normalize, float epsilon, float scale, u32 kind) {
     float* weights = (float*)(ids + top);
     float last = 0.0f;
     u32 last_id = 0;
@@ -311,7 +328,7 @@ extern "C" __global__ void router_picks(const float* scores, const float* bias, 
         float best = 0.0f;
         u32 best_id = 0;
         for (u32 e = 0; e < experts; ++e) {
-            float v = row[e] + bias[e];
+            float v = bias ? row[e] + bias[e] : row[e];
             bool after = k == 0 || before(last, last_id, v, e);
             if (after && (!found || before(v, e, best, best_id))) {
                 found = true;
@@ -327,10 +344,16 @@ extern "C" __global__ void router_picks(const float* scores, const float* bias, 
     if (normalize) {
         float sum = weights[0];
         for (u64 k = 1; k < top; ++k) sum = sum + weights[k];
-        sum = sum + 1e-20f;
+        sum = sum + epsilon;
         for (u64 k = 0; k < top; ++k) weights[k] = weights[k] / sum;
     }
-    for (u64 k = 0; k < top; ++k) weights[k] = weights[k] * scale;
+    for (u64 k = 0; k < top; ++k) weights[k] = round_kind(weights[k] * scale, kind);
+}
+
+extern "C" __global__ void router_picks(const float* scores, const float* bias, u32* out, u64 rows, u64 experts, u64 top,
+                                        u32 normalize, float scale) {
+    u64 r = index();
+    if (r < rows) select_picks(scores + r * experts, bias, out + r * 2 * top, experts, top, normalize, 1e-20f, scale, 0);
 }
 
 // A router's logits, rounded once to the second type: out[r, e] = matrix[e] . x[r], the sum from -0 in order, + bias[e] (+0

@@ -12,7 +12,7 @@ use rheon_quant_mlx::{AffineLayout, AffineParams, AffineTensors, palette};
 
 use crate::{
     Backend, Batch,
-    base::{Element, Family, kernel, record},
+    base::{Element, Family, kernel, record, u64_of},
     kernels::{Arg, Launch},
     matrix::{Kind, Matrix, Place, Stored, Values},
     memory::Allocation,
@@ -182,6 +182,40 @@ impl Packed {
             Groups::Arrays { scales, biases } => Ok([&self.values, scales, biases].map(Place::arg)),
             Groups::Paletted { .. } => Err(paletted()),
         }
+    }
+
+    /// Addresses and palette packing shared by indirect matrix descriptors.
+    fn pairs(&self) -> (&Place, &Place, u64) {
+        // A separate presence bit distinguishes a constant palette (zero bits) from arrays.
+        let (first, second, packing) = match &self.groups {
+            Groups::Arrays { scales, biases } => (scales, biases, 0),
+            Groups::Paletted {
+                palette,
+                indices,
+                width,
+                offset,
+            } => (
+                palette,
+                indices,
+                1 << 16 | u64::from(*offset) << 8 | u64::from(*width),
+            ),
+        };
+        (first, second, packing)
+    }
+
+    /// Eight words per matrix for the routed product kernel.
+    pub fn routed(&self) -> [u64; 8] {
+        let (a, b, packing) = self.pairs();
+        [
+            self.values.address(),
+            a.address(),
+            b.address(),
+            self.kind as u64,
+            u64::from(self.params.bits()),
+            u64_of(self.params.group_size()),
+            packing & 255,
+            packing >> 8,
+        ]
     }
 
     /// Its layout, as arguments: bits a value, values a group, and the type of the scales.

@@ -11,12 +11,12 @@ use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers::{
     ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
     moe::{
-        ExpertSteps, MoeBlock, MoeCombine, MoeExperts, MoeRouter, Normalize, PickRows, RouteSteps,
-        RouterParams, RouterWeights, Sum, Swiglu, pick_order, request, swiglu_shapes,
+        ExpertSteps, MoeBlock, MoeCombine, MoeExperts, MoeRouted, MoeRouter, Normalize, PickRows,
+        RouteSteps, RouterParams, RouterWeights, Sum, Swiglu, pick_order, request, swiglu_shapes,
     },
 };
 use rheon_testing::{
-    device::{read_bytes as read, upload},
+    device::{read_bytes as read, upload, upload_bytes},
     values::{bytes, pattern, within_steps as same},
 };
 
@@ -715,4 +715,106 @@ fn router_ties_go_to_the_lower_expert_and_nan_last() {
     queue.commit(batch).wait_host().unwrap();
     let routing = cuda.read_route(&params, &out).unwrap();
     assert_eq!(routing.rows[0].ids, [0, 1, 2, 3]);
+}
+
+/// Two calls share a batch. An invalid first pick must still fail at completion.
+fn resident<B: Families + MoeRouted<Swiglu, Dense>>(
+    backend: &Arc<B>,
+    p: &SwigluParams,
+    order: CombineOrder,
+) {
+    let router = RouterParams {
+        dtype: p.dtype,
+        hidden: p.hidden,
+        experts: usize::from(EXPERTS),
+        top: 3,
+        normalize: Normalize::Never,
+        scale: 1.,
+        order,
+    };
+    let mut route = three_picks(order);
+    let records = layout(p, DType::BF16);
+    let store = store(backend, p, DType::BF16);
+    let queue = backend.new_queue().unwrap();
+    let x = upload(&**backend, p.dtype, &pattern(2 * p.hidden, 17));
+    let arithmetic = RecordArithmetic::default();
+    let mut expected = backend.alloc(&p.rows(2)).unwrap();
+    let mut got = backend.alloc(&p.rows(2)).unwrap();
+    let load = || request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap();
+    let mut batch = queue.batch();
+    backend
+        .moe_block(
+            &mut batch,
+            p,
+            &records,
+            &arithmetic,
+            &x,
+            &route,
+            load(),
+            &mut expected,
+        )
+        .unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    let leases = load().into_iter().map(|e| e.lease).collect();
+    let list = Arc::new(
+        backend
+            .list(p, &records, router.experts, leases, None)
+            .unwrap(),
+    );
+    assert!(backend.takes(&list, &arithmetic));
+    let bytes = router.encode(&route.rows).unwrap();
+    let valid = upload_bytes(&**backend, &bytes);
+    let run = |batch: &mut B::Batch, picks: &B::Buffer, out: &mut B::Buffer| {
+        backend
+            .moe_routed(batch, p, &list, &arithmetic, &router, picks, &x, out)
+            .unwrap();
+    };
+    let mut batch = queue.batch();
+    run(&mut batch, &valid, &mut got);
+    queue.commit(batch).wait_host().unwrap();
+    assert_eq!(read(&**backend, &got), read(&**backend, &expected));
+
+    // Id 3 is a valid expert absent from this list.
+    route.rows[0].ids[0] = 3;
+    let invalid = upload_bytes(&**backend, &router.encode(&route.rows).unwrap());
+    let mut batch = queue.batch();
+    run(&mut batch, &invalid, &mut got);
+    run(&mut batch, &valid, &mut got);
+    assert!(queue.commit(batch).wait_host().is_err());
+}
+
+/// Pick order differs from expert order, with repeated ids.
+fn three_picks(order: CombineOrder) -> Routing {
+    let mut r = route();
+    r.order = order;
+    r.rows.remove(1);
+    r.rows[0].ids.push(4);
+    r.rows[0].weights.push(-0.125);
+    r
+}
+
+#[test]
+fn resident_reference() {
+    let cpu = Arc::new(Cpu::new());
+    for order in [CombineOrder::Pick, CombineOrder::ExpertId] {
+        resident(&cpu, &params(DType::BF16), order);
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn resident_routes_match_landing_and_report_missing_experts() {
+    let backend = Arc::new(device());
+    for arithmetic in arithmetics() {
+        for order in [CombineOrder::Pick, CombineOrder::ExpertId] {
+            resident(
+                &backend,
+                &SwigluParams {
+                    arithmetic,
+                    ..params(DType::BF16)
+                },
+                order,
+            );
+        }
+    }
 }

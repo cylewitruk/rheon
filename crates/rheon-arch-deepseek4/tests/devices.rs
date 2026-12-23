@@ -407,18 +407,27 @@ mod metal {
 
 mod cuda {
     use rheon_backend_cuda::Backend;
-    use rheon_core::Profile::Native;
+    use rheon_core::Profile::{Native, Replay};
 
     use super::Device;
 
-    /// CUDA, in its one profile; its pooled states' raw rows are the CPU's bytes.
+    /// CUDA in both profiles; its pooled states' raw rows are the CPU's bytes.
     fn cuda() -> Device<Backend> {
         Device {
             open: || Backend::new().unwrap(),
-            profiles: &[Native],
+            profiles: &[Replay, Native],
             kept_exactly: false,
         }
     }
 
     on_each_device!(cuda(), #[ignore = "needs a CUDA device"]);
+}
+
+mod reference {
+    use super::{Cpu, Device, Profile};
+    on_each_device!(Device {
+        open: Cpu::new,
+        profiles: &[Profile::Replay, Profile::Native],
+        kept_exactly: true
+    }, #[ignore = "CPU stand-in for the device fixtures"]);
 }

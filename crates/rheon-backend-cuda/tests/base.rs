@@ -336,22 +336,28 @@ fn scaled_rows_equal_the_cpus_bytes() {
     }
 }
 
-/// Which norm: rounded twice with a weight, once with one, or once without.
-fn norm<B: Families>(backend: &B, dtype: DType, kind: u8, width: usize) -> Vec<u8> {
-    let rows = 3;
+/// Six rows cover two cycles of three weight groups.
+fn norm<B: Families>(
+    backend: &B,
+    dtype: DType,
+    width: usize,
+    groups: usize,
+    twice: bool,
+) -> Vec<u8> {
     let params = NormParams {
         dtype,
         width,
         eps: 1e-6,
     };
-    let x = upload(backend, dtype, &pattern(rows * width, 6));
-    let weight = upload(backend, DType::F32, &pattern(width, 8));
-    let out = zeros(backend, dtype, rows * width);
+    let x = upload(backend, dtype, &pattern(6 * width, 6));
+    let weight = (groups != 0).then(|| upload(backend, DType::F32, &pattern(groups * width, 8)));
+    let out = zeros(backend, dtype, 6 * width);
+
     run(backend, out, |batch, out| {
-        match kind {
-            0 => backend.rms_norm(batch, &params, &weight, &x, out),
-            1 => backend.rms_norm_once(batch, &params, Some(&weight), &x, out),
-            _ => backend.rms_norm_once(batch, &params, None, &x, out),
+        if twice {
+            backend.rms_norm(batch, &params, weight.as_ref().unwrap(), &x, out)
+        } else {
+            backend.rms_norm_once(batch, &params, weight.as_ref(), &x, out)
         }
         .unwrap();
     })
@@ -362,12 +368,12 @@ fn norm<B: Families>(backend: &B, dtype: DType, kind: u8, width: usize) -> Vec<u
 fn norms_equal_the_cpus_bytes() {
     let cuda = Cuda::new().unwrap();
     for dtype in TYPES {
-        for kind in 0..3 {
+        for (groups, twice) in [(1, true), (1, false), (3, false), (0, false)] {
             for width in [1, 64, 1000] {
                 assert_eq!(
-                    norm(&cuda, dtype, kind, width),
-                    norm(&Cpu::new(), dtype, kind, width),
-                    "{dtype:?} {kind} {width}"
+                    norm(&cuda, dtype, width, groups, twice),
+                    norm(&Cpu::new(), dtype, width, groups, twice),
+                    "{dtype:?} {width} {groups} groups, twice={twice}"
                 );
             }
         }
@@ -450,6 +456,22 @@ fn operations_check_their_types_and_sizes() {
         cuda.add(&mut batch, DType::F16, &a, &a, &mut out),
         Err(Error::Unsupported(_))
     );
+
+    // A single rounding permits complete weight groups. Two roundings take one weight row.
+    let norm = NormParams {
+        dtype: DType::F32,
+        width: 1,
+        eps: 1e-6,
+    };
+    assert_matches!(
+        cuda.rms_norm_once(&mut batch, &norm, Some(&b), &a, &mut out),
+        Err(Error::Shape(_))
+    );
+    assert_matches!(
+        cuda.rms_norm(&mut batch, &norm, &a, &a, &mut out),
+        Err(Error::Shape(_))
+    );
+
     let matrix = matrix(&cuda, [2, 3], 1);
     assert_matches!(
         Linear::<Dense>::matmul(

@@ -68,8 +68,7 @@ let mut ready = Engine::for_model::<DeepSeek4>()
   ([#130](https://github.com/cylewitruk/rheon/issues/130)). `tests/capture.rs`, ignored, writes every row's
   logits of each step of a fixed prompt and the ids read after it through the builder on Metal, to compare two revisions bitwise.
 - **Open,** in [its plan](https://github.com/cylewitruk/rheon/issues/338): its chat format and serving, the real folder through
-  today's builder, its reads and its speed through `rheon`, and CUDA. On CUDA it would fail at its first layer of picked attention
-  ([#122](https://github.com/cylewitruk/rheon/issues/122)).
+  today's builder, its reads and its speed through `rheon`, and CUDA qualification.
 
 ## Measured
 
@@ -91,8 +90,8 @@ Its own records are in [`docs/`](docs); the others were measured on it under a [
 
 ## To know
 
-- **Arithmetic:** its config, and the builder's family, take `Profile::Replay`, which follows the authors' code; CUDA has only
-  `Native`, which weighs picked attention otherwise ([#122](https://github.com/cylewitruk/rheon/issues/122)). No distance from the
+- **Arithmetic:** its config, and the builder's family, take `Profile::Replay`, which follows the authors' code.
+  CUDA device fixtures cover both block-weighted Replay and wide Native reads. No distance from the
   authors' code is settled until the kernels' replacements are checked against the kernels' outputs.
 - **The authors' code reads a prompt from place 0, then a token a step;** it is held to rheon there, and prompts cut elsewhere
   are compared within rheon.

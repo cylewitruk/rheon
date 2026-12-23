@@ -1,8 +1,8 @@
 //! The made-up Qwen4s on each device backend: near the CPU's, and the same bytes however their steps are cut, after a check kept in
 //! part, with their tables' rows gathered by the host, and with routes finished on the device. Each test is written once, generic
-//! over the backend, and declared on each that has what it asks for: Metal's, for now.
+//! over the backend, and declared on each that has what it asks for.
 
-#![cfg(target_os = "macos")]
+#![cfg(unix)]
 
 mod common;
 
@@ -715,6 +715,41 @@ fn a_paletted_copy_gives_the_plain_bytes<B: Finds + Clone>(backend: &B) {
     }
 }
 
+/// The same model cases on the reference and each device.
+macro_rules! on_device {
+    ($open:expr $(, [$attr:meta])*) => {
+    rheon_testing::tests_on! {
+        [$(#[$attr])*] $open, [super]:
+        the_models_are_near_the_cpus,
+        the_models_are_the_same_however_their_steps_are_cut,
+        the_packed_model_is_the_same_however_its_steps_are_cut,
+        guesses_are_near_the_cpus_and_the_same_however_cut,
+        a_check_kept_in_part_then_a_fork_go_on_as_never_checked,
+        rows_beside_others_are_their_own,
+        rows_the_host_gathers_give_the_bytes_of_tables_in_memory,
+        steps_encoded_at_once_on_one_model_read_their_own_rows,
+        routes_finished_on_the_device_give_the_same_bytes_landed_or_not,
+        layers_whose_quantized_experts_all_stay_route_on_the_device_with_the_bytes_of_landing,
+        a_paletted_copy_gives_the_plain_bytes,
+    }
+    };
+}
+
+mod cuda {
+    on_device!(
+        rheon::cuda::Backend::new().unwrap(),
+        [ignore = "needs a CUDA device"]
+    );
+}
+
+mod reference {
+    on_device!(
+        super::Cpu::new(),
+        [ignore = "CPU stand-in for the device fixtures"]
+    );
+}
+
+#[cfg(target_os = "macos")]
 mod metal {
     use std::sync::Arc;
 
@@ -731,20 +766,7 @@ mod metal {
         Backend::new().unwrap()
     }
 
-    rheon_testing::tests_on! {
-        [] metal(), [super]:
-        the_models_are_near_the_cpus,
-        the_models_are_the_same_however_their_steps_are_cut,
-        the_packed_model_is_the_same_however_its_steps_are_cut,
-        guesses_are_near_the_cpus_and_the_same_however_cut,
-        a_check_kept_in_part_then_a_fork_go_on_as_never_checked,
-        rows_beside_others_are_their_own,
-        rows_the_host_gathers_give_the_bytes_of_tables_in_memory,
-        steps_encoded_at_once_on_one_model_read_their_own_rows,
-        routes_finished_on_the_device_give_the_same_bytes_landed_or_not,
-        layers_whose_quantized_experts_all_stay_route_on_the_device_with_the_bytes_of_landing,
-        a_paletted_copy_gives_the_plain_bytes,
-    }
+    on_device!(metal());
 
     /// The models its tests run claim it on Metal, as their cut tests show: the dense one, and the one with experts, routed on the host
     /// or by the preset's packed route.
@@ -777,6 +799,3 @@ mod metal {
         }
     }
 }
-
-// Not on CUDA: its backend lacks, of the layers of either model, `PoolKeys`, `RectifiedScores` and `Residual<GatedStreams>`; and of the one with experts besides, `ShortConv`, `StreamGate`, `MoeRouted<Swiglu, Affine>` and
-// `PackedRoutes<Softmax, OfScores>`.

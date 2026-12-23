@@ -49,6 +49,7 @@ macro_rules! routed_builds_on {
     ($backend:ty, $form:ty) => {
         const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
             loads_routed::<$backend, Qwen4Moe, $form>();
+            serves_experts::<$backend, Qwen4Moe, $form>();
             let ids = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.stored_as::<$form>())
                 .using_backend(backend.clone())
@@ -90,24 +91,10 @@ macro_rules! routed_builds_on {
     };
 }
 
-/// A rank that serves Qwen4's experts on a backend, which asks it for the experts' ops alone. Compiled for the backend, and never run.
-macro_rules! serves_on {
-    ($backend:ty, $form:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
-            serves_experts::<$backend, Qwen4Moe, $form>();
-            let (_, answers) = inproc::link();
-            Engine::for_model::<Qwen4Moe>()
-                .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend)
-                .serving_over(answers)
-                .serve_experts()
-                .map(drop)
-        };
-    };
-}
-
-// Not CUDA's backend yet, but to serve experts. It lacks, of the layers of either: `PoolKeys`, `RectifiedScores` and `Residual<GatedStreams>`; and of the one with experts besides: `ShortConv`, `StreamGate`, `MoeRouted<Swiglu, Affine>` and
-// `PackedRoutes<Softmax, OfScores>`.
+dense_builds_on!(rheon::cuda::Backend, Dense);
+dense_builds_on!(rheon::cuda::Backend, Affine);
+routed_builds_on!(rheon::cuda::Backend, Dense);
+routed_builds_on!(rheon::cuda::Backend, Affine);
 dense_builds_on!(rheon::cpu::Backend, Dense);
 dense_builds_on!(rheon::cpu::Backend, Affine);
 #[cfg(target_os = "macos")]
@@ -121,6 +108,3 @@ routed_builds_on!(rheon::cpu::Backend, Affine);
 routed_builds_on!(rheon::metal::Backend, Dense);
 #[cfg(target_os = "macos")]
 routed_builds_on!(rheon::metal::Backend, Affine);
-
-serves_on!(rheon::cuda::Backend, Dense);
-serves_on!(rheon::cuda::Backend, Affine);
