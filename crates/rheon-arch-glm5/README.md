@@ -50,7 +50,9 @@ From a folder: `rheon run --model DIR --prompt prompt.txt`, with a host's `--set
   experts, one rank's bytes; read unquantized and under MLX's names, the same bytes. The engine's suites run over it on the CPU
   (`tests/engine.rs`): the scheduler's, over it and over the one whose layer 3 guesses; ranks, guesses on ranks and backwards on
   ranks; and what a request needs of a guessed store. Its bytes after each step, logits and every state, with its layer that guesses,
-  a check kept in part and a fork, are recorded in each profile on the CPU and Metal (`tests/baselines.rs`).
+  a check kept in part and a fork, are recorded in each profile on the CPU and Metal (`tests/baselines.rs`), and so is each attention
+  layer's output after each step, four-bit in `bf16` and dense in `f32` (`tests/attention.rs`). Its logits are also recorded in a
+  kind whose dense layer's gate and up are laid out apart (`tests/devices.rs`).
 - **The real checkpoint:** GLM-5.3-Flash, MLX's 4-bit conversion, larger than either host's memory, experts read from disk: alone
   on a 48 GB Apple silicon host, and on two linked by Thunderbolt RDMA (an Apple M4 Max (64 GB) routing, an Apple M4 Pro (48 GB)
   serving), through `rheon run` on two hosts and `rheon serve` on one and two. `tests/capture.rs`, ignored, writes every step's logits
@@ -96,12 +98,17 @@ The headline numbers are in [status](../../docs/status.md#latest-numbers).
   are replayed from; a `Config` read alone is `Replay`. `Native` fuses forward products but heads' maps (keys and values) and the
   index gate; `Replay` stores every product's weights (`Choices`). CUDA has `Native` only. Where `Native` differs from the authors'
   code: [Numbers](../../docs/design/numbers.md#differences-from-the-authors-code). The model claims exactness (`ExactOn`) where
-  its backend's families do.
+  each of its pieces does, its attentions (`Delta`, `Latent`) among them, as the backend's families they run do.
 - **The preset is for two Apple hosts:** each host adds its own `store.gib` and `store.sources`. Its copies are paletted, so
   migrating a folder whose experts aren't quantized needs `--set migrate.encoding=plain`.
 - **Sublayers are numbered** `2 · layer` for attention and `2 · layer + 1` for the feed-forward layer or experts.
 - **Three types are named `Glm5`:** the model (`rheon_arch_glm5::Glm5`), the builder's (`family::Glm5`) and the chat format
   (`chat::Glm5`).
+- **Its attention is described** (`DeltaSpec`, `LatentSpec`; `mixers::attention` gives a layer's), apart from any backend or format,
+  with the weights its profile chooses; its loader loads each layer's by its description (`tests/mixers.rs`).
+- **Its hyper-connections and feeds are described** (`spec::hyper`, each sublayer's norm named apart; `spec::feed`, a dense layer's
+  or the shared experts', their gate and up stacked where the checkpoint stores both in one layout), and its loader loads them by
+  those descriptions (`tests/described.rs`, which also shows on Metal that the flag changes a wide feed's bytes).
 - **Latent attention is shared parts** (`mixers::latent_by_parts`); a backend runs it with `mixers::LatentParts`. Its tests on made-up
   layers are `tests/latent`.
 - **`testing`** adds made-up models with their weights and folders, for tests of what runs a model.

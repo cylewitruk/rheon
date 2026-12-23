@@ -67,6 +67,31 @@ fn read_reply(format: &chat::Glm5, text: &str) -> Reply {
 
 #[test]
 #[ignore = "needs GLM-5.3-Flash's tokenizer files in the Hugging Face cache"]
+fn a_calls_numbers_are_the_ones_written_or_its_text() {
+    let format = chat::format(&fixture().checkpoint(), Fallback::ConfigJson).unwrap();
+    let reply = read_reply(
+        &format,
+        "</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>99999999999999999999</arg_value>\
+         <arg_key>days</arg_key><arg_value>99999999999999999999</arg_value><arg_key>where</arg_key>\
+         <arg_value>{\"lat\": 907.3038322028689, \"lon\": -9223372036854775808}</arg_value></tool_call>",
+    );
+    let call = reply.calls().next().unwrap();
+
+    // A string keeps its text; past 64 bits where JSON is read stays text, and the call says so.
+    let (big, lat) = ("99999999999999999999", 907.303_832_202_868_9);
+    assert_eq!(
+        Value::Object(call.arguments.clone()),
+        json!({"city": big, "days": big, "where": {"lat": lat, "lon": i64::MIN}})
+    );
+    let refused = |key: &str| {
+        let argument = format!("argument {key:?}: ");
+        (call.problems.iter()).any(|p| p.starts_with(&argument) && p.contains("whole number"))
+    };
+    assert!(refused("days") && !refused("city"), "{:?}", call.problems);
+}
+
+#[test]
+#[ignore = "needs GLM-5.3-Flash's tokenizer files in the Hugging Face cache"]
 fn calls_read_back_as_the_template_writes_them() {
     let format = chat::format(&fixture().checkpoint(), Fallback::ConfigJson).unwrap();
 

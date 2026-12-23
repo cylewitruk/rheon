@@ -6,26 +6,33 @@
 //! ([`DescribesExpert::arithmetic`]), and a join's ([`JoinChoice`]). Ranks compare them, and a serving rank is told its experts'.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     marker::PhantomData,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use rheon_core::{DType, Error, RecordArithmetic, Result, WeightArithmetic, ir::Effect};
+use rheon_core::{
+    Backend, DType, Error, QuantFormat, RecordArithmetic, Result, WeightArithmetic, ir::Effect,
+};
 use rheon_layers::{
     attn::{Frequencies, PooledIndex, Softmax, sources::All},
-    ffn::{SwigluArithmetic, SwigluWeights},
+    base::ExactLinear,
+    ffn::{ExactFeedForward, SwigluArithmetic, SwigluWeights},
     residual::{
         GatedStreams, HyperArithmetic, HyperConnections, NormRounding, Plain, ResidualKind,
     },
-    ssm::{GatedDeltaArithmetic, OutputGate},
+    ssm::{ExactGatedDelta, GatedDeltaArithmetic, OutputGate},
 };
 use rheon_mixers::{
     Attention, Either, GatedDelta, GatedGrouped, Grouped, Indexed, NoNorms, NoRotation, Or,
     PartialRotary, RmsHeads, Rotary,
 };
 
-use crate::{Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table};
+use crate::{
+    ConcatJoin, Copied, ExactPiece, Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled,
+    StreamJoin, Table, Whole,
+};
 
 mod build;
 mod compare;
@@ -37,12 +44,12 @@ mod tokens;
 pub use build::{Built, Described, Running, build, build_shared, build_with};
 pub use compare::{
     Compared, ComparedChoices, ComparedKind, Map, Value, agree, exact, frequencies, named,
-    ngram_hash, tree,
+    ngram_hash, pooled_index, tree,
 };
 pub use experts::{
-    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, FusedSpec, HostRouter,
-    OfScoresSpec, PickChoice, PickSizes, RouteChoice, RouteOn, RouteSpec, RoutedExperts,
-    RoutedKind, RouterSpec, RoutesSpec, TokenTable, WeighChoice,
+    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, HostRouter, OfScoresSpec,
+    PickChoice, PickSizes, RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec,
+    RoutesSpec, TokenTable, WeighChoice,
 };
 pub use load::{
     DraftKind, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys, LoadMixer,
@@ -316,9 +323,15 @@ impl FeedChoice for NoFeed {
     }
 }
 
+/// It runs nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoFeed {}
+
 impl Describe for NoTokens {
     type Description = Never;
 }
+
+/// It runs nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoTokens {}
 
 impl Describe for NoDraft {
     type Description = Never;
@@ -330,13 +343,29 @@ impl JoinChoice for NoDraft {
     }
 }
 
+/// It runs nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoDraft {}
+
 impl Describe for NoExperts {
     type Description = Never;
 }
 
+/// It runs nothing: it owns no blocks and makes no cuts.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoExperts {}
+
 /// The description of the kind a mixer is.
 impl<A: Describe, C: Describe> Describe for Either<A, C> {
     type Description = Or<Desc<A>, Desc<C>>;
+}
+
+/// Both of its kinds claim it.
+impl<B, Q, A, C> ExactPiece<B, Q> for Either<A, C>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: ExactPiece<B, Q>,
+    C: ExactPiece<B, Q>,
+{
 }
 
 /// The sizes of attention's heads, and what scores are scaled by.
@@ -384,6 +413,19 @@ where
     type Description = AttentionSpec<Desc<K>, Desc<A>, Desc<C>, Desc<N>, Desc<R>>;
 }
 
+/// Each of its pieces claims it.
+impl<B, Q, K, A, C, N, R> ExactPiece<B, Q> for Attention<K, A, C, N, R>
+where
+    B: Backend,
+    Q: QuantFormat,
+    K: ExactPiece<B, Q>,
+    A: ExactPiece<B, Q>,
+    C: ExactPiece<B, Q>,
+    N: ExactPiece<B, Q>,
+    R: ExactPiece<B, Q>,
+{
+}
+
 /// [`Grouped`]'s products: their names under the layer's, whether they have biases, and whether the layer makes keys of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupedSpec {
@@ -410,31 +452,52 @@ impl Describe for Grouped {
     type Description = GroupedSpec;
 }
 
+/// Its products give each row alone, biased or not.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for Grouped {}
+
 impl Describe for All {
     type Description = ();
 }
+
+/// A row's read sums in an order fixed by the row's own reads ([`Attend`](rheon_layers::attn::Attend)).
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for All {}
 
 impl Describe for Softmax {
     type Description = ();
 }
 
+/// Each row's weights of its own scores.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for Softmax {}
+
 impl Describe for NoNorms {
     type Description = ();
 }
 
+/// It does nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoNorms {}
+
 impl Describe for NoRotation {
     type Description = ();
 }
+
+/// It does nothing.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoRotation {}
 
 /// Its frequencies, of which loading makes the table that layers share.
 impl Describe for Rotary {
     type Description = Frequencies;
 }
 
+/// A row turns by its place alone.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for Rotary {}
+
 /// Its frequencies, of which loading makes the table that layers share: it turns as many channels of a head as they are wide.
 impl Describe for PartialRotary {
     type Description = Frequencies;
 }
+
+/// A row turns by its place alone.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for PartialRotary {}
 
 /// [`GatedGrouped`]'s description: [`Grouped`]'s, each head's gates stored in the queries' matrix, a head's queries and then its gates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -446,6 +509,9 @@ pub struct GatedGroupedSpec {
 impl Describe for GatedGrouped {
     type Description = GatedGroupedSpec;
 }
+
+/// Its products give each row alone, biased or not; its gates act on each row.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for GatedGrouped {}
 
 /// [`RmsHeads`]' description.
 #[derive(Clone, Debug, PartialEq)]
@@ -472,6 +538,9 @@ impl RmsHeadsSpec {
 impl Describe for RmsHeads {
     type Description = RmsHeadsSpec;
 }
+
+/// Each head of a row is normed alone, its sum in an order fixed by its width ([`RmsNormOnce`](rheon_layers::base::RmsNormOnce)).
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for RmsHeads {}
 
 /// [`Indexed`]'s description: its index, the attention's frequencies, of which as many channels of an index head turn, the epsilon and
 /// storage of its norms, and its tensors' names under the attention's.
@@ -506,6 +575,9 @@ impl IndexedSpec {
 impl Describe for Indexed {
     type Description = IndexedSpec;
 }
+
+/// Its products give each row alone, a row scores and picks blocks of its own reads, and ties go to the earlier block.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for Indexed {}
 
 /// [`GatedDelta`]'s description: its sizes but its rows', which are the spec's, where it rounds, and its tensors' names.
 #[derive(Clone, Debug, PartialEq)]
@@ -570,6 +642,9 @@ impl Describe for GatedDelta {
     type Description = GatedDeltaSpec;
 }
 
+/// One kernel, whose sequences don't depend on each other nor on how their rows are cut.
+impl<B: ExactGatedDelta<Q>, Q: QuantFormat> ExactPiece<B, Q> for GatedDelta {}
+
 /// [`Gated`]'s description.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GatedSpec {
@@ -577,8 +652,8 @@ pub struct GatedSpec {
     pub intermediate: usize,
     /// Limit on the activation's inputs, if any.
     pub clamp: Option<f32>,
-    /// Whether gate and up are one product of both widths, as a reference may compute them.
-    pub stacked: bool,
+    /// Whether gate and up are one product of both widths, as a reference may compute them: apart, stacked, or as laid out.
+    pub gate_up: GateUp,
     /// Where its activation rounds.
     pub arithmetic: SwigluArithmetic,
     /// Whether its products have biases.
@@ -596,7 +671,7 @@ impl GatedSpec {
         Self {
             intermediate,
             clamp: None,
-            stacked: false,
+            gate_up: GateUp::Apart,
             arithmetic,
             biased: false,
             weights: WeightArithmetic::Stored,
@@ -616,6 +691,31 @@ impl GatedSpec {
     }
 }
 
+/// How a gated feed's gate and up are computed: apart, or as one product of both widths, as a reference may. How a backend groups
+/// their products' terms may depend on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GateUp {
+    /// Apart.
+    #[default]
+    Apart,
+    /// Stacked, however they are stored.
+    Stacked,
+    /// Stacked where the checkpoint stores both in one layout, else apart: read when the feed is loaded. Not for routed experts, whose
+    /// settings are their part's, whatever each record's layout.
+    AsLaidOut,
+}
+
+impl GateUp {
+    /// Whether they are stacked, where it says so without the checkpoint.
+    pub const fn fixed(self) -> Option<bool> {
+        match self {
+            Self::Apart => Some(false),
+            Self::Stacked => Some(true),
+            Self::AsLaidOut => None,
+        }
+    }
+}
+
 impl Describe for Gated {
     type Description = GatedSpec;
 }
@@ -625,6 +725,9 @@ impl FeedChoice for Gated {
         desc.record()
     }
 }
+
+/// Its feed-forward and its biased products give each row alone.
+impl<B: ExactFeedForward<Q> + ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for Gated {}
 
 /// [`Scaled`]'s description: its feed's, under a name of its own, and its gate's name, both under the part's.
 #[derive(Clone, Debug, PartialEq)]
@@ -646,6 +749,15 @@ impl<F: FeedChoice> FeedChoice for Scaled<F> {
     fn arithmetic(desc: &Self::Description) -> RecordArithmetic {
         F::arithmetic(&desc.feed)
     }
+}
+
+/// Its feed claims it, and its gate is a product of each row.
+impl<B, Q, F> ExactPiece<B, Q> for Scaled<F>
+where
+    B: ExactLinear<Q>,
+    Q: QuantFormat,
+    F: ExactPiece<B, Q>,
+{
 }
 
 /// [`Plain`]'s settings, the model's for every part. Each part's norm is named where the part is declared.
@@ -751,11 +863,13 @@ pub struct HyperSpec {
     /// Patterns of the names of an entry's norm (its weight `{name}.weight`), its mixing matrix, its mixes' offsets and their scales
     /// (each a tensor of that name).
     pub names: [String; 4],
+    /// Norms named apart, by the last segment of the entry they belong to, beside it. Any other entry's norm is named by its pattern.
+    pub norms: BTreeMap<String, String>,
 }
 
 impl HyperSpec {
     /// Of `streams`, balanced in `rounds`, norms of epsilon `norm_eps` and mixes of `mix_eps`, of the default arithmetic, named as
-    /// DeepSeek-V4.1's checkpoints name them: `{}_norm`, `hc_{}_fn`, `hc_{}_base` and `hc_{}_scale`.
+    /// DeepSeek-V4.1's checkpoints name them: `{}_norm`, `hc_{}_fn`, `hc_{}_base` and `hc_{}_scale`, no norm apart.
     pub fn new(streams: usize, rounds: usize, norm_eps: f32, mix_eps: f32) -> Self {
         Self {
             streams,
@@ -764,6 +878,7 @@ impl HyperSpec {
             mix_eps,
             arithmetic: HyperArithmetic::DEFAULT,
             names: ["{}_norm", "hc_{}_fn", "hc_{}_base", "hc_{}_scale"].map(String::from),
+            norms: BTreeMap::new(),
         }
     }
 }
@@ -816,6 +931,90 @@ impl JoinChoice for StreamJoin {
     }
 }
 
+/// Its products give each row alone; it norms and joins each row alone.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for StreamJoin {}
+
+/// [`ConcatJoin`]'s description: the epsilon of its norms, its own residual, the weights its product uses, and its tensors' names under
+/// the layer that guesses'.
+///
+/// A backend without that plain residual builds no model of it, whatever the trunk's residual:
+///
+/// ```compile_fail,E0277
+/// use std::sync::Arc;
+///
+/// use rheon_core::{Dense, Result, TensorSource};
+/// use rheon_decoder::{
+///     ConcatJoin, Ends, Feed, Gated, NoTokens, Table,
+///     spec::{
+///         AttentionSpec, Composed, ConcatJoinSpec, GatedSpec, GroupedSpec, HyperSpec, LoadEnds, LoadFeed, LoadJoin, LoadMixer,
+///         LoadShortcut, Resolved, TableSpec, build,
+///     },
+/// };
+/// use rheon_layers::{
+///     attn::Frequencies,
+///     base::{CopyRows, Linear, RmsNorm},
+///     residual::{HyperConnections, Residual},
+/// };
+/// use rheon_mixers::{Attention, Mixer};
+///
+/// type Joined = Composed<Attention, Gated, HyperConnections, Table, NoTokens, ConcatJoin>;
+///
+/// fn built<B>(resolved: Resolved<Joined>, backend: Arc<B>, source: &impl TensorSource) -> Result<()>
+/// where
+///     B: Linear<Dense> + RmsNorm + CopyRows + Residual<HyperConnections>,
+///     Attention: Mixer<B, Dense>,
+///     Gated: Feed<B, Dense>,
+///     Table: Ends<B, Dense>,
+///     AttentionSpec<GroupedSpec, (), (), (), Frequencies>: LoadMixer<B, Dense, Attention>,
+///     GatedSpec: LoadFeed<B, Dense, Gated>,
+///     HyperSpec: LoadShortcut<B, Dense, HyperConnections>,
+///     TableSpec: LoadEnds<B, Dense, Table>,
+///     ConcatJoinSpec: LoadJoin<B, Dense, ConcatJoin, HyperConnections>,
+/// {
+///     build(resolved, backend, &Dense, source).map(drop)
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConcatJoinSpec {
+    /// The norms' epsilon.
+    pub eps: f32,
+    /// Of its residual, which is its own.
+    pub residual: PlainSpec,
+    /// The weights that its product uses.
+    pub weights: WeightArithmetic,
+    /// The embedding's norm's, the row's norm's and the product's.
+    pub names: [String; 3],
+}
+
+impl ConcatJoinSpec {
+    /// Its norms and residual of epsilon `eps`, the residual rounding twice, its product's weights as stored, named as GLM-5's and
+    /// DeepSeek-V3's checkpoints name them: `enorm`, `hnorm` and `eh_proj`.
+    pub fn new(eps: f32) -> Self {
+        Self {
+            eps,
+            residual: PlainSpec {
+                eps,
+                rounding: NormRounding::Twice,
+            },
+            weights: WeightArithmetic::Stored,
+            names: ["enorm", "hnorm", "eh_proj"].map(String::from),
+        }
+    }
+}
+
+impl Describe for ConcatJoin {
+    type Description = ConcatJoinSpec;
+}
+
+impl JoinChoice for ConcatJoin {
+    fn arithmetic(desc: &ConcatJoinSpec) -> RecordArithmetic {
+        [desc.weights].into()
+    }
+}
+
+/// Its product gives each row alone; it norms and joins each row alone.
+impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for ConcatJoin {}
+
 /// A tensor's name: under the spec's prefix ([`Spec::within`]), or from the checkpoint's root, as many heads are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
@@ -849,6 +1048,15 @@ impl Name {
             from_root: self.from_root,
         }
     }
+
+    /// `part` under it, or itself if `part` is empty.
+    fn part(&self, part: &str) -> Self {
+        if part.is_empty() {
+            self.clone()
+        } else {
+            self.child(part)
+        }
+    }
 }
 
 /// [`Table`]'s description. Both ends keep their names, tied or not: a checkpoint may hold a tied matrix under either, or both.
@@ -869,6 +1077,22 @@ pub struct TableSpec {
 impl<P: 'static, S: 'static> Describe for Table<P, S> {
     type Description = TableSpec;
 }
+
+/// A token's row is looked up alone, its head's products give each row alone, and its picking claims it.
+impl<B, Q, P, S> ExactPiece<B, Q> for Table<P, S>
+where
+    B: ExactLinear<Q>,
+    Q: QuantFormat,
+    P: ExactPiece<B, Q>,
+    S: 'static,
+{
+}
+
+/// It picks no rows.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for Whole {}
+
+/// It copies the rows it picks.
+impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for Copied {}
 
 // ---- declarations ----
 
@@ -893,7 +1117,36 @@ pub enum Declaration<C: Choices> {
     Experts(DeclaredExperts<Desc<C::Experts>, Desc<C::Feed>>),
     /// What adds to the streams from the step's tokens, which enters them by no weights of its own.
     Tokens(Declared<Desc<C::Tokens>>),
+    /// Routed experts declared for their records alone ([`Spec::declare_records`]).
+    Records(DeclaredRecords<Desc<C::Experts>>),
 }
+
+impl<C: Choices> Declaration<C> {
+    /// The routed experts it declares, to run or for their records alone; none for another kind.
+    fn experts(&self) -> Option<ExpertsDeclared<'_, Desc<C::Experts>>> {
+        let (piece, name, key) = match self {
+            Self::Experts(declared) => (&declared.piece, &declared.name, declared.key),
+            Self::Records(declared) => (&declared.piece, &declared.name, declared.key),
+            Self::Mixer(_) | Self::Feed(_) | Self::Tokens(_) => return None,
+        };
+        Some(ExpertsDeclared { piece, name, key })
+    }
+}
+
+/// Routed experts declared, to run or for their records alone: what their records are of.
+struct ExpertsDeclared<'d, D> {
+    piece: &'d D,
+    name: &'d Name,
+    key: u16,
+}
+
+impl<D> Clone for ExpertsDeclared<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D> Copy for ExpertsDeclared<'_, D> {}
 
 impl<C: Choices> Clone for Declaration<C> {
     fn clone(&self) -> Self {
@@ -902,6 +1155,7 @@ impl<C: Choices> Clone for Declaration<C> {
             Self::Feed(declared) => Self::Feed(declared.clone()),
             Self::Experts(declared) => Self::Experts(declared.clone()),
             Self::Tokens(declared) => Self::Tokens(declared.clone()),
+            Self::Records(declared) => Self::Records(declared.clone()),
         }
     }
 }
@@ -913,6 +1167,7 @@ impl<C: Choices> fmt::Debug for Declaration<C> {
             Self::Feed(declared) => f.debug_tuple("Feed").field(declared).finish(),
             Self::Experts(declared) => f.debug_tuple("Experts").field(declared).finish(),
             Self::Tokens(declared) => f.debug_tuple("Tokens").field(declared).finish(),
+            Self::Records(declared) => f.debug_tuple("Records").field(declared).finish(),
         }
     }
 }
@@ -924,6 +1179,7 @@ impl<C: Choices> PartialEq for Declaration<C> {
             (Self::Feed(a), Self::Feed(b)) => a == b,
             (Self::Experts(a), Self::Experts(b)) => a == b,
             (Self::Tokens(a), Self::Tokens(b)) => a == b,
+            (Self::Records(a), Self::Records(b)) => a == b,
             _ => false,
         }
     }
@@ -955,6 +1211,17 @@ pub struct DeclaredExperts<D, F> {
     pub key: u16,
     /// The feed beside them, on the same rows, whose output is added to theirs.
     pub beside: Option<Beside<F>>,
+}
+
+/// Routed experts declared for their records alone: their description, the name of their tensors, and their number in the store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclaredRecords<D> {
+    /// The experts.
+    pub piece: D,
+    /// Their tensors' name, the prefix of their records'.
+    pub name: Name,
+    /// Their number in the store.
+    pub key: u16,
 }
 
 /// A feed beside routed experts: its description and its tensors' name.
@@ -1232,6 +1499,7 @@ impl<P: Choices> Declaration<P> {
             Self::Feed(declared) => Declaration::Feed(declared),
             Self::Experts(declared) => Declaration::Experts(declared),
             Self::Tokens(declared) => Declaration::Tokens(declared),
+            Self::Records(declared) => Declaration::Records(declared),
         }
     }
 }
@@ -1371,6 +1639,15 @@ impl<C: Choices> Spec<C> {
             key,
             beside: None,
         }))
+    }
+
+    /// Declares routed experts `piece` for their records alone, their tensors named `name`, numbered `key` in the store: their records
+    /// are taken wherever experts are asked for, as a migration takes them, and a catalog may lack them where `piece` says they are
+    /// optional. No part runs them, and the decoder loads nothing of them: no router, no entry into the streams, no feed beside them. A
+    /// store may still hold them, as experts its rank owns.
+    pub fn declare_records(&mut self, piece: Desc<C::Experts>, name: Name, key: u16) {
+        let records = DeclaredRecords { piece, name, key };
+        self.declared.push(Declaration::Records(records));
     }
 
     fn declare<K>(&mut self, declaration: Declaration<C>) -> Handle<K> {
@@ -1549,15 +1826,15 @@ pub struct Drafting<C: Choices> {
 }
 
 impl<C: Choices> Drafting<C> {
-    /// Declares a layer of it, its names under `name` under the layer that guesses', its parts as `layer` declares them; runs each
-    /// once, in order, after those declared before.
+    /// Declares a layer of it, its names under `name` under the layer that guesses', or under the layer that guesses' own if `name` is
+    /// empty, its parts as `layer` declares them; runs each once, in order, after those declared before.
     pub fn layer(&mut self, name: &str, layer: impl FnOnce(&mut Layer<'_, C>)) -> &mut Self {
         let drafted = &mut self.drafted;
         let mut declaring = Layer {
             declared: &mut drafted.declared,
             id: self.id,
             number: self.number,
-            prefix: drafted.name.child(name),
+            prefix: drafted.name.part(name),
             runs: Vec::new(),
         };
         layer(&mut declaring);
@@ -1588,20 +1865,20 @@ pub struct Layer<'s, C: Choices> {
 impl<C: Choices> Layer<'_, C> {
     /// Declares a mixer `piece`, its tensors named `name` under the layer's.
     pub fn mixer(&mut self, piece: Desc<C::Mixer>, name: &str) -> &mut Self {
-        let declared = declared(piece, self.named(name), None);
+        let declared = declared(piece, self.prefix.part(name), None);
         self.push::<MixerOf>(Declaration::Mixer(declared))
     }
 
     /// Declares a feed `piece`, its tensors named `name` under the layer's.
     pub fn feed(&mut self, piece: Desc<C::Feed>, name: &str) -> &mut Self {
-        let declared = declared(piece, self.named(name), None);
+        let declared = declared(piece, self.prefix.part(name), None);
         self.push::<FeedOf>(Declaration::Feed(declared))
     }
 
     /// Declares a part `piece` that reads the step's tokens, its tensors named `name` under the layer's. It writes a state of its own
     /// and enters the streams by no weights of its own.
     pub fn tokens(&mut self, piece: Desc<C::Tokens>, name: &str) -> &mut Self {
-        let declared = declared(piece, self.named(name), None);
+        let declared = declared(piece, self.prefix.part(name), None);
         self.push::<TokensOf>(Declaration::Tokens(declared))
     }
 
@@ -1614,7 +1891,7 @@ impl<C: Choices> Layer<'_, C> {
         let key = u16::try_from(self.number).expect("fewer than 2¹⁶ layers");
         let declared = DeclaredExperts {
             piece,
-            name: self.named(name),
+            name: self.prefix.part(name),
             entry: None,
             key,
             beside: None,
@@ -1628,7 +1905,7 @@ impl<C: Choices> Layer<'_, C> {
     ///
     /// If the part declared last isn't experts.
     pub fn beside(&mut self, feed: Desc<C::Feed>, name: &str) -> &mut Self {
-        let name = self.named(name);
+        let name = self.prefix.part(name);
         let last = self
             .runs
             .last()
@@ -1647,15 +1924,6 @@ impl<C: Choices> Layer<'_, C> {
         self
     }
 
-    /// `name` under the layer's name, or the layer's own if it is empty.
-    fn named(&self, name: &str) -> Name {
-        if name.is_empty() {
-            self.prefix.clone()
-        } else {
-            self.prefix.child(name)
-        }
-    }
-
     /// Names the weights by which the part declared last enters the streams, under the layer's name.
     ///
     /// # Panics
@@ -1669,6 +1937,7 @@ impl<C: Choices> Layer<'_, C> {
             Declaration::Feed(declared) => declared.entry = entry,
             Declaration::Experts(declared) => declared.entry = entry,
             Declaration::Tokens(_) => panic!("a part of tokens enters the streams by no weights"),
+            Declaration::Records(_) => unreachable!("a layer runs no records alone"),
         }
         self
     }

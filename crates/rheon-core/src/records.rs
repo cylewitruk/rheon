@@ -505,8 +505,8 @@ impl<X: Experts> ExpertCatalog<X> {
     }
 
     /// The types of expert `key`'s tensors that have no [`DType`](crate::DType), as the source the catalog was made from names them
-    /// ([`TensorSource::raw`]), in the order of [`tensors`](Self::tensors); `None` for one of a type, or of a copy in another
-    /// [encoding](crate::Encoding).
+    /// ([`TensorSource::raw`]), in the order of [`tensors`](Self::tensors); `None` for one of a type, or of a matrix laid out
+    /// anew ([`encoded`](Self::encoded)).
     pub fn raw_types(&self, key: ExpertKey) -> Result<&[Option<String>]> {
         Ok(&self.layer(key.layer)?.expert(key)?.1.raw)
     }
@@ -553,7 +553,8 @@ impl<X: Experts> ExpertCatalog<X> {
     }
 
     /// The same experts, each laid out as `layout` gives, if it gives one, and its tensors named for it: as a copy stores them in
-    /// another [encoding](crate::Encoding). A layout must hold the expert's matrices, of their shapes, in order.
+    /// another [encoding](crate::Encoding). A layout must hold the expert's matrices, of their shapes, in order; the tensors of a matrix
+    /// whose layout it leaves as it was keep their [raw types](Self::raw_types).
     pub fn encoded(
         &self,
         mut layout: impl FnMut(ExpertKey) -> Option<RecordLayout<ExpertLayout<X>>>,
@@ -584,12 +585,18 @@ impl<X: Experts> ExpertCatalog<X> {
                         if shapes(&new) != shapes(old) {
                             return Err(Error::Shape(format!("{key:?} encoded as other matrices")));
                         }
-                        let tensors = (own.matrices.iter().zip(new.matrices()))
-                            .flat_map(|(name, m)| {
-                                <X::Quant as QuantFormat>::part_names(&m.layout, name)
-                            })
-                            .collect::<Vec<_>>();
-                        let raw = vec![None; tensors.len()];
+                        let (mut tensors, mut raw) = (Vec::new(), Vec::new());
+                        let mut theirs = stored.raw.as_slice();
+                        let matrices = old.matrices().iter().zip(new.matrices());
+                        for (name, (old, new)) in own.matrices.iter().zip(matrices) {
+                            let (types, rest) = theirs.split_at(old.parts.len().min(theirs.len()));
+                            theirs = rest;
+                            tensors.extend(X::Quant::part_names(&new.layout, name));
+                            if new.layout == old.layout {
+                                raw.extend_from_slice(types);
+                            }
+                            raw.resize(tensors.len(), None);
+                        }
                         (new, tensors, raw)
                     }
                 };

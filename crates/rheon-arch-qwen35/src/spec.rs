@@ -9,9 +9,9 @@ use rheon_core::{
 use rheon_decoder::{
     Copied, Gated, NoDraft, NoTokens, Scaled, Table, part_number,
     spec::{
-        AttentionSpec, Built, Composed, ExpertsSpec, GatedGroupedSpec, GatedSpec, HeadSizes, Name,
-        OfScoresSpec, PlainSpec, RmsHeadsSpec, RouteSpec, RoutedExperts, RouterSpec, RoutesSpec,
-        Spec, TableSpec, build_with,
+        AttentionSpec, Built, Composed, ExpertsSpec, GateUp, GatedGroupedSpec, GatedSpec,
+        HeadSizes, Name, OfScoresSpec, PlainSpec, RmsHeadsSpec, RouteSpec, RoutedExperts,
+        RouterSpec, RoutesSpec, Spec, TableSpec, build_with,
     },
 };
 use rheon_experts::Home;
@@ -184,7 +184,7 @@ pub fn experts(inner: usize) -> ExpertsSpec<GatedSpec> {
             ..RouterSpec::default()
         },
         ..ExpertsSpec::new(GatedSpec {
-            stacked: true,
+            gate_up: GateUp::Stacked,
             ..GatedSpec::new(inner, SwigluArithmetic::DEFAULT)
         })
     }

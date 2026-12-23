@@ -300,8 +300,8 @@ same arithmetic, which give each row the same bytes.
   places, by the same keys, and the chunks' lists merged in pairs; latent attention ranks its blocks so.
 - With GLM-5's sizes and made-up weights, a layer takes 1.4 ms with delta attention and 1.9 to 2.2 ms with latent attention, before
   what follows. Nothing to compare with yet.
-- `ExactLinear<Dense>`, `ExactGroupedLinear<Dense>` and `ExactMoe` for `Dense` and `Affine` are claimed. `ExactLinear<Affine>`
-  isn't: a rounded product's parts depend on the number of rows.
+- `ExactLinear<Dense>`, `ExactGroupedLinear<Dense>`, `ExactFeedForward<Dense>` and `ExactMoe` for `Dense` and `Affine` are
+  claimed. `ExactLinear<Affine>` isn't: a rounded product's parts depend on the number of rows.
 
 ### Replay on Metal
 

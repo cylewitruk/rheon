@@ -181,7 +181,16 @@ pub fn scores<A: Drive<Backend>>(
         .into_iter()
         .chain(decoded.iter().map(|_| 1))
         .collect();
-    let read = steps::read(start, &Backend::new(), model, (&tokens, &cuts));
+    scores_cut(model, start, (&tokens, &cuts))
+}
+
+/// The bits of `model`'s scores of `tokens` read in steps of `cuts` tokens, from a state that `start` makes.
+pub fn scores_cut<A: Drive<Backend>>(
+    model: (&A, &A::Config),
+    start: impl Fn(&A) -> A::State,
+    (tokens, cuts): (&[u32], &[usize]),
+) -> Vec<u32> {
+    let read = steps::read(start, &Backend::new(), model, (tokens, cuts));
     read.into_iter().map(f32::to_bits).collect()
 }
 

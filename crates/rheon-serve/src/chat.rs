@@ -399,7 +399,8 @@ fn check_tool(i: usize, tool: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The tool choice, checked against the offered `tools`: absent is `auto` with tools and `none` without.
+/// The tool choice, checked against the offered `tools`: absent is `auto` with tools and `none` without. Responses' `auto`, its
+/// default, is `none` without tools too; Chat Completions refuses it.
 pub fn tool_choice(
     given: Option<&Value>,
     tools: &[Tool],
@@ -422,6 +423,9 @@ pub fn tool_choice(
         None => return Ok(ToolChoice::Auto),
         Some(Value::String(mode)) => match mode.as_str() {
             "none" => ToolChoice::None,
+            "auto" if tools.is_empty() && matches!(spelling, Spelling::Responses) => {
+                ToolChoice::None
+            }
             "auto" => ToolChoice::Auto,
             "required" => ToolChoice::Required,
             other => {
@@ -478,7 +482,7 @@ pub fn tool_choice(
     if tools.is_empty() && choice != ToolChoice::None {
         return Err(ApiError::invalid(
             Some(param),
-            "a tool choice other than `none` needs tools",
+            "this tool choice needs tools",
         ));
     }
     permitted(&choice, tools).map_err(|error| ApiError::invalid(Some(param), error.to_string()))?;

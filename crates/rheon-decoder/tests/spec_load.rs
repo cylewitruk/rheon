@@ -16,11 +16,12 @@ use std::{
 use rheon_backend_cpu::Backend;
 use rheon_core::{
     Architecture as _, DType, Dense, Drive as _, Error, TensorFile, TensorSource, TensorView,
+    capability::ExactOn,
     ir::{Effect, PlanCtx, StateUse, StepShape},
 };
 use rheon_decoder::{
-    Decoder, DraftJoin, DraftLayout, Ends, Feed, Gated, Layout, Model as _, NoFeed, NoTokens,
-    StreamJoin, Table, Uses, Work,
+    Decoder, DraftJoin, DraftLayout, Ends, ExactPiece, Feed, Gated, Layout, Model as _, NoFeed,
+    NoTokens, StreamJoin, Table, Uses, Work,
     spec::{
         self, AttentionSpec, Choices, ComparedChoices as _, Composed, Describe, GatedSpec,
         GroupedSpec, HeadSizes, InMemory, Layer, LoadCx, LoadMixer, LoadedDeclaration, Name, Named,
@@ -35,6 +36,7 @@ use rheon_layers::{
 };
 use rheon_mixers::{Attention, Grouped, Mixer, NoNorms, NoRotation};
 use rheon_states::{self, RowTensor, RowsParams};
+use rheon_testing::{steps, values::bits};
 
 mod made;
 
@@ -740,6 +742,41 @@ fn a_mixer_keeps_exactly_the_states_its_run_writes() {
             Err(Error::InvalidConfig(_)),
             "{writes}, {kept}"
         );
+    }
+}
+
+/// A probe gives each row its own input, as it keeps it.
+impl ExactPiece<Backend, Dense> for made::Probe {}
+
+#[test]
+fn a_model_of_a_mixer_of_ones_own_that_claims_it_is_exact() {
+    fn exact<A: ExactOn<Backend>>(_: &A) {}
+    type Probed = Composed<made::Probe, NoFeed>;
+    let spec = spec::<Probed>().layers(2, |declaring| {
+        declaring
+            .mixer(Keeping(1), "self_attn")
+            .after("input_layernorm");
+    });
+    let backend = Arc::new(Backend::new());
+    let model = build(spec.resolve().unwrap(), backend, &Dense, &weights(2)).unwrap();
+    exact(&model);
+
+    // The prompt whole, in pieces or a token a step: the same bits of every row's scores.
+    let tokens = [3, 1, 4, 1, 5, 9, 2];
+    let read = |cuts: &[usize]| {
+        let start =
+            |model: &Decoder<spec::Described<Probed, Dense>, Backend>| model.state().unwrap();
+        let scores = steps::read(
+            start,
+            &Backend::new(),
+            (&model, model.config()),
+            (&tokens, cuts),
+        );
+        bits(&scores)
+    };
+    let whole = read(&[7]);
+    for cuts in [&[3, 4][..], &[1; 7]] {
+        assert_eq!(read(cuts), whole, "{cuts:?}");
     }
 }
 

@@ -44,13 +44,13 @@ pub struct Headers {
 impl Headers {
     /// The ids of `tokens` whose text is only whitespace.
     pub fn whitespace_ids(tokens: &Tokens) -> Vec<u32> {
-        (0..u32::try_from(tokens.len()).unwrap_or(u32::MAX))
-            .filter(|&id| {
-                let bytes = tokens.bytes(id);
+        (tokens.ids())
+            .filter(|&(id, bytes)| {
                 !bytes.is_empty()
                     && !tokens.is_special(id)
                     && bytes.iter().all(u8::is_ascii_whitespace)
             })
+            .map(|(id, _)| id)
             .collect()
     }
 }

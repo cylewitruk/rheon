@@ -485,6 +485,8 @@ fn as_text(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rheon_chat::Grammar as _;
+
     use super::*;
 
     #[test]
@@ -496,6 +498,17 @@ mod tests {
         assert!(effort(Some(false), Some("low")).is_err());
         assert!(effort(Some(true), Some("off")).is_err());
         assert!(effort(None, Some("max")).is_err());
+    }
+
+    #[test]
+    fn a_calls_whole_number_too_large_to_hold_is_refused() {
+        // Whatever the schema says, as the authors' parser reads it without.
+        let string = json!({"type": "string"});
+        for schema in [None, Some(&string)] {
+            assert!(calls().convert("99999999999999999999", schema).is_err());
+            let quoted = calls().convert("\"99999999999999999999\"", schema);
+            assert_eq!(quoted, Ok(json!("99999999999999999999")));
+        }
     }
 
     #[test]

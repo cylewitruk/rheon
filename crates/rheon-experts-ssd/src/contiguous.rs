@@ -6,7 +6,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fs::{self, File},
     io::{self, BufWriter, Read as _},
     num::NonZero,
@@ -28,12 +28,12 @@ use rheon_core::{
 };
 use rheon_experts::{Reader as _, Stacked, Ways};
 use rheon_weights_safetensors::{
-    Hashing, Laid, Place, Places, Stage, Staging, Streaming, hex, parent_and_name, write_synced,
+    Hashing, Laid, Places, Stage, Staging, Streaming, hex, parent_and_name, write_synced,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::{Disks, Source, found_in_copy, housed};
+use crate::{Disks, Located, Source, found_in_copy, housed, laid, located};
 
 #[cfg(test)]
 mod ambiguity;
@@ -512,30 +512,35 @@ struct Copied<'p> {
 impl Copied<'_> {
     /// Whether the copy holds tensors of `names`, whatever they are.
     fn names(&self, names: &[String]) -> bool {
-        names.iter().all(|name| self.places.get(name).is_some())
+        names
+            .iter()
+            .all(|name| located(self.places, name).is_some())
     }
 
-    /// Where the copy holds tensors `names` laid out as one matrix whose parts `descs` describes: each of its descriptor, in one file,
-    /// in that order, as far after the first as a record puts it. None if it doesn't, or if the matrix's `encoding` isn't one the
-    /// manifest names.
+    /// Where the copy holds tensors `names` laid out as one matrix whose parts `descs` and `raw_types` describe: each of its descriptor
+    /// and type, in one file, in that order, as far after the first as a record puts it. None if it doesn't, or if the matrix's
+    /// `encoding` isn't one the manifest names.
     fn laid_out(
         &self,
         names: &[String],
-        descs: &[TensorDesc],
+        (descs, raw_types): (&[TensorDesc], &[Option<String>]),
         encoding: Option<&str>,
-    ) -> Option<Vec<Place<'_>>> {
+    ) -> Option<Vec<Located<'_>>> {
         if names.len() != descs.len()
             || encoding.is_some_and(|e| !self.encodings.iter().any(|n| n == e))
         {
             return None;
         }
         let (mut first, mut offset, mut places) = (None, 0, Vec::with_capacity(names.len()));
-        for (name, desc) in names.iter().zip(descs) {
-            let place = self.places.get(name)?;
+        for ((name, desc), raw_type) in names.iter().zip(descs).zip(raw_types) {
+            let place = located(self.places, name)?;
             let len = desc.checked_byte_len()?;
             let (file, start) = *first.get_or_insert((place.file, place.range.start));
             let at = start.checked_add(u64::try_from(offset).ok()?)?;
-            if place.desc != desc || place.file != file || place.range != (at..at + len as u64) {
+            if !place.is(desc, raw_type.as_deref())
+                || place.file != file
+                || place.range != (at..at + len as u64)
+            {
                 return None;
             }
             offset = (offset + len).next_multiple_of(RECORD_ALIGN);
@@ -545,7 +550,7 @@ impl Copied<'_> {
     }
 
     /// The bytes at `place`.
-    fn read(&self, place: &Place<'_>) -> Result<Vec<u8>> {
+    fn read(&self, place: &Located<'_>) -> Result<Vec<u8>> {
         let mut bytes = vec![
             0;
             usize::try_from(place.range.end - place.range.start)
@@ -558,7 +563,7 @@ impl Copied<'_> {
 
 /// A way the copy's headers say a matrix may be held: kept or in an encoding, its layout, where its tensors are, and their bytes if
 /// they aren't the source's.
-type Way<'p, L> = (Option<usize>, L, Vec<Place<'p>>, Option<Vec<Vec<u8>>>);
+type Way<'p, L> = (Option<usize>, L, Vec<Located<'p>>, Option<Vec<Vec<u8>>>);
 
 /// How expert `key`'s matrices are held in the copy, of the ways keeping them and `encodings` give the source's, which `catalog`
 /// lays out. The ways whose layout the copy's headers hold in full are the candidates; if more than one is, the copy's bytes, read
@@ -571,18 +576,20 @@ fn inferred<X: Experts, E: Encoding<X::Quant>>(
     encodings: &[E],
 ) -> Result<(RecordLayout<ExpertLayout<X>>, Choices)> {
     let layout = catalog.layout(key)?;
-    let (tensors, mut at) = (catalog.tensors(key)?, 0);
+    let (tensors, raw_types, mut at) = (catalog.tensors(key)?, catalog.raw_types(key)?, 0);
     // Read only to encode: with no encoding but keeping, a record is checked by its headers here, its bytes later.
     let record = (encodings.iter().any(|e| !e.keeps()))
         .then(|| canonical(catalog, disks, key))
         .transpose()?;
     let (mut matrices, mut choices) = (Vec::new(), Vec::new());
     for (matrix, name) in layout.matrices().iter().zip(catalog.matrices(key)?) {
-        let own = tensors.get(at..at + matrix.parts.len()).unwrap_or_default();
-        at += matrix.parts.len();
+        let parts = at..at + matrix.parts.len();
+        at = parts.end;
+        let own = tensors.get(parts.clone()).unwrap_or_default();
+        let raw = raw_types.get(parts).unwrap_or_default();
         let descs: Vec<TensorDesc> = matrix.parts.iter().map(|p| p.desc.clone()).collect();
         let mut ways: Vec<Way<'_, ExpertLayout<X>>> = Vec::new();
-        if let Some(places) = copy.laid_out(own, &descs, matrix.layout.encoding()) {
+        if let Some(places) = copy.laid_out(own, (&descs, raw), matrix.layout.encoding()) {
             ways.push((None, matrix.layout.clone(), places, None));
         }
         // Whether the copy holds the tensors of some way the matrix may be, by their names alone.
@@ -603,7 +610,12 @@ fn inferred<X: Experts, E: Encoding<X::Quant>>(
                 let names = X::Quant::part_names(&encoded, name);
                 shortlisted |= copy.names(&names);
                 let descs = encoded.parts(matrix.rows, matrix.cols)?;
-                if let Some(places) = copy.laid_out(&names, &descs, encoded.encoding()) {
+                let raw = if encoded == matrix.layout {
+                    raw.to_vec()
+                } else {
+                    vec![None; descs.len()]
+                };
+                if let Some(places) = copy.laid_out(&names, (&descs, &raw), encoded.encoding()) {
                     ways.push((Some(n), encoded, places, Some(parts)));
                 }
             }
@@ -910,13 +922,13 @@ fn lay_out<X: Experts>(
         let shard = shards.last_mut().expect("one at least");
         let start = end.next_multiple_of(ALIGNMENT);
         pad(&mut shard.tensors, number, end..start);
-        for (name, part) in catalog.tensors(key)?.iter().zip(layout.parts()) {
+        let tensors = catalog.tensors(key)?.iter().zip(catalog.raw_types(key)?);
+        for ((name, raw_type), part) in tensors.zip(layout.parts()) {
             let place = start + part.range.start as u64..start + part.range.end as u64;
             let at = shard.tensors.last().map_or(0, |last| last.range.end);
             pad(&mut shard.tensors, number, at..place.start);
-            shard
-                .tensors
-                .push(Laid::new(name.clone(), &part.desc, place));
+            let tensor = laid(name, &part.desc, raw_type.as_deref(), place)?;
+            shard.tensors.push(tensor);
         }
         let at = shard.tensors.last().map_or(start, |last| last.range.end);
         pad(&mut shard.tensors, number, at..start + size);
@@ -988,7 +1000,13 @@ pub fn check_with<X: Experts>(
     for key in catalog.keys() {
         let names = catalog.tensors(key)?;
         let layout = catalog.layout(key)?;
-        let found: Vec<_> = names.iter().filter_map(|name| places.get(name)).collect();
+        let raw_types = catalog.raw_types(key)?;
+        // One of a type without a `DType` where the catalog's has one isn't the expert's.
+        let found: Vec<_> = (names.iter().zip(raw_types))
+            .filter_map(|(name, raw_type)| {
+                located(places, name).filter(|there| there.raw.is_none() || raw_type.is_some())
+            })
+            .collect();
         if found.is_empty() {
             continue;
         }
@@ -997,12 +1015,11 @@ pub fn check_with<X: Experts>(
         let record = found[0].range.start.checked_sub(first_offset(layout));
         let laid = found.len() == names.len()
             && record.is_some_and(|record| {
-                found.iter().zip(layout.parts()).all(|(place, part)| {
+                let parts = layout.parts().zip(raw_types);
+                found.iter().zip(parts).all(|(place, (part, raw_type))| {
                     place.file == found[0].file
-                        && *place.desc == part.desc
+                        && place.is(&part.desc, raw_type.as_deref())
                         && record.checked_add(part.range.start as u64) == Some(place.range.start)
-                        && place.range.end.checked_sub(place.range.start)
-                            == Some(part.range.len() as u64)
                 })
             });
         let aligned = record.is_some_and(|record| record.is_multiple_of(manifest.alignment));
@@ -1536,16 +1553,49 @@ fn not_a_model(dir: &Path) -> Error {
 }
 
 /// The experts of `catalog` that the folder in `dir` holds, which keeps them in one of `ways`: such as a
-/// rank's current folder, for a migration of its share. Fails if it holds none.
+/// rank's current folder, for a migration of its share. A copy holds those its manifest names, in whichever encoding, which must be
+/// those whose matrices its experts' shards hold. Fails if it holds none, or a copy names one the catalog hasn't.
 pub fn experts_of<X: Experts>(
     catalog: &Arc<ExpertCatalog<X>>,
     dir: &Path,
     ways: &Ways,
 ) -> Result<Vec<ExpertKey>> {
-    let disks = Disks::new(Arc::clone(catalog))
-        .kept(ways)
-        .with(Source::open(dir)?)?;
-    let held: Vec<ExpertKey> = catalog.keys().filter(|&key| disks.has(key)).collect();
+    let held: Vec<ExpertKey> = match Source::open(dir)? {
+        Source::Contiguous(copy) => {
+            let (places, manifest) = (copy.places(), copy.manifest());
+            check_shards(dir, places, manifest)?;
+            let named: BTreeSet<[u16; 2]> = manifest.experts.iter().copied().collect();
+            let declared: Vec<ExpertKey> = (catalog.keys())
+                .filter(|key| named.contains(&[key.layer, key.expert]))
+                .collect();
+            if declared.len() != named.len() {
+                return Err(refused(dir, "it holds experts the catalog hasn't"));
+            }
+
+            // The experts whose matrices its experts' shards hold, as named there, whatever their tensors.
+            let shards: HashSet<&str> = manifest.shards.iter().map(|s| s.name.as_str()).collect();
+            let matrices: HashSet<&str> = (places.tensors())
+                .filter(|(_, file)| shards.contains(places.files()[*file].as_str()))
+                .filter_map(|(name, _)| X::Quant::matrix_of(name))
+                .collect();
+            let there = housed(catalog, &found_in_copy(catalog, (places, manifest), ways));
+            let whole = |key: &ExpertKey| {
+                (there.matrices(*key))
+                    .is_ok_and(|names| names.iter().all(|name| matrices.contains(name.as_str())))
+            };
+            if !catalog.keys().filter(whole).eq(declared.iter().copied()) {
+                return Err(refused(
+                    dir,
+                    "its manifest names other experts than its shards hold",
+                ));
+            }
+            declared
+        }
+        source @ Source::Safetensors(_) => {
+            let disks = Disks::new(Arc::clone(catalog)).kept(ways).with(source)?;
+            catalog.keys().filter(|&key| disks.has(key)).collect()
+        }
+    };
     if held.is_empty() {
         return Err(Error::InvalidConfig(format!(
             "{} holds none of the experts",

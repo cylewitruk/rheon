@@ -218,3 +218,23 @@ impl Grammar for Calls {
         typing.value(raw, schema)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_whole_number_too_large_to_hold_is_text_or_refused() {
+        let calls = Calls {
+            key: (0, 1),
+            value: (2, 3),
+        };
+        let (number, string) = ("99999999999999999999", json!({"type": "string"}));
+        assert_eq!(calls.convert(number, Some(&string)), Ok(json!(number)));
+        for schema in [None, Some(&json!({"type": "integer"}))] {
+            assert!(calls.convert(number, schema).is_err());
+        }
+    }
+}

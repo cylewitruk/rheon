@@ -55,6 +55,7 @@ fn names(spec: &Spec<Dense>) -> Vec<(String, Option<String>)> {
             Declaration::Feed(declared) => (&declared.name, &declared.entry),
             Declaration::Experts(declared) => (&declared.name, &declared.entry),
             Declaration::Tokens(declared) => (&declared.name, &declared.entry),
+            Declaration::Records(declared) => (&declared.name, &None),
         });
     let path = |name: &Name| name.path.clone();
     each.map(|(name, entry)| (path(name), entry.as_ref().map(path)))

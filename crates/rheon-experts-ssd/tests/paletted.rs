@@ -630,3 +630,32 @@ fn a_place_with_parts_of_every_matrix_is_not_where_the_experts_are() {
     let got = contiguous::experts_of(&catalog, &both, &ways).unwrap();
     assert_eq!(got.len(), 3);
 }
+
+/// The experts a paletted copy holds are those its manifest names, as a migration of a rank's share reads them.
+#[test]
+fn a_paletted_copy_holds_the_experts_its_manifest_names() {
+    let dir = TempDir::new("paletted-experts-of");
+    let source = checkpoint(&dir);
+    let writing = Writing {
+        exclude: vec![key(1)],
+        ..Writing::default()
+    };
+    let dest = paletted(&dir, &source, "share", &writing).unwrap();
+    let held = contiguous::experts_of(&catalog(&source), &dest, &Ways::default()).unwrap();
+    assert_eq!(held, [key(0), key(2)]);
+
+    // A manifest naming one the catalog hasn't, or others than the shards hold, is refused.
+    let original = fs::read(dest.join(contiguous::MANIFEST)).unwrap();
+    for (experts, reason) in [
+        (vec![[0, 0], [0, 2], [0, 9]], "the catalog hasn't"),
+        (vec![[0, 0], [0, 1]], "than its shards hold"),
+        (vec![[0, 0]], "than its shards hold"),
+    ] {
+        let mut manifest: contiguous::Manifest = serde_json::from_slice(&original).unwrap();
+        manifest.experts = experts;
+        let json = serde_json::to_vec(&manifest).unwrap();
+        fs::write(dest.join(contiguous::MANIFEST), json).unwrap();
+        let got = contiguous::experts_of(&catalog(&source), &dest, &Ways::default());
+        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(reason), "{reason}");
+    }
+}

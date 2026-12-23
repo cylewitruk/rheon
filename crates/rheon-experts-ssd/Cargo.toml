@@ -18,7 +18,8 @@ sha2.workspace = true
 
 [dev-dependencies]
 half.workspace = true
-rheon-backend-cpu.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["quant-fp"] }
+rheon-layers.workspace = true
 rheon-quant-fp = { workspace = true, features = ["testing"] }
 rheon-quant-mlx.workspace = true
 safetensors.workspace = true
