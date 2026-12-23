@@ -16,6 +16,7 @@ pub use exp::exp;
 use std::sync::atomic::AtomicBool;
 
 use rheon_core::Result;
+pub use rheon_core::{Faults, Health};
 
 /// How a reply's tokens are chosen. One reply keeps one chooser from its first token to its end.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -168,6 +169,9 @@ pub struct Reading<'a> {
 
 /// An engine that reads a conversation and chooses its reply's tokens: what a conversation runner needs of it.
 pub trait TokenEngine {
+    /// Shared engine health. Implementations record faults before returning and refuse further inference.
+    fn health(&self) -> &Health;
+
     /// Brings the conversation to `ids`, reusing the longest saved point they start with, and chooses the token after them with
     /// `chooser` under `limit`, holding it for [`decode`](Self::decode).
     fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> Result<Read>;

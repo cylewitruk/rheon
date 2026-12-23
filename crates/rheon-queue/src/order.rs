@@ -8,10 +8,10 @@ use std::{
 
 use rheon_core::{
     Error,
+    error::Failures,
     host::{Outcome, Signal},
+    unwind,
 };
-
-use crate::unwind;
 
 /// A queue's unresolved batches. Each holds `P` until just before it resolves: the leases it pins.
 #[derive(Debug)]
@@ -97,8 +97,8 @@ impl<P> Order<P> {
 }
 
 impl<P> Entry<P> {
-    /// Unpins, then resolves, so that observers of the completion see the slots free. A panic while unpinning fails a
-    /// batch that hadn't failed already.
+    /// Unpin before resolving so observers see the slots free. An unpin panic
+    /// faults even an already failed batch, preserving the operation error.
     fn publish(self) {
         let Self {
             signal,
@@ -107,10 +107,17 @@ impl<P> Entry<P> {
         } = self;
         let unpinned = unwind::contain(|| drop(pinned));
         let outcome = finished.unwrap_or_else(abandoned);
-        signal.resolve(outcome.and_then(|()| {
-            unpinned
-                .ok_or_else(|| Arc::new(Error::Backend("a batch panicked while unpinning".into())))
-        }));
+        let outcome = if unpinned.is_some() {
+            outcome
+        } else {
+            let mut failures = Failures::default();
+            if let Err(error) = outcome {
+                failures.record(0, error);
+            }
+            failures.record(1, Arc::new(Error::UnpinPanic));
+            failures.into_error().map_or(Ok(()), Err)
+        };
+        signal.resolve(outcome);
     }
 }
 
@@ -131,14 +138,7 @@ impl<P> Owner<P> {
 
     /// Fails the batch at its `at`th part. The error of its earliest failed part counts, and of those the first.
     pub fn fail_at(&self, at: usize, error: Arc<Error>) {
-        let mut state = self.0.lock();
-        if state
-            .error
-            .as_ref()
-            .is_none_or(|(earliest, _)| at < *earliest)
-        {
-            state.error = Some((at, error));
-        }
+        self.0.lock().failures.record(at, error);
     }
 }
 
@@ -158,8 +158,7 @@ struct Finish<P> {
 #[derive(Debug, Default)]
 struct State {
     ran: bool,
-    /// The earliest failed part, and its error.
-    error: Option<(usize, Arc<Error>)>,
+    failures: Failures,
 }
 
 impl<P> Finish<P> {
@@ -171,8 +170,8 @@ impl<P> Finish<P> {
 impl<P> Drop for Finish<P> {
     fn drop(&mut self) {
         let state = mem::take(&mut *self.lock());
-        let outcome = match state.error {
-            Some((_, error)) => Err(error),
+        let outcome = match state.failures.into_error() {
+            Some(error) => Err(error),
             None if state.ran => Ok(()),
             None => abandoned(),
         };
@@ -265,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_whose_worker_is_gone_unpins_and_is_abandoned() {
+    fn a_batch_dropped_by_the_sender_unpins_and_is_abandoned() {
         let order = Order::new();
         let (signal, done) = Signal::new();
         let pin = Pin::default();
@@ -331,7 +330,10 @@ mod tests {
         finished(&order, signal, ());
         first.fail_at(0, Arc::new(Error::Unassigned));
         drop(first);
-        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Unassigned));
+
+        let error = done.wait_host().unwrap_err();
+        assert_matches!(error.primary(), Error::Unassigned);
+        assert_matches!(error.fault(), Some(Error::UnpinPanic));
         assert_matches!(next_done.poll(), Some(Ok(())));
     }
 
@@ -364,6 +366,26 @@ mod tests {
     }
 
     #[test]
+    fn a_later_part_can_fault_the_engine_even_when_an_earlier_part_fails() {
+        for reversed in [false, true] {
+            let order = Order::new();
+            let (owner, done, _) = add(&order);
+            let mut parts = [(0, Error::Pinned), (1, Error::WorkerLost)];
+            if reversed {
+                parts.reverse();
+            }
+            for (at, error) in parts {
+                owner.fail_at(at, Arc::new(error));
+            }
+            drop(owner);
+
+            let error = done.wait_host().unwrap_err();
+            assert_matches!(error.primary(), Error::Pinned);
+            assert_matches!(error.fault(), Some(Error::WorkerLost));
+        }
+    }
+
+    #[test]
     fn a_pin_that_panics_fails_only_its_own_batch() {
         let order = Order::new();
         let (signal, done) = Signal::new();
@@ -374,7 +396,7 @@ mod tests {
         assert!(next_done.poll().is_none());
         first.ran();
         drop(first);
-        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Backend(_)));
+        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::UnpinPanic));
         assert_matches!(next_done.poll(), Some(Ok(())));
     }
 }

@@ -15,7 +15,6 @@ pub mod freed;
 pub mod grant;
 pub mod kept;
 pub mod order;
-mod unwind;
 pub mod worker;
 
-pub use unwind::contain;
+pub use rheon_core::unwind::contain;

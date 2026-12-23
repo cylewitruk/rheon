@@ -6,8 +6,8 @@ use std::{
     ptr::{self, NonNull},
     slice,
     sync::{
-        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, Weak,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -39,7 +39,7 @@ pub struct Device {
     context: Arc<CudaContext>,
     staging: Freed<Staging>,
     /// Whether work on the device failed in a way that leaves it unknown what is still running: nothing may use it any more.
-    broken: AtomicBool,
+    broken: OnceLock<Arc<Error>>,
     /// Held to put work on the device, and taken whole to mark it broken, so nothing is put there after.
     gate: RwLock<()>,
     /// Fails when the device breaks, for those who wait for something else meanwhile.
@@ -109,7 +109,7 @@ impl Device {
         Ok(Arc::new(Self {
             context,
             staging: Freed::default(),
-            broken: AtomicBool::new(false),
+            broken: OnceLock::new(),
             gate: RwLock::new(()),
             failure: (Mutex::new(Some(signal)), failure),
             max_grid: u32::try_from(max_grid).unwrap_or(u32::MAX),
@@ -136,7 +136,7 @@ impl Device {
         }
     }
 
-    /// Makes the context current on this thread, for the driver's calls. Fails once the device is [broken](Self::is_broken).
+    /// Makes the context current on this thread, for the driver's calls. Fails once the device is [broken](Self::check).
     pub fn bind(&self) -> Result<()> {
         self.check()?;
         self.context
@@ -146,17 +146,21 @@ impl Device {
 
     /// Fails once the device is broken.
     pub fn check(&self) -> Result<()> {
-        if self.broken.load(Ordering::Acquire) {
-            return Err(Error::Backend("the CUDA device failed earlier".into()));
+        if let Some(error) = self.broken.get() {
+            return Err(Error::Upstream(Arc::clone(error)));
         }
         Ok(())
     }
 
     /// Marks the device as broken: work on it failed, and what still runs isn't known. It waits until nothing is being put on the
     /// device, and nothing is put there after.
-    pub fn fail(&self) {
-        let _gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
-        self.broken.store(true, Ordering::Release);
+    pub fn fail(&self, error: Error) -> Arc<Error> {
+        let gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
+        let cause = self
+            .broken
+            .get_or_init(|| Arc::new(Error::device_lost(error)));
+        drop(gate);
+
         let signal = self
             .failure
             .0
@@ -164,10 +168,9 @@ impl Device {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(signal) = signal {
-            signal.resolve(Err(Arc::new(Error::Backend(
-                "the CUDA device failed".into(),
-            ))));
+            signal.resolve(Err(Arc::clone(cause)));
         }
+        Arc::clone(cause)
     }
 
     /// Leave to put work on the device, until it is dropped. Fails once the device is broken.
@@ -240,17 +243,9 @@ impl Device {
         // A failure before the copy changes nothing on the device; after it, what runs isn't known.
         match done {
             Ok(copied) => Ok(copied),
-            Err(error) if issued => Err((self.checked::<()>(Err(error)).unwrap_err(), true)),
+            Err(error) if issued => Err((Error::Upstream(self.fail(error)), true)),
             Err(error) => Err((error, false)),
         }
-    }
-
-    /// `result`; a failure breaks the device, since what the failed call left running isn't known.
-    pub fn checked<T>(&self, result: Result<T>) -> Result<T> {
-        if result.is_err() {
-            self.fail();
-        }
-        result
     }
 
     /// The context.

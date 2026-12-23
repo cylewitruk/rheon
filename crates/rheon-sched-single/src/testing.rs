@@ -335,6 +335,7 @@ macro_rules! scheduler_suite {
             an_end_token_is_returned_once_and_a_tool_goes_on_after_it,
             the_least_recently_used_point_goes_first,
             a_reset_reuses_saved_points_and_marks_keep_what_is_held,
+            a_retired_fault_refuses_every_mutation,
         }
     };
 }

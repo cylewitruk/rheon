@@ -17,7 +17,7 @@ use common::{
 };
 use futures_util::StreamExt as _;
 use rheon_chat::testing::{Made, Scripted, script};
-use rheon_sample::{Chooser, Limit, Pick, Read, TokenEngine};
+use rheon_sample::{Chooser, Health, Limit, Pick, Read, TokenEngine};
 use rheon_serve::{Config, router};
 use serde_json::{Value, json};
 
@@ -661,9 +661,13 @@ async fn an_empty_reply_is_empty_text_and_goes_back_as_history() {
 }
 
 /// An engine that panics when it reads.
-struct Panics;
+struct Panics(Health);
 
 impl TokenEngine for Panics {
+    fn health(&self) -> &Health {
+        &self.0
+    }
+
     fn read(&mut self, _: &[u32], _: &Chooser, _: &Limit) -> rheon_core::Result<Read> {
         panic!("an engine that fails mid-request");
     }
@@ -680,7 +684,7 @@ impl TokenEngine for Panics {
 #[tokio::test]
 async fn an_engine_that_panics_answers_500_and_every_later_request_too() {
     let (config, lines) = traced();
-    let server = router(config, Made::new(), || Ok(Panics));
+    let server = router(config, Made::new(), || Ok(Panics(Health::default())));
     let (status, body) = post(&server, &asking(&hi())).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     // Its line says its choice failed, and after how long.

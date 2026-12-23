@@ -8,7 +8,7 @@ use rheon_core::{
     pass::{Pass, Takes},
 };
 use rheon_layers::base::{BestTokens, ChoosingOn};
-use rheon_sample::{Chooser, Limit, Pick, Reading, TokenEngine};
+use rheon_sample::{Chooser, Health, Limit, Pick, Reading, TokenEngine};
 use rheon_sched_single::{Engine, Held};
 
 /// What a run of [`decode`] did.
@@ -212,6 +212,10 @@ impl<'e, E: Timing, M: FnMut(Moment)> Timed<'e, E, M> {
 }
 
 impl<E: Timing, M: FnMut(Moment)> TokenEngine for Timed<'_, E, M> {
+    fn health(&self) -> &Health {
+        self.engine.health()
+    }
+
     fn read(
         &mut self,
         ids: &[u32],

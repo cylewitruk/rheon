@@ -588,6 +588,73 @@ fn a_step_that_goes_on_fails_if_any_segment_does() {
     assert_eq!(seq.position(), 1);
 }
 
+/// The first error can return while the final segment still owns the pages.
+#[test]
+fn retired_work_reports_permanent_loss_without_a_retry() {
+    for lost in [false, true] {
+        let queue = queue();
+        let mut seq = Sequence::new(Kv::default());
+        let health = seq.faults().health().clone();
+        let (first, a) = gate();
+        let (last, b) = gate();
+        let step = submitted(&queue, &mut seq, &plan(1), &Gates::new([a, b]));
+        let running = step.submit(&queue).unwrap();
+        let done = running.done().clone();
+        first.complete(Err(Error::Unassigned));
+
+        let error = running
+            .completions()
+            .next()
+            .unwrap()
+            .wait_host()
+            .unwrap_err();
+        assert_matches!(error.primary(), Error::Unassigned);
+        drop(running);
+        assert!(seq.is_busy());
+        assert!(pages(&seq) > 0);
+        health.check().unwrap();
+
+        last.complete(if lost {
+            Err(Error::Lost("link".into()))
+        } else {
+            Ok(())
+        });
+        let result = done.wait_host();
+        assert_eq!(result.is_err(), lost);
+        assert_eq!(health.fault().is_some(), lost);
+        assert!(!seq.is_busy());
+        assert_eq!((seq.position(), pages(&seq)), (0, 0));
+    }
+}
+
+/// Both ways to drain a submission retain the fault even if validation also fails.
+#[test]
+fn finishing_and_discarding_keep_the_later_fault() {
+    for accepted in [None, Some(1), Some(2)] {
+        let queue = queue();
+        let mut seq = Sequence::new(Kv::default());
+        let (first, a) = gate();
+        let (last, b) = gate();
+        let step = submitted(&queue, &mut seq, &plan(1), &Gates::new([a, b]));
+        let running = step.submit(&queue).unwrap();
+        first.complete(Err(Error::Unassigned));
+        last.complete(Err(Error::WorkerLost));
+
+        let error = match accepted {
+            None => running.discard().unwrap_err(),
+            Some(n) => running.finish(&mut [&mut seq], &[n]).unwrap_err(),
+        };
+        if accepted == Some(2) {
+            assert_matches!(error.primary(), Error::Shape(_));
+        } else {
+            assert_matches!(error.primary(), Error::Unassigned);
+        }
+        assert_matches!(error.fault(), Some(Error::WorkerLost));
+        assert_matches!(seq.faults().health().check(), Err(Error::Faulted(_)));
+        assert_eq!((seq.position(), pages(&seq)), (0, 0));
+    }
+}
+
 /// Work that starts early runs behind its segment, while the host waits for that one alone. The step holds it, and waits for it.
 #[test]
 fn early_work_is_part_of_its_step() {

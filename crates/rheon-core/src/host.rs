@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
 };
 
-use crate::{Error, Result, backend, records::RECORD_ALIGN};
+use crate::{Error, Faults, Result, backend, records::RECORD_ALIGN};
 
 /// Outcome shared by a completion's handles. Failures are shared, not re-wrapped, along a chain of waits.
 pub type Outcome = std::result::Result<(), Arc<Error>>;
@@ -26,6 +26,8 @@ struct State {
 #[derive(Debug, Default)]
 struct Slot {
     outcome: Option<Outcome>,
+    /// Engines that retired this work while it could still fail.
+    reports: Vec<Faults>,
     gates: Vec<(Arc<Gate>, bool)>,
 }
 
@@ -63,6 +65,14 @@ impl Completion {
     fn resolve(&self, outcome: Outcome) {
         let mut slot = self.lock();
         if slot.outcome.is_none() {
+            // A reaper may immediately admit new work once it sees the outcome.
+            let reports = mem::take(&mut slot.reports);
+            // Dropping a last record can also run subscriber code. Keep all of
+            // them alive until after unlocking, even for a successful outcome.
+            let mut wake = Vec::new();
+            if let Err(error) = &outcome {
+                wake.extend(reports.iter().filter_map(|record| record.publish(error)));
+            }
             let gates = mem::take(&mut slot.gates);
             for (gate, waits) in &gates {
                 gate.tell(&outcome, *waits);
@@ -70,6 +80,9 @@ impl Completion {
             slot.outcome = Some(outcome);
             drop(slot);
             self.0.resolved.notify_all();
+            for notify in wake {
+                notify();
+            }
         }
     }
 
@@ -123,6 +136,19 @@ impl Completion {
 }
 
 impl backend::Completion for Completion {
+    fn report_fault_to(&self, faults: &Faults) {
+        let mut slot = self.lock();
+        match &slot.outcome {
+            Some(Err(error)) => {
+                let error = Arc::clone(error);
+                drop(slot);
+                faults.record(&error);
+            }
+            Some(Ok(())) => {}
+            None => slot.reports.push(faults.clone()),
+        }
+    }
+
     fn poll(&self) -> Option<Result<()>> {
         let slot = self.lock();
         slot.outcome.clone().map(|o| o.map_err(Error::Upstream))
