@@ -13,7 +13,7 @@
 )]
 
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering, mpsc},
 };
@@ -271,7 +271,7 @@ impl Scripted {
     /// Lose an upstream peer after `picks` successful picks.
     #[must_use]
     pub fn losing_after(self, picks: usize) -> Self {
-        let lost = EngineError::Lost("a peer that went".into());
+        let lost = EngineError::link_lost(io::Error::other("a peer that went"));
         self.failure_after(picks, EngineError::Upstream(Arc::new(lost)))
     }
 

@@ -54,7 +54,7 @@ Nothing but tests uses a `Group` yet. Nothing is measured of this crate; links a
 
 - **Every reply is waited for, once,** with a deadline; a reply longer than the buffer, a failed request and a lost link fail
   the wait.
-- **A stopped link** still serves what was sent before, and fails at once what is submitted after (`Error::Lost`).
+- **A stopped link** still serves what was sent before, and fails at once what is submitted after (`TransportError::Stopped`).
 - **A group fails as one, for good:** a part given after its deadline, a wait past its own or a rank that leaves end it. Its sums
   add parts in `f32` in the ranks' order and round once, so every transport gives the same bytes.
-- `inproc` copies bytes and brings no dependency; dropping its serving end fails the requests that wait.
+- `inproc` copies bytes. Dropping its serving end fails the requests that wait.

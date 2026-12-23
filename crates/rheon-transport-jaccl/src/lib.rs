@@ -34,12 +34,14 @@ use std::{
 
 use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId};
 pub use jaccl_rs::{Config, RdmaBackend, RdmaLink, RoutedLink};
-use rheon_core::{Error, Pins, Result};
+use rheon_core::{Error, Pins, Result, TransportError, error::Cause};
 use rheon_transport::{Requests, Serves, once_free};
-pub use routed::{Measured, Measuring, Peer, PeerLink, PeerTimes, Routed, Set};
+pub use routed::{Measured, Measuring, Peer, PeerLink, PeerTimes, Routed, RoutedError, Set};
 #[cfg(feature = "fake")]
 pub use routed::{in_process_ranks, in_process_routed};
-pub use zero::{ARENA_SLOTS, Copies, Counts, InSlot, Landing, Mode, On, ReplyHold, Zero};
+pub use zero::{
+    ARENA_SLOTS, Copies, Counts, InSlot, Landing, LandingError, Mode, On, ReplyHold, Zero,
+};
 
 /// Bytes of a frame, which slots are made of.
 const FRAME: usize = 4096;
@@ -95,7 +97,7 @@ impl<L: JacclLink + 'static> Holds<L> for Own<L> {
     }
 
     fn close(self, until: Option<Instant>) -> Result<()> {
-        self.0.close(until).map_err(failed)
+        self.0.close(until).map_err(lost)
     }
 
     fn abort(&self, why: &str) {
@@ -130,15 +132,18 @@ impl<L: JacclLink + 'static, H: Holds<L>> Channels<L, H> {
         1 + self.small.is_some() as usize
     }
 
-    /// `error`, as [`Error::Lost`] after stopping every channel if one of them has stopped: a ticket on the other then fails rather
+    /// `error`, as permanent link loss after stopping every channel if one of them has stopped: a ticket on the other then fails rather
     /// than waits, and the link can't be used again.
     fn fault(&self, error: jaccl_rs::Error) -> Error {
         if self.all().any(|channel| channel.check().is_err()) {
-            let why = error.to_string();
-            self.abort(&why);
-            return Error::Lost(why);
+            self.abort(&error.to_string());
+            return lost(error);
         }
-        failed(error)
+        // Idle serving and posts rejected before acceptance leave the channel usable.
+        match error {
+            jaccl_rs::Error::TimedOut(_) => TransportError::Deadline(Cause::new(error)).into(),
+            _ => Error::backend(error),
+        }
     }
 
     /// Stops every channel, and what shares their fate, so that every wait on them ends, for `reason`.
@@ -213,15 +218,59 @@ struct Serving {
     stopped: Vec<bool>,
 }
 
-fn failed(error: impl std::fmt::Display) -> Error {
-    Error::Backend(error.to_string())
+/// Channel setup, message and shutdown failures.
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelError {
+    /// The frame count cannot form a usable slot.
+    #[error("slots of {0} frames")]
+    Slots(usize),
+    /// A second channel needs a coordinator.
+    #[error("no coordinator")]
+    MissingCoordinator,
+    /// The coordinator needs a second usable port.
+    #[error("no secondary coordinator port")]
+    CoordinatorPort,
+    /// An outstanding request prevented closing.
+    #[error("a link still used when it was to close")]
+    Held,
+    /// A request was still being posted at shutdown.
+    #[error("requests still posting when the link was to stop")]
+    Posting,
+    /// No channel had a request before the deadline.
+    #[error("no request came in time")]
+    Idle,
+    /// The incoming message cannot be answered.
+    #[error("an answer to a message that isn't a request")]
+    NotRequest,
+    /// The reply exceeded the supplied buffer.
+    #[error("a reply of {bytes} bytes into {room}")]
+    ReplySize {
+        /// Bytes received.
+        bytes: usize,
+        /// Bytes available.
+        room: usize,
+    },
+    /// One endpoint was absent.
+    #[error("a missing link endpoint")]
+    MissingEnd,
+    /// A setup thread panicked.
+    #[error("a rank's setup panicked")]
+    SetupPanic,
+}
+
+/// A failed required channel invalidates all outstanding tickets.
+fn lost(error: jaccl_rs::Error) -> Error {
+    match error {
+        jaccl_rs::Error::TimedOut(_) => TransportError::DeadlineLost(Cause::new(error)).into(),
+        _ => Error::link_lost(error),
+    }
 }
 
 /// Bytes of slots of `frames` frames, if that many fit.
 fn slot_bytes(frames: usize) -> Result<usize> {
     frames
         .checked_mul(FRAME)
-        .ok_or_else(|| failed(format!("slots of {frames} frames")))
+        .ok_or_else(|| Error::contract(ChannelError::Slots(frames)))
 }
 
 /// A channel's options for `slots` receive slots of `frames` frames.
@@ -241,9 +290,9 @@ impl Link<RdmaLink> {
     /// `JACCL_COORDINATOR`). The small one is set up through the coordinator's next port. `asks` says whether this end sends
     /// requests: it receives replies in the small channel's reply slots.
     pub fn connect(slots: Slots, asks: bool) -> Result<Self> {
-        let config = Config::from_env().map_err(failed)?;
+        let config = Config::from_env().map_err(Error::backend)?;
         Self::connect_on(
-            &mut RdmaBackend::new().map_err(failed)?,
+            &mut RdmaBackend::new().map_err(Error::backend)?,
             &config,
             slots,
             asks,
@@ -255,8 +304,8 @@ impl<P: Pins> Link<RdmaLink, Zero<P, RdmaLink>> {
     /// As [`Link::connect`], the small channel without copies: its messages land in pinned memory of `pins`', and the end that asks
     /// sends its requests from registered memory.
     pub fn connect_zero_copy(slots: Slots, asks: bool, pins: &Arc<P>) -> Result<Self> {
-        let config = Config::from_env().map_err(failed)?;
-        let backend = &mut RdmaBackend::new().map_err(failed)?;
+        let config = Config::from_env().map_err(Error::backend)?;
+        let backend = &mut RdmaBackend::new().map_err(Error::backend)?;
         Self::connect_zero_copy_on(backend, &config, (slots, asks), pins)
     }
 }
@@ -280,10 +329,10 @@ impl<L: JacclLink + 'static, P: Pins> Link<L, Zero<P, L>> {
                 own.recv_slots = ARENA_SLOTS;
                 let slot = own
                     .recv_slot_bytes
-                    .ok_or_else(|| failed("slots of no size"))?;
+                    .ok_or_else(|| Error::contract(ChannelError::Slots(0)))?;
                 let (mode, arena) = zero::arena(&**pins, slot)?;
-                let channel =
-                    Channel::connect_zero_copy(backend, config, &own, &mode).map_err(failed)?;
+                let channel = Channel::connect_zero_copy(backend, config, &own, &mode)
+                    .map_err(Error::backend)?;
                 let zero = Zero::new(pins, &channel, arena, (asks, request))?;
                 Ok((channel, zero))
             },
@@ -312,7 +361,7 @@ impl<L: JacclLink + 'static> Link<L> {
             alone,
             |backend, config, own, _| {
                 Ok((
-                    Channel::connect(backend, config, &own).map_err(failed)?,
+                    Channel::connect(backend, config, &own).map_err(Error::backend)?,
                     Copies,
                 ))
             },
@@ -335,7 +384,7 @@ impl<L: JacclLink + 'static, Z: Mode<L>> Link<L, Z> {
             let bytes = slot_bytes(frames)?;
             bytes
                 .checked_sub(SLOT_HEADER)
-                .ok_or_else(|| failed(format!("slots of {frames} frames")))
+                .ok_or_else(|| Error::contract(ChannelError::Slots(frames)))
         };
         let large_options = options(slots.large, SLOTS)?;
         let small_plan = slots
@@ -348,19 +397,19 @@ impl<L: JacclLink + 'static, Z: Mode<L>> Link<L, Z> {
         let config = config
             .clone()
             .with_setup_timeout(Some(Duration::from_secs(300)));
-        let large = Channel::connect(backend, &config, &large_options).map_err(failed)?;
+        let large = Channel::connect(backend, &config, &large_options).map_err(Error::backend)?;
         let small = small_plan.map(|(own, request, reply)| {
             let coordinator = config
                 .coordinator()
-                .ok_or_else(|| failed("no coordinator"))?;
+                .ok_or_else(|| Error::contract(ChannelError::MissingCoordinator))?;
             let (host, port) = coordinator
                 .rsplit_once(':')
-                .ok_or_else(|| failed("a coordinator's port"))?;
+                .ok_or_else(|| Error::contract(ChannelError::CoordinatorPort))?;
             let port = port
                 .parse::<u16>()
-                .map_err(failed)?
+                .map_err(Error::backend)?
                 .checked_add(1)
-                .ok_or_else(|| failed("a port too high"))?;
+                .ok_or_else(|| Error::contract(ChannelError::CoordinatorPort))?;
             let config = config.clone().with_coordinator(format!("{host}:{port}"));
             let (channel, mode) = small(backend, &config, own, request)?;
             Ok::<_, Error>((
@@ -412,25 +461,23 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Link<L, Z, H> {
         let channels = Arc::clone(&self.channels);
         drop(self);
         let channels = once_free(channels, until).map_err(|held| {
-            let why = "a link still used when it was to close";
-            held.abort(why);
-            Error::Lost(why.into())
+            held.abort(&ChannelError::Held.to_string());
+            Error::from(TransportError::DeadlineLost(Cause::new(ChannelError::Held)))
         })?;
         if let Some(small) = channels.small {
-            small.channel.close(until).map_err(failed)?;
+            small.channel.close(until).map_err(lost)?;
         }
         channels.large.close(until)
     }
 
     /// Keeps the link from being stopped while it is held, as a request is posted. Fails once it is being stopped.
     fn open(&self) -> Result<RwLockReadGuard<'_, bool>> {
-        let lost = || Error::Lost("the link was stopped".into());
         if self.stopping.load(Ordering::Acquire) {
-            return Err(lost());
+            return Err(TransportError::Stopped.into());
         }
         let stopped = self.stopped.read().unwrap_or_else(PoisonError::into_inner);
         if *stopped {
-            return Err(lost());
+            return Err(TransportError::Stopped.into());
         }
         Ok(stopped)
     }
@@ -509,15 +556,12 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Requests for Link<L, Z, H>
         match got.tag {
             FAILED => {
                 Traffic::count(&traffic.failures, 1);
-                Err(Error::Backend(
-                    String::from_utf8_lossy(&reason).into_owned(),
-                ))
+                Err(TransportError::Rejected(String::from_utf8_lossy(&reason).into_owned()).into())
             }
-            _ if !reason.is_empty() => Err(Error::Shape(format!(
-                "a reply of {} bytes into {}",
-                got.len,
-                into.len()
-            ))),
+            _ if !reason.is_empty() => Err(Error::contract(ChannelError::ReplySize {
+                bytes: got.len,
+                room: into.len(),
+            })),
             _ => {
                 Traffic::count(&traffic.replies, 1);
                 Ok(got.len)
@@ -532,18 +576,15 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Requests for Link<L, Z, H>
             return Ok(());
         }
         let until = until.unwrap_or_else(|| Instant::now() + PATIENCE);
-        let fail = |why: String| {
-            self.channels.abort(&why);
-            Error::Lost(why)
-        };
         let mut stopped = loop {
             match self.stopped.try_write() {
                 Ok(stopped) => break stopped,
                 Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
                 Err(TryLockError::WouldBlock) if Instant::now() >= until => {
-                    return Err(fail(
-                        "requests still posting when the link was to stop".into(),
-                    ));
+                    self.channels.abort(&ChannelError::Posting.to_string());
+                    return Err(
+                        TransportError::DeadlineLost(Cause::new(ChannelError::Posting)).into(),
+                    );
                 }
                 Err(TryLockError::WouldBlock) => thread::yield_now(),
             }
@@ -551,7 +592,10 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Requests for Link<L, Z, H>
         *stopped = true;
         drop(stopped);
         for channel in self.channels.all() {
-            (channel.send(STOP, &[0], Some(until))).map_err(|error| fail(error.to_string()))?;
+            (channel.send(STOP, &[0], Some(until))).map_err(|error| {
+                self.channels.abort(&error.to_string());
+                lost(error)
+            })?;
         }
         Ok(())
     }
@@ -580,7 +624,7 @@ impl<L: JacclLink + 'static, H: Holds<L>> Request<L, H> {
         let id = self
             .id
             .take()
-            .ok_or_else(|| failed("an answer to a message that isn't a request"))?;
+            .ok_or_else(|| Error::contract(ChannelError::NotRequest))?;
         self.channels.answer(self.small, id, tag, payload)
     }
 }
@@ -701,7 +745,7 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Serves for Link<L, Z, H> {
             }
             let Some((at, incoming)) = came else {
                 if until.is_some_and(|until| Instant::now() >= until) {
-                    return Err(failed("no request came in time"));
+                    return Err(TransportError::Deadline(Cause::new(ChannelError::Idle)).into());
                 }
                 idle += 1;
                 if idle.is_multiple_of(1024) {
@@ -796,8 +840,8 @@ pub fn in_process_pair<T: Send + 'static>(
     let mut ends = ends.into_iter();
     let (asks, serves) = (ends.next(), ends.next());
     Ok((
-        asks.ok_or_else(|| failed("no end"))??,
-        serves.ok_or_else(|| failed("no end"))??,
+        asks.ok_or_else(|| Error::contract(ChannelError::MissingEnd))??,
+        serves.ok_or_else(|| Error::contract(ChannelError::MissingEnd))??,
     ))
 }
 
@@ -811,13 +855,13 @@ fn on_fabric<T: Send + 'static>(
 ) -> Result<Vec<Result<T>>> {
     // The ports are found free here and bound later by the ranks' setup. Until every rank is set up, every other process making ranks
     // waits on this lock, so none finds the same ports in between and sets up with the wrong peer.
-    let lock =
-        File::create(env::temp_dir().join("rheon-transport-jaccl-pairs.lock")).map_err(failed)?;
-    lock.lock().map_err(failed)?;
+    let lock = File::create(env::temp_dir().join("rheon-transport-jaccl-pairs.lock"))
+        .map_err(Error::backend)?;
+    lock.lock().map_err(Error::backend)?;
     // A coordinator's port whose next one is free too, for a link's small channel.
     let addr = loop {
-        let first = TcpListener::bind("127.0.0.1:0").map_err(failed)?;
-        let port = first.local_addr().map_err(failed)?.port();
+        let first = TcpListener::bind("127.0.0.1:0").map_err(Error::backend)?;
+        let port = first.local_addr().map_err(Error::backend)?.port();
         if port < u16::MAX && TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
             break format!("127.0.0.1:{port}");
         }
@@ -827,7 +871,7 @@ fn on_fabric<T: Send + 'static>(
         let devices = devices.to_vec();
         thread::spawn(move || {
             let config = Config::new(rank, devices)
-                .map_err(failed)?
+                .map_err(Error::backend)?
                 .with_coordinator(addr);
             connect(&mut fabric.backend(), &config)
         })
@@ -835,7 +879,10 @@ fn on_fabric<T: Send + 'static>(
     let ranks: Vec<_> = ranks.collect();
     let ranks = ranks
         .into_iter()
-        .map(|rank| rank.join().map_err(|_| failed("a rank's setup panicked"))?)
+        .map(|rank| {
+            rank.join()
+                .map_err(|_| Error::contract(ChannelError::SetupPanic))?
+        })
         .collect();
     drop(lock);
     Ok(ranks)
@@ -919,7 +966,10 @@ mod tests {
         // Nor does it take a request, on either channel.
         for bytes in [100, 20_000] {
             let late = asks.submit(1, &vec![0; bytes], 1, None);
-            assert_matches!(late.map(drop), Err(Error::Lost(_)));
+            assert_matches!(
+                late.map(drop),
+                Err(Error::Transport(TransportError::Stopped))
+            );
         }
         // Nothing more came on either channel.
         for small in [false, true] {
@@ -1000,6 +1050,10 @@ mod tests {
     #[test]
     fn a_failure_carries_its_reason_and_a_dropped_request_fails() {
         let (asks, serves) = pair();
+        assert_matches!(
+            serves.next(Some(Instant::now())).map(drop),
+            Err(Error::Transport(TransportError::Deadline(_)))
+        );
         let [a, b] = [1, 2].map(|tag| asks.submit(tag, &[1], 4, None).unwrap());
         let why = "x".repeat(5_000);
         let serving = thread::spawn({
@@ -1013,9 +1067,17 @@ mod tests {
         });
         // A reason longer than the reply's room still comes whole.
         let mut into = [0; 4];
-        assert_matches!(asks.wait(a, &mut into, None), Err(Error::Backend(reason)) if reason == why);
-        assert_matches!(asks.wait(b, &mut into, None), Err(Error::Backend(_)));
-        drop(serving.join().unwrap());
+        assert_matches!(asks.wait(a, &mut into, None), Err(Error::Transport(TransportError::Rejected(reason))) if reason == why);
+        assert_matches!(
+            asks.wait(b, &mut into, None),
+            Err(Error::Transport(TransportError::Rejected(_)))
+        );
+        let serves = serving.join().unwrap();
+        let ticket = asks.submit(3, &[1], 1, None).unwrap();
+        let request = serves.next(None).unwrap().unwrap();
+        serves.reply(request, &[7]).unwrap();
+        assert_eq!(asks.wait(ticket, &mut into, None).unwrap(), 1);
+        assert_eq!(into[0], 7);
     }
 
     #[test]
@@ -1064,9 +1126,12 @@ mod tests {
         assert!(small.small && !large.small);
         // Nothing answers: the small channel's wait times out, which stops it for good.
         let soon = Some(Instant::now() + Duration::from_millis(50));
-        assert_matches!(asks.wait(small, &mut [0; 4], soon), Err(Error::Lost(_)));
+        assert_matches!(
+            asks.wait(small, &mut [0; 4], soon),
+            Err(Error::Transport(TransportError::DeadlineLost(_)))
+        );
         // A wait without a deadline on the other fails rather than waits.
-        assert_matches!(asks.wait(large, &mut [0; 4], None), Err(Error::Lost(_)));
+        assert_matches!(asks.wait(large, &mut [0; 4], None), Err(error) if error.is_lost());
         drop(serves);
     }
 }

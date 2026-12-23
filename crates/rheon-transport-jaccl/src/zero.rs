@@ -19,11 +19,36 @@ use jaccl_rs::{
 };
 use rheon_core::{
     BufferWriter as _, DType, DeviceBuffer as _, Error, Frozen, Landed, Pins, Result, Signal as _,
-    TensorDesc,
+    TensorDesc, TransportError,
 };
 use rheon_transport::{Lands, Lengths, Sending, ServesInPlace, Writer};
 
-use crate::{ANSWERED, Channels, FAILED, Link, Request, Traffic, failed};
+use crate::{ANSWERED, Channels, FAILED, Link, Request, Traffic};
+
+/// Invalid or incomplete zero-copy exchange.
+#[derive(Debug, thiserror::Error)]
+pub enum LandingError {
+    /// No slot can hold this request.
+    #[error("the request fits no peer slot")]
+    NoSlot,
+    /// The request exceeds its reserved memory.
+    #[error("a part too small for the request")]
+    ShortPart,
+    /// An outstanding ticket was abandoned.
+    #[error("a reply to land that nobody claimed")]
+    Unclaimed,
+    /// This ticket was consumed.
+    #[error("a reply claimed twice")]
+    Claimed,
+    /// A reply has the wrong length or lies outside the reserved arena.
+    #[error("a reply of {bytes} bytes for {expected}, or one outside the arena")]
+    InvalidReply {
+        /// Reply length.
+        bytes: usize,
+        /// Expected length.
+        expected: usize,
+    },
+}
 
 /// Receive slots of a small channel whose messages land in an arena.
 pub const ARENA_SLOTS: usize = 32;
@@ -186,13 +211,13 @@ impl<B: Pins, L: JacclLink + 'static> On<B, L> {
         let (parts, memory) = if asks {
             let part = channel
                 .region_bytes(request)
-                .ok_or_else(|| failed("a request that fits no slot of the peer's"))?;
+                .ok_or_else(|| Error::contract(LandingError::NoSlot))?;
             let memory = backend.pinned(SEND_PARTS * part)?;
             let (at, all) = B::bytes(&memory);
             // SAFETY: as for the arena: the memory stays initialised and in place while the owner (a clone) lives, which jaccl-rs
             // drops only once nothing of it is registered or sent; rheon writes it only through the parts it is cut into.
             let mut rest = unsafe { Channel::register(&[channel], at, all, memory.clone()) }
-                .map_err(failed)?;
+                .map_err(Error::backend)?;
             let mut parts = Vec::with_capacity(SEND_PARTS);
             for _ in 0..SEND_PARTS {
                 let (head, tail) = L::split(rest, part);
@@ -313,10 +338,9 @@ impl<L: JacclLink + 'static, B: Pins> Drop for Landing<L, B> {
         }
         // A reply nobody claims would hold its slot for good, and no credit could say so: the link stops, and its reader is told.
         if self.ticket.take().is_some() {
-            let why = "a reply to land that nobody claimed";
-            self.channels.abort(why);
+            self.channels.abort(&LandingError::Unclaimed.to_string());
             if let Some(signal) = self.landed.take() {
-                signal.complete(Err(Error::Lost(why.to_owned())));
+                signal.complete(Err(Error::link_lost(LandingError::Unclaimed)));
             }
         }
     }
@@ -376,7 +400,7 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
             return Ok(None);
         };
         let into = part.get_mut(HEADER_BYTES..HEADER_BYTES + lengths.request);
-        let packed = into.map_or_else(|| Err(failed("a part too small for the request")), pack);
+        let packed = into.map_or_else(|| Err(Error::contract(LandingError::ShortPart)), pack);
         if let Err(error) = packed {
             zero.give(part);
             return Err(error);
@@ -420,14 +444,21 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
         until: Option<Instant>,
         landed: impl FnOnce(),
     ) -> Result<()> {
-        let signal = (landing.landed.take()).ok_or_else(|| failed("a reply claimed twice"))?;
-        let outcome = land(&mut landing, until).map(|()| landed());
-        signal.complete(match &outcome {
-            Ok(()) => Ok(()),
-            Err(Error::Lost(why)) => Err(Error::Lost(why.clone())),
-            Err(error) => Err(Error::Backend(error.to_string())),
-        });
-        outcome
+        let signal =
+            (landing.landed.take()).ok_or_else(|| Error::contract(LandingError::Claimed))?;
+        match land(&mut landing, until) {
+            Ok(()) => {
+                landed();
+                signal.complete(Ok(()));
+                Ok(())
+            }
+            Err(error) => {
+                // Both the caller and the completion need the original, non-cloneable cause.
+                let cause = Arc::new(error);
+                signal.complete(Err(Error::Upstream(Arc::clone(&cause))));
+                Err(Error::Upstream(cause))
+            }
+        }
     }
 }
 
@@ -437,7 +468,8 @@ fn land<L: JacclLink + 'static, B: Pins>(
     until: Option<Instant>,
 ) -> Result<()> {
     {
-        let ticket = (landing.ticket.take()).ok_or_else(|| failed("a reply claimed twice"))?;
+        let ticket =
+            (landing.ticket.take()).ok_or_else(|| Error::contract(LandingError::Claimed))?;
         let channels = Arc::clone(&landing.channels);
         let lease = match channels.get(true).wait_lease(ticket, until) {
             Ok(lease) => lease,
@@ -451,7 +483,9 @@ fn land<L: JacclLink + 'static, B: Pins>(
         Traffic::count(&traffic.received, lease.len());
         if lease.tag() == FAILED {
             Traffic::count(&traffic.failures, 1);
-            return Err(Error::Backend(String::from_utf8_lossy(&lease).into_owned()));
+            return Err(
+                TransportError::Rejected(String::from_utf8_lossy(&lease).into_owned()).into(),
+            );
         }
         let Lengths { reply, value, .. } = landing.lengths;
         let at = lease.as_ptr() as usize;
@@ -460,12 +494,12 @@ fn land<L: JacclLink + 'static, B: Pins>(
             .flatten()
             .filter(|offset| offset.is_multiple_of(value));
         let Some(offset) = offset else {
-            return Err(failed(format!(
-                "a reply of {} bytes for {reply}, or one that didn't land in the arena",
-                lease.len()
-            )));
+            return Err(Error::contract(LandingError::InvalidReply {
+                bytes: lease.len(),
+                expected: reply,
+            }));
         };
-        let index = u32::try_from(offset / value).map_err(failed)?;
+        let index = u32::try_from(offset / value).map_err(Error::backend)?;
         *landing
             .hold
             .lease

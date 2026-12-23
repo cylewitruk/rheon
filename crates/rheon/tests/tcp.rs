@@ -21,12 +21,13 @@ use rheon::{
     Backend, Dense, Engine, Error, Result,
     builder::{MakeRequesting, MakeServing, Requesting, Served, ServingLink, link::MakeLink},
     cpu,
+    error::Cause,
     family::Tensors,
     parallel_expert::Copied,
     safetensors::Checkpoint,
     settings::{Layers, Section, Settings},
     testing::{MadeUpRouted, ROUTED_PRESET, picks},
-    transport::{Request, Requests, Serves},
+    transport::{Request, Requests, Serves, TransportError},
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,7 +64,7 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn lost(why: &(impl ToString + ?Sized)) -> Error {
-    Error::Lost(why.to_string())
+    Error::link_lost(io::Error::other(why.to_string()))
 }
 
 /// One end's connection: whoever holds it sends whole messages. It ends with the link.
@@ -179,7 +180,7 @@ impl Requests for Asks {
             .as_mut()
             .ok_or_else(|| lost("the other end has gone"))?;
         if self.stopped.load(Ordering::Relaxed) {
-            return Err(lost("the link was stopped"));
+            return Err(TransportError::Stopped.into());
         }
         waiting.insert(number, answer);
         let sent = [&tag.to_le_bytes(), request];
@@ -200,11 +201,11 @@ impl Requests for Asks {
             Some(until) => ticket
                 .recv_timeout(until.saturating_duration_since(Instant::now()))
                 .map_err(|error| match error {
-                    RecvTimeoutError::Timeout => Error::Backend("no answer in time".into()),
+                    RecvTimeoutError::Timeout => TransportError::Deadline(Cause::new(error)).into(),
                     RecvTimeoutError::Disconnected => gone(),
                 })?,
         };
-        let reply = answer.map_err(Error::Backend)?;
+        let reply = answer.map_err(TransportError::Rejected)?;
         let (got, room) = (reply.len(), into.len());
         let to = into.get_mut(..got);
         to.ok_or_else(|| Error::Shape(format!("a reply of {got} bytes into {room}")))?

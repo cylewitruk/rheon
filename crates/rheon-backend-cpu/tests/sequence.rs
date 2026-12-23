@@ -4,6 +4,7 @@
 use std::{
     assert_matches,
     cell::{Cell, RefCell},
+    io,
     num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     sync::{
@@ -618,7 +619,7 @@ fn retired_work_reports_permanent_loss_without_a_retry() {
         health.check().unwrap();
 
         last.complete(if lost {
-            Err(Error::Lost("link".into()))
+            Err(Error::link_lost(io::Error::other("link")))
         } else {
             Ok(())
         });

@@ -3,6 +3,7 @@
 #![cfg(all(unix, feature = "fake"))]
 
 use std::{
+    assert_matches,
     sync::{Arc, atomic::Ordering, mpsc},
     thread,
     time::{Duration, Instant},
@@ -10,7 +11,7 @@ use std::{
 
 use jaccl_rs::fake::FakeLink;
 use rheon_backend_cpu::Backend;
-use rheon_core::{Completion as _, Landed, Pins as _};
+use rheon_core::{Completion as _, Error, Landed, Pins as _, TransportError};
 use rheon_transport::{
     Lands as _, Lengths, Request as _, Requests as _, Serves as _, ServesInPlace as _,
 };
@@ -233,12 +234,23 @@ fn a_reply_that_fails_fails_its_landing_with_its_reason() {
         serves.fail(request, "no such expert").unwrap();
         serves
     });
-    let (landing, _placed) = land(&asks, 9).unwrap();
+    let (landing, placed) = land(&asks, 9).unwrap();
     let told = || panic!("told of a reply that failed");
     let failed = asks.wait_landed(landing, until(), told).unwrap_err();
-    assert!(failed.to_string().contains("no such expert"), "{failed}");
+    let completion = placed.done().wait_host().unwrap_err();
+    for error in [failed, completion] {
+        assert!(error.fault().is_none());
+        assert_matches!(error.primary(), Error::Transport(TransportError::Rejected(why)) if why == "no such expert");
+    }
+    drop(placed);
+
+    let answering = serve(serving.join().unwrap());
+    let (next, placed) = land(&asks, 10).unwrap();
+    asks.wait_landed(next, until(), || ()).unwrap();
+    assert_eq!(landed(&placed), reply(&request(10)));
+    drop(placed);
     asks.stop(None).unwrap();
-    drop(serving.join().unwrap());
+    answering.join().unwrap();
 }
 
 #[test]
