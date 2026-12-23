@@ -20,7 +20,7 @@ pub use hello::{
     agree, ask, described, differing, has, hear, of_rank, peers_agree, quantized, tell,
 };
 pub use landing::{Copied, Exchange, Landing, Never, Reads};
-pub use marks::{Mark, Marks};
+pub use marks::{Answered, LastAnswers, Mark, Marks, Sent};
 pub use pass::{ExpertParallel, Lowerer, Peers};
 pub use placement::Placement;
 pub use request::{Asked, needed, pack, pack_into, packed_len, unpack};

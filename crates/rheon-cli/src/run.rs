@@ -640,7 +640,7 @@ fn finish<R: Ready>(
     out: &mut Outputs<'_>,
     head: &Head,
 ) -> Result<(), Failure> {
-    let rank = ready.report();
+    let rank = (ran.is_ok() && out.report.is_some()).then(|| ready.report());
     let outcome = (ran.as_ref().map(drop)).map_err(|failure| Error::Backend(failure.to_string()));
     let (finished, link) = match ready.finish(outcome) {
         Ok(((), link)) => (Ok(()), link),
@@ -651,8 +651,11 @@ fn finish<R: Ready>(
     if let Some(file) = &mut out.tokens {
         file.write_all(tok::written(&out.ids).as_bytes())?;
     }
-    if let Some(file) = &mut out.report {
-        let report = head.report(json!({"turns": out.turns, "rank": rank?, "link": link}));
+    if let (Some(file), Some(rank)) = (&mut out.report, rank) {
+        let mut did = json!({"turns": out.turns, "link": link});
+        // Moved in, as its answers may be many.
+        did["rank"] = rank?;
+        let report = head.report(did);
         file.write_all((serde_json::to_string_pretty(&report)? + "\n").as_bytes())?;
     }
     Ok(())

@@ -42,7 +42,12 @@ pub trait Exchange<B: Backend, L: Requests>: Send + Sync + 'static {
     ) -> Result<Option<(Self::Landing, Self::Landed)>>;
 
     /// Waits for a reply to land, as [`Lands::wait_landed`] does.
-    fn wait(link: &L, landing: Self::Landing, until: Option<Instant>) -> Result<()>;
+    fn wait(
+        link: &L,
+        landing: Self::Landing,
+        until: Option<Instant>,
+        landed: impl FnOnce(),
+    ) -> Result<()>;
 
     /// Combines `parts`, and the outputs of `picks` that `landed` holds, which the batch waits for and keeps.
     #[expect(clippy::too_many_arguments, reason = "the operands of a combine")]
@@ -78,7 +83,7 @@ impl<B: Backend, L: Requests> Exchange<B, L> for Copied {
         Ok(None)
     }
 
-    fn wait(_: &L, landing: Never, _: Option<Instant>) -> Result<()> {
+    fn wait(_: &L, landing: Never, _: Option<Instant>, _: impl FnOnce()) -> Result<()> {
         match landing {}
     }
 
@@ -116,8 +121,13 @@ impl<B: MoeCombinePlaced, L: Lands<B>> Exchange<B, L> for Landing {
         link.submit_landing(tag, lengths, pack, until)
     }
 
-    fn wait(link: &L, landing: L::Landing, until: Option<Instant>) -> Result<()> {
-        link.wait_landed(landing, until)
+    fn wait(
+        link: &L,
+        landing: L::Landing,
+        until: Option<Instant>,
+        landed: impl FnOnce(),
+    ) -> Result<()> {
+        link.wait_landed(landing, until, landed)
     }
 
     fn combine(

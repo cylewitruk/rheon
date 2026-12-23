@@ -147,7 +147,7 @@ use std::{
     iter,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Instant, UNIX_EPOCH},
 };
 
 use rheon_chat::{Choosing, Completion, Event, Format, Report, Request};
@@ -164,7 +164,9 @@ use rheon_layers::{
     base::{BestTokens, ChoosingOn, OnDevice, Reads},
     moe::{MoeCombine, RunsExperts},
 };
-use rheon_parallel_expert::{self as parallel, FromCatalog, Has, Marks, Placement, Told};
+use rheon_parallel_expert::{
+    self as parallel, FromCatalog, Has, LastAnswers, Marks, Placement, Told,
+};
 use rheon_predict::Accuracy;
 use rheon_sample::TokenEngine;
 use rheon_settings::Settings;
@@ -1867,8 +1869,8 @@ pub trait Ready {
     /// The engine, and what it read of its text files, together.
     fn parts(&mut self) -> (&mut Self::Engine, &Self::Text);
 
-    /// What it has done so far, for a report: its store's reads and room, its exchanges' marks and landings, its tables' reads, its
-    /// guesses.
+    /// What it has done so far, for a report: its store's reads and room, its exchanges' marks, last answers and landings, how often each
+    /// expert was picked, its tables' reads, its guesses.
     fn report(&mut self) -> Result<Value>;
 
     /// Ends it after a run that came to `outcome`, as its `finish` does; with what its links counted once they ended: one link's counts
@@ -1949,9 +1951,20 @@ where
 
     fn report(&mut self) -> Result<Value> {
         let marks = self.marks();
+        let LastAnswers { kept, dropped } = marks.answers();
+        let answers: Vec<_> = (kept.iter())
+            .map(|a| {
+                (
+                    a.step, a.layer, a.peer, a.rows, a.request, a.reply, a.landed, a.nanos, a.at,
+                )
+            })
+            .collect();
+        let began = (marks.began().duration_since(UNIX_EPOCH)).map_or(0.0, |d| d.as_secs_f64());
         Ok(json!({
             "read_bytes": self.read(), "reads": self.reads(), "room": self.room(),
             "marks_count_us": marks.means(), "layers_asked_ready_late": marks.layers(),
+            "answers_step_layer_peer_rows_request_reply_landed_ns_at": answers, "answers_dropped": dropped,
+            "marks_began_unix_s": began, "picks_layer_expert_count": marks.picks(),
             "landings_per_decode_and_check": self.landings()?, "tables": table_report(self.table_reads()),
             "guessed_new": self.guessed(), "accuracy": self.accuracy(),
         }))

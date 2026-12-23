@@ -414,9 +414,14 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
         Ok(Some((landing, landed)))
     }
 
-    fn wait_landed(&self, mut landing: Landing<L, B>, until: Option<Instant>) -> Result<()> {
+    fn wait_landed(
+        &self,
+        mut landing: Landing<L, B>,
+        until: Option<Instant>,
+        landed: impl FnOnce(),
+    ) -> Result<()> {
         let signal = (landing.landed.take()).ok_or_else(|| failed("a reply claimed twice"))?;
-        let outcome = land(&mut landing, until);
+        let outcome = land(&mut landing, until).map(|()| landed());
         signal.complete(match &outcome {
             Ok(()) => Ok(()),
             Err(Error::Lost(why)) => Err(Error::Lost(why.clone())),

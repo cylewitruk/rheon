@@ -35,7 +35,9 @@
   16-byte boundary; the reply is each pick's output row, in the request's order. A serving rank sees rows of
   numbers only, never tokens or the conversation.
 - **Marks** (`Marks`) sum where exchanges spend their time on each end, decoded rows apart from longer ones; a serving rank takes
-  them only when asked.
+  them only when asked. The routing rank also keeps its last 65,536 answers one by one (`Answered`: step, layer, peer, rows, request and
+  reply bytes, landed or copied, the time from sent to usable, and when), counting those it let go of, and counts how often each
+  expert of a split layer was picked. Its report has both.
 - **Start-up handshake.** Before any request, the routing rank and each serving rank agree on the parsed model configuration, shared
   settings, the arithmetic that the experts' format carries (`QuantFormat::arithmetic`, such as rounding a product's input) and how the
   experts that both have are quantized (`agree`; weight bytes aren't compared). Each serving rank says which
