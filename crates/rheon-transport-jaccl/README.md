@@ -59,7 +59,9 @@ documentation](src/lib.rs).
 Built: both channels, copied and without copies; links over a routed set, measured at start if asked. Tested in one process on
 `jaccl-rs`'s in-process transport, with the CPU backend's pinned memory (`tests/zero_copy.rs` and unit tests); routed sets on lines,
 stars and diamonds, with ranks that only forward, faults and closing (`routed.rs`' tests). The real links have no test in CI, as they
-need hosts; routed sets haven't run on hardware yet ([plan](https://github.com/cylewitruk/rheon/issues/412)). Run on two
+need hosts. A routed set has run on four hosts, two on Apple silicon and two on x86-64 Linux, one reached through another, with a
+made-up model ([every byte checked](../../docs/benchmarks/routed-hosts/every-byte-on-four-hosts.md)); timing it is
+[next](https://github.com/cylewitruk/rheon/issues/411). The two-host link has run on two
 Apple silicon hosts linked by Thunderbolt for GLM-5.3-Flash and Qwen4-35B-A3B. Measured: [one
 exchange](../../docs/benchmarks/two-hosts/an-exchange.md) (an 8 KiB request and a 36 KiB reply, 14.5 µs without copies against
 20.8 with), and [decoding over it](../../docs/benchmarks/two-hosts/split-over-two-hosts.md#without-copies-against-copied). Open:
@@ -81,4 +83,5 @@ when a registered range can be reused, queue queries after a stall, reply slot s
 - **If one channel stops, the other is aborted,** so a waiting ticket fails rather than waits. A landing nobody claims stops the
   link, as does a stop that can't be told to the peer by its deadline, so the peer doesn't wait for it.
 - **Features:** `fake` runs both ends in one process, for tests without RDMA.
-- **Unsafe:** `#![deny(unsafe_code)]` but in `zero`, which gives memory to `jaccl-rs` and cuts parts of it as buffers.
+- **Unsafe:** `#![deny(unsafe_code)]` but in `zero`, which gives memory to `jaccl-rs` and cuts parts of it as buffers, and, on Linux,
+  in `affinity`, which sets a thread's CPUs through `libc`.

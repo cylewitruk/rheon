@@ -1,8 +1,8 @@
 //! Messages without copies on the small channel: the end that asks sends its requests from registered memory and its replies land in
 //! an arena of the backend's pinned memory, where the device reads them; the end that serves claims its requests where they landed.
 //!
-//! The only `unsafe` code of the crate: memory given to jaccl-rs, parts of it cut as buffers, and a request's bytes read where they
-//! landed. Each says why it holds.
+//! Its `unsafe` code: memory given to jaccl-rs, parts of it cut as buffers, and a request's bytes read where they landed. Each says
+//! why it holds.
 
 use std::{
     fmt,

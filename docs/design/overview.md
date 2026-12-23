@@ -36,9 +36,9 @@
   off the system cache for a file), and where memory is given to a link, each block with its invariant written down. Mapping
   a weights file is an `unsafe fn` whose caller promises the file won't change; reading the file instead is safe. Every crate
   under `crates/` has `#![forbid(unsafe_code)]` but the three backends, `rheon-experts-ssd`, `rheon-weights-safetensors`,
-  `rheon-cli` (which maps a checkpoint), and `rheon-core` and `rheon-transport-jaccl`, which deny it outside one module each:
-  `pins` (pinned memory's `unsafe` trait, method and constructor) and the module that gives memory to `jaccl-rs`. It is a
-  default to lift only if a measured optimization needs it.
+  `rheon-cli` (which maps a checkpoint), and `rheon-core` and `rheon-transport-jaccl`, which deny it outside named modules:
+  `pins` in the first (pinned memory's `unsafe` trait, method and constructor); in the second, `zero`, which gives memory to
+  `jaccl-rs`, and on Linux `affinity`, which sets a thread's CPUs. It is a default to lift only if a measured optimization needs it.
 
 ## Non-goals
 
