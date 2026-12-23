@@ -23,12 +23,12 @@ named with `--stored-as`. [Text and serving](../../docs/design/text-and-serving.
 ## How it is used
 
 ```text
-rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
               [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
               [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
               [--settings HOST.toml] [--set path=value]...
-rheon serve   --model DIR [--family NAME] [--role alone|lead] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon serve   --model DIR [--family NAME] [--role alone|lead] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--id NAME] [--alias NAME]...
               [--address HOST:PORT] [--context IDS] [--queue N] [--body-limit BYTES] [--buffer CHUNKS] [--send-budget-ms MS]
               [--held N] [--sealing-key FILE] [--mark-prefix true|false] [--traces FILE] [--settings HOST.toml] [--set path=value]...
@@ -72,6 +72,24 @@ rank's own threads; `link.mapped`, `link.routed_frames` and `link.measure` are t
 A model's roles are built for one backend together, so the program offers a model only on a backend that runs
 all of it, even for a helper, which the builder asks for its experts' ops alone.
 
+### Linux CUDA
+
+Build with `cargo build --locked --release -p rheon-cli --features backend-cuda`.
+Select `--backend cuda` on `run` (alone, lead or helper) or `serve` (alone or lead).
+After [device qualification](../rheon-backend-cuda/README.md#run-on-one-cuda-device),
+run with `MODEL` set to the checkpoint directory.
+
+```bash
+target/release/rheon run --backend cuda --model "$MODEL" --input-tokens prompt.tok --greedy
+target/release/rheon run --backend cuda --model "$MODEL" --role helper
+```
+
+A helper needs a model with experts and a matching lead. With `JACCL_RS_ROUTED`,
+use the routed configuration above. Otherwise a direct pair uses the existing JACCL
+environment. A CUDA rank copies both channels through host memory. A Metal peer can still
+receive directly on the small channel. Use matching JACCL versions.
+Linux Thunderbolt RDMA requires the experimental `tb_uc` driver. CUDA and the hardware link await testing.
+
 ## State
 
 - **Built:** the four commands; chat, raw and ids paths; `.tok` files both ways (ids one a line, or a JSON array); a versioned
@@ -92,8 +110,8 @@ all of it, even for a helper, which the builder asks for its experts' ops alone.
 
 ## To know
 
-- **Platforms.** On macOS every command runs on Metal. On other Unix `run`, alone, of a dense model, on the CPU, and any rank over a
-  routed set (`JACCL_RS_ROUTED`), on the CPU; the rest is refused. `relay` runs anywhere. Off Unix the program exits at once, as the builder isn't there.
+- **Platforms.** On macOS every command runs on Metal. By default on other Unix `run`, alone, of a dense model, on the CPU, and any rank over a
+  routed set (`JACCL_RS_ROUTED`), on the CPU. Linux also offers explicit CUDA selection. `relay` runs anywhere. Off Unix the program exits at once, as the builder isn't there.
 - **Roles.** A dense model runs alone. `serve` is `alone` or `lead`; a helper runs `rheon run --role helper`; a rank that only
   forwards runs `rheon relay`.
 - **Reports.** `serve` writes a line to standard error when it listens, and one with what its links counted (for a lead) when it

@@ -113,11 +113,36 @@ pub struct Run {
     pub warm: bool,
     /// How much the model thinks: `off`, or an effort its format takes.
     pub thinking: Option<String>,
+    /// Explicit inference backend, or the platform default.
+    pub backend: Chosen,
+}
+
+/// A backend selected on the command line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Chosen {
+    /// The platform default.
+    #[default]
+    Platform,
+    /// NVIDIA inference on Linux.
+    Cuda,
+}
+
+impl Command {
+    /// The requested inference backend. Administrative commands use the default.
+    pub const fn backend(&self) -> Chosen {
+        match self {
+            Self::Run(run) => run.backend,
+            Self::Serve(serve) => serve.backend,
+            Self::Migrate(_) | Self::Relay(_) => Chosen::Platform,
+        }
+    }
 }
 
 /// `serve`'s arguments: those of `rheon-serve`.
 #[derive(Debug, Default)]
 pub struct Serve {
+    /// Explicit inference backend, or the platform default.
+    pub backend: Chosen,
     /// The model.
     pub model: Model,
     /// The rank's role: alone or lead.
@@ -163,12 +188,12 @@ pub struct Migrate {
 
 /// The usage, for errors.
 pub const USAGE: &str = "\
-rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
               [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
               [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
               [--settings HOST.toml] [--set path=value]...
-rheon serve   --model DIR [--family NAME] [--role alone|lead] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon serve   --model DIR [--family NAME] [--role alone|lead] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--id NAME] [--alias NAME]...
               [--address HOST:PORT] [--context IDS] [--queue N] [--body-limit BYTES] [--buffer CHUNKS] [--send-budget-ms MS]
               [--held N] [--sealing-key FILE] [--mark-prefix true|false] [--traces FILE] [--settings HOST.toml] [--set path=value]...
@@ -205,6 +230,7 @@ const MODEL: &[&str] = &[
 ];
 /// `run`'s own.
 const RUN: &[&str] = &[
+    "--backend",
     "--role",
     "--text",
     "--prompt",
@@ -225,6 +251,7 @@ const RUN: &[&str] = &[
 ];
 /// `serve`'s own.
 const SERVE: &[&str] = &[
+    "--backend",
     "--role",
     "--text",
     "--id",
@@ -250,6 +277,14 @@ impl Given {
         let path = || PathBuf::from(&value);
         let (run, serve) = (&mut self.run, &mut self.serve);
         match name {
+            "--backend" => {
+                let backend = match value.as_str() {
+                    "cuda" => Chosen::Cuda,
+                    other => return Err(format!("unknown backend {other:?}, expected cuda").into()),
+                };
+                run.backend = backend;
+                serve.backend = backend;
+            }
             "--model" => self.model_dir = Some(path()),
             "--family" => self.model.family = Some(value),
             "--experts" => self.model.experts = Some(path()),
@@ -388,5 +423,36 @@ pub fn read(args: impl IntoIterator<Item = String>) -> Result<Command, Failure> 
             verify: command == "verify",
         })),
         other => Err(format!("a command {other:?}\n{USAGE}").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Chosen, read};
+
+    /// Only inference selects an accelerator. The helper runs without an HTTP server.
+    #[test]
+    fn explicit_backend() {
+        let parse = |args: &[&str]| read(args.iter().copied().map(String::from));
+        for verb in ["run", "serve"] {
+            assert_eq!(
+                parse(&[verb, "--model", "."]).unwrap().backend(),
+                Chosen::Platform
+            );
+            assert!(parse(&[verb, "--model", ".", "--backend", "other"]).is_err());
+            for role in ["lead", "alone", "helper"] {
+                let command = parse(&[verb, "--model", ".", "--backend", "cuda", "--role", role]);
+                if verb == "serve" && role == "helper" {
+                    assert!(command.is_err());
+                } else {
+                    assert_eq!(command.unwrap().backend(), Chosen::Cuda);
+                }
+            }
+        }
+
+        assert!(parse(&["relay", "--backend", "cuda"]).is_err());
+        for verb in ["migrate", "verify"] {
+            assert!(parse(&[verb, "--model", ".", "--backend", "cuda", "--to", "new"]).is_err());
+        }
     }
 }

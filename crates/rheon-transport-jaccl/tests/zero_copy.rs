@@ -14,7 +14,9 @@ use rheon_core::{Completion as _, Landed, Pins as _};
 use rheon_transport::{
     Lands as _, Lengths, Request as _, Requests as _, Serves as _, ServesInPlace as _,
 };
-use rheon_transport_jaccl::{Landing, Link, ReplyHold, Slots, Zero, in_process_zero_copy};
+use rheon_transport_jaccl::{
+    Landing, Link, ReplyHold, Slots, Zero, in_process_pair, in_process_zero_copy,
+};
 
 /// Slots of a frame both ways on the small channel, of two on the large one.
 const SLOTS: Slots = Slots {
@@ -79,6 +81,60 @@ fn serve(serves: Asking) -> thread::JoinHandle<u64> {
         }
         serves.counts().unwrap().in_place.load(Ordering::Relaxed)
     })
+}
+
+/// A rank copying both channels can exchange small messages with a peer using direct placement.
+#[test]
+fn copied_and_placed_peers() {
+    /// The memory strategy of one end.
+    enum End {
+        Copied(Link<FakeLink>),
+        Placed(Asking),
+    }
+
+    for asking_copies in [true, false] {
+        let pins = Arc::new(Backend::new());
+        let ends = in_process_pair(move |backend, config, asks| {
+            if asks == asking_copies {
+                Link::connect_on(backend, config, SLOTS, asks).map(End::Copied)
+            } else {
+                Link::connect_zero_copy_on(backend, config, (SLOTS, asks), &pins).map(End::Placed)
+            }
+        })
+        .unwrap();
+
+        let bytes = request(7);
+        match ends {
+            (End::Copied(asks), End::Placed(serves)) => {
+                let serving = serve(serves);
+                let ticket = asks.submit(7, &bytes, LENGTHS.reply, until()).unwrap();
+
+                let mut into = [0; 32];
+                assert_eq!(
+                    asks.wait(ticket, &mut into, until()).unwrap(),
+                    LENGTHS.reply
+                );
+                assert_eq!(into.as_slice(), reply(&bytes));
+                asks.stop(until()).unwrap();
+                assert_eq!(serving.join().unwrap(), 1);
+            }
+            (End::Placed(asks), End::Copied(serves)) => {
+                let (landing, placed) = land(&asks, 7).unwrap();
+                let incoming = serves.next(until()).unwrap().unwrap();
+                assert_eq!(incoming.bytes(), bytes);
+                serves.reply(incoming, &reply(&bytes)).unwrap();
+
+                asks.wait_landed(landing, until()).unwrap();
+                assert_eq!(landed(&placed), reply(&bytes));
+                drop(placed);
+
+                let closing = thread::spawn(move || serves.close(until()));
+                asks.close(until()).unwrap();
+                closing.join().unwrap().unwrap();
+            }
+            _ => panic!("expected one copied and one placed end"),
+        }
+    }
 }
 
 #[test]
