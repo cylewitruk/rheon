@@ -370,6 +370,15 @@ None of its device tests has run on a GPU yet; what waits for one is in
 
 ## Product arithmetic
 
+For 4-bit affine products, `rheon-quant-mlx::fused` defines the reference order and
+the word layout of indirect operations. In a whole tile each of 32 lanes takes eight
+weights and nine input terms. Lanes add neighbors first. Each indirect task identifies
+a record, its three projections, the input row, pick weight and destination.
+Stored and paletted pairs can coexist. Check offsets against the lease before recording.
+The CPU's ordinary product keeps its existing order. The scalar SwiGLU functions shared
+with backend tests live in `rheon-layers::ffn::scalar`.
+
+
 *Replay only.* In *Native*, a row of a product is computed alike whatever the number of rows, and nothing here applies.
 
 Two things decide a product row's bits:

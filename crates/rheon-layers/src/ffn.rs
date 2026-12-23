@@ -1,5 +1,7 @@
 //! Dense feed-forward layers: SwiGLU, `down · (silu(gate · x) × (up · x))`.
 
+pub mod scalar;
+
 use rheon_core::{
     Activations, Backend, Batch as _, DType, DeviceBuffer as _, Error, QuantFormat,
     RecordArithmetic, Result, TensorDesc, WeightArithmetic,

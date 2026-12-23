@@ -131,6 +131,7 @@ Earlier, sampled by the checkpoint's settings on one host, 4 bits held, 160 toke
 
 | | What |
 | ---- | ---- |
+| Fused affine products | [Shared 4-bit arithmetic and indirect layout](design/backends.md#product-arithmetic) with checked record parts and mixed-palette fixtures. |
 | [Guessing ahead](design/execution.md) | Built and [measured](../crates/rheon-arch-glm5/docs/guessing-ahead.md) on GLM-5.3; next ([#159](https://github.com/cylewitruk/rheon/issues/159)): loading what the guesses name sooner; deciding on the device what a check keeps was retired, its design parked in [#177](https://github.com/cylewitruk/rheon/issues/177) |
 | [Qwen4](https://github.com/cylewitruk/rheon/issues/313) | Built, and runs on its real checkpoint ([records](../crates/rheon-arch-qwen4/README.md#measured)); next: tiled products for prompt speed, a comparison with llama.cpp, and what wasn't measured (energy, landing alone, long contexts, and its index's queries left out where every block fits, built: [#166](https://github.com/cylewitruk/rheon/issues/166)) |
 | [Qwen3.5 with experts](https://github.com/cylewitruk/rheon/issues/165) | Runs made-up on the CPU and Metal, and through the builder on the CPU; next: the real 35B, `rheon run` listing it, and the comparison with MLX on the same files |
