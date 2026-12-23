@@ -259,7 +259,9 @@ none is lost. The options override the conversation's file, which overrides the 
 - **Roles.** `alone`, `lead` (the rank that routes) and `helper` (a rank that serves experts, `run` only); a dense model runs
   alone. `relay` is a rank of a routed set that only forwards, and reads no model.
 - **Platforms.** macOS runs every command on Metal. Other Unix `run`, alone, of a dense model on the CPU, and a lead or helper over a
-  routed set (`JACCL_RS_ROUTED`) on the CPU. The program is Unix-only.
+  routed set (`JACCL_RS_ROUTED`) on the CPU. Linux builds with `backend-cuda` also accept `--backend cuda` for
+  `run` or `serve`. CUDA uses the same routed sets as the CPU. For a direct pair, `CopiedRdma`
+  copies both ways through host memory. The program is Unix-only.
 
 ## What is checked
 

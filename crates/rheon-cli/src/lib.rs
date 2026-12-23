@@ -48,6 +48,8 @@ use rheon::{
 use rheon_arch_glm5::family::{self as glm5, Glm5};
 use rheon_arch_llama::family::Llama;
 use rheon_arch_qwen4::family::{self as qwen4, Qwen4, Qwen4Moe};
+#[cfg(all(target_os = "linux", feature = "backend-cuda"))]
+use rheon_transport_jaccl::builder::CopiedRdma;
 #[cfg(target_os = "macos")]
 use rheon_transport_jaccl::builder::ThunderboltRdma;
 use rheon_transport_jaccl::{
@@ -220,6 +222,19 @@ pub trait Platform: Prepare + Sized + 'static {
     fn writes(settings: &Self::Settings) -> Vec<(&'static str, PathBuf)> {
         let _ = settings;
         Vec::new()
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "backend-cuda"))]
+impl Platform for rheon::cuda::Backend {
+    type Link = CopiedRdma;
+
+    fn make() -> rheon::Result<Self> {
+        Self::new()
+    }
+
+    fn link() -> Option<Self::Link> {
+        Some(CopiedRdma)
     }
 }
 
@@ -578,7 +593,7 @@ macro_rules! paths {
 fn linked<B: Platform>(role: Role) -> Result<B::Link, Failure> {
     B::link().ok_or_else(|| {
         format!(
-            "a {} rank runs alone on this backend: lead and helper link hosts on Metal, or any host over a routed set (JACCL_RS_ROUTED)",
+            "a {} rank runs alone on this backend: lead and helper link hosts on Metal or Linux CUDA, or any host over a routed set (JACCL_RS_ROUTED)",
             role.name()
         )
         .into()

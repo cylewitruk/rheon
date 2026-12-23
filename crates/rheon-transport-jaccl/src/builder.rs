@@ -149,6 +149,66 @@ impl<B: MoeCombinePlaced> ServingLink<B> for RdmaZero<B> {
     }
 }
 
+/// The environment-selected RDMA channels with host copies on both channels at this end.
+#[derive(Clone, Copy, Debug)]
+pub struct CopiedRdma;
+
+impl MakeLink for CopiedRdma {
+    type Settings = LinkSettings;
+}
+
+impl<B: Backend> MakeRequesting<B> for CopiedRdma {
+    type Link = Link;
+
+    fn requesting(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Link> {
+        Link::connect(slots(settings), true)
+    }
+}
+
+impl<B: Backend> MakeServing<B> for CopiedRdma {
+    type Link = Link;
+
+    fn serving(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Link> {
+        Link::connect(slots(settings), false)
+    }
+}
+
+impl<B: Backend, L: JacclLink + 'static> Requesting<B> for Link<L> {
+    type Exchange = Copied;
+    type Counts = Traffic;
+
+    fn counts(&self) -> Option<Arc<Traffic>> {
+        Some(Arc::clone(self.traffic()))
+    }
+
+    fn report(counts: &Traffic) -> Value {
+        counts.request_report()
+    }
+
+    fn close(self, until: Option<Instant>) -> Result<()> {
+        Self::close(self, until)
+    }
+}
+
+impl<B: Backend, L: JacclLink + 'static> ServingLink<B> for Link<L> {
+    type Reads = Copied;
+
+    fn in_place(&self) -> u64 {
+        0
+    }
+
+    fn report(&self) -> Value {
+        let traffic = self.traffic();
+        json!({"answered": traffic.answered.load(Ordering::Relaxed),
+            "sent_bytes": traffic.sent.load(Ordering::Relaxed),
+            "received_bytes": traffic.received.load(Ordering::Relaxed)})
+    }
+
+    fn close(self, until: Option<Instant>) -> Result<()> {
+        Self::close(self, until)
+    }
+}
+
 /// How a rank's routed set is connected: over Thunderbolt RDMA ([`Rdma`]), or on another `jaccl-rs` backend.
 pub trait Connects: Send + 'static {
     /// The physical links it opens.
@@ -287,6 +347,15 @@ impl<B: Backend, C: Connects> MakeServing<B> for RoutedRdma<C> {
     }
 }
 
+impl Traffic {
+    /// Request-side counters shared by direct and routed links.
+    fn request_report(&self) -> Value {
+        let n = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        json!({"requests": n(&self.requests), "replies": n(&self.replies), "failures": n(&self.failures),
+            "sent_bytes": n(&self.sent), "received_bytes": n(&self.received)})
+    }
+}
+
 /// What a link over a routed set reports: what it carried, and its peer's times if they were measured.
 #[derive(Debug)]
 pub struct PeerCounts {
@@ -311,15 +380,14 @@ impl<B: Backend, P: JacclLink + 'static> Requesting<B> for PeerLink<P> {
     }
 
     fn report(counts: &PeerCounts) -> Value {
-        let n = |count: &AtomicU64| count.load(Ordering::Relaxed);
-        let traffic = &counts.traffic;
+        let mut report = counts.traffic.request_report();
         let measured = counts.measured.map(|times| {
             let micros = times.round_trip.map(|time| time.as_secs_f64() * 1e6);
             json!({"round_trip_us_p50_p99": micros, "bytes_per_second": times.bytes_per_second})
         });
-        json!({"requests": n(&traffic.requests), "replies": n(&traffic.replies), "failures": n(&traffic.failures),
-            "sent_bytes": n(&traffic.sent), "received_bytes": n(&traffic.received), "measured": measured,
-            "router_cpus": counts.router_cpus})
+        report["measured"] = json!(measured);
+        report["router_cpus"] = json!(counts.router_cpus);
+        report
     }
 
     fn close(self, until: Option<Instant>) -> Result<()> {

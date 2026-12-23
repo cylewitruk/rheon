@@ -1,5 +1,6 @@
 //! `rheon`: see the library's commands. macOS runs every command on Metal; other Unix, `run` of a dense family alone on the CPU, and
-//! any rank over a routed set (`JACCL_RS_ROUTED`) on the CPU. `relay` reads no model, anywhere.
+//! any rank over a routed set (`JACCL_RS_ROUTED`) on the CPU. Linux also offers explicit CUDA inference.
+//! `relay` reads no model, anywhere.
 
 use std::process;
 #[cfg(unix)]
@@ -23,6 +24,14 @@ fn main() {
     };
     let ran = args::read(env::args().skip(1)).and_then(|command| match &command {
         args::Command::Relay(given) => relay::<FromEnv>(given, &mut io),
+        _ if command.backend() == args::Chosen::Cuda => {
+            #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
+            {
+                main_on::<rheon::cuda::Backend, FromEnv>(&command, &mut io)
+            }
+            #[cfg(not(all(target_os = "linux", feature = "backend-cuda")))]
+            Err("CUDA requires a Linux build with --features backend-cuda".into())
+        }
         _ => on_platform(&command, &mut io),
     });
     if let Err(error) = ran {

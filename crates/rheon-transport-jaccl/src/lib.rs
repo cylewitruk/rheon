@@ -758,7 +758,7 @@ pub fn in_process(
     Link<jaccl_rs::fake::FakeLink>,
     Link<jaccl_rs::fake::FakeLink>,
 )> {
-    pair(move |backend, config, asks| Link::connect_on(backend, config, slots, asks))
+    in_process_pair(move |backend, config, asks| Link::connect_on(backend, config, slots, asks))
 }
 
 /// The same, each end's small channel without copies, in pinned memory of its backend's: the end that asks first.
@@ -771,7 +771,7 @@ pub fn in_process_zero_copy<P: Pins>(
     Link<jaccl_rs::fake::FakeLink, Zero<P, jaccl_rs::fake::FakeLink>>,
     Link<jaccl_rs::fake::FakeLink, Zero<P, jaccl_rs::fake::FakeLink>>,
 )> {
-    pair(move |backend, config, asks| {
+    in_process_pair(move |backend, config, asks| {
         let pins = if asks { &asking } else { &serving };
         Link::connect_zero_copy_on(backend, config, (slots, asks), pins)
     })
@@ -779,7 +779,7 @@ pub fn in_process_zero_copy<P: Pins>(
 
 /// Both ends that `connect` makes, each on its own thread, on one in-process fabric: the end that asks first.
 #[cfg(feature = "fake")]
-fn pair<T: Send + 'static>(
+pub fn in_process_pair<T: Send + 'static>(
     connect: impl Fn(&mut jaccl_rs::fake::FakeBackend, &Config, bool) -> Result<T>
     + Clone
     + Send
@@ -849,6 +849,11 @@ mod tests {
     };
 
     use jaccl_rs::fake::FakeLink;
+    use rheon::{
+        builder::{Requesting, ServingLink},
+        ranks::SHUTDOWN,
+    };
+    use rheon_backend_cpu::Backend as Cpu;
     use rheon_transport::{Lands as _, Lengths, Request as _};
 
     use super::*;
@@ -883,7 +888,24 @@ mod tests {
         assert!(into[..50].iter().all(|&b| b == 1));
         assert_eq!(asks.wait(b, &mut into, None).unwrap(), 10_000);
         assert!(into[..10_000].iter().all(|&b| b == 2));
-        drop(serving.join().unwrap());
+        // Both ends use the builder's direct, copied link and its shutdown deadline.
+        let serves = serving.join().unwrap();
+        let counts = Requesting::<Cpu>::counts(&asks).unwrap();
+        let sent = <Link<FakeLink> as Requesting<Cpu>>::report(&counts);
+        let received = ServingLink::<Cpu>::report(&serves);
+        assert_eq!(sent["requests"], 2);
+        assert_eq!(sent["replies"], 2);
+        assert_eq!(received["answered"], 2);
+        assert_eq!(sent["sent_bytes"], 20_100);
+        assert_eq!(sent["received_bytes"], 10_050);
+        assert_eq!(received["sent_bytes"], sent["received_bytes"]);
+        assert_eq!(received["received_bytes"], sent["sent_bytes"]);
+
+        assert_eq!(ServingLink::<Cpu>::in_place(&serves), 0);
+        let until = Some(Instant::now() + SHUTDOWN);
+        let closing = thread::spawn(move || ServingLink::<Cpu>::close(serves, until));
+        Requesting::<Cpu>::close(asks, until).unwrap();
+        closing.join().unwrap().unwrap();
     }
 
     /// A rank that gives up may stop a link that was stopped already, whose other end has gone meanwhile.
