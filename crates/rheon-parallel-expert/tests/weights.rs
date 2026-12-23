@@ -28,7 +28,10 @@ use rheon_layers::{
     moe::{ExactExperts, MoeExperts, Own, RunsExperts, Swiglu, pick_order, request, swiglu_shapes},
 };
 use rheon_parallel_expert::{ExpertParallel, Placement, pack, unpack};
-use rheon_transport::inproc::{self, Requester};
+use rheon_transport::{
+    Serves as _,
+    inproc::{self, Requester},
+};
 
 const PARAMS: SwigluParams = SwigluParams {
     dtype: DType::F32,
@@ -495,6 +498,55 @@ fn the_pass_over_ranks_gives_one_ranks_rows_of_experts_that_weigh_their_picks() 
         ..PARAMS
     };
     assert_ne!(on_one_and_two(plain, &x, &route)[0], single);
+}
+
+/// A reply that isn't as long as its request asked fails the step, and isn't among the answers; what the step picked is counted.
+#[test]
+fn a_short_reply_is_no_answer() {
+    let route = Routing {
+        rows: vec![RouteRow {
+            ids: vec![0, 1],
+            weights: vec![0.75, 0.25],
+        }],
+        order: CombineOrder::ExpertId,
+    };
+    let catalog = catalog(PARAMS);
+    let (mut plan, routes) = planned(&[(RecordArithmetic::default(), route)]);
+    let model = Model {
+        catalog: Arc::clone(&catalog),
+        experts: stored(&catalog, Tensors::new()),
+    };
+
+    let (requester, link) = inproc::link();
+    let server = thread::spawn(move || {
+        let request = link.next(None).unwrap().unwrap();
+        link.reply(request, &[0]).unwrap();
+        assert!(link.next(None).unwrap().is_none());
+    });
+    let pass = ExpertParallel::<Backend, Plain, _, _>::new(
+        Arc::new(Backend::new()),
+        Placement::by_rule(0, [(0, catalog.layer(0).unwrap().count())], |key| {
+            key.expert % 2
+        }),
+        BTreeMap::from([(1, requester)]),
+        stored(&catalog, Tensors::new()),
+    );
+    pass.run(&mut plan).unwrap();
+
+    let lowerer = pass::lowerer::<Backend, Model<Plain>, _>(&pass, &model);
+    let made = run_on(
+        &plan,
+        &(Arch(&model), lowerer),
+        &bytes(&[1.0, -2.0, 0.5, 3.0]),
+        &routes,
+    );
+    assert_matches!(made, Err(_));
+    let marks = pass.marks();
+    assert!(marks.answers().kept.is_empty());
+    assert_eq!(marks.picks(), [(0, 0, 1), (0, 1, 1)]);
+
+    drop(pass);
+    server.join().unwrap();
 }
 
 /// A guesser that is on and guesses nothing: the pass splits every layer for it, a peer or not.

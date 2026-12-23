@@ -28,7 +28,7 @@ use rheon_layers::moe::{MoeCombine, PickRows, RunsExperts, Sum};
 use rheon_transport::{Lengths, Requests};
 
 use crate::{
-    Acknowledged, Mark, Marks, Placement,
+    Acknowledged, Mark, Marks, Placement, Sent,
     landing::{Copied, Exchange},
     request::{counted, needed, pack, pack_into, packed_len},
 };
@@ -39,8 +39,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// A reply to wait for until when, where to write it, and what to tell then.
 struct Copy<B: Backend, L: Requests> {
     ticket: L::Ticket,
-    rows: usize,
-    sent: Instant,
+    sent: Sent,
     until: Instant,
     writer: <B::Buffer as rheon_core::DeviceBuffer>::Writer,
     len: usize,
@@ -58,8 +57,9 @@ enum Job<B: Backend, L: Requests, M: Exchange<B, L>> {
     Copied(Copy<B, L>),
     Landed {
         landing: M::Landing,
-        rows: usize,
-        sent: Instant,
+        sent: Sent,
+        /// The reply's bytes.
+        reply: usize,
         until: Instant,
     },
 }
@@ -82,6 +82,8 @@ pub struct ExpertParallel<
     /// To each link's thread, which waits for its replies.
     replies: BTreeMap<u16, Replies<B, L, M>>,
     marks: Arc<Marks>,
+    /// Steps lowered so far.
+    steps: AtomicU64,
     guesses: G,
     /// Exchanges that could have landed, but were copied as another peer's reply of the layer landed.
     policy: AtomicU64,
@@ -139,24 +141,21 @@ where
                         Job::Copied(job) => job,
                         Job::Landed {
                             landing,
-                            rows,
                             sent,
+                            reply,
                             until,
                         } => {
-                            // The combine waits for the reply to land; a failure fails it.
-                            if M::wait(&links[&peer], landing, Some(until)).is_ok() {
-                                marks.add(Mark::Answer, rows, sent);
-                            }
+                            // The combine waits for the reply to land, which is marked first; a failure fails it.
+                            let landed = || marks.answered(sent, reply, true);
+                            drop(M::wait(&links[&peer], landing, Some(until), landed));
                             continue;
                         }
                     };
                     let (link, mut ticket) = (&links[&peer], Some(job.ticket));
-                    let mut claimed = None;
                     // Straight into the rows the step reads.
                     let outcome = job.writer.write_with(0, job.len, |into| {
                         let ticket = ticket.take().ok_or(Error::Unsupported("a second claim"))?;
                         let got = link.wait(ticket, into, Some(job.until))?;
-                        claimed = Some(marks.add(Mark::Answer, job.rows, job.sent));
                         if got == into.len() {
                             Ok(())
                         } else {
@@ -168,9 +167,16 @@ where
                     if let Some(ticket) = ticket {
                         drop(link.wait(ticket, &mut vec![0; job.len], Some(job.until)));
                     }
+                    // Marked before the step goes on, so that a step that ended has all its answers.
+                    let whole = outcome.is_ok();
+                    if whole {
+                        marks.answered(job.sent, job.len, false);
+                    }
+
+                    let signalling = Instant::now();
                     job.signal.complete(outcome);
-                    if let Some(claimed) = claimed {
-                        marks.add(Mark::Signal, job.rows, claimed);
+                    if whole {
+                        marks.add(Mark::Signal, job.sent.rows, signalling);
                     }
                 }
             });
@@ -183,6 +189,7 @@ where
             links,
             store,
             marks,
+            steps: AtomicU64::new(0),
             guesses: (),
             policy: AtomicU64::new(0),
             peers: OnceLock::new(),
@@ -207,6 +214,7 @@ where
             store: self.store,
             replies: self.replies,
             marks: self.marks,
+            steps: self.steps,
             guesses,
             policy: self.policy,
             peers: self.peers,
@@ -358,6 +366,7 @@ where
     ) -> Lowerer<'a, B, X, Y, L, S, G, M> {
         Lowerer {
             pass: self,
+            step: 1 + self.steps.fetch_add(1, Ordering::Relaxed),
             experts,
             waits: Mutex::default(),
             landed: Mutex::default(),
@@ -661,6 +670,8 @@ pub struct Lowerer<
     M: Exchange<B, L> = Copied,
 > {
     pass: &'a ExpertParallel<B, X, L, S, G, M>,
+    /// Which step it lowers, for its marks.
+    step: u64,
     experts: Option<&'a ExpertCatalog<Y>>,
     /// The completion of each exchange's reply, by the value it is bound to.
     waits: Mutex<HashMap<ValueId, B::Completion>>,
@@ -704,6 +715,8 @@ where
         if observed_by(guesses).picks != Need::No {
             guesses.picked(layer, route);
         }
+        let picked = route.rows.iter().flat_map(|row| row.ids.iter().copied());
+        self.pass.marks.picked(layer, picked);
         let placement = &self.pass.placement;
         let peers = placement.peers(layer);
         if 1 + peers.len() != stage.outputs.len() {
@@ -848,10 +861,17 @@ where
         let writer = rows.writer();
         let until = Instant::now() + PATIENCE;
         let ticket = link.submit(u64::from(layer), &asked, desc.byte_len(), Some(until))?;
-        let sent = self.pass.marks.add(Mark::Pack, picks.rows, begun);
+        let at = self.pass.marks.add(Mark::Pack, picks.rows, begun);
+        let sent = Sent {
+            step: self.step,
+            layer,
+            peer,
+            rows: picks.rows,
+            request: asked.len(),
+            at,
+        };
         let job = Copy {
             ticket,
-            rows: picks.rows,
             sent,
             until,
             writer,
@@ -906,11 +926,19 @@ where
         let Some((landing, placed)) = submitted else {
             return Ok(None);
         };
-        let sent = self.pass.marks.add(Mark::Pack, picks.rows, begun);
+        let at = self.pass.marks.add(Mark::Pack, picks.rows, begun);
+        let sent = Sent {
+            step: self.step,
+            layer,
+            peer,
+            rows: picks.rows,
+            request: lengths.request,
+            at,
+        };
         let job = Job::Landed {
             landing,
-            rows: picks.rows,
             sent,
+            reply: lengths.reply,
             until,
         };
         (replies.lock().unwrap_or_else(PoisonError::into_inner))

@@ -56,8 +56,12 @@ where
             split::<S, _, _, Landing>(subject.shared(), &placement, kept.collect(), |_| ());
         assert_eq!(conversation(subject, &mut engine), want, "{ranks} ranks");
         let policy = engine.passes().copied_by_policy();
+        // Each is marked before what it lets go on, so all are once the last step has ended.
+        let kept = engine.passes().marks().answers().kept;
         drop(engine);
         let landed: u64 = asking.values().map(|link| K::landed(link)).sum();
+        let marked = kept.iter().filter(|answer| answer.landed).count();
+        assert_eq!(marked as u64, landed, "{ranks} ranks");
         for link in asking.values() {
             link.stop(None).unwrap();
         }

@@ -519,6 +519,16 @@ impl Section for LinkSettings {
 pub struct PlacementSettings {
     /// The share, from 0 to 1, of the experts the routing rank's disks hold that the serving ranks run.
     pub helper_share: f64,
+    /// Each rank's weight, by number, in the share it runs of the experts that several serving ranks hold; none, each the same. A rank
+    /// without one, or with one that isn't a finite positive number, runs none of them unless no holder of one has a weight.
+    pub weights: Vec<f64>,
+    /// For [`ByUse`](super::placement::ByUse): a JSON file of how often each expert was picked, `[[layer, expert, count], …]`, as the
+    /// report of a routing rank gives them (`picks_layer_expert_count`), for the layers of which another rank ran a part. None places
+    /// as [`HelperShare`](super::placement::HelperShare) does.
+    pub uses: Option<PathBuf>,
+    /// For [`ByUse`](super::placement::ByUse): how many experts each rank, by number, is given for their use, at most; none for a rank not
+    /// listed. The rest are placed as without counts, on any rank that holds them.
+    pub rooms: Vec<usize>,
 }
 
 impl Section for PlacementSettings {

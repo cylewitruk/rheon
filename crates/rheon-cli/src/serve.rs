@@ -137,10 +137,9 @@ where
     let folders = [Some(&model.dir), model.experts.as_ref()]
         .into_iter()
         .flatten();
-    let folders: Vec<&Path> = (folders.chain(&head.files.reads).map(PathBuf::as_path))
-        .chain([text])
-        .collect();
-    let opened = open_outputs(&[], &folders, &head.files.kept())?;
+    let read = folders.chain(head.files.read_by(args.role));
+    let read: Vec<&Path> = (read.map(PathBuf::as_path)).chain([text]).collect();
+    let opened = open_outputs(&[], &read, &head.files.kept())?;
     let traces = (args.traces.as_deref()).map(|path| {
         trace_file(path).map_err(|error| format!("--traces {}: {error}", path.display()).into())
     });

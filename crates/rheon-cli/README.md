@@ -118,6 +118,10 @@ Linux Thunderbolt RDMA requires the experimental `tb_uc` driver. CUDA and the ha
   ends; `relay` writes one line to standard output when the set has closed.
 - **Settings** are layered: the model's preset, then `--settings HOST.toml`, then each `--set`, in order. A host adds its own
   `store.gib` and `store.sources`. The report lists what nothing read.
+- **Placement by use.** A lead's report counts how often each expert was picked, in the layers it split:
+  `jq .rank.picks_layer_expert_count report.json > uses.json`. Given back as `--set 'placement.uses="uses.json"'`, with
+  `placement.rooms=[N, …]`, how many each rank is given this way, the most picked go to the first ranks with room, and the rest are
+  placed as without counts. Recording with `placement.helper_share=1.0` counts every layer of which a helper holds an expert.
 - **What can fail early does:** input is read and outputs are opened before the engine is built; an output that is one of the
   model's files, or another output, is refused before any file is emptied.
 - **The model's files are mapped** (`Checkpoint::map`): they mustn't change while the program runs.

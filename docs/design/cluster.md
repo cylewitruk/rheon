@@ -7,7 +7,10 @@
   of the expert key).
 - **What assigns experts is a part** the builder takes (`rheon::builder::placement::AssignExperts`): given the catalog and what
   each rank holds, as that rank says, it names an owner for every expert. `HelperShare` keeps on the routing rank what it holds
-  but for a share, and spreads the rest over the ranks that hold it. An expert given to a rank that lacks it is refused on the routing
+  but for a share, and spreads the rest over the ranks that hold it, evenly or by `placement.weights`. `ByUse`, which the program
+  takes, first gives the experts that a recorded run picked, the most picked first (`placement.uses`, from its report), to the first ranks
+  that hold them and have room (`placement.rooms`, a number of experts for each rank), and the rest as `HelperShare` does; without a
+  recording it is `HelperShare`. A placement says who runs an expert, not that it stays in memory. An expert given to a rank that lacks it is refused on the routing
   rank, and a serving rank checks what it is given too.
 - **The builder links any number of ranks.** `routing_over` takes what makes one link, or a list of them, whose ranks are numbered in
   its order from 1. Over a two-host RDMA link a rank reaches one other; over a routed set (`RoutedRdma`), one value per logical peer,
@@ -35,7 +38,9 @@
   16-byte boundary; the reply is each pick's output row, in the request's order. A serving rank sees rows of
   numbers only, never tokens or the conversation.
 - **Marks** (`Marks`) sum where exchanges spend their time on each end, decoded rows apart from longer ones; a serving rank takes
-  them only when asked.
+  them only when asked. The routing rank also keeps its last 65,536 answers one by one (`Answered`: step, layer, peer, rows, request and
+  reply bytes, landed or copied, the time from sent to usable, and when), counting those it let go of, and counts how often each
+  expert of a split layer was picked. Its report has both.
 - **Start-up handshake.** Before any request, the routing rank and each serving rank agree on the parsed model configuration, shared
   settings, the arithmetic that the experts' format carries (`QuantFormat::arithmetic`, such as rounding a product's input) and how the
   experts that both have are quantized (`agree`; weight bytes aren't compared). Each serving rank says which

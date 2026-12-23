@@ -13,11 +13,14 @@ or another host's disks and GPU should share the work; the split changes no byte
   checks no other rank's guesser: its caller owns that, as the builder does through the handshake.
 - **`serve`** (and `serve_with`, `serve_in_place`, `serve_by`) is a serving rank's loop: it answers requests with its own store.
 - **`Placement`** names the routing rank and, by layer, the rank that runs each expert (`new`, or `by_rule`). The builder makes it
-  with what assigns experts (`rheon::builder::placement::AssignExperts`, by default `HelperShare`); to place otherwise, implement
+  with what assigns experts (`rheon::builder::placement::AssignExperts`, by default `HelperShare`; `ByUse` places the most picked
+  first); to place otherwise, implement
   that, as [`choices.rs`](../rheon/tests/choices.rs)' and [`ranks.rs`](../rheon/tests/ranks.rs)' `Written` and `Fewest` do.
 - **The handshake** (`agree`, `has`, `described`, `tell`, `hear`) runs before any request: ranks agree on the model,
   settings and quantization, say which experts they hold, and learn the placement, which each acknowledges with what its guesser
   observes and the layers it is placed in whose rows its guesser can't score (`Acknowledged`).
+- **`Marks`** (`ExpertParallel::marks`) say where exchanges spend their time: sums by part, the routing rank's last answers one by
+  one, by step, layer and peer, and how often each expert of a split layer was picked.
 - **`Copied`** and **`Landing`** say how replies come back: copied into the step's rows, or landed where the device reads them.
 
 It depends on `rheon-core`, `rheon-layers` and `rheon-transport` (any link that implements `Requests` and `Serves`); with `testing`,
