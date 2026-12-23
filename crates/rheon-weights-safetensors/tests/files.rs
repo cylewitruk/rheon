@@ -9,9 +9,12 @@ use std::{
     thread,
 };
 
-use rheon_core::{DType, Error, TensorDesc, TensorFile, TensorSource as _, TensorView};
+use rheon_core::{
+    DType, Error as CoreError, TensorDesc, TensorFile, TensorSource as _, TensorView,
+};
 use rheon_weights_safetensors::{
-    Checkpoint, Laid, Places, Safetensors, Streaming, header, save, write,
+    Checkpoint, Error, HeaderError, IndexError, Laid, Places, Safetensors, Streaming, TensorError,
+    header, save, write,
 };
 
 /// A file with `header` (JSON) and `data`, framed as safetensors.
@@ -36,8 +39,8 @@ fn one_byte(name: &str, byte: u8) -> Vec<u8> {
 /// The message of the error from parsing a file with `header` and `data`.
 fn rejected(header: &str, data: &[u8]) -> String {
     match Safetensors::parse(raw(header, data)) {
-        Err(Error::InvalidConfig(message)) => message,
-        other => panic!("expected InvalidConfig, got {other:?}"),
+        Err(error) => error.to_string(),
+        other => panic!("expected a rejection, got {other:?}"),
     }
 }
 
@@ -95,28 +98,45 @@ fn writer_refuses_repeated_and_reserved_names() {
     let tensor = || view(DType::U8, &[1], &[1]);
     for names in [["x", "x"], ["x", "__metadata__"]] {
         let written = write(names.map(|name| (name, tensor())), &BTreeMap::new());
-        assert_matches!(written, Err(Error::InvalidConfig(_)));
+        assert_matches!(written, Err(Error::Header(HeaderError::Name(_))));
     }
 }
 
 #[test]
 fn writer_refuses_a_header_its_reader_would_refuse() {
     let metadata = BTreeMap::from([("notes".to_owned(), "x".repeat(100_000_000))]);
-    assert_matches!(write([], &metadata), Err(Error::InvalidConfig(_)));
+    assert_matches!(
+        write([], &metadata),
+        Err(Error::Header(HeaderError::TooLarge(_)))
+    );
+}
+
+#[test]
+fn dimensions_preserve_the_tensor_and_byte_count() {
+    let header = r#"{"x":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#;
+    assert_matches!(Safetensors::parse(raw(header, &[0;4])),
+        Err(Error::Tensor(TensorError::Dimensions {name, dtype, shape, bytes:Some(4),expected:Some(8)}))
+            if name == "x" && dtype == "F32" && shape == [2]);
 }
 
 #[test]
 fn malformed_headers_are_rejected() {
     assert_matches!(
         Safetensors::parse(vec![1, 2, 3]),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Header(HeaderError::Short))
     );
     let mut past_end = raw("{}", &[]);
     past_end[0] = 200;
-    assert_matches!(Safetensors::parse(past_end), Err(Error::InvalidConfig(_)));
+    assert_matches!(
+        Safetensors::parse(past_end),
+        Err(Error::Header(HeaderError::PastEnd))
+    );
     let mut huge = raw("{}", &[]);
     huge[..8].fill(0xFF);
-    assert_matches!(Safetensors::parse(huge), Err(Error::InvalidConfig(_)));
+    assert_matches!(
+        Safetensors::parse(huge),
+        Err(Error::Header(HeaderError::TooLarge(_)))
+    );
 
     assert!(rejected(" {}", &[]).contains("start"));
     assert!(rejected("[1]", &[]).contains("start"));
@@ -220,8 +240,8 @@ impl TempDir {
     /// The message of the error from reading this directory as a checkpoint.
     fn rejected(&self) -> String {
         match Checkpoint::read(self.path()) {
-            Err(Error::InvalidConfig(message)) => message,
-            other => panic!("expected InvalidConfig, got {other:?}"),
+            Err(error) => error.to_string(),
+            other => panic!("expected a rejection, got {other:?}"),
         }
     }
 }
@@ -248,10 +268,17 @@ fn reading_and_mapping_agree() {
 #[test]
 fn errors_name_the_file() {
     let dir = TempDir::new("named");
+    let missing = dir.path().join("absent.safetensors");
+    let Err(Error::File { path, source }) = Safetensors::read(&missing) else {
+        panic!("expected the file path")
+    };
+    assert_eq!(path, missing);
+    assert_matches!(*source, Error::Io(error) if error.kind() == io::ErrorKind::NotFound);
+
     let path = dir.put("broken.safetensors", &raw("{oops", &[]));
     assert_matches!(
         Safetensors::read(&path),
-        Err(Error::InvalidConfig(m)) if m.contains("broken.safetensors")
+        Err(Error::File { path, .. }) if path.ends_with("broken.safetensors")
     );
 }
 
@@ -291,7 +318,7 @@ fn inconsistent_checkpoints_are_rejected() {
     let dir = TempDir::new("absent");
     dir.put("a.safetensors", &one_byte("x", 1));
     dir.index(&[("x", "a.safetensors"), ("missing", "a.safetensors")]);
-    assert!(dir.rejected().contains("missing"));
+    assert_matches!(Checkpoint::read(dir.path()), Err(Error::Index(IndexError::Missing { name, file })) if name == "missing" && file == "a.safetensors");
 }
 
 #[test]
@@ -365,17 +392,17 @@ fn places_check_headers_as_reading_does() {
     for (file, data) in [("gap.safetensors", &[1, 2][..]), ("short.safetensors", &[])] {
         let path = dir.put(file, &raw(header, data));
         assert!(Safetensors::read(&path).is_err(), "{file}");
-        assert_matches!(Places::read(dir.path()), Err(Error::InvalidConfig(m)) if m.contains(file));
+        assert_matches!(Places::read(dir.path()), Err(Error::File { path, .. }) if path.ends_with(file));
         fs::remove_file(path).unwrap();
     }
     // A header longer than its file is refused before it is read.
     let mut past = 1000_u64.to_le_bytes().to_vec();
     past.extend_from_slice(b"{}");
     let path = dir.put("past.safetensors", &past);
-    assert_matches!(Places::read(dir.path()), Err(Error::InvalidConfig(m)) if m.contains("past.safetensors"));
+    assert_matches!(Places::read(dir.path()), Err(Error::File { path, .. }) if path.ends_with("past.safetensors"));
     fs::remove_file(path).unwrap();
     dir.put("long.safetensors", &u64::MAX.to_le_bytes());
-    assert_matches!(Places::read(dir.path()), Err(Error::InvalidConfig(m)) if m.contains("long.safetensors"));
+    assert_matches!(Places::read(dir.path()), Err(Error::File { path, .. }) if path.ends_with("long.safetensors"));
 }
 
 #[test]
@@ -463,26 +490,26 @@ fn laid_out_tensors_with_gaps_or_out_of_order_are_refused() {
     let none = BTreeMap::new();
     assert_matches!(
         header([laid("a", 1..3)], &none, 8),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Tensor(TensorError::Start { .. }))
     );
     assert_matches!(
         header([laid("a", 0..3), laid("b", 4..5)], &none, 8),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Tensor(TensorError::Start { .. }))
     );
     assert_matches!(
         header([laid("a", 0..3), laid("a", 3..5)], &none, 8),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Header(HeaderError::Name(_)))
     );
     assert_matches!(
         header([laid("a", 0..3)], &none, 12),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Header(HeaderError::Alignment(12)))
     );
 }
 
 #[test]
 fn a_header_padded_past_the_formats_limit_is_refused_before_it_is_made() {
     let got = header([laid("a", 0..3)], &BTreeMap::new(), 1 << 40);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("more than the format's"));
+    assert_matches!(got, Err(Error::Header(HeaderError::TooLarge(_))));
 }
 
 /// A writer that fails once it has taken `room` bytes, after taking part of the write that doesn't fit.
@@ -549,14 +576,17 @@ fn a_tensor_of_a_type_rheon_has_no_dtype_for_is_written_as_the_format_names_it()
         range: 0..12,
         ..tensors[0].clone()
     };
-    assert_matches!(header([wrong], &BTreeMap::new(), 8), Err(Error::Shape(_)));
+    assert_matches!(
+        header([wrong], &BTreeMap::new(), 8),
+        Err(Error::Tensor(TensorError::Dimensions { .. }))
+    );
     let unknown = Laid {
         dtype: "Q4".into(),
         ..tensors[0].clone()
     };
     assert_matches!(
         header([unknown], &BTreeMap::new(), 8),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Tensor(TensorError::Dtype { .. }))
     );
     // A dimension of none is no bytes, however large the others, of a raw type or a known one.
     for dtype in ["I64", "U8"] {
@@ -590,7 +620,7 @@ fn a_saved_file_replaces_the_one_there_and_reads_back_the_same() {
     assert_eq!(read.to_file().unwrap(), file);
     // Two tensors of one name can't be.
     let again = file.insert("a.b".into(), TensorDesc::new(DType::F32, [0]), Vec::new());
-    assert_matches!(again, Err(Error::InvalidConfig(_)));
+    assert_matches!(again, Err(CoreError::InvalidConfig(_)));
 }
 
 /// Saves of one path at once, of files of other lengths, each leave a whole file there, and nothing beside it.

@@ -4,8 +4,8 @@
 #![cfg(unix)]
 
 use rheon::{
-    Dense, Engine, Result, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint,
-    testing::loads_routed, transport::inproc,
+    Dense, Engine, builder::BuildResult, family::Tensors, quant_mlx::Affine,
+    safetensors::Checkpoint, testing::loads_routed, transport::inproc,
 };
 use rheon_arch_glm5::family::{Glm5, Glm53Flash};
 
@@ -16,7 +16,7 @@ type Source = Checkpoint<Vec<u8>>;
 /// in one process, its tensors in a format. Compiled for the backend, and never run.
 macro_rules! builds_on {
     ($backend:ty, $form:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
             loads_routed::<$backend, Glm5, $form>();
             let ids = Engine::for_model::<Glm5>()
                 .with_tensors(folder.stored_as::<$form>())

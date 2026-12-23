@@ -5,8 +5,9 @@
 #![cfg(unix)]
 
 use std::{
+    assert_matches,
     collections::{BTreeMap, HashSet},
-    fs,
+    fs, io,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -20,7 +21,7 @@ use std::{
 use rheon::{
     Backend, DType, Dense, Engine, Error, ExpertCatalog, ExpertKey, Experts, Result, TensorFile,
     builder::{
-        MakeRequesting, Ready, Requesting, Served,
+        BuildError, BuildResult, MakeRequesting, Ready, Requesting, Served, StoreError,
         link::MakeLink,
         placement::{AssignExperts, ByUse, Held, HelperShare, Owners},
         sections::PlacementSettings,
@@ -118,9 +119,9 @@ macro_rules! over_ranks {
                 .build()
                 .and_then(|mut $ready| {
                     let got = $gives;
-                    $ready.finish(Ok(got))
+                    $ready.finish(Ok(got)).map_err(Into::into)
                 });
-            let served: Vec<Result<Served>> = serving
+            let served: Vec<BuildResult<Served>> = serving
                 .into_iter()
                 .map(|rank| rank.join().unwrap())
                 .collect();
@@ -134,7 +135,7 @@ fn ranks<P: AssignExperts>(
     lead: Rank<'_>,
     helpers: &[Rank<'_>],
     placed: P,
-) -> (Result<Said>, Vec<Result<Served>>) {
+) -> (BuildResult<Said>, Vec<BuildResult<Served>>) {
     over_ranks!(
         Dense,
         lead,
@@ -557,7 +558,7 @@ fn affine_ranks(
     lead: Rank<'_>,
     helpers: &[Rank<'_>],
     placed: [Vec<u16>; 2],
-) -> (Result<Said>, Vec<Result<Served>>) {
+) -> (BuildResult<Said>, Vec<BuildResult<Served>>) {
     over_ranks!(
         Affine,
         lead,
@@ -606,7 +607,7 @@ fn a_rank_runs_its_own_copy_of_what_another_has_in_another_encoding() {
 
 /// Checks that each of `served` ended because the routing rank stopped, but for those that `fails` gives a reason of their own.
 #[track_caller]
-fn let_go(served: Vec<Result<Served>>, fails: &[(usize, &str)]) {
+fn let_go(served: Vec<BuildResult<Served>>, fails: &[(usize, &str)]) {
     for (rank, served) in (1..).zip(served) {
         let own = fails.iter().find(|(at, _)| *at == rank);
         match (served, own) {
@@ -627,7 +628,7 @@ fn let_go(served: Vec<Result<Served>>, fails: &[(usize, &str)]) {
 fn refused<T>(
     why: &[&str],
     fails: &[(usize, &str)],
-    ranks: impl FnOnce() -> (Result<T>, Vec<Result<Served>>),
+    ranks: impl FnOnce() -> (BuildResult<T>, Vec<BuildResult<Served>>),
 ) {
     let begun = Instant::now();
     let (got, served) = ranks();
@@ -667,7 +668,10 @@ type SaidIn = (Said, [usize; 2]);
 
 /// What ranks over plain links come to, placed as the builder does, each reading its experts from the tensors it is given, which it
 /// holds in an `Arc`.
-fn given_ranks(lead: Rank<'_>, helpers: &[Rank<'_>]) -> (Result<SaidIn>, Vec<Result<Served>>) {
+fn given_ranks(
+    lead: Rank<'_>,
+    helpers: &[Rank<'_>],
+) -> (BuildResult<SaidIn>, Vec<BuildResult<Served>>) {
     over_ranks!(
         Dense,
         lead,
@@ -698,7 +702,7 @@ fn ranks_reading_experts_from_the_tensors_given_run_what_their_stacks_hold() {
     for (lead, room) in [(&none, [7, 0]), (&first, [7, record])] {
         let (got, served) = given_ranks(Rank(&lead.0, &leads), &helpers);
         assert_eq!(got.unwrap(), (want.clone(), room));
-        let served: Vec<Served> = served.into_iter().map(Result::unwrap).collect();
+        let served: Vec<Served> = served.into_iter().map(BuildResult::unwrap).collect();
         let rooms: Vec<[usize; 2]> = served.iter().map(|served| served.room).collect();
         assert_eq!(rooms, [[8, record], [6, record]]);
         // The second layer's experts are the second serving rank's alone.
@@ -936,7 +940,10 @@ impl Frail {
     fn used(&self) -> Result<()> {
         let at = self.uses.fetch_add(1, Ordering::Relaxed);
         if self.breaks == Some(at) {
-            return Err(Error::Backend("the link broke".into()));
+            return Err(Error::link_lost(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the link broke",
+            )));
         }
         Ok(())
     }
@@ -991,6 +998,23 @@ impl<B: Backend> Requesting<B> for Frail {
     }
 }
 
+/// The serving rank returns the recording path and original file error.
+#[test]
+fn a_recording_needs_an_existing_parent_folder() {
+    let whole = MadeUpRouted::folder();
+    let file = whole.0.join("missing").join("recording");
+    let recording = format!("store.record={file:?}");
+
+    let (routing, mut served) = ranks(
+        Rank(&whole.0, &[]),
+        &[Rank(&whole.0, &[&recording])],
+        HelperShare,
+    );
+    routing.unwrap();
+    assert_matches!(served.pop().unwrap().map(drop),Err(BuildError::Store(StoreError::Create{path,source}))
+        if path == file && source.kind() == io::ErrorKind::NotFound);
+}
+
 #[test]
 fn a_link_that_breaks_at_any_message_lets_every_rank_go() {
     let whole = MadeUpRouted::folder();
@@ -1021,7 +1045,15 @@ fn a_link_that_breaks_at_any_message_lets_every_rank_go() {
             refused(
                 &[&format!("rank {breaking}: "), "the link broke"],
                 &[],
-                || over_ranks!(Dense, Rank(&lead.0, &[]), &helpers, |ranks| ranks, links),
+                || {
+                    let outcome =
+                        over_ranks!(Dense, Rank(&lead.0, &[]), &helpers, |ranks| ranks, links);
+                    if at == 0 {
+                        assert_matches!(&outcome.0, Err(BuildError::Rank(Error::Rank {rank,operation:"connect",source}))
+                            if *rank == breaking && source.is_lost());
+                    }
+                    outcome
+                },
             );
         }
     }

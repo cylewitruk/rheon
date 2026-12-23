@@ -83,10 +83,10 @@ impl Run {
     /// Makes a run's folder at `dir`, which must not exist, for a run named `name` of base model `base`, whole or not at all: its
     /// manifest of generation zero names no owner. Then opens it.
     pub fn create(dir: &Path, name: &str, base: &Version) -> Result<Self> {
-        let (parent, folder) = parent_and_name(dir)?;
+        let (parent, folder) = parent_and_name(dir).map_err(Error::backend)?;
         let manifest = Manifest {
             format: FORMAT,
-            id: format!("{:016x}", nonce()?),
+            id: format!("{:016x}", nonce().map_err(Error::backend)?),
             name: name.to_owned(),
             base: base.name.clone(),
             revision: base.revision.clone(),
@@ -101,10 +101,14 @@ impl Run {
             prefix: &prefix,
             owner: STAGED,
         };
-        let staging = Staging::begin(&stage, dir, &[], || {})?;
-        write_synced(&staging.path().join(MANIFEST), &json(&manifest)?)?;
+        let staging = Staging::begin(&stage, dir, &[], || {}).map_err(Error::backend)?;
+        write_synced(&staging.path().join(MANIFEST), &json(&manifest)?).map_err(Error::backend)?;
         File::open(staging.path())?.sync_all()?;
-        staging.publish()?.finish()?;
+        staging
+            .publish()
+            .map_err(Error::backend)?
+            .finish()
+            .map_err(Error::backend)?;
         // Published: its proof is no longer needed.
         fs::remove_file(dir.join(STAGED))?;
         Self::open(dir, base)
@@ -131,7 +135,7 @@ impl Run {
         let run = Self {
             dir: dir.to_path_buf(),
             manifest,
-            attempt: nonce()?,
+            attempt: nonce().map_err(Error::backend)?,
             uncertain: false,
             _lock: lock,
         };
@@ -153,7 +157,7 @@ impl Run {
     /// and every owner's folder's. Folders staged in an attempt before are no longer committed.
     pub fn next_generation(&mut self) -> Result<u64> {
         self.certain()?;
-        self.attempt = nonce()?;
+        self.attempt = nonce().map_err(Error::backend)?;
         self.reconcile()?;
         let mut last = self.manifest.generation;
         for entry in fs::read_dir(&self.dir)? {
@@ -179,9 +183,10 @@ impl Run {
             prefix: &prefix,
             owner: STAGED,
         };
-        let staging = Staging::begin(&stage, &self.dir.join(&folder), &[], || {})?;
+        let staging =
+            Staging::begin(&stage, &self.dir.join(&folder), &[], || {}).map_err(Error::backend)?;
         let proof = format!("{}\n{owner}\n", self.manifest.id);
-        write_synced(&staging.path().join(PROOF), proof.as_bytes())?;
+        write_synced(&staging.path().join(PROOF), proof.as_bytes()).map_err(Error::backend)?;
         Ok(Owning {
             staging,
             receipt: Receipt {
@@ -243,7 +248,7 @@ impl Run {
                 }
                 _ => self.uncertain = true,
             }
-            return Err(error);
+            return Err(Error::backend(error));
         }
         self.manifest = manifest;
         Ok(())
@@ -264,7 +269,10 @@ impl Run {
                 path.display()
             )));
         }
-        Safetensors::parse(bytes)?.to_file()
+        Safetensors::parse(bytes)
+            .map_err(Error::backend)?
+            .to_file()
+            .map_err(Error::backend)
     }
 
     /// Fails if a commit left the manifest on disk unknown: then the run is read and written only once opened again.
@@ -329,7 +337,8 @@ impl Owning {
             )));
         }
         // Never over another, also one the file system takes for the same name.
-        let (len, sha256) = save_new(&self.staging.path().join(name), file)?;
+        let (len, sha256) =
+            save_new(&self.staging.path().join(name), file).map_err(Error::backend)?;
         files.push(FileSum {
             name: name.to_owned(),
             len,
@@ -341,7 +350,11 @@ impl Owning {
     /// Publishes the folder, synced.
     pub fn publish(self) -> Result<Receipt> {
         File::open(self.staging.path())?.sync_all()?;
-        self.staging.publish()?.finish()?;
+        self.staging
+            .publish()
+            .map_err(Error::backend)?
+            .finish()
+            .map_err(Error::backend)?;
         Ok(self.receipt)
     }
 }

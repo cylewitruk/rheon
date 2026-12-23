@@ -11,7 +11,8 @@
 ))]
 
 use rheon::{
-    Dense, Engine, Result,
+    Dense, Engine,
+    builder::BuildResult,
     builder::store::OnDemand,
     experts_store::Recent,
     family::Tensors,
@@ -27,7 +28,7 @@ type Source = Checkpoint<Vec<u8>>;
 /// taking ids and conversations, and as each rank of two over a link in one process. Compiled for the backend, and never run.
 macro_rules! builds_on {
     ($backend:ty, $form:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
             loads_dense::<$backend, MadeUp, $form>();
             let ids = Engine::for_model::<MadeUp>()
                 .with_tensors(folder.stored_as::<$form>())
@@ -39,10 +40,10 @@ macro_rules! builds_on {
                 .using_backend(backend)
                 .with_tokenizer()
                 .build()?;
-            raw.finish(Ok(()))
+            raw.finish(Ok(())).map_err(Into::into)
         };
 
-        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
             loads_routed::<$backend, MadeUpRouted, $form>();
             let ids = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder.stored_as::<$form>())
@@ -93,7 +94,8 @@ builds_on!(rheon::metal::Backend, Dense);
 ))]
 mod staying {
     use rheon::{
-        Dense, Engine, Result,
+        Dense, Engine,
+        builder::BuildResult,
         family::Tensors,
         testing::{MadeUpStaying, loads_routed},
     };
@@ -102,13 +104,13 @@ mod staying {
 
     macro_rules! stays_on {
         ($backend:ty, $form:ty) => {
-            const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+            const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
                 loads_routed::<$backend, MadeUpStaying, $form>();
                 let ids = Engine::for_model::<MadeUpStaying>()
                     .with_tensors(folder.stored_as::<$form>())
                     .using_backend(backend)
                     .build()?;
-                ids.finish(Ok(()))
+                ids.finish(Ok(())).map_err(Into::into)
             };
         };
     }

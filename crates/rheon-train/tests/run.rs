@@ -1,5 +1,6 @@
 //! A run's folder: versions current all at once, what a failed or stopped save leaves, and what reading refuses.
 
+use std::error::Error as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::{
@@ -10,6 +11,7 @@ use std::{
 use rheon_core::{DType, Error, TensorDesc, TensorFile};
 use rheon_layers::base::Version;
 use rheon_train::{MANIFEST, Receipt, Run};
+use rheon_weights_safetensors::{Error as FileError, PublishError};
 
 fn base() -> Version {
     Version {
@@ -148,7 +150,7 @@ fn a_manifest_renamed_whose_folder_fails_to_sync_is_current_and_nothing_is_remov
     }
     let got = run.commit(generation, 2, vec![owned]);
     mode(0o755);
-    assert_matches!(got, Err(Error::Backend(m)) if m.contains("isn't synced"));
+    assert_matches!(got, Err(Error::Operation(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()),Some(FileError::Publish(PublishError::Sync{..}))));
     assert_eq!(run.manifest().generation, generation);
     drop(run);
     let run = Run::open(&path, &base()).unwrap();
@@ -223,7 +225,7 @@ fn a_manifest_of_another_format_or_none_is_refused() {
 fn a_run_is_never_made_over_a_folder() {
     let (_dir, path, run) = run();
     drop(run);
-    assert_matches!(Run::create(&path, "terms", &base()), Err(Error::InvalidConfig(m)) if m.contains("exists already"));
+    assert_matches!(Run::create(&path, "terms", &base()), Err(Error::Operation(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()),Some(FileError::Publish(PublishError::Exists(dest))) if dest == &path));
 }
 
 #[test]

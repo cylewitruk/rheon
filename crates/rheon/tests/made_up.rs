@@ -8,7 +8,7 @@ use std::{assert_matches, fs, sync::Arc};
 
 use rheon::{
     Backend as _, Dense, Engine, Error, Result,
-    builder::{Ready, parts::failed, sections::DenseSettings},
+    builder::{BuildError, BuildResult, Ready, sections::DenseSettings},
     chat::{
         Choosing, Finish,
         testing::{self as made, Scripted},
@@ -18,7 +18,7 @@ use rheon::{
     safetensors::Checkpoint,
     sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
-    settings::{Layers, Settings},
+    settings::{Error as SettingsError, Layers, Settings},
     testing::{self, Config, DENSE, MadeUp, picks},
     timed,
     tokens::Specials,
@@ -62,6 +62,31 @@ fn refused(made: &Made) -> String {
         .using_backend(Backend::new())
         .build();
     got.err().expect("refused").to_string()
+}
+
+/// A construction failure belongs to the attempted build alone.
+#[test]
+fn bad_settings_leave_a_running_engine_ready() {
+    let made = MadeUp::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let build = |settings| {
+        Engine::for_model::<MadeUp>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings)
+            .build()
+    };
+
+    let mut ready = build(Settings::default()).unwrap();
+    let failed = build(settings(&["engine.chunk=\"many\""])).map(drop);
+    assert_matches!(failed, Err(BuildError::Settings(SettingsError::Setting {path,..})) if path == "engine.chunk");
+
+    assert!(ready.engine().health().fault().is_none());
+    assert_eq!(
+        picks(ready.engine(), &PROMPT, NEW),
+        built(&made, Settings::default())
+    );
+    ready.finish(Ok(())).unwrap();
 }
 
 #[test]
@@ -143,8 +168,8 @@ fn choosing_on_the_device_changes_no_token() {
 }
 
 /// What the build reads of `layers`, and what it leaves unread; or why it fails.
-fn read(layers: Layers) -> Result<(DenseSettings<Backend, MadeUp>, Vec<String>)> {
-    let mut settings = layers.settings().map_err(failed)?;
+fn read(layers: Layers) -> BuildResult<(DenseSettings<Backend, MadeUp>, Vec<String>)> {
+    let mut settings = layers.settings()?;
     let read = DenseSettings::read(&mut settings)?;
     Ok((read, settings.unread()))
 }
@@ -173,10 +198,10 @@ fn settings_are_read_in_layers_and_what_nobody_reads_is_named() {
     assert_eq!(unread, ["store"]);
     // A wrong type fails.
     let wrong = read(layers().change("engine.chunk=\"many\"").unwrap()).map(drop);
-    assert_matches!(wrong, Err(Error::InvalidConfig(m)) if m.contains("engine.chunk"));
+    assert_matches!(wrong, Err(BuildError::Settings(m)) if m.to_string().contains("engine.chunk"));
     // A setting that is gone is refused, naming what replaced it, though the model migrates nothing.
     let gone = read(layers().change("migrate.palette=true").unwrap()).map(drop);
-    assert_matches!(gone, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
+    assert_matches!(gone, Err(BuildError::Settings(m)) if m.to_string().contains("migrate.encoding"));
 }
 
 #[test]

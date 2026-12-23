@@ -848,11 +848,11 @@ pub fn in_process_pair<T: Send + 'static>(
 /// What `connect` makes on each rank of the graph that `devices` describe, each on its own thread, on `fabric`, in the ranks' order.
 /// The coordinator is on loopback, and its next port is free too.
 #[cfg(feature = "fake")]
-fn on_fabric<T: Send + 'static>(
+fn on_fabric<T: Send + 'static, E: From<Error> + Send + 'static>(
     fabric: &Arc<jaccl_rs::fake::Fabric>,
     devices: &[Vec<Vec<String>>],
-    connect: impl Fn(&mut jaccl_rs::fake::FakeBackend, &Config) -> Result<T> + Clone + Send + 'static,
-) -> Result<Vec<Result<T>>> {
+    connect: impl Fn(&mut jaccl_rs::fake::FakeBackend, &Config) -> Result<T, E> + Clone + Send + 'static,
+) -> Result<Vec<Result<T, E>>> {
     // The ports are found free here and bound later by the ranks' setup. Until every rank is set up, every other process making ranks
     // waits on this lock, so none finds the same ports in between and sets up with the wrong peer.
     let lock = File::create(env::temp_dir().join("rheon-transport-jaccl-pairs.lock"))

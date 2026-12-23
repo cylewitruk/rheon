@@ -15,6 +15,7 @@ use std::{
 use rheon::{
     Backend, BlockEncoding, DType, Engine, ExpertCatalog, ExpertKey, ExpertStore, Experts, Listed,
     Minifloat, Result, ScaleRule, TensorSource, TensorView,
+    builder::BuildResult,
     builder::store::{self, ExpertFiles, MakeStore, OnDemand},
     decoder::spec::build_shared,
     experts_ssd::{DiskRows, Reading},
@@ -693,7 +694,7 @@ macro_rules! two_ranks {
                 .with_settings(settings(&["store.slots=40"]))
                 .routing_over(asks, |ranks| ranks)
                 .build();
-            let routed = built.and_then(|ready| ready.finish(Ok(())));
+            let routed = built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
             (routed, serving.join().unwrap())
         })
     }};
@@ -734,7 +735,7 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine());
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routed, serving.join().unwrap())
     });
@@ -749,7 +750,7 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
 fn ranks_of(
     dir: &Path,
     (lead, helper): (ConfigSource<Config>, ConfigSource<Config>),
-) -> (Result<Vec<u8>>, Result<()>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<()>) {
     let tensors = Checkpoint::read(dir).unwrap();
     let builder = || {
         Engine::for_model::<DeepSeek4>()
@@ -768,7 +769,7 @@ fn ranks_of(
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine());
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routed, serving.join().unwrap())
     })
@@ -889,7 +890,7 @@ fn ranks_whose_files_say_otherwise_how_weights_are_quantized_are_refused() {
             .with_settings(settings(&["store.slots=40"]))
             .routing_over(asks, |ranks| ranks)
             .build()
-            .and_then(|ready| ready.finish(Ok(())));
+            .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
         (routed, serving.join().unwrap())
     });
 
@@ -912,7 +913,7 @@ fn a_rank_that_runs_the_model_reads_its_tokenizer_and_its_tables_from_disk() {
             .using_backend(rheon::cpu::Backend::new())
             .with_settings(settings(changes))
             .build();
-        built.and_then(|ready| ready.finish(Ok(())))
+        built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
     };
     let bare = made_up();
     fs::remove_file(bare.0.join("tokenizer.json")).unwrap();
@@ -934,7 +935,7 @@ fn experts_are_stored_in_the_type_the_config_says() {
             .using_backend(rheon::cpu::Backend::new())
             .with_settings(settings(&["store.slots=40"]))
             .build();
-        built.and_then(|ready| ready.finish(Ok(())))
+        built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
     };
     let typed =
         |dtype: Value| changed(|config| config["quantization_config"]["expert_dtype"] = dtype);
@@ -951,7 +952,7 @@ fn experts_are_stored_in_the_type_the_config_says() {
 
 /// The made-up model of `dir` alone, its matrices in the blocks its checkpoint has whatever its files say, its config taken as `source`
 /// says: what it scores and keeps of a prompt, and decodes after it.
-fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
+fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_with(deepseek4::testing::format()))
@@ -962,7 +963,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
     let (config, state) = (model.config(), model.state()?);
     let mut got = stepped(&rheon::cpu::Backend::new(), (model, config), state, &PROMPT);
     got.extend(picks(ready.engine()));
-    ready.finish(Ok(got))
+    ready.finish(Ok(got)).map_err(Into::into)
 }
 
 /// The made-up model's config.

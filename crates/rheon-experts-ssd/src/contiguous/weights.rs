@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rheon_core::{ExpertCatalog, Experts, Files, FromFiles, QuantFormat as _, Result};
+use rheon_core::{Error, ExpertCatalog, Experts, Files, FromFiles, QuantFormat as _, Result};
 use rheon_experts::Ways;
 use rheon_weights_safetensors::{FileSum, Laid, Places, Streaming};
 use serde_json::Value;
@@ -123,7 +123,7 @@ fn metadata(dir: &Path, places: &Places) -> Result<BTreeMap<String, String>> {
 
 /// The metadata of the source in `source`'s shards, as one.
 pub fn metadata_of(source: &Path) -> Result<BTreeMap<String, String>> {
-    metadata(source, &Places::read(source)?)
+    metadata(source, &Places::read(source).map_err(Error::backend)?)
 }
 
 /// The format that the files of the source in `source`, whose shards' metadata is `metadata`, say its matrices are stored in, as a copy's
@@ -153,7 +153,7 @@ pub fn write<X: Experts>(
     metadata: &BTreeMap<String, String>,
     writing: &Writing,
 ) -> Result<(Model, BTreeMap<String, String>)> {
-    let (places, files) = Places::open(source)?;
+    let (places, files) = Places::open(source).map_err(Error::backend)?;
     let mut input = origin_of_files(places.files(), &files)?;
     if writing.checksums {
         for (sum, file) in input.iter_mut().zip(&files) {
@@ -190,19 +190,19 @@ pub fn write<X: Experts>(
             })
             .collect();
         let out = Hashing::new(BufWriter::new(File::create(&path)?), writing.checksums);
-        let mut file = Streaming::new(out, &laid, metadata, 8)?;
+        let mut file = Streaming::new(out, &laid, metadata, 8).map_err(Error::backend)?;
         for other in shard {
             let range = &other.laid.range;
             let mut at = range.start;
             while at < range.end {
                 let len = usize::try_from(range.end - at).map_or(CHUNK, |left| left.min(CHUNK));
                 files[other.file].read_exact_at(&mut chunk[..len], at)?;
-                file.write(&chunk[..len])?;
+                file.write(&chunk[..len]).map_err(Error::backend)?;
                 at += len as u64;
             }
             index.insert(other.laid.name.clone(), name.clone());
         }
-        let (writer, sha256) = file.finish()?.finish();
+        let (writer, sha256) = file.finish().map_err(Error::backend)?.finish();
         writer
             .into_inner()
             .map_err(io::IntoInnerError::into_error)?
@@ -234,7 +234,7 @@ pub fn write<X: Experts>(
 /// Checks that `source` is the folder `model` was migrated from, as its copy in `dir` records: the same shards, by names, lengths,
 /// header hashes, and checksums where recorded.
 pub fn input(dir: &Path, source: &Path, model: &Model) -> Result<()> {
-    let (places, files) = Places::open(source)?;
+    let (places, files) = Places::open(source).map_err(Error::backend)?;
     let mut theirs = origin_of_files(places.files(), &files)?;
     for (sum, file) in theirs.iter_mut().zip(&files) {
         let summed = (model.input.iter()).any(|it| it.name == sum.name && it.sha256.is_some());
@@ -377,8 +377,8 @@ pub fn verify<X: Experts>(
     model: &Model,
 ) -> Result<()> {
     let changed = |what: &str| refused(dir, &format!("{what} has changed"));
-    let (theirs, their_files) = Places::open(source)?;
-    let (ours, our_files) = Places::open(dir)?;
+    let (theirs, their_files) = Places::open(source).map_err(Error::backend)?;
+    let (ours, our_files) = Places::open(dir).map_err(Error::backend)?;
     let shards: BTreeSet<&str> = model.weights.iter().map(|sum| sum.name.as_str()).collect();
     let names: BTreeSet<&str> = (ours.tensors())
         .filter(|(_, file)| shards.contains(ours.files()[*file].as_str()))

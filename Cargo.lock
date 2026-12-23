@@ -1764,6 +1764,7 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2163,6 +2164,7 @@ dependencies = [
  "rand_philox",
  "rheon-core",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2207,6 +2209,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -2288,6 +2291,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]

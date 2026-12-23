@@ -4,9 +4,8 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashSet},
-    fmt::Display,
-    fs,
-    path::Path,
+    fs, io,
+    path::{Path, PathBuf},
 };
 
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
@@ -14,6 +13,55 @@ use rheon_parallel_expert::Placement;
 use rheon_settings::Sections;
 
 use super::{parts::holds, sections::PlacementSettings};
+
+/// Failures assigning experts to ranks.
+#[derive(Debug, thiserror::Error)]
+pub enum PlacementError {
+    /// The usage file could not be opened.
+    #[error("{path:?}: {source}")]
+    Read {
+        /// Usage file.
+        path: PathBuf,
+        /// Original read failure.
+        source: io::Error,
+    },
+    /// The usage file could not be parsed.
+    #[error("{path:?}: {source}")]
+    Parse {
+        /// Usage file.
+        path: PathBuf,
+        /// Original parse failure.
+        source: serde_json::Error,
+    },
+    /// An expert has no owner.
+    #[error("the placement gives layer {layer}'s expert {expert} to no rank")]
+    Unassigned {
+        /// Layer index.
+        layer: u16,
+        /// Expert index.
+        expert: usize,
+    },
+    /// The owner is outside the set of ranks.
+    #[error("the placement gives layer {layer}'s expert {expert} to rank {rank}, of {ranks} ranks")]
+    Unknown {
+        /// Layer index.
+        layer: u16,
+        /// Expert index.
+        expert: usize,
+        /// Selected owner.
+        rank: u16,
+        /// Number of ranks.
+        ranks: usize,
+    },
+    /// The rank lacks the assigned weights.
+    #[error("{key:?} isn't among what rank {rank} holds")]
+    Missing {
+        /// Missing expert.
+        key: ExpertKey,
+        /// Selected owner.
+        rank: u16,
+    },
+}
 
 /// The experts that a rank holds, in what its store reads from.
 pub type Held = HashSet<ExpertKey>;
@@ -127,9 +175,18 @@ impl AssignExperts for ByUse {
 
 /// How often each expert was used, as the file `path` says: `[[layer, expert, count], …]`, the counts of one told of again added.
 fn read_uses(path: &Path) -> Result<BTreeMap<ExpertKey, u64>> {
-    let failed = |e: &dyn Display| Error::InvalidConfig(format!("{}: {e}", path.display()));
-    let read = fs::read(path).map_err(|e| failed(&e))?;
-    let told: Vec<(u16, u16, u64)> = serde_json::from_slice(&read).map_err(|e| failed(&e))?;
+    let read = fs::read(path).map_err(|source| {
+        Error::request(PlacementError::Read {
+            path: path.into(),
+            source,
+        })
+    })?;
+    let told: Vec<(u16, u16, u64)> = serde_json::from_slice(&read).map_err(|source| {
+        Error::request(PlacementError::Parse {
+            path: path.into(),
+            source,
+        })
+    })?;
 
     let mut uses = BTreeMap::<_, u64>::new();
     for (layer, expert, count) in told {
@@ -207,22 +264,26 @@ pub fn placed<X: Experts>(
     catalog: &ExpertCatalog<X>,
     owners: Owners,
     held: &[Held],
-) -> Result<Placement> {
+) -> Result<Placement, PlacementError> {
     let ranks = held.len();
     for (layer, experts) in catalog.layers() {
         let listed = owners.get(&layer).map_or(0, Vec::len);
         if listed < experts.count() {
-            return Err(Error::InvalidConfig(format!(
-                "the placement gives layer {layer}'s expert {listed} to no rank"
-            )));
+            return Err(PlacementError::Unassigned {
+                layer,
+                expert: listed,
+            });
         }
     }
     for (layer, owners) in &owners {
         let gone = (owners.iter().enumerate()).find(|(_, rank)| usize::from(**rank) >= ranks);
         if let Some((expert, rank)) = gone {
-            return Err(Error::InvalidConfig(format!(
-                "the placement gives layer {layer}'s expert {expert} to rank {rank}, of {ranks} ranks"
-            )));
+            return Err(PlacementError::Unknown {
+                layer: *layer,
+                expert,
+                rank: *rank,
+                ranks,
+            });
         }
     }
     let placement = Placement::new(0, owners);
@@ -377,16 +438,21 @@ mod tests {
             of(&[(0, vec![1, 0])]).unwrap(),
             Placement::new(0, [(0, vec![1, 0])].into())
         );
-        for (owners, why) in [
-            (vec![], "layer 0's expert 0 to no rank"),
-            (vec![(0, vec![1])], "layer 0's expert 1 to no rank"),
-            (
-                vec![(0, vec![1, 2])],
-                "layer 0's expert 1 to rank 2, of 2 ranks",
-            ),
-            (vec![(0, vec![0, 1])], "isn't among what rank 1 holds"),
-        ] {
-            assert_matches!(of(&owners), Err(Error::InvalidConfig(m)) if m.contains(why));
+        for (owners, expert) in [(vec![], 0), (vec![(0, vec![1])], 1)] {
+            assert_matches!(of(&owners),Err(PlacementError::Unassigned {layer:0,expert:missing}) if missing == expert);
         }
+        assert_matches!(
+            of(&[(0, vec![1, 2])]),
+            Err(PlacementError::Unknown {
+                layer: 0,
+                expert: 1,
+                rank: 2,
+                ranks: 2
+            })
+        );
+        assert_matches!(
+            of(&[(0, vec![0, 1])]),
+            Err(PlacementError::Missing { rank: 1, .. })
+        );
     }
 }

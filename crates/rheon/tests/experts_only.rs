@@ -11,6 +11,7 @@ use rheon::{
     Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Error, Lease, QueueId,
     ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
+    builder::BuildResult,
     builder::Served,
     cpu,
     family::Tensors,
@@ -257,7 +258,7 @@ fn alone(dir: &Path) -> Vec<u8> {
 
 /// The picks of the made-up model in `dir` on a rank that routes on the CPU, and of how the one that serves half of the experts on
 /// `backend` went.
-fn served_on(dir: &Path, backend: ExpertsOnly) -> (Result<Vec<u8>>, Result<Served>) {
+fn served_on(dir: &Path, backend: ExpertsOnly) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let (asks, answers) = inproc::link();
     let tensors = Checkpoint::read(dir).unwrap();
     thread::scope(|scope| {
@@ -277,7 +278,7 @@ fn served_on(dir: &Path, backend: ExpertsOnly) -> (Result<Vec<u8>>, Result<Serve
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })

@@ -21,7 +21,8 @@
 
 use std::{any, fs, path::Path};
 
-use rheon_core::{Error, Result};
+use super::ModelError;
+use rheon_core::{Result, error::Cause};
 use serde_json::Value;
 
 use super::family::{Family as _, Model};
@@ -60,7 +61,7 @@ pub struct Asked {
     /// Its type's name, which tells it from another model of its family.
     pub model: &'static str,
     tagged: fn(&Value) -> bool,
-    fits: fn(&Value) -> Result<bool>,
+    fits: fn(&Value) -> Result<bool, Cause>,
 }
 
 impl Asked {
@@ -80,7 +81,7 @@ impl Asked {
     }
 
     /// Whether its parser reads `document` as its config: `Ok(false)` for one of another model of its family.
-    pub fn fits(&self, document: &Value) -> Result<bool> {
+    pub fn fits(&self, document: &Value) -> Result<bool, Cause> {
         (self.fits)(document)
     }
 }
@@ -126,11 +127,20 @@ impl_models_tuple!(A, B, C, D, E, F, G, H);
 /// What `visit` gives for the model of the list `L` that the folder `dir` is: the one whose tags its `config.json` carries, or
 /// those of the family named `family`; either way, one whose family reads that config and that it fits. None, or more than one, is refused,
 /// naming what was found, before `visit` visits any.
-pub fn detect<L: Models<V>, V>(dir: &Path, family: Option<&str>, visit: V) -> Result<L::Output> {
+pub fn detect<L: Models<V>, V>(
+    dir: &Path,
+    family: Option<&str>,
+    visit: V,
+) -> Result<L::Output, ModelError> {
     let path = dir.join("config.json");
-    let failed = |what: String| Error::InvalidConfig(format!("{}: {what}", path.display()));
-    let text = fs::read_to_string(&path).map_err(|error| failed(error.to_string()))?;
-    let document: Value = serde_json::from_str(&text).map_err(|error| failed(error.to_string()))?;
+    let bytes = fs::read(&path).map_err(|source| ModelError::Read {
+        path: path.clone(),
+        source,
+    })?;
+    let document: Value = serde_json::from_slice(&bytes).map_err(|source| ModelError::Json {
+        path: path.clone(),
+        source,
+    })?;
     let all = L::asked();
     let built_in = || {
         let mut names = Vec::new();
@@ -146,10 +156,10 @@ pub fn detect<L: Models<V>, V>(dir: &Path, family: Option<&str>, visit: V) -> Re
             .filter(|(_, asked)| asked.name == name)
             .collect();
         if named.is_empty() {
-            return Err(Error::InvalidConfig(format!(
-                "a family {name:?} isn't built in: {}",
-                built_in()
-            )));
+            return Err(ModelError::Unknown {
+                name: name.into(),
+                available: built_in(),
+            });
         }
         named
     } else {
@@ -157,38 +167,39 @@ pub fn detect<L: Models<V>, V>(dir: &Path, family: Option<&str>, visit: V) -> Re
             .filter(|(_, asked)| asked.tagged(&document))
             .collect();
         if tagged.is_empty() {
-            let tag = |document: &Value| document["model_type"].clone();
-            return Err(failed(format!(
-                "tagged {} (`text_config`: {}), which no family built in is ({}); `--family` names one",
-                tag(&document),
-                tag(&document["text_config"]),
-                built_in()
-            )));
+            let tag = |document: &Value| Box::new(document["model_type"].clone());
+            return Err(ModelError::Tags {
+                path,
+                tag: tag(&document),
+                text: tag(&document["text_config"]),
+                available: built_in(),
+            });
         }
         tagged
     };
     // Of those, the ones that the config fits; a parser's error is kept if none does.
     let mut fitting = Vec::new();
-    let mut refused = Vec::new();
+    let mut refused = None;
     for (at, asked) in candidates {
         match asked.fits(&document) {
             Ok(true) => fitting.push((at, asked.model)),
-            Ok(false) => {}
-            Err(error) => refused.push(error),
+            Err(source) if refused.is_none() => refused = Some((asked.name, source)),
+            Err(_) | Ok(false) => {}
         }
     }
     match fitting.as_slice() {
         [(one, _)] => Ok(L::visit(*one, visit)),
-        [] => Err(refused
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| failed("no model of the family loads this config".into()))),
-        many => {
-            let models: Vec<_> = many.iter().map(|(_, model)| *model).collect();
-            Err(failed(format!(
-                "more than one model: [{}]",
-                models.join(", ")
-            )))
-        }
+        [] => Err(match refused {
+            Some((family, source)) => ModelError::Family {
+                path,
+                family,
+                source,
+            },
+            None => ModelError::Unsupported(path),
+        }),
+        many => Err(ModelError::Ambiguous {
+            path,
+            models: many.iter().map(|(_, model)| *model).collect(),
+        }),
     }
 }

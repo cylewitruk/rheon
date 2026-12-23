@@ -100,7 +100,7 @@ impl DiskRows {
     /// some bytes, their rows as many as each has. A tensor of a type without a [`DType`] is its bytes ([`of_bytes`](rheon_core::TensorDesc::of_bytes)),
     /// and its shards all of that type.
     pub fn open(dir: &Path, shards: &[String], reading: Reading) -> Result<Self> {
-        let (places, files) = Places::open(dir)?;
+        let (places, files) = Places::open(dir).map_err(Error::backend)?;
         let mut kind = None;
         let mut table = Vec::with_capacity(shards.len());
         let mut end = 0_u64;

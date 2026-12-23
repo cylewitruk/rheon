@@ -37,6 +37,7 @@ testing = [
 ]
 
 [dependencies]
+thiserror.workspace = true
 rheon-core.workspace = true
 rheon-backend-cpu = { workspace = true, optional = true }
 rheon-backend-cuda = { workspace = true, optional = true }

@@ -1,12 +1,16 @@
 //! Saving and going on: a run that stops goes on as if it hadn't, and a version that doesn't fit is refused, changing nothing.
 
 #[cfg(unix)]
+use std::error::Error as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::{collections::BTreeMap, fs};
 
 use rheon_core::{Error, Result, TensorDesc, TensorFile};
 use rheon_layers::base::decode;
 use rheon_train::{OWNER, Run, STATE, SavesState, TERMS};
+#[cfg(unix)]
+use rheon_weights_safetensors::{Error as FileError, PublishError};
 
 use super::*;
 
@@ -171,7 +175,7 @@ fn a_trainer_goes_on_from_a_save_whose_folder_failed_to_sync_after_the_manifests
     }
     let got = run.commit(generation, writer.count(), vec![owned]);
     mode(0o755);
-    assert_matches!(got, Err(Error::Backend(m)) if m.contains("isn't synced"));
+    assert_matches!(got, Err(Error::Operation(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()),Some(FileError::Publish(PublishError::Sync{..}))));
     assert_eq!(run.manifest().generation, generation);
     drop((run, writer));
     goes_on_as_never_stopped(&path);

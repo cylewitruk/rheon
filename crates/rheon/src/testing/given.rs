@@ -2,7 +2,8 @@
 
 use std::{fmt::Debug, fs, path::Path};
 
-use rheon_core::{Drive, ReadBack, Result};
+use crate::builder::BuildResult;
+use rheon_core::{Drive, ReadBack};
 use rheon_states::States;
 use rheon_testing::{
     baselines::{self, KeptBytes, Naming, Read},
@@ -83,7 +84,7 @@ pub struct Configs<'t, C> {
 pub fn holds_given_config<C: Clone + Debug, R: PartialEq + Debug>(
     dir: &Path,
     configs: &Configs<'_, C>,
-    run: impl Fn(&Path, ConfigSource<C>) -> Result<R>,
+    run: impl Fn(&Path, ConfigSource<C>) -> BuildResult<R>,
 ) -> R {
     let Configs {
         read,
@@ -120,7 +121,7 @@ pub fn holds_given_config<C: Clone + Debug, R: PartialEq + Debug>(
 }
 
 /// Fails unless `got` failed, saying `what`.
-fn assert_names<C: Debug, R: Debug>(got: Result<R>, what: &str, config: &C) {
+fn assert_names<C: Debug, R: Debug>(got: BuildResult<R>, what: &str, config: &C) {
     let error = got.expect_err(&format!("{config:?} taken")).to_string();
     assert!(error.contains(what), "{config:?}: {error}");
 }

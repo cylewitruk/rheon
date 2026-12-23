@@ -79,9 +79,7 @@ impl Defaults {
     pub fn from_folder(folder: &Path, fallback: Fallback<'_>) -> Result<Self> {
         let wrong = |what: String| Error::Request(format!("generation_config.json: {what}"));
         let engine = |error: rheon_core::Error| Error::Request(error.to_string());
-        let generation = settings(folder, "generation_config.json")
-            .map_err(engine)?
-            .unwrap_or(Value::Null);
+        let generation = settings(folder, "generation_config.json")?.unwrap_or(Value::Null);
         let defaults = Self::default();
         let float = |key: &str, default: f32| -> Result<f32> {
             match &generation[key] {

@@ -76,7 +76,6 @@ use crate::builder::{
     },
     guesser::Routers,
     link::MakeLink,
-    parts::failed,
     placement::{AssignExperts, Held, Owners},
     text::{HasText, HasTokenizer},
 };
@@ -339,9 +338,9 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// alone serves them:
 ///
 /// ```
-/// # use rheon::{Dense, Engine, Result, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, Engine, builder::BuildResult, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::{testing::{ExpertOps, MadeUpRouted}, transport::inproc::Server};
-/// # fn serving<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) -> Result<()>
+/// # fn serving<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) -> BuildResult<()>
 /// # where
 /// #     B: Prepare + ExpertOps,
 /// # {
@@ -1049,7 +1048,7 @@ impl<Q: FromFiles, W: 'static> FromFolder<Q> for MadeUpWith<W> {
         (config, _): (Config, &Value),
         options: &Options,
     ) -> Result<Prepared<'a, T, Q>> {
-        let model = serde_json::to_value(options).map_err(failed)?;
+        let model = serde_json::to_value(options).map_err(Error::request)?;
         Ok(Prepared {
             folder,
             config,
@@ -1101,10 +1100,10 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// can, as can none:
 ///
 /// ```
-/// # use rheon::{Dense, DenseLayout, Engine, Result, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, builder::BuildResult, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
-/// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) -> Result<()>
+/// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) -> BuildResult<()>
 /// # where
 /// #     B: Prepare + RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>,
 /// # {
@@ -1113,7 +1112,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 ///     .using_backend(backend)
 ///     .with_experts(|experts| experts.without_guesses())
 ///     .build()?;
-/// # ready.finish(Ok(()))
+/// # ready.finish(Ok(())).map_err(Into::into)
 /// # }
 /// ```
 ///

@@ -8,7 +8,8 @@ use std::{collections::BTreeMap, path::Path, thread};
 #[cfg(all(target_os = "macos", feature = "backend-metal"))]
 use rheon::metal::Backend as Metal;
 use rheon::{
-    DType, Dense, Engine, Error, FromFiles, Result, TensorFile,
+    DType, Dense, Engine, FromFiles, TensorFile,
+    builder::BuildResult,
     builder::tensors::{VisitForm, find_form},
     cpu::Backend,
     family::{ConfigSource, StoredAs, Tensors},
@@ -83,7 +84,7 @@ macro_rules! says {
             .build();
         built.and_then(|mut ready| {
             let got = said(ready.engine(), &PROMPT, NEW);
-            ready.finish(Ok(got))
+            ready.finish(Ok(got)).map_err(Into::into)
         })
     }};
 }
@@ -100,7 +101,7 @@ fn plain(tensors: Read<'_>) -> Tensors<'_, Checkpoint<Vec<u8>>, StoredAs<Dense>>
 }
 
 /// What the dense model in `dir` says in affine.
-fn dense_affine(dir: &Path) -> Result<Said> {
+fn dense_affine(dir: &Path) -> BuildResult<Said> {
     says!(MadeUp, dir, affine, Settings::default())
 }
 
@@ -112,10 +113,8 @@ fn dense_folder(file: &TensorFile, more: &Value) -> Folder {
 
 /// Checks that `got` is refused, saying each of `parts`.
 #[track_caller]
-fn refused<T>(got: Result<T>, parts: &[&str]) {
-    let Err(Error::InvalidConfig(why) | Error::Shape(why)) = got.map(drop) else {
-        panic!("not refused: {parts:?}");
-    };
+fn refused<T, E: ToString>(got: Result<T, E>, parts: &[&str]) {
+    let why = got.map(drop).unwrap_err().to_string();
     for part in parts {
         assert!(why.contains(part), "{why}: {part}");
     }
@@ -347,7 +346,7 @@ fn other_numbers_of_as_many_bits_a_group_are_refused_by_a_matrixs_columns() {
 
 /// Runs a routing rank over `lead` and a serving rank over `helper`, both in affine, in one process: what the routing rank says, or why
 /// each failed.
-fn two_ranks(lead: &Path, helper: &Path) -> (Result<Said>, Result<()>) {
+fn two_ranks(lead: &Path, helper: &Path) -> (BuildResult<Said>, BuildResult<()>) {
     let (asks, answers) = inproc::link();
     let (lead_tensors, helper_tensors) = (
         Checkpoint::read(lead).unwrap(),
@@ -371,7 +370,7 @@ fn two_ranks(lead: &Path, helper: &Path) -> (Result<Said>, Result<()>) {
             .build()
             .and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })

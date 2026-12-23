@@ -1,6 +1,9 @@
 //! The tokens that end a checkpoint's replies.
 
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use rheon_core::{Error, Result};
 use serde_json::Value;
@@ -9,7 +12,9 @@ use serde_json::Value;
 /// `config.json`'s (its own, else its text model's), as transformers' `generate` resolves them; `None` if neither names any. A file that exists but isn't a JSON
 /// object, or an id that isn't one, is an error.
 pub fn checkpoint_ends(folder: &Path) -> Result<Option<Vec<u32>>> {
-    let generation = settings(folder, "generation_config.json")?.unwrap_or(Value::Null);
+    let generation = settings(folder, "generation_config.json")
+        .map_err(Error::request)?
+        .unwrap_or(Value::Null);
     ends_after(folder, &generation, Fallback::ConfigJson)
 }
 
@@ -34,7 +39,7 @@ pub fn ends_after(
     }
     let given = match fallback {
         Fallback::Given(ends) => return Ok(Some(ends.to_vec())),
-        Fallback::ConfigJson => settings(folder, "config.json")?,
+        Fallback::ConfigJson => settings(folder, "config.json").map_err(Error::request)?,
     };
     match given {
         Some(config) => match ends_in(&config, "config.json")? {
@@ -50,17 +55,44 @@ fn ends_in(file: &Value, name: &str) -> Result<Option<Vec<u32>>> {
         .map_err(|what| Error::InvalidConfig(format!("{name}'s eos_token_id: {what}")))
 }
 
+/// A JSON settings document could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsFileError {
+    /// Reading the file failed.
+    #[error("{path:?}: {source}")]
+    Read {
+        /// File path.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: io::Error,
+    },
+    /// The document is not valid JSON.
+    #[error("{path:?}: {source}")]
+    Json {
+        /// File path.
+        path: PathBuf,
+        /// Original parser failure.
+        source: serde_json::Error,
+    },
+    /// The document is not an object.
+    #[error("{0:?}: not a JSON object")]
+    Object(PathBuf),
+}
+
 /// A checkpoint's settings file as a JSON object; `None` if there is none.
-pub fn settings(folder: &Path, name: &str) -> Result<Option<Value>> {
-    let wrong = |what: String| Error::InvalidConfig(format!("{name}: {what}"));
-    let text = match fs::read_to_string(folder.join(name)) {
-        Ok(text) => text,
+pub fn settings(folder: &Path, name: &str) -> Result<Option<Value>, SettingsFileError> {
+    let path = folder.join(name);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(wrong(error.to_string())),
+        Err(source) => return Err(SettingsFileError::Read { path, source }),
     };
-    let file: Value = serde_json::from_str(&text).map_err(|error| wrong(error.to_string()))?;
+    let file: Value = serde_json::from_slice(&bytes).map_err(|source| SettingsFileError::Json {
+        path: path.clone(),
+        source,
+    })?;
     if !file.is_object() {
-        return Err(wrong("not a JSON object".into()));
+        return Err(SettingsFileError::Object(path));
     }
     Ok(Some(file))
 }

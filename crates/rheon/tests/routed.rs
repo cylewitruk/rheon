@@ -16,7 +16,7 @@ use std::{
 use jaccl_rs::fake::{Fabric, Stage};
 use rheon::{
     Dense, Engine, Error, Result,
-    builder::{Ready, Served, placement::HelperShare},
+    builder::{BuildError, BuildResult, Ready, Served, placement::HelperShare},
     cpu,
     family::Tensors,
     safetensors::Checkpoint,
@@ -149,7 +149,7 @@ fn ranks(
     edges: &[(usize, usize)],
     roles: Vec<Role>,
     run: Run,
-) -> Vec<Result<Came>> {
+) -> Vec<BuildResult<Came>> {
     let (fabric, edges) = (Arc::clone(fabric), edges.to_vec());
     let (came, coming) = mpsc::channel();
     thread::spawn(move || {
@@ -244,7 +244,7 @@ fn placed() -> Place {
 /// Checks that the routing rank said `want`, and that each serving rank answered exactly the exchanges it was sent once ranks were
 /// built, mapped through `peers`, the routing rank's peers in the order the builder numbers them. The serving ranks, by builder rank.
 #[track_caller]
-fn one_ranks(came: Vec<Result<Came>>, peers: &[usize], want: &Gave) -> BTreeMap<u16, Served> {
+fn one_ranks(came: Vec<BuildResult<Came>>, peers: &[usize], want: &Gave) -> BTreeMap<u16, Served> {
     let mut exchanges = None;
     let mut served = BTreeMap::new();
     for (rank, came) in came.into_iter().enumerate() {
@@ -345,7 +345,7 @@ fn the_path_an_exchange_takes_changes_no_byte() {
 
 /// Checks that every rank failed, soon: the rank `failing` with `why`, every other with it or let go.
 #[track_caller]
-fn all_fail(began: Instant, came: Vec<Result<Came>>, failing: usize, why: &str) {
+fn all_fail(began: Instant, came: Vec<BuildResult<Came>>, failing: usize, why: &str) {
     assert!(began.elapsed() < SOON, "took {:?}", began.elapsed());
     for (rank, came) in came.into_iter().enumerate() {
         let error = came.map(drop).unwrap_err();
@@ -353,7 +353,11 @@ fn all_fail(began: Instant, came: Vec<Result<Came>>, failing: usize, why: &str) 
         if rank == failing {
             assert!(said, "rank {rank}: {error}");
         } else {
-            assert!(error.is_lost() || said, "rank {rank}: {error}");
+            assert!(
+                matches!(&error, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost())
+                    || said,
+                "rank {rank}: {error}"
+            );
         }
     }
 }
@@ -415,7 +419,8 @@ fn a_rank_that_fails_lets_every_other_go_soon() {
     for (rank, came) in came.into_iter().enumerate() {
         let error = came.map(drop).unwrap_err();
         assert!(
-            error.is_lost() || error.to_string().contains("injected"),
+            matches!(&error, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost())
+                || error.to_string().contains("injected"),
             "rank {rank}: {error}"
         );
     }

@@ -209,7 +209,7 @@ macro_rules! two_say {
                 .build();
             let got = built.and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, 8);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
             let served = serving.join().unwrap();
             (got, served)

@@ -14,7 +14,8 @@ use std::{
 };
 
 use rheon::{
-    Engine, Result,
+    Engine,
+    builder::BuildResult,
     builder::Served,
     cpu::Backend,
     family::{ConfigSource, Tensors},
@@ -176,7 +177,11 @@ fn lacks(name: &str, layer: usize, held: &[usize]) -> bool {
 
 /// What a routing rank of `lead` says that serving ranks of `helpers` run experts for, each rank guessing tokens if `drafts`, and what
 /// each of these did, or why each failed. Alone if there are none.
-fn ranks(lead: &Path, helpers: &[&Path], drafts: bool) -> (Result<Vec<u8>>, Vec<Result<Served>>) {
+fn ranks(
+    lead: &Path,
+    helpers: &[&Path],
+    drafts: bool,
+) -> (BuildResult<Vec<u8>>, Vec<BuildResult<Served>>) {
     let settings = || {
         let drafts = format!("model.drafts={drafts}");
         let changes = [
@@ -201,7 +206,7 @@ fn ranks(lead: &Path, helpers: &[&Path], drafts: bool) -> (Result<Vec<u8>>, Vec<
     if helpers.is_empty() {
         let got = routing().build().and_then(|mut ready| {
             let got = picks(ready.engine(), &prompt, 8);
-            ready.finish(Ok(got))
+            ready.finish(Ok(got)).map_err(Into::into)
         });
         return (got, Vec::new());
     }
@@ -223,7 +228,7 @@ fn ranks(lead: &Path, helpers: &[&Path], drafts: bool) -> (Result<Vec<u8>>, Vec<
         let got = routing().routing_over(asks, |ranks| ranks).build();
         let got = got.and_then(|mut ready| {
             let got = picks(ready.engine(), &prompt, 8);
-            ready.finish(Ok(got))
+            ready.finish(Ok(got)).map_err(Into::into)
         });
         let served = serving.into_iter().map(|rank| rank.join().unwrap());
         (got, served.collect())
@@ -293,7 +298,7 @@ fn given(
     changes: &[&str],
     prompt: &[u32],
     source: ConfigSource<Config>,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+) -> BuildResult<(Vec<u8>, Vec<u8>)> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
@@ -308,7 +313,7 @@ fn given(
         prompt,
     );
     let picked = picks(ready.engine(), prompt, 8);
-    ready.finish(Ok((kept, picked)))
+    ready.finish(Ok((kept, picked))).map_err(Into::into)
 }
 
 /// The config that the folder `dir`'s `config.json` reads as.
@@ -397,7 +402,7 @@ fn ranks_rounding_natively_agree_on_the_configs_they_read() {
             .build();
         let got = ready.and_then(|mut ready| {
             let got = picks(ready.engine(), &LONG, 8);
-            ready.finish(Ok(got))
+            ready.finish(Ok(got)).map_err(Into::into)
         });
         (got, served.join().unwrap())
     });

@@ -242,7 +242,8 @@ where
     fn load(&self, case: &Case, folder: &Path) -> rheon_core::Result<Ready<B, X>> {
         let path = folder.join("weights.safetensors");
         // SAFETY: the inputs are put in place whole, and nobody changes them.
-        let source = Stacked(unsafe { Safetensors::map(&path) }?);
+        let source =
+            Stacked(unsafe { Safetensors::map(&path) }.map_err(rheon_core::Error::backend)?);
         let sizes = case.sizes;
         let params = SwigluParams {
             dtype: case.activations.dtype(),

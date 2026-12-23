@@ -1075,6 +1075,7 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1182,6 +1183,7 @@ dependencies = [
  "rheon-tokens",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1192,6 +1194,7 @@ dependencies = [
  "rheon-settings",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1295,6 +1298,7 @@ dependencies = [
  "rand_philox",
  "rheon-core",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1305,6 +1309,7 @@ dependencies = [
  "rheon-core",
  "rheon-layers",
  "rheon-sample",
+ "thiserror",
 ]
 
 [[package]]
@@ -1316,6 +1321,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_path_to_error",
+ "thiserror",
 ]
 
 [[package]]
@@ -1342,6 +1348,7 @@ name = "rheon-transport"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "thiserror",
 ]
 
 [[package]]
@@ -1354,6 +1361,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]

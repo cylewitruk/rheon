@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+thiserror.workspace = true
 rand_philox = { version = "0.2.2", default-features = false }
 rheon-core.workspace = true
 serde_json.workspace = true

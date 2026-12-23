@@ -4,8 +4,8 @@
 use std::{collections::BTreeMap, path::Path};
 
 use rheon_core::{
-    Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertLayout, Experts, Numbers,
-    RecordArithmetic, Result,
+    DType, Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertLayout, Experts,
+    Numbers, RecordArithmetic, Result, WeightArithmetic, error::Cause,
 };
 use rheon_layers::{
     base::Reads,
@@ -17,10 +17,125 @@ use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use super::sections::{EngineSettings, Validation};
+use super::{BuildResult, placement::PlacementError};
 
-/// Fails naming `error`, as a setting that doesn't work.
-pub fn failed(error: impl std::fmt::Display) -> Error {
-    Error::InvalidConfig(error.to_string())
+/// A disagreement between the local model and a peer.
+#[derive(Debug, thiserror::Error)]
+pub enum AgreementError {
+    /// The shared configuration cannot be read by the selected family.
+    #[error("{family}'s config: {source}")]
+    Family {
+        /// Family used by this rank.
+        family: &'static str,
+        /// Original parser failure.
+        source: Cause,
+    },
+    /// The agreement is malformed.
+    #[error("invalid model agreement: {0}")]
+    Document(#[from] serde_json::Error),
+    /// One rank did not send a settings object.
+    #[error("shared settings that can't be read")]
+    Shared,
+    /// The ranks use different settings.
+    #[error("the hosts' {key} differ: {here} here, {there} there")]
+    Setting {
+        /// Setting name.
+        key: String,
+        /// Local value.
+        here: Box<Value>,
+        /// Peer value.
+        there: Box<Value>,
+    },
+    /// The ranks use different arithmetic.
+    #[error("the hosts' experts' arithmetic differ: {here:?} here, {there:?} there")]
+    Arithmetic {
+        /// Local arithmetic.
+        here: Numbers,
+        /// Peer arithmetic.
+        there: Numbers,
+    },
+    /// An expert is stored differently on the two ranks.
+    #[error("the hosts' experts of layer {} differ: expert {} is {here:?} here, {there:?} there", .key.layer, .key.expert)]
+    Expert {
+        /// Expert in question.
+        key: ExpertKey,
+        /// Local formats.
+        here: Vec<String>,
+        /// Peer formats.
+        there: Vec<String>,
+    },
+    /// The ranks requested different checks.
+    #[error("the hosts' validation differ: {} here, {} there", json!(.here), json!(.there))]
+    Level {
+        /// Local level.
+        here: Validation,
+        /// Peer level.
+        there: Validation,
+    },
+    /// The ranks selected different models.
+    #[error("the hosts' model settings differ")]
+    Model,
+    /// The routing rank has no configuration to send.
+    #[error(
+        "the rank that routes tells the others its folder's config.json, which it doesn't have"
+    )]
+    Missing,
+    /// The file would select another model.
+    #[error(
+        "the rank that routes tells the others its folder's config.json, which doesn't read as its config, given in code"
+    )]
+    Different,
+}
+
+/// A model and its expert implementation do not fit together.
+#[derive(Debug, thiserror::Error)]
+pub enum ExpertError {
+    /// A backend cannot read one matrix.
+    #[error(
+        "{name}, stored as {layout}, with {weights:?} weights and {dtype:?} activations: {source}"
+    )]
+    Matrix {
+        /// Matrix name.
+        name: String,
+        /// Backend layout description.
+        layout: String,
+        /// Arithmetic applied to the weights.
+        weights: WeightArithmetic,
+        /// Activation type.
+        dtype: DType,
+        /// Backend refusal.
+        source: Error,
+    },
+    /// The implementation rejected the layer.
+    #[error("layer {layer}'s experts: {source}")]
+    Layer {
+        /// Layer index.
+        layer: u16,
+        /// Implementation refusal.
+        source: Error,
+    },
+    /// The remote matrix has the wrong format.
+    #[error("{name} isn't stored as {expected}")]
+    Format {
+        /// Matrix name.
+        name: String,
+        /// Expected format.
+        expected: &'static str,
+    },
+    /// A peer described incompatible weights.
+    #[error("layer {}'s expert {}: {source}", .key.layer, .key.expert)]
+    Description {
+        /// Expert in question.
+        key: ExpertKey,
+        /// Original mismatch.
+        source: Error,
+    },
+    /// The spec omits a routed layer.
+    #[error("layer {layer}'s experts aren't the spec's")]
+    Spec {
+        /// Layer index.
+        layer: u16,
+    },
 }
 
 /// Where an engine's end tokens are read, beside its model's own.
@@ -45,7 +160,8 @@ pub fn engine_settings(
         Ending::Own => None,
         Ending::Files(dir) => rheon_sample::checkpoint_ends(dir)?,
         Ending::Given(dir) => {
-            let generation = rheon_sample::settings(dir, "generation_config.json")?;
+            let generation =
+                rheon_sample::settings(dir, "generation_config.json").map_err(Error::request)?;
             let given = Fallback::Given(model);
             rheon_sample::ends_after(dir, &generation.unwrap_or_default(), given)?
         }
@@ -59,13 +175,13 @@ pub fn engine_settings(
 }
 
 /// Whether rank `rank` has, by `has`, every expert that `placement` gives it; if not, the first it lacks is named.
-pub fn holds(placement: &Placement, rank: u16, has: impl Fn(ExpertKey) -> bool) -> Result<()> {
+pub fn holds(
+    placement: &Placement,
+    rank: u16,
+    has: impl Fn(ExpertKey) -> bool,
+) -> Result<(), PlacementError> {
     let lacked = placement.keys_of(rank).find(|&key| !has(key));
-    lacked.map_or(Ok(()), |key| {
-        Err(Error::InvalidConfig(format!(
-            "{key:?} isn't among what rank {rank} holds"
-        )))
-    })
+    lacked.map_or(Ok(()), |key| Err(PlacementError::Missing { key, rank }))
 }
 
 /// Fails if a matrix of one of the experts of `catalog` that `keys` name, those a rank runs, is stored as no kernel of `backend`
@@ -76,7 +192,7 @@ pub fn reads<B: Reads<ExpertLayout<X>>, X: Experts>(
     catalog: &ExpertCatalog<X>,
     keys: impl IntoIterator<Item = ExpertKey>,
     arithmetic: &impl ExpertArithmetic<X>,
-) -> Result<()> {
+) -> BuildResult<()> {
     let mut layers: BTreeMap<u16, Vec<RecordArithmetic>> = BTreeMap::new();
     for key in keys {
         let dtype = X::Kind::activations(catalog.layer(key.layer)?.params()).dtype;
@@ -86,11 +202,13 @@ pub fn reads<B: Reads<ExpertLayout<X>>, X: Experts>(
         for record in records.iter() {
             check_reads(backend, layout, dtype, record).map_err(|(at, e)| {
                 let (name, matrix) = (&names[at], &layout.matrices()[at]);
-                Error::InvalidConfig(format!(
-                    "{name}, stored as {:?}, with {:?} weights and {dtype:?} activations: {e}",
-                    matrix.layout,
-                    record.at(at)
-                ))
+                ExpertError::Matrix {
+                    name: name.to_owned(),
+                    layout: format!("{:?}", matrix.layout),
+                    weights: record.at(at),
+                    dtype,
+                    source: e,
+                }
             })?;
         }
     }
@@ -102,7 +220,7 @@ pub fn reads<B: Reads<ExpertLayout<X>>, X: Experts>(
 pub fn runs<B: MoeCombine, X: Experts<By: RunsExperts<B, X>>>(
     catalog: &ExpertCatalog<X>,
     keys: &[ExpertKey],
-) -> Result<()> {
+) -> BuildResult<()> {
     let mut last = None;
     for layer in keys.iter().map(|key| key.layer) {
         // A layer's keys are asked of once in a row.
@@ -110,8 +228,10 @@ pub fn runs<B: MoeCombine, X: Experts<By: RunsExperts<B, X>>>(
             continue;
         }
         let params = catalog.layer(layer)?.params();
-        X::By::check(params)
-            .map_err(|error| Error::InvalidConfig(format!("layer {layer}'s experts: {error}")))?;
+        X::By::check(params).map_err(|error| ExpertError::Layer {
+            layer,
+            source: error,
+        })?;
     }
     Ok(())
 }
@@ -157,15 +277,17 @@ pub fn check(
     arithmetic: &Numbers,
     quantized: &Quantized,
 ) -> Result<()> {
-    let theirs = levels_agree(theirs, Validation::Strict)?;
+    let theirs = levels_agree(theirs, Validation::Strict).map_err(Error::request)?;
     agrees(&theirs["model"])?;
-    let there = Quantized::deserialize(&theirs["experts"]).map_err(failed)?;
-    let their_arithmetic = Numbers::deserialize(&theirs["arithmetic"]).map_err(failed)?;
+    let there = Quantized::deserialize(&theirs["experts"])
+        .map_err(AgreementError::from)
+        .map_err(Error::request)?;
+    let their_arithmetic = Numbers::deserialize(&theirs["arithmetic"])
+        .map_err(AgreementError::from)
+        .map_err(Error::request)?;
     let (ours, theirs) = (shared.as_object(), theirs["shared"].as_object());
     let (Some(ours), Some(theirs)) = (ours, theirs) else {
-        return Err(Error::InvalidConfig(
-            "shared settings that can't be read".into(),
-        ));
+        return Err(Error::request(AgreementError::Shared));
     };
     let keys = ours
         .keys()
@@ -174,41 +296,44 @@ pub fn check(
         .into_iter()
         .find(|key| ours.get(*key) != theirs.get(*key))
     {
-        return Err(Error::InvalidConfig(format!(
-            "the hosts' {key} differ: {} here, {} there",
-            ours.get(key).unwrap_or(&Value::Null),
-            theirs.get(key).unwrap_or(&Value::Null)
-        )));
+        return Err(Error::request(AgreementError::Setting {
+            key: key.clone(),
+            here: Box::new(ours.get(key).cloned().unwrap_or_default()),
+            there: Box::new(theirs.get(key).cloned().unwrap_or_default()),
+        }));
     }
     if their_arithmetic != *arithmetic {
-        return Err(Error::InvalidConfig(format!(
-            "the hosts' experts' arithmetic differ: {arithmetic:?} here, {their_arithmetic:?} there"
-        )));
+        return Err(Error::request(AgreementError::Arithmetic {
+            here: arithmetic.clone(),
+            there: their_arithmetic,
+        }));
     }
     if let Some((key, [here, there])) = differing(quantized, &there) {
-        return Err(Error::InvalidConfig(format!(
-            "the hosts' experts of layer {} differ: expert {} is {here:?} here, {there:?} there",
-            key.layer, key.expert
-        )));
+        return Err(Error::request(AgreementError::Expert {
+            key,
+            here: here.to_vec(),
+            there: there.to_vec(),
+        }));
     }
     Ok(())
 }
 
 /// Checks `theirs`, as the rank that routes told it, at the trusting level: their level alone.
 pub fn trusts(theirs: &[u8]) -> Result<()> {
-    levels_agree(theirs, Validation::Trust).map(drop)
+    levels_agree(theirs, Validation::Trust)
+        .map(drop)
+        .map_err(Error::request)
 }
 
 /// `theirs`, read, if the level it says is `ours`; else fails naming both.
-fn levels_agree(theirs: &[u8], ours: Validation) -> Result<Value> {
-    let theirs: Value = serde_json::from_slice(theirs).map_err(failed)?;
-    let level = Validation::deserialize(&theirs["validation"]).map_err(failed)?;
+fn levels_agree(theirs: &[u8], ours: Validation) -> Result<Value, AgreementError> {
+    let theirs: Value = serde_json::from_slice(theirs)?;
+    let level = Validation::deserialize(&theirs["validation"])?;
     if level != ours {
-        return Err(Error::InvalidConfig(format!(
-            "the hosts' validation differ: {} here, {} there",
-            json!(ours),
-            json!(level)
-        )));
+        return Err(AgreementError::Level {
+            here: ours,
+            there: level,
+        });
     }
     Ok(theirs)
 }
@@ -216,9 +341,7 @@ fn levels_agree(theirs: &[u8], ours: Validation) -> Result<Value> {
 /// Fails unless `theirs`, another rank's config, as this rank reads it, is this rank's own, `config`.
 pub fn agrees<C: PartialEq>(theirs: &C, config: &C) -> Result<()> {
     if theirs != config {
-        return Err(Error::InvalidConfig(
-            "the hosts' model settings differ".into(),
-        ));
+        return Err(Error::request(AgreementError::Model));
     }
     Ok(())
 }
@@ -362,7 +485,7 @@ mod tests {
         let placement = alone(&catalog);
         holds(&placement, 0, |_| true).unwrap();
         let got = holds(&placement, 0, |key| key.expert == 0);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("rank 0"));
+        assert_matches!(got, Err(PlacementError::Missing { rank: 0, .. }));
     }
 
     /// Of a catalog's experts, which ones a rank runs with its weights' choices: those of the paletted affine format.
@@ -372,11 +495,17 @@ mod tests {
 
         use rheon_backend_metal::Backend;
         use rheon_core::{
-            DType, Error,
+            DType,
             WeightArithmetic::{Fused, Rounded, Stored},
         };
 
-        use crate::{builder::parts::reads, testing::paletted as fixture};
+        use crate::{
+            builder::{
+                BuildError,
+                parts::{ExpertError, reads},
+            },
+            testing::paletted as fixture,
+        };
 
         /// Expert 1 of two is paletted: products read it with any weights, decoded where they don't read it in place. Both need activations
         /// of their scales' type, which Metal reads.
@@ -396,9 +525,7 @@ mod tests {
             for (scales, first) in [(DType::F16, "e0.gate"), (DType::F32, "e0.gate")] {
                 let catalog = fixture::experts(scales);
                 let got = reads(&backend, &catalog, all(), &fixture::flat(&[Fused]));
-                let Err(Error::InvalidConfig(message)) = got else {
-                    panic!("{got:?}")
-                };
+                let message = got.unwrap_err().to_string();
                 assert!(message.starts_with(first), "{scales:?}: {message}");
                 let got = reads(
                     &backend,
@@ -406,7 +533,7 @@ mod tests {
                     [fixture::KEYS[1]],
                     &fixture::flat(&[Fused]),
                 );
-                assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("Paletted"), "{scales:?}");
+                assert_matches!(got, Err(BuildError::Expert(ExpertError::Matrix{layout,..})) if layout.contains("Paletted"), "{scales:?}");
             }
         }
 

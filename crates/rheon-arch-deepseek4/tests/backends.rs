@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use rheon::{
-    Engine, Result, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint,
+    Engine, builder::BuildResult, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint,
     testing::loads_routed,
 };
 use rheon_arch_deepseek4::family::DeepSeek4;
@@ -15,13 +15,13 @@ type Source = Checkpoint<Vec<u8>>;
 /// The builder's steps over DeepSeek-V4.1 on a backend, alone, taking ids. Compiled for the backend, and never run.
 macro_rules! builds_on {
     ($backend:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
             loads_routed::<$backend, DeepSeek4, BlockFloat>();
             let ids = Engine::for_model::<DeepSeek4>()
                 .with_tensors(folder.stored_as::<BlockFloat>())
                 .using_backend(backend)
                 .build()?;
-            ids.finish(Ok(()))
+            ids.finish(Ok(())).map_err(Into::into)
         };
     };
 }

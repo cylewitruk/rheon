@@ -142,11 +142,11 @@ where
 /// Aborts every link of `links` for `error` and stops each that isn't stopped yet, so that the ranks at their other ends return at
 /// once, and closes each with `close` once nothing else holds it, for a rank that routes that failed before it ran. Whatever that
 /// comes to, `error` is returned.
-pub fn give_up<L: Requests, T>(
+pub fn give_up<L: Requests, T, E: std::fmt::Display>(
     links: impl IntoIterator<Item = Arc<L>>,
     close: impl Fn(L, Option<Instant>) -> Result<()>,
-    error: Error,
-) -> Result<T> {
+    error: E,
+) -> Result<T, E> {
     let until = Instant::now() + SHUTDOWN;
     let links: Vec<_> = links.into_iter().collect();
     let why = error.to_string();
