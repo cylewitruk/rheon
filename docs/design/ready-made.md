@@ -129,7 +129,7 @@ input.
 | **Weigh** (`Weigh`) | `OfScores` (divided by their sum or not, scaled), `SoftmaxOfPicks`. One's own |
 | **Expert** (`Expert`) | `Swiglu`. Any written in steps (`Formula`, run `ByParts`): CPU, CUDA. One's own, with a `RunsExperts` |
 | **Run** | `Own` (the backend's kernels), `ByParts`. From routes that stay on the device (`RunsRouted`): CPU, Metal; a way of making it of the backend, the catalog and the store (`MakeRouted`: `OnHost`, `Listed`, `Early`) |
-| **In a spec** | `RoutedExperts<K, R, W, E>`, of `Swiglu` (described as a gated feed is) or one's own (`DescribesExpert`) and `Parted` or `Packed` with `OfScores` (`RouteSpec`, `OfScoresSpec`), `Parted` picking the best or by a table of tokens its description holds (`TokenTable`), or `Fused` with a bias to pick by (`FusedSpec`), run as `W` says (`OnHost`, `Listed`, `Early`), each block as `E` does (`Own`, or `ByParts`, its routes landing on the host): Qwen3.5's, Qwen4's, DeepSeek-V4.1's. A bias to pick by (`RouterSpec::pick`, `Parted` routes, DeepSeek-V4.1's); a shared expert in the sum where the experts weigh their own picks (DeepSeek-V4.1's) |
+| **In a spec** | `RoutedExperts<K, R, W, E>`, of `Swiglu` (described as a gated feed is) or one's own (`DescribesExpert`) and `Parted` or `Packed` with `OfScores` (`RouteSpec`, `OfScoresSpec`), `Parted` picking the best or by a table of tokens its description holds (`TokenTable`), or `Fused` with a bias to pick by (described as they are, its logits and weights unrounded, its epsilon its kernel's), run as `W` says (`OnHost`, `Listed`, `Early`), each block as `E` does (`Own`, or `ByParts`, its routes landing on the host): Qwen3.5's, Qwen4's, DeepSeek-V4.1's; experts declared for their records alone (`Spec::declare_records`, Qwen4's layer that guesses). A bias to pick by (`RouterSpec::pick`, `Parted` routes, DeepSeek-V4.1's); a shared expert in the sum where the experts weigh their own picks (DeepSeek-V4.1's) |
 | **Record layout** | One for all experts, or each its own |
 | **Order of adding up** | By expert id, by pick (`CombineOrder`) |
 | **Beside them** | Nothing, a shared expert (GLM-5, DeepSeek), a gated one (`Scaled`, Qwen) |
@@ -165,7 +165,7 @@ inside GLM-5's index.
 | Scaled embedding; squashed scores | | Gemma | Not built |
 | Inputs for every layer | | Gemma 3n | Not built |
 | Parts that add what they make of the step's tokens | `TokenPart`: `NGrams`, n-grams hashed into tables in memory or on disk; `arch-deepseek4`'s own `NGrams`, of compressed ids, its tables with scales | Qwen4; DeepSeek-V4.1 | Qwen4's: CPU, Metal. DeepSeek-V4.1's: built |
-| A layer that guesses the next token (MTP) | `DraftJoin`: `StreamJoin`, fed the trunk's streams (in a spec, `StreamJoinSpec`); `ConcatJoin` (GLM-5's), fed its rows merged, its own residual plain | DeepSeek-V3, GLM-5, Qwen4 | Built |
+| A layer that guesses the next token (MTP) | `DraftJoin`: `StreamJoin`, fed the trunk's streams (in a spec, `StreamJoinSpec`); `ConcatJoin` (GLM-5's), fed its rows merged, its own residual plain (in a spec, `ConcatJoinSpec`) | DeepSeek-V3, GLM-5, Qwen4 | Built |
 | One's own | `Ends`, `TokenPart`, `DraftJoin` | | Built |
 
 ## How it is run
@@ -206,7 +206,7 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 | **Adapters** | None; LoRA, as a term beside a product (`LowRank`), with a trainer on the CPU ([Training](training.md)). Other kinds: not built |
 | **Activation type** | `bf16`, `f32`. `f16`: not built |
 | **Arithmetic** | `Replay`: CPU, Metal. `Native`: built; CUDA has only this. Which weights a product uses: stored, rounded, fused, chosen by the model for a step's shape (`Model::arithmetic`). A portable profile: not built |
-| **Exact claims** | Traits that record that a part is deterministic and independent of the batch: `ExactOn` for a model on a backend (GLM-5's), `Exact*` for op families. A mode that refuses what isn't claimed: not built |
+| **Exact claims** | Traits that record that a part is deterministic and independent of the batch and of cuts: `ExactOn` for a model on a backend (GLM-5's, Llama's, Qwen3.5's and Qwen4's, dense and with experts, on the CPU, and in `Dense` on Metal), `ExactPiece` for a model's pieces, of which a model composed in code is exact, `Exact*` for op families. A mode that refuses what isn't claimed: not built |
 | **Observer** | None, hooks on each step (`Observe`), marks of the exchanges between ranks |
 | **Backend** | CPU, Metal, CUDA. One's own |
 

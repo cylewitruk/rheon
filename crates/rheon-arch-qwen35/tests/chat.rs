@@ -11,7 +11,7 @@ use rheon_chat::{
     testing::{self, Fixture},
 };
 use rheon_sample::Limit;
-use rheon_tokens::Tokens;
+use rheon_tokens::{Specials, Tokens};
 use serde_json::{Value, json};
 
 fn fixture() -> Fixture {
@@ -51,6 +51,44 @@ fn every_conversation_encodes_to_transformers_ids() {
         assert!(encoded.prefix < encoded.ids.len());
         Ok(encoded.ids.into())
     });
+}
+
+#[test]
+#[ignore = "needs Qwen3.5's tokenizer files in the Hugging Face cache"]
+fn a_calls_values_are_read_by_their_schemas_types() {
+    let format = chat::format(&fixture().checkpoint()).unwrap();
+    let tokens = format.tokens();
+    let end = tokens.added("<|im_end|>").unwrap();
+    let prompt = tokens.encode("<think>\n", Specials::Allowed).unwrap();
+    let text = "</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\n2024-01-02\n</parameter>\n\
+                <parameter=days>\n-5\n</parameter>\n<parameter=precision>\n907.3038322028689\n</parameter>\n\
+                <parameter=where>\n{\"lat\": 1, \"lon\": 99999999999999999999}\n</parameter>\n</function>\n</tool_call>";
+    let mut ids = tokens.encode(text, Specials::Allowed).unwrap();
+    ids.push(end);
+    // A city that may be an integer too, as the first type the text is tried as.
+    let mut tools = testing::tools("weather");
+    tools[0].function["parameters"]["properties"]["city"]["type"] = json!(["integer", "string"]);
+    let reply = testing::read_whole(&format, &prompt, &ids, &tools, end);
+    let call = reply.calls().next().unwrap();
+
+    // Text, a signed integer and a float as written; an object past 64 bits stays text, and the call says so.
+    let (precision, place) = (
+        907.303_832_202_868_9,
+        r#"{"lat": 1, "lon": 99999999999999999999}"#,
+    );
+    assert_eq!(
+        Value::Object(call.arguments.clone()),
+        json!({"city": "2024-01-02", "days": -5, "precision": precision, "where": place})
+    );
+    let refused = |key: &str| {
+        let argument = format!("argument {key:?}: ");
+        (call.problems.iter()).any(|p| p.starts_with(&argument) && p.contains("whole number"))
+    };
+    assert!(
+        refused("where") && !refused("city") && !refused("days"),
+        "{:?}",
+        call.problems
+    );
 }
 
 #[test]

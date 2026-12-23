@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::{assert_matches, collections::HashMap, sync::Arc};
+use std::{assert_matches, collections::HashMap, ops::Range, sync::Arc};
 
 use common::{Case, NAMED_TYPES, bits, buffer, empty, read, round, run, values};
 use rheon_backend_cpu::{Backend, Buffer};
@@ -547,26 +547,38 @@ fn unpacked(case: &Case) -> Unpacked {
     Unpacked(tensors)
 }
 
+/// The case's experts, run by parts.
+type Steeps = Set<Steep, Dense, ByParts>;
+
+/// Their store.
+type Held = OnDemand<Backend, SourceReader<Steeps, Unpacked>>;
+
+/// The settings of the case's experts, their catalog, and a store of them all.
+fn steep(case: &Case) -> (SteepParams, Arc<ExpertCatalog<Steeps>>, Held) {
+    let settings = case.floats("settings");
+    let params = SteepParams {
+        dtype: case.dtype,
+        alpha: settings[0],
+        limit: settings[1],
+    };
+    let names: Vec<Vec<String>> = (0..EXPERTS)
+        .map(|e| PARTS.map(|part| format!("{e}.{part}")).into())
+        .collect();
+    let mut catalog = ExpertCatalog::default();
+    let source = unpacked(case);
+    catalog.add(&Dense, &source, 0, params, &names).unwrap();
+
+    let catalog = Arc::new(catalog);
+    let reader = SourceReader::new(Arc::clone(&catalog), source);
+    let store = OnDemand::new(Arc::new(Backend::new()), 8, reader).unwrap();
+    (params, catalog, store)
+}
+
 #[test]
 fn an_expert_with_biases_matches_the_authors_code() {
-    type Mine = Set<Steep, Dense, ByParts>;
     for dtype in NAMED_TYPES {
         let case = recorded("expert", dtype);
-        let settings = case.floats("settings");
-        let params = SteepParams {
-            dtype: case.dtype,
-            alpha: settings[0],
-            limit: settings[1],
-        };
-        let names: Vec<Vec<String>> = (0..EXPERTS)
-            .map(|e| PARTS.map(|part| format!("{e}.{part}")).into())
-            .collect();
-        let mut catalog = ExpertCatalog::<Mine>::default();
-        let source = unpacked(&case);
-        catalog.add(&Dense, &source, 0, params, &names).unwrap();
-        let catalog = Arc::new(catalog);
-        let reader = SourceReader::new(Arc::clone(&catalog), source);
-        let store = OnDemand::new(Arc::new(Backend::new()), 8, reader).unwrap();
+        let (params, catalog, store) = steep(&case);
         let picks = case.ints("picks");
         let route = Routing {
             rows: picks
@@ -584,7 +596,7 @@ fn an_expert_with_biases_matches_the_authors_code() {
         run(|b, batch| {
             let experts = request(&store, 0, &Picks::all(&route), Priority::Demand)?;
             let records = catalog.layer(0)?;
-            <ByParts as RunsExperts<Backend, Mine>>::block(
+            <ByParts as RunsExperts<Backend, Steeps>>::block(
                 b,
                 batch,
                 records.params(),
@@ -621,5 +633,59 @@ fn an_expert_with_biases_matches_the_authors_code() {
         if case.dtype == DType::BF16 {
             assert!(same * 100 >= want.len() * 95, "{same} of {}", want.len());
         }
+    }
+}
+
+/// Experts of steps give a row the bytes they give it alone, whichever rows are beside it: rows that share experts, pick several, or
+/// none.
+#[test]
+fn a_rows_block_by_steps_is_the_same_alone_and_among_others() {
+    for dtype in NAMED_TYPES {
+        let case = recorded("expert", dtype);
+        let (params, catalog, store) = steep(&case);
+
+        let rows = 7;
+        let x = values(case.dtype, rows * HIDDEN, 71);
+        let picked: Vec<RouteRow> = (0..rows)
+            .map(|row| match row {
+                2 => RouteRow::default(),
+                _ => RouteRow {
+                    ids: [row, row + 2]
+                        .map(|e| u16::try_from(e % EXPERTS).unwrap())
+                        .into(),
+                    weights: vec![0.75, 0.25],
+                },
+            })
+            .collect();
+        let block = |at: Range<usize>| {
+            let route = Routing {
+                rows: picked[at.clone()].to_vec(),
+                order: CombineOrder::ExpertId,
+            };
+            let x = buffer(case.dtype, &x[at.start * HIDDEN..at.end * HIDDEN]);
+            let mut out = empty(&Steep::activations(&params).rows(at.len()));
+            run(|b, batch| {
+                let experts = request(&store, 0, &Picks::all(&route), Priority::Demand)?;
+                <ByParts as RunsExperts<Backend, Steeps>>::block(
+                    b,
+                    batch,
+                    &params,
+                    catalog.layer(0)?,
+                    &RecordArithmetic::default(),
+                    &x,
+                    &route,
+                    experts,
+                    &mut out,
+                )
+            });
+            out.to_bytes()
+        };
+
+        let whole = block(0..rows);
+        assert!(whole.iter().any(|&byte| byte != 0));
+        let alone: Vec<u8> = (0..rows).flat_map(|row| block(row..row + 1)).collect();
+        assert_eq!(alone, whole, "{}, alone", case.key);
+        let cut = [0..3, 3..5, 5..rows].map(block).concat();
+        assert_eq!(cut, whole, "{}, cut", case.key);
     }
 }

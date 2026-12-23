@@ -13,8 +13,8 @@ use std::{
 };
 
 use rheon_arch_glm5::{
-    AttentionKind, Checkpoint, Choices, Config, FeedForwardKind, Glm5, GlmExperts, Parts, Preset,
-    State,
+    AttentionKind, Checkpoint, Choices, Config, FeedForwardKind, Glm5, GlmExperts, LatentSpec,
+    Parts, Preset, State,
 };
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
@@ -1614,10 +1614,9 @@ fn a_matrix_on_its_side_is_refused_even_with_one_row() {
 fn states_and_plans_check_the_settings_they_are_given() {
     let mut no_block = config(DType::F32);
     no_block.latent.index.as_mut().unwrap().block = 0;
-    assert_matches!(
-        rheon_arch_glm5::mixers::latent_params(&no_block).err(),
-        Some(Error::InvalidConfig(_))
-    );
+    let latent = LatentSpec::of(&no_block).unwrap();
+    let layer = latent.layer(no_block.dtype, no_block.hidden);
+    assert_matches!(layer.state().err(), Some(Error::InvalidConfig(_)));
 
     let mut deep = config(DType::F32);
     deep.layers = vec![deep.layers[0]; (1 << 15) + 1];

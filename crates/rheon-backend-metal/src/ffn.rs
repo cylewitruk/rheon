@@ -1,14 +1,14 @@
 //! Dense feed-forward layers.
 
 use rheon_core::{
-    Batch as _, DeviceBuffer as _, Error, Result, TensorDesc, WeightArithmetic,
+    Batch as _, Dense, DeviceBuffer as _, Error, Result, TensorDesc, WeightArithmetic,
     backend::Backend as _,
 };
 use rheon_layers::{
     base::{AddAt, Linear, NoTerm, Term, TermUse},
     ffn::{
-        FeedForward, SwigluActivation, SwigluParams, SwigluRounding, SwigluTerms, SwigluWeights,
-        check_weights,
+        ExactFeedForward, FeedForward, SwigluActivation, SwigluParams, SwigluRounding, SwigluTerms,
+        SwigluWeights, check_weights,
     },
 };
 
@@ -137,6 +137,10 @@ where
         grouped::<Q, NoTerm>(self, batch, (params, weights, arithmetic), &none, x, out)
     }
 }
+
+/// Its products are [`ExactLinear<Dense>`](rheon_layers::base::ExactLinear)'s, each row's reduction order kept whichever kernel
+/// the row count picks, a stack's width included, and its activation is each value's own.
+impl ExactFeedForward<Dense> for Backend {}
 
 /// A feed-forward layer of `layer` (its settings, weights and each product's arithmetic) in the fused form's grouping, gate and up
 /// apart, each with the width of both where the layer is stacked, and each product's term from `terms` added after it.

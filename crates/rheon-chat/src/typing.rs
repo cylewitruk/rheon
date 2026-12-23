@@ -1,7 +1,9 @@
 //! Reading an argument's text as a typed value: the rules a [`Grammar`](crate::Grammar) converts by.
 
-use std::num::ParseFloatError;
+use std::{num::ParseFloatError, sync::LazyLock};
 
+use regex::Regex;
+use serde::de::IgnoredAny;
 use serde_json::{Number, Value};
 
 /// A rule that reads an argument's raw text as a value, given its schema if the tool offers one; `Err` keeps the raw text, saying
@@ -26,6 +28,7 @@ impl Typing for BySchema {
 }
 
 /// JSON if the text reads as JSON, else the text, as a template that writes text as it is and anything else as JSON is read back.
+/// JSON with a number past what JSON numbers here hold is refused.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JsonOrText {
     /// Whether a schema whose `type` is `"string"` keeps the text as it is.
@@ -39,7 +42,7 @@ impl Typing for JsonOrText {
         if self.text_if_string && string() {
             return Ok(Value::String(raw.to_owned()));
         }
-        Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned())))
+        json(raw).unwrap_or_else(|| Ok(Value::String(raw.to_owned())))
     }
 }
 
@@ -70,9 +73,40 @@ fn types(schema: &Value) -> Vec<String> {
     out
 }
 
+/// Why a whole number written as `digits` is refused.
+fn too_large(digits: &str) -> String {
+    format!("{digits} is a whole number past what JSON numbers here hold")
+}
+
+/// `raw` as JSON, if it is JSON; `Err` if it holds what a value here can't, such as a number past a float's range or a whole one
+/// that would be rounded to a float. Every number written counts, also one that a later duplicate key replaces.
+fn json(raw: &str) -> Option<Result<Value, String>> {
+    /// A string, or a number, in JSON.
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*"#).unwrap_or_else(|_| unreachable!())
+    });
+    let read = serde_json::from_str(raw);
+    // Some JSON, such as a number past a float's range, fails only as a value.
+    if read.is_err() && serde_json::from_str::<IgnoredAny>(raw).is_err() {
+        return None;
+    }
+    let rounded = (TOKEN.find_iter(raw).map(|token| token.as_str())).find(|token| {
+        is_whole(token) && token.parse::<i64>().is_err() && token.parse::<u64>().is_err()
+    });
+    Some(match rounded {
+        Some(digits) => Err(too_large(digits)),
+        None => read.map_err(|e| format!("{raw} is JSON no value here holds: {e}")),
+    })
+}
+
+/// Whether `text` is digits alone, after a sign or none.
+fn is_whole(text: &str) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// transformers' `_coerce`: the first declared type the text reads as; else the text.
 fn coerce(raw: &str, types: &[String]) -> Result<Value, String> {
-    let too_large = || format!("{raw} is a whole number past what JSON numbers here hold");
     for name in types {
         match name.as_str() {
             "integer" => {
@@ -83,18 +117,14 @@ fn coerce(raw: &str, types: &[String]) -> Result<Value, String> {
                 if let Ok(u) = text.parse::<u64>() {
                     return Ok(u.into());
                 }
-                if text
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'+')
-                    && !text.is_empty()
-                {
-                    return Err(too_large());
+                if is_whole(text) {
+                    return Err(too_large(text));
                 }
                 if let Ok(x) = python_float(raw)
                     && x.fract() == 0.0
                     && x.is_finite()
                 {
-                    return whole(x).ok_or_else(too_large);
+                    return whole(x).ok_or_else(|| too_large(raw));
                 }
             }
             "number" => {
@@ -104,7 +134,7 @@ fn coerce(raw: &str, types: &[String]) -> Result<Value, String> {
                     // Python's `int(float(raw))` for a whole number written without a point, so precision past 2^53 is lost as
                     // there.
                     if x.fract() == 0.0 && !raw.contains('.') {
-                        return whole(x).ok_or_else(too_large);
+                        return whole(x).ok_or_else(|| too_large(raw));
                     }
                     if let Some(number) = Number::from_f64(x) {
                         return Ok(Value::Number(number));
@@ -118,11 +148,11 @@ fn coerce(raw: &str, types: &[String]) -> Result<Value, String> {
             },
             "null" if matches!(raw.trim(), "null" | "None") => return Ok(Value::Null),
             "object" | "array" => {
-                if let Ok(value) = serde_json::from_str::<Value>(raw)
-                    && ((name == "object" && value.is_object())
-                        || (name == "array" && value.is_array()))
+                let opener = if name == "object" { '{' } else { '[' };
+                if raw.trim_start().starts_with(opener)
+                    && let Some(read) = json(raw)
                 {
-                    return Ok(value);
+                    return read;
                 }
             }
             _ => {}

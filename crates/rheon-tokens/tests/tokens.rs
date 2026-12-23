@@ -210,6 +210,72 @@ fn text_after_an_invalid_byte_is_released_with_it() {
     assert!(!utf8.breaks(b"a"));
 }
 
+/// A byte-level `tokenizer.json` of `vocab` and `added` tokens (content, id, whether special), without merges.
+fn byte_level(vocab: &Value, added: &[(&str, u32, bool)]) -> Result<Tokens, Error> {
+    let added: Vec<Value> = (added.iter())
+        .map(|&(content, id, special)| {
+            json!({"id": id, "content": content, "single_word": false, "lstrip": false, "rstrip": false,
+                "normalized": false, "special": special})
+        })
+        .collect();
+    let json = json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+            "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "vocab": vocab, "merges": []},
+    });
+    Tokens::from_tokenizer_json_str(&json.to_string())
+}
+
+#[test]
+fn ids_above_a_gap_keep_their_own() {
+    // Ids 0 and 2, an empty token at 3, and an added special at 6, spelled in the vocabulary as files spell theirs.
+    let vocab = json!({"a": 0, "c": 2, "": 3, "<|end|>": 6});
+    let tokens = byte_level(&vocab, &[("<|end|>", 6, true)]).unwrap();
+    assert_eq!((tokens.len(), tokens.count()), (7, 4));
+    let ids: Vec<u32> = tokens.ids().map(|(id, _)| id).collect();
+    assert_eq!(ids, [0, 2, 3, 6]);
+    let members = [0, 1, 2, 3, 4, 5, 6, 7].map(|id| tokens.contains(id));
+    assert_eq!(
+        members,
+        [true, false, true, true, false, false, true, false]
+    );
+    assert_eq!(
+        (tokens.bytes(2), tokens.bytes(3), tokens.bytes(1)),
+        (&b"c"[..], &b""[..], &b""[..])
+    );
+    let ids = tokens.encode("ac<|end|>", Specials::Allowed).unwrap();
+    assert_eq!(ids, [0, 2, 6]);
+    assert_eq!(tokens.decode(&ids), "ac<|end|>");
+    assert_eq!(
+        (tokens.added("<|end|>"), tokens.is_special(6)),
+        (Some(6), true)
+    );
+
+    // The highest id there is: held as its tokens, not a row for each id below it; refused where one past it isn't addressable.
+    let extreme = byte_level(&json!({"a": 0, "b": u32::MAX}), &[]);
+    match usize::try_from(u64::from(u32::MAX) + 1) {
+        Ok(len) => {
+            let tokens = extreme.unwrap();
+            assert_eq!((tokens.len(), tokens.count()), (len, 2));
+            let ids: Vec<u32> = tokens.ids().map(|(id, _)| id).collect();
+            assert_eq!(ids, [0, u32::MAX]);
+            assert!(tokens.contains(u32::MAX) && !tokens.contains(1));
+            let ab = tokens.encode("ab", Specials::Allowed).unwrap();
+            assert_eq!(ab, [0, u32::MAX]);
+            assert_eq!(tokens.decode(&ab), "ab");
+        }
+        Err(_) => assert_matches!(extreme, Err(Error::Format(_))),
+    }
+
+    // One only added is numbered from the vocabulary's size, as `tokenizers` numbers it, whatever id the file gives.
+    let renumbered = byte_level(&json!({"a": 0, "c": 3}), &[("<|end|>", 6, true)]).unwrap();
+    assert_eq!(renumbered.added("<|end|>"), Some(2));
+    assert_eq!((renumbered.len(), renumbered.count()), (4, 3));
+}
+
 #[test]
 fn an_empty_token_is_in_the_vocabulary() {
     let json = json!({

@@ -51,6 +51,10 @@ rheon verify --model DIR --to COPY --set migrate.encoding=plain
 rheon migrate --model DIR --experts EXPERTS --to COPY --set store.gib=1
 ```
 
+A conversation file is OpenAI's `messages` and `tools`, with settings beside them (listed in `src/conversation.rs`): `stop` is a
+string or a list of them, `seed`, `top_k`, `logprobs` and `max_tokens` whole numbers from 0, and a null field is as if missing. A
+field of another kind is refused by its path before anything runs.
+
 `serve` listens on `127.0.0.1:8000` unless told, and answers `/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
 `/v1/models` and `/health`. On two hosts, the serving host runs `rheon run --role helper` and the routing host `run` or `serve`
 with `--role lead`; on macOS they link over Thunderbolt RDMA as JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`,

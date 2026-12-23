@@ -6,7 +6,8 @@ use both::{Read, metal};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{Backend as _, CombineOrder, DType, Queue as _, Routing};
 use rheon_layers::moe::{
-    Normalize, OfScores, OfScoresParams, PackedRoutes, PartedParams, Softmax, packed_router,
+    ExactPackedRoutes, Normalize, OfScores, OfScoresParams, PackedRoutes, PartedParams, Softmax,
+    packed_router,
 };
 use rheon_testing::{
     device::{run, shaped as upload},
@@ -176,4 +177,36 @@ fn routes_finished_on_metal_are_near_the_cpus() {
         let name = format!("{dtype:?} to {to:?}, {normalize:?}");
         same_route(&name, &got, &want, to == Some(DType::BF16));
     }
+}
+
+/// A row's route is the same alone as among others, on Metal and on the CPU: rows of ties, of a NaN, of an infinity and of scores that
+/// underflow beside plain ones.
+#[test]
+fn a_rows_finished_route_is_the_same_alone_and_among_others() {
+    fn alone<B: Read + ExactPackedRoutes<Softmax, OfScores>>(name: &str, backend: &B) {
+        for (dtype, to, normalize) in [
+            (DType::F32, None, Normalize::Always),
+            (DType::BF16, Some(DType::BF16), Normalize::Always),
+            (DType::BF16, Some(DType::BF16), Normalize::Never),
+        ] {
+            let params = params(dtype, to, normalize);
+            let route = |rows: &[Vec<f32>]| {
+                let finished = finished(backend, &params, &rows.concat()).rows;
+                let bits = |weights: Vec<f32>| weights.into_iter().map(f32::to_bits).collect();
+                (finished.into_iter())
+                    .map(|row| (row.ids, bits(row.weights)))
+                    .collect::<Vec<(Vec<u16>, Vec<u32>)>>()
+            };
+            let rows = rows();
+            let whole = route(&rows);
+            assert_eq!(whole.len(), rows.len());
+
+            let each: Vec<_> = rows.chunks(1).flat_map(route).collect();
+            assert_eq!(each, whole, "{name}, {dtype:?}, {normalize:?}: alone");
+            let cut = [&rows[..3], &rows[3..]].map(route).concat();
+            assert_eq!(cut, whole, "{name}, {dtype:?}, {normalize:?}: cut");
+        }
+    }
+    alone("Metal", &metal());
+    alone("the CPU", &Cpu::new());
 }

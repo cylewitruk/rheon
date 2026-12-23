@@ -3,19 +3,14 @@
 use std::marker::PhantomData;
 
 use rheon_core::{
-    Activations, Error, RecordArithmetic, Result,
+    Activations, Backend, Error, RecordArithmetic, Result,
     ir::{Effect, StateUse, StepShape},
 };
 use rheon_decoder::{
-    ConcatJoin, Copied, DraftLayout, ExactModel, Gated, Layout, Model, NoTokens, ProductsOf, Table,
-    Uses, Work,
+    ConcatJoin, Copied, DraftLayout, ExactModel, ExactPiece, Gated, Layout, Model, NoTokens,
+    ProductsOf, Table, Uses, Work,
 };
-use rheon_layers::{
-    base::{ExactGroupedLinear, ExactLinear},
-    ffn::ExactFeedForward,
-    residual::HyperConnections,
-    ssm::ExactDeltaAttention,
-};
+use rheon_layers::residual::HyperConnections;
 use rheon_mixers::{Either, Or};
 use rheon_states::{
     Both, Paired, Pairing, Pooled, PooledParams, Recurrent, RecurrentParams, Rows, RowsParams,
@@ -111,15 +106,16 @@ impl<P: Parts> Model for Glm<P> {
     }
 }
 
-/// Its attention, dense layers, ends and join give each row alone where the backend's do; latent attention's parts other than its
-/// products promise it.
+/// Its attention, dense layers, ends and join give each row alone where each claims it.
 impl<B, P> ExactModel<B> for Glm<P>
 where
+    B: Backend,
     P: Parts,
-    B: ExactLinear<Quant<P>>
-        + ExactGroupedLinear<Quant<P>>
-        + ExactFeedForward<Quant<P>>
-        + ExactDeltaAttention<Quant<P>>,
+    Either<Delta, Latent>: ExactPiece<B, Quant<P>>,
+    Gated: ExactPiece<B, Quant<P>>,
+    NoTokens: ExactPiece<B, Quant<P>>,
+    Table<Copied>: ExactPiece<B, Quant<P>>,
+    ConcatJoin: ExactPiece<B, Quant<P>>,
 {
 }
 
