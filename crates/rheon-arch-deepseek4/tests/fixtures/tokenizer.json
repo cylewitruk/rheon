@@ -64,6 +64,9 @@
   "byte_fallback": false,
   "ignore_merges": false,
   "vocab": {
+   "<｜begin▁of▁sentence｜>": 0,
+   "<｜end▁of▁sentence｜>": 1,
+   "<｜▁pad▁｜>": 2,
    "Ā": 3,
    "ā": 4,
    "Ă": 5,

@@ -171,7 +171,7 @@ arithmetic, and no distance here is settled until those are
 
 | Theirs | rheon's | Measured |
 | ---- | ---- | ---- |
-| The order of `f32` sums that their code leaves to torch, and torch's `exp`, `sin` and the like | In order from `+0`, with the system's functions | A made-up model's logits: within 10^-6 of a row's largest, but one row at 2.9 · 10^-5. A cut of the real checkpoint's: no error in any with theirs taken in rheon's order and rheon following their picks; with their code as it is, a median of 0.10 of a row's largest on the long prompt and 0.17 on the short one |
+| The order of `f32` sums that their code leaves to torch, and torch's `exp`, `sin` and the like | In order from `+0`, with the system's functions | A made-up model's logits: within 10^-6 of a row's largest (one row at 2.9 · 10^-5 on another prompt). A cut of the real checkpoint's: no error in any with theirs taken in rheon's order and rheon following their picks; with their code as it is, a median of 0.10 of a row's largest on the long prompt and 0.17 on the short one |
 | Exact ties of candidate blocks, entries or experts: any | The earlier | On the cut, every selection that differs is one: 1,312 rows of picks and 2 of experts |
 | Which block of 64 a pick is weighed in: a prompt shorter than the window narrows the window's slots, and a decoded row whose window isn't full lists its empty slots first | A source's slots are always its picks' width, picks first, so that a row's blocks follow from the row alone | Not apart. The same for a prompt at least as long as the window, and every row decoded after it; for shorter ones a weight may round otherwise |
 | The grouped output `wo_a` converted to `bf16` (`convert.py:157`), its input rounded in place (`model.py:784-789`) | A product of FP8 as stored, which rounds its input | The same values: every layer's attention to the bit |
@@ -208,8 +208,8 @@ checkpoint](../../crates/rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md), 
   to the larger of a logit and one, and the same picks; the layer that guesses within `5 / 256`. Metal's logits within `1 / 16` of the
   CPU's largest in `bf16`.
 - **DeepSeek-V4.1's limits** (`rheon-arch-deepseek4/tests`): window rows, entries, index keys, scores and each layer's attention to the
-  bit; each row's logits after each layer within 10^-6 of its largest, a row past it only with its difference traced and explained (one
-  is, held to 6 · 10^-5), and the best token the same where theirs is clear; `Native`'s picks by the score-error rule. Metal's whole
+  bit; each row's logits after each layer within 10^-6 of its largest, a row past it only with its difference traced and explained
+  (none is), and the best token the same where theirs is clear; `Native`'s picks by the score-error rule. Metal's whole
   model has the CPU's routes, picks and candidates, and logits within `1 / 16` of the CPU's largest. The cut's bounds, most twice what
   another prompt measures and some with a floor or fixed (`rheon-arch-deepseek4/tests/cut.rs`, run by hand), changed their form twice after earlier ones failed
   on the prompts they check, so they [describe Metal's distance more than they test it](../../crates/rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md#metal-against-rheons-cpu-stage-by-stage).

@@ -191,12 +191,7 @@ fn tables_left_to_memory_are_refused() {
     assert_matches!(made.err(), Some(rheon_core::Error::InvalidConfig(m)) if m.contains("gathered by the host"));
 }
 
-/// The rows whose logits are allowed more than a millionth of their largest, by layer, and how much more, as measured and explained.
-/// Layer 8, row 6: every layer's attention, and its experts, are the authors' to the bit, but one value of its streams after layer 8 is
-/// a step of `bf16` apart (-157 for -158), the write-back's mixes being sums in `f32` (the balancing's) in another order than the
-/// authors'; 2.9·10^-5 of the row's largest logit measured.
-const EXPLAINED: [(usize, usize, f32); 1] = [(8, 6, 6e-5)];
-
+/// Every row within a millionth of its largest logit.
 #[test]
 fn each_layers_logits_are_the_authors() {
     let r = fixtures().file("model_run");
@@ -211,11 +206,7 @@ fn each_layers_logits_are_the_authors() {
             .unwrap();
         assert_eq!(got.len(), want.len());
         for (row, (got, want)) in got.chunks(c.vocab).zip(want.chunks(c.vocab)).enumerate() {
-            let share = EXPLAINED
-                .iter()
-                .find(|&&(l, r, _)| (l, r) == (layer, row))
-                .map_or(1e-6, |&(_, _, share)| share);
-            if let Err(e) = logits_within(got, want, share) {
+            if let Err(e) = logits_within(got, want, 1e-6) {
                 panic!("layer {layer}, row {row}: {e}");
             }
         }

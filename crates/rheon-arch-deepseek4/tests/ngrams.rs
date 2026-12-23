@@ -2,6 +2,8 @@
 //! multipliers numpy draws, the tables' sizes and offsets, each row's ids over a prompt and then a token at a time, and the part's
 //! streams, its tables in memory or gathered by the host.
 
+use std::collections::BTreeSet;
+
 use half::bf16;
 use rheon_arch_deepseek4::{
     HashSettings, NGrams, NGramsParams, NGramsSpec, NGramsWeights, hash, token_map,
@@ -86,6 +88,46 @@ fn the_map_of_a_tokenizer_is_the_authors() {
     assert_eq!((the.len(), bare.len(), loud.len()), (1, 1, 1));
     assert_eq!(map[the[0] as usize], map[bare[0] as usize]);
     assert_eq!(map[the[0] as usize], map[loud[0] as usize]);
+}
+
+/// Its begin, end and pad tokens are read at the ids the prompts and settings use, each its own in the map, and take no other token's
+/// place: the vocabulary's `CAFÉ` and `café` decode as written, and are one.
+#[test]
+fn the_made_up_specials_are_at_their_ids_and_on_no_other_token() {
+    let tokens = made_up();
+    let (map, _) = token_map(&tokens).unwrap();
+    let specials = [
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<｜▁pad▁｜>",
+    ];
+    assert_eq!(specials.map(|s| tokens.added(s)), [0, 1, 2].map(Some));
+    let of_specials = BTreeSet::from([map[0], map[1], map[2]]);
+    assert_eq!(of_specials.len(), 3);
+
+    // By their ids in the vocabulary: as text, `CAFÉ` is several tokens.
+    let id = |text: &str| {
+        let mut ids = tokens.ids().filter(|(_, bytes)| *bytes == text.as_bytes());
+        usize::try_from(ids.next().unwrap().0).unwrap()
+    };
+    let (loud, plain) = (id("CAFÉ"), id("café"));
+    assert_eq!(map[loud], map[plain]);
+    assert!(!of_specials.contains(&map[loud]));
+}
+
+/// A history before the sequence is the pad's compressed id, not its own; in the made-up tokenizer they are the same.
+#[test]
+fn a_history_before_the_sequence_is_the_pads_compressed_id() {
+    let config = whole::config(usize::MAX);
+    let ngrams = config.ngrams.as_ref().unwrap();
+    let pad = usize::try_from(ngrams.pad).unwrap();
+    let count = ngrams.compressed;
+    let mut map: Vec<u32> = (0..count).collect();
+    map[pad] = 7;
+    assert_ne!(pad, 7);
+
+    let spec = NGramsSpec::of(&config, (&map.into(), count), 1);
+    assert_eq!(spec.unwrap().unwrap().hash.fill, 7);
 }
 
 #[test]
@@ -363,7 +405,7 @@ fn steps(of: (bool, bool)) -> (Vec<u32>, Vec<f32>) {
 /// The rows of the fixture's prompt: those before the tokens it ran one at a time.
 fn prompt_of(f: &Safetensors<Vec<u8>>) -> usize {
     let tokens = ints(f, "tokens");
-    // The prompt ends before " CAFÉ" and the end token, which were run a token at a time: the last six of the made-up tokens.
+    // The prompt ends before " CAFÉ" and the end token, which were run a token at a time.
     let after = made_up()
         .encode(" CAFÉ", rheon_tokens::Specials::Allowed)
         .unwrap()
