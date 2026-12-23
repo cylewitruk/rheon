@@ -7,7 +7,6 @@ use rheon_bench::{Error, Result, protocol, stats::Draws};
 use rheon_core::{DType, TensorDesc, TensorView};
 use rheon_weights_safetensors::{Safetensors, write};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 
 use crate::{Float, files::told};
 
@@ -101,11 +100,6 @@ pub fn open(path: &Path) -> Result<Safetensors<Vec<u8>>> {
 /// What a case's `with` says, as a kind reads it, from an engine's or a checker's case.
 pub fn said<C: DeserializeOwned>(case: &protocol::Case) -> Result<C> {
     Ok(serde_json::from_value(case.with.clone())?)
-}
-
-/// The output file of each kept sample.
-pub fn outputs(list: Value) -> Result<Vec<protocol::Output>> {
-    Ok(serde_json::from_value(list)?)
 }
 
 /// How far `got` is from `want`, relative to the largest of `want`.

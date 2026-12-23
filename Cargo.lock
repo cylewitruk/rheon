@@ -1583,6 +1583,7 @@ dependencies = [
 name = "qwen4"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "rheon",
  "rheon-arch-qwen4",
  "serde_json",
@@ -1926,6 +1927,7 @@ dependencies = [
 name = "rheon-backend-cuda"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "cudarc",
  "half",
  "rheon-backend-cpu",
@@ -2001,6 +2003,7 @@ name = "rheon-cli"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "clap",
  "jaccl-rs",
  "rheon",
  "rheon-arch-glm5",

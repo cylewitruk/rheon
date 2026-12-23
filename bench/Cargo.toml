@@ -36,6 +36,7 @@ name = "pool"
 path = "src/bin/pool.rs"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
 rheon-backend-cuda = { path = "../crates/rheon-backend-cuda", features = ["quant-mlx"] }
 half = "2.7"
 libc = "0.2.191"

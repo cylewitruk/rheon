@@ -18,15 +18,62 @@
 //!
 //! What `timing` would run of each recording, without a model: its steps and selections, split as `timing` splits them.
 
-#[cfg(target_os = "macos")]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    macos::main()
+#[cfg(not(target_os = "macos"))]
+use std::process;
+use std::{num::NonZeroUsize, path::PathBuf};
+
+use clap::{Args, Parser};
+
+/// Compare plain and paletted GLM-5 experts on Metal.
+#[derive(Parser)]
+#[command(name = env!("CARGO_BIN_NAME"), version, propagate_version = true)]
+enum Command {
+    /// Check every expert in the checkpoint.
+    Sweep {
+        /// Checkpoint folder.
+        #[arg(long, value_name = "DIR")]
+        model: PathBuf,
+        /// Experts per batch.
+        #[arg(long, default_value = "8")]
+        batch: NonZeroUsize,
+    },
+    /// Compare dispatch timings for the recorded selections.
+    Timing {
+        /// Checkpoint folder.
+        #[arg(long, value_name = "DIR")]
+        model: PathBuf,
+        /// Alternating timing rounds per recording.
+        #[arg(long, default_value = "9")]
+        rounds: NonZeroUsize,
+        /// Recorded inputs to replay.
+        #[command(flatten)]
+        inputs: Recordings,
+    },
+    /// Summarize recorded steps without opening a model.
+    Steps(Recordings),
 }
 
-#[cfg(not(target_os = "macos"))]
-fn main() {
-    eprintln!("Metal runs on macOS");
-    std::process::exit(2);
+/// Recordings in command-line order and how much of each to read.
+#[derive(Args)]
+struct Recordings {
+    /// Store recording. Repeat for multiple files.
+    #[arg(long = "recording", required = true, value_name = "FILE")]
+    files: Vec<PathBuf>,
+    /// Minimum selections to include, keeping steps whole.
+    #[arg(long, default_value_t = 300)]
+    selections: usize,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let command = Command::parse();
+    #[cfg(target_os = "macos")]
+    return macos::run(command);
+    #[cfg(not(target_os = "macos"))]
+    {
+        drop(command);
+        eprintln!("Metal runs on macOS");
+        process::exit(2);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -34,15 +81,15 @@ mod macos {
     use std::{
         borrow::Cow,
         collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-        env,
         error::Error,
         fs::{self, File},
         io::BufReader,
-        path::{Path, PathBuf},
+        path::Path,
         sync::Arc,
         time::Instant,
     };
 
+    use super::{Command, Recordings};
     use bench_experts::{
         Timed,
         reads::{Boundary, requests},
@@ -62,7 +109,7 @@ mod macos {
         },
         metal::{Backend, Buffer, Queue},
         quant_mlx::{Affine, palette},
-        safetensors::Checkpoint,
+        safetensors::{Checkpoint, Mmap},
     };
     use rheon_arch_glm5::{Config, GlmExperts, expert_names, family};
     use rheon_bench::{protocol::Device, stats};
@@ -78,53 +125,20 @@ mod macos {
     /// The most rows of a decoded step: a token and its check.
     const DECODED: usize = 2;
 
-    pub fn main() -> Result<()> {
-        let args: Vec<String> = env::args().skip(1).collect();
-        let recordings: Vec<PathBuf> = (args.iter().enumerate())
-            .filter(|(_, a)| *a == "--recording")
-            .filter_map(|(at, _)| args.get(at + 1).map(PathBuf::from))
-            .collect();
-        let count = number(&args, "--selections", 300)?;
-        let (batch, rounds) = (
-            positive(&args, "--batch", 8)?,
-            positive(&args, "--rounds", 9)?,
-        );
-        let mode = args.first().map(String::as_str);
-        if mode == Some("steps") {
-            for recording in &recordings {
-                let Steps {
-                    steps,
-                    last_complete,
-                } = steps(recording, count)?;
-                let all: Vec<&Selection> = steps.iter().flatten().collect();
-                let split =
-                    |filter: &dyn Fn(&Selection) -> bool| all.iter().filter(|s| filter(s)).count();
-                let report = json!({
-                    "recording": recording.display().to_string(),
-                    "steps": steps.len(),
-                    "last_step_complete": last_complete,
-                    "selections": all.len(),
-                    "one_row": split(&|s| s.rows == 1),
-                    "two_rows_reused": split(&|s| s.rows == DECODED && s.reuses()),
-                    "two_rows_apart": split(&|s| s.rows == DECODED && !s.reuses()),
-                });
-                println!("{report}");
-            }
-            return Ok(());
-        }
-        let model = PathBuf::from(value(&args, "--model").ok_or("--model DIR")?);
-        // SAFETY: nothing changes the model's files while this runs.
-        let checkpoint = Arc::new(unsafe { Checkpoint::map(&model) }?);
-        let copy = Copy::open(&model, checkpoint)?;
-        match mode {
-            Some("sweep") => sweep(&copy, batch),
-            Some("timing") => {
-                if recordings.is_empty() {
-                    return Err("--recording FILE".into());
-                }
+    /// Open only the resources required by this operation.
+    pub fn run(command: Command) -> Result<()> {
+        match command {
+            Command::Sweep { model, batch } => sweep(&open(&model)?, batch.get()),
+            Command::Steps(inputs) => summarize(&inputs),
+            Command::Timing {
+                model,
+                inputs,
+                rounds,
+            } => {
+                let copy = open(&model)?;
                 let mut failed = Vec::new();
-                for recording in recordings {
-                    if let Err(error) = timing(&copy, &recording, count, rounds) {
+                for recording in inputs.files {
+                    if let Err(error) = timing(&copy, &recording, inputs.selections, rounds.get()) {
                         failed.push(format!("{}: {error}", recording.display()));
                     }
                 }
@@ -134,27 +148,38 @@ mod macos {
                     Err(failed.join("; ").into())
                 }
             }
-            _ => Err("sweep, timing, or steps".into()),
         }
     }
 
-    /// The argument after `name`, if there is one.
-    fn value(args: &[String], name: &str) -> Option<String> {
-        let at = args.iter().position(|a| a == name)?;
-        args.get(at + 1).cloned()
+    /// Map the model used by the sweep and timing modes.
+    fn open(model: &Path) -> Result<Copy<Checkpoint<Mmap>>> {
+        // SAFETY: nothing changes the model's files while this runs.
+        let checkpoint = Arc::new(unsafe { Checkpoint::map(model) }?);
+        Copy::open(model, checkpoint)
     }
 
-    /// The number after `name`, or `default`.
-    fn number(args: &[String], name: &str, default: usize) -> Result<usize> {
-        value(args, name).map_or(Ok(default), |v| Ok(v.parse()?))
-    }
-
-    /// The same, which must not be zero.
-    fn positive(args: &[String], name: &str, default: usize) -> Result<usize> {
-        match number(args, name, default)? {
-            0 => Err(format!("{name} 0: it must be at least 1").into()),
-            n => Ok(n),
+    /// Print the steps that a timing run would use.
+    fn summarize(inputs: &Recordings) -> Result<()> {
+        for recording in &inputs.files {
+            let Steps {
+                steps,
+                last_complete,
+            } = steps(recording, inputs.selections)?;
+            let all: Vec<&Selection> = steps.iter().flatten().collect();
+            let split =
+                |filter: &dyn Fn(&Selection) -> bool| all.iter().filter(|s| filter(s)).count();
+            let report = json!({
+                "recording": recording.display().to_string(),
+                "steps": steps.len(),
+                "last_step_complete": last_complete,
+                "selections": all.len(),
+                "one_row": split(&|s| s.rows == 1),
+                "two_rows_reused": split(&|s| s.rows == DECODED && s.reuses()),
+                "two_rows_apart": split(&|s| s.rows == DECODED && !s.reuses()),
+            });
+            println!("{report}");
         }
+        Ok(())
     }
 
     /// The checkpoint's experts.
@@ -862,7 +887,7 @@ mod macos {
         };
         use serde_json::json;
 
-        use super::{Experts, Selection, Steps, counted, grouped, mapped, mean, median, positive};
+        use super::{Experts, Selection, Steps, counted, grouped, mapped, mean, median};
 
         fn selection(rows: usize, experts: &[(u16, usize)]) -> Selection {
             Selection {
@@ -926,21 +951,6 @@ mod macos {
             let repeated = grouped([3, 3, 4].map(at), 1);
             assert_eq!(layers(&repeated), [vec![3]]);
             assert!(repeated.last_complete);
-        }
-
-        /// A batch or a number of rounds of zero is refused; others, and their defaults, are taken.
-        #[test]
-        fn zero_batches_and_rounds_are_refused() {
-            let args =
-                |list: &[&str]| -> Vec<String> { list.iter().map(|a| (*a).to_owned()).collect() };
-            for name in ["--batch", "--rounds"] {
-                assert!(
-                    positive(&args(&["sweep", name, "0"]), name, 8).is_err(),
-                    "{name}"
-                );
-                assert_eq!(positive(&args(&["sweep", name, "3"]), name, 8).unwrap(), 3);
-                assert_eq!(positive(&args(&["sweep"]), name, 8).unwrap(), 8);
-            }
         }
 
         /// A request's counts must match its experts, and none may exceed its rows; experts no row uses are left out.
@@ -1023,5 +1033,33 @@ mod macos {
             assert_eq!(counted(&catalog, 3, [0, 1]).unwrap(), [6, 3]);
             assert!(counted(&catalog, 3, [2]).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use clap::Parser as _;
+
+    use super::Command;
+
+    #[test]
+    fn batch_and_rounds_are_positive() {
+        let sweep = ["paletted", "sweep", "--model", "m"];
+        let timing = ["paletted", "timing", "--model", "m", "--recording", "a"];
+        assert!(Command::try_parse_from(sweep.into_iter().chain(["--batch", "0"])).is_err());
+        assert!(Command::try_parse_from(timing.into_iter().chain(["--rounds", "0"])).is_err());
+        assert!(Command::try_parse_from(sweep.into_iter().chain(["--batc", "3"])).is_err());
+        let Command::Sweep { batch, .. } = Command::try_parse_from(sweep).unwrap() else {
+            panic!()
+        };
+        assert_eq!(batch.get(), 8);
+        let Command::Timing { rounds, inputs, .. } =
+            Command::try_parse_from(timing.into_iter().chain(["--recording", "b"])).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(rounds.get(), 9);
+        assert_eq!(inputs.files.len(), 2);
+        assert!(Command::try_parse_from(["paletted", "steps", "--recording"]).is_err());
     }
 }
