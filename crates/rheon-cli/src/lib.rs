@@ -8,6 +8,7 @@
 #![cfg(unix)]
 
 use std::{
+    env,
     io::{Read, Write},
     marker::PhantomData,
     net::SocketAddr,
@@ -21,7 +22,7 @@ use rheon::{
         DenseEngine, MakeRequesting, MakeServing, RoutedBackend, RoutedEngine, RoutedModel, Slot,
         Unlinked,
         detect::{self, Visit},
-        sections::{DenseSettings, RoutedSettings},
+        sections::{DenseSettings, LinkSettings, RoutedSettings},
         tensors::{Forms, VisitForm, find_form},
         text::HasText,
     },
@@ -48,6 +49,10 @@ use rheon_arch_llama::family::Llama;
 use rheon_arch_qwen4::family::{self as qwen4, Qwen4, Qwen4Moe};
 #[cfg(target_os = "macos")]
 use rheon_transport_jaccl::builder::ThunderboltRdma;
+use rheon_transport_jaccl::{
+    PeerLink, Routed,
+    builder::{Connects, Rdma, RoutedRdma},
+};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -57,7 +62,7 @@ pub mod run;
 mod serve;
 pub mod tok;
 
-use args::{Command, Migrate, Model, Role, Run, Serve};
+use args::{Command, Migrate, Model, Relay, Role, Run, Serve};
 use run::TextPath;
 
 /// A failure, as the program reports it.
@@ -77,6 +82,63 @@ pub struct Io<'a> {
     pub listening: Option<mpsc::Sender<SocketAddr>>,
 }
 
+/// How the program finds a rank's routed set, if it has one, and connects it: [`FromEnv`] for a run. A type, as the program's commands
+/// are chosen by type.
+pub trait Linking: 'static {
+    /// What connects the set.
+    type Connects: Connects;
+
+    /// This rank's routed set and what connects it; none for a rank that links as its backend does by default. The same each time it
+    /// is asked.
+    fn routed() -> Result<Option<(Routed, Self::Connects)>, Failure>;
+}
+
+/// A routed set as the environment says: when `JACCL_RS_ROUTED` is set, `jaccl-rs`'s rank, devices and coordinator, with
+/// `RHEON_ROUTED_PEERS` and `RHEON_ROUTED_GENERATION`, over Thunderbolt RDMA.
+pub struct FromEnv;
+
+impl Linking for FromEnv {
+    type Connects = Rdma;
+
+    fn routed() -> Result<Option<(Routed, Rdma)>, Failure> {
+        if env::var_os("JACCL_RS_ROUTED").is_none() {
+            return Ok(None);
+        }
+        Ok(Some((Routed::from_env()?, Rdma)))
+    }
+}
+
+/// The link a rank of the routed set `routed` serves over: its one logical peer, the rank that routes.
+fn serving_peer<C: Connects>(routed: Routed, connects: C) -> Result<RoutedRdma<C>, Failure> {
+    let mut peers = RoutedRdma::peers_by(routed, connects);
+    if peers.len() != 1 {
+        return Err(format!(
+            "a helper serves one rank, the lead: RHEON_ROUTED_PEERS names {}",
+            peers.len()
+        )
+        .into());
+    }
+    Ok(peers.remove(0))
+}
+
+/// The link over a routed set of a rank whose link `K` finds, of `C`'s links.
+type RoutedOf<K> = PeerLink<<<K as Linking>::Connects as Connects>::Link>;
+
+/// Keeps the routed set's router on its own CPU if `link` says so (Linux): takes it out of this thread's CPUs before any other thread
+/// starts. What it did, for the report.
+fn kept_for_router(link: &LinkSettings) -> Result<Value, Failure> {
+    let Some(cpu) = link.router_cpu else {
+        return Ok(Value::Null);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let rest = rheon_transport_jaccl::affinity::keep_for_router(cpu)?;
+        Ok(json!({"router_cpu": cpu, "rank_cpus": rest}))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(format!("link.router_cpu {cpu}: a router's CPU is chosen on Linux only").into())
+}
+
 /// What every report begins with: the program, the family and role, the folder, and the settings as read.
 pub struct Head {
     /// The family.
@@ -91,6 +153,8 @@ pub struct Head {
     pub unread: Value,
     /// The files the settings name, beside the model's.
     pub files: Files,
+    /// The CPUs kept for a routed set's router and those left to the rank, if any were.
+    pub affinity: Value,
 }
 
 /// The files a model's settings name: folders the engine reads, and files it writes itself.
@@ -120,6 +184,9 @@ impl Head {
             "family": self.family, "role": self.role.name(), "folder": self.folder,
             "settings": self.settings, "unread": self.unread,
         });
+        if !self.affinity.is_null() {
+            report["affinity"] = self.affinity.clone();
+        }
         if let (Value::Object(report), Value::Object(rest)) = (&mut report, rest) {
             report.extend(rest);
         }
@@ -179,12 +246,13 @@ impl Platform for rheon::metal::Backend {
 
 /// A model whose settings the program reads, on backend `B`.
 pub trait Configured<B>: Listed {
-    /// Reads every setting the model has here, whatever the command, so that what is left is nobody's; the files they name.
-    fn read(settings: &mut Settings) -> Result<Files, Failure>;
+    /// Reads every setting the model has here, whatever the command, so that what is left is nobody's; the files they name, and the
+    /// link's settings (their defaults for a model that has no link).
+    fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure>;
 }
 
-/// The commands, for a model on backend `B`, its tensors, which are given opened, stored in format `Q`.
-pub trait Commands<B, Q>: Listed {
+/// The commands, for a model on backend `B`, its tensors, which are given opened, stored in format `Q`, its ranks linked as `K` finds.
+pub trait Commands<B, Q, K>: Listed {
     /// `run`.
     fn run(
         run: &Run,
@@ -219,6 +287,7 @@ impl Command {
             Self::Run(run) => &run.model,
             Self::Serve(serve) => &serve.model,
             Self::Migrate(migrate) => &migrate.model,
+            Self::Relay(relay) => &relay.model,
         }
     }
 }
@@ -285,51 +354,55 @@ pub fn family_of(command: &Command) -> Result<Offered, Failure> {
 /// A command for one model on one backend.
 pub type Runs = fn(&Command, &mut Io<'_>) -> Result<(), Failure>;
 
-/// The command of the model it visits, on backend `B`.
-pub struct On<B>(PhantomData<fn() -> B>);
+/// The command of the model it visits, on backend `B`, its ranks linked as `K` finds.
+pub struct On<B, K>(PhantomData<fn() -> (B, K)>);
 
-impl<B, M> Visit<M> for On<B>
+impl<B, K: Linking, M> Visit<M> for On<B, K>
 where
     M: Configured<B>,
-    M::Forms: Forms<In<B, M>, Checkpoint<Mmap>, Output = RunsIn>,
+    M::Forms: Forms<In<B, M, K>, Checkpoint<Mmap>, Output = RunsIn>,
 {
     type Output = Runs;
 
     fn visit(self) -> Runs {
-        command_on::<B, M>
+        command_on::<B, M, K>
     }
 }
 
 /// A command for one model on one backend, its tensors, which are given opened, in one format.
 pub type RunsIn = fn(&Command, Mapped, Settings, &Head, &mut Io<'_>) -> Result<(), Failure>;
 
-/// The command of the model `M` on backend `B`, its tensors in the format it visits.
-pub struct In<B, M>(PhantomData<fn() -> (B, M)>);
+/// The command of the model `M` on backend `B`, its tensors in the format it visits, its ranks linked as `K` finds.
+pub struct In<B, M, K>(Of<(B, M, K)>);
 
-impl<B, M: Commands<B, Q>, Q: FromFiles> VisitForm<Q> for In<B, M> {
+/// Of types `T` alone, holding no value of them.
+type Of<T> = PhantomData<fn() -> T>;
+
+impl<B, M: Commands<B, Q, K>, Q: FromFiles, K> VisitForm<Q> for In<B, M, K> {
     type Output = RunsIn;
 
     fn visit(self) -> RunsIn {
-        command_in::<B, M, Q>
+        command_in::<B, M, Q, K>
     }
 }
 
-/// Runs `command` on backend `B`, for the model of the program's list that its folder is. `B` has every listed model's commands.
-pub fn main_on<B>(command: &Command, io: &mut Io<'_>) -> Result<(), Failure>
+/// Runs `command` on backend `B`, for the model of the program's list that its folder is, its ranks linked as `K` finds. `B` has every
+/// listed model's commands.
+pub fn main_on<B, K: Linking>(command: &Command, io: &mut Io<'_>) -> Result<(), Failure>
 where
-    Models: detect::Models<On<B>, Output = Runs>,
+    Models: detect::Models<On<B, K>, Output = Runs>,
 {
     let model = command.model();
     let family = model.family.as_deref();
-    let runs = detect::detect::<Models, _>(&model.dir, family, On::<B>(PhantomData))?;
+    let runs = detect::detect::<Models, _>(&model.dir, family, On::<B, K>(PhantomData))?;
     runs(command, io)
 }
 
-/// `command`, for the model `M` on backend `B`.
-fn command_on<B, M>(command: &Command, io: &mut Io<'_>) -> Result<(), Failure>
+/// `command`, for the model `M` on backend `B`, its ranks linked as `K` finds.
+fn command_on<B, M, K: Linking>(command: &Command, io: &mut Io<'_>) -> Result<(), Failure>
 where
     M: Configured<B>,
-    M::Forms: Forms<In<B, M>, Checkpoint<Mmap>, Output = RunsIn>,
+    M::Forms: Forms<In<B, M, K>, Checkpoint<Mmap>, Output = RunsIn>,
 {
     let model = command.model();
     let mut layers = Layers::new();
@@ -343,12 +416,19 @@ where
         layers = layers.change(change)?;
     }
     let mut settings = layers.settings()?;
-    let files = M::read(&mut settings)?;
+    let (files, link) = M::read(&mut settings)?;
     let options = M::options(&mut settings)?;
     let role = match command {
         Command::Run(run) => run.role,
         Command::Serve(serve) => serve.role,
-        Command::Migrate(_) => Role::Alone,
+        Command::Migrate(_) | Command::Relay(_) => Role::Alone,
+    };
+    // Before the rank starts any thread, so that each it starts keeps off the router's CPU; only for a rank of a routed set.
+    let routed = role != Role::Alone && K::routed()?.is_some();
+    let affinity = if routed {
+        kept_for_router(&link)?
+    } else {
+        Value::Null
     };
     let head = Head {
         family: M::OFFERED.family,
@@ -357,22 +437,23 @@ where
         settings: settings.as_read(),
         unread: settings.unread().into(),
         files,
+        affinity,
     };
     let tensors = mapped_of(model)?;
     let form = model.stored_as.as_deref();
-    let visit = In::<B, M>(PhantomData);
+    let visit = In::<B, M, K>(PhantomData);
     let opened = opened(model, &tensors);
     let (config, _) = opened.config::<M>()?;
     let options = match command {
         Command::Migrate(_) => M::migrating(&config, &options),
-        Command::Run(_) | Command::Serve(_) => options,
+        Command::Run(_) | Command::Serve(_) | Command::Relay(_) => options,
     };
     let runs = find_form::<M, M::Forms, _, _>(&opened, (&config, &options), form, visit)?;
     runs(command, tensors, settings, &head, io)
 }
 
 /// `command`, for the model `M` on backend `B`, whose `tensors` are stored in format `Q`.
-fn command_in<B, M: Commands<B, Q>, Q>(
+fn command_in<B, M: Commands<B, Q, K>, Q, K>(
     command: &Command,
     tensors: Mapped,
     settings: Settings,
@@ -383,7 +464,37 @@ fn command_in<B, M: Commands<B, Q>, Q>(
         Command::Run(run) => M::run(run, &tensors, settings, head, io),
         Command::Serve(serve) => M::serve(serve, tensors, settings, head, io),
         Command::Migrate(migrate) => M::migrate(migrate, &tensors, settings, io),
+        Command::Relay(_) => Err("`relay` reads no model".into()),
     }
+}
+
+/// `relay`: connects this rank's routed set, as `K` finds it, with the link settings `relay` gives, and forwards for the others until
+/// every rank has closed or the set fails. Reads no model.
+pub fn relay<K: Linking>(relay: &Relay, io: &mut Io<'_>) -> Result<(), Failure> {
+    let mut layers = Layers::new();
+    if let Some(file) = &relay.model.settings {
+        layers = layers.file(file);
+    }
+    for change in &relay.model.changes {
+        layers = layers.change(change)?;
+    }
+    let mut settings = layers.settings()?;
+    let link = settings.section::<LinkSettings>()?;
+    let (routed, mut connects) = K::routed()?.ok_or(
+        "a relay forwards for a routed set: set JACCL_RS_ROUTED with jaccl-rs's environment and RHEON_ROUTED_GENERATION",
+    )?;
+    routed.forwards_only()?;
+    let affinity = kept_for_router(&link)?;
+    let mut routed = routed.mapped(link.mapped[0], link.mapped[1]);
+    if let Some(cpu) = link.router_cpu {
+        routed = routed.router_cpu(cpu);
+    }
+    let set = connects.connect(routed)?;
+    let router_cpus = set.router_cpus().map(<[usize]>::to_vec);
+    set.relay()?;
+    let relayed = json!({"relayed": true, "affinity": affinity, "router_cpus": router_cpus});
+    writeln!(io.stdout, "{relayed}")?;
+    Ok(())
 }
 
 /// A model's tensors, mapped: its folder's, and its folder of experts' if it names one.
@@ -452,11 +563,11 @@ macro_rules! paths {
     };
 }
 
-/// What makes backend `B`'s link for a rank of `role`; refused on a backend whose ranks run alone.
+/// What makes backend `B`'s link for a rank of `role`; refused on a backend whose ranks run alone but over a routed set.
 fn linked<B: Platform>(role: Role) -> Result<B::Link, Failure> {
     B::link().ok_or_else(|| {
         format!(
-            "a {} rank runs alone on this backend: lead and helper link hosts on Metal",
+            "a {} rank runs alone on this backend: lead and helper link hosts on Metal, or any host over a routed set (JACCL_RS_ROUTED)",
             role.name()
         )
         .into()
@@ -468,21 +579,22 @@ fn linked<B: Platform>(role: Role) -> Result<B::Link, Failure> {
 macro_rules! routed {
     ($model:ty) => {
         impl<B: Platform> Configured<B> for $model {
-            fn read(settings: &mut Settings) -> Result<Files, Failure> {
+            fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure> {
                 let build = RoutedSettings::<B, Self>::read(settings)?;
                 // Its migration's too, so that one file serves every command.
                 settings.section::<MigrateSettings>()?;
                 let store = build.parts.store;
                 let record = store.store.record.map(|path| ("store.record", path));
                 let written = B::writes(&build.backend);
-                Ok(Files {
+                let files = Files {
                     reads: store.reader.sources,
                     writes: record.into_iter().chain(written).collect(),
-                })
+                };
+                Ok((files, build.parts.link))
             }
         }
 
-        impl<B, Q> Commands<B, Q> for $model
+        impl<B, Q, K: Linking> Commands<B, Q, K> for $model
         where
             B: Platform + RoutedBackend<<Self as ExpertSource<Q>>::Experts>,
             Q: FromFiles,
@@ -494,6 +606,7 @@ macro_rules! routed {
             Slot: ChoosingOn<B>,
             RoutedEngine<B, Self, Q, Checkpoint<Mmap>, Unlinked>: Timing,
             RoutedEngine<B, Self, Q, Checkpoint<Mmap>, <B::Link as MakeRequesting<B>>::Link>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, RoutedOf<K>>: Timing,
         {
             fn run(
                 run: &Run,
@@ -506,13 +619,25 @@ macro_rules! routed {
                     .with_tensors(opened(&run.model, tensors).stored_as::<Q>())
                     .using_backend(B::make()?)
                     .with_settings(settings);
-                match run.role {
-                    Role::Alone => paths!(builder, run, head, io, chat),
-                    Role::Lead => {
+                let routed = if run.role == Role::Alone { None } else { K::routed()? };
+                match (run.role, routed) {
+                    (Role::Alone, _) => paths!(builder, run, head, io, chat),
+                    (Role::Lead, Some((routed, connects))) => {
+                        let links = RoutedRdma::peers_by(routed, connects);
+                        let builder = builder.routing_over(links, |ranks| ranks);
+                        paths!(builder, run, head, io, chat)
+                    }
+                    (Role::Lead, None) => {
                         let builder = builder.routing_over(linked::<B>(run.role)?, |ranks| ranks);
                         paths!(builder, run, head, io, chat)
                     }
-                    Role::Helper => {
+                    (Role::Helper, Some((routed, connects))) => {
+                        let link = serving_peer(routed, connects)?;
+                        let report = run::helper_report(run, &head.files)?;
+                        let served = builder.serving_over(link).serve_experts()?;
+                        run::helped(&served, report, head, io)
+                    }
+                    (Role::Helper, None) => {
                         let link = linked::<B>(run.role)?;
                         let report = run::helper_report(run, &head.files)?;
                         let served = builder.serving_over(link).serve_experts()?;
@@ -531,6 +656,20 @@ macro_rules! routed {
                 let text = text_of(serve.text.as_ref(), &serve.model).to_path_buf();
                 let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
                 let (model, ends) = (owned(&serve.model), format.defaults().end_ids().to_vec());
+                let routed = if serve.role == Role::Lead { K::routed()? } else { None };
+                if let Some((routed, connects)) = routed {
+                    let links = RoutedRdma::peers_by(routed, connects);
+                    return serve::serve(serve, head, io, format, move || {
+                        serve::made(tensors, &ends, &text, |tensors| {
+                            Ok(Engine::for_model::<Self>()
+                                .with_tensors(opened(&model, tensors).stored_as::<Q>())
+                                .using_backend(B::make()?)
+                                .with_settings(settings)
+                                .routing_over(links, |ranks| ranks)
+                                .build()?)
+                        })
+                    });
+                }
                 let link = (serve.role == Role::Lead).then(B::link).flatten();
                 match (serve.role, link) {
                     (Role::Lead, Some(link)) => serve::serve(serve, head, io, format, move || {
@@ -589,16 +728,17 @@ macro_rules! routed {
 macro_rules! dense {
     ($model:ty, $text:ident) => {
         impl<B: Platform> Configured<B> for $model {
-            fn read(settings: &mut Settings) -> Result<Files, Failure> {
+            fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure> {
                 let build = DenseSettings::<B, Self>::read(settings)?;
-                Ok(Files {
+                let files = Files {
                     reads: Vec::new(),
                     writes: B::writes(&build.backend),
-                })
+                };
+                Ok((files, LinkSettings::default()))
             }
         }
 
-        impl<B, Q> Commands<B, Q> for $model
+        impl<B, Q, K> Commands<B, Q, K> for $model
         where
             B: Platform + BestTokens + ReadBack,
             Q: FromFiles,

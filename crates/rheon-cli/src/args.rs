@@ -13,6 +13,15 @@ pub enum Command {
     Serve(Serve),
     /// `migrate` (or `verify`, when `verify` is set): the model's experts to contiguous copies, or those copies read back.
     Migrate(Migrate),
+    /// `relay`: a rank of a routed set that only forwards, reading no model.
+    Relay(Relay),
+}
+
+/// What `relay` takes: its settings, of which it reads the link's; no model.
+#[derive(Debug, Default)]
+pub struct Relay {
+    /// Its settings file and changes; its folder is none.
+    pub model: Model,
 }
 
 /// What every command takes: the model, and its settings.
@@ -166,7 +175,9 @@ rheon serve   --model DIR [--family NAME] [--role alone|lead] [--experts DIR] [-
 rheon migrate --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
               [--set path=value]...
 rheon verify  --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
-              [--set path=value]...";
+              [--set path=value]...
+rheon relay   [--settings HOST.toml] [--set path=value]...   (a rank of a routed set that only forwards: JACCL_RS_ROUTED and jaccl-rs's
+              environment, RHEON_ROUTED_GENERATION)";
 
 /// What the arguments gave, before the command is put together.
 #[derive(Default)]
@@ -231,6 +242,7 @@ const SERVE: &[&str] = &[
 ];
 /// `migrate`'s and `verify`'s own.
 const MIGRATE: &[&str] = &["--to"];
+const RELAY: &[&str] = &["--settings", "--set"];
 
 impl Given {
     /// Takes option `name`'s `value`.
@@ -290,7 +302,7 @@ pub fn read(args: impl IntoIterator<Item = String>) -> Result<Command, Failure> 
     let mut args = args.into_iter();
     let command = args
         .next()
-        .ok_or("a command: run, serve, migrate or verify")?;
+        .ok_or("a command: run, serve, migrate, verify or relay")?;
     let mut given = Given::default();
     while let Some(name) = args.next() {
         given.names.push(name.clone());
@@ -321,6 +333,12 @@ pub fn read(args: impl IntoIterator<Item = String>) -> Result<Command, Failure> 
         "run" => RUN,
         "serve" => SERVE,
         "migrate" | "verify" => MIGRATE,
+        "relay" => {
+            if let Some(name) = names.iter().find(|name| !RELAY.contains(&name.as_str())) {
+                return Err(format!("{name} isn't an option of `relay`\n{USAGE}").into());
+            }
+            return Ok(Command::Relay(Relay { model }));
+        }
         other => return Err(format!("a command {other:?}\n{USAGE}").into()),
     };
     if let Some(name) = names

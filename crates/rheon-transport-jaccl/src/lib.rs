@@ -9,6 +9,9 @@
 // Only where memory is given to jaccl-rs and parts of it are cut (`zero`).
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "a thread's CPUs, set and read through libc")]
+pub mod affinity;
 pub mod builder;
 mod routed;
 #[allow(

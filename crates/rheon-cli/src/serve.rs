@@ -197,14 +197,19 @@ where
             .await?;
         // The engine finishes once the last request that holds its queue is gone.
         let outcome = tokio::task::spawn_blocking(move || ended.recv()).await?;
-        outcome.map_err(|_| "the engine stopped before it was made")??;
-        Ok::<_, Failure>(())
+        let link = outcome.map_err(|_| "the engine stopped before it was made")??;
+        Ok::<_, Failure>(link)
     });
     // Every trace line sent is written before the program ends: the writer ends once the engine thread has let go of its sender.
     if let Some(writer) = writer {
         writer.join().map_err(|_| "the trace writer panicked")??;
     }
-    served
+    // What its links counted once they ended, such as the CPUs a routed set's router ran on.
+    let link = served?;
+    if !link.is_null() {
+        writeln!(io.stderr, "{}", head.report(json!({"link": link})))?;
+    }
+    Ok(())
 }
 
 /// The engine as the server runs it, and the tensors it reads; finished when the server lets go of it, which `finished` is told,
@@ -214,7 +219,7 @@ struct Served<R: Ready> {
     ends: Vec<u32>,
     /// The first failure that left the engine unable to go on, if one did: it finishes as failed.
     lost: Option<String>,
-    finished: mpsc::Sender<Result<(), String>>,
+    finished: mpsc::Sender<Result<Value, String>>,
     _tensors: Mapped,
 }
 
@@ -274,7 +279,7 @@ impl<R: Ready> Drop for Served<R> {
                 (None, false) => Ok(()),
             };
             let finished = (ready.finish(ran))
-                .map(drop)
+                .map(|((), link)| link)
                 .map_err(|error| error.to_string());
             let outcome = if panicked {
                 Err("the engine panicked".to_owned())
