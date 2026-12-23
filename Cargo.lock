@@ -2236,6 +2236,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-topology"
+version = "0.1.0"
+dependencies = [
+ "rheon-settings",
+ "rheon-topology",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rheon-train"
 version = "0.1.0"
 dependencies = [
@@ -2264,6 +2274,7 @@ dependencies = [
  "rheon",
  "rheon-backend-cpu",
  "rheon-core",
+ "rheon-topology",
  "rheon-transport",
  "rheon-transport-jaccl",
  "serde_json",

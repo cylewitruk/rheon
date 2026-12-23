@@ -1,0 +1,22 @@
+[package]
+name = "rheon-topology"
+description = "Hosts, ranks, the networks between them and who does what, described once; and the ways that requests take."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# The named layouts, topologies made up from a seed, and two kinds of network for tests.
+testing = []
+
+[dependencies]
+rheon-settings.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+rheon-topology = { path = ".", features = ["testing"] }
+
+[lints]
+workspace = true

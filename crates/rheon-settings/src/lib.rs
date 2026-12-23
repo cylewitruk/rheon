@@ -77,6 +77,12 @@ impl Layers {
         self.with(Layer::Toml(text))
     }
 
+    /// Adds settings read already, such as those that another document holds, as a file of them would be.
+    pub fn table(self, settings: serde_json::Map<String, Value>) -> Result<Self> {
+        let settings = plain(settings.into())?;
+        Ok(self.with(Layer::Table(settings)))
+    }
+
     /// Adds one setting, by its path: `run.blocks`, `case[0].name`.
     pub fn set(self, path: &str, value: Value) -> Result<Self> {
         let value = plain(value)?;
@@ -146,6 +152,7 @@ impl Layers {
                         &"settings built in",
                     )?,
                 ),
+                Layer::Table(table) => merge(&mut all, table),
                 Layer::One(one) => one.collect_to(&mut all)?,
             }
         }
@@ -317,6 +324,8 @@ enum Layer {
     File(PathBuf),
     /// The same, as text.
     Toml(&'static str),
+    /// The same, read already.
+    Table(config::Value),
     One(One),
 }
 
