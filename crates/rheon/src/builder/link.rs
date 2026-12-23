@@ -98,8 +98,8 @@ pub trait Requesting<B: Backend>: Requests + Send + Sync + Sized + 'static {
         Value::Null
     }
 
-    /// Closes it, once nothing else holds it.
-    fn close(self) -> Result<()>;
+    /// Closes it, once nothing else holds it, by `until` if given.
+    fn close(self, until: Option<Instant>) -> Result<()>;
 }
 
 /// A link of a rank that serves experts, as the builder uses it.
@@ -110,8 +110,8 @@ pub trait ServingLink<B: Backend>: Serves + Sized {
     /// Requests read where they landed, so far.
     fn in_place(&self) -> u64;
 
-    /// Closes it.
-    fn close(self) -> Result<()>;
+    /// Closes it, by `until` if given.
+    fn close(self, until: Option<Instant>) -> Result<()>;
 }
 
 /// No link, at either end: one rank alone. Nothing makes one.
@@ -141,7 +141,7 @@ impl<B: Backend> Requesting<B> for Unlinked {
         match *self {}
     }
 
-    fn close(self) -> Result<()> {
+    fn close(self, _: Option<Instant>) -> Result<()> {
         match self {}
     }
 }
@@ -169,7 +169,7 @@ impl<B: Backend> ServingLink<B> for Unlinked {
         match *self {}
     }
 
-    fn close(self) -> Result<()> {
+    fn close(self, _: Option<Instant>) -> Result<()> {
         match self {}
     }
 }
@@ -203,7 +203,7 @@ impl<B: Backend> Requesting<B> for inproc::Requester {
         None
     }
 
-    fn close(self) -> Result<()> {
+    fn close(self, _: Option<Instant>) -> Result<()> {
         Ok(())
     }
 }
@@ -216,7 +216,7 @@ impl<B: Backend> ServingLink<B> for inproc::Server {
         0
     }
 
-    fn close(self) -> Result<()> {
+    fn close(self, _: Option<Instant>) -> Result<()> {
         Ok(())
     }
 }

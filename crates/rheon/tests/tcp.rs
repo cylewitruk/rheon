@@ -236,7 +236,7 @@ impl<B: Backend> Requesting<B> for Asks {
         None
     }
 
-    fn close(self) -> Result<()> {
+    fn close(self, _: Option<Instant>) -> Result<()> {
         Ok(())
     }
 }
@@ -332,7 +332,7 @@ impl<B: Backend> ServingLink<B> for Answers {
         0
     }
 
-    fn close(self) -> Result<()> {
+    fn close(self, _: Option<Instant>) -> Result<()> {
         Ok(())
     }
 }

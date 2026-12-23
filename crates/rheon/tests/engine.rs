@@ -244,9 +244,12 @@ mod deeper {
 
 /// Ranks over the RDMA link, its two ends in one process.
 mod jaccl {
-    use std::sync::{Arc, atomic::Ordering};
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        thread,
+    };
 
-    use jaccl_rs::fake::FakeLink;
+    use jaccl_rs::fake::{Fabric, FakeLink};
     use rheon::{
         cpu::Backend,
         parallel_expert::{
@@ -254,7 +257,7 @@ mod jaccl {
             testing::{Links, landing::Landed},
         },
     };
-    use rheon_transport_jaccl::{self as jaccl, Link, Slots, Zero};
+    use rheon_transport_jaccl::{self as jaccl, Link, PeerLink, Routed, Slots, Zero};
 
     use super::MadeUpRouted;
 
@@ -314,6 +317,46 @@ mod jaccl {
         use super::{Copies, MadeUpRouted, links_suite};
 
         links_suite!(MadeUpRouted, Copies(Some([1, 1])));
+    }
+
+    /// Links over routed sets whose every exchange is forwarded: each a line of three ranks, the middle one only forwarding, slots of
+    /// one frame so that most messages are cut into segments.
+    struct Forwarded;
+
+    impl Links<Backend> for Forwarded {
+        type Link = PeerLink<FakeLink>;
+        type Served = PeerLink<FakeLink>;
+
+        fn link(&self) -> (PeerLink<FakeLink>, PeerLink<FakeLink>) {
+            let fabric = Arc::new(Fabric::default());
+            let sets = jaccl::in_process_routed(&fabric, 3, &[(0, 1), (1, 2)], |config| {
+                let peers = match config.rank() {
+                    0 => vec![2],
+                    1 => vec![],
+                    _ => vec![0],
+                };
+                Routed::new(config, 1, peers).frames(1)
+            });
+            let mut sets = sets.unwrap().into_iter().map(Result::unwrap);
+            let (first, relay, last) = (
+                sets.next().unwrap(),
+                sets.next().unwrap(),
+                sets.next().unwrap(),
+            );
+            // It ends with the others: as the suite keeps its links until it ends, by their abort.
+            thread::spawn(move || relay.relay());
+            let ends = (first.link(2).unwrap(), last.link(0).unwrap());
+            // The links hold the sets from here.
+            first.close(None).unwrap();
+            last.close(None).unwrap();
+            ends
+        }
+    }
+
+    mod forwarded {
+        use super::{Forwarded, MadeUpRouted, links_suite};
+
+        links_suite!(MadeUpRouted, Forwarded);
     }
 
     mod zero_copy {

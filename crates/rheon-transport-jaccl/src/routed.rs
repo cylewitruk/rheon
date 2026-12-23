@@ -21,7 +21,7 @@ use jaccl_rs::{
 use rheon_core::{Error, Result};
 use rheon_transport::once_free;
 
-use crate::{Copies, Holds, Link, Traffic, failed, options};
+use crate::{Copies, Holds, Link, failed, options};
 
 /// How many slots of `frames` frames a routed link's end keeps posted: as many as the provider's posted frames hold, up to its most.
 fn slots(frames: usize) -> usize {
@@ -89,6 +89,11 @@ impl Routed {
         let generation = (generation.parse())
             .map_err(|_| Error::InvalidConfig(format!("a generation {generation:?}")))?;
         Ok(Self::new(config, generation, peers))
+    }
+
+    /// This rank's logical peers, in the order they were given.
+    pub fn peers(&self) -> &[usize] {
+        &self.peers
     }
 
     /// Receive slots of `frames` frames of 4 KiB, on this rank's end of each link; 17 unless set.
@@ -258,6 +263,8 @@ impl<P: JacclLink + 'static> Set<P> {
     /// The link to logical peer `peer`, once.
     pub fn link(&self, peer: usize) -> Result<PeerLink<P>> {
         let shared = self.shared();
+        // A set that has failed gives no more links.
+        (shared.domain.check()).map_err(|error| Error::Lost(error.to_string()))?;
         if !self.peers.contains(&peer) {
             return Err(Error::InvalidConfig(format!(
                 "rank {peer} isn't a peer of rank {}",
@@ -279,15 +286,20 @@ impl<P: JacclLink + 'static> Set<P> {
             .channel(peer as u64)
             .ok_or_else(|| failed(format!("no channel to rank {peer}")))?;
         shared.open.fetch_add(1, Ordering::AcqRel);
+        let measured = (self.measured.iter())
+            .flat_map(|measured| &measured.peers)
+            .find(|times| times.peer == peer)
+            .copied();
         let peer = Peer {
             shared: Some(Arc::clone(shared)),
-            peer: peer as u64,
+            rank: peer as u64,
+            measured,
         };
         Ok(Link::over(
             crate::Channels {
                 large: peer,
                 small: None,
-                traffic: Traffic::default(),
+                traffic: Arc::default(),
             },
             Copies,
         ))
@@ -375,7 +387,17 @@ impl<P: JacclLink + 'static> Drop for Set<P> {
 /// A logical peer's channel in a routed set, as a link holds it.
 pub struct Peer<P: JacclLink> {
     shared: Option<Arc<Shared<P>>>,
-    peer: u64,
+    /// The peer's rank, as `jaccl-rs` numbers it.
+    rank: u64,
+    /// The peer's times, if the set measured them when it started.
+    measured: Option<PeerTimes>,
+}
+
+impl<P: JacclLink + 'static> PeerLink<P> {
+    /// The peer's times, if the set measured them when it started.
+    pub fn measured(&self) -> Option<PeerTimes> {
+        self.channels.large.measured
+    }
 }
 
 impl<P: JacclLink + 'static> Holds<RoutedLink> for Peer<P> {
@@ -386,7 +408,7 @@ impl<P: JacclLink + 'static> Holds<RoutedLink> for Peer<P> {
             .expect("a link holds its set until it closes");
         shared
             .set
-            .channel(self.peer)
+            .channel(self.rank)
             .expect("a link's peer is one of its set's")
     }
 
@@ -402,8 +424,8 @@ impl<P: JacclLink + 'static> Holds<RoutedLink> for Peer<P> {
         }
     }
 
-    fn unclosed(&self, why: &str) {
-        self.abort(&format!("rank {}: {why}", self.peer));
+    fn give_up(&self, why: &str) {
+        self.abort(why);
     }
 }
 
@@ -412,7 +434,7 @@ impl<P: JacclLink> Drop for Peer<P> {
         if let Some(shared) = self.shared.take() {
             let why = format!(
                 "the link to rank {} was dropped before it closed",
-                self.peer
+                self.rank
             );
             shared.domain.abort(&why);
         }
@@ -557,14 +579,28 @@ pub fn in_process_routed(
     edges: &[(usize, usize)],
     routed: impl Fn(Config) -> Routed + Clone + Send + 'static,
 ) -> Result<Vec<Result<Set<jaccl_rs::fake::FakeLink>>>> {
+    let fabric_of = Arc::clone(fabric);
+    in_process_ranks(fabric, ranks, edges, move |config| {
+        routed(config).connect_on(&mut fabric_of.backend())
+    })
+}
+
+/// What `rank` comes to on each rank of the graph whose physical `edges` join ranks `0..ranks`, each on its own thread, given its
+/// config, in the ranks' order: a rank connects its own set on `fabric`, when it chooses to. Other processes making ranks on loopback
+/// wait until these end.
+#[cfg(feature = "fake")]
+pub fn in_process_ranks<T: Send + 'static>(
+    fabric: &Arc<jaccl_rs::fake::Fabric>,
+    ranks: usize,
+    edges: &[(usize, usize)],
+    rank: impl Fn(Config) -> Result<T> + Clone + Send + 'static,
+) -> Result<Vec<Result<T>>> {
     let mut devices = vec![vec![Vec::new(); ranks]; ranks];
     for &(a, b) in edges {
         devices[a][b].push(format!("{a}/{b}"));
         devices[b][a].push(format!("{b}/{a}"));
     }
-    crate::on_fabric(fabric, &devices, move |backend, config| {
-        routed(config.clone()).connect_on(backend)
-    })
+    crate::on_fabric(fabric, &devices, move |_, config| rank(config.clone()))
 }
 
 #[cfg(all(test, feature = "fake"))]
@@ -576,7 +612,7 @@ mod tests {
     };
 
     use jaccl_rs::fake::{Fabric, FakeLink, Stage};
-    use rheon_transport::{Request as _, Requests as _, Serves as _};
+    use rheon_transport::{Request as _, Requests, Serves as _};
 
     use super::*;
 
@@ -876,17 +912,20 @@ mod tests {
                 sets.next().unwrap(),
                 sets.next().unwrap(),
             );
+            // Every link is taken before anything fails: a set that has failed gives none.
+            let (other_link, faulty_link) = (other.link(0).unwrap(), faulty.link(0).unwrap());
+            let [to_faulty, to_other] = [1, 2].map(|peer| asking.link(peer).unwrap());
             let (sent, sending) = mpsc::channel();
             let began = Instant::now();
             thread::scope(|scope| {
                 let other = scope.spawn(move || {
-                    let link = other.link(0).unwrap();
+                    let link = other_link;
                     let next = link.next(soon()).map(|next| next.is_some());
                     drop((link, other));
                     next
                 });
                 let faulty = scope.spawn(move || {
-                    let link = faulty.link(0).unwrap();
+                    let link = faulty_link;
                     sending.recv_timeout(Duration::from_secs(30)).unwrap();
                     match fault {
                         // Claims nothing, until the set has ended.
@@ -902,13 +941,12 @@ mod tests {
                             drop((link, faulty));
                             return None;
                         }
-                        _ => link.abort("given up on purpose"),
+                        _ => Requests::abort(&link, "given up on purpose"),
                     }
                     let next = link.next(soon()).map(|next| next.is_some());
                     drop((link, faulty));
                     Some(next)
                 });
-                let [to_faulty, to_other] = [1, 2].map(|peer| asking.link(peer).unwrap());
                 let ticket = to_faulty.submit(1, &[1], 1, soon()).unwrap();
                 sent.send(()).unwrap();
                 let until = Some(
@@ -980,10 +1018,11 @@ mod tests {
             sets.next().unwrap(),
         );
         let began = Instant::now();
+        let last_link = last.link(0).unwrap();
         thread::scope(|scope| {
             let relay = relaying(relay);
             let last = scope.spawn(move || {
-                let link = last.link(0).unwrap();
+                let link = last_link;
                 // Nothing is delivered: the request was lost; the set's end is.
                 let next = link.next(soon()).map(|next| next.is_some());
                 (next, link, last)
@@ -1180,11 +1219,11 @@ mod tests {
         });
         let mut made = made.unwrap().into_iter();
         assert_matches!(made.next().unwrap().map(drop), Err(Error::Lost(_)));
-        // The other's set ends with it.
+        // The other's set ends with it: it gives no link once it has, or its link ends.
         let other = made.next().unwrap().unwrap();
-        let link = other.link(0).unwrap();
-        assert_matches!(link.next(soon()).map(|next| next.is_some()), Err(error) if error.is_lost());
-        drop((link, other));
+        let next = (other.link(0)).and_then(|link| link.next(soon()).map(|next| next.is_some()));
+        assert_matches!(next, Err(error) if error.is_lost());
+        drop(other);
         assert!(
             began.elapsed() < Duration::from_secs(12),
             "took {:?}",
@@ -1377,10 +1416,9 @@ mod tests {
         let fabric = Arc::new(Fabric::default());
         let mut made = sets(&fabric, 2, &[(0, 1)], |rank| vec![1 - rank]).into_iter();
         let (asking, serving) = (made.next().unwrap(), made.next().unwrap());
-        let link = asking.link(1).unwrap();
+        let (link, served) = (asking.link(1).unwrap(), serving.link(0).unwrap());
         let gone = Instant::now().checked_sub(Duration::from_millis(1));
         assert_matches!(link.stop(gone), Err(error) if error.is_lost());
-        let served = serving.link(0).unwrap();
         assert_matches!(served.next(soon()).map(|next| next.is_some()), Err(error) if error.is_lost());
         drop((served, serving, link, asking));
 
@@ -1389,7 +1427,7 @@ mod tests {
         let fabric = Arc::new(Fabric::default());
         let mut made = sets(&fabric, 2, &[(0, 1)], |rank| vec![1 - rank]).into_iter();
         let (asking, serving) = (made.next().unwrap(), made.next().unwrap());
-        let link = asking.link(1).unwrap();
+        let (link, served) = (asking.link(1).unwrap(), serving.link(0).unwrap());
         let posting = link.open().unwrap();
         let began = Instant::now();
         assert_matches!(link.stop(Some(began + Duration::from_millis(200))), Err(error) if error.is_lost());
@@ -1398,7 +1436,6 @@ mod tests {
                 && began.elapsed() < Duration::from_secs(3)
         );
         drop(posting);
-        let served = serving.link(0).unwrap();
         assert_matches!(served.next(soon()).map(|next| next.is_some()), Err(error) if error.is_lost());
         drop((served, serving, link, asking));
     }

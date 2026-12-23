@@ -58,6 +58,16 @@
 //!     .routing_over([first, second, third], |ranks| ranks)
 //! ```
 //!
+//! Over a routed set, a rank's links share its set: `rheon-transport-jaccl`'s `RoutedRdma::peers` gives one for each of its logical
+//! peers, in the order the ranks are numbered:
+//!
+//! ```ignore
+//!     .routing_over(RoutedRdma::peers(Routed::from_env()?), |ranks| ranks)
+//! ```
+//!
+//! A rank that runs is finished with what its run came to (`finish`): a failure aborts its links first, so that a set of links it shares
+//! with other ranks lets them go at once.
+//!
 //! A dense model has no experts to choose for, nor other ranks to route to:
 //!
 //! ```compile_fail,E0277
@@ -137,6 +147,7 @@ use std::{
     iter,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 use rheon_chat::{Choosing, Completion, Event, Format, Report, Request};
@@ -157,11 +168,11 @@ use rheon_parallel_expert::{self as parallel, FromCatalog, Has, Marks, Placement
 use rheon_predict::Accuracy;
 use rheon_sample::TokenEngine;
 use rheon_settings::Settings;
-use rheon_transport::Requests;
+use rheon_transport::{Requests, Serves as _};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ranks::{Routing, Split, give_up, routing_on, serving},
+    ranks::{Routing, SHUTDOWN, Split, give_up, routing_on, serving},
     timed::Timing,
 };
 use composed::ComposedChoices;
@@ -941,10 +952,11 @@ where
         saved.map(Saved::recording).cloned()
     }
 
-    /// Ends it after a run that came to `outcome`: tells every other rank that no more requests come, closes each link once the engine has
-    /// let go of it, lets go of the guesser, saves the store's recording, if it records, and ends what its backend kept. The run's
-    /// failure first, then the stop's and the close's, then the recording's, then the hold's. A run whose error is of another kind,
-    /// such as a chat run's, finishes with `Ok(())` and returns its own error first.
+    /// Ends it after a run that came to `outcome`: aborts every link first if the run failed, tells every other rank that no more
+    /// requests come, closes each link once the engine has let go of it, lets go of the guesser, saves the store's recording, if it
+    /// records, and ends what its backend kept. The run's failure first, then the stop's and the close's, then the recording's, then the
+    /// hold's. A run whose error is of another kind, such as a chat run's, is finished with that error as `outcome`, so that the links
+    /// are aborted, and returns its own error first.
     pub fn finish<R>(self, outcome: Result<R>) -> Result<R> {
         let Self {
             routing,
@@ -1670,7 +1682,11 @@ where
         Some(&marks),
     );
     let in_place = link.in_place();
-    let closed = link.close();
+    // A rank that failed lets every other go at once, rather than at its deadlines.
+    if let Err(error) = &served {
+        link.abort(&error.to_string());
+    }
+    let closed = link.close(Some(Instant::now() + SHUTDOWN));
     let (answered, guesses) = served?;
     closed?;
     let counts = guesses.as_deref().map(G::counts);

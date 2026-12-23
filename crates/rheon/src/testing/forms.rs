@@ -4,8 +4,8 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use rheon_core::{
-    DType, Dense, DenseLayout, Encoding as _, HostMatrix as _, QuantFormat as _, TensorDesc,
-    TensorFile, TensorSource as _, TensorView, escape, named,
+    DType, Dense, DenseLayout, Encoding as _, HostMatrix as _, QuantFormat as _, Result,
+    TensorDesc, TensorFile, TensorSource as _, TensorView, escape, named,
 };
 use rheon_quant_mlx::{Affine, AffineParams, AffineWeight, Paletting};
 use rheon_sample::{Chooser, Limit, TokenEngine};
@@ -214,15 +214,34 @@ pub type Row = (u32, BTreeMap<u32, f32>);
 pub type Said = Vec<Row>;
 
 /// What `engine` says over a greedy run that reads `prompt` and decodes `new` tokens, or fewer if it ends: of the 255 likeliest tokens.
+///
+/// # Panics
+///
+/// If the run fails.
 pub fn said(engine: &mut impl TokenEngine, prompt: &[u32], new: usize) -> Said {
-    let chooser = Chooser {
-        logprobs: Some(u8::MAX),
-        ..Chooser::greedy()
-    };
-    engine.read(prompt, &chooser, &Limit::None).unwrap();
+    try_said(engine, prompt, new).unwrap()
+}
+
+/// [`said`], or the run's failure.
+///
+/// # Panics
+///
+/// If a pick has no log probabilities.
+pub fn try_said(engine: &mut impl TokenEngine, prompt: &[u32], new: usize) -> Result<Said> {
+    engine.read(prompt, &likeliest(), &Limit::None)?;
+    decoded(engine, new)
+}
+
+/// What `engine` says as it decodes `new` tokens on from where it is, or fewer if it ends, as [`said`] tells of them; or the failure.
+///
+/// # Panics
+///
+/// If a pick has no log probabilities.
+pub fn decoded(engine: &mut impl TokenEngine, new: usize) -> Result<Said> {
+    let chooser = likeliest();
     let mut said = Vec::new();
     for _ in 0..new {
-        let pick = engine.decode(&chooser, &Limit::None).unwrap();
+        let pick = engine.decode(&chooser, &Limit::None)?;
         let top = pick.logprobs.expect("log probabilities").top;
         let row = top.iter().map(|likely| (likely.token, likely.logprob));
         said.push((pick.token, row.collect()));
@@ -230,7 +249,15 @@ pub fn said(engine: &mut impl TokenEngine, prompt: &[u32], new: usize) -> Said {
             break;
         }
     }
-    said
+    Ok(said)
+}
+
+/// Greedy choosing, telling of the 255 likeliest tokens.
+fn likeliest() -> Chooser {
+    Chooser {
+        logprobs: Some(u8::MAX),
+        ..Chooser::greedy()
+    }
 }
 
 /// The most that a log probability of `got` is from `want`'s, of the tokens both tell of.

@@ -13,7 +13,10 @@ registered memory, replies landing in the backend's pinned memory (core's `Pins`
 they landed.
 
 The builder makes it through `builder::ThunderboltRdma` (`from_env`, or `direct` with a device and the routing end's address), at either
-end, on any backend that pins memory and combines replies where they landed, its slots read from the `link` settings. A link of
+end, on any backend that pins memory and combines replies where they landed, its slots read from the `link` settings. It makes a rank's
+links over a routed set through `builder::RoutedRdma::peers` (one value per logical peer, in the order the builder numbers ranks), on
+any backend, with `link.routed_frames`, `link.measure`, `link.mapped` and `link.router_cpu`; `OnFabric` connects them on `jaccl-rs`'s
+in-process fabric for tests. A link of
 one's own implements the same traits instead: [`tcp.rs`](../rheon/tests/tcp.rs) is one over TCP. It depends on `jaccl-rs`,
 [`rheon`](../rheon) (for the builder's link traits), `rheon-core`, `rheon-transport` and `serde_json`. [Cluster](../../docs/design/cluster.md#transport) and its [without
 copies](../../docs/design/cluster.md#without-copies) own the subject.

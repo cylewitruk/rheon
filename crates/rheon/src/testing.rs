@@ -21,7 +21,7 @@ use std::{
     marker::PhantomData,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
@@ -57,7 +57,7 @@ use rheon_mixers::{
 use rheon_parallel_expert::Copied;
 use rheon_predict::Gate;
 use rheon_sample::{Chooser, Limit, TokenEngine};
-use rheon_settings::{self as settings, Section, Settings};
+use rheon_settings::{self as settings, Layers, Section, Settings};
 use rheon_testing::{fixtures::Fixtures, folder::Folder as Made, values};
 use rheon_tokens::Tokens;
 use rheon_transport::{Requests, inproc};
@@ -75,6 +75,7 @@ use crate::builder::{
     guesser::Routers,
     link::MakeLink,
     parts::failed,
+    placement::{AssignExperts, Held, Owners},
     text::{HasText, HasTokenizer},
 };
 
@@ -698,6 +699,8 @@ pub struct Seen {
     pub stopped: AtomicBool,
     /// Whether it was closed.
     pub closed: AtomicBool,
+    /// Why it was aborted, if it was.
+    pub aborted: Mutex<Option<String>>,
     /// Messages sent on it: what it counts, for a report.
     pub asked: AtomicU64,
 }
@@ -740,6 +743,15 @@ impl Requests for Watched {
         self.1.stopped.store(true, Ordering::Relaxed);
         self.0.stop(until)
     }
+
+    fn abort(&self, why: &str) {
+        *self
+            .1
+            .aborted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(why.to_owned());
+        self.0.abort(why);
+    }
 }
 
 impl<B: Backend> Requesting<B> for Watched {
@@ -754,7 +766,7 @@ impl<B: Backend> Requesting<B> for Watched {
         json!({"asked": seen.asked.load(Ordering::Relaxed)})
     }
 
-    fn close(self) -> Result<()> {
+    fn close(self, _: Option<Instant>) -> Result<()> {
         self.1.closed.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -916,6 +928,30 @@ keep_freed_mib = 0
 [placement]
 helper_share = 0.5
 ";
+
+/// [`ROUTED_PRESET`]'s settings with each of `changes`.
+///
+/// # Panics
+///
+/// If a change can't be read.
+pub fn routed_settings(changes: &[&str]) -> Settings {
+    let layers = (changes.iter()).try_fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
+        layers.change(change)
+    });
+    layers.unwrap().settings().unwrap()
+}
+
+/// A placement written out: by layer, the rank that runs each expert.
+#[derive(Clone, Debug)]
+pub struct Written(pub Vec<Vec<u16>>);
+
+impl AssignExperts for Written {
+    type Settings = ();
+
+    fn assign<X: ExpertSet>(self, _: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
+        Ok((0..).zip(self.0).collect())
+    }
+}
 
 impl<W> MadeUpWith<W> {
     /// Its model as a checkpoint's folder.
