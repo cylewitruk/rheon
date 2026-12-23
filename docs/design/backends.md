@@ -52,7 +52,7 @@ replaying its runs) or *Native* (rheon's; a row rounds by what it reads, never b
 weights a quantized product uses: `Stored`, `Rounded` (each weight rounded to the product's type first) or `Fused` (stored weights, in
 an order the backend chooses by the matrix alone, so rows that run together share each read of the weights and get the bytes each would
 get alone). A backend that can't do what is asked fails when the command is recorded, never by substituting another kernel.
-[Numbers](numbers.md) has the promises; [Product arithmetic](#product-arithmetic) has Replay's rules.
+[Numbers](numbers.md) gives the guarantees. [Product arithmetic](#product-arithmetic) covers fused products and Replay's rounding choices.
 
 **How a matrix is stored** (plain, with a [palette](experts.md#palettes), escaped) is a choice of layout, not of arithmetic: every
 product gives the plain matrix's bytes. A backend declares which layouts each product reads as stored (`Reads<L>`). Any other is
@@ -451,15 +451,21 @@ and reuse budget. Keep the untimed accuracy checks and record unsuccessful runs.
 
 ## Product arithmetic
 
-For 4-bit affine products, `rheon-quant-mlx::fused` defines the reference order and
-the word layout of indirect operations. In a whole tile each of 32 lanes takes eight
-weights and nine input terms. Lanes add neighbors first. Each indirect task identifies
-a record, its three projections, the input row, pick weight and destination.
-Stored and paletted pairs can coexist. Check offsets against the lease before recording.
-The CPU's ordinary product keeps its existing order. The scalar SwiGLU functions shared
-with backend tests live in `rheon-layers::ffn::scalar`.
+In *Native*, a product computes each row the same way whether it runs alone or in a batch.
+In *Replay*, a model can choose weight arithmetic based on the shape of a logical chunk.
 
-*Replay only.* In *Native*, a row of a product is computed alike whatever the number of rows, and nothing here applies.
+### Fused 4-bit affine products
+
+`rheon-quant-mlx::fused` defines the reference reduction order for fused 4-bit affine products.
+In a whole tile, each of 32 lanes takes eight weights and nine input terms. Lanes add neighbors first.
+The CPU's ordinary product keeps its existing order.
+
+`rheon-quant-mlx::fused::task` defines the word layout of each indirect task. It identifies the record,
+its three projections, the input row, pick weight and destination.
+Stored and paletted pairs can coexist. Check offsets against the lease before recording.
+The scalar SwiGLU functions shared with backend tests live in `rheon-layers::ffn::scalar`.
+
+### Weight arithmetic in Replay
 
 Two things decide a product row's bits:
 
