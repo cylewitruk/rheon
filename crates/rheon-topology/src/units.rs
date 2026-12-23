@@ -81,6 +81,12 @@ impl TryFrom<f64> for Gib {
     }
 }
 
+impl From<u32> for Gib {
+    fn from(gib: u32) -> Self {
+        Self(u64::from(gib) << 30)
+    }
+}
+
 impl From<Gib> for f64 {
     fn from(gib: Gib) -> Self {
         written(gib.0, 1 << 30)

@@ -1,38 +1,43 @@
-//! How messages cross a network: the lanes they queue for, and the paths that the network's kind takes over them.
+//! How messages cross a network: which of its hosts are linked, over which ports and lanes, and the paths that its kind takes.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use rheon_settings::{Error, Result};
+use serde_json::{Map, Value};
 
 use crate::{
-    description::Network,
-    units::{self, Micros},
+    description,
+    hardware::{Hardware, Plug, Plugged, Way},
+    names::{found, places},
+    profile::{LinkBothWays, LinkCosts, Profile},
+    units,
+    values::{self, Host},
 };
 
-/// What messages queue for: one direction of a link, a rank's port, or what several links share.
+/// What messages queue for: one direction of a port, or what several ports share. It is one, whatever networks use it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lane {
     /// Its name, for a reader.
     pub name: String,
-    /// Bytes a second, if that was said.
+    /// Bytes a second. Without one it limits nothing.
     pub rate: Option<u64>,
 }
 
-/// From one rank straight to another: lanes used at the same time, then a delay.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// From one host straight to another: lanes used at the same time, then a delay.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hop {
     /// The lanes, by their places in the topology's.
     pub lanes: Vec<usize>,
-    /// Nanoseconds, if that was said.
+    /// Nanoseconds, if that is known.
     pub delay: Option<u64>,
 }
 
-/// How a message goes from one rank to another inside a network: over each stage's lanes in turn, then a delay.
+/// How a message goes from one host to another inside a network: over each stage's lanes in turn, then a delay.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Path {
     /// Each stage's lanes, used at the same time, by their places in the topology's.
     pub stages: Vec<Vec<usize>>,
-    /// Nanoseconds, if every hop's was said.
+    /// Nanoseconds, if every hop's is known.
     pub delay: Option<u128>,
 }
 
@@ -50,51 +55,61 @@ impl Path {
         })
     }
 
-    /// Nanoseconds that a message of `bytes` takes with nothing else on its lanes, or what isn't known of `lanes` or the delay.
+    /// Nanoseconds that a message of `bytes` takes with nothing else on its lanes, each stage at the rate of its slowest that is known;
+    /// or what isn't known of it.
     pub fn alone(&self, bytes: u64, lanes: &[Lane]) -> Result<u128, Missing> {
         let mut took = self.delay.ok_or(Missing::Delay)?;
         for stage in &self.stages {
-            let mut slowest = 0;
-            for &lane in stage {
-                let rate = lanes[lane].rate.ok_or(Missing::Rate(lane))?;
-                slowest = slowest.max(units::nanos(bytes, rate));
-            }
-            took += slowest;
+            let slowest = stage.iter().filter_map(|&lane| lanes[lane].rate).min();
+            took += units::nanos(bytes, slowest.ok_or(Missing::Rate)?);
         }
         Ok(took)
     }
 }
 
-/// A cost that a path's time needs and nobody gave.
+/// A cost that a path's time needs and the profile lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missing {
-    /// The rate of the lane at this place.
-    Rate(usize),
+    /// Any rate at all of one of its hops.
+    Rate,
     /// The delay of one of its hops.
     Delay,
 }
 
-/// A network as its kind sees it: its ranks, by their places in it, and how they are joined.
+/// Two hosts that a network connects without a third between them, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Joint {
+    /// The hosts, by their places in the network.
+    pub hosts: [usize; 2],
+    /// The port of each that it goes through; none for a kind that uses none.
+    pub ports: Option<[String; 2]>,
+}
+
+/// A network as its kind sees it: its hosts, by their places in it, and how they are joined.
 pub struct Wires<'a> {
-    network: &'a Network,
-    /// From each rank to each.
+    network: &'a description::Network,
+    /// The hosts' names, in the network's order.
+    hosts: &'a [String],
+    joints: &'a [Joint],
+    /// From each host to each.
     hops: Vec<Vec<Option<Hop>>>,
     lanes: &'a [Lane],
 }
 
 impl<'a> Wires<'a> {
-    /// `network`, whose ranks are joined by `hops` over `lanes`, from each to each.
-    pub const fn new(network: &'a Network, hops: Vec<Vec<Option<Hop>>>, lanes: &'a [Lane]) -> Self {
-        Self {
-            network,
-            hops,
-            lanes,
-        }
+    /// The network, as described.
+    pub const fn network(&self) -> &'a description::Network {
+        self.network
     }
 
-    /// The network, as described.
-    pub const fn network(&self) -> &'a Network {
-        self.network
+    /// The names of its hosts, in its order.
+    pub const fn hosts(&self) -> &'a [String] {
+        self.hosts
+    }
+
+    /// Its links, each with the ports it goes through.
+    pub const fn joints(&self) -> &'a [Joint] {
+        self.joints
     }
 
     /// The topology's lanes.
@@ -102,25 +117,27 @@ impl<'a> Wires<'a> {
         self.lanes
     }
 
-    /// How many ranks are on it.
-    pub const fn ranks(&self) -> usize {
-        self.hops.len()
-    }
-
-    /// Straight from one rank to another, if they are joined.
+    /// Straight from one host to another, if they are linked.
     pub fn hop(&self, from: usize, to: usize) -> Option<&Hop> {
         self.hops[from][to].as_ref()
     }
 
-    /// What `paths` gives from each rank, in order.
+    /// What `paths` gives from each host, in order.
     pub fn from_each(&self, paths: impl Fn(usize) -> Vec<Option<Path>>) -> Vec<Vec<Option<Path>>> {
-        (0..self.ranks()).map(paths).collect()
+        (0..self.hosts.len()).map(paths).collect()
     }
 
-    /// The path of fewest hops from `from` to each rank it can reach, through others; of equal ones, the one found by asking each
-    /// rank's neighbours in the network's order. For a kind whose transport forwards so.
+    /// The paths from `from` to the hosts that are linked to it. For a kind whose transport doesn't forward.
+    pub fn straight(&self, from: usize) -> Vec<Option<Path>> {
+        let hops = self.hops[from].iter();
+        hops.map(|hop| hop.as_ref().map(|hop| Path::over([hop])))
+            .collect()
+    }
+
+    /// The path of fewest hops from `from` to each host it can reach, through others; of equal ones, the one found by asking each
+    /// host's neighbours in the network's order. For a kind whose transport forwards so.
     pub fn fewest_hops(&self, from: usize) -> Vec<Option<Path>> {
-        let mut before = vec![None; self.ranks()];
+        let mut before = vec![None; self.hosts.len()];
         let mut next = VecDeque::from([from]);
         while let Some(at) = next.pop_front() {
             for (to, before) in before.iter_mut().enumerate() {
@@ -133,7 +150,7 @@ impl<'a> Wires<'a> {
         self.paths_by(from, &before)
     }
 
-    /// The paths from `from` in the tree in which each rank comes after `before` it.
+    /// The paths from `from` in the tree in which each host comes after `before` it.
     pub fn paths_by(&self, from: usize, before: &[Option<usize>]) -> Vec<Option<Path>> {
         let path = |to: usize| {
             let mut hops = Vec::new();
@@ -145,7 +162,7 @@ impl<'a> Wires<'a> {
             }
             (to != from).then(|| Path::over(hops.into_iter().rev()))
         };
-        (0..self.ranks()).map(path).collect()
+        (0..self.hosts.len()).map(path).collect()
     }
 }
 
@@ -163,156 +180,363 @@ pub struct Limits {
 pub struct Paths {
     /// What a leg over it is held to.
     pub limits: Limits,
-    /// The path that the transport takes from each rank to each, by their places in the network: none to itself, nor to one it can't
+    /// The path that the transport takes from each host to each, by their places in the network: none to itself, nor to one it can't
     /// reach.
     pub between: Vec<Vec<Option<Path>>>,
 }
 
-/// A kind of network, which a transport gives: how messages get from one of its ranks to another.
+/// What a transport finds at a port, and what opens it: an RDMA device, an address.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't something a port offers",
+    note = "a transport's crate has its interface, such as `rheon_transport_jaccl::Rdma`"
+)]
+pub trait NetworkInterface {
+    /// Its name, as a port says that it offers it: beside `controller` and `through`, so neither of these.
+    const NAME: &'static str;
+
+    /// What opens it, for the transport.
+    fn open(self) -> Map<String, Value>
+    where
+        Self: Sized,
+    {
+        Map::new()
+    }
+}
+
+/// The interface of a kind that uses no ports, whose hosts are [named](NetworkKind::among) and all joined to each other. It has no name,
+/// so that no port offers it.
+#[derive(Clone, Copy, Debug)]
+pub enum NoPort {}
+
+impl NetworkInterface for NoPort {
+    const NAME: &'static str = "";
+}
+
+/// A kind of network, which a transport gives: what it uses of ports, and how messages get from one of its hosts to another. It connects
+/// nothing here. A value of it is one network's, with what its transport is to be told of it.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a kind of network",
-    note = "a transport's crate has its kinds, such as `rheon_transport_jaccl::JacclRouted`; `rheon_topology::Direct` is any link or switch"
+    note = "a transport's crate has its kinds, such as `rheon_transport_jaccl::JacclRouted`"
 )]
-pub trait Kind {
+pub trait NetworkKind {
     /// Its name, as a network's `kind` says it.
     const NAME: &'static str;
 
+    /// What it uses of the ports between two hosts.
+    type Interface: NetworkInterface;
+
     /// What its transport makes of `wires`. It fails if the transport can't connect such a network.
-    fn paths(&self, wires: &Wires<'_>) -> Result<Paths>;
+    fn paths(wires: &Wires<'_>) -> Result<Paths>;
+
+    /// A network of this kind over `cables`: a link for each between two ports, and for each two into one switch.
+    fn over<'a>(self, cables: impl IntoIterator<Item = &'a values::Cable>) -> values::Network<Self>
+    where
+        Self: Sized,
+    {
+        values::Network::over(self, cables)
+    }
+
+    /// A network of this kind, which uses no ports, with `host` on it: [`and`](values::Network::and) adds others.
+    fn among<W>(self, host: &Host<W>) -> values::Network<Self>
+    where
+        Self: Sized + NetworkKind<Interface = NoPort>,
+    {
+        values::Network::among(self, host)
+    }
 }
 
-/// The kinds that a program knows: one, or a tuple of them.
+/// The kinds that a program knows: one, or a tuple of them; or those of a [`Cluster`](crate::Cluster)'s networks.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a kind of network, nor a tuple of up to six",
-    note = "a topology is resolved with the kinds its networks may be, such as `(Direct, JacclRouted)`"
+    note = "a topology is resolved with the kinds its networks may be, such as `(JacclRouted, JacclPair)`"
 )]
 pub trait Kinds {
     /// Their names, in order.
-    fn names(&self) -> Vec<&'static str>;
+    fn names() -> Vec<&'static str>;
 
-    /// What the first of them with the name that `wires`' network gives says of it, or none if none has that name.
-    fn paths_of(&self, wires: &Wires<'_>) -> Option<Result<Paths>>;
+    /// The interface that the kind `kind` uses, which has no name if it uses no ports; none if it isn't one of them.
+    fn interface(kind: &str) -> Option<&'static str>;
+
+    /// What the kind of `wires`' network says of it, or none if it isn't one of them.
+    fn paths(wires: &Wires<'_>) -> Option<Result<Paths>>;
 }
 
-impl<K: Kind> Kinds for K {
-    fn names(&self) -> Vec<&'static str> {
+impl<K: NetworkKind> Kinds for K {
+    fn names() -> Vec<&'static str> {
         vec![K::NAME]
     }
 
-    fn paths_of(&self, wires: &Wires<'_>) -> Option<Result<Paths>> {
-        (wires.network().kind == K::NAME).then(|| self.paths(wires))
+    fn interface(kind: &str) -> Option<&'static str> {
+        (kind == K::NAME).then_some(K::Interface::NAME)
+    }
+
+    fn paths(wires: &Wires<'_>) -> Option<Result<Paths>> {
+        (wires.network().kind == K::NAME).then(|| <K as NetworkKind>::paths(wires))
     }
 }
 
 macro_rules! kinds_of {
-    ($($kind:ident $at:tt),+) => {
-        impl<$($kind: Kind),+> Kinds for ($($kind,)+) {
-            fn names(&self) -> Vec<&'static str> {
+    ($($kind:ident),+) => {
+        /// The first of them with a name is the one that has it.
+        impl<$($kind: NetworkKind),+> Kinds for ($($kind,)+) {
+            fn names() -> Vec<&'static str> {
                 vec![$($kind::NAME),+]
             }
 
-            fn paths_of(&self, wires: &Wires<'_>) -> Option<Result<Paths>> {
-                None$(.or_else(|| self.$at.paths_of(wires)))+
+            fn interface(kind: &str) -> Option<&'static str> {
+                None$(.or_else(|| <$kind as Kinds>::interface(kind)))+
+            }
+
+            fn paths(wires: &Wires<'_>) -> Option<Result<Paths>> {
+                None$(.or_else(|| <$kind as Kinds>::paths(wires)))+
             }
         }
     };
 }
 
-kinds_of!(A 0);
-kinds_of!(A 0, B 1);
-kinds_of!(A 0, B 1, C 2);
-kinds_of!(A 0, B 1, C 2, D 3);
-kinds_of!(A 0, B 1, C 2, D 3, E 4);
-kinds_of!(A 0, B 1, C 2, D 3, E 4, F 5);
+kinds_of!(A);
+kinds_of!(A, B);
+kinds_of!(A, B, C);
+kinds_of!(A, B, C, D);
+kinds_of!(A, B, C, D, E);
+kinds_of!(A, B, C, D, E, F);
 
-/// A link or a switch between two ranks, never through a third.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Direct;
-
-impl Kind for Direct {
-    const NAME: &'static str = "direct";
-
-    fn paths(&self, wires: &Wires<'_>) -> Result<Paths> {
-        let straight = |from, to| wires.hop(from, to).map(|hop| Path::over([hop]));
-        Ok(Paths {
-            limits: Limits::default(),
-            between: wires
-                .from_each(|from| (0..wires.ranks()).map(|to| straight(from, to)).collect()),
-        })
-    }
+/// A network with its hosts and links found.
+pub struct Connected {
+    /// Its hosts, by their places in the topology, in its order.
+    pub hosts: Vec<usize>,
+    /// Its links.
+    pub joints: Vec<Joint>,
+    /// What its kind says of it.
+    pub paths: Paths,
 }
 
-/// How the ranks of `network` are joined, adding its own lanes to `lanes`, in which `shared` finds one that links share.
-pub fn joined(
-    network: &Network,
-    lanes: &mut Vec<Lane>,
-    shared: impl Fn(&str) -> Option<usize>,
-) -> Result<Vec<Vec<Option<Hop>>>> {
-    let (name, ranks) = (&network.name, &network.ranks);
-    let failed = |what: String| Error::new(format!("network {name:?}: {what}"));
-    if network.ports.is_some() && !network.links.is_empty() {
-        return Err(failed(
-            "it has links and ports, and one of them joins its ranks".into(),
-        ));
-    }
-
-    let mut lane = |name: String, rate: Option<u64>| {
-        lanes.push(Lane { name, rate });
-        lanes.len() - 1
+/// Finds the hosts and links of `network`, which is called `name`, over `hardware`, whose lanes it adds to, and asks its kind for the
+/// paths. `hosts` has each host's place, by its name.
+pub fn connected<'a, K: Kinds>(
+    (topology, network, name): (&'a description::Topology, &'a description::Network, &str),
+    hosts: &BTreeMap<&str, usize>,
+    profile: &Profile,
+    hardware: &mut Hardware<'a>,
+) -> Result<Connected> {
+    let interface = K::interface(&network.kind).ok_or_else(|| {
+        let (kind, known) = (&network.kind, K::names().join(", "));
+        Error::new(format!("no kind {kind:?} among those given ({known})"))
+    })?;
+    let Linked { on, links, joined } = if interface.is_empty() {
+        Linked::among(network, hosts)?
+    } else {
+        Linked::over(topology, network, interface, hardware)?
     };
-    let mut hops = vec![vec![None; ranks.len()]; ranks.len()];
-
-    // At a switch, or with nothing said, each rank has a lane out and one in, whoever is at the other end.
-    if network.links.is_empty() {
-        let rates = network.ports.and_then(|ports| ports.gbits_s);
-        let [out, into] = [0, 1].map(|way| rates.map(|rates| rates.each()[way].per_second()));
-        let ports: Vec<_> = (ranks.iter())
-            .map(|rank| {
-                [
-                    lane(format!("{name}: out of {rank}"), out),
-                    lane(format!("{name}: into {rank}"), into),
-                ]
-            })
-            .collect();
-
-        for (from, [out, _]) in ports.iter().enumerate() {
-            for (to, [_, into]) in ports.iter().enumerate().filter(|(to, _)| *to != from) {
-                hops[from][to] = Some(Hop {
-                    lanes: vec![*out, *into],
-                    delay: network.delay_us.map(Micros::nanos),
-                });
-            }
-        }
-        return Ok(hops);
+    if on.len() < 2 {
+        return Err(Error::new("it joins no two hosts"));
     }
 
-    for link in &network.links {
-        let [a, b] = &link.between;
-        let at = |rank: &String| {
-            (ranks.iter().position(|on| on == rank))
-                .ok_or_else(|| failed(format!("a link of {rank:?}, which isn't on it")))
-        };
-        let ends = [at(a)?, at(b)?];
-        if ends[0] == ends[1] {
-            return Err(failed(format!("a link from {a:?} to itself")));
-        }
-        if hops[ends[0]][ends[1]].is_some() {
-            return Err(failed(format!("two links between {a:?} and {b:?}")));
-        }
+    let names: Vec<_> = (on.iter())
+        .map(|&host| topology.hosts[host].name.clone())
+        .collect();
+    let of = profile.networks.get(name).map_or(&[][..], Vec::as_slice);
+    let costs = costs(&names, (&links, &joined), of)?;
 
-        let through = (link.through.iter())
-            .map(|name| shared(name).ok_or_else(|| failed(format!("no lane {name:?}"))))
-            .collect::<Result<Vec<_>>>()?;
-        let delay = (link.delay_us.or(network.delay_us)).map(Micros::nanos);
-
-        for (way, [from, to]) in [ends, [ends[1], ends[0]]].into_iter().enumerate() {
-            let rate = link.gbits_s.map(|rates| rates.each()[way].per_second());
-            let own = lane(format!("{name}: {} to {}", ranks[from], ranks[to]), rate);
-            hops[from][to] = Some(Hop {
-                lanes: [own].into_iter().chain(through.iter().copied()).collect(),
-                delay,
+    let mut hops = vec![vec![None; on.len()]; on.len()];
+    for ((joint, way), (rates, delays)) in links.iter().zip(costs) {
+        let [a, b] = joint.hosts;
+        for (at, [from, to]) in [[a, b], [b, a]].into_iter().enumerate() {
+            let mut hop = way.as_ref().map_or_else(Hop::default, |way| Hop {
+                lanes: way.lanes[at].clone(),
+                delay: way.delays[at],
             });
+            if let Some(rates) = rates {
+                let name = format!("{name}: {} to {}", names[from], names[to]);
+                hop.lanes
+                    .push(hardware.add_lane(name, rates[at].per_second()));
+            }
+            if let Some(delays) = delays {
+                hop.delay = Some(delays[at].nanos());
+            }
+            hops[from][to] = Some(hop);
         }
     }
-    Ok(hops)
+
+    let joints: Vec<_> = links.into_iter().map(|(joint, _)| joint).collect();
+    let wires = Wires {
+        network,
+        hosts: &names,
+        joints: &joints,
+        hops,
+        lanes: hardware.lanes(),
+    };
+    let paths = K::paths(&wires).unwrap_or_else(|| unreachable!("a kind that is known"))?;
+    Ok(Connected {
+        hosts: on,
+        joints,
+        paths,
+    })
+}
+
+/// A link, with its way over the hardware if its kind uses ports.
+type Link = (Joint, Option<Way>);
+
+/// A network's hosts, by their places in the topology, in the order that they first come, and its links.
+#[derive(Default)]
+struct Linked {
+    on: Vec<usize>,
+    links: Vec<Link>,
+    /// The place of the link of two hosts, by their places here, the lower first.
+    joined: BTreeMap<[usize; 2], usize>,
+}
+
+impl Linked {
+    /// Each to each of those that a network names, whose kind uses no ports.
+    fn among(network: &description::Network, hosts: &BTreeMap<&str, usize>) -> Result<Self> {
+        if !network.over.is_empty() {
+            let kind = &network.kind;
+            return Err(Error::new(format!(
+                "{kind:?} uses no ports: it is among hosts, over no cables"
+            )));
+        }
+        let on = found("host", &network.among, |name| hosts.get(name).copied())?;
+        let every = (0..on.len()).flat_map(|a| (a + 1..on.len()).map(move |b| [a, b]));
+        let mut linked = Self::default();
+        for (place, hosts) in every.enumerate() {
+            linked.links.push((Joint { hosts, ports: None }, None));
+            linked.joined.insert(hosts, place);
+        }
+        Ok(Self { on, ..linked })
+    }
+
+    /// One for each of the network's cables that joins two ports, and for each two that go into one switch. The ports offer `interface`.
+    fn over<'a>(
+        topology: &'a description::Topology,
+        network: &description::Network,
+        interface: &str,
+        hardware: &Hardware<'a>,
+    ) -> Result<Self> {
+        if !network.among.is_empty() {
+            let kind = &network.kind;
+            return Err(Error::new(format!(
+                "{kind:?} uses ports: it is over cables, among no hosts"
+            )));
+        }
+        let cables = found("cable", &network.over, |name| hardware.cable(name))?;
+
+        let mut linked = Self::default();
+        let mut switches: BTreeMap<&str, Vec<Plug<'a>>> = BTreeMap::new();
+        let offers = |(host, port): Plug<'a>| {
+            let host = &topology.hosts[host];
+            if host.ports[port].offers.contains_key(interface) {
+                return Ok(());
+            }
+            let (kind, name) = (&network.kind, &host.name);
+            Err(Error::new(format!(
+                "port {port:?} of host {name:?} doesn't offer {interface:?}, which {kind:?} uses"
+            )))
+        };
+        for cable in cables {
+            match cable {
+                Plugged::Ports(ends) => {
+                    ends.into_iter().try_for_each(offers)?;
+                    linked.link(topology, ends, hardware.way(ends, None))?;
+                }
+                Plugged::Switch(port, switch) => {
+                    offers(port)?;
+                    linked.place(port.0);
+                    let others = switches.entry(switch).or_default();
+                    for &other in &*others {
+                        let ends = [other, port];
+                        linked.link(topology, ends, hardware.way(ends, Some(switch)))?;
+                    }
+                    others.push(port);
+                }
+            }
+        }
+        Ok(linked)
+    }
+
+    /// The place on the network of the host at `host`, which is put on it if it isn't.
+    fn place(&mut self, host: usize) -> usize {
+        self.on
+            .iter()
+            .position(|&on| on == host)
+            .unwrap_or_else(|| {
+                self.on.push(host);
+                self.on.len() - 1
+            })
+    }
+
+    /// Links the hosts of two ports. On one network two hosts are joined once.
+    fn link(
+        &mut self,
+        topology: &description::Topology,
+        ends: [Plug<'_>; 2],
+        way: Way,
+    ) -> Result<()> {
+        let [a, b] = ends.map(|(host, _)| &topology.hosts[host].name);
+        if a == b {
+            return Err(Error::new(format!("it joins host {a:?} to itself")));
+        }
+
+        let hosts = ends.map(|(host, _)| self.place(host));
+        let ports = ends.map(|(_, port)| port.to_owned());
+        if let Some(other) = self.joined.insert(ordered(hosts), self.links.len()) {
+            let first = self.links[other].0.ports.as_ref().unwrap_or(&ports);
+            return Err(Error::new(format!(
+                "it joins {a:?} and {b:?} twice, by {first:?} and {ports:?}: a second cable is for another network"
+            )));
+        }
+        let joint = Joint {
+            hosts,
+            ports: Some(ports),
+        };
+        self.links.push((joint, Some(way)));
+        Ok(())
+    }
+}
+
+/// Two hosts, the same whichever is named first.
+fn ordered([a, b]: [usize; 2]) -> [usize; 2] {
+    [a.min(b), a.max(b)]
+}
+
+/// What `of` says of each of `links` between the hosts `names`, which `joined` finds by their places, from its first and from its second. Fails if it tells of a link that isn't
+/// there, of one twice, or of one by other ports.
+fn costs(
+    names: &[String],
+    (links, joined): (&[Link], &BTreeMap<[usize; 2], usize>),
+    of: &[LinkCosts],
+) -> Result<Vec<LinkBothWays>> {
+    let hosts = places("hosts", names.iter())?;
+
+    let mut found = vec![None; links.len()];
+    for costs in of {
+        let [a, b] = &costs.between;
+        let ends = (hosts.get(a.as_str()).copied()).zip(hosts.get(b.as_str()).copied());
+        let link = ends.and_then(|(a, b)| joined.get(&ordered([a, b])).copied());
+        let link = link.ok_or_else(|| {
+            Error::new(format!(
+                "the profile has a link of {a:?} and {b:?}, which isn't there"
+            ))
+        })?;
+        if found[link].is_some() {
+            return Err(Error::new(format!(
+                "the profile has the link of {a:?} and {b:?} twice"
+            )));
+        }
+
+        let joint = &links[link].0;
+        let turned = names[joint.hosts[0]] != *a;
+        if let Some(measured) = &costs.ports {
+            let mut goes = joint.ports.clone();
+            if turned {
+                goes = goes.map(|[first, second]| [second, first]);
+            }
+            if goes.as_ref() != Some(measured) {
+                return Err(Error::new(format!(
+                    "the profile has the link of {a:?} and {b:?} by ports {measured:?}, which it doesn't go through"
+                )));
+            }
+        }
+        found[link] = Some(costs.both_ways(turned));
+    }
+    Ok(found.into_iter().map(Option::unwrap_or_default).collect())
 }

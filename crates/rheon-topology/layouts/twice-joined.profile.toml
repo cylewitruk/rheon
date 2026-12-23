@@ -1,0 +1,26 @@
+# What twice-joined.toml is made of costs.
+
+[hosts.a]
+pack = { call_us = 2, gbytes_s = 20 }
+relay = { call_us = 10, gbytes_s = 20 }
+devices.gpu.compute = { call_us = 30, gbytes_s = 200, gflops = 900 }
+disks.internal = { gbytes_s = 5, delay_us = 80, at_once = 12 }
+ports.switch = { gbits_s = 10, delay_us = 60 }
+ports.cables-b = { gbits_s = 40, delay_us = 4 }
+ports.cables-c = { gbits_s = 40, delay_us = 4 }
+
+[hosts.b]
+pack = { call_us = 2, gbytes_s = 20 }
+relay = { call_us = 10, gbytes_s = 20 }
+devices.gpu.compute = { call_us = 30, gbytes_s = 200, gflops = 900 }
+disks.internal = { gbytes_s = 5, delay_us = 80, at_once = 12 }
+ports.switch = { gbits_s = 10, delay_us = 60 }
+ports.cables-a = { gbits_s = 40, delay_us = 4 }
+
+[hosts.c]
+pack = { call_us = 2, gbytes_s = 20 }
+relay = { call_us = 10, gbytes_s = 20 }
+devices.gpu.compute = { call_us = 30, gbytes_s = 200, gflops = 900 }
+disks.internal = { gbytes_s = 5, delay_us = 80, at_once = 12 }
+ports.switch = { gbits_s = 10, delay_us = 60 }
+ports.cables-a = { gbits_s = 40, delay_us = 4 }

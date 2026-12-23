@@ -1,48 +1,23 @@
-# Two ranks over a fast link.
+# Two hosts over a fast cable.
+
+[cables]
+a-b = ["a.to-b", "b.to-a"]
+
 [[hosts]]
 name = "a"
 memory_gib = 48
-relay = { call_us = 10, gbytes_s = 20 }
-devices = [{ name = "gpu", backend = "metal", memory = "host", compute = { call_us = 30, gbytes_s = 200, gflops = 900 } }]
-disks = [{ name = "internal", gbytes_s = 5, delay_us = 80, at_once = 12 }]
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-b = { wire = {} }
 
 [[hosts]]
 name = "b"
 memory_gib = 48
-relay = { call_us = 10, gbytes_s = 20 }
-devices = [{ name = "gpu", backend = "metal", memory = "host", compute = { call_us = 30, gbytes_s = 200, gflops = 900 } }]
-disks = [{ name = "internal", gbytes_s = 5, delay_us = 80, at_once = 12 }]
-
-[[ranks]]
-name = "a"
-host = "a"
-uses = ["gpu"]
-reads = ["internal"]
-pack = { call_us = 2, gbytes_s = 20 }
-
-[[ranks]]
-name = "b"
-host = "b"
-uses = ["gpu"]
-reads = ["internal"]
-pack = { call_us = 2, gbytes_s = 20 }
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-a = { wire = {} }
 
 [[networks]]
 name = "wire"
 kind = "direct"
-ranks = ["a", "b"]
-delay_us = 4
-links = [
-  { between = ["a", "b"], gbits_s = 80 },
-]
-
-[[roles]]
-name = "main"
-runs = "model"
-on = ["a"]
-
-[[roles]]
-name = "experts"
-runs = "experts"
-on = ["a", "b"]
-asked_by = ["main"]
+over = ["a-b"]

@@ -52,6 +52,7 @@ rheon-sched-single.workspace = true
 rheon-sample.workspace = true
 rheon-chat.workspace = true
 rheon-tokens.workspace = true
+rheon-topology.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-testing = { workspace = true, optional = true }
 rheon-transport.workspace = true
@@ -65,6 +66,7 @@ serde_json.workspace = true
 rheon-backend-metal = { workspace = true, optional = true }
 
 [dev-dependencies]
+rheon-topology = { workspace = true, features = ["testing"] }
 half.workspace = true
 rheon = { path = ".", features = ["testing"] }
 rheon-chat = { workspace = true, features = ["testing"] }

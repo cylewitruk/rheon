@@ -124,74 +124,55 @@ none; a rank with none only forwards (`Set::relay`).
   with ranks renumbered ([record](../benchmarks/routed-hosts/every-byte-on-four-hosts.md)); the CPU backend's experts give different
   bits on Linux and macOS, and Metal's differ from the CPU's.
 
-## A topology
+## Hosts and networks
 
-`rheon-topology` describes hosts, the ranks on them, the networks between ranks and who does what, in a file or in code, the same for
-every rank ([an example](../../crates/rheon-topology/README.md#how-it-is-used)). Nothing builds an engine from it yet.
+`rheon-topology` says which hosts there are, what is in each and how they are connected, as values in code or in plain data
+([an example of both](../../crates/rheon-topology/README.md#how-it-is-used)). It says nothing of models or of who does what. Nothing
+builds an engine over it yet.
 
 | Term | Meaning |
 | ---- | ---- |
-| Host | Memory, devices, disks, and what forwarding a message costs there |
-| Device | What computes: a GPU, or a host's cores. It works in its host's memory or has its own |
-| Rank | A process on a host, using one of its devices or several |
-| Group | Ranks that act as one. The first receives whole requests for it and sends the group's own |
-| Endpoint | A rank or a group. Several may have the same receiving rank |
-| Role | What is done, by which endpoints, and which roles ask for it |
-| Network | Ranks that reach each other by one transport, of one kind. A rank may be on several |
-| Lane | What messages queue for: one direction of a link, a rank's port, or what several links share, such as a controller |
-| Path | From one rank to another inside a network: stages in order, each the lanes used at the same time, then a delay |
-| Pair | Two ranks that a network leads between, both ways |
-| Ways | Directions over the pairs, from one rank, for messages of one size |
-| Leg | One rank asking another over a pair |
-| Route | Legs one after another. The ranks between them relay |
+| Host | A computer: its memory, devices, controllers, ports and disks |
+| Device | What computes: a GPU, or a host's cores. It works in its host's memory or has its own, whatever drives it |
+| Port | Where a cable is plugged in. It may be on a controller, and offers interfaces, each with what opens it: an RDMA device, an address |
+| Cable, switch | A cable joins two ports, or a port and a switch. Cables into one switch join each other |
+| Network | Hosts that one transport connects, over cables or, in one machine, without. A host may be on several |
+| Lane | What messages queue for: one direction of a port, or what several ports share, such as a controller or a switch |
+| Path | From one host to another inside a network: stages in order, each the lanes used at the same time, then a delay |
+| Pair | Two hosts that a network leads between, both ways |
+| Ways | Directions over the pairs, from one host, for messages of one size |
+| Leg | One host asking another over a pair |
+| Route | Legs one after another. The hosts between them relay |
+| Profile | What any of it costs, by the same names. It may be empty |
 
-- **It says who may do what, not who owns what.** A role lists the endpoints that may run experts, or hold keys, or have a stage's
-  layers; a placement or a plan says which. All of them are known before anything is assigned, and numbered by their role whoever
-  asks, so work can move to another without a new route for its requests.
-- **Names of work are passed on.** What a role `runs`, how a group is `split` and which `backend` drives a device are names that whoever
-  does it gives. What builds an engine refuses one it doesn't know.
-- **A network's kind says its paths** (`Kind`), and how many requests under way and how large a message a leg is held to. A
-  transport's crate gives its kinds: `jaccl-routed` takes the fewest cables, as `jaccl-rs` does whatever their speeds, and
-  `jaccl-pair` is the two-host link. `direct` never goes through a third rank. A program names the kinds it knows when it resolves
-  the file, and nothing after that asks what kind a network is.
-- **Ways lead away from who asks.** From one rank, others are ordered by how soon a request and a reply as large get there and back,
-  each way at its own rate, with what forwarding costs (Dijkstra's algorithm; ties by the file's order). A pair of ranks that are
-  reached is a leg from the sooner to the later. So no route can loop, and every rank that can be reached at all is reached,
-  whatever the costs. Any rank may be asked for its ways: each that asks for a role, by the role's `message_kib`, and those of a
-  group for what they send each other. Ways hold directions and prices, not connections.
-- **Routes come one at a time,** the cheapest first by the same price, as a dense topology has too many to list. Two legs through a
-  rank can beat the one leg that a transport would take over a slow cable.
-- **What can't wait for itself.** Roles that would ask each other in a ring are refused, and forwarding for one rank's ways can't go
-  round. That several uses of one rank, device or link go on beside each other is for whoever combines them to show.
-- **Costs may be left out.** If ordering the ranks needs one that is missing, all goes by the number of legs, and the missing cost is
-  named.
-- **A rank's settings** are in it, as a layer over its model's preset and under the command line's, so that a preset has no host's
-  numbers.
-
-What it can say, whether or not anything runs it. Only the first is run today, and not from a topology:
-
-| Split | Issue | Groups | Roles, and who asks (←) |
-| ---- | ---- | ---- | ---- |
-| Experts on several ranks | today, [#457](https://github.com/cylewitruk/rheon/issues/457) | – | model on b; experts on b, c, d ← model |
-| Experts on sub-clusters | composition | cd, ef: tensor | model on b; experts on b, cd, ef ← model |
-| Two devices of a host, a job each | [#454](https://github.com/cylewitruk/rheon/issues/454) | – | A rank for each device, in the role it is for |
-| Two devices behind one rank | [#456](https://github.com/cylewitruk/rheon/issues/456) | – | experts on p, which uses both. Which runs what is its own business |
-| Dense products shared, experts beside them | [#461](https://github.com/cylewitruk/rheon/issues/461), [#462](https://github.com/cylewitruk/rheon/issues/462) | ab: tensor | model on ab; experts on b, c ← model |
-| The draft layer elsewhere, experts shared | [#460](https://github.com/cylewitruk/rheon/issues/460) | – | model on a; draft on d ← model; experts on a, b, c ← model, draft |
-| Drafts made ahead by another model | [#463](https://github.com/cylewitruk/rheon/issues/463) | – | model on a; drafts on d ← model, the other model in the role's settings |
-| Attention over parts of the keys and values | [#464](https://github.com/cylewitruk/rheon/issues/464) | – | model on a; keys on c, d ← model |
-| Layers in stages, each a group or not | [#465](https://github.com/cylewitruk/rheon/issues/465) | ab, cd: tensor | model on ab; layers on cd ← model; experts on e, f ← model, layers |
-| Copies of such a pipeline | composition | ab, cd, ef, gh | first-1 on ab, last-1 on cd ← first-1; first-2 on ef, last-2 on gh ← first-2 |
-| Several conversations' leads | [#162](https://github.com/cylewitruk/rheon/issues/162) | – | model on a, b; experts on a, b, c ← model |
-| Prompts read apart | [#162](https://github.com/cylewitruk/rheon/issues/162) | – | model on b; prompts on a ← model |
-| Weights from a peer's memory or a cache there | [#455](https://github.com/cylewitruk/rheon/issues/455), [#459](https://github.com/cylewitruk/rheon/issues/459) | – | experts on a, b ← model; records on c ← experts |
-| Two cables between two ranks | [#162](https://github.com/cylewitruk/rheon/issues/162) | – | Two networks |
+- **Each host says what it is.** A program describes the host it runs on, and names what it means of others; what those things are is in
+  the other host's own description, which is the same in a file, in what it tells another host and in a plan for hosts nobody has. The two
+  are put together by name.
+- **In code things are values.** Devices and ports are made from their host and belong to it. A cable takes its ports, so none has two. What one program says twice, or another host doesn't have, is told by name when the cluster is used.
+- **What is plugged where and what is connected are apart.** Several networks may use one cable, such as RDMA and TCP beside each other,
+  and so its lanes. On one network two hosts are joined once; a second cable between them is for another network.
+- **A network's kind says its paths** (`NetworkKind`), what it uses of a port, and how many requests under way and how large a message a
+  leg is held to. A transport's crate gives its kinds: `jaccl-routed` takes the fewest cables, as `jaccl-rs` does whatever their speeds,
+  and `jaccl-pair` is the two-host link. After resolving nothing asks what kind a network is.
+- **Costs are apart from what they are of.** A profile is to be measured; written by hand it makes hardware up, to plan and to test. An
+  hour's measurement changes no description.
+- **Ways lead away from who asks.** From one host, others are ordered by how soon a request and a reply as large get there and back,
+  each way at its own rate, with what forwarding costs (Dijkstra's algorithm; ties by the order in which hosts are first given). A pair
+  of hosts that are reached is a leg from the sooner to the later. So no route can loop, and every host that can be reached at all is
+  reached, whatever the costs. Any host may be asked for its ways. They hold directions and prices, not connections.
+- **Routes come one at a time,** the cheapest first by the same price, as there may be too many to list. Two legs through a host can beat
+  the one leg that a transport would take over a slow cable.
+- **Without costs there are ways all the same.** If ordering the hosts needs one that is missing, all goes by the number of legs, and the
+  missing cost is named. A lane without a rate limits nothing.
+- **What this doesn't show:** forwarding for one host's ways can't go round, but that several uses of one host, device or link go on
+  beside each other is for whoever combines them to show.
+- **Disks** say where they are mounted, so that what is read from a folder is known to be read from one of them.
 
 ## Not built
 
 Constraints the design leaves room for, not current behaviour:
 
-- **Placement and routes from the topology.** Ranks built from one, with owners and routes chosen by simulated time
+- **An engine over a cluster.** Workers on other hosts that join it, with experts placed and routes chosen by simulated time
   ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then placement is given, and each link is made by hand.
 - **One failure domain per group.** A link fault or an expired deadline aborts every rank's jobs; a local error lets
   in-flight exchanges finish; buffers are freed only once nothing can still write them; recovery is a coordinated restart.

@@ -1,509 +1,237 @@
-//! What a user describes, in a file or in code: hosts, the ranks on them, groups of ranks, the networks between them, what each costs,
-//! and who does what. A cost may be left out.
+//! A cluster in plain data: what each host says of itself, and how they are connected. What any of it costs is a
+//! [`Profile`](crate::Profile)'s.
 //!
-//! Each key of a file is a field of the same name. What has a name is made with it, and with what else it can't be without; a method
-//! sets each other key. What is only costs is written out.
+//! A file says it, each key a field of its name, or a [`Cluster`](crate::Cluster) does in code. A host's own description is a document of
+//! its own: it is the same in a file of that host's, in what it tells another, and in a plan for hosts that nobody has.
 
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+};
 
+use rheon_settings::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::units::{GbitsS, GbytesS, Gflops, Gib, Micros};
+use crate::units::Gib;
 
-/// The methods that set a type's fields: `one` sets a field, `all` adds names to a list, `each` adds one part to a list, and `table`
-/// adds keys to a table.
-macro_rules! setters {
-    ($of:ident { $($form:ident $($rest:ident)*: $part:ty = $doc:literal,)+ }) => {
-        impl $of {
-            $(setters!(@$form $($rest)*: $part = $doc);)+
-        }
-    };
-    (@one $field:ident: $part:ty = $doc:literal) => {
-        #[doc = $doc]
-        #[must_use]
-        pub fn $field(mut self, $field: impl Into<$part>) -> Self {
-            self.$field = Some($field.into());
-            self
-        }
-    };
-    (@all $field:ident: $part:ty = $doc:literal) => {
-        #[doc = $doc]
-        #[must_use]
-        pub fn $field(mut self, $field: impl IntoIterator<Item = impl Into<$part>>) -> Self {
-            self.$field.extend($field.into_iter().map(Into::into));
-            self
-        }
-    };
-    (@each $field:ident $one:ident: $part:ty = $doc:literal) => {
-        #[doc = $doc]
-        #[must_use]
-        pub fn $one(mut self, $one: $part) -> Self {
-            self.$field.push($one);
-            self
-        }
-    };
-    (@table $field:ident: $part:ty = $doc:literal) => {
-        #[doc = $doc]
-        #[must_use]
-        pub fn $field(
-            mut self,
-            $field: impl IntoIterator<Item = (impl Into<String>, impl Into<$part>)>,
-        ) -> Self {
-            let keys = $field.into_iter().map(|(key, value)| (key.into(), value.into()));
-            self.$field.extend(keys);
-            self
-        }
-    };
-}
-
-/// Hosts, ranks, groups, networks and roles. Read it from settings' [`Layers`](rheon_settings::Layers) or put it together, then
-/// [`resolve`](Topology::resolve) it. Lists keep their order, which settles ties.
+/// Hosts, and how they are connected. Lists keep their order, which settles ties. [`resolve`](Topology::resolve) finds its names.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Topology {
     /// The hosts.
     pub hosts: Vec<Host>,
-    /// The ranks on them.
-    pub ranks: Vec<Rank>,
-    /// Ranks that act as one.
-    #[serde(default)]
-    pub groups: Vec<Group>,
-    /// The networks between ranks.
-    #[serde(default)]
+    /// The switches that cables are plugged into.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switches: Vec<String>,
+    /// The cables, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cables: BTreeMap<String, Cable>,
+    /// What connects hosts, over the cables or without.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<Network>,
-    /// Lanes that several links share.
-    #[serde(default)]
-    pub lanes: Vec<SharedLane>,
-    /// What is done, by whom.
-    pub roles: Vec<Role>,
 }
 
-impl Topology {
-    /// One of nothing yet.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-setters!(Topology {
-    each hosts host: Host = "Adds a host.",
-    each ranks rank: Rank = "Adds a rank.",
-    each groups group: Group = "Adds a group.",
-    each networks network: Network = "Adds a network.",
-    each lanes lane: SharedLane = "Adds a lane that links share.",
-    each roles role: Role = "Adds a role.",
-});
-
-/// A host.
+/// What a host says of itself.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Host {
     /// Its name.
     pub name: String,
-    /// Its memory.
+    /// The memory that may be used, for every device that works in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_gib: Option<Gib>,
-    /// What forwarding one message costs.
-    pub relay: Option<Work>,
-    /// What computes there.
-    #[serde(default)]
-    pub devices: Vec<Device>,
-    /// Its disks.
-    #[serde(default)]
-    pub disks: Vec<Disk>,
+    /// What computes there, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub devices: BTreeMap<String, Device>,
+    /// What several of its ports share.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<String>,
+    /// Where cables can be plugged in, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<String, Port>,
+    /// Its disks, by name: where each is mounted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disks: BTreeMap<String, PathBuf>,
 }
 
 impl Host {
-    /// The host `name`.
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ..Self::default()
-        }
+    /// The disk that `path` is on: the one mounted at the longest place that `path` is under. None if it is under none.
+    pub fn disk_of(&self, path: impl AsRef<Path>) -> Option<&str> {
+        let path = path.as_ref();
+        let under = self.disks.iter().filter(|(_, at)| path.starts_with(at));
+        let deepest = under.max_by_key(|(_, at)| at.components().count());
+        deepest.map(|(name, _)| name.as_str())
     }
-}
-
-setters!(Host {
-    one memory_gib: Gib = "Its memory.",
-    one relay: Work = "What forwarding one message costs.",
-    each devices device: Device = "Adds a device.",
-    each disks disk: Disk = "Adds a disk.",
-});
-
-/// Work with one message: a call, and its bytes at a rate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Work {
-    /// The call.
-    pub call_us: Micros,
-    /// The rate.
-    pub gbytes_s: GbytesS,
 }
 
 /// A device that computes: a GPU, or a host's cores.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "Written", into = "Written")]
 pub struct Device {
-    /// Its name, on its host.
-    pub name: String,
-    /// What drives it, as a backend names itself.
+    /// What drives it, as its [`Driver`](crate::Driver) is named.
     pub backend: String,
     /// The memory it works in.
     pub memory: Memory,
-    /// How large that is, if it is its own.
-    pub memory_gib: Option<Gib>,
-    /// What moving bytes between its own memory and the host's costs.
-    pub copy: Option<Work>,
-    /// What running experts costs.
-    pub compute: Option<Compute>,
-    /// What opens it, for its backend: which of several it is.
-    #[serde(default)]
-    pub open: Map<String, Value>,
+    /// What tells the driver which device it is, such as an ordinal: every key that isn't one of the above. Whoever opens the device
+    /// reads them, and tells which it doesn't know.
+    pub options: Map<String, Value>,
 }
 
 /// The memory that a device works in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Memory {
     /// Its host's, shared with what else is there.
     Host,
-    /// Its own.
+    /// Its own, and how much of it may be used, if that is said.
+    Own(Option<Gib>),
+}
+
+/// A device as it is written: its options beside the rest, and memory of its own by its size where that is known.
+#[derive(Deserialize, Serialize)]
+struct Written {
+    backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory: Option<Whose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own_memory_gib: Option<Gib>,
+    #[serde(flatten)]
+    options: Map<String, Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Whose {
+    Host,
     Own,
 }
 
-impl Device {
-    /// The device `name`, driven by `backend`, which works in its host's memory.
-    pub fn in_host_memory(name: impl Into<String>, backend: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            backend: backend.into(),
-            memory: Memory::Host,
-            memory_gib: None,
-            copy: None,
-            compute: None,
-            open: Map::new(),
-        }
-    }
+impl TryFrom<Written> for Device {
+    type Error = Error;
 
-    /// The device `name`, driven by `backend`, which has memory of its own.
-    pub fn with_own_memory(name: impl Into<String>, backend: impl Into<String>) -> Self {
+    fn try_from(written: Written) -> Result<Self, Error> {
+        let memory = match (written.memory, written.own_memory_gib) {
+            (Some(Whose::Host), None) => Memory::Host,
+            (Some(Whose::Host), Some(_)) => {
+                return Err(Error::new(
+                    "a device that works in its host's memory has no own_memory_gib",
+                ));
+            }
+            (Some(Whose::Own) | None, Some(size)) => Memory::Own(Some(size)),
+            (Some(Whose::Own), None) => Memory::Own(None),
+            (None, None) => {
+                return Err(Error::new(
+                    "a device says whose memory it works in: memory = \"host\" or \"own\", or own_memory_gib",
+                ));
+            }
+        };
+        Ok(Self {
+            backend: written.backend,
+            memory,
+            options: written.options,
+        })
+    }
+}
+
+impl From<Device> for Written {
+    fn from(device: Device) -> Self {
+        let (memory, own_memory_gib) = match device.memory {
+            Memory::Host => (Some(Whose::Host), None),
+            Memory::Own(None) => (Some(Whose::Own), None),
+            Memory::Own(size) => (None, size),
+        };
         Self {
-            memory: Memory::Own,
-            ..Self::in_host_memory(name, backend)
+            backend: device.backend,
+            memory,
+            own_memory_gib,
+            options: device.options,
         }
     }
 }
 
-setters!(Device {
-    one memory_gib: Gib = "How large its own memory is.",
-    one copy: Work = "What moving bytes between its own memory and the host's costs.",
-    one compute: Compute = "What running experts costs.",
-    table open: Value = "Adds to what opens it, for its backend.",
-});
-
-/// What experts take: a call for a request, their weights once at the memory's rate, their rows at the rate of the device's arithmetic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Compute {
-    /// The call.
-    pub call_us: Micros,
-    /// The memory's rate.
-    pub gbytes_s: GbytesS,
-    /// Multiply-adds.
-    pub gflops: Gflops,
-}
-
-/// A disk.
+/// A port of a host.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct Disk {
-    /// Its name, on its host.
-    pub name: String,
-    /// The rate that its reads share.
-    pub gbytes_s: Option<GbytesS>,
-    /// How long a read takes before its first byte.
-    pub delay_us: Option<Micros>,
-    /// Reads it takes at the same time.
-    pub at_once: Option<usize>,
-}
-
-impl Disk {
-    /// The disk `name`.
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ..Self::default()
-        }
-    }
-}
-
-setters!(Disk {
-    one gbytes_s: GbytesS = "The rate that its reads share.",
-    one delay_us: Micros = "How long a read takes before its first byte.",
-    one at_once: usize = "Reads it takes at the same time.",
-});
-
-/// A process on a host.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct Rank {
-    /// Its name.
-    pub name: String,
-    /// Its host.
-    pub host: String,
-    /// The devices it uses. If none is named, the one its engine is built with, which isn't described.
-    #[serde(default)]
-    pub uses: Vec<String>,
-    /// The disks its experts are on.
-    #[serde(default)]
-    pub reads: Vec<String>,
-    /// A file of the experts it holds, for a plan made without asking it; every one, if there is none.
-    pub holds: Option<PathBuf>,
-    /// What making a request costs.
-    pub pack: Option<Work>,
-    /// Its settings: a layer over its model's preset and under the command line's.
-    #[serde(default)]
-    pub settings: Map<String, Value>,
-}
-
-impl Rank {
-    /// The rank `name`.
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ..Self::default()
-        }
-    }
-
-    /// Its host.
-    #[must_use]
-    pub fn host(mut self, host: impl Into<String>) -> Self {
-        self.host = host.into();
-        self
-    }
-}
-
-setters!(Rank {
-    all uses: String = "Adds devices that it uses.",
-    all reads: String = "Adds disks that its experts are on.",
-    one holds: PathBuf = "A file of the experts it holds.",
-    one pack: Work = "What making a request costs.",
-    table settings: Value = "Adds to its settings.",
-});
-
-/// Ranks that act as one. A whole request to the group goes to the first, and one of the group's comes from it. How they share the
-/// work, and what they send each other for it, is up to what splits it.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct Group {
-    /// Its name, which no rank has.
-    pub name: String,
-    /// The ranks, in order.
-    pub ranks: Vec<String>,
-    /// How they share work, as what splits it names itself.
-    pub split: String,
-    /// Settings for that: unequal shares.
-    #[serde(default)]
-    pub settings: Map<String, Value>,
-}
-
-impl Group {
-    /// The group `name`, whose ranks share work as `split` says.
-    pub fn new(name: impl Into<String>, split: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            split: split.into(),
-            ..Self::default()
-        }
-    }
-}
-
-setters!(Group {
-    all ranks: String = "Adds ranks, in order.",
-    table settings: Value = "Adds to the settings for what splits its work.",
-});
-
-/// Ranks that reach each other by one transport. They are joined by `links`, or each to all by `ports`; without either, each to
-/// all at rates that aren't said.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct Network {
-    /// Its name.
-    pub name: String,
-    /// The kind of network it is, as a transport names it ([`Kind`](crate::Kind)).
-    pub kind: String,
-    /// The ranks on it, in its transport's order.
-    pub ranks: Vec<String>,
-    /// Its links.
-    #[serde(default)]
-    pub links: Vec<Link>,
-    /// Each rank's own way in and way out, as at a switch.
-    pub ports: Option<Ports>,
-    /// How long a message takes from one rank to the next beside its bytes, for links that don't say.
-    pub delay_us: Option<Micros>,
-    /// What connects it, for its transport: addresses, devices.
-    #[serde(default)]
-    pub connect: Map<String, Value>,
-}
-
-impl Network {
-    /// The network `name`, of kind `kind`.
-    pub fn new(name: impl Into<String>, kind: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            kind: kind.into(),
-            ..Self::default()
-        }
-    }
-}
-
-setters!(Network {
-    all ranks: String = "Adds ranks, in its transport's order.",
-    each links link: Link = "Adds a link.",
-    one ports: Ports = "Each rank's own way in and way out.",
-    one delay_us: Micros = "How long a message takes beside its bytes, for links that don't say.",
-    table connect: Value = "Adds to what connects it, for its transport.",
-});
-
-/// A link between two ranks: a lane each way.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct Link {
-    /// The ranks at its ends.
-    pub between: [String; 2],
-    /// Its rate.
-    pub gbits_s: Option<Rates>,
-    /// How long a message takes beside its bytes.
-    pub delay_us: Option<Micros>,
-    /// Lanes that its messages, either way, use at the same time.
-    #[serde(default)]
+pub struct Port {
+    /// The controller it is on, if others are too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<String>,
+    /// Lanes that what goes through it uses too, wherever else they are used: a dock, an uplink.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub through: Vec<String>,
+    /// The interfaces that transports find there, each with what opens it, such as an RDMA device or an address: every key that isn't one
+    /// of the above. A transport reads its own.
+    #[serde(flatten)]
+    pub offers: BTreeMap<String, Map<String, Value>>,
 }
 
-impl Link {
-    /// The link between ranks `a` and `b`.
-    pub fn between(a: impl Into<String>, b: impl Into<String>) -> Self {
-        Self {
-            between: [a.into(), b.into()],
-            ..Self::default()
+/// A host's port, written `host.port`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PortOf {
+    /// The host.
+    pub host: String,
+    /// Its port.
+    pub port: String,
+}
+
+impl fmt::Display for PortOf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.host, self.port)
+    }
+}
+
+/// What a cable is plugged into. A port is written with a dot, a switch without.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(from = "String", into = "String")]
+pub enum End {
+    /// A host's port.
+    Port(PortOf),
+    /// A switch.
+    Switch(String),
+}
+
+impl From<String> for End {
+    fn from(written: String) -> Self {
+        // A host's name may have dots of its own.
+        match written.rsplit_once('.') {
+            Some((host, port)) => Self::Port(PortOf {
+                host: host.into(),
+                port: port.into(),
+            }),
+            None => Self::Switch(written),
         }
     }
 }
 
-setters!(Link {
-    one gbits_s: Rates = "Its rate: one, or one from the first rank and one from the second.",
-    one delay_us: Micros = "How long a message takes beside its bytes.",
-    all through: String = "Adds lanes that its messages use at the same time.",
-});
-
-/// A lane out and a lane in for each rank of a network, for all its peers together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Ports {
-    /// Their rate: one, or one out and one in.
-    pub gbits_s: Option<Rates>,
-}
-
-impl<R: Into<Rates>> From<R> for Ports {
-    fn from(rates: R) -> Self {
-        Self {
-            gbits_s: Some(rates.into()),
-        }
+impl From<End> for String {
+    fn from(end: End) -> Self {
+        end.to_string()
     }
 }
 
-/// A rate each way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(untagged, expecting = "expected a rate above zero, or two in a list")]
-pub enum Rates {
-    /// The same both ways.
-    Same(GbitsS),
-    /// One for each way.
-    Each([GbitsS; 2]),
-}
-
-impl Rates {
-    /// Both.
-    pub const fn each(self) -> [GbitsS; 2] {
+impl fmt::Display for End {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Same(rate) => [rate; 2],
-            Self::Each(rates) => rates,
+            Self::Port(port) => port.fmt(f),
+            Self::Switch(switch) => switch.fmt(f),
         }
     }
 }
 
-impl From<GbitsS> for Rates {
-    fn from(rate: GbitsS) -> Self {
-        Self::Same(rate)
-    }
+/// A cable, by what it joins: two ports, or a port and a switch. Cables into one switch join each other.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Cable(pub [End; 2]);
+
+/// Hosts that one transport connects. They are numbered in the order they are first given here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Network {
+    /// Its name. Without one it is its kind's, and its number among the networks of that kind from the second on: `direct`, `direct-2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The kind of network it is, as a transport names it ([`NetworkKind`](crate::NetworkKind)).
+    pub kind: String,
+    /// The cables it runs over, if its kind uses ports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over: Vec<String>,
+    /// The hosts it connects, each to each, if its kind uses no ports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub among: Vec<String>,
 }
-
-impl From<[GbitsS; 2]> for Rates {
-    fn from(rates: [GbitsS; 2]) -> Self {
-        Self::Each(rates)
-    }
-}
-
-/// A lane that links name in `through`: a controller, a card, an uplink.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct SharedLane {
-    /// Its name.
-    pub name: String,
-    /// Its rate.
-    pub gbits_s: Option<GbitsS>,
-}
-
-impl SharedLane {
-    /// The lane `name`.
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            gbits_s: None,
-        }
-    }
-}
-
-setters!(SharedLane {
-    one gbits_s: GbitsS = "Its rate.",
-});
-
-/// Something that is done, and by whom. Which part of it each does isn't said here.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct Role {
-    /// Its name.
-    pub name: String,
-    /// What is done, as what does it names itself: `model`, `experts`.
-    pub runs: String,
-    /// The ranks and groups that do it, which their places here number.
-    pub on: Vec<String>,
-    /// The roles whose work needs this one's before it can go on. One that none asks is where work starts.
-    #[serde(default)]
-    pub asked_by: Vec<String>,
-    /// KiB of a usual request, and of a usual reply: the ways to those that do it are priced for them.
-    #[serde(default = "message_kib")]
-    pub message_kib: u32,
-    /// Settings for what does it.
-    #[serde(default)]
-    pub settings: Map<String, Value>,
-}
-
-/// One decoded row's request or reply is about this.
-const fn message_kib() -> u32 {
-    16
-}
-
-impl Role {
-    /// The role `name`, which does what `runs` says.
-    pub fn new(name: impl Into<String>, runs: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            runs: runs.into(),
-            on: Vec::new(),
-            asked_by: Vec::new(),
-            message_kib: message_kib(),
-            settings: Map::new(),
-        }
-    }
-
-    /// KiB of a usual request, and of a usual reply.
-    #[must_use]
-    pub const fn message_kib(mut self, message_kib: u32) -> Self {
-        self.message_kib = message_kib;
-        self
-    }
-}
-
-setters!(Role {
-    all on: String = "Adds ranks and groups that do it.",
-    all asked_by: String = "Adds roles that ask for it.",
-    table settings: Value = "Adds to the settings for what does it.",
-});

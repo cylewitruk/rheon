@@ -1,0 +1,552 @@
+//! Hosts, what is in them and what connects them, as values: what a program holds to say what it means.
+
+#![allow(
+    clippy::return_self_not_must_use,
+    reason = "a host has what is said of what is made from it"
+)]
+
+mod cluster;
+
+use std::{
+    collections::BTreeMap,
+    fmt,
+    marker::PhantomData,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use rheon_settings::{Error, Result};
+use serde_json::{Map, Value};
+
+pub use self::cluster::{Cable, Cluster, Network, Networks, Switch, With};
+use crate::{
+    description::{self, Memory},
+    driver::Driver,
+    names::once,
+    network::NetworkInterface,
+    units::Gib,
+};
+
+/// The host that the program runs on. It is described in full.
+#[derive(Clone, Copy, Debug)]
+pub enum Local {}
+
+/// Another host. What is meant of it is named; what that is it says itself ([`Cluster::topology`](crate::Cluster::topology)).
+#[derive(Clone, Copy, Debug)]
+pub enum Remote {}
+
+/// A computer. Its devices, ports, controllers and disks are made from it, and belong to it: there is no other way to have one.
+///
+/// ```
+/// use rheon_topology::{Host, testing::{MadeUp, Wire}};
+///
+/// let desk = Host::local("desk").memory_gib(40);
+/// desk.device("gpu").driven_by(MadeUp(0)).host_memory();
+/// desk.port("left").offers(Wire);
+///
+/// let described = desk.description()?;
+/// assert!(described.devices.contains_key("gpu") && described.ports.contains_key("left"));
+/// # Ok::<_, rheon_topology::Error>(())
+/// ```
+///
+/// Only the host itself says what its device is:
+///
+/// ```compile_fail,E0599
+/// use rheon_topology::{Host, testing::MadeUp};
+///
+/// let tower = Host::remote("tower");
+/// tower.device("gpu").driven_by(MadeUp(0));
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use rheon_topology::Host;
+/// Host::remote("tower").device("gpu").host_memory();
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use rheon_topology::{Host, testing::Wire};
+/// Host::remote("tower").port("left").offers(Wire);
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use rheon_topology::Host;
+/// Host::remote("tower").memory_gib(24);
+/// ```
+pub struct Host<W> {
+    said: Said,
+    at: PhantomData<fn() -> W>,
+}
+
+/// What has been said of a host so far, which it shares with all that is made from it. Each is a host of its own.
+#[derive(Clone)]
+struct Said(Arc<Mutex<Of>>);
+
+/// What has been said of a host. Things keep the order they are made in, and the places that has, also where two have one name.
+struct Of {
+    local: bool,
+    name: String,
+    memory: Option<Gib>,
+    devices: Vec<(String, OfDevice)>,
+    controllers: Vec<String>,
+    ports: Vec<(String, description::Port)>,
+    disks: Vec<(String, Option<PathBuf>)>,
+    /// The lanes that its ports share with others.
+    lanes: Vec<SharedLane>,
+    /// What was said wrong, the first first: it is told when the host is used.
+    wrong: Option<Error>,
+}
+
+/// What has been said of a device.
+#[derive(Default)]
+struct OfDevice {
+    driver: Option<(&'static str, Map<String, Value>)>,
+    memory: Option<Memory>,
+}
+
+impl Said {
+    fn new(name: String, local: bool) -> Self {
+        Self(Arc::new(Mutex::new(Of {
+            local,
+            name,
+            memory: None,
+            devices: Vec::new(),
+            controllers: Vec::new(),
+            ports: Vec::new(),
+            disks: Vec::new(),
+            lanes: Vec::new(),
+            wrong: None,
+        })))
+    }
+
+    /// Nothing from outside this module runs while it is held, nor is another host's taken: either could wait for it.
+    fn lock(&self) -> MutexGuard<'_, Of> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether both are of one host, whatever hosts are called.
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn name(&self) -> String {
+        self.lock().name.clone()
+    }
+
+    fn is_local(&self) -> bool {
+        self.lock().local
+    }
+
+    /// Writes something of it, called as `name` finds. `f` may be anyone's, so nothing is held meanwhile.
+    fn write(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        what: &str,
+        name: impl FnOnce(&Of) -> &String,
+    ) -> fmt::Result {
+        let of = self.lock();
+        let name = format!("{}.{}", of.name, name(&of));
+        drop(of);
+        f.debug_tuple(what).field(&name).finish()
+    }
+
+    /// The name of its port at `port`.
+    fn port(&self, port: usize) -> String {
+        self.lock().ports[port].0.clone()
+    }
+
+    /// The host as it describes itself. Fails if something of it was said wrong, twice, or not at all.
+    fn description(&self) -> Result<description::Host> {
+        let of = self.lock();
+        let failed = |error: Error| Error::new(format!("host {:?}: {error}", of.name));
+        of.description().map_err(failed)
+    }
+
+    /// Fails unless `described`, which the host says of itself, has all that is named of it here.
+    fn check(&self, described: &description::Host) -> Result<()> {
+        let of = self.lock();
+        let failed = |error: Error| Error::new(format!("host {:?}: {error}", of.name));
+        let devices = of.devices.iter().map(|(name, _)| name);
+        let ports = of.ports.iter().map(|(name, _)| name);
+        (once("devices", each(&of.devices)))
+            .and_then(|_| once("ports", each(&of.ports)))
+            .and_then(|_| has("device", devices, &described.devices))
+            .and_then(|()| has("port", ports, &described.ports))
+            .map_err(failed)
+    }
+}
+
+impl Of {
+    fn description(&self) -> Result<description::Host> {
+        if let Some(wrong) = &self.wrong {
+            return Err(wrong.clone());
+        }
+
+        let mut devices = BTreeMap::new();
+        for (name, device) in once("devices", each(&self.devices))? {
+            devices.insert(name.to_owned(), device.description(name)?);
+        }
+        let mut disks = BTreeMap::new();
+        for (name, at) in once("disks", each(&self.disks))? {
+            let unsaid = || Error::new(format!("nothing says where disk {name:?} is mounted"));
+            disks.insert(name.to_owned(), at.clone().ok_or_else(unsaid)?);
+        }
+        let ports = once("ports", each(&self.ports))?.into_iter();
+        let ports = ports.map(|(name, port)| (name.to_owned(), port.clone()));
+
+        Ok(description::Host {
+            name: self.name.clone(),
+            memory_gib: self.memory,
+            devices,
+            controllers: self.controllers.clone(),
+            ports: ports.collect(),
+            disks,
+        })
+    }
+
+    /// Keeps `wrong` to be told when the host is used, unless something was wrong before.
+    fn is_wrong(&mut self, wrong: String) {
+        self.wrong.get_or_insert_with(|| Error::new(wrong));
+    }
+}
+
+impl OfDevice {
+    /// The device, called `name`.
+    fn description(&self, name: &str) -> Result<description::Device> {
+        let (backend, options) = (self.driver.clone())
+            .ok_or_else(|| Error::new(format!("nothing says what drives device {name:?}")))?;
+        let memory = self.memory.ok_or_else(|| {
+            Error::new(format!(
+                "nothing says whose memory device {name:?} works in"
+            ))
+        })?;
+        Ok(description::Device {
+            backend: backend.to_owned(),
+            memory,
+            options,
+        })
+    }
+}
+
+/// Each of `named` with its name.
+fn each<T>(named: &[(String, T)]) -> impl Iterator<Item = (&String, &T)> {
+    named.iter().map(|(name, one)| (name, one))
+}
+
+/// Fails unless each of `named` is one of `there`, telling which are.
+fn has<'a, T>(
+    what: &str,
+    mut named: impl Iterator<Item = &'a String>,
+    there: &BTreeMap<String, T>,
+) -> Result<()> {
+    match named.find(|name| !there.contains_key(*name)) {
+        Some(name) => {
+            let there: Vec<_> = there.keys().collect();
+            Err(Error::new(format!(
+                "it has no {what} {name:?}, only {there:?}"
+            )))
+        }
+        None => Ok(()),
+    }
+}
+
+impl Host<Local> {
+    /// The host that this program runs on, which others know by `name`.
+    pub fn local(name: impl Into<String>) -> Self {
+        Self::new(name.into(), true)
+    }
+
+    /// The memory that may be used of it, for all its devices that work in it.
+    #[must_use]
+    pub fn memory_gib(self, size: u32) -> Self {
+        self.said.lock().memory = Some(size.into());
+        self
+    }
+
+    /// What several of its ports share, such as the chip that they are on.
+    pub fn controller(&self, name: impl Into<String>) -> Controller {
+        let name = name.into();
+        let mut of = self.said.lock();
+        if of.controllers.contains(&name) {
+            of.is_wrong(format!("two controllers named {name:?}"));
+        }
+        of.controllers.push(name.clone());
+        Controller {
+            said: self.said.clone(),
+            name,
+        }
+    }
+
+    /// One of its disks, which says where it is [mounted](Disk::at).
+    pub fn disk(&self, name: impl Into<String>) -> Disk {
+        let name = name.into();
+        let mut of = self.said.lock();
+        of.disks.push((name, None));
+        Disk {
+            said: self.said.clone(),
+            place: of.disks.len() - 1,
+        }
+    }
+
+    /// What it says of itself, as it is now. Fails if something was said wrong, twice, or not at all.
+    pub fn description(&self) -> Result<description::Host> {
+        self.said.description()
+    }
+}
+
+impl Host<Remote> {
+    /// Another host, by the name that it calls itself.
+    pub fn remote(name: impl Into<String>) -> Self {
+        Self::new(name.into(), false)
+    }
+}
+
+impl<W> Host<W> {
+    fn new(name: String, local: bool) -> Self {
+        Self {
+            said: Said::new(name, local),
+            at: PhantomData,
+        }
+    }
+
+    /// One of its devices: a GPU, or its cores.
+    pub fn device(&self, name: impl Into<String>) -> Device<W> {
+        let name = name.into();
+        let mut of = self.said.lock();
+        of.devices.push((name, OfDevice::default()));
+        Device {
+            said: self.said.clone(),
+            place: of.devices.len() - 1,
+            driver: NoDriver,
+            is: PhantomData,
+        }
+    }
+
+    /// One of its ports, which a cable can be plugged into.
+    pub fn port(&self, name: impl Into<String>) -> Port<W> {
+        let name = name.into();
+        let mut of = self.said.lock();
+        of.ports.push((name, description::Port::default()));
+        Port {
+            said: self.said.clone(),
+            place: of.ports.len() - 1,
+            at: PhantomData,
+        }
+    }
+}
+
+impl<W> fmt::Debug for Host<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Host").field(&self.said.name()).finish()
+    }
+}
+
+/// Of a [`Device`]: nothing says yet what drives it.
+#[derive(Clone, Copy, Debug)]
+pub struct NoDriver;
+
+/// Of a [`Device`]: nothing says yet whose memory it works in.
+#[derive(Clone, Copy, Debug)]
+pub enum NoMemory {}
+
+/// Of a [`Device`]: it is said whose memory it works in.
+#[derive(Clone, Copy, Debug)]
+pub enum InMemory {}
+
+/// A device of a host: what computes there. A [`Remote`] host's is only named. A [`Local`] one has in its type what drives it (`D`) and
+/// whether it is said whose memory it works in (`M`), each of which is said once:
+///
+/// ```compile_fail,E0599
+/// use rheon_topology::{Host, testing::MadeUp};
+///
+/// let desk = Host::local("desk");
+/// desk.device("gpu").driven_by(MadeUp(0)).driven_by(MadeUp(1));
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use rheon_topology::Host;
+/// Host::local("desk").device("gpu").host_memory().own_memory();
+/// ```
+///
+/// One driver's device isn't taken for another's, though their types differ by a lifetime alone:
+///
+/// ```compile_fail,E0308
+/// # use rheon_topology::{Device, InMemory, Local};
+/// fn widened(gpu: Device<Local, fn(&()), InMemory>) -> Device<Local, fn(&'static ()), InMemory> {
+///     gpu
+/// }
+/// ```
+pub struct Device<W, D = NoDriver, M = NoMemory> {
+    said: Said,
+    place: usize,
+    driver: D,
+    is: PhantomData<Is<W, D, M>>,
+}
+
+/// What a device is, by its type. It takes and gives its driver, so that no type that a compiler could widen `D` to stands for it.
+type Is<W, D, M> = fn(D) -> (W, D, M);
+
+impl<M> Device<Local, NoDriver, M> {
+    /// What drives it, and which of the devices that it drives this is.
+    pub fn driven_by<D: Driver>(self, driver: D) -> Device<Local, D, M> {
+        let options = driver.options();
+        let taken = ["backend", "memory", "own_memory_gib"];
+        if let Some(name) = taken.into_iter().find(|name| options.contains_key(*name)) {
+            let wrong = format!(
+                "an option of {:?} is called {name:?}, as a device's own",
+                D::NAME
+            );
+            self.said.lock().is_wrong(wrong);
+        }
+        self.said.lock().devices[self.place].1.driver = Some((D::NAME, options));
+        Device {
+            said: self.said,
+            place: self.place,
+            driver,
+            is: PhantomData,
+        }
+    }
+}
+
+impl<D> Device<Local, D, NoMemory> {
+    fn works_in(self, memory: Memory) -> Device<Local, D, InMemory> {
+        self.said.lock().devices[self.place].1.memory = Some(memory);
+        Device {
+            said: self.said,
+            place: self.place,
+            driver: self.driver,
+            is: PhantomData,
+        }
+    }
+
+    /// It works in its host's memory, with whatever else does. That is the device's to say, not its driver's: one may drive both sorts.
+    pub fn host_memory(self) -> Device<Local, D, InMemory> {
+        self.works_in(Memory::Host)
+    }
+
+    /// It has memory of its own.
+    pub fn own_memory(self) -> Device<Local, D, InMemory> {
+        self.works_in(Memory::Own(None))
+    }
+
+    /// It has memory of its own, of which this much may be used.
+    pub fn own_memory_gib(self, size: u32) -> Device<Local, D, InMemory> {
+        self.works_in(Memory::Own(Some(size.into())))
+    }
+}
+
+impl<M, D: Driver> Device<Local, D, M> {
+    /// What drives it.
+    pub const fn driver(&self) -> &D {
+        &self.driver
+    }
+}
+
+impl<W, D, M> fmt::Debug for Device<W, D, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.said.write(f, "Device", |of| &of.devices[self.place].0)
+    }
+}
+
+/// A port of a host. A [cable](Cable) uses it up: there is no second value of it to plug another into. A [`Remote`] host's is only named.
+pub struct Port<W> {
+    said: Said,
+    place: usize,
+    at: PhantomData<fn() -> W>,
+}
+
+impl Port<Local> {
+    fn say(self, say: impl FnOnce(&mut Of, usize)) -> Self {
+        say(&mut self.said.lock(), self.place);
+        self
+    }
+
+    /// It is on `controller`, whose rate it shares with the other ports there.
+    pub fn on(self, controller: &Controller) -> Self {
+        if !self.said.is(&controller.said) {
+            let port = self.said.port(self.place);
+            let wrong = format!("port {port:?} is on a controller of another host, {controller:?}");
+            self.said.lock().is_wrong(wrong);
+        }
+        let name = controller.name.clone();
+        self.say(|of, place| of.ports[place].1.controller = Some(name))
+    }
+
+    /// What goes through it uses `lane` too, with what goes through other ports that say so, of any host.
+    pub fn through(self, lane: &SharedLane) -> Self {
+        self.say(|of, place| {
+            // A lane is known by its name between hosts, so two of one name would be taken for one.
+            let same = |other: &&SharedLane| other.name == lane.name;
+            let other = of.lanes.iter().find(same);
+            if other.is_some_and(|other| !Arc::ptr_eq(&other.name, &lane.name)) {
+                of.is_wrong(format!("two shared lanes named {:?}", lane.name));
+            }
+            of.ports[place].1.through.push(lane.name.to_string());
+            of.lanes.push(lane.clone());
+        })
+    }
+
+    /// A transport finds `interface` there. A port may offer several.
+    pub fn offers<I: NetworkInterface>(self, interface: I) -> Self {
+        let open = interface.open();
+        if ["controller", "through"].contains(&I::NAME) {
+            let wrong = format!("an interface is called {:?}, as a port's own", I::NAME);
+            self.said.lock().is_wrong(wrong);
+        }
+        self.say(|of, place| {
+            of.ports[place].1.offers.insert(I::NAME.to_owned(), open);
+        })
+    }
+}
+
+impl<W> fmt::Debug for Port<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.said.write(f, "Port", |of| &of.ports[self.place].0)
+    }
+}
+
+/// What several ports of a host share ([`Host::controller`]).
+pub struct Controller {
+    said: Said,
+    name: String,
+}
+
+impl fmt::Debug for Controller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.said.name(), self.name)
+    }
+}
+
+/// A disk of a host.
+pub struct Disk {
+    said: Said,
+    place: usize,
+}
+
+impl Disk {
+    /// Where it is mounted. What is read from a folder is read from the disk mounted at the longest place that the folder is under
+    /// ([`description::Host::disk_of`]).
+    pub fn at(self, place: impl Into<PathBuf>) -> Self {
+        let at = Some(place.into());
+        self.said.lock().disks[self.place].1 = at;
+        self
+    }
+}
+
+impl fmt::Debug for Disk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.said.write(f, "Disk", |of| &of.disks[self.place].0)
+    }
+}
+
+/// What ports share beyond a controller, of one host or several: a dock, an uplink.
+#[derive(Clone, Debug)]
+pub struct SharedLane {
+    name: Arc<str>,
+}
+
+impl SharedLane {
+    /// One that is called `name`, by which hosts that describe themselves mean the same.
+    pub fn new(name: impl Into<Arc<str>>) -> Self {
+        Self { name: name.into() }
+    }
+}

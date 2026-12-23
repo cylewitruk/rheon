@@ -1759,6 +1759,7 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
+ "rheon-topology",
  "rheon-transport",
  "rheon-transport-jaccl",
  "rheon-weights-safetensors",

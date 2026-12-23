@@ -1,103 +1,138 @@
 # rheon-topology
 
-Hosts, the ranks on them, the networks between ranks and who does what, described once, in a file or in code, and read the same way
-by every rank. From it come the ways that requests can take. Use it to say what hardware there is, real or made up, and how a
-model's work is split over it; nothing here opens a connection.
+A cluster: hosts and what is in them, how they are connected, and the ways between them. In code each is a value; in plain data it is a
+document, which a file can say too. Use it to say what hardware there is, real or made up, and to find how a request gets from one host
+to another. It doesn't say what the hosts are for, and nothing here opens a device or a connection.
 
 ## Where it fits
 
-- **`Topology`** is the description, read by [`rheon-settings`](../rheon-settings)' `Layers` or put together in code. It has hardware
-  (`Host`s with their `Device`s and `Disk`s, `Network`s), `Rank`s and `Group`s of them, and `Role`s.
-- **`Topology::resolve`** finds every name and gives a `Resolved`: each `Pair` of ranks that can talk, each role's `Endpoint`s and who
-  asks for them, and, from any rank, the `Ways` to the others.
-- **`Kind`** is what a transport's crate gives for each kind of network it connects: the paths its messages take, and what a leg is
-  held to. `Direct` is here: a link or a switch, never through a third rank.
-  [`rheon-transport-jaccl`](../rheon-transport-jaccl) has `JacclRouted` and `JacclPair`. One of your own implements `Kind`.
-- It builds on every target and depends on no crate of rheon's but `rheon-settings`. Nothing builds an engine from it yet
-  ([#498](https://github.com/cylewitruk/rheon/issues/498)). [Cluster](../../docs/design/cluster.md#a-topology) owns the subject, and
-  lists the ways of splitting work that it can say.
+- **`Host`** is the one a program runs on (`Host::local`), described in full, or another (`Host::remote`), of which things are named.
+  Devices, ports, controllers and disks are made from it. A **`Cable`** uses up two ports, or one that it plugs into a `Switch`. A
+  **`Network`** runs over cables, or among hosts if its kind uses no ports, and a **`Cluster`** has networks. What drives a device (`Driver`), what a port offers (`NetworkInterface`) and what a network is
+  (`NetworkKind`) are types of the crates that have to do with it. rheon's own drivers are in the facade's `rheon::cluster`, which
+  re-exports all of this.
+- **`Topology`** is the same in plain data ([`description`](src/description.rs)), read from a file by
+  [`rheon-settings`](../rheon-settings)' `Layers`. `Cluster::topology` puts one together from what a program says and what each other
+  host says of itself.
+- **`Profile`** says what the hardware costs: rates and delays. Any of it may be missing, or all. Measuring is to write it
+  ([#502](https://github.com/cylewitruk/rheon/issues/502)); by hand it makes hardware up.
+- **`resolve(&profile)`** finds every name, links the networks' hosts over the hardware and asks the networks' kinds for their paths. The
+  `Resolved` it gives has each `Pair` of hosts that can talk and, from any host, the `Ways` to the others.
+- **`NetworkKind`** is what a transport's crate gives for each kind of network it connects.
+  [`rheon-transport-jaccl`](../rheon-transport-jaccl) has `JacclRouted` and `JacclPair`, and `Rdma` for ports.
+- It builds on every target and depends on no crate of rheon's but `rheon-settings`. Nothing builds an engine over a cluster yet
+  ([#498](https://github.com/cylewitruk/rheon/issues/498)). [Cluster](../../docs/design/cluster.md#hosts-and-networks) owns the subject.
 
 ## How it is used
 
-A model on one host, its experts on that host and on two others that share each expert's products and act as one:
-
-```toml
-hosts = [{ name = "a" }, { name = "b" }, { name = "c" }]
-ranks = [{ name = "a", host = "a" }, { name = "b", host = "b" }, { name = "c", host = "c" }]
-groups = [{ name = "bc", ranks = ["b", "c"], split = "tensor" }]
-roles = [
-  { name = "main", runs = "model", on = ["a"] },
-  { name = "experts", runs = "experts", on = ["a", "bc"], asked_by = ["main"] },
-]
-
-[[networks]]
-name = "cables"
-kind = "direct"
-ranks = ["a", "b", "c"]
-links = [{ between = ["a", "b"], gbits_s = 80 }, { between = ["b", "c"], gbits_s = 40 }]
-```
-
-The same in code, then resolved:
+A desk, a tower beside it, and a shelf that only the tower is cabled to:
 
 ```rust
-use rheon_topology::{Direct, GbitsS, Group, Host, Link, Network, Rank, Role, Topology};
+use rheon_topology::{Cable, Cluster, Host, NetworkKind, Profile, Topology};
+use rheon_topology::testing::{Direct, FewestHops, MadeUp, Wire};
 
 # fn main() -> rheon_topology::Result<()> {
-let topology = Topology::new()
-    .host(Host::new("a"))
-    .host(Host::new("b"))
-    .host(Host::new("c"))
-    .rank(Rank::new("a").host("a"))
-    .rank(Rank::new("b").host("b"))
-    .rank(Rank::new("c").host("c"))
-    .group(Group::new("bc", "tensor").ranks(["b", "c"]))
-    .network(
-        Network::new("cables", "direct")
-            .ranks(["a", "b", "c"])
-            .link(Link::between("a", "b").gbits_s(GbitsS::try_from(80.0)?))
-            .link(Link::between("b", "c").gbits_s(GbitsS::try_from(40.0)?)),
-    )
-    .role(Role::new("main", "model").on(["a"]))
-    .role(Role::new("experts", "experts").on(["a", "bc"]).asked_by(["main"]));
+// This host, in full.
+let desk = Host::local("desk").memory_gib(40);
+desk.device("gpu").driven_by(MadeUp(0)).host_memory();
+desk.disk("internal").at("/");
+let left = desk.port("left").offers(Wire);
 
+// Others, by what they call their own.
+let tower = Host::remote("tower");
+let shelf = Host::remote("shelf");
+
+let to_tower = Cable::between(left, tower.port("left")).named("to-tower");
+let to_shelf = Cable::between(tower.port("right"), shelf.port("left")).named("to-shelf");
+let mesh = FewestHops.over([&to_tower, &to_shelf]).named("mesh");
+let cluster = Cluster::new().network(&mesh);
+
+// What the others say of themselves, each in a program or a file of its own.
+let own = Host::local("tower").memory_gib(24);
+own.device("card").driven_by(MadeUp(0)).own_memory_gib(6);
+own.device("built-in").driven_by(MadeUp(1)).host_memory();
+own.port("left").offers(Wire);
+own.port("right").offers(Wire);
+let tower = own.description()?;
+
+let own = Host::local("shelf");
+own.device("gpu").driven_by(MadeUp(0)).host_memory();
+own.port("left").offers(Wire);
+let shelf = own.description()?;
+
+let topology = cluster.topology([tower, shelf])?;
 # let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
 # let file = readme.split("```").find_map(|block| block.strip_prefix("toml")).unwrap();
 # let file = rheon_settings::Layers::new().toml(file).read::<Topology>()?;
-# assert_eq!(file.settings, topology);
-let resolved = topology.resolve(&Direct)?;
-let experts = resolved.role("experts").unwrap();
-let asks = resolved.askers(experts)[0];
-let to = resolved.receives(resolved.endpoints(experts)[1]);
+# assert_eq!((file.settings, file.unread), (topology.clone(), Vec::new()));
 
-let ways = resolved.ways(asks, topology.roles[experts].message_kib);
-let cheapest = ways.routes(to).next().unwrap();
-assert_eq!(resolved.pairs()[cheapest[0]].ranks, [asks, to]);
+let resolved = topology.resolve::<(Direct, FewestHops)>(&Profile::default())?;
+let (from, to) = (resolved.host("desk").unwrap(), resolved.host("shelf").unwrap());
+let route = resolved.ways(from, 16).routes(to).next().unwrap();
+assert_eq!(resolved.pairs()[route[0]].hosts, [from, to]);
 # Ok(())
 # }
 ```
 
-A file is read with `Layers::new().file(path).read::<Topology>()?`. [`layouts/`](layouts) has whole files with costs,
-[`tests/strategies.rs`](tests/strategies.rs) each way of splitting work, and [the crate's documentation](src/lib.rs) every key.
+The driver, interface and kinds here are the ones for tests; `rheon::cluster` has `Metal`, `Cuda` and the rest. The same as a file, read
+with `Layers::new().file(path).read::<Topology>()?`. Each host's part can be a file of its own (`description::Host`):
+
+```toml
+[cables]
+to-tower = ["desk.left", "tower.left"]
+to-shelf = ["tower.right", "shelf.left"]
+
+[[networks]]
+name = "mesh"
+kind = "fewest-hops"
+over = ["to-tower", "to-shelf"]
+
+[[hosts]]
+name = "desk"
+memory_gib = 40
+devices.gpu = { backend = "made-up", memory = "host", number = 0 }
+disks.internal = "/"
+ports.left = { wire = {} }
+
+[[hosts]]
+name = "tower"
+memory_gib = 24
+devices.card = { backend = "made-up", own_memory_gib = 6, number = 0 }
+devices.built-in = { backend = "made-up", memory = "host", number = 1 }
+ports.left = { wire = {} }
+ports.right = { wire = {} }
+
+[[hosts]]
+name = "shelf"
+devices.gpu = { backend = "made-up", memory = "host", number = 0 }
+ports.left = { wire = {} }
+```
+
+[`layouts/`](layouts) has whole files with their profiles, and [`tests/layouts.rs`](tests/layouts.rs) the same in code.
 
 ## State
 
-Built: the description, in a file and in code, paths, pairs, ways and routes. Tested on the CPU: topologies made up from 400 seeds,
-with every cost, with costs of zero and with costs missing; each way of splitting work that rheon's issues propose; eleven named
-layouts, with their legs and first routes written out; and, in `rheon-transport-jaccl`, `JacclRouted`'s paths against those that
-`jaccl-rs` takes on its in-process fabric. No cost in it has been measured, and only a model on one rank with experts on others is
-run by anything, from settings of its own.
+Built: hosts and networks as values and in plain data, profiles, links over hardware, paths, pairs, ways and routes. Tested on the CPU:
+topologies made up from 400 seeds, with every cost, with costs of zero, with costs missing and with none; what is refused, by name, and
+what doesn't compile; a ring of 32 hosts; eleven named layouts, in files and in code, with their legs and first routes written out; and,
+in `rheon-transport-jaccl`, `JacclRouted`'s paths against those that `jaccl-rs` takes on its in-process fabric. No cost in it has been
+measured, and nothing runs from it yet.
 
 ## To know
 
-- **What is described isn't what runs.** `runs`, `split` and `backend` are names that whoever does the work gives, and what builds an
-  engine refuses one it doesn't know. A network's `kind` has to be among those the topology is resolved with.
-- **Ownership isn't here.** A role lists who may run experts; who owns which is a placement's. Endpoints are numbered by their role, in
-  the order of `on`, whoever asks.
-- **Order counts:** ties go by the file's order. A network's `ranks` are in its transport's order, and a group's first rank receives for
-  it.
-- **Costs may be left out.** If directions need one that is missing, legs and routes go by the number of legs, and `Ways::priced`
-  names it.
-- **What is wrong is refused, what is unknown is listed:** a value of a wrong type or a name that isn't there is an error; a key that
-  nothing reads is in `unread`.
-- **Whole numbers.** Times are kept in nanoseconds, sizes in bytes and rates in bytes a second.
-- **Features:** `testing` has the layouts, the made-up topologies and two kinds of network that forward.
+- **A name is said once in a program,** where the thing is made. What refers to it has the value. Between programs names are matched as
+  text: what a program names of another host is held to what that host says of itself.
+- **Each host value is a host of its own,** and what is made from it is added to it. A cluster is read as it is then.
+- **Most mistakes are told when a cluster is used:** two things of one name, a device that nothing says how to drive, a port that doesn't
+  offer what a network uses. A second use of a port's value, saying twice what drives a device, and describing another host's device don't
+  compile.
+- **A network's cables join two hosts once.** A second cable between them is for another network.
+- **A lane that ports share** (`through`) is one wherever it is named, on whichever host.
+- **Whose memory a device works in is the device's to say,** not its driver's: one may drive GPUs that are part of a host, and cards.
+- **Order counts:** ties go by the order in which hosts and cables are first given. A network's hosts are numbered so.
+- **A key that nothing reads is listed,** but for a device's options and a port's interfaces: those are for what drives the device, and for
+  transports, to read.
+- **A profile fits its topology or is refused:** a name that isn't there, a link's costs twice or through ports it doesn't use.
+- **Without costs there are ways all the same.** If directions need one that is missing, legs and routes go by the number of legs, and
+  `Ways::priced` names it. A lane without a rate limits nothing.
+- **Features:** `testing` has the layouts, the made-up topologies, and kinds, an interface and a driver that nothing real is behind.

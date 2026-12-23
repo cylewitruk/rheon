@@ -1,92 +1,53 @@
-# Three networks in a row: two ranks relay on the way to the last.
+# Three networks in a row: two hosts relay on the way to the last.
+switches = ["second-switch"]
+
+[cables]
+a-b = ["a.first-b", "b.first-a"]
+c-d = ["c.third-d", "d.third-c"]
+b-second = ["b.second", "second-switch"]
+c-second = ["c.second", "second-switch"]
+
 [[hosts]]
 name = "a"
 memory_gib = 48
-relay = { call_us = 10, gbytes_s = 20 }
-devices = [{ name = "gpu", backend = "metal", memory = "host", compute = { call_us = 30, gbytes_s = 200, gflops = 900 } }]
-disks = [{ name = "internal", gbytes_s = 5, delay_us = 80, at_once = 12 }]
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.first-b = { wire = {} }
 
 [[hosts]]
 name = "b"
 memory_gib = 48
-relay = { call_us = 10, gbytes_s = 20 }
-devices = [{ name = "gpu", backend = "metal", memory = "host", compute = { call_us = 30, gbytes_s = 200, gflops = 900 } }]
-disks = [{ name = "internal", gbytes_s = 5, delay_us = 80, at_once = 12 }]
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.first-a = { wire = {} }
+ports.second = { wire = {} }
 
 [[hosts]]
 name = "c"
 memory_gib = 48
-relay = { call_us = 10, gbytes_s = 20 }
-devices = [{ name = "gpu", backend = "metal", memory = "host", compute = { call_us = 30, gbytes_s = 200, gflops = 900 } }]
-disks = [{ name = "internal", gbytes_s = 5, delay_us = 80, at_once = 12 }]
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.second = { wire = {} }
+ports.third-d = { wire = {} }
 
 [[hosts]]
 name = "d"
 memory_gib = 48
-relay = { call_us = 10, gbytes_s = 20 }
-devices = [{ name = "gpu", backend = "metal", memory = "host", compute = { call_us = 30, gbytes_s = 200, gflops = 900 } }]
-disks = [{ name = "internal", gbytes_s = 5, delay_us = 80, at_once = 12 }]
-
-[[ranks]]
-name = "a"
-host = "a"
-uses = ["gpu"]
-reads = ["internal"]
-pack = { call_us = 2, gbytes_s = 20 }
-
-[[ranks]]
-name = "b"
-host = "b"
-uses = ["gpu"]
-reads = ["internal"]
-pack = { call_us = 2, gbytes_s = 20 }
-
-[[ranks]]
-name = "c"
-host = "c"
-uses = ["gpu"]
-reads = ["internal"]
-pack = { call_us = 2, gbytes_s = 20 }
-
-[[ranks]]
-name = "d"
-host = "d"
-uses = ["gpu"]
-reads = ["internal"]
-pack = { call_us = 2, gbytes_s = 20 }
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.third-c = { wire = {} }
 
 [[networks]]
 name = "first"
 kind = "fewest-hops"
-ranks = ["a", "b"]
-delay_us = 4
-links = [
-  { between = ["a", "b"], gbits_s = 80 },
-]
+over = ["a-b"]
 
 [[networks]]
 name = "second"
 kind = "direct"
-ranks = ["b", "c"]
-ports = { gbits_s = 10 }
-delay_us = 60
+over = ["b-second", "c-second"]
 
 [[networks]]
 name = "third"
 kind = "fewest-hops"
-ranks = ["c", "d"]
-delay_us = 4
-links = [
-  { between = ["c", "d"], gbits_s = 40 },
-]
-
-[[roles]]
-name = "main"
-runs = "model"
-on = ["a"]
-
-[[roles]]
-name = "experts"
-runs = "experts"
-on = ["a", "b", "c", "d"]
-asked_by = ["main"]
+over = ["c-d"]

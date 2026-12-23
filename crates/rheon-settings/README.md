@@ -35,7 +35,7 @@ let room: Room = settings.section()?;
 assert_eq!(settings.unread(), ["other", "store.typo"]);
 ```
 
-`Layers::file` adds a JSON or TOML file by its extension, `Layers::table` settings read already, and `Layers::environment` the variables under a prefix (`__` between a
+`Layers::file` adds a JSON or TOML file by its extension, and `Layers::environment` the variables under a prefix (`__` between a
 path's steps). The rest is in [the crate's documentation](src/lib.rs).
 
 ## State

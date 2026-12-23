@@ -35,7 +35,7 @@ use std::{
 
 use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId};
 pub use jaccl_rs::{Config, RdmaBackend, RdmaLink, RoutedLink};
-pub use network::{JacclPair, JacclRouted};
+pub use network::{JacclPair, JacclRouted, Rdma};
 use rheon_core::{Error, Pins, Result};
 use rheon_transport::{Requests, Serves, once_free};
 pub use routed::{Measured, Measuring, Peer, PeerLink, PeerTimes, Routed, Set};
