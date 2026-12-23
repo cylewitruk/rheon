@@ -10,6 +10,7 @@ subject here. What a plan's step measures moves into one of these in the change 
 | [Backends](backends/README.md) | Kernels, launches and products, measured alone |
 | [The decoder](decoder/README.md) | How the decoder holds and runs a model's parts |
 | [Two hosts](two-hosts/README.md) | One exchange, the engine split over two hosts, and the trial it replaced |
+| [Hosts over routed sets](routed-hosts/README.md) | Ranks on hosts of either platform through `jaccl-rs`'s routed sets: every byte of their exchanges |
 | [GLM-5](../../crates/rheon-arch-glm5/README.md#measured) | Its family's crate: against the authors' code, and what was measured on GLM-5.3-Flash |
 | [Qwen4](../../crates/rheon-arch-qwen4/README.md#measured) | Its family's crate: its checkpoint on one host and two, its parts alone, against the authors' code |
 | [Qwen3.5](../../crates/rheon-arch-qwen35/README.md#measured) | Its family's crate: its made-up model against the authors' code |

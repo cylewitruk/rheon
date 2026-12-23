@@ -15,20 +15,20 @@ use std::{
 
 use jaccl_rs::fake::{Fabric, Stage};
 use rheon::{
-    Dense, Engine, Error, Result, Sequence,
+    Dense, Engine, Error, Result,
     builder::{Ready, Served, placement::HelperShare},
     cpu,
     family::Tensors,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
-    states::{KeptPaired, Paired, Rows, States},
     testing::{
         Config, MadeUpRouted, ROUTED, Written, folder_of,
         forms::{Said, decoded},
         routed_settings as settings,
+        steps::{Stepped, stepped},
     },
 };
-use rheon_testing::{folder::Folder, steps::step_passed};
+use rheon_testing::folder::Folder;
 use rheon_transport_jaccl::{
     Routed,
     builder::{OnFabric, RoutedRdma},
@@ -46,31 +46,8 @@ const WATCHDOG: Duration = Duration::from_secs(120);
 /// Steps taken by hand: the prompt in two cuts, then two tokens decoded.
 const STEPS: [&[u32]; 4] = [&[1, 70, 33, 202, 8, 104], &[6, 1, 33, 250], &[14], &[7]];
 
-/// The rows a sequence keeps, by where they start and how many they are, as bytes.
-type Kept = Vec<(usize, usize, Vec<u8>)>;
-
-/// The bits of the logits of every row, and what the sequence keeps, after each of [`STEPS`].
-type Stepped = Vec<(Vec<u32>, Kept)>;
-
 /// What a rank that routes, or one alone, gives: by hand, and through its engine.
 type Gave = (Stepped, Said);
-
-/// What the sequence of `state` keeps of each layer: attention's keys and values.
-fn kept(state: &States<cpu::Backend, Paired<Rows>>) -> Kept {
-    let mut kept = Vec::new();
-    for layer in 0.. {
-        let rows = match state.kept(layer) {
-            Some(KeptPaired::Plain(rows)) => rows,
-            Some(_) => unreachable!("layer {layer}'s rows"),
-            None => return kept,
-        };
-        for tensor in 0..2 {
-            let cached = rows.tensor(tensor);
-            kept.extend(cached.map(|cached| (cached.start, cached.rows, cached.buffer.to_bytes())));
-        }
-    }
-    kept
-}
 
 /// What a rank that routes, or one alone, `$ready`, gives: each of [`STEPS`] taken by its engine's model, its experts run as its engine
 /// runs them; then what it says through its engine, as `$run` runs it on `$fabric`.
@@ -79,21 +56,13 @@ macro_rules! gave {
         let ready = &mut $ready;
         let engine = ready.engine();
         let (model, passes) = (engine.model(), engine.passes());
-        let backend = cpu::Backend::new();
-        let mut sequence = Sequence::new(model.state()?);
-        let stepped: Stepped = (STEPS.iter())
-            .map(|tokens| {
-                let scores = step_passed(
-                    &backend,
-                    (model, model.config()),
-                    passes,
-                    &mut sequence,
-                    tokens,
-                );
-                let bits = scores.into_iter().map(f32::to_bits).collect();
-                (bits, kept(sequence.state()))
-            })
-            .collect();
+        let stepped = stepped(
+            engine.backend(),
+            (model, model.config()),
+            model.state()?,
+            passes,
+            &STEPS,
+        );
         let said = $run(
             &mut |step| match step {
                 Step::Read => {

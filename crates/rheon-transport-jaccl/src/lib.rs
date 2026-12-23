@@ -6,7 +6,7 @@
 //! where the device reads them, and the end that serves reads its requests where they landed. On Unix, as `jaccl-rs` is.
 
 #![cfg(unix)]
-// Only where memory is given to jaccl-rs and parts of it are cut (`zero`).
+// Only where memory is given to jaccl-rs and parts of it are cut (`zero`), and where a thread's CPUs are set (`affinity`, on Linux).
 #![deny(unsafe_code)]
 
 #[cfg(target_os = "linux")]

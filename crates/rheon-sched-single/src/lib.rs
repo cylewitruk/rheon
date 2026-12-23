@@ -309,6 +309,11 @@ where
         &self.model
     }
 
+    /// The backend it runs on.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// The passes that rewrite its steps.
     pub const fn passes(&self) -> &P {
         &self.passes
