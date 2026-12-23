@@ -124,7 +124,7 @@ fn copied_and_placed_peers() {
                 assert_eq!(incoming.bytes(), bytes);
                 serves.reply(incoming, &reply(&bytes)).unwrap();
 
-                asks.wait_landed(landing, until()).unwrap();
+                asks.wait_landed(landing, until(), || ()).unwrap();
                 assert_eq!(landed(&placed), reply(&bytes));
                 drop(placed);
 
