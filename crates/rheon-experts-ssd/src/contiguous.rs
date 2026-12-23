@@ -9,10 +9,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fs::{self, File},
     io::{self, BufWriter, Read as _},
-    num::NonZero,
+    num::{NonZero, TryFromIntError},
     ops::Range,
     os::unix::fs::FileExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -24,6 +24,7 @@ use rheon_core::{
     DType, EncodedRecord, Encoding, Error, ExpertCatalog, ExpertKey, ExpertLayout, Experts,
     FromFiles, Layout, PLAIN, QuantFormat, RecordLayout, Result, TensorDesc, TensorFile,
     TensorView, encode_record,
+    error::Cause,
     records::{COPY_BLOCK, RECORD_ALIGN},
 };
 use rheon_experts::{Reader as _, Stacked, Ways};
@@ -40,6 +41,302 @@ mod ambiguity;
 mod weights;
 
 pub use rheon_weights_safetensors::FileSum;
+
+/// Validation of the copy at a specific path failed.
+#[derive(Debug, thiserror::Error)]
+#[error("{dir:?} is not a usable contiguous copy: {source}")]
+pub struct InvalidCopy {
+    /// Directory containing the copy.
+    pub dir: PathBuf,
+    /// Original validation failure.
+    #[source]
+    pub source: Cause,
+}
+
+/// Reading, encoding or publishing a contiguous copy failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CopyError {
+    /// The selection asks for an absent expert.
+    #[error("the checkpoint doesn't hold all of {key:?}")]
+    Missing {
+        /// Requested expert.
+        key: ExpertKey,
+    },
+    /// An excluded expert does not exist.
+    #[error("the checkpoint doesn't hold {key:?}, which is left out")]
+    Excluded {
+        /// Requested expert.
+        key: ExpertKey,
+    },
+    /// The manifest could not be serialized.
+    #[error("writing the manifest: {source}")]
+    Json {
+        /// Original failure.
+        source: serde_json::Error,
+    },
+    /// The requested encoding failed.
+    #[error("{key:?} cannot be encoded: {source}")]
+    Encoding {
+        /// Requested expert.
+        key: ExpertKey,
+        /// Original failure.
+        source: Box<Error>,
+    },
+    /// A writer left a shard unfinished.
+    #[error("a shard wasn't written")]
+    Unwritten,
+    /// The two encoding passes disagreed.
+    #[error("{key:?} was encoded otherwise the second time")]
+    Changed {
+        /// Requested expert.
+        key: ExpertKey,
+    },
+    /// Read-back verification failed.
+    #[error("{name} reads back unlike what was written")]
+    ReadBack {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// A tensor uses a name reserved by the file format.
+    #[error("{name} takes the prefix of padding tensors, or the format's reserved name")]
+    Reserved {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// Tensor names must be unique.
+    #[error("{name} names two tensors")]
+    Duplicate {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// The selection would leave the store empty.
+    #[error("{path:?} holds none of the experts")]
+    Empty {
+        /// Affected path.
+        path: PathBuf,
+    },
+    /// The shard ends inside a record.
+    #[error("{path:?} ends before its records at {bytes} bytes")]
+    Truncated {
+        /// Affected path.
+        path: PathBuf,
+        /// Byte count.
+        bytes: u64,
+    },
+    /// The size exceeds the address space.
+    #[error("{bytes} bytes exceed the platform size: {source}")]
+    Overflow {
+        /// Requested byte count.
+        bytes: u64,
+        /// Failed size conversion.
+        source: TryFromIntError,
+    },
+}
+
+/// A manifest or its index is malformed.
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestError {
+    /// Reading the index failed.
+    #[error("invalid index: {source}")]
+    Index {
+        /// Original failure.
+        source: serde_json::Error,
+    },
+    /// Reading the manifest failed.
+    #[error("invalid manifest: {source}")]
+    Json {
+        /// Original failure.
+        source: serde_json::Error,
+    },
+    /// Unknown layout version.
+    #[error("layout version {version} is unknown")]
+    Version {
+        /// Manifest version.
+        version: u32,
+    },
+    /// The encoding list is inconsistent with the layout version.
+    #[error("layout version {version} with encodings {encodings:?}")]
+    Encodings {
+        /// Manifest version.
+        version: u32,
+        /// Declared encodings.
+        encodings: Vec<String>,
+    },
+    /// The encodings are not in canonical order.
+    #[error("encodings must be unique and in order")]
+    Order,
+    /// No experts use the declared encodings.
+    #[error("encodings declared for an empty copy")]
+    Empty,
+    /// Unknown codec.
+    #[error("codec {codec} is unknown")]
+    Codec {
+        /// Encoding name.
+        codec: String,
+    },
+    /// An origin file occurs twice.
+    #[error("the manifest names {name} twice")]
+    DuplicateSource {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// An expert occurs twice.
+    #[error("the manifest declares an expert twice")]
+    DuplicateExpert,
+    /// Only part of the copy has checksums.
+    #[error("the manifest holds some checksums, not all")]
+    Checksums,
+    /// Record alignment is invalid.
+    #[error("alignment {alignment} is unusable")]
+    Alignment {
+        /// Record alignment in bytes.
+        alignment: u64,
+    },
+    /// The format does not support a listed encoding.
+    #[error("invalid encoding {name}: {source}")]
+    Encoding {
+        /// Tensor or file name.
+        name: String,
+        /// Original failure.
+        source: Box<Error>,
+    },
+}
+
+/// The source, record layout or bytes disagree with a contiguous copy.
+#[derive(Debug, thiserror::Error)]
+pub enum VerificationError {
+    /// The layout matched but the contents differed.
+    #[error("{key:?}'s {name} has changed")]
+    MatrixChanged {
+        /// Requested expert.
+        key: ExpertKey,
+        /// Tensor or file name.
+        name: String,
+    },
+    /// No listed layout matches the tensor descriptors.
+    #[error("{key:?}'s {name} is held neither as the source has it nor in an encoding it names")]
+    MatrixLayout {
+        /// Requested expert.
+        key: ExpertKey,
+        /// Tensor or file name.
+        name: String,
+    },
+    /// An expert does not fit a contiguous slot.
+    #[error("{key:?} is not whole and laid out as a slot")]
+    Layout {
+        /// Requested expert.
+        key: ExpertKey,
+    },
+    /// A record is in a non-expert shard.
+    #[error("an expert record is outside the experts' shards")]
+    RecordShard,
+    /// Actual and declared encodings differ.
+    #[error("record encodings differ from the manifest")]
+    Encodings,
+    /// Actual and declared experts differ.
+    #[error("the experts declared differ from the experts present")]
+    Experts,
+    /// Sources disagree about a common shard.
+    #[error("the origin's {name} isn't the one the other names")]
+    OriginFile {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// The original checksums are unavailable.
+    #[error("no checksums of the origin, copy from the origin itself to have them")]
+    OriginChecksums,
+    /// A path cannot be stored in the manifest.
+    #[error("{path:?} is not a manifest file name")]
+    FileName {
+        /// Affected path.
+        path: PathBuf,
+    },
+    /// Shard file names differ.
+    #[error("the shards differ from the manifest")]
+    Shards,
+    /// The index does not describe the stored tensors.
+    #[error("the index differs from the shard headers")]
+    Index,
+    /// A shard header or size differs.
+    #[error("{name} differs from the manifest")]
+    Shard {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// A tensor does not belong to a declared record.
+    #[error("{file} holds {name}, no record's part")]
+    Unclaimed {
+        /// Tensor or file name.
+        name: String,
+        /// Shard index.
+        file: String,
+    },
+    /// A shard file is absent.
+    #[error("{name} is missing")]
+    Missing {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// The file does not match its recorded contents.
+    #[error("{name} has changed")]
+    Changed {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// The copy describes a different source.
+    #[error("the source differs from the copy's origin")]
+    Origin,
+    /// The original checkpoint changed.
+    #[error("the checkpoint's {name} has changed")]
+    Checkpoint {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// The operation requires the whole model.
+    #[error("the copy holds the model's experts alone")]
+    ExpertsOnly,
+    /// The catalog does not describe every expert.
+    #[error("the copy holds experts outside the catalog")]
+    Catalog,
+}
+
+/// The remaining model weights or files disagree with the copy.
+#[derive(Debug, thiserror::Error)]
+pub enum WeightsError {
+    /// A tensor name collides with padding.
+    #[error("tensor {name} uses the padding prefix")]
+    Padding {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// Two shard headers disagree.
+    #[error("shard metadata disagree on {name}")]
+    Metadata {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// The model configuration is malformed.
+    #[error("invalid config.json: {source}")]
+    Config {
+        /// Original failure.
+        source: serde_json::Error,
+    },
+    /// The original folder does not match.
+    #[error("the source differs from the folder the copy was migrated from")]
+    Migration,
+    /// A tensor was placed outside its shard set.
+    #[error("other weights' shards hold {name}")]
+    Unexpected {
+        /// Tensor or file name.
+        name: String,
+    },
+    /// The set of tensors differs.
+    #[error("other weights have changed")]
+    Weights,
+    /// The set of model files differs.
+    #[error("the file list has changed")]
+    Files,
+}
 
 /// The manifest's file name, beside the copy's shards.
 pub const MANIFEST: &str = "rheon-copy.json";
@@ -297,18 +594,14 @@ where
         Some(chosen) => {
             let chosen: BTreeSet<ExpertKey> = chosen.iter().copied().collect();
             if let Some(key) = chosen.iter().find(|&&key| !disks.has(key)) {
-                return Err(Error::InvalidConfig(format!(
-                    "the checkpoint doesn't hold all of {key:?}"
-                )));
+                return Err(Error::request(CopyError::Missing { key: *key }));
             }
             chosen.into_iter().collect()
         }
         None => catalog.keys().filter(|&key| disks.has(key)).collect(),
     };
     if let Some(key) = writing.exclude.iter().find(|&&key| !disks.has(key)) {
-        return Err(Error::InvalidConfig(format!(
-            "the checkpoint doesn't hold {key:?}, which is left out"
-        )));
+        return Err(Error::request(CopyError::Excluded { key: *key }));
     }
     let left_out: BTreeSet<ExpertKey> = writing.exclude.iter().copied().collect();
     let experts: Vec<ExpertKey> = experts
@@ -378,7 +671,8 @@ where
         source: origin,
         model,
     };
-    let json = serde_json::to_vec_pretty(&manifest).map_err(|e| Error::Backend(e.to_string()))?;
+    let json = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| Error::backend(CopyError::Json { source: e }))?;
     write_synced(&staging.join(MANIFEST), &json).map_err(Error::backend)?;
     File::open(staging)?.sync_all()?;
     progress(writing, Progress::Checked);
@@ -486,8 +780,12 @@ fn encoded_record<X: Experts, E: Encoding<X::Quant>>(
 ) -> Result<EncodedRecord<ExpertLayout<X>>> {
     let record = canonical(catalog, disks, key)?;
     let layout = catalog.layout(key)?;
-    let encoded = encode_record(layout, &record, encoding)
-        .map_err(|error| Error::InvalidConfig(format!("{key:?} can't be encoded: {error}")))?;
+    let encoded = encode_record(layout, &record, encoding).map_err(|error| {
+        Error::request(CopyError::Encoding {
+            key,
+            source: Box::new(error),
+        })
+    })?;
     Ok(encoded.unwrap_or_else(|| (layout.clone(), record)))
 }
 
@@ -552,11 +850,7 @@ impl Copied<'_> {
 
     /// The bytes at `place`.
     fn read(&self, place: &Located<'_>) -> Result<Vec<u8>> {
-        let mut bytes = vec![
-            0;
-            usize::try_from(place.range.end - place.range.start)
-                .map_err(|e| Error::Backend(e.to_string()))?
-        ];
+        let mut bytes = vec![0; platform_size(place.range.end - place.range.start)?];
         self.files[place.file].read_exact_at(&mut bytes, place.range.start)?;
         Ok(bytes)
     }
@@ -656,14 +950,13 @@ fn inferred<X: Experts, E: Encoding<X::Quant>>(
             ways.pop().map(|(choice, layout, ..)| (choice, layout))
         };
         let Some((choice, held)) = chosen else {
+            let name = name.to_owned();
             let why = if shortlisted {
-                format!("{key:?}'s {name} has changed")
+                VerificationError::MatrixChanged { key, name }
             } else {
-                format!(
-                    "{key:?}'s {name} is held neither as the source has it nor in an encoding it names"
-                )
+                VerificationError::MatrixLayout { key, name }
             };
-            return Err(refused(copy.dir, &why));
+            return Err(refused(copy.dir, why));
         };
         matrices.push((matrix.rows, matrix.cols, held));
         choices.push(choice);
@@ -771,7 +1064,7 @@ impl<X: Experts, E: Encoding<X::Quant>> Writer<'_, X, E> {
         }
         let written = written.into_inner().unwrap_or_else(PoisonError::into_inner);
         (written.into_iter())
-            .map(|done| done.ok_or_else(|| Error::Backend("a shard wasn't written".into())))
+            .map(|done| done.ok_or_else(|| Error::contract(CopyError::Unwritten)))
             .collect()
     }
 
@@ -782,9 +1075,7 @@ impl<X: Experts, E: Encoding<X::Quant>> Writer<'_, X, E> {
         }
         let (layout, record) = encoded_record(self.catalog, self.disks, key, self.encoding)?;
         if layout != *self.out.layout(key)? {
-            return Err(Error::Backend(format!(
-                "{key:?} was encoded otherwise the second time"
-            )));
+            return Err(Error::contract(CopyError::Changed { key }));
         }
         Ok(record)
     }
@@ -812,11 +1103,8 @@ impl<X: Experts, E: Encoding<X::Quant>> Writer<'_, X, E> {
                 written.push(hex(&Sha256::digest(&record)));
             }
             let next = (shard.records.get(i + 1)).map_or(range.end, |(_, next)| next.start);
-            file.write(&vec![
-                0;
-                usize::try_from(next - range.end).map_err(too_large)?
-            ])
-            .map_err(Error::backend)?;
+            file.write(&vec![0; platform_size(next - range.end)?])
+                .map_err(Error::backend)?;
             let mut copied = lock(&self.copied);
             *copied += 1;
             progress(
@@ -839,9 +1127,9 @@ impl<X: Experts, E: Encoding<X::Quant>> Writer<'_, X, E> {
                 let (len, read_sha256, read_records) =
                     hash_file(&path, &shard.data_ranges(&path)?)?;
                 if read_sha256 != *sha256 || read_records != written {
-                    return Err(Error::Backend(format!(
-                        "{name} reads back unlike what was written"
-                    )));
+                    return Err(Error::backend(CopyError::ReadBack {
+                        name: name.to_owned(),
+                    }));
                 }
                 len
             }
@@ -897,12 +1185,10 @@ fn lay_out<X: Experts>(
     for key in catalog.keys() {
         for name in catalog.tensors(key)? {
             if name.starts_with(PADDING) || name == METADATA {
-                return Err(Error::InvalidConfig(format!(
-                    "{name} takes the prefix of padding tensors, or the format's reserved name"
-                )));
+                return Err(Error::request(CopyError::Reserved { name: name.clone() }));
             }
             if !names.insert(name.as_str()) {
-                return Err(Error::InvalidConfig(format!("{name} names two tensors")));
+                return Err(Error::request(CopyError::Duplicate { name: name.clone() }));
             }
         }
     }
@@ -1032,10 +1318,7 @@ pub fn check_with<X: Experts>(
             });
         let aligned = record.is_some_and(|record| record.is_multiple_of(manifest.alignment));
         if !(laid && aligned) {
-            return Err(refused(
-                dir,
-                &format!("{key:?} isn't whole and laid out as a slot"),
-            ));
+            return Err(refused(dir, VerificationError::Layout { key }));
         }
         let held_at = Held {
             file: found[0].file,
@@ -1046,10 +1329,7 @@ pub fn check_with<X: Experts>(
     // Records live in the experts' shards, and the other weights' shards hold no expert's tensor and no padding.
     let experts_shards: BTreeSet<&str> = manifest.shards.iter().map(|s| s.name.as_str()).collect();
     if (held.values()).any(|held| !experts_shards.contains(places.files()[held.file].as_str())) {
-        return Err(refused(
-            dir,
-            "an expert's record isn't in the experts' shards",
-        ));
+        return Err(refused(dir, VerificationError::RecordShard));
     }
     if let Some(model) = &manifest.model {
         weights::check(dir, catalog, places, model)?;
@@ -1057,10 +1337,7 @@ pub fn check_with<X: Experts>(
     // Its records' encodings are those its manifest names.
     let held_keys: Vec<ExpertKey> = held.keys().copied().collect();
     if !held_keys.is_empty() && encodings(catalog, &held_keys)? != manifest.encodings {
-        return Err(refused(
-            dir,
-            "its records' encodings aren't those its manifest names",
-        ));
+        return Err(refused(dir, VerificationError::Encodings));
     }
     // A declared expert the catalog doesn't name, such as a layer that guesses an engine leaves off, is the copy's, not read.
     let named: BTreeSet<ExpertKey> = catalog.keys().collect();
@@ -1069,10 +1346,7 @@ pub fn check_with<X: Experts>(
         .filter(|key| named.contains(key))
         .collect();
     if held.keys().copied().collect::<BTreeSet<_>>() != declared {
-        return Err(refused(
-            dir,
-            "the experts it declares aren't those its shards hold",
-        ));
+        return Err(refused(dir, VerificationError::Experts));
     }
     Ok(Checked {
         manifest,
@@ -1103,7 +1377,9 @@ pub fn agree(ours: &[Sum], theirs: &[Sum], dir: &Path) -> Result<()> {
         if our.len != their.len || our.header != their.header || sums.is_some_and(|(a, b)| a != b) {
             return Err(refused(
                 dir,
-                &format!("its origin's {} isn't the one the other names", our.name),
+                VerificationError::OriginFile {
+                    name: our.name.clone(),
+                },
             ));
         }
     }
@@ -1118,10 +1394,7 @@ fn origin_to_record(from: &Source, checksums: bool) -> Result<Vec<Sum>> {
         Source::Contiguous(copy) => {
             let mut origin = copy.origin().to_vec();
             if checksums && origin.iter().any(|sum| sum.sha256.is_none()) {
-                return Err(refused(
-                    copy.dir(),
-                    "it records no checksums of its origin: copy from the origin itself to have them",
-                ));
+                return Err(refused(copy.dir(), VerificationError::OriginChecksums));
             }
             if !checksums {
                 for sum in &mut origin {
@@ -1146,12 +1419,8 @@ fn check_shards(dir: &Path, places: &Places, manifest: &Manifest) -> Result<()> 
             .extension()
             .is_some_and(|extension| extension == "safetensors")
         {
-            let name = (path.file_name().and_then(|name| name.to_str())).ok_or_else(|| {
-                refused(
-                    dir,
-                    &format!("{} isn't a name its manifest can hold", path.display()),
-                )
-            })?;
+            let name = (path.file_name().and_then(|name| name.to_str()))
+                .ok_or_else(|| refused(dir, VerificationError::FileName { path: path.clone() }))?;
             on_disk.insert(name.to_owned());
         }
     }
@@ -1162,10 +1431,10 @@ fn check_shards(dir: &Path, places: &Places, manifest: &Manifest) -> Result<()> 
             .map(String::as_str)
             .eq(listed.iter().copied())
     {
-        return Err(refused(dir, "its shards aren't those its manifest lists"));
+        return Err(refused(dir, VerificationError::Shards));
     }
     let index: Index = serde_json::from_slice(&fs::read(dir.join(INDEX))?)
-        .map_err(|e| refused(dir, &format!("its index: {e}")))?;
+        .map_err(|e| refused(dir, ManifestError::Index { source: e }))?;
     let headers: BTreeMap<&str, &str> = (places.tensors())
         .map(|(name, file)| (name, places.files()[file].as_str()))
         .collect();
@@ -1175,14 +1444,16 @@ fn check_shards(dir: &Path, places: &Places, manifest: &Manifest) -> Result<()> 
         .map(|(t, f)| (t.as_str(), f.as_str()))
         .eq(headers)
     {
-        return Err(refused(dir, "its index isn't its shards' headers"));
+        return Err(refused(dir, VerificationError::Index));
     }
     for shard in all() {
         let path = dir.join(&shard.name);
         if fs::metadata(&path)?.len() != shard.len || header_sum(&path)? != shard.header {
             return Err(refused(
                 dir,
-                &format!("{} isn't as its manifest says", shard.name),
+                VerificationError::Shard {
+                    name: shard.name.clone(),
+                },
             ));
         }
     }
@@ -1210,13 +1481,10 @@ pub fn manifest(dir: &Path) -> Result<Manifest> {
         version: u32,
     }
     let bytes = fs::read(dir.join(MANIFEST))?;
-    let json = |e: serde_json::Error| refused(dir, &format!("its manifest: {e}"));
+    let json = |e: serde_json::Error| refused(dir, ManifestError::Json { source: e });
     let Version { version } = serde_json::from_slice(&bytes).map_err(json)?;
     if ![VERSION, ENCODED].contains(&version) {
-        return Err(refused(
-            dir,
-            &format!("layout version {version} is unknown"),
-        ));
+        return Err(refused(dir, ManifestError::Version { version }));
     }
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(json)?;
     validate(dir, &manifest)?;
@@ -1232,35 +1500,28 @@ fn validate(dir: &Path, manifest: &Manifest) -> Result<()> {
         VERSION | ENCODED => {
             return Err(refused(
                 dir,
-                &format!(
-                    "layout version {} with encodings {:?}",
-                    manifest.version, manifest.encodings
-                ),
+                ManifestError::Encodings {
+                    version: manifest.version,
+                    encodings: manifest.encodings.clone(),
+                },
             ));
         }
         version => {
-            return Err(refused(
-                dir,
-                &format!("layout version {version} is unknown"),
-            ));
+            return Err(refused(dir, ManifestError::Version { version }));
         }
     }
     if !manifest.encodings.is_sorted_by(|a, b| a < b) {
-        return Err(refused(
-            dir,
-            "its manifest's encodings aren't each once, in order",
-        ));
+        return Err(refused(dir, ManifestError::Order));
     }
     if manifest.experts.is_empty() && encoded {
-        return Err(refused(
-            dir,
-            "it holds no experts, but names encodings they are stored in",
-        ));
+        return Err(refused(dir, ManifestError::Empty));
     }
     if manifest.codec != CODEC {
         return Err(refused(
             dir,
-            &format!("codec {} is unknown", manifest.codec),
+            ManifestError::Codec {
+                codec: manifest.codec.clone(),
+            },
         ));
     }
     let mut sources = BTreeSet::new();
@@ -1268,12 +1529,14 @@ fn validate(dir: &Path, manifest: &Manifest) -> Result<()> {
     {
         return Err(refused(
             dir,
-            &format!("its manifest names {} twice", twice.name),
+            ManifestError::DuplicateSource {
+                name: twice.name.clone(),
+            },
         ));
     }
     let declared: BTreeSet<[u16; 2]> = manifest.experts.iter().copied().collect();
     if declared.len() != manifest.experts.len() {
-        return Err(refused(dir, "its manifest declares an expert twice"));
+        return Err(refused(dir, ManifestError::DuplicateExpert));
     }
     if manifest.checksummed() {
         let mut files = manifest.sums();
@@ -1282,13 +1545,15 @@ fn validate(dir: &Path, manifest: &Manifest) -> Result<()> {
             .collect();
         let records = summed == declared && manifest.records.len() == summed.len();
         if !records || !files.all(Option::is_some) {
-            return Err(refused(dir, "its manifest holds some checksums, not all"));
+            return Err(refused(dir, ManifestError::Checksums));
         }
     }
     if manifest.alignment == 0 || !manifest.alignment.is_multiple_of(8) {
         return Err(refused(
             dir,
-            &format!("alignment {} isn't usable", manifest.alignment),
+            ManifestError::Alignment {
+                alignment: manifest.alignment,
+            },
         ));
     }
     Ok(())
@@ -1324,7 +1589,17 @@ fn verify_among<X: Experts, E: Encoding<X::Quant>>(
 /// The encodings the manifest of the copy in `dir` lists, as format `X::Quant` names them.
 fn listed<X: Experts>(dir: &Path) -> Result<Vec<<X::Quant as QuantFormat>::Encoding>> {
     (manifest(dir)?.encodings.iter())
-        .map(|name| X::Quant::encoding(name).map_err(|e| refused(dir, &e.to_string())))
+        .map(|name| {
+            X::Quant::encoding(name).map_err(|e| {
+                refused(
+                    dir,
+                    ManifestError::Encoding {
+                        name: name.clone(),
+                        source: Box::new(e),
+                    },
+                )
+            })
+        })
         .collect()
 }
 
@@ -1399,7 +1674,7 @@ fn verify_in<X: Experts, E: Encoding<X::Quant>>(
     } = check_with(dir, &places, declared, out)?;
     // Every expert it declares must be one `catalog` names and it holds.
     if manifest.experts.len() != held.len() {
-        return Err(refused(dir, "it declares an expert it doesn't hold"));
+        return Err(refused(dir, VerificationError::Experts));
     }
     compare_shards(dir, &manifest, (&places, &held), out, &record)?;
     if let Some(model) = &manifest.model {
@@ -1438,20 +1713,36 @@ fn compare_shards<X: Experts>(
     if let Some((name, file)) = unclaimed {
         return Err(refused(
             dir,
-            &format!("{} holds {name}, no record's part", files[file]),
+            VerificationError::Unclaimed {
+                name: name.into(),
+                file: files[file].clone(),
+            },
         ));
     }
     let mut chunk = vec![0; CHUNK];
     for shard in &manifest.shards {
         let path = dir.join(&shard.name);
-        let n = (files.iter().position(|file| *file == shard.name))
-            .ok_or_else(|| refused(dir, &format!("{} is missing", shard.name)))?;
+        let n = (files.iter().position(|file| *file == shard.name)).ok_or_else(|| {
+            refused(
+                dir,
+                VerificationError::Missing {
+                    name: shard.name.clone(),
+                },
+            )
+        })?;
         let mut here: Vec<(u64, ExpertKey)> = (held.iter())
             .filter(|(_, held)| held.file == n)
             .map(|(&key, held)| (held.start, key))
             .collect();
         here.sort_unstable();
-        let changed = || refused(dir, &format!("{} has changed", shard.name));
+        let changed = || {
+            refused(
+                dir,
+                VerificationError::Changed {
+                    name: shard.name.clone(),
+                },
+            )
+        };
         // Each record against the source's, the bytes around them zeros.
         let file = File::open(&path)?;
         let mut at = data_start(&path)?;
@@ -1503,7 +1794,7 @@ fn same_origin(dir: &Path, declared: &Manifest, from: &Source) -> Result<()> {
             .collect::<BTreeSet<_>>()
     };
     if names(&theirs) != names(&declared.source) {
-        return Err(refused(dir, "its source isn't the copy's origin"));
+        return Err(refused(dir, VerificationError::Origin));
     }
     for listed in &declared.source {
         let their = theirs.iter().find(|sum| sum.name == listed.name);
@@ -1515,7 +1806,9 @@ fn same_origin(dir: &Path, declared: &Manifest, from: &Source) -> Result<()> {
         if !same {
             return Err(refused(
                 dir,
-                &format!("the checkpoint's {} has changed", listed.name),
+                VerificationError::Checkpoint {
+                    name: listed.name.clone(),
+                },
             ));
         }
     }
@@ -1554,10 +1847,7 @@ pub fn verify_model_with<X: Experts, E: Encoding<X::Quant>>(
 
 /// Refuses the copy in `dir`, which holds the model's experts alone.
 fn not_a_model(dir: &Path) -> Error {
-    refused(
-        dir,
-        "it holds the model's experts alone, not its other weights and files",
-    )
+    refused(dir, VerificationError::ExpertsOnly)
 }
 
 /// The experts of `catalog` that the folder in `dir` holds, which keeps them in one of `ways`: such as a
@@ -1577,7 +1867,7 @@ pub fn experts_of<X: Experts>(
                 .filter(|key| named.contains(&[key.layer, key.expert]))
                 .collect();
             if declared.len() != named.len() {
-                return Err(refused(dir, "it holds experts the catalog hasn't"));
+                return Err(refused(dir, VerificationError::Catalog));
             }
 
             // The experts whose matrices its experts' shards hold, as named there, whatever their tensors.
@@ -1592,10 +1882,7 @@ pub fn experts_of<X: Experts>(
                     .is_ok_and(|names| names.iter().all(|name| matrices.contains(name.as_str())))
             };
             if !catalog.keys().filter(whole).eq(declared.iter().copied()) {
-                return Err(refused(
-                    dir,
-                    "its manifest names other experts than its shards hold",
-                ));
+                return Err(refused(dir, VerificationError::Experts));
             }
             declared
         }
@@ -1605,10 +1892,9 @@ pub fn experts_of<X: Experts>(
         }
     };
     if held.is_empty() {
-        return Err(Error::InvalidConfig(format!(
-            "{} holds none of the experts",
-            dir.display()
-        )));
+        return Err(Error::request(CopyError::Empty {
+            path: dir.to_path_buf(),
+        }));
     }
     Ok(held)
 }
@@ -1648,7 +1934,7 @@ fn header_sum(path: &Path) -> Result<String> {
 fn header_sum_of(file: &File) -> Result<String> {
     let mut len = [0; 8];
     file.read_exact_at(&mut len, 0)?;
-    let len = usize::try_from(u64::from_le_bytes(len)).map_err(too_large)?;
+    let len = platform_size(u64::from_le_bytes(len))?;
     let mut header = vec![0; len];
     file.read_exact_at(&mut header, 8)?;
     Ok(hex(&Sha256::digest(&header)))
@@ -1717,10 +2003,10 @@ fn hash_open(
         at += n as u64;
     }
     if ranges.last().is_some_and(|last| last.end > at) {
-        return Err(Error::Shape(format!(
-            "{} ends before its records",
-            path.display()
-        )));
+        return Err(Error::mismatch(CopyError::Truncated {
+            path: path.to_path_buf(),
+            bytes: at,
+        }));
     }
     let parts = parts
         .into_iter()
@@ -1729,13 +2015,15 @@ fn hash_open(
     Ok((at, hex(&whole.finalize()), parts))
 }
 
-fn refused(dir: &Path, why: &str) -> Error {
-    Error::InvalidConfig(format!(
-        "{} isn't a usable contiguous copy: {why}",
-        dir.display()
-    ))
+/// Attaches the directory to an invalid manifest or failed verification.
+fn refused(dir: &Path, cause: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::request(InvalidCopy {
+        dir: dir.into(),
+        source: Cause::new(cause),
+    })
 }
 
-fn too_large(_: impl std::fmt::Debug) -> Error {
-    Error::Shape("a size past this platform's".into())
+/// Converts a file length or offset difference to an addressable byte count.
+fn platform_size(bytes: u64) -> Result<usize> {
+    usize::try_from(bytes).map_err(|source| Error::mismatch(CopyError::Overflow { bytes, source }))
 }

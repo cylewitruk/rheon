@@ -26,6 +26,33 @@ use crate::{
     recording::{Call, End, Leased, Recording},
 };
 
+/// The requested experts cannot be placed in the store.
+#[derive(Debug, thiserror::Error)]
+pub enum PlacementError {
+    /// A record extends beyond the slot or has a reversed range.
+    #[error("run {range:?} of {key:?}, in a slot of {size} bytes")]
+    Run {
+        /// Requested key.
+        key: ExpertKey,
+        /// Requested range.
+        range: Range<usize>,
+        /// Size in bytes.
+        size: usize,
+    },
+    /// Demand and usage counts disagree.
+    #[error("layer {layer}: {experts} experts, uses of {used}, in {rows} rows")]
+    Uses {
+        /// Layer index.
+        layer: u16,
+        /// Experts.
+        experts: usize,
+        /// Number of use counts.
+        used: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+}
+
 /// A store over a fixed number of slots that loads an expert when it is asked for, in the request that needs it.
 ///
 /// A request pins every expert that is resident or loading, then reserves a slot for each other one: one that holds nothing, or the
@@ -742,9 +769,11 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
             let key = ExpertKey { layer, expert };
             let runs = self.reader.runs(key)?;
             if let Some(range) = runs.iter().find(|r| r.start > r.end || r.end > size) {
-                return Err(Error::Shape(format!(
-                    "run {range:?} of {key:?}, in a slot of {size} bytes"
-                )));
+                return Err(Error::mismatch(PlacementError::Run {
+                    key,
+                    range: range.clone(),
+                    size,
+                }));
             }
             wanted.insert(key, runs);
         }
@@ -1281,11 +1310,12 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
     ) -> Result<Bound<B>> {
         // A step without rows uses no expert.
         if used.len() != ids.len() || (rows == 0 && !ids.is_empty()) {
-            return Err(Error::Shape(format!(
-                "{} experts, uses of {}, in {rows} rows",
-                ids.len(),
-                used.len()
-            )));
+            return Err(Error::mismatch(PlacementError::Uses {
+                layer,
+                experts: ids.len(),
+                used: used.len(),
+                rows,
+            }));
         }
         if rows == 0 {
             return Ok(Vec::new());
@@ -1368,7 +1398,7 @@ mod tests {
     use rheon_core::{Error, ExpertKey, ExpertStore as _, Priority, Result, Slot, SlotStatus};
 
     use super::{Free, Keep, OnDemand, Pick, Pool, Reader};
-    use crate::{Faded, Fading};
+    use crate::{AccessError, Faded, Fading};
 
     /// Every expert, of 8 bytes, all zeros; those from 100 on fail to read.
     struct Zeros;
@@ -1385,7 +1415,7 @@ mod tests {
 
         fn read(&self, key: ExpertKey, _part: usize) -> Result<Cow<'_, [u8]>> {
             if key.expert >= 100 {
-                return Err(Error::Backend(format!("no {key:?}")));
+                return Err(Error::request(AccessError::Missing { key }));
             }
             Ok(Cow::Borrowed(&[0; 8]))
         }

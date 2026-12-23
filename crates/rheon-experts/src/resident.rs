@@ -6,7 +6,7 @@ use rheon_core::{
     Backend, DType, Error, ExpertKey, ExpertStore, Lease, Priority, Result, Slot, TensorDesc,
 };
 
-use crate::{Reader, store::fill};
+use crate::{AccessError, Reader, store::fill};
 
 /// A store of experts that are loaded once, and stay.
 pub struct Resident<B: Backend> {
@@ -38,7 +38,7 @@ impl<B: Backend> Resident<B> {
             fill(reader, &load, &runs)?;
             load.finish(Ok(()));
             if loaded.insert(key, slot).is_some() {
-                return Err(Error::InvalidConfig(format!("{key:?} twice")));
+                return Err(Error::request(AccessError::Duplicate { key }));
             }
         }
         Ok(Self { experts: loaded })
@@ -50,7 +50,7 @@ impl<B: Backend> ExpertStore<B> for Resident<B> {
         let lease = |&expert: &u16| {
             let key = ExpertKey { layer, expert };
             let slot = self.experts.get(&key);
-            Slot::lease(slot.ok_or_else(|| Error::InvalidConfig(format!("no expert {key:?}")))?)
+            Slot::lease(slot.ok_or_else(|| Error::request(AccessError::Missing { key }))?)
         };
         ids.iter().map(lease).collect()
     }

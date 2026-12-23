@@ -51,6 +51,18 @@ The slot-lifetime rule, enforced by ownership (`rheon_core::experts`):
 - **Memory reuse.** The `in_use` rule binds every owner that recycles memory: expert slots and the states' memories.
   GPU backends track in-flight uses per buffer and clear them when the device has finished.
 
+## Storage errors
+
+A missing expert or part is an access error. A bad layout reports the key, tensor and conflicting
+descriptors. A slot without an assignment reports its index, while a store without room for a
+demand reports `Pinned`. Neither publishes a new record.
+
+Only a failed file read retries the piece on another source. If all copies fail, the completion
+retains a `ReadFailure` with the expert key and each shard path, offset, byte count and I/O error in
+attempt order. The first I/O error is also available through the source chain. Table reads identify
+the row in `GatherError`. A lost reader worker faults the engine, while a failed read can be retried
+after the outstanding work and leases release the slot.
+
 ## Expert stores
 
 The store contract is portable: a lease gives the backend a readable expert buffer, however it got there. Stores are

@@ -2,6 +2,7 @@
 
 use std::f64::consts::LN_2;
 
+use crate::PolicyError;
 use rheon_core::{Error, ExpertKey, Result};
 
 /// How uses fade. There are two counts, so that what is used now and what is used often both show.
@@ -28,7 +29,7 @@ impl Fading {
         if weight && self.half_lives.iter().all(|&steps| steps > 0.0) {
             Ok(())
         } else {
-            Err(Error::InvalidConfig(format!("{self:?}")))
+            Err(Error::request(PolicyError::Fading { settings: *self }))
         }
     }
 }
@@ -291,7 +292,7 @@ mod tests {
             by(1.0, 1.0, f64::NAN),
             by(1.0, 1.0, f64::INFINITY),
         ] {
-            assert_matches!(Counts::new(by), Err(Error::InvalidConfig(_)), "{by:?}");
+            assert_matches!(Counts::new(by), Err(Error::Request(_)), "{by:?}");
         }
     }
 }

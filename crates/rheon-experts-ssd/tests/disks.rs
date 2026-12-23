@@ -2,19 +2,21 @@
 
 #![cfg(unix)]
 
-use std::{assert_matches, collections::BTreeMap, fs, path::Path, sync::Arc};
+use std::{assert_matches, collections::BTreeMap, fs, io, path::Path, sync::Arc};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    Activations, Completion as _, DType, Dense, Error, Expert, ExpertCatalog, ExpertStore as _,
-    Priority, Set, TensorDesc, TensorView,
+    Activations, Backend as _, Batch as _, Completion as _, DType, Dense, Error, Expert,
+    ExpertCatalog, ExpertStore as _, Priority, Queue as _, Resource, Set, Signal as _, TensorDesc,
+    TensorView,
 };
-use rheon_experts::{Home, OnDemand, Reader as _, Stacked, Stacks, Ways};
+use rheon_experts::{AccessError, Home, OnDemand, Reader as _, Stacked, Stacks, Ways};
 use rheon_experts_ssd::{
-    Contiguous, Disks, Safetensors,
-    contiguous::{self, Writing},
+    Contiguous, Disks, ReadFailure, Safetensors, SourceError,
+    contiguous::{self, VerificationError, Writing},
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors};
+use rheon_testing::cause;
 use rheon_weights_safetensors::write;
 
 mod common;
@@ -29,7 +31,8 @@ fn disks_read_what_the_checkpoint_holds() {
         .with(Safetensors::open(dir.path()).unwrap())
         .unwrap();
     assert_eq!([0, 1, 2].map(|e| disks.has(key(e))), [true, true, false]);
-    assert_matches!(disks.parts(key(2)), Err(Error::InvalidConfig(_)));
+    let missing = disks.parts(key(2)).unwrap_err();
+    assert_matches!(cause::<AccessError>(&missing), AccessError::Missing { key: absent } if *absent == key(2));
     assert_eq!(*disks.read(key(1), 1).unwrap(), tensor(1, 1).2);
     // A piece, and one past its part.
     let mut piece = [0; 2];
@@ -37,11 +40,11 @@ fn disks_read_what_the_checkpoint_holds() {
     assert_eq!(piece, tensor(0, 0).2[3..5]);
     assert_matches!(
         disks.read_into(key(0), 0, 5, &mut piece),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
     assert_matches!(
         disks.read_into(key(0), 2, 0, &mut piece),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
 
     for (threads, piece) in [(0, 0), (2, 2)] {
@@ -91,7 +94,10 @@ fn copies_are_read_alike_and_must_match() {
     other.put("b.safetensors", &[(2, 1, None)]);
     let model = Safetensors::open(dir.path()).unwrap();
     let got = Safetensors::open(other.path()).unwrap().of(&model);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("isn't the one the other names"));
+    assert_matches!(
+        cause::<VerificationError>(&got.unwrap_err()),
+        VerificationError::OriginFile { .. }
+    );
 }
 
 #[test]
@@ -109,13 +115,16 @@ fn tensors_unlike_the_catalog_are_refused() {
     assert_matches!(
         Safetensors::open(turned.path())
             .and_then(|source| Disks::new(Arc::clone(&catalog)).with(source)),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
 
     let half = TempDir::new("half");
     half.put("a.safetensors", &[(0, 0, None)]);
     let got = Safetensors::open(half.path()).and_then(|source| Disks::new(catalog).with(source));
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("only some"));
+    assert_matches!(
+        cause::<SourceError>(&got.unwrap_err()),
+        SourceError::Incomplete { .. }
+    );
 }
 
 #[test]
@@ -163,7 +172,7 @@ fn stacked_experts_are_read_from_their_slices() {
     assert_eq!(piece, tensor(2, 0).2[3..5]);
     assert_matches!(
         disks.read_into(key(2), 0, 5, &mut piece),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
     // Without the stacks, no expert is there.
     let plain = Disks::new(Arc::clone(&catalog))
@@ -346,14 +355,19 @@ fn a_load_whose_read_fails_fails_alone() {
     let disks = Disks::new(Arc::clone(&catalog))
         .with(Safetensors::open(dir.path()).unwrap())
         .unwrap();
-    // Expert 1's second tensor is the only one in the second file, gone after open.
+    // Cut the second shard after opening it. Only expert 1 needs its bytes.
+    let path = dir.path().join("b.safetensors");
+    let original = fs::read(&path).unwrap();
     fs::OpenOptions::new()
         .write(true)
-        .open(dir.path().join("b.safetensors"))
+        .open(&path)
         .unwrap()
         .set_len(0)
         .unwrap();
-    let store = OnDemand::new(Arc::new(Backend::new()), 2, disks)
+    let backend = Arc::new(Backend::new());
+    let queue = backend.new_queue().unwrap();
+    let (gate, opened) = backend.host_completion().unwrap();
+    let store = OnDemand::new(backend, 2, disks)
         .unwrap()
         .with_pieces(3)
         .with_workers(2)
@@ -361,7 +375,45 @@ fn a_load_whose_read_fails_fails_alone() {
     let leases = store.request(0, &[0, 1], Priority::Demand).unwrap();
     leases[0].loaded().wait_host().unwrap();
     assert_eq!(leases[0].buffer().to_bytes(), record(&catalog, 0));
-    assert!(leases[1].loaded().wait_host().is_err());
+    let error = leases[1].loaded().wait_host().unwrap_err();
+    let failure = cause::<ReadFailure>(&error);
+    assert_eq!(failure.key, key(1));
+    assert_eq!(failure.first.path, path);
+    assert_eq!(
+        cause::<io::Error>(&error).kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert!(error.fault().is_none());
+
+    // The submitted reader now owns both leases. The failed slot cannot be served or reused.
+    let failed_load = leases[1].loaded().clone();
+    let mut batch = queue.batch();
+    batch.wait(&opened);
+    for lease in leases {
+        batch.retain(lease);
+    }
+    let done = queue.commit(batch);
+    assert_matches!(
+        store.request(0, &[1], Priority::Demand),
+        Err(Error::Pinned(Resource::ExpertStore))
+    );
+
+    gate.complete(Ok(()));
+    done.wait_host().unwrap();
+
+    // A failed wait can short-circuit other waits, so observe it in a separate batch.
+    let mut reader = queue.batch();
+    reader.wait(&failed_load);
+    let failed = queue.commit(reader).wait_host().unwrap_err();
+    assert_eq!(
+        cause::<io::Error>(&failed).kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+
+    fs::write(path, original).unwrap();
+    let retry = store.request(0, &[1], Priority::Demand).unwrap();
+    retry[0].loaded().wait_host().unwrap();
+    assert_eq!(retry[0].buffer().to_bytes(), record(&catalog, 1));
 }
 
 /// Cuts each file of the folder `dir` to its first byte.
@@ -421,9 +473,12 @@ fn a_store_whose_first_copy_fails_loads_from_the_second_and_one_whose_copies_all
     cut(model.path());
     let leases = both.request(0, &[0, 1], Priority::Demand).unwrap();
     for lease in &leases {
-        let error = lease.loaded().wait_host().unwrap_err().to_string();
+        let error = lease.loaded().wait_host().unwrap_err();
+        let failure = cause::<ReadFailure>(&error);
+        assert_eq!(failure.others.len(), 1);
+        let attempts = [&failure.first, &failure.others[0]];
         for dir in [&mirror, &model] {
-            assert!(error.contains(&dir.path().display().to_string()), "{error}");
+            assert!(attempts.iter().any(|a| a.path.starts_with(dir.path())));
         }
     }
 }
@@ -501,10 +556,8 @@ fn a_source_of_parts_of_experts_alone_is_refused() {
         ("part-each", "one.experts.0.a.weight", &[]),
         ("part-each-there", "two.experts.0.a.weight", &[]),
     ] {
-        let why = of(tag, name, slices).map(drop).unwrap_err().to_string();
-        assert!(why.contains("expert: 0 }"), "{tag}: {why}");
-        assert!(why.contains("some of its tensors"), "{tag}: {why}");
-        assert!(why.contains("experts.0.b.weight"), "{tag}: {why}");
+        let error = of(tag, name, slices).map(drop).unwrap_err();
+        assert_matches!(cause::<SourceError>(&error),SourceError::Incomplete{key,name,..} if key.expert==0 && name.ends_with("experts.0.b.weight"),"{tag}: {error}");
     }
     let none = of("part-none", "one.norm.weight", &[]).unwrap();
     assert!((0..3).all(|e| !none.has(key(e))));

@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use rheon_core::{Error, ExpertKey, LeaseTag, Priority, Released, RequestScope, Result};
+use rheon_core::{Error, ExpertKey, LeaseTag, Priority, Released, RequestScope};
 use serde::{Deserialize, Serialize};
 
 /// The recording's format, in its header.
@@ -424,27 +424,49 @@ impl Recording {
     }
 }
 
-/// A recording's lines, as [`Recording::write`] wrote them. Fails on another format or version, a line that isn't one, or lines
-/// out of time order.
-pub fn read(text: impl BufRead) -> Result<Vec<Line>> {
-    let invalid = |what: String| Error::InvalidConfig(format!("a recording: {what}"));
+/// A recording could not be read or replayed.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    /// The input has no header.
+    #[error("empty recording")]
+    Empty,
+    /// Reading a line failed.
+    #[error("reading a recording: {0}")]
+    Io(#[from] io::Error),
+    /// A header or event is malformed.
+    #[error("invalid recording: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The header identifies an unsupported format.
+    #[error("recording of {format} version {version}, expected {FORMAT} version {VERSION}")]
+    Format {
+        /// Format in the header.
+        format: String,
+        /// Declared version.
+        version: u32,
+    },
+    /// An event precedes its predecessor.
+    #[error("recording out of time order")]
+    Order,
+}
+
+/// Reads a header and events in time order.
+pub fn read(text: impl BufRead) -> std::result::Result<Vec<Line>, ReadError> {
     let mut lines = text.lines();
-    let first = lines.next().ok_or_else(|| invalid("empty".into()))?;
-    let first = first.map_err(|e| invalid(e.to_string()))?;
-    let header: Header = serde_json::from_str(&first).map_err(|e| invalid(e.to_string()))?;
+    let first = lines.next().ok_or(ReadError::Empty)??;
+    let header: Header = serde_json::from_str(&first)?;
     if (header.recording.as_str(), header.version) != (FORMAT, VERSION) {
-        return Err(invalid(format!(
-            "of {} version {}, not {FORMAT} version {VERSION}",
-            header.recording, header.version
-        )));
+        return Err(ReadError::Format {
+            format: header.recording,
+            version: header.version,
+        });
     }
+
     let mut read = Vec::new();
     for line in lines {
-        let line = line.map_err(|e| invalid(e.to_string()))?;
-        read.push(serde_json::from_str::<Line>(&line).map_err(|e| invalid(e.to_string()))?);
+        read.push(serde_json::from_str::<Line>(&line?)?);
     }
     if !read.is_sorted_by(|a, b| a.at <= b.at) {
-        return Err(invalid("out of time order".into()));
+        return Err(ReadError::Order);
     }
     Ok(read)
 }

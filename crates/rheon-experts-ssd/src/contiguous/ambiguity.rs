@@ -1,9 +1,10 @@
 //! Verify among encodings that the copy's names alone don't tell apart: by the layout its headers hold, then by its bytes.
 
+use crate::contiguous::VerificationError;
 use std::{
     assert_matches,
     collections::BTreeMap,
-    fs,
+    fs, io,
     ops::Range,
     path::{Path, PathBuf},
     process,
@@ -21,6 +22,7 @@ use rheon_core::{
 use rheon_experts::Ways;
 use rheon_quant_fp::{BlockFloat, BlockLayout};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, Paletting, palette};
+use rheon_testing::cause;
 use rheon_weights_safetensors::{Checkpoint, Laid, Places, header, write};
 
 use super::{Writing, verify, verify_among, write_with};
@@ -144,7 +146,7 @@ impl Encoding<Affine> for Palettes {
             return Ok(encoded);
         };
         let [weight, table, indices] = &tensors[..] else {
-            return Err(Error::Shape("a paletted matrix is three tensors".into()));
+            return Err(Error::contract(io::Error::from(io::ErrorKind::InvalidData)));
         };
         let entry = 2 * scales.size_bytes();
         let reversed: Vec<u8> = table.chunks(entry).rev().flatten().copied().collect();
@@ -197,7 +199,11 @@ fn encodings_of_the_same_headers_are_told_apart_by_their_bytes() {
             got.unwrap_or_else(|e| panic!("{name}, {order:?}: {e}"));
         }
         let got = verify_among(&dest, &theirs, &source, &ways, &[other]);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("has changed"), "{name}");
+        assert_matches!(
+            cause::<VerificationError>(&got.unwrap_err()),
+            VerificationError::Changed { .. },
+            "{name}"
+        );
     }
 }
 
@@ -418,7 +424,10 @@ fn encodings_that_reorder_parts_are_told_apart_by_their_layout() {
     verify_among(&swapped, &theirs, &source, &ways, &both).unwrap();
     // Kept alone, the swapped copy's parts aren't where a kept matrix's are.
     let got = verify_among(&swapped, &theirs, &source, &ways, &[Halving::Kept]);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("has changed"));
+    assert_matches!(
+        cause::<VerificationError>(&got.unwrap_err()),
+        VerificationError::MatrixChanged { .. }
+    );
     // By the encodings its manifest lists.
     verify(&swapped, &theirs, &source, &ways).unwrap();
 }
@@ -449,7 +458,7 @@ fn the_way_that_accounts_for_every_tensor_is_chosen() {
         .fill(0);
     fs::write(&path, bytes).unwrap();
     let got = verify(&appended, &theirs, &source, &ways);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("e0.c, no record's part"));
+    assert_matches!(cause::<VerificationError>(&got.unwrap_err()), VerificationError::Unclaimed { name,.. } if name=="e0.c");
 }
 
 /// A copy of matrices of no rows, whose parts are all empty and at one place: the empty third appended after them is told from

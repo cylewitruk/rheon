@@ -13,11 +13,11 @@ use std::{
 };
 
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
-use rheon_experts::{Stacks, Ways};
+use rheon_experts::{AccessError, Stacks, Ways};
 use rheon_weights_safetensors::Places;
 
 use crate::{
-    Added, Disks, Part,
+    Added, Disks, Part, SourceError,
     aligned::{self, Counts, Shard},
     contiguous::{self, Manifest, Sum},
     found, found_in_copy, housed, place, skip_cache,
@@ -251,10 +251,14 @@ impl<X: Experts> Disks<X> {
                     continue;
                 };
                 if !there.is(&stored.desc, raw_type.as_deref()) {
-                    return Err(Error::Shape(format!(
-                        "{name} is {:?} of {:?}, not {:?} of {raw_type:?}",
-                        there.desc, there.raw, stored.desc
-                    )));
+                    return Err(Error::mismatch(AccessError::Layout {
+                        key,
+                        name: name.clone(),
+                        actual: there.desc.into_owned(),
+                        raw: there.raw.map(str::to_owned),
+                        expected: stored.desc.clone(),
+                        raw_type: raw_type.clone(),
+                    }));
                 }
                 parts.push(Part {
                     file: there.file,
@@ -267,10 +271,11 @@ impl<X: Experts> Disks<X> {
                 }
                 Some(_) if parts.is_empty() => {}
                 Some(name) => {
-                    return Err(Error::InvalidConfig(format!(
-                        "{key:?} has only some of its tensors in {}, and no {name}",
-                        source.dir.display()
-                    )));
+                    return Err(Error::request(SourceError::Incomplete {
+                        key,
+                        name: name.clone(),
+                        path: source.dir.clone(),
+                    }));
                 }
             }
         }
@@ -330,6 +335,7 @@ fn added(
     Ok(Added {
         dir: dir.to_path_buf(),
         files: shards,
+        names: names.into(),
         stacks,
         parts,
         in_one: HashSet::new(),

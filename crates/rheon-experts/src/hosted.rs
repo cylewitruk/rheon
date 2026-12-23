@@ -9,7 +9,7 @@ use std::{
 
 use rheon_core::{Error, ExpertKey, Result};
 
-use crate::Reader;
+use crate::{AccessError, Reader};
 
 /// Reads experts' records through `R`, and keeps them in host memory, at most `budget` bytes of them: the one read longest ago
 /// goes first. A record is read whole on a miss, once for all who ask for it then, and its parts and their places come from memory
@@ -234,11 +234,14 @@ impl<R: Reader> Reader for Hosted<R> {
         let bytes = record.parts.get(part).ok_or_else(|| no_part(key, part))?;
         let piece = at.checked_add(to.len()).and_then(|end| bytes.get(at..end));
         let piece = piece.ok_or_else(|| {
-            Error::Shape(format!(
-                "{} bytes at {at} of part {part} of {key:?}, of {}",
-                to.len(),
-                bytes.len()
-            ))
+            Error::mismatch(AccessError::Bounds {
+                key,
+                part,
+                at,
+                bytes: to.len(),
+                held: bytes.len(),
+                placed: record.places.get(part).map(ExactSizeIterator::len),
+            })
         })?;
         to.copy_from_slice(piece);
         Ok(())
@@ -246,7 +249,7 @@ impl<R: Reader> Reader for Hosted<R> {
 }
 
 fn no_part(key: ExpertKey, part: usize) -> Error {
-    Error::Shape(format!("no part {part} of {key:?}"))
+    Error::request(AccessError::Part { key, part })
 }
 
 #[cfg(test)]
@@ -265,7 +268,7 @@ mod tests {
     use rheon_core::{DType, DenseLayout, Error, ExpertKey, RecordLayout, Result};
 
     use super::Hosted;
-    use crate::{MemoryReader, Reader};
+    use crate::{AccessError, MemoryReader, Reader};
 
     /// Holds reads until it opens, and tells how many have come to it.
     #[derive(Default)]
@@ -322,7 +325,7 @@ mod tests {
 
         fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
             if self.no_places.load(Ordering::SeqCst) {
-                return Err(Error::Backend("no places".into()));
+                return Err(Error::request(AccessError::Missing { key }));
             }
             self.reader.parts(key)
         }
@@ -342,9 +345,16 @@ mod tests {
         /// From what [`read`](Self::read) gives, without asking for places again.
         fn read_into(&self, key: ExpertKey, part: usize, at: usize, to: &mut [u8]) -> Result<()> {
             let bytes = self.read(key, part)?;
-            let piece = bytes
-                .get(at..at + to.len())
-                .ok_or_else(|| Error::Shape("past the part".into()))?;
+            let piece = bytes.get(at..at + to.len()).ok_or_else(|| {
+                Error::mismatch(AccessError::Bounds {
+                    key,
+                    part,
+                    at,
+                    bytes: to.len(),
+                    held: bytes.len(),
+                    placed: None,
+                })
+            })?;
             to.copy_from_slice(piece);
             Ok(())
         }

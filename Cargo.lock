@@ -2060,8 +2060,10 @@ version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
+ "rheon-testing",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2076,11 +2078,13 @@ dependencies = [
  "rheon-layers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
+ "rheon-testing",
  "rheon-weights-safetensors",
  "safetensors",
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]

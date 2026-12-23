@@ -10,6 +10,7 @@ repository.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 rheon-core.workspace = true
+thiserror.workspace = true
 rheon-experts.workspace = true
 rheon-weights-safetensors.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -17,6 +18,7 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+rheon-testing.workspace = true
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-fp"] }
 rheon-layers.workspace = true

@@ -6,8 +6,8 @@ use std::{
     assert_matches,
     collections::BTreeMap,
     env,
-    error::Error as _,
     fs::{self, File, OpenOptions},
+    io,
     os::unix::fs::FileExt as _,
     path::{Path, PathBuf},
     process,
@@ -20,8 +20,12 @@ use rheon_core::{DType, Dense, Error, ExpertCatalog, ExpertKey, TensorDesc, Tens
 use rheon_experts::{Home, Stacked, Stacks, Ways};
 use rheon_experts_ssd::{
     Contiguous, Safetensors, Source as Opened,
-    contiguous::{self, ALIGNMENT, MANIFEST, Progress, Writing},
+    contiguous::{
+        self, ALIGNMENT, CopyError, MANIFEST, ManifestError, Progress, VerificationError,
+        WeightsError, Writing,
+    },
 };
+use rheon_testing::cause;
 use rheon_weights_safetensors::{
     Checkpoint, Error as FileError, Laid, Places, PublishError, Streaming, write,
 };
@@ -30,14 +34,6 @@ use sha2::{Digest as _, Sha256};
 mod common;
 
 use common::{Experts, SHAPES, Source, TempDir, catalog, key, record, tensor};
-
-/// The checkpoint operation retained by the disk store.
-fn file_error(error: &Error) -> Option<&FileError> {
-    let Error::Operation(cause) = error else {
-        return None;
-    };
-    cause.source()?.downcast_ref()
-}
 
 /// A copy's destination in `dir`.
 fn dest(dir: &TempDir) -> PathBuf {
@@ -225,7 +221,10 @@ fn a_tensor_named_like_padding_is_refused() {
         &dest(&dir),
         &Writing::default(),
     );
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("prefix of padding"));
+    assert_matches!(
+        cause::<CopyError>(&got.unwrap_err()),
+        CopyError::Reserved { .. }
+    );
     assert!(!dest(&dir).exists());
     assert_eq!(staged(&dir), Vec::<String>::new());
 }
@@ -252,17 +251,20 @@ fn a_manifest_unlike_its_copy_is_refused() {
     )
     .unwrap();
     let saved = fs::read(dest.join(MANIFEST)).unwrap();
-    let refused = |why: &str| {
-        let got = contiguous::check(&dest, &catalog);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(why), "{why}");
+    let refused = || {
+        let error = contiguous::check(&dest, &catalog).expect_err("invalid manifest");
         fs::write(dest.join(MANIFEST), &saved).unwrap();
+        error
     };
     change_manifest(&dest, |json| json["version"] = 3.into());
-    refused("version 3 is unknown");
+    assert_matches!(
+        cause::<ManifestError>(&refused()),
+        ManifestError::Version { version: 3 }
+    );
     change_manifest(&dest, |json| json["version"] = 2.into());
-    refused("layout version 2 with encodings []");
+    assert_matches!(cause::<ManifestError>(&refused()),ManifestError::Encodings{version:2,encodings} if encodings.is_empty());
     change_manifest(&dest, |json| json["codec"] = "zstd".into());
-    refused("codec zstd is unknown");
+    assert_matches!(cause::<ManifestError>(&refused()),ManifestError::Codec{codec} if codec=="zstd");
     // A declared expert that is missing.
     change_manifest(&dest, |json| {
         json["experts"]
@@ -274,7 +276,10 @@ fn a_manifest_unlike_its_copy_is_refused() {
             records.push(record);
         }
     });
-    refused("the experts it declares");
+    assert_matches!(
+        cause::<VerificationError>(&refused()),
+        VerificationError::Experts
+    );
     // One its shards hold, left out.
     change_manifest(&dest, |json| {
         json["experts"].as_array_mut().unwrap().pop();
@@ -282,9 +287,15 @@ fn a_manifest_unlike_its_copy_is_refused() {
             records.pop();
         }
     });
-    refused("the experts it declares");
+    assert_matches!(
+        cause::<VerificationError>(&refused()),
+        VerificationError::Experts
+    );
     change_manifest(&dest, |json| json["shards"][0]["len"] = 1.into());
-    refused("isn't as its manifest says");
+    assert_matches!(
+        cause::<VerificationError>(&refused()),
+        VerificationError::Shard { .. }
+    );
     contiguous::check(&dest, &catalog).unwrap();
 }
 
@@ -317,14 +328,14 @@ fn a_payload_changed_in_place_passes_check_and_fails_verify() {
     let shard = dest.join(&Places::read(&dest).unwrap().files()[held.file]);
     flip(&shard, held.start + 1);
     contiguous::check(&dest, &catalog).unwrap();
-    assert_matches!(contiguous::verify(&dest, &catalog, &source, &Ways::default()), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
+    assert_matches!(contiguous::verify(&dest, &catalog, &source, &Ways::default()), Err(ref error) if matches!(cause::<VerificationError>(error), VerificationError::Changed {..}));
     flip(&shard, held.start + 1);
     contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
     // In the source: its last byte.
     let last = source.join("b.safetensors");
     flip(&last, fs::metadata(&last).unwrap().len() - 1);
     contiguous::check(&dest, &catalog).unwrap();
-    assert_matches!(contiguous::verify(&dest, &catalog, &source, &Ways::default()), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
+    assert_matches!(contiguous::verify(&dest, &catalog, &source, &Ways::default()), Err(ref error) if matches!(cause::<VerificationError>(error), VerificationError::Changed {..}));
 }
 
 #[test]
@@ -349,7 +360,7 @@ fn an_existing_destination_is_refused_and_left_alone() {
         &dest,
         &Writing::default(),
     );
-    assert_matches!(got, Err(e) if matches!(file_error(&e),Some(FileError::Publish(PublishError::Exists(_)))));
+    assert_matches!(got, Err(e) if matches!(cause::<FileError>(&e),FileError::Publish(PublishError::Exists(_))));
     assert_eq!(fs::read(dest.join(MANIFEST)).unwrap(), before);
 }
 
@@ -401,7 +412,10 @@ fn a_failed_run_removes_its_staging_folder() {
         ..Writing::default()
     };
     let got = contiguous::write(&catalog, &source, &Ways::default(), &dest(&dir), &writing);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("doesn't hold all of"));
+    assert_matches!(
+        cause::<CopyError>(&got.unwrap_err()),
+        CopyError::Missing { .. }
+    );
     assert!(!dest(&dir).exists());
     assert_eq!(staged(&dir), Vec::<String>::new());
 }
@@ -485,7 +499,7 @@ fn folders_this_tool_did_not_make_are_kept() {
         &inside.path().join("copy"),
         &Writing::default(),
     );
-    assert_matches!(got, Err(e) if matches!(file_error(&e),Some(FileError::Publish(PublishError::Inside(_)))));
+    assert_matches!(got, Err(e) if matches!(cause::<FileError>(&e),FileError::Publish(PublishError::Inside(_))));
     assert!(staged_source.join("a.safetensors").exists());
 }
 
@@ -516,7 +530,10 @@ fn a_shard_left_out_of_the_manifest_and_index_is_refused() {
         .retain(|_, file| *file != dropped);
     fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
     let got = contiguous::check(&dest, &catalog);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("aren't those its manifest lists"));
+    assert_matches!(
+        cause::<VerificationError>(&got.unwrap_err()),
+        VerificationError::Shards
+    );
 }
 
 /// Rewrites file `name` of the copy at `dest` with `bytes`, and its manifest and index to match: as if the copy were written so.
@@ -575,7 +592,10 @@ fn an_experts_tensors_out_of_their_layouts_order_are_refused_not_a_panic() {
         json["weight_map"] = map;
     });
     let got = contiguous::check(&dest, &catalog);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("isn't whole and laid out as a slot"));
+    assert_matches!(
+        cause::<VerificationError>(&got.unwrap_err()),
+        VerificationError::Layout { .. }
+    );
 }
 
 /// A copy of some experts whose shard also holds, after its records, a zeroed tensor of a type rheon doesn't read, under the name of
@@ -623,7 +643,10 @@ fn a_tensor_named_for_an_expert_left_out_is_refused() {
     });
     contiguous::check(&dest, &catalog).unwrap();
     let got = contiguous::verify(&dest, &catalog, &source, &Ways::default());
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("no record's part"));
+    assert_matches!(
+        cause::<VerificationError>(&got.unwrap_err()),
+        VerificationError::Unclaimed { .. }
+    );
 }
 
 #[test]
@@ -645,7 +668,10 @@ fn a_repeated_shard_or_an_index_unlike_the_headers_is_refused() {
         json["shards"].as_array_mut().unwrap().push(first);
     });
     let got = contiguous::check(&dest, &catalog);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("aren't those its manifest lists"));
+    assert_matches!(
+        cause::<VerificationError>(&got.unwrap_err()),
+        VerificationError::Shards
+    );
     fs::write(dest.join(MANIFEST), &saved).unwrap();
     let path = dest.join("model.safetensors.index.json");
     let index = fs::read(&path).unwrap();
@@ -656,7 +682,10 @@ fn a_repeated_shard_or_an_index_unlike_the_headers_is_refused() {
         .remove("e0a.weight");
     fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
     let got = contiguous::check(&dest, &catalog);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("its index isn't its shards' headers"));
+    assert_matches!(
+        cause::<VerificationError>(&got.unwrap_err()),
+        VerificationError::Index
+    );
     fs::write(&path, index).unwrap();
     contiguous::check(&dest, &catalog).unwrap();
 }
@@ -681,7 +710,7 @@ fn a_rename_that_fails_leaves_no_staging_folder_and_what_is_there_untouched() {
         ..Writing::default()
     };
     let got = contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing);
-    assert_matches!(got,Err(e) if matches!(file_error(&e),Some(FileError::File {path,source}) if path == &dest && matches!(**source, FileError::Io(_))));
+    assert_matches!(got,Err(e) if matches!(cause::<FileError>(&e),FileError::File {path,source} if path == &dest && matches!(**source, FileError::Io(_))));
     assert_eq!(staged(&dir), Vec::<String>::new());
     assert_eq!(fs::read(dest.join("theirs")).unwrap(), [9]);
 }
@@ -731,8 +760,8 @@ fn a_writer() {
         Ok(_) => {}
         Err(e)
             if matches!(
-                file_error(&e),
-                Some(FileError::Publish(PublishError::Exists(_)))
+                cause::<FileError>(&e),
+                FileError::Publish(PublishError::Exists(_))
             ) =>
         {
             process::exit(3)
@@ -867,7 +896,7 @@ fn a_lock_file_this_tool_did_not_write_is_refused_and_kept() {
         &dest(&dir),
         &Writing::default(),
     );
-    assert_matches!(got, Err(e) if matches!(file_error(&e),Some(FileError::Publish(PublishError::Foreign(_)))));
+    assert_matches!(got, Err(e) if matches!(cause::<FileError>(&e),FileError::Publish(PublishError::Foreign(_))));
     assert_eq!(fs::read(&lock).unwrap(), b"someone's notes");
     // Nor is one that is a link: what it links to is left whole.
     fs::remove_file(&lock).unwrap();
@@ -937,7 +966,10 @@ fn checksums_are_written_only_when_asked_for_and_all_or_none() {
         json.as_object_mut().unwrap().remove("records");
     });
     let got = contiguous::check(&summed, &catalog);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("some checksums"));
+    assert_matches!(
+        cause::<ManifestError>(&got.unwrap_err()),
+        ManifestError::Checksums
+    );
 }
 
 #[test]
@@ -973,7 +1005,11 @@ fn verify_without_checksums_compares_records_and_padding_with_the_source() {
     let end = fs::metadata(&shard).unwrap().len();
     for at in [held.start, held.start + 8, held.start + size, end - 1] {
         flip(at);
-        assert_matches!(verify(), Err(Error::InvalidConfig(m)) if m.contains("has changed"), "{at}");
+        assert_matches!(
+            cause::<VerificationError>(&verify().unwrap_err()),
+            VerificationError::Changed { .. },
+            "{at}"
+        );
         flip(at);
         verify().unwrap();
     }
@@ -1069,7 +1105,7 @@ fn a_failure_in_a_writing_thread_fails_the_run_and_leaves_no_staging_folder() {
     };
     let dest = dest(&dir);
     let got = contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing);
-    assert_matches!(got, Err(Error::Io(_)));
+    assert_matches!(got, Err(ref e) if cause::<io::Error>(e).kind()==io::ErrorKind::UnexpectedEof);
     assert!(!dest.exists());
     assert_eq!(staged(&dir), Vec::<String>::new());
 }
@@ -1097,7 +1133,7 @@ fn an_empty_copy_verifies_with_checksums_or_without() {
         json["encodings"] = serde_json::json!(["bogus"]);
         fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         let got = contiguous::verify(&dest, &catalog, &source, &Ways::default());
-        assert_matches!(got, Err(Error::InvalidConfig(_)));
+        assert_matches!(got, Err(Error::Request(_)));
     }
 }
 
@@ -1135,7 +1171,7 @@ fn a_checksummed_manifest_must_sum_each_declared_record_once_and_match_it() {
     change_manifest(&dest, |json| json["records"][0]["sha256"] = "00".into());
     assert_matches!(
         contiguous::verify(&dest, &catalog, &source, &Ways::default()),
-        Err(Error::InvalidConfig(m)) if m.contains("has changed")
+        Err(ref error) if matches!(cause::<VerificationError>(error), VerificationError::Changed {..})
     );
     // One expert's sum twice, the other's left out: as many, not the same.
     change_manifest(&dest, |json| {
@@ -1143,7 +1179,7 @@ fn a_checksummed_manifest_must_sum_each_declared_record_once_and_match_it() {
     });
     assert_matches!(
         contiguous::manifest(&dest),
-        Err(Error::InvalidConfig(m)) if m.contains("some checksums")
+        Err(ref error) if matches!(cause::<ManifestError>(error), ManifestError::Checksums)
     );
     fs::write(dest.join(MANIFEST), saved).unwrap();
     contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
@@ -1163,7 +1199,7 @@ fn a_manifest_declaring_an_expert_twice_is_refused() {
         json["experts"][1] = json["experts"][0].clone();
         json["records"][1] = json["records"][0].clone();
     });
-    assert_matches!(contiguous::manifest(&dest), Err(Error::InvalidConfig(m)) if m.contains("twice"));
+    assert_matches!(contiguous::manifest(&dest), Err(ref error) if matches!(cause::<ManifestError>(error), ManifestError::DuplicateExpert));
 }
 
 #[test]
@@ -1233,7 +1269,10 @@ fn a_copy_of_a_copy_names_the_first_ones_origin_and_verifies_against_either() {
         );
         // A child with checksums needs its origin's, which a parent without them can't give.
         if child_sums && !parent_sums {
-            assert_matches!(child, Err(Error::InvalidConfig(m)) if m.contains("records no checksums of its origin"));
+            assert_matches!(
+                cause::<VerificationError>(&child.unwrap_err()),
+                VerificationError::OriginChecksums
+            );
             continue;
         }
         let child = child.unwrap();
@@ -1270,7 +1309,10 @@ fn a_copy_of_a_copy_needs_the_parent_to_hold_its_experts_and_a_sound_manifest() 
     let catalog = catalog();
     let parent = copy_of(&dir, &source, "parent", Some(vec![key(0)]), false).unwrap();
     let got = copy_of(&dir, &parent, "child", Some(vec![key(1)]), false);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("doesn't hold all of"));
+    assert_matches!(
+        cause::<CopyError>(&got.unwrap_err()),
+        CopyError::Missing { .. }
+    );
     // A child of the whole verified against a parent lacking one of its experts fails.
     let whole = copy_of(&dir, &source, "whole", None, false).unwrap();
     assert!(contiguous::verify(&whole, &catalog, &parent, &Ways::default()).is_err());
@@ -1287,7 +1329,7 @@ fn verify_holds_a_checksummed_copy_to_its_origins_checksums() {
     let plain = copy_of(&dir, &source, "plain", None, false).unwrap();
     assert_matches!(
         contiguous::verify(&child, &catalog, &plain, &Ways::default()),
-        Err(Error::InvalidConfig(m)) if m.contains("has changed")
+        Err(ref error) if matches!(cause::<VerificationError>(error), VerificationError::Checkpoint {..})
     );
     // One that names other sums for the same headers fails too.
     let summed = copy_of(&dir, &source, "summed", None, true).unwrap();
@@ -1407,15 +1449,24 @@ fn verify_finds_a_migrations_changed_or_missing_weights_and_files() {
         .unwrap();
     let end = fs::metadata(&weights).unwrap().len() - 1;
     file.write_all_at(&[0xFF], end).unwrap();
-    assert_matches!(verify(&dest), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
+    assert_matches!(
+        cause::<VerificationError>(&verify(&dest).unwrap_err()),
+        VerificationError::Changed { .. }
+    );
     // The config's bytes.
     let dest = migrated(&dir, &source, "config", false);
     fs::write(dest.join("config.json"), br#"{"model": "other"}"#).unwrap();
-    assert_matches!(verify(&dest), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
+    assert_matches!(
+        cause::<VerificationError>(&verify(&dest).unwrap_err()),
+        VerificationError::Changed { .. }
+    );
     // A nested file gone.
     let dest = migrated(&dir, &source, "nested", false);
     fs::remove_file(dest.join("assets/vocab.txt")).unwrap();
-    assert_matches!(verify(&dest), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
+    assert_matches!(
+        cause::<WeightsError>(&verify(&dest).unwrap_err()),
+        WeightsError::Files
+    );
     // The other weights left out of the manifest, the index and the folder.
     let dest = migrated(&dir, &source, "omitted", false);
     let manifest = contiguous::manifest(&dest).unwrap();
@@ -1430,7 +1481,10 @@ fn verify_finds_a_migrations_changed_or_missing_weights_and_files() {
     map.remove("steps");
     fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
     contiguous::check(&dest, &catalog).unwrap();
-    assert_matches!(verify(&dest), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
+    assert_matches!(
+        cause::<WeightsError>(&verify(&dest).unwrap_err()),
+        WeightsError::Weights
+    );
     // The whole model section gone, and its files: an experts' copy, which verify_model refuses.
     let dest = migrated(&dir, &source, "no-model", false);
     let model = contiguous::manifest(&dest).unwrap().model.unwrap();
@@ -1448,17 +1502,17 @@ fn verify_finds_a_migrations_changed_or_missing_weights_and_files() {
     fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
     verify(&dest).unwrap();
     let whole = contiguous::verify_model(&dest, &catalog, &source, &Ways::default());
-    assert_matches!(whole, Err(Error::InvalidConfig(m)) if m.contains("experts alone"));
+    assert_matches!(
+        cause::<VerificationError>(&whole.unwrap_err()),
+        VerificationError::ExpertsOnly
+    );
     // An expert shard relabelled as one of the model's, the index and files untouched.
     let dest = migrated(&dir, &source, "relabel", false);
     change_manifest(&dest, |json| {
         let shard = json["shards"].as_array_mut().unwrap().remove(0);
         json["model"]["weights"].as_array_mut().unwrap().push(shard);
     });
-    assert_matches!(
-        contiguous::check(&dest, &catalog),
-        Err(Error::InvalidConfig(_))
-    );
+    assert_matches!(contiguous::check(&dest, &catalog), Err(Error::Request(_)));
 }
 
 #[test]
@@ -1484,11 +1538,17 @@ fn a_migrated_folder_migrates_again_keeping_its_own_owner_file() {
     // As a model folder, it verifies against the folder it was migrated from, and not another.
     contiguous::verify_model(&second, &catalog, &first, &Ways::default()).unwrap();
     let other = contiguous::verify_model(&second, &catalog, &source, &Ways::default());
-    assert_matches!(other, Err(Error::InvalidConfig(m)) if m.contains("migrated from"));
+    assert_matches!(
+        cause::<WeightsError>(&other.unwrap_err()),
+        WeightsError::Migration
+    );
     // Nor against its own source once its record of it is changed.
     change_manifest(&second, |json| json["model"]["input"][0]["len"] = 1.into());
     let tampered = contiguous::verify_model(&second, &catalog, &first, &Ways::default());
-    assert_matches!(tampered, Err(Error::InvalidConfig(m)) if m.contains("migrated from"));
+    assert_matches!(
+        cause::<WeightsError>(&tampered.unwrap_err()),
+        WeightsError::Migration
+    );
 }
 
 #[test]
@@ -1576,7 +1636,10 @@ fn a_tensor_named_like_padding_in_a_plain_source_is_refused_and_an_unheld_exclus
         &dir.path().join("copy"),
         &writing,
     );
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("named like this tool's padding"));
+    assert_matches!(
+        cause::<WeightsError>(&got.unwrap_err()),
+        WeightsError::Padding { .. }
+    );
     let (dir, source) = checkpoint("unheld");
     let writing = Writing {
         exclude: vec![key(2)],
@@ -1589,7 +1652,10 @@ fn a_tensor_named_like_padding_in_a_plain_source_is_refused_and_an_unheld_exclus
         &dir.path().join("copy"),
         &writing,
     );
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("left out"));
+    assert_matches!(
+        cause::<CopyError>(&got.unwrap_err()),
+        CopyError::Excluded { .. }
+    );
 }
 
 #[test]
@@ -1675,7 +1741,10 @@ fn a_copy_declaring_experts_a_catalog_doesnt_name_opens_with_those_it_does_but_d
     });
     contiguous::check(&dest, &catalog()).unwrap();
     let got = contiguous::verify(&dest, &catalog(), &source, &Ways::default());
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("doesn't hold"));
+    assert_matches!(
+        cause::<VerificationError>(&got.unwrap_err()),
+        VerificationError::Experts
+    );
 }
 
 /// A folder `name` in `dir` of the first `slices` of [`stacked`]'s experts, its stacks' names after `prefix`.
