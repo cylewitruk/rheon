@@ -13,6 +13,7 @@ use rheon::{
     family::{self, Dense, Family, Names, Reads, Specced, has_tables, tagged_as},
     tokens::Tokens,
 };
+use rheon_core::{Error, error::Cause};
 use serde_json::Value;
 
 use crate::{Config, LlamaChoices};
@@ -25,8 +26,12 @@ impl Family for LlamaFamily {
     type Config = Config;
     type Options = ();
 
+    fn config(document: &Value) -> Result<Config, Cause> {
+        Config::try_from(document).map_err(Cause::new)
+    }
+
     fn validate(config: &Config) -> Result<()> {
-        config.validate()
+        config.validate().map_err(Error::request)
     }
 
     fn names() -> Names {

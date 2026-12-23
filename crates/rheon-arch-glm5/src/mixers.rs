@@ -2,7 +2,7 @@
 //! ([`latent_by_parts`]); each with its products' weights chosen by the profile, and its attention's rounding by the step's rows.
 //! Each is described ([`DeltaSpec`], [`LatentSpec`]), apart from any backend or format, and loaded by its description.
 
-use std::num::NonZeroUsize;
+use std::{fmt::Debug, num::NonZeroUsize};
 
 use rheon_core::{
     Error, Profile, QuantFormat, Result,
@@ -34,6 +34,57 @@ pub use described::{DeltaSpec, LatentSpec, attention};
 #[cfg(any(test, feature = "testing"))]
 pub use parts::latent_places;
 pub use parts::{LatentParts, latent_by_parts};
+
+/// GLM attention settings and recurrent state.
+#[derive(Debug, thiserror::Error)]
+pub enum MixerError {
+    /// Latent attention needs an index.
+    #[error("latent attention without an index")]
+    Index,
+    /// A pooled block must contain rows.
+    #[error("an index of empty blocks")]
+    EmptyBlock,
+    /// The index budget must cover whole blocks.
+    #[error("an index of {index:?}")]
+    Block {
+        /// Index pooling settings.
+        index: PooledIndex,
+    },
+    /// Expected a single latent tensor.
+    #[error("latents of another state")]
+    Latents,
+    /// The unfinished index needs keys and gates.
+    #[error("an index of another state")]
+    Unfinished,
+    /// The last, unfinished block must be visible.
+    #[error("an index that leaves out the unfinished block")]
+    Tail,
+    /// The attention cannot read another layer's state.
+    #[error("GLM-5's attention requires its own writable state, got {effect:?}")]
+    Written {
+        /// Declared state access.
+        effect: Effect,
+    },
+    /// The query projection differs from its declaration.
+    #[error("{name} has rank {rank}, not {want}")]
+    Rank {
+        /// Name in the input.
+        name: String,
+        /// Projection rank.
+        rank: usize,
+        /// Required value.
+        want: usize,
+    },
+    /// Indexed kernels cannot read this layout.
+    #[error("latent attention by parts without an index")]
+    ByParts,
+    /// Missing index projections.
+    #[error("an index without its weights")]
+    Weights,
+    /// Missing index state.
+    #[error("an index without its cache")]
+    Cache,
+}
 
 /// Tokens of a prompt chunk up to which each row keeps the arithmetic of a decode step.
 ///
@@ -68,9 +119,9 @@ impl DeltaLayer {
 /// Fails unless delta attention of `heads` heads `dim` wide, its convolution of `taps`, has sizes from 1 to 2²⁰, and its
 /// convolution's and its recurrence's bytes fit.
 fn delta_sizes(heads: usize, dim: usize, taps: usize) -> Result<()> {
-    sized("delta attention", &[heads, dim, taps])?;
-    fits(&[3, taps, heads, dim])?;
-    fits(&[heads, dim, dim])
+    sized("delta attention", &[heads, dim, taps]).map_err(Error::request)?;
+    fits(&[3, taps, heads, dim]).map_err(Error::request)?;
+    fits(&[heads, dim, dim]).map_err(Error::request)
 }
 
 /// GLM-5's latent attention, with its index, over its latents beside its index's keys, gates and pooled keys: each layer run by
@@ -92,17 +143,15 @@ impl LatentLayer {
     /// or if its sizes do ([`LatentSpec::check`]).
     pub fn state(&self) -> Result<(RowsParams, PooledParams)> {
         let p = &self.params;
-        let index = p
-            .index
-            .ok_or_else(|| Error::InvalidConfig("latent attention without an index".into()))?;
+        let index = p.index.ok_or_else(|| Error::request(MixerError::Index))?;
         latent_sizes(p.hidden, [p.heads, p.query, p.value, p.latent], &index)?;
 
         let row = |width| RowTensor {
             dtype: p.dtype,
             width,
         };
-        let block = NonZeroUsize::new(index.block)
-            .ok_or_else(|| Error::InvalidConfig("an index of empty blocks".into()))?;
+        let block =
+            NonZeroUsize::new(index.block).ok_or_else(|| Error::request(MixerError::EmptyBlock))?;
         let latents = RowsParams {
             tensors: vec![row(p.latent)],
             window: None,
@@ -156,18 +205,30 @@ fn latent_sizes(
     let sizes = [
         hidden, heads, query, value, latent, i.heads, i.dim, i.topk, i.block,
     ];
-    sized("latent attention", &sizes)?;
-    fits(&[heads, query + value, latent])?;
-    fits(&[i.heads, i.dim, hidden])?;
-    fits(&[i.block, i.dim])?;
+    sized("latent attention", &sizes).map_err(Error::request)?;
+    fits(&[heads, query + value, latent]).map_err(Error::request)?;
+    fits(&[i.heads, i.dim, hidden]).map_err(Error::request)?;
+    fits(&[i.block, i.dim]).map_err(Error::request)?;
     if !i.topk.is_multiple_of(i.block) {
-        return Err(Error::InvalidConfig(format!("an index of {index:?}")));
+        return Err(Error::request(MixerError::Block { index: *index }));
     }
     Ok(())
 }
 
+/// A mixer must write the state described by its own parameters.
+#[derive(Debug, thiserror::Error)]
+#[error("attention requires writable state {expected:?}, received {actual:?} with {effect:?}")]
+pub struct StateMismatch<P> {
+    /// Declared access.
+    pub effect: Effect,
+    /// Required state parameters.
+    pub expected: P,
+    /// Parameters declared by the plan.
+    pub actual: P,
+}
+
 /// Fails unless a layer that passes nothing writes the one state it uses, of `own`'s settings.
-fn writes_own<P: PartialEq + std::fmt::Debug>(
+fn writes_own<P: PartialEq + Debug + Clone + Send + Sync + 'static>(
     states: &[(&P, Effect)],
     passing: Passing,
     own: &P,
@@ -175,9 +236,11 @@ fn writes_own<P: PartialEq + std::fmt::Debug>(
     let &(state, effect) = one_use(states)?;
     passes_nothing(passing)?;
     if effect != Effect::Writes || state != own {
-        return Err(Error::InvalidConfig(format!(
-            "attention whose state is {own:?}, given {state:?} to {effect:?}"
-        )));
+        return Err(Error::request(StateMismatch {
+            effect,
+            expected: own.clone(),
+            actual: state.clone(),
+        }));
     }
     Ok(())
 }
@@ -347,12 +410,12 @@ pub fn latent_cache<'a, B: CopyRows>(
     // The kept latents and pooled keys where they are once their moves are recorded, beside the step's; the index's keys and
     // gates of the unfinished block, at most a block's, where they were.
     let [(latents, next_latents)] = <[_; 1]>::try_from(rows.into_written(backend, batch)?)
-        .map_err(|_| Error::InvalidConfig("latents of another state".into()))?;
+        .map_err(|_| Error::contract(MixerError::Latents))?;
     let (keys, gates) = (pooled.unfinished_of(0)?, pooled.unfinished_of(1)?);
     let kept_pooled = pooled.kept;
     let (raw, completed) = pooled.into_written_each(backend, batch)?;
-    let [next_keys, next_gates] = <[_; 2]>::try_from(raw)
-        .map_err(|_| Error::InvalidConfig("an index of another state".into()))?;
+    let [next_keys, next_gates] =
+        <[_; 2]>::try_from(raw).map_err(|_| Error::contract(MixerError::Unfinished))?;
     let (pooled_keys, next_pooled) = match completed.and_then(|pooled| pooled.into_iter().next()) {
         Some((kept, next)) => (kept, Some(next)),
         None => (kept_pooled.pooled_of(0).collect(), None),

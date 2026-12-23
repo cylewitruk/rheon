@@ -265,15 +265,8 @@ fn states_are_one_written_use_of_each_kind() {
 
         // None, two, or one only read.
         let reads = [used(Effect::ReadsStep), used(Effect::ReadsKept)];
-        for uses in [&[][..], &[writes, writes]] {
+        for uses in [&[][..], &[writes, writes], &reads[..1], &reads[1..]] {
             assert_matches!(states(uses), Err(Error::Request(_)), "{layer}: {uses:?}");
-        }
-        for uses in [&reads[..1], &reads[1..]] {
-            assert_matches!(
-                states(uses),
-                Err(Error::InvalidConfig(_)),
-                "{layer}: {uses:?}"
-            );
         }
     }
 }
@@ -305,11 +298,11 @@ fn descriptions_made_directly_are_checked_before_loading() {
         },
     ];
     for spec in deltas {
-        assert_matches!(spec.check(), Err(Error::InvalidConfig(_)), "{spec:?}");
+        assert_matches!(spec.check(), Err(Error::Request(_)), "{spec:?}");
         let loaded = LoadMixer::<_, _, Delta>::load(&spec, &mut cx, "delta");
-        assert_matches!(loaded.err(), Some(Error::InvalidConfig(_)), "{spec:?}");
+        assert_matches!(loaded.err(), Some(Error::Request(_)), "{spec:?}");
         let states = LoadMixer::<_, _, Delta>::states(&spec, &cx, &writes);
-        assert_matches!(states, Err(Error::InvalidConfig(_)), "{spec:?}");
+        assert_matches!(states, Err(Error::Request(_)), "{spec:?}");
     }
 
     // The same of latent attention, and an index that ranks part of a block.
@@ -336,17 +329,17 @@ fn descriptions_made_directly_are_checked_before_loading() {
         index(|i| i.topk = 5),
     ];
     for spec in latents {
-        assert_matches!(spec.check(HIDDEN), Err(Error::InvalidConfig(_)), "{spec:?}");
+        assert_matches!(spec.check(HIDDEN), Err(Error::Request(_)), "{spec:?}");
         let loaded = LoadMixer::<_, _, Latent>::load(&spec, &mut cx, "latent");
-        assert_matches!(loaded.err(), Some(Error::InvalidConfig(_)), "{spec:?}");
+        assert_matches!(loaded.err(), Some(Error::Request(_)), "{spec:?}");
         let states = LoadMixer::<_, _, Latent>::states(&spec, &cx, &writes);
-        assert_matches!(states, Err(Error::InvalidConfig(_)), "{spec:?}");
+        assert_matches!(states, Err(Error::Request(_)), "{spec:?}");
     }
 
     // An index that leaves out each row's unfinished block isn't supported.
     let untailed = index(|i| i.tail = false);
     let loaded = LoadMixer::<_, _, Latent>::load(&untailed, &mut cx, "latent");
-    assert_matches!(loaded.err(), Some(Error::Unsupported(_)));
+    assert_matches!(loaded.err(), Some(Error::Capability(_)));
 }
 
 #[test]

@@ -8,9 +8,9 @@ use affine::Host;
 use std::{collections::BTreeMap, sync::Arc};
 
 use rheon_core::{
-    Backend, CombineOrder, Completion as _, DType, DenseLayout, ExpertCatalog, Picks, Priority,
-    Queue as _, ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, Set, TensorDesc,
-    TensorSource, TensorView, WeightArithmetic, escape, named,
+    Backend, CombineOrder, Completion as _, DType, DenseLayout, Error, ExpertCatalog, Picks,
+    Priority, Queue as _, ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, Set,
+    TensorDesc, TensorSource, TensorView, WeightArithmetic, escape, named,
 };
 use rheon_experts::{MemoryReader, OnDemand, SourceReader};
 use rheon_layers::{
@@ -342,7 +342,7 @@ fn mixed_block<B: Families>(
         names.push(matrices);
     }
     let format = Affine {
-        default: Some(AffineParams::new(4, 32)?),
+        default: Some(AffineParams::new(4, 32).map_err(Error::capability)?),
         overrides: BTreeMap::new(),
     };
     let mut catalog = ExpertCatalog::<Experts>::default();

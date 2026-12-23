@@ -16,6 +16,7 @@ testing = [
 ]
 
 [dependencies]
+thiserror.workspace = true
 rheon-tokens.workspace = true
 serde_json.workspace = true
 rheon-chat.workspace = true

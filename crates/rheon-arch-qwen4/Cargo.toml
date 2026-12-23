@@ -11,6 +11,7 @@ repository.workspace = true
 testing = ["dep:rheon-testing", "dep:rheon-weights-safetensors"]
 
 [dependencies]
+thiserror.workspace = true
 serde_json.workspace = true
 rheon-chat.workspace = true
 rheon-tokens.workspace = true

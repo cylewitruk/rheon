@@ -644,7 +644,7 @@ fn writes_into_states_of_other_tensors_or_groups_are_refused() {
     let windowed = write_with::<Rows, _>(&wide, |b, batch, x, held| {
         window::<Backend, BlockFloat>(b, batch, &params(2), (&two.window, freqs), x, held)
     });
-    assert_matches!(windowed, Err(Error::InvalidConfig(_)));
+    assert_matches!(windowed, Err(Error::Contract(_)));
     // Groups of four rows for a ratio of two.
     let raw = RowTensor {
         dtype: DType::F32,
@@ -671,7 +671,7 @@ fn writes_into_states_of_other_tensors_or_groups_are_refused() {
             held,
         )
     });
-    assert_matches!(pooled, Err(Error::InvalidConfig(_)));
+    assert_matches!(pooled, Err(Error::Contract(_)));
     // A row each, for groups of two.
     let rows = source_state(1).1.unwrap();
     let each = write_with::<Rows, _>(&rows, |b, batch, x, held| {
@@ -684,7 +684,7 @@ fn writes_into_states_of_other_tensors_or_groups_are_refused() {
             held,
         )
     });
-    assert_matches!(each, Err(Error::InvalidConfig(_)));
+    assert_matches!(each, Err(Error::Contract(_)));
     // And each as it should be, written.
     let fit = write_with::<Rows, _>(&window_params(), |b, batch, x, held| {
         window::<Backend, BlockFloat>(b, batch, &params(2), (&two.window, freqs), x, held)

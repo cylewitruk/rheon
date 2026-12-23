@@ -130,16 +130,16 @@ fn widths_index_every_entry_up_to_twenty_five_bits() {
     assert_eq!(palette::width_for(1 << MAX_WIDTH).unwrap(), MAX_WIDTH);
     assert_matches!(
         palette::width_for((1 << MAX_WIDTH) + 1),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
-    assert_matches!(palette::width_for(0), Err(Error::Shape(_)));
+    assert_matches!(palette::width_for(0), Err(Error::Mismatch(_)));
     for width in 0..=MAX_WIDTH {
         assert_eq!(palette::width_of(1 << width).unwrap(), width);
     }
-    assert_matches!(palette::width_of(3), Err(Error::Shape(_)));
+    assert_matches!(palette::width_of(3), Err(Error::Mismatch(_)));
     assert_matches!(
         palette::width_of(1 << (MAX_WIDTH + 1)),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
 }
 
@@ -162,9 +162,9 @@ fn indices_read_back_at_every_width_and_offset() {
             );
         }
     }
-    assert_matches!(palette::pack([4], 1, 2), Err(Error::Shape(_)));
-    assert_matches!(palette::pack([1, 1], 1, 2), Err(Error::Shape(_)));
-    assert_matches!(palette::pack([1], 2, 2), Err(Error::Shape(_)));
+    assert_matches!(palette::pack([4], 1, 2), Err(Error::Mismatch(_)));
+    assert_matches!(palette::pack([1, 1], 1, 2), Err(Error::Mismatch(_)));
+    assert_matches!(palette::pack([1], 2, 2), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn decoding_gives_each_group_its_entrys_bits_at_every_width() {
         // More groups than the indices hold, at widths that read any.
         let got = palette::decode(&palette, &indices, offset, picked.len() + 1 + PADDING * 8);
         if width > 0 {
-            assert_matches!(got, Err(Error::Shape(_)), "{width}");
+            assert_matches!(got, Err(Error::Mismatch(_)), "{width}");
         }
     }
 }
@@ -331,7 +331,10 @@ fn the_format_reads_a_paletted_matrix_by_its_tensors_and_checks_them() {
         TensorDesc::new(DType::U8, [desc.shape[0] + 1]),
         [bytes, vec![0]].concat(),
     );
-    assert_matches!(affine(32).matrix(&source, "p", None), Err(Error::Shape(_)));
+    assert_matches!(
+        affine(32).matrix(&source, "p", None),
+        Err(Error::Mismatch(_))
+    );
     source.put(
         "p.indices",
         desc,
@@ -343,13 +346,19 @@ fn the_format_reads_a_paletted_matrix_by_its_tensors_and_checks_them() {
         TensorDesc::new(desc.dtype, [3, 2]),
         bytes[..3 * 4].to_vec(),
     );
-    assert_matches!(affine(32).matrix(&source, "p", None), Err(Error::Shape(_)));
+    assert_matches!(
+        affine(32).matrix(&source, "p", None),
+        Err(Error::Mismatch(_))
+    );
     source.put(
         "p.palette",
         TensorDesc::new(DType::U8, desc.shape.clone()),
         bytes[..desc.shape[0] * 2].to_vec(),
     );
-    assert_matches!(affine(32).matrix(&source, "p", None), Err(Error::Shape(_)));
+    assert_matches!(
+        affine(32).matrix(&source, "p", None),
+        Err(Error::Mismatch(_))
+    );
 }
 
 #[test]

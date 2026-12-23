@@ -1,6 +1,6 @@
 //! The model's configuration, as in a checkpoint's `config.json`.
 
-use rheon_core::{CombineOrder, DType, Error, Profile, Result};
+use rheon_core::{CombineOrder, DType, Error, Profile};
 use rheon_layers::{
     attn::{LatentParams, PooledIndex},
     ffn::{SwigluArithmetic, SwigluParams},
@@ -8,18 +8,175 @@ use rheon_layers::{
     ssm::DeltaParams,
 };
 use serde::{Deserialize, Deserializer};
+use serde_json::{Error as DocumentError, Value};
 
 use crate::mixers::{DeltaSpec, LatentSpec};
 
-pub const NO_TAIL: &str = "an index that leaves out the unfinished block";
+/// Conversion and validation within this family.
+type Result<T> = std::result::Result<T, ConfigError>;
+
+/// GLM-5 checkpoint settings that cannot describe a supported model.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The checkpoint document does not match the family schema.
+    #[error("invalid model document: {0}")]
+    Document(#[from] DocumentError),
+    /// A layer rejected its dimensions or settings.
+    #[error("invalid layer settings: {0}")]
+    Layer(#[from] Error),
+
+    /// A model or attention dimension is outside the supported range.
+    #[error("{what} of sizes {sizes:?}")]
+    Sizes {
+        /// Component being validated.
+        what: &'static str,
+        /// Supplied dimensions.
+        sizes: Vec<usize>,
+    },
+    /// The tensor's bytes overflow.
+    #[error("{shape:?} is too large")]
+    Overflow {
+        /// Requested shape.
+        shape: Vec<usize>,
+    },
+    /// Unsupported activation.
+    #[error("activations other than SiLU ({name})")]
+    Activation {
+        /// Name in the input.
+        name: String,
+    },
+    /// Attention requires unbiased weights.
+    #[error("attention with biases")]
+    Bias,
+    /// The head must have separate weights.
+    #[error("a head that shares the embeddings")]
+    Tied,
+    /// The query and key head counts must agree.
+    #[error("{keys} key heads that are shared by {queries} query heads")]
+    Heads {
+        /// Number of key heads.
+        keys: usize,
+        /// Number of query heads.
+        queries: usize,
+    },
+    /// A latent layer must choose its own blocks.
+    #[error("layers that share a choice of blocks (layer {layer})")]
+    SharedBlocks {
+        /// Layer index.
+        layer: usize,
+    },
+    /// No index type for the layer.
+    #[error("layer {layer} has no type of index")]
+    MissingIndex {
+        /// Layer index.
+        layer: usize,
+    },
+    /// The gate needs a lower bound.
+    #[error("decays without a lower bound")]
+    Decay,
+    /// Draft count exceeds the layer index range.
+    #[error("{layers} layers that guess")]
+    Drafts {
+        /// Number of layers.
+        layers: usize,
+    },
+    /// Grouped routing is unsupported.
+    #[error("grouped expert selection ({top} of {groups})")]
+    Grouped {
+        /// Number of groups.
+        groups: usize,
+        /// Picks per row.
+        top: usize,
+    },
+    /// Latent attention must skip rotation.
+    #[error("latent attention with positions (width {width}, nope {nope})")]
+    Positions {
+        /// Rotary channels per head.
+        width: usize,
+        /// Whether the checkpoint disables position encoding.
+        nope: bool,
+    },
+    /// The mixer and feed types do not cover all layers.
+    #[error("a layer has no type ({count} of {layers})")]
+    MissingKind {
+        /// Number of entries.
+        count: usize,
+        /// Number of layers.
+        layers: usize,
+    },
+    /// Unknown attention type.
+    #[error("an attention layer of type {kind}")]
+    AttentionKind {
+        /// Value in the document.
+        kind: String,
+    },
+    /// Unknown feed type.
+    #[error("a feed layer of type {kind}")]
+    FeedKind {
+        /// Value in the document.
+        kind: String,
+    },
+    /// The router normalization differs from the arithmetic profile.
+    #[error("a router that normalizes as {other:?} in profile {profile:?}")]
+    Normalize {
+        /// Normalization selected by the router.
+        other: Normalize,
+        /// Selected arithmetic profile.
+        profile: Profile,
+    },
+    /// Layer widths or element types disagree.
+    #[error("layers of widths {widths:?} and types {types:?}")]
+    Layers {
+        /// Layer widths.
+        widths: [usize; 3],
+        /// Layer element types.
+        types: [DType; 3],
+    },
+    /// Too many shared experts.
+    #[error("{count} shared experts")]
+    Shared {
+        /// Number of entries.
+        count: usize,
+    },
+    /// Invalid expert count.
+    #[error("a router choosing {top} of {experts} experts")]
+    Router {
+        /// Picks per row.
+        top: usize,
+        /// Available experts.
+        experts: usize,
+    },
+    /// The sublayer indices would overflow.
+    #[error("{all} layers")]
+    Depth {
+        /// Total trunk and draft layers.
+        all: usize,
+    },
+    /// Guessing requires a draft layer.
+    #[error("guessing without a layer that guesses")]
+    MissingDraft,
+}
+
+impl ConfigError {
+    /// Retains a layer's execution classification when validating a live component.
+    pub fn into_execution(self) -> Error {
+        match self {
+            Self::Layer(source) => source,
+            setting => Error::request(setting),
+        }
+    }
+}
 
 /// The most any one size may be: far above any real one, and low enough that products of a few, and their bytes, fit.
 const MOST: usize = 1 << 20;
 
 /// Fails unless each of `sizes`, of `what`, is from 1 to 2²⁰.
-pub fn sized(what: &str, sizes: &[usize]) -> Result<()> {
+pub fn sized(what: &'static str, sizes: &[usize]) -> Result<()> {
     if sizes.iter().any(|&n| n == 0 || n > MOST) {
-        return Err(Error::InvalidConfig(format!("{what} of sizes {sizes:?}")));
+        return Err(ConfigError::Sizes {
+            what,
+            sizes: sizes.to_vec(),
+        });
     }
     Ok(())
 }
@@ -28,7 +185,9 @@ pub fn sized(what: &str, sizes: &[usize]) -> Result<()> {
 pub fn fits(shape: &[usize]) -> Result<()> {
     let total = shape.iter().try_fold(4_usize, |n, &m| n.checked_mul(m));
     if total.is_none_or(|bytes| isize::try_from(bytes).is_err()) {
-        return Err(Error::InvalidConfig(format!("{shape:?} is too large")));
+        return Err(ConfigError::Overflow {
+            shape: shape.to_vec(),
+        });
     }
     Ok(())
 }
@@ -316,23 +475,38 @@ const fn hc_eps() -> f32 {
 impl Text {
     /// Checks settings that change the model and aren't built.
     fn check_supported(&self) -> Result<()> {
-        let refused = [
-            (self.hidden_act != "silu", "activations other than SiLU"),
-            (self.attention_bias, "attention with biases"),
-            (
-                self.tie_word_embeddings,
-                "a head that shares the embeddings",
-            ),
-            (
-                self.num_key_value_heads
-                    .is_some_and(|n| n != self.num_attention_heads),
-                "key heads that are shared by query heads",
-            ),
-        ];
-        match refused.into_iter().find(|(is, _)| *is) {
-            Some((_, what)) => Err(Error::Unsupported(what)),
-            None => Ok(()),
+        if self.hidden_act != "silu" {
+            return Err(ConfigError::Activation {
+                name: self.hidden_act.clone(),
+            });
         }
+        if self.attention_bias {
+            return Err(ConfigError::Bias);
+        }
+        if self.tie_word_embeddings {
+            return Err(ConfigError::Tied);
+        }
+        if let Some(keys) = self.num_key_value_heads
+            && keys != self.num_attention_heads
+        {
+            return Err(ConfigError::Heads {
+                keys,
+                queries: self.num_attention_heads,
+            });
+        }
+        if self.n_group != 1 || self.topk_group != 1 {
+            return Err(ConfigError::Grouped {
+                groups: self.n_group,
+                top: self.topk_group,
+            });
+        }
+        if self.qk_rope_head_dim != 0 || !self.mla_use_nope {
+            return Err(ConfigError::Positions {
+                width: self.qk_rope_head_dim,
+                nope: self.mla_use_nope,
+            });
+        }
+        Ok(())
     }
 
     /// Checks that every layer with latent attention chooses its own blocks.
@@ -355,12 +529,10 @@ impl Text {
                 match chooses(layer) {
                     Some(true) => {}
                     Some(false) => {
-                        return Err(Error::Unsupported("layers that share a choice of blocks"));
+                        return Err(ConfigError::SharedBlocks { layer });
                     }
                     None => {
-                        return Err(Error::InvalidConfig(format!(
-                            "layer {layer} has no type of index"
-                        )));
+                        return Err(ConfigError::MissingIndex { layer });
                     }
                 }
             }
@@ -385,7 +557,7 @@ impl Text {
             heads: size(|n| n.num_heads, self.linear_num_heads),
             dim: size(|n| n.head_dim, self.linear_head_dim),
             taps: size(|n| n.short_conv_kernel_size, self.linear_conv_kernel_dim),
-            bound: bound.ok_or(Error::Unsupported("decays without a lower bound"))?,
+            bound: bound.ok_or(ConfigError::Decay)?,
             norm_eps: self.rms_norm_eps,
         })
     }
@@ -396,18 +568,25 @@ impl Text {
     fn drafts(&self) -> Result<Vec<(AttentionKind, FeedForwardKind)>> {
         // Sublayers are numbered in 16 bits, two per layer.
         if self.num_nextn_predict_layers > 1 << 15 {
-            return Err(Error::InvalidConfig(format!(
-                "{} layers that guess",
-                self.num_nextn_predict_layers
-            )));
+            return Err(ConfigError::Drafts {
+                layers: self.num_nextn_predict_layers,
+            });
         }
         let kinds = (AttentionKind::Latent, FeedForwardKind::Experts);
         Ok(vec![kinds; self.num_nextn_predict_layers])
     }
 }
 
+impl TryFrom<&Value> for Config {
+    type Error = ConfigError;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        Self::try_from(Document::deserialize(value)?)
+    }
+}
+
 impl TryFrom<Document> for Config {
-    type Error = Error;
+    type Error = ConfigError;
 
     fn try_from(document: Document) -> Result<Self> {
         let t = match document {
@@ -421,17 +600,14 @@ impl TryFrom<Document> for Config {
             Document::Flat(text) => text,
         };
         t.check_supported()?;
-        if t.n_group != 1 || t.topk_group != 1 {
-            return Err(Error::Unsupported("grouped expert selection"));
-        }
-        if t.qk_rope_head_dim != 0 || !t.mla_use_nope {
-            return Err(Error::Unsupported("latent attention with positions"));
-        }
         // The lists may go on for draft layers, which aren't part of the backbone.
         let kinds: Vec<_> = t.layer_types.iter().zip(&t.mlp_layer_types).collect();
         let layers = kinds
             .get(..t.num_hidden_layers)
-            .ok_or_else(|| Error::InvalidConfig("a layer has no type".into()))?
+            .ok_or(ConfigError::MissingKind {
+                count: kinds.len(),
+                layers: t.num_hidden_layers,
+            })?
             .iter()
             .map(|(attention, mlp)| {
                 let attention = match attention.as_str() {
@@ -439,12 +615,12 @@ impl TryFrom<Document> for Config {
                     "indexed_attention" | "full_attention" | "deepseek_sparse_attention" => {
                         AttentionKind::Latent
                     }
-                    other => return Err(Error::InvalidConfig(format!("a layer of type {other}"))),
+                    other => return Err(ConfigError::AttentionKind { kind: other.into() }),
                 };
                 let mlp = match mlp.as_str() {
                     "dense" => FeedForwardKind::Dense,
                     "sparse" => FeedForwardKind::Experts,
-                    other => return Err(Error::InvalidConfig(format!("a layer of type {other}"))),
+                    other => return Err(ConfigError::FeedKind { kind: other.into() }),
                 };
                 Ok((attention, mlp))
             })
@@ -514,18 +690,16 @@ impl Config {
             Profile::Replay => Normalize::Always,
         };
         if self.router.normalize == other {
-            return Err(Error::InvalidConfig(format!(
-                "a router that normalizes as {other:?} in profile {:?}",
-                self.profile
-            )));
+            return Err(ConfigError::Normalize {
+                other,
+                profile: self.profile,
+            });
         }
         let (d, l) = (&self.delta, &self.latent);
         let widths = [self.router.hidden, d.hidden, l.hidden];
         let types = [self.router.dtype, d.dtype, l.dtype];
         if widths != [self.hidden; 3] || types != [self.dtype; 3] {
-            return Err(Error::InvalidConfig(format!(
-                "layers of widths {widths:?} and types {types:?}"
-            )));
+            return Err(ConfigError::Layers { widths, types });
         }
         let latent = LatentSpec::of(self)?;
         let sizes = [
@@ -539,29 +713,26 @@ impl Config {
         ];
         sized("a model", &sizes)?;
         if self.shared_experts > 1 << 10 {
-            return Err(Error::InvalidConfig(format!(
-                "{} shared experts",
-                self.shared_experts
-            )));
+            return Err(ConfigError::Shared {
+                count: self.shared_experts,
+            });
         }
         fits(&[2 + self.streams, self.streams, self.streams, self.hidden])?;
         DeltaSpec::of(self).check()?;
         latent.check(self.hidden)?;
         if self.router.top > self.router.experts || self.router.experts > 1 << 16 {
-            return Err(Error::InvalidConfig(format!(
-                "a router of {:?}",
-                self.router
-            )));
+            return Err(ConfigError::Router {
+                top: self.router.top,
+                experts: self.router.experts,
+            });
         }
         // Sublayers are numbered in 16 bits, two per layer.
         let all = self.layers.len().saturating_add(self.drafts.len());
         if all > 1 << 15 {
-            return Err(Error::InvalidConfig(format!("{all} layers")));
+            return Err(ConfigError::Depth { all });
         }
         if self.guessing && self.drafts.is_empty() {
-            return Err(Error::InvalidConfig(
-                "guessing without a layer that guesses".into(),
-            ));
+            return Err(ConfigError::MissingDraft);
         }
         Ok(())
     }

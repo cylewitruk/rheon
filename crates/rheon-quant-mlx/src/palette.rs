@@ -13,6 +13,86 @@ use rheon_core::{
     records::{COPY_BLOCK, RECORD_ALIGN},
 };
 
+/// Scale and bias pairs and their packed indices.
+#[derive(Debug, thiserror::Error)]
+pub enum PaletteError {
+    /// Scales and biases have incompatible layouts.
+    #[error("scales {scales:?} and biases {biases:?} don't pair")]
+    Pair {
+        /// Scale tensor descriptor.
+        scales: TensorDesc,
+        /// Bias tensor descriptor.
+        biases: TensorDesc,
+    },
+    /// No scale and bias pairs.
+    #[error("a palette of no entries")]
+    Empty,
+    /// The palette requires more bits than the format supports.
+    #[error("{entries} distinct scale and bias pairs exceed the 25-bit palette index")]
+    Capacity {
+        /// Available entries.
+        entries: usize,
+    },
+    /// The entry count does not describe a supported power of two.
+    #[error("a palette of {entries} entries")]
+    Entries {
+        /// Available entries.
+        entries: usize,
+    },
+    /// The packed index buffer size overflows.
+    #[error("{groups} indices of {width} bits")]
+    Size {
+        /// Number of groups.
+        groups: usize,
+        /// Bits per index.
+        width: u8,
+    },
+    /// An index or position is outside the packing.
+    #[error("index {at}, {value}, among {count} of {width} bits")]
+    Index {
+        /// Position in the packed indices.
+        at: usize,
+        /// Supplied value.
+        value: usize,
+        /// Number of entries.
+        count: usize,
+        /// Bits per index.
+        width: u8,
+    },
+    /// Index count differs from the declared count.
+    #[error("{packed} indices, not {count}")]
+    Count {
+        /// Number of indices supplied.
+        packed: usize,
+        /// Number of entries.
+        count: usize,
+    },
+    /// Each entry must be a pair of floats.
+    #[error("a palette must be [entries, 2] of a float type, not {palette:?}")]
+    Pairs {
+        /// Stored palette descriptor.
+        palette: TensorDesc,
+    },
+    /// Indices must be packed as bytes.
+    #[error("indices must be U8 [bytes], not {indices:?}")]
+    Indices {
+        /// Stored index tensor descriptor.
+        indices: TensorDesc,
+    },
+    /// Indices exceed the buffer.
+    #[error("{groups} indices of {width} bits from bit {offset} in {len} bytes")]
+    Range {
+        /// Number of groups.
+        groups: usize,
+        /// Bits per index.
+        width: u8,
+        /// Starting bit position.
+        offset: usize,
+        /// Requested length.
+        len: usize,
+    },
+}
+
 /// The encoding's name, as layouts and a copy's manifest give it.
 pub const ENCODING: &str = "paletted";
 
@@ -39,11 +119,10 @@ impl Palette {
     pub fn new(scales: &TensorView<'_>, biases: &TensorView<'_>, weight: usize) -> Result<Self> {
         let dtype = scales.desc().dtype;
         if biases.desc().dtype != dtype || biases.desc().numel() != scales.desc().numel() {
-            return Err(Error::Shape(format!(
-                "scales {:?} and biases {:?} don't pair",
-                scales.desc(),
-                biases.desc()
-            )));
+            return Err(Error::mismatch(PaletteError::Pair {
+                scales: scales.desc().clone(),
+                biases: biases.desc().clone(),
+            }));
         }
         let size = dtype.size_bytes();
         // Each pair as one key, the scale's bits above the bias's: sorting the keys orders the pairs by their bits.
@@ -102,23 +181,21 @@ impl Palette {
 /// The fewest bits that index `entries` distinct pairs. Fails for none, or for more than [`MAX_WIDTH`] bits index.
 pub fn width_for(entries: usize) -> Result<u8> {
     let width = match entries {
-        0 => return Err(Error::Shape("a palette of no entries".into())),
+        0 => return Err(Error::mismatch(PaletteError::Empty)),
         1 => 0,
         n => (n - 1).ilog2() + 1,
     };
     u8::try_from(width)
         .ok()
         .filter(|width| *width <= MAX_WIDTH)
-        .ok_or(Error::Unsupported(
-            "palettes of more distinct scale and bias pairs than 25 bits index",
-        ))
+        .ok_or_else(|| Error::capability(PaletteError::Capacity { entries }))
 }
 
 /// The width of a palette of `entries` entries: a power of two, up to `2^MAX_WIDTH`.
 pub fn width_of(entries: usize) -> Result<u8> {
     let width = entries.trailing_zeros();
     if !entries.is_power_of_two() || width > u32::from(MAX_WIDTH) {
-        return Err(Error::Shape(format!("a palette of {entries} entries")));
+        return Err(Error::mismatch(PaletteError::Entries { entries }));
     }
     Ok(u8::try_from(width).unwrap_or(MAX_WIDTH))
 }
@@ -140,7 +217,7 @@ pub fn packed_len(groups: usize, width: u8) -> Result<usize> {
     groups
         .checked_mul(usize::from(width))
         .and_then(|bits| bits.div_ceil(8).checked_add(PADDING))
-        .ok_or_else(|| Error::Shape(format!("{groups} indices of {width} bits")))
+        .ok_or_else(|| Error::mismatch(PaletteError::Size { groups, width }))
 }
 
 /// The index that starts at bit `bit` of `indices`, `width` bits wide.
@@ -167,9 +244,12 @@ pub fn pack(values: impl IntoIterator<Item = usize>, count: usize, width: u8) ->
     let mut packed = 0;
     for (at, value) in values.into_iter().enumerate() {
         if at >= count || value >> width != 0 {
-            return Err(Error::Shape(format!(
-                "index {at}, {value}, among {count} of {width} bits"
-            )));
+            return Err(Error::mismatch(PaletteError::Index {
+                at,
+                value,
+                count,
+                width,
+            }));
         }
         let bit = at * usize::from(width);
         for i in 0..usize::from(width) {
@@ -180,7 +260,7 @@ pub fn pack(values: impl IntoIterator<Item = usize>, count: usize, width: u8) ->
         packed += 1;
     }
     if packed != count {
-        return Err(Error::Shape(format!("{packed} indices, not {count}")));
+        return Err(Error::mismatch(PaletteError::Count { packed, count }));
     }
     Ok(indices)
 }
@@ -197,15 +277,15 @@ pub fn checked(
     let (&[entries, 2], DType::F32 | DType::F16 | DType::BF16) =
         (palette.shape.as_slice(), palette.dtype)
     else {
-        return Err(Error::Shape(format!(
-            "a palette must be [entries, 2] of a float type, not {palette:?}"
-        )));
+        return Err(Error::mismatch(PaletteError::Pairs {
+            palette: palette.clone(),
+        }));
     };
     let width = width_of(entries)?;
     let (&[len], DType::U8) = (indices.shape.as_slice(), indices.dtype) else {
-        return Err(Error::Shape(format!(
-            "indices must be U8 [bytes], not {indices:?}"
-        )));
+        return Err(Error::mismatch(PaletteError::Indices {
+            indices: indices.clone(),
+        }));
     };
     check_indices(len, offset, groups, width)?;
     Ok(width)
@@ -220,9 +300,12 @@ pub fn check_indices(len: usize, offset: usize, groups: usize, width: u8) -> Res
         .and_then(|bits| bits.checked_add(offset));
     match last {
         Some(last) if groups == 0 || last / 8 + PADDING <= len => Ok(()),
-        _ => Err(Error::Shape(format!(
-            "{groups} indices of {width} bits from bit {offset} in {len} bytes"
-        ))),
+        _ => Err(Error::mismatch(PaletteError::Range {
+            groups,
+            width,
+            offset,
+            len,
+        })),
     }
 }
 

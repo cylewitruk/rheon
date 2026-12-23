@@ -167,13 +167,13 @@ fn the_rounded_product_equals_the_gpu_but_for_one_tie() {
 fn rounded_products_need_bf16_scales_and_a_value_per_column() {
     each(|_, [_, cols], weight, _| {
         let short = weight.matvec_rounded(&vec![bf16::ZERO; cols - 1]);
-        assert_matches!(short, Err(Error::Shape(_)));
+        assert_matches!(short, Err(Error::Mismatch(_)));
     });
     let bytes = include_bytes!("fixtures/mlx_affine_rows.safetensors");
     let file = Safetensors::parse(bytes.as_slice()).unwrap();
     for kind in ["float16", "float32"] {
         let weight = weight(&file, &format!("4.64.{kind}"), 4, 64);
         let got = weight.matvec_rounded(&vec![bf16::ZERO; weight.cols()]);
-        assert_matches!(got, Err(Error::Unsupported(_)), "{kind}");
+        assert_matches!(got, Err(Error::Capability(_)), "{kind}");
     }
 }

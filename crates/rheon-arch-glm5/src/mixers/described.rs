@@ -23,8 +23,10 @@ use rheon_mixers::{Or, one_use};
 use rheon_states::{PooledParams, RecurrentParams, RowsParams};
 use serde_json::json;
 
-use super::{Delta, DeltaLayer, Latent, LatentLayer, LatentParts, delta_sizes, latent_sizes};
-use crate::{AttentionKind, Choices, Config, config::NO_TAIL};
+use super::{
+    Delta, DeltaLayer, Latent, LatentLayer, LatentParts, MixerError, delta_sizes, latent_sizes,
+};
+use crate::{AttentionKind, Choices, Config};
 
 /// [`Delta`]'s products, as checkpoints name them.
 const DELTA_PRODUCTS: [&str; 9] = [
@@ -125,9 +127,7 @@ impl LatentSpec {
     /// That of a model of `config`, its weights as its profile chooses them ([`Choices`]). Fails without an index.
     pub fn of(config: &Config) -> Result<Self> {
         let l = &config.latent;
-        let index = l
-            .index
-            .ok_or_else(|| Error::InvalidConfig("latent attention without an index".into()))?;
+        let index = l.index.ok_or_else(|| Error::request(MixerError::Index))?;
         Ok(Self {
             heads: l.heads,
             query: l.query,
@@ -146,7 +146,7 @@ impl LatentSpec {
         let sizes = [self.heads, self.query, self.value, self.latent];
         latent_sizes(hidden, sizes, &self.index)?;
         if !self.index.tail {
-            return Err(Error::Unsupported(NO_TAIL));
+            return Err(Error::capability(MixerError::Tail));
         }
         Ok(())
     }
@@ -219,10 +219,9 @@ impl Named for LatentSpec {
 
 /// Fails unless a layer's run uses one state, which it writes.
 fn writes_one(uses: &[StateUse]) -> Result<()> {
-    if one_use(uses)?.effect != Effect::Writes {
-        return Err(Error::InvalidConfig(format!(
-            "GLM-5's attention run with {uses:?}, not writing a state of its own"
-        )));
+    let effect = one_use(uses)?.effect;
+    if effect != Effect::Writes {
+        return Err(Error::request(MixerError::Written { effect }));
     }
     Ok(())
 }
@@ -333,7 +332,11 @@ impl<B: LatentParts<Q>, Q: QuantFormat> LoadMixer<B, Q, Latent> for LatentSpec {
         let q_a = name("q_a_proj");
         let rank = l.rank(&q_a, hidden)?;
         if let Some(want) = self.query_rank.filter(|want| *want != rank) {
-            return Err(Error::Shape(format!("{q_a} has rank {rank}, not {want}")));
+            return Err(Error::mismatch(MixerError::Rank {
+                name: q_a,
+                rank,
+                want,
+            }));
         }
 
         let weights = LatentWeights {

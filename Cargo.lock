@@ -1790,6 +1790,7 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1823,6 +1824,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -1847,6 +1849,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -1874,6 +1877,7 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1902,6 +1906,7 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2139,6 +2144,7 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2152,6 +2158,7 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -1093,6 +1093,7 @@ dependencies = [
  "rheon-tokens",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1110,6 +1111,7 @@ dependencies = [
  "rheon-tokens",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1276,6 +1278,8 @@ dependencies = [
  "half",
  "rheon-core",
  "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1286,6 +1290,7 @@ dependencies = [
  "rheon-core",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

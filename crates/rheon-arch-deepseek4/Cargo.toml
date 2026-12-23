@@ -15,6 +15,7 @@ testing = [
 ]
 
 [dependencies]
+thiserror.workspace = true
 half = { workspace = true, optional = true }
 rheon-core.workspace = true
 rheon-decoder.workspace = true

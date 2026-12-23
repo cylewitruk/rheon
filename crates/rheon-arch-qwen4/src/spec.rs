@@ -24,7 +24,33 @@ use rheon_layers::{
 };
 use rheon_mixers::Or;
 
-use crate::{Config, FeedKind, LayerKind, Mixer, hash};
+use crate::{Config, ConfigError, FeedKind, LayerKind, Mixer, hash};
+
+/// Qwen4 composition and the selected decoder choices.
+#[derive(Debug, thiserror::Error)]
+pub enum SpecError {
+    /// Routed choices require an expert feed.
+    #[error("a Qwen4 without experts")]
+    MissingExperts,
+    /// Dense choices do not use n-gram tables.
+    #[error("a dense Qwen4 with n-grams")]
+    DenseTables,
+    /// Dense choices cannot route experts.
+    #[error("a Qwen4 with experts")]
+    Routed,
+    /// Layer numbering overflows.
+    #[error("too many layers ({layers})")]
+    Depth {
+        /// Number of layers.
+        layers: usize,
+    },
+    /// Missing n-gram settings.
+    #[error("no n-grams")]
+    MissingTables,
+    /// An indexed mixer requires an index.
+    #[error("indexed attention without an index")]
+    MissingIndex,
+}
 
 /// How rows are routed to the experts: finished on the device, which every layer that lands reads, so that every arm reads the same
 /// picks.
@@ -116,7 +142,7 @@ where
             normalize,
         } = c.feed
         else {
-            return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
+            return Err(Error::request(SpecError::MissingExperts));
         };
         let normalize = if normalize {
             Normalize::Always
@@ -160,10 +186,10 @@ impl Follows for DenseChoices {
 
     fn after(c: &Config) -> Result<GatedSpec> {
         if c.ngrams.is_some() {
-            return Err(Error::InvalidConfig("a dense Qwen4 with n-grams".into()));
+            return Err(Error::request(SpecError::DenseTables));
         }
         let FeedKind::Dense { inner } = c.feed else {
-            return Err(Error::InvalidConfig("a Qwen4 with experts".into()));
+            return Err(Error::request(SpecError::Routed));
         };
         Ok(GatedSpec::new(inner, SwigluArithmetic::DEFAULT))
     }
@@ -256,7 +282,7 @@ pub fn held<Q: QuantFormat>(
 }
 
 fn spec_of<C: Follows>(c: &Config, home: Home, drafted: Drafted) -> Result<Spec<C>> {
-    c.validate()?;
+    c.validate().map_err(ConfigError::into_execution)?;
     let after = C::after(c)?;
     // Token parts by the layer they come before, each still of its place among those the config lists; a layer listed twice has the
     // first's alone, as a file's settings do.
@@ -266,14 +292,20 @@ fn spec_of<C: Follows>(c: &Config, home: Home, drafted: Drafted) -> Result<Spec<
 
     // Every part the decoder numbers, and the key of the layer that guesses' experts, fit before anything is declared.
     let runs = matches!(drafted, Drafted::Runs);
-    let parts = (c.layers.len().checked_mul(2))
-        .and_then(|parts| parts.checked_add(tokens.len() + if runs { 2 } else { 0 }))
-        .ok_or_else(|| Error::InvalidConfig(format!("{} layers", c.layers.len())))?;
+    let parts = c
+        .layers
+        .len()
+        .saturating_mul(2)
+        .saturating_add(tokens.len())
+        .saturating_add(if runs { 2 } else { 0 });
     if let Some(last) = parts.checked_sub(1) {
         part_number(last)?;
     }
-    let draft_key = u16::try_from(c.layers.len())
-        .map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+    let draft_key = u16::try_from(c.layers.len()).map_err(|_| {
+        Error::request(SpecError::Depth {
+            layers: c.layers.len(),
+        })
+    })?;
 
     // Each kind of mixer's description, made before the layers are, so that declaring them can't fail; an index's only where a layer
     // reads by one, as a model of gated delta alone needs none.
@@ -372,7 +404,7 @@ fn stream_join(c: &Config) -> StreamJoinSpec {
 
 /// The `at`-th n-grams, by their place among them: their hash as the authors derive it, their norms stored less one.
 fn ngrams(c: &Config, at: usize) -> Result<NGramsSpec> {
-    let n = (c.ngrams.as_ref()).ok_or_else(|| Error::InvalidConfig("no n-grams".into()))?;
+    let n = (c.ngrams.as_ref()).ok_or_else(|| Error::request(SpecError::MissingTables))?;
     let (hash, rows) = hash::hash(n, c.vocab, at)?;
     let width = n.embed / hash.ids();
     let spec = NGramsSpec::new(
@@ -394,8 +426,7 @@ fn indexed(
     c: &Config,
     shift: usize,
 ) -> Result<AttentionSpec<GatedGroupedSpec, IndexedSpec, (), RmsHeadsSpec, Frequencies>> {
-    let settings = (c.index)
-        .ok_or_else(|| Error::InvalidConfig("indexed attention without an index".into()))?;
+    let settings = (c.index).ok_or_else(|| Error::request(SpecError::MissingIndex))?;
     let a = &c.attend;
     Ok(AttentionSpec {
         heads: HeadSizes {

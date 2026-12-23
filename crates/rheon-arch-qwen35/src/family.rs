@@ -10,9 +10,10 @@ use rheon::{
     family::{self, Family, Names, Reads, Routed, Specced, has_tables, tagged_as},
     tokens::Tokens,
 };
+use rheon_core::error::Cause;
 use serde_json::Value;
 
-use crate::{Config, Qwen35Choices, spec, stacks};
+use crate::{Config, ConfigError, Qwen35Choices, spec, stacks};
 
 /// Qwen3.5's family.
 pub struct Qwen35Family;
@@ -22,8 +23,12 @@ impl Family for Qwen35Family {
     type Config = Config;
     type Options = ();
 
+    fn config(document: &Value) -> Result<Config, Cause> {
+        Config::try_from(document).map_err(Cause::new)
+    }
+
     fn validate(config: &Config) -> Result<()> {
-        config.validate()
+        config.validate().map_err(ConfigError::into_execution)
     }
 
     /// Wherever a checkpoint keeps its text model; its experts stacked as MLX stacks them, or each on its own.

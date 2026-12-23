@@ -143,7 +143,7 @@ fn sorted_gathers_round_their_weights_and_others_do_not() {
 fn transposed_rounded_products_need_a_value_per_row_and_bf16_scales() {
     with("back.4", 4, None, |weight| {
         let short = weight.vecmat_rounded(&vec![bf16::ZERO; weight.rows() - 1]);
-        assert_matches!(short, Err(Error::Shape(_)));
+        assert_matches!(short, Err(Error::Mismatch(_)));
     });
     let bytes = include_bytes!("fixtures/mlx_affine_rows.safetensors");
     let file = Safetensors::parse(bytes.as_slice()).unwrap();
@@ -154,6 +154,6 @@ fn transposed_rounded_products_need_a_value_per_row_and_bf16_scales() {
         let weight = AffineWeight::new(&weight, &scales, &biases, params).unwrap();
         assert!(!weight.rounds());
         let got = weight.vecmat_rounded(&vec![bf16::ZERO; weight.rows()]);
-        assert_matches!(got, Err(Error::Unsupported(_)), "{kind}");
+        assert_matches!(got, Err(Error::Capability(_)), "{kind}");
     }
 }

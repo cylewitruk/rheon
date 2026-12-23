@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-use rheon_core::{
-    CombineOrder, Error, ExpertCatalog, ExpertStore, QuantFormat, Result, TensorSource,
-};
+use rheon_core::{CombineOrder, ExpertCatalog, ExpertStore, QuantFormat, Result, TensorSource};
 use rheon_decoder::{
     Copied, Gated, NoDraft, NoTokens, Scaled, Table, part_number,
     spec::{
@@ -25,7 +23,7 @@ use rheon_layers::{
 };
 use rheon_mixers::Or;
 
-use crate::{Config, Experts, LayerKind, Mixer, Route, delta, names, shared};
+use crate::{Config, ConfigError, Experts, LayerKind, Mixer, Route, delta, names, shared};
 
 /// Qwen3.5's pieces: gated delta attention or attention over all rows, routed experts with a shared one scaled by its gate beside
 /// them, plain residuals rounded once, and table ends.
@@ -45,10 +43,9 @@ pub type Qwen35<B, Q, S> = Built<Qwen35Choices, B, Q, S>;
 /// Qwen3.5 of `config`, its tensors where `home` says. When the ends are tied, the head is the embedding, whatever else is stored.
 /// Fails for settings that don't make sense together ([`Config::validate`]), or for more layers than the decoder numbers parts for.
 pub fn spec(c: &Config, home: Home) -> Result<Spec<Qwen35Choices>> {
-    c.validate()?;
+    c.validate().map_err(ConfigError::into_execution)?;
     // Two parts a layer, each numbered by the decoder.
-    let parts = c.layers.len().checked_mul(2);
-    let parts = parts.ok_or_else(|| Error::InvalidConfig(format!("{} layers", c.layers.len())))?;
+    let parts = c.layers.len().saturating_mul(2);
     if let Some(last) = parts.checked_sub(1) {
         part_number(last)?;
     }

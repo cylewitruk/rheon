@@ -406,7 +406,7 @@ fn paletted_host_tensors_that_do_not_fit_are_refused() {
         ),
     ] {
         let got = matrix(palette, indices, offset);
-        assert_matches!(got, Err(Error::Shape(_)), "{what}");
+        assert_matches!(got, Err(Error::Mismatch(_)), "{what}");
     }
 }
 

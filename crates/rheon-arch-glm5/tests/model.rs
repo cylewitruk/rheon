@@ -14,8 +14,8 @@ use std::{
 };
 
 use rheon_arch_glm5::{
-    AttentionKind, Checkpoint, Choices, Config, FeedForwardKind, Glm5, GlmExperts, LatentSpec,
-    Parts, Preset, State,
+    AttentionKind, Checkpoint, Choices, Config, ConfigError, FeedForwardKind, Glm5, GlmExperts,
+    LatentSpec, Parts, Preset, State,
 };
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
@@ -265,9 +265,9 @@ fn layers_that_guess_are_loaded_on_request() {
         .tensors
         .retain(|name, _| !name.contains("layers.3.eh_proj"));
     let refused = loaded::guessing_with::<Backend>(drafting(DType::F32), &missing);
-    assert_matches!(refused.map(|_| ()), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused.map(|_| ()), Err(Error::Request(_)));
     let none = loaded::guessing_with::<Backend>(loaded::config(DType::F32), &made::weights());
-    assert_matches!(none.map(|_| ()), Err(Error::InvalidConfig(_)));
+    assert_matches!(none.map(|_| ()), Err(Error::Request(_)));
 }
 
 fn config_reads_layers(catalog: &ExpertCatalog<Routed>) -> Vec<u16> {
@@ -1174,6 +1174,10 @@ fn with(setting: &str) -> serde_json::Result<Config> {
 
 #[test]
 fn settings_that_are_not_built_are_refused() {
+    let mut invalid: serde_json::Value = serde_json::from_str(&document()).unwrap();
+    invalid["text_config"]["hidden_size"] = 0.into();
+    assert_matches!(Config::try_from(&invalid), Err(ConfigError::Sizes { what: "a model", sizes }) if sizes[0] == 0);
+
     for setting in [
         r#""attention_bias": true"#,
         r#""hidden_act": "gelu""#,
@@ -1221,10 +1225,10 @@ fn a_catalog_made_for_other_settings_is_refused() {
         .map(|_| ())
     };
     load(config(DType::F32)).unwrap();
-    assert_matches!(load(config(DType::BF16)), Err(Error::InvalidConfig(_)));
+    assert_matches!(load(config(DType::BF16)), Err(Error::Request(_)));
     let mut other = config(DType::F32);
     other.clamp = Some(1.0);
-    assert_matches!(load(other), Err(Error::InvalidConfig(_)));
+    assert_matches!(load(other), Err(Error::Request(_)));
     // A setting that isn't a number is still the same setting.
     let mut strange = config(DType::F32);
     strange.clamp = Some(f32::NAN);
@@ -1341,7 +1345,7 @@ fn the_rank_of_the_query_is_checked_if_it_is_given() {
     };
     assert_matches!(load(r#""q_lora_rank": 3, "#), Some(Ok(())));
     assert_matches!(load(""), Some(Ok(())));
-    assert_matches!(load(r#""q_lora_rank": 4, "#), Some(Err(Error::Shape(_))));
+    assert_matches!(load(r#""q_lora_rank": 4, "#), Some(Err(Error::Mismatch(_))));
     assert!(load(r#""q_lora_rank": null, "#).is_none());
 }
 
@@ -1589,7 +1593,7 @@ fn settings_changed_after_parsing_are_checked_when_loading() {
         |c| c.router.dtype = DType::BF16,
         |c| c.router.top = 0,
     ] {
-        assert_matches!(load(change), Some(Error::InvalidConfig(_)));
+        assert_matches!(load(change), Some(Error::Request(_)));
     }
 }
 
@@ -1631,21 +1635,21 @@ fn states_and_plans_check_the_settings_they_are_given() {
     no_block.latent.index.as_mut().unwrap().block = 0;
     let latent = LatentSpec::of(&no_block).unwrap();
     let layer = latent.layer(no_block.dtype, no_block.hidden);
-    assert_matches!(layer.state().err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(layer.state().err(), Some(Error::Request(_)));
 
     let mut deep = config(DType::F32);
     deep.layers = vec![deep.layers[0]; (1 << 15) + 1];
     let backend = Backend::new();
     let shape = StepShape::Decode { sequences: 1 };
     let plan = Model::plan(&deep, shape, &mut PlanCtx::new(&backend));
-    assert_matches!(plan.err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(plan.err(), Some(Error::Request(_)));
 
     // A layer that guesses after as many layers as a part can number, whose waiting row can't be numbered.
     let mut guessing = drafting(DType::F32);
     guessing.layers = vec![guessing.layers[0]; usize::from(u16::MAX)];
     guessing.guessing = true;
     let plan = Model::plan(&guessing, shape, &mut PlanCtx::new(&backend));
-    assert_matches!(plan.err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(plan.err(), Some(Error::Request(_)));
 }
 
 #[test]
@@ -2029,9 +2033,9 @@ mod quantized {
         assert_eq!(name, EXPERT);
         let sideways =
             refused(|w| add_quantized(w, &format!("{EXPERT}.gate_proj"), WIDTHS.hidden, 32));
-        assert_matches!(sideways, Error::Shape(_));
+        assert_matches!(sideways, Error::Mismatch(_));
         let other = refused(|w| made::add(w, &format!("{EXPERT}.up_proj.scales"), &[32, 2]));
-        assert_matches!(other, Error::Shape(_));
+        assert_matches!(other, Error::Mismatch(_));
         let missing = refused(|w| {
             w.tensors.remove(&format!("{EXPERT}.down_proj.biases"));
         });
