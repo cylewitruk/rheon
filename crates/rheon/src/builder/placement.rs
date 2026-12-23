@@ -1,7 +1,13 @@
-//! What assigns experts to ranks, for the builder's [`placed_by`](super::RankChoices::placed_by): [`AssignExperts`], and
-//! [`HelperShare`], the one a builder takes unless told otherwise.
+//! What assigns experts to ranks, for the builder's [`placed_by`](super::RankChoices::placed_by): [`AssignExperts`],
+//! [`HelperShare`], the one a builder takes unless told otherwise, and [`ByUse`], the most used first.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashSet},
+    fmt::Display,
+    fs,
+    path::Path,
+};
 
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
 use rheon_parallel_expert::Placement;
@@ -36,7 +42,7 @@ pub trait AssignExperts {
 }
 
 /// The rank that routes runs the experts it holds, but for a share of them (`placement.helper_share`), spread evenly over every layer's;
-/// the others run the rest, each expert on one that holds it.
+/// the others run the rest, each expert on one that holds it, spread over them evenly or by their `placement.weights`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HelperShare;
 
@@ -56,7 +62,14 @@ impl AssignExperts for HelperShare {
                 .collect();
             match &*holding {
                 [0, ..] if !in_share(key, settings.helper_share) => 0,
-                [0, others @ ..] | others => one_of(key, others).unwrap_or(0),
+                [0, others @ ..] | others => {
+                    let chosen = if settings.weights.is_empty() {
+                        one_of(key, others)
+                    } else {
+                        weighted(key, others, &settings.weights)
+                    };
+                    chosen.unwrap_or(0)
+                }
             }
         };
         let layers = catalog.layers().map(|(layer, experts)| {
@@ -68,10 +81,106 @@ impl AssignExperts for HelperShare {
     }
 }
 
+/// The experts that a recorded run used (`placement.uses`), the most used first, each to the first rank, by number, that holds it and
+/// has room for it among those it runs so (`placement.rooms`); the rest, those that the recording doesn't tell of among them, as
+/// [`HelperShare`] places them. Without a recording, all are.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ByUse;
+
+impl AssignExperts for ByUse {
+    type Settings = PlacementSettings;
+
+    fn assign<X: Experts>(
+        self,
+        catalog: &ExpertCatalog<X>,
+        held: &[Held],
+        settings: &PlacementSettings,
+    ) -> Result<Owners> {
+        let mut owners = HelperShare.assign(catalog, held, settings)?;
+        let Some(path) = &settings.uses else {
+            return Ok(owners);
+        };
+
+        // The most used first; those used as often, by layer and number.
+        let mut used: Vec<_> = (read_uses(path)?.into_iter())
+            .filter(|&(_, count)| count > 0)
+            .collect();
+        used.sort_by_key(|&(key, count)| (Reverse(count), key.layer, key.expert));
+
+        let mut rooms = settings.rooms.clone();
+        for (key, _) in used {
+            // None for an expert that this model doesn't have.
+            let owner = (owners.get_mut(&key.layer))
+                .and_then(|ranks| ranks.get_mut(usize::from(key.expert)));
+            let kept = (0..=u16::MAX)
+                .zip(held)
+                .zip(&mut rooms)
+                .find(|((_, held), room)| **room > 0 && held.contains(&key));
+            if let (Some(owner), Some(((rank, _), room))) = (owner, kept) {
+                *owner = rank;
+                *room -= 1;
+            }
+        }
+        Ok(owners)
+    }
+}
+
+/// How often each expert was used, as the file `path` says: `[[layer, expert, count], …]`, the counts of one told of again added.
+fn read_uses(path: &Path) -> Result<BTreeMap<ExpertKey, u64>> {
+    let failed = |e: &dyn Display| Error::InvalidConfig(format!("{}: {e}", path.display()));
+    let read = fs::read(path).map_err(|e| failed(&e))?;
+    let told: Vec<(u16, u16, u64)> = serde_json::from_slice(&read).map_err(|e| failed(&e))?;
+
+    let mut uses = BTreeMap::<_, u64>::new();
+    for (layer, expert, count) in told {
+        let sum = uses.entry(ExpertKey { layer, expert }).or_default();
+        *sum = sum.saturating_add(count);
+    }
+    Ok(uses)
+}
+
 /// One of `ranks`, spread evenly over them, if there is any.
 fn one_of(key: ExpertKey, ranks: &[u16]) -> Option<u16> {
     let at = mixed(key).checked_rem(ranks.len() as u64)?;
     ranks.get(usize::try_from(at).ok()?).copied()
+}
+
+/// One of `ranks`, each as often as its weight in `weights` says against the others' (none if it has none, or one that isn't a
+/// finite positive number), if there is any; where none of them has a weight, the last.
+fn weighted(key: ExpertKey, ranks: &[u16], weights: &[f64]) -> Option<u16> {
+    let given = |rank: u16| {
+        let weight = weights.get(usize::from(rank)).copied().unwrap_or(0.0);
+        if weight.is_finite() && weight > 0.0 {
+            weight
+        } else {
+            0.0
+        }
+    };
+    // Each as a share of the largest, so that their sum stays finite.
+    let largest = ranks.iter().map(|&rank| given(rank)).fold(0.0, f64::max);
+    if largest == 0.0 {
+        return ranks.last().copied();
+    }
+    let weight = |rank: u16| given(rank) / largest;
+    let total: f64 = ranks.iter().map(|&rank| weight(rank)).sum();
+    // Mixed again, so that the choice doesn't follow whether the routing rank gave the expert away.
+    let mut point = fraction(
+        mixed(key)
+            .wrapping_mul(0xFF51_AFD7_ED55_8CCD)
+            .rotate_left(29),
+    ) * total;
+    for &rank in ranks {
+        point -= weight(rank);
+        if point < 0.0 {
+            return Some(rank);
+        }
+    }
+    // Rounding left the point at the end.
+    ranks
+        .iter()
+        .rev()
+        .find(|&&rank| weight(rank) > 0.0)
+        .copied()
 }
 
 /// `key`, mixed, its top bits best.
@@ -82,10 +191,14 @@ fn mixed(key: ExpertKey) -> u64 {
 
 /// Whether `key` falls in a share `share` of all experts, spread evenly.
 fn in_share(key: ExpertKey, share: f64) -> bool {
-    // The top bits are the best mixed; as a fraction of the whole range.
+    fraction(mixed(key)) < share
+}
+
+/// `mixed`'s top bits, the best mixed, as a fraction of the whole range.
+fn fraction(mixed: u64) -> f64 {
     #[expect(clippy::cast_precision_loss, reason = "a share needs no more")]
-    let at = (mixed(key) >> 11) as f64 / (1_u64 << 53) as f64;
-    at < share
+    let at = (mixed >> 11) as f64 / (1_u64 << 53) as f64;
+    at
 }
 
 /// The placement of the experts of `catalog` that `owners` say, over the ranks of `held`, each with what it holds, of which rank 0
@@ -123,6 +236,8 @@ pub fn placed<X: Experts>(
 mod tests {
     use std::assert_matches;
 
+    use rheon_testing::folder::Folder;
+
     use super::*;
     use crate::migrate::fixture::catalog;
 
@@ -147,6 +262,7 @@ mod tests {
             .collect();
         let settings = PlacementSettings {
             helper_share: share,
+            ..PlacementSettings::default()
         };
         let owners = HelperShare.assign(&catalog(), &held, &settings).unwrap();
         owners[&0].clone()
@@ -167,6 +283,86 @@ mod tests {
             .filter(|&key| one_of(key, &[1, 2, 3]) == Some(1))
             .count();
         assert!((70..=122).contains(&first), "{first}");
+    }
+
+    #[test]
+    fn weights_share_what_several_hold() {
+        let keys =
+            || (0..48).flat_map(|layer| (0..288).map(move |expert| ExpertKey { layer, expert }));
+        let count = |weights: &[f64], rank| {
+            keys()
+                .filter(|&key| weighted(key, &[1, 2, 3], weights) == Some(rank))
+                .count()
+        };
+        // 13,824 experts over weights 6, 3 and 1 of rank 0's 10.
+        let weights = [10.0, 6.0, 3.0, 1.0];
+        for (rank, want) in [(1, 8_294), (2, 4_147), (3, 1_382)] {
+            let got = count(&weights, rank);
+            assert!(
+                got.abs_diff(want) < want / 20,
+                "rank {rank}: {got}, near {want}"
+            );
+        }
+        // A rank of no weight, or none listed, runs none; where every one has none, the last does.
+        assert_eq!(count(&[0.0, 1.0, 0.0], 2) + count(&[0.0, 1.0, 0.0], 3), 0);
+        assert_eq!(count(&[0.0, 1.0], 1), 13_824);
+        assert_eq!(count(&[0.0; 4], 3), 13_824);
+        // Weights too large to add, or not numbers, are as good as their shares, or none.
+        let huge = count(&[0.0, f64::MAX, f64::MAX, f64::NAN], 1);
+        assert!(huge.abs_diff(6_912) < 6_912 / 20, "{huge}");
+        assert_eq!(count(&[0.0, f64::INFINITY, -1.0, 1.0], 3), 13_824);
+
+        // The weights reach the builder's placement through its settings.
+        let held: Vec<Held> = (0..3)
+            .map(|_| {
+                (0..2)
+                    .map(|expert| ExpertKey { layer: 0, expert })
+                    .collect()
+            })
+            .collect();
+        let settings = PlacementSettings {
+            helper_share: 1.0,
+            weights: vec![0.0, 0.0, 1.0],
+            ..PlacementSettings::default()
+        };
+        let owners = HelperShare.assign(&catalog(), &held, &settings).unwrap();
+        assert_eq!(owners[&0], [2, 2]);
+    }
+
+    #[test]
+    fn the_most_used_fill_the_ranks_with_room_in_order() {
+        let key = |expert| ExpertKey { layer: 0, expert };
+        let held = vec![Held::from([key(0), key(1)]); 3];
+        let folder = Folder::new("uses");
+        let uses = folder.path().join("uses.json");
+        fs::write(&uses, "[[0, 1, 5], [0, 0, 2]]").unwrap();
+        let place = |rooms: Vec<usize>, uses: Option<&Path>| {
+            let settings = PlacementSettings {
+                helper_share: 1.0,
+                weights: vec![0.0, 0.0, 1.0],
+                uses: uses.map(ToOwned::to_owned),
+                rooms,
+            };
+            ByUse.assign(&catalog(), &held, &settings).unwrap()[&0].clone()
+        };
+
+        // The most used to the first rank with room; the next to the next.
+        assert_eq!(place(vec![0, 1, 1], Some(&uses)), [2, 1]);
+        assert_eq!(place(vec![2], Some(&uses)), [0, 0]);
+        // What no room keeps goes where the share and weights say; as does all of it without uses.
+        assert_eq!(place(vec![0, 1], Some(&uses)), [2, 1]);
+        assert_eq!(place(vec![], Some(&uses)), [2, 2]);
+        assert_eq!(place(vec![0, 1, 1], None), [2, 2]);
+
+        // Room is for what was used alone: what a recording doesn't tell of, or tells was never used, goes as without one, and what
+        // this model doesn't have takes none.
+        fs::write(&uses, "[]").unwrap();
+        assert_eq!(place(vec![0, 2], Some(&uses)), [2, 2]);
+        fs::write(&uses, "[[7, 0, 9], [0, 9, 9], [0, 1, 1], [0, 0, 0]]").unwrap();
+        assert_eq!(place(vec![0, 1], Some(&uses)), [2, 1]);
+        // Counts of two runs, one after the other, are added: expert 0's 2 and 4 are more than expert 1's 5.
+        fs::write(&uses, "[[0, 0, 2], [0, 1, 5], [0, 0, 4]]").unwrap();
+        assert_eq!(place(vec![0, 1], Some(&uses)), [1, 2]);
     }
 
     #[test]

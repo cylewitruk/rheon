@@ -94,20 +94,20 @@ impl Run {
             .collect()
     }
 
-    /// The folders the engine reads: the model's, its experts', its text files' (with `text`), and the settings' `files`.
+    /// What the engine reads: the folders of the model, its experts and its text files (with `text`), and what the settings' `files` name.
     fn reads<'a>(&'a self, text: bool, files: &'a Files) -> Vec<&'a Path> {
         let model = &self.model;
         let text = self.text.as_ref().filter(|_| text);
         let folders = [Some(&model.dir), model.experts.as_ref(), text];
-        let folders = folders.into_iter().flatten().chain(&files.reads);
-        folders.map(PathBuf::as_path).collect()
+        let read = (folders.into_iter().flatten()).chain(files.read_by(self.role));
+        read.map(PathBuf::as_path).collect()
     }
 }
 
 /// A file's identity: its device and inode.
 type Identity = (u64, u64);
 
-/// Opens `named`, a run's outputs, and fails unless they are files apart from each other and from the files of the folders `reads`;
+/// Opens `named`, a run's outputs, and fails unless they are files apart from each other and from `reads`, files or folders' files;
 /// and `kept`, files the engine writes itself (such as the store's recording), apart from those and each other, each made if it
 /// doesn't exist (and removed again if this fails). Only then are the outputs emptied (a regular file's), and kept open for the run's writes: so that no path, link or
 /// spelling of one writes over a file the engine reads, or over another output.
@@ -118,8 +118,14 @@ pub fn open_outputs(
 ) -> Result<Opened, Failure> {
     let of = |meta: &fs::Metadata| (meta.dev(), meta.ino());
     let mut mapped = HashSet::new();
-    for dir in reads {
-        for entry in fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))? {
+    for read in reads {
+        let failed = |error: io::Error| format!("{}: {error}", read.display());
+        let meta = fs::metadata(read).map_err(failed)?;
+        if meta.is_file() {
+            mapped.insert(of(&meta));
+            continue;
+        }
+        for entry in fs::read_dir(read).map_err(failed)? {
             if let Ok(meta) = fs::metadata(entry?.path()) {
                 mapped.insert(of(&meta));
             }
@@ -702,6 +708,7 @@ mod tests {
 
     use rheon::{Dense, builder::ReadyDense, cpu};
     use rheon_arch_llama::family::Llama;
+    use rheon_testing::folder::Folder;
 
     use super::*;
     use crate::args::{Model, Role};
@@ -870,6 +877,38 @@ mod tests {
         assert!(open_outputs(&[("--output", &next)], &[&dir], &[]).is_err());
         assert!(!target.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// No rank writes over a placement's counts, which the rank that routes needs; another, which may have the same settings, runs
+    /// without them.
+    #[test]
+    fn a_placements_counts_are_kept_by_every_rank_and_needed_by_one() {
+        let dir = Folder::new("counts");
+        let counts = dir.path().join("uses.json");
+        fs::write(&counts, "[]").unwrap();
+        let files = Files {
+            routing_reads: vec![counts.clone()],
+            ..Files::default()
+        };
+        let run = |role| Run {
+            model: model(),
+            role,
+            ..Run::default()
+        };
+
+        for role in [Role::Lead, Role::Helper, Role::Alone] {
+            let run = run(role);
+            let over = open_outputs(&[("--report", &counts)], &run.reads(true, &files), &[]);
+            assert!(over.unwrap_err().to_string().contains("--report"));
+            assert_eq!(fs::read(&counts).unwrap(), b"[]");
+        }
+
+        fs::remove_file(&counts).unwrap();
+        let opens = |role| open_outputs(&[], &run(role).reads(true, &files), &[]).is_ok();
+        assert_eq!(
+            [Role::Lead, Role::Helper, Role::Alone].map(opens),
+            [false, true, true]
+        );
     }
 
     #[test]

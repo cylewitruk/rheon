@@ -13,7 +13,8 @@ or another host's disks and GPU should share the work; the split changes no byte
   checks no other rank's guesser: its caller owns that, as the builder does through the handshake.
 - **`serve`** (and `serve_with`, `serve_in_place`, `serve_by`) is a serving rank's loop: it answers requests with its own store.
 - **`Placement`** names the routing rank and, by layer, the rank that runs each expert (`new`, or `by_rule`). The builder makes it
-  with what assigns experts (`rheon::builder::placement::AssignExperts`, by default `HelperShare`); to place otherwise, implement
+  with what assigns experts (`rheon::builder::placement::AssignExperts`, by default `HelperShare`; `ByUse` places the most picked
+  first); to place otherwise, implement
   that, as [`choices.rs`](../rheon/tests/choices.rs)' and [`ranks.rs`](../rheon/tests/ranks.rs)' `Written` and `Fewest` do.
 - **The handshake** (`agree`, `has`, `described`, `tell`, `hear`) runs before any request: ranks agree on the model,
   settings and quantization, say which experts they hold, and learn the placement, which each acknowledges with what its guesser
