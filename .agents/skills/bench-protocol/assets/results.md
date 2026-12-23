@@ -4,10 +4,10 @@ Name raw results by a public-safe identifier; private run-folder names stay in t
 
 ## A whole model
 
-Measured on <hardware by chip, memory and topology>, source `<revision>`, checkpoint `<repository>@<revision>` (<precision, or the
-converted artifact's identity>), arithmetic profile <profile>; <prompt: length and kind>, <greedy or sampled>, <tokens out>; <runs>
-runs an arm, arms alternating, <cold or warm>; <the timing window, e.g. ms a token over the last 128>. Settings that differ from the
-defaults: <…>.
+Measured on <chip, memory and topology>, source `<revision>`, checkpoint `<repository>@<revision>` (<precision or
+converted artifact>), arithmetic <profile and choices>. Compared with <baseline> over <runs per arm and order>.
+Used <prompt set, text or kept ids, length and kind>, <greedy or sampled>, <tokens out>, <starting cache state>,
+<timing window> and <settings changed from defaults>. Confirmed each path by <counter or trace>.
 
 | Arm | <Room or placement> | ms a token | tok/s | Prompt | Peak memory | <Hit rate / disk bytes> |
 | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
@@ -19,8 +19,9 @@ What it shows: <one or two sentences>. Not measured yet: <…>. Raw results: <id
 
 ## A component
 
-Measured on <hardware by chip and memory>, source `<revision>`, arithmetic profile <profile>; <runs> runs a form, forms alternating;
-<the timing unit and statistic, e.g. µs elapsed a call, p50 and p95>.
+Measured on <hardware by chip and memory>, source `<revision>`, arithmetic <profile and choices>, <warm-up and cache
+state>, <blocks or repetitions and order>, <timing unit and statistic>. For paired blocks give <candidate / baseline
+elapsed time, 95% interval, worth threshold and verdict>. In the engine, <effect on decode and prefill, or unmeasured>.
 
 | Form | Case (shape) | Dtype and layout | Elapsed time (unit, statistic) | Checker |
 | ---- | ---- | ---- | ---- | ---- |

@@ -8,7 +8,7 @@ adoption, so a fresh session can resume without asking again. -->
 | Topic | Answer |
 | ---- | ---- |
 | Reviewer | <who, how a round is sent, the thread to resume; or "none": no independent review> |
-| Autonomy | <a go per step, or continue until "When to ask"; how to report> |
+| Autonomy | <approval per step or agreed stopping points and reporting cadence> |
 | Version control | <how rounds are accepted and backed up; who commits, pushes, opens pull requests; branch> |
 | Downloads | <checkpoints, revisions, where; what may be replaced; "user authenticated" for gated ones, never a token> |
 | Machines | <hosts and devices; the exclusive timing window, links included; what may run beside> |
