@@ -28,6 +28,12 @@ pub struct Combined {
 /// Errors raised by rheon crates.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The request is not valid in the current state.
+    #[error("{0}")]
+    Request(#[source] Cause),
+    /// A violated execution contract with no uncertain publication.
+    #[error("{0}")]
+    Contract(#[source] Cause),
     /// The backend or model does not support the requested operation.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
@@ -85,6 +91,16 @@ pub enum Error {
 }
 
 impl Error {
+    /// A request the engine refuses without changing its health.
+    pub fn request(source: impl error::Error + Send + Sync + 'static) -> Self {
+        Self::Request(Cause::new(source))
+    }
+
+    /// A broken contract for which committed state is still known.
+    pub fn contract(source: impl error::Error + Send + Sync + 'static) -> Self {
+        Self::Contract(Cause::new(source))
+    }
+
     /// An implementation failure confined to this operation.
     pub fn backend(source: impl error::Error + Send + Sync + 'static) -> Self {
         Self::Operation(Cause::new(source))
@@ -112,7 +128,9 @@ impl Error {
     /// The cause that prevents further use, independent of the operation error.
     pub fn fault(&self) -> Option<&Self> {
         match self {
-            Self::Unsupported(_)
+            Self::Request(_)
+            | Self::Contract(_)
+            | Self::Unsupported(_)
             | Self::InvalidConfig(_)
             | Self::Shape(_)
             | Self::Unassigned

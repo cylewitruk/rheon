@@ -16,8 +16,8 @@ use std::{
 
 use rheon_backend_cpu::{Backend, Buffer, Completion, Queue};
 use rheon_core::{
-    Backend as _, Batch as _, Commit, Completion as _, Cut, Error, Queue as _, QueueId, Result,
-    SequenceState, Signal as _, Step,
+    Backend as _, Batch as _, Commit, Completion as _, Cut, Error, Queue as _, QueueId,
+    RestoreError, Result, SequenceState, Signal as _, Step,
     ir::{
         Bindings, Block, Bound, Early, Lane, Stage, StateUse, StepPlan, StepShape, ValueId,
         ValueKind,
@@ -167,7 +167,7 @@ fn cancelling_does_not_block_and_keeps_pages_until_the_batch_resolves() {
     drop(submitted);
     assert!(seq.is_busy());
     assert_eq!(pages(&seq), 2);
-    assert_matches!(seq.restore(0), Err(0));
+    assert_matches!(seq.restore(0), Err(RestoreError::Busy(0)));
     assert_matches!(Step::new(&queue).stage(&mut seq, 1), Err(Error::Pinned));
 
     signal.complete(Ok(()));
@@ -207,7 +207,9 @@ fn refused_restore_returns_the_checkpoint() {
     let checkpoint = seq.checkpoint();
     let mut step = Step::new(&queue);
     step.stage(&mut seq, 1).unwrap();
-    let checkpoint = seq.restore(checkpoint).unwrap_err();
+    let RestoreError::Busy(checkpoint) = seq.restore(checkpoint).unwrap_err() else {
+        panic!("staged sequence should be busy")
+    };
     step.submit(&queue)
         .unwrap()
         .finish(&mut [&mut seq], &[1])
@@ -610,6 +612,7 @@ fn retired_work_reports_permanent_loss_without_a_retry() {
             .unwrap_err();
         assert_matches!(error.primary(), Error::Unassigned);
         drop(running);
+        assert_matches!(seq.restore(0), Err(RestoreError::Busy(0)));
         assert!(seq.is_busy());
         assert!(pages(&seq) > 0);
         health.check().unwrap();

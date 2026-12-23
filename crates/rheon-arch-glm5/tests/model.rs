@@ -20,8 +20,8 @@ use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, Completion as _, Cut, DType, Dense, DeviceBuffer as _,
     Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, Priority,
-    Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step, TensorDesc,
-    TensorFile, TensorSource, TensorView, WeightArithmetic,
+    Profile, RecordArithmetic, RestoreError, Result, Sequence, SequenceState as _, Set, Step,
+    TensorDesc, TensorFile, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Passing, PlanCtx, Scored, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
@@ -1440,7 +1440,9 @@ fn a_checkpoint_of_another_model_is_refused() {
     let mut from = sequence(&one);
     decode(&one, &mut from, &TOKENS[..3]);
     let mut into = sequence(&other);
-    let refused = into.restore(from.checkpoint()).unwrap_err();
+    let Err(RestoreError::Incompatible(refused)) = into.restore(from.checkpoint()) else {
+        panic!("a checkpoint of another model should be incompatible")
+    };
     assert_eq!(into.position(), 0);
     // Nor does the state itself take it, so it can't be wrapped in a sequence of the other model.
     let refused = other.state().unwrap().restore(refused).unwrap_err();

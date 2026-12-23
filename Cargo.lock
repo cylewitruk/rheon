@@ -2174,6 +2174,7 @@ dependencies = [
  "rheon-layers",
  "rheon-sample",
  "rheon-testing",
+ "thiserror",
 ]
 
 [[package]]
