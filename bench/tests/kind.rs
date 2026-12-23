@@ -5,15 +5,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use bench_experts::{Case, RheonExperts, Trace, check, generate};
+use bench_experts::{BenchProducts, Case, RheonExperts, Trace, check, generate};
+use rheon_backend_cuda::{Backend as Cuda, WarpExperts};
 use rheon_bench::{
     Engine as _, Options, Settings, Times, drive,
     protocol::{self, Output},
     report,
 };
-use rheon_core::{DType, Set, TensorDesc, TensorView};
-use rheon_layers::moe::{Own, Swiglu};
-use rheon_quant_mlx::Affine;
+use rheon_core::{DType, RecordLayout, Set, TensorDesc, TensorView, WeightArithmetic};
+use rheon_layers::{
+    ffn::SwigluParams,
+    moe::{Own, RunsExperts, Swiglu, swiglu_shapes},
+};
+use rheon_quant_mlx::{Affine, AffineLayout, AffineParams};
 use rheon_weights_safetensors::{Safetensors, write};
 use serde_json::{Value, from_value, json};
 use tempfile::TempDir;
@@ -336,4 +340,43 @@ fn an_output_is_the_last_samples() {
         assert!(engine.output(id, &to).is_err());
     }
     assert!(engine.sample(5, &mut Times::default()).is_err());
+}
+
+/// Resolve the real CUDA sweep without starting any engine or allocating the layer.
+#[test]
+fn cuda_expert_sweep() {
+    let (settings, unread) = Settings::read(&["cuda-experts.toml".into()], &[]).unwrap();
+    assert!(unread.is_empty(), "{unread:?}");
+    let mut rows = Vec::new();
+    for item in settings.all_cases().unwrap() {
+        type Warp = WarpExperts<true, true>;
+        let case = case(&item.with);
+        let sizes = case.sizes;
+        let params = SwigluParams {
+            dtype: case.activations.dtype(),
+            hidden: sizes.hidden,
+            intermediate: sizes.inner,
+            stacked: false,
+            clamp: case.clamp,
+            arithmetic: Default::default(),
+        };
+        <Warp as RunsExperts<Cuda, Set<Swiglu, Affine, Warp>>>::check(&params).unwrap();
+        let layout = AffineLayout::Quantized {
+            params: AffineParams::new(case.weights.bits, case.weights.group).unwrap(),
+            scales: case.weights.scales.dtype(),
+        };
+        let record =
+            RecordLayout::new(swiglu_shapes(&params).map(|[r, c]| (r, c, layout))).unwrap();
+        assert_eq!(case.weight_rounding, "stored");
+        Warp::check_products(&params, &[WeightArithmetic::Fused; 3].into(), &record).unwrap();
+        assert!(
+            Warp::check_products(&params, &[WeightArithmetic::Rounded; 3].into(), &record).is_err()
+        );
+        rows.push(sizes.rows);
+    }
+    assert_eq!(rows, [1, 2, 8, 32]);
+    for (arm, engine) in settings.engines {
+        assert_eq!(engine.command[1], "cuda");
+        assert_eq!(engine.command[2], arm);
+    }
 }

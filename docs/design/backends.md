@@ -379,6 +379,76 @@ runs on a CPU. Only device tests can establish numerical agreement and runtime b
 None of its device tests has run on a GPU yet; what waits for one is in
 [an issue of its own](https://github.com/cylewitruk/rheon/issues/170) ([status](../status.md)).
 
+### CUDA expert experiments
+
+With `quant-mlx`, `WarpExperts<GROUPED, FUSE>` plugs into `RunsExperts` in place of `Own`.
+It takes BF16 SwiGLU rows, three `Fused` 4-bit affine matrices with BF16 pairs, plain or paletted,
+and whole 256-input tiles. The default stays `Own`. A candidate rejects incompatible inputs so a
+measurement never silently changes implementation. It claims no hardware qualification.
+
+- Prepare the scaled inputs and pairwise sums of each row once. Eight warps per block compute eight outputs from leased records.
+  Each lane takes eight weights per tile in [the shared order](../../crates/rheon-quant-mlx/src/fused.rs)
+  (`terms`, `lane_step`, `lanes_sum`, XOR strides 1, 2, 4, 8, 16). Read BF16 pairs directly in groups
+  of 32, 64 or 128. Wait for each lease's load, pass its allocation as `Arg::Held` on every
+  indirect read and retain the lease through completion.
+- Gate and up share a launch. With `FUSE`, the block rounds, clamps, applies SiLU from a BF16-indexed
+  host table and packs the eight results for down. Otherwise a separate kernel uses the same
+  activation helper. Both round gate and up to BF16, clamp with the BF16 limit, look up FP32 SiLU
+  by the gate's BF16 bits (all 65,536 host values), round it for `Twice`, multiply by up and then
+  the activation weight, and round to BF16. The reference uses the same host SiLU.
+- With `GROUPED`, each warp shares weight loads across up to four consecutive picks of one lease.
+  Preserve every pick's source row, weight and destination, including partial groups. Down uses the
+  same product order. Neither switch changes the bytes owed.
+- Compare candidates with the fused scalar reference and with rows run alone. Time resident records
+  larger in aggregate than L2 on decode and prompt shapes separately, recording clocks.
+  The serial default has a different sum order and needs its
+  own accuracy check. Mixing it and warp products across ranks has no byte guarantee.
+  Choose variants only after device tests and paired measurements.
+
+### CUDA projection, reduction and attention experiments
+
+Select one family at a time on a CUDA backend. The default keeps the existing kernels.
+Time only on hardware, with the same resident inputs and reuse budget. Differences in
+scratch and palette decoding count toward the result. Time through queue completion.
+No new arithmetic is qualified for cross-device placement.
+
+- For BF16 `Fused` forward products of tiled 4-bit matrices, reuse the expert kernel's
+  preparation, lane arithmetic and reduction. Read BF16 pairs directly from arrays or palettes.
+  One projection grid covers all groups and shares each weight across up to four rows.
+  Dense grouped maps in either direction share one launch and retain the original dot order.
+  Choose arithmetic per matrix. In a mixed call, separate the groups and apply the same
+  packed path to every eligible matrix as alone, including a final tile of one to three rows.
+  Test the slices against individual calls. Apply any bias before the final rounding. Wide output is a
+  separate dense-only operation. Neither choice depends on the row count.
+- One warp per row reduces RMS and layer norms in a fixed tree. Greedy selection keeps
+  the lowest tied token and invalidates a row with any NaN. Index scoring distributes heads
+  across lanes, then adds terms in head order, keeping each dot and rounding unchanged.
+- Native latent reads with checked picks can stream a running maximum, normalizer and
+  normalized weighted sum in place of materialized weights. Compare one head per warp with two
+  sharing each key load. A trailing head uses the same order, and empty reads give zero.
+  All negative-infinite scores give NaN, as in the control. Keep the existing pick checks,
+  cache segment handling and allocation tracking.
+- Compare packed products with the fused scalar order, dense maps, picks and index scores
+  with the existing arithmetic, and reordered reductions and attention with numerical references.
+  Check invariance under row cuts. A host C++ harness simulates two-way lane shuffles in the
+  kernel sources and checks them against independent references. Only device runs can qualify
+  synchronization, performance and device arithmetic.
+
+### CUDA settings and qualification
+
+The backend reads optional `cuda.candidate` and `cuda.packed_scratch_bytes` settings.
+Omitted fields preserve the caller's selections. The default uses the controls.
+The scratch budget covers temporary F32 terms and sums in one packed call. Reuse those
+buffers across stream-ordered windows without changing row order or pick positions.
+One row and, for experts, one pick must fit. Allocation caches and outputs are separate.
+The runner in a model's expert set stays a static choice.
+
+Keep device checks and measurements separate. Select a single physical device, record
+the driver, memory and toolchain, then run comparisons with fresh processes for the
+tests that can break a context. Check the candidate kernels with Compute Sanitizer.
+Measure the control against itself and compare individual changes using the same inputs
+and reuse budget. Keep the untimed accuracy checks and record unsuccessful runs.
+
 ## Product arithmetic
 
 For 4-bit affine products, `rheon-quant-mlx::fused` defines the reference order and

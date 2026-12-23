@@ -1,3 +1,21 @@
+// Four independent accumulators reuse each weight in the original channel order.
+template<class T>
+__device__ void dense_rows(const void* x, const void* w, u32 kind, const float* bias, void* out, u64 rows,
+                           u64 inputs, u64 outputs, u64 x_stride, u64 out_stride) {
+    u64 i = index(), first = i / outputs * 4, o = i % outputs;
+    if (first >= rows) return;
+    float sums[4] = {-0.0f, -0.0f, -0.0f, -0.0f};
+    for (u64 c = 0; c < inputs; ++c) {
+        float weight = load_kind(w, o * inputs + c, kind);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (first + j < rows) sums[j] += weight * T::load(x, (first + j) * x_stride + c);
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        if (first + j < rows) T::store(out, (first + j) * out_stride + o, bias ? sums[j] + bias[o] : sums[j]);
+}
+
 // One warp per query head. Each lane scores different keys, retaining channel
 // order. Only lane zero performs the ordered softmax reductions.
 template<class T, class Weight>
@@ -64,6 +82,30 @@ __device__ float block_softmax(BlockWeight* own, u64 n, const u64* blocks, u32 k
     score_keys<Channel_##T>(q, spans, reads, steps, own, r, h, heads, khs, width, scale)
 
 #define PARALLEL(T) \
+extern "C" __global__ void dense_rows_##T(const void* x, const void* w, u32 kind, const float* bias, void* out, \
+                                          u64 rows, u64 inputs, u64 outputs, u64 xs, u64 ys) { \
+    dense_rows<Channel_##T>(x, w, kind, bias, out, rows, inputs, outputs, xs, ys); \
+} \
+extern "C" __global__ void warp_weights_##T(SCORE_INPUTS, double* weights, SCORE_SHAPE) { \
+    SCORES(T); \
+    __shared__ float top; \
+    __shared__ double total; \
+    if (!threadIdx.x) { \
+        top = -INFINITY; \
+        for (u64 j = 0; j < n; ++j) top = fmaxf(top, (float)own[j]); \
+        if (sinks) top = fmaxf(top, sinks[h]); \
+    } \
+    __syncwarp(); \
+    for (u64 j = threadIdx.x; j < n; j += 32) own[j] = (double)expf((float)own[j] - top); \
+    __syncwarp(); \
+    if (!threadIdx.x) { \
+        total = -0.0; \
+        for (u64 j = 0; j < n; ++j) total += own[j]; \
+        if (sinks) total += (double)expf(sinks[h] - top); \
+    } \
+    __syncwarp(); \
+    for (u64 j = threadIdx.x; j < n; j += 32) own[j] /= total; \
+} \
 extern "C" __global__ void block_weights_##T(SCORE_INPUTS, BlockWeight* weights, SCORE_SHAPE, \
                                              const u64* blocks, u32 kind, float* totals) { \
     SCORES(T); \

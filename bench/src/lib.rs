@@ -30,7 +30,7 @@ pub mod weighted;
 use serde::Deserialize;
 
 pub use check::check;
-pub use engine::{OutBytes, RheonExperts, Timed};
+pub use engine::{BenchProducts, RheonExperts, Timed};
 pub use files::{Stacked, Trace};
 #[cfg(target_os = "macos")]
 pub use flags::{Flags, end_awake};

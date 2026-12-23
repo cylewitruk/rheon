@@ -61,6 +61,7 @@ impl Case {
     }
 
     /// The copies asked for: the whole buffer at once, or each row of each buffer.
+    #[cfg(target_os = "macos")]
     const fn copies(&self) -> usize {
         match self.pattern {
             Pattern::Move => 1,

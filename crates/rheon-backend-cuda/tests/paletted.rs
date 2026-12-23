@@ -1,6 +1,10 @@
 //! Matrices whose scales and biases are a palette, decoded first, against the same matrices quantized: from host tensors and from
 //! experts' records, byte for byte; and beside escaped experts, decoded in the same call.
 
+#[path = "common/affine.rs"]
+mod affine;
+
+use affine::Host;
 use std::{collections::BTreeMap, sync::Arc};
 
 use rheon_core::{
@@ -14,7 +18,7 @@ use rheon_layers::{
     ffn::{SwigluArithmetic, SwigluParams},
     moe::{MoeBlock, Own, Swiglu, request, swiglu_shapes},
 };
-use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette::Palette};
+use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors};
 use rheon_testing::{
     device::upload,
     values::{bytes, pattern},
@@ -40,88 +44,6 @@ impl<B> Families for B where
         + Embedding<Affine>
         + MoeBlock<Swiglu, Affine>
 {
-}
-
-/// A `[rows, cols]` matrix at `bits` in groups of `group`, with scales of type `scales` of at most `pairs` pairs: its weight, scales and
-/// biases, and its palette and indices.
-struct Host {
-    shape: [usize; 2],
-    params: AffineParams,
-    scales_type: DType,
-    weight: Vec<u8>,
-    scales: Vec<u8>,
-    biases: Vec<u8>,
-    palette: Palette,
-}
-
-impl Host {
-    fn new(
-        [rows, cols]: [usize; 2],
-        (bits, group): (u8, usize),
-        scales: DType,
-        (pairs, seed): (usize, u32),
-    ) -> Self {
-        let params = AffineParams::new(bits, group).unwrap();
-        let weight: Vec<u8> = pattern(rows * cols * usize::from(bits) / 32, seed)
-            .iter()
-            .flat_map(|v| v.to_bits().to_le_bytes())
-            .collect();
-        let groups = rows * cols / group;
-        let values = pattern(pairs * 2, seed + 1);
-        let pick = |at: usize, by: usize| values[(at * by + 1) % pairs * 2 + by % 2] * 0.05;
-        let scales_bytes = bytes(scales, &(0..groups).map(|g| pick(g, 7)).collect::<Vec<_>>());
-        let biases = bytes(
-            scales,
-            &(0..groups).map(|g| pick(g, 13)).collect::<Vec<_>>(),
-        );
-        let desc = TensorDesc::new(scales, [rows, cols / group]);
-        let palette = Palette::new(
-            &TensorView::new(desc.clone(), &scales_bytes).unwrap(),
-            &TensorView::new(desc, &biases).unwrap(),
-            weight.len(),
-        )
-        .unwrap();
-        Self {
-            shape: [rows, cols],
-            params,
-            scales_type: scales,
-            weight,
-            scales: scales_bytes,
-            biases,
-            palette,
-        }
-    }
-
-    fn weight(&self) -> TensorView<'_> {
-        let [rows, cols] = self.shape;
-        let words = cols * usize::from(self.params.bits()) / 32;
-        TensorView::new(TensorDesc::new(DType::U32, [rows, words]), &self.weight).unwrap()
-    }
-
-    /// The matrix, quantized, or with its palette.
-    fn tensors(&self, paletted: bool) -> AffineTensors<'_> {
-        let [rows, cols] = self.shape;
-        if paletted {
-            let palette = Palette::palette_desc(self.scales_type, self.palette.width);
-            let indices = TensorDesc::new(DType::U8, [self.palette.indices.len()]);
-            return AffineTensors::Paletted {
-                shape: self.shape,
-                weight: self.weight(),
-                palette: TensorView::new(palette, &self.palette.palette).unwrap(),
-                indices: TensorView::new(indices, &self.palette.indices).unwrap(),
-                offset: 0,
-                params: self.params,
-            };
-        }
-        let groups = TensorDesc::new(self.scales_type, [rows, cols / self.params.group_size()]);
-        AffineTensors::Quantized {
-            shape: self.shape,
-            weight: self.weight(),
-            scales: TensorView::new(groups.clone(), &self.scales).unwrap(),
-            biases: TensorView::new(groups, &self.biases).unwrap(),
-            params: self.params,
-        }
-    }
 }
 
 /// A product of 3 rows with `matrix`: plain, transposed, with a bias, or embeddings of 4 rows.

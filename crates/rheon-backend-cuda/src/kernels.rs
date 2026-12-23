@@ -25,6 +25,9 @@ pub const BLOCK: u32 = 256;
 pub struct Kernels {
     module: OnceLock<std::result::Result<Arc<CudaModule>, String>>,
     functions: Mutex<HashMap<&'static str, CudaFunction>>,
+    /// BF16-indexed SiLU values, uploaded on first use by a warp expert.
+    #[cfg(feature = "quant-mlx")]
+    pub silu: OnceLock<Arc<Allocation>>,
     /// A kernel that fails.
     #[cfg(test)]
     broken: Mutex<Option<&'static str>>,
@@ -43,10 +46,10 @@ impl Kernels {
             .map_err(|e| Error::Backend(e.clone()))
     }
 
-    /// Makes kernel `name` fail from now on.
+    /// Fail resolution of one kernel, or clear the injected failure.
     #[cfg(all(test, feature = "quant-mlx"))]
-    pub fn break_kernel(&self, name: &'static str) {
-        *self.broken.lock().unwrap_or_else(PoisonError::into_inner) = Some(name);
+    pub fn break_kernel(&self, name: Option<&'static str>) {
+        *self.broken.lock().unwrap_or_else(PoisonError::into_inner) = name;
     }
 
     /// Kernel `name`, compiling the kernels first if they haven't been.

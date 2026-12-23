@@ -14,7 +14,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer,
+    Backend, Batch, Buffer, Candidate,
     attn::{Part, adjacent, parts},
     base::{Element, Family, kernel, launch_over, launch_warps, record, u64_of},
     kernels::{Arg, Launch},
@@ -102,7 +102,7 @@ impl IndexScores for Backend {
                 args.extend([Arg::F32(params.scale), Arg::F32(inner), Arg::U32(replay)]);
                 args.extend(held);
                 let n = s.rows * count;
-                launches.push(if lanes {
+                launches.push(if lanes || self.candidate == Candidate::Index {
                     args.push(Arg::U32(u32::from(lanes)));
                     let family = Family::new("warp_index_f32", "warp_index_bf16");
                     // A grid-stride loop covers long prompts beyond one grid.

@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "quant-mlx")]
+use crate::affine;
 use half::bf16;
 use rheon_core::{
     CacheRows, DType, Dense, Error, HostMatrix as _, Profile, QuantFormat, Result, TensorDesc,
@@ -15,12 +17,15 @@ use rheon_layers::base::{
     check_layer_norm, check_tokens,
 };
 use rheon_queue::worker::HostCheck;
+#[cfg(feature = "quant-mlx")]
+use std::slice;
 
 use crate::{
-    Backend, Batch, Buffer,
+    Backend, Batch, Buffer, Candidate,
     kernels::{Arg, Launch},
     matrix::{self, Matrix, Values},
     memory::Allocation,
+    projections,
     queue::{Command, Step},
 };
 
@@ -332,7 +337,7 @@ macro_rules! matrix_families {
             }
         }
 
-        /// Every output is computed by one thread, in a fixed order.
+        /// Each output has a fixed order independent of the call’s row count.
         $(#[$cfg])*
         impl ExactGroupedLinear<$format> for Backend {}
 
@@ -352,7 +357,7 @@ macro_rules! matrix_families {
             }
         }
 
-        /// Every output is computed by one thread, in a fixed order.
+        /// Each output has a fixed order independent of the call’s row count.
         $(#[$cfg])*
         impl ExactLinear<$format> for Backend {}
 
@@ -506,7 +511,12 @@ impl BestTokens for Backend {
         TensorDesc::new(DType::U32, [rows]).check_bytes(out.byte_len())?;
         let mut args = vec![Arg::In(Arc::clone(&scores.0)), Arg::Out(Arc::clone(&out.0))];
         args.extend([rows, width].map(|n| Arg::U64(u64_of(n))));
-        record(batch, launch_over(self, t, BEST, rows, args)?);
+        let launch = if self.candidate == Candidate::Reductions {
+            launch_warps(self, t, family!("warp_best"), rows, args)?
+        } else {
+            launch_over(self, t, BEST, rows, args)?
+        };
+        record(batch, launch);
         Ok(())
     }
 }
@@ -619,7 +629,12 @@ impl LayerNorm for Backend {
             Arg::U64(u64_of(params.width)),
             Arg::F32(params.eps),
         ];
-        record(batch, launch_over(self, t, LAYER_NORM, rows, args)?);
+        let launch = if self.candidate == Candidate::Reductions {
+            launch_warps(self, t, family!("warp_layer"), rows, args)?
+        } else {
+            launch_over(self, t, LAYER_NORM, rows, args)?
+        };
+        record(batch, launch);
         Ok(())
     }
 }
@@ -812,14 +827,62 @@ pub fn grouped(
         [shape[1], shape[0]]
     };
     let groups = matrices.len();
-    let rows = t.rows(x, groups * inputs)?;
-    TensorDesc::new(dtype, [rows, groups * outputs]).check_bytes(out.byte_len())?;
+    let stride = |width| {
+        groups
+            .checked_mul(width)
+            .ok_or_else(|| Error::Shape("grouped width overflow".into()))
+    };
+    let strides = [stride(inputs)?, stride(outputs)?];
+    let rows = t.rows(x, strides[0])?;
+    TensorDesc::new(dtype, [rows, strides[1]]).check_bytes(out.byte_len())?;
     let operation = if transposed {
         Operation::Transposed
     } else {
         Operation::Turns
     };
     let usage = Usage::new(operation, dtype, arithmetic);
+
+    if backend.candidate == Candidate::Projections
+        && let Some(launch) = projections::dense(
+            backend,
+            t,
+            matrices,
+            [x, out],
+            [rows, inputs, outputs],
+            transposed,
+        )?
+    {
+        record(batch, launch);
+        return Ok(());
+    }
+
+    #[cfg(feature = "quant-mlx")]
+    if backend.candidate == Candidate::Projections
+        && !transposed
+        && matrices
+            .iter()
+            .any(|m| affine::tiled(backend, t, arithmetic, m))
+    {
+        return batch.atomically(|batch| {
+            // Let each mixed group choose its own arithmetic and decoding,
+            // exactly as in a standalone product, even for a single row.
+            if !matrices
+                .iter()
+                .all(|m| affine::tiled(backend, t, arithmetic, m))
+            {
+                let stored = Groups {
+                    stored: matrices,
+                    read: None,
+                };
+                let operands = ((t, arithmetic), false, stored);
+                return apart(backend, batch, operands, [x, out], (rows, ends));
+            }
+            let args = [Arg::In(Arc::clone(&x.0)), Arg::Out(Arc::clone(&out.0))];
+            let launch = affine::projections(backend, batch, matrices, args, None, rows)?;
+            record(batch, launch);
+            Ok(())
+        });
+    }
 
     // Decodes the products read, with them or not at all.
     batch.atomically(|batch| {
@@ -835,7 +898,7 @@ pub fn grouped(
             return apart(backend, batch, operands, [x, out], (rows, ends));
         }
 
-        let (size, strides) = (dtype.size_bytes(), [groups * inputs, groups * outputs]);
+        let size = dtype.size_bytes();
         for group in 0..groups {
             let matrix = read.at(group);
             let args = [
@@ -882,6 +945,14 @@ fn apart(
 ) -> Result<()> {
     let (groups, size) = (matrices.stored.len(), t.dtype().size_bytes());
     let by_group = permuted(backend, batch, t, x, [rows, groups, inputs])?;
+    // For raw forward groups the projection candidate can consume palettes
+    // directly. Other products already have their resolved representation.
+    let product =
+        if backend.candidate == Candidate::Projections && !transposed && matrices.read.is_none() {
+            product_launch
+        } else {
+            read_launch
+        };
     let products = rheon_core::Backend::alloc_unset(
         backend,
         &TensorDesc::new(t.dtype(), [groups * rows, outputs]),
@@ -892,7 +963,7 @@ fn apart(
             Arg::At(Arc::clone(&by_group.0), group * rows * inputs * size),
             Arg::OutAt(Arc::clone(&products.0), group * rows * outputs * size),
         ];
-        let launch = read_launch(
+        let launch = product(
             backend, batch, t, arithmetic, transposed, matrix, None, args, rows,
         )?;
         record(batch, launch);
@@ -980,6 +1051,10 @@ pub fn product_launch(
     args: [Arg; 2],
     rows: usize,
 ) -> Result<Launch> {
+    #[cfg(feature = "quant-mlx")]
+    if !transposed && affine::tiled(backend, t, arithmetic, matrix) {
+        return affine::projections(backend, batch, slice::from_ref(matrix), args, bias, rows);
+    }
     let operation = match (transposed, bias) {
         (true, _) => Operation::Transposed,
         (false, None) => Operation::Forward,
@@ -1048,6 +1123,19 @@ fn launch_of(
             };
             if apart && !any_rows {
                 return Err(rows_apart());
+            }
+            if backend.candidate == Candidate::Rows && !transposed && rows > 1 {
+                let family = Family::new("dense_rows_f32", "dense_rows_bf16");
+                let mut args = vec![
+                    x,
+                    weight.arg(),
+                    kind.arg(),
+                    bias.map_or(Arg::Null, Arg::input),
+                    out,
+                ];
+                args.extend(shape);
+                args.extend(strides.map(|n| Arg::U64(u64_of(n))));
+                return launch_over(backend, t, family, rows.div_ceil(4) * to, args);
             }
             let mut args = vec![x, weight.arg(), kind.arg()];
             args.extend(bias.map(|bias| Arg::In(Arc::clone(&bias.0))));
@@ -1148,11 +1236,13 @@ pub fn record_norm(
         Arg::U32(u32::from(twice)),
         Arg::U64(u64_of(groups)),
     ];
-    let function = kernel(backend, t.kernel(RMS_NORM))?;
-    record(
-        batch,
-        Launch::rows(&backend.device, function, u64_of(rows), args)?,
-    );
+    let launch = if backend.candidate == Candidate::Reductions {
+        launch_warps(backend, t, family!("warp_rms"), rows, args)?
+    } else {
+        let function = kernel(backend, t.kernel(RMS_NORM))?;
+        Launch::rows(&backend.device, function, u64_of(rows), args)?
+    };
+    record(batch, launch);
     Ok(())
 }
 

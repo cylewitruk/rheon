@@ -8,6 +8,8 @@ pub const SOURCES: &[&str] = &[
     include_str!("../kernels/base.cu"),
     include_str!("../kernels/choose.cu"),
     include_str!("../kernels/affine.cu"),
+    include_str!("../kernels/warp.cu"),
+    include_str!("../kernels/projections.cu"),
     include_str!("../kernels/escaped.cu"),
     include_str!("../kernels/ssm.cu"),
     include_str!("../kernels/attn.cu"),
@@ -19,6 +21,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../kernels/streams.cu"),
     include_str!("../kernels/routed.cu"),
     include_str!("../kernels/parallel.cu"),
+    include_str!("../kernels/stream.cu"),
     include_str!("../kernels/embed.cu"),
 ];
 
