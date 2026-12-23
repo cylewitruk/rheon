@@ -333,12 +333,14 @@ runs on a CPU. Only device tests can establish numerical agreement and runtime b
 - **Bindings.** `cudarc` on the driver API, with a pinned CUDA binding version and dynamic loading: the crate builds and passes clippy
   on any host, macOS included, without a toolkit. `Backend::new` (or `on(ordinal)`) fails without a driver or device, and compiles
   every kernel at once, so a missing compiler fails at start.
-- **Native only.** No other engine's CUDA bytes are a goal: a path that replays another engine's rounding returns `Unsupported`. Rounded
+- **Profiles.** Recurrent and once-rounded latent reads support Native. The index and block reads also cover Replay. Rounded
   weights are supported where scales and activations are `bf16`.
 - **Kernels.** CUDA C in `kernels/*.cu`, compiled together by NVRTC for the device's compute capability: no fast math, no flushing to
   zero, precise division and square root, and no contraction to fused multiply-adds, so kernels compute what they say in the order they
   say it. A product's order doesn't depend on its rows, so `ExactLinear` and `ExactGroupedLinear` are claimed for every format.
-  Affine values are read from their row's bit stream, as on the CPU, at every width the format reads.
+  Affine values are read from their row's bit stream, as on the CPU, at every width the format reads. A single-rounding RMS
+  norm takes a shared weight row or one per group. Gated delta applies SiLU or sigmoid to the output gate.
+  [Offline PTX builds](../../crates/rheon-backend-cuda/README.md#compile-the-kernels-off-device) use the same sources. Clang PTX checks compilation only.
 - **Memory.** Device memory, zeroed unless `alloc_unset`; the host never addresses it. `read` and `write` transfer directly between
   device memory and the caller's bytes; `write_with` fills a pinned staging buffer (`keep_staging` keeps some) and copies. `keep_ready` does nothing. Rows in place are views of
   one allocation, in whole words, as on Metal. `traffic` counts copies and host transfers, for measurements.
@@ -346,13 +348,17 @@ runs on a CPU. Only device tests can establish numerical agreement and runtime b
   each event, ends the part's memory uses and resolves it. If waiting for the device fails, the device is marked broken, nothing more
   is put on it, and the part's memory is never freed or reused.
 - **DeepSeek-V4.1's pieces** (products of small floats, rounding in blocks, rotations, pools, the index, hyper-connections, mapped n-gram
-  ids and gates) have one kernel each, with no choice between forms, as no device has timed any. They are written to give the CPU's
-  bytes but where a value goes through the device's `exp`, `sin` or `cos`; no device has shown it.
+  ids and gates) use the original kernels by default. These aim for the CPU's bytes except where a value goes
+  through the device's `exp`, `sin` or `cos`. Device qualification is pending.
 - **Picks are checked on the host.** `AttendPicked` records a host check after the work that writes the picks; the check fails the batch
-  on a wrong one, and writes the tables that the read's kernels take. It reads `Wide`, and `Once` in *Native*, latent attention's
-  kernels; `Staged` replays, and is refused. Ranges are read as ascending picks that the host writes, rows
-  of the call's, checked as any picks are. So DeepSeek-V4.1, whose config asks for `Blocks`,
-  [can't run](https://github.com/cylewitruk/rheon/issues/122).
+  on a wrong one, and writes the tables that the kernels read. Wide reads use F64 accumulation.
+  Block reads keep logical slots across sources, rescale the running numerator and denominator
+  at each block and round only the weights used in value products. Once-rounded latent reads
+  require Native. Staged reads remain unsupported.
+- **Resident routing.** For a fully listed layer, finish a softmax route and run its leased
+  dense or affine SwiGLU records on device. Perform the same stable ordering, weighting and
+  rounding as the host route. Check one invalid-pick flag before batch completion. Failed
+  batches have unspecified outputs. A partial list falls back to the host route.
 - **Experts.** A device miss is served from a cache of records in host memory (`rheon_experts::Hosted`) behind the store's reader;
   `ExpertStore` still hands out device leases. Tests put it there; the builder takes a reader given in code that does, but no setting
   chooses it.
@@ -382,7 +388,6 @@ a record, its three projections, the input row, pick weight and destination.
 Stored and paletted pairs can coexist. Check offsets against the lease before recording.
 The CPU's ordinary product keeps its existing order. The scalar SwiGLU functions shared
 with backend tests live in `rheon-layers::ffn::scalar`.
-
 
 *Replay only.* In *Native*, a row of a product is computed alike whatever the number of rows, and nothing here applies.
 

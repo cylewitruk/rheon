@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use rheon_core::{CacheRows, DType, Error, Profile, Result, TensorDesc, backend::Backend as _};
+use rheon_core::{CacheRows, DType, Profile, Result, TensorDesc, backend::Backend as _};
 use rheon_layers::{
     attn::{
-        BlockOrder, ExpandBlocks, HeadSum, IndexScores, MaskBlocks, PickBest, PickParams,
-        PooledIndex, ScoreParams, ScoredRows, Span, check_expand_blocks, check_index_scores,
-        check_mask_blocks, check_pick_best,
+        BlockOrder, ExpandBlocks, HeadSum, IndexScores, MaskBlocks, PickBest, PickParams, PoolKeys,
+        PooledIndex, RectifiedParams, RectifiedScores, ScoreParams, ScoredRows, Span,
+        check_expand_blocks, check_index_scores, check_mask_blocks, check_pick_best,
+        check_pool_keys, check_rectified_scores,
     },
     base::{RowBlockMax, check_row_block_max},
 };
@@ -15,7 +16,7 @@ use rheon_layers::{
 use crate::{
     Backend, Batch, Buffer,
     attn::{Part, adjacent, parts},
-    base::{Element, Family, kernel, launch_over, record, u64_of},
+    base::{Element, Family, kernel, launch_over, launch_warps, record, u64_of},
     kernels::{Arg, Launch},
     tables::table,
 };
@@ -52,8 +53,8 @@ fn runs(keys: &[CacheRows<'_, Backend>], width: usize) -> Vec<(Arg, Vec<Arg>, us
         .collect()
 }
 
-/// Its sums in the CPU's order, a thread a row and key, with contraction off: the CPU's bytes, in both profiles. Every
-/// [`DotOrder`](rheon_layers::attn::DotOrder) adds as `Sequential`; heads interleaved are refused.
+/// Its sums in the CPU's order, one thread or warp per row and key, with contraction off: the CPU's bytes, in both profiles. Every
+/// [`DotOrder`](rheon_layers::attn::DotOrder) adds as `Sequential`; interleaved heads use a warp.
 impl IndexScores for Backend {
     fn index_scores(
         &self,
@@ -66,9 +67,7 @@ impl IndexScores for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         check_index_scores::<Self>(params, queries, weights, sequences, counts, out)?;
-        if params.head_sum == HeadSum::Interleaved {
-            return Err(Error::Unsupported("index heads added in lanes, on CUDA"));
-        }
+        let lanes = params.head_sum == HeadSum::Interleaved;
         let t = Element::new(params.dtype)?;
         let replay = u32::from(params.profile == Profile::Replay);
         let size = params.dtype.size_bytes();
@@ -102,7 +101,16 @@ impl IndexScores for Backend {
                 let inner = params.inner.unwrap_or(1.0);
                 args.extend([Arg::F32(params.scale), Arg::F32(inner), Arg::U32(replay)]);
                 args.extend(held);
-                launches.push(launch_over(self, t, INDEX_SCORES, s.rows * count, args)?);
+                let n = s.rows * count;
+                launches.push(if lanes {
+                    args.push(Arg::U32(u32::from(lanes)));
+                    let family = Family::new("warp_index_f32", "warp_index_bf16");
+                    // A grid-stride loop covers long prompts beyond one grid.
+                    let blocks = n.min(self.device.max_grid() as usize);
+                    launch_warps(self, t, family, blocks, args)?
+                } else {
+                    launch_over(self, t, INDEX_SCORES, n, args)?
+                });
                 first += count;
             }
             if first < params.places {
@@ -272,6 +280,101 @@ impl RowBlockMax for Backend {
             args,
         )?;
         record(batch, launch);
+        Ok(())
+    }
+}
+
+/// Addresses of the requested prefix of segmented key rows, with queue dependencies for indirect reads.
+fn key_rows(
+    backend: &Backend,
+    keys: &[CacheRows<'_, Backend>],
+    width: usize,
+    count: usize,
+) -> Result<Vec<Arg>> {
+    let mut addresses = Vec::with_capacity(count);
+    let mut args = Vec::new();
+    for k in keys {
+        if addresses.len() == count {
+            break;
+        }
+        let take = k.rows.min(count - addresses.len());
+        args.push(Arg::Held(Arc::clone(&k.buffer.0)));
+        addresses.extend((0..take).map(|i| k.buffer.0.address() + u64_of((k.start + i) * width)));
+    }
+    args.push(Arg::input(&table(backend, &addresses)?));
+    Ok(args)
+}
+
+impl PoolKeys for Backend {
+    fn pool_keys(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        index: &PooledIndex,
+        sequences: &[&[CacheRows<'_, Self>]],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let blocks = check_pool_keys::<Self>(dtype, index, sequences, out)?;
+        let t = Element::new(dtype)?;
+        let family = Family::new("pool_keys_f32", "pool_keys_bf16");
+        let mut launches = Vec::new();
+        let mut offset = 0;
+        for (keys, count) in sequences.iter().zip(blocks).filter(|(_, count)| *count > 0) {
+            let n = count * index.dim;
+            let mut args = key_rows(
+                self,
+                keys,
+                index.dim * dtype.size_bytes(),
+                count * index.block,
+            )?;
+            args.push(Arg::output(out).shifted(offset));
+            args.extend([n, index.dim, index.block].map(|v| Arg::U64(u64_of(v))));
+            launches.push(launch_over(self, t, family, n, args)?);
+            offset += n * dtype.size_bytes();
+        }
+        for launch in launches {
+            record(batch, launch);
+        }
+        Ok(())
+    }
+}
+
+impl RectifiedScores for Backend {
+    fn rectified_scores(
+        &self,
+        batch: &mut Batch,
+        p: &RectifiedParams,
+        queries: &CacheRows<'_, Self>,
+        sequences: &[ScoredRows<'_, Self>],
+        counts: &[usize],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_rectified_scores::<Self>(p, queries, sequences, counts, out)?;
+        let t = Element::new(p.dtype)?;
+        let family = Family::new("rectified_f32", "rectified_bf16");
+        let width = p.dim * p.dtype.size_bytes();
+        let sizes = table(
+            self,
+            &counts.iter().copied().map(u64_of).collect::<Vec<_>>(),
+        )?;
+        let mut launches = Vec::new();
+        let mut row = 0;
+        for s in sequences {
+            let count = counts[row..row + s.rows].iter().copied().max().unwrap_or(0);
+            let mut args = key_rows(self, &s.keys, width, count)?;
+            args.extend([
+                Arg::input(queries.buffer).shifted(queries.start * p.heads * width),
+                Arg::input(&sizes),
+                Arg::output(out),
+            ]);
+            args.extend([row, s.rows, p.places, p.heads, p.dim].map(|v| Arg::U64(u64_of(v))));
+            args.push(Arg::F32(p.divisor));
+            launches.push(launch_over(self, t, family, s.rows * p.places, args)?);
+            row += s.rows;
+        }
+        for launch in launches {
+            record(batch, launch);
+        }
         Ok(())
     }
 }

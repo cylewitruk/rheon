@@ -18,9 +18,10 @@ use rheon_layers::{
 
 use crate::{
     Backend, Batch, Buffer,
-    base::{Check, Element, Family, launch_over, native, record, u64_of, unary_args},
+    base::{Check, Element, Family, launch_over, launch_warps, native, record, u64_of, unary_args},
     kernels::{Arg, Launch},
     latent,
+    matrix::Kind,
     memory::Allocation,
     queue::{Step, copy},
     tables::{Word, table},
@@ -189,6 +190,8 @@ impl Reads {
 
 /// The tables that the read's kernels take, as [`Reads`] has them, and the `f64`s of weights they need.
 struct Tables {
+    /// Logical block per valid pick, starting at each row's weight offset divided by heads.
+    blocks: Option<Buffer>,
     starts: Buffer,
     ranges: Buffer,
     /// Of keys, then values.
@@ -285,7 +288,23 @@ fn read_launches(
     args.extend(shared(params.key));
     args.push(Arg::F32(params.scale));
     args.extend(held.iter().cloned());
-    let weighed = launch_over(backend, t, ATTEND_WEIGHTS, rows * params.heads, args)?;
+    let heads = rows * params.heads;
+    let mut denominator = None;
+    let weighed = if let (Some(blocks), Weighting::Blocks { rounded, .. }) =
+        (&tables.blocks, combining.weighting)
+    {
+        let totals = backend.alloc_unset(&TensorDesc::new(DType::F32, [heads]))?;
+        args.extend([
+            Arg::input(blocks),
+            Kind::of(rounded)?.arg(),
+            Arg::output(&totals),
+        ]);
+        denominator = Some(totals);
+        let family = Family::new("block_weights_f32", "block_weights_bf16");
+        launch_warps(backend, t, family, heads, args)?
+    } else {
+        launch_over(backend, t, ATTEND_WEIGHTS, heads, args)?
+    };
 
     let mut args = vec![
         Arg::In(values.0),
@@ -296,14 +315,14 @@ fn read_launches(
         out,
     ];
     args.extend(shared(params.value));
+    let family = if let Some(totals) = denominator {
+        args.push(Arg::input(&totals));
+        Family::new("block_values_f32", "block_values_bf16")
+    } else {
+        ATTEND_VALUES
+    };
     args.extend(held.iter().cloned());
-    let read = launch_over(
-        backend,
-        t,
-        ATTEND_VALUES,
-        rows * params.heads * params.value,
-        args,
-    )?;
+    let read = launch_over(backend, t, family, rows * params.heads * params.value, args)?;
     Ok([weighed, read])
 }
 
@@ -335,6 +354,7 @@ impl<S: Sources> Attend<S> for Backend {
         let reads = Reads::new(params, sequences, &spans, &reads)?;
         let rows = reads.places.len();
         let tables = Tables {
+            blocks: None,
             starts: table(self, &reads.starts)?,
             ranges: table(self, &reads.ranges)?,
             spans: [table(self, &reads.spans[0])?, table(self, &reads.spans[1])?],
@@ -497,6 +517,7 @@ impl Backend {
         let picks = Arc::clone(&own.picks);
         let picks = Arg::At(picks, (first - own.origin) * width * size_of::<u32>());
         let check = Picked {
+            blocks: None,
             sources: picked,
             sequences,
             at: first,
@@ -523,7 +544,7 @@ impl Backend {
     }
 }
 
-/// Reads by picks weigh `Wide`, or `Once` in Native arithmetic: the softmax over all of a row's picks, in one launch of weights and one
+/// Reads by picks weigh `Wide`, in blocks, or `Once` in Native arithmetic: the softmax over all of a row's picks, in one launch of weights and one
 /// of values, whose tables a host check makes from the picks once the work before it is done.
 impl AttendPicked for Backend {
     fn attend_picked(
@@ -537,7 +558,7 @@ impl AttendPicked for Backend {
     ) -> Result<()> {
         let rows = check_attend_picked(params, combining, queries, sources, out)?;
         let latent = match combining.weighting {
-            Weighting::Wide => false,
+            Weighting::Wide | Weighting::Blocks { .. } => false,
             Weighting::Once { profile } => {
                 native(
                     profile,
@@ -549,9 +570,6 @@ impl AttendPicked for Backend {
                 return Err(Error::Unsupported(
                     "a staged latent read, which replays another engine's rounding, on CUDA",
                 ));
-            }
-            Weighting::Blocks { .. } => {
-                return Err(Error::Unsupported("reads by picks in blocks, on CUDA"));
             }
         };
         let widths = params.widths()?;
@@ -579,7 +597,15 @@ impl AttendPicked for Backend {
         // Tables of `n` words, two a `u64`.
         let made = |n: usize| self.alloc_unset(&TensorDesc::new(DType::U32, [n.max(1)]));
         let words = most.checked_mul(2).ok_or_else(too_many)?;
+        let blocks = if let Weighting::Blocks { slots, .. } = combining.weighting {
+            let ids = made(words)?;
+            let offsets = at.iter().map(|&v| v / u64_of(params.heads)).collect();
+            Some((ids, slots, offsets))
+        } else {
+            None
+        };
         let tables = Tables {
+            blocks: blocks.as_ref().map(|(b, _, _)| Buffer(Arc::clone(&b.0))),
             starts: made(rows + 1)?,
             ranges: made(words)?,
             spans: [made(words)?, made(words)?],
@@ -592,6 +618,7 @@ impl AttendPicked for Backend {
             sources: picked,
             sequences,
             at: first,
+            blocks: blocks.map(|(b, slots, offsets)| (b.0, slots, offsets)),
             tables: Some(
                 [
                     &tables.starts,
@@ -623,6 +650,8 @@ impl AttendPicked for Backend {
 #[derive(Debug)]
 pub struct Picked {
     sources: Vec<PickedRows>,
+    /// Block ids, slots per block, and where each row starts in the table.
+    blocks: Option<(Arc<Allocation>, usize, Vec<u64>)>,
     /// Each sequence's first row's place, and rows.
     sequences: Vec<(usize, usize)>,
     /// The first row of the call, of the picks' rows.
@@ -651,6 +680,34 @@ struct Held {
     keys: usize,
 }
 
+/// A row of compact block ids. Source padding still consumes logical slots.
+struct BlockRow<'a> {
+    ids: &'a mut Vec<u64>,
+    slots: usize,
+    before: usize,
+}
+
+impl<'a> BlockRow<'a> {
+    /// Skip unused capacity between rows.
+    fn start(ids: &'a mut Vec<u64>, offset: u64, slots: usize) -> Result<Self> {
+        ids.resize(usize::try_from(offset).map_err(|_| too_many())?, 0);
+        Ok(Self {
+            ids,
+            slots,
+            before: 0,
+        })
+    }
+
+    /// Write one id for each valid pick in this source's prefix.
+    fn append(&mut self, width: usize, valid: usize) -> Result<()> {
+        let after = self.before.checked_add(width).ok_or_else(too_many)?;
+        self.ids
+            .extend((0..valid).map(|rank| u64_of((self.before + rank) / self.slots)));
+        self.before = after;
+        Ok(())
+    }
+}
+
 impl Picked {
     /// Fails the batch if a row of picks names a place that isn't held or is after the row, isn't in its source's order or names a
     /// place twice, or names one after [`UNPICKED`].
@@ -670,20 +727,35 @@ impl Picked {
             starts: vec![0],
             ..Reads::default()
         };
+        let mut block_ids = Vec::new();
         let mut row = self.at;
         let mut counts = Vec::new();
         for (index, &(start, rows)) in self.sequences.iter().enumerate() {
             for place in start..start + rows {
                 let mut count: u64 = 0;
+                let mut blocks = self
+                    .blocks
+                    .as_ref()
+                    .map(|(_, slots, offsets)| {
+                        BlockRow::start(&mut block_ids, offsets[row - self.at], *slots)
+                    })
+                    .transpose()?;
                 for (source, words) in self.sources.iter().zip(&words) {
                     let s = &source.sequences[index];
                     let picks = &words[(row - source.origin) * source.width..][..source.width];
-                    count += u64_of(reads.add_picks(picks, place, s, source.order)?);
+                    let valid = reads.add_picks(picks, place, s, source.order)?;
+                    if let Some(blocks) = &mut blocks {
+                        blocks.append(source.width, valid)?;
+                    }
+                    count += u64_of(valid);
                 }
                 reads.starts.push(u32_of(reads.ranges.len() / 2)?);
                 counts.push(count);
                 row += 1;
             }
+        }
+        if let Some((ids, _, _)) = &self.blocks {
+            ids.write(0, &le_bytes(&block_ids))?;
         }
         if let Some(out) = &self.counts {
             out.write(0, &le_bytes(&counts))?;
@@ -841,6 +913,25 @@ mod tests {
         Backend, Batch, Buffer,
         queue::{Command, Step},
     };
+
+    use super::BlockRow;
+
+    /// Empty sources and unused slots affect block numbers but leave no entries.
+    #[test]
+    fn blocks_follow_slots_across_sources() {
+        let mut ids = Vec::new();
+        let mut first = BlockRow::start(&mut ids, 0, 4).unwrap();
+        first.append(2, 1).unwrap();
+        first.append(1, 0).unwrap();
+        first.append(3, 3).unwrap();
+        assert_eq!(ids, [0, 0, 1, 1]);
+
+        let mut next = BlockRow::start(&mut ids, 6, 4).unwrap();
+        next.append(2, 0).unwrap();
+        next.append(3, 0).unwrap();
+        next.append(2, 1).unwrap();
+        assert_eq!(ids, [0, 0, 1, 1, 0, 0, 1]);
+    }
 
     const PARAMS: AttendParams = AttendParams {
         dtype: DType::F32,

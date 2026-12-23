@@ -109,7 +109,7 @@ pub fn record(batch: &mut Batch, launch: Launch) {
     batch.steps.push(Step::Run(Command::Launch(launch)));
 }
 
-/// Fails unless `profile` is Native: `what` replays another engine's rounding, which this backend doesn't.
+/// Require Native for an operation without a Replay implementation.
 pub fn native(profile: Profile, what: &'static str) -> Result<()> {
     match profile {
         Profile::Native => Ok(()),
@@ -437,6 +437,8 @@ impl CopyRows for Backend {
 #[derive(Debug)]
 pub enum Check {
     Tokens(Tokens),
+    /// Check the shared invalid-pick flag after every route in this batch.
+    Route(Arc<Allocation>),
     Picked(crate::attn::Picked),
 }
 
@@ -444,6 +446,13 @@ impl HostCheck for Check {
     fn run(&self) -> Result<()> {
         match self {
             Self::Tokens(tokens) => tokens.run(),
+            Self::Route(flag) => {
+                if flag.read()? == [0; 4] {
+                    Ok(())
+                } else {
+                    Err(Error::Backend("a pick of an unlisted expert".into()))
+                }
+            }
             Self::Picked(picked) => picked.run(),
         }
     }
@@ -939,6 +948,23 @@ pub fn launch_over(
     )
 }
 
+/// One block of exactly one warp per independent reduction.
+pub fn launch_warps(
+    backend: &Backend,
+    t: Element,
+    family: Family,
+    n: usize,
+    args: Vec<Arg>,
+) -> Result<Launch> {
+    Launch::blocks(
+        &backend.device,
+        kernel(backend, t.kernel(family))?,
+        u64_of(n),
+        32,
+        args,
+    )
+}
+
 /// A launch of `T(x · matrixᵀ + bias)`, or `T(x · matrix)` if `transposed` (without a bias), for `rows` rows of `x` into `out`,
 /// which may be places in buffers, after a decode of the matrix that `batch` gets if the product reads it decoded, and a packing of
 /// the input if it reads it packed: the caller records all or none. Their sizes are checked by the caller.
@@ -1100,13 +1126,19 @@ pub fn record_norm(
     let t = Element::new(params.dtype)?;
     let rows = t.rows(x, params.width)?;
     params.rows(rows).check_bytes(out.byte_len())?;
-    let weight = match weight {
+    let (weight, groups) = match weight {
         Some(weight) => {
-            TensorDesc::new(DType::F32, [params.width]).check_bytes(weight.byte_len())?;
-            Arg::In(Arc::clone(&weight.0))
+            let groups = TensorDesc::count_rows(DType::F32, params.width, weight.byte_len())?;
+            if (twice && groups != 1) || !rows.is_multiple_of(groups) {
+                return Err(Error::Shape(format!(
+                    "{rows} rows of {groups} weight groups (twice: {twice})"
+                )));
+            }
+            (Arg::In(Arc::clone(&weight.0)), groups)
         }
-        None => Arg::Null,
+        None => (Arg::Null, 1),
     };
+
     let args = vec![
         Arg::In(Arc::clone(&x.0)),
         weight,
@@ -1114,6 +1146,7 @@ pub fn record_norm(
         Arg::U64(u64_of(params.width)),
         Arg::F32(params.eps),
         Arg::U32(u32::from(twice)),
+        Arg::U64(u64_of(groups)),
     ];
     let function = kernel(backend, t.kernel(RMS_NORM))?;
     record(

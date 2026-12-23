@@ -107,6 +107,29 @@ pub enum Arg {
     F32(f32),
 }
 
+impl Arg {
+    /// Reads a complete buffer from the start.
+    pub fn input(buffer: &crate::Buffer) -> Self {
+        Self::In(Arc::clone(&buffer.0))
+    }
+
+    /// Writes a complete buffer from the start.
+    pub fn output(buffer: &crate::Buffer) -> Self {
+        Self::Out(Arc::clone(&buffer.0))
+    }
+
+    /// Move a checked product operand by a whole number of bytes within its allocation.
+    pub fn shifted(&self, bytes: usize) -> Self {
+        match self {
+            Self::In(a) => Self::At(Arc::clone(a), bytes),
+            Self::At(a, start) => Self::At(Arc::clone(a), start + bytes),
+            Self::Out(a) => Self::OutAt(Arc::clone(a), bytes),
+            Self::OutAt(a, start) => Self::OutAt(Arc::clone(a), start + bytes),
+            _ => unreachable!("only product buffers have offsets"),
+        }
+    }
+}
+
 /// A launch of a kernel: its device, grid and block, and its arguments in order.
 #[derive(Debug)]
 pub struct Launch {

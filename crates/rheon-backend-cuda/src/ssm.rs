@@ -8,17 +8,18 @@ use rheon_core::{
     backend::{Backend as _, Batch as _},
 };
 use rheon_layers::{
-    base::Linear,
+    base::{KeptTensor, Linear},
     ssm::{
         DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights,
         ExactDeltaAttention, ExactGatedDelta, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams,
-        GatedDeltaWeights, check_delta, check_gated_delta,
+        GatedDeltaWeights, OutputGate, ShortConv, ShortConvParams, check_delta, check_gated_delta,
+        check_short_conv,
     },
 };
 
 use crate::{
     Backend, Batch, Buffer,
-    base::{Element, Family, kernel, native, product_launch, project, record, u64_of},
+    base::{Element, Family, kernel, launch_over, native, product_launch, project, record, u64_of},
     kernels::{Arg, Launch},
     matrix::Matrix,
     queue::copy,
@@ -354,6 +355,7 @@ where
                         Arg::U64(u64_of(p.value_dim)),
                         Arg::F32(p.norm_eps),
                         Arg::U32(u32::from(sequence.every_row)),
+                        Arg::U32(u32::from(p.gate == OutputGate::Sigmoid)),
                     ],
                 )?;
                 record(batch, launch);
@@ -370,3 +372,40 @@ where
 
 /// Rows are computed one at a time, in order.
 impl<Q: QuantFormat> ExactGatedDelta<Q> for Backend where Self: Linear<Q, Matrix = Matrix> {}
+
+impl ShortConv for Backend {
+    fn short_conv(
+        &self,
+        batch: &mut Batch,
+        p: &ShortConvParams,
+        weight: &Buffer,
+        x: &Buffer,
+        sequences: &mut [KeptTensor<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_short_conv::<Self>(p, weight, x, sequences, out)?;
+        let t = Element::new(p.dtype)?;
+        let size = p.channels * p.dtype.size_bytes();
+        let reach = p.reach()?;
+        let family = Family::new("short_conv_f32", "short_conv_bf16");
+        batch.atomically(|batch| {
+            let mut offset = 0;
+            for s in sequences {
+                let mut args = vec![
+                    Arg::input(weight),
+                    Arg::input(x).shifted(offset),
+                    Arg::input(s.kept).shifted(s.slot * reach * size),
+                    Arg::output(s.next),
+                    Arg::output(out).shifted(offset),
+                ];
+                args.extend(
+                    [s.rows, p.channels, p.taps, p.dilation, reach].map(|n| Arg::U64(u64_of(n))),
+                );
+                args.push(Arg::U32(u32::from(s.every_row)));
+                record(batch, launch_over(self, t, family, p.channels, args)?);
+                offset += s.rows * size;
+            }
+            Ok(())
+        })
+    }
+}

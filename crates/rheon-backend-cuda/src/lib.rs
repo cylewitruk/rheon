@@ -35,6 +35,7 @@ mod prepare;
 mod ptx;
 mod queue;
 mod residual;
+mod routed;
 mod ssm;
 mod tables;
 
@@ -206,6 +207,8 @@ pub struct Batch {
     steps: Vec<Step>,
     leases: Leases,
     kept: Kept,
+    /// Sticky device error shared by all resident routes in the batch.
+    route_error: Option<Arc<Allocation>>,
 }
 
 /// Device memory. Not `Clone`: aliases exist only inside this crate, for recorded commands and submitted work.

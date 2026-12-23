@@ -8,12 +8,15 @@ use rheon_core::{
 };
 use rheon_layers::{
     base::KeptTensor,
-    embed::{KeyedGate, KeyedParams, NGramHash, NGramIds, check_keyed_gate, check_ngram_ids},
+    embed::{
+        GateParams, KeyedGate, KeyedParams, NGramHash, NGramIds, StreamGate, check_keyed_gate,
+        check_ngram_ids, check_stream_gate,
+    },
 };
 
 use crate::{
     Backend, Batch, Buffer,
-    base::{Check, Element, Family, Tokens, kernel, record, u64_of},
+    base::{Check, Element, Family, Tokens, kernel, launch_over, record, u64_of},
     kernels::{Arg, Launch},
     queue::Step,
     tables::table,
@@ -128,6 +131,32 @@ impl KeyedGate for Backend {
         let function = kernel(self, t.kernel(KEYED_GATE))?;
         let blocks = u64_of(rows * params.streams);
         record(batch, Launch::rows(&self.device, function, blocks, args)?);
+        Ok(())
+    }
+}
+
+impl StreamGate for Backend {
+    fn stream_gate(
+        &self,
+        batch: &mut Batch,
+        p: &GateParams,
+        keys: &Buffer,
+        streams: &Buffer,
+        value: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_stream_gate::<Self>(p, keys, streams, value, out)?;
+        let t = Element::new(p.dtype)?;
+        let count = t.rows(keys, p.hidden)?;
+        let family = Family::new("stream_gate_f32", "stream_gate_bf16");
+        let mut args = vec![
+            Arg::input(keys),
+            Arg::input(streams),
+            Arg::input(value),
+            Arg::output(out),
+        ];
+        args.extend([count, p.streams, p.hidden].map(|n| Arg::U64(u64_of(n))));
+        record(batch, launch_over(self, t, family, count, args)?);
         Ok(())
     }
 }
