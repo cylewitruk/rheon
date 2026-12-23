@@ -17,6 +17,7 @@
 #define __double_as_longlong(x) std::bit_cast<long long>(x)
 #define __ffs(x) __builtin_ffs(x)
 #define __fsqrt_rn(x) std::sqrt(x)
+using std::isfinite;
 using std::isnan;
 struct Dim { unsigned x; };
 static thread_local Dim blockIdx, threadIdx;
