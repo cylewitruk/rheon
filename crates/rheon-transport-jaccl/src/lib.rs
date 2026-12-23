@@ -959,7 +959,7 @@ mod tests {
                         let Some((landing, placed)) = landing else {
                             continue;
                         };
-                        asks.wait_landed(landing, soon()).unwrap();
+                        asks.wait_landed(landing, soon(), || ()).unwrap();
                         drop(placed);
                         sent += 1;
                     }
