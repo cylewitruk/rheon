@@ -15,6 +15,10 @@ pub const SOURCES: &[&str] = &[
     include_str!("../kernels/residual.cu"),
     include_str!("../kernels/fp.cu"),
     include_str!("../kernels/index.cu"),
+    include_str!("../kernels/reductions.cu"),
+    include_str!("../kernels/streams.cu"),
+    include_str!("../kernels/routed.cu"),
+    include_str!("../kernels/parallel.cu"),
     include_str!("../kernels/embed.cu"),
 ];
 

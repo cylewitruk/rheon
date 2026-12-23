@@ -51,6 +51,13 @@ jobs:
         run: |
           c++ -std=c++20 -ffp-contract=off crates/rheon-backend-cuda/tools/base-host.cpp -o "$RUNNER_TEMP/base-host"
           "$RUNNER_TEMP/base-host"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+      - name: Check the device fixtures on CPU stand-ins
+        run: >-
+          cargo nextest run --locked --all-features -p rheon-arch-qwen4 -p rheon-arch-deepseek4
+          --test devices --run-ignored only -E 'test(/^reference::/)'
       - name: Cache pinned NVIDIA archives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

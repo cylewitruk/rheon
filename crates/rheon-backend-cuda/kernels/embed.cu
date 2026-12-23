@@ -70,9 +70,9 @@ extern "C" __global__ void ngram_kept(const u32* tokens, const u32* kept, const 
                 keys += k * k;                                                                                                    \
             }                                                                                                                     \
             const float n = (float)width;                                                                                         \
-            const float r = 1.0f / sqrtf(own / n + eps), q = 1.0f / sqrtf(keys / n + eps);                                        \
+            const float r = 1.0f / __fsqrt_rn(own / n + eps), q = 1.0f / __fsqrt_rn(keys / n + eps);                              \
             const float d = dot * (r * q) * scale;                                                                                \
-            gate = sigmoid(copysignf(sqrtf(maximum(fabsf(d), least)), d));                                                        \
+            gate = sigmoid(copysignf(__fsqrt_rn(maximum(fabsf(d), least)), d));                                                   \
         }                                                                                                                         \
         __syncthreads();                                                                                                          \
         for (u64 i = threadIdx.x; i < width; i += blockDim.x) {                                                                   \

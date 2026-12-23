@@ -57,7 +57,7 @@ CONV(bf16)
 __device__ __forceinline__ void unit(const float* x, float* out, u64 width, float scale) {
     float sum = -0.0f;
     for (u64 i = 0; i < width; ++i) sum += x[i] * x[i];
-    float inverse = 1.0f / sqrtf(sum + 1e-6f);
+    float inverse = 1.0f / __fsqrt_rn(sum + 1e-6f);
     for (u64 i = 0; i < width; ++i) out[i] = (x[i] * inverse) * scale;
 }
 
@@ -97,7 +97,7 @@ __device__ __forceinline__ float recur(float* row, const float* decay, u32 per_k
             const u64 at = r * 3 * width;                                                                                         \
             if (i == 0) {                                                                                                         \
                 for (u64 j = 0; j < dim; ++j) raw[j] = load_##T(mixed, at + h * dim + j);                                         \
-                unit(raw, q, dim, 1.0f / sqrtf((float)dim));                                                                      \
+                unit(raw, q, dim, 1.0f / __fsqrt_rn((float)dim));                                                                 \
                 for (u64 j = 0; j < dim; ++j) raw[j] = load_##T(mixed, at + width + h * dim + j);                                 \
                 unit(raw, k, dim, 1.0f);                                                                                          \
                 for (u64 j = 0; j < dim; ++j) {                                                                                   \
@@ -113,7 +113,7 @@ __device__ __forceinline__ float recur(float* row, const float* decay, u32 per_k
             if (i == 0) {                                                                                                         \
                 float sum = -0.0f;                                                                                                \
                 for (u64 j = 0; j < dim; ++j) sum += y[j] * y[j];                                                                 \
-                inverse = 1.0f / sqrtf(sum / (float)dim + eps);                                                                   \
+                inverse = 1.0f / __fsqrt_rn(sum / (float)dim + eps);                                                              \
             }                                                                                                                     \
             __syncthreads();                                                                                                      \
             float gate = sigmoid(load_##T(gates, r * width + h * dim + i));                                                       \
@@ -131,12 +131,12 @@ DELTA(bf16)
 
 // Gated delta: block `h` a value head, thread `i` < `value_dim`. Value head h reads key head `h / group`. Per row: q and k from
 // `mixed` (`q | k | v`), divided by their length (q also by sqrt(key_dim)); decay `exp(-exp(A_log[h]) · softplus(a[h] + bias[h]))`;
-// beta `T(sigmoid(b[h]))`; `n = T(norm · T(y · inverse RMS))`; `out = T(silu(z) · n)`.
+// beta `T(sigmoid(b[h]))`; `n = T(norm · T(y · inverse RMS))`; `out = T(gate(z) · n)`, with a SiLU or sigmoid gate.
 #define GATED(T)                                                                                                                  \
     extern "C" __global__ void gated_##T(const void* mixed, const void* z, const void* strengths, const void* inputs,            \
                                          const float* decay_log, const float* bias, const float* norm, float* state,              \
                                          float* states, void* out, u64 rows, u64 key_heads, u64 value_heads, u64 key_dim,         \
-                                         u64 value_dim, float eps, u32 every_row) {                                               \
+                                         u64 value_dim, float eps, u32 every_row, u32 sigmoid_gate) {                             \
         __shared__ float q[MAX_DIM], k[MAX_DIM], raw[MAX_DIM], y[MAX_DIM];                                                        \
         __shared__ float decay, beta, inverse;                                                                                    \
         u64 h = blockIdx.x, i = threadIdx.x;                                                                                      \
@@ -147,7 +147,7 @@ DELTA(bf16)
             const u64 at = r * channels;                                                                                          \
             if (i == 0) {                                                                                                         \
                 for (u64 j = 0; j < key_dim; ++j) raw[j] = load_##T(mixed, at + g * key_dim + j);                                 \
-                unit(raw, q, key_dim, 1.0f / sqrtf((float)key_dim));                                                              \
+                unit(raw, q, key_dim, 1.0f / __fsqrt_rn((float)key_dim));                                                         \
                 for (u64 j = 0; j < key_dim; ++j) raw[j] = load_##T(mixed, at + keys + g * key_dim + j);                          \
                 unit(raw, k, key_dim, 1.0f);                                                                                      \
                 float input = load_##T(inputs, r * value_heads + h) + bias[h];                                                    \
@@ -161,12 +161,13 @@ DELTA(bf16)
             if (i == 0) {                                                                                                         \
                 float sum = -0.0f;                                                                                                \
                 for (u64 j = 0; j < value_dim; ++j) sum += y[j] * y[j];                                                           \
-                inverse = 1.0f / sqrtf(sum / (float)value_dim + eps);                                                             \
+                inverse = 1.0f / __fsqrt_rn(sum / (float)value_dim + eps);                                                        \
             }                                                                                                                     \
             __syncthreads();                                                                                                      \
             float n = round_##T(norm[i] * round_##T(y[i] * inverse));                                                             \
             float gate = load_##T(z, r * values + h * value_dim + i);                                                             \
-            store_##T(out, r * values + h * value_dim + i, (gate * sigmoid(gate)) * n);                                           \
+            float scale = sigmoid_gate ? sigmoid(gate) : gate * sigmoid(gate);                                                    \
+            store_##T(out, r * values + h * value_dim + i, scale * n);                                                            \
             if (every_row) {                                                                                                      \
                 float* slot = states + ((r * value_heads + h) * value_dim + i) * key_dim;                                         \
                 for (u64 j = 0; j < key_dim; ++j) slot[j] = own[j];                                                               \

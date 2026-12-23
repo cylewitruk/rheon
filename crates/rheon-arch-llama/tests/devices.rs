@@ -279,3 +279,74 @@ mod metal {
 mod cuda {
     on_each_device!(rheon_backend_cuda::Backend::new().unwrap(), #[ignore = "needs a CUDA device"]);
 }
+
+/// Fixed token ids keep later inputs identical even when two devices would choose different tokens.
+mod capture {
+    use std::{env, fs, path::PathBuf, sync::Arc};
+
+    use rheon_arch_llama as llama;
+    use rheon_core::{DType, Dense, Sequence, TensorDesc, TensorFile};
+    use rheon_decoder::spec;
+    use rheon_testing::steps;
+    use rheon_weights_safetensors::{Checkpoint, save_new};
+
+    use super::Runs;
+
+    /// Record each input and its full row of logits from a dense checkpoint.
+    fn record<B: Runs>(backend: B) {
+        let dir = PathBuf::from(env::var_os("LLAMA_CHECKPOINT").expect("LLAMA_CHECKPOINT"));
+        let out = PathBuf::from(env::var_os("LLAMA_CAPTURE").expect("LLAMA_CAPTURE"));
+        let inputs: Vec<Vec<u32>> =
+            serde_json::from_str(&env::var("LLAMA_STEPS").expect("LLAMA_STEPS")).unwrap();
+        assert!(!inputs.is_empty() && inputs.iter().all(|step| !step.is_empty()));
+
+        let config = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let resolved = llama::spec(&config).unwrap().resolve().unwrap();
+        let backend = Arc::new(backend);
+        let tensors = Checkpoint::read(&dir).unwrap();
+        let model = spec::build(resolved, Arc::clone(&backend), &Dense, &tensors).unwrap();
+        drop(tensors);
+
+        let mut sequence = Sequence::new(model.state().unwrap());
+        let mut capture = TensorFile::default();
+        for (step, tokens) in inputs.iter().enumerate() {
+            let logits = steps::step(
+                &*backend,
+                (&model, model.config()),
+                &mut sequence,
+                tokens,
+                None,
+            );
+            let rows = tokens.len();
+            capture
+                .insert(
+                    format!("steps.{step}.tokens"),
+                    TensorDesc::new(DType::U32, [rows]),
+                    tokens.iter().flat_map(|id| id.to_le_bytes()).collect(),
+                )
+                .unwrap();
+            capture
+                .insert(
+                    format!("steps.{step}.logits"),
+                    TensorDesc::new(DType::F32, [rows, config.vocab]),
+                    logits.into_iter().flat_map(f32::to_le_bytes).collect(),
+                )
+                .unwrap();
+        }
+        save_new(&out, &capture).unwrap();
+    }
+
+    /// Capture on the host for comparison.
+    #[test]
+    #[ignore = "needs a dense Llama checkpoint"]
+    fn cpu() {
+        record(rheon_backend_cpu::Backend::new());
+    }
+
+    /// Capture on the selected CUDA device.
+    #[test]
+    #[ignore = "needs a dense Llama checkpoint and a CUDA device"]
+    fn cuda() {
+        record(rheon_backend_cuda::Backend::new().unwrap());
+    }
+}

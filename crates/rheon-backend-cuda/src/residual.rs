@@ -3,16 +3,17 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Result,
+    Result, TensorDesc,
     backend::{Backend as _, Batch as _},
     ir::Mix,
 };
 use rheon_layers::{
     base::NormParams,
     residual::{
-        ExactResidual, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
-        Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams, WriteBack, check_enter,
-        check_exit, check_merge, check_start, plain_exit, previous_pre,
+        ExactResidual, GatedParams, GatedStreams, GatedWeights, HyperConnections, HyperParams,
+        HyperWeights, Merge, MixesFrom, NormRounding, Plain, PlainParams, PlainWeights, PreFrom,
+        Residual, Streams, WriteBack, check_enter, check_exit, check_gated, check_gated_exit,
+        check_merge, check_start, plain_exit, previous_pre,
     },
 };
 
@@ -20,6 +21,7 @@ use crate::{
     Backend, Batch, Buffer,
     base::{Element, Family, launch_over, record, record_norm, u64_of},
     kernels::Arg,
+    matrix::Kind,
     memory::Allocation,
     tables::table,
 };
@@ -321,3 +323,122 @@ impl Residual<HyperConnections> for Backend {
 
 /// Every row is computed on its own, in a fixed order.
 impl ExactResidual<HyperConnections> for Backend {}
+
+impl Residual<GatedStreams> for Backend {
+    fn start(
+        &self,
+        batch: &mut Batch,
+        p: &GatedParams,
+        x: &Buffer,
+        streams: &mut Buffer,
+    ) -> Result<()> {
+        self.repeated(batch, p, x, streams)
+    }
+
+    fn enter(
+        &self,
+        batch: &mut Batch,
+        p: &GatedParams,
+        w: &GatedWeights<Self>,
+        streams: &Buffer,
+        _: Option<&Mix<Self>>,
+        input: &mut Buffer,
+    ) -> Result<Mix<Self>> {
+        let rows = check_gated(p, w, true, streams, input)?;
+        let inject = self.alloc_unset(&p.inject(rows))?;
+        self.gated_mix(batch, p, w, streams, input, Some(&inject))?;
+        Ok(Mix::Buffers(vec![inject]))
+    }
+
+    fn exit(
+        &self,
+        batch: &mut Batch,
+        p: &GatedParams,
+        streams: &Buffer,
+        output: &Buffer,
+        mix: &Mix<Self>,
+        next: &mut Buffer,
+    ) -> Result<()> {
+        let (rows, inject) = check_gated_exit::<Self>(p, streams, output, mix, next)?;
+        let t = Element::new(p.dtype)?;
+        let family = Family::new("inject_f32", "inject_bf16");
+        let n = rows * p.width()?;
+        let mut args = vec![
+            Arg::input(streams),
+            Arg::input(output),
+            Arg::input(inject),
+            Arg::output(next),
+        ];
+        args.extend([n, p.streams, p.hidden].map(|v| Arg::U64(u64_of(v))));
+        record(batch, launch_over(self, t, family, n, args)?);
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        batch: &mut Batch,
+        p: &GatedParams,
+        w: &GatedWeights<Self>,
+        streams: &Buffer,
+        _: Option<&Mix<Self>>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_gated(p, w, false, streams, out)?;
+        self.gated_mix(batch, p, w, streams, out, None)
+    }
+}
+
+impl Backend {
+    /// Normalize each stream, project the low-rank gates and optional injection, then average gated channels.
+    fn gated_mix(
+        &self,
+        batch: &mut Batch,
+        p: &GatedParams,
+        w: &GatedWeights<Self>,
+        streams: &Buffer,
+        out: &Buffer,
+        inject: Option<&Buffer>,
+    ) -> Result<()> {
+        let t = Element::new(p.dtype)?;
+        let kind = Kind::of(w.stored)?;
+        let width = p.width()?;
+        let rows = t.rows(streams, width)?;
+        let norm = NormParams {
+            dtype: p.dtype,
+            width: p.hidden,
+            eps: p.norm_eps,
+        };
+        let normed = self.alloc_unset(&TensorDesc::new(p.dtype, [rows, width]))?;
+        let low = self.alloc_unset(&TensorDesc::new(p.dtype, [rows, p.rank]))?;
+        let shape = [rows, p.streams, p.hidden, p.rank].map(|n| Arg::U64(u64_of(n)));
+        batch.atomically(|batch| {
+            record_norm(self, batch, &norm, Some(&w.norm), [streams, &normed], false)?;
+            let mut args = vec![
+                Arg::input(&normed),
+                Arg::input(&w.down),
+                w.inject.as_ref().map_or(Arg::Null, Arg::input),
+                Arg::output(&low),
+                inject.map_or(Arg::Null, Arg::output),
+                kind.arg(),
+            ];
+            args.extend(shape.clone());
+            let family = Family::new("stream_low_f32", "stream_low_bf16");
+            record(
+                batch,
+                launch_over(self, t, family, rows * p.rank.max(p.streams), args)?,
+            );
+
+            let mut args = vec![
+                Arg::input(&normed),
+                Arg::input(&w.up),
+                Arg::input(&low),
+                Arg::output(out),
+                kind.arg(),
+            ];
+            args.extend(shape);
+            let family = Family::new("stream_mean_f32", "stream_mean_bf16");
+            record(batch, launch_over(self, t, family, rows * p.hidden, args)?);
+            Ok(())
+        })
+    }
+}

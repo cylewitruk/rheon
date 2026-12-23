@@ -122,6 +122,13 @@ struct Decoding {
     u64 biases;
 };
 
+// An index spans at most four bytes, including the format's trailing padding.
+__device__ __forceinline__ u32 affine_index(const unsigned char* indices, u64 start, u32 width) {
+    const unsigned char* p = indices + (start >> 3);
+    u32 word = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+    return (word >> (u32)(start & 7)) & ((1u << width) - 1u);
+}
+
 // Group `i % most` of matrix `i / most` of `count`: its entry's scale and bias, their bits as they are. An index lies in the 4 bytes
 // from the one it starts in.
 extern "C" __global__ void affine_decode(const Decoding* matrices, unsigned char* scratch, u64 count, u64 most) {
@@ -130,10 +137,7 @@ extern "C" __global__ void affine_decode(const Decoding* matrices, unsigned char
     const Decoding m = matrices[i / most];
     u64 g = i % most;
     if (g >= m.groups) return;
-    u64 start = (u64)m.offset + g * m.width;
-    const unsigned char* p = m.indices + (start >> 3);
-    u32 word = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-    u64 at = (word >> (u32)(start & 7)) & ((1u << m.width) - 1u);
+    u64 at = affine_index(m.indices, (u64)m.offset + g * m.width, m.width);
     if (m.size == 2) {
         const u16* entry = (const u16*)m.palette + 2 * at;
         ((u16*)(scratch + m.scales))[g] = entry[0];
