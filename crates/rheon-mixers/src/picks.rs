@@ -14,6 +14,45 @@ use rheon_layers::{
     base::{CopyRows, load},
 };
 
+/// Pooled score and query extents.
+#[derive(Debug, thiserror::Error)]
+pub enum PickError {
+    /// The block count does not fit the index type.
+    #[error("{count} blocks exceed the index space")]
+    Blocks {
+        /// Number of entries.
+        count: usize,
+    },
+    /// The scorer expects one kind of pooled key.
+    #[error("{count} kinds of pooled keys for a scorer of one")]
+    Kinds {
+        /// Number of entries.
+        count: usize,
+    },
+    /// The row range overflows.
+    #[error("rows {start} + {count}")]
+    Span {
+        /// Starting offset.
+        start: usize,
+        /// Number of entries.
+        count: usize,
+    },
+    /// The pooled keys do not cover the requested rows.
+    #[error("{held} pooled keys for rows through {end}")]
+    Keys {
+        /// Available rows.
+        held: usize,
+        /// Exclusive end.
+        end: usize,
+    },
+    /// The query count differs from the row count.
+    #[error("queries of other than {rows} rows")]
+    Queries {
+        /// Number of rows.
+        rows: usize,
+    },
+}
+
 /// One sequence's rows of a step, and the pooled keys of its blocks, oldest first, through the last that the step completes, or more.
 #[derive(Debug)]
 pub struct IndexedRows<'a, B: Backend> {
@@ -85,7 +124,7 @@ impl<B: PickBest> BlockSelector<B> for Best {
         out: &mut B::Buffer,
     ) -> Result<()> {
         let words: Vec<u32> = (counts.iter())
-            .map(|&c| u32::try_from(c).map_err(|_| Error::Shape(format!("{c} blocks"))))
+            .map(|&c| u32::try_from(c).map_err(|_| Error::mismatch(PickError::Blocks { count: c })))
             .collect::<Result<_>>()?;
         let held = load::u32s(b, &words)?;
         let params = PickParams {
@@ -175,10 +214,9 @@ fn one_kind<'p, 'a, B: Backend>(
 ) -> Result<&'p [CacheRows<'a, B>]> {
     match pooled {
         [keys] => Ok(keys),
-        _ => Err(Error::Shape(format!(
-            "{} kinds of pooled keys for a scorer of one",
-            pooled.len()
-        ))),
+        _ => Err(Error::mismatch(PickError::Kinds {
+            count: pooled.len(),
+        })),
     }
 }
 
@@ -221,12 +259,10 @@ fn check_sequences<B: Backend>(
         let end = start
             .checked_add(count)
             .filter(|&end| end <= UNPICKED as usize);
-        let end = end.ok_or_else(|| Error::Shape(format!("rows {start} + {count}")))?;
+        let end = end.ok_or_else(|| Error::mismatch(PickError::Span { start, count }))?;
         let held = scorer.held(&s.pooled)?;
         if held < end / index.block {
-            return Err(Error::Shape(format!(
-                "{held} pooled keys for rows through {end}"
-            )));
+            return Err(Error::mismatch(PickError::Keys { held, end }));
         }
         rows = rows.saturating_add(count);
     }
@@ -330,7 +366,7 @@ pub fn pick_places<B: RectifiedScores + PickBest + ExpandBlocks + CopyRows>(
     let rows = check_sequences(index, &scorer, sequences)?;
     let width = index.heads * index.dim;
     if TensorDesc::count_rows(dtype, width, queries.byte_len())? != rows {
-        return Err(Error::Shape(format!("queries of other than {rows} rows")));
+        return Err(Error::mismatch(PickError::Queries { rows }));
     }
 
     let selector = Best(BlockOrder::ByPlace);

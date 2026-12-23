@@ -6,6 +6,69 @@ use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Profile, Result, Tens
 
 use crate::attn::{CacheRows, PooledIndex, Span, UNPICKED, check_rows};
 
+/// Index spans, score operands and ranking counts.
+#[derive(Debug, thiserror::Error)]
+pub enum IndexError {
+    /// A span exceeds the pick index space.
+    #[error("rows {start} + {rows}")]
+    Span {
+        /// Starting offset.
+        start: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// Ranked rows require block identifiers.
+    #[error("no ids for {ranked} rows that rank")]
+    MissingIds {
+        /// Rows to rank.
+        ranked: usize,
+    },
+    /// The rectified head width is zero or overflows.
+    #[error("invalid rectified scores for {params:?}")]
+    Rectified {
+        /// Supplied settings.
+        params: RectifiedParams,
+    },
+    /// Sequence spans do not cover the input.
+    #[error("{total} rows of sequences for {rows} rows")]
+    Sequences {
+        /// Combined row count.
+        total: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The score head width is zero or overflows.
+    #[error("invalid scores for {params:?}")]
+    Scores {
+        /// Supplied settings.
+        params: ScoreParams,
+    },
+    /// Weight and query row counts differ.
+    #[error("{weighted} rows of weights for {rows}")]
+    Weights {
+        /// Number of weight rows.
+        weighted: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// Each query row needs a count.
+    #[error("{actual} counts for {rows} rows")]
+    Counts {
+        /// Observed value.
+        actual: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// Scores exceed the available places.
+    #[error("{actual} scores for {places} places")]
+    Places {
+        /// Observed value.
+        actual: usize,
+        /// Available places.
+        places: usize,
+    },
+}
+
 /// The order in which a row reads the blocks it keeps; it also says which rows rank ([`PooledIndex::ranks`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlockOrder {
@@ -114,7 +177,10 @@ pub fn check_expand_blocks<B: Backend>(
         // The last place must fit a pick.
         let end = span.start.checked_add(span.rows);
         if end.is_none_or(|end| end > UNPICKED as usize) {
-            return Err(Error::Shape(format!("rows {} + {}", span.start, span.rows)));
+            return Err(Error::mismatch(IndexError::Span {
+                start: span.start,
+                rows: span.rows,
+            }));
         }
         rows = rows.saturating_add(span.rows);
         ranked += (span.start..span.start + span.rows)
@@ -124,7 +190,7 @@ pub fn check_expand_blocks<B: Backend>(
     match ids {
         Some(ids) => TensorDesc::new(DType::U32, [ranked, keep]).check_bytes(ids.byte_len())?,
         None if ranked > 0 => {
-            return Err(Error::Shape(format!("no ids for {ranked} rows that rank")));
+            return Err(Error::mismatch(IndexError::MissingIds { ranked }));
         }
         None => {}
     }
@@ -172,7 +238,7 @@ pub fn check_rectified_scores<B: Backend>(
     out: &B::Buffer,
 ) -> Result<usize> {
     let width = params.heads.checked_mul(params.dim).filter(|&w| w > 0);
-    let width = width.ok_or_else(|| Error::Shape(format!("{params:?}")))?;
+    let width = width.ok_or_else(|| Error::mismatch(IndexError::Rectified { params: *params }))?;
     let rows = check_rows(params.dtype, slice::from_ref(queries), width)?;
     TensorDesc::new(DType::F32, [rows, params.places]).check_bytes(out.byte_len())?;
     let keys = check_sequences(params.dtype, params.dim, sequences, rows)?;
@@ -194,9 +260,7 @@ fn check_sequences<B: Backend>(
         .iter()
         .fold(0_usize, |n, s| n.saturating_add(s.rows));
     if total != rows {
-        return Err(Error::Shape(format!(
-            "{total} rows of sequences for {rows} rows"
-        )));
+        return Err(Error::mismatch(IndexError::Sequences { total, rows }));
     }
     Ok(keys)
 }
@@ -299,13 +363,11 @@ pub fn check_index_scores<B: Backend>(
     out: &B::Buffer,
 ) -> Result<usize> {
     let width = params.heads.checked_mul(params.dim).filter(|&w| w > 0);
-    let width = width.ok_or_else(|| Error::Shape(format!("{params:?}")))?;
+    let width = width.ok_or_else(|| Error::mismatch(IndexError::Scores { params: *params }))?;
     let rows = check_rows(params.dtype, slice::from_ref(queries), width)?;
     let weighted = check_rows(params.dtype, slice::from_ref(weights), params.heads)?;
     if weighted != rows {
-        return Err(Error::Shape(format!(
-            "{weighted} rows of weights for {rows}"
-        )));
+        return Err(Error::mismatch(IndexError::Weights { weighted, rows }));
     }
     TensorDesc::new(DType::F32, [rows, params.places]).check_bytes(out.byte_len())?;
     let keys = check_sequences(params.dtype, params.dim, sequences, rows)?;
@@ -322,19 +384,19 @@ fn check_counts<B: Backend>(
 ) -> Result<()> {
     let rows: usize = sequences.iter().map(|s| s.rows).sum();
     if counts.len() != rows {
-        return Err(Error::Shape(format!(
-            "{} counts for {rows} rows",
-            counts.len()
-        )));
+        return Err(Error::mismatch(IndexError::Counts {
+            actual: counts.len(),
+            rows,
+        }));
     }
     let mut counts = counts.iter();
     for (s, &keys) in sequences.iter().zip(keys) {
         for &count in counts.by_ref().take(s.rows) {
             if count.min(keys) > places {
-                return Err(Error::Shape(format!(
-                    "{} scores for {places} places",
-                    count.min(keys)
-                )));
+                return Err(Error::mismatch(IndexError::Places {
+                    actual: count.min(keys),
+                    places,
+                }));
             }
         }
     }

@@ -1021,6 +1021,7 @@ dependencies = [
  "rheon-mixers",
  "rheon-states",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1051,6 +1052,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-core",
  "rheon-sample",
+ "thiserror",
 ]
 
 [[package]]
@@ -1060,6 +1062,7 @@ dependencies = [
  "rheon-core",
  "rheon-layers",
  "rheon-states",
+ "thiserror",
 ]
 
 [[package]]
@@ -1082,6 +1085,7 @@ dependencies = [
  "rheon-core",
  "rheon-layers",
  "rheon-testing",
+ "thiserror",
 ]
 
 [[package]]

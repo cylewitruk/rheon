@@ -23,6 +23,27 @@ use crate::{
     Part, ProductsOf, TokenPart, Work, part_number,
 };
 
+/// Part and declaration mismatches when assembling a resolved spec.
+#[derive(Debug, thiserror::Error)]
+pub enum AssemblyError {
+    /// A records-only declaration cannot be run.
+    #[error("part {at} runs declaration {declared}, of experts' records alone")]
+    Records {
+        /// Part index.
+        at: usize,
+        /// Model declaration.
+        declared: u32,
+    },
+    /// The part and declaration have different kinds.
+    #[error("part {at} of another kind than declaration {declared}")]
+    Kind {
+        /// Part index.
+        at: usize,
+        /// Model declaration.
+        declared: u32,
+    },
+}
+
 /// The model that a spec of choices `C` describes, its weights stored in format `Q`, its token parts' tables in memory or of rows `H`
 /// that the host gathers. Its settings are the resolved spec, shared with whoever runs it, whose layout each step borrows, and what
 /// loading found of it ([`Running`]).
@@ -385,9 +406,7 @@ where
     for (at, (work, &declared)) in layout.iter().zip(declared).enumerate() {
         let at = first + at;
         let Some((declaration, entry)) = &declarations[declared as usize] else {
-            return Err(Error::InvalidConfig(format!(
-                "part {at} runs declaration {declared}, of experts' records alone"
-            )));
+            return Err(Error::contract(AssemblyError::Records { at, declared }));
         };
         let work = match (work, declaration) {
             (Work::Mixer(uses), Work::Mixer((params, weights))) => {
@@ -408,9 +427,7 @@ where
                 Work::Tokens((*used, params.clone(), Arc::clone(weights)))
             }
             _ => {
-                return Err(Error::InvalidConfig(format!(
-                    "part {at} of another kind than declaration {declared}"
-                )));
+                return Err(Error::contract(AssemblyError::Kind { at, declared }));
             }
         };
         parts.push(Part {

@@ -439,7 +439,7 @@ fn the_path_takes_blocks_only_where_the_head_does_and_they_fit() {
         two
     );
     let below = path(&backend, with_term, size, two, termed(two) - 1);
-    assert_matches!(below, Err(Error::Unsupported(_)));
+    assert_matches!(below, Err(Error::Capability(_)));
     // A budget between the paths takes the blocks, for statistics alone and for a training step.
     let budget = usize::midpoint(room(two, added), room(Blocking::Whole, added));
     let alone = <Blocked as EndsStats<Backend, Dense>>::path;
@@ -460,13 +460,13 @@ fn the_path_takes_blocks_only_where_the_head_does_and_they_fit() {
     );
     assert_matches!(
         training(&backend, (&params, &None), size, (two, small), asked),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
     // A head that doesn't take blocks: the whole chunk if it fits, else nothing; and blocks are refused.
     let at_once = <AtOnceHead as EndsBack<Backend, Dense>>::path;
     assert_matches!(
         at_once(&backend, (&params, &None), size, (two, budget), asked),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
     let whole = room(Blocking::Whole, added);
     assert_eq!(
@@ -475,7 +475,7 @@ fn the_path_takes_blocks_only_where_the_head_does_and_they_fit() {
     );
     let x = values(DType::F32, shape.rows * shape.hidden, 10);
     let refused = stats::<AtOnceHead>(shape, DType::F32, (&x, &head_values(shape)), two);
-    assert_matches!(refused, Err(Error::Unsupported(_)));
+    assert_matches!(refused, Err(Error::Capability(_)));
 }
 
 /// A table head whose form holds less than its scores, as a tiled one would: its own room.
@@ -560,7 +560,7 @@ fn the_path_takes_a_forms_own_room_and_refuses_sizes_past_a_number() {
     let lean = <Lean as EndsStats<Backend, Dense>>::path(&backend, head, size, two, 1);
     assert_eq!(lean.unwrap(), two);
     let blocked = <Blocked as EndsStats<Backend, Dense>>::path(&backend, head, size, two, 1);
-    assert_matches!(blocked, Err(Error::Unsupported(_)));
+    assert_matches!(blocked, Err(Error::Capability(_)));
     // Rows too wide for a number of bytes: a shape error, before anything is made.
     let wide = [shape.rows, usize::MAX / 2];
     let asked = Asked {
@@ -574,7 +574,7 @@ fn the_path_takes_a_forms_own_room_and_refuses_sizes_past_a_number() {
         (two, usize::MAX),
         asked,
     );
-    assert_matches!(path, Err(Error::Shape(_)));
+    assert_matches!(path, Err(Error::Mismatch(_)));
 }
 
 /// The statistics of rows `x` against `shape`'s targets, scored by a head of weights `w` with term `record`, in blocks.
@@ -849,7 +849,7 @@ fn a_backwards_room_counts_what_its_terms_hold() {
         two
     );
     let below = path(&backend, (&params, &low_rank), size, (two, budget - 1), all);
-    assert_matches!(below, Err(Error::Unsupported(_)));
+    assert_matches!(below, Err(Error::Capability(_)));
 }
 
 #[test]
@@ -888,16 +888,16 @@ fn a_head_scores_in_its_rows_type_or_f32_and_takes_statistics_only_of_its_rows_t
     let size = [shape.rows, shape.hidden];
     assert_matches!(
         room(&params, &None, size, Blocking::Whole, Pass::Forward),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
     // Nor does it take a term, from when the term is given.
     let term = Some((head_term(shape), AddAt::Rounded));
     let check = <Blocked as Ends<Backend, Dense>>::check_terms::<LowRank>;
     assert_matches!(
         check(&Backend::new(), &params, &weights, &term),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
     // No other type scores.
     params.logits = Some(DType::I32);
-    assert_matches!(scored(&params), Err(Error::Unsupported(_)));
+    assert_matches!(scored(&params), Err(Error::Capability(_)));
 }

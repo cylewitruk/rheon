@@ -19,6 +19,7 @@ use rheon_core::{
     ir::{Bindings, Bound, Effect, PlanCtx, StepShape},
     lower::Arch,
 };
+use rheon_decoder::SharedError;
 use rheon_decoder::{
     Decoder, DecoderTerms, NoExperts, Overlaid,
     spec::{self, Declaration, Described, Passed, Spec, UsedState},
@@ -26,6 +27,7 @@ use rheon_decoder::{
 use rheon_layers::base::{
     Adapted, AddAt, LowRank, LowRankRecord, SavesTerms as _, TermRecords, Version, decode,
 };
+use rheon_testing::cause;
 use rheon_testing::values::near;
 use rheon_train::{Adam, CrossEntropy, Trainer};
 use rheon_weights_safetensors::Safetensors;
@@ -308,7 +310,10 @@ fn a_part_takes_its_declarations_slots_by_name_where_a_run_lacks_some() {
     // A term on keys that part 6 doesn't make is refused, naming it.
     let refused =
         reading().with_term_records::<LowRank>(records(&[("declared.0.keys.keys", 4, VALUES)]));
-    assert_matches!(refused.map(drop), Err(Error::InvalidConfig(why)) if why.contains("part 6"));
+    assert_matches!(
+        cause::<SharedError>(&refused.map(drop).unwrap_err()),
+        SharedError::Unused { part: 6, .. }
+    );
 }
 
 #[test]
@@ -343,7 +348,10 @@ fn terms_that_cant_be_read_together_are_refused() {
         ("declared.0.keys.queries", 1, QUERIES),
         ("parts.6.keys.queries", 2, QUERIES),
     ];
-    assert_matches!(refused(looped(), &both), Err(Error::InvalidConfig(why)) if why.contains("part 6"));
+    assert_matches!(
+        cause::<SharedError>(&refused(looped(), &both).unwrap_err()),
+        SharedError::Duplicate { part: 6, .. }
+    );
 
     // One that doesn't fit its product.
     assert_matches!(
@@ -354,7 +362,7 @@ fn terms_that_cant_be_read_together_are_refused() {
     // A declaration's terms on a model that runs it once, whose parts' addresses are as they were.
     assert_matches!(
         refused(copied(), &[("declared.0.keys.queries", 1, QUERIES)]),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
     let once = with(copied(), &[("parts.0.keys.queries", 1, QUERIES)]);
     let addresses: Vec<String> = (once.term_records().unwrap().keys())

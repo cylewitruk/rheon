@@ -2,7 +2,12 @@
 
 mod common;
 
-use std::assert_matches;
+use rheon_testing::cause;
+use std::{
+    assert_matches,
+    collections::BTreeMap,
+    num::{IntErrorKind, ParseIntError},
+};
 
 use common::{
     NAMED_TYPES, bits, buffer, empty, low_rank, matrix, read, round, rounded, run, term_usage,
@@ -10,15 +15,40 @@ use common::{
 };
 use rheon_backend_cpu::{Backend, Batch, Matrix};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, Error, Queue as _, Result, TensorDesc,
+    Backend as _, Completion as _, DType, Dense, Error, Queue as _, Result, TensorDesc, TensorView,
 };
 use rheon_layers::{
-    base::{AddAt, AddTerm as _, LowRank, NoTerm, Product, Term},
+    base::{AddAt, AddTerm as _, LowRank, NoTerm, Product, Term, TermFile as _, TermFileError},
     ffn::{
         FeedForward, SwigluActivation as _, SwigluArithmetic, SwigluParams, SwigluTerms,
         SwigluWeights,
     },
 };
+
+/// Invalid factor metadata keeps the key and the parser's original cause.
+#[test]
+fn malformed_factor_numbers_preserve_their_source() {
+    let backend = Backend::new();
+    let view = || TensorView::new(TensorDesc::new(DType::F32, [1, 1]), &[0; 4]).unwrap();
+    let fields = BTreeMap::from([("a", view()), ("b", view())]);
+
+    for key in ["rank", "scale"] {
+        let mut metadata = BTreeMap::from([("rank", "1"), ("scale", "3f800000")]);
+        metadata.insert(key, "?");
+        let error = LowRank::read(&backend, &fields, &metadata)
+            .map(drop)
+            .unwrap_err();
+
+        assert_matches!(
+            cause::<TermFileError>(&error),
+            TermFileError::Number { key: field, .. } if *field == key
+        );
+        assert_eq!(
+            cause::<ParseIntError>(&error).kind(),
+            &IntErrorKind::InvalidDigit
+        );
+    }
+}
 
 fn fixture(name: &str) -> Vec<f32> {
     common::fixture("reference_terms", name)
@@ -165,7 +195,7 @@ fn a_biased_product_adds_its_bias_then_its_term() {
     // Inside a biased product's rounding isn't taken yet.
     let term = Some((&record, AddAt::Inside));
     let inside = product::<LowRank>(t, (&m, Some(&bias)), term, &[1.0]);
-    assert_matches!(inside, Err(Error::Unsupported(_)));
+    assert_matches!(inside, Err(Error::Capability(_)));
 }
 
 #[test]
@@ -223,7 +253,7 @@ fn a_term_for_another_product_is_refused_whatever_its_bytes() {
     assert_matches!(got, Err(Error::Mismatch(_)));
     // Told the product is `[3, 2]`, which those factors fit: the matrix says otherwise.
     let told = product_as::<LowRank>((t, [3, 2]), (&m, None), term, &values(t, 8, 13));
-    assert_matches!(told, Err(Error::Shape(_)));
+    assert_matches!(told, Err(Error::Mismatch(_)));
 }
 
 #[test]

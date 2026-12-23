@@ -383,12 +383,12 @@ fn experts_whose_rows_are_others_are_refused() {
     // Rows of 16 values of f32 have as many bytes as those of 32 of bf16.
     assert!(toy_of(&f, routed_as(&f, T, HIDDEN)).is_ok());
     let other = routed_as(&f, DType::F32, HIDDEN / 2);
-    assert_matches!(toy_of(&f, other).err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(toy_of(&f, other).err(), Some(Error::Mismatch(_)));
     // The same of a router alone, with a matrix that fits it.
     let mut other = routed(&f);
     other.route.dtype = DType::F32;
     other.route.hidden = HIDDEN / 2;
     let matrix = Buffer::from_f32s(&vec![0.0; EXPERTS * HIDDEN / 2]);
     other.routers.get_mut(&0).unwrap().matrix = matrix;
-    assert_matches!(toy_of(&f, other).err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(toy_of(&f, other).err(), Some(Error::Mismatch(_)));
 }

@@ -14,6 +14,8 @@ use rheon_core::{
     lower::{Arch, Lower},
     pass::{self, Pass as _},
 };
+use rheon_decoder::spec::Difference;
+use rheon_decoder::spec::ExpertSpecError;
 use rheon_decoder::{
     Decoder, Gated, GatedWeights, Layout, Loaded, Model, NoDraft, NoTokens, Part, ProductsOf,
     Routed, Table, TableParams, TableWeights, Work,
@@ -36,6 +38,7 @@ use rheon_layers::{
 };
 use rheon_mixers::Attention;
 use rheon_parallel_expert::{ExpertParallel, Placement};
+use rheon_testing::cause;
 use rheon_transport::inproc;
 
 use made::{
@@ -380,7 +383,7 @@ fn a_shared_expert_whose_place_in_the_sum_isnt_its_experts_is_refused() {
     for config in [[true, false, false, false], [false, true, false, false]] {
         assert_matches!(
             toy(config).map(|_| ()),
-            Err(Error::InvalidConfig(_)),
+            Err(Error::Request(_)),
             "{config:?}"
         );
     }
@@ -392,7 +395,7 @@ fn a_plan_whose_block_takes_the_shared_term_otherwise_is_refused() {
     let own = plan(&toy);
     toy.accepts(&own).unwrap();
     let other = toy_plan_without_term();
-    assert_matches!(toy.accepts(&other), Err(Error::InvalidConfig(_)));
+    assert_matches!(toy.accepts(&other), Err(Error::Contract(_)));
 }
 
 /// The plan of the same layout whose shared expert is added after its experts' sum.
@@ -464,7 +467,7 @@ fn a_combine_of_one_part_twice_is_refused() {
     let toy = toy([true, true, false, false]).unwrap();
     let split = split(&toy, plan(&toy));
     toy.accepts(&split).unwrap();
-    assert_matches!(toy.accepts(&repeated(split)), Err(Error::InvalidConfig(_)));
+    assert_matches!(toy.accepts(&repeated(split)), Err(Error::Contract(_)));
 }
 
 /// `plan` with its second shared feed named as the first use's, still of the second use's rows.
@@ -480,13 +483,10 @@ fn relabeled(mut plan: StepPlan<Backend>) -> StepPlan<Backend> {
 #[test]
 fn a_shared_term_named_as_another_uses_is_refused_whole_and_split() {
     let toy = toy([true, true, true, false]).unwrap();
-    assert_matches!(
-        toy.accepts(&relabeled(plan(&toy))),
-        Err(Error::InvalidConfig(_))
-    );
+    assert_matches!(toy.accepts(&relabeled(plan(&toy))), Err(Error::Contract(_)));
     let split = split(&toy, plan(&toy));
     toy.accepts(&split).unwrap();
-    assert_matches!(toy.accepts(&relabeled(split)), Err(Error::InvalidConfig(_)));
+    assert_matches!(toy.accepts(&relabeled(split)), Err(Error::Contract(_)));
 }
 
 /// `plan` with its second use's experts' sum reading the first use's rows and shared term, by its own route.
@@ -503,12 +503,9 @@ fn crossed(mut plan: StepPlan<Backend>) -> StepPlan<Backend> {
 #[test]
 fn experts_routed_by_another_uses_route_are_refused_whole_and_split() {
     let toy = toy([true, true, true, false]).unwrap();
-    assert_matches!(
-        toy.accepts(&crossed(plan(&toy))),
-        Err(Error::InvalidConfig(_))
-    );
+    assert_matches!(toy.accepts(&crossed(plan(&toy))), Err(Error::Contract(_)));
     let split = split(&toy, crossed(plan(&toy)));
-    assert_matches!(toy.accepts(&split), Err(Error::InvalidConfig(_)));
+    assert_matches!(toy.accepts(&split), Err(Error::Contract(_)));
 }
 
 /// `plan` with the experts' sum of its first use of the layer taking no shared term.
@@ -546,20 +543,17 @@ fn a_layer_used_with_and_without_a_shared_expert_takes_its_term_only_where_it_ha
     step(&toy, &Arch(&toy), own);
     assert_matches!(
         toy.accepts(&without_first_term(plan(&toy))),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Contract(_))
     );
 }
 
 #[test]
 fn a_shared_term_of_other_rows_than_its_experts_is_refused_whole_and_split() {
     let toy = toy([true, true, false, false]).unwrap();
-    assert_matches!(
-        toy.accepts(&miswired(plan(&toy))),
-        Err(Error::InvalidConfig(_))
-    );
+    assert_matches!(toy.accepts(&miswired(plan(&toy))), Err(Error::Contract(_)));
     let split = split(&toy, plan(&toy));
     toy.accepts(&split).unwrap();
-    assert_matches!(toy.accepts(&miswired(split)), Err(Error::InvalidConfig(_)));
+    assert_matches!(toy.accepts(&miswired(split)), Err(Error::Contract(_)));
 }
 
 /// `plan`, its `nth` experts' sum and the shared expert added after it fused into one stage.
@@ -682,7 +676,7 @@ fn products_use_the_weights_the_model_chooses_by_shape_whole_and_split() {
             let changed = changed(made(), at);
             assert_matches!(
                 toy.accepts(&changed),
-                Err(Error::InvalidConfig(_)),
+                Err(Error::Contract(_)),
                 "stage {at}, split {splits}"
             );
         }
@@ -716,11 +710,11 @@ fn a_fused_sum_and_shared_expert_take_their_parts_weights_each() {
         let stored = RecordArithmetic::default();
         assert_matches!(
             twice.accepts(&with_other(true, stored.clone())),
-            Err(Error::InvalidConfig(_))
+            Err(Error::Contract(_))
         );
         assert_matches!(
             twice.accepts(&with_other(false, stored)),
-            Err(Error::InvalidConfig(_))
+            Err(Error::Contract(_))
         );
 
         // Its shared weights are its own part's, never the other use's.
@@ -730,7 +724,7 @@ fn a_fused_sum_and_shared_expert_take_their_parts_weights_each() {
         let swapped = with_other(false, chosen(ProductsOf::Feed(other)));
         assert_matches!(
             twice.accepts(&swapped),
-            Err(Error::InvalidConfig(_)),
+            Err(Error::Contract(_)),
             "use {nth}"
         );
     }
@@ -738,7 +732,7 @@ fn a_fused_sum_and_shared_expert_take_their_parts_weights_each() {
     // A shared expert in the sum isn't one added after it.
     let in_sum = toy([true, true, true, false]).unwrap();
     let summed = fused_in_sum(plan(&in_sum));
-    assert_matches!(in_sum.accepts(&summed), Err(Error::InvalidConfig(_)));
+    assert_matches!(in_sum.accepts(&summed), Err(Error::Contract(_)));
 }
 
 /// A SwiGLU of width `intermediate`, named as the toy's experts are, rounding once and weighing its picks on the activation if `weigh`.
@@ -932,7 +926,10 @@ fn a_packed_route_refuses_a_bias_to_pick_by() {
     let pick = |bias| PackedRoute::pick(&route(), bias);
     assert_eq!(pick(None).unwrap(), Vec::<f32>::new());
     let refused = pick(Some(bias()));
-    assert_matches!(refused, Err(Error::InvalidConfig(m)) if m.contains("takes none"));
+    assert_matches!(
+        cause::<ExpertSpecError>(&refused.unwrap_err()),
+        ExpertSpecError::Bias
+    );
     assert_eq!(Route::pick(&route(), Some(bias())).unwrap(), bias());
 }
 
@@ -942,5 +939,8 @@ fn ranks_compare_whether_a_router_picks_by_a_bias() {
     let (plain, biased) = (compared(None), compared(Some("bias")));
     spec::agree(&biased, &compared(Some("other"))).unwrap();
     let error = spec::agree(&plain, &biased).unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("router.pick"));
+    assert_eq!(
+        cause::<Difference>(&error).path,
+        "declarations.0.experts.settings.router.pick"
+    );
 }

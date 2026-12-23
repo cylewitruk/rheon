@@ -7,13 +7,80 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+use super::MoeError;
 use rheon_core::{
     Activations, Backend, Completion as _, DeviceBuffer as _, Error, Expert, ExpertCatalog,
-    ExpertParams, ExpertStore, Experts, LayerExperts, Layout, Lease, QuantFormat, RecordArithmetic,
-    Records, Result, Routing, TensorDesc,
+    ExpertKey, ExpertParams, ExpertStore, Experts, LayerExperts, Layout, Lease, PickId,
+    QuantFormat, RecordArithmetic, Records, Result, Routing, TensorDesc,
 };
 
 use crate::moe::{DeviceRoutes, ExactMoe, ExpertRows, MoeCombine, Own, RouterParams, Routes};
+
+/// Device routing, leases and expert list requirements.
+#[derive(Debug, thiserror::Error)]
+pub enum RoutedError {
+    /// Rows disagree on pick count.
+    #[error("route rows disagree on the number of picks (first has {top})")]
+    Width {
+        /// Picks per row.
+        top: usize,
+    },
+    /// A pick is duplicated or absent from the route.
+    #[error("{pick:?} of {key:?} isn't in the route, or is repeated")]
+    Pick {
+        /// Expert pick.
+        pick: PickId,
+        /// Requested key.
+        key: ExpertKey,
+    },
+    /// An expert record has not finished loading.
+    #[error("{key:?} is still loading")]
+    Loading {
+        /// Requested key.
+        key: ExpertKey,
+    },
+    /// An expert is repeated or belongs to another list.
+    #[error("{key:?} in a list of {count} experts of layer {layer:?}")]
+    List {
+        /// Requested key.
+        key: ExpertKey,
+        /// Number of entries.
+        count: usize,
+        /// Layer index.
+        layer: Option<u16>,
+    },
+    /// The route size overflows.
+    #[error("{router:?} for {rows} rows")]
+    Rows {
+        /// Router settings.
+        router: RouterParams,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The router and list have different expert counts.
+    #[error("{router:?} for {count} experts")]
+    Experts {
+        /// Router settings.
+        router: RouterParams,
+        /// Number of entries.
+        count: usize,
+    },
+    /// The backend cannot start experts early.
+    #[error("experts that start early")]
+    Early,
+    /// The backend cannot route on device.
+    #[error("experts by a route on the device")]
+    Device,
+    /// The layer has no expert list.
+    #[error("no list of layer {layer}")]
+    MissingList {
+        /// Layer index.
+        layer: u16,
+    },
+    /// The backend requires a host route.
+    #[error("experts without a route on the host")]
+    Host,
+}
 
 /// Runs a layer's experts from a route that stays on the device.
 pub trait MoeRouted<K: Expert, Q: QuantFormat>: MoeCombine {
@@ -113,7 +180,7 @@ pub fn check_rest<B: Backend>(
         route.rows.first().map_or(0, |row| row.ids.len()),
     );
     if route.rows.iter().any(|row| row.ids.len() != top) {
-        return Err(Error::Shape("rows of unlike numbers of picks".into()));
+        return Err(Error::mismatch(RoutedError::Width { top }));
     }
     let total = rows * top;
     activations.rows(rows).check_bytes(x.byte_len())?;
@@ -135,10 +202,10 @@ pub fn check_rest<B: Backend>(
             match source {
                 Some(source) if *source < total && id == Some(&lease.key().expert) => *source = at,
                 _ => {
-                    return Err(Error::Shape(format!(
-                        "{pick:?} of {:?} isn't in the route, or is repeated",
-                        lease.key()
-                    )));
+                    return Err(Error::mismatch(RoutedError::Pick {
+                        pick: *pick,
+                        key: lease.key(),
+                    }));
                 }
             }
             at += 1;
@@ -164,22 +231,20 @@ pub fn check_list<B: Backend, L: Layout>(
         let key = lease.key();
         let (record, held) = (records.of(key)?, lease.buffer().byte_len());
         if held < record.size() {
-            return Err(Error::Shape(format!(
-                "a {}-byte record in {held} bytes",
-                record.size()
-            )));
+            return Err(Error::mismatch(MoeError::Record {
+                bytes: record.size(),
+                held,
+            }));
         }
         match lease.loaded().poll() {
             Some(loaded) => loaded?,
-            None => return Err(Error::InvalidConfig(format!("{key:?} is still loading"))),
+            None => return Err(Error::contract(RoutedError::Loading { key })),
         }
         let place = list.get_mut(usize::from(key.expert));
         match place {
             Some(place @ None) if Some(key.layer) == layer => *place = Some(lease),
             _ => {
-                return Err(Error::InvalidConfig(format!(
-                    "{key:?} in a list of {count} experts of layer {layer:?}"
-                )));
+                return Err(Error::contract(RoutedError::List { key, count, layer }));
             }
         }
     }
@@ -210,7 +275,12 @@ pub fn check_early<B: Backend>(
 ) -> Result<usize> {
     let rows = check_picks::<B>(router, count, picks, x)?;
     let total = rows.checked_mul(router.top);
-    let total = total.ok_or_else(|| Error::Shape(format!("{router:?} for {rows} rows")))?;
+    let total = total.ok_or_else(|| {
+        Error::mismatch(RoutedError::Rows {
+            router: *router,
+            rows,
+        })
+    })?;
     TensorDesc::new(router.dtype, [total, router.hidden]).check_bytes(outputs.byte_len())?;
     Ok(rows)
 }
@@ -223,7 +293,10 @@ fn check_picks<B: Backend>(
 ) -> Result<usize> {
     let rows = TensorDesc::count_rows(router.dtype, router.hidden, x.byte_len())?;
     if router.top == 0 || router.experts != count {
-        return Err(Error::Shape(format!("{router:?} for {count} experts")));
+        return Err(Error::mismatch(RoutedError::Experts {
+            router: *router,
+            count,
+        }));
     }
     router.route(rows).check_bytes(picks.byte_len())?;
     Ok(rows)
@@ -274,7 +347,7 @@ pub trait RunsRouted<B: Backend, X: Experts, R: Routes<B>>: Send + Sync + 'stati
         _picks: &B::Buffer,
         _x: &B::Buffer,
     ) -> Result<Started<B>> {
-        Err(Error::Unsupported("experts that start early"))
+        Err(Error::capability(RoutedError::Early))
     }
 
     /// Encodes the picks that `experts` serve, and adds up all: the others' are in `outputs`, as [`early`](Self::early) wrote them. With
@@ -292,7 +365,7 @@ pub trait RunsRouted<B: Backend, X: Experts, R: Routes<B>>: Send + Sync + 'stati
         _experts: Vec<ExpertRows<B>>,
         _out: &mut B::Buffer,
     ) -> Result<()> {
-        Err(Error::Unsupported("experts that start early"))
+        Err(Error::capability(RoutedError::Early))
     }
 
     /// Whether [`block`](Self::block) can run layer `layer` with these weights.
@@ -360,7 +433,7 @@ impl<B: Backend, X: Experts, R: Routes<B>> RunsRouted<B, X, R> for OnHost {
         _: &B::Buffer,
         _: &mut B::Buffer,
     ) -> Result<()> {
-        Err(Error::Unsupported("experts by a route on the device"))
+        Err(Error::capability(RoutedError::Device))
     }
 }
 
@@ -432,7 +505,7 @@ where
         out: &mut B::Buffer,
     ) -> Result<()> {
         let list = self.0.get(&layer);
-        let list = list.ok_or_else(|| Error::InvalidConfig(format!("no list of layer {layer}")))?;
+        let list = list.ok_or_else(|| Error::contract(RoutedError::MissingList { layer }))?;
         let router = R::router(route);
         backend.moe_routed(batch, params, list, arithmetic, &router, picks, x, out)
     }
@@ -543,7 +616,7 @@ where
         let router = R::router(route);
         let rows = TensorDesc::count_rows(router.dtype, router.hidden, x.byte_len())?;
         let total = rows.checked_mul(router.top);
-        let total = total.ok_or_else(|| Error::Shape(format!("{router:?} for {rows} rows")))?;
+        let total = total.ok_or_else(|| Error::mismatch(RoutedError::Rows { router, rows }))?;
         let outputs = TensorDesc::new(router.dtype, [total, router.hidden]);
         let mut outputs = backend.alloc(&outputs)?;
         backend.moe_early(
@@ -597,7 +670,7 @@ where
         _: &B::Buffer,
         _: &mut B::Buffer,
     ) -> Result<()> {
-        Err(Error::Unsupported("experts without a route on the host"))
+        Err(Error::capability(RoutedError::Host))
     }
 }
 

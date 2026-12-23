@@ -12,6 +12,7 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, DenseMatrix, Error, Profile, QuantFormat,
     Queue as _, Result, TensorDesc, TensorView,
 };
+use rheon_layers::base::load::LoadError;
 use rheon_layers::{
     attn::{
         CacheRows, Chunk, IndexState, IndexWeights, LatentArithmetic, LatentParams, LatentState,
@@ -20,6 +21,7 @@ use rheon_layers::{
     base::{ExactGroupedLinear, ExactLinear, Linear},
 };
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
+use rheon_testing::cause;
 use rheon_weights_safetensors::Safetensors;
 
 type File = Safetensors<Vec<u8>>;
@@ -499,7 +501,11 @@ fn matrices_of_other_shapes_are_refused() {
     let gate = AffineTensors::Dense(DenseMatrix::new(half).unwrap().into());
     weights.index.as_mut().unwrap().gate = Linear::<Affine>::matrix(&b, &gate).unwrap();
     let refused = run::<Affine>(&b, (&case, &file), &weights, Profile::Replay, &[case.rows]);
-    assert_matches!(&refused, Err(Error::Shape(m)) if m.contains("gate"));
+    assert_matches!(
+        cause::<LoadError>(&refused.unwrap_err()),
+        LoadError::Matrix { name, got: [8, 16], want: [16, 32] }
+            if name == "the index's gate"
+    );
 }
 
 /// An index that leaves out each row's unfinished block is refused, as GLM-5's settings refuse it.

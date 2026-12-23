@@ -15,6 +15,58 @@ use rheon_layers::{
 
 use crate::{Layout, Uses, Work};
 
+/// Draft layers, joined streams and projection weights.
+#[derive(Debug, thiserror::Error)]
+pub enum JoinError {
+    /// Only the first draft part may read the past.
+    #[error(
+        "a layer that guesses, from part {first}, that reads the past other than in its first part over pairs"
+    )]
+    Past {
+        /// First draft part.
+        first: u16,
+    },
+    /// This decoder cannot run a draft layer.
+    #[error("a layer that guesses")]
+    Unavailable,
+    /// The join does not fit both streams.
+    #[error("a join of {params:?} of streams of {trunk:?}, into {own:?}")]
+    Streams {
+        /// Supplied settings.
+        params: StreamJoinParams,
+        /// Trunk streams.
+        trunk: TensorDesc,
+        /// Draft streams.
+        own: TensorDesc,
+    },
+    /// The joined stream size overflows.
+    #[error("{count} rows of {params:?}")]
+    Rows {
+        /// Number of entries.
+        count: usize,
+        /// Supplied settings.
+        params: StreamJoinParams,
+    },
+    /// The concatenation cannot produce the requested stream.
+    #[error("a join of {params:?} of rows of {trunk:?}, into {own:?}")]
+    Concat {
+        /// Supplied settings.
+        params: ConcatJoinParams,
+        /// Trunk streams.
+        trunk: TensorDesc,
+        /// Draft streams.
+        own: TensorDesc,
+    },
+    /// The join projection has the wrong shape.
+    #[error("a join's matrix of {own:?}, not {shape:?}")]
+    Projection {
+        /// Local settings.
+        own: [usize; 2],
+        /// Requested shape.
+        shape: [usize; 2],
+    },
+}
+
 /// The layer that guesses, as a model's settings ask for it: its parts, after the trunk's, and the state of the trunk's row that waits
 /// for the token after it.
 ///
@@ -41,9 +93,7 @@ impl DraftLayout {
         };
         match &self.parts[..] {
             [Work::Mixer(uses), rest @ ..] if writes_pairs(uses) && rest_follow(rest) => Ok(()),
-            _ => Err(Error::InvalidConfig(format!(
-                "a layer that guesses, from part {first}, that reads the past other than in its first part over pairs"
-            ))),
+            _ => Err(Error::request(JoinError::Past { first })),
         }
     }
 }
@@ -140,7 +190,7 @@ impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
     }
 
     fn check(_: &B, (): &(), (): &(), _: &impl Streams, _: &impl Streams) -> Result<()> {
-        Err(Error::Unsupported("a layer that guesses"))
+        Err(Error::capability(JoinError::Unavailable))
     }
 
     fn copy_rows(
@@ -150,7 +200,7 @@ impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
         _: &[CacheRows<'_, B>],
         _: &mut B::Buffer,
     ) -> Result<()> {
-        Err(Error::Unsupported("a layer that guesses"))
+        Err(Error::capability(JoinError::Unavailable))
     }
 
     fn encode<T: Term<B>>(
@@ -163,7 +213,7 @@ impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
         _: &B::Buffer,
         _: &mut B::Buffer,
     ) -> Result<()> {
-        Err(Error::Unsupported("a layer that guesses"))
+        Err(Error::capability(JoinError::Unavailable))
     }
 }
 
@@ -244,9 +294,11 @@ where
         own: &impl Streams,
     ) -> Result<()> {
         if !(fits(params, trunk) && fits(params, own)) {
-            return Err(Error::InvalidConfig(format!(
-                "a join of {params:?} of streams of {trunk:?}, into {own:?}"
-            )));
+            return Err(Error::mismatch(JoinError::Streams {
+                params: *params,
+                trunk: trunk.streams(1),
+                own: own.streams(1),
+            }));
         }
         let square = [params.hidden; 2];
         check_matrix(backend, &weights.embed, square)?;
@@ -278,9 +330,12 @@ where
     ) -> Result<()> {
         let (b, t, hidden) = (backend, params.dtype, params.hidden);
         let count = TensorDesc::count_rows(t, hidden, embedded.byte_len())?;
-        let wide = count
-            .checked_mul(params.streams)
-            .ok_or_else(|| Error::Shape(format!("{count} rows of {params:?}")))?;
+        let wide = count.checked_mul(params.streams).ok_or_else(|| {
+            Error::mismatch(JoinError::Rows {
+                count,
+                params: *params,
+            })
+        })?;
         let desc = |n| TensorDesc::new(t, [n, hidden]);
         desc(wide).check_bytes(rows.byte_len())?;
         desc(wide).check_bytes(out.byte_len())?;
@@ -383,9 +438,11 @@ where
     ) -> Result<()> {
         let rows = (params.dtype, params.hidden);
         if !(of_rows(rows, trunk) && of_rows(rows, own) && own.count() == 1) {
-            return Err(Error::InvalidConfig(format!(
-                "a join of {params:?} of rows of {trunk:?}, into {own:?}"
-            )));
+            return Err(Error::mismatch(JoinError::Concat {
+                params: *params,
+                trunk: trunk.streams(1),
+                own: own.streams(1),
+            }));
         }
         let norm = TensorDesc::new(DType::F32, [params.hidden]);
         norm.check_bytes(weights.embed_norm.byte_len())?;
@@ -460,9 +517,7 @@ fn check_matrix<B: Linear<Q>, Q: QuantFormat>(
 ) -> Result<()> {
     let own = backend.shape(matrix);
     if own != shape {
-        return Err(Error::Shape(format!(
-            "a join's matrix of {own:?}, not {shape:?}"
-        )));
+        return Err(Error::mismatch(JoinError::Projection { own, shape }));
     }
     Ok(())
 }

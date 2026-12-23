@@ -115,10 +115,10 @@ fn a_mixer_injects_in_a_sublayer_and_not_before_the_head() {
     let mut batch = rheon_core::Queue::batch(&queue);
     let refused =
         Residual::<GatedStreams>::enter(&backend, &mut batch, &p, &last, &x, None, &mut out);
-    assert_matches!(refused.err(), Some(Error::Shape(_)));
+    assert_matches!(refused.err(), Some(Error::Contract(_)));
     let refused =
         Residual::<GatedStreams>::merge(&backend, &mut batch, &p, &layer, &x, None, &mut out);
-    assert_matches!(refused, Err(Error::Shape(_)));
+    assert_matches!(refused, Err(Error::Contract(_)));
 }
 
 /// Rows `rows` of tensor `name`, `width` values each, as a buffer of `t`.

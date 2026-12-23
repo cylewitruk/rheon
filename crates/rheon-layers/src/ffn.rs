@@ -14,6 +14,24 @@ use crate::base::{
     encode_group, product_again_with, product_back_with, record_slot, trained_slot, trains,
 };
 
+/// Feed-forward arithmetic and projection dimensions.
+#[derive(Debug, thiserror::Error)]
+pub enum FeedForwardError {
+    /// The kernel cannot use the requested arithmetic.
+    #[error("a SwiGLU of other than the default arithmetic")]
+    Arithmetic,
+    /// A projection has the wrong dimensions.
+    #[error("{operand} has shape {actual:?}, expected {shape:?}")]
+    Matrix {
+        /// Observed value.
+        actual: [usize; 2],
+        /// Requested shape.
+        shape: [usize; 2],
+        /// Operation input.
+        operand: &'static str,
+    },
+}
+
 /// Sizes and activation of a SwiGLU.
 #[derive(Clone, Copy, Debug)]
 pub struct SwigluParams {
@@ -59,9 +77,7 @@ impl SwigluArithmetic {
         if *self == Self::DEFAULT {
             Ok(())
         } else {
-            Err(Error::Unsupported(
-                "a SwiGLU of other than the default arithmetic",
-            ))
+            Err(Error::capability(FeedForwardError::Arithmetic))
         }
     }
 }
@@ -373,18 +389,19 @@ pub fn check_weights<B: Linear<Q>, Q: QuantFormat>(
 ) -> Result<()> {
     let (hidden, between) = (params.hidden, params.intermediate);
     let shapes = [
-        (&weights.gate, [between, hidden]),
-        (&weights.up, [between, hidden]),
-        (&weights.down, [hidden, between]),
+        ("gate", &weights.gate, [between, hidden]),
+        ("up", &weights.up, [between, hidden]),
+        ("down", &weights.down, [hidden, between]),
     ];
     match shapes
         .into_iter()
-        .find(|(m, shape)| backend.shape(m) != *shape)
+        .find(|(_, m, shape)| backend.shape(m) != *shape)
     {
-        Some((matrix, shape)) => Err(Error::Shape(format!(
-            "a {:?} matrix in a feed-forward layer where {shape:?} is needed",
-            backend.shape(matrix)
-        ))),
+        Some((operand, matrix, shape)) => Err(Error::mismatch(FeedForwardError::Matrix {
+            actual: backend.shape(matrix),
+            shape,
+            operand,
+        })),
         None => Ok(()),
     }
 }

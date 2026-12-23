@@ -25,6 +25,7 @@ use rheon_core::{
     ir::{Bindings, Block, Bound, PlanCtx, Seeds, StepPlan, StepShape, backward},
     lower::{self, Arch, ArchBack, ArchStats, Lower},
 };
+use rheon_decoder::DecoderError;
 use rheon_decoder::{
     Decoder, NoExperts, Overlaid,
     spec::{self, Described},
@@ -32,6 +33,7 @@ use rheon_decoder::{
 use rheon_layers::base::{
     AddAt, ExactTerm, LowRank, LowRankRecord, SavesTerms, TermRecords, TokenStats as _, Version,
 };
+use rheon_testing::cause;
 use rheon_testing::{
     fixtures,
     values::{bits, near},
@@ -526,10 +528,8 @@ fn a_sequence_of_the_model_before_an_update_is_refused_after_it() {
     let mut trainer = trainer(fixture_model(), &products(), adam());
     let old = trainer.model().state().unwrap();
     trainer.update(&update()).unwrap();
-    let Err(Error::InvalidConfig(why)) = run_in(trainer.model(), old) else {
-        panic!("a sequence of the model before the update ran");
-    };
-    assert!(why.contains("another model"), "{why}");
+    let error = run_in(trainer.model(), old).map(drop).unwrap_err();
+    assert_matches!(cause::<DecoderError>(&error), DecoderError::Sequence);
 }
 
 #[test]

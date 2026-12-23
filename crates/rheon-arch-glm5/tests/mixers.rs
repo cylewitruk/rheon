@@ -18,6 +18,7 @@ use rheon_core::{
     WeightArithmetic::{Fused, Stored},
     ir::{Effect, StateUse, StepShape},
 };
+use rheon_decoder::spec::Difference;
 use rheon_decoder::{
     NoFeed,
     spec::{
@@ -25,6 +26,7 @@ use rheon_decoder::{
         Value, agree, tree,
     },
 };
+use rheon_layers::base::load::LoadError;
 use rheon_layers::{
     attn::{Chunk, PooledIndex, Rounding},
     base::load::Loader,
@@ -32,6 +34,7 @@ use rheon_layers::{
 };
 use rheon_mixers::{Either, Or};
 use rheon_quant_mlx::Affine;
+use rheon_testing::cause;
 
 const PROFILES: [Profile; 2] = [Profile::Replay, Profile::Native];
 
@@ -233,7 +236,11 @@ fn delta_ranks_are_read_apart() {
 
     // The decay's second product at the gate's rank.
     let error = load([6, 4]).err();
-    assert_matches!(error, Some(Error::Shape(m)) if m.contains("layers.0.self_attn.f_b_proj"));
+    assert_matches!(
+        cause::<LoadError>(&error.unwrap()),
+        LoadError::Matrix { name, got: [6, 4], want: [6, 2] }
+            if name == "model.language_model.layers.0.self_attn.f_b_proj"
+    );
 }
 
 #[test]
@@ -258,7 +265,10 @@ fn states_are_one_written_use_of_each_kind() {
 
         // None, two, or one only read.
         let reads = [used(Effect::ReadsStep), used(Effect::ReadsKept)];
-        for uses in [&[][..], &[writes, writes], &reads[..1], &reads[1..]] {
+        for uses in [&[][..], &[writes, writes]] {
+            assert_matches!(states(uses), Err(Error::Request(_)), "{layer}: {uses:?}");
+        }
+        for uses in [&reads[..1], &reads[1..]] {
             assert_matches!(
                 states(uses),
                 Err(Error::InvalidConfig(_)),
@@ -410,8 +420,7 @@ fn told_apart<P: Compared>(desc: &Desc<P>, changes: &[Change<P>]) {
         let mut other = desc.clone();
         change(&mut other);
         let error = agree(&here, &sent(&tree::<P>(&other))).unwrap_err();
-        let at = format!("at `settings.{path}`");
-        assert_matches!(error, Error::InvalidConfig(m) if m.contains(&at), "{path}");
+        assert_eq!(cause::<Difference>(&error).path, format!("settings.{path}"));
     }
 }
 

@@ -10,6 +10,14 @@ use rheon_core::{
 
 use crate::moe::{MoeCombine, Routes, RunsExperts, RunsRouted, Sum, experts_then_combine, request};
 
+/// Constraints on routed expert boundaries.
+#[derive(Debug, thiserror::Error)]
+pub enum CutError {
+    /// The shared expert cannot be included at this boundary.
+    #[error("a shared expert in the sum of experts started early or routed on the device")]
+    EarlyShared,
+}
+
 /// A plan stage after which a segment ends: unless the route stays on the device, the stages that follow need it on the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteBoundary {
@@ -237,9 +245,7 @@ where
         // A shared expert's outputs in the sum: the experts' rows, then the combine with them.
         if let Some(&shared) = stage.inputs.get(2) {
             if early.is_some() || cx.values.device_route(stage.inputs[1]).is_ok() {
-                return Err(Error::Unsupported(
-                    "a shared expert in the sum of experts started early or routed on the device",
-                ));
+                return Err(Error::capability(CutError::EarlyShared));
             }
             let (params, v) = (records.params(), &*cx.values);
             let route = v.route(stage.inputs[1])?;

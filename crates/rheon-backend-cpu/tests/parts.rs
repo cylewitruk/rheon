@@ -243,7 +243,7 @@ fn a_pick_out_of_range_is_an_error() {
     };
     let route = empty(&<Way as Routes<Backend>>::route(&params, 2));
     let got = Way::land(&Backend::new(), &params, &weights, &route, None);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }
 
 /// A table needs exactly the rows' tokens.

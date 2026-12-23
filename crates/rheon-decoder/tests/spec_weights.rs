@@ -13,6 +13,8 @@ use rheon_core::{
     ir::{Block, PlanCtx, StepPlan, StepShape},
     lower::Arch,
 };
+use rheon_decoder::spec::Difference;
+use rheon_decoder::spec::ExpertSpecError;
 use rheon_decoder::{
     ConcatJoin, Decoder, DraftLayout, Gated, Layout, Loaded, Model, NoDraft, NoTokens, Part,
     ProductsOf, Routed, StreamJoin, Table, Work,
@@ -33,6 +35,7 @@ use rheon_layers::{
     residual::{MixReads, NormRounding, Plain},
 };
 use rheon_mixers::Attention;
+use rheon_testing::cause;
 
 use made::{Experts, Fresh, How, Ran, put, run, shape, weights};
 
@@ -352,7 +355,10 @@ fn a_join_side_by_side_uses_the_weights_its_description_chooses() {
     // Ranks whose joins choose otherwise disagree.
     let compared = |weights| Joined::<ConcatJoin>::compared(&resolved(weights));
     let error = spec::agree(&compared(Stored), &compared(Fused)).unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `draft.join.settings.weights`"));
+    assert_eq!(
+        cause::<Difference>(&error).path,
+        "draft.join.settings.weights"
+    );
 }
 
 #[test]
@@ -523,7 +529,7 @@ fn a_plan_altered_to_other_weights_is_refused() {
         let changed = changed(own(), at);
         assert_matches!(
             model.accepts(&changed),
-            Err(Error::InvalidConfig(_)),
+            Err(Error::Contract(_)),
             "stage {at}"
         );
     }
@@ -537,7 +543,10 @@ fn ranks_whose_feeds_choose_other_weights_disagree() {
 
     // The first layer's feed, stored.
     let error = spec::agree(&own, &compared(layers(Stored))).unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("settings.weights"));
+    assert_eq!(
+        cause::<Difference>(&error).path,
+        "declarations.0.feed.settings.weights"
+    );
 }
 
 /// An expert whose record holds an offset beside its matrices: up, the offset, down.
@@ -680,7 +689,10 @@ fn experts_stacked_as_laid_out_are_refused() {
         assert_eq!(params.stacked, stacked, "{gate_up:?}");
     }
     let refused = DescribesExpert::<Swiglu>::params(&expert(GateUp::AsLaidOut), rows);
-    assert_matches!(refused, Err(Error::InvalidConfig(m)) if m.contains("stacked as laid out"));
+    assert_matches!(
+        cause::<ExpertSpecError>(&refused.unwrap_err()),
+        ExpertSpecError::Layout
+    );
 
     // A model of them, its rows' type said, is refused before the decoder reads a tensor: none is there to read.
     let spec = layers::<StreamJoin>(Stored).layers(1, |layer| {
@@ -700,7 +712,10 @@ fn experts_stacked_as_laid_out_are_refused() {
         &file,
         (catalog, store),
     );
-    assert_matches!(built.map(drop), Err(Error::InvalidConfig(m)) if m.contains("stacked as laid out"));
+    assert_matches!(
+        cause::<ExpertSpecError>(&built.map(drop).unwrap_err()),
+        ExpertSpecError::Layout
+    );
 }
 
 #[test]

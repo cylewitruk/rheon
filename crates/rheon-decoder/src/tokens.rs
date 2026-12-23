@@ -19,6 +19,71 @@ use rheon_states::{Access, Either, Held, Or, Recurrent, RecurrentParams, State};
 
 use crate::Never;
 
+/// Token tables, n-gram stream settings and state.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenError {
+    /// The part cannot consume token ids.
+    #[error("a part without ids of rows")]
+    Ids,
+    /// The part cannot gather host rows.
+    #[error("a part without rows from the host")]
+    Host,
+    /// The n-gram dimensions are invalid.
+    #[error("n-grams of {params:?}")]
+    Dimensions {
+        /// Supplied settings.
+        params: NGramsParams,
+    },
+    /// The n-grams must write their own state.
+    #[error("n-grams that don't write their own state")]
+    Effect,
+    /// The n-grams do not fit the streams.
+    #[error("n-grams of {params:?} in streams of {streams:?}")]
+    Streams {
+        /// Supplied settings.
+        params: NGramsParams,
+        /// Stream layout.
+        streams: TensorDesc,
+    },
+    /// The table row type or width differs.
+    #[error("rows of tables of {actual:?}, not {width} values of {dtype:?}")]
+    Table {
+        /// Observed value.
+        actual: (DType, usize),
+        /// Row width.
+        width: usize,
+        /// Element type.
+        dtype: DType,
+    },
+    /// The state does not fit the n-gram settings.
+    #[error("n-grams of {own:?} with a state of another kind")]
+    State {
+        /// Local settings.
+        own: RecurrentParams,
+    },
+    /// The state has the wrong kind.
+    #[error("n-grams with a state of another kind")]
+    StateKind,
+    /// The host table requires gathered rows.
+    #[error("tables from the host without the rows gathered")]
+    MissingRows,
+    /// In-memory tables do not use gathered rows.
+    #[error("tables in memory gathered")]
+    UnexpectedGather,
+    /// The token id buffer has incomplete words.
+    #[error("{len} bytes of u32 ids")]
+    IdBytes {
+        /// Requested length.
+        len: usize,
+    },
+    /// The step lacks a writable state.
+    #[error("n-grams without their state to write")]
+    MissingWriter,
+    /// The step uses another state kind.
+    #[error("a step of another state")]
+    WrongStep,
+}
+
 /// A part that adds to the streams what it makes of the step's tokens and a state of its own, of a model whose states are `S`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't add to the streams on `{B}` with weights in format `{Q}`, in a model of states `{S}`",
@@ -81,19 +146,19 @@ pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
         states: &mut [Held<'_, B, S>],
     ) -> Result<B::Buffer> {
         let _ = (backend, batch, params, weights, tokens, states);
-        Err(Error::Unsupported("a part without ids of rows"))
+        Err(Error::capability(TokenError::Ids))
     }
 
     /// Starts gathering the rows that `ids`, the bytes of [`ids`](Self::ids)'s buffer, name, from tables whose rows the host gathers.
     fn start(params: &Self::Params, weights: &Self::Weights, ids: &[u8]) -> Result<Self::Pending> {
         let _ = (params, weights, ids);
-        Err(Error::Unsupported("a part without rows from the host"))
+        Err(Error::capability(TokenError::Host))
     }
 
     /// The rows of `pending`, once gathered, in a buffer of `backend`, as [`encode`](Self::encode) takes them.
     fn finish(backend: &B, params: &Self::Params, pending: Self::Pending) -> Result<B::Buffer> {
         let _ = (backend, params, pending);
-        Err(Error::Unsupported("a part without rows from the host"))
+        Err(Error::capability(TokenError::Host))
     }
 }
 
@@ -223,9 +288,11 @@ impl NGramsParams {
         self.hash.check()?;
         let embedding = self.hash.ids().checked_mul(self.width).filter(|&w| w > 0);
         let streams = self.streams.checked_mul(self.hidden).filter(|&w| w > 0);
-        embedding
-            .zip(streams)
-            .ok_or_else(|| Error::Shape(format!("n-grams of {self:?}")))
+        embedding.zip(streams).ok_or_else(|| {
+            Error::mismatch(TokenError::Dimensions {
+                params: self.clone(),
+            })
+        })
     }
 
     /// The convolution, of streams `wide` values wide.
@@ -337,15 +404,14 @@ where
         effect: Effect,
     ) -> Result<()> {
         if effect != Effect::Writes {
-            return Err(Error::InvalidConfig(
-                "n-grams that don't write their own state".into(),
-            ));
+            return Err(Error::request(TokenError::Effect));
         }
         let p = params;
         if (p.dtype, p.streams, p.hidden) != (streams.dtype(), streams.count(), streams.hidden()) {
-            return Err(Error::InvalidConfig(format!(
-                "n-grams of {p:?} in streams of {streams:?}"
-            )));
+            return Err(Error::mismatch(TokenError::Streams {
+                params: p.clone(),
+                streams: streams.streams(1),
+            }));
         }
         let wide = p.widths()?.1;
         // A weight for each value of a row's streams.
@@ -357,18 +423,15 @@ where
         if let Tables::FromHost(rows) = &weights.tables
             && rows.values() != (p.dtype, p.width)
         {
-            return Err(Error::Shape(format!(
-                "rows of tables of {:?}, not {} values of {:?}",
-                rows.values(),
-                p.width,
-                p.dtype
-            )));
+            return Err(Error::mismatch(TokenError::Table {
+                actual: rows.values(),
+                width: p.width,
+                dtype: p.dtype,
+            }));
         }
         let own = params.state()?;
         if S::params(state) != Some(&own) {
-            return Err(Error::InvalidConfig(format!(
-                "n-grams of {own:?} with a state of another kind"
-            )));
+            return Err(Error::request(TokenError::State { own }));
         }
         Ok(())
     }
@@ -387,9 +450,7 @@ where
         let t = p.dtype;
         let mut held = (states.iter_mut())
             .map(|held| {
-                S::held(held.reborrow()).ok_or_else(|| {
-                    Error::InvalidConfig("n-grams with a state of another kind".into())
-                })
+                S::held(held.reborrow()).ok_or_else(|| Error::contract(TokenError::StateKind))
             })
             .collect::<Result<Vec<_>>>()?;
         let rows: usize = held.iter().map(|h| h.at.rows).sum();
@@ -471,10 +532,7 @@ pub fn hashed_ids<B: NGramIds, S: Holds<B, Recurrent>>(
     states: &mut [Held<'_, B, S>],
 ) -> Result<B::Buffer> {
     let held = (states.iter_mut())
-        .map(|held| {
-            S::held(held.reborrow())
-                .ok_or_else(|| Error::InvalidConfig("n-grams with a state of another kind".into()))
-        })
+        .map(|held| S::held(held.reborrow()).ok_or_else(|| Error::contract(TokenError::StateKind)))
         .collect::<Result<Vec<_>>>()?;
     let rows: usize = held.iter().map(|h| h.at.rows).sum();
     let mut scratch = (held.iter())
@@ -519,9 +577,7 @@ pub fn table_rows<'a, B: Embedding<Q>, Q: QuantFormat, R: TableRows>(
             b.embed_written(batch, dtype, tables, ids, &mut embedded)?;
             Ok(made.insert(embedded))
         }
-        (Tables::FromHost(_), None) => Err(Error::InvalidConfig(
-            "tables from the host without the rows gathered".into(),
-        )),
+        (Tables::FromHost(_), None) => Err(Error::contract(TokenError::MissingRows)),
     }
 }
 
@@ -532,11 +588,11 @@ pub fn start_gather<M, R: TableRows>(
     ids: &[u8],
 ) -> Result<(R::Gather, usize)> {
     let Tables::FromHost(tables) = tables else {
-        return Err(Error::InvalidConfig("tables in memory gathered".into()));
+        return Err(Error::contract(TokenError::UnexpectedGather));
     };
     let (words, rest) = ids.as_chunks::<4>();
     if !rest.is_empty() {
-        return Err(Error::Shape(format!("{} bytes of u32 ids", ids.len())));
+        return Err(Error::mismatch(TokenError::IdBytes { len: ids.len() }));
     }
     let ids: Vec<u64> = (words.iter())
         .map(|word| u64::from(u32::from_le_bytes(*word)))
@@ -565,13 +621,11 @@ fn kept<'s, B: Backend>(
     let mut window = Vec::with_capacity(held.len());
     for held in held {
         let (Access::Write(step), [tokens, rows]) = (&mut held.step, &held.kept.tensors[..]) else {
-            return Err(Error::InvalidConfig(
-                "n-grams without their state to write".into(),
-            ));
+            return Err(Error::contract(TokenError::MissingWriter));
         };
         let every_row = step.every_row;
         let [next_tokens, next_rows] = &mut step.tensors[..] else {
-            return Err(Error::InvalidConfig("a step of another state".into()));
+            return Err(Error::contract(TokenError::WrongStep));
         };
         let (start, rows_, slot) = (held.at.start, held.at.rows, held.kept.slot);
         let tensor = |kept, next| KeptTensor {

@@ -392,7 +392,7 @@ fn a_feed_whose_keep_is_refused_changes_neither_its_keep_nor_its_batch() {
         &x,
         (&mut out, &mut keep),
     );
-    assert_matches!(got, Err(Error::InvalidConfig(_)));
+    assert_matches!(got, Err(Error::Contract(_)));
     queue.commit(batch).wait_host().unwrap();
     assert_eq!(bits(&out.to_f32s()), bits(&sentinel));
     assert_eq!(keep.get("gate").unwrap().to_f32s(), [7.0]);

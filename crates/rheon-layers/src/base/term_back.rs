@@ -14,6 +14,68 @@ use crate::base::{
     TermUse, rounded, slot_use,
 };
 
+/// Base outputs, gradients and factors required for a term backward.
+#[derive(Debug, thiserror::Error)]
+pub enum TermBackError {
+    /// The base output or its gradient conflicts with the term contract.
+    #[error(
+        "a term's backward given a base output ({base}) or asked for its gradient ({dbase}), reading it: {reads}"
+    )]
+    Base {
+        /// Whether the base output was supplied.
+        base: bool,
+        /// Whether a base gradient was requested.
+        dbase: bool,
+        /// Whether the term reads its base output.
+        reads: bool,
+    },
+    /// The backward size overflows.
+    #[error("a low-rank backward of {rows} rows")]
+    Rows {
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The gradient dimensions differ from the record.
+    #[error("a low-rank gradient of {actual:?} for a record of {sizes:?}")]
+    Gradient {
+        /// Observed value.
+        actual: [usize; 3],
+        /// Operand dimensions.
+        sizes: [usize; 3],
+    },
+    /// A required intermediate was not saved.
+    #[error("missing low-rank intermediate")]
+    MissingHidden,
+    /// A low-rank term requires two factors.
+    #[error("{count} factors for a two-factor term")]
+    Factors {
+        /// Number of entries.
+        count: usize,
+    },
+    /// The rebuilt factors differ in size.
+    #[error("low-rank factors of {sizes:?} for a term of {old:?}")]
+    Rebuilt {
+        /// Operand dimensions.
+        sizes: [usize; 3],
+        /// Original dimensions.
+        old: [usize; 3],
+    },
+    /// A product gradient differs from the weight shape.
+    #[error("the gradient of a {sizes:?} matrix for a {shape:?} one")]
+    Matrix {
+        /// Operand dimensions.
+        sizes: [usize; 2],
+        /// Requested shape.
+        shape: [usize; 2],
+    },
+    /// The biased product does not support this term placement.
+    #[error("a term on a biased product added inside its rounding, or that reads its base output")]
+    Biased,
+    /// The gradient has no matching term.
+    #[error("a term's gradient without its term, or of another place")]
+    MissingTerm,
+}
+
 /// What a term's backward reads of its product's rows.
 #[derive(Debug)]
 pub struct TermRows<'a, B: Backend> {
@@ -196,10 +258,11 @@ pub fn check_base<B: Backend, T: Term<B> + ?Sized>(
     if base == T::READS_BASE && (T::READS_BASE || !dbase) {
         Ok(())
     } else {
-        Err(Error::InvalidConfig(format!(
-            "a term's backward given a base output ({base}) or asked for its gradient ({dbase}), reading it: {}",
-            T::READS_BASE
-        )))
+        Err(Error::contract(TermBackError::Base {
+            base,
+            dbase,
+            reads: T::READS_BASE,
+        }))
     }
 }
 
@@ -301,7 +364,7 @@ where
             .checked_mul(2)
             .and_then(|w| w.checked_add(usage.outputs));
         let len = width.and_then(|w| w.checked_mul(rows)?.checked_mul(4));
-        len.ok_or_else(|| Error::Shape(format!("a low-rank backward of {rows} rows")))
+        len.ok_or_else(|| Error::mismatch(TermBackError::Rows { rows }))
     }
 
     fn back(
@@ -319,10 +382,10 @@ where
         if let Some(grads) = &params {
             let sizes = record.sizes()?;
             if grads.sizes != sizes {
-                return Err(Error::Shape(format!(
-                    "a low-rank gradient of {:?} for a record of {sizes:?}",
-                    grads.sizes
-                )));
+                return Err(Error::mismatch(TermBackError::Gradient {
+                    actual: grads.sizes,
+                    sizes,
+                }));
             }
         }
         if params.is_none() && dx.is_none() {
@@ -362,7 +425,7 @@ where
             let h = made
                 .as_ref()
                 .or(rows.kept)
-                .ok_or_else(|| Error::Shape("no h".into()))?;
+                .ok_or_else(|| Error::contract(TermBackError::MissingHidden))?;
             backend.linear_grad(batch, DType::F32, h, g, &mut grads.b)?;
             backend.linear_grad(batch, usage.dtype, rows.x, dh, &mut grads.a)
         })
@@ -378,9 +441,11 @@ where
     }
 
     fn rebuilt(record: &LowRankRecord<B>, params: Vec<B::Buffer>) -> Result<LowRankRecord<B>> {
-        let [a, b]: [B::Buffer; 2] = params
-            .try_into()
-            .map_err(|_| Error::Shape("a low-rank term of other than two factors".into()))?;
+        let [a, b]: [B::Buffer; 2] = params.try_into().map_err(|params: Vec<B::Buffer>| {
+            Error::mismatch(TermBackError::Factors {
+                count: params.len(),
+            })
+        })?;
         let rebuilt = LowRankRecord {
             a,
             b,
@@ -395,9 +460,7 @@ where
     fn fits_as(record: &LowRankRecord<B>, old: &LowRankRecord<B>) -> Result<()> {
         let (sizes, old) = (record.sizes()?, old.sizes()?);
         if sizes != old {
-            return Err(Error::Shape(format!(
-                "low-rank factors of {sizes:?} for a term of {old:?}"
-            )));
+            return Err(Error::mismatch(TermBackError::Rebuilt { sizes, old }));
         }
         Ok(())
     }
@@ -504,9 +567,7 @@ where
     if let Some(fold) = &fold {
         let (sizes, shape) = (backend.sizes(fold), backend.shape(matrix));
         if sizes != shape {
-            return Err(Error::Shape(format!(
-                "the gradient of a {sizes:?} matrix for a {shape:?} one"
-            )));
+            return Err(Error::mismatch(TermBackError::Matrix { sizes, shape }));
         }
     }
     let Some(((record, params), at)) = slot else {
@@ -656,9 +717,7 @@ impl<M, B: Backend> Product<M, B> {
             .as_ref()
             .is_some_and(|(_, at)| T::READS_BASE || *at != AddAt::Rounded);
         if self.bias.is_some() && refused {
-            return Err(Error::Unsupported(
-                "a term on a biased product added inside its rounding, or that reads its base output",
-            ));
+            return Err(Error::capability(TermBackError::Biased));
         }
         product_back_with::<B, Q, T>(backend, batch, arithmetic, &self.matrix, slot, rows, asked)
     }
@@ -679,9 +738,7 @@ pub fn trained_slot<'a, R, G>(
         (Some((record, at)), Some((grads, place))) if *place == at => {
             Ok(Some(((record, Some(grads)), at)))
         }
-        _ => Err(Error::InvalidConfig(
-            "a term's gradient without its term, or of another place".into(),
-        )),
+        _ => Err(Error::contract(TermBackError::MissingTerm)),
     }
 }
 

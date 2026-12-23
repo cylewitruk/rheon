@@ -6,9 +6,11 @@
 use std::{assert_matches, sync::Arc};
 
 use rheon_core::{
-    CombineOrder, DType, Dense, Error, TensorDesc, TensorFile,
+    CombineOrder, DType, Dense, TensorDesc, TensorFile,
     ir::{Effect, StateUse},
 };
+use rheon_decoder::JoinError;
+use rheon_decoder::spec::ResolveError;
 use rheon_decoder::{
     DraftLayout, Gated, NGrams, NoTokens, StreamJoin, Table, Uses, Work,
     spec::{
@@ -25,6 +27,7 @@ use rheon_layers::{
     residual::{GatedStreams, NormRounding, Plain},
 };
 use rheon_mixers::Attention;
+use rheon_testing::cause;
 use rheon_testing::values;
 
 /// Attention, a gated feed, gated streams, a join of streams, and SwiGLU experts.
@@ -190,7 +193,7 @@ fn a_layer_that_guesses_is_laid_out_after_the_trunk_its_states_after_theirs() {
         });
     });
     let error = unmerged.resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("without its last merge"));
+    assert_matches!(cause::<ResolveError>(&error), ResolveError::DraftMerge);
     // Nor one that reads the past other than in its first part, over pairs: one with a token part, or a second mixer, which no plan
     // of it could run.
     let tokened = Spec::<Tokened>::new(HIDDEN)
@@ -211,7 +214,7 @@ fn a_layer_that_guesses_is_laid_out_after_the_trunk_its_states_after_theirs() {
             draft.last("norm");
         });
     let error = tokened.resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("other than in its first part over pairs"));
+    assert_matches!(cause::<JoinError>(&error), JoinError::Past { .. });
     let mixed = trunk().draft(StreamJoinSpec::new(2, 1e-6), Name::root("mtp"), |draft| {
         draft.layer("layers.0", |layer| {
             layer.mixer(attention(1), "self_attn").after("attn");
@@ -220,17 +223,23 @@ fn a_layer_that_guesses_is_laid_out_after_the_trunk_its_states_after_theirs() {
         draft.last("hyper_connection_mixer");
     });
     let error = mixed.resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("other than in its first part over pairs"));
+    assert_matches!(cause::<JoinError>(&error), JoinError::Past { .. });
 
     let mut twice = guessing();
     twice.declare_experts(experts(), Name::under("x"), Name::under("x_norm"), 1);
     let error = twice.resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("two declarations of experts numbered 1"));
+    assert_matches!(
+        cause::<ResolveError>(&error),
+        ResolveError::Duplicate { layer: 1 }
+    );
     // Experts declared for their records alone are numbered apart from the layer that guesses' too.
     let mut twice = guessing();
     twice.declare_records(experts(), Name::under("x"), 1);
     let error = twice.resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("two declarations of experts numbered 1"));
+    assert_matches!(
+        cause::<ResolveError>(&error),
+        ResolveError::Duplicate { layer: 1 }
+    );
 }
 
 #[test]
@@ -270,10 +279,13 @@ fn a_layer_that_guesses_uses_only_states_of_its_own() {
         vec![UsedState::named("pairs", Effect::Writes)],
     ] {
         let error = guessing(states).resolve().unwrap_err();
-        assert_matches!(error, Error::InvalidConfig(m) if m == "part 3 of a layer that guesses names states or passes values: its states are its own");
+        assert_matches!(
+            cause::<ResolveError>(&error),
+            ResolveError::DraftState { part: 3 }
+        );
     }
     let error = guessing(Vec::new()).resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("other than in its first part over pairs"));
+    assert_matches!(cause::<JoinError>(&error), JoinError::Past { .. });
 }
 
 #[test]
@@ -307,7 +319,10 @@ fn every_declared_expert_is_a_record_run_or_not_and_known_before_the_rows_type()
     let resolved = records_only().resolve().unwrap();
 
     // Known of their width alone: the experts' settings need the rows' type.
-    assert_matches!(resolved.experts(), Err(Error::InvalidConfig(m)) if m.contains("rows' type"));
+    assert_matches!(
+        cause::<ResolveError>(&resolved.experts().unwrap_err()),
+        ResolveError::Unresolved
+    );
     let layers = resolved.layer_names().unwrap();
     let keys: Vec<u16> = layers.iter().map(|layer| layer.layer).collect();
     assert_eq!(keys, [0, 1]);

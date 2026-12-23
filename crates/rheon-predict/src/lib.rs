@@ -26,6 +26,49 @@ use rheon_core::{
 };
 use rheon_layers::moe::{Pick, Score};
 
+/// Router weights and lookahead configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum PredictionError {
+    /// The gate cannot be divided into expert rows.
+    #[error("a router of {weights} weights for {experts} experts")]
+    Gate {
+        /// Weight count.
+        weights: usize,
+        /// Expert count.
+        experts: usize,
+    },
+    /// The expert index space is exhausted.
+    #[error("layer {layer} has {experts} experts, exceeding the expert index space")]
+    Experts {
+        /// Layer index.
+        layer: u16,
+        /// Expert count.
+        experts: usize,
+    },
+    /// The guesser cannot read this row type.
+    #[error("layer {layer}'s router reads rows of {dtype:?}, which a guesser doesn't read")]
+    RouterType {
+        /// Layer index.
+        layer: u16,
+        /// Element type.
+        dtype: DType,
+    },
+    /// The target gate and predicting router have different widths.
+    #[error(
+        "layer {target}'s gate scores rows of {width} values, and layer {layer}'s router reads rows of {actual}"
+    )]
+    Width {
+        /// Predicted layer.
+        target: u16,
+        /// Row width.
+        width: usize,
+        /// Layer index.
+        layer: u16,
+        /// Observed value.
+        actual: usize,
+    },
+}
+
 /// How many layers ahead guesses are measured: [`Far::measure`].
 pub const MEASURED: usize = 4;
 
@@ -51,10 +94,10 @@ impl<S: Score, P: Pick> Gate<S, P> {
     pub fn new(weight: Vec<f32>, experts: usize, logits: DType, pick: P::Weights) -> Result<Self> {
         let width = weight.len().checked_div(experts).unwrap_or(0);
         if width == 0 || width * experts != weight.len() {
-            return Err(Error::Shape(format!(
-                "a router of {} weights for {experts} experts",
-                weight.len(),
-            )));
+            return Err(Error::mismatch(PredictionError::Gate {
+                weights: weight.len(),
+                experts,
+            }));
         }
         Ok(Self {
             weight,
@@ -325,7 +368,12 @@ where
         let own: BTreeMap<u16, Vec<u16>> = (gates.iter())
             .map(|(&layer, gate)| {
                 let experts = (0..gate.experts()).map(|expert| {
-                    u16::try_from(expert).map_err(|_| Error::Shape("too many experts".into()))
+                    u16::try_from(expert).map_err(|_| {
+                        Error::mismatch(PredictionError::Experts {
+                            layer,
+                            experts: gate.experts(),
+                        })
+                    })
                 });
                 let experts = experts.collect::<Result<Vec<_>>>()?;
                 let mine = experts
@@ -406,8 +454,7 @@ where
                         guess(&*asked, &out, (target, saw.step, keep), &ids);
                     }
                 }
-            })
-            .map_err(|e| Error::Backend(e.to_string()))?;
+            })?;
         Ok(Self {
             saw: Mutex::new(Some(saw)),
             thread: Some(thread),
@@ -549,16 +596,18 @@ fn fits(
     });
     for (target, width) in scored {
         if !matches!(rows.dtype, DType::F32 | DType::BF16 | DType::F16) {
-            return Err(Error::InvalidConfig(format!(
-                "layer {layer}'s router reads rows of {:?}, which a guesser doesn't read",
-                rows.dtype
-            )));
+            return Err(Error::capability(PredictionError::RouterType {
+                layer,
+                dtype: rows.dtype,
+            }));
         }
         if width != rows.width {
-            return Err(Error::InvalidConfig(format!(
-                "layer {target}'s gate scores rows of {width} values, and layer {layer}'s router reads rows of {}",
-                rows.width
-            )));
+            return Err(Error::request(PredictionError::Width {
+                target,
+                width,
+                layer,
+                actual: rows.width,
+            }));
         }
     }
     Ok(())

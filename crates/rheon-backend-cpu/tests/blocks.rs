@@ -302,7 +302,7 @@ fn rows_and_shards_of_block_matrices_load_as_those_rows() {
     }
     assert_matches!(
         loader.rows(name, [40, 64], &[0..1, 3..4]),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
 }
 

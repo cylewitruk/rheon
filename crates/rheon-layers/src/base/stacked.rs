@@ -16,6 +16,36 @@ use crate::base::{
     Written,
 };
 
+/// Terms, names and saved values for a grouped product.
+#[derive(Debug, thiserror::Error)]
+pub enum GroupError {
+    /// The term count differs from the output count.
+    #[error("{actual} terms for {expected} outputs")]
+    Terms {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The grouped operation cannot add terms before rounding.
+    #[error("a grouped term added inside its product's rounding")]
+    BeforeRounding,
+    /// The same saved value was recorded twice.
+    #[error("{name} kept twice")]
+    Duplicate {
+        /// Name in the input.
+        name: String,
+    },
+    /// The saved value count differs from the group size.
+    #[error("{actual} kept for a group of {expected}")]
+    Kept {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+}
+
 /// A term kind whose terms on one input run together, and whose product, added after the base's rounding, is the base and then
 /// [`Term::add`].
 pub trait StacksTerms<B: Backend>: Term<B> {
@@ -51,11 +81,10 @@ impl<B: LowRankStacked + AddTerm> StacksTerms<B> for LowRank {
         outs: &mut [&mut B::Buffer],
     ) -> Result<Vec<Option<B::Buffer>>> {
         if terms.len() != outs.len() {
-            return Err(Error::Shape(format!(
-                "{} terms for {} outputs",
-                terms.len(),
-                outs.len()
-            )));
+            return Err(Error::mismatch(GroupError::Terms {
+                actual: terms.len(),
+                expected: outs.len(),
+            }));
         }
         let mut hs = Vec::with_capacity(terms.len());
         for (term, out) in terms.iter().zip(outs.iter()) {
@@ -114,9 +143,7 @@ fn grouped(usage: TermUse) -> Result<()> {
     if usage.at == AddAt::Rounded {
         Ok(())
     } else {
-        Err(Error::Unsupported(
-            "a grouped term added inside its product's rounding",
-        ))
+        Err(Error::capability(GroupError::BeforeRounding))
     }
 }
 
@@ -334,7 +361,9 @@ impl<B: Backend> Keep<B> {
         let mut names = BTreeSet::new();
         for (name, _) in &kept {
             if self.kept.contains_key(name) || !names.insert(name) {
-                return Err(Error::InvalidConfig(format!("{name} kept twice")));
+                return Err(Error::contract(GroupError::Duplicate {
+                    name: name.clone(),
+                }));
             }
         }
         self.kept.extend(kept);
@@ -372,7 +401,9 @@ impl<B: Backend> Keep<B> {
             .keys()
             .find(|name| self.kept.contains_key(*name))
         {
-            return Err(Error::InvalidConfig(format!("{name} kept twice")));
+            return Err(Error::contract(GroupError::Duplicate {
+                name: name.clone(),
+            }));
         }
         self.kept.extend(staged.kept);
         Ok(())
@@ -458,11 +489,10 @@ pub fn encode_group<B: Backend, T: Term<B>>(
             }
         }
         if kept.len() != names.len() {
-            return Err(Error::Shape(format!(
-                "{} kept for a group of {}",
-                kept.len(),
-                names.len()
-            )));
+            return Err(Error::contract(GroupError::Kept {
+                actual: kept.len(),
+                expected: names.len(),
+            }));
         }
         Ok((names.into_iter().zip(kept))
             .filter_map(|(name, kept)| Some((name, kept?)))

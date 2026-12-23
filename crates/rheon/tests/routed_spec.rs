@@ -25,10 +25,11 @@ use rheon::{
     decoder::{
         Gated, NoDraft, NoTokens, Table, Work,
         spec::{
-            AttentionSpec, Choices, Composed, Declaration, Describe, ExpertsOn, ExpertsSpec,
-            GatedSpec, GroupedSpec, HeadSizes, Name, OfScoresSpec, Passed, PlainSpec, Resolved,
-            RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec, TableSpec, TokenTable,
-            UsedState, build_with,
+            AttentionSpec, CatalogMismatch, Choices, Composed, Declaration, Describe,
+            ExpertSpecError, ExpertsOn, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes, Name,
+            OfScoresSpec, PartKind, Passed, PlainSpec, ResolveError, Resolved, RouteSpec,
+            RoutedExperts, RouterSpec, RoutesSpec, Spec, TableSpec, TokenTable, UsedState,
+            build_with,
         },
     },
     experts_store::Home,
@@ -39,7 +40,9 @@ use rheon::{
     },
     layers::{
         attn::{Softmax as Combine, sources::All},
+        ffn::FeedForwardError,
         ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+        moe::RouteError,
         moe::{
             Best, ByParts, Early, Fused, Listed, Normalize, OfScores, OfScoresParams, OnHost, Own,
             Packed, Parted, PartedParams, ROUTER_EPSILON, Softmax, Swiglu, Table as ByTable,
@@ -63,6 +66,7 @@ use rheon::{
     transport::inproc,
 };
 use rheon_core::records::RecordError;
+use rheon_testing::cause;
 use rheon_testing::{steps::step, values};
 
 /// The made-up model's attention: every head a query's and a key's, without places.
@@ -596,7 +600,13 @@ fn experts_run_by_parts_of_settings_their_steps_cant_run_are_refused_when_built(
         let mut described = experts(&c);
         described.expert.arithmetic = SwigluArithmetic { rounding, weight };
         let refused = composed(spec_of::<InParts, _, _, _>(&c, &described), &file);
-        assert_matches!(refused, Err(Error::InvalidConfig(m)) if m.contains("layer 0's experts"), "{rounding:?}");
+        let error = refused.unwrap_err();
+        assert_matches!(error, Error::Layer { layer: 0, .. });
+        assert_matches!(error.primary(), Error::Capability(_));
+        assert_matches!(
+            cause::<FeedForwardError>(&error),
+            FeedForwardError::Arithmetic
+        );
 
         let built = Engine::composed(spec_of::<InParts, _, _, _>(&c, &described))
             .with_tensors(Tensors::of(&file).stored_as::<Dense>())
@@ -812,9 +822,9 @@ fn a_feed_beside_experts_adds_to_theirs() {
 #[test]
 fn what_cant_be_routed_is_refused() {
     let c = Config::routed();
-    let refused = |spec: Spec<Landing>, why: &str| {
-        let got = spec.resolve().map(drop);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(why), "{why}");
+    let refused = |spec: Spec<Landing>, expected: ResolveError| {
+        let error = spec.resolve().map(drop).unwrap_err();
+        assert_eq!(cause::<ResolveError>(&error), &expected);
     };
 
     // Experts without routes.
@@ -834,7 +844,7 @@ fn what_cant_be_routed_is_refused() {
     unrouted = unrouted.layers(1, |layer| {
         layer.experts(experts(&c), "").after("feed_norm");
     });
-    refused(unrouted, "routes of its experts");
+    refused(unrouted, ResolveError::Routes);
 
     // Two parts numbered alike.
     let mut twice = bare::<Landing, _, _, _>(&c);
@@ -847,7 +857,7 @@ fn what_cant_be_routed_is_refused() {
         );
         twice.run_part(experts, None, Passed::default()).unwrap();
     }
-    refused(twice, "two declarations of experts numbered 3");
+    refused(twice, ResolveError::Duplicate { layer: 3 });
 
     // One part run twice.
     let mut again = bare::<Landing, _, _, _>(&c);
@@ -862,7 +872,7 @@ fn what_cant_be_routed_is_refused() {
             .run_part(experts_once, None, Passed::default())
             .unwrap();
     }
-    refused(again, "runs twice");
+    refused(again, ResolveError::Shared { at: 0 });
 
     // Routes to none of the experts, to more than there are, or to more than a `u16` numbers.
     for [experts, top] in [[6, 0], [6, 7], [1 << 17, 2]] {
@@ -875,7 +885,12 @@ fn what_cant_be_routed_is_refused() {
             .routes(routes::<Parted<Softmax, Best, OfScores>>(&sized))
             .resolve()
             .map(drop);
-        assert_matches!(got, Err(Error::Shape(m)) if m.contains("a route of rows to"), "{experts}, {top}");
+        let error = got.unwrap_err();
+        assert_matches!(
+            cause::<RouteError>(&error),
+            RouteError::Sizes { experts: actual, top: picks }
+                if (*actual, *picks) == (experts, top)
+        );
     }
 
     // Experts given states.
@@ -888,7 +903,13 @@ fn what_cant_be_routed_is_refused() {
     );
     let own = Some(vec![UsedState::own()]);
     given.run_part(part, own, Passed::default()).unwrap();
-    refused(given, "is given states");
+    refused(
+        given,
+        ResolveError::Kind {
+            at: 0,
+            kind: PartKind::Experts,
+        },
+    );
 
     // Experts of biased products, which a record doesn't hold: when what is known of them is asked.
     let biased = bare::<Landing, _, _, _>(&c).layers(1, |layer| {
@@ -901,7 +922,10 @@ fn what_cant_be_routed_is_refused() {
         .unwrap()
         .typed(&Dense, &weights(&c))
         .unwrap();
-    assert_matches!(typed.experts(), Err(Error::InvalidConfig(m)) if m.contains("biased"));
+    assert_matches!(
+        cause::<ExpertSpecError>(&typed.experts().unwrap_err()),
+        ExpertSpecError::Biased
+    );
     assert!(
         typed
             .declarations()
@@ -926,7 +950,10 @@ fn rows_are_typed_by_either_table_or_said() {
     );
     headless.tensors.remove("head.weight");
     let got = resolved().typed(&Dense, &headless).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("`Spec::rows`"));
+    assert_matches!(
+        cause::<ResolveError>(&got.unwrap_err()),
+        ResolveError::RowType
+    );
     let said = spec::<Landing, _, _, _>(&c).rows(DTYPE).resolve().unwrap();
     assert_eq!(said.typed(&Dense, &headless).unwrap().rows(), Some(DTYPE));
 }
@@ -968,13 +995,14 @@ fn a_catalog_other_than_the_spec_describes_is_refused() {
         names.experts.truncate(4);
         ExpertCatalog::add_held(&mut fewer, &Dense, &file, params, &names).unwrap();
     }
-    for (catalog, why) in [
-        (clamped, "clamp: Some(1.0), stacked: false, arithmetic"),
-        (fewer, "are 4 of"),
-    ] {
-        let got = built(catalog);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(why), "{why}");
-    }
+    let error = built(clamped).unwrap_err();
+    let params = cause::<CatalogMismatch<SwigluParams>>(&error);
+    assert_eq!(params.actual_params.clamp, Some(1.0));
+    assert_eq!(params.expected_params.clamp, None);
+
+    let error = built(fewer).unwrap_err();
+    let counts = cause::<CatalogMismatch<SwigluParams>>(&error);
+    assert_eq!((counts.actual, counts.expected), (4, c.experts));
 
     assert_matches!(
         built(gapped), Err(Error::Request(cause))
@@ -1468,7 +1496,10 @@ fn a_bias_to_pick_by_changes_a_routes_picks_and_a_packed_route_that_runs_refuses
     // weights are uploaded.
     let unread = weights(&c);
     let got = composed(spec_of::<Staying, _, _, _>(&c, &picking(&c)), &unread).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("takes none"));
+    assert_matches!(
+        cause::<ExpertSpecError>(&got.unwrap_err()),
+        ExpertSpecError::Bias
+    );
 
     // Experts declared and run nowhere, only records, may name one.
     let mut records = spec::<Staying, _, _, _>(&c);

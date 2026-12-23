@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
+use crate::DecoderError;
 use rheon_core::{
     Activations, Backend, Error, Expert as _, ExpertCatalog, ExpertStore, Experts, NoExpert,
     QuantFormat, Queue, Result, SequenceState, Set, TensorDesc,
@@ -11,6 +12,48 @@ use rheon_layers::{
     base::Add,
     moe::{MoeCombine, OnHost, RouteBoundary, RoutedParts, Routes, RunsExperts, RunsRouted},
 };
+
+/// Expert catalog and routing requirements of the decoder.
+#[derive(Debug, thiserror::Error)]
+pub enum ExpertError {
+    /// This decoder has no experts.
+    #[error("a decoder without experts")]
+    NoExperts,
+    /// The layer has no router.
+    #[error("layer {layer} has no router")]
+    Router {
+        /// Layer index.
+        layer: u16,
+    },
+    /// The experts expect different activation rows.
+    #[error("layer {layer}'s experts take rows of {own:?}, not {rows:?}")]
+    Activations {
+        /// Layer index.
+        layer: u16,
+        /// Local settings.
+        own: Activations,
+        /// Row width and element type.
+        rows: Activations,
+    },
+    /// The router expects different rows.
+    #[error("a router of rows of {read:?}, not {rows:?}")]
+    RouterRows {
+        /// Router input layout.
+        read: Activations,
+        /// Row width and element type.
+        rows: Activations,
+    },
+    /// The declared router input disagrees with its weights.
+    #[error("layer {layer}'s router reads rows of {read:?}, not the {declared:?} its model says")]
+    Declared {
+        /// Layer index.
+        layer: u16,
+        /// Router input layout.
+        read: Activations,
+        /// Model declaration.
+        declared: Option<Activations>,
+    },
+}
 
 /// The routed experts of a [`Decoder`](crate::Decoder), whose matrices are in format `Q`: [`NoExperts`], or [`Routed`].
 #[diagnostic::on_unimplemented(
@@ -59,7 +102,7 @@ pub trait ExpertPart<B: Backend, Q: QuantFormat>: Send + Sync + 'static {
 pub struct NoExperts;
 
 fn none() -> Error {
-    Error::InvalidConfig("a decoder without experts".into())
+    Error::request(ExpertError::NoExperts)
 }
 
 impl<B: Backend, Q: QuantFormat> ExpertPart<B, Q> for NoExperts {
@@ -140,8 +183,7 @@ impl<B: Backend, X: Experts, R: Routes<B>, S, D> Routed<B, X, R, S, D> {
     }
 
     fn router_of(&self, layer: u16) -> Result<&R::Weights> {
-        (self.routers.get(&layer))
-            .ok_or_else(|| Error::InvalidConfig(format!("layer {layer} has no router")))
+        (self.routers.get(&layer)).ok_or_else(|| Error::request(ExpertError::Router { layer }))
     }
 }
 
@@ -164,15 +206,15 @@ where
     fn check(&self, layer: u16, rows: Activations) -> Result<()> {
         let own = X::Kind::activations(self.catalog.layer(layer)?.params());
         if own != rows {
-            return Err(Error::InvalidConfig(format!(
-                "layer {layer}'s experts take rows of {own:?}, not {rows:?}"
-            )));
+            return Err(Error::mismatch(ExpertError::Activations {
+                layer,
+                own,
+                rows,
+            }));
         }
         let read = R::rows(&self.route);
         if read != rows {
-            return Err(Error::InvalidConfig(format!(
-                "a router of rows of {read:?}, not {rows:?}"
-            )));
+            return Err(Error::mismatch(ExpertError::RouterRows { read, rows }));
         }
         self.router_of(layer).map(|_| ())
     }
@@ -198,9 +240,11 @@ where
                 // What its model says the router reads, as a guesser is told, is what it reads: by type, not bytes alone.
                 let read = R::rows(&self.route);
                 if declared.is_some_and(|declared| declared != read) {
-                    return Err(Error::InvalidConfig(format!(
-                        "layer {layer}'s router reads rows of {read:?}, not the {declared:?} its model says"
-                    )));
+                    return Err(Error::contract(ExpertError::Declared {
+                        layer: *layer,
+                        read,
+                        declared: *declared,
+                    }));
                 }
                 let count = rows.shape.first().copied().unwrap_or(0);
                 parts.router(self.router_of(*layer)?, count, stage, cx)
@@ -218,7 +262,9 @@ where
                 backend.add(cx.batch, rows.dtype, x, y, &mut out)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))
             }
-            block => Err(Error::Unsupported(block.name())),
+            block => Err(Error::capability(DecoderError::Block {
+                block: block.name(),
+            })),
         }
     }
 

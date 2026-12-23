@@ -13,6 +13,7 @@ use rheon_core::{
     pass::{self, Pass as _},
     sequence::Cut,
 };
+use rheon_decoder::CompositionError;
 use rheon_decoder::{
     Decoder, DraftLayout, ExpertPart, KeptOf, Layout, Loaded, LoadedDraft, Model, NGrams,
     NGramsWeights, Part, Routed, StreamJoin, StreamJoinParams, StreamJoinWeights, Table,
@@ -30,6 +31,7 @@ use rheon_layers::{
 use rheon_mixers::{Either, GatedDelta, Or};
 use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_states::{RecurrentParams, RowTensor, RowsParams, States};
+use rheon_testing::cause;
 use rheon_testing::host::HostRows;
 use rheon_transport::inproc;
 
@@ -654,7 +656,7 @@ fn parts_that_read_a_value_before_its_writer_write_one_twice_or_use_a_state_twic
         )
     };
     assert!(made(0).is_ok());
-    for change in 1..=6 {
+    for change in 1..=5 {
         let refused = made(change).map(|_| ());
         assert_matches!(
             refused,
@@ -662,10 +664,16 @@ fn parts_that_read_a_value_before_its_writer_write_one_twice_or_use_a_state_twic
             "{change}"
         );
     }
+    // The test probe itself rejects the wrong number of writes.
+    assert_matches!(made(6).map(drop), Err(Error::InvalidConfig(_)));
+
     // A layer that guesses, whose state of pairs a layer of the trunk reads.
     assert!(made(8).is_ok());
     let refused = made(7).map(|_| ());
-    assert_matches!(refused, Err(Error::InvalidConfig(what)) if what.contains("isn't of its layers"));
+    assert_matches!(
+        cause::<CompositionError>(&refused.unwrap_err()),
+        CompositionError::State { at: 0, state: 4 }
+    );
 }
 
 #[test]
@@ -686,10 +694,6 @@ fn a_plan_whose_reader_reads_another_value_is_refused() {
         let mut other = plan_of(config, shape(1, PROMPT.len(), false), Scored::Every);
         let at = mixer(&other, reader);
         other.stages_mut()[at].inputs[1] = second;
-        assert_matches!(
-            toy.accepts(&other),
-            Err(Error::InvalidConfig(_)),
-            "{reader}"
-        );
+        assert_matches!(toy.accepts(&other), Err(Error::Contract(_)), "{reader}");
     }
 }

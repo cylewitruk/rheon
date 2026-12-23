@@ -12,6 +12,71 @@ use crate::{
     moe::{MoeRouter, Normalize, RouterParams, RouterWeights},
 };
 
+/// Score inputs, expert indices and route sizes.
+#[derive(Debug, thiserror::Error)]
+pub enum RouteError {
+    /// Bias and score counts differ.
+    #[error("{actual} of {expected} biases")]
+    Bias {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The token has no table entry.
+    #[error("token {token:?} isn't in the table")]
+    Table {
+        /// Token identifier.
+        token: Option<u32>,
+    },
+    /// The selected expert is out of range.
+    #[error("expert {expert} of {count}")]
+    Expert {
+        /// Selected expert index.
+        expert: usize,
+        /// Number of entries.
+        count: usize,
+    },
+    /// Weights must have a floating-point type.
+    #[error("weights that aren't floats")]
+    WeightType,
+    /// The expert or pick count is invalid.
+    #[error("a route of rows to {top} of {experts} experts")]
+    Sizes {
+        /// Picks per row.
+        top: usize,
+        /// Expert count.
+        experts: usize,
+    },
+    /// The eligibility mask has a different length.
+    #[error("{eligible} eligible experts of {experts}")]
+    Mask {
+        /// Eligibility mask length.
+        eligible: usize,
+        /// Expert count.
+        experts: usize,
+    },
+    /// A packed router cannot encode these counts.
+    #[error(
+        "packed route of width {hidden}, rows {dtype:?}, logits {logits:?}, choosing {top} of {experts} experts"
+    )]
+    Packed {
+        /// Hidden width.
+        hidden: usize,
+        /// Input element type.
+        dtype: DType,
+        /// Logit element type.
+        logits: DType,
+        /// Picks per row.
+        top: usize,
+        /// Number of available experts.
+        experts: usize,
+    },
+    /// The packed route does not accept this mask or bias.
+    #[error("a packed route has no eligibility mask or bias for the choice")]
+    PackedMask,
+}
+
 /// A router's matrix `name` of `source`, `[experts, hidden]` as `shape` says, stored in `format`, on the host in `f32`: each weight rounded
 /// to `rounded` first, if given, as a checkpoint of activations of that type holds it.
 pub fn router_values<Q: QuantFormat>(
@@ -317,11 +382,10 @@ impl Pick for Best {
         _: Option<u32>,
     ) -> Result<Vec<usize>> {
         if !bias.is_empty() && bias.len() != scores.len() {
-            return Err(Error::Shape(format!(
-                "{} of {} biases",
-                bias.len(),
-                scores.len()
-            )));
+            return Err(Error::mismatch(RouteError::Bias {
+                actual: bias.len(),
+                expected: scores.len(),
+            }));
         }
         let score = |e: usize| scores[e] + bias.get(e).copied().unwrap_or(0.0);
         let mut ids: Vec<usize> = (0..scores.len()).filter(|&e| eligible(e)).collect();
@@ -353,7 +417,7 @@ impl Pick for Table {
         eligible: impl Fn(usize) -> bool,
         token: Option<u32>,
     ) -> Result<Vec<usize>> {
-        let missing = || Error::Shape(format!("token {token:?} isn't in the table"));
+        let missing = || Error::mismatch(RouteError::Table { token });
         let start = token
             .and_then(|t| usize::try_from(t).ok()?.checked_mul(top))
             .ok_or_else(missing)?;
@@ -361,7 +425,10 @@ impl Pick for Table {
         let ids = row.ok_or_else(missing)?.iter().map(|&e| usize::from(e));
         let ids: Vec<usize> = ids.collect();
         match ids.iter().find(|e| **e >= scores.len()) {
-            Some(e) => Err(Error::Shape(format!("expert {e} of {}", scores.len()))),
+            Some(e) => Err(Error::mismatch(RouteError::Expert {
+                expert: *e,
+                count: scores.len(),
+            })),
             None => Ok(ids.into_iter().filter(|&e| eligible(e)).collect()),
         }
     }
@@ -400,7 +467,7 @@ impl Weigh for OfScores {
     fn weigh(params: &OfScoresParams, t: DType, scores: &mut [f32]) -> Result<()> {
         let to = params.to.unwrap_or(t);
         if !matches!(to, DType::F32 | DType::F16 | DType::BF16) {
-            return Err(Error::Unsupported("weights that aren't floats"));
+            return Err(Error::capability(RouteError::WeightType));
         }
         if params.normalize.applies(scores.len()) {
             let sum = scores.iter().copied().reduce(|a, b| a + b).unwrap_or(0.0);
@@ -501,14 +568,17 @@ where
         out: &mut B::Buffer,
     ) -> Result<()> {
         if params.top == 0 || params.experts == 0 || params.experts > 1 << 16 {
-            return Err(Error::Shape(format!("a route of {params:?}")));
+            return Err(Error::mismatch(RouteError::Sizes {
+                top: params.top,
+                experts: params.experts,
+            }));
         }
         let eligible = weights.eligible.len();
         if eligible != 0 && eligible != params.experts {
-            return Err(Error::Shape(format!(
-                "{eligible} eligible experts of {}",
-                params.experts
-            )));
+            return Err(Error::mismatch(RouteError::Mask {
+                eligible,
+                experts: params.experts,
+            }));
         }
         let types = [params.dtype, params.logits];
         let (matrix, bias) = (&weights.matrix, weights.bias.as_ref());
@@ -562,8 +632,12 @@ pub fn parted_rows<S: Score, P: Pick, W: Weigh>(
             let picks = P::pick(pick, params.top, scores, eligible, token)?;
             let picked = picks.into_iter().map(|e| {
                 let (id, score) = (u16::try_from(e).ok(), scores.get(e).copied());
-                id.zip(score)
-                    .ok_or_else(|| Error::Shape(format!("expert {e} of {}", scores.len())))
+                id.zip(score).ok_or_else(|| {
+                    Error::mismatch(RouteError::Expert {
+                        expert: e,
+                        count: scores.len(),
+                    })
+                })
             });
             let picked: Vec<(u16, f32)> = picked.collect::<Result<_>>()?;
             let (ids, mut weights): (_, Vec<f32>) = picked.into_iter().unzip();
@@ -645,12 +719,15 @@ pub fn check_logits<B: Backend>(
     Ok([rows, experts])
 }
 
+/// Whether the picks fit and each expert can be numbered by a u16.
+pub fn valid_route_sizes(experts: usize, top: usize) -> bool {
+    top > 0 && top <= experts && experts <= 1 << 16
+}
+
 /// Checks the sizes of a route of rows to `top` of `experts` each: `1 <= top <= experts <= 65,536`, as experts are numbered by a `u16`.
 pub fn check_route_sizes(experts: usize, top: usize) -> Result<()> {
-    if top == 0 || top > experts || experts > 1 << 16 {
-        return Err(Error::Shape(format!(
-            "a route of rows to {top} of {experts} experts"
-        )));
+    if !valid_route_sizes(experts, top) {
+        return Err(Error::mismatch(RouteError::Sizes { top, experts }));
     }
     Ok(())
 }
@@ -672,8 +749,16 @@ pub fn check_finish<B: Backend, W: fmt::Debug>(
 
 /// Checks a [`Packed`] route's sizes ([`check_route_sizes`]).
 pub fn check_packed<W: fmt::Debug>(params: &PartedParams<W>) -> Result<()> {
-    check_route_sizes(params.experts, params.top)
-        .map_err(|_| Error::Shape(format!("a packed route of {params:?}")))
+    if !valid_route_sizes(params.experts, params.top) {
+        return Err(Error::mismatch(RouteError::Packed {
+            hidden: params.hidden,
+            dtype: params.dtype,
+            logits: params.logits,
+            top: params.top,
+            experts: params.experts,
+        }));
+    }
+    Ok(())
 }
 
 /// The router's settings that a [`Packed`] route's packing has: its picks' weights are final.
@@ -722,9 +807,7 @@ where
     ) -> Result<()> {
         check_packed(params)?;
         if !weights.eligible.is_empty() || !weights.pick.is_empty() {
-            return Err(Error::InvalidConfig(
-                "a packed route has no eligibility mask or bias for the choice".into(),
-            ));
+            return Err(Error::capability(RouteError::PackedMask));
         }
         let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
         let mut logits =
@@ -785,7 +868,7 @@ mod tests {
         assert_eq!(best(&[], |e| e == 3), [3]);
         assert_matches!(
             Best::pick(&vec![0.0], 1, &[1.0, 2.0], ALL, None),
-            Err(Error::Shape(_))
+            Err(Error::Mismatch(_))
         );
     }
 
@@ -797,11 +880,11 @@ mod tests {
         assert_eq!(pick(ALL, Some(0)).unwrap(), [2, 0]);
         assert_eq!(pick(ALL, Some(2)).unwrap(), [0, 1]);
         assert_eq!(pick(|e| e != 2, Some(1)).unwrap(), [1]);
-        assert_matches!(pick(ALL, Some(3)), Err(Error::Shape(_)));
-        assert_matches!(pick(ALL, None), Err(Error::Shape(_)));
+        assert_matches!(pick(ALL, Some(3)), Err(Error::Mismatch(_)));
+        assert_matches!(pick(ALL, None), Err(Error::Mismatch(_)));
         assert_matches!(
             Table::pick(&Arc::from([9]), 1, &[0.0; 3], ALL, Some(0)),
-            Err(Error::Shape(_))
+            Err(Error::Mismatch(_))
         );
     }
 
@@ -845,6 +928,6 @@ mod tests {
         assert_eq!(to(DType::F16).unwrap(), f16::from_f32(0.1).to_f32());
         assert_eq!(to(DType::BF16).unwrap(), bf16::from_f32(0.1).to_f32());
         assert_eq!(to(DType::F32).unwrap(), 0.1);
-        assert_matches!(to(DType::U8), Err(Error::Unsupported(_)));
+        assert_matches!(to(DType::U8), Err(Error::Capability(_)));
     }
 }

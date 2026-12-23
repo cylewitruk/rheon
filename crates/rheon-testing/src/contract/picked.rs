@@ -397,7 +397,7 @@ fn refusals<B: AttendPicked + Attend<All> + ReadBack>(backend: &B, weighting: We
             (&queries, &[source(sequences, order, lengths)]),
             &mut out,
         );
-        assert_matches!(result, Err(Error::Unsupported(_)), "{weighting:?}: {what}");
+        assert_matches!(result, Err(Error::Capability(_)), "{weighting:?}: {what}");
     }
     let one = source(&sequences, order, lengths);
     let with_sink = Combining {
@@ -418,7 +418,7 @@ fn refusals<B: AttendPicked + Attend<All> + ReadBack>(backend: &B, weighting: We
             (&queries, slice::from_ref(&one)),
             &mut out,
         );
-        assert_matches!(result, Err(Error::Unsupported(_)), "{weighting:?}: {what}");
+        assert_matches!(result, Err(Error::Capability(_)), "{weighting:?}: {what}");
     }
     let two = [
         source(&sequences, order, lengths),
@@ -427,7 +427,7 @@ fn refusals<B: AttendPicked + Attend<All> + ReadBack>(backend: &B, weighting: We
     let result = recorded(backend, &PARAMS, &plain, (&queries, &two), &mut out);
     assert_matches!(
         result,
-        Err(Error::Unsupported(_)),
+        Err(Error::Capability(_)),
         "{weighting:?}: two sources"
     );
 
@@ -446,7 +446,7 @@ fn refusals<B: AttendPicked + Attend<All> + ReadBack>(backend: &B, weighting: We
         );
         assert_matches!(
             result,
-            Err(Error::InvalidConfig(_) | Error::Shape(_)),
+            Err(Error::Request(_) | Error::Mismatch(_)),
             "{weighting:?}: {lengths:?}"
         );
     }
@@ -460,7 +460,7 @@ fn refusals<B: AttendPicked + Attend<All> + ReadBack>(backend: &B, weighting: We
     );
     assert_matches!(
         result,
-        Err(Error::InvalidConfig(_)),
+        Err(Error::Request(_)),
         "{weighting:?}: blocks of none"
     );
 
@@ -480,7 +480,7 @@ fn refusals<B: AttendPicked + Attend<All> + ReadBack>(backend: &B, weighting: We
     );
     assert_matches!(
         result,
-        Err(Error::Unsupported(_)),
+        Err(Error::Capability(_)),
         "{weighting:?}: a read by ranges"
     );
 }
@@ -504,7 +504,7 @@ pub fn calls_past_their_buffers_are_refused<B: AttendPicked + ReadBack>(backend:
         ))
         .unwrap();
     let result = recorded(backend, &PARAMS, &plain, (&queries, &sources), &mut out);
-    assert_matches!(result, Err(Error::Shape(_)));
+    assert_matches!(result, Err(Error::Mismatch(_)));
 }
 
 /// Staged rows of 32 heads 128 wide that read 32 and 33 keys, whose products split otherwise, give in one call what each gives alone;
@@ -888,7 +888,7 @@ pub fn wrong_ranges_are_refused<B: AttendPicked + ReadBack>(backend: &B) {
         for (what, sequences, rows, width) in wrong.into_iter().chain(wide) {
             let call = (&queries, &source(sequences, rows, width)[..]);
             let result = recorded(backend, &PARAMS, &combining, call, &mut out);
-            assert_matches!(result, Err(Error::Shape(_)), "{weighting:?}: {what}");
+            assert_matches!(result, Err(Error::Mismatch(_)), "{weighting:?}: {what}");
         }
     }
 
@@ -915,7 +915,7 @@ pub fn wrong_ranges_are_refused<B: AttendPicked + ReadBack>(backend: &B) {
     );
     assert_matches!(
         result,
-        Err(Error::Shape(_)),
+        Err(Error::Mismatch(_)),
         "widths whose sum is past a size"
     );
 
@@ -930,7 +930,7 @@ pub fn wrong_ranges_are_refused<B: AttendPicked + ReadBack>(backend: &B) {
     );
     assert_matches!(
         result,
-        Err(Error::Shape(_)),
+        Err(Error::Mismatch(_)),
         "slots of the call's rows past a size"
     );
 }
@@ -957,7 +957,10 @@ pub fn an_oversized_row_is_read_or_refused<B: AttendPicked + ReadBack>(backend: 
     let fits = read(WIDTH).unwrap();
     match read(usize::MAX) {
         Ok(got) => assert_eq!(got, fits),
-        Err(error) => assert_matches!(error, Error::Unsupported(_) | Error::Shape(_)),
+        Err(error) => assert_matches!(
+            error,
+            Error::Capability(_) | Error::Mismatch(_) | Error::Unsupported(_) | Error::Shape(_)
+        ),
     }
 }
 

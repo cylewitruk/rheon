@@ -19,6 +19,8 @@ use rheon_core::{
     capability::ExactOn,
     ir::{Effect, PlanCtx, StateUse, StepShape},
 };
+use rheon_decoder::spec::PartKind;
+use rheon_decoder::spec::ResolveError;
 use rheon_decoder::{
     Decoder, DraftJoin, DraftLayout, Ends, ExactPiece, Feed, Gated, Layout, Model as _, NoFeed,
     NoTokens, StreamJoin, Table, Uses, Work,
@@ -36,6 +38,7 @@ use rheon_layers::{
 };
 use rheon_mixers::{Attention, Grouped, Mixer, NoNorms, NoRotation};
 use rheon_states::{self, RowTensor, RowsParams};
+use rheon_testing::cause;
 use rheon_testing::{steps, values::bits};
 
 mod made;
@@ -362,47 +365,55 @@ fn states_are_numbered_as_their_writers_run_and_checked_by_who_writes_them() {
                 Some(vec![named("keys", Effect::ReadsStep)]),
                 Some(vec![named("keys", Effect::Writes)]),
             ],
-            "part 0 reads state `keys` in the step before its writer runs",
+            ResolveError::EarlyRead {
+                part: 0,
+                name: "keys".into(),
+            },
         ),
         (
             vec![
                 Some(vec![named("keys", Effect::Writes)]),
                 Some(vec![named("keys", Effect::Writes)]),
             ],
-            "state `keys` written by two parts",
+            ResolveError::Writers {
+                name: "keys".into(),
+            },
         ),
         (
             vec![Some(vec![
                 named("keys", Effect::Writes),
                 named("keys", Effect::ReadsKept),
             ])],
-            "part 0 uses state `keys` twice",
+            ResolveError::Repeated {
+                at: 0,
+                name: "keys".into(),
+            },
         ),
         (
             vec![None, Some(vec![named("keys", Effect::ReadsKept)])],
-            "part 1 uses state `keys`, which no part writes",
+            ResolveError::NoWriter {
+                part: 1,
+                name: "keys".into(),
+            },
         ),
         (
             vec![Some(vec![UsedState {
                 effect: Effect::ReadsKept,
                 ..UsedState::own()
             }])],
-            "part 0 reads a state of its own, which it can only write",
+            ResolveError::OwnRead { part: 0 },
         ),
     ] {
         let keyed = vec![true; given.len()];
-        assert_matches!(
-            runs(&given, &keyed).resolve().map(|_| ()),
-            Err(Error::InvalidConfig(m)) if m == reason,
-            "{given:?}"
-        );
+        let error = runs(&given, &keyed).resolve().map(drop).unwrap_err();
+        assert_eq!(cause::<ResolveError>(&error), &reason, "{given:?}");
     }
 
     // A mixer that keeps no keys of its own, run writing one, is refused as it loads.
     let resolved = runs(&[None], &[false]).resolve().unwrap();
     assert_matches!(
         load(&resolved, &Backend::new(), &Dense, &weights(1), &InMemory).map(|_| ()),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
 }
 
@@ -456,9 +467,11 @@ fn a_layer_run_again_that_writes_a_named_state_and_states_given_to_a_feed_are_re
     };
     // Run once, it resolves; run again, it writes that state twice.
     assert_eq!(run(1).unwrap().state("keys"), Some(0));
+    let error = run(2).map(drop).unwrap_err();
     assert_matches!(
-        run(2).map(|_| ()),
-        Err(Error::InvalidConfig(m)) if m == "state `keys` written by two parts"
+        cause::<ResolveError>(&error),
+        ResolveError::Writers { name }
+            if name == "keys"
     );
 
     // States given to a feed.
@@ -466,9 +479,13 @@ fn a_layer_run_again_that_writes_a_named_state_and_states_given_to_a_feed_are_re
         layer(declaring);
         declaring.uses([]);
     });
+    let error = given.resolve().map(drop).unwrap_err();
     assert_matches!(
-        given.resolve().map(|_| ()),
-        Err(Error::InvalidConfig(m)) if m == "part 1, of kind Feed, is given states: only a mixer's are"
+        cause::<ResolveError>(&error),
+        ResolveError::Kind {
+            at: 1,
+            kind: PartKind::Feed
+        }
     );
 }
 
@@ -486,8 +503,9 @@ fn values_are_numbered_as_they_are_written_and_those_that_dont_resolve_are_refus
         };
         spec.run_part(handle, None, passed).unwrap();
     };
-    let refused = |spec: Spec<Llamalike>, reason: &str| {
-        assert_matches!(spec.resolve().map(|_| ()), Err(Error::InvalidConfig(m)) if m == reason);
+    let refused = |spec: Spec<Llamalike>, reason: ResolveError| {
+        let error = spec.resolve().map(drop).unwrap_err();
+        assert_eq!(cause::<ResolveError>(&error), &reason);
     };
 
     // Numbered as written, whatever they are named; read by their numbers.
@@ -510,13 +528,21 @@ fn values_are_numbered_as_they_are_written_and_those_that_dont_resolve_are_refus
     mixer(&mut early, 0, &["picks"], &["picks"]);
     refused(
         early,
-        "part 0 reads value `picks`, which no part before it writes",
+        ResolveError::ValueRead {
+            part: 0,
+            name: "picks".into(),
+        },
     );
     let mut twice = spec::<Llamalike>();
     for n in 0..2 {
         mixer(&mut twice, n, &[], &["picks"]);
     }
-    refused(twice, "value `picks` written twice");
+    refused(
+        twice,
+        ResolveError::ValueWritten {
+            name: "picks".into(),
+        },
+    );
 }
 
 #[test]
@@ -552,14 +578,14 @@ fn ranks_compare_states_and_values_by_number_not_by_name() {
     spec::agree(&here, &compared("first", "chosen", Effect::ReadsStep)).unwrap();
     assert_matches!(
         spec::agree(&here, &compared("keys", "picks", Effect::ReadsKept)),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
 }
 
 #[test]
 fn settings_that_dont_resolve_are_refused() {
     let refused = |spec: Spec<Llamalike>| {
-        assert_matches!(spec.resolve().map(|_| ()), Err(Error::InvalidConfig(_)));
+        assert_matches!(spec.resolve().map(|_| ()), Err(Error::Request(_)));
     };
 
     // A feed that passes values.
@@ -642,7 +668,7 @@ fn rotations_of_another_width_than_keys_are_refused_before_loading() {
         &weights(1),
         &InMemory,
     );
-    assert_matches!(loaded.map(|_| ()), Err(Error::InvalidConfig(_)));
+    assert_matches!(loaded.map(|_| ()), Err(Error::Request(_)));
 }
 
 #[test]
@@ -739,7 +765,7 @@ fn a_mixer_keeps_exactly_the_states_its_run_writes() {
     for (writes, kept) in [(2, 1), (2, 3), (0, 1)] {
         assert_matches!(
             loads(writes, kept),
-            Err(Error::InvalidConfig(_)),
+            Err(Error::Contract(_)),
             "{writes}, {kept}"
         );
     }
@@ -795,11 +821,11 @@ fn settings_that_cant_be_loaded_are_refused_before_their_weights() {
                 .last("norm")
                 .within("model")
         ),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Mismatch(_))
     );
     assert_matches!(
         loads(spec::<Llamalike>().rows(DType::U32)),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Mismatch(_))
     );
     let ends_of = |vocab, logits| TableSpec {
         vocab,
@@ -808,11 +834,11 @@ fn settings_that_cant_be_loaded_are_refused_before_their_weights() {
     };
     assert_matches!(
         loads(spec::<Llamalike>().ends(ends_of(0, None))),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
     assert_matches!(
         loads(spec::<Llamalike>().ends(ends_of(VOCAB, Some(DType::BF16)))),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
 }
 
@@ -834,14 +860,14 @@ fn more_parts_than_the_decoder_numbers_or_a_declaration_without_its_entry_are_re
     };
     let most = usize::from(u16::MAX) + 1;
     assert!(many(most).is_ok());
-    assert_matches!(many(most + 1), Err(Error::InvalidConfig(_)));
+    assert_matches!(many(most + 1), Err(Error::Request(_)));
 
     // Declared without its entry, and run nowhere.
     let mut unused = spec::<Llamalike>().layers(1, layer);
     unused.declare_layers(1, |declaring| {
         declaring.mixer(attention(), "self_attn");
     });
-    assert_matches!(unused.resolve().map(|_| ()), Err(Error::InvalidConfig(_)));
+    assert_matches!(unused.resolve().map(|_| ()), Err(Error::Request(_)));
 }
 
 /// `weights(layers)`, then layers `layers..2 * layers` copying them in order.

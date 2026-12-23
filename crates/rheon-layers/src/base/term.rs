@@ -9,6 +9,33 @@ use rheon_core::{
 
 use crate::base::Linear;
 
+/// Term placement and factor dimensions.
+#[derive(Debug, thiserror::Error)]
+pub enum TermError {
+    /// The term dimensions disagree with its product.
+    #[error("a term for [{outputs}, {inputs}] on a {shape:?} matrix")]
+    Product {
+        /// Output count.
+        outputs: usize,
+        /// Input count.
+        inputs: usize,
+        /// Requested shape.
+        shape: [usize; 2],
+    },
+    /// The product cannot add terms before rounding.
+    #[error("a term added inside its product's rounding")]
+    BeforeRounding,
+    /// The factor rank must be positive.
+    #[error("a low-rank term of rank 0")]
+    ZeroRank,
+    /// The factor has an invalid shape.
+    #[error("a term of {shape:?}")]
+    Factor {
+        /// Requested shape.
+        shape: Vec<usize>,
+    },
+}
+
 /// Where a term is added to its product's output: part of the product's arithmetic, which a model's contract sets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AddAt {
@@ -47,10 +74,11 @@ impl TermUse {
         if shape == [self.outputs, self.inputs] {
             Ok(())
         } else {
-            Err(Error::Shape(format!(
-                "a term for [{}, {}] on a {shape:?} matrix",
-                self.outputs, self.inputs
-            )))
+            Err(Error::mismatch(TermError::Product {
+                outputs: self.outputs,
+                inputs: self.inputs,
+                shape,
+            }))
         }
     }
 
@@ -156,9 +184,7 @@ pub fn rounded<B: Linear<Q>, Q: QuantFormat, T: Term<B> + ?Sized>(
     out: &mut B::Buffer,
 ) -> Result<()> {
     if usage.at != AddAt::Rounded {
-        return Err(Error::Unsupported(
-            "a term added inside its product's rounding",
-        ));
+        return Err(Error::capability(TermError::BeforeRounding));
     }
     usage.check::<B, Q>(backend, matrix)?;
     backend.matmul(batch, usage.dtype, usage.arithmetic, matrix, x, out)?;
@@ -332,7 +358,7 @@ impl<B: Backend> LowRankRecord<B> {
     /// no product has.
     pub fn sizes(&self) -> Result<[usize; 3]> {
         if self.rank == 0 {
-            return Err(Error::Shape("a low-rank term of rank 0".into()));
+            return Err(Error::mismatch(TermError::ZeroRank));
         }
         let width = |len: usize| TensorDesc::count_rows(DType::F32, self.rank, len);
         Ok([
@@ -345,7 +371,7 @@ impl<B: Backend> LowRankRecord<B> {
     /// Fails unless its factors fit a product of `shape`, `[outputs, inputs]`, with a rank of one at least.
     fn fits(&self, [outputs, inputs]: [usize; 2]) -> Result<()> {
         if self.rank == 0 {
-            return Err(Error::Shape("a low-rank term of rank 0".into()));
+            return Err(Error::mismatch(TermError::ZeroRank));
         }
         let factor = |len: usize, [rows, cols]: [usize; 2]| {
             TensorDesc::new(DType::F32, [rows, cols]).check_bytes(len)
@@ -386,7 +412,11 @@ impl<B: LowRankProduct + AddTerm> Term<B> for LowRank {
     /// The term, `f32`, `[rows, outputs]`.
     fn scratch(_: &LowRankRecord<B>, usage: TermUse, rows: usize) -> Result<usize> {
         let desc = TensorDesc::new(DType::F32, [rows, usage.outputs]);
-        (desc.checked_byte_len()).ok_or_else(|| Error::Shape(format!("a term of {:?}", desc.shape)))
+        (desc.checked_byte_len()).ok_or_else(|| {
+            Error::mismatch(TermError::Factor {
+                shape: desc.shape.clone(),
+            })
+        })
     }
 
     fn add(

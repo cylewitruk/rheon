@@ -16,23 +16,26 @@ mod tokens;
 pub mod spec;
 
 pub use decoder::{
-    Decoder, DecoderTerms, DraftShortcut, KeptOf, Landing, Loaded, LoadedDraft, Overlaid, Overlay,
-    Own, Part, PartTerms, Slot, StateOf, TermsOf, WorkOf, experts_arithmetic,
+    CompositionError, Decoder, DecoderTerms, DraftError, DraftShortcut, ExecutionError, KeptOf,
+    Landing, Loaded, LoadedDraft, Overlaid, Overlay, Own, Part, PartTerms, PlanError, SharedError,
+    Slot, StateOf, TermsOf, TrainingError, WorkOf, experts_arithmetic,
 };
 pub use draft::{
-    ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, DraftLayout, Fed, JoinSlots,
-    NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms, StreamJoinWeights,
+    ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, DraftLayout, Fed, JoinError,
+    JoinSlots, NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms, StreamJoinWeights,
 };
-pub use ends::{Copied, Ends, EndsSlots, Picking, Table, TableParams, TableWeights, Whole};
+pub use ends::{
+    Copied, Ends, EndsSlots, HeadError, Picking, Table, TableParams, TableWeights, Whole,
+};
 pub use exact::{ExactModel, ExactPiece};
-pub use experts::{ExpertPart, NoExperts, Routed};
+pub use experts::{ExpertError, ExpertPart, NoExperts, Routed};
 pub use feed::{
     Feed, FeedBack, FeedSlots, Gated, GatedWeights, NoFeed, Scaled, ScaledParams, ScaledWeights,
 };
-pub use stats::{Asked, AtOnce, Blocking, Blocks, EndsBack, EndsStats, Pass, Trained};
+pub use stats::{Asked, AtOnce, Blocking, Blocks, EndsBack, EndsStats, Pass, StatsError, Trained};
 pub use tokens::{
-    Holds, NGrams, NGramsParams, NGramsTerms, NGramsWeights, NoTokens, Tables, TokenPart,
-    TokenSlots, finish_gather, hashed_ids, start_gather, table_rows,
+    Holds, NGrams, NGramsParams, NGramsTerms, NGramsWeights, NoTokens, Tables, TokenError,
+    TokenPart, TokenSlots, finish_gather, hashed_ids, start_gather, table_rows,
 };
 
 use std::borrow::Cow;
@@ -42,6 +45,26 @@ use rheon_core::{
     ir::{Effect, Passing, StateUse, StepShape},
 };
 use rheon_layers::residual::{MixReads, ResidualKind};
+
+/// Part indices and block implementations required by the decoder.
+#[derive(Debug, thiserror::Error)]
+pub enum DecoderError {
+    /// The part index does not fit the plan.
+    #[error("part {at} exceeds the part index space")]
+    PartNumber {
+        /// Requested index.
+        at: usize,
+    },
+    /// The decoder cannot lower this block.
+    #[error("no decoder implementation for {block}")]
+    Block {
+        /// Operation being lowered.
+        block: &'static str,
+    },
+    /// The sequence belongs to another model.
+    #[error("a sequence of another model")]
+    Sequence,
+}
 
 /// The choices of a model.
 pub trait Model: Send + Sync + 'static {
@@ -152,7 +175,7 @@ pub type Layout = Vec<Work<Uses, (), StateUse>>;
 
 /// The number of the part at `at` in order, the trunk's first, then a layer's that guesses: fails past the last that a `u16` numbers.
 pub fn part_number(at: usize) -> Result<u16> {
-    u16::try_from(at).map_err(|_| Error::InvalidConfig("too many parts".into()))
+    u16::try_from(at).map_err(|_| Error::request(DecoderError::PartNumber { at }))
 }
 
 /// What a part that reads the past uses: states, and values of the step that parts pass on, numbered in the model.

@@ -10,6 +10,8 @@
     reason = "a helper panics where its test would"
 )]
 
+use std::{any, error::Error};
+
 pub mod baselines;
 pub mod contract;
 pub mod device;
@@ -22,3 +24,16 @@ pub mod prompts;
 pub mod recorded;
 pub mod steps;
 pub mod values;
+
+/// Finds the typed diagnostic in an error chain or fails the calling test.
+#[track_caller]
+pub fn cause<'a, E: Error + 'static>(error: &'a (dyn Error + 'static)) -> &'a E {
+    let mut current = Some(error);
+    while let Some(item) = current {
+        if let Some(cause) = item.downcast_ref() {
+            return cause;
+        }
+        current = item.source();
+    }
+    panic!("missing {} in {error:?}", any::type_name::<E>())
+}

@@ -28,16 +28,268 @@ use rheon_mixers::{Mixer, MixerSlots, Passed};
 use rheon_states::{Held, Paired, Pairing, RowTensor, State, States, pair};
 
 use crate::{
-    Blocking, DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Fed, Feed, FeedSlots, JoinSlots,
-    Layout, Model, NoExperts, ProductsOf, TokenPart, TokenSlots, Uses, Work, part_number,
+    Blocking, DecoderError, DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Fed, Feed,
+    FeedSlots, JoinSlots, Layout, Model, NoExperts, ProductsOf, TokenPart, TokenSlots, Uses, Work,
+    part_number,
 };
 
 mod draft;
 mod shared;
 mod train;
 
-pub use shared::{Overlaid, Overlay, Own, TermsOf};
+pub use draft::DraftError;
+pub use shared::{Overlaid, Overlay, Own, SharedError, TermsOf};
 use shared::{Runs, Shared};
+pub use train::TrainingError;
+
+/// Decoder parts, weights and state layout at construction.
+#[derive(Debug, thiserror::Error)]
+pub enum CompositionError {
+    /// Term and part counts differ.
+    #[error("terms of {actual} parts for a model of {expected}")]
+    Terms {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The terms target another part kind.
+    #[error("terms of another kind of part for part {at}")]
+    TermKind {
+        /// Part index.
+        at: usize,
+    },
+    /// Join terms require a draft layer.
+    #[error("terms of a join for a model without a layer that guesses")]
+    Join,
+    /// The terms target another declaration kind.
+    #[error("terms of another kind of part for declaration {declaration}")]
+    Declaration {
+        /// Declaration index.
+        declaration: u32,
+    },
+    /// The loaded draft parts differ from the settings.
+    #[error("a layer that guesses whose parts aren't those of its settings")]
+    DraftParts,
+    /// The waiting state is out of order.
+    #[error("the waiting row's state is {actual}, not the one after {expected} others")]
+    Waiting {
+        /// Observed value.
+        actual: u16,
+        /// Required value.
+        expected: usize,
+    },
+    /// Draft and trunk streams have different types or widths.
+    #[error("a layer that guesses of streams of {own:?} after a trunk of {trunk:?}")]
+    Streams {
+        /// Draft streams.
+        own: TensorDesc,
+        /// Trunk streams.
+        trunk: TensorDesc,
+    },
+    /// Draft merging cannot read the last mix.
+    #[error("a layer that guesses whose merge reads its last mix")]
+    DraftMix,
+    /// Only one of the settings and weights defines a draft.
+    #[error(
+        "a layer that guesses loaded for settings without one, or not loaded for settings with one"
+    )]
+    Draft,
+    /// The loaded parts differ from the settings.
+    #[error("a model's parts aren't those of its settings")]
+    Parts,
+    /// The residual and model disagree on mix reads.
+    #[error(
+        "a model whose settings read mixes as {reads:?} and whose residual reads them as {actual:?}"
+    )]
+    Reads {
+        /// Mix reads declared by the model.
+        reads: MixReads,
+        /// Observed value.
+        actual: MixReads,
+    },
+    /// A state has no writer.
+    #[error("no part writes state {state}")]
+    Writer {
+        /// State identifier.
+        state: usize,
+    },
+    /// A part refers to an unknown state.
+    #[error("part {at} uses state {state}, which isn't of its layers")]
+    State {
+        /// Part index.
+        at: usize,
+        /// State identifier.
+        state: u16,
+    },
+    /// Join weights disagree with the part.
+    #[error(
+        "part {at} with weights of joining the streams that it doesn't, or without those that it does"
+    )]
+    Shortcut {
+        /// Part index.
+        at: usize,
+    },
+    /// Draft routing cannot consume tokens.
+    #[error("guessing with routes that read tokens")]
+    Tokens,
+    /// The shared expert and pick weighting disagree.
+    #[error(
+        "layer {layer} has incompatible settings (shared expert in sum: {in_sum}, weights own picks: {weighs})"
+    )]
+    Shared {
+        /// Layer index.
+        layer: u16,
+        /// Whether the shared expert is included before rounding.
+        in_sum: bool,
+        /// Whether experts weight their picks.
+        weighs: bool,
+    },
+}
+
+/// Plan construction and agreement between stages, trained parts and their values.
+#[derive(Debug, thiserror::Error)]
+pub enum PlanError {
+    /// The trunk merge needs a mix unavailable when drafting.
+    #[error("a layer that guesses beside a residual whose merge reads the last mix")]
+    DraftBesideMerge,
+    /// The stage trains a declaration its part does not run.
+    #[error(
+        "plan stage {at} ({block:?}) trains declaration {declaration}, which its part doesn't run"
+    )]
+    Declaration {
+        /// Requested index.
+        at: usize,
+        /// Operation being lowered.
+        block: Block,
+        /// Declaration index.
+        declaration: u32,
+    },
+    /// A trained declaration has an unmarked run.
+    #[error(
+        "part {part} runs declaration {declaration}, which trains, and no stage of it is marked so"
+    )]
+    MissingStage {
+        /// Tensor part.
+        part: u16,
+        /// Declaration index.
+        declaration: u32,
+    },
+    /// The stage does not belong to this model.
+    #[error("plan stage {at} ({block:?}) isn't of this model's settings")]
+    Stage {
+        /// Requested index.
+        at: usize,
+        /// Operation being lowered.
+        block: Block,
+    },
+    /// The stage chose different weights for the step.
+    #[error(
+        "plan stage {at} ({block:?}) uses weights other than those the model chooses for a step of {shape:?}"
+    )]
+    Weights {
+        /// Requested index.
+        at: usize,
+        /// Operation being lowered.
+        block: Block,
+        /// Requested shape.
+        shape: StepShape,
+    },
+    /// No stage runs the requested parameter.
+    #[error("{unused:?}, which no stage of the plan runs")]
+    Unused {
+        /// Unused parameter.
+        unused: ParamUse,
+    },
+    /// A value is read before it is written.
+    #[error("part {part} reads value {value}, which no part before it writes")]
+    Read {
+        /// Tensor part.
+        part: u16,
+        /// Supplied value.
+        value: u16,
+    },
+    /// A value is written twice.
+    #[error("value {value} written twice, again by part {part}")]
+    Written {
+        /// Tensor part.
+        part: u16,
+        /// Supplied value.
+        value: u16,
+    },
+}
+
+/// Operands and outputs required while lowering the decoder.
+#[derive(Debug, thiserror::Error)]
+pub enum ExecutionError {
+    /// The requested part does not exist.
+    #[error("no part {at}")]
+    Part {
+        /// Part index.
+        at: u16,
+    },
+    /// The trunk has no such part.
+    #[error("no part {at} of the trunk")]
+    Trunk {
+        /// Part index.
+        at: u16,
+    },
+    /// The draft has no such part.
+    #[error("no part {at} that guesses")]
+    Draft {
+        /// Part index.
+        at: u16,
+    },
+    /// There is no last row.
+    #[error("no last row of no rows")]
+    Empty,
+    /// The part produced the wrong number of values.
+    #[error("part {sublayer} wrote {actual} values of the step, not {expected}")]
+    Outputs {
+        /// Part index.
+        sublayer: u16,
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The buffer does not split into complete rows.
+    #[error("{bytes} bytes of {rows} rows")]
+    Extent {
+        /// Byte count.
+        bytes: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The host rows were not gathered.
+    #[error("no rows gathered for part {sublayer}")]
+    Gather {
+        /// Part index.
+        sublayer: u16,
+    },
+    /// The stage refers to another part kind.
+    #[error("part {part} is of another kind")]
+    Kind {
+        /// Tensor part.
+        part: u16,
+    },
+    /// No trained key needs the captured product.
+    #[error("a capture of {name} at part {part}, which no key wants")]
+    Capture {
+        /// Name in the input.
+        name: String,
+        /// Tensor part.
+        part: u16,
+    },
+    /// The captured product belongs to another stage.
+    #[error("a capture of {product} at part {part}'s stage")]
+    Product {
+        /// Product address.
+        product: ProductKey,
+        /// Tensor part.
+        part: u16,
+    },
+}
 
 /// What a model's layers keep of a sequence.
 pub type StateOf<M, B> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>::State;
@@ -122,11 +374,10 @@ where
     fn check(&self, backend: &B, loaded: &Loaded<M, B>) -> Result<()> {
         let parts: Vec<_> = loaded.works().collect();
         if parts.len() != self.parts.len() {
-            return Err(Error::InvalidConfig(format!(
-                "terms of {} parts for a model of {}",
-                self.parts.len(),
-                parts.len()
-            )));
+            return Err(Error::request(CompositionError::Terms {
+                actual: self.parts.len(),
+                expected: parts.len(),
+            }));
         }
         for (at, (work, terms)) in parts.into_iter().zip(&self.parts).enumerate() {
             match (work, terms) {
@@ -148,9 +399,7 @@ where
                     M::Tokens::check_terms::<T>(backend, params, weights, terms)?;
                 }
                 _ => {
-                    return Err(Error::InvalidConfig(format!(
-                        "terms of another kind of part for part {at}"
-                    )));
+                    return Err(Error::request(CompositionError::TermKind { at }));
                 }
             }
         }
@@ -161,9 +410,7 @@ where
             (Some(terms), Some(draft)) => {
                 M::Join::check_terms::<T>(backend, &draft.join.0, &draft.join.1, terms)
             }
-            (Some(_), None) => Err(Error::InvalidConfig(
-                "terms of a join for a model without a layer that guesses".into(),
-            )),
+            (Some(_), None) => Err(Error::request(CompositionError::Join)),
         }
     }
 }
@@ -211,8 +458,8 @@ where
     {
         let mut all = within("parts", visit);
         for (at, (work, terms)) in loaded.works().zip(parts).enumerate() {
-            let at = at.to_string();
-            let mut visit = within(&at, &mut all);
+            let name = at.to_string();
+            let mut visit = within(&name, &mut all);
             match (work, terms) {
                 (Work::Mixer((uses, params, weights)), Work::Mixer(terms)) => {
                     M::Mixer::slots((params, weights), terms, &uses.effects(), &mut visit)?;
@@ -230,9 +477,7 @@ where
                     M::Tokens::slots((params, weights), terms, &mut visit)?;
                 }
                 _ => {
-                    return Err(Error::InvalidConfig(format!(
-                        "terms of another kind of part for part {at}"
-                    )));
+                    return Err(Error::request(CompositionError::TermKind { at }));
                 }
             }
         }
@@ -254,9 +499,9 @@ where
                     M::Feed::slots((params, weights), terms, &mut visit)?;
                 }
                 _ => {
-                    return Err(Error::InvalidConfig(format!(
-                        "terms of another kind of part for declaration {declaration}"
-                    )));
+                    return Err(Error::request(CompositionError::Declaration {
+                        declaration,
+                    }));
                 }
             }
         }
@@ -489,18 +734,15 @@ where
                 let after = first_draft_part(&layout)?;
                 first = Some(after);
                 if !same_parts(&draft.parts, &guessing.parts) {
-                    return Err(Error::InvalidConfig(
-                        "a layer that guesses whose parts aren't those of its settings".into(),
-                    ));
+                    return Err(Error::request(CompositionError::DraftParts));
                 }
                 let own = mem::take(&mut draft.states);
                 states.extend(own.into_iter().map(Pairing::Pairs));
                 if usize::from(guessing.waiting) != states.len() {
-                    return Err(Error::InvalidConfig(format!(
-                        "the waiting row's state is {}, not the one after {} others",
-                        guessing.waiting,
-                        states.len()
-                    )));
+                    return Err(Error::request(CompositionError::Waiting {
+                        actual: guessing.waiting,
+                        expected: states.len(),
+                    }));
                 }
                 let fed = fed_rows(M::Join::FED, &loaded.shortcut, 1);
                 states.push(Pairing::Waiting(RowTensor {
@@ -511,34 +753,29 @@ where
                 M::Join::check(&backend, &draft.join.0, &draft.join.1, trunk, own)?;
                 // The head and the embedding of the tokens after are the trunk's.
                 if (own.dtype(), own.hidden()) != (trunk.dtype(), trunk.hidden()) {
-                    return Err(Error::InvalidConfig(format!(
-                        "a layer that guesses of streams of {own:?} after a trunk of {trunk:?}"
-                    )));
+                    return Err(Error::mismatch(CompositionError::Streams {
+                        own: own.streams(1),
+                        trunk: trunk.streams(1),
+                    }));
                 }
                 if own.mix_reads().merge {
-                    return Err(Error::Unsupported(
-                        "a layer that guesses whose merge reads its last mix",
-                    ));
+                    return Err(Error::capability(CompositionError::DraftMix));
                 }
                 check_draft(after, guessing, &states)?;
             }
             _ => {
-                return Err(Error::InvalidConfig(
-                    "a layer that guesses loaded for settings without one, or not loaded for settings with one".into(),
-                ));
+                return Err(Error::request(CompositionError::Draft));
             }
         }
         if !same_parts(&loaded.parts, &layout) {
-            return Err(Error::InvalidConfig(
-                "a model's parts aren't those of its settings".into(),
-            ));
+            return Err(Error::request(CompositionError::Parts));
         }
         let reads = M::mix_reads(&config);
         if reads != loaded.shortcut.mix_reads() {
-            return Err(Error::InvalidConfig(format!(
-                "a model whose settings read mixes as {reads:?} and whose residual reads them as {:?}",
-                loaded.shortcut.mix_reads()
-            )));
+            return Err(Error::request(CompositionError::Reads {
+                reads,
+                actual: loaded.shortcut.mix_reads(),
+            }));
         }
         // Any shape has the same states.
         let shape = StepShape::Decode { sequences: 1 };
@@ -558,9 +795,7 @@ where
         plan.validate()?;
         let written = |state| u16::try_from(state).is_ok_and(|s| plan.writer(s).is_some());
         if let Some(state) = (0..states.len()).find(|&state| !written(state)) {
-            return Err(Error::InvalidConfig(format!(
-                "no part writes state {state}"
-            )));
+            return Err(Error::request(CompositionError::Writer { state }));
         }
         check_parts(&loaded, &states, &experts, |layer| {
             M::shared_in_sum(&config, layer)
@@ -726,7 +961,7 @@ where
     /// The terms of part `at`'s products.
     fn part_terms(&self, at: u16) -> Result<&PartTerms<M, B, T::Record>> {
         (self.terms.parts.get(usize::from(at)))
-            .ok_or_else(|| Error::InvalidConfig(format!("no part {at}")))
+            .ok_or_else(|| Error::contract(ExecutionError::Part { at }))
     }
 
     /// Notes in `marked` the part of `stage`, at `at`, under each declaration whose terms it is marked as training. Fails unless the
@@ -748,10 +983,11 @@ where
             };
             let runs = |part: u16| self.shared.runs().declaration(part) == Some(declaration);
             let Some(part) = part.filter(|&part| runs(part)) else {
-                return Err(Error::InvalidConfig(format!(
-                    "plan stage {at} ({:?}) trains declaration {declaration}, which its part doesn't run",
-                    stage.block
-                )));
+                return Err(Error::contract(PlanError::Declaration {
+                    at,
+                    block: stage.block.clone(),
+                    declaration,
+                }));
             };
             marked.entry(declaration).or_default().push(part);
         }
@@ -764,9 +1000,10 @@ where
         for (&declaration, parts) in marked {
             let all = self.shared.runs().runs_of(declaration).unwrap_or_default();
             if let Some(part) = all.iter().find(|part| !parts.contains(part)) {
-                return Err(Error::InvalidConfig(format!(
-                    "part {part} runs declaration {declaration}, which trains, and no stage of it is marked so"
-                )));
+                return Err(Error::contract(PlanError::MissingStage {
+                    part: *part,
+                    declaration,
+                }));
             }
         }
         Ok(())
@@ -844,13 +1081,13 @@ where
 
     /// What part `at` does, of the trunk or the layer that guesses.
     fn work(&self, at: u16) -> Result<&WorkOf<M, B>> {
-        let (parts, at) = (&self.loaded.parts, usize::from(at));
-        let draft = (at.checked_sub(parts.len()))
+        let (parts, index) = (&self.loaded.parts, usize::from(at));
+        let draft = (index.checked_sub(parts.len()))
             .and_then(|own| self.loaded.draft.as_ref()?.parts.get(own))
             .map(|part| &part.work);
-        (parts.get(at).map(|part| &part.work))
+        (parts.get(index).map(|part| &part.work))
             .or(draft)
-            .ok_or_else(|| Error::InvalidConfig(format!("no part {at}")))
+            .ok_or_else(|| Error::contract(ExecutionError::Part { at }))
     }
 
     /// Whether `stage`'s products use the weights that the model chooses for a step of `shape`, as planned and as expert parallelism's
@@ -967,8 +1204,7 @@ where
     /// The weights of how part `at` of the trunk joins the streams.
     fn joins(&self, at: u16) -> Result<&<M::Shortcut as ResidualKind>::Weights<B>> {
         let part = self.loaded.parts.get(usize::from(at));
-        let part =
-            part.ok_or_else(|| Error::InvalidConfig(format!("no part {at} of the trunk")))?;
+        let part = part.ok_or_else(|| Error::contract(ExecutionError::Trunk { at }))?;
         part.shortcut.as_deref().ok_or_else(|| other_kind(at))
     }
 
@@ -976,8 +1212,7 @@ where
     fn draft_joins(&self, at: u16) -> Result<&<DraftShortcut<M, B> as ResidualKind>::Weights<B>> {
         let own = usize::from(at).checked_sub(self.loaded.parts.len());
         let part = own.and_then(|own| self.loaded.draft.as_ref()?.parts.get(own));
-        let part =
-            part.ok_or_else(|| Error::InvalidConfig(format!("no part {at} that guesses")))?;
+        let part = part.ok_or_else(|| Error::contract(ExecutionError::Draft { at }))?;
         part.shortcut.as_deref().ok_or_else(|| other_kind(at))
     }
 
@@ -1093,17 +1328,17 @@ where
             self.mark_declarations((at, stage), &mut marked)?;
             let fed = stage.block != Block::DraftInput || self.fed_whole(plan, at, &made);
             if !(ours(stage) && fed) {
-                return Err(Error::InvalidConfig(format!(
-                    "plan stage {at} ({:?}) isn't of this model's settings",
-                    stage.block
-                )));
+                return Err(Error::contract(PlanError::Stage {
+                    at,
+                    block: stage.block.clone(),
+                }));
             }
             if !self.weighs_as_chosen(stage, plan.shape(), &made) {
-                return Err(Error::InvalidConfig(format!(
-                    "plan stage {at} ({:?}) uses weights other than those the model chooses for a step of {:?}",
-                    stage.block,
-                    plan.shape()
-                )));
+                return Err(Error::contract(PlanError::Weights {
+                    at,
+                    block: stage.block.clone(),
+                    shape: plan.shape(),
+                }));
             }
         }
         self.every_run_marked(&marked)
@@ -1162,7 +1397,7 @@ where
             .iter()
             .all(|s| Arc::ptr_eq(s.model(), &self.states))
         {
-            return Err(Error::InvalidConfig("a sequence of another model".into()));
+            return Err(Error::contract(DecoderError::Sequence));
         }
         let (b, rows) = (&*self.backend, cx.sequences.tokens());
         let (ends, shortcut) = (&self.loaded.ends, &self.loaded.shortcut);
@@ -1211,7 +1446,7 @@ where
                 let mut sequences = cx.sequences.iter();
                 let last = |at: usize| {
                     let last = at.checked_sub(1);
-                    last.ok_or_else(|| Error::Shape("no last row of no rows".into()))
+                    last.ok_or_else(|| Error::mismatch(ExecutionError::Empty))
                 };
                 let ends = if sequences.len() == 1 {
                     vec![last(rows)?]
@@ -1317,11 +1552,11 @@ where
         drop(states);
         let written = passed.writes;
         if written.len() != stage.outputs.len() - 1 {
-            return Err(Error::InvalidConfig(format!(
-                "part {sublayer} wrote {} values of the step, not {}",
-                written.len(),
-                stage.outputs.len() - 1
-            )));
+            return Err(Error::contract(ExecutionError::Outputs {
+                sublayer,
+                actual: written.len(),
+                expected: stage.outputs.len() - 1,
+            }));
         }
         capture(
             cx,
@@ -1346,7 +1581,7 @@ where
         let bytes = x.byte_len();
         let width = (bytes.checked_div(rows))
             .filter(|&w| w > 0 && w * rows == bytes)
-            .ok_or_else(|| Error::Shape(format!("{bytes} bytes of {rows} rows")))?;
+            .ok_or_else(|| Error::mismatch(ExecutionError::Extent { bytes, rows }))?;
         let desc = TensorDesc::new(DType::U8, [ends.len(), width]);
         let mut out = self.backend.alloc_unset(&desc)?;
         M::Ends::pick(&self.backend, batch, x, (width, ends), &mut out)?;
@@ -1427,7 +1662,11 @@ where
             | Block::ResidualStep { next: sublayer } => {
                 (self.guessing.as_ref()).is_some_and(|(first, _)| sublayer >= *first)
             }
-            _ => return Err(Error::Unsupported(stage.block.name())),
+            _ => {
+                return Err(Error::capability(DecoderError::Block {
+                    block: stage.block.name(),
+                }));
+            }
         };
         let loaded = &self.loaded;
         match (draft, &loaded.draft) {
@@ -1441,7 +1680,9 @@ where
                 let kind = (&draft.shortcut, &draft.last, joins);
                 self.residual_of::<DraftShortcut<M, B>>(kind, stage, cx)
             }
-            (true, None) => Err(Error::Unsupported(stage.block.name())),
+            (true, None) => Err(Error::capability(DecoderError::Block {
+                block: stage.block.name(),
+            })),
         }
     }
 
@@ -1555,7 +1796,9 @@ where
                 Residual::<K>::merge(b, cx.batch, shortcut, last, streams, mix, &mut merged)?;
                 cx.values.bind(output[0], Bound::Buffer(merged))
             }
-            _ => Err(Error::Unsupported(stage.block.name())),
+            _ => Err(Error::capability(DecoderError::Block {
+                block: stage.block.name(),
+            })),
         }
     }
 
@@ -1613,16 +1856,14 @@ where
     for (at, (work, joins)) in loaded.works().zip(joins).enumerate() {
         let state = |used: &StateUse| match (states.get(usize::from(used.state)), at < trunk) {
             (Some(Pairing::Plain(p)), true) | (Some(Pairing::Pairs(p)), false) => Ok(p),
-            _ => Err(Error::InvalidConfig(format!(
-                "part {at} uses state {}, which isn't of its layers",
-                used.state
-            ))),
+            _ => Err(Error::request(CompositionError::State {
+                at,
+                state: used.state,
+            })),
         };
         let tokens = matches!(work, Work::Tokens(_));
         if tokens == joins {
-            return Err(Error::InvalidConfig(format!(
-                "part {at} with weights of joining the streams that it doesn't, or without those that it does"
-            )));
+            return Err(Error::request(CompositionError::Shortcut { at }));
         }
         match work {
             Work::Experts(layer, shared) => {
@@ -1830,7 +2071,9 @@ where
                 gather,
             } => {
                 let gather = gather.take().ok_or_else(|| {
-                    Error::InvalidConfig(format!("no rows gathered for part {sublayer}"))
+                    Error::contract(ExecutionError::Gather {
+                        sublayer: *sublayer,
+                    })
                 })?;
                 let Work::Tokens((_, params, _)) = self.work(*sublayer)? else {
                     return Err(other_kind(*sublayer));
@@ -1941,7 +2184,7 @@ fn check_draft<P>(first: u16, guessing: &DraftLayout, states: &[Pairing<P>]) -> 
 }
 
 fn other_kind(part: u16) -> Error {
-    Error::InvalidConfig(format!("part {part} is of another kind"))
+    Error::contract(ExecutionError::Kind { part })
 }
 
 /// What a model's settings, and the step planned, say of its plans beyond its layout.
@@ -1982,9 +2225,7 @@ fn plan<B: Backend>(
 ) -> Result<StepPlan<B>> {
     let (tokens, hosted, reads) = (settings.tokens, &settings.hosted, settings.reads);
     if guessing.is_some() && reads.merge {
-        return Err(Error::Unsupported(
-            "a layer that guesses beside a residual whose merge reads the last mix",
-        ));
+        return Err(Error::capability(PlanError::DraftBesideMerge));
     }
     let mut plan = StepPlan::new(shape);
     let input = plan.input(ValueKind::Tokens);
@@ -2101,9 +2342,7 @@ fn last_rows<B: Backend>(
 
 /// The number of the first part of a layer that guesses after the trunk's parts, `layout`.
 fn first_draft_part(layout: &Layout) -> Result<u16> {
-    part_number(layout.len()).map_err(|_| {
-        Error::InvalidConfig("too many parts for a layer that guesses after them".into())
-    })
+    part_number(layout.len())
 }
 
 /// What a layer that guesses is fed, as `fed` says, of `rows` rows of a trunk whose streams are `trunk`.
@@ -2383,9 +2622,7 @@ fn train<B: Backend>(plan: &mut StepPlan<B>, uses: &[ParamUse], declared: &[u32]
         .collect();
     let marks = |used: &ParamUse| marked.iter().any(|(_, params)| params.contains(used));
     if let Some(unused) = uses.iter().find(|used| !marks(used)) {
-        return Err(Error::InvalidConfig(format!(
-            "{unused:?}, which no stage of the plan runs"
-        )));
+        return Err(Error::request(PlanError::Unused { unused: *unused }));
     }
     // A stage's uses are set at once: setting them replaces those before.
     for (at, params) in marked {
@@ -2420,9 +2657,10 @@ fn part_stages<B: Backend>(
         Work::Mixer(uses) => {
             let read = |value: &u16| {
                 passed.get(value).copied().ok_or_else(|| {
-                    Error::InvalidConfig(format!(
-                        "part {part} reads value {value}, which no part before it writes"
-                    ))
+                    Error::contract(PlanError::Read {
+                        part,
+                        value: *value,
+                    })
                 })
             };
             let reads = uses.reads.iter().map(read);
@@ -2436,9 +2674,7 @@ fn part_stages<B: Backend>(
             let outputs = push_all(plan, block, &inputs, &states);
             for (&value, &id) in uses.writes.iter().zip(&outputs[1..]) {
                 if passed.insert(value, id).is_some() {
-                    return Err(Error::InvalidConfig(format!(
-                        "value {value} written twice, again by part {part}"
-                    )));
+                    return Err(Error::contract(PlanError::Written { part, value }));
                 }
             }
             Ok(outputs[0])
@@ -2489,7 +2725,7 @@ fn draft_stages<B: Backend>(
     >,
 ) -> Result<()> {
     if settings.tokens {
-        return Err(Error::Unsupported("guessing with routes that read tokens"));
+        return Err(Error::capability(CompositionError::Tokens));
     }
     let waiting = |effect| StateUse {
         state: guessing.waiting,
@@ -2586,11 +2822,11 @@ fn check_shared<X: Experts>(
     };
     let weighs = X::Kind::weighs(catalog.layer(layer)?.params());
     if weighs != in_sum {
-        return Err(Error::InvalidConfig(format!(
-            "layer {layer}'s shared expert {} the sum of experts that {} their own picks",
-            if in_sum { "in" } else { "added after" },
-            if weighs { "weigh" } else { "don't weigh" },
-        )));
+        return Err(Error::request(CompositionError::Shared {
+            layer,
+            in_sum,
+            weighs,
+        }));
     }
     Ok(())
 }
@@ -2681,10 +2917,10 @@ fn capture<B: Backend, S: SequenceState>(
                     rest.iter().map(String::as_str).eq(name.split('.'))
                 };
                 let at = keys.iter().position(named).ok_or_else(|| {
-                    Error::InvalidConfig(format!(
-                        "a capture of {name} at part {}, which no key wants",
-                        owner.part
-                    ))
+                    Error::contract(ExecutionError::Capture {
+                        name: name.clone(),
+                        part: owner.part,
+                    })
                 })?;
                 keys.swap_remove(at)
             }
@@ -2707,10 +2943,10 @@ fn kept_of<B: Backend, S: SequenceState>(
     let mut kept = BTreeMap::new();
     for (ParamKey::Term(product), buffer) in captures.take(at) {
         let name = prefixes.name(&product).ok_or_else(|| {
-            Error::InvalidConfig(format!(
-                "a capture of {product} at part {}'s stage",
-                owner.part
-            ))
+            Error::contract(ExecutionError::Product {
+                product: product.clone(),
+                part: owner.part,
+            })
         })?;
         kept.insert(name, buffer);
     }

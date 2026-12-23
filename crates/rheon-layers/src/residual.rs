@@ -11,6 +11,47 @@ use rheon_core::{Backend, Batch as _, DType, DeviceBuffer, Error, Result, Tensor
 pub use crate::base::NormRounding;
 use crate::base::{Add, Contribution};
 
+/// Stream widths, mix operands and residual arithmetic.
+#[derive(Debug, thiserror::Error)]
+pub enum ResidualError {
+    /// Hyper-connection dimensions overflow.
+    #[error("streams of {params:?}")]
+    Hyper {
+        /// Supplied settings.
+        params: HyperParams,
+    },
+    /// Gated stream dimensions overflow.
+    #[error("streams of {params:?}")]
+    Gated {
+        /// Supplied settings.
+        params: GatedParams,
+    },
+    /// Injection has no sublayer.
+    #[error("a mixer injects into the streams in a sublayer, not before the head")]
+    Injection,
+    /// Plain streams have no mix.
+    #[error("a plain residual has no mix")]
+    PlainMix,
+    /// A hyper-connection needs a mix.
+    #[error("a hyper-connection needs its mix")]
+    MissingHyperMix,
+    /// The mix has the wrong buffers.
+    #[error("a mix is its post and comb buffers")]
+    HyperBuffers,
+    /// Gated streams need a mix.
+    #[error("gated streams need their mix")]
+    MissingGatedMix,
+    /// The mix lacks its injection.
+    #[error("a gated mix is its injection")]
+    GatedBuffers,
+    /// The backend cannot use the requested arithmetic.
+    #[error("hyper-connections of other than the default arithmetic")]
+    Arithmetic,
+    /// A previous mix lacks its pre buffer.
+    #[error("a previous mix without its pre")]
+    MissingPre,
+}
+
 /// A kind of residual.
 pub trait ResidualKind: 'static {
     /// Settings shared by a model's sublayers.
@@ -222,7 +263,7 @@ impl HyperParams {
         let mixes = (streams.checked_add(2)).and_then(|kinds| kinds.checked_mul(streams));
         match (mixes, streams.checked_mul(hidden)) {
             (Some(mixes), Some(width)) if streams > 0 => Ok([mixes, width]),
-            _ => Err(Error::Shape(format!("streams of {self:?}"))),
+            _ => Err(Error::mismatch(ResidualError::Hyper { params: *self })),
         }
     }
 
@@ -321,7 +362,7 @@ impl GatedParams {
     pub fn width(&self) -> Result<usize> {
         let width = self.streams.checked_mul(self.hidden);
         let width = width.filter(|_| self.rank > 0 && self.streams > 0);
-        width.ok_or_else(|| Error::Shape(format!("streams of {self:?}")))
+        width.ok_or_else(|| Error::mismatch(ResidualError::Gated { params: *self }))
     }
 
     /// Descriptor of the weights of `n` rows' outputs on each stream.
@@ -391,9 +432,7 @@ pub fn check_gated<B: Backend>(
         }
         (None, false) => {}
         _ => {
-            return Err(Error::Shape(
-                "a mixer injects into the streams in a sublayer, not before the head".into(),
-            ));
+            return Err(Error::contract(ResidualError::Injection));
         }
     }
     Ok(rows)
@@ -422,7 +461,7 @@ pub fn check_merge<D: DeviceBuffer>(
 pub fn check_unit<B: Backend>(mix: &Mix<B>) -> Result<()> {
     match mix {
         Mix::Unit => Ok(()),
-        Mix::Buffers(_) => Err(Error::Shape("a plain residual has no mix".into())),
+        Mix::Buffers(_) => Err(Error::mismatch(ResidualError::PlainMix)),
     }
 }
 
@@ -472,10 +511,10 @@ pub fn check_exit<'a, B: Backend>(
     let rows = check_start(params, output, streams)?;
     params.streams(rows).check_bytes(next.byte_len())?;
     let Mix::Buffers(mix) = mix else {
-        return Err(Error::Shape("a hyper-connection needs its mix".into()));
+        return Err(Error::mismatch(ResidualError::MissingHyperMix));
     };
     let (Some(post), Some(comb)) = (mix.first(), mix.get(1)) else {
-        return Err(Error::Shape("a mix is its post and comb buffers".into()));
+        return Err(Error::mismatch(ResidualError::HyperBuffers));
     };
     params.post(rows).check_bytes(post.byte_len())?;
     params.comb(rows).check_bytes(comb.byte_len())?;
@@ -494,10 +533,10 @@ pub fn check_gated_exit<'a, B: Backend>(
     let rows = check_start(params, output, streams)?;
     params.streams(rows).check_bytes(next.byte_len())?;
     let Mix::Buffers(mix) = mix else {
-        return Err(Error::Shape("gated streams need their mix".into()));
+        return Err(Error::mismatch(ResidualError::MissingGatedMix));
     };
     let [inject] = &mix[..] else {
-        return Err(Error::Shape("a gated mix is its injection".into()));
+        return Err(Error::mismatch(ResidualError::GatedBuffers));
     };
     params.inject(rows).check_bytes(inject.byte_len())?;
     Ok((rows, inject))
@@ -540,9 +579,7 @@ impl HyperArithmetic {
         if *self == Self::DEFAULT {
             Ok(())
         } else {
-            Err(Error::Unsupported(
-                "hyper-connections of other than the default arithmetic",
-            ))
+            Err(Error::capability(ResidualError::Arithmetic))
         }
     }
 }
@@ -561,7 +598,7 @@ pub fn previous_pre<'a, B: Backend>(
         Mix::Buffers(mix) => mix.get(2),
         Mix::Unit => None,
     };
-    let pre = pre.ok_or_else(|| Error::Shape("a previous mix without its pre".into()))?;
+    let pre = pre.ok_or_else(|| Error::contract(ResidualError::MissingPre))?;
     params.post(rows).check_bytes(pre.byte_len())?;
     Ok(Some(pre))
 }

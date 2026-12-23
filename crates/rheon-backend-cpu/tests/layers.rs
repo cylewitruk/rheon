@@ -782,5 +782,5 @@ fn layers_reject_sizes_that_do_not_fit() {
         &Mix::Unit,
         &mut x(6),
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }
