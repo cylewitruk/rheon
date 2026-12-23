@@ -8,9 +8,10 @@ repository.workspace = true
 
 [features]
 # Its fixtures, for other crates' tests.
-testing = ["dep:rheon-testing"]
+testing = ["dep:rheon-testing", "dep:rheon-layers"]
 
 [dependencies]
+rheon-layers = { workspace = true, optional = true }
 half.workspace = true
 rheon-core.workspace = true
 rheon-testing = { workspace = true, optional = true }
