@@ -11,7 +11,7 @@ use rheon_core::{
 use crate::{
     base::{Binary, Elementwise, Unary},
     ffn::SwigluParams,
-    moe::{ExpertRows, MoeCombine, RunsExperts, Swiglu, check_experts, pick_order},
+    moe::{ExactExperts, ExpertRows, MoeCombine, RunsExperts, Swiglu, check_experts, pick_order},
 };
 
 /// Checks an [`ExpertSteps::take`] call before anything is encoded, and returns the rows of `x`: `x` holds rows of `activations`, one
@@ -72,6 +72,11 @@ pub trait ExpertSteps<Q: QuantFormat>: Elementwise {
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }
+
+/// The claim that each of a backend's [`ExpertSteps`], and its [`Elementwise`] ones, is deterministic and gives a row what it gives it
+/// alone, whichever rows and experts are beside it, and so does its [`MoeCombine`]: as exact mode requires. Tests prove it; the trait
+/// records it.
+pub trait ExactExpertSteps<Q: QuantFormat>: ExpertSteps<Q> + MoeCombine {}
 
 /// Records the steps of a call's experts. Rows are the picks', in [`pick_order`].
 pub struct Steps<'a, B: ExpertSteps<Q>, Q: QuantFormat, R> {
@@ -195,6 +200,14 @@ pub trait Formula: Expert {
     ) -> Result<Values<B>>;
 }
 
+/// The claim that an expert's [`Formula`] takes the same steps whichever rows and experts are in a call, as exact mode requires: it
+/// decides none by a call's size, nor goes on where a step fails. The trait records it; what each step gives is the backend's claim
+/// ([`ExactExpertSteps`]).
+pub trait ExactFormula: Formula {}
+
+/// Its steps are its settings' alone, and one that fails fails it.
+impl ExactFormula for Swiglu {}
+
 impl Formula for Swiglu {
     /// Steps round to `T` each: the activation can't round once, nor weigh its pick.
     fn check(params: &SwigluParams) -> Result<()> {
@@ -293,4 +306,43 @@ where
         }
         Ok(())
     }
+}
+
+/// Where the kind's formula and the backend's steps claim it.
+///
+/// ```
+/// use rheon_core::Experts;
+/// use rheon_layers::moe::{ByParts, ExactExpertSteps, ExactExperts, ExactFormula};
+///
+/// fn exact<B: ExactExpertSteps<X::Quant>, X: Experts<Kind: ExactFormula>>() -> impl ExactExperts<B, X> {
+///     ByParts
+/// }
+/// ```
+///
+/// Not where the formula claims nothing:
+///
+/// ```compile_fail,E0277
+/// use rheon_core::Experts;
+/// use rheon_layers::moe::{ByParts, ExactExpertSteps, ExactExperts, Formula};
+///
+/// fn exact<B: ExactExpertSteps<X::Quant>, X: Experts<Kind: Formula>>() -> impl ExactExperts<B, X> {
+///     ByParts
+/// }
+/// ```
+///
+/// Nor on a backend that has the steps and claims nothing of them:
+///
+/// ```compile_fail,E0277
+/// use rheon_core::Experts;
+/// use rheon_layers::moe::{ByParts, ExactExperts, ExactFormula, ExpertSteps, MoeCombine};
+///
+/// fn exact<B: ExpertSteps<X::Quant> + MoeCombine, X: Experts<Kind: ExactFormula>>() -> impl ExactExperts<B, X> {
+///     ByParts
+/// }
+/// ```
+impl<B, X: Experts> ExactExperts<B, X> for ByParts
+where
+    X::Kind: ExactFormula,
+    B: ExactExpertSteps<X::Quant>,
+{
 }

@@ -17,7 +17,9 @@ mod routed;
 
 pub use crate::base::{Binary, Elementwise, Unary};
 pub use cuts::{RouteBoundary, RoutedBlock, RoutedParts, boundaries};
-pub use parts::{ByParts, ExpertSteps, Formula, Steps, Values, check_take};
+pub use parts::{
+    ByParts, ExactExpertSteps, ExactFormula, ExpertSteps, Formula, Steps, Values, check_take,
+};
 pub use route::{
     Best, DeviceRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores, OfScoresParams,
     Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, Raw, RoundedSoftmax,
