@@ -7,32 +7,15 @@ use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
-use cudarc::{
-    driver::{CudaFunction, CudaModule, result},
-    nvrtc::{self, CompileOptions},
-};
+use cudarc::driver::{CudaFunction, CudaModule, result};
 use rheon_core::{Error, Result};
 use rheon_queue::access::Use;
 
 use crate::{
     device::{Device, Stream, failed},
     memory::Allocation,
+    ptx,
 };
-
-/// The kernels' sources, compiled together.
-const SOURCES: &[&str] = &[
-    include_str!("../kernels/base.cu"),
-    include_str!("../kernels/choose.cu"),
-    include_str!("../kernels/affine.cu"),
-    include_str!("../kernels/escaped.cu"),
-    include_str!("../kernels/ssm.cu"),
-    include_str!("../kernels/attn.cu"),
-    include_str!("../kernels/latent.cu"),
-    include_str!("../kernels/residual.cu"),
-    include_str!("../kernels/fp.cu"),
-    include_str!("../kernels/index.cu"),
-    include_str!("../kernels/embed.cu"),
-];
 
 /// Threads in a block of a launch over values.
 pub const BLOCK: u32 = 256;
@@ -94,26 +77,11 @@ impl Kernels {
 /// Compiles every source for the device's architecture: no fast math, and no contraction to fused multiply-adds, so that the
 /// kernels compute what they say in the order they say it.
 fn compile(device: &Device) -> Result<Arc<CudaModule>> {
-    // SAFETY: it only tries to load the compiler's library.
-    if !unsafe { nvrtc::sys::is_culib_present() } {
-        return Err(Error::Backend("no NVRTC to compile CUDA kernels".into()));
-    }
     let context = device.context();
     let (major, minor) = context
         .compute_capability()
         .map_err(|e| failed("device", e))?;
-    let options = CompileOptions {
-        ftz: Some(false),
-        prec_sqrt: Some(true),
-        prec_div: Some(true),
-        fmad: Some(false),
-        use_fast_math: Some(false),
-        options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
-        ..CompileOptions::default()
-    };
-    let source = SOURCES.join("\n");
-    let ptx = nvrtc::compile_ptx_with_opts(source, options)
-        .map_err(|e| Error::Backend(format!("compiling CUDA kernels: {e}")))?;
+    let ptx = ptx::compile(&format!("compute_{major}{minor}"))?;
     context
         .load_module(ptx)
         .map_err(|e| failed("loading kernels", e))
@@ -137,6 +105,29 @@ pub enum Arg {
     U32(u32),
     U64(u64),
     F32(f32),
+}
+
+impl Arg {
+    /// Reads a complete buffer from the start.
+    pub fn input(buffer: &crate::Buffer) -> Self {
+        Self::In(Arc::clone(&buffer.0))
+    }
+
+    /// Writes a complete buffer from the start.
+    pub fn output(buffer: &crate::Buffer) -> Self {
+        Self::Out(Arc::clone(&buffer.0))
+    }
+
+    /// Move a checked product operand by a whole number of bytes within its allocation.
+    pub fn shifted(&self, bytes: usize) -> Self {
+        match self {
+            Self::In(a) => Self::At(Arc::clone(a), bytes),
+            Self::At(a, start) => Self::At(Arc::clone(a), start + bytes),
+            Self::Out(a) => Self::OutAt(Arc::clone(a), bytes),
+            Self::OutAt(a, start) => Self::OutAt(Arc::clone(a), start + bytes),
+            _ => unreachable!("only product buffers have offsets"),
+        }
+    }
 }
 
 /// A launch of a kernel: its device, grid and block, and its arguments in order.

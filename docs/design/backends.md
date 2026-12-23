@@ -52,7 +52,7 @@ replaying its runs) or *Native* (rheon's; a row rounds by what it reads, never b
 weights a quantized product uses: `Stored`, `Rounded` (each weight rounded to the product's type first) or `Fused` (stored weights, in
 an order the backend chooses by the matrix alone, so rows that run together share each read of the weights and get the bytes each would
 get alone). A backend that can't do what is asked fails when the command is recorded, never by substituting another kernel.
-[Numbers](numbers.md) has the promises; [Product arithmetic](#product-arithmetic) has Replay's rules.
+[Numbers](numbers.md) gives the guarantees. [Product arithmetic](#product-arithmetic) covers fused products and Replay's rounding choices.
 
 **How a matrix is stored** (plain, with a [palette](experts.md#palettes), escaped) is a choice of layout, not of arithmetic: every
 product gives the plain matrix's bytes. A backend declares which layouts each product reads as stored (`Reads<L>`). Any other is
@@ -323,17 +323,24 @@ same arithmetic, which give each row the same bytes.
 
 ## CUDA backend
 
+Build the runtime translation unit twice with the same NVRTC flags in a pinned ARM64 Linux
+container. Compare both PTX and assembled cubins by target and retain the assembler reports.
+[The offline check](../../crates/rheon-backend-cuda/README.md#compile-the-kernels-off-device)
+runs on a CPU. Only device tests can establish numerical agreement and runtime behavior.
+
 `backend-cuda` runs on a GPU with memory of its own, mainly to test which contracts hold off shared memory.
 
 - **Bindings.** `cudarc` on the driver API, with a pinned CUDA binding version and dynamic loading: the crate builds and passes clippy
   on any host, macOS included, without a toolkit. `Backend::new` (or `on(ordinal)`) fails without a driver or device, and compiles
   every kernel at once, so a missing compiler fails at start.
-- **Native only.** No other engine's CUDA bytes are a goal: a path that replays another engine's rounding returns `Unsupported`. Rounded
+- **Profiles.** Recurrent and once-rounded latent reads support Native. The index and block reads also cover Replay. Rounded
   weights are supported where scales and activations are `bf16`.
 - **Kernels.** CUDA C in `kernels/*.cu`, compiled together by NVRTC for the device's compute capability: no fast math, no flushing to
   zero, precise division and square root, and no contraction to fused multiply-adds, so kernels compute what they say in the order they
   say it. A product's order doesn't depend on its rows, so `ExactLinear` and `ExactGroupedLinear` are claimed for every format.
-  Affine values are read from their row's bit stream, as on the CPU, at every width the format reads.
+  Affine values are read from their row's bit stream, as on the CPU, at every width the format reads. A single-rounding RMS
+  norm takes a shared weight row or one per group. Gated delta applies SiLU or sigmoid to the output gate.
+  [Offline PTX builds](../../crates/rheon-backend-cuda/README.md#compile-the-kernels-off-device) use the same sources. Clang PTX checks compilation only.
 - **Memory.** Device memory, zeroed unless `alloc_unset`; the host never addresses it. `read` and `write` transfer directly between
   device memory and the caller's bytes; `write_with` fills a pinned staging buffer (`keep_staging` keeps some) and copies. `keep_ready` does nothing. Rows in place are views of
   one allocation, in whole words, as on Metal. `traffic` counts copies and host transfers, for measurements.
@@ -341,13 +348,17 @@ same arithmetic, which give each row the same bytes.
   each event, ends the part's memory uses and resolves it. If waiting for the device fails, the device is marked broken, nothing more
   is put on it, and the part's memory is never freed or reused.
 - **DeepSeek-V4.1's pieces** (products of small floats, rounding in blocks, rotations, pools, the index, hyper-connections, mapped n-gram
-  ids and gates) have one kernel each, with no choice between forms, as no device has timed any. They are written to give the CPU's
-  bytes but where a value goes through the device's `exp`, `sin` or `cos`; no device has shown it.
+  ids and gates) use the original kernels by default. These aim for the CPU's bytes except where a value goes
+  through the device's `exp`, `sin` or `cos`. Device qualification is pending.
 - **Picks are checked on the host.** `AttendPicked` records a host check after the work that writes the picks; the check fails the batch
-  on a wrong one, and writes the tables that the read's kernels take. It reads `Wide`, and `Once` in *Native*, latent attention's
-  kernels; `Staged` replays, and is refused. Ranges are read as ascending picks that the host writes, rows
-  of the call's, checked as any picks are. So DeepSeek-V4.1, whose config asks for `Blocks`,
-  [can't run](https://github.com/cylewitruk/rheon/issues/122).
+  on a wrong one, and writes the tables that the kernels read. Wide reads use F64 accumulation.
+  Block reads keep logical slots across sources, rescale the running numerator and denominator
+  at each block and round only the weights used in value products. Once-rounded latent reads
+  require Native. Staged reads remain unsupported.
+- **Resident routing.** For a fully listed layer, finish a softmax route and run its leased
+  dense or affine SwiGLU records on device. Perform the same stable ordering, weighting and
+  rounding as the host route. Check one invalid-pick flag before batch completion. Failed
+  batches have unspecified outputs. A partial list falls back to the host route.
 - **Experts.** A device miss is served from a cache of records in host memory (`rheon_experts::Hosted`) behind the store's reader;
   `ExpertStore` still hands out device leases. Tests put it there; the builder takes a reader given in code that does, but no setting
   chooses it.
@@ -370,7 +381,21 @@ None of its device tests has run on a GPU yet; what waits for one is in
 
 ## Product arithmetic
 
-*Replay only.* In *Native*, a row of a product is computed alike whatever the number of rows, and nothing here applies.
+In *Native*, a product computes each row the same way whether it runs alone or in a batch.
+In *Replay*, a model can choose weight arithmetic based on the shape of a logical chunk.
+
+### Fused 4-bit affine products
+
+`rheon-quant-mlx::fused` defines the reference reduction order for fused 4-bit affine products.
+In a whole tile, each of 32 lanes takes eight weights and nine input terms. Lanes add neighbors first.
+The CPU's ordinary product keeps its existing order.
+
+`rheon-quant-mlx::fused::task` defines the word layout of each indirect task. It identifies the record,
+its three projections, the input row, pick weight and destination.
+Stored and paletted pairs can coexist. Check offsets against the lease before recording.
+The scalar SwiGLU functions shared with backend tests live in `rheon-layers::ffn::scalar`.
+
+### Weight arithmetic in Replay
 
 Two things decide a product row's bits:
 

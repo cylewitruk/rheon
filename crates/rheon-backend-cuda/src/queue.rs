@@ -177,8 +177,12 @@ impl backend::Batch<Backend> for Batch {
 
     fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let (steps, leases, kept) = (self.steps.len(), self.leases.len(), self.kept.0.len());
+        let checked = self.route_error.is_some();
         let done = record(self);
         if done.is_err() {
+            if !checked {
+                self.route_error = None;
+            }
             self.steps.truncate(steps);
             self.leases.truncate(leases);
             self.kept.0.truncate(kept);
@@ -268,16 +272,21 @@ impl backend::Queue<Backend> for Queue {
             steps: Vec::new(),
             leases: Vec::new(),
             kept: Kept::default(),
+            route_error: None,
         }
     }
 
     fn commit(&self, batch: Batch) -> Completion {
         let Batch {
             id,
-            steps,
+            mut steps,
             leases,
             kept,
+            route_error,
         } = batch;
+        if let Some(flag) = route_error {
+            steps.push(Step::Check(Check::Route(flag)));
+        }
         self.commits.commit(id, steps, (leases, kept))
     }
 }
@@ -556,6 +565,7 @@ mod tests {
             steps: Vec::new(),
             leases: Vec::new(),
             kept: Kept::default(),
+            route_error: None,
         }
     }
 

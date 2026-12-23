@@ -223,7 +223,7 @@ pub enum HeadSum {
 /// | `Blocked` | In sequence | `bf16` and `f16`, heads and width multiples of 8, width to 256, GPU tiles; else in sequence | In sequence |
 /// | `Product` | In sequence | In [`Profile::Replay`], or of `f32`; else in sequence | In sequence |
 ///
-/// Heads [`Interleaved`](HeadSum::Interleaved) are added on the CPU and Metal; CUDA refuses them.
+/// Heads [`Interleaved`](HeadSum::Interleaved) are added on the CPU, Metal and CUDA.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DotOrder {
     /// One after another, from `-0`.

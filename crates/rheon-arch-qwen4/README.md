@@ -64,7 +64,7 @@ room, with `--experts DIR` for a folder of experts ([`rheon-cli`](../rheon-cli))
   (`tests/model.rs`). Through the builder on the CPU:
   alone and on two ranks of uneven budgets in one process, one rank's bytes; read in each form above. The engine's suites run
   over the one with experts on the CPU (`tests/engine.rs`): the scheduler's, with its layer that guesses on and off; ranks, its
-  route finished on the device; guesses on ranks; backwards on ranks, for the trunk and none for the layer that guesses; and the guesser's own. Not on CUDA: its backend lacks some of the layers (listed in `tests/backends.rs`).
+  route finished on the device; guesses on ranks; backwards on ranks, for the trunk and none for the layer that guesses; and the guesser's own. CUDA forward builds cover dense and routed models. Its device tests await hardware.
 - **The real checkpoint:** Qwen4-35B-A3B, `bf16` or with 4-bit experts, on one Apple silicon host (an Apple M4 Max (64 GB) or an
   Apple M4 Pro (48 GB)) and on both linked by Thunderbolt RDMA; `bf16` through `rheon run` on one host and two. Its own `bf16`
   files gave the same greedy tokens through today's builder as before, on the 64 GB host. Cut to four layers, on Metal, it gives

@@ -9,8 +9,8 @@ use rheon_layers::ssm::{
     GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate,
 };
 use rheon_testing::{
-    device::{noise, read_bytes as read, seeded_matrix as matrix, upload_bytes, weights},
-    values::{bytes, close_to_largest as close, pattern},
+    device::{self, noise, read_bytes as read, seeded_matrix as matrix, upload_bytes, weights},
+    values::{bytes, close_to_largest as close, floats, pattern},
 };
 
 type Cpu = rheon_backend_cpu::Backend;
@@ -38,7 +38,7 @@ fn delta(dtype: DType) -> DeltaParams {
     }
 }
 
-fn gated(dtype: DType) -> GatedDeltaParams {
+fn gated(dtype: DType, gate: OutputGate) -> GatedDeltaParams {
     GatedDeltaParams {
         dtype,
         hidden: 12,
@@ -48,7 +48,7 @@ fn gated(dtype: DType) -> GatedDeltaParams {
         value_dim: 5,
         taps: 4,
         norm_eps: 1e-6,
-        gate: OutputGate::Silu,
+        gate,
     }
 }
 
@@ -73,11 +73,20 @@ impl<B: Layers> Layer<B> {
         Self::Delta(p, weights)
     }
 
-    fn gated(backend: &B, p: GatedDeltaParams) -> Self {
+    fn gated(backend: &B, p: GatedDeltaParams, zero_gate: bool) -> Self {
         let t = p.dtype;
         let weights = GatedDeltaWeights {
             qkv: matrix(backend, t, [p.channels(), p.hidden], 23),
-            z: matrix(backend, t, [p.values(), p.hidden], 19),
+            z: if zero_gate {
+                device::matrix(
+                    backend,
+                    t,
+                    [p.values(), p.hidden],
+                    &vec![0.0; p.values() * p.hidden],
+                )
+            } else {
+                matrix(backend, t, [p.values(), p.hidden], 19)
+            },
             b: matrix(backend, t, [p.value_heads, p.hidden], 17),
             a: matrix(backend, t, [p.value_heads, p.hidden], 13),
             o: matrix(backend, t, [p.hidden, p.values()], 41),
@@ -246,10 +255,12 @@ fn steps_of<B: Layers>(
 
 const DTYPES: [DType; 2] = [DType::F32, DType::BF16];
 
-fn both<B: Layers>(backend: &B, dtype: DType) -> [Layer<B>; 2] {
+/// Both recurrent layers, including each output gate with signed projections.
+fn layers<B: Layers>(backend: &B, dtype: DType) -> [Layer<B>; 3] {
     [
         Layer::delta(backend, delta(dtype)),
-        Layer::gated(backend, gated(dtype)),
+        Layer::gated(backend, gated(dtype, OutputGate::Silu), false),
+        Layer::gated(backend, gated(dtype, OutputGate::Sigmoid), false),
     ]
 }
 
@@ -258,7 +269,7 @@ fn both<B: Layers>(backend: &B, dtype: DType) -> [Layer<B>; 2] {
 fn recurrent_layers_agree_with_the_cpus() {
     let (cuda, cpu) = (Cuda::new().unwrap(), Cpu::new());
     for dtype in DTYPES {
-        for (on_device, on_cpu) in both(&cuda, dtype).iter().zip(&both(&cpu, dtype)) {
+        for (on_device, on_cpu) in layers(&cuda, dtype).iter().zip(&layers(&cpu, dtype)) {
             let (got, memory) = steps_of(&cuda, on_device, &[6, 1, 4], false);
             let (want, kept) = steps_of(&cpu, on_cpu, &[6, 1, 4], false);
             let what = format!("{dtype:?}, {:?}", on_device.descs().3);
@@ -269,13 +280,32 @@ fn recurrent_layers_agree_with_the_cpus() {
     }
 }
 
+/// At zero, SiLU clears the row while sigmoid keeps half the normalized values.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn zero_gate_distinguishes_sigmoid_from_silu() {
+    let (cuda, cpu) = (Cuda::new().unwrap(), Cpu::new());
+    for dtype in DTYPES {
+        for gate in [OutputGate::Silu, OutputGate::Sigmoid] {
+            let on_cpu = Layer::gated(&cpu, gated(dtype, gate), true);
+            let on_device = Layer::gated(&cuda, gated(dtype, gate), true);
+            let (want, _) = steps_of(&cpu, &on_cpu, &[4], false);
+            let (got, _) = steps_of(&cuda, &on_device, &[3, 1], false);
+
+            let nonzero = floats(dtype, &want).iter().any(|&v| v != 0.0);
+            assert_eq!(nonzero, gate == OutputGate::Sigmoid);
+            close(&format!("{dtype:?} {gate:?} at zero"), dtype, &got, &want);
+        }
+    }
+}
+
 /// The same bytes in one step, a row at a time, with memory after every row, and beside another sequence.
 #[test]
 #[ignore = "needs a CUDA device"]
 fn recurrent_rows_do_not_depend_on_how_they_are_split() {
     let cuda = Cuda::new().unwrap();
     for dtype in DTYPES {
-        for l in both(&cuda, dtype) {
+        for l in layers(&cuda, dtype) {
             let what = format!("{dtype:?}, {:?}", l.descs().3);
             let (whole, memory) = steps_of(&cuda, &l, &[9], false);
             for (sizes, every_row) in [
@@ -312,7 +342,7 @@ fn recurrent_rows_do_not_depend_on_how_they_are_split() {
 #[ignore = "needs a CUDA device"]
 fn recurrent_layers_that_replay_are_refused() {
     let cuda = Cuda::new().unwrap();
-    for l in both(&cuda, DType::F32) {
+    for l in layers(&cuda, DType::F32) {
         let (_, _, window, state) = l.descs();
         let lens = [window.byte_len(), state.byte_len()];
         let (x, mut out) = (noise(&cuda, 12 * 4), noise(&cuda, 12 * 4));

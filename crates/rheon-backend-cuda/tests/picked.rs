@@ -148,7 +148,7 @@ fn read<B: AttendPicked + CopyRows + ReadBack>(
     distance: bool,
     sink: Option<&[f32]>,
 ) -> Vec<u8> {
-    let (done, out) = read_written(backend, p, (sources, None), distance, sink);
+    let (done, out) = read_written(backend, p, (sources, None), distance, sink, Weighting::Wide);
     done.unwrap();
     out
 }
@@ -165,6 +165,7 @@ fn read_written<B: AttendPicked + CopyRows + ReadBack>(
     (sources, written): (&[Source], Option<&[Vec<u32>]>),
     distance: bool,
     sink: Option<&[f32]>,
+    weighting: Weighting,
 ) -> (rheon_core::Result<()>, Vec<u8>) {
     let w = p.widths().unwrap();
     let rows: usize = SPANS.iter().map(|&(_, rows)| rows).sum();
@@ -258,7 +259,7 @@ fn read_written<B: AttendPicked + CopyRows + ReadBack>(
             Vec::new()
         },
         sink: sink.as_ref(),
-        weighting: Weighting::Wide,
+        weighting,
     };
     let len = rows * w.read * p.dtype.size_bytes();
     let mut out = backend
@@ -346,11 +347,25 @@ fn a_wrong_pick_fails_its_batch() {
         let outcomes = [
             (
                 "CPU",
-                read_written(&cpu, &PARAMS, (&sources, Some(&written)), false, None),
+                read_written(
+                    &cpu,
+                    &PARAMS,
+                    (&sources, Some(&written)),
+                    false,
+                    None,
+                    Weighting::Wide,
+                ),
             ),
             (
                 "device",
-                read_written(&device, &PARAMS, (&sources, Some(&written)), false, None),
+                read_written(
+                    &device,
+                    &PARAMS,
+                    (&sources, Some(&written)),
+                    false,
+                    None,
+                    Weighting::Wide,
+                ),
             ),
         ];
         let mut errors = Vec::new();
@@ -376,14 +391,15 @@ rheon_testing::tests_on! {
     wide_ranges_read_as_their_places_listed,
     latent_ranges_read_as_their_places_listed,
     mixed_sources_read_ranges_as_listed,
+    mixed_sources_in_blocks_read_ranges_as_listed,
     wrong_ranges_are_refused,
     an_oversized_row_is_read_or_refused,
 }
 
-/// Reads that replay another engine's rounding, a latent read staged or once in *Replay*, are refused, as are weights in blocks.
+/// Reads that replay another engine's rounding, a latent read staged or once in *Replay*, are refused.
 #[test]
 #[ignore = "needs a CUDA device"]
-fn reads_that_replay_or_weigh_in_blocks_are_refused() {
+fn staged_and_once_replay_are_refused() {
     let device = device();
     let p = AttendParams {
         key_heads: 1,
@@ -430,13 +446,6 @@ fn reads_that_replay_or_weigh_in_blocks_are_refused() {
             },
             None,
         ),
-        (
-            Weighting::Blocks {
-                slots: 64,
-                rounded: DType::BF16,
-            },
-            None,
-        ),
     ];
     for (weighting, lengths) in refused {
         let combining = Combining {
@@ -457,4 +466,49 @@ fn reads_that_replay_or_weigh_in_blocks_are_refused() {
         let result = device.attend_picked(&mut batch, &p, &combining, &queries, &sources, &mut out);
         assert_matches!(result, Err(Error::Unsupported(_)), "{weighting:?}");
     }
+}
+
+/// The middle source reserves ten slots even where it has no keys. With eleven
+/// slots per block this changes the grouping of the final source's first picks.
+fn blocked<B: AttendPicked + CopyRows + ReadBack>(backend: &B) {
+    let cpu = Cpu::new();
+    let all = sources(true);
+    let sink = [0.5, -1., 2., f32::NEG_INFINITY];
+    for dtype in DTYPES {
+        let p = AttendParams { dtype, ..PARAMS };
+        for (slots, rounded) in [
+            (11, DType::BF16),
+            (3, DType::BF16),
+            (64, DType::BF16),
+            (5, DType::F32),
+        ] {
+            let weighting = Weighting::Blocks { slots, rounded };
+            let (ok, expected) = read_written(&cpu, &p, (&all, None), true, Some(&sink), weighting);
+            ok.unwrap();
+            let (ok, actual) =
+                read_written(backend, &p, (&all, None), true, Some(&sink), weighting);
+            ok.unwrap();
+            same(
+                dtype,
+                &actual,
+                &expected,
+                function_limit(dtype),
+                &format!("{dtype:?}, {weighting:?}"),
+            );
+            let n = p.widths().unwrap().read * dtype.size_bytes();
+            assert_eq!(actual[n..2 * n], vec![0; n]);
+        }
+    }
+}
+
+#[test]
+fn block_reference() {
+    blocked(&Cpu::new());
+    rheon_testing::contract::picked::mixed_sources_in_blocks_read_ranges_as_listed(&Cpu::new());
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn block_reads_keep_empty_slots() {
+    blocked(&device());
 }

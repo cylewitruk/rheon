@@ -1,7 +1,7 @@
 # rheon-backend-cuda
 
-**A placeholder: none of its kernels has ever run on a GPU.** Its device tests have run only with the CPU backend in the device's
-place, which checks the tests, not the kernels. It compiles, and passes clippy, on any host.
+**Awaiting NVIDIA device qualification.** CPU stand-ins check device test fixtures.
+A scalar host fixture checks packing, rounding and selection.
 
 It is rheon's backend for a GPU with memory of its own, there to show which backend contracts hold off shared memory, and then to
 be a second place to measure speed. Use it to build for NVIDIA GPUs; don't rely on its answers until its tests have passed on one.
@@ -33,36 +33,93 @@ let mut ready = Engine::for_model::<Glm5>()
 
 ## State
 
-- **Written:** the families that GLM-5, Llama, Qwen3.5 and DeepSeek-V4.1 ask for, for `Dense` and, by feature, MLX's affine format
-  and blocks of small floats; experts written as steps (`ExpertSteps`); LoRA terms on products, forward only. *Native* is its
-  profile: latent attention and the recurrent layers answer `Unsupported` to *Replay*, and index scores are the CPU's bytes in
-  either. `ExactLinear` and `ExactGroupedLinear` are claimed for every format, as a product's order doesn't depend on its rows.
-- **Not written:** Qwen4's pieces (`PoolKeys`, `RectifiedScores`, `ShortConv`, `StreamGate`, `GatedStreams`
-  residuals), routes that stay on the device (`PackedRoutes`, `MoeRouted`, `MoeEarly`), a combine that reads another device's
-  outputs from pinned memory (`MoeCombinePlaced`), and backward families. Nor are picked reads weighed in blocks, which
-  DeepSeek-V4.1's config asks for, so its model [can't run](https://github.com/cylewitruk/rheon/issues/122) as configured.
-- **Tested** with the CPU in the device's place only. The made-up DeepSeek-V4.1 (in *Native*, reading `Wide`) is whole in its
-  tests, against the CPU's; the families' crates declare their made-up models' tests on it (`tests/devices.rs` in each): Llama's
-  and Qwen3.5's logits against their authors' code, GLM-5's against the CPU's ([status](../../docs/status.md#what-runs)). It
-  dev-depends on no family.
+- **Forward paths** for GLM-5, Llama, Qwen3.5, Qwen4 and DeepSeek-V4.1. Dense weights,
+  MLX affine and small floats depend on the selected features. The recurrent and once-rounded
+  latent paths take Native. Index scores support both profiles and both head orders.
+  Picked reads support wide and block weights, including the configured replay profile's
+  BF16 numerator and unrounded denominator. Picked attention still checks picks on the host.
+- **Resident routing** supports softmax with score weighting and listed dense or affine
+  SwiGLU experts, including palettes. One four-byte invalid-pick flag is checked at batch
+  completion. Failed batches have unspecified outputs. Partial lists use the existing host
+  path in the builder. Early routing, pinned in-place combines and backward ops are absent.
+- **Qualification** uses host simulations and CPU stand-ins. The five families declare
+  device tests. None has run on NVIDIA hardware.
 - **Measured:** nothing.
 - **Open:** its device tests on a GPU, then what memory of its own changes, a real model, its profiles and a comparison
   ([#170](https://github.com/cylewitruk/rheon/issues/170)).
 
+## Compile the kernels off device
+
+### NVIDIA compiler and assembler
+
+On an ARM64 host with Docker, Bash, curl, shasum and unzip, run from the workspace root.
+
+```bash
+bash crates/rheon-backend-cuda/tools/native.sh sm_86 sm_89 sm_120
+```
+
+The script verifies NVIDIA's Linux ARM64 12.8.93 compiler wheels and uses a digest-pinned
+Python container with two CPUs, 2 GiB of memory and no network. Cache the wheels, Cargo
+dependencies and container image for offline use. NVRTC gets the runtime's translation
+unit and flags. Each target compiles twice. The script compares PTX and cubin bytes and
+prints their SHA-256 digests. See `target/cuda-12.8/sm_*/1.resources` for ptxas registers,
+stack and spills. Check the actual device target before profiling. Compiler reports cannot establish runtime cost.
+
+CI runs the scalar source fixture and NVIDIA builds on an ARM64 Linux CPU. The
+`cuda-compiler-reports` artifact contains flags, hashes and resource reports. The driver
+loads PTX at runtime. It can generate different machine code from the offline assembler.
+
+### Clang
+
+From the workspace root, use an LLVM Clang built with the NVPTX target. The setup command downloads two pinned NVIDIA
+archives, checks their SHA-256 digests and extracts CUDA 12.8 headers and `libdevice` under `target/`. It needs Bash,
+curl, shasum and unzip. Skip setup if `CUDA_PATH` names a local toolkit. On macOS with Homebrew LLVM:
+
+```bash
+bash crates/rheon-backend-cuda/tools/ptx.sh setup
+export CLANGXX="$(brew --prefix llvm)/bin/clang++"
+bash crates/rheon-backend-cuda/tools/ptx.sh sm_89 > kernels.ptx
+```
+
+Once Cargo's dependencies are cached, repeat the last command offline with `CARGO_NET_OFFLINE=true`. Use the same
+Clang version, toolkit and target when comparing PTX. The script sends the backend's full translation unit to Clang.
+The script supplies an empty cuRAND header for Clang's wrapper because these kernels use no cuRAND functions.
+
+Where NVRTC is installed, compile with the backend's own compiler options without opening a GPU:
+
+```bash
+cargo run --locked -p rheon-backend-cuda --example ptx -- compute_89 > nvrtc.ptx
+```
+
+Clang and NVRTC can emit different instructions. Neither build alone verifies the arithmetic.
+The backend compiles for the actual device on startup.
+
+To exercise the Qwen4 and DeepSeek-V4.1 fixtures with CPU stand-ins, run
+
+```bash
+cargo nextest run --locked -p rheon-arch-qwen4 -p rheon-arch-deepseek4 --test devices --run-ignored only -E 'test(/^reference::/)'
+```
+
+## Run on one CUDA device
+
+Use a driver exposing CUDA 12.8 or later, and NVRTC supporting the device. From the workspace root:
+
+```bash
+bash crates/rheon-backend-cuda/tools/device-tests.sh
+```
+
+Use `list` to inventory the same selection without a device. The script runs the backend and five families' ignored CUDA
+tests serially and reports the revision, toolchain, device, driver API and NVRTC versions. Run separately from benchmarks.
+With two devices, also run:
+
+```bash
+cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only -E 'test(memory_of_another_device_is_refused)'
+```
+
+A [dense checkpoint capture](../rheon-arch-llama/README.md#capture-logits) takes separate inputs.
+[CUDA qualification](https://github.com/cylewitruk/rheon/issues/170) tracks the remaining evidence.
+
 ## To know
-
-- **Device tests** are `#[ignore = "needs a CUDA device"]`, and one `#[ignore = "needs two CUDA devices"]`. On a host with one GPU
-  ([what to record](https://github.com/cylewitruk/rheon/issues/170); drop the filter with two):
-
-  ```text
-  cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only -E 'not test(memory_of_another_device_is_refused)'
-  ```
-
-  The families' tests of their models on CUDA are in their crates (`tests/devices.rs`, module `cuda`):
-
-  ```text
-  cargo nextest run -p rheon-arch-glm5 -p rheon-arch-deepseek4 -p rheon-arch-llama -p rheon-arch-qwen35 --all-features --run-ignored only -E 'binary(devices) & test(/^cuda::/)'
-  ```
 
 - **Features:** `quant-mlx` (`rheon-quant-mlx`'s `Affine`) and `quant-fp` (`rheon-quant-fp`'s `BlockFloat`). Without them it has
   `Dense` alone.
@@ -70,6 +127,6 @@ let mut ready = Engine::for_model::<Glm5>()
   fails without a driver or device, and compiles every kernel at once with NVRTC: no fast math, no flushing to zero, no
   contraction.
 - **Memory is the device's.** The host reads and writes it only by copies, and uploads are synchronous. `keep_ready` does nothing;
-  `traffic` counts copies and host transfers. Paletted and escaped matrices are decoded before every product.
+  `traffic` counts copies and host transfers. The default products decode paletted and escaped matrices first.
 - **Experts** that miss on the device come from a cache of records in host memory (`rheon_experts::Hosted`) behind the store's
   reader; tests put it there, and the builder has no reader that does.

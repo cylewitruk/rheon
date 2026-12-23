@@ -42,7 +42,7 @@ MERGE(bf16)
             float v = load_##T(streams, at + j);                                                                                  \
             squares += v * v;                                                                                                     \
         }                                                                                                                         \
-        float inverse = 1.0f / sqrtf(squares / (float)width + norm_eps);                                                          \
+        float inverse = 1.0f / __fsqrt_rn(squares / (float)width + norm_eps);                                                     \
         float* own = comb + r * s * s;                                                                                            \
         for (u64 m = 0; m < (2 + s) * s; ++m) {                                                                                   \
             float dot = -0.0f;                                                                                                    \

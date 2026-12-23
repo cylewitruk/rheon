@@ -1,12 +1,5 @@
 // Scores of an index, picks of the best, maxima of blocks and masks of picked blocks, in the CPU backend's arithmetic.
 
-// `v` rounded to `T` if `replay`, else as it is.
-#define REPLAYED(T)                                                                                                               \
-    __device__ __forceinline__ float replayed_##T(float v, u32 replay) { return replay ? round_##T(v) : v; }
-
-REPLAYED(f32)
-REPLAYED(bf16)
-
 // Scores of `rows` rows, from row `row`, of keys `first..first + count` of their sequence, which `keys` holds: `Σ_h w_h · max(s · (q_h
 // · k), 0)`, `w_h = weight_h · scale`, `s` the `inner` scale, each `q_h · k` a sum from -0 in channel order, the heads' terms from +0
 // in order, all in f32; each product, scaled product, weight, term and the sum rounded to `T` if `replay`. Row `r` scores keys up to

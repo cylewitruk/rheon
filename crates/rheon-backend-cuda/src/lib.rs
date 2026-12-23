@@ -32,8 +32,10 @@ mod matrix;
 mod memory;
 mod moe;
 mod prepare;
+mod ptx;
 mod queue;
 mod residual;
+mod routed;
 mod ssm;
 mod tables;
 
@@ -205,6 +207,8 @@ pub struct Batch {
     steps: Vec<Step>,
     leases: Leases,
     kept: Kept,
+    /// Sticky device error shared by all resident routes in the batch.
+    route_error: Option<Arc<Allocation>>,
 }
 
 /// Device memory. Not `Clone`: aliases exist only inside this crate, for recorded commands and submitted work.
@@ -281,5 +285,37 @@ impl backend::BufferWriter for Writer {
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
         self.0.write_with(offset, len, fill)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cudarc::{driver, nvrtc};
+
+    use super::Backend;
+
+    /// Open the backend, compile and load all kernels, and identify the device and libraries used.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn startup_on_device() {
+        let backend = Backend::new().unwrap();
+        let context = backend.device.context();
+        let (major, minor) = context.compute_capability().unwrap();
+        let (mut driver_version, mut compiler_major, mut compiler_minor) = (0, 0, 0);
+        // SAFETY: Both libraries have been loaded. Each output points to a separate live integer.
+        unsafe {
+            driver::sys::cuDriverGetVersion(&raw mut driver_version)
+                .result()
+                .unwrap();
+            nvrtc::sys::nvrtcVersion(&raw mut compiler_major, &raw mut compiler_minor)
+                .result()
+                .unwrap();
+        }
+
+        println!(
+            "{} (compute {major}.{minor}, {} bytes), CUDA driver API {driver_version}, NVRTC {compiler_major}.{compiler_minor}",
+            context.name().unwrap(),
+            context.total_mem().unwrap()
+        );
     }
 }

@@ -52,7 +52,24 @@ From a folder: `rheon run --model DIR --prompt prompt.txt --raw`, or `--input-to
   scheduler's, which scores every row of a chunk, and a backward of each trained stage.
 - **Training:** LoRA on a made-up Llama on the CPU, its gradients against the authors' code differentiated by `torch` and against
   numerical ones, and an Adam update against `torch.optim.Adam`'s (`tests/train.rs`).
-- **No real checkpoint has run.** No open issue names it.
+- **No real checkpoint has run.**
+
+## Capture logits
+
+For a dense checkpoint, set `LLAMA_CHECKPOINT` to its absolute folder path. Give each step's token ids as a JSON array. A single
+id runs decode, several run a prompt chunk. Use the same steps for both captures, from the workspace root:
+
+```bash
+export LLAMA_STEPS='[[1,7,3],[2],[8]]'
+for backend in cpu cuda; do
+    LLAMA_CAPTURE="$PWD/$backend.safetensors" cargo nextest run --release -p rheon-arch-llama --test devices \
+        --run-ignored only -E "test(=capture::$backend)"
+done
+```
+
+Each new file holds `steps.N.tokens` (`u32`) and `steps.N.logits` (`f32`, one vocabulary per input id). The test
+reads the checkpoint into host memory and builds the spec directly. It records outputs for comparison with the authors'
+code. A successful capture alone says nothing about numerical agreement.
 
 ## Measured
 

@@ -1,6 +1,10 @@
 //! Scalar math shared by the kernels, in `f32`.
 
-use rheon_layers::{base::Unary, ffn::SwigluRounding};
+pub use rheon_layers::ffn::scalar::{maximum, minimum, sigmoid, silu};
+use rheon_layers::{
+    base::Unary,
+    ffn::{SwigluRounding, scalar},
+};
 
 use crate::element::Element;
 
@@ -8,17 +12,9 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-pub fn sigmoid(v: f32) -> f32 {
-    1.0 / (1.0 + (-v).exp())
-}
-
 /// `ln(1 + e^v)`, as `v` itself once that is all `f32` can hold.
 pub fn softplus(v: f32) -> f32 {
     if v > 20.0 { v } else { v.exp().ln_1p() }
-}
-
-pub fn silu(v: f32) -> f32 {
-    v * sigmoid(v)
 }
 
 /// `1 / sqrt(mean(x²) + eps)`.
@@ -78,18 +74,7 @@ pub fn softmax(x: &[f32]) -> Vec<f32> {
     x
 }
 
-/// The lower of two values, or NaN if either is.
-pub fn minimum(x: f32, y: f32) -> f32 {
-    if x.is_nan() || x < y { x } else { y }
-}
-
-/// The higher of two values, or NaN if either is.
-pub fn maximum(x: f32, y: f32) -> f32 {
-    if x.is_nan() || x > y { x } else { y }
-}
-
-/// SwiGLU's activation with the inputs clamped to a limit in `T`, rounded as `rounding` says, times a pick's `weight` in `f32` before
-/// its last rounding.
+/// [`scalar::swiglu`] in `T`.
 pub fn swiglu(
     t: Element,
     gate: f32,
@@ -98,14 +83,7 @@ pub fn swiglu(
     rounding: SwigluRounding,
     weight: f32,
 ) -> f32 {
-    let (gate, up) = match clamp.map(|limit| t.round(limit)) {
-        Some(limit) => (minimum(gate, limit), minimum(maximum(up, -limit), limit)),
-        None => (gate, up),
-    };
-    match rounding {
-        SwigluRounding::Twice => t.round(weight * (t.round(silu(gate)) * up)),
-        SwigluRounding::Once => t.round(weight * (silu(gate) * up)),
-    }
+    scalar::swiglu(|v| t.round(v), gate, up, clamp, rounding, weight)
 }
 
 /// `op` of `v`, not rounded. Its limits are rounded to `t`.

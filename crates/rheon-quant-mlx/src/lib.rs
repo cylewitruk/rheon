@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fused;
 pub mod palette;
 #[cfg(feature = "testing")]
 pub mod testing;

@@ -2135,6 +2135,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
+ "rheon-layers",
  "rheon-testing",
  "rheon-weights-safetensors",
  "serde",
