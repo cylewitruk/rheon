@@ -4,6 +4,7 @@ use std::{
     assert_matches,
     cell::RefCell,
     collections::BTreeMap,
+    error::Error as _,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -26,6 +27,7 @@ use rheon_core::{
     ir::{Bindings, Block, Bound, Passing, PlanCtx, Scored, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
     pass::{self, Pass, Takes},
+    quant::QuantError,
 };
 use rheon_decoder::{Landing, Never};
 use rheon_experts::{Keep, OnDemand, Recording, Resident, SourceReader};
@@ -905,7 +907,11 @@ fn a_missing_weight_is_named() {
         },
         (catalog(), loaded::experts::<Backend>()),
     );
-    assert_matches!(loaded.err(), Some(Error::InvalidConfig(e)) if e.contains("layers.1.self_attn.q_a_proj"));
+    assert_matches!(
+        loaded.err(), Some(Error::Request(cause))
+            if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(QuantError::MissingWeight { name })
+                if name == "model.language_model.layers.1.self_attn.q_a_proj")
+    );
 }
 
 #[test]
@@ -1719,7 +1725,7 @@ fn a_step_with_a_writer_left_does_not_publish() {
             .finish(&mut [&mut sequence], &[1]);
         (got, sequence.position())
     };
-    assert_matches!(run(true), (Err(Error::Pinned), 0));
+    assert_matches!(run(true), (Err(Error::Pinned(_)), 0));
     assert_matches!(run(false), (Ok(_), 1));
 }
 
@@ -2022,7 +2028,7 @@ mod quantized {
         let missing = refused(|w| {
             w.tensors.remove(&format!("{EXPERT}.down_proj.biases"));
         });
-        assert_matches!(missing, Error::InvalidConfig(_));
+        assert_matches!(missing, Error::Request(_));
     }
 
     const EXPERT: &str = "model.language_model.layers.1.mlp.experts.3";
@@ -2462,7 +2468,7 @@ fn a_check_keeps_only_what_it_decided() {
     let rows: &[u32] = &[9, 2, 0];
     for finished in [1, 3] {
         let refused = guess_step_as(&model, &mut checked, (rows, 2, Some(8)), finished, &[]);
-        assert_matches!(refused, Err(Error::InvalidConfig(_)), "{finished}");
+        assert_matches!(refused, Err(Error::Contract(_)), "{finished}");
         assert_eq!(checked.position(), 5);
     }
     guess_step_as(&model, &mut checked, (rows, 2, Some(8)), 0, &[]).unwrap();
@@ -2484,7 +2490,7 @@ fn pairs_that_keep_no_row_are_refused() {
 
     let chunk = (&TOKENS[5..7], &[][..], StepShape::Prefill { tokens: 2 });
     let refused = run_step(&model, &(), &mut sequence, chunk, (2, &[]));
-    assert_matches!(refused, Err(Error::Shape(_)));
+    assert_matches!(refused, Err(Error::Mismatch(_)));
     assert_eq!(
         (
             sequence.position(),
@@ -2729,7 +2735,7 @@ fn a_failure_after_the_head_changes_nothing() {
     );
     // One token more than the step has room for: the extra layer's input refuses it.
     let failed = decide_mid_step(&model, &mut checked, (rows, &[1]), |_| Ok((3, 8)));
-    assert_matches!(failed, Err(Error::Shape(_)));
+    assert_matches!(failed, Err(Error::Mismatch(_)));
     assert_eq!(
         (
             checked.position(),
@@ -3295,7 +3301,7 @@ mod terms {
         // A head's of a wider product.
         let mut wide = identity();
         wide.ends = Some((lora([VOCAB + 1, HIDDEN], 1, true), AddAt::Rounded));
-        assert_matches!(refused(wide), Err(Error::Shape(_)));
+        assert_matches!(refused(wide), Err(Error::Mismatch(_)));
         // A layer too few.
         let mut few = identity();
         few.parts.pop();
@@ -3730,7 +3736,7 @@ mod terms {
         let refused = back(
             &backend, &mut batch, types, &matrix, slot, mismatched, asked,
         );
-        assert_matches!(refused, Err(Error::Shape(_)));
+        assert_matches!(refused, Err(Error::Mismatch(_)));
         let dc = Grown::finish(&backend, &mut batch, grads).unwrap();
         queue.commit(batch).wait_host().unwrap();
         assert_eq!(share.to_f32s(), vec![0.0; rows * inputs]);

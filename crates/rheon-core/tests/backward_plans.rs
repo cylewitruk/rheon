@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::{assert_matches, collections::BTreeSet, convert::Infallible};
+use std::{assert_matches, collections::BTreeSet, convert::Infallible, error::Error as _};
 
 use common::{Backend, Buffer};
 use rheon_core::{
@@ -10,9 +10,9 @@ use rheon_core::{
     ProductKey, RecordArithmetic, Result, Set,
     capability::{Stats, Trains},
     ir::{
-        Back, Block, Effect, Fragment, FragmentInput, FragmentOutput, FragmentStage, GradientUse,
-        Grads, Lane, Operands, Passing, PlanCtx, Seeds, Signature, Stage, StateUse, StepPlan,
-        StepShape, Training, ValueId, ValueKind, backward,
+        Back, Block, Effect, Fragment, FragmentError, FragmentInput, FragmentOutput, FragmentStage,
+        GradientUse, Grads, Lane, Operands, Passing, PlanCtx, Seeds, Signature, Stage, StateUse,
+        StepPlan, StepShape, Training, ValueId, ValueKind, backward,
     },
     lower::{self, Arch, ArchBack, Captures, LowerCx},
     params::Lent,
@@ -258,7 +258,7 @@ fn a_seed_without_a_gradient_is_refused() {
         values: vec![tokens],
         ..Seeds::default()
     };
-    assert_matches!(backward(&plan, &seeds), Err(Error::InvalidConfig(_)));
+    assert_matches!(backward(&plan, &seeds), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn a_backward_of_a_backward_is_refused() {
         forward: None,
     };
     plan.push(Block::Back(Box::new(outer)), Lane::Gpu, [input], [dy]);
-    assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
+    assert_matches!(plan.validate(), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -298,7 +298,7 @@ fn declared_grads_must_fit_the_block() {
         reads_inputs: vec![true],
         reads_outputs: vec![false],
     };
-    assert_matches!(plan.declare(2, wrong), Err(Error::InvalidConfig(_)));
+    assert_matches!(plan.declare(2, wrong), Err(Error::Contract(_)));
 }
 
 fn seeded(values: Vec<ValueId>) -> Seeds {
@@ -346,7 +346,7 @@ fn a_seed_is_one_contribution_beside_those_of_the_values_readers() {
     assert_eq!(contributions(&derived.plan, gradient), [u32::MAX, 2, 2]);
     assert_matches!(
         backward(&plan, &seeded(vec![trained, trained])),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Contract(_))
     );
 }
 
@@ -563,8 +563,10 @@ fn declared(inputs: Vec<ValueKind>, outputs: Vec<ValueKind>) -> Block {
 #[test]
 fn a_fragment_that_doesnt_fit_the_plan_is_refused() {
     use ValueKind::Activation;
-    // A fragment that reads the covered value's gradient, as it must, and writes `outputs` of `kinds`: refused for `why`.
-    let refused = |outputs: Vec<FragmentOutput>, kinds: Vec<ValueKind>, why: &str| {
+    // A fragment that reads the covered value's gradient, as it must, and writes `outputs` of `kinds`: checked by failure kind.
+    let refused = |outputs: Vec<FragmentOutput>,
+                   kinds: Vec<ValueKind>,
+                   check: fn(&FragmentError) -> bool| {
         let (mut plan, _, out) = covered();
         plan.add_fragment(Fragment {
             covers: vec![out],
@@ -579,30 +581,49 @@ fn a_fragment_that_doesnt_fit_the_plan_is_refused() {
         });
         assert_matches!(
             backward(&plan, &seeded(vec![out])),
-            Err(Error::InvalidConfig(e)) if e.contains(why),
-            "{why}"
+            Err(Error::Contract(cause)) if cause.source().and_then(|e| e.downcast_ref()).is_some_and(check)
         );
     };
+    // The declared backward expects one more output than the fragment supplies.
+    refused(Vec::new(), vec![Activation], |e| {
+        matches!(
+            e,
+            FragmentError::Signature {
+                stage: 0,
+                block: "feed-forward",
+                outputs: 0,
+                ..
+            }
+        )
+    });
     // A value the plan hasn't declared: one of a larger plan.
     let mut larger = prefill();
     let undeclared = (0..100).map(|_| larger.value(Activation)).last().unwrap();
     refused(
         vec![FragmentOutput::Contribution(undeclared)],
         vec![Activation],
-        "which no stage it covers reads",
+        |e| matches!(e, FragmentError::Boundary { .. }),
     );
     // A local written twice.
     refused(
         vec![FragmentOutput::Local(0), FragmentOutput::Local(0)],
         vec![Activation; 2],
-        "a second time",
+        |e| matches!(e, FragmentError::Local { value: 0 }),
     );
     // A contribution of another kind than the value's gradient.
     let (_, trained, _) = covered();
     refused(
         vec![FragmentOutput::Contribution(trained)],
         vec![ValueKind::Weights],
-        "contributes a Weights",
+        |e| {
+            matches!(
+                e,
+                FragmentError::Kind {
+                    want: ValueKind::Weights,
+                    ..
+                }
+            )
+        },
     );
 }
 
@@ -627,10 +648,7 @@ fn a_fragment_keeps_only_values_the_plan_has() {
     // Declared, but neither taken nor written by any stage.
     let orphan = plan.value(ValueKind::Activation);
     plan.add_fragment(one_stage_fragment(orphan, out, Vec::new()));
-    assert_matches!(
-        backward(&plan, &seeded(vec![out])),
-        Err(Error::InvalidConfig(_))
-    );
+    assert_matches!(backward(&plan, &seeded(vec![out])), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -657,10 +675,7 @@ fn a_fragment_names_its_stages_by_what_they_write_and_must_be_up_to_date() {
     let (mut plan, trained, out) = covered();
     plan.add_fragment(one_stage_fragment(trained, out, Vec::new()));
     plan.train(2, [ParamUse::Part(1)]).unwrap();
-    assert_matches!(
-        backward(&plan, &seeded(vec![out])),
-        Err(Error::InvalidConfig(_))
-    );
+    assert_matches!(backward(&plan, &seeded(vec![out])), Err(Error::Contract(_)));
 }
 
 fn reordered(add: impl Fn(&mut StepPlan<Backend>, ValueId, ValueId, ValueId)) -> StepPlan<Backend> {
@@ -928,10 +943,7 @@ fn a_plan_whose_places_a_pass_broke_is_refused() {
     let (mut plan, _, out) = covered();
     // The trained feed now claims a later place than the one that reads it.
     plan.stages_mut()[1].origin = 7;
-    assert_matches!(
-        backward(&plan, &seeded(vec![out])),
-        Err(Error::InvalidConfig(_))
-    );
+    assert_matches!(backward(&plan, &seeded(vec![out])), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -940,7 +952,7 @@ fn a_seed_the_plan_neither_takes_nor_writes_is_refused() {
     let orphan = plan.value(ValueKind::Activation);
     assert_matches!(
         backward(&plan, &seeded(vec![orphan])),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Contract(_))
     );
 }
 
@@ -1068,7 +1080,7 @@ fn a_fragment_that_doesnt_stand_for_one_stateless_block_is_refused() {
         let split = split_in_two_with(change);
         assert_matches!(
             backward(&split.plan, &seeded(vec![seed(&split)])),
-            Err(Error::InvalidConfig(_))
+            Err(Error::Contract(_))
         );
     };
     let out = |split: &Split| split.out;
@@ -1164,12 +1176,12 @@ fn captures_are_kept_by_their_forward_stages_place_and_key_and_taken_once() {
     let [kept_id, apart_id] = [kept.id(), apart.id()];
     assert_matches!(
         captures.put(0, gate.clone(), Buffer::new()),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Contract(_))
     );
     captures.put(2, gate.clone(), kept).unwrap();
     assert_matches!(
         captures.put(2, gate.clone(), again),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Contract(_))
     );
     // The same key at another stage of the same origin is apart.
     captures.put(3, gate.clone(), apart).unwrap();

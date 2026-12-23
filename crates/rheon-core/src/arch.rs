@@ -7,6 +7,17 @@ use crate::{
     lower::LowerCx,
 };
 
+/// Unsupported state access by a stage.
+#[derive(Debug, thiserror::Error)]
+pub enum StateAccessError {
+    /// Only one state is supported.
+    #[error("a stage that uses {count} states")]
+    Multiple {
+        /// Number of entries.
+        count: usize,
+    },
+}
+
 /// A model architecture. It describes step plans and lowers its own blocks; it never sees a cluster.
 ///
 /// Op-family bounds go on the impl (`impl<B: MoeBlock<Q>> Architecture<B> for Model`), so lowering is
@@ -108,7 +119,9 @@ pub trait SequenceState: Send {
         match used {
             [] => Ok(Vec::new()),
             [one] => Ok(vec![self.held(step, *one)?]),
-            _ => Err(Error::Unsupported("a stage that uses several states")),
+            _ => Err(Error::capability(StateAccessError::Multiple {
+                count: used.len(),
+            })),
         }
     }
     /// Whether nothing can write `step`'s buffers any more. Asked once its work has completed: a buffer still

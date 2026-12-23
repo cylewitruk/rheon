@@ -3,12 +3,15 @@
 
 mod common;
 
-use std::assert_matches;
+use std::{assert_matches, error::Error as _};
 
 use common::Backend;
 use rheon_core::{
     Error, RecordArithmetic,
-    ir::{Bindings, Block, Bound, Lane, Mix, Passing, StepPlan, StepShape, ValueId, ValueKind},
+    ir::{
+        BindingError, Bindings, Block, Bound, Lane, Mix, Passing, PlanError, StepPlan, StepShape,
+        ValueId, ValueKind,
+    },
 };
 
 /// Builds a plan whose sublayers are joined by residual blocks.
@@ -226,7 +229,7 @@ fn a_mix_cannot_stand_in_for_an_activation() {
         .position(|s| matches!(s.block, Block::ResidualExit { .. }))
         .unwrap();
     plan.stages_mut()[at].inputs.swap(1, 2);
-    assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
+    assert_matches!(plan.validate(), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -239,7 +242,7 @@ fn a_route_and_the_rows_it_routes_cannot_change_places() {
     };
     let at = index(&plan, &moe);
     plan.stages_mut()[at].inputs.reverse();
-    assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
+    assert_matches!(plan.validate(), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -249,7 +252,7 @@ fn a_value_cannot_be_read_before_it_is_written() {
     let head = plan.stages_mut().pop().unwrap();
     assert_eq!((&head.block, &head.inputs[..]), (&Block::Head, &[row][..]));
     plan.stages_mut().insert(0, head);
-    assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
+    assert_matches!(plan.validate(), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -259,5 +262,6 @@ fn a_mix_is_bound_as_itself() {
     let mut values = Bindings::new(&plan);
     values.bind(mix, Bound::Mix(Mix::Unit)).unwrap();
     assert_matches!(values.mix(mix), Ok(Mix::Unit));
-    assert_matches!(values.buffer(mix), Err(Error::InvalidConfig(_)));
+    assert_matches!(values.buffer(mix), Err(Error::Contract(cause))
+        if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(PlanError::Binding{value,source:BindingError::Buffer}) if *value==mix));
 }

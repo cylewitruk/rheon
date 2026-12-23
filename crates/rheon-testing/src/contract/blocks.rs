@@ -40,7 +40,7 @@ fn take<B: Blocks>(block: &B::Block, range: Range<usize>) -> B::Buffer {
 #[track_caller]
 fn in_use<B: Blocks>(block: &B::Block, range: Range<usize>) {
     let taken = B::take(block, range.clone());
-    assert_matches!(taken, Err(Error::Pinned), "{range:?}");
+    assert_matches!(taken, Err(Error::Pinned(_)), "{range:?}");
 }
 
 const fn key(expert: u16) -> ExpertKey {
@@ -93,7 +93,7 @@ pub fn a_part_that_cannot_be_is_told_from_one_in_use<B: Blocks + ReadBack>(devic
     let refused = || {
         for range in &never {
             let got = B::take(&block, range.clone());
-            assert_matches!(got, Err(Error::Shape(_)), "{range:?}");
+            assert_matches!(got, Err(Error::Mismatch(_)), "{range:?}");
         }
     };
     refused();
@@ -311,7 +311,7 @@ pub fn bytes_go_to_one_of_many<B: Blocks + ReadBack>(device: &Device<B>) {
         });
         assert_eq!(got.iter().filter(|got| got.is_ok()).count(), 1);
         let others = got.iter().filter_map(|got| got.as_ref().err());
-        assert!(others.into_iter().all(|e| matches!(e, Error::Pinned)));
+        assert!(others.into_iter().all(|e| matches!(e, Error::Pinned(_))));
     }
 }
 
@@ -332,7 +332,7 @@ pub fn threads_that_divide_a_block_keep_their_bytes<B: Blocks + ReadBack>(device
                         let range = start..(start + len).min(LEN);
                         let mut part = match B::take(block, range.clone()) {
                             Ok(part) => part,
-                            Err(Error::Pinned) => continue,
+                            Err(Error::Pinned(_)) => continue,
                             Err(error) => panic!("{range:?}: {error}"),
                         };
                         taken += 1;
@@ -382,7 +382,7 @@ pub fn a_slot_is_given_only_a_buffer_that_nothing_uses<B: Blocks + ReadBack>(dev
     let block = block(device);
     let mut part = take::<B>(&block, 0..18);
     let writer = part.writer();
-    assert_matches!(Slot::<B>::over(0, part).map(drop), Err(Error::Pinned));
+    assert_matches!(Slot::<B>::over(0, part).map(drop), Err(Error::Pinned(_)));
     // It is refused, and gone once its writer has.
     in_use::<B>(&block, 0..16);
     drop(writer);
@@ -391,11 +391,11 @@ pub fn a_slot_is_given_only_a_buffer_that_nothing_uses<B: Blocks + ReadBack>(dev
     let mut batch = queue.batch();
     let from = upload_bytes(backend, &[7; 18]);
     (device.copy)(&mut batch, &from, &mut part).unwrap();
-    assert_matches!(Slot::<B>::over(0, part).map(drop), Err(Error::Pinned));
+    assert_matches!(Slot::<B>::over(0, part).map(drop), Err(Error::Pinned(_)));
     drop(batch);
     let mut slot = Slot::over(3, take::<B>(&block, 0..18)).unwrap();
     assert_eq!((slot.index(), slot.key()), (3, None));
-    assert_matches!(Slot::lease(&slot).map(drop), Err(Error::Unassigned));
+    assert_matches!(Slot::lease(&slot).map(drop), Err(Error::Unassigned(index)) if index == slot.index());
     for expert in [1, 2] {
         let fill = Slot::assign(&mut slot, key(expert), backend).unwrap();
         assert!(!fill.is_leased());

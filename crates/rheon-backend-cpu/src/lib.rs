@@ -694,7 +694,7 @@ impl Command {
             #[cfg(test)]
             Self::Panic => panic!("test command"),
             #[cfg(test)]
-            Self::Fail => Err(Error::Unassigned),
+            Self::Fail => Err(Error::Unassigned(0)),
         }
     }
 }
@@ -1027,7 +1027,7 @@ mod tests {
         let done = queue.commit(batch);
         b.resolve(Ok(()));
         a.resolve(Ok(()));
-        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Unassigned));
+        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Unassigned(0)));
         assert_eq!(out.to_f32s(), [1.0]);
     }
 }

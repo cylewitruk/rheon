@@ -27,7 +27,7 @@ use std::{
 };
 
 use crate::{
-    Activations, Backend, Completion as _, DType, DeviceBuffer, Error, Result, Routing,
+    Activations, Backend, Completion as _, DType, DeviceBuffer, Error, Resource, Result, Routing,
     Signal as _, TensorDesc,
 };
 
@@ -296,7 +296,7 @@ impl<B: Backend> Slot<B> {
     /// has.
     pub fn over(index: u32, buffer: B::Buffer) -> Result<Arc<Self>> {
         if buffer.in_use() {
-            return Err(Error::Pinned);
+            return Err(Error::Pinned(Resource::Slot(index)));
         }
         Ok(Arc::new(Self {
             index,
@@ -357,9 +357,10 @@ impl<B: Backend> Slot<B> {
     ///
     /// Fails with [`Error::Pinned`] while the slot [is busy](Self::is_busy).
     pub fn assign(slot: &mut Arc<Self>, key: ExpertKey, backend: &B) -> Result<Fill<B>> {
+        let index = slot.index;
         let this = Arc::get_mut(slot)
             .filter(|s| !s.buffer.in_use())
-            .ok_or(Error::Pinned)?;
+            .ok_or(Error::Pinned(Resource::Slot(index)))?;
         let (signal, loaded) = backend.host_completion()?;
         this.assignment = Some(Assignment { key, loaded });
         let writer = this.buffer.writer();
@@ -373,7 +374,10 @@ impl<B: Backend> Slot<B> {
 
     /// Pins the slot's current expert. Fails with [`Error::Unassigned`] if the slot has none.
     pub fn lease(slot: &Arc<Self>) -> Result<Lease<B>> {
-        let assignment = slot.assignment.as_ref().ok_or(Error::Unassigned)?;
+        let assignment = slot
+            .assignment
+            .as_ref()
+            .ok_or(Error::Unassigned(slot.index))?;
         Ok(Lease {
             key: assignment.key,
             loaded: assignment.loaded.clone(),

@@ -1109,7 +1109,7 @@ fn a_late_refusal_leaves_the_places_of_what_a_step_wrote_as_they_were() {
     };
     // A rows' gradient of one row too few is refused only once the read's backward is encoded.
     let mut places = vec![None];
-    assert_matches!(read(&mut places, Ask::Rows(1)), Err(Error::Shape(_)));
+    assert_matches!(read(&mut places, Ask::Rows(1)), Err(Error::Mismatch(_)));
     assert!(places[0].is_none());
     read(&mut places, Ask::No).unwrap();
     let held = |places: &[Option<Vec<Buffer>>]| {
@@ -1120,7 +1120,7 @@ fn a_late_refusal_leaves_the_places_of_what_a_step_wrote_as_they_were() {
             .collect::<Vec<_>>()
     };
     let first = held(&places);
-    assert_matches!(read(&mut places, Ask::Rows(1)), Err(Error::Shape(_)));
+    assert_matches!(read(&mut places, Ask::Rows(1)), Err(Error::Mismatch(_)));
     assert_eq!(held(&places), first);
     let mut grads = grads_of(&writer, &["keys"]);
     let states = (Effect::Writes, Some(&mut places[..]));
@@ -1132,7 +1132,7 @@ fn a_late_refusal_leaves_the_places_of_what_a_step_wrote_as_they_were() {
         &mut grads,
         Ask::Rows(1),
     );
-    assert_matches!(refused, Err(Error::Shape(_)));
+    assert_matches!(refused, Err(Error::Mismatch(_)));
     assert_eq!(held(&places), first);
     let states = (Effect::Writes, Some(&mut places[..]));
     back(

@@ -964,6 +964,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-core",
  "rheon-layers",
+ "thiserror",
 ]
 
 [[package]]

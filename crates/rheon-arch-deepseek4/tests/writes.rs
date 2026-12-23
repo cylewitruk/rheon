@@ -544,7 +544,7 @@ fn a_state_of_several_tensors_is_written_each_never_by_its_first() {
     };
     let queue = b.new_queue().unwrap();
     let mut batch = queue.batch();
-    assert_matches!(held.write(&b, &mut batch), Err(Error::InvalidConfig(_)));
+    assert_matches!(held.write(&b, &mut batch), Err(Error::Contract(_)));
     let (raw, pooled) = held.write_each(&b, &mut batch).unwrap();
     assert_eq!((raw.len(), pooled.map(|p| p.len())), (2, Some(2)));
 }

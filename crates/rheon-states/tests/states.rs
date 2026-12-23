@@ -1,11 +1,13 @@
 //! Made-up layers that share states, drop rows, and keep one that can't be cut.
 
-use std::{assert_matches, cell::RefCell, mem, num::NonZeroUsize, ops::Range, sync::Arc};
+use std::{
+    assert_matches, cell::RefCell, error::Error as _, mem, num::NonZeroUsize, ops::Range, sync::Arc,
+};
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Queue, Writer};
 use rheon_core::{
     Backend as _, CacheRows, Commit, Completion as _, Cut, DType, DeviceBuffer as _, Error,
-    Queue as _, Result, SequenceState, Step, TensorDesc,
+    Queue as _, Resource, Result, SequenceState, Step, TensorDesc,
     ir::{
         Bindings, Block, Bound, Effect, Lane, Passing, Stage, StateUse, StepPlan, StepShape,
         ValueKind,
@@ -16,7 +18,10 @@ use rheon_layers::{
     attn::{Attend, AttendParams, Combine as _, KeyedRows, Softmax, Sources, sources},
     base::{Add as _, CopyRows as _},
 };
-use rheon_states::{Access, Either, Held, Or, Place, RowTensor, Rows, RowsParams, State, States};
+use rheon_states::{
+    Access, Decided, Either, Held, KeptPaired, Or, PairError, Paired, PairedStep, Pairing, Place,
+    RowTensor, Rows, RowsParams, State, States,
+};
 
 const T: DType = DType::F32;
 const WIDTH: usize = 4;
@@ -751,11 +756,7 @@ fn a_plans_states_are_written_once_and_read_after() {
         &[&[writes, reads]],
     ];
     for uses in bad {
-        assert_matches!(
-            plan(uses).validate(),
-            Err(Error::InvalidConfig(_)),
-            "{uses:?}"
-        );
+        assert_matches!(plan(uses).validate(), Err(Error::Contract(_)), "{uses:?}");
     }
 }
 
@@ -773,7 +774,7 @@ fn a_plan_must_write_every_state() {
     let x = Buffer::from_f32s(&input(0));
     values.bind(plan.inputs()[0], Bound::Buffer(x)).unwrap();
     let outcome = step.encode(&plan, &toy, &mut values, &[&sequence]);
-    assert_matches!(outcome, Err(Error::InvalidConfig(_)));
+    assert_matches!(outcome, Err(Error::Contract(_)));
 }
 
 #[test]
@@ -952,14 +953,11 @@ fn misbehaved(bad: Bad) -> (Result<Vec<Commit>>, [usize; 2], Option<Writer>) {
 fn a_lowerer_that_misbehaves_publishes_nothing() {
     for bad in [Bad::Steps, Bad::Buffers, Bad::Freed, Bad::More] {
         let (outcome, positions, _) = misbehaved(bad);
-        let refused = matches!(
-            outcome,
-            Err(Error::InvalidConfig(_) | Error::Unsupported(_))
-        );
+        let refused = matches!(outcome, Err(Error::Contract(_) | Error::Unsupported(_)));
         assert!(refused && positions == [0, 0], "{bad:?}");
     }
     let (outcome, positions, writer) = misbehaved(Bad::Writer);
-    assert_matches!(outcome, Err(Error::Pinned));
+    assert_matches!(outcome, Err(Error::Pinned(Resource::Staged(0))));
     assert_eq!((positions, writer.is_some()), ([0, 0], true));
 }
 
@@ -1028,7 +1026,7 @@ fn a_state_that_isnt_there_is_noticed_before_anything_is_committed() {
             Ok(())
         },
     );
-    assert_matches!(outcome, Err(Error::InvalidConfig(_)));
+    assert_matches!(outcome, Err(Error::Contract(_)));
     assert_eq!(committed, 0);
 }
 
@@ -1075,7 +1073,7 @@ fn a_window_at_the_last_place_there_is() {
     let step = states.stage(2).unwrap();
     states.publish(step, 1);
     let refused = states.stage(usize::MAX).err();
-    assert_matches!(refused, Some(Error::Shape(_)));
+    assert_matches!(refused, Some(Error::Mismatch(_)));
     assert_eq!(states.position(), 1);
 }
 
@@ -1149,4 +1147,38 @@ fn a_step_whose_move_isnt_recorded_keeps_no_rows_until_it_is() {
     assert!(<Seq as SequenceState>::settled(&step, 1));
     assert_eq!(own.publish(step, 1), Commit::Truncated);
     assert_eq!(own.kept(0).unwrap().tensor(0).count(), 1);
+}
+
+/// A second writer cannot change a decision, even to another prefix that fits.
+#[test]
+fn a_second_decision_preserves_the_first() {
+    let params = Pairing::Waiting(RowTensor { dtype: T, width: 1 });
+    let mut step = PairedStep::Waiting {
+        row: Buffer::from_f32s(&[0.0]),
+        waited: false,
+        decided: None,
+    };
+    let mut held = Held::<Backend, Paired<Rows>> {
+        params: &params,
+        kept: &KeptPaired::Waiting(None),
+        step: Access::Write(&mut step),
+        at: Place { start: 0, rows: 2 },
+    };
+
+    let first = Decided {
+        pairs: 1,
+        waits: false,
+    };
+    let next = Decided {
+        pairs: 2,
+        waits: false,
+    };
+    held.decide(first).unwrap();
+    let Err(Error::Contract(cause)) = held.decide(next) else {
+        panic!("a second decision must fail")
+    };
+
+    assert_matches!(cause.source().and_then(|e| e.downcast_ref()),
+        Some(PairError::Repeated { first: recorded, decided }) if *recorded == first && *decided == next);
+    assert_eq!(held.decided(), Some(first));
 }

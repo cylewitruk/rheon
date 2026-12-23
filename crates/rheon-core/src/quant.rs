@@ -6,6 +6,84 @@ use serde_json::Value;
 
 use crate::{DType, Error, Numbers, Result, TensorDesc, TensorSource, TensorView, escaped};
 
+/// A matrix and its quantization format disagree.
+#[derive(Debug, thiserror::Error)]
+pub enum QuantError {
+    /// A named part of the stored matrix is missing.
+    #[error("{name} is {how}, and has no {part}")]
+    MissingPart {
+        /// Name in the input.
+        name: String,
+        /// How.
+        how: String,
+        /// Tensor part.
+        part: String,
+    },
+    /// The format does not know this encoding.
+    #[error("{format} has no encoding called {name:?}")]
+    UnknownEncoding {
+        /// Format.
+        format: &'static str,
+        /// Name in the input.
+        name: String,
+    },
+    /// The weight is missing.
+    #[error("no tensor named {name}.weight")]
+    MissingWeight {
+        /// Name in the input.
+        name: String,
+    },
+    /// An escaped matrix needs six parts.
+    #[error("{name}: an escaped matrix is six tensors")]
+    EscapedParts {
+        /// Name in the input.
+        name: String,
+    },
+    /// Decoded bytes differ from the input.
+    #[error("an escaped matrix that doesn't decode to its source")]
+    RoundTrip,
+    /// Part data, names and descriptors differ in count.
+    #[error(
+        "{count} parts of {name} for a {rows} × {cols} matrix, expected {expected} parts and got {names} names"
+    )]
+    Parts {
+        /// Number of entries.
+        count: usize,
+        /// Name in the input.
+        name: String,
+        /// Matrix height.
+        rows: usize,
+        /// Matrix width.
+        cols: usize,
+        /// Required value.
+        expected: usize,
+        /// Names.
+        names: usize,
+    },
+    /// The tensor is not two-dimensional.
+    #[error("{desc:?} is not a matrix")]
+    Matrix {
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// The fraction tensor is not two-dimensional.
+    #[error("{desc:?} is not a matrix's fractions")]
+    Fractions {
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// The escaped tensor descriptors disagree.
+    #[error("tensors that aren't an escaped {rows}×{cols} matrix of {escapes} escapes")]
+    Escaped {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Escapes.
+        escapes: usize,
+    },
+}
+
 /// A weight quantization format. Op families are generic over it, so a backend opts into each format. A value of
 /// the type states how one checkpoint uses the format, e.g. which tensors it leaves unquantized.
 pub trait QuantFormat: Send + Sync + 'static {
@@ -139,9 +217,11 @@ impl FromFiles for Dense {
 pub fn has_parts(source: &impl TensorSource, name: &str, how: &str, parts: &[&str]) -> Result<()> {
     let lacks = |part: &&&str| source.any(&format!("{name}.{part}")).is_none();
     parts.iter().find(lacks).map_or(Ok(()), |part| {
-        Err(Error::InvalidConfig(format!(
-            "{name} is {how}, and has no {part}"
-        )))
+        Err(Error::request(QuantError::MissingPart {
+            name: name.into(),
+            how: how.into(),
+            part: (*part).into(),
+        }))
     })
 }
 
@@ -156,7 +236,10 @@ pub const PLAIN: &str = "plain";
 
 /// Refuses an encoding `name` that format `Q` doesn't have.
 pub fn unknown_encoding<Q: QuantFormat>(name: &str) -> Error {
-    Error::InvalidConfig(format!("{} has no encoding called {name:?}", Q::NAME))
+    Error::request(QuantError::UnknownEncoding {
+        format: Q::NAME,
+        name: name.into(),
+    })
 }
 
 /// How a matrix is stored, without its data.
@@ -281,9 +364,9 @@ impl QuantFormat for Dense {
             .tensor(&format!("{name}.{}", ESCAPED_PARTS[0]))
             .is_none()
         {
-            return Err(Error::InvalidConfig(format!(
-                "no tensor named {name}.weight"
-            )));
+            return Err(Error::request(QuantError::MissingWeight {
+                name: name.into(),
+            }));
         }
         let parts = ESCAPED_PARTS
             .iter()
@@ -291,7 +374,7 @@ impl QuantFormat for Dense {
         let parts: Vec<_> = parts.collect::<Result<_>>()?;
         let parts: [TensorView<'a>; 6] = parts
             .try_into()
-            .map_err(|_| Error::Shape(format!("{name}: an escaped matrix is six tensors")))?;
+            .map_err(|_| Error::contract(QuantError::EscapedParts { name: name.into() }))?;
         Ok(DenseTensors::Escaped(Box::new(EscapedMatrix::new(parts)?)))
     }
 
@@ -376,9 +459,7 @@ pub fn escape(
     };
     let decoded = escaped::decode(encoded.parts.each_ref().map(Vec::as_slice), shape, true)?;
     if decoded != values.bytes() {
-        return Err(Error::Backend(
-            "an escaped matrix that doesn't decode to its source".into(),
-        ));
+        return Err(Error::contract(QuantError::RoundTrip));
     }
     let layout = DenseLayout::Escaped {
         escapes: encoded.escapes,
@@ -397,10 +478,14 @@ pub fn named<Q: QuantFormat>(
     let descs = layout.parts(rows, cols)?;
     let names = Q::part_names(layout, name);
     if descs.len() != parts.len() || names.len() != parts.len() {
-        return Err(Error::Shape(format!(
-            "{} parts of {name} for {layout:?}",
-            parts.len()
-        )));
+        return Err(Error::mismatch(QuantError::Parts {
+            count: parts.len(),
+            name: name.into(),
+            rows,
+            cols,
+            expected: descs.len(),
+            names: names.len(),
+        }));
     }
     for (desc, bytes) in descs.iter().zip(&parts) {
         desc.check_bytes(bytes.len())?;
@@ -543,7 +628,9 @@ impl<'a> DenseMatrix<'a> {
                 view,
                 shape: [rows, cols],
             }),
-            _ => Err(Error::Shape(format!("{:?} is not a matrix", view.desc()))),
+            _ => Err(Error::mismatch(QuantError::Matrix {
+                desc: view.desc().clone(),
+            })),
         }
     }
 
@@ -586,10 +673,9 @@ impl<'a> EscapedMatrix<'a> {
     /// Checks that `parts` are an escaped matrix's, by their descriptors.
     pub fn new(parts: [TensorView<'a>; 6]) -> Result<Self> {
         let [rows, cols] = *parts[0].desc().shape else {
-            return Err(Error::Shape(format!(
-                "{:?} is not a matrix's fractions",
-                parts[0].desc()
-            )));
+            return Err(Error::mismatch(QuantError::Fractions {
+                desc: parts[0].desc().clone(),
+            }));
         };
         let escapes = parts[4].desc().numel();
         let wanted = escaped::parts(rows, cols, escapes)?;
@@ -598,9 +684,11 @@ impl<'a> EscapedMatrix<'a> {
             .zip(&wanted)
             .any(|(part, want)| part.desc() != want)
         {
-            return Err(Error::Shape(format!(
-                "tensors that aren't an escaped {rows}×{cols} matrix of {escapes} escapes"
-            )));
+            return Err(Error::mismatch(QuantError::Escaped {
+                rows,
+                cols,
+                escapes,
+            }));
         }
         Ok(Self {
             parts,

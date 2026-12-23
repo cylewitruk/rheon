@@ -4,6 +4,7 @@
 use std::{
     assert_matches,
     cell::{Cell, RefCell},
+    error::Error as _,
     io,
     num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
@@ -23,8 +24,8 @@ use rheon_core::{
         Bindings, Block, Bound, Early, Lane, Stage, StateUse, StepPlan, StepShape, ValueId,
         ValueKind,
     },
-    lower::{Lower, LowerCx},
-    sequence,
+    lower::{Lower, LowerCx, LowerError},
+    sequence::{self, StepError},
 };
 
 type Sequence = rheon_core::Sequence<Kv, Backend>;
@@ -169,7 +170,7 @@ fn cancelling_does_not_block_and_keeps_pages_until_the_batch_resolves() {
     assert!(seq.is_busy());
     assert_eq!(pages(&seq), 2);
     assert_matches!(seq.restore(0), Err(RestoreError::Busy(0)));
-    assert_matches!(Step::new(&queue).stage(&mut seq, 1), Err(Error::Pinned));
+    assert_matches!(Step::new(&queue).stage(&mut seq, 1), Err(Error::Pinned(_)));
 
     signal.complete(Ok(()));
     done.wait_host().unwrap();
@@ -194,9 +195,9 @@ fn one_step_at_a_time() {
     let mut seq = Sequence::new(Kv::default());
     let mut step = Step::new(&queue);
     step.stage(&mut seq, 1).unwrap();
-    assert_matches!(step.stage(&mut seq, 1), Err(Error::Pinned));
+    assert_matches!(step.stage(&mut seq, 1), Err(Error::Pinned(_)));
     let submitted = step.submit(&queue).unwrap();
-    assert_matches!(Step::new(&queue).stage(&mut seq, 1), Err(Error::Pinned));
+    assert_matches!(Step::new(&queue).stage(&mut seq, 1), Err(Error::Pinned(_)));
     submitted.finish(&mut [&mut seq], &[1]).unwrap();
     Step::new(&queue).stage(&mut seq, 1).unwrap();
 }
@@ -248,14 +249,23 @@ fn mismatched_sequences_or_counts_are_rejected() {
     step.stage(&mut a, 1).unwrap();
     assert_matches!(
         step.submit(&queue).unwrap().finish(&mut [&mut b], &[1]),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Contract(_))
     );
 
     let mut step = Step::new(&queue);
     step.stage(&mut a, 1).unwrap();
     assert_matches!(
-        step.submit(&queue).unwrap().finish(&mut [&mut a], &[2]),
-        Err(Error::Shape(_))
+        step.submit(&queue).unwrap().finish(&mut [&mut a], &[]),
+        Err(Error::Contract(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()),
+            Some(StepError::Counts { actual: 0, expected: 1 }))
+    );
+
+    let mut step = Step::new(&queue);
+    step.stage(&mut a, 1).unwrap();
+    step.stage(&mut b, 1).unwrap();
+    assert_matches!(
+        step.submit(&queue).unwrap().finish(&mut [&mut a, &mut b], &[1, 2]),
+        Err(Error::Mismatch(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(StepError::Accepted { index: 1, accepted: 2, tokens: 1 }))
     );
     assert_eq!(a.position(), 0);
     assert!(!a.is_busy() && !b.is_busy());
@@ -389,7 +399,7 @@ fn swapped_out_batch_is_refused_and_nothing_publishes() {
     step.stage(&mut seq, 1).unwrap();
     encode(&mut step, &[&seq], 1, false).unwrap();
     let real = std::mem::replace(step.batch_mut().unwrap(), queue.batch());
-    assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+    assert_matches!(step.submit(&queue), Err(Error::Contract(_)));
     drop(real);
     assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
 }
@@ -401,11 +411,8 @@ fn membership_is_frozen_once_encoded() {
     let mut step = Step::new(&queue);
     step.stage(&mut a, 1).unwrap();
     encode(&mut step, &[&a], 1, false).unwrap();
-    assert_matches!(step.stage(&mut b, 1), Err(Error::InvalidConfig(_)));
-    assert_matches!(
-        encode(&mut step, &[&a], 1, false),
-        Err(Error::InvalidConfig(_))
-    );
+    assert_matches!(step.stage(&mut b, 1), Err(Error::Contract(_)));
+    assert_matches!(encode(&mut step, &[&a], 1, false), Err(Error::Contract(_)));
     assert!(!b.is_busy());
     step.submit(&queue)
         .unwrap()
@@ -426,7 +433,7 @@ fn checks_of_too_many_guesses_fit_no_step() {
     step.stage_checked(&mut seq, 0).unwrap();
     let recorder = Recorder { fail: false };
     let encoded = step.encode(&plan, &recorder, &mut Bindings::new(&plan), &[&seq]);
-    assert_matches!(encoded, Err(Error::Shape(_)));
+    assert_matches!(encoded, Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -435,11 +442,11 @@ fn staged_tokens_must_fit_the_plan_shape() {
     let (mut a, mut b) = (Sequence::new(Kv::default()), Sequence::new(Kv::default()));
     let mut step = Step::new(&queue);
     step.stage(&mut a, 2).unwrap();
-    assert_matches!(encode(&mut step, &[&a], 1, false), Err(Error::Shape(_)));
+    assert_matches!(encode(&mut step, &[&a], 1, false), Err(Error::Mismatch(_)));
 
     let mut step = Step::new(&queue);
     step.stage(&mut b, 1).unwrap();
-    assert_matches!(encode(&mut step, &[&b], 2, false), Err(Error::Shape(_)));
+    assert_matches!(encode(&mut step, &[&b], 2, false), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -449,7 +456,7 @@ fn failed_encode_poisons_the_step() {
     let mut step = Step::new(&queue);
     step.stage(&mut seq, 1).unwrap();
     assert_matches!(encode(&mut step, &[&seq], 1, true), Err(Error::Backend(_)));
-    assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+    assert_matches!(step.submit(&queue), Err(Error::Contract(_)));
     assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
 }
 
@@ -462,7 +469,7 @@ fn missing_lowerer_is_found_before_anything_is_encoded() {
     let plan = plan(1);
     assert_matches!(
         step.encode(&plan, &(), &mut Bindings::new(&plan), &[&seq]),
-        Err(Error::Unsupported("embed"))
+        Err(Error::Capability(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(LowerError::Unowned {block:"embed"}))
     );
     // Nothing was encoded, so the step isn't poisoned.
     encode(&mut step, &[&seq], 1, false).unwrap();
@@ -603,7 +610,7 @@ fn retired_work_reports_permanent_loss_without_a_retry() {
         let step = submitted(&queue, &mut seq, &plan(1), &Gates::new([a, b]));
         let running = step.submit(&queue).unwrap();
         let done = running.done().clone();
-        first.complete(Err(Error::Unassigned));
+        first.complete(Err(Error::Unassigned(0)));
 
         let error = running
             .completions()
@@ -611,7 +618,7 @@ fn retired_work_reports_permanent_loss_without_a_retry() {
             .unwrap()
             .wait_host()
             .unwrap_err();
-        assert_matches!(error.primary(), Error::Unassigned);
+        assert_matches!(error.primary(), Error::Unassigned(0));
         drop(running);
         assert_matches!(seq.restore(0), Err(RestoreError::Busy(0)));
         assert!(seq.is_busy());
@@ -641,7 +648,7 @@ fn finishing_and_discarding_keep_the_later_fault() {
         let (last, b) = gate();
         let step = submitted(&queue, &mut seq, &plan(1), &Gates::new([a, b]));
         let running = step.submit(&queue).unwrap();
-        first.complete(Err(Error::Unassigned));
+        first.complete(Err(Error::Unassigned(0)));
         last.complete(Err(Error::WorkerLost));
 
         let error = match accepted {
@@ -649,9 +656,9 @@ fn finishing_and_discarding_keep_the_later_fault() {
             Some(n) => running.finish(&mut [&mut seq], &[n]).unwrap_err(),
         };
         if accepted == Some(2) {
-            assert_matches!(error.primary(), Error::Shape(_));
+            assert_matches!(error.primary(), Error::Mismatch(_));
         } else {
-            assert_matches!(error.primary(), Error::Unassigned);
+            assert_matches!(error.primary(), Error::Unassigned(0));
         }
         assert_matches!(error.fault(), Some(Error::WorkerLost));
         assert_matches!(seq.faults().health().check(), Err(Error::Faulted(_)));
@@ -730,7 +737,7 @@ fn early_work_that_fails_stops_the_step() {
                         if recorded {
                             Ok(())
                         } else {
-                            Err(Error::Unassigned)
+                            Err(Error::Unassigned(0))
                         }
                     })?;
                 }
@@ -741,7 +748,7 @@ fn early_work_that_fails_stops_the_step() {
         );
         assert!(outcome.is_err());
         assert_eq!(landed, usize::from(recorded));
-        assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+        assert_matches!(step.submit(&queue), Err(Error::Contract(_)));
         while seq.is_busy() {
             thread::yield_now();
         }
@@ -776,7 +783,7 @@ fn bindings_keep_nothing_that_started_early() {
                 };
                 values.bind(output, Bound::Early(early))?;
                 if fails {
-                    Err(Error::Unassigned)
+                    Err(Error::Unassigned(0))
                 } else {
                     Ok(())
                 }
@@ -851,7 +858,7 @@ fn a_step_that_goes_on_stays_in_its_queue() {
     let plan = plan(1);
     let (signal, gate) = gate();
     let step = submitted(&first, &mut seq, &plan, &Gates::new([gate]));
-    assert_matches!(step.submit(&second), Err(Error::InvalidConfig(_)));
+    assert_matches!(step.submit(&second), Err(Error::Contract(_)));
     signal.complete(Ok(()));
     while seq.is_busy() {
         thread::yield_now();
@@ -883,7 +890,7 @@ fn nobody_lands_after_a_segment_that_failed() {
         },
     );
     assert_matches!(outcome, Err(Error::Upstream(_)));
-    assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+    assert_matches!(step.submit(&queue), Err(Error::Contract(_)));
     // The second one is still under way.
     assert!(seq.is_busy());
     second.complete(Ok(()));
@@ -1004,7 +1011,7 @@ fn step_dropped_between_segments_keeps_pages_until_every_segment_resolves() {
     // Cancelled between segments: dropping must not wait for the committed ones.
     drop(step);
     assert!(seq.is_busy());
-    assert_matches!(Step::new(&queue).stage(&mut seq, 1), Err(Error::Pinned));
+    assert_matches!(Step::new(&queue).stage(&mut seq, 1), Err(Error::Pinned(_)));
 
     first_signal.complete(Ok(()));
     segments[0].wait_host().unwrap();
@@ -1026,9 +1033,9 @@ fn rejected_plan_can_be_retried_but_not_submitted() {
     step.stage(&mut seq, 1).unwrap();
     assert_matches!(
         step.encode(&plan, &(), &mut Bindings::new(&plan), &[&seq]),
-        Err(Error::Unsupported("embed"))
+        Err(Error::Capability(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(LowerError::Unowned {block:"embed"}))
     );
-    assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+    assert_matches!(step.submit(&queue), Err(Error::Contract(_)));
     assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
 
     let mut step = Step::new(&queue);
@@ -1048,7 +1055,7 @@ fn rejected_plan_can_be_retried_but_not_submitted() {
                 cuts,
                 |_, _| Ok(()),
             ),
-            Err(Error::InvalidConfig(_))
+            Err(Error::Request(_))
         );
     }
     encode(&mut step, &[&seq], 1, false).unwrap();
@@ -1147,11 +1154,11 @@ fn encoding_into_a_swapped_batch_is_refused_even_if_swapped_back() {
     let original = std::mem::replace(step.batch_mut().unwrap(), queue.batch());
     assert_matches!(
         encode(&mut step, &[&seq], 1, false),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Contract(_))
     );
     // Restoring the empty original doesn't make the step submittable: nothing was encoded into it.
     *step.batch_mut().unwrap() = original;
-    assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+    assert_matches!(step.submit(&queue), Err(Error::Contract(_)));
     assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
 }
 

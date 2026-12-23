@@ -589,9 +589,9 @@ mod tests {
                 batch.steps.push(Step::Run(Command::Fail));
                 Ok(())
             })?;
-            Err::<(), _>(Error::Unassigned)
+            Err::<(), _>(Error::Unassigned(0))
         });
-        assert_matches!(failed, Err(Error::Unassigned));
+        assert_matches!(failed, Err(Error::Unassigned(0)));
         assert_eq!((batch.steps.len(), batch.kept.0.len()), (1, 0));
     }
 
@@ -664,7 +664,7 @@ mod tests {
         gate.wait_entered();
         assert_matches!(
             Slot::assign(&mut slot, EXPERT, &backend),
-            Err(Error::Pinned)
+            Err(Error::Pinned(_))
         );
         gate.open();
         done.wait_host().unwrap();

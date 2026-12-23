@@ -150,14 +150,14 @@ pub fn needed<B: Backend>(
     // Its attempts are one request, to a store that records, retried if it guesses.
     let _scope = RequestScope::open(guesses.on());
     match experts(store, layer, picks) {
-        Err(Error::Pinned) if guesses.on() => {
+        Err(Error::Pinned(_)) if guesses.on() => {
             // The guesses go, and no new ones come until the next layer asks; a guess being read still holds its room until its
             // read ends, which is waited for.
             guesses.let_go();
             let until = Instant::now() + PINNED_PATIENCE;
             loop {
                 match experts(store, layer, picks) {
-                    Err(Error::Pinned) if Instant::now() < until => thread::yield_now(),
+                    Err(Error::Pinned(_)) if Instant::now() < until => thread::yield_now(),
                     asked => return asked,
                 }
             }

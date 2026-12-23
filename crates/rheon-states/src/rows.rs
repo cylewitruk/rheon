@@ -5,6 +5,55 @@ use rheon_layers::base::CopyRows;
 
 use crate::{Access, Grown, GrownStep, Held, Place, State, StateBack};
 
+/// Failures accessing the row tensors of a state.
+#[derive(Debug, thiserror::Error)]
+pub enum RowError {
+    /// The number of rows would overflow.
+    #[error("{kept} and {rows} rows")]
+    Growth {
+        /// Kept.
+        kept: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// A write requires write access.
+    #[error("a stage that only reads")]
+    ReadOnly,
+    /// The tensor index is out of range.
+    #[error("no tensor {tensor} of {count}")]
+    Tensor {
+        /// Tensor index.
+        tensor: usize,
+        /// Number of entries.
+        count: usize,
+    },
+    /// The single-tensor operation received several tensors.
+    #[error("a state of {raw} raw and {pooled} pooled tensors, written each")]
+    Multiple {
+        /// Raw.
+        raw: usize,
+        /// Pooled.
+        pooled: usize,
+    },
+    /// There is no raw tensor to write.
+    #[error("no raw tensor")]
+    Raw,
+    /// The raw tensor index is out of bounds.
+    #[error("no raw tensor {tensor} of {count}")]
+    RawIndex {
+        /// Tensor index.
+        tensor: usize,
+        /// Number of entries.
+        count: usize,
+    },
+    /// The last block has missing rows.
+    #[error("{unfinished} rows of a block that aren't kept")]
+    Unfinished {
+        /// Unfinished.
+        unfinished: usize,
+    },
+}
+
 /// Keeps every row, or the last ones that any reader needs, of each of its tensors as [`Grown`] rows: in one memory where the backend
 /// puts buffers behind each other, moved only when it's full.
 pub struct Rows;
@@ -140,7 +189,10 @@ impl<B: Backend> State<B> for Rows {
 
     fn stage(backend: &B, _: &RowsParams, kept: &KeptRows<B>, at: Place) -> Result<RowsStep<B>> {
         if kept.rows.checked_add(at.rows).is_none() {
-            return Err(Error::Shape(format!("{} and {} rows", kept.rows, at.rows)));
+            return Err(Error::mismatch(RowError::Growth {
+                kept: kept.rows,
+                rows: at.rows,
+            }));
         }
         let tensors = kept.tensors.iter().map(|t| t.stage(backend, at.rows));
         Ok(RowsStep {
@@ -202,7 +254,7 @@ impl<'a, B: Backend> Held<'a, B, Rows> {
         B: CopyRows,
     {
         let Access::Write(step) = self.step else {
-            return Err(Error::InvalidConfig("a stage that only reads".into()));
+            return Err(Error::contract(RowError::ReadOnly));
         };
         step.record_beside(self.kept, backend, batch)
     }
@@ -234,7 +286,10 @@ pub fn rows<'a, B: Backend>(
     tensor: usize,
 ) -> Result<Vec<CacheRows<'a, B>>> {
     if tensor >= params.tensors.len() {
-        return Err(Error::InvalidConfig(format!("no tensor {tensor}")));
+        return Err(Error::contract(RowError::Tensor {
+            tensor,
+            count: params.tensors.len(),
+        }));
     }
     let Some(step) = step else {
         return Ok(kept.tensor(tensor).collect());

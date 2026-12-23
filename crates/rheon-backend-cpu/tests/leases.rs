@@ -6,8 +6,8 @@ use std::{assert_matches, sync::Arc};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Batch as _, BufferWriter as _, Completion as _, DType, DenseLayout, Error,
-    ExpertKey, ExpertStore as _, PickId, Priority, Queue as _, RecordLayout, RouteRow, Routing,
-    Signal as _, Slot, SlotStatus, TensorDesc,
+    ExpertKey, ExpertStore as _, PickId, Priority, Queue as _, RecordLayout, Resource, RouteRow,
+    Routing, Signal as _, Slot, SlotStatus, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers::{
@@ -49,12 +49,12 @@ fn store(slots: u32, experts: u16) -> OnDemand<Backend, MemoryReader> {
 #[test]
 fn outstanding_fill_pins_its_slot() {
     let backend = Backend::new();
-    let mut slot = slot();
+    let mut slot = slot_at(7);
     let fill = Slot::assign(&mut slot, key(1), &backend).unwrap();
     // A late write from this load can't land in a newer expert: the slot can't be reassigned yet.
     assert_matches!(
         Slot::assign(&mut slot, key(2), &backend),
-        Err(Error::Pinned)
+        Err(Error::Pinned(Resource::Slot(7)))
     );
     fill.writer().write(0, &bytes(&[1.0, 2.0])).unwrap();
     fill.finish(Ok(()));
@@ -68,7 +68,7 @@ fn lease_pins_slot_until_dropped() {
     let lease = Slot::lease(&slot).unwrap();
     assert_matches!(
         Slot::assign(&mut slot, key(2), &Backend::new()),
-        Err(Error::Pinned)
+        Err(Error::Pinned(_))
     );
     drop(lease);
     load(&mut slot, 2);
@@ -124,7 +124,7 @@ fn queued_reader_pins_the_slot_after_its_lease_drops() {
     assert!(Slot::is_busy(&slot));
     assert_matches!(
         Slot::assign(&mut slot, key(2), &backend),
-        Err(Error::Pinned)
+        Err(Error::Pinned(_))
     );
 
     gate.complete(Ok(()));
@@ -157,7 +157,7 @@ fn dropped_fill_abandons_the_load_and_unpins() {
 
 #[test]
 fn unassigned_slot_has_no_lease() {
-    assert_matches!(Slot::lease(&slot()), Err(Error::Unassigned));
+    assert_matches!(Slot::lease(&slot()), Err(Error::Unassigned(0)));
 }
 
 #[test]
@@ -175,7 +175,10 @@ fn one_request_gets_a_slot_per_pick() {
         lease.loaded().wait_host().unwrap();
         assert_eq!(lease.buffer().to_f32s(), [want; 3]);
     }
-    assert_matches!(store.request(0, &[3], Priority::Demand), Err(Error::Pinned));
+    assert_matches!(
+        store.request(0, &[3], Priority::Demand),
+        Err(Error::Pinned(_))
+    );
 }
 
 #[test]
@@ -192,7 +195,7 @@ fn request_hits_a_resident_expert() {
 fn request_for_more_picks_than_slots_fails() {
     assert_matches!(
         store(1, 4).request(0, &[1, 2], Priority::Demand),
-        Err(Error::Pinned)
+        Err(Error::Pinned(_))
     );
 }
 
@@ -208,7 +211,10 @@ fn batch_keeps_lease_pinned_until_it_completes() {
     batch.wait(&opened);
     batch.retain(lease);
     let done = queue.commit(batch);
-    assert_matches!(store.request(0, &[0], Priority::Demand), Err(Error::Pinned));
+    assert_matches!(
+        store.request(0, &[0], Priority::Demand),
+        Err(Error::Pinned(_))
+    );
 
     gate.complete(Ok(()));
     done.wait_host().unwrap();
@@ -260,7 +266,7 @@ fn failed_load_serves_no_one_and_a_retry_loads_afresh() {
     // The early lease still pins slot 0, so the retry takes slot 1 and succeeds.
     assert_matches!(
         Slot::assign(&mut slots[0], key(1), &backend),
-        Err(Error::Pinned)
+        Err(Error::Pinned(_))
     );
     load(&mut slots[1], 1);
     let retry = Slot::lease(Slot::serving(&slots, key(1)).unwrap()).unwrap();

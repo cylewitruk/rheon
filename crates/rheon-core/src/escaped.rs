@@ -21,6 +21,81 @@ use crate::{
     records::{COPY_BLOCK, RECORD_ALIGN},
 };
 
+/// Malformed escaped matrix storage.
+#[derive(Debug, thiserror::Error)]
+pub enum EscapeError {
+    /// The dimensions cannot be encoded.
+    #[error("a {rows}×{cols} matrix with {escapes} escapes can't be escaped")]
+    Dimensions {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Escapes.
+        escapes: usize,
+    },
+    /// The input byte count is incompatible with the dimensions.
+    #[error("{bytes} bytes for a {rows}×{cols} bf16 matrix")]
+    Values {
+        /// Byte count.
+        bytes: usize,
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// The component lengths are inconsistent.
+    #[error(
+        "parts of {lengths:?} and {bytes} bytes of exponents for a {rows}×{cols} escaped matrix"
+    )]
+    Parts {
+        /// Lengths.
+        lengths: [usize; 4],
+        /// Byte count.
+        bytes: usize,
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// A row starts outside its assigned escapes.
+    #[error("an escaped matrix whose row {row} starts at escape {start}")]
+    Start {
+        /// Row index.
+        row: usize,
+        /// Starting offset.
+        start: usize,
+    },
+    /// A block offset conflicts with the decoded codes.
+    #[error("row {row}'s block {block} has {actual} escapes before it, expected {expected}")]
+    Block {
+        /// Row index.
+        row: usize,
+        /// Block index.
+        block: usize,
+        /// Required value.
+        expected: usize,
+        /// Observed value.
+        actual: usize,
+    },
+    /// A code refers past the escape table.
+    #[error("row {row} escapes past {index}")]
+    PastEnd {
+        /// Row index.
+        row: usize,
+        /// Requested index.
+        index: usize,
+    },
+    /// Some escapes are unused.
+    #[error("rows hold {actual} of {expected} escapes")]
+    Count {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+}
+
 /// The name copies give the encoding.
 pub const ENCODING: &str = "escaped";
 /// Weights whose escapes a count of `blocks` covers; a row is whole blocks.
@@ -69,9 +144,11 @@ fn lengths(rows: usize, cols: usize, escapes: usize) -> Option<[usize; 5]> {
 /// as a record places them, each at a multiple of [`RECORD_ALIGN`].
 pub fn parts(rows: usize, cols: usize, escapes: usize) -> Result<Vec<TensorDesc>> {
     let Some(lengths) = lengths(rows, cols, escapes) else {
-        return Err(Error::Shape(format!(
-            "a {rows}×{cols} matrix with {escapes} escapes can't be escaped"
-        )));
+        return Err(Error::mismatch(EscapeError::Dimensions {
+            rows,
+            cols,
+            escapes,
+        }));
     };
     let least = COMMON + 1;
     let exponents = if (lengths[0] * 2).is_multiple_of(COPY_BLOCK) {
@@ -119,10 +196,11 @@ pub fn encode(values: &[u8], [rows, cols]: [usize; 2]) -> Result<Option<Escaped>
         .checked_mul(cols)
         .filter(|n| n.checked_mul(2) == Some(values.len()));
     let Some(count) = count else {
-        return Err(Error::Shape(format!(
-            "{} bytes for a {rows}×{cols} bf16 matrix",
-            values.len()
-        )));
+        return Err(Error::mismatch(EscapeError::Values {
+            bytes: values.len(),
+            rows,
+            cols,
+        }));
     };
     if !holds(rows, cols, 0) {
         return Ok(None);
@@ -201,16 +279,17 @@ pub fn decode(parts: [&[u8]; 6], [rows, cols]: [usize; 2], whole: bool) -> Resul
         exponents.len() > COMMON
     };
     if !fits || !exponents_fit {
-        return Err(Error::Shape(format!(
-            "parts of {lengths:?} and {} bytes of exponents for a {rows}×{cols} escaped matrix",
-            exponents.len()
-        )));
+        return Err(Error::mismatch(EscapeError::Parts {
+            lengths,
+            bytes: exponents.len(),
+            rows,
+            cols,
+        }));
     }
     let word = |bytes: &[u8], at: usize| {
         let at = 4 * at;
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
     };
-    let wrong = |what: String| Error::Shape(format!("an escaped matrix whose {what}"));
     let (row_codes, per_row) = (cols / 8 * 3, cols / BLOCK);
     let mut out = Vec::with_capacity(rows * cols * 2);
     let mut next = None;
@@ -218,16 +297,22 @@ pub fn decode(parts: [&[u8]; 6], [rows, cols]: [usize; 2], whole: bool) -> Resul
         let start = word(starts, row);
         let misplaced = next.is_some_and(|next| next != start) || (whole && row == 0 && start != 0);
         if misplaced || start > escapes.len() {
-            return Err(wrong(format!("row {row} starts at escape {start}")));
+            return Err(Error::mismatch(EscapeError::Start { row, start }));
         }
         let codes = &codes[row * row_codes..][..row_codes];
         let mut in_row = 0;
         for col in 0..cols {
-            if col.is_multiple_of(BLOCK) && word(blocks, row * per_row + col / BLOCK) != in_row {
-                return Err(wrong(format!(
-                    "row {row}'s block {} has a wrong count",
-                    col / BLOCK
-                )));
+            if col.is_multiple_of(BLOCK) {
+                let block = col / BLOCK;
+                let actual = word(blocks, row * per_row + block);
+                if actual != in_row {
+                    return Err(Error::mismatch(EscapeError::Block {
+                        row,
+                        block,
+                        expected: in_row,
+                        actual,
+                    }));
+                }
             }
             let code = code(codes, col);
             let exponent = if code == ESCAPE {
@@ -235,7 +320,7 @@ pub fn decode(parts: [&[u8]; 6], [rows, cols]: [usize; 2], whole: bool) -> Resul
                 in_row += 1;
                 *escapes
                     .get(at)
-                    .ok_or_else(|| wrong(format!("row {row} escapes past {at}")))?
+                    .ok_or_else(|| Error::mismatch(EscapeError::PastEnd { row, index: at }))?
             } else {
                 exponents[usize::from(code)]
             };
@@ -244,11 +329,10 @@ pub fn decode(parts: [&[u8]; 6], [rows, cols]: [usize; 2], whole: bool) -> Resul
         next = Some(start + in_row);
     }
     if whole && next.unwrap_or(0) != escapes.len() {
-        return Err(wrong(format!(
-            "rows hold {} of {} escapes",
-            next.unwrap_or(0),
-            escapes.len()
-        )));
+        return Err(Error::mismatch(EscapeError::Count {
+            actual: next.unwrap_or(0),
+            expected: escapes.len(),
+        }));
     }
     Ok(out)
 }

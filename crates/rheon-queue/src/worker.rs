@@ -347,7 +347,7 @@ mod tests {
     };
 
     use rheon_core::{
-        BatchId, Error, Result,
+        BatchId, Error, Resource, Result,
         backend::Completion as _,
         host::{Completion, Outcome, Signal},
     };
@@ -387,19 +387,19 @@ mod tests {
 
     #[test]
     fn a_dependent_batch_sees_both_the_first_failure_and_the_fault() {
-        let first = resolved(Err(Arc::new(Error::Pinned)));
+        let first = resolved(Err(Arc::new(Error::Pinned(Resource::Sequence))));
         let lost = resolved(Err(Arc::new(Error::WorkerLost)));
         let steps = vec![Step::Wait(first), Step::Wait(lost)];
         let outcome = run(steps, &mut |_| panic!("no commands"));
         let error = outcome.unwrap_err();
-        assert_matches!(error.primary(), Error::Pinned);
+        assert_matches!(error.primary(), Error::Pinned(_));
         assert_matches!(error.fault(), Some(Error::WorkerLost));
 
         let next = run(vec![Step::Wait(resolved(Err(error)))], &mut |_| {
             panic!("no commands")
         });
         let error = next.unwrap_err();
-        assert_matches!(error.primary(), Error::Pinned);
+        assert_matches!(error.primary(), Error::Pinned(_));
         assert_matches!(error.fault(), Some(Error::WorkerLost));
     }
 
@@ -411,9 +411,9 @@ mod tests {
         let mut parts = Vec::new();
         let outcome = run(steps, &mut |part| {
             parts.push(part);
-            Ok(resolved(Err(Arc::new(Error::Unassigned))))
+            Ok(resolved(Err(Arc::new(Error::Unassigned(0)))))
         });
-        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned(0)));
         assert_eq!(parts, [[1, 2]]);
     }
 
@@ -438,7 +438,7 @@ mod tests {
             fn commit(&mut self, part: Vec<i32>, _at: usize) -> Result<Completion> {
                 self.committed.push(part.clone());
                 if part.contains(&1) {
-                    return Err(Error::Unassigned);
+                    return Err(Error::Unassigned(0));
                 }
                 Ok(resolved(Ok(())))
             }
@@ -464,7 +464,7 @@ mod tests {
         b.resolve(Ok(()));
         a.resolve(Ok(()));
         let (outcome, committed) = worker.join().unwrap();
-        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned(0)));
         assert_eq!(committed, [[1]]);
     }
 
@@ -877,7 +877,7 @@ mod tests {
         assert_matches!(outcome, Ok(()));
         assert!(committed.is_none(), "the part was committed");
         assert!(finished.poll().is_none());
-        finish.resolve(Err(Arc::new(Error::Unassigned)));
+        finish.resolve(Err(Arc::new(Error::Unassigned(0))));
         assert_matches!(finished.poll(), Some(Err(_)));
     }
 
@@ -909,14 +909,14 @@ mod tests {
     /// What was recorded before it is submitted, and what comes after it isn't.
     #[test]
     fn a_wait_for_what_failed_fails_the_batch() {
-        let failed = resolved(Err(Arc::new(Error::Unassigned)));
+        let failed = resolved(Err(Arc::new(Error::Unassigned(0))));
         let steps = vec![Step::Run(1), Step::Wait(failed), Step::Run(2)];
         let mut parts = Vec::new();
         let outcome = run(steps, &mut |part| {
             parts.push(part);
             Ok(resolved(Ok(())))
         });
-        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned(0)));
         assert_eq!(parts, [[1]]);
     }
 

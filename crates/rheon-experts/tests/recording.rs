@@ -257,7 +257,7 @@ fn a_requests_attempts_in_one_scope_are_numbered() {
     let held = ask(&store, &[1], Priority::Demand).unwrap();
     let _scope = RequestScope::open(true);
     for _ in 0..2 {
-        assert_matches!(ask(&store, &[2], Priority::Demand), Err(Error::Pinned));
+        assert_matches!(ask(&store, &[2], Priority::Demand), Err(Error::Pinned(_)));
     }
     drop(held);
     let leases = ask(&store, &[2], Priority::Demand).unwrap();
@@ -351,7 +351,10 @@ fn loads_of_a_request_that_finds_no_room_end_as_abandoned() {
     let (_, recording, store) = store(2, 0);
     let held = ask(&store, &[1], Priority::Demand).unwrap();
     // Expert 2 takes the last slot; expert 3 finds none.
-    assert_matches!(ask(&store, &[2, 3], Priority::Demand), Err(Error::Pinned));
+    assert_matches!(
+        ask(&store, &[2, 3], Priority::Demand),
+        Err(Error::Pinned(_))
+    );
     drop(held);
     assert_eq!(ends(&recording), [(1, End::Loaded), (2, End::Abandoned)]);
 }
@@ -457,7 +460,10 @@ fn a_request_after_one_that_found_no_room_gets_a_load_of_its_own() {
     let store = OnDemand::new(Arc::new(Backend::new()), 2, gated).unwrap();
     let held = ask(&store, &[1], Priority::Demand).unwrap();
     // Expert 2 takes the last slot, and is given up when expert 3 finds none.
-    assert_matches!(ask(&store, &[2, 3], Priority::Demand), Err(Error::Pinned));
+    assert_matches!(
+        ask(&store, &[2, 3], Priority::Demand),
+        Err(Error::Pinned(_))
+    );
     let again = ask(&store, &[2], Priority::Demand).unwrap();
     again[0].loaded().wait_host().unwrap();
     assert_eq!(again[0].buffer().to_bytes(), vec![2; 8]);

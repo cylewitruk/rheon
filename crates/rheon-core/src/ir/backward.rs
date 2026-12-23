@@ -10,6 +10,277 @@ use crate::{Backend, Error, ParamUse, Result};
 
 use super::{Block, Effect, Lane, Signature, Stage, StateUse, StepPlan, ValueId, ValueKind};
 
+/// A backward block is incompatible with its forward.
+#[derive(Debug, thiserror::Error)]
+pub enum BackError {
+    /// A backward block cannot itself be differentiated.
+    #[error("is the backward of a backward")]
+    Nested,
+    /// The same state gradient is used twice.
+    #[error("uses a state's gradient twice")]
+    Duplicate {
+        /// State identifier.
+        state: u16,
+    },
+    /// The requested gradients do not match the forward block.
+    #[error("has marks that don't fit its forward block")]
+    Marks,
+}
+
+/// A declared backward fragment does not fit its forward plan.
+#[derive(Debug, thiserror::Error)]
+pub enum FragmentError {
+    /// A covered value has no producer.
+    #[error("a fragment covers value {value}, which no stage writes")]
+    Unwritten {
+        /// Supplied value.
+        value: u32,
+    },
+    /// Two fragments claim a stage.
+    #[error("two fragments cover plan stage {at} ({block})")]
+    Overlap {
+        /// Stage index.
+        at: usize,
+        /// Block name.
+        block: &'static str,
+    },
+    /// The fragment is out of date.
+    #[error(
+        "a fragment's stages use parameters {declared:?}, and the stages it covers {current:?}: it is out of date"
+    )]
+    Parameters {
+        /// Declared.
+        declared: Vec<ParamUse>,
+        /// Current.
+        current: Vec<ParamUse>,
+    },
+    /// A fragment requires a gradient.
+    #[error("a fragment reads no gradient")]
+    NoGradient,
+    /// Only one output gradient is supported.
+    #[error("a fragment reads the gradients of two values")]
+    SeveralGradients,
+    /// The backward declaration is invalid.
+    #[error("fragment stage {stage}: {source}")]
+    Backward {
+        /// Index in the fragment.
+        stage: usize,
+        /// Original failure.
+        source: BackError,
+    },
+    /// Covered stages must have one origin.
+    #[error("a fragment of place {expected} covers plan stage {at} of place {actual}")]
+    Origin {
+        /// Stage index.
+        at: usize,
+        /// Required value.
+        expected: u32,
+        /// Observed value.
+        actual: u32,
+    },
+    /// A fragment covers a stateful stage.
+    #[error("a fragment covers plan stage {at}, which uses a state")]
+    Stateful {
+        /// Stage index.
+        at: usize,
+    },
+    /// Another stage reads a private value.
+    #[error("a fragment covers value {value}, which plan stage {at} reads")]
+    OutsideRead {
+        /// Stage index.
+        at: usize,
+        /// Supplied value.
+        value: u32,
+    },
+    /// A reader must follow the producer.
+    #[error("a fragment covers value {value}, which plan stage {at}, not of a later place, reads")]
+    EarlyRead {
+        /// Stage index.
+        at: usize,
+        /// Supplied value.
+        value: u32,
+    },
+    /// The fragment contains a forward stage.
+    #[error("fragment stage {stage} ({block}) isn't a backward")]
+    Forward {
+        /// Index in the fragment.
+        stage: usize,
+        /// Block name.
+        block: &'static str,
+    },
+    /// Fragment stages require explicit operands.
+    #[error("fragment stage {stage} ({block}) isn't a declared backward")]
+    Undeclared {
+        /// Index in the fragment.
+        stage: usize,
+        /// Forward block name.
+        block: &'static str,
+    },
+    /// Fragments do not use state gradients.
+    #[error("fragment stage {stage} ({block}) uses a state's gradient")]
+    GradientState {
+        /// Index in the fragment.
+        stage: usize,
+        /// Forward block name.
+        block: &'static str,
+    },
+    /// Operand counts disagree with the signature.
+    #[error(
+        "fragment stage {stage} ({block}) has {inputs} inputs and {outputs} outputs, expected {expected:?}"
+    )]
+    Signature {
+        /// Index in the fragment.
+        stage: usize,
+        /// Forward block name.
+        block: &'static str,
+        /// Input count.
+        inputs: usize,
+        /// Output count.
+        outputs: usize,
+        /// Required value.
+        expected: Signature,
+    },
+    /// The gradient is for a value outside the fragment.
+    #[error("a fragment reads the gradient of value {value}, which no stage it covers writes")]
+    ExternalGradient {
+        /// Supplied value.
+        value: u32,
+    },
+    /// The plan cannot supply a saved value.
+    #[error("a fragment keeps value {value}, which the plan neither takes nor writes")]
+    Saved {
+        /// Supplied value.
+        value: u32,
+    },
+    /// The input is absent or has the wrong kind.
+    #[error("a fragment reads {input:?} as a {want:?}, which it isn't, or isn't yet")]
+    Input {
+        /// Input.
+        input: FragmentInput,
+        /// Required value.
+        want: ValueKind,
+        /// Observed value.
+        actual: Option<ValueKind>,
+    },
+    /// A contribution must be for an external input.
+    #[error(
+        "a fragment contributes to value {value}, which no stage it covers reads from outside with a gradient"
+    )]
+    Boundary {
+        /// Supplied value.
+        value: u32,
+    },
+    /// A contribution has the wrong kind.
+    #[error("a fragment contributes a {want:?} to the gradient of value {value}")]
+    Kind {
+        /// Supplied value.
+        value: u32,
+        /// Required value.
+        want: ValueKind,
+    },
+    /// A fragment defines the same local twice.
+    #[error("a fragment writes its value {value} a second time")]
+    Local {
+        /// Supplied value.
+        value: u32,
+    },
+}
+
+/// Invalid gradients, wiring or dependency order in a backward plan.
+#[derive(Debug, thiserror::Error)]
+pub enum BackwardError {
+    /// Gradient masks must agree with the block signature.
+    #[error(
+        "grads of {differentiable} and {reads} flags for {inputs} inputs and {reads_outputs} for {outputs} outputs"
+    )]
+    Marks {
+        /// Differentiable.
+        differentiable: usize,
+        /// Reads.
+        reads: usize,
+        /// Input count.
+        inputs: usize,
+        /// Output count.
+        outputs: usize,
+        /// Reads outputs.
+        reads_outputs: usize,
+    },
+    /// A declared backward has no derived wiring.
+    #[error("the wiring of a declared backward")]
+    Declared,
+    /// Backward operands do not match the wiring.
+    #[error("a backward of {block} with {inputs} inputs and {outputs} outputs")]
+    Wiring {
+        /// Block name.
+        block: &'static str,
+        /// Input count.
+        inputs: usize,
+        /// Output count.
+        outputs: usize,
+    },
+    /// The plan does not produce or accept this seed.
+    #[error("seed {seed} is neither taken nor written by the plan")]
+    Absent {
+        /// Seed.
+        seed: u32,
+    },
+    /// The seed cannot receive a gradient.
+    #[error("seed {seed} has no gradient")]
+    NoGradient {
+        /// Seed.
+        seed: u32,
+    },
+    /// The seed is internal to a fragment.
+    #[error("seed {seed} is a value a fragment covers inside it")]
+    Interior {
+        /// Seed.
+        seed: u32,
+    },
+    /// The seed was supplied twice.
+    #[error("seed {seed} given twice")]
+    Repeated {
+        /// Seed.
+        seed: u32,
+    },
+    /// The producer follows its consumer in origin order.
+    #[error(
+        "plan stage {at} ({block}) of place {origin} reads what stage {before} of place {producer} writes"
+    )]
+    Order {
+        /// Stage index.
+        at: usize,
+        /// Block name.
+        block: &'static str,
+        /// Origin.
+        origin: u32,
+        /// Before.
+        before: usize,
+        /// Producer.
+        producer: u32,
+    },
+    /// The value is not declared.
+    #[error("value {value} isn't declared")]
+    Undeclared {
+        /// Supplied value.
+        value: u32,
+    },
+    /// The contribution count cannot be represented.
+    #[error("too many contributions to one gradient")]
+    Contributions,
+    /// The target has no gradient.
+    #[error("value {value} has no gradient to contribute to")]
+    NoContribution {
+        /// Supplied value.
+        value: u32,
+    },
+    /// A contribution arrived after the sum was read.
+    #[error("a contribution to value {value}'s gradient after its sum was read")]
+    LateContribution {
+        /// Supplied value.
+        value: u32,
+    },
+}
+
 /// What a stage's backward needs: which of its inputs have a gradient, and which forward values it reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Grads {
@@ -31,12 +302,13 @@ impl Grads {
         {
             Ok(())
         } else {
-            Err(Error::InvalidConfig(format!(
-                "grads of {} and {} flags for {inputs} inputs and {} outputs",
-                self.differentiable.len(),
-                self.reads_inputs.len(),
-                signature.outputs.len()
-            )))
+            Err(Error::contract(BackwardError::Marks {
+                differentiable: self.differentiable.len(),
+                reads: self.reads_inputs.len(),
+                inputs,
+                outputs: signature.outputs.len(),
+                reads_outputs: self.reads_outputs.len(),
+            }))
         }
     }
 }
@@ -96,7 +368,7 @@ impl Back {
             outputs: reads_outputs,
         } = &self.operands
         else {
-            return Err(Error::Unsupported("the wiring of a declared backward"));
+            return Err(Error::capability(BackwardError::Declared));
         };
         let mut read = inputs.iter().copied();
         let mut take = |marks: &[bool]| -> Vec<Option<ValueId>> {
@@ -122,12 +394,11 @@ impl Back {
             && read.next().is_none()
             && written.next().is_none();
         if !whole {
-            return Err(Error::InvalidConfig(format!(
-                "a backward of {} with {} inputs and {} outputs",
-                self.of.name(),
-                inputs.len(),
-                outputs.len()
-            )));
+            return Err(Error::contract(BackwardError::Wiring {
+                block: self.of.name(),
+                inputs: inputs.len(),
+                outputs: outputs.len(),
+            }));
         }
         Ok(Wiring {
             gradients,
@@ -195,13 +466,13 @@ impl Back {
     }
 
     /// Fails for the backward of a backward, for marks that don't fit the forward block, and for a state used twice.
-    pub fn check(&self) -> std::result::Result<(), String> {
+    pub fn check(&self) -> Result<(), BackError> {
         if matches!(self.of, Block::Back(_)) {
-            return Err("is the backward of a backward".into());
+            return Err(BackError::Nested);
         }
         for (n, used) in self.states.iter().enumerate() {
             if self.states[..n].iter().any(|u| u.state == used.state) {
-                return Err("uses a state's gradient twice".into());
+                return Err(BackError::Duplicate { state: used.state });
             }
         }
         let Operands::Derived {
@@ -229,7 +500,7 @@ impl Back {
         {
             Ok(())
         } else {
-            Err("has marks that don't fit its forward block".into())
+            Err(BackError::Marks)
         }
     }
 }
@@ -412,24 +683,18 @@ fn reach<B: Backend>(
     let mut seeded = Vec::with_capacity(seeds.values.len());
     for &seed in &seeds.values {
         if !forward.inputs().contains(&seed) && forward.producer(seed).is_none() {
-            return Err(Error::InvalidConfig(format!(
-                "seed {} is neither taken nor written by the plan",
-                seed.0
-            )));
+            return Err(Error::contract(BackwardError::Absent { seed: seed.0 }));
         }
         let gradient = kind_of(forward, seed)?
             .gradient()
-            .ok_or_else(|| Error::InvalidConfig(format!("seed {} has no gradient", seed.0)))?;
+            .ok_or_else(|| Error::contract(BackwardError::NoGradient { seed: seed.0 }))?;
         if let Some(f) = forward.producer(seed).and_then(|at| covered[at])
             && outputs[f] != seed
         {
-            return Err(Error::InvalidConfig(format!(
-                "seed {} is a value a fragment covers inside it",
-                seed.0
-            )));
+            return Err(Error::contract(BackwardError::Interior { seed: seed.0 }));
         }
         if std::mem::replace(&mut reached[seed.0 as usize], true) {
-            return Err(Error::InvalidConfig(format!("seed {} given twice", seed.0)));
+            return Err(Error::contract(BackwardError::Repeated { seed: seed.0 }));
         }
         seeded.push((seed, gradient));
     }
@@ -507,10 +772,13 @@ fn visiting_order<B: Backend>(forward: &StepPlan<B>) -> Result<Vec<usize>> {
         let producers = stage.inputs.iter().filter_map(|&v| forward.producer(v));
         for before in producers.chain(read_states) {
             if stages[before].origin > stage.origin {
-                return Err(Error::InvalidConfig(format!(
-                    "plan stage {at} ({:?}) of place {} reads what stage {before} of place {} writes",
-                    stage.block, stage.origin, stages[before].origin
-                )));
+                return Err(Error::contract(BackwardError::Order {
+                    at,
+                    block: stage.block.name(),
+                    origin: stage.origin,
+                    before,
+                    producer: stages[before].origin,
+                }));
             }
         }
     }
@@ -534,18 +802,15 @@ fn cover<B: Backend>(forward: &StepPlan<B>) -> Result<Covered> {
     let mut outputs = Vec::with_capacity(forward.fragments().len());
     for (f, fragment) in forward.fragments().iter().enumerate() {
         for &value in &fragment.covers {
-            let at = forward.producer(value).ok_or_else(|| {
-                Error::InvalidConfig(format!(
-                    "a fragment covers value {}, which no stage writes",
-                    value.0
-                ))
-            })?;
+            let at = forward
+                .producer(value)
+                .ok_or_else(|| Error::contract(FragmentError::Unwritten { value: value.0 }))?;
             match covered[at] {
                 Some(other) if other != f => {
-                    return Err(Error::InvalidConfig(format!(
-                        "two fragments cover plan stage {at} ({:?})",
-                        stages[at].block
-                    )));
+                    return Err(Error::contract(FragmentError::Overlap {
+                        at,
+                        block: stages[at].block.name(),
+                    }));
                 }
                 _ => covered[at] = Some(f),
             }
@@ -581,24 +846,23 @@ fn check_covers<B: Backend>(
         set.dedup();
     }
     if declared != current {
-        return Err(Error::InvalidConfig(format!(
-            "a fragment's stages use parameters {declared:?}, and the stages it covers {current:?}: it is out of date"
-        )));
+        return Err(Error::contract(FragmentError::Parameters {
+            declared,
+            current,
+        }));
     }
-    let wrong = |what: String| Err(Error::InvalidConfig(format!("a fragment {what}")));
     if let Some(&at) = covers
         .iter()
         .find(|&&at| stages[at].origin != fragment.origin)
     {
-        return wrong(format!(
-            "of place {} covers plan stage {at}, of place {}: it covers what a pass put in one block's place",
-            fragment.origin, stages[at].origin
-        ));
+        return Err(Error::contract(FragmentError::Origin {
+            at,
+            expected: fragment.origin,
+            actual: stages[at].origin,
+        }));
     }
     if let Some(&at) = covers.iter().find(|&&at| !stages[at].states.is_empty()) {
-        return wrong(format!(
-            "covers plan stage {at}, which uses a state: fragments cover stateless blocks"
-        ));
+        return Err(Error::contract(FragmentError::Stateful { at }));
     }
     // The block it replaced wrote one value, which stages of later places read.
     let written: Vec<ValueId> = covers
@@ -612,16 +876,16 @@ fn check_covers<B: Backend>(
     {
         for value in stage.inputs.iter().filter(|v| written.contains(v)) {
             if *value != output {
-                return wrong(format!(
-                    "covers value {}, which plan stage {at} reads: only the value whose gradient it runs on is read outside it",
-                    value.0
-                ));
+                return Err(Error::contract(FragmentError::OutsideRead {
+                    at,
+                    value: value.0,
+                }));
             }
             if stage.origin <= fragment.origin {
-                return wrong(format!(
-                    "covers value {}, which plan stage {at}, not of a later place, reads",
-                    value.0
-                ));
+                return Err(Error::contract(FragmentError::EarlyRead {
+                    at,
+                    value: value.0,
+                }));
             }
         }
     }
@@ -641,13 +905,51 @@ fn fragment_output(fragment: &Fragment) -> Result<ValueId> {
             });
     let output = read
         .next()
-        .ok_or_else(|| Error::InvalidConfig("a fragment reads no gradient".into()))?;
+        .ok_or_else(|| Error::contract(FragmentError::NoGradient))?;
     if read.any(|value| value != output) {
-        return Err(Error::InvalidConfig(
-            "a fragment reads the gradients of two values: it runs on that of the one value its block wrote".into(),
-        ));
+        return Err(Error::contract(FragmentError::SeveralGradients));
     }
     Ok(output)
+}
+
+/// Validates the backward declaration and arity of one fragment stage.
+fn fragment_signature(index: usize, stage: &FragmentStage) -> Result<&Signature> {
+    let Block::Back(back) = &stage.block else {
+        return Err(Error::contract(FragmentError::Forward {
+            stage: index,
+            block: stage.block.name(),
+        }));
+    };
+    let Operands::Declared(signature) = &back.operands else {
+        return Err(Error::contract(FragmentError::Undeclared {
+            stage: index,
+            block: back.of.name(),
+        }));
+    };
+    back.check().map_err(|e| {
+        Error::contract(FragmentError::Backward {
+            stage: index,
+            source: e,
+        })
+    })?;
+    if !back.states.is_empty() {
+        return Err(Error::contract(FragmentError::GradientState {
+            stage: index,
+            block: back.of.name(),
+        }));
+    }
+    if signature.inputs.len() != stage.inputs.len()
+        || signature.outputs.len() != stage.outputs.len()
+    {
+        return Err(Error::contract(FragmentError::Signature {
+            stage: index,
+            block: back.of.name(),
+            inputs: stage.inputs.len(),
+            outputs: stage.outputs.len(),
+            expected: signature.clone(),
+        }));
+    }
+    Ok(signature)
 }
 
 /// Fails unless each stage of `fragment` is a declared backward whose operands fit its signature and the plan: forward values
@@ -659,7 +961,6 @@ fn check_fragment<B: Backend>(
     fragment: &Fragment,
     covers: &[usize],
 ) -> Result<ValueId> {
-    let wrong = |what: String| Err(Error::InvalidConfig(format!("a fragment's stage {what}")));
     let stages = forward.stages();
     let output = fragment_output(fragment)?;
     check_covers(forward, fragment, covers, output)?;
@@ -678,29 +979,8 @@ fn check_fragment<B: Backend>(
         outside && differentiable
     };
     let mut locals: HashMap<u32, ValueKind> = HashMap::new();
-    for stage in &fragment.stages {
-        let Block::Back(back) = &stage.block else {
-            return wrong(format!("({:?}) isn't a backward", stage.block));
-        };
-        let Operands::Declared(signature) = &back.operands else {
-            return wrong(format!("({:?}) isn't a declared backward", stage.block));
-        };
-        back.check()
-            .map_err(|e| Error::InvalidConfig(format!("a fragment's stage {e}")))?;
-        if !back.states.is_empty() {
-            return wrong(format!(
-                "({:?}) uses a state's gradient, which fragments don't",
-                stage.block
-            ));
-        }
-        if signature.inputs.len() != stage.inputs.len()
-            || signature.outputs.len() != stage.outputs.len()
-        {
-            return wrong(format!(
-                "({:?}) has operands that don't match its signature",
-                stage.block
-            ));
-        }
+    for (index, stage) in fragment.stages.iter().enumerate() {
+        let signature = fragment_signature(index, stage)?;
         for (input, &want) in stage.inputs.iter().zip(&signature.inputs) {
             let got = match *input {
                 FragmentInput::Gradient(value) => {
@@ -708,49 +988,44 @@ fn check_fragment<B: Backend>(
                         .producer(value)
                         .is_some_and(|at| covers.contains(&at));
                     if !covered {
-                        return wrong(format!(
-                            "reads the gradient of value {}, which no stage it covers writes",
-                            value.0
-                        ));
+                        return Err(Error::contract(FragmentError::ExternalGradient {
+                            value: value.0,
+                        }));
                     }
                     kind_of(forward, value)?.gradient()
                 }
                 FragmentInput::Saved(value) => {
                     if !has(value) {
-                        return wrong(format!(
-                            "keeps value {}, which the plan neither takes nor writes",
-                            value.0
-                        ));
+                        return Err(Error::contract(FragmentError::Saved { value: value.0 }));
                     }
                     Some(kind_of(forward, value)?)
                 }
                 FragmentInput::Local(n) => locals.get(&n).copied(),
             };
             if got != Some(want) {
-                return wrong(format!(
-                    "reads {input:?} as a {want:?}, which it isn't, or isn't yet"
-                ));
+                return Err(Error::contract(FragmentError::Input {
+                    input: *input,
+                    want,
+                    actual: got,
+                }));
             }
         }
         for (output, &want) in stage.outputs.iter().zip(&signature.outputs) {
             match *output {
                 FragmentOutput::Contribution(value) => {
                     if !boundary(value) {
-                        return wrong(format!(
-                            "contributes to value {}, which no stage it covers reads from outside with a gradient",
-                            value.0
-                        ));
+                        return Err(Error::contract(FragmentError::Boundary { value: value.0 }));
                     }
                     if kind_of(forward, value)?.gradient() != Some(want) {
-                        return wrong(format!(
-                            "contributes a {want:?} to the gradient of value {}",
-                            value.0
-                        ));
+                        return Err(Error::contract(FragmentError::Kind {
+                            value: value.0,
+                            want,
+                        }));
                     }
                 }
                 FragmentOutput::Local(n) => {
                     if locals.insert(n, want).is_some() {
-                        return wrong(format!("writes its value {n} a second time"));
+                        return Err(Error::contract(FragmentError::Local { value: n }));
                     }
                 }
             }
@@ -819,7 +1094,7 @@ struct Builder<'f, B: Backend> {
 /// What `plan`'s value `value` holds.
 fn kind_of<B: Backend>(plan: &StepPlan<B>, value: ValueId) -> Result<ValueKind> {
     plan.kind(value)
-        .ok_or_else(|| Error::InvalidConfig(format!("value {} isn't declared", value.0)))
+        .ok_or_else(|| Error::contract(BackwardError::Undeclared { value: value.0 }))
 }
 
 impl<B: Backend> Builder<'_, B> {
@@ -849,9 +1124,8 @@ impl<B: Backend> Builder<'_, B> {
         } else {
             // A contribution is declared with its gradient's kind.
             let kind = kind_of(&self.plan, parts[0].1)?;
-            let count = u16::try_from(parts.len()).map_err(|_| {
-                Error::InvalidConfig("too many contributions to one gradient".into())
-            })?;
+            let count = u16::try_from(parts.len())
+                .map_err(|_| Error::contract(BackwardError::Contributions))?;
             let sum = self.plan.value(kind);
             let inputs: Vec<_> = parts.iter().map(|&(_, v)| v).collect();
             let at = self.plan.push(
@@ -868,17 +1142,13 @@ impl<B: Backend> Builder<'_, B> {
     }
 
     fn contribute(&mut self, value: ValueId, origin: u32) -> Result<ValueId> {
-        let kind = kind_of(self.forward, value)?.gradient().ok_or_else(|| {
-            Error::InvalidConfig(format!(
-                "value {} has no gradient to contribute to",
-                value.0
-            ))
-        })?;
+        let kind = kind_of(self.forward, value)?
+            .gradient()
+            .ok_or_else(|| Error::contract(BackwardError::NoContribution { value: value.0 }))?;
         if self.gradients.contains_key(&value) || self.read_absent.contains(&value) {
-            return Err(Error::InvalidConfig(format!(
-                "a contribution to value {}'s gradient after its sum was read",
-                value.0
-            )));
+            return Err(Error::contract(BackwardError::LateContribution {
+                value: value.0,
+            }));
         }
         let part = self.plan.value(kind);
         self.contributions

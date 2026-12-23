@@ -236,7 +236,7 @@ fn lists_hold_their_experts() {
     let ask = |expert| store.request(3, &[expert], Priority::Demand);
     let leases = [0, 1].map(|expert| ask(expert).unwrap().remove(0));
     let list = list(backend, DType::F32, leases.into()).unwrap();
-    assert_matches!(ask(2), Err(Error::Pinned));
+    assert_matches!(ask(2), Err(Error::Pinned(_)));
     let (gate, opened) = backend.host_completion().unwrap();
     let x = upload(backend, DType::F32, 1, &bytes(DType::F32, made(4, 9)));
     let picks = written(backend, &[([0, 1, 0], [1.0; 3])]);
@@ -258,7 +258,7 @@ fn lists_hold_their_experts() {
     .unwrap();
     let done = queue.commit(batch);
     drop(list);
-    assert_matches!(ask(2), Err(Error::Pinned));
+    assert_matches!(ask(2), Err(Error::Pinned(_)));
     rheon_core::Signal::complete(gate, Ok(()));
     done.wait_host().unwrap();
     drop(queue);

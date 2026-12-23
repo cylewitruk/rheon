@@ -509,13 +509,9 @@ fn formats_resolve_encodings_by_name() {
     assert!(!Affine::encoding("paletted").unwrap().keeps());
     assert!(Encoding::<Dense>::keeps(&Dense::encoding("plain").unwrap()));
     for name in ["zstd", "Paletted", ""] {
-        assert_matches!(
-            Affine::encoding(name),
-            Err(Error::InvalidConfig(_)),
-            "{name}"
-        );
+        assert_matches!(Affine::encoding(name), Err(Error::Request(_)), "{name}");
     }
-    assert_matches!(Dense::encoding("paletted"), Err(Error::InvalidConfig(_)));
+    assert_matches!(Dense::encoding("paletted"), Err(Error::Request(_)));
     // Both formats escape their unquantized `bf16` matrices.
     assert_eq!(
         Affine::encoding(escaped::ENCODING).unwrap(),

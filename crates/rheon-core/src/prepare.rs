@@ -8,6 +8,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Backend, Error, Result};
 
+/// An invalid memory budget.
+#[derive(Debug, thiserror::Error)]
+pub enum BudgetError {
+    /// The requested allocation exceeds the address space.
+    #[error("{count} of {unit} bytes")]
+    Overflow {
+        /// Number of entries.
+        count: usize,
+        /// Unit.
+        unit: usize,
+    },
+}
+
 /// A backend the builder prepares, once its settings are read: what it keeps while it runs, such as a hold that keeps it awake.
 pub trait Prepare: Backend + Sized {
     /// What it keeps, finished where the engine ends.
@@ -56,7 +69,7 @@ impl<H: Hold> Hold for Option<H> {
 pub fn bytes(count: usize, unit: usize) -> Result<usize> {
     count
         .checked_mul(unit)
-        .ok_or_else(|| Error::InvalidConfig(format!("{count} of {unit} bytes")))
+        .ok_or_else(|| Error::request(BudgetError::Overflow { count, unit }))
 }
 
 /// The host.
@@ -149,13 +162,17 @@ mod tests {
 
     use super::*;
 
-    /// A hold that fails with its reason when finished, if it has one, and marks that it was.
-    struct Failing<'a>(Option<&'static str>, &'a Cell<bool>);
+    /// A hold that records when it finishes and may fail.
+    struct Failing<'a>(bool, &'a Cell<bool>);
 
     impl Hold for Failing<'_> {
         fn finish(self) -> Result<()> {
             self.1.set(true);
-            self.0.map_or(Ok(()), |why| Err(Error::Backend(why.into())))
+            if self.0 {
+                Err(Error::Abandoned)
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -164,19 +181,19 @@ mod tests {
         let finished = Cell::new(false);
 
         // A hold that ends well leaves the run's outcome alone.
-        assert_matches!(Failing(None, &finished).after(Ok(7)), Ok(7));
+        assert_matches!(Failing(false, &finished).after(Ok(7)), Ok(7));
         assert_matches!(().after(Ok(7)), Ok(7));
         assert_matches!(None::<Failing<'_>>.after(Ok(7)), Ok(7));
 
         // One that fails fails a run that didn't, with its reason.
-        let failed = Some(Failing(Some("a launch failed"), &finished)).after(Ok(7));
-        assert_matches!(failed, Err(Error::Backend(why)) if why == "a launch failed");
+        let failed = Some(Failing(true, &finished)).after(Ok(7));
+        assert_matches!(failed, Err(Error::Abandoned));
 
         // A run that failed says its own failure, and the hold is finished all the same.
         finished.set(false);
-        let run = Err(Error::InvalidConfig("the run".into()));
-        let failed: Result<()> = Failing(Some("a launch failed"), &finished).after(run);
-        assert_matches!(failed, Err(Error::InvalidConfig(why)) if why == "the run");
+        let run = Err(Error::Busy);
+        let failed: Result<()> = Failing(true, &finished).after(run);
+        assert_matches!(failed, Err(Error::Busy));
         assert!(finished.get());
     }
 

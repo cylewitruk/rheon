@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn calls_that_fail_record_nothing() {
         let call = call(2);
-        assert_matches!(call.done, Err(Error::Shape(_)));
+        assert_matches!(call.done, Err(Error::Mismatch(_)));
         assert_eq!(call.batch.launches(), []);
     }
 }

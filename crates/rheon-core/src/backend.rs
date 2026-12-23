@@ -13,6 +13,24 @@ use std::{
 
 use crate::{Error, Faults, Lease, Result, TensorDesc, TensorView};
 
+/// Buffer operations refused by a backend.
+#[derive(Debug, thiserror::Error)]
+pub enum BufferError {
+    /// The backend cannot move rows.
+    #[error("rows that move")]
+    MoveRows,
+    /// The write exceeds the allocation.
+    #[error("{len} bytes at {offset} of {held}")]
+    Write {
+        /// Offset in bytes.
+        offset: usize,
+        /// Requested length.
+        len: usize,
+        /// Available bytes.
+        held: usize,
+    },
+}
+
 /// A compute backend, used as a generic parameter. There is no `dyn Backend`.
 ///
 /// Op families are separate traits with `Backend` as a supertrait, in `rheon-layers`, so a model
@@ -88,7 +106,7 @@ pub trait Backend: Send + Sync + Sized + 'static {
         _from: &[CacheRows<'_, Self>],
         _out: &mut Self::Buffer,
     ) -> Result<()> {
-        Err(Error::Unsupported("rows that move"))
+        Err(Error::capability(BufferError::MoveRows))
     }
 }
 
@@ -118,7 +136,7 @@ pub trait Blocks: Backend {
     /// [put behind them](Backend::alloc_after) too: then they can be taken again. Work on a part waits for none on another part, and
     /// threads that write other bytes of one part don't wait for each other.
     ///
-    /// Fails with [`Error::Pinned`] while any of them are another buffer's, and with [`Error::Shape`] if there can't be such a part:
+    /// Fails with [`Error::Pinned`] while any of them are another buffer's, and with [`Error::Mismatch`] if there can't be such a part:
     /// one that is empty, doesn't start at a multiple of `RECORD_ALIGN`, or isn't within the block.
     fn take(block: &Self::Block, range: Range<usize>) -> Result<Self::Buffer>;
 }
@@ -198,7 +216,7 @@ pub trait BufferWriter: fmt::Debug + Send + Sync + 'static {
     ) -> Result<()> {
         let held = self.byte_len();
         if offset.checked_add(len).is_none_or(|end| end > held) {
-            return Err(Error::Shape(format!("{len} bytes at {offset} of {held}")));
+            return Err(Error::mismatch(BufferError::Write { offset, len, held }));
         }
         let mut bytes = vec![0; len];
         fill(&mut bytes)?;

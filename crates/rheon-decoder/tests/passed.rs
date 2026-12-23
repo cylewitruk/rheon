@@ -656,7 +656,11 @@ fn parts_that_read_a_value_before_its_writer_write_one_twice_or_use_a_state_twic
     assert!(made(0).is_ok());
     for change in 1..=6 {
         let refused = made(change).map(|_| ());
-        assert_matches!(refused, Err(Error::InvalidConfig(_)), "{change}");
+        assert_matches!(
+            refused,
+            Err(Error::InvalidConfig(_) | Error::Contract(_)),
+            "{change}"
+        );
     }
     // A layer that guesses, whose state of pairs a layer of the trunk reads.
     assert!(made(8).is_ok());

@@ -562,7 +562,7 @@ fn a_publication_with_a_record_of_other_sizes_changes_nothing() {
         let [a, b] = factored(gate);
         let fits = record([a.iter().map(|v| v + 1.0).collect(), b], RANK);
         let published = model.publish(vec![(key(gate), fits), (key(up), other)]);
-        assert_matches!(published, Err(Error::Shape(_)));
+        assert_matches!(published, Err(Error::Shape(_) | Error::Mismatch(_)));
         let after: Vec<_> = all.iter().map(|p| bits(&records(&model, p))).collect();
         assert_eq!(after, before);
     }
@@ -595,7 +595,7 @@ fn a_backward_of_a_stage_without_one_is_refused_before_encoding() {
         Folds::new(BTreeMap::new());
     let lowerer = ArchBack(&model, &folds);
     let checked = lower::check(&derived.plan, &lowerer);
-    assert_matches!(checked, Err(Error::Unsupported(_)));
+    assert_matches!(checked, Err(Error::Capability(_)));
     // The one stage refused is the step's backward.
     let refused: Vec<_> = (derived.plan.stages().iter())
         .filter(|s| !Lower::<Backend, _>::owns(&lowerer, &s.block))

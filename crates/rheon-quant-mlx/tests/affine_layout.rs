@@ -99,7 +99,7 @@ fn stacked_experts_agree_with_mlx() {
         params(4, 64),
         2,
     );
-    assert_matches!(third, Err(Error::Shape(_)));
+    assert_matches!(third, Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn floats_decode_exactly() {
     assert_eq!(one(DType::F32, &0.1f32.to_le_bytes()).unwrap(), [0.1]);
     assert_eq!(one(DType::BF16, &0x3F00u16.to_le_bytes()).unwrap(), [0.5]);
     assert_eq!(one(DType::F16, &0x3800u16.to_le_bytes()).unwrap(), [0.5]);
-    assert_matches!(one(DType::U8, &[1]), Err(Error::Shape(_)));
+    assert_matches!(one(DType::U8, &[1]), Err(Error::Mismatch(_)));
 }
 
 #[test]

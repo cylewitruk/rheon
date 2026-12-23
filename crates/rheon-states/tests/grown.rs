@@ -1,13 +1,17 @@
 //! Rows that grow, against a plain list of them.
 
-use std::panic::{self, AssertUnwindSafe};
+use std::{
+    assert_matches,
+    error::Error as _,
+    panic::{self, AssertUnwindSafe},
+};
 
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, BufferWriter as _, CacheRows, Completion as _, DType, DeviceBuffer as _,
+    Backend as _, BufferWriter as _, CacheRows, Completion as _, DType, DeviceBuffer as _, Error,
     Queue as _,
 };
-use rheon_states::{Grown, GrownStep, RowTensor};
+use rheon_states::{Grown, GrownStep, GrowthError, RowTensor};
 
 const WIDTH: usize = 3;
 
@@ -184,6 +188,16 @@ fn steps_that_do_not_fit_are_refused() {
     append(&mut grown, &mut want, &[3], 1);
     let queue = backend.new_queue().unwrap();
     let panics = |change: &dyn Fn()| panic::catch_unwind(AssertUnwindSafe(change)).is_err();
+    // Empty sources can disagree on the tensor alone.
+    let mut staged = empty().stage(&backend, 1).unwrap();
+    let other = empty_of(WIDTH + 1);
+    let Err(Error::Contract(cause)) = staged.record(&other, &backend, &mut queue.batch()) else {
+        panic!("different tensor widths must be refused")
+    };
+    assert_matches!(cause.source().and_then(|e| e.downcast_ref()),
+        Some(GrowthError::Source {expected_tensor,actual_tensor,..})
+            if expected_tensor.width == WIDTH && actual_tensor.width == WIDTH + 1);
+
     // Staged from others.
     let mut step = fork.stage(&backend, 1).unwrap();
     assert!(step.record(&grown, &backend, &mut queue.batch()).is_err());

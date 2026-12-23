@@ -59,6 +59,15 @@ the first observed cause that prevents reuse. An upstream wait preserves both, e
 A backend can attach a typed source with `Error::backend`, `Error::device_lost` or `Error::integrity`.
 Use the typed distinction for recovery and the source chain for diagnostics.
 
+An invalid extent, element type or shape returns `Mismatch`. A missing implementation returns `Capability`.
+A plan or binding violation returns `Contract`. The source identifies the specific operand, stage, value or state.
+A pinned resource reports a busy sequence, slot, host range or expert store. If a staged sequence is still busy
+at publication, `finish` identifies its index and discards the step.
+
+A step checks every accepted count, sequence, decision and buffer identity before publishing the first sequence.
+Failure discards staged state. If the producer cannot establish that committed state is intact, it reports
+`Integrity` and the engine refuses further work.
+
 The scheduler shares one [fault record](../../crates/rheon-core/src/health.rs) with its sequence. A rejected
 operation or a dropped producer leaves it usable. Losing a required link, device or worker, an unpin panic, or
 uncertain committed state permanently faults it. The caller retains the engine for inspection. New mutations
@@ -204,7 +213,7 @@ Optional cut preparation and landings for passes, for KV pages fetched from stor
   verify. A plan rejected before anything is encoded leaves the step retryable but unsubmittable; a failure once
   encoding started poisons it. Every batch carries a backend-assigned `BatchId`, so a batch swapped out through
   `batch_mut` or `LowerCx::batch` is refused.
-- **Identity.** A plan lowered over a sequence of another model is refused (`Error::InvalidConfig`), as is the engine's point of one; a
+- **Identity.** A plan lowered over a sequence of another model is refused, as is the engine's point of one; a
   checkpoint of another model is handed back by `restore` and changes nothing.
 - **Cancellation never blocks.** Dropping a `Submitted`, or a `Step` with committed segments, while any segment is
   unresolved hands its staged state to the sequence's retirement list; the sequence stays busy (`stage` and `restore`

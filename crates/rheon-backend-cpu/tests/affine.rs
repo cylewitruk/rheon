@@ -278,7 +278,7 @@ fn resolving_a_matrix_checks_its_tensors() {
     }
     assert_matches!(
         affine().matrix(&Source::default(), "m", None),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
 }
 
@@ -838,7 +838,7 @@ fn only_served_experts_decide_what_a_call_may_do() {
             request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap(),
             &mut empty(&SWIGLU.rows(1)),
         );
-        assert_matches!(got, Err(Error::InvalidConfig(_)));
+        assert_matches!(got, Err(Error::Request(_)));
     }
 }
 

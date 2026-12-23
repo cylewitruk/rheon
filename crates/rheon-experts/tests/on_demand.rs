@@ -375,7 +375,7 @@ fn requests_that_fail_leave_nothing_ready() {
     let held = store.request(0, &[1], Priority::Demand).unwrap();
     // Room for two more: both others are taken, then there is none.
     let got = store.request(0, &[4, 5, 6], Priority::Demand);
-    assert_matches!(got, Err(Error::Pinned));
+    assert_matches!(got, Err(Error::Pinned(_)));
     assert_eq!(store.ready_slots(), 1);
     assert!(store.is_ready(key(1)));
     drop(held);
@@ -406,7 +406,7 @@ fn a_shorter_record_after_a_longer_one_reads_only_its_own() {
 fn without_a_slot_the_request_fails_and_keeps_nothing() {
     let (_, store) = store(2);
     let held = request(&store, &[1]).unwrap();
-    assert_matches!(request(&store, &[2, 3]), Err(Error::Pinned));
+    assert_matches!(request(&store, &[2, 3]), Err(Error::Pinned(_)));
     // Nothing of the failed request stays pinned.
     request(&store, &[2]).unwrap().iter().for_each(check);
     held.iter().for_each(check);
@@ -423,7 +423,7 @@ fn a_failed_read_fails_its_lease_and_a_retry_loads_again() {
     // The failed lease still holds its slot, so the retry uses the other one.
     let retry = request(&store, &[1]).unwrap();
     retry.iter().for_each(check);
-    assert_matches!(request(&store, &[2]), Err(Error::Pinned));
+    assert_matches!(request(&store, &[2]), Err(Error::Pinned(_)));
     assert_matches!(failed[0].loaded().wait_host(), Err(Error::Upstream(_)));
     drop(failed);
     request(&store, &[2]).unwrap().iter().for_each(check);
@@ -572,7 +572,7 @@ fn requests_return_before_threads_have_read() {
         let second = request(&store, &[4, 5]).unwrap();
         let mut leases = first.iter().chain(&second);
         assert!(leases.all(|lease| lease.loaded().poll().is_none()));
-        assert_matches!(request(&store, &[6, 7]), Err(Error::Pinned));
+        assert_matches!(request(&store, &[6, 7]), Err(Error::Pinned(_)));
         fake.open();
         first.iter().chain(&second).for_each(check);
         assert_eq!(fake.reads(), 5 * 2);
@@ -594,7 +594,7 @@ fn threads_go_on_after_reads_that_fail_or_panic() {
         let until = Instant::now() + Duration::from_secs(10);
         let retry = loop {
             match request(&store, &[1, 2]) {
-                Err(Error::Pinned) if Instant::now() < until => thread::yield_now(),
+                Err(Error::Pinned(_)) if Instant::now() < until => thread::yield_now(),
                 leases => break leases.unwrap(),
             }
         };
@@ -815,7 +815,7 @@ fn guesses_that_nobody_holds_make_room() {
         thread::yield_now();
     }
     let guessed = store.request(0, &[2], Priority::Prefetch).unwrap();
-    assert_matches!(request(&store, &[3]), Err(Error::Pinned));
+    assert_matches!(request(&store, &[3]), Err(Error::Pinned(_)));
     let loaded = guessed[0].loaded().clone();
     drop(guessed);
     let second = request(&store, &[3]).unwrap();
@@ -945,7 +945,7 @@ fn guesses_without_room_are_left_out() {
     assert_eq!(fake.reads(), 3 * 2);
     let none = store.request(0, &[4, 5], Priority::Prefetch).unwrap();
     assert!(none.is_empty());
-    assert_matches!(request(&store, &[4]), Err(Error::Pinned));
+    assert_matches!(request(&store, &[4]), Err(Error::Pinned(_)));
 }
 
 /// Those before end once they have done what was asked of them.

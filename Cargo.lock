@@ -2219,6 +2219,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-layers",
+ "thiserror",
 ]
 
 [[package]]

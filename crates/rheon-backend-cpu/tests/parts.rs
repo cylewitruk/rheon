@@ -272,9 +272,13 @@ fn tokens_of_other_rows_are_refused() {
     let tokens = |bytes| Buffer::from_bytes(vec![0; bytes]);
     assert_eq!(land(Some(&tokens(8))).unwrap(), 2);
     for bytes in [4, 9, 12] {
-        assert_matches!(land(Some(&tokens(bytes))), Err(Error::Shape(_)), "{bytes}");
+        assert_matches!(
+            land(Some(&tokens(bytes))),
+            Err(Error::Mismatch(_)),
+            "{bytes}"
+        );
     }
-    assert_matches!(land(None), Err(Error::Shape(_)));
+    assert_matches!(land(None), Err(Error::Mismatch(_)));
 }
 
 type Two = fn(f32, f32) -> f32;
