@@ -11,11 +11,12 @@
 //! its own writes the lines, so a completing buffer only formats one.
 
 use std::{
+    convert::Infallible,
     fs::File,
     io::{self, LineWriter, Write as _},
     path::Path,
-    sync::{Mutex, PoisonError, mpsc},
-    thread::{self, JoinHandle},
+    sync::mpsc,
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,38 +25,19 @@ use serde_json::json;
 
 use crate::queue::{Ran, host_time};
 
-/// Where command buffers' times go.
+/// What the writer is sent.
 #[derive(Debug)]
-pub struct Sink {
-    lines: Mutex<Option<mpsc::Sender<String>>>,
-    writer: Option<JoinHandle<()>>,
+enum Sent {
+    Line(String),
+    /// Dropped once every line sent before it is written.
+    Reached(mpsc::Sender<Infallible>),
 }
 
-impl Sink {
-    /// Creates `path`, writes the clocks line, and starts the thread that writes the rest.
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let shown = path.display().to_string();
-        let mut file = LineWriter::new(File::create(path)?);
-        let unix = (SystemTime::now().duration_since(UNIX_EPOCH)).unwrap_or_default();
-        let clocks = json!({"uptime": host_time(), "unix": unix.as_secs_f64()});
-        writeln!(file, "{clocks}")?;
-        let (lines, written) = mpsc::channel::<String>();
-        let writer = thread::Builder::new()
-            .name("rheon-gpu-times".into())
-            .spawn(move || {
-                for line in written {
-                    if let Err(error) = writeln!(file, "{line}") {
-                        eprintln!("GPU times, {shown}: {error}");
-                        return;
-                    }
-                }
-            })?;
-        Ok(Self {
-            lines: Mutex::new(Some(lines)),
-            writer: Some(writer),
-        })
-    }
+/// Where a queue notes its command buffers. The file stays open for them while any is held, also once its [`Sink`] has gone.
+#[derive(Clone, Debug)]
+pub struct Lines(mpsc::Sender<Sent>);
 
+impl Lines {
     /// Notes command buffer `ran` of batch `batch` on queue `queue`.
     pub fn note(&self, queue: QueueId, batch: BatchId, ran: &Ran) {
         let line = json!({
@@ -67,26 +49,56 @@ impl Sink {
             "launches": ran.launches,
             "steps": ran.steps,
         });
-        let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(lines) = lines.as_ref() {
-            // A writer that has stopped has said why.
-            let _ = lines.send(line.to_string());
-        }
+        // A writer that has stopped has said why.
+        let _ = self.0.send(Sent::Line(line.to_string()));
     }
 }
 
-/// Writes every line noted, then ends the writer.
+/// The file command buffers' times go to, as a backend and its clones hold it. Dropped, it waits until every line noted before is
+/// written.
+#[derive(Debug)]
+pub struct Sink(Lines);
+
+impl Sink {
+    /// Creates `path`, writes the clocks line, and starts the thread that writes the rest.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let shown = path.display().to_string();
+        let mut file = LineWriter::new(File::create(path)?);
+        let unix = (SystemTime::now().duration_since(UNIX_EPOCH)).unwrap_or_default();
+        let clocks = json!({"uptime": host_time(), "unix": unix.as_secs_f64()});
+        writeln!(file, "{clocks}")?;
+        let (lines, sent) = mpsc::channel();
+        thread::Builder::new()
+            .name("rheon-gpu-times".into())
+            .spawn(move || {
+                let failed = sent.iter().find_map(|sent| match sent {
+                    Sent::Line(line) => writeln!(file, "{line}").err(),
+                    Sent::Reached(reached) => {
+                        drop(reached);
+                        None
+                    }
+                });
+                // Nothing waits for this thread any more, as what waits may hold standard error.
+                drop(sent);
+                if let Some(error) = failed {
+                    eprintln!("GPU times, {shown}: {error}");
+                }
+            })?;
+        Ok(Self(Lines(lines)))
+    }
+
+    /// Where a queue notes its command buffers.
+    pub fn lines(&self) -> Lines {
+        self.0.clone()
+    }
+}
+
 impl Drop for Sink {
     fn drop(&mut self) {
-        drop(
-            self.lines
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
+        let (reached, waits) = mpsc::channel();
+        // Nothing is ever received: the wait ends when the writer gets there, or has stopped.
+        let _ = self.0.0.send(Sent::Reached(reached));
+        let _ = waits.recv();
     }
 }
 
@@ -112,8 +124,10 @@ mod tests {
             launches: vec!["fused_picked", "swiglu"],
             steps: 2,
         };
-        sink.note(queue, batch, &ran);
-        sink.note(queue, batch, &Ran { gpu: None, ..ran });
+        // Written once the sink has gone, though a queue may note more.
+        let lines = sink.lines();
+        lines.note(queue, batch, &ran);
+        lines.note(queue, batch, &Ran { gpu: None, ..ran });
         drop(sink);
         let text = fs::read_to_string(&path).unwrap();
         fs::remove_file(&path).unwrap();

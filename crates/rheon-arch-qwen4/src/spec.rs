@@ -49,22 +49,9 @@ pub type DenseChoices =
 /// A Qwen4 with experts on backend `B`, with weights in format `Q`, whose experts come from store `S`, built of its spec, its n-gram
 /// tables in memory or of rows `H` that the host gathers.
 ///
-/// Its model's pieces claim exact mode on the CPU:
+/// It is exact on the CPU:
 ///
 /// ```
-/// use rheon_arch_qwen4::Qwen4Choices;
-/// use rheon_backend_cpu::Backend;
-/// use rheon_core::Dense;
-/// use rheon_decoder::{ExactModel, spec::Described};
-///
-/// fn exact<M: ExactModel<Backend>>() {}
-/// exact::<Described<Qwen4Choices, Dense>>();
-/// ```
-///
-/// Its decoder doesn't: exact mode also asks its experts' route to claim it (`ExactRoutes`), as well as the way they run, its residuals
-/// and its terms, and its packed route claims nothing:
-///
-/// ```compile_fail,E0277
 /// use rheon_arch_qwen4::Qwen4;
 /// use rheon_backend_cpu::Backend;
 /// use rheon_core::{Dense, capability::ExactOn};
