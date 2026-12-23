@@ -323,6 +323,11 @@ same arithmetic, which give each row the same bytes.
 
 ## CUDA backend
 
+Build the runtime translation unit twice with the same NVRTC flags in a pinned ARM64 Linux
+container. Compare both PTX and assembled cubins by target and retain the assembler reports.
+[The offline check](../../crates/rheon-backend-cuda/README.md#compile-the-kernels-off-device)
+runs on a CPU. Only device tests can establish numerical agreement and runtime behavior.
+
 `backend-cuda` runs on a GPU with memory of its own, mainly to test which contracts hold off shared memory.
 
 - **Bindings.** `cudarc` on the driver API, with a pinned CUDA binding version and dynamic loading: the crate builds and passes clippy

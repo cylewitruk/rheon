@@ -49,6 +49,52 @@ let mut ready = Engine::for_model::<Glm5>()
 - **Open:** its device tests on a GPU, then what memory of its own changes, a real model, its profiles and a comparison
   ([#170](https://github.com/cylewitruk/rheon/issues/170)).
 
+## Compile the kernels off device
+
+### NVIDIA compiler and assembler
+
+On an ARM64 host with Docker, Bash, curl, shasum and unzip, run from the workspace root.
+
+```bash
+bash crates/rheon-backend-cuda/tools/native.sh sm_86 sm_89 sm_120
+```
+
+The script verifies NVIDIA's Linux ARM64 12.8.93 compiler wheels and uses a digest-pinned
+Python container with two CPUs, 2 GiB of memory and no network. Cache the wheels, Cargo
+dependencies and container image for offline use. NVRTC gets the runtime's translation
+unit and flags. Each target compiles twice. The script compares PTX and cubin bytes and
+prints their SHA-256 digests. See `target/cuda-12.8/sm_*/1.resources` for ptxas registers,
+stack and spills. Check the actual device target before profiling. Compiler reports cannot establish runtime cost.
+
+CI runs the scalar source fixture and NVIDIA builds on an ARM64 Linux CPU. The
+`cuda-compiler-reports` artifact contains flags, hashes and resource reports. The driver
+loads PTX at runtime. It can generate different machine code from the offline assembler.
+
+### Clang
+
+From the workspace root, use an LLVM Clang built with the NVPTX target. The setup command downloads two pinned NVIDIA
+archives, checks their SHA-256 digests and extracts CUDA 12.8 headers and `libdevice` under `target/`. It needs Bash,
+curl, shasum and unzip. Skip setup if `CUDA_PATH` names a local toolkit. On macOS with Homebrew LLVM:
+
+```bash
+bash crates/rheon-backend-cuda/tools/ptx.sh setup
+export CLANGXX="$(brew --prefix llvm)/bin/clang++"
+bash crates/rheon-backend-cuda/tools/ptx.sh sm_89 > kernels.ptx
+```
+
+Once Cargo's dependencies are cached, repeat the last command offline with `CARGO_NET_OFFLINE=true`. Use the same
+Clang version, toolkit and target when comparing PTX. The script sends the backend's full translation unit to Clang.
+The script supplies an empty cuRAND header for Clang's wrapper because these kernels use no cuRAND functions.
+
+Where NVRTC is installed, compile with the backend's own compiler options without opening a GPU:
+
+```bash
+cargo run --locked -p rheon-backend-cuda --example ptx -- compute_89 > nvrtc.ptx
+```
+
+Clang and NVRTC can emit different instructions. Neither build alone verifies the arithmetic.
+The backend compiles for the actual device on startup.
+
 ## To know
 
 - **Device tests** are `#[ignore = "needs a CUDA device"]`, and one `#[ignore = "needs two CUDA devices"]`. On a host with one GPU

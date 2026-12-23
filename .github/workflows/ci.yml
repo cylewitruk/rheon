@@ -37,6 +37,36 @@ jobs:
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
+  cuda-compile:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: warn
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Exercise scalar CUDA source on the host
+        run: |
+          c++ -std=c++20 -ffp-contract=off crates/rheon-backend-cuda/tools/base-host.cpp -o "$RUNNER_TEMP/base-host"
+          "$RUNNER_TEMP/base-host"
+      - name: Cache pinned NVIDIA archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/cuda-12.8/*.whl
+          key: cuda-linux-arm64-${{ hashFiles('crates/rheon-backend-cuda/tools/ptx.sh') }}
+      - name: Compare PTX and cubins from two builds per target
+        run: bash crates/rheon-backend-cuda/tools/native.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: cuda-compiler-reports
+          path: |
+            target/cuda-12.8/sm_*/*.resources
+            target/cuda-12.8/sm_*/*.sha256
+            target/cuda-12.8/native/*.flags
+
   lint:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -240,7 +270,7 @@ jobs:
   # The check that `main` requires: passes only if every job above did, or all were skipped as only Markdown changed.
   ci:
     if: always()
-    needs: [changes, lint, build, test, outside, features, linux-reads, linux-program, windows]
+    needs: [changes, cuda-compile, lint, build, test, outside, features, linux-reads, linux-program, windows]
     runs-on: ubuntu-latest
     steps:
       - run: |
