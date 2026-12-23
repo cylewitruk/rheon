@@ -19,8 +19,9 @@ use rheon_core::{
     TensorView, part_of, unknown_encoding,
 };
 use rheon_experts::Ways;
+use rheon_quant_fp::{BlockFloat, BlockLayout};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, Paletting, palette};
-use rheon_weights_safetensors::{Checkpoint, Places, write};
+use rheon_weights_safetensors::{Checkpoint, Laid, Places, header, write};
 
 use super::{Writing, verify, verify_among, write_with};
 
@@ -475,4 +476,57 @@ fn a_copy_that_lists_no_encodings_is_checked_as_kept_without_encoding() {
     let manifest = verify(&kept, &theirs, &source, &ways).unwrap();
     assert_eq!(manifest.encodings, Vec::<String>::new());
     assert_eq!(ENCODED.load(Ordering::Relaxed), 0);
+}
+
+/// Each part's bytes inverted, in the layout it had.
+#[derive(Clone, Copy, Debug)]
+struct Inverted;
+
+impl Encoding<BlockFloat> for Inverted {
+    fn encode(
+        &self,
+        layout: &BlockLayout,
+        _: [usize; 2],
+        parts: &[TensorView<'_>],
+    ) -> Result<Option<Encoded<BlockLayout>>> {
+        let inverted = |part: &TensorView<'_>| part.bytes().iter().map(|byte| !byte).collect();
+        Ok(Some((*layout, parts.iter().map(inverted).collect())))
+    }
+}
+
+/// An encoding that changes bytes alone leaves tensors of types without a [`DType`] theirs, and is told from keeping by the bytes.
+#[test]
+fn an_encoding_in_the_same_layout_keeps_its_tensors_raw_types() {
+    let dir = TempDir::new("inverted");
+    let source = dir.0.join("checkpoint");
+    fs::create_dir(&source).unwrap();
+    let (mut laid, mut data) = (Vec::new(), Vec::new());
+    for e in 0..2_u8 {
+        for (part, dtype, shape) in [("weight", "I8", [2, 32]), ("scale", "F8_E8M0", [2, 2])] {
+            let start = data.len() as u64;
+            data.resize(data.len() + shape[0] * shape[1], e + 100);
+            laid.push(Laid {
+                name: format!("e{e}.{part}"),
+                dtype: dtype.into(),
+                shape: shape.into(),
+                range: start..data.len() as u64,
+            });
+        }
+    }
+    let mut file = header(laid, &BTreeMap::new(), 8).unwrap();
+    file.extend(data);
+    fs::write(source.join("a.safetensors"), file).unwrap();
+    let format = BlockFloat {
+        block: [32, 32],
+        inputs: None,
+        experts: None,
+    };
+    let (theirs, ways) = (catalog::<One, _>(&format, &source), Ways::default());
+    let (copy, writing) = (dir.0.join("copy"), Writing::default());
+    write_with(&theirs, &source, &ways, &copy, &writing, &Inverted).unwrap();
+    let places = Places::read(&copy).unwrap();
+    assert_eq!(places.raw("e0.weight").unwrap().dtype, "I8");
+    assert_eq!(places.raw("e0.scale").unwrap().dtype, "F8_E8M0");
+    assert!(verify(&copy, &theirs, &source, &ways).is_err());
+    verify_among(&copy, &theirs, &source, &ways, &[Inverted]).unwrap();
 }

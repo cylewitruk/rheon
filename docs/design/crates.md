@@ -134,10 +134,12 @@ one it grew from, as `arch-qwen4` does on `arch-qwen35`. Which a release is, is 
   registering it with a model builds its lowerer for `A::Experts`, and the lowerer must say that it takes them
   (`Takes<X>`), so the two can't disagree, even on a backend that supports several formats. Settings come with the
   expert catalog, so there is one copy.
-- **Exactness is claimed by the model.** Each family of `layers` has an exact form (`ExactLinear`, `ExactMoe`,
-  `ExactResidual`, …): a marker that the implementation is deterministic and independent of batch width. A model's
-  crate implements `ExactOn<B>` where `B` and its parts have those (`arch-glm5` does). Neither the backend nor the
-  layer crate names the model, and Rust's orphan rules allow it. Fixtures still prove it.
+- **Exactness is claimed by the pieces.** Each family of `layers` has an exact form (`ExactLinear`, `ExactMoe`,
+  `ExactResidual`, …): a marker that the implementation is deterministic and independent of batch width. A piece claims
+  `ExactPiece<B, Q>` (`decoder`) where `B` has the forms it runs, in the crate that owns the piece; a model composed in
+  code is exact where each piece it chose claims it, and a model made by hand claims `ExactModel` itself (`arch-glm5`
+  does). Neither the backend nor the layer crate names the model, and Rust's orphan rules allow it. Fixtures still
+  prove it.
 - **Model-specific arithmetic is a value.** Where orders or roundings differ between models, the family takes them as
   a value (as `CombineOrder` and each family's arithmetic settings do), and the model supplies it.
 - **Values stay in core.** `Routing`, `Picks` and `CombineOrder` are what plan stages pass to each other; the families

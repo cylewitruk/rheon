@@ -3,20 +3,21 @@
 use std::{collections::BTreeMap, marker::PhantomData, ops::Deref, sync::Arc};
 
 use rheon_core::{
-    Backend, DType, DenseMatrix, Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertParams,
-    ExpertStore, Experts, HostMatrix as _, LayerNames, QuantFormat, RecordArithmetic, Result, Set,
-    TensorSource, WeightArithmetic,
+    Backend, DType, Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertParams, ExpertStore,
+    Experts, LayerNames, QuantFormat, RecordArithmetic, Result, Set, TensorSource,
+    WeightArithmetic,
 };
 use rheon_decoder::{
-    ConcatJoinParams, ConcatJoinWeights, Decoder, GatedWeights, Loaded, LoadedDraft, Model as _,
-    Part, Routed, TableParams, TableWeights,
+    ConcatJoinParams, ConcatJoinWeights, Decoder, Gated, GatedWeights, Loaded, LoadedDraft,
+    Model as _, Part, Routed, TableParams, TableWeights,
+    spec::{DescribesShortcut as _, HyperSpec, LoadCx, LoadFeed, LoadMixer as _, LoadShortcut},
 };
 use rheon_experts::Home;
 use rheon_layers::{
-    attn::{IndexWeights, LatentWeights},
+    attn::LatentWeights,
     base::{
         Add, BiasedLinear, CopyRows, Embedding, Linear, NoTerm, RmsNorm,
-        load::{self, check_matrix, f32s, values},
+        load::{self, f32s, values},
     },
     ffn::{FeedForward, SwigluParams, SwigluWeights},
     moe::{
@@ -34,10 +35,11 @@ use rheon_mixers::Or;
 use rheon_states::{PooledParams, RecurrentParams, RowsParams};
 
 use crate::{
-    AttentionKind, Config, FeedForwardKind, Glm,
+    Config, FeedForwardKind, Glm,
     choices::Choices,
     glm::{number, writes},
-    mixers::{DeltaLayer, LatentLayer, LatentParts, delta_params, latent_params},
+    mixers::{self, DeltaLayer, LatentLayer, LatentParts},
+    spec,
 };
 
 /// Where its tensors' names are, as its authors have them.
@@ -204,180 +206,16 @@ impl<'a, B, Q, T> Deref for Loader<'a, B, Q, T> {
 }
 
 impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
-    /// A feed-forward layer. The reference stacks its gate and up into one matrix, if they have one layout.
-    fn swiglu(
+    /// How sublayer `part` (`attn` or `ffn`) of the layer named `layer` enters the streams, loaded by `hyper`, its description.
+    fn residual(
         &self,
-        name: &str,
-        params: SwigluParams,
-    ) -> Result<(SwigluParams, SwigluWeights<B::Matrix>)> {
-        let (hidden, inner) = (params.hidden, params.intermediate);
-        let [gate, up, down] = ["gate", "up", "down"].map(|part| format!("{name}.{part}_proj"));
-        let layout = |name: &str| {
-            let stored = self.format.matrix(self.source, name, Some(hidden))?;
-            Ok::<_, Error>(stored.layout())
-        };
-        let params = SwigluParams {
-            stacked: layout(&gate)? == layout(&up)?,
-            ..params
-        };
-        let weights = SwigluWeights {
-            gate: self.matrix(&gate, inner, hidden)?,
-            up: self.matrix(&up, inner, hidden)?,
-            down: self.matrix(&down, hidden, inner)?,
-        };
-        Ok((params, weights))
-    }
-
-    fn residual(&self, p: &Config, layer: &str, part: &str, norm: &str) -> Result<HyperWeights<B>> {
-        let mixes = p.hyper().mixes();
-        let width = p.streams * p.hidden;
-        Ok(HyperWeights {
-            norm: self.tensor(&format!("{layer}.{norm}.weight"), &[p.hidden])?,
-            mix: self.tensor(&format!("{layer}.hc_{part}_fn"), &[mixes, width])?,
-            base: self.tensor(&format!("{layer}.hc_{part}_base"), &[mixes])?,
-            scale: self.tensor(&format!("{layer}.hc_{part}_scale"), &[3])?,
-        })
-    }
-
-    fn delta(
-        &self,
-        p: &Arc<Config>,
-        name: &str,
-    ) -> Result<(DeltaLayer, DeltaWeights<B::Matrix, B>)> {
-        let m = |part: &str, rows, cols| self.matrix(&format!("{name}.{part}"), rows, cols);
-        let (heads, dim) = (p.delta.heads, p.delta.dim);
-        // The convolutions of `q`, `k` and `v`, stored channel by channel, become rows of one tap each.
-        let (taps, width) = (p.delta.taps, p.delta.width());
-        let mut channels = Vec::new();
-        for part in ["q", "k", "v"] {
-            let name = format!("{name}.{part}_conv1d.weight");
-            channels.extend(self.values(&name, &[width, taps])?);
-        }
-        let conv: Vec<f32> = (0..taps)
-            .flat_map(|tap| channels.iter().skip(tap).step_by(taps))
-            .copied()
-            .collect();
-        let decay = self.values(&format!("{name}.A_log"), &[heads])?;
-        let decay: Vec<f32> = decay.iter().map(|a| a.exp()).collect();
-        // Head by head, flat or not.
-        let bias = format!("{name}.dt_bias");
-        let bias = self
-            .values(&bias, &[width])
-            .or_else(|_| self.values(&bias, &[heads, dim]))?;
-        let rank = |part: &str| self.rank(&format!("{name}.{part}"), p.hidden);
-        let (f, g) = (rank("f_a_proj")?, rank("g_a_proj")?);
-        let weights = DeltaWeights {
-            q: m("q_proj", width, p.hidden)?,
-            k: m("k_proj", width, p.hidden)?,
-            v: m("v_proj", width, p.hidden)?,
-            f_a: m("f_a_proj", f, p.hidden)?,
-            f_b: m("f_b_proj", width, f)?,
-            g_a: m("g_a_proj", g, p.hidden)?,
-            g_b: m("g_b_proj", width, g)?,
-            b: m("b_proj", heads, p.hidden)?,
-            o: m("o_proj", p.hidden, width)?,
-            conv: self.f32s(&conv)?,
-            decay: self.f32s(&decay)?,
-            bias: self.f32s(&bias)?,
-            norm: self.tensor(&format!("{name}.o_norm.weight"), &[dim])?,
-        };
-        let params = DeltaLayer {
-            config: Arc::clone(p),
-        };
-        Ok((params, weights))
-    }
-
-    fn latent(
-        &self,
-        p: &Arc<Config>,
-        name: &str,
-    ) -> Result<(LatentLayer, LatentWeights<B::Matrix, B>)> {
-        let m = |part: &str, rows, cols| self.matrix(&format!("{name}.{part}"), rows, cols);
-        let t = |part: &str, shape: &[usize]| self.tensor(&format!("{name}.{part}"), shape);
-        let index = p
-            .latent
-            .index
-            .ok_or_else(|| Error::InvalidConfig("no index".into()))?;
-        // Each head's rows are its key matrix, then its value matrix.
-        let kv_name = format!("{name}.kv_b_proj");
-        let kv = (self.format).matrix(self.source, &kv_name, Some(p.latent.latent))?;
-        let (query, value) = (p.latent.query, p.latent.value);
-        let per = query + value;
-        check_matrix(
-            &kv_name,
-            kv.shape(),
-            [p.latent.heads * per, p.latent.latent],
-        )?;
-        let (mut keys, mut values) = (Vec::new(), Vec::new());
-        for head in 0..p.latent.heads {
-            let at = head * per;
-            keys.push(self.backend.matrix(&kv.rows(at..at + query)?)?);
-            values.push(self.backend.matrix(&kv.rows(at + query..at + per)?)?);
-        }
-        let gate_name = format!("{name}.indexer.index_kpool_compress_gate");
-        let gate = self.source.require(&gate_name)?;
-        let gate = DenseMatrix::new(gate)?;
-        check_matrix(&gate_name, gate.shape(), [index.dim, p.hidden])?;
-        let rank = self.rank(&format!("{name}.q_a_proj"), p.hidden)?;
-        if let Some(want) = p.query_rank.filter(|want| *want != rank) {
-            return Err(Error::Shape(format!(
-                "{name}.q_a_proj has rank {rank}, not {want}"
-            )));
-        }
-        let (heads, latent) = (p.latent.heads, p.latent.latent);
-        let weights = LatentWeights {
-            q_a: m("q_a_proj", rank, p.hidden)?,
-            q_norm: t("q_a_layernorm.weight", &[rank])?,
-            q_b: m("q_b_proj", heads * query, rank)?,
-            kv_a: m("kv_a_proj_with_mqa", latent, p.hidden)?,
-            kv_norm: t("kv_a_layernorm.weight", &[latent])?,
-            keys,
-            values,
-            o: m("o_proj", p.hidden, heads * value)?,
-            index: Some(IndexWeights {
-                query: m("indexer.wq_b", index.heads * index.dim, rank)?,
-                key: m("indexer.wk", index.dim, p.hidden)?,
-                key_norm: t("indexer.k_norm.weight", &[index.dim])?,
-                key_bias: t("indexer.k_norm.bias", &[index.dim])?,
-                weight: m("indexer.weights_proj", index.heads, p.hidden)?,
-                gate: self.backend.matrix(&Q::unquantized(gate))?,
-                offsets: t(
-                    "indexer.index_kpool_compress_ape",
-                    &[index.block, index.dim],
-                )?,
-            }),
-        };
-        let params = LatentLayer {
-            config: Arc::clone(p),
-        };
-        Ok((params, weights))
-    }
-
-    /// Layer `layer`'s attention, of its kind: its settings and weights.
-    fn attention(&self, p: &Arc<Config>, layer: usize) -> Result<MixerOf<B::Matrix, B>> {
-        let name = format!("{PREFIX}layers.{layer}.self_attn");
-        Ok(match p.kinds(layer).0 {
-            AttentionKind::Delta => {
-                let (params, weights) = self.delta(p, &name)?;
-                (Or::First(params), Or::First(weights))
-            }
-            AttentionKind::Latent => {
-                let (params, weights) = self.latent(p, &name)?;
-                (Or::Second(params), Or::Second(weights))
-            }
-        })
-    }
-
-    /// Layer `layer`'s dense layer, or its shared experts, if it has either.
-    fn feed(&self, p: &Config, layer: usize) -> Result<Option<FeedOf<B::Matrix, B>>> {
-        let name = format!("{PREFIX}layers.{layer}.mlp");
-        let parent = match (p.kinds(layer).1, p.shared_experts) {
-            (FeedForwardKind::Dense, _) => name,
-            (FeedForwardKind::Experts, 0) => return Ok(None),
-            (FeedForwardKind::Experts, _) => format!("{name}.shared_experts"),
-        };
-        let (params, weights) = self.swiglu(&parent, p.feed_forward(layer))?;
-        Ok(Some((params, GatedWeights::Plain(weights))))
+        c: &Config,
+        hyper: &HyperSpec,
+        layer: &str,
+        part: &str,
+    ) -> Result<HyperWeights<B>> {
+        let mut cx = LoadCx::new(self.0, c.dtype, c.hidden);
+        LoadShortcut::<_, _, HyperConnections>::entry(hyper, &mut cx, &format!("{layer}.{part}"))
     }
 
     /// Layer `layer`'s router, if it has experts.
@@ -424,6 +262,42 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
             join: self.matrix(&format!("{name}.eh_proj"), p.hidden, 2 * p.hidden)?,
         };
         Ok(((params, weights), norm("shared_head.norm")?))
+    }
+}
+
+impl<B, Q, T> Loader<'_, B, Q, T>
+where
+    B: FeedForward<Q> + BiasedLinear<Q>,
+    Q: QuantFormat,
+    T: TensorSource,
+{
+    /// Layer `layer`'s dense layer, or its shared experts, if it has either, loaded by its description.
+    fn feed(&self, c: &Config, layer: usize) -> Result<Option<FeedOf<B::Matrix, B>>> {
+        let kind = c.kinds(layer).1;
+        let Some(feed) = spec::feed(c, kind) else {
+            return Ok(None);
+        };
+        let name = format!("{PREFIX}layers.{layer}.mlp");
+        let name = match kind {
+            FeedForwardKind::Dense => name,
+            FeedForwardKind::Experts => format!("{name}.shared_experts"),
+        };
+        let mut cx = LoadCx::new(self.0, c.dtype, c.hidden);
+        LoadFeed::<_, _, Gated>::load(&feed, &mut cx, &name).map(Some)
+    }
+}
+
+impl<B, Q, T> Loader<'_, B, Q, T>
+where
+    B: DeltaAttention<Q> + LatentParts<Q>,
+    Q: QuantFormat,
+    T: TensorSource,
+{
+    /// Layer `layer`'s attention, of its kind, loaded by its description: its settings and weights.
+    fn attention(&self, c: &Config, layer: usize) -> Result<MixerOf<B::Matrix, B>> {
+        let name = format!("{PREFIX}layers.{layer}.self_attn");
+        let mut cx = LoadCx::new(self.0, c.dtype, c.hidden);
+        mixers::attention(c, layer)?.load(&mut cx, &name)
     }
 }
 
@@ -681,8 +555,7 @@ where
     D: RunsRouted<B, P::Experts, P::Route>,
 {
     config.validate()?;
-    let config = Arc::new(config);
-    let c = &*config;
+    let c = &config;
     let layers = c.layers.len();
     // The first layer that guesses, if guessing is on.
     let guessing = Glm::<P>::draft(c)?.is_some();
@@ -691,6 +564,7 @@ where
         check_experts::<P::Experts>(c, &catalog, layer)?;
     }
     let (trunk, drafting) = (own.loader(&*backend), drafts.loader(&*backend));
+    let hyper = spec::hyper(c);
 
     // Each layer's attention and what follows it, with their hyper-connections, and the routers of those with experts.
     let mut parts = Vec::with_capacity(2 * layers);
@@ -698,10 +572,10 @@ where
     for layer in 0..layers {
         let name = format!("{PREFIX}layers.{layer}");
         let residuals = [
-            trunk.residual(c, &name, "attn", "input_layernorm")?,
-            trunk.residual(c, &name, "ffn", "post_attention_layernorm")?,
+            trunk.residual(c, &hyper, &name, "attn")?,
+            trunk.residual(c, &hyper, &name, "ffn")?,
         ];
-        let (both, gate) = layer_parts::<B, P, _, _>(&trunk, &config, layer, residuals)?;
+        let (both, gate) = layer_parts::<B, P, _, _>(&trunk, c, layer, residuals)?;
         parts.extend(both);
         if let Some(gate) = gate {
             routers.insert(number(layer)?, gate);
@@ -730,7 +604,7 @@ where
         None => None,
         Some(layer) => {
             let residuals = drafting.plain(c, layer)?;
-            let (both, gate) = layer_parts::<B, P, _, _>(&drafting, &config, layer, residuals)?;
+            let (both, gate) = layer_parts::<B, P, _, _>(&drafting, c, layer, residuals)?;
             if let Some(gate) = gate {
                 routers.insert(number(layer)?, gate);
             }
@@ -752,7 +626,7 @@ where
     let loaded = Loaded {
         states,
         parts,
-        shortcut: c.hyper(),
+        shortcut: hyper.params(c.dtype, hidden),
         last: trunk.tensor(&format!("{PREFIX}norm.weight"), &[hidden])?,
         ends,
         draft,
@@ -765,14 +639,14 @@ where
         routers,
         routed,
     };
-    Decoder::with_experts(backend, Config::clone(c), loaded, experts)
+    Decoder::with_experts(backend, config, loaded, experts)
 }
 
 /// Layer `layer`'s attention and what follows it, joining the streams by `residuals`, and its gate if it has experts.
 #[expect(clippy::type_complexity, reason = "a layer's two parts and its gate")]
 fn layer_parts<B, P, K, T>(
     loader: &Loader<'_, B, Quant<P>, T>,
-    config: &Arc<Config>,
+    config: &Config,
     layer: usize,
     [first, second]: [K::Weights<B>; 2],
 ) -> Result<(
@@ -803,13 +677,13 @@ where
     ))
 }
 
-/// What layer `layer` of a model of `config` keeps, as its attention's kind says.
+/// What layer `layer` of a model of `c` keeps, as its attention's description says.
 fn layer_state(
-    config: &Config,
+    c: &Config,
     layer: usize,
 ) -> Result<Or<RecurrentParams, (RowsParams, PooledParams)>> {
-    Ok(match config.kinds(layer).0 {
-        AttentionKind::Delta => Or::First(delta_params(config)),
-        AttentionKind::Latent => Or::Second(latent_params(config)?),
+    Ok(match mixers::attention(c, layer)? {
+        Or::First(delta) => Or::First(delta.layer(c.dtype, c.hidden).state()?),
+        Or::Second(latent) => Or::Second(latent.layer(c.dtype, c.hidden).state()?),
     })
 }

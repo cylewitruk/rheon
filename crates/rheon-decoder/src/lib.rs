@@ -24,7 +24,7 @@ pub use draft::{
     NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms, StreamJoinWeights,
 };
 pub use ends::{Copied, Ends, EndsSlots, Picking, Table, TableParams, TableWeights, Whole};
-pub use exact::ExactModel;
+pub use exact::{ExactModel, ExactPiece};
 pub use experts::{ExpertPart, NoExperts, Routed};
 pub use feed::{
     Feed, FeedBack, FeedSlots, Gated, GatedWeights, NoFeed, Scaled, ScaledParams, ScaledWeights,

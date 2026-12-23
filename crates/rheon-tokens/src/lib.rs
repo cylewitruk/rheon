@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env, fmt, fs,
     path::{Path, PathBuf},
 };
@@ -60,8 +60,8 @@ pub enum Specials {
 /// A checkpoint's tokenizer.
 pub struct Tokens {
     kind: Kind,
-    /// Each id's bytes; none for a hole in the vocabulary.
-    bytes: Vec<Option<Vec<u8>>>,
+    /// Each id's bytes.
+    bytes: Table,
     /// Ids whose spelling is one token outside the ordinary vocabulary: added and special tokens.
     added: HashMap<String, u32>,
     /// Ids of special tokens.
@@ -82,6 +82,7 @@ impl fmt::Debug for Tokens {
         f.debug_struct("Tokens")
             .field("kind", &kind)
             .field("ids", &self.bytes.len())
+            .field("tokens", &self.count())
             .finish_non_exhaustive()
     }
 }
@@ -106,9 +107,8 @@ impl Tokens {
         let tokenizer: tokenizers::Tokenizer = text
             .parse()
             .map_err(|error: tokenizers::Error| Error::Format(error.to_string()))?;
-        let size = tokenizer.get_vocab_size(true);
         let unicode = unicode_to_byte();
-        let mut bytes = vec![None; size];
+        let mut bytes = BTreeMap::new();
         let added_tokens = tokenizer.get_added_tokens_decoder();
         for (spelling, id) in tokenizer.get_vocab(false) {
             let raw: Option<Vec<u8>> = spelling.chars().map(|c| unicode.get(&c).copied()).collect();
@@ -122,12 +122,12 @@ impl Tokens {
                     )));
                 }
             };
-            *slot(&mut bytes, id)? = Some(raw);
+            bytes.insert(id, raw);
         }
         let mut added = HashMap::new();
         let mut special = HashSet::new();
         for (id, token) in added_tokens {
-            *slot(&mut bytes, id)? = Some(token.content.clone().into_bytes());
+            bytes.insert(id, token.content.clone().into_bytes());
             added.insert(token.content.clone(), id);
             if token.special {
                 special.insert(id);
@@ -135,7 +135,7 @@ impl Tokens {
         }
         Ok(Self {
             kind: Kind::Json(Box::new(tokenizer)),
-            bytes,
+            bytes: Table::new(bytes)?,
             added,
             special,
         })
@@ -167,17 +167,11 @@ impl Tokens {
             ranks.insert(token, rank);
         }
         let specials: FxHashMap<String, u32> = specials.into_iter().collect();
-        let size = ranks
-            .values()
-            .chain(specials.values())
-            .max()
-            .map_or(0, |&id| id as usize + 1);
-        let mut bytes = vec![None; size];
-        for (token, &rank) in &ranks {
-            *slot(&mut bytes, rank)? = Some(token.clone());
-        }
+        let mut bytes: BTreeMap<u32, Vec<u8>> = (ranks.iter())
+            .map(|(token, &rank)| (rank, token.clone()))
+            .collect();
         for (spelling, &id) in &specials {
-            *slot(&mut bytes, id)? = Some(spelling.clone().into_bytes());
+            bytes.insert(id, spelling.clone().into_bytes());
         }
         let names = specials.keys().cloned().collect();
         let core = CoreBPE::new(ranks, specials.clone(), pattern)
@@ -185,7 +179,7 @@ impl Tokens {
         let special = specials.values().copied().collect();
         Ok(Self {
             kind: Kind::Ranked(Box::new(core), names),
-            bytes,
+            bytes: Table::new(bytes)?,
             added: specials.into_iter().collect(),
             special,
         })
@@ -231,15 +225,12 @@ impl Tokens {
 
     /// An id's bytes; none for an id not in the vocabulary.
     pub fn bytes(&self, id: u32) -> &[u8] {
-        self.bytes
-            .get(id as usize)
-            .and_then(Option::as_deref)
-            .unwrap_or_default()
+        self.bytes.get(id).unwrap_or_default()
     }
 
     /// Whether `id` is in the vocabulary: below [`len`](Self::len) and not a hole in it.
     pub fn contains(&self, id: u32) -> bool {
-        self.bytes.get(id as usize).is_some_and(Option::is_some)
+        self.bytes.get(id).is_some()
     }
 
     /// An id's spelling in the vocabulary, as `tokenizer.json` writes it (a byte-level token's characters, an added token's
@@ -268,7 +259,23 @@ impl Tokens {
 
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.bytes.len() == 0
+    }
+
+    /// How many tokens there are, as the tokenizer counts them: for a `tokenizer.json`, its vocabulary's entries and the added tokens
+    /// outside it (transformers' `len(tokenizer)`); for ranked BPE, the ids that are tokens. Neither need be [`len`](Self::len) nor
+    /// the number of [`ids`](Self::ids): a gap in the ids makes it fewer than the first, and an added token numbered onto a
+    /// vocabulary token's id more than the second.
+    pub fn count(&self) -> usize {
+        match &self.kind {
+            Kind::Json(tokenizer) => tokenizer.get_vocab_size(true),
+            Kind::Ranked(..) => self.bytes.count(),
+        }
+    }
+
+    /// Each id that is a token and its bytes, in order of id.
+    pub fn ids(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        self.bytes.iter()
     }
 
     /// A decoder that releases text as it becomes whole.
@@ -370,10 +377,69 @@ pub fn cached(repo: &str, revision: &str) -> PathBuf {
         .join(revision)
 }
 
-fn slot(bytes: &mut [Option<Vec<u8>>], id: u32) -> Result<&mut Option<Vec<u8>>> {
-    bytes
-        .get_mut(id as usize)
-        .ok_or_else(|| Error::Format(format!("id {id} past the vocabulary")))
+/// Each id's bytes: a row for every id up to the highest, a hole none; or, where holes would outnumber the tokens, the tokens alone,
+/// so that what it holds grows with the tokens, not with their ids.
+enum Table {
+    Dense {
+        rows: Vec<Option<Vec<u8>>>,
+        count: usize,
+    },
+    Sparse {
+        tokens: BTreeMap<u32, Vec<u8>>,
+        len: usize,
+    },
+}
+
+impl Table {
+    fn new(tokens: BTreeMap<u32, Vec<u8>>) -> Result<Self> {
+        let len = match tokens.last_key_value() {
+            None => 0,
+            Some((&id, _)) => (usize::try_from(id).ok())
+                .and_then(|id| id.checked_add(1))
+                .ok_or_else(|| Error::Format(format!("id {id} past what this host addresses")))?,
+        };
+        if len > tokens.len().saturating_mul(2) {
+            return Ok(Self::Sparse { tokens, len });
+        }
+        let (mut rows, count) = (vec![None; len], tokens.len());
+        for (id, bytes) in tokens {
+            rows[id as usize] = Some(bytes);
+        }
+        Ok(Self::Dense { rows, count })
+    }
+
+    fn get(&self, id: u32) -> Option<&[u8]> {
+        match self {
+            Self::Dense { rows, .. } => rows.get(id as usize)?.as_deref(),
+            Self::Sparse { tokens, .. } => tokens.get(&id).map(Vec::as_slice),
+        }
+    }
+
+    /// One past the highest id.
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense { rows, .. } => rows.len(),
+            Self::Sparse { len, .. } => *len,
+        }
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            Self::Dense { count, .. } => *count,
+            Self::Sparse { tokens, .. } => tokens.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        let (rows, tokens) = match self {
+            Self::Dense { rows, .. } => (rows.as_slice(), None),
+            Self::Sparse { tokens, .. } => (&[][..], Some(tokens)),
+        };
+        let dense = (rows.iter().enumerate())
+            .filter_map(|(id, row)| Some((u32::try_from(id).ok()?, row.as_deref()?)));
+        let sparse = (tokens.into_iter().flatten()).map(|(&id, bytes)| (id, bytes.as_slice()));
+        dense.chain(sparse)
+    }
 }
 
 /// Byte-level BPE's characters back to their bytes: GPT-2's map, which writes the printable bytes as themselves and the others as

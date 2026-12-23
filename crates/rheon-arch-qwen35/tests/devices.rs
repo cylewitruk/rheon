@@ -218,7 +218,19 @@ macro_rules! on_each_device {
 
 #[cfg(target_os = "macos")]
 mod metal {
-    on_each_device!(rheon_backend_metal::Backend::new().unwrap());
+    use rheon_arch_qwen35::Qwen35;
+    use rheon_backend_metal::Backend;
+    use rheon_core::{Dense, capability::ExactOn};
+    use rheon_experts::Resident;
+
+    on_each_device!(Backend::new().unwrap());
+
+    /// The model claims it on Metal, as its cut tests show.
+    #[test]
+    fn the_model_is_exact() {
+        fn exact<A: ExactOn<Backend>>() {}
+        exact::<Qwen35<Backend, Dense, Resident<Backend>>>();
+    }
 }
 
 mod cuda {

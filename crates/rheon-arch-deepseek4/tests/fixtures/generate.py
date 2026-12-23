@@ -86,6 +86,8 @@ def made_up_tokenizer() -> str:
         merges.append(f"{spell(left)} {spell(right)}")
         vocab.setdefault(spell(merged), len(vocab) + 3)
     specials = ["<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜▁pad▁｜>"]
+    # In the vocabulary too: `tokenizers` numbers an added token outside it from its size, whatever id it is given.
+    vocab = {**{s: i for i, s in enumerate(specials)}, **vocab}
     added = [
         {"id": i, "content": s, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
         for i, s in enumerate(specials)
@@ -383,7 +385,9 @@ runs = {}
 captured = defaultdict(lambda: defaultdict(list))
 record(net, lambda at, name, rows: captured[name][at].append(rows))
 
-mprompt = [0] + encode(" the cafe") + [2] + encode(" THE  é the cafe") + encode("the") + encode(" café") + [35, 35]
+# "!THE", not " THE": with that, an index's scores tie at a cutoff. Of the characters without a tie, one after which every row's logits are
+# the authors' within a rounding on rheon's CPU, whose mixes add in another order.
+mprompt = [0] + encode(" the cafe") + [2] + encode("!THE  é the cafe") + encode("the") + encode(" café") + [35, 35]
 mafter = encode(" CAFÉ the") + [2, 1]
 mtokens = mprompt + mafter
 with torch.inference_mode():

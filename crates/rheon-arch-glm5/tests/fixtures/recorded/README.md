@@ -20,3 +20,7 @@ From revision `6a3bb61`, with GLM-5's latent attention moved onto its shared par
 of the steps about GLM-5's own `topk` writes by parts, on the GPU and the CPU, in each profile (`latent_parts_*`, `tests/latent`):
 its output and each sequence's latents, index keys, gates and pooled keys. They are also the bytes of the whole latent-attention op
 that each backend had then, as tests since removed checked.
+
+From revision `f261fc4`, before the model's hyper-connections and feeds were loaded by their descriptions, the same way: the made-up
+model's logits, as in `glm5_*_{metal,cpu}`, in a third kind, 4-bit but for its dense layer's up, stored as it is, so that that
+layer's gate and up are laid out apart and its shared experts' alike (`glm5_*_Mixed_*`).

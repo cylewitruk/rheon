@@ -6,7 +6,7 @@ use std::fmt;
 
 use rheon_core::{Error, Result};
 use rheon_layers::{
-    attn::{Frequencies, Softmax as Combine, sources::All},
+    attn::{Frequencies, PooledIndex, Softmax as Combine, sources::All},
     embed::NGramHash,
     moe::{
         Best, Fused, OfScores, Packed, Parted, Raw, RoundedSoftmax, Sigmoid, Softmax, SqrtSoftplus,
@@ -22,11 +22,12 @@ use serde_json::json;
 pub use serde_json::{Map, Value};
 
 use super::{
-    Choices, Declaration, Desc, Describe, ExpertsChoice, ExpertsSpec, FusedSpec, GatedSpec,
-    GroupedSpec, Resolved, RouteSpec, TokenTable,
+    Choices, Declaration, Desc, Describe, ExpertsChoice, ExpertsSpec, GatedSpec, GroupedSpec,
+    Resolved, RouteSpec, TokenTable,
 };
 use crate::{
-    Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin, Table, Work,
+    ConcatJoin, Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin,
+    Table, Work,
 };
 
 /// What piece it is and what it computes, written for another rank to compare. Asked only of a model run over ranks.
@@ -103,7 +104,7 @@ where
             Shortcut: Compared,
             Ends: Compared,
             Join: Compared,
-            Experts: Compared + ExpertsChoice<Route: Compared>,
+            Experts: Compared + ExpertsChoice<Route: Compared, Expert: Compared>,
         >,
 {
     fn compared(resolved: &Resolved<Self>) -> Value {
@@ -133,10 +134,16 @@ where
     }
 }
 
-/// Each of `declared`'s pieces, as compared: experts with their key.
+/// Each of `declared`'s pieces, as compared: experts with their key; those declared for their records alone by their expert alone, as
+/// no part runs their router.
 fn declarations<C>(declared: &[Declaration<C>]) -> Vec<Value>
 where
-    C: Choices<Mixer: Compared, Feed: Compared, Tokens: Compared, Experts: Compared>,
+    C: Choices<
+            Mixer: Compared,
+            Feed: Compared,
+            Tokens: Compared,
+            Experts: Compared + ExpertsChoice<Expert: Compared>,
+        >,
 {
     (declared.iter())
         .map(|declaration| match declaration {
@@ -154,6 +161,13 @@ where
             }
             Declaration::Tokens(declared) => {
                 json!({ "tokens": tree::<C::Tokens>(&declared.piece) })
+            }
+            Declaration::Records(declared) => {
+                let expert = C::Experts::expert(&declared.piece);
+                json!({
+                    "records": tree::<<C::Experts as ExpertsChoice>::Expert>(expert),
+                    "key": declared.key,
+                })
             }
         })
         .collect()
@@ -395,14 +409,24 @@ impl Compared for RmsHeads {
     }
 }
 
+/// A pooled index, as compared: each of its sizes, and whether a row reads its unfinished block.
+pub fn pooled_index(index: &PooledIndex) -> Value {
+    json!({
+        "heads": index.heads,
+        "dim": index.dim,
+        "topk": index.topk,
+        "block": index.block,
+        "tail": index.tail,
+    })
+}
+
 /// Its index, the frequencies it turns by, and its norms.
 impl Compared for Indexed {
     const PIECE: &'static str = "indexed";
 
     fn compared(desc: &Self::Description) -> Value {
-        let i = &desc.index;
         json!({
-            "index": { "heads": i.heads, "dim": i.dim, "topk": i.topk, "block": i.block, "tail": i.tail },
+            "index": pooled_index(&desc.index),
             "frequencies": frequencies(&desc.frequencies),
             "eps": exact(desc.eps),
             "norm": named(&desc.norm),
@@ -432,7 +456,7 @@ fn gated(desc: &GatedSpec) -> Value {
     json!({
         "intermediate": desc.intermediate,
         "clamp": desc.clamp.map(exact),
-        "stacked": desc.stacked,
+        "gate_up": named(&desc.gate_up),
         "arithmetic": named(&desc.arithmetic),
         "biased": desc.biased,
         "weights": named(&desc.weights),
@@ -512,6 +536,19 @@ impl Compared for StreamJoin {
 
     fn compared(desc: &Self::Description) -> Value {
         json!({ "streams": desc.streams, "eps": exact(desc.eps), "norm": named(&desc.norm) })
+    }
+}
+
+/// Its norms, its residual, which is its own, and its product's weights.
+impl Compared for ConcatJoin {
+    const PIECE: &'static str = "concat_join";
+
+    fn compared(desc: &Self::Description) -> Value {
+        json!({
+            "eps": exact(desc.eps),
+            "residual": tree::<Plain>(&desc.residual),
+            "weights": named(&desc.weights),
+        })
     }
 }
 
@@ -604,15 +641,12 @@ impl<S: ComparedKind, P: Compared, W: Compared> Compared for Packed<S, P, W> {
     }
 }
 
+/// As the route it computes, a sigmoid's best picks weighed of their scores; named apart, as its kernel isn't that route's parts.
 impl Compared for Fused {
     const PIECE: &'static str = "fused";
 
-    fn compared(desc: &FusedSpec) -> Value {
-        json!({
-            "normalize": named(&desc.normalize),
-            "scale": exact(desc.scale),
-            "order": named(&desc.order),
-        })
+    fn compared(desc: &Self::Description) -> Value {
+        route::<Sigmoid, Best, OfScores>(desc)
     }
 }
 
@@ -640,7 +674,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::spec::{GatedStreamsSpec, HyperSpec, IndexedSpec, NormWeight, RmsHeadsSpec};
+    use crate::spec::{GateUp, GatedStreamsSpec, HyperSpec, IndexedSpec, NormWeight, RmsHeadsSpec};
 
     /// A piece of one's own whose settings hold a `piece`.
     struct Claims;
@@ -730,6 +764,29 @@ mod tests {
     }
 
     #[test]
+    fn a_gated_feeds_stacking_is_compared_as_described() {
+        let gated = |gate_up| {
+            tree::<Gated>(&GatedSpec {
+                gate_up,
+                ..GatedSpec::new(8, SwigluArithmetic::DEFAULT)
+            })
+        };
+        let choices = [GateUp::Apart, GateUp::Stacked, GateUp::AsLaidOut];
+        for here in choices {
+            agree(&gated(here), &sent(&gated(here))).unwrap();
+        }
+
+        // Each pair of choices differs at the choice, not at what a checkpoint lays out.
+        for (at, here) in choices.into_iter().enumerate() {
+            for there in choices.into_iter().skip(at + 1) {
+                let error = agree(&gated(here), &sent(&gated(there))).unwrap_err();
+                let path = format!("at `settings.gate_up`: \"{here:?}\" here, \"{there:?}\" there");
+                assert_matches!(error, Error::InvalidConfig(m) if m.contains(&path));
+            }
+        }
+    }
+
+    #[test]
     fn the_first_difference_is_named_by_its_path() {
         let here = json!({ "rows": "F32", "declarations": [{ "feed": { "intermediate": 8 } }], "stops": [1], "beside": null });
         agree(&here, &here.clone()).unwrap();
@@ -794,6 +851,10 @@ mod tests {
             };
             tree::<GatedStreams>(&spec)
         };
+        // The index, each of its settings by name.
+        let index = json!({ "heads": 2, "dim": 4, "topk": 4, "block": 2, "tail": true });
+        assert_eq!(indexed(NormWeight::AsApplied)["settings"]["index"], index);
+
         let both = [NormWeight::AsApplied, NormWeight::LessOne];
         for [applied, less_one] in [both.map(heads), both.map(indexed), both.map(streams)] {
             agree(&applied, &sent(&applied)).unwrap();

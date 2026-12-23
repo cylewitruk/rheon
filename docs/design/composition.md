@@ -14,7 +14,7 @@ or configuration is checked when the engine is made, and numerical promises are 
 | `ExpertParallel` (`rheon-parallel-expert`): experts run on the rank that owns them; activations travel | links that send requests (`L: Requests`), a store for this rank's experts (`S: ExpertStore<B>`), a backend that combines (`MoeCombine`) and runs the model's experts; its lowerer takes only the experts it was made for | the model has experts; a link to every rank the placement names |
 | `Lookahead` (`rheon-predict`): guesses later layers' experts | a store (`S: ExpertStore<B>`) | the routers of the layers it guesses |
 | Guessing ahead with the model's own layer | the model drives drafts (`Drive<B>`, its `Draft`) | |
-| Exact arithmetic | the model is exact on this backend (`A: ExactOn<B>`), which its crate implements where `B` has the exact form of every family it uses | |
+| Exact arithmetic | the model is exact on this backend (`A: ExactOn<B>`), which whoever composes it implements where its pieces and the exact forms of `B`'s families it uses claim it | |
 | A model's experts | its experts are run by something that runs them on `B` (`RunsExperts<B, X>`); a composed model's parts implement `Mixer`, `Feed`, `Ends`, `TokenPart`, `DraftJoin` or `ExpertPart` for `B` and its format | |
 | A piece of a model composed in code | its description loads it on `B` in its format (`LoadMixer`, `LoadFeed`, `LoadShortcut`, `LoadEnds`), and it runs there ([below](#models-composed-in-code)) | the spec, when it is resolved; settings, shapes and tensors, when it is loaded |
 
@@ -29,8 +29,8 @@ Rules:
   only records that a crate claims a property; fixtures prove it.
 - **Each documented invalid combination has a compile-fail test** (doctests with `compile_fail`, run by
   `cargo test --doc`): a model without an MTP head, a state without `Persist`, a model without `ExactOn`, a store
-  without `Hinted`, a pass that lowers other experts than the model's, routes or picks that don't claim exactness, and a piece of a
-  model composed in code that the backend lacks.
+  without `Hinted`, a pass that lowers other experts than the model's, routes, picks or pieces that don't claim exactness, and a piece
+  of a model composed in code that the backend lacks.
 - **Sizes and counts are runtime data.** The number of ranks, expert ownership, pool and cache sizes, storage devices,
   chunk length and the number of saved points come from configuration, validated when the engine is made.
 - **Composition invariance.** Under a fixed model, expert mask and [arithmetic profile](numbers.md), on paths and hosts
@@ -103,12 +103,19 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   (`GatedGrouped`, each head's gates beside its queries in one matrix), over all rows or those an index picks (`Indexed`: its
   queries' and key's rows of one matrix, turned by the attention's frequencies and their table), with or without RMS norms of heads
   (`RmsHeads`), turned whole, in part (`PartialRotary`) or not; gated delta attention (`GatedDelta`), its convolution stored channel
-  by channel; a gated feed, and one scaled by a gate of its own (`Scaled`); plain residuals, and gated streams (`GatedStreams`: an
+  by channel; a gated feed, its gate and up apart, stacked, or stacked where the checkpoint stores both in exactly one layout, read
+  at load (`GateUp`): a logical grouping, the matrices two either way, which can change how Metal groups a product's sums, and so
+  its bytes, depending on the product and its shape (stored and fused affine products ignore it, and biased feeds don't run grouped);
+  the CPU and CUDA ignore it; routed experts' are apart or stacked, as described, since
+  their settings are their part's, not each record's, and as laid out is refused (`DescribesExpert::params`); and one scaled by a gate
+  of its own (`Scaled`); plain residuals, and gated streams (`GatedStreams`: an
   entry's mixer injects, the last merge's doesn't; its matrices kept in their type where they share one the backends take, else
   `f32`); hyper-connections (`HyperConnections`: their streams, rounds, epsilons and arithmetic, a carried `pre` among them; an
-  entry's norm and mixes named by patterns of the entry's last segment, beside it, `{}_norm` and `hc_{}_fn` by default; the last
-  merge a norm); n-grams (`NGrams`: their hash, their tables whole or in shards, which loading finds, and the hash's buffers a checkpoint may
-  keep, checked where held); a join of the streams and the next token's embedding (`StreamJoin`, whose residual is the trunk's); table
+  entry's norm and mixes named by patterns of the entry's last segment, beside it, `{}_norm` and `hc_{}_fn` by default, or its norm
+  named apart by that segment (`norms`: `attn` → `input_layernorm`), the rest by the patterns; the last merge a norm, named as
+  given, not beside an entry); n-grams (`NGrams`: their hash, their tables whole or in shards, which loading finds, and the hash's buffers a checkpoint may
+  keep, checked where held); a join of the streams and the next token's embedding (`StreamJoin`, whose residual is the trunk's), and
+  one of the row and the embedding side by side (`ConcatJoin`, whose residual is its own, plain, rounding as its description says); table
   ends. A norm kept less one (`w`, applied as `1 + w`) is said by the description that reads it
   (`NormWeight::LessOne`); none is by default. The rows' type and width aren't a piece's, so no description holds them. An index,
   the attention it picks for and a layer that guesses share one rotation table (`LoadCx::table`, by frequencies).
@@ -143,7 +150,9 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   rows its tables come in (`TokensChoice`). Its runs share its weights, each with a state of its own; given states or passing values,
   it is refused. A hash that reads past its tables' rows is refused before that part's tensors are read (`NGramHash::check_rows`).
 - **A layer that guesses** (`Spec::draft`): its join, a name its tensors are under (from the root, or under the prefix), its layers,
-  each part run once in order, and its last merge. Its declarations are its own, apart from the trunk's and the trunk's `declared()`;
+  each part run once in order, and its last merge. A layer of it named with nothing (`layer("")`) has its tensors under the layer that
+  guesses' own name, as a piece named with nothing has the layer's. Its join's description may describe a residual of its own
+  (`ConcatJoinSpec`: plain, rounding as it says). Its declarations are its own, apart from the trunk's and the trunk's `declared()`;
   its layers are numbered after the trunk's, as their experts are in the store. Resolving lays it out after the trunk
   (`Resolved::draft`, the decoder's `DraftLayout`), its states after the trunk's and the waiting row's last, refusing one that reads the past other than in its first part, over
   pairs of its own, by the decoder's own rule (`DraftLayout::check`): it names no state and passes no value; the model borrows it
@@ -186,7 +195,13 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   the token map the spec holds, one host map uploaded once, and a gate taken as the product of two vectors), which its spec loads.
   Tensors they read as stored (sinks, the gate's vectors) aren't among their names. Where its
   running trait asks for an op the backend lacks, the model isn't built, which a compile-fail doctest there holds; it composes a model
-  of two kinds of mixers, rheon's and its own.
+  of two kinds of mixers, rheon's and its own. GLM-5's crate describes its two attentions (`DeltaSpec`, `LatentSpec`), each with the
+  weights its profile chooses in its description and its sizes checked before its own loading reads anything: ranks read off their
+  matrices (the delta's two apart; the latent query's, checked against the description's if it has one), each head's key and value
+  maps row views of one matrix, and the index's gate read as stored, never quantized, and not among its names. Its hand loader loads
+  each layer's attention by its description, and its hyper-connections' entries and its dense layers and shared experts by theirs
+  (`spec::hyper`: each sublayer's norm named apart; `spec::feed`: its gate and up stacked as laid out, as the authors' code stacks
+  them, its products of the profile's weights).
 - **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W, E>`,
   their kind (`Swiglu`, described as a gated feed is, or one's own: `DescribesExpert`), their route, the way they run where routes
   stay on the device (`MakeRouted`: `OnHost`, `Listed`, which makes `Lists` of the backend, the catalog and the store, or `Early`, which
@@ -198,7 +213,13 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   part of them (`ExpertsSpec`) has each expert's description, the names of its records and its router (whose weights may be rounded to
   the rows' type, and which may name a bias it picks by alone, `RouterSpec::pick`, `f32 [experts]` under its name, read on the host),
   and a feed beside it on the same rows if it has one (`Layer::beside`); a layer's experts are numbered in the store as the layer is,
-  or as their declaration says (`Spec::declare_experts`), and that number is `ExpertKey`'s layer. Resolving refuses experts without
+  or as their declaration says (`Spec::declare_experts`), and that number is `ExpertKey`'s layer. Experts may be declared for their
+  records alone (`Spec::declare_records`, a declaration of its own kind: Qwen4's layer that guesses where it doesn't run): taken
+  wherever experts are asked for, their weights chosen and told as any experts' are, numbered apart from every other part's, while no
+  part runs them and the decoder loads nothing of them, no router, no entry into the streams, no feed beside them, and declares no
+  layer, run or state; a store may still hold them as experts its rank owns, and `Listed` list them on the device. A
+  catalog may lack them whole where they are optional, as it may any optional experts that no part runs; one that has them holds them whole and of their settings, as it holds experts
+  that run, which it must have. Resolving refuses experts without
   the spec's routes, routes to none of the experts or to more than there are (or than a `u16` numbers), two parts of one number, or
   one run twice. A route makes its router's weights by `RouteOn`, on the backend as the route keeps them, failing where it does, of its
   settings, its matrix and what its picks depend on, which it makes of its
@@ -209,8 +230,11 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   made as it chooses; loading shares it among the parts, refusing before the decoder's weights are uploaded one not of whole tokens' picks, of
   fewer tokens than the ends' vocabulary (`LoadEnds::vocab`) or that names an expert past the last, and a bias. A guesser has no token: it has no gates of such a route and guesses nothing of it, and no table is made for it.
   Ranks compare a table by its length. The fused route (`Fused`: a sigmoid of `f32` logits, the best by score and the bias its router
-  names, finished on the device; `FusedSpec`) is a spec route too, as `Parted` can't feed `Listed` or `Early` and `Packed` takes no
-  bias to pick by: loading uploads its bias, of zeros where its router names none. A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires: their
+  names, finished on the device) is a spec route too, as `Parted` can't feed `Listed` or `Early` and `Packed` takes no
+  bias to pick by: loading uploads its bias, of zeros where its router names none. It is described as `Parted`'s and `Packed`'s
+  routes are (`RouteSpec<OfScoresSpec>`), so that choices routed by any of the three that pick the best by score and weigh by their scores (`Best`, `OfScores`) are alike, and refuses, before the decoder's
+  weights are uploaded, what its kernel doesn't do: logits or weights rounded to the rows' type, or an epsilon other than the
+  kernel's (`ROUTER_EPSILON`). Ranks compare it as the route it computes, under a name of its own. A feed beside experts is a term of their sum exactly where they weigh their own picks, as the decoder requires: their
   description says so without a rows' type (`DescribesExpert::weighs`, as `Expert::weighs` of its settings), and `Running`'s one
   constructor keeps those keys, so a running config made alone plans as a built one does. What is known of them before anything is
   loaded knows no backend: the rows' type, said or that of the first of the ends' tables a source holds (`Resolved::typed`,
@@ -225,22 +249,31 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   its own beside its declaration's key, in the order a step runs them; it is carried with the step's identity, named by a request to
   a peer, and counts their use (picks, guesses, loads).
   A part of experts is named by a `Name`, under the prefix or from the root, as the ends are (`Spec::declare_experts` takes one), for
-  its records and its router alike. Experts are walked three ways: every declared part's records, run or not, as a migration takes
-  them (`Resolved::experts`, `records`, and `layer_names`, of their width alone, `DescribesExpert::shapes`, before the rows' type is
+  its records and its router alike. Experts are walked three ways: every declared part's records, run or not or declared for their
+  records alone, as a migration takes them (`Resolved::experts`, `records`, and `layer_names`, of their width alone, `DescribesExpert::shapes`, before the rows' type is
   known); the routers of every part that runs, the layer that guesses' too, which loading routes by (`each_router`) and the builder holds
   against the format (`Resolved::names`, `runs_experts`); and the trunk's
   routers alone, which a guesser reads (`Resolved::routers`). Their order is the run order, the layer that guesses' last
   (`experts_order`), for step boundaries and leases.
   Held, not built: experts narrower than the trunk. Their part says their width and projections, stages of the plan before and after
   `Moe`; the router and a shared feed read the trunk, and the shared feed is added after the projection up.
+- **Exact by its pieces.** A piece claims that it gives each row alone on `B` in `Q` (`ExactPiece<B, Q>`, in `rheon-decoder`), bounded
+  by the exact forms of `B`'s families it runs; one claim for every role its type fills, attention's pieces among them, beside its
+  description, or in its own crate for a piece of one's own. A model composed in code is exact (`ExactModel`) where its mixer, feed,
+  token part, ends and join claim it; its decoder (`ExactOn`), dense or routed, where its experts' part does too (`NoExperts` always;
+  routed experts where their way to run claims `ExactExperts`, their route `ExactRoutes` and their runner `ExactRouted`), `B`'s
+  residuals of the trunk's kind and the layer that guesses' (`ExactResidual`), and its terms (`ExactTerm`). A model made by hand claims
+  `ExactModel` itself, as its arithmetic may round by a step's shape. What the claim excludes: [Numbers](numbers.md#qualification).
 - **Ranks compare specs** by a trait of the chosen piece over its description (`Compared`), asked only of a model run over ranks: a
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
-  nor where a table's rows are. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
+  nor where a table's rows are; a gated feed's stacking as described, not as a checkpoint lays it out, which sets only how the rank
+  that runs the feed groups it, and serving ranks run routed experts alone, never as laid out. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
   in the tree; a token map by its length. A family's own pieces write their trees by the same helpers (`exact`, `named`,
-  `frequencies`, `ngram_hash`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,
-  how their router is read and whether it picks by a bias, not how they run nor whether a checkpoint may lack them. A spec of compared
+  `frequencies`, `ngram_hash`, `pooled_index`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,
+  how their router is read and whether it picks by a bias, not how they run nor whether a checkpoint may lack them; experts declared
+  for their records alone by their expert and key alone (`ExpertsChoice::expert`), apart from experts declared to run. A spec of compared
   choices (`ComparedChoices`, every slot's piece and the experts' route) is written whole: its width, its rows' type once typed, joins, ends, stops, routes, each declaration's piece (experts
   with their key, token parts among them) and each part it runs, with its states and values numbered, not named: naming a state
   another way changes no arithmetic. `agree` names the first place two such differ, by its path, a setting that one lacks among

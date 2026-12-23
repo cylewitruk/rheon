@@ -964,7 +964,7 @@ mod metal {
             x: &case.values(total * super::HIDDEN, 2000, 2.0),
         };
         step.run(&backend);
-        // The file is complete once the backend and what it was given have gone.
+        // The step is waited for, so the file has its lines once the backend has gone.
         drop(layer);
         drop(backend);
         let text = fs::read_to_string(file.path()).unwrap();

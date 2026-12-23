@@ -29,16 +29,20 @@ fn every_queue_of_a_backend_and_its_clones_writes_its_command_buffers_to_its_fil
         .unwrap();
     let mut to = backend.alloc(&desc).unwrap();
     let before = host_time();
+    let (gate, opened) = backend.host_completion().unwrap();
     let mut done = Vec::new();
     let mut batches = BTreeSet::new();
     for queue in [&plain, &timed] {
         let mut batch = queue.batch();
+        batch.wait(&opened);
         batch.copy(&from, &mut to).unwrap();
         batches.insert(batch.id().get());
         done.push(queue.commit(batch));
     }
-    // The queues and backends go first: what they were given still writes its line.
+    // The queues and backends go before any of it runs, without waiting for it: what they were given still writes its line.
     drop((plain, timed, backend, clone));
+    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
+    gate.resolve(Ok(()));
     for done in done {
         done.wait_host().unwrap();
     }
@@ -72,8 +76,46 @@ fn every_queue_of_a_backend_and_its_clones_writes_its_command_buffers_to_its_fil
             ran["committed"].as_f64().unwrap() >= before && start <= end,
             "{ran}"
         );
-        assert_eq!(ran["waited"], serde_json::json!([]));
+        // The gate, unless it had opened by then.
+        let waited = &ran["waited"];
+        assert!(
+            *waited == serde_json::json!([0]) || *waited == serde_json::json!([]),
+            "{ran}"
+        );
     }
+}
+
+/// The file has the line of every batch waited for as soon as the queue and the backend have gone, each time.
+#[test]
+fn a_file_is_complete_once_its_backend_has_gone() {
+    let path = env::temp_dir().join(format!("rheon-noted-gone-{}.jsonl", process::id()));
+    let desc = TensorDesc::new(DType::U8, [4]);
+    for round in 0..200 {
+        let backend = Backend::new().unwrap().with_gpu_times(&path).unwrap();
+        let queue = backend.new_queue().unwrap();
+        let from = backend
+            .upload(&TensorView::new(desc.clone(), &[1, 2, 3, 4]).unwrap())
+            .unwrap();
+        let mut to = backend.alloc(&desc).unwrap();
+        let batches: Vec<u64> = (0..8)
+            .map(|_| {
+                let mut batch = queue.batch();
+                batch.copy(&from, &mut to).unwrap();
+                let id = batch.id().get();
+                queue.commit(batch).wait_host().unwrap();
+                id
+            })
+            .collect();
+        drop((from, to, queue, backend));
+
+        let text = fs::read_to_string(&path).unwrap();
+        let noted: Vec<u64> = (text.lines().skip(1))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|line| line["batch"].as_u64().unwrap())
+            .collect();
+        assert_eq!(noted, batches, "round {round}");
+    }
+    fs::remove_file(&path).unwrap();
 }
 
 /// Without a file, nothing is written anywhere, and timed queues still note their times.

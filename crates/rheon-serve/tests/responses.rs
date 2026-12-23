@@ -313,6 +313,18 @@ async fn items_follow_the_runner_s_runs_and_a_cut_marks_what_it_cut() {
 }
 
 #[tokio::test]
+async fn a_call_s_numbers_are_the_ones_written() {
+    let text = "</think><call>find a=99999999999999999999 b=[907.3038322028689,-9223372036854775808]</call><end>";
+    let mut request = with_tools(asking(json!("hi")));
+    request["max_output_tokens"] = json!(256);
+    let reply = both(text, &request).await;
+    assert_eq!(
+        reply["output"][0]["arguments"],
+        r#"{"a": "99999999999999999999", "b": [907.3038322028689, -9223372036854775808]}"#
+    );
+}
+
+#[tokio::test]
 async fn a_call_s_item_and_log_probabilities_of_visible_text() {
     let response = both(
         "</think><call>find q=1</call><end>",
@@ -761,6 +773,55 @@ async fn a_send_budget_spent_mid_stream_fails_with_what_was_sent() {
     assert_eq!(response["output"][0]["content"][0]["text"], json!(sent));
     // The engine took the next request.
     ok(&server, &asking(json!("hi"))).await;
+}
+
+#[tokio::test]
+async fn auto_without_tools_is_as_omitted_and_calls_nothing() {
+    let markup = "</think><call>find q=1</call><end>";
+    for tools in [None, Some(json!([]))] {
+        for choice in [None, Some(json!("auto"))] {
+            let mut request = asking(json!("hi"));
+            if let Some(tools) = &tools {
+                request["tools"] = tools.clone();
+            }
+            if let Some(choice) = &choice {
+                request["tool_choice"] = choice.clone();
+            }
+            let response = both(markup, &request).await;
+            let case = format!("tools {tools:?}, tool_choice {choice:?}");
+            assert_eq!(response["tool_choice"], "auto", "{case}");
+            assert_eq!(
+                items(&response),
+                [("message".to_owned(), "completed".to_owned())],
+                "{case}"
+            );
+            let text = &response["output"][0]["content"][0]["text"];
+            assert_eq!(text, "<call>find q=1</call>", "{case}");
+        }
+    }
+
+    // A call can't be required, nor a function named, without tools.
+    let choices = [
+        json!("required"),
+        json!({"type": "function", "name": "find"}),
+    ];
+    for (tools, choice) in [None, Some(json!([]))]
+        .into_iter()
+        .flat_map(|tools| choices.clone().map(|choice| (tools.clone(), choice)))
+    {
+        let mut request = asking(json!("hi"));
+        if let Some(tools) = tools {
+            request["tools"] = tools;
+        }
+        request["tool_choice"] = choice;
+        let (status, body) = respond(&serving(markup), &request).await;
+        let error = &serde_json::from_str::<Value>(&body).unwrap()["error"];
+        assert_eq!(
+            (status, error["param"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("tool_choice")),
+            "{body}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@ use rheon_backend_cpu::{Backend, Buffer, Queue};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, DType, Dense, Error, Result, Step, TensorDesc,
     TensorSource, TensorView,
+    capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape, ValueId},
     lower::{Arch, Lower, LowerCx},
 };
@@ -365,9 +366,11 @@ fn bits(values: &[f32]) -> Vec<u32> {
 
 #[test]
 fn a_row_is_the_same_however_a_prompt_is_cut_and_beside_others() {
+    fn exact<A: ExactOn<Backend>>(_: &A) {}
     for case in CASES {
         let run = Run::read(case);
         let model = run.model();
+        exact(&model);
         let vocab = run.config.vocab;
         let tokens: Vec<u32> = run.steps().flat_map(|step| run.tokens(step)).collect();
         let mut sequence = Sequence::new(model.state().unwrap());

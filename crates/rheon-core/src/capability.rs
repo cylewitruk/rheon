@@ -56,11 +56,12 @@ pub trait Persist: SequenceState {
     fn load(bytes: &[u8]) -> Result<Self::Checkpoint>;
 }
 
-/// An architecture that is exact on backend `B`: every kernel it uses there is deterministic and independent
-/// of batch width and composition, as exact mode requires.
+/// An architecture that is exact on backend `B`: under fixed arithmetic, every kernel it uses there is deterministic
+/// and a row's bytes don't depend on the other rows of a call, nor on how a prompt is cut, as exact mode requires.
+/// Arithmetic chosen by a step's shape is outside the claim.
 ///
-/// The architecture's crate implements it where `B` has the exact form of each op family the architecture
-/// uses, so neither the backend nor the family names the model.
+/// Whoever composes the architecture implements it where its pieces and `B`'s op families claim their exact forms, so
+/// neither the backend nor the family names the model.
 ///
 /// ```compile_fail
 /// use rheon_core::{Architecture, Backend, capability::ExactOn};

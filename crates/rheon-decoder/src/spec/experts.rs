@@ -17,15 +17,15 @@ use rheon_layers::{
     ffn::SwigluParams,
     moe::{
         Best, Fused, MakeRouted, MoeCombine, MoeRouter, Normalize, OfScores, OfScoresParams,
-        OnHost, Own, Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, RouteSteps,
-        RouterParams, RouterWeights, Routes, RunsExperts, Score, Sigmoid, Swiglu, Table, Weigh,
-        check_route_sizes, router_values,
+        OnHost, Own, Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick,
+        ROUTER_EPSILON, RouteSteps, RouterParams, RouterWeights, Routes, RunsExperts, Score,
+        Sigmoid, Swiglu, Table, Weigh, check_route_sizes, router_values,
     },
 };
 
 use super::{
-    Choices, Declaration, DeclaredExperts, Desc, Describe, GatedSpec, LoadCx, Named, Resolved,
-    joined,
+    Choices, Declaration, DeclaredExperts, Desc, Describe, ExpertsDeclared, GatedSpec, LoadCx,
+    Named, Resolved, joined,
 };
 use crate::{ExpertPart, Layout, Never, NoExperts, ProductsOf, Routed, Work};
 
@@ -48,6 +48,11 @@ pub trait ExpertsChoice: Describe {
     type Kind;
     /// How rows are routed, described by the spec ([`Spec::routes`](super::Spec::routes)); none for a model without experts.
     type Route: Describe;
+    /// What each expert is: what a part's records are of; none for a model without experts.
+    type Expert: Describe;
+
+    /// The description of each expert of a part that `desc` describes.
+    fn expert(desc: &Self::Description) -> &Desc<Self::Expert>;
 
     /// Whether experts that `desc` describes apply each pick's weight themselves, as [`Expert::weighs`] says of their settings: then a
     /// feed beside them is a term of their sum.
@@ -61,6 +66,11 @@ pub trait ExpertsChoice: Describe {
 impl ExpertsChoice for NoExperts {
     type Kind = DenseKind;
     type Route = Self;
+    type Expert = Self;
+
+    fn expert(desc: &Never) -> &Never {
+        desc
+    }
 
     fn weighs(desc: &Never) -> bool {
         match *desc {}
@@ -177,6 +187,11 @@ where
 {
     type Kind = RoutedKind;
     type Route = R;
+    type Expert = K;
+
+    fn expert(desc: &ExpertsSpec<Desc<K>>) -> &Desc<K> {
+        &desc.expert
+    }
 
     fn weighs(desc: &ExpertsSpec<Desc<K>>) -> bool {
         desc.expert.weighs()
@@ -347,8 +362,8 @@ pub trait RouteOn<B: Backend>:
     ) -> Result<Self::Weights>;
 }
 
-/// [`Parted`]'s and [`Packed`]'s description: where their logits round, the order in which a row's picks are added up, how picks are
-/// weighed, and what they pick by besides the scores, as their kind of pick describes it.
+/// [`Parted`]'s, [`Packed`]'s and [`Fused`]'s description: where their logits round, the order in which a row's picks are added up, how
+/// picks are weighed, and what they pick by besides the scores, as their kind of pick describes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteSpec<W, P = ()> {
     /// Whether logits are rounded to the rows' type; else they are `f32`.
@@ -644,23 +659,13 @@ where
     }
 }
 
-/// [`Fused`]'s description: how its picks are weighed and added up. Its scores are a sigmoid of `f32` logits, and its picks the best by
-/// score and the bias its router names, if any.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FusedSpec {
-    /// When a row's weights are divided by their sum.
-    pub normalize: Normalize,
-    /// Multiplies them.
-    pub scale: f32,
-    /// The order in which a row's picks are added up.
-    pub order: CombineOrder,
-}
-
+/// Described as [`Parted`]'s and [`Packed`]'s are: scores a sigmoid of its logits, picks the best by score and the bias its router names,
+/// if any, weighed of their scores.
 impl Describe for Fused {
-    type Description = FusedSpec;
+    type Description = RouteSpec<OfScoresSpec>;
 }
 
-/// The backend's own router, finished on the device.
+/// The backend's own router, finished on the device ([`MoeRouter`]).
 impl RouteChoice for Fused {
     type Score = Sigmoid;
     type Pick = Best;
@@ -668,26 +673,45 @@ impl RouteChoice for Fused {
 
     const PICKS_BY_BIAS: bool = true;
 
-    fn logits(_: &FusedSpec, _: DType) -> DType {
-        DType::F32
+    fn logits(desc: &RouteSpec<OfScoresSpec>, rows: DType) -> DType {
+        logits_of(desc, rows)
     }
 
-    fn check(_: &FusedSpec, _: PickSizes) -> Result<()> {
-        Ok(())
+    /// Refuses what its kernel doesn't do: logits or weights rounded to the rows' type, or an epsilon other than its own
+    /// ([`ROUTER_EPSILON`]).
+    fn check(desc: &RouteSpec<OfScoresSpec>, _: PickSizes) -> Result<()> {
+        let weigh = &desc.weigh;
+        let refused = if desc.rounded {
+            "logits rounded to the rows' type"
+        } else if weigh.rounded {
+            "weights rounded to the rows' type"
+        } else if weigh.epsilon.to_bits() != ROUTER_EPSILON.to_bits() {
+            "an epsilon other than its kernel's"
+        } else {
+            return Ok(());
+        };
+        Err(Error::InvalidConfig(format!(
+            "the fused route with {refused}: {desc:?}"
+        )))
     }
 
-    fn pick(_: &FusedSpec, bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
-        Best::weights(&(), bias)
+    fn pick(desc: &RouteSpec<OfScoresSpec>, bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
+        Best::weights(&desc.pick, bias)
     }
 
-    fn settings(desc: &FusedSpec, rows: Activations, experts: usize, top: usize) -> RouterParams {
+    fn settings(
+        desc: &RouteSpec<OfScoresSpec>,
+        rows: Activations,
+        experts: usize,
+        top: usize,
+    ) -> RouterParams {
         RouterParams {
             dtype: rows.dtype,
             hidden: rows.width,
             experts,
             top,
-            normalize: desc.normalize,
-            scale: desc.scale,
+            normalize: desc.weigh.normalize,
+            scale: desc.weigh.scale,
             order: desc.order,
         }
     }
@@ -750,7 +774,8 @@ impl Describe for Swiglu {
     type Description = GatedSpec;
 }
 
-/// Without biases, which an expert's record doesn't hold.
+/// Without biases, which an expert's record doesn't hold, and stacked or apart as described: experts' settings are their part's, whatever
+/// each record's layout, so not as laid out.
 impl DescribesExpert<Swiglu> for GatedSpec {
     fn params(&self, rows: Activations) -> Result<SwigluParams> {
         if self.biased {
@@ -758,12 +783,15 @@ impl DescribesExpert<Swiglu> for GatedSpec {
                 "experts have biased products, which an expert's record doesn't hold".into(),
             ));
         }
+        let stacked = self.gate_up.fixed().ok_or_else(|| {
+            Error::InvalidConfig("experts whose gate and up are stacked as laid out".into())
+        })?;
         Ok(SwigluParams {
             dtype: rows.dtype,
             hidden: rows.width,
             intermediate: self.intermediate,
             clamp: self.clamp,
-            stacked: self.stacked,
+            stacked,
             arithmetic: self.arithmetic,
         })
     }
@@ -790,15 +818,16 @@ where
     W: 'static,
     E: 'static,
 {
-    /// Each declared part of experts, by key, run or not, the layer that guesses' too: its records' names, under its name and the spec's
-    /// prefix unless that is from the root, and its settings; what a catalog of them is made of. Fails for a spec whose rows' type isn't
-    /// known yet ([`typed`](Self::typed)), or an expert's description that its record can't hold.
+    /// Each declared part of experts, by key, run or not or declared for its records alone, the layer that guesses' too: its records'
+    /// names, under its name and the spec's prefix unless that is from the root, and its settings; what a catalog of them is made of.
+    /// Fails for a spec whose rows' type isn't known yet ([`typed`](Self::typed)), or an expert's description that its record can't
+    /// hold.
     pub fn experts(&self) -> Result<Vec<ExpertsOfPart<K>>> {
         let rows = self.activations()?;
         let experts = self.routes()?.experts;
         let mut parts = Vec::new();
         for declared in self.experts_declared() {
-            let params = params_of::<K, _>(declared, rows)?;
+            let params = params_of::<K>(declared.piece, declared.key, rows)?;
             let layer = LayerNames {
                 layer: declared.key,
                 experts: self.records_of(declared, experts).collect(),
@@ -915,28 +944,27 @@ where
     /// Each declared part's experts' settings, by key, as [`experts`](Self::experts) gives them, without their records' names.
     pub fn expert_params(&self) -> Result<BTreeMap<u16, K::Params>> {
         let rows = self.activations()?;
-        (self.experts_declared())
-            .map(|declared| Ok((declared.key, params_of::<K, _>(declared, rows)?)))
-            .collect()
+        let mut params = BTreeMap::new();
+        for declared in self.experts_declared() {
+            let own = params_of::<K>(declared.piece, declared.key, rows)?;
+            params.insert(declared.key, own);
+        }
+        Ok(params)
     }
 
-    /// Its declarations of experts, run or not: the trunk's, then the layer that guesses', each in order.
-    fn experts_declared(&self) -> impl Iterator<Item = &DeclaredOf<C>> {
-        self.every_declaration()
-            .filter_map(|declaration| match declaration {
-                Declaration::Experts(declared) => Some(declared),
-                _ => None,
-            })
+    /// Its declarations of experts, run or not or for their records alone: the trunk's, then the layer that guesses', each in order.
+    fn experts_declared(&self) -> impl Iterator<Item = ExpertsDeclared<'_, ExpertsSpec<Desc<K>>>> {
+        self.every_declaration().filter_map(Declaration::experts)
     }
 
     /// The names of the matrices of each of the `experts` records of `declared`: `{records}.{e}` under its name, under the spec's
     /// prefix unless its name is from the root.
     fn records_of<'d>(
         &self,
-        declared: &'d DeclaredOf<C>,
+        declared: ExpertsDeclared<'d, ExpertsSpec<Desc<K>>>,
         experts: usize,
     ) -> impl Iterator<Item = Vec<String>> + 'd {
-        let (piece, under) = (&declared.piece, declared.name.full(self.within()));
+        let (piece, under) = (declared.piece, declared.name.full(self.within()));
         (0..experts).map(move |expert| {
             let record = format!("{under}.{}.{expert}", piece.records);
             piece.expert.names(Some(&record))
@@ -998,17 +1026,15 @@ fn experts_running<'d, C: Choices>(
 /// A declaration of experts of a spec of choices `C`.
 type DeclaredOf<C> = DeclaredExperts<Desc<<C as Choices>::Experts>, Desc<<C as Choices>::Feed>>;
 
-/// The settings of the experts of `declared`, for rows `rows`: refused, naming their key, if their records can't hold them.
-fn params_of<K, F>(
-    declared: &DeclaredExperts<ExpertsSpec<Desc<K>>, F>,
-    rows: Activations,
-) -> Result<K::Params>
+/// The settings of the experts that `experts` describes, numbered `key`, for rows `rows`: refused, naming their key, if their records
+/// can't hold them.
+fn params_of<K>(experts: &ExpertsSpec<Desc<K>>, key: u16, rows: Activations) -> Result<K::Params>
 where
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
 {
-    (declared.piece.expert.params(rows))
-        .map_err(|error| Error::InvalidConfig(format!("layer {}'s {error}", declared.key)))
+    (experts.expert.params(rows))
+        .map_err(|error| Error::InvalidConfig(format!("layer {key}'s {error}")))
 }
 
 /// How the experts of a spec of these choices are made on backend `B`, their matrices in format `Q`, of a store `S` of them: none for a
@@ -1098,7 +1124,7 @@ where
 
     /// Fails unless the catalog holds every expert of each part, as many as the spec routes to and of the settings it describes, unless
     /// the route picks by a bias where a part that runs names one, and unless what its picks depend on picks for its rows of tokens
-    /// below `vocab` ([`RouteChoice::check`]).
+    /// below `vocab` ([`RouteChoice::check`]). A part that no part runs, and that a checkpoint may lack, may be missing whole.
     fn check<C: Choices<Experts = Self>>(
         resolved: &Resolved<C>,
         (catalog, _): &Self::Input,
@@ -1123,8 +1149,13 @@ where
         catalog.whole()?;
         let (rows, experts) = (resolved.activations()?, resolved.routes()?.experts);
         for declared in resolved.experts_declared() {
-            let params = params_of::<K, _>(declared, rows)?;
-            let layer = catalog.layer(declared.key)?;
+            let params = params_of::<K>(declared.piece, declared.key, rows)?;
+            let dormant = declared.piece.optional && !resolved.runs_experts(declared.key);
+            let layer = match catalog.layer(declared.key) {
+                Ok(layer) => layer,
+                Err(_) if dormant => continue,
+                Err(error) => return Err(error),
+            };
             if layer.count() != experts || *layer.params() != params {
                 return Err(Error::InvalidConfig(format!(
                     "layer {}'s experts in the catalog are {} of {:?}, not the {experts} of {params:?} that the spec describes",
@@ -1141,7 +1172,7 @@ where
     fn runs<C: Choices<Experts = Self>>(resolved: &Resolved<C>) -> Result<()> {
         let rows = resolved.activations()?;
         for declared in resolved.experts_run() {
-            let params = params_of::<K, _>(declared, rows)?;
+            let params = params_of::<K>(&declared.piece, declared.key, rows)?;
             E::check(&params).map_err(|error| {
                 Error::InvalidConfig(format!("layer {}'s experts: {error}", declared.key))
             })?;
