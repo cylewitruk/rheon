@@ -17,7 +17,7 @@ how results are checked and how engines are compared.
 | `experts` | The kind `routed-experts` (one layer's experts): `experts generate <case> <folder>`, `experts check <limit> <case> <outputs>` |
 | `parts` | The kinds of single parts, the same two commands: `fp-product`, `gated-mix`, `index-scan`, `latent-layer`, `picked-read`, `row-copies`, `table-rows`, `weighted-index` |
 | `engine` | rheon's engines: `cpu`, `cpu-steps`, `metal` and [`cuda`](../crates/rheon-backend-cuda/README.md#warp-experts) for experts; `mix`, `scan`, `fp`, `read`, `index`, `latent`, `copies` and `reads` for single parts, with flags for device times, keeping the GPU awake (`awake`, or `awake=<µs>` for launches of that length) and reusing freed memory |
-| `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv` |
+| `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv`. Append `cpu` to select the CPU, e.g. `uv run bench/mlx_experts.py host cpu` |
 | `experts.toml`, `mix.toml`, `scan.toml`, `table.toml` | The cases and comparisons that were run: experts against MLX, Qwen4's gated mix and index scan on Metal, table rows read from disk |
 | `fp.toml`, `fp-grouped.toml`, `read-wide.toml`, `read-blocks.toml`, `index.toml`, `index-picks.toml` | The same for DeepSeek-V4.1's device work on Metal: products in blocks of floats, the read and the index |
 | `glm5-latent.toml` | A step of GLM-5's latent attention layer on Metal by shared parts, built here against a build of an earlier revision |

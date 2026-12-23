@@ -19,6 +19,7 @@ checkpoint holds them, and its prompt as a `.tok` file, then:
 The reference runs in torch's order of sums, as the generator's does. Either way the cut's index names each tensor once, the tables' shards linked and its own shards holding none of their tensors.
 """
 
+import argparse
 import json
 import shutil
 import subprocess
@@ -27,12 +28,11 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import safe_open
+from tokenizers import Tokenizer
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
-from authors import Shim, convert, model, model_args, record  # noqa: E402
-from cut import TABLE, tensors, write, write_index  # noqa: E402
-from tokenizers import Tokenizer  # noqa: E402
+from cut import TABLE, tensors, write, write_index
 
 ENGRAM = "layers.{}.engram."
 
@@ -79,7 +79,8 @@ def cut(work: Path, name: str, prompt: Path, *options: str) -> Path:
 
 def load(path: Path) -> dict[str, torch.Tensor]:
     with safe_open(path, framework="pt") as f:
-        return {n: f.get_tensor(n) for n in f.keys()}
+        names = f.keys()
+        return {n: f.get_tensor(n) for n in names}
 
 
 def same(a: torch.Tensor, b: torch.Tensor, what: str):
@@ -116,6 +117,9 @@ def against_generated(run: Path, layers: int):
 
 def against_direct(run: Path, tokens: torch.Tensor, layers: int, experts: int, blocks: int):
     """The reference against the authors' model of the cut's settings, built from the whole model's conversion."""
+    # Importing the reference loads the model code and may fetch its pinned revision.
+    from authors import Shim, convert, model, model_args, record
+
     document = json.loads((HERE / "model.json").read_text())
     args = model_args(document, max_batch_size=1, max_seq_len=len(tokens))
     args.n_layers, args.n_routed_experts, args.candidate_topk_blocks = layers, experts, blocks
@@ -158,8 +162,12 @@ def against_direct(run: Path, tokens: torch.Tensor, layers: int, experts: int, b
     )
 
 
-def main():
-    work = Path(sys.argv[1])
+def main() -> None:
+    """Run both fixture checks in the requested work directory."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("work", type=Path, metavar="WORK", help="directory for the checkpoint, cuts and reference outputs")
+    work = parser.parse_args().work
+
     checkpoint(work / "checkpoint")
     run = load(HERE / "model_run.safetensors")
     tokens = run["tokens"][: int(run["prompt"][0])].long()

@@ -9,6 +9,7 @@ in a pool, as an engine that streams has to. Both do what MLX-LM's expert layer 
 sorted from 64 picks on, and a compiled activation.
 """
 
+import argparse
 import gc
 import json
 import sys
@@ -17,8 +18,8 @@ from functools import partial
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
+from mlx import nn
 
 TYPES = {"bf16": mx.bfloat16, "f32": mx.float32}
 
@@ -176,21 +177,26 @@ class Engine:
         return {"say": "bye"}
 
 
-def main():
-    how, *rest = sys.argv[1:]
-    assert how in ("graph", "host")
-    if rest == ["cpu"]:
+def main() -> None:
+    """Serve benchmark requests using the selected MLX engine and device."""
+    parser = argparse.ArgumentParser(description="Serve routed-expert benchmarks using MLX.")
+    parser.add_argument("mode", choices=("graph", "host"), help="resolve expert picks in the graph or on the host")
+    parser.add_argument("device", nargs="?", choices=("cpu",), help="use the CPU instead of the default MLX device")
+    args = parser.parse_args()
+
+    if args.device == "cpu":
         mx.set_default_device(mx.cpu)
-    engine = Engine(how)
+    engine = Engine(args.mode)
     for line in sys.stdin:
         ask = json.loads(line)
         try:
             reply = engine.answer(ask)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - report engine failures over the benchmark protocol
             reply = {"say": "failed", "why": repr(error)}
         print(json.dumps(reply), flush=True)
         if ask["say"] == "bye":
             break
 
 
-main()
+if __name__ == "__main__":
+    main()
