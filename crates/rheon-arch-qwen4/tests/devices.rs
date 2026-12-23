@@ -20,7 +20,9 @@ use std::{
 use common::{
     Moe, Plain, Runs, Source, config, dense_on, fixture, moe_on, moe_with, routed, source, tokens,
 };
-use rheon_arch_qwen4::{Config, Experts, FeedKind, Qwen4Choices, catalog, mlx_stacks};
+use rheon_arch_qwen4::{
+    Config, Experts, FeedKind, Qwen4Choices, Route as Packed, catalog, mlx_stacks,
+};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     Backend, Cut, DType, Dense, Drive, ExpertCatalog, ExpertKey, Layered, QuantFormat, ReadBack,
@@ -32,7 +34,7 @@ use rheon_experts::{Resident, SourceReader, Stacked};
 use rheon_experts_ssd::{DiskRows, Reading};
 use rheon_layers::attn::BlockOrder;
 use rheon_layers::moe::{
-    Best, Listed, MakeRouted, MoeRouted, OfScores, OnHost, PackedRoutes, Softmax, Swiglu,
+    Listed, MakeRouted, MoeRouted, OfScores, OnHost, PackedRoutes, Softmax, Swiglu,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette::Palette};
 use rheon_testing::{
@@ -41,9 +43,6 @@ use rheon_testing::{
     values::{around as values, bits, near_largest as near},
 };
 use rheon_weights_safetensors::{Safetensors, write};
-
-/// The route of a Qwen4 with experts finished on the device.
-type Packed = rheon_layers::moe::Packed<Softmax, Best, OfScores>;
 
 /// The scores of `tokens` read by a model, with its settings, in steps of `cuts` tokens.
 macro_rules! read_by {
@@ -581,6 +580,47 @@ macro_rules! quantized_logits {
     }};
 }
 
+/// The model with experts by the preset's packed route, on the device and on the CPU, its routes landed or its experts found on the
+/// device: the same bytes whole, in pieces and a token a step.
+fn the_packed_model_is_the_same_however_its_steps_are_cut<B>(backend: &B)
+where
+    B: Runs<Dense> + MoeRouted<Swiglu, Dense> + PackedRoutes<Softmax, OfScores> + Clone,
+{
+    fn cut<B, W>(name: &str, backend: &Arc<B>, lands: bool)
+    where
+        B: Runs<Dense> + PackedRoutes<Softmax, OfScores>,
+        W: MakeRouted<B, Experts<Dense>, Packed>,
+    {
+        let (config, source) = (config("moe"), source("moe"));
+        let tokens = tokens(&source);
+        let n = tokens.len();
+        let model = moe_routed::<_, Packed, W>(Arc::clone(backend), &config, &source);
+        // Every layer's route lands, or none does.
+        let landed = if lands { config.layers.len() } else { 0 };
+        assert_eq!(landings(&**backend, &model, model.config()), landed);
+        let read = |cuts: &[usize]| {
+            bits(&read_by!(
+                &**backend,
+                (&model, model.config()),
+                &tokens,
+                cuts
+            ))
+        };
+
+        let whole = read(&[n]);
+        let mut pieces = vec![5, 6];
+        pieces.resize(pieces.len() + n - 11, 1);
+        for cuts in [pieces, vec![1; n]] {
+            assert_eq!(read(&cuts), whole, "{name}, {cuts:?}");
+        }
+    }
+    let (cpu, device) = (Arc::new(Cpu::new()), Arc::new(backend.clone()));
+    cut::<_, OnHost>("the CPU, landed", &cpu, true);
+    cut::<_, Listed>("the CPU, listed", &cpu, false);
+    cut::<_, OnHost>("the device, landed", &device, true);
+    cut::<_, Listed>("the device, listed", &device, false);
+}
+
 /// What a backend that finds quantized experts on the device asks for besides.
 trait Finds: Runs<Affine> + MoeRouted<Swiglu, Affine> + PackedRoutes<Softmax, OfScores> {}
 
@@ -678,9 +718,11 @@ fn a_paletted_copy_gives_the_plain_bytes<B: Finds + Clone>(backend: &B) {
 mod metal {
     use std::sync::Arc;
 
+    use rheon_arch_qwen4::Qwen4;
     use rheon_backend_cpu::Backend as Cpu;
     use rheon_backend_metal::Backend;
-    use rheon_core::capability::ExactOn;
+    use rheon_core::{Dense, capability::ExactOn};
+    use rheon_experts::Resident;
 
     use super::{Moe, Plain, common::tokens, config, read_kind, source};
 
@@ -693,6 +735,7 @@ mod metal {
         [] metal(), [super]:
         the_models_are_near_the_cpus,
         the_models_are_the_same_however_their_steps_are_cut,
+        the_packed_model_is_the_same_however_its_steps_are_cut,
         guesses_are_near_the_cpus_and_the_same_however_cut,
         a_check_kept_in_part_then_a_fork_go_on_as_never_checked,
         rows_beside_others_are_their_own,
@@ -703,13 +746,14 @@ mod metal {
         a_paletted_copy_gives_the_plain_bytes,
     }
 
-    /// Both models its tests run claim it on Metal, as their cut tests show: the dense one, and the one with experts routed on the
-    /// host. Its packed route claims nothing.
+    /// The models its tests run claim it on Metal, as their cut tests show: the dense one, and the one with experts, routed on the host
+    /// or by the preset's packed route.
     #[test]
     fn the_models_are_exact() {
         fn exact<A: ExactOn<Backend>>() {}
         exact::<Plain<Backend>>();
         exact::<Moe<Backend>>();
+        exact::<Qwen4<Backend, Dense, Resident<Backend>>>();
     }
 
     /// Each model's scores on Metal and the CPU, a prompt then decoded tokens, as recorded.

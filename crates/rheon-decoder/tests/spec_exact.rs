@@ -10,7 +10,9 @@ use rheon_decoder::{
 use rheon_experts::Resident;
 use rheon_layers::{
     attn,
-    moe::{Best, ByParts, Early, Fused, Listed, OfScores, OnHost, Own, Parted, Softmax, Swiglu},
+    moe::{
+        Best, ByParts, Early, Fused, Listed, OfScores, OnHost, Own, Packed, Parted, Softmax, Swiglu,
+    },
     residual::{GatedStreams, HyperConnections, Plain},
 };
 use rheon_mixers::{Attention, Either, GatedDelta, GatedGrouped, Indexed, PartialRotary, RmsHeads};
@@ -60,6 +62,10 @@ fn a_dense_spec_model_of_exact_pieces_is_exact() {
 fn a_routed_spec_model_of_exact_pieces_is_exact_however_its_experts_run() {
     // Parted routes land on the host.
     exact::<RoutedOf<Parted<Softmax, Best, OfScores>, OnHost>>();
+
+    // Packed routes, landed on the host or listed on the device.
+    exact::<RoutedOf<Packed<Softmax, Best, OfScores>, OnHost>>();
+    exact::<RoutedOf<Packed<Softmax, Best, OfScores>, Listed>>();
 
     // Experts run by parts.
     exact::<RoutedOf<Parted<Softmax, Best, OfScores>, OnHost, ByParts>>();
