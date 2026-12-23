@@ -10,6 +10,7 @@ if any differ or is missing, 2 if nothing was compared, a file isn't ids, or the
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -37,19 +38,20 @@ def compare(a: Path, b: Path) -> str | None:
     if x == y:
         return None
     at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
-    show = lambda v: v[at] if at < len(v) else "end"
-    return f"parts at {at} of {len(x)} and {len(y)}: {show(x)} against {show(y)}"
+    left = x[at] if at < len(x) else "end"
+    right = y[at] if at < len(y) else "end"
+    return f"parts at {at} of {len(x)} and {len(y)}: {left} against {right}"
 
 
 def main() -> int:
-    args = sys.argv[1:]
-    prompts = None
-    if len(args) == 4 and args[2] == "--set":
-        prompts, args = Path(args[3]), args[:2]
-    if len(args) != 2:
-        print(__doc__.strip(), file=sys.stderr)
-        return 2
-    a, b = Path(args[0]), Path(args[1])
+    """Compare files or folders and return 0 for a match, 1 for differences or 2 for invalid input."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
+    parser.add_argument("a", type=Path, metavar="A", help="first token file or run folder")
+    parser.add_argument("b", type=Path, metavar="B", help="second token file or run folder")
+    parser.add_argument("--set", type=Path, dest="prompts", metavar="SET", help="require every prompt in this folder")
+    args = parser.parse_args()
+    a, b, prompts = args.a, args.b, args.prompts
+
     if a.is_file() and b.is_file() and prompts is None:
         pairs = [(a.name, a, b)]
     elif a.is_dir() and b.is_dir():
@@ -65,8 +67,7 @@ def main() -> int:
             names |= roster
         pairs = [(name, a / name, b / name) for name in sorted(names)]
     else:
-        print("two existing .tok files, or two existing run folders", file=sys.stderr)
-        return 2
+        parser.error("expected two existing .tok files or two run folders (--set requires folders)")
     if not pairs:
         print("nothing to compare", file=sys.stderr)
         return 2
