@@ -18,29 +18,6 @@ pub struct Flags {
 }
 
 impl Flags {
-    /// From words: `times`, `apart`, `awake` (launches of the backend's length) or `awake=<µs>`, `kept` (1 GiB of freed memory
-    /// kept, to be used again).
-    pub fn new(words: &[&str]) -> Result<Self> {
-        let mut flags = Self::default();
-        for word in words {
-            match *word {
-                "times" => flags.timed = true,
-                "apart" => flags.apart = true,
-                "awake" => flags.awake = Some(Awake::LAUNCH),
-                "kept" => flags.kept = true,
-                other => {
-                    let micros = (other.strip_prefix("awake="))
-                        .ok_or_else(|| Error::new(format!("no flag {other}")))?;
-                    let micros = micros
-                        .parse()
-                        .map_err(|e| Error::new(format!("{other}: {e}")))?;
-                    flags.awake = Some(Duration::from_micros(micros));
-                }
-            }
-        }
-        Ok(flags)
-    }
-
     /// Keeps `backend`'s GPU awake, if they ask.
     pub fn keep_awake(&self, backend: &Backend) -> Result<Option<Awake>> {
         (self.awake)

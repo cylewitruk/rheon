@@ -13,32 +13,94 @@
 //! whether the prediction is complete. With `--check true`, the pass isn't timed: every load is checked against the checkpoint read another way, and a
 //! mismatch, or a set of checked loads other than those that succeeded, fails it. On macOS, where the engine runs.
 
-#[cfg(target_os = "macos")]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    macos::main()
+use std::path::PathBuf;
+#[cfg(not(target_os = "macos"))]
+use std::process;
+
+use clap::{ArgAction, ArgGroup, CommandFactory as _, Parser, error::ErrorKind};
+
+/// Replay a store recording or issue random requests on Metal.
+#[derive(Parser)]
+#[command(name = env!("CARGO_BIN_NAME"), version, group(ArgGroup::new("source").required(true).args(["recording", "random"])))]
+struct Args {
+    /// Checkpoint directory.
+    #[arg(long, value_name = "DIR")]
+    model: PathBuf,
+    /// Replay requests from a recording.
+    #[arg(long, value_name = "FILE")]
+    recording: Option<PathBuf>,
+    /// Read host settings from a file.
+    #[arg(long, value_name = "FILE")]
+    settings: Option<PathBuf>,
+    /// Override one setting. Later values win.
+    #[arg(long = "set", value_name = "PATH=VALUE")]
+    changes: Vec<String>,
+    /// Check replayed loads instead of timing them.
+    #[arg(long, action = ArgAction::Set, default_value_t = false)]
+    check: bool,
+    /// Let the replay clock react to waits.
+    #[arg(long, action = ArgAction::Set, default_value_t = false)]
+    react: bool,
+    /// Save a new recording of the replay.
+    #[arg(long, conflicts_with = "random", value_name = "FILE")]
+    save: Option<PathBuf>,
+    /// Generate random requests from this seed.
+    #[arg(long, value_name = "SEED")]
+    random: Option<u64>,
+    /// Untimed random requests.
+    #[arg(long, default_value_t = 500)]
+    warm: usize,
+    /// Timed random requests.
+    #[arg(long, default_value_t = 2000)]
+    timed: usize,
 }
 
-#[cfg(not(target_os = "macos"))]
-fn main() {
-    eprintln!("the engine whose store this replays runs on macOS");
-    std::process::exit(2);
+impl Args {
+    /// Explicit false values leave the corresponding mode disabled.
+    fn validate(&self) -> Result<(), clap::Error> {
+        if self.random.is_some() && (self.check || self.react) {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "--random cannot check or react to a replay",
+            ));
+        }
+        if self.check && self.react {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "--check isn't timed: no --react",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    args.validate().unwrap_or_else(|error| error.exit());
+
+    #[cfg(target_os = "macos")]
+    return macos::run(&args);
+    #[cfg(not(target_os = "macos"))]
+    {
+        eprintln!("the engine whose store this replays runs on macOS");
+        process::exit(2);
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod macos {
     use std::{
         collections::BTreeMap,
-        env,
         error::Error,
         fs::File,
         io::BufReader,
         io::BufWriter,
-        path::PathBuf,
         sync::{Arc, mpsc},
         thread,
         time::Duration,
     };
 
+    use super::Args;
     use bench_experts::{
         end_awake,
         reads::{self, Pace},
@@ -87,70 +149,8 @@ mod macos {
     /// How long the store has, after the replay, for its loads under way to end.
     const SETTLING: Duration = Duration::from_secs(30);
 
-    /// Random requests that warm the store, untimed, and those timed after them, unless told otherwise.
-    const WARM: usize = 500;
-    const TIMED: usize = 2000;
-
-    struct Args {
-        model: PathBuf,
-        recording: Option<PathBuf>,
-        settings: Option<PathBuf>,
-        changes: Vec<String>,
-        check: bool,
-        react: bool,
-        save: Option<PathBuf>,
-        /// The seed of random requests, warmed and timed, in place of a recording.
-        random: Option<(u64, usize, usize)>,
-    }
-
-    impl Args {
-        fn read() -> Result<Self, Box<dyn Error>> {
-            let (mut model, mut recording, mut settings, mut changes, mut check, mut save) =
-                (None, None, None, Vec::new(), false, None);
-            let mut react = false;
-            let (mut seed, mut warm, mut timed) = (None, WARM, TIMED);
-            let mut args = env::args().skip(1);
-            while let Some(name) = args.next() {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("{name} without a value"))?;
-                match name.as_str() {
-                    "--model" => model = Some(PathBuf::from(value)),
-                    "--recording" => recording = Some(PathBuf::from(value)),
-                    "--settings" => settings = Some(PathBuf::from(value)),
-                    "--set" => changes.push(value),
-                    "--check" => check = value.parse()?,
-                    "--react" => react = value.parse()?,
-                    "--save" => save = Some(PathBuf::from(value)),
-                    "--random" => seed = Some(value.parse()?),
-                    "--warm" => warm = value.parse()?,
-                    "--timed" => timed = value.parse()?,
-                    _ => return Err(format!("an argument {name}").into()),
-                }
-            }
-            if seed.is_some() && (recording.is_some() || check || react || save.is_some()) {
-                return Err(
-                    "--random asks at random: no --recording, --check, --react or --save".into(),
-                );
-            }
-            if check && react {
-                return Err("--check isn't timed: no --react".into());
-            }
-            Ok(Self {
-                model: model.ok_or("--model")?,
-                random: seed.map(|seed| (seed, warm, timed)),
-                recording,
-                settings,
-                changes,
-                check,
-                react,
-                save,
-            })
-        }
-    }
-
-    pub fn main() -> Result<(), Box<dyn Error>> {
-        let args = Args::read()?;
+    /// Prepare the store only after checking all arguments.
+    pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         let mut layers = Layers::new().toml(glm5::REFERENCE);
         if let Some(file) = &args.settings {
             layers = layers.file(file);
@@ -170,7 +170,7 @@ mod macos {
         let tensors = Tensors::new(&args.model, &checkpoint).stored_as::<Affine>();
         let (backend, awake) = Backend::new()?.prepare(&host)?;
         let stored = glm5::stored(backend, &tensors, &options, (OnDemand::default(), &store))?;
-        replay(&args, &stored, awake)
+        replay(args, &stored, awake)
     }
 
     /// Ends keeping the GPU `awake`, once what is timed has run: a launch that failed is said in `report`, and fails the run, whose
@@ -186,7 +186,7 @@ mod macos {
     /// Replays the recording that `args` name on `stored`, or asks it at random, kept `awake`, and prints how it went.
     fn replay(args: &Args, stored: &Stored, awake: Option<Awake>) -> Result<(), Box<dyn Error>> {
         if let Some(random) = args.random {
-            return asked_at_random(stored, random, awake);
+            return asked_at_random(stored, (random, args.warm, args.timed), awake);
         }
         let recorded = args.recording.as_ref().ok_or("--recording, or --random")?;
         let live: Vec<Line> = recording::read(BufReader::new(File::open(recorded)?))?;
@@ -317,5 +317,39 @@ mod macos {
         let awake = awake_ended(awake, &mut report);
         println!("{report}");
         Ok(awake?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::Args;
+
+    #[test]
+    fn replay_and_random_modes() {
+        let valid = |options: &[&str]| {
+            Args::try_parse_from(
+                ["reads", "--model", "m"]
+                    .into_iter()
+                    .chain(options.iter().copied()),
+            )
+            .and_then(|args| args.validate())
+            .is_ok()
+        };
+        assert!(valid(&["--random", "1", "--check", "false"]));
+        assert!(valid(&["--recording", "a", "--react", "true"]));
+        assert!(!valid(&[]));
+        assert!(!valid(&["--random", "1", "--recording", "a"]));
+        assert!(!valid(&["--random", "1", "--save", "out"]));
+        assert!(!valid(&["--random", "1", "--react", "true"]));
+        assert!(!valid(&[
+            "--recording",
+            "a",
+            "--check",
+            "true",
+            "--react",
+            "true"
+        ]));
     }
 }

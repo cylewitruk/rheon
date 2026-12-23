@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read as _, Write as _},
+    iter,
     net::TcpStream,
     path::{Path, PathBuf},
     process::Command,
@@ -16,6 +17,7 @@ use std::{
     thread,
 };
 
+use clap::Parser as _;
 use jaccl_rs::fake::Fabric;
 use rheon::{
     DType, TensorDesc, TensorView, cpu,
@@ -38,6 +40,13 @@ use rheon_transport_jaccl::{Routed, builder::OnFabric, in_process_ranks};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+/// Parse the same argument list the program receives.
+fn parse(args: &[&str]) -> Result<args::Command, Failure> {
+    Ok(args::Command::try_parse_from(
+        iter::once("rheon").chain(args.iter().copied()),
+    )?)
+}
+
 /// What a run of the program wrote, and how it ended.
 struct Ran {
     outcome: Result<(), Failure>,
@@ -59,11 +68,10 @@ fn program_linked<K: Linking>(args: &[&str], stdin: &str) -> Ran {
         stop: None,
         listening: None,
     };
-    let outcome =
-        args::read(args.iter().map(|&arg| arg.to_owned())).and_then(|command| match &command {
-            args::Command::Relay(given) => relay::<K>(given, &mut io),
-            _ => main_on::<cpu::Backend, K>(&command, &mut io),
-        });
+    let outcome = parse(args).and_then(|command| match &command {
+        args::Command::Relay(given) => relay::<K>(given, &mut io),
+        _ => main_on::<cpu::Backend, K>(&command, &mut io),
+    });
     drop(stderr);
     Ran {
         outcome,
@@ -390,23 +398,25 @@ fn ids_need_no_text_files_and_keep_the_end_id() {
     );
 }
 
+/// Help and usage failures must not go through the runtime failure path.
 #[test]
-fn inputs_exclude_each_other_and_raw_reads_a_prompt() {
-    let made = glm5(&TEXT_FILES);
-    let both = glm5_run(&made, &["--prompt", "a.txt", "--input-tokens", "b.tok"], "");
-    assert!(
-        both.outcome
-            .unwrap_err()
-            .to_string()
-            .contains("exclude each other")
-    );
-    let raw = glm5_run(&made, &["--input-tokens", "b.tok", "--raw"], "");
-    assert!(
-        raw.outcome
-            .unwrap_err()
-            .to_string()
-            .contains("--raw reads a prompt")
-    );
+fn command_output_and_exit_codes() {
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rheon"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = invoke(&["run", "--help"]);
+    assert!(help.status.success());
+    assert_eq!(help.stderr, b"");
+    assert!(String::from_utf8(help.stdout).unwrap().contains("--prompt"));
+
+    let bad = invoke(&["run", "--model", ".", "--raw", "--input-tokens", "a"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(bad.stdout, b"");
+    let message = String::from_utf8(bad.stderr).unwrap();
+    assert!(message.contains("--raw") && message.contains("--input-tokens"));
 }
 
 #[test]
@@ -416,8 +426,7 @@ fn a_family_is_found_by_its_tags_or_its_name() {
         if let Some(family) = family {
             args.extend(["--family", family]);
         }
-        family_of(&args::read(args.iter().map(|&arg| arg.to_owned())).unwrap())
-            .map_err(|error| error.to_string())
+        family_of(&parse(&args).unwrap()).map_err(|error| error.to_string())
     };
     // Nested tags, outer and inner.
     let glm5 = glm5(&[]);
@@ -474,7 +483,7 @@ fn roles_a_family_or_backend_doesnt_take_are_refused() {
             .outcome
             .unwrap_err()
             .to_string()
-            .contains("a helper runs")
+            .contains("rheon run --role helper")
     );
 }
 
@@ -503,7 +512,7 @@ fn serve_answers_a_chat_completion() {
             "127.0.0.1:0",
         ];
         args.extend(GLM5);
-        let command = args::read(args.iter().map(|&arg| arg.to_owned())).unwrap();
+        let command = parse(&args).unwrap();
         main_on::<cpu::Backend, FromEnv>(&command, &mut io)
     });
     let address = address.recv().unwrap();
@@ -968,13 +977,7 @@ fn thinking_takes_the_formats_levels() {
 fn options_of_another_command_and_folders_a_family_doesnt_read_are_refused() {
     let made = glm5(&TEXT_FILES);
     let serve = program(&["serve", "--model", at(&made.0), "--raw"], "");
-    assert!(
-        serve
-            .outcome
-            .unwrap_err()
-            .to_string()
-            .contains("--raw isn't an option of `serve`")
-    );
+    assert!(serve.outcome.unwrap_err().to_string().contains("--raw"));
     let verify = program(
         &[
             "verify",
@@ -987,13 +990,7 @@ fn options_of_another_command_and_folders_a_family_doesnt_read_are_refused() {
         ],
         "",
     );
-    assert!(
-        verify
-            .outcome
-            .unwrap_err()
-            .to_string()
-            .contains("--role isn't an option of `verify`")
-    );
+    assert!(verify.outcome.unwrap_err().to_string().contains("--role"));
     let to = Made::new("to");
     let mut args = vec![
         "migrate",
@@ -1024,7 +1021,7 @@ fn a_flat_config_is_found_by_its_text_models_tag() {
         *document = text;
         document["model_type"] = json!("qwen4_text");
     });
-    let command = args::read(["run", "--model", at(&flat.0)].map(str::to_owned)).unwrap();
+    let command = parse(&["run", "--model", at(&flat.0)]).unwrap();
     assert_eq!(family_of(&command).unwrap(), Qwen4::OFFERED);
     // A null `text_config` is none.
     let path = flat.0.join("config.json");
@@ -1119,7 +1116,7 @@ fn serve_refused_for_its_files_leaves_nothing_behind() {
         ];
         args.extend(GLM5);
         args.extend(["--traces", at(&traces), "--set", &record]);
-        let command = args::read(args.iter().map(|&arg| arg.to_owned())).unwrap();
+        let command = parse(&args).unwrap();
         main_on::<cpu::Backend, FromEnv>(&command, &mut io)
     };
     // The recording and the traces in one file not made yet: refused, and the file isn't left there.

@@ -6,8 +6,9 @@
 //! qwen4-quantize --model DIR --out DIR [--bits 4] [--group 64]
 //! ```
 
-use std::{env, error::Error, fs, path::PathBuf, process};
+use std::{error::Error, fs, path::PathBuf, process};
 
+use clap::Parser;
 use qwen4::{feeds, metadata, quantized_feed, views};
 use rheon::{
     quant_mlx::AffineParams,
@@ -15,22 +16,31 @@ use rheon::{
 };
 use rheon_arch_qwen4::Config;
 
+/// Quantize the routed experts of a Qwen4 checkpoint in MLX affine format.
+#[derive(Parser)]
+#[command(name = env!("CARGO_BIN_NAME"), version)]
+struct Args {
+    /// Source checkpoint directory.
+    #[arg(long, value_name = "DIR")]
+    model: PathBuf,
+    /// Destination directory, which must not exist.
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+    /// Bits per weight.
+    #[arg(long, default_value_t = 4)]
+    bits: u8,
+    /// Weights per quantization group.
+    #[arg(long, default_value_t = 64)]
+    group: usize,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let (mut model, mut out, mut bits, mut group) = (None, None, 4, 64);
-    let mut args = env::args().skip(1);
-    while let Some(name) = args.next() {
-        let value = args
-            .next()
-            .ok_or_else(|| format!("{name} without a value"))?;
-        match name.as_str() {
-            "--model" => model = Some(PathBuf::from(value)),
-            "--out" => out = Some(PathBuf::from(value)),
-            "--bits" => bits = value.parse()?,
-            "--group" => group = value.parse()?,
-            _ => return Err(format!("an argument {name}").into()),
-        }
-    }
-    let (model, out) = (model.ok_or("--model")?, out.ok_or("--out")?);
+    let Args {
+        model,
+        out,
+        bits,
+        group,
+    } = Args::parse();
     if out.exists() {
         return Err(format!("{} exists", out.display()).into());
     }
@@ -59,4 +69,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     fs::rename(&partial, &out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::Args;
+
+    #[test]
+    fn paths_and_defaults() {
+        let args =
+            Args::try_parse_from(["qwen4-quantize", "--model", "src", "--out", "dst"]).unwrap();
+        assert_eq!((args.bits, args.group), (4, 64));
+        assert!(Args::try_parse_from(["qwen4-quantize", "--model", "src"]).is_err());
+    }
 }

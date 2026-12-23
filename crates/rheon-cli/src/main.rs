@@ -2,9 +2,14 @@
 //! any rank over a routed set (`JACCL_RS_ROUTED`) on the CPU. Linux also offers explicit CUDA inference.
 //! `relay` reads no model, anywhere.
 
-use std::process;
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::env;
 #[cfg(unix)]
-use std::{env, io};
+use std::io;
+use std::process;
+
+#[cfg(unix)]
+use clap::Parser as _;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 use rheon_cli::Loads;
@@ -22,9 +27,10 @@ fn main() {
         stop: None,
         listening: None,
     };
-    let ran = args::read(env::args().skip(1)).and_then(|command| match &command {
+    let command = args::Command::parse();
+    let ran = match &command {
         args::Command::Relay(given) => relay::<FromEnv>(given, &mut io),
-        _ if command.backend() == args::Chosen::Cuda => {
+        _ if command.backend() == Some(args::Chosen::Cuda) => {
             #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
             {
                 main_on::<rheon::cuda::Backend, FromEnv>(&command, &mut io)
@@ -33,7 +39,7 @@ fn main() {
             Err("CUDA requires a Linux build with --features backend-cuda".into())
         }
         _ => on_platform(&command, &mut io),
-    });
+    };
     if let Err(error) = ran {
         eprintln!("rheon: {error}");
         process::exit(1);
@@ -54,7 +60,7 @@ fn on_platform(command: &args::Command, io: &mut Io<'_>) -> Result<(), rheon_cli
     let linked = match command {
         args::Command::Run(run) => run.role != args::Role::Alone,
         args::Command::Serve(serve) => serve.role == args::Role::Lead,
-        args::Command::Migrate(_) | args::Command::Relay(_) => false,
+        args::Command::Migrate(_) | args::Command::Verify(_) | args::Command::Relay(_) => false,
     };
     let routed = linked && env::var_os("JACCL_RS_ROUTED").is_some();
     if !(dense && alone || routed) {

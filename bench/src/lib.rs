@@ -35,7 +35,6 @@ pub use files::{Stacked, Trace};
 #[cfg(target_os = "macos")]
 pub use flags::{Flags, end_awake};
 pub use inputs::generate;
-pub use parts::outputs;
 pub use single::RheonRows;
 #[cfg(target_os = "macos")]
 pub use single::{Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan};

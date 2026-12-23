@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 # The program is built on the builder, which is Unix-only.
 [target.'cfg(unix)'.dependencies]
+clap.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 rheon = { workspace = true, features = ["backend-cpu", "quant-mlx"] }
 rheon-arch-glm5.workspace = true

@@ -242,6 +242,9 @@ It listens on this host unless told otherwise, over plain HTTP, and checks no to
 
 ## The program
 
+`rheon --help` lists commands and `rheon <command> --help` lists their options. The command line is parsed before opening
+files or selecting a device. Each `--set` applies in order after the settings file. A relay takes only these settings options.
+
 `rheon run` takes one of three paths, by its input:
 
 | Path | Input | Needs | Standard output |
