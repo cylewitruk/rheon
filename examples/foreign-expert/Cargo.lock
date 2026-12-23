@@ -880,6 +880,7 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
+ "rheon-topology",
  "rheon-transport",
  "rheon-weights-safetensors",
  "serde",
@@ -963,6 +964,7 @@ dependencies = [
  "rheon-queue",
  "rheon-sample",
  "rheon-settings",
+ "serde",
 ]
 
 [[package]]
@@ -994,6 +996,7 @@ dependencies = [
  "rheon-core",
  "rheon-sample",
  "rheon-tokens",
+ "serde",
  "serde_json",
 ]
 
@@ -1156,6 +1159,15 @@ dependencies = [
  "serde_json",
  "tiktoken-rs",
  "tokenizers",
+]
+
+[[package]]
+name = "rheon-topology"
+version = "0.1.0"
+dependencies = [
+ "rheon-settings",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
