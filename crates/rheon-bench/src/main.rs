@@ -11,7 +11,11 @@ use clap::{Parser, Subcommand};
 use rheon_bench::{Error, Options, Result, Settings, drive, ratios, report, stop};
 
 #[derive(Parser)]
-#[command(about = "Times parts of models on any engine that takes part, and compares them.")]
+#[command(
+    version,
+    propagate_version = true,
+    about = "Times parts of models on any engine that takes part, and compares them."
+)]
 struct Arguments {
     #[command(subcommand)]
     what: What,

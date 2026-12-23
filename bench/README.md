@@ -17,17 +17,20 @@ how results are checked and how engines are compared.
 | `experts` | The kind `routed-experts` (one layer's experts): `experts generate <case> <folder>`, `experts check <limit> <case> <outputs>` |
 | `parts` | The kinds of single parts, the same two commands: `fp-product`, `gated-mix`, `index-scan`, `latent-layer`, `picked-read`, `row-copies`, `table-rows`, `weighted-index` |
 | `engine` | rheon's engines: `cpu`, `cpu-steps`, `metal` and [`cuda`](../crates/rheon-backend-cuda/README.md#warp-experts) for experts; `mix`, `scan`, `fp`, `read`, `index`, `latent`, `copies` and `reads` for single parts, with flags for device times, keeping the GPU awake (`awake`, or `awake=<µs>` for launches of that length) and reusing freed memory |
-| `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv` |
+| `mlx_experts.py` | MLX's engines for `routed-experts` (`graph` and `host`), run with `uv`. Append `cpu` to select the CPU, e.g. `uv run bench/mlx_experts.py host cpu` |
 | `experts.toml`, `mix.toml`, `scan.toml`, `table.toml` | The cases and comparisons that were run: experts against MLX, Qwen4's gated mix and index scan on Metal, table rows read from disk |
 | `fp.toml`, `fp-grouped.toml`, `read-wide.toml`, `read-blocks.toml`, `index.toml`, `index-picks.toml` | The same for DeepSeek-V4.1's device work on Metal: products in blocks of floats, the read and the index |
 | `glm5-latent.toml` | A step of GLM-5's latent attention layer on Metal by shared parts, built here against a build of an earlier revision |
 | `copies.toml`, `copies-decode.toml` | How Metal copies rows of whole words right after a launch, by a kernel or by blits: cache moves, a draft's join of many rows, and a ranked decode step of GLM-5's latent layer |
 | `reads` | Replays a recording of GLM-5's store on a store built as the engine builds it, or asks it for random experts; `--check true` checks every load; `--react true` makes its clock react to its waits and predicts the time per token |
 | `pool` | Times a store's requests on the CPU at the slot counts given, by how many experts each misses, or as tokens of decode-shaped requests (`--decode`), under a rule chosen with `--rule`: `pool [--calls N] [--runs R] [--seed S] [--rule faded\|recent\|first] [--decode TOKENS [--skew X] [--spread E] [--layers L] [--warm W]] SLOTS...` |
-| `paletted` | A paletted GLM-5 copy's experts against the same experts plain, through Metal's dispatch: every expert (`sweep`), or recorded steps timed (`timing`) |
+| `paletted` | A paletted GLM-5 copy's experts against the same experts plain, through Metal's dispatch: every expert (`sweep`), recorded steps timed (`timing`) or summarized (`steps`) |
 | [`prompts`](prompts/README.md) | The `reference` and `mixed` prompt sets, with the ids kept for each family |
 
 ## How it is used
+
+Each binary accepts `--help` and `--version`. For example, `engine read --help` on macOS lists the available read forms.
+Pass modifiers as separate words in the command array. A missing split count means one split. A malformed count is an error.
 
 Each settings file starts with how to run it; for example:
 

@@ -1,48 +1,81 @@
-//! The program's arguments.
+//! Command-line options for the rheon program.
 
-use std::{num::NonZeroUsize, path::PathBuf, time::Duration};
+use std::{
+    num::{NonZeroUsize, ParseIntError},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use clap::{ArgAction, Args, Parser, ValueEnum};
+use rheon::settings::{Layers, Settings};
 
 use crate::Failure;
 
-/// A command and its arguments.
-#[derive(Debug)]
+/// Run and serve language models, or prepare their experts.
+#[derive(Debug, Parser)]
+#[command(name = "rheon", version, propagate_version = true)]
 pub enum Command {
-    /// `run`: a prompt, a conversation or ids in; a reply out.
+    /// Generate a reply from a prompt, a conversation or token ids.
     Run(Run),
-    /// `serve`: the model over `OpenAI`'s HTTP APIs.
+    /// Serve a model over the `OpenAI` HTTP APIs.
     Serve(Serve),
-    /// `migrate` (or `verify`, when `verify` is set): the model's experts to contiguous copies, or those copies read back.
+    /// Write contiguous copies of a model's experts.
     Migrate(Migrate),
-    /// `relay`: a rank of a routed set that only forwards, reading no model.
-    Relay(Relay),
+    /// Read back and check a migration.
+    Verify(Migrate),
+    /// Forward traffic in a routed set without loading a model.
+    #[command(
+        after_help = "Requires JACCL_RS_ROUTED, the jaccl-rs environment and RHEON_ROUTED_GENERATION."
+    )]
+    Relay(Overrides),
 }
 
-/// What `relay` takes: its settings, of which it reads the link's; no model.
-#[derive(Debug, Default)]
-pub struct Relay {
-    /// Its settings file and changes; its folder is none.
-    pub model: Model,
+/// Settings applied after the model's preset, or alone on a relay.
+#[derive(Args, Debug, Default)]
+pub struct Overrides {
+    /// Read settings from this file.
+    #[arg(long, value_name = "FILE")]
+    settings: Option<PathBuf>,
+    /// Override one setting. Later values win.
+    #[arg(long = "set", value_name = "PATH=VALUE")]
+    changes: Vec<String>,
 }
 
-/// What every command takes: the model, and its settings.
-#[derive(Debug, Default)]
+impl Overrides {
+    /// Apply the file and then each override in command-line order.
+    pub fn apply(&self, mut layers: Layers) -> Result<Settings, Failure> {
+        if let Some(file) = &self.settings {
+            layers = layers.file(file);
+        }
+        for change in &self.changes {
+            layers = layers.change(change)?;
+        }
+        Ok(layers.settings()?)
+    }
+}
+
+/// A checkpoint and any overrides to its detected configuration.
+#[derive(Args, Debug, Default)]
 pub struct Model {
     /// The model's folder.
+    #[arg(long = "model", value_name = "DIR")]
     pub dir: PathBuf,
-    /// The family, if not detected.
+    /// Name the family instead of detecting it.
+    #[arg(long, value_name = "NAME")]
     pub family: Option<String>,
-    /// A folder of the routed experts, for a family that reads one.
+    /// Load routed experts from a separate folder.
+    #[arg(long, value_name = "DIR")]
     pub experts: Option<PathBuf>,
-    /// The format the tensors are stored in, if not told by them.
+    /// Name the tensor format instead of detecting it.
+    #[arg(long, value_name = "FORMAT")]
     pub stored_as: Option<String>,
-    /// A host's settings file.
-    pub settings: Option<PathBuf>,
-    /// Each `--set`, in order.
-    pub changes: Vec<String>,
+    /// Host settings and ordered changes.
+    #[command(flatten)]
+    pub overrides: Overrides,
 }
 
 /// A rank's role.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Role {
     /// One rank alone.
     #[default]
@@ -65,387 +98,292 @@ impl Role {
 }
 
 /// Where a run's input comes from.
-#[derive(Debug, Default)]
-pub enum Input {
+#[derive(Debug)]
+pub enum Input<'a> {
     /// The user's turn as text, from standard input.
-    #[default]
     Stdin,
     /// The user's turn as text, from a file.
-    Prompt(PathBuf),
+    Prompt(&'a Path),
     /// A whole conversation, as a JSON file.
-    Conversation(PathBuf),
+    Conversation(&'a Path),
     /// Ids, as a `.tok` file.
-    Tokens(PathBuf),
+    Tokens(&'a Path),
 }
 
 /// `run`'s arguments.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Args)]
 pub struct Run {
     /// The model.
+    #[command(flatten)]
     pub model: Model,
-    /// The rank's role.
+    /// Choose the rank's role.
+    #[arg(long, value_enum, default_value = "alone")]
     pub role: Role,
-    /// The folder of the text files, if not the model's.
+    /// Load tokenizer and text files from a separate folder.
+    #[arg(long, value_name = "DIR")]
     pub text: Option<PathBuf>,
-    /// The input.
-    pub input: Input,
-    /// Whether a prompt is raw text, read through the tokenizer alone.
+    /// Read a prompt from a file or '-' for standard input (the default).
+    #[arg(long, group = "source", value_name = "FILE")]
+    pub prompt: Option<PathBuf>,
+    /// Read a conversation from a JSON file.
+    #[arg(long, group = "source", value_name = "FILE")]
+    pub conversation: Option<PathBuf>,
+    /// Read token ids from a .tok file.
+    #[arg(long, group = "source", value_name = "FILE")]
+    pub input_tokens: Option<PathBuf>,
+    /// Tokenize the prompt without applying a chat template.
+    #[arg(long, conflicts_with_all = ["conversation", "input_tokens"])]
     pub raw: bool,
-    /// Where the reply's content goes; else standard output.
+    /// Write the reply to a file instead of standard output.
+    #[arg(long, value_name = "FILE")]
     pub output: Option<PathBuf>,
-    /// Where the reasoning goes.
+    /// Write reasoning to a file.
+    #[arg(long, value_name = "FILE")]
     pub reasoning: Option<PathBuf>,
-    /// Where the calls go, one JSON object a line; else standard error.
+    /// Write tool calls as JSON lines instead of using standard error.
+    #[arg(long, value_name = "FILE")]
     pub calls: Option<PathBuf>,
-    /// Where every id the engine chose goes.
+    /// Save every generated token id.
+    #[arg(long, value_name = "FILE")]
     pub output_tokens: Option<PathBuf>,
-    /// Where the report goes.
+    /// Save a JSON report.
+    #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
     /// The most ids a reply may have.
+    #[arg(long)]
     pub max_tokens: Option<usize>,
-    /// Whether to choose greedily.
+    /// Choose tokens greedily.
+    #[arg(long)]
     pub greedy: bool,
     /// The seed of a sampled run.
+    #[arg(long)]
     pub seed: Option<u64>,
     /// Top-k, for a sampled run.
+    #[arg(long)]
     pub top_k: Option<u32>,
-    /// Whether the prompt's first id is read before the run is timed.
+    /// Read the first prompt token before timing starts.
+    #[arg(long)]
     pub warm: bool,
-    /// How much the model thinks: `off`, or an effort its format takes.
+    /// Set reasoning effort to off or a level supported by the model.
+    #[arg(long)]
     pub thinking: Option<String>,
-    /// Explicit inference backend, or the platform default.
-    pub backend: Chosen,
+    /// Override the platform backend.
+    #[arg(long, value_enum)]
+    pub backend: Option<Chosen>,
+}
+
+impl Run {
+    /// Resolve the mutually exclusive input options, including the stdin shorthand.
+    pub fn input(&self) -> Input<'_> {
+        if let Some(file) = &self.conversation {
+            Input::Conversation(file)
+        } else if let Some(file) = &self.input_tokens {
+            Input::Tokens(file)
+        } else if let Some(file) = &self.prompt
+            && file != Path::new("-")
+        {
+            Input::Prompt(file)
+        } else {
+            Input::Stdin
+        }
+    }
 }
 
 /// A backend selected on the command line.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Chosen {
-    /// The platform default.
-    #[default]
-    Platform,
     /// NVIDIA inference on Linux.
     Cuda,
 }
 
 impl Command {
     /// The requested inference backend. Administrative commands use the default.
-    pub const fn backend(&self) -> Chosen {
+    pub const fn backend(&self) -> Option<Chosen> {
         match self {
             Self::Run(run) => run.backend,
             Self::Serve(serve) => serve.backend,
-            Self::Migrate(_) | Self::Relay(_) => Chosen::Platform,
+            Self::Migrate(_) | Self::Verify(_) | Self::Relay(_) => None,
         }
     }
 }
 
+/// Only routing and standalone ranks run the HTTP server.
+fn serving_role(value: &str) -> Result<Role, String> {
+    match Role::from_str(value, false)? {
+        Role::Helper => Err("a helper runs `rheon run --role helper`".into()),
+        role => Ok(role),
+    }
+}
+
+/// Parse the server's send budget in milliseconds.
+fn milliseconds(value: &str) -> Result<Duration, ParseIntError> {
+    value.parse().map(Duration::from_millis)
+}
+
 /// `serve`'s arguments: those of `rheon-serve`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Args)]
 pub struct Serve {
-    /// Explicit inference backend, or the platform default.
-    pub backend: Chosen,
+    /// Override the platform backend.
+    #[arg(long, value_enum)]
+    pub backend: Option<Chosen>,
     /// The model.
+    #[command(flatten)]
     pub model: Model,
-    /// The rank's role: alone or lead.
+    /// Serve alone or as lead. Start a helper with `rheon run --role helper`.
+    #[arg(long, value_parser = serving_role, value_name = "alone|lead", default_value = "alone")]
     pub role: Role,
-    /// The folder of the text files, if not the model's.
+    /// Load tokenizer and text files from a separate folder.
+    #[arg(long, value_name = "DIR")]
     pub text: Option<PathBuf>,
     /// The served id; else the text folder's name.
+    #[arg(long)]
     pub id: Option<String>,
     /// Other ids.
+    #[arg(long = "alias", value_name = "NAME")]
     pub aliases: Vec<String>,
-    /// Where it listens.
+    /// Listen on HOST:PORT (default 127.0.0.1:8000).
+    #[arg(long)]
     pub address: Option<String>,
     /// The context, in ids; else the model's.
+    #[arg(long)]
     pub context: Option<usize>,
     /// The most requests that may wait.
+    #[arg(long)]
     pub queue: Option<NonZeroUsize>,
     /// The largest body, in bytes.
+    #[arg(long)]
     pub body_limit: Option<usize>,
     /// Chunks of a reply that may wait for its client.
+    #[arg(long)]
     pub buffer: Option<NonZeroUsize>,
-    /// The most time the engine may wait for room in one request's buffer.
+    /// Maximum wait for space in a request's buffer, in milliseconds.
+    #[arg(long = "send-budget-ms", value_parser = milliseconds, value_name = "MS")]
     pub send_budget: Option<Duration>,
     /// Responses held for `previous_response_id`.
+    #[arg(long)]
     pub held: Option<usize>,
     /// A file of the sealing key.
+    #[arg(long, value_name = "FILE")]
     pub sealing_key: Option<PathBuf>,
-    /// Whether each read saves a point where the generation prefix starts.
+    /// Save a point where the generation prefix starts.
+    #[arg(long, action = ArgAction::Set, default_value_t = false)]
     pub mark_prefix: bool,
     /// Where traces go.
+    #[arg(long, value_name = "FILE")]
     pub traces: Option<PathBuf>,
 }
 
 /// `migrate`'s and `verify`'s arguments.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Args)]
 pub struct Migrate {
     /// The model.
+    #[command(flatten)]
     pub model: Model,
-    /// Where the migration goes, or is.
+    /// Directory to write or verify.
+    #[arg(long, value_name = "DIR")]
     pub to: PathBuf,
-    /// Whether it reads a migration back instead.
-    pub verify: bool,
-}
-
-/// The usage, for errors.
-pub const USAGE: &str = "\
-rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
-              [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
-              [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
-              [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
-              [--settings HOST.toml] [--set path=value]...
-rheon serve   --model DIR [--family NAME] [--role alone|lead] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
-              [--id NAME] [--alias NAME]...
-              [--address HOST:PORT] [--context IDS] [--queue N] [--body-limit BYTES] [--buffer CHUNKS] [--send-budget-ms MS]
-              [--held N] [--sealing-key FILE] [--mark-prefix true|false] [--traces FILE] [--settings HOST.toml] [--set path=value]...
-rheon migrate --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
-              [--set path=value]...
-rheon verify  --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
-              [--set path=value]...
-rheon relay   [--settings HOST.toml] [--set path=value]...   (a rank of a routed set that only forwards: JACCL_RS_ROUTED and jaccl-rs's
-              environment, RHEON_ROUTED_GENERATION)";
-
-/// What the arguments gave, before the command is put together.
-#[derive(Default)]
-struct Given {
-    model: Model,
-    model_dir: Option<PathBuf>,
-    run: Run,
-    serve: Serve,
-    to: Option<PathBuf>,
-    role: Option<Role>,
-    text: Option<PathBuf>,
-    inputs: Vec<Input>,
-    /// Each option given, by name.
-    names: Vec<String>,
-}
-
-/// The options every command takes.
-const MODEL: &[&str] = &[
-    "--model",
-    "--family",
-    "--experts",
-    "--stored-as",
-    "--settings",
-    "--set",
-];
-/// `run`'s own.
-const RUN: &[&str] = &[
-    "--backend",
-    "--role",
-    "--text",
-    "--prompt",
-    "--conversation",
-    "--input-tokens",
-    "--raw",
-    "--output",
-    "--reasoning",
-    "--calls",
-    "--output-tokens",
-    "--report",
-    "--max-tokens",
-    "--greedy",
-    "--seed",
-    "--top-k",
-    "--warm",
-    "--thinking",
-];
-/// `serve`'s own.
-const SERVE: &[&str] = &[
-    "--backend",
-    "--role",
-    "--text",
-    "--id",
-    "--alias",
-    "--address",
-    "--context",
-    "--queue",
-    "--body-limit",
-    "--buffer",
-    "--send-budget-ms",
-    "--held",
-    "--sealing-key",
-    "--mark-prefix",
-    "--traces",
-];
-/// `migrate`'s and `verify`'s own.
-const MIGRATE: &[&str] = &["--to"];
-const RELAY: &[&str] = &["--settings", "--set"];
-
-impl Given {
-    /// Takes option `name`'s `value`.
-    fn take(&mut self, name: &str, value: String) -> Result<(), Failure> {
-        let path = || PathBuf::from(&value);
-        let (run, serve) = (&mut self.run, &mut self.serve);
-        match name {
-            "--backend" => {
-                let backend = match value.as_str() {
-                    "cuda" => Chosen::Cuda,
-                    other => return Err(format!("unknown backend {other:?}, expected cuda").into()),
-                };
-                run.backend = backend;
-                serve.backend = backend;
-            }
-            "--model" => self.model_dir = Some(path()),
-            "--family" => self.model.family = Some(value),
-            "--experts" => self.model.experts = Some(path()),
-            "--stored-as" => self.model.stored_as = Some(value),
-            "--settings" => self.model.settings = Some(path()),
-            "--set" => self.model.changes.push(value),
-            "--role" => {
-                self.role = Some(match value.as_str() {
-                    "alone" => Role::Alone,
-                    "lead" => Role::Lead,
-                    "helper" => Role::Helper,
-                    other => return Err(format!("a role {other:?}: alone, lead or helper").into()),
-                });
-            }
-            "--text" => self.text = Some(path()),
-            "--prompt" if value == "-" => self.inputs.push(Input::Stdin),
-            "--prompt" => self.inputs.push(Input::Prompt(path())),
-            "--conversation" => self.inputs.push(Input::Conversation(path())),
-            "--input-tokens" => self.inputs.push(Input::Tokens(path())),
-            "--output" => run.output = Some(path()),
-            "--reasoning" => run.reasoning = Some(path()),
-            "--calls" => run.calls = Some(path()),
-            "--output-tokens" => run.output_tokens = Some(path()),
-            "--report" => run.report = Some(path()),
-            "--max-tokens" => run.max_tokens = Some(value.parse()?),
-            "--seed" => run.seed = Some(value.parse()?),
-            "--top-k" => run.top_k = Some(value.parse()?),
-            "--thinking" => run.thinking = Some(value),
-            "--id" => serve.id = Some(value),
-            "--alias" => serve.aliases.push(value),
-            "--address" => serve.address = Some(value),
-            "--context" => serve.context = Some(value.parse()?),
-            "--queue" => serve.queue = Some(value.parse()?),
-            "--body-limit" => serve.body_limit = Some(value.parse()?),
-            "--buffer" => serve.buffer = Some(value.parse()?),
-            "--send-budget-ms" => serve.send_budget = Some(Duration::from_millis(value.parse()?)),
-            "--held" => serve.held = Some(value.parse()?),
-            "--sealing-key" => serve.sealing_key = Some(path()),
-            "--mark-prefix" => serve.mark_prefix = value.parse()?,
-            "--traces" => serve.traces = Some(path()),
-            "--to" => self.to = Some(path()),
-            _ => return Err(format!("an argument {name}\n{USAGE}").into()),
-        }
-        Ok(())
-    }
-}
-
-/// Reads `args`, the program's name left out.
-pub fn read(args: impl IntoIterator<Item = String>) -> Result<Command, Failure> {
-    let mut args = args.into_iter();
-    let command = args
-        .next()
-        .ok_or("a command: run, serve, migrate, verify or relay")?;
-    let mut given = Given::default();
-    while let Some(name) = args.next() {
-        given.names.push(name.clone());
-        match name.as_str() {
-            "--raw" => given.run.raw = true,
-            "--greedy" => given.run.greedy = true,
-            "--warm" => given.run.warm = true,
-            _ => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("{name} without a value"))?;
-                given.take(&name, value)?;
-            }
-        }
-    }
-    let Given {
-        mut model,
-        model_dir,
-        mut run,
-        serve,
-        to,
-        role,
-        text,
-        mut inputs,
-        names,
-    } = given;
-    let own = match command.as_str() {
-        "run" => RUN,
-        "serve" => SERVE,
-        "migrate" | "verify" => MIGRATE,
-        "relay" => {
-            if let Some(name) = names.iter().find(|name| !RELAY.contains(&name.as_str())) {
-                return Err(format!("{name} isn't an option of `relay`\n{USAGE}").into());
-            }
-            return Ok(Command::Relay(Relay { model }));
-        }
-        other => return Err(format!("a command {other:?}\n{USAGE}").into()),
-    };
-    if let Some(name) = names
-        .iter()
-        .find(|name| !MODEL.contains(&name.as_str()) && !own.contains(&name.as_str()))
-    {
-        return Err(format!("{name} isn't an option of `{command}`\n{USAGE}").into());
-    }
-    model.dir = model_dir.ok_or("--model")?;
-    let role = role.unwrap_or_default();
-    match command.as_str() {
-        "run" => {
-            if inputs.len() > 1 {
-                return Err(
-                    "--prompt, --conversation and --input-tokens exclude each other".into(),
-                );
-            }
-            run.input = inputs.pop().unwrap_or_default();
-            if run.raw && !matches!(run.input, Input::Stdin | Input::Prompt(_)) {
-                return Err(
-                    "--raw reads a prompt: not with --conversation or --input-tokens".into(),
-                );
-            }
-            Ok(Command::Run(Run {
-                model,
-                role,
-                text,
-                ..run
-            }))
-        }
-        "serve" => {
-            if role == Role::Helper {
-                return Err(
-                    "serve's role is alone or lead; a helper runs `rheon run --role helper`".into(),
-                );
-            }
-            Ok(Command::Serve(Serve {
-                model,
-                role,
-                text,
-                ..serve
-            }))
-        }
-        "migrate" | "verify" => Ok(Command::Migrate(Migrate {
-            model,
-            to: to.ok_or("--to")?,
-            verify: command == "verify",
-        })),
-        other => Err(format!("a command {other:?}\n{USAGE}").into()),
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Chosen, read};
+    use std::iter;
+
+    use clap::{CommandFactory as _, Parser as _, error::ErrorKind};
+
+    use super::{Chosen, Command, Input};
+
+    /// Parse a command line without starting a backend.
+    fn parse(args: &[&str]) -> Result<Command, clap::Error> {
+        Command::try_parse_from(iter::once("rheon").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn invalid_inputs_are_usage_errors() {
+        for inputs in [
+            ["--prompt", "a", "--conversation", "b"].as_slice(),
+            &["--input-tokens", "a", "--raw"],
+            &["--raw", "--conversation", "a"],
+        ] {
+            let error = Command::try_parse_from(
+                ["rheon", "run", "--model", "."]
+                    .into_iter()
+                    .chain(inputs.iter().copied()),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
+        assert_eq!(
+            parse(&["verify", "--model", "."]).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            parse(&["relay", "--model", "."]).unwrap_err().kind(),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
+    fn grammar_and_help() {
+        Command::command().debug_assert();
+        for verb in ["run", "serve", "migrate", "verify", "relay"] {
+            assert_eq!(
+                parse(&[verb, "--help"]).unwrap_err().kind(),
+                ErrorKind::DisplayHelp
+            );
+        }
+    }
+
+    #[test]
+    fn overrides_and_stdin() {
+        let Command::Run(run) = parse(&[
+            "run", "--model", "m", "--prompt", "-", "--set", "a=1", "--set", "a=2",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        std::assert_matches!(run.input(), Input::Stdin);
+        assert_eq!(run.model.overrides.changes, ["a=1", "a=2"]);
+        let help = parse(&["relay", "--help"]).unwrap_err().to_string();
+        assert!(help.contains("JACCL_RS_ROUTED") && help.contains("RHEON_ROUTED_GENERATION"));
+        assert!(parse(&["run", "--model", "m", "--prompt", "a", "--prompt", "b"]).is_err());
+    }
+
+    #[test]
+    fn server_options() {
+        let Command::Serve(serve) = parse(&[
+            "serve",
+            "--model",
+            "m",
+            "--alias",
+            "a",
+            "--alias",
+            "b",
+            "--mark-prefix",
+            "true",
+            "--send-budget-ms",
+            "50",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(serve.aliases, ["a", "b"]);
+        assert!(serve.mark_prefix);
+        assert_eq!(serve.send_budget.unwrap().as_millis(), 50);
+        assert!(parse(&["serve", "--model", "m", "--queue", "0"]).is_err());
+    }
 
     /// Only inference selects an accelerator. The helper runs without an HTTP server.
     #[test]
     fn explicit_backend() {
-        let parse = |args: &[&str]| read(args.iter().copied().map(String::from));
         for verb in ["run", "serve"] {
-            assert_eq!(
-                parse(&[verb, "--model", "."]).unwrap().backend(),
-                Chosen::Platform
-            );
+            assert_eq!(parse(&[verb, "--model", "."]).unwrap().backend(), None);
             assert!(parse(&[verb, "--model", ".", "--backend", "other"]).is_err());
             for role in ["lead", "alone", "helper"] {
                 let command = parse(&[verb, "--model", ".", "--backend", "cuda", "--role", role]);
                 if verb == "serve" && role == "helper" {
                     assert!(command.is_err());
                 } else {
-                    assert_eq!(command.unwrap().backend(), Chosen::Cuda);
+                    assert_eq!(command.unwrap().backend(), Some(Chosen::Cuda));
                 }
             }
         }

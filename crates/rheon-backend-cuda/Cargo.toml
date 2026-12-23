@@ -23,6 +23,7 @@ rheon-quant-mlx = { workspace = true, optional = true }
 rheon-queue.workspace = true
 
 [dev-dependencies]
+clap.workspace = true
 rheon-quant-mlx = { workspace = true, features = ["testing"] }
 rheon-states.workspace = true
 rheon-testing.workspace = true

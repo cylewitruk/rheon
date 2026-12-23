@@ -49,8 +49,8 @@ pub enum TextPath {
 
 impl Run {
     /// The path its input takes.
-    pub const fn path(&self) -> TextPath {
-        match self.input {
+    pub fn path(&self) -> TextPath {
+        match self.input() {
             Input::Tokens(_) => TextPath::Ids {
                 decoded: self.text.is_some(),
             },
@@ -71,7 +71,7 @@ impl Run {
 
     /// The prompt's text.
     fn prompt(&self, io: &mut Io<'_>) -> Result<String, Failure> {
-        if let Input::Prompt(path) = &self.input {
+        if let Input::Prompt(path) = self.input() {
             return fs::read_to_string(path)
                 .map_err(|error| format!("{}: {error}", path.display()).into());
         }
@@ -481,7 +481,7 @@ where
     R: Ready<Text = Chat<F>>,
     F: Format,
 {
-    let (mut request, then) = if let Input::Conversation(path) = &run.input {
+    let (mut request, then) = if let Input::Conversation(path) = run.input() {
         let file = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
         conversation::read(&serde_json::from_slice(&file)?)?
     } else {
@@ -608,7 +608,7 @@ where
     R: Ready,
     R::Text: Spells,
 {
-    let Input::Tokens(path) = &run.input else {
+    let Input::Tokens(path) = run.input() else {
         return Err("the ids path reads --input-tokens".into());
     };
     let prompt = tok::read(path)?;
@@ -915,7 +915,7 @@ mod tests {
     fn input_that_fails_builds_no_engine() {
         let run = Run {
             model: model(),
-            input: Input::Tokens(PathBuf::from("/nonexistent/in.tok")),
+            input_tokens: Some(PathBuf::from("/nonexistent/in.tok")),
             ..Run::default()
         };
         let head = Head {

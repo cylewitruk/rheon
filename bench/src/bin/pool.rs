@@ -15,8 +15,9 @@
 //! spent in the store's calls, p50, p95 and the mean, the mean over the warming tokens, and the share of experts asked for that
 //! weren't loaded.
 
-use std::{borrow::Cow, env, error, ops::Range, sync::Arc, time::Instant};
+use std::{borrow::Cow, error, ops::Range, sync::Arc, time::Instant};
 
+use clap::{Parser, ValueEnum};
 use rheon_backend_cpu::Backend;
 use rheon_bench::stats::{self, Draws};
 use rheon_core::{Error, ExpertKey, ExpertStore as _, Priority, Result};
@@ -278,32 +279,67 @@ fn run<K: Keep + 'static>(
     }))
 }
 
+/// Which experts to evict when the store is full.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Rule {
+    /// Use the builder's default fading.
+    Faded,
+    /// Favor recent requests.
+    Recent,
+    /// Drop the first experts presented to the rule.
+    First,
+}
+
+/// Time full expert stores of one or more sizes on the CPU.
+#[derive(Parser)]
+#[command(name = env!("CARGO_BIN_NAME"), version)]
+struct Args {
+    /// Calls per case.
+    #[arg(long, default_value_t = 1000)]
+    calls: usize,
+    /// Runs per slot count.
+    #[arg(long, default_value_t = 5)]
+    runs: usize,
+    /// Seed for the draw sequence.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Eviction strategy.
+    #[arg(long, value_enum, default_value = "faded")]
+    rule: Rule,
+    /// Time decode-shaped requests instead of individual calls.
+    #[arg(long, value_name = "TOKENS")]
+    decode: Option<usize>,
+    /// Popularity exponent for decode.
+    #[arg(long, default_value_t = 1.0, allow_negative_numbers = true)]
+    skew: f64,
+    /// Experts per slot for decode.
+    #[arg(long, default_value_t = 2.0, allow_negative_numbers = true)]
+    spread: f64,
+    /// Layers per decoded token.
+    #[arg(long, default_value_t = LAYERS)]
+    layers: u16,
+    /// Untimed tokens before decode.
+    #[arg(long, default_value_t = 1000)]
+    warm: usize,
+    /// Store capacities, in order.
+    #[arg(required = true)]
+    slots: Vec<u32>,
+}
+
 fn main() -> std::result::Result<(), Box<dyn error::Error>> {
-    let (mut calls, mut runs, mut seed, mut slots) = (1_000, 5, 1, Vec::new());
-    let mut rule = String::from("faded");
-    let (mut tokens, mut skew, mut spread, mut layers, mut warm) = (None, 1.0, 2.0, LAYERS, 1_000);
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--calls" => calls = value()?.parse()?,
-            "--runs" => runs = value()?.parse()?,
-            "--seed" => seed = value()?.parse()?,
-            "--rule" => rule = value()?,
-            "--decode" => tokens = Some(value()?.parse::<usize>()?),
-            "--skew" => skew = value()?.parse()?,
-            "--spread" => spread = value()?.parse()?,
-            "--layers" => layers = value()?.parse()?,
-            "--warm" => warm = value()?.parse()?,
-            _ => slots.push(arg.parse::<u32>()?),
-        }
-    }
-    if slots.is_empty() {
-        return Err(
-            "pool [--calls N] [--runs R] [--seed S] [--rule faded|recent|first] [--decode TOKENS [--skew X] [--spread E] [--layers L] [--warm W]] SLOTS..."
-                .into(),
-        );
-    }
+    let Args {
+        calls,
+        runs,
+        seed,
+        rule,
+        decode: tokens,
+        skew,
+        spread,
+        layers,
+        warm,
+        slots,
+    } = Args::parse();
+    let name = rule.to_possible_value().expect("every rule has a name");
 
     // Runs alternate between counts of slots.
     let mut draws = Draws::new(seed);
@@ -323,19 +359,38 @@ fn main() -> std::result::Result<(), Box<dyn error::Error>> {
                 layers,
                 warm,
             });
-            let line = match (rule.as_str(), tokens) {
-                ("faded", None) => run(faded()?, count, calls, &mut draws)?,
-                ("recent", None) => run(Recent::default(), count, calls, &mut draws)?,
-                ("first", None) => run(First, count, calls, &mut draws)?,
-                ("faded", Some(tokens)) => decode(faded()?, count, tokens, &mut draws)?,
-                ("recent", Some(tokens)) => decode(Recent::default(), count, tokens, &mut draws)?,
-                ("first", Some(tokens)) => decode(First, count, tokens, &mut draws)?,
-                _ => return Err(format!("no rule {rule}").into()),
+            let line = match (rule, tokens) {
+                (Rule::Faded, None) => run(faded()?, count, calls, &mut draws)?,
+                (Rule::Recent, None) => run(Recent::default(), count, calls, &mut draws)?,
+                (Rule::First, None) => run(First, count, calls, &mut draws)?,
+                (Rule::Faded, Some(tokens)) => decode(faded()?, count, tokens, &mut draws)?,
+                (Rule::Recent, Some(tokens)) => {
+                    decode(Recent::default(), count, tokens, &mut draws)?
+                }
+                (Rule::First, Some(tokens)) => decode(First, count, tokens, &mut draws)?,
             };
             let mut line = line;
-            line["rule"] = rule.clone().into();
+            line["rule"] = name.get_name().into();
             println!("{line}");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::{Args, Rule};
+
+    #[test]
+    fn slot_order_and_defaults() {
+        let args = Args::try_parse_from(["pool", "42", "--decode", "5", "8"]).unwrap();
+        assert_eq!(args.slots, [42, 8]);
+        assert_eq!(args.decode, Some(5));
+        assert_eq!((args.calls, args.runs, args.seed), (1000, 5, 1));
+        std::assert_matches!(args.rule, Rule::Faded);
+        assert!(Args::try_parse_from(["pool"]).is_err());
+        assert!(Args::try_parse_from(["pool", "3", "--rule", "unknown"]).is_err());
+    }
 }

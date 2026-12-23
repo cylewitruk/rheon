@@ -65,8 +65,17 @@ pub mod run;
 mod serve;
 pub mod tok;
 
-use args::{Command, Migrate, Model, Relay, Role, Run, Serve};
+use args::{Command, Migrate, Model, Overrides, Role, Run, Serve};
 use run::TextPath;
+
+/// Which operation to apply to the experts in a migration.
+#[derive(Debug, Clone, Copy)]
+pub enum Migration {
+    /// Create a migration.
+    Write,
+    /// Check an existing migration.
+    Verify,
+}
 
 /// A failure, as the program reports it.
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -300,6 +309,7 @@ pub trait Commands<B, Q, K>: Listed {
     /// `migrate` or `verify`.
     fn migrate(
         migrate: &Migrate,
+        operation: Migration,
         tensors: &Mapped,
         settings: Settings,
         io: &mut Io<'_>,
@@ -307,14 +317,14 @@ pub trait Commands<B, Q, K>: Listed {
 }
 
 impl Command {
-    /// The model it names.
-    pub const fn model(&self) -> &Model {
-        match self {
+    /// The model named by a command that loads one.
+    pub fn model(&self) -> Result<&Model, Failure> {
+        Ok(match self {
             Self::Run(run) => &run.model,
             Self::Serve(serve) => &serve.model,
-            Self::Migrate(migrate) => &migrate.model,
-            Self::Relay(relay) => &relay.model,
-        }
+            Self::Migrate(migrate) | Self::Verify(migrate) => &migrate.model,
+            Self::Relay(_) => return Err("`relay` reads no model".into()),
+        })
     }
 }
 
@@ -372,7 +382,7 @@ impl<M: Listed> Visit<M> for Which {
 
 /// What the list says of `command`'s model, detected or of the family named.
 pub fn family_of(command: &Command) -> Result<Offered, Failure> {
-    let model = command.model();
+    let model = command.model()?;
     let family = model.family.as_deref();
     Ok(detect::detect::<Models, _>(&model.dir, family, Which)?)
 }
@@ -418,7 +428,7 @@ pub fn main_on<B, K: Linking>(command: &Command, io: &mut Io<'_>) -> Result<(), 
 where
     Models: detect::Models<On<B, K>, Output = Runs>,
 {
-    let model = command.model();
+    let model = command.model()?;
     let family = model.family.as_deref();
     let runs = detect::detect::<Models, _>(&model.dir, family, On::<B, K>(PhantomData))?;
     runs(command, io)
@@ -430,24 +440,18 @@ where
     M: Configured<B>,
     M::Forms: Forms<In<B, M, K>, Checkpoint<Mmap>, Output = RunsIn>,
 {
-    let model = command.model();
+    let model = command.model()?;
     let mut layers = Layers::new();
     if let Some(preset) = M::OFFERED.preset {
         layers = layers.toml(preset);
     }
-    if let Some(file) = &model.settings {
-        layers = layers.file(file);
-    }
-    for change in &model.changes {
-        layers = layers.change(change)?;
-    }
-    let mut settings = layers.settings()?;
+    let mut settings = model.overrides.apply(layers)?;
     let (files, link) = M::read(&mut settings)?;
     let options = M::options(&mut settings)?;
     let role = match command {
         Command::Run(run) => run.role,
         Command::Serve(serve) => serve.role,
-        Command::Migrate(_) | Command::Relay(_) => Role::Alone,
+        Command::Migrate(_) | Command::Verify(_) | Command::Relay(_) => Role::Alone,
     };
     // Before the rank starts any thread, so that each it starts keeps off the router's CPU; only for a rank of a routed set.
     let routed = role != Role::Alone && K::routed()?.is_some();
@@ -471,7 +475,7 @@ where
     let opened = opened(model, &tensors);
     let (config, _) = opened.config::<M>()?;
     let options = match command {
-        Command::Migrate(_) => M::migrating(&config, &options),
+        Command::Migrate(_) | Command::Verify(_) => M::migrating(&config, &options),
         Command::Run(_) | Command::Serve(_) | Command::Relay(_) => options,
     };
     let runs = find_form::<M, M::Forms, _, _>(&opened, (&config, &options), form, visit)?;
@@ -489,22 +493,16 @@ fn command_in<B, M: Commands<B, Q, K>, Q, K>(
     match command {
         Command::Run(run) => M::run(run, &tensors, settings, head, io),
         Command::Serve(serve) => M::serve(serve, tensors, settings, head, io),
-        Command::Migrate(migrate) => M::migrate(migrate, &tensors, settings, io),
+        Command::Migrate(args) => M::migrate(args, Migration::Write, &tensors, settings, io),
+        Command::Verify(args) => M::migrate(args, Migration::Verify, &tensors, settings, io),
         Command::Relay(_) => Err("`relay` reads no model".into()),
     }
 }
 
 /// `relay`: connects this rank's routed set, as `K` finds it, with the link settings `relay` gives, and forwards for the others until
 /// every rank has closed or the set fails. Reads no model.
-pub fn relay<K: Linking>(relay: &Relay, io: &mut Io<'_>) -> Result<(), Failure> {
-    let mut layers = Layers::new();
-    if let Some(file) = &relay.model.settings {
-        layers = layers.file(file);
-    }
-    for change in &relay.model.changes {
-        layers = layers.change(change)?;
-    }
-    let mut settings = layers.settings()?;
+pub fn relay<K: Linking>(relay: &Overrides, io: &mut Io<'_>) -> Result<(), Failure> {
+    let mut settings = relay.apply(Layers::new())?;
     let link = settings.section::<LinkSettings>()?;
     let (routed, mut connects) = K::routed()?.ok_or(
         "a relay forwards for a routed set: set JACCL_RS_ROUTED with jaccl-rs's environment and RHEON_ROUTED_GENERATION",
@@ -728,6 +726,7 @@ macro_rules! routed {
 
             fn migrate(
                 migrate: &Migrate,
+                operation: Migration,
                 tensors: &Mapped,
                 mut settings: Settings,
                 io: &mut Io<'_>,
@@ -735,7 +734,7 @@ macro_rules! routed {
                 let options = &<Self as family::Model>::options(&mut settings)?;
                 let settings = &settings.section::<MigrateSettings>()?;
                 let opened = opened(&migrate.model, tensors).stored_as::<Q>();
-                let done = if migrate.verify {
+                let done = if matches!(operation, Migration::Verify) {
                     let manifest = <Self as MigrateExperts<Q>>::verify(&opened, options, settings, &migrate.to)?;
                     json!({"verified": manifest.experts.len()})
                 } else {
@@ -808,6 +807,7 @@ macro_rules! dense {
 
             fn migrate(
                 _: &Migrate,
+                _: Migration,
                 _: &Mapped,
                 _: Settings,
                 _: &mut Io<'_>,

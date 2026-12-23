@@ -22,6 +22,10 @@ named with `--stored-as`. [Text and serving](../../docs/design/text-and-serving.
 
 ## How it is used
 
+Use `rheon --help` or `rheon run --help` for the options and `rheon --version` for the package version. Usage errors
+go to standard error and exit with 2. A failed command exits with 1. With no input option or with `--prompt -`, a run
+reads standard input. Repeated `--set` and `--alias` values keep their order.
+
 ```text
 rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
@@ -92,8 +96,8 @@ Linux Thunderbolt RDMA requires the experimental `tb_uc` driver. CUDA and the ha
 
 ## State
 
-- **Built:** the four commands; chat, raw and ids paths; `.tok` files both ways (ids one a line, or a JSON array); a versioned
-  report with the build's revision; detection; every role, over a two-host link or a routed set; `relay`.
+- **Built:** the five commands; chat, raw and ids paths; `.tok` files both ways (ids one a line, or a JSON array); a versioned
+  report with the build's revision; detection; every role, over a two-host link or a routed set.
 - **Tested** on the CPU over made-up folders (`tests/program.rs`): every input and output, detection, the roles a model refuses,
   `serve` answering a request, `migrate` then `verify` for GLM-5 and Qwen4 with experts, and a lead, two helpers and a relay over a
   routed set in one process giving one rank's ids (on Linux too, a router's CPU kept apart).

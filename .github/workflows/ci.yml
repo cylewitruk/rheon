@@ -196,6 +196,8 @@ jobs:
         working-directory: examples/composed
       - run: cargo test --doc
         working-directory: examples/composed
+      - name: Check the benchmark token comparison tool
+        run: python3 -m unittest discover -s .agents/skills/bench-protocol/scripts
       - run: cargo fmt --check
         working-directory: bench
       - run: cargo clippy --all-targets -- -D warnings
