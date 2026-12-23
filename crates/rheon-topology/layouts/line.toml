@@ -1,41 +1,35 @@
 # Four hosts in a line of one kind of network, which forwards inside it.
 
-[cables]
-a-b = ["a.to-b", "b.to-a"]
-b-c = ["b.to-c", "c.to-b"]
-c-d = ["c.to-d", "d.to-c"]
-
 [[hosts]]
 name = "a"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-b = { wire = {} }
+ports.to-b = { to = "b", wire = {} }
 
 [[hosts]]
 name = "b"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-a = { wire = {} }
-ports.to-c = { wire = {} }
+ports.to-a = { to = "a", wire = {} }
+ports.to-c = { to = "c", wire = {} }
 
 [[hosts]]
 name = "c"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-b = { wire = {} }
-ports.to-d = { wire = {} }
+ports.to-b = { to = "b", wire = {} }
+ports.to-d = { to = "d", wire = {} }
 
 [[hosts]]
 name = "d"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-c = { wire = {} }
-
-[[networks]]
-name = "cables"
-kind = "fewest-hops"
-over = ["a-b", "b-c", "c-d"]
+ports.to-c = { to = "c", wire = {} }

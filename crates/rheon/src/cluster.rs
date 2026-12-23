@@ -1,27 +1,28 @@
-//! A cluster in code: hosts and how they are connected, and what rheon's own backends are called in it.
+//! Hosts in code, each as it describes itself, and what rheon's own backends are called there.
 //!
 //! What is here says which device is meant and brings nothing that runs it, so a program can describe hosts unlike the one it is built
 //! for. A transport's crate has its own kinds of network and what they find at a port, and any crate can add to all of these.
 //!
 //! ```
-//! use rheon::cluster::{Cable, Cluster, Cuda, Host, Metal, Profile};
-//! # use rheon_topology::{NetworkKind as _, testing::{Direct, Wire}};
+//! use rheon::cluster::{Cuda, Host, Metal, Profile, Topology};
+//! # use rheon_topology::testing::{Direct, Wire};
 //!
-//! // This host in full, and another by what it calls its own.
+//! // This host: what it has, and what its ports lead to.
 //! let desk = Host::local("desk").memory_gib(40);
 //! desk.device("gpu").driven_by(Metal).host_memory();
-//! let left = desk.port("left").offers(Wire);
-//! let tower = Host::remote("tower");
+//! desk.port("left").offers(Wire).leads_to(&Host::remote("tower"));
 //!
-//! let to_tower = Cable::between(left, tower.port("left"));
-//! let cluster = Cluster::new().network(&Direct.over([&to_tower]));
+//! // Another, in a program of its own.
+//! let tower = Host::local("tower");
+//! tower.device("gpu").driven_by(Cuda::ordinal(0)).own_memory_gib(6);
+//! tower.port("left").offers(Wire).leads_to(&Host::remote("desk"));
 //!
-//! // The other, in a program of its own.
-//! let own = Host::local("tower");
-//! own.device("gpu").driven_by(Cuda::ordinal(0)).own_memory_gib(6);
-//! own.port("left").offers(Wire);
-//!
-//! let resolved = cluster.resolve([own.description()?], &Profile::default())?;
+//! // Put together, which finds the cable and the network over it.
+//! let hosts = vec![
+//!     desk.description()?.connecting::<Direct>(),
+//!     tower.description()?.connecting::<Direct>(),
+//! ];
+//! let resolved = Topology { hosts }.resolve::<Direct>(&Profile::default())?;
 //! assert_eq!(resolved.pairs().len(), 1);
 //! # Ok::<_, rheon::settings::Error>(())
 //! ```

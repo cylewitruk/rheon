@@ -1,33 +1,27 @@
 # Two cables into one controller.
 
-[cables]
-a-b = ["a.to-b", "b.to-a"]
-a-c = ["a.to-c", "c.to-a"]
-
 [[hosts]]
 name = "a"
+networks = ["fewest-hops"]
 memory_gib = 48
 controllers = ["nhi"]
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-b = { controller = "nhi", wire = {} }
-ports.to-c = { controller = "nhi", wire = {} }
+ports.to-b = { controller = "nhi", to = "b", wire = {} }
+ports.to-c = { controller = "nhi", to = "c", wire = {} }
 
 [[hosts]]
 name = "b"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-a = { wire = {} }
+ports.to-a = { to = "a", wire = {} }
 
 [[hosts]]
 name = "c"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-a = { wire = {} }
-
-[[networks]]
-name = "cables"
-kind = "fewest-hops"
-over = ["a-b", "a-c"]
+ports.to-a = { to = "a", wire = {} }

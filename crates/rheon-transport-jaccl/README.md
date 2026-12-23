@@ -24,10 +24,10 @@ copies](../../docs/design/cluster.md#without-copies) own the subject.
 Over a routed set (`Routed`), each rank connects once, with every other rank of the graph, and takes from its `Set` a `PeerLink` to
 each logical peer, which implements the same traits and copies. A rank with no logical peers only forwards (`Set::relay`).
 
-In a [cluster](../rheon-topology), `JacclRouted` and `JacclPair` are the kinds of network that these two connect: the paths their
-messages take, and what a leg is held to, four requests under way, which each channel has room for. `Rdma` is what they find at a port:
-its device, and on Linux the address that stands for its end. Nothing connects them
-from a cluster yet.
+Where [hosts describe themselves](../rheon-topology), `JacclRouted` and `JacclPair` are the kinds of network that these two connect, one
+of all cables that hang together and one of each cable: the paths their messages take, and what a leg is held to, four requests under
+way, which each channel has room for. `Rdma` is what they find at a port: its device, and on Linux the address that stands for its end.
+Nothing connects them from there yet.
 
 The builder also offers `CopiedRdma` for a direct pair. It uses `Link::connect` with
 the same slots and environment as `ThunderboltRdma::from_env()`, copying both channels

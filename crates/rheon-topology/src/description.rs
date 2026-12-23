@@ -1,8 +1,8 @@
-//! A cluster in plain data: what each host says of itself, and how they are connected. What any of it costs is a
+//! Hosts in plain data, each as it describes itself: what is in it, and what its ports lead to. What any of it costs is a
 //! [`Profile`](crate::Profile)'s.
 //!
-//! A file says it, each key a field of its name, or a [`Cluster`](crate::Cluster) does in code. A host's own description is a document of
-//! its own: it is the same in a file of that host's, in what it tells another, and in a plan for hosts that nobody has.
+//! A host's description is a document of its own, each key a field of its name. It is the same in a file, in what a host tells another,
+//! and in a plan for hosts that nobody has.
 
 use std::{
     collections::BTreeMap,
@@ -11,25 +11,20 @@ use std::{
 };
 
 use rheon_settings::Error;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::{Map, Value};
 
-use crate::units::Gib;
+use crate::{network::Kinds, units::Gib};
 
-/// Hosts, and how they are connected. Lists keep their order, which settles ties. [`resolve`](Topology::resolve) finds its names.
+/// Hosts, the leader's first. How they are connected follows from what each says ([`resolve`](Topology::resolve)), whatever order the
+/// others come in.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Topology {
     /// The hosts.
     pub hosts: Vec<Host>,
-    /// The switches that cables are plugged into.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub switches: Vec<String>,
-    /// The cables, by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub cables: BTreeMap<String, Cable>,
-    /// What connects hosts, over the cables or without.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub networks: Vec<Network>,
 }
 
 /// What a host says of itself.
@@ -37,6 +32,10 @@ pub struct Topology {
 pub struct Host {
     /// Its name.
     pub name: String,
+    /// The kinds of network that it can connect, by their names ([`NetworkKind`](crate::NetworkKind)). The leader's come in the order in
+    /// which it prefers them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
     /// The memory that may be used, for every device that works in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_gib: Option<Gib>,
@@ -55,6 +54,13 @@ pub struct Host {
 }
 
 impl Host {
+    /// The same host, whose program can connect the kinds `K`, in their order.
+    #[must_use]
+    pub fn connecting<K: Kinds>(mut self) -> Self {
+        self.networks = K::names().into_iter().map(str::to_owned).collect();
+        self
+    }
+
     /// The disk that `path` is on: the one mounted at the longest place that `path` is under. None if it is under none.
     pub fn disk_of(&self, path: impl AsRef<Path>) -> Option<&str> {
         let path = path.as_ref();
@@ -157,81 +163,104 @@ pub struct Port {
     /// Lanes that what goes through it uses too, wherever else they are used: a dock, an uplink.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub through: Vec<String>,
-    /// The interfaces that transports find there, each with what opens it, such as an RDMA device or an address: every key that isn't one
-    /// of the above. A transport reads its own.
+    /// What its cable leads to. One that doesn't say leads nowhere, unless another host's port says that it leads here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<To>,
+    /// The interfaces that transports find there: every key that isn't one of the above.
     #[serde(flatten)]
-    pub offers: BTreeMap<String, Map<String, Value>>,
+    pub offers: BTreeMap<String, Offer>,
 }
 
-/// A host's port, written `host.port`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PortOf {
-    /// The host.
-    pub host: String,
-    /// Its port.
-    pub port: String,
+/// An interface at a port.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct Offer {
+    /// The network that it is for, where that isn't left to be found. Both ends of a cable say the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The kind of that network, where the first that both hosts can connect isn't meant. Both ends of a cable say the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// What opens it, such as an RDMA device or an address: every key that isn't one of the above. Its transport reads it.
+    #[serde(flatten)]
+    pub open: Map<String, Value>,
 }
 
-impl fmt::Display for PortOf {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}", self.host, self.port)
-    }
+/// What a port leads to: a host by its name, `"tower"`; a port of one, `{ host = "tower", port = "left" }`; or a switch,
+/// `{ switch = "lan" }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum To {
+    /// Another host, at the port that leads back.
+    Host(String),
+    /// A port of another host.
+    Port {
+        /// The host.
+        host: String,
+        /// Its port.
+        port: String,
+    },
+    /// A switch, which joins all that lead to it.
+    Switch {
+        /// Its name.
+        switch: String,
+    },
 }
 
-/// What a cable is plugged into. A port is written with a dot, a switch without.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(from = "String", into = "String")]
-pub enum End {
-    /// A host's port.
-    Port(PortOf),
-    /// A switch.
-    Switch(String),
-}
-
-impl From<String> for End {
-    fn from(written: String) -> Self {
-        // A host's name may have dots of its own.
-        match written.rsplit_once('.') {
-            Some((host, port)) => Self::Port(PortOf {
-                host: host.into(),
-                port: port.into(),
-            }),
-            None => Self::Switch(written),
+impl To {
+    /// The host that it is or that it is at, if it isn't a switch.
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Host(host) | Self::Port { host, .. } => Some(host),
+            Self::Switch { .. } => None,
         }
     }
 }
 
-impl From<End> for String {
-    fn from(end: End) -> Self {
-        end.to_string()
+/// Read by what it is, not by trying each, so that a key that nothing reads is told of.
+impl<'de> Deserialize<'de> for To {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ReadsTo)
     }
 }
 
-impl fmt::Display for End {
+struct ReadsTo;
+
+impl<'de> Visitor<'de> for ReadsTo {
+    type Value = To;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a host's name, { host, port } or { switch }")
+    }
+
+    fn visit_str<E: de::Error>(self, host: &str) -> Result<To, E> {
+        Ok(To::Host(host.to_owned()))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, keys: A) -> Result<To, A::Error> {
+        #[derive(Deserialize)]
+        struct Keys {
+            host: Option<String>,
+            port: Option<String>,
+            switch: Option<String>,
+        }
+
+        let keys = Keys::deserialize(MapAccessDeserializer::new(keys))?;
+        match (keys.host, keys.port, keys.switch) {
+            (Some(host), Some(port), None) => Ok(To::Port { host, port }),
+            (None, None, Some(switch)) => Ok(To::Switch { switch }),
+            _ => Err(de::Error::custom(
+                "a port leads to a host's name, { host, port } or { switch }",
+            )),
+        }
+    }
+}
+
+impl fmt::Display for To {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Port(port) => port.fmt(f),
-            Self::Switch(switch) => switch.fmt(f),
+            Self::Host(host) => f.write_str(host),
+            Self::Port { host, port } => write!(f, "{host}.{port}"),
+            Self::Switch { switch } => write!(f, "switch {switch}"),
         }
     }
-}
-
-/// A cable, by what it joins: two ports, or a port and a switch. Cables into one switch join each other.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Cable(pub [End; 2]);
-
-/// Hosts that one transport connects. They are numbered in the order they are first given here.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Network {
-    /// Its name. Without one it is its kind's, and its number among the networks of that kind from the second on: `direct`, `direct-2`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The kind of network it is, as a transport names it ([`NetworkKind`](crate::NetworkKind)).
-    pub kind: String,
-    /// The cables it runs over, if its kind uses ports.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub over: Vec<String>,
-    /// The hosts it connects, each to each, if its kind uses no ports.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub among: Vec<String>,
 }

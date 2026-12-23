@@ -1,44 +1,29 @@
 # Two networks between the same hosts.
-switches = ["switch-switch"]
-
-[cables]
-a-b = ["a.cables-b", "b.cables-a"]
-a-c = ["a.cables-c", "c.cables-a"]
-a-switch = ["a.switch", "switch-switch"]
-b-switch = ["b.switch", "switch-switch"]
-c-switch = ["c.switch", "switch-switch"]
 
 [[hosts]]
 name = "a"
+networks = ["fewest-hops", "direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.switch = { wire = {} }
-ports.cables-b = { wire = {} }
-ports.cables-c = { wire = {} }
+ports.switch = { to = { switch = "switch-switch" }, wire = { kind = "direct" } }
+ports.cables-b = { to = "b", wire = {} }
+ports.cables-c = { to = "c", wire = {} }
 
 [[hosts]]
 name = "b"
+networks = ["fewest-hops", "direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.switch = { wire = {} }
-ports.cables-a = { wire = {} }
+ports.switch = { to = { switch = "switch-switch" }, wire = { kind = "direct" } }
+ports.cables-a = { to = "a", wire = {} }
 
 [[hosts]]
 name = "c"
+networks = ["fewest-hops", "direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.switch = { wire = {} }
-ports.cables-a = { wire = {} }
-
-[[networks]]
-name = "switch"
-kind = "direct"
-over = ["a-switch", "b-switch", "c-switch"]
-
-[[networks]]
-name = "cables"
-kind = "fewest-hops"
-over = ["a-b", "a-c"]
+ports.switch = { to = { switch = "switch-switch" }, wire = { kind = "direct" } }
+ports.cables-a = { to = "a", wire = {} }

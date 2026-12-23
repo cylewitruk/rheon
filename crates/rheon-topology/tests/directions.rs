@@ -2,22 +2,23 @@
 
 use rheon_settings::Layers;
 use rheon_topology::{
-    Limits, Missing, NetworkKind, Path, Paths, Priced, Profile, Resolved, Result, Topology, Ways,
-    Wires,
-    description::{Host, Network},
-    testing::{self, Direct, Inside, Wire},
+    Forms, Limits, Missing, NetworkInterface as _, NetworkKind, Path, Paths, Priced, Profile,
+    Resolved, Result, Topology, Ways, Wires,
+    description::{Host, Offer, Port, To},
+    testing::{self, Direct, Wire},
 };
 
 /// Three hosts, each joined to each by a cable.
 const TRIANGLE: &str = r#"
 hosts = [
-  { name = "a", ports = { b = { wire = {} }, c = { wire = {} } } },
-  { name = "b", ports = { a = { wire = {} }, c = { wire = {} } } },
-  { name = "c", ports = { a = { wire = {} }, b = { wire = {} } } },
+  { name = "a", networks = ["direct"], ports = { b = { to = "b", wire = {} }, c = { to = "c", wire = {} } } },
+  { name = "b", networks = ["direct"], ports = { a = { to = "a", wire = {} }, c = { to = "c", wire = {} } } },
+  { name = "c", networks = ["direct"], ports = { a = { to = "a", wire = {} }, b = { to = "b", wire = {} } } },
 ]
-cables = { ab = ["a.b", "b.a"], ac = ["a.c", "c.a"], bc = ["b.c", "c.b"] }
-networks = [{ name = "cables", kind = "direct", over = ["ab", "ac", "bc"] }]
 "#;
+
+/// What the network of [`TRIANGLE`] is called.
+const CABLES: &str = "direct:a.b";
 
 /// Two slow links and a fast one. A message of 1 KiB takes 1,024 ns at 8 Gb/s.
 const COSTS: &str = r"
@@ -131,7 +132,7 @@ fn a_cost_found_missing_late_makes_every_direction_go_by_legs() {
         (&Priced::ByTime, (2, 1))
     );
 
-    // Forwarding by "c" is needed once "c" is reached. By legs both are as near, and "b" is first in the file.
+    // Forwarding by "c" is needed once "c" is reached. By legs both are as near, and "b" is counted first.
     profile.hosts.get_mut("c").unwrap().relay = None;
     let by_legs = triangle(&profile);
     let by_legs = by_legs.ways(0, 1);
@@ -146,7 +147,7 @@ fn a_cost_found_missing_late_makes_every_direction_go_by_legs() {
 fn without_a_profile_legs_are_counted() {
     let resolved = triangle(&Profile::default());
     let ways = resolved.ways(0, 16);
-    let missing = r#"a delay from "a" to "b" on network "cables""#.into();
+    let missing = format!(r#"a delay from "a" to "b" on network {CABLES:?}"#);
     assert_eq!(*ways.priced(), Priced::ByLegs { missing });
     assert_eq!(routes(&ways, 2), [vec![1], vec![0, 2]]);
 }
@@ -161,7 +162,8 @@ fn a_link_is_as_slow_as_the_slowest_that_is_known() {
     };
     let link = |costs: &str| {
         let between = r#""between":["b","a"]"#;
-        took(&[&format!("networks.cables=[{{{between},{costs}}}]")])
+        let costs = format!("networks={{{CABLES:?}:[{{{between},{costs}}}]}}");
+        took(&[&costs])
     };
 
     assert_eq!(
@@ -185,6 +187,8 @@ struct OneWay;
 impl NetworkKind for OneWay {
     const NAME: &'static str = "one-way";
 
+    const FORMS: Forms = Forms::Together;
+
     type Interface = Wire;
 
     fn paths(wires: &Wires<'_>) -> Result<Paths> {
@@ -206,35 +210,44 @@ impl NetworkKind for OneWay {
 #[test]
 fn a_way_without_one_back_is_no_pair() {
     let mut topology = testing::read::<Topology>(TRIANGLE);
-    topology.networks[0].kind = OneWay::NAME.into();
+    for host in &mut topology.hosts {
+        host.networks = vec![OneWay::NAME.into()];
+    }
     let resolved = topology.resolve::<OneWay>(&costs(&[]));
     assert_eq!(legs(&resolved.unwrap().ways(0, 1)), [(0, 1), (1, 2)]);
 }
 
-/// The first routes are found without the others: a chain of 40 networks of three hosts each has far too many to list.
+/// The first routes are found without the others: a chain of 40 triangles, each of which shares a host with the next, has far too many to
+/// list.
 #[test]
 fn the_first_of_too_many_routes_are_found() {
     let count = 81;
-    let name = |place: usize| format!("host-{place}");
-    let hosts = (0..count).map(|place| Host {
-        name: name(place),
-        ..Host::default()
-    });
-    let networks = (0..count / 2).map(|place| Network {
-        kind: Inside::NAME.into(),
-        among: (2 * place..2 * place + 3).map(name).collect(),
-        ..Network::default()
-    });
-    let chain = Topology {
-        hosts: hosts.collect(),
-        networks: networks.collect(),
-        ..Topology::default()
-    };
+    let name = |place: usize| format!("host-{place:02}");
+    let mut hosts: Vec<_> = (0..count)
+        .map(|place| Host {
+            name: name(place),
+            networks: vec![Direct::NAME.into()],
+            ..Host::default()
+        })
+        .collect();
+    for first in (0..count - 1).step_by(2) {
+        for [a, b] in [[0, 1], [0, 2], [1, 2]].map(|link| link.map(|at| first + at)) {
+            for (from, to) in [(a, b), (b, a)] {
+                let port = Port {
+                    to: Some(To::Host(name(to))),
+                    offers: [(Wire::NAME.to_owned(), Offer::default())].into(),
+                    ..Port::default()
+                };
+                hosts[from].ports.insert(format!("to-{to:02}"), port);
+            }
+        }
+    }
 
-    let resolved = chain.resolve::<Inside>(&Profile::default()).unwrap();
+    let chain = Topology { hosts };
+    let resolved = chain.resolve::<Direct>(&Profile::default()).unwrap();
     let ways = resolved.ways(0, 16);
     let first: Vec<_> = ways
-        .routes(count - 1)
+        .routes(resolved.host(&name(count - 1)).unwrap())
         .take(3)
         .map(|route| route.len())
         .collect();

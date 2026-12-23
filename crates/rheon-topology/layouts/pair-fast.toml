@@ -1,23 +1,17 @@
 # Two hosts over a fast cable.
 
-[cables]
-a-b = ["a.to-b", "b.to-a"]
-
 [[hosts]]
 name = "a"
+networks = ["direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-b = { wire = {} }
+ports.to-b = { to = "b", wire = {} }
 
 [[hosts]]
 name = "b"
+networks = ["direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-a = { wire = {} }
-
-[[networks]]
-name = "wire"
-kind = "direct"
-over = ["a-b"]
+ports.to-a = { to = "a", wire = {} }

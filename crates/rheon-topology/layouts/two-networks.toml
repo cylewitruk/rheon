@@ -1,39 +1,26 @@
 # Two networks that share one host: the far host is reached only through it.
-switches = ["switch-switch"]
-
-[cables]
-a-b = ["a.cable-b", "b.cable-a"]
-b-switch = ["b.switch", "switch-switch"]
-c-switch = ["c.switch", "switch-switch"]
 
 [[hosts]]
 name = "a"
+networks = ["fewest-hops", "direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.cable-b = { wire = {} }
+ports.cable-b = { to = "b", wire = {} }
 
 [[hosts]]
 name = "b"
+networks = ["fewest-hops", "direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.cable-a = { wire = {} }
-ports.switch = { wire = {} }
+ports.cable-a = { to = "a", wire = {} }
+ports.switch = { to = { switch = "switch-switch" }, wire = {} }
 
 [[hosts]]
 name = "c"
+networks = ["direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.switch = { wire = {} }
-
-[[networks]]
-name = "cable"
-kind = "fewest-hops"
-over = ["a-b"]
-
-[[networks]]
-name = "switch"
-kind = "direct"
-over = ["b-switch", "c-switch"]
+ports.switch = { to = { switch = "switch-switch" }, wire = {} }

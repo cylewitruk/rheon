@@ -12,10 +12,9 @@ use std::{
 
 use jaccl_rs::fake::{Fabric, FakeLink};
 use rheon_topology::{
-    Cable, Cluster, Host, NetworkInterface as _, NetworkKind as _, Pair, Path, Profile, Resolved,
-    Topology,
-    description::End,
-    testing::{self, Direct, FewestHops},
+    Host, NetworkInterface as _, NetworkKind as _, Pair, Path, Profile, Resolved, Topology,
+    description::{self, To},
+    testing::{self, Direct},
 };
 use rheon_transport::{Request as _, Requests as _, Serves as _};
 use rheon_transport_jaccl::{JacclPair, JacclRouted, Rdma, Routed, Set, in_process_routed};
@@ -32,20 +31,16 @@ type Way = (usize, usize);
 /// The kinds of the layouts as [`layout`] gives them.
 type Kinds = (Direct, JacclRouted);
 
-/// The layout `name`, its networks of cables being routed sets, and its ports offering what those use.
+/// The layout `name`, its cables being those of routed sets. What goes through a switch stays as it is.
 fn layout(name: &str) -> (Topology, Profile) {
     let (mut topology, profile) = testing::layout(name);
-    for port in (topology.hosts.iter_mut()).flat_map(|host| host.ports.values_mut()) {
-        port.offers
-            .insert(Rdma::NAME.into(), serde_json::Map::new());
-    }
-    for network in &mut topology.networks {
-        let into_a_switch = |cable: &String| {
-            let ends = &topology.cables[cable].0;
-            ends.iter().any(|end| matches!(end, End::Switch(_)))
-        };
-        if !network.over.iter().any(into_a_switch) || network.kind == FewestHops::NAME {
-            network.kind = JacclRouted::NAME.into();
+    for host in &mut topology.hosts {
+        host.networks = vec![JacclRouted::NAME.into(), Direct::NAME.into()];
+        for port in host.ports.values_mut() {
+            if !matches!(port.to, Some(To::Switch { .. })) {
+                let wire = port.offers.remove("wire").unwrap();
+                port.offers.insert(Rdma::NAME.into(), wire);
+            }
         }
     }
     (topology, profile)
@@ -53,7 +48,7 @@ fn layout(name: &str) -> (Topology, Profile) {
 
 /// The cables of the network at `place`.
 fn cables(resolved: &Resolved, place: usize) -> Vec<Way> {
-    let joints = resolved.joints(place).iter();
+    let joints = resolved.networks()[place].joints.iter();
     joints
         .map(|joint| (joint.hosts[0], joint.hosts[1]))
         .collect()
@@ -68,10 +63,10 @@ fn both_ways(cables: &[Way]) -> BTreeSet<Way> {
 /// is known by the port it leaves by.
 fn ways(resolved: &Resolved, place: usize, path: &Path, ends: [usize; 2]) -> Vec<Way> {
     let leaves_by = |rank: usize, port: &str| {
-        let host = &resolved.topology().hosts[resolved.on(place)[rank]];
+        let host = &resolved.topology().hosts[resolved.networks()[place].hosts[rank]];
         format!("{}.{port}: out", host.name)
     };
-    let both = resolved.joints(place).iter().flat_map(|joint| {
+    let both = resolved.networks()[place].joints.iter().flat_map(|joint| {
         let ([a, b], [at_a, at_b]) = (joint.hosts, joint.ports.as_ref().expect("a cable"));
         [((a, b), leaves_by(a, at_a)), ((b, a), leaves_by(b, at_b))]
     });
@@ -165,7 +160,7 @@ fn exchange(
 /// Holds a routed set to its paths between the hosts of `pair`.
 fn losses_stop_what_uses_them(resolved: &Resolved, pair: &Pair) {
     let place = pair.network;
-    let on = resolved.on(place);
+    let on = &resolved.networks()[place].hosts;
     let (cables, ranks) = (cables(resolved, place), on.len());
     let [asks, serves] = (pair.hosts).map(|host| on.iter().position(|&at| at == host).unwrap());
 
@@ -192,7 +187,7 @@ fn losses_stop_what_uses_them(resolved: &Resolved, pair: &Pair) {
 fn as_said(name: &str) {
     let (topology, profile) = layout(name);
     let resolved = topology.resolve::<Kinds>(&profile).unwrap();
-    let networks = resolved.topology().networks.iter().enumerate();
+    let networks = resolved.networks().iter().enumerate();
     let mut sets = networks
         .filter(|(_, network)| network.kind == JacclRouted::NAME)
         .peekable();
@@ -203,7 +198,7 @@ fn as_said(name: &str) {
         let of_set: Vec<_> = of_set.collect();
 
         // A set joins each of its hosts to each other.
-        let count = resolved.on(place).len();
+        let count = resolved.networks()[place].hosts.len();
         assert_eq!(of_set.len(), count * (count - 1) / 2, "{name}");
 
         for pair in of_set {
@@ -239,31 +234,42 @@ layouts!(
     mesh "mesh",
 );
 
-/// In a ring of six, a reply between opposite hosts can come back the other way around: each takes its own neighbours in order.
+/// In a ring of six, a reply between opposite hosts can come back the other way around: each takes its own neighbours in order. A seventh
+/// that leads, joined to two of them, gives the ring's hosts such places.
 #[test]
 fn a_reply_may_take_another_way_back() {
-    let names = ["a", "b", "c", "d", "e", "f"];
-    let hosts = names.map(Host::remote);
-    let cables: Vec<_> = (0..6)
-        .map(|at| Cable::between(hosts[at].port("right"), hosts[(at + 1) % 6].port("left")))
-        .collect();
-    let ring = Cluster::new().network(&JacclRouted::new().over(&cables));
-
-    let say = names.map(|name| {
+    // Each host with those beside it, in the order that they are counted in.
+    let ring = [
+        ("lead", ["b", "c"].as_slice()),
+        ("b", &["lead", "asks", "d"]),
+        ("c", &["lead", "e", "serves"]),
+        ("asks", &["b", "e"]),
+        ("d", &["b", "serves"]),
+        ("e", &["c", "asks"]),
+        ("serves", &["c", "d"]),
+    ];
+    let hosts = ring.map(|(name, beside)| {
         let host = Host::local(name);
-        for port in ["left", "right"] {
-            host.port(port).offers(Rdma::device(port));
+        for (at, other) in beside.iter().enumerate() {
+            let device = format!("rdma{at}");
+            let port = host.port(format!("{at}")).offers(Rdma::device(device));
+            port.leads_to(&Host::remote(*other));
         }
-        host.description().unwrap()
+        host.description().unwrap().connecting::<JacclRouted>()
     });
-    assert_eq!(say[0].ports["right"].offers["rdma"]["device"], "right");
+    let ring = Topology {
+        hosts: hosts.into(),
+    };
+    let first = &ring.hosts[0].ports["0"];
+    assert_eq!(first.offers["rdma"].open["device"], "rdma0");
 
-    let resolved = ring.resolve(say, &Profile::default()).unwrap();
-    let opposite = resolved.pairs().iter().find(|pair| pair.hosts == [1, 4]);
+    let resolved = ring.resolve::<JacclRouted>(&Profile::default()).unwrap();
+    assert_eq!(*resolved.topology(), ring);
+    let opposite = resolved.pairs().iter().find(|pair| pair.hosts == [3, 6]);
     let opposite = opposite.unwrap();
     let [there, back] = &opposite.paths;
-    assert_eq!(ways(&resolved, 0, there, [1, 4]), [(1, 0), (0, 5), (5, 4)]);
-    assert_eq!(ways(&resolved, 0, back, [4, 1]), [(4, 3), (3, 2), (2, 1)]);
+    assert_eq!(ways(&resolved, 0, there, [3, 6]), [(3, 1), (1, 4), (4, 6)]);
+    assert_eq!(ways(&resolved, 0, back, [6, 3]), [(6, 2), (2, 5), (5, 3)]);
     losses_stop_what_uses_them(&resolved, opposite);
 }
 
@@ -277,32 +283,31 @@ fn a_linux_port_has_an_address_for_its_gid() {
     );
 }
 
-/// A network that `jaccl-rs` couldn't connect is refused when the topology is resolved, by its name.
+/// A network that `jaccl-rs` couldn't connect is refused when hosts are put together, by its name.
 #[test]
 fn what_cant_be_connected_is_refused() {
-    let refused = |change: &dyn Fn(&mut Topology)| {
-        let (mut topology, profile) = layout("line");
-        change(&mut topology);
-        let resolved = topology.resolve::<(JacclRouted, JacclPair)>(&profile);
-        resolved.map(drop).unwrap_err().to_string()
-    };
+    let (mut line, profile) = layout("line");
+    for host in &mut line.hosts {
+        host.networks = vec![JacclPair::NAME.into()];
+    }
+    // A pair of each cable, unless ports say that all are for one.
+    let pairs = line.resolve::<JacclPair>(&profile).unwrap();
+    assert_eq!(pairs.networks().len(), 3);
 
-    let apart = refused(&|line| drop(line.networks[0].over.remove(1)));
-    let says = r#"network "cables": nothing on it leads from "a" to "c""#;
-    assert!(apart.contains(says), "{apart}");
-
-    let four = refused(&|line| line.networks[0].kind = JacclPair::NAME.into());
-    assert!(four.contains("a pair of 4 hosts"), "{four}");
-
-    let alone = refused(&|line| line.networks[0].over.clear());
-    assert!(alone.contains("it joins no two hosts"), "{alone}");
+    for port in (line.hosts.iter_mut()).flat_map(|host| host.ports.values_mut()) {
+        port.offers.get_mut(Rdma::NAME).unwrap().network = Some("one".into());
+    }
+    let four = line.resolve::<JacclPair>(&profile).map(drop).unwrap_err();
+    assert_eq!(four.to_string(), r#"network "one": a pair of 4 hosts"#);
 }
 
 /// Two hosts are joined by their cable, and a leg over it is held to what either of its link's channels has room for.
 #[test]
 fn a_pair_is_two_hosts() {
     let (mut topology, profile) = layout("pair-fast");
-    topology.networks[0].kind = JacclPair::NAME.into();
+    for host in &mut topology.hosts {
+        host.networks = vec![JacclPair::NAME.into()];
+    }
     let resolved = topology.resolve::<JacclPair>(&profile).unwrap();
     let [pair] = resolved.pairs() else {
         panic!("{:?}", resolved.pairs());
@@ -312,25 +317,37 @@ fn a_pair_is_two_hosts() {
     assert_eq!(pair.limits.under_way, Some(4));
 }
 
-/// Two pairs between two hosts, a cable each.
+/// Two cables between two hosts are two pairs, or a routed set each.
 #[test]
-fn two_cables_are_two_pairs() {
-    let (desk, tower) = (Host::local("desk"), Host::remote("tower"));
-    let cables = ["first", "second"].map(|port| {
-        let here = desk.port(port).offers(Rdma::device(port));
-        Cable::between(here, tower.port(port))
+fn two_cables_are_two_networks() {
+    let (desk, tower) = (Host::remote("desk"), Host::remote("tower"));
+    let hosts = [("desk", &tower), ("tower", &desk)].map(|(name, other)| {
+        let host = Host::local(name);
+        for port in ["first", "second"] {
+            let here = host.port(port).offers(Rdma::device(port));
+            here.leads_to(other.port(port));
+        }
+        host.description().unwrap()
     });
-    let [first, second] = cables
-        .each_ref()
-        .map(|cable| JacclPair::new().over([cable]));
-    let cluster = Cluster::new().network(&first).network(&second);
 
-    let own = Host::local("tower");
-    for port in ["first", "second"] {
-        own.port(port).offers(Rdma::device(port));
-    }
-    let say = own.description().unwrap();
-    let resolved = cluster.resolve([say], &Profile::default()).unwrap();
-    let ports = [0, 1].map(|network| resolved.joints(network)[0].ports.clone().unwrap());
-    assert_eq!(ports, [["first", "first"], ["second", "second"]]);
+    let ports = |resolved: Resolved| {
+        let networks = resolved.networks().iter();
+        let ports = networks.map(|network| network.joints[0].ports.clone().unwrap());
+        ports.collect::<Vec<_>>()
+    };
+    let twice = [["first", "first"], ["second", "second"]];
+    let none = Profile::default();
+    let pairs = Topology {
+        hosts: hosts
+            .clone()
+            .map(description::Host::connecting::<JacclPair>)
+            .into(),
+    };
+    assert_eq!(ports(pairs.resolve::<JacclPair>(&none).unwrap()), twice);
+    let sets = Topology {
+        hosts: hosts
+            .map(description::Host::connecting::<JacclRouted>)
+            .into(),
+    };
+    assert_eq!(ports(sets.resolve::<JacclRouted>(&none).unwrap()), twice);
 }

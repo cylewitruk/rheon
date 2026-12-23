@@ -109,7 +109,7 @@ fn time(
                 Missing::Delay => "a delay",
             };
             let [from, to] = ends.map(|host| &topology.hosts[host].name);
-            let network = resolved.network(pair.network);
+            let network = &resolved.networks()[pair.network].name;
             format!("{what} from {from:?} to {to:?} on network {network:?}")
         })?;
     }

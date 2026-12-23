@@ -3,7 +3,7 @@
 use std::net::Ipv4Addr;
 
 use rheon_topology::{
-    Error, Limits, Map, NetworkInterface, NetworkKind, Paths, Result, Value, Wires,
+    Error, Forms, Limits, Map, NetworkInterface, NetworkKind, Paths, Result, Value, Wires,
 };
 
 use crate::{LARGEST, UNDER_WAY};
@@ -53,20 +53,14 @@ impl NetworkInterface for Rdma {
 }
 
 /// Hosts of a graph of cables, all over one routed set ([`Routed`](crate::Routed)). A message takes the fewest cables, through the hosts
-/// between, whatever their speeds; of equal ways, `jaccl-rs` takes one by its ranks' numbers, which are the network's order.
+/// between, whatever their speeds; of equal ways, `jaccl-rs` takes one by its ranks' numbers, which are the order of the network's hosts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct JacclRouted;
-
-impl JacclRouted {
-    /// One, for one network.
-    pub const fn new() -> Self {
-        Self
-    }
-}
 
 impl NetworkKind for JacclRouted {
     const NAME: &'static str = "jaccl-routed";
+
+    const FORMS: Forms = Forms::Together;
 
     type Interface = Rdma;
 
@@ -81,18 +75,12 @@ impl NetworkKind for JacclRouted {
 /// Two hosts and the cable between them, over a link of their own ([`Link`](crate::Link)), whose replies land in the asking device's
 /// memory where its backend can take them so.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct JacclPair;
-
-impl JacclPair {
-    /// One, for one network.
-    pub const fn new() -> Self {
-        Self
-    }
-}
 
 impl NetworkKind for JacclPair {
     const NAME: &'static str = "jaccl-pair";
+
+    const FORMS: Forms = Forms::Each;
 
     type Interface = Rdma;
 

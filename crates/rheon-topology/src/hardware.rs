@@ -1,19 +1,18 @@
-//! What is plugged into what, and what each way through it uses.
+//! What each way through the hardware uses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rheon_settings::{Error, Result};
 
 use crate::{
-    description::{End, Host, PortOf, Topology},
+    cabling::{Joins, Plug},
+    description::{Host, Topology},
+    forming::Link,
     names::{found, places},
     network::Lane,
     profile::{EachWay, Profile},
     units::{Micros, Rate},
 };
-
-/// A port that is plugged in: its host, by its place, and its name there.
-pub type Plug<'a> = (usize, &'a str);
 
 /// What goes through a port uses.
 #[derive(Clone, Debug)]
@@ -26,22 +25,12 @@ struct PortLanes {
     delay: Option<Micros>,
 }
 
-/// A topology's cables, found, with the lanes of all its hardware.
+/// The lanes of all of a topology's hardware.
 pub struct Hardware<'a> {
     lanes: Vec<Lane>,
     ports: BTreeMap<Plug<'a>, PortLanes>,
     /// Each switch's lane.
     switches: BTreeMap<&'a str, usize>,
-    cables: BTreeMap<&'a str, Plugged<'a>>,
-}
-
-/// Where a cable's ends are.
-#[derive(Clone, Copy, Debug)]
-pub enum Plugged<'a> {
-    /// In a port each.
-    Ports([Plug<'a>; 2]),
-    /// In a port and a switch.
-    Switch(Plug<'a>, &'a str),
 }
 
 /// A way for two hosts to be joined: what a message uses from the first to the second, and back.
@@ -54,12 +43,8 @@ pub struct Way {
 }
 
 impl<'a> Hardware<'a> {
-    /// Finds what `topology` plugs into what, at what `profile` says it costs. `hosts` has each host's place, by its name.
-    pub fn new(
-        topology: &'a Topology,
-        hosts: &BTreeMap<&str, usize>,
-        profile: &Profile,
-    ) -> Result<Self> {
+    /// The lanes of `topology`, whose ports `joins` join, at what `profile` says they cost.
+    pub fn new(topology: &'a Topology, joins: &[Joins<'a>], profile: &Profile) -> Result<Self> {
         let mut lanes = Vec::new();
         let mut lane = |name: String, rate: Option<u64>| {
             lanes.push(Lane { name, rate });
@@ -82,13 +67,7 @@ impl<'a> Hardware<'a> {
             ports.extend((of_host.into_iter()).map(|(port, lanes)| ((place, port), lanes)));
         }
 
-        if let Some(name) = topology.switches.iter().find(|name| name.contains('.')) {
-            return Err(Error::new(format!(
-                "switch {name:?} has a dot in its name, by which a cable's end would be a host's port"
-            )));
-        }
-        let switches = places("switches", topology.switches.iter())?
-            .into_keys()
+        let switches = switches(joins)
             .map(|name| {
                 let costs = profile.switches.get(name).copied().unwrap_or_default();
                 let rate = costs.gbits_s.map(Rate::per_second);
@@ -96,70 +75,20 @@ impl<'a> Hardware<'a> {
             })
             .collect();
 
-        let mut hardware = Self {
+        Ok(Self {
             lanes,
             ports,
             switches,
-            cables: BTreeMap::new(),
-        };
-        hardware.plug_in(topology, hosts)?;
-        Ok(hardware)
+        })
     }
 
-    /// Finds the ends of every cable. A port has one cable at most.
-    fn plug_in(&mut self, topology: &'a Topology, hosts: &BTreeMap<&str, usize>) -> Result<()> {
-        let mut taken = BTreeSet::new();
-        for (name, cable) in &topology.cables {
-            let mut plug = |of: &'a PortOf| {
-                let host = *(hosts.get(of.host.as_str()))
-                    .ok_or_else(|| Error::new(format!("no host {:?}", of.host)))?;
-                let plug = (host, of.port.as_str());
-                if !self.ports.contains_key(&plug) {
-                    return Err(Error::new(format!(
-                        "host {:?} has no port {:?}",
-                        of.host, of.port
-                    )));
-                }
-                if !taken.insert(plug) {
-                    return Err(Error::new(format!("port \"{of}\" is plugged in twice")));
-                }
-                Ok(plug)
-            };
-            let plugged = match &cable.0 {
-                [End::Port(a), End::Port(b)] => {
-                    plug(a).and_then(|a| Ok(Plugged::Ports([a, plug(b)?])))
-                }
-                [End::Port(port), End::Switch(switch)] | [End::Switch(switch), End::Port(port)] => {
-                    plug(port).and_then(|port| {
-                        let known = self.switches.contains_key(switch.as_str());
-                        known
-                            .then_some(Plugged::Switch(port, switch))
-                            .ok_or_else(|| Error::new(format!("no switch {switch:?}")))
-                    })
-                }
-                [End::Switch(a), End::Switch(b)] => Err(Error::new(format!(
-                    "it joins {a:?} and {b:?}, of which neither is a port, written host.port"
-                ))),
-            };
-            let plugged =
-                plugged.map_err(|error| Error::new(format!("cable {name:?}: {error}")))?;
-            self.cables.insert(name, plugged);
-        }
-        Ok(())
-    }
-
-    /// Where the ends of the cable `name` are, if it is there.
-    pub fn cable(&self, name: &str) -> Option<Plugged<'a>> {
-        self.cables.get(name).copied()
-    }
-
-    /// The way between two ports that a cable joins, or cables into `switch`.
-    pub fn way(&self, ends: [Plug<'a>; 2], switch: Option<&str>) -> Way {
-        let [a, b] = ends.map(|plug| &self.ports[&plug]);
+    /// The way over `link`.
+    pub fn way(&self, link: Link<'a>) -> Way {
+        let [a, b] = link.ends.map(|plug| &self.ports[&plug]);
         let lanes = |from: &PortLanes, to: &PortLanes| {
             let shared = from.beyond.iter().chain(&to.beyond).copied();
             let mut lanes: Vec<_> = [from.out, to.into].into_iter().chain(shared).collect();
-            lanes.extend(switch.map(|switch| self.switches[switch]));
+            lanes.extend(link.switch.map(|switch| self.switches[switch]));
 
             // What both ends share is used once.
             lanes.sort_unstable();
@@ -190,6 +119,14 @@ impl<'a> Hardware<'a> {
     pub fn lanes(&self) -> &[Lane] {
         &self.lanes
     }
+}
+
+/// The names of the switches among `joins`.
+pub fn switches<'a>(joins: &[Joins<'a>]) -> impl Iterator<Item = &'a str> {
+    joins.iter().filter_map(|joins| match joins {
+        Joins::Switch(switch, _) => Some(*switch),
+        Joins::Cable(_) => None,
+    })
 }
 
 /// The lanes that ports of `topology` name, wherever they are.

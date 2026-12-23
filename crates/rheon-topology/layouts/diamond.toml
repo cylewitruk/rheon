@@ -1,44 +1,37 @@
 # Two equal ways to the far host.
 
-[cables]
-a-b = ["a.to-b", "b.to-a"]
-a-c = ["a.to-c", "c.to-a"]
-b-d = ["b.to-d", "d.to-b"]
-c-d = ["c.to-d", "d.to-c"]
-
 [[hosts]]
 name = "a"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-b = { wire = {} }
-ports.to-c = { wire = {} }
+ports.to-b = { to = "b", wire = {} }
+ports.to-c = { to = "c", wire = {} }
 
 [[hosts]]
 name = "b"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-a = { wire = {} }
-ports.to-d = { wire = {} }
+ports.to-a = { to = "a", wire = {} }
+ports.to-d = { to = "d", wire = {} }
 
 [[hosts]]
 name = "c"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-a = { wire = {} }
-ports.to-d = { wire = {} }
+ports.to-a = { to = "a", wire = {} }
+ports.to-d = { to = "d", wire = {} }
 
 [[hosts]]
 name = "d"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-b = { wire = {} }
-ports.to-c = { wire = {} }
-
-[[networks]]
-name = "cables"
-kind = "fewest-hops"
-over = ["a-b", "a-c", "b-d", "c-d"]
+ports.to-b = { to = "b", wire = {} }
+ports.to-c = { to = "c", wire = {} }

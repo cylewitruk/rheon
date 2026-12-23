@@ -1,4 +1,4 @@
-//! Hosts and what connects them, in code: what they come to in plain data, and what is refused when it is used.
+//! Hosts in code: what they come to in plain data, and what is refused when one is used.
 
 use std::{
     fmt::{self, Write as _},
@@ -7,30 +7,16 @@ use std::{
 };
 
 use rheon_topology::{
-    Cable, Cluster, Driver, Host, Local, Map, NetworkInterface, NetworkKind, Paths, Profile,
-    Result, SharedLane, Switch, Value, Wires, description, json,
-    testing::{self, Direct, FewestHops, Inside, MadeUp, Wire},
+    Driver, Forms, Host, Kinds, Known, Local, Map, Network, NetworkInterface, NetworkKind, Paths,
+    Profile, Result, SharedLane, Switch, Topology, Value, Wires,
+    description::To,
+    json,
+    testing::{Apart, Direct, MadeUp, Wire},
 };
 
 /// `result`'s failure, in words.
 fn why<T>(result: Result<T>) -> String {
     result.map(drop).unwrap_err().to_string()
-}
-
-/// A host called `name` that describes itself: a device, and a port `left`.
-fn own(name: &str) -> description::Host {
-    let host = Host::local(name);
-    host.device("gpu").driven_by(MadeUp(0)).host_memory();
-    host.port("left").offers(Wire);
-    host.description().unwrap()
-}
-
-/// A desk and its port `left`, cabled to a tower's; and the cluster of both.
-fn pair() -> (Host<Local>, Cluster<impl rheon_topology::Networks>) {
-    let desk = Host::local("desk");
-    let left = desk.port("left").offers(Wire);
-    let cable = Cable::between(left, Host::remote("tower").port("left"));
-    (desk, Cluster::new().network(&Direct.over([&cable])))
 }
 
 /// What drives GPUs of several makers, by its index: cards, and GPUs that are part of a host.
@@ -154,6 +140,17 @@ impl NetworkInterface for Through {
     const NAME: &'static str = "through";
 }
 
+/// An interface that is opened by a key that says what it is for.
+struct Opens(&'static str);
+
+impl NetworkInterface for Opens {
+    const NAME: &'static str = "opens";
+
+    fn open(self) -> Map<String, Value> {
+        Map::from_iter([(self.0.to_owned(), 1.into())])
+    }
+}
+
 /// What a crate brings is written beside a device's or a port's own keys, so it can't be called as they are.
 #[test]
 fn a_name_that_a_file_has_for_something_else_is_refused() {
@@ -170,8 +167,17 @@ fn a_name_that_a_file_has_for_something_else_is_refused() {
     drop(desk.port("left").offers(Through));
     assert_eq!(
         why(desk.description()),
-        r#"host "desk": an interface is called "through", as a port's own"#
+        r#"host "desk": an interface is called "through", which isn't a name for one"#
     );
+
+    for name in ["network", "kind"] {
+        let desk = Host::local("desk");
+        desk.port("left").offers(Opens(name));
+        assert_eq!(
+            why(desk.description()),
+            format!(r#"host "desk": "opens" is opened by "{name}", which says what it is for"#)
+        );
+    }
 }
 
 /// Ports put on each other's hosts' controllers, by two threads at once, wait for neither.
@@ -200,41 +206,44 @@ fn a_device_has_its_driver() {
     assert_eq!(gpu.driver().0, 3);
 }
 
-/// A cluster's hosts are in the order that it first names them, whatever order they describe themselves in.
+/// A port says what it leads to, before or after what it offers; and what that is for, where it isn't left to be found.
 #[test]
-fn hosts_keep_the_clusters_order() {
+fn a_port_says_what_it_leads_to() {
     let desk = Host::local("desk");
-    let hosts = ["b", "a", "c"].map(Host::remote);
-    let cables: Vec<_> = hosts
-        .iter()
-        .zip(["x", "y", "z"])
-        .map(|(host, port)| Cable::between(desk.port(port).offers(Wire), host.port("left")))
-        .collect();
-    let star = Cluster::new().network(&FewestHops.over(&cables));
+    let tower = Host::remote("tower");
+    desk.port("1").offers(Wire).leads_to(&tower);
+    desk.port("2").leads_to(tower.port("left")).offers(Wire);
+    desk.port("3").leads_to(&Switch::new("lan"));
+    let fast = Network::new().named("fast");
+    desk.port("4")
+        .offers_for(&fast.clone().of::<Direct>(), Wire);
+    desk.port("5").offers_for(&fast, Wire).offers_for(
+        &Network::new().of::<Apart>(),
+        rheon_topology::testing::Socket,
+    );
 
-    let described = ["a", "b", "c"].map(own);
-    let mut turned = described.clone();
-    turned.reverse();
-    let (one, other) = (star.topology(described), star.topology(turned));
-    assert_eq!(one, other);
-    let names: Vec<_> = one
-        .unwrap()
-        .hosts
-        .into_iter()
-        .map(|host| host.name)
-        .collect();
-    assert_eq!(names, ["desk", "b", "a", "c"]);
+    let written = serde_json::to_value(desk.description().unwrap()).unwrap();
+    assert_eq!(
+        written["ports"],
+        json!({
+            "1": { "to": "tower", "wire": {} },
+            "2": { "to": { "host": "tower", "port": "left" }, "wire": {} },
+            "3": { "to": { "switch": "lan" } },
+            "4": { "wire": { "network": "fast", "kind": "direct" } },
+            "5": { "wire": { "network": "fast" }, "socket": { "kind": "apart" } },
+        })
+    );
 }
 
-/// What is said of a host after a cluster was read is in none that was read before.
+/// What is said of a host after it was described is in no description from before.
 #[test]
-fn a_cluster_is_read_as_it_is_then() {
-    let (desk, cluster) = pair();
-    let before = cluster.topology([own("tower")]).unwrap();
+fn a_host_is_described_as_it_is_then() {
+    let desk = Host::local("desk");
+    let before = desk.description().unwrap();
     desk.device("late").driven_by(MadeUp(1)).host_memory();
-    let after = cluster.topology([own("tower")]).unwrap();
-    assert!(before.hosts[0].devices.is_empty());
-    assert!(after.hosts[0].devices.contains_key("late"));
+    let after = desk.description().unwrap();
+    assert!(before.devices.is_empty());
+    assert!(after.devices.contains_key("late"));
 }
 
 /// Things of one name on two hosts are each their host's.
@@ -267,6 +276,13 @@ fn what_a_host_says_twice_or_leaves_out_is_refused() {
     refused(
         &|desk| drop([desk.port("left"), desk.port("left")]),
         &two("ports", "left"),
+    );
+    refused(
+        &|desk| {
+            let fast = Network::new().named("fast");
+            desk.port("left").offers_for(&fast, Wire).offers(Wire);
+        },
+        r#"port "left" offers "wire" twice"#,
     );
     refused(
         &|desk| drop([desk.controller("nhi"), desk.controller("nhi")]),
@@ -310,198 +326,6 @@ fn what_a_host_says_twice_or_leaves_out_is_refused() {
     );
 }
 
-#[test]
-fn hosts_that_cant_be_together_are_refused() {
-    let (_, cluster) = pair();
-    let cases = [
-        (vec![], r#"nothing describes host "tower""#),
-        (
-            vec![own("tower"), own("tower")],
-            r#"two hosts say that they are "tower""#,
-        ),
-        (
-            vec![own("tower"), own("shelf")],
-            r#"host "shelf" isn't in the cluster"#,
-        ),
-    ];
-    for (others, says) in cases {
-        assert_eq!(why(cluster.topology(others)), says);
-    }
-
-    let (desk, tower) = (Host::local("desk"), Host::local("tower"));
-    let locals = Cluster::new().host(&desk).host(&tower);
-    let says = r#"two local hosts, "desk" and "tower""#;
-    assert_eq!(why(locals.topology([])), says);
-
-    // Two values are two hosts, though both have one name. One is one, however often it is named.
-    let again = Host::remote("desk");
-    let twice = Cluster::new().host(&desk).host(&desk);
-    assert_eq!(twice.topology([]).unwrap().hosts.len(), 1);
-    assert_eq!(
-        why(twice.host(&again).topology([])),
-        r#"two hosts named "desk""#
-    );
-}
-
-/// What is named of another host is held to what that host says of itself.
-#[test]
-fn another_host_has_what_is_named_of_it() {
-    let refused = |name: &dyn Fn(&Host<rheon_topology::Remote>)| {
-        let tower = Host::remote("tower");
-        name(&tower);
-        why(Cluster::new().host(&tower).topology([own("tower")]))
-    };
-    assert_eq!(
-        refused(&|tower| drop(tower.device("card"))),
-        r#"host "tower": it has no device "card", only ["gpu"]"#
-    );
-    assert_eq!(
-        refused(&|tower| drop(tower.port("right"))),
-        r#"host "tower": it has no port "right", only ["left"]"#
-    );
-    assert_eq!(
-        refused(&|tower| drop([tower.port("left"), tower.port("left")])),
-        r#"host "tower": two ports named "left""#
-    );
-}
-
-/// A desk with ports `first` and `second`, each cabled to a tower's `one` and `two`, by the desk's names; and what the tower says.
-fn twice_cabled() -> ([Cable; 2], description::Host) {
-    let desk = Host::local("desk");
-    let tower = Host::remote("tower");
-    let own = Host::local("tower");
-    let cables = [("first", "one"), ("second", "two")].map(|(here, there)| {
-        own.port(there).offers(Wire);
-        let left = desk.port(here).offers(Wire);
-        Cable::between(left, tower.port(there)).named(here)
-    });
-    (cables, own.description().unwrap())
-}
-
-/// Costs of the two cables of [`twice_cabled`], which differ each way.
-const COSTS: &str = r#"
-[hosts.desk.ports]
-first = { gbits_s = 8, delay_us = 1 }
-second = { gbits_s = 8, delay_us = 5 }
-
-[networks]
-direct-2 = [{ between = ["tower", "desk"], ports = ["two", "second"], gbits_s = [4, 2], delay_us = [7, 3] }]
-
-[hosts.tower.ports]
-one = { gbits_s = [2, 8], delay_us = 2 }
-"#;
-
-/// Two cables between two hosts are for two networks, each over its own.
-#[test]
-fn a_second_cable_is_for_a_second_network() {
-    let ([first, second], tower) = twice_cabled();
-    let cluster = Cluster::new()
-        .network(&Direct.over([&first]))
-        .network(&Direct.over([&second]));
-    let resolved = cluster.resolve([tower.clone()], &Profile::default());
-    let resolved = resolved.unwrap();
-    assert_eq!(
-        [0, 1].map(|network| resolved.network(network)),
-        ["direct", "direct-2"]
-    );
-
-    let leaves_by = resolved.pairs().iter().map(|pair| {
-        let lanes = pair.paths[0].stages[0].iter();
-        let names = lanes.map(|&lane| resolved.lanes()[lane].name.as_str());
-        names.collect::<Vec<_>>()
-    });
-    assert_eq!(
-        leaves_by.collect::<Vec<_>>(),
-        [
-            ["desk.first: out", "tower.one: in"],
-            ["desk.second: out", "tower.two: in"],
-        ]
-    );
-
-    // Each has its own cable's costs, whichever end they are written from. A message of 1 KiB takes 1,024 ns at 8 Gb/s.
-    let priced = cluster
-        .resolve([tower.clone()], &testing::read(COSTS))
-        .unwrap();
-    let times = priced.pairs().iter().map(|pair| {
-        let paths = pair.paths.each_ref();
-        paths.map(|path| path.alone(1 << 10, priced.lanes()).unwrap())
-    });
-    assert_eq!(
-        times.collect::<Vec<_>>(),
-        [
-            [1_024 + 1_000, 4_096 + 2_000],
-            [4_096 + 3_000, 2_048 + 7_000]
-        ]
-    );
-
-    let one = Cluster::new().network(&Direct.over([&first, &second]).named("both"));
-    assert_eq!(
-        why(one.resolve([tower], &Profile::default())),
-        r#"network "both": it joins "desk" and "tower" twice, by ["first", "one"] and ["second", "two"]: a second cable is for another network"#
-    );
-}
-
-/// Cables into one switch join each other; two switches of one name are two.
-#[test]
-fn a_switch_joins_its_cables() {
-    let desk = Host::local("desk");
-    let hosts = ["a", "b"].map(Host::remote);
-    let lan = Switch::new("lan");
-    let mut cables = vec![Cable::into(&lan, desk.port("left").offers(Wire))];
-    cables.extend(
-        hosts
-            .each_ref()
-            .map(|host| Cable::into(&lan, host.port("left"))),
-    );
-
-    let described = ["a", "b"].map(own);
-    let cluster = Cluster::new().network(&Direct.over(&cables));
-    let resolved = cluster.resolve(described.clone(), &Profile::default());
-    let pairs = resolved.unwrap();
-    let pairs: Vec<_> = pairs.pairs().iter().map(|pair| pair.hosts).collect();
-    assert_eq!(pairs, [[0, 1], [0, 2], [1, 2]]);
-
-    let other = Cable::into(&Switch::new("lan"), desk.port("right").offers(Wire));
-    let two = cluster.network(&Direct.over([&other]));
-    assert_eq!(why(two.topology(described)), r#"two switches named "lan""#);
-}
-
-#[test]
-fn two_cables_or_networks_of_one_name_are_refused() {
-    let ([first, second], tower) = twice_cabled();
-    let same = second.named("first");
-    let cables = Cluster::new()
-        .network(&Direct.over([&first]))
-        .network(&Direct.over([&same]));
-    assert_eq!(
-        why(cables.topology([tower.clone()])),
-        r#"two cables named "first""#
-    );
-
-    let mesh = Direct.over([&first]).named("mesh");
-    let networks = Cluster::new().network(&mesh).network(&mesh);
-    assert_eq!(
-        why(networks.resolve([tower], &Profile::default())),
-        r#"two networks named "mesh""#
-    );
-}
-
-/// A kind that uses no ports joins the hosts it is told, each to each.
-#[test]
-fn a_network_without_ports_is_among_hosts() {
-    let desk = Host::local("desk");
-    let hosts = ["a", "b"].map(Host::remote);
-    let network = Inside.among(&desk).and(&hosts[1]).and(&hosts[0]);
-    let resolved = Cluster::new()
-        .network(&network)
-        .resolve(["a", "b"].map(own), &Profile::default())
-        .unwrap();
-    assert_eq!(resolved.on(0), [0, 1, 2]);
-    assert_eq!(resolved.topology().networks[0].among, ["desk", "b", "a"]);
-    assert_eq!(resolved.pairs().len(), 3);
-    assert_eq!(resolved.joints(0)[0].ports, None);
-}
-
 /// An interface and a kind of a crate of one's own.
 struct Fibre;
 
@@ -509,52 +333,113 @@ impl NetworkInterface for Fibre {
     const NAME: &'static str = "fibre";
 }
 
-/// It has something its transport is to be told, which its network keeps.
-struct Ring {
-    window: usize,
-}
+struct Ring;
 
 impl NetworkKind for Ring {
     const NAME: &'static str = "ring";
 
+    const FORMS: Forms = Forms::Together;
+
     type Interface = Fibre;
 
     fn paths(wires: &Wires<'_>) -> Result<Paths> {
-        Direct::paths(wires)
+        <Direct as NetworkKind>::paths(wires)
     }
 }
 
-/// A port has to offer what the network over its cable uses; on this host and on another.
+/// Hosts put together in code, by a kind and an interface from outside; and two cables told apart by their ports.
 #[test]
-fn a_port_offers_what_a_network_uses() {
-    let run = |desk: bool, tower: bool| {
-        let (here, own) = (Host::local("desk"), Host::local("tower"));
-        let (mut left, right) = (
-            here.port("left").offers(Wire),
-            own.port("left").offers(Wire),
-        );
-        if desk {
-            left = left.offers(Fibre);
-        }
-        if tower {
-            drop(right.offers(Fibre));
-        }
-        let cable = Cable::between(left, Host::remote("tower").port("left"));
-        let ring = Ring { window: 4 }.over([&cable]);
-        assert_eq!(ring.kind().window, 4);
-        Cluster::new()
-            .network(&ring)
-            .resolve([own.description()?], &Profile::default())
-    };
-    assert_eq!(run(true, true).unwrap().pairs().len(), 1);
-    for (desk, tower, host) in [(false, true, "desk"), (true, false, "tower")] {
-        assert_eq!(
-            why(run(desk, tower)),
-            format!(
-                r#"network "ring": port "left" of host "{host}" doesn't offer "fibre", which "ring" uses"#
-            )
-        );
+fn hosts_come_together_over_a_kind_of_ones_own() {
+    let desk = Host::local("desk");
+    let tower = Host::remote("tower");
+    desk.port("first").offers(Fibre).leads_to(tower.port("one"));
+    desk.port("second")
+        .offers(Fibre)
+        .leads_to(tower.port("two"));
+
+    let own = Host::local("tower");
+    for port in ["one", "two"] {
+        own.port(port).offers(Fibre).leads_to(&Host::remote("desk"));
     }
+    let hosts = [desk, own].map(|host| host.description().unwrap().connecting::<Ring>());
+    assert_eq!(
+        hosts[0].ports["first"].to,
+        Some(To::Port {
+            host: "tower".into(),
+            port: "one".into()
+        })
+    );
+
+    let pair = Topology {
+        hosts: hosts.into(),
+    };
+    let resolved = pair.resolve::<Ring>(&Profile::default()).unwrap();
+    let ports = resolved
+        .networks()
+        .iter()
+        .map(|network| network.joints[0].ports.clone());
+    assert_eq!(
+        ports.map(Option::unwrap).collect::<Vec<_>>(),
+        [["first", "one"], ["second", "two"]]
+    );
+}
+
+/// A kind whose paths leave a host out.
+struct Short;
+
+impl NetworkKind for Short {
+    const NAME: &'static str = "short";
+
+    const FORMS: Forms = Forms::Together;
+
+    type Interface = Fibre;
+
+    fn paths(wires: &Wires<'_>) -> Result<Paths> {
+        let mut paths = <Direct as NetworkKind>::paths(wires)?;
+        paths.between[1].pop();
+        Ok(paths)
+    }
+}
+
+/// Kinds of a program that know of one more than they have paths for.
+struct Silent;
+
+impl Kinds for Silent {
+    fn names() -> Vec<&'static str> {
+        vec![Ring::NAME]
+    }
+
+    fn known(kind: &str) -> Option<Known> {
+        Ring::known(kind)
+    }
+
+    fn paths(_: &str, _: &Wires<'_>) -> Option<Result<Paths>> {
+        None
+    }
+}
+
+#[test]
+fn a_kind_that_leaves_paths_out_is_refused() {
+    fn refused<K: Kinds>() -> String {
+        let hosts = [("a", "b"), ("b", "a")].map(|(name, other)| {
+            let host = Host::local(name);
+            host.port("x").offers(Fibre).leads_to(&Host::remote(other));
+            host.description().unwrap().connecting::<K>()
+        });
+        let pair = Topology {
+            hosts: hosts.into(),
+        };
+        why(pair.resolve::<K>(&Profile::default()))
+    }
+
+    assert_eq!(
+        refused::<Silent>(),
+        r#"network "ring:a.x": its kind "ring" is known, but gives no paths"#
+    );
+    assert_eq!(
+        refused::<Short>(),
+        r#"network "short:a.x": its kind "short" doesn't give a path or none from each of its 2 hosts to each"#
+    );
 }
 
 /// A folder is on the disk mounted at the longest place that it is under.

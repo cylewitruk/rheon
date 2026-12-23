@@ -1,12 +1,12 @@
-//! A topology read through: every name found, and every two hosts that can talk.
-
-use std::{collections::BTreeMap, iter};
+//! What hosts come to together: networks, and every two hosts that can talk.
 
 use rheon_settings::{Error, Result};
 
 use crate::{
-    description::{Network, Topology},
-    hardware::Hardware,
+    cabling,
+    description::Topology,
+    forming::{self, Formed},
+    hardware::{self, Hardware},
     names::places,
     network::{self, Connected, Joint, Kinds, Lane, Limits, Path},
     profile::{self, HostCosts, Profile},
@@ -45,83 +45,76 @@ impl Pair {
     }
 }
 
-/// A network, found.
+/// A network that was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Found {
-    name: String,
-    hosts: Vec<usize>,
-    joints: Vec<Joint>,
+pub struct FoundNetwork {
+    /// What it is called: as its ports say, or by its kind and its first link's first end.
+    pub name: String,
+    /// Its kind.
+    pub kind: String,
+    /// Its hosts, by their places in the topology, in order.
+    pub hosts: Vec<usize>,
+    /// Its links: which of its hosts it connects straight to each other, and through which ports.
+    pub joints: Vec<Joint>,
 }
 
-/// A topology with every name found.
+/// Hosts put together, with what connects them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
     topology: Topology,
     profile: Profile,
-    networks: Vec<Found>,
+    networks: Vec<FoundNetwork>,
     lanes: Vec<Lane>,
     pairs: Vec<Pair>,
 }
 
 impl Topology {
-    /// Finds every name, links the networks' hosts over the hardware and asks the kinds `K` for their paths. What anything costs is
-    /// `profile`'s, which may be empty. It is the same wherever it is done with the same of both.
+    /// Puts the hosts together: matches the ends of their cables, finds the networks that they come to, of the leader's kinds, and asks
+    /// these, which are among `K`, for their paths. What anything costs is `profile`'s, which may be empty. It is the same whatever order
+    /// the hosts after the leader's come in, and wherever it is done.
     pub fn resolve<K: Kinds>(&self, profile: &Profile) -> Result<Resolved> {
-        let hosts = places("hosts", self.hosts.iter().map(|host| &host.name))?;
-        let names = names(&self.networks);
-        places("networks", names.iter())?;
-        profile::check(profile, self, &names)?;
+        let topology = self.ordered()?;
+        let joins = cabling::joined(&topology.hosts)?;
+        let formed = forming::formed::<K>(&topology.hosts, &joins)?;
+        let names = places("networks", formed.iter().map(|network| &network.name))?;
+        profile::check(profile, &topology, hardware::switches(&joins), names.keys())?;
 
-        let mut hardware = Hardware::new(self, &hosts, profile)?;
+        let mut hardware = Hardware::new(&topology, &joins, profile)?;
         let (mut networks, mut pairs) = (Vec::new(), Vec::new());
-        for (place, (network, name)) in iter::zip(&self.networks, names).enumerate() {
-            let failed = |error: Error| Error::new(format!("network {name:?}: {error}"));
-            let described = (self, network, name.as_str());
-            let Connected {
-                hosts,
-                joints,
-                paths,
-            } = network::connected::<K>(described, &hosts, profile, &mut hardware)
-                .map_err(failed)?;
+        for (place, network) in formed.iter().enumerate() {
+            let failed = |error: Error| Error::new(format!("network {:?}: {error}", network.name));
+            let Connected { joints, paths } =
+                network::connected::<K>(network, &topology.hosts, profile, &mut hardware)
+                    .map_err(failed)?;
 
-            let of_network = pairs_of(place, &hosts, paths);
-            if let Some(apart) = apart(&hosts, &of_network) {
-                let [from, to] = [hosts[0], apart].map(|host| &self.hosts[host].name);
+            let of_network = pairs_of(place, &network.hosts, paths);
+            if let Some(apart) = apart(&network.hosts, &of_network) {
+                let [from, to] = [network.hosts[0], apart].map(|host| &topology.hosts[host].name);
                 return Err(failed(Error::new(format!(
                     "nothing on it leads from {from:?} to {to:?} and back"
                 ))));
             }
             pairs.extend(of_network);
-            networks.push(Found {
-                name,
-                hosts,
+            let Formed {
+                name, kind, hosts, ..
+            } = network;
+            networks.push(FoundNetwork {
+                name: name.clone(),
+                kind: (*kind).to_owned(),
+                hosts: hosts.clone(),
                 joints,
             });
         }
 
+        let lanes = hardware.into_lanes();
         Ok(Resolved {
-            topology: self.clone(),
+            topology,
             profile: profile.clone(),
             networks,
-            lanes: hardware.into_lanes(),
+            lanes,
             pairs,
         })
     }
-}
-
-/// What `networks` are called: as each says, or its kind, with its number among those of that kind from the second on.
-fn names(networks: &[Network]) -> Vec<String> {
-    let mut of_kind = BTreeMap::<_, usize>::new();
-    let names = networks.iter().map(|network| {
-        let count = of_kind.entry(&network.kind).or_default();
-        *count += 1;
-        match (&network.name, *count) {
-            (Some(name), _) => name.clone(),
-            (None, 1) => network.kind.clone(),
-            (None, count) => format!("{}-{count}", network.kind),
-        }
-    });
-    names.collect()
 }
 
 /// Every two of `hosts`, those of the network at `network`, that `paths` lead between both ways, in the network's order.
@@ -162,7 +155,8 @@ fn apart(hosts: &[usize], pairs: &[Pair]) -> Option<usize> {
 }
 
 impl Resolved {
-    /// The description.
+    /// The hosts, in the order that they are counted in: the leader's, then others as ports lead to them, by the ports' names, through
+    /// switches too, then the rest by name.
     pub const fn topology(&self) -> &Topology {
         &self.topology
     }
@@ -183,19 +177,9 @@ impl Resolved {
         self.profile.hosts.get(&self.topology.hosts[host].name)
     }
 
-    /// What the network at `network` is called.
-    pub fn network(&self, network: usize) -> &str {
-        &self.networks[network].name
-    }
-
-    /// The hosts of the network at `network`, by their places, in its order.
-    pub fn on(&self, network: usize) -> &[usize] {
-        &self.networks[network].hosts
-    }
-
-    /// The links of the network at `network`: which of its hosts it connects straight to each other, and through which ports.
-    pub fn joints(&self, network: usize) -> &[Joint] {
-        &self.networks[network].joints
+    /// The networks, in the order that they are counted in: by their first links, then by kind and name, those without ports last.
+    pub fn networks(&self) -> &[FoundNetwork] {
+        &self.networks
     }
 
     /// Every lane: the hardware's, then those of links whose own rate is known. One without a rate limits nothing.

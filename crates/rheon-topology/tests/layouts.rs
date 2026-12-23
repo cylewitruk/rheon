@@ -1,14 +1,11 @@
 //! Each named layout's legs and first routes, written out.
 
-use std::collections::BTreeMap;
-
 use rheon_topology::{
-    Cable, Cluster, Driver, Host, Leg, Local, NetworkKind as _, Networks, Port, Priced, Remote,
-    Resolved, Switch, description,
+    Driver, Host, Kinds, Leg, Network, Priced, Resolved, Switch, Topology,
     testing::{self, Direct, FewestHops, Wire},
 };
 
-/// A layout: its name; the host that asks; its legs, as the two hosts and the network, by their numbers; and the first routes to each
+/// A layout: its name; the host that asks; its legs, as the two hosts and the network's kind, by their numbers; and the first routes to each
 /// other host, by the numbers of their legs.
 type Written = (
     &'static str,
@@ -18,18 +15,18 @@ type Written = (
 );
 
 const WRITTEN: &[Written] = &[
-    ("pair-slow", "a", &["ab wire"], &[("b", &[&[0]])]),
-    ("pair-fast", "a", &["ab wire"], &[("b", &[&[0]])]),
+    ("pair-slow", "a", &["ab direct"], &[("b", &[&[0]])]),
+    ("pair-fast", "a", &["ab direct"], &[("b", &[&[0]])]),
     (
         "star",
         "a",
         &[
-            "ab cables",
-            "ac cables",
-            "ad cables",
-            "bc cables",
-            "bd cables",
-            "cd cables",
+            "ab fewest-hops",
+            "ac fewest-hops",
+            "ad fewest-hops",
+            "bc fewest-hops",
+            "bd fewest-hops",
+            "cd fewest-hops",
         ],
         &[
             ("b", &[&[0]]),
@@ -42,12 +39,12 @@ const WRITTEN: &[Written] = &[
         "line",
         "b",
         &[
-            "ba cables",
-            "ca cables",
-            "ad cables",
-            "bc cables",
-            "bd cables",
-            "cd cables",
+            "ba fewest-hops",
+            "ca fewest-hops",
+            "ad fewest-hops",
+            "bc fewest-hops",
+            "bd fewest-hops",
+            "cd fewest-hops",
         ],
         &[
             ("a", &[&[0], &[3, 1]]),
@@ -58,7 +55,7 @@ const WRITTEN: &[Written] = &[
     (
         "two-networks",
         "a",
-        &["ab cable", "bc switch"],
+        &["ab fewest-hops", "bc direct"],
         &[("b", &[&[0]]), ("c", &[&[0, 1]])],
     ),
     // The cables are faster than the switch, also where they take two legs.
@@ -66,20 +63,20 @@ const WRITTEN: &[Written] = &[
         "twice-joined",
         "a",
         &[
-            "ab switch",
-            "ac switch",
-            "bc switch",
-            "ab cables",
-            "ac cables",
-            "bc cables",
+            "ab fewest-hops",
+            "ac fewest-hops",
+            "bc fewest-hops",
+            "ab direct",
+            "ac direct",
+            "bc direct",
         ],
-        &[("b", &[&[3], &[0]]), ("c", &[&[4], &[3, 5], &[1]])],
+        &[("b", &[&[0], &[3]]), ("c", &[&[1], &[0, 2], &[4]])],
     ),
     // Two legs beat the slow cable, which is what one leg takes.
     (
         "slow-side",
         "a",
-        &["ab cables", "ac cables", "bc cables"],
+        &["ab fewest-hops", "ac fewest-hops", "bc fewest-hops"],
         &[("b", &[&[0]]), ("c", &[&[0, 2], &[1]])],
     ),
     // One leg to "d" goes by "b"; so does the first route that relays, of two that cost the same.
@@ -87,12 +84,12 @@ const WRITTEN: &[Written] = &[
         "diamond",
         "a",
         &[
-            "ab cables",
-            "ac cables",
-            "ad cables",
-            "bc cables",
-            "bd cables",
-            "cd cables",
+            "ab fewest-hops",
+            "ac fewest-hops",
+            "ad fewest-hops",
+            "bc fewest-hops",
+            "bd fewest-hops",
+            "cd fewest-hops",
         ],
         &[
             ("b", &[&[0]]),
@@ -103,35 +100,36 @@ const WRITTEN: &[Written] = &[
     (
         "one-controller",
         "a",
-        &["ab cables", "ac cables", "bc cables"],
+        &["ab fewest-hops", "ac fewest-hops", "bc fewest-hops"],
         &[("b", &[&[0]]), ("c", &[&[1], &[0, 2]])],
     ),
     (
         "three-in-a-row",
         "a",
-        &["ab first", "bc second", "cd third"],
+        &["ab fewest-hops", "bc direct", "cd fewest-hops"],
         &[("b", &[&[0]]), ("c", &[&[0, 1]]), ("d", &[&[0, 1, 2]])],
     ),
+    // Its hosts are counted as ports lead to them, so "e" comes before "d".
     (
         "mesh",
         "b",
         &[
-            "ba cables",
-            "ca cables",
-            "ad cables",
-            "ae cables",
-            "bc cables",
-            "bd cables",
-            "be cables",
-            "cd cables",
-            "ce cables",
-            "ed cables",
+            "ba fewest-hops",
+            "ca fewest-hops",
+            "ae fewest-hops",
+            "ad fewest-hops",
+            "bc fewest-hops",
+            "be fewest-hops",
+            "bd fewest-hops",
+            "ce fewest-hops",
+            "cd fewest-hops",
+            "ed fewest-hops",
         ],
         &[
             ("a", &[&[0], &[4, 1]]),
             ("c", &[&[4]]),
-            ("d", &[&[5], &[4, 7], &[6, 9]]),
-            ("e", &[&[6], &[4, 8], &[0, 3]]),
+            ("e", &[&[5], &[4, 7], &[0, 2]]),
+            ("d", &[&[6], &[4, 8], &[5, 9]]),
         ],
     ),
 ];
@@ -145,11 +143,11 @@ fn layout(name: &str) -> Resolved {
     topology.resolve::<testing::Kinds>(&profile).unwrap()
 }
 
-/// A leg's hosts and its network.
+/// A leg's hosts and its network's kind.
 fn named(resolved: &Resolved, leg: Leg) -> String {
     let [from, to] = [leg.from, leg.to].map(|place| &resolved.topology().hosts[place].name);
-    let network = resolved.network(resolved.pairs()[leg.pair].network);
-    format!("{from}{to} {network}")
+    let network = &resolved.networks()[resolved.pairs()[leg.pair].network];
+    format!("{from}{to} {}", network.kind)
 }
 
 #[test]
@@ -187,239 +185,171 @@ impl Driver for Only {
     const NAME: &'static str = "made-up";
 }
 
-/// A host of a layout, described as its own program would: a GPU, a disk, and `ports`, of which those written `nhi/port` are on one
-/// controller.
-fn host(name: &str, ports: &str) -> (Host<Local>, BTreeMap<String, Port<Local>>) {
+/// A layout in code: the host `name` says its `ports`, each `port>host` or `port>>switch`, those after `nhi:` on one controller, and which
+/// kinds `K` it can connect. Ports into a switch are for a network of the kind that doesn't forward, if `straight`.
+fn host<K: Kinds>(name: &str, ports: &str, straight: bool) -> rheon_topology::description::Host {
     let host = Host::local(name).memory_gib(48);
     host.device("gpu").driven_by(Only).host_memory();
     host.disk("internal").at("/");
-    let nhi = ports.contains('/').then(|| host.controller("nhi"));
-    let ports = ports.split_whitespace().map(|port| {
-        let name = port.rsplit('/').next().unwrap();
-        let port = host.port(name).offers(Wire);
-        let port = match &nhi {
+
+    let (on_nhi, ports) = match ports.strip_prefix("nhi:") {
+        Some(ports) => (Some(host.controller("nhi")), ports),
+        None => (None, ports),
+    };
+    for port in ports.split_whitespace() {
+        let (port, to) = port.split_once('>').unwrap();
+        let port = host.port(port);
+        let port = match &on_nhi {
             Some(nhi) => port.on(nhi),
             None => port,
         };
-        (name.to_owned(), port)
-    });
-    let ports = ports.collect();
-    (host, ports)
-}
-
-/// A layout in code: its first host here, the others by what they call theirs and what they say of themselves.
-struct Laid {
-    ports: BTreeMap<String, Port<Local>>,
-    others: Vec<(String, Host<Remote>)>,
-    say: Vec<description::Host>,
-}
-
-impl Laid {
-    fn out(first: (&str, &str), others: &[(&str, &str)]) -> Self {
-        let (_, ports) = host(first.0, first.1);
-        let say = others
-            .iter()
-            .map(|(name, ports)| host(name, ports).0.description().unwrap());
-        Self {
-            ports,
-            say: say.collect(),
-            others: (others.iter())
-                .map(|(name, _)| ((*name).to_owned(), Host::remote(*name)))
-                .collect(),
+        if let Some(switch) = to.strip_prefix('>') {
+            let network = Network::new();
+            let network = if straight {
+                network.of::<Direct>()
+            } else {
+                network
+            };
+            port.offers_for(&network, Wire)
+                .leads_to(&Switch::new(switch));
+        } else {
+            port.offers(Wire).leads_to(&Host::remote(to));
         }
     }
-
-    /// The cable `name` between two ports, each written `host.port`, or from a port into `switch`.
-    fn cable(&mut self, name: &str, [a, b]: [&str; 2]) -> Cable {
-        let [(a_host, a_port), (b_host, b_port)] = [a, b].map(|end| end.split_once('.').unwrap());
-        let here = self
-            .is_here(a_host)
-            .then(|| self.ports.remove(a_port).unwrap());
-        let b = self.other(b_host).port(b_port);
-        let cable = match here {
-            Some(a) => Cable::between(a, b),
-            None => Cable::between(self.other(a_host).port(a_port), b),
-        };
-        cable.named(name)
-    }
-
-    /// A cable from `port` of `host` into `switch`, called by the host and `to`.
-    fn plug(&mut self, switch: &Switch, host: &str, port: &str, to: &str) -> Cable {
-        let cable = if self.is_here(host) {
-            Cable::into(switch, self.ports.remove(port).unwrap())
-        } else {
-            Cable::into(switch, self.other(host).port(port))
-        };
-        cable.named(format!("{host}-{to}"))
-    }
-
-    fn is_here(&self, host: &str) -> bool {
-        self.others.iter().all(|(name, _)| name != host)
-    }
-
-    fn other(&self, host: &str) -> &Host<Remote> {
-        &(self.others.iter().find(|(name, _)| name == host).unwrap()).1
-    }
-
-    /// Holds it, with `networks`, to the file of the layout `name`. Every host is in some network.
-    fn is<N: Networks>(self, name: &str, cluster: &Cluster<N>) {
-        let (file, profile) = testing::layout(name);
-        assert_eq!(cluster.topology(self.say.clone()).unwrap(), file, "{name}");
-        cluster.resolve(self.say, &profile).unwrap();
-    }
+    host.description().unwrap().connecting::<K>()
 }
 
-/// The layouts of one network of cables that forwards or, of two hosts, needn't.
+/// Every layout, in code.
 #[test]
-fn layouts_of_cables_are_said_in_code() {
-    type Hosts = &'static [(&'static str, &'static str)];
-    type Cables = &'static [(&'static str, [&'static str; 2])];
-    const PAIR: (Hosts, Cables) = (
-        &[("a", "to-b"), ("b", "to-a")],
-        &[("a-b", ["a.to-b", "b.to-a"])],
-    );
-    let of_cables: [(&str, Hosts, Cables); 6] = [
+fn layouts_are_said_in_code() {
+    type Both = (FewestHops, Direct);
+    let cables = |hosts: &[(&str, &str)]| -> Vec<_> {
+        let hosts = hosts.iter();
+        hosts
+            .map(|(name, ports)| host::<FewestHops>(name, ports, false))
+            .collect()
+    };
+    let pair = || {
+        let hosts = [("a", "to-b>b"), ("b", "to-a>a")];
+        hosts
+            .map(|(name, ports)| host::<Direct>(name, ports, false))
+            .to_vec()
+    };
+    let said = [
+        ("pair-slow", pair()),
+        ("pair-fast", pair()),
         (
             "star",
-            &[
-                ("a", "to-b to-c to-d"),
-                ("b", "to-a"),
-                ("c", "to-a"),
-                ("d", "to-a"),
-            ],
-            &[
-                ("a-b", ["a.to-b", "b.to-a"]),
-                ("a-c", ["a.to-c", "c.to-a"]),
-                ("a-d", ["a.to-d", "d.to-a"]),
-            ],
+            cables(&[
+                ("a", "to-b>b to-c>c to-d>d"),
+                ("b", "to-a>a"),
+                ("c", "to-a>a"),
+                ("d", "to-a>a"),
+            ]),
         ),
         (
             "line",
-            &[
-                ("a", "to-b"),
-                ("b", "to-a to-c"),
-                ("c", "to-b to-d"),
-                ("d", "to-c"),
+            cables(&[
+                ("a", "to-b>b"),
+                ("b", "to-a>a to-c>c"),
+                ("c", "to-b>b to-d>d"),
+                ("d", "to-c>c"),
+            ]),
+        ),
+        (
+            "two-networks",
+            vec![
+                host::<Both>("a", "cable-b>b", false),
+                host::<Both>("b", "cable-a>a switch>>switch-switch", false),
+                host::<Direct>("c", "switch>>switch-switch", false),
             ],
-            &[
-                ("a-b", ["a.to-b", "b.to-a"]),
-                ("b-c", ["b.to-c", "c.to-b"]),
-                ("c-d", ["c.to-d", "d.to-c"]),
+        ),
+        (
+            "twice-joined",
+            vec![
+                host::<Both>("a", "switch>>switch-switch cables-b>b cables-c>c", true),
+                host::<Both>("b", "switch>>switch-switch cables-a>a", true),
+                host::<Both>("c", "switch>>switch-switch cables-a>a", true),
             ],
         ),
         (
             "slow-side",
-            &[("a", "to-b to-c"), ("b", "to-a to-c"), ("c", "to-b to-a")],
-            &[
-                ("a-b", ["a.to-b", "b.to-a"]),
-                ("b-c", ["b.to-c", "c.to-b"]),
-                ("a-c", ["a.to-c", "c.to-a"]),
-            ],
+            cables(&[
+                ("a", "to-b>b to-c>c"),
+                ("b", "to-a>a to-c>c"),
+                ("c", "to-b>b to-a>a"),
+            ]),
         ),
         (
             "diamond",
-            &[
-                ("a", "to-b to-c"),
-                ("b", "to-a to-d"),
-                ("c", "to-a to-d"),
-                ("d", "to-b to-c"),
-            ],
-            &[
-                ("a-b", ["a.to-b", "b.to-a"]),
-                ("a-c", ["a.to-c", "c.to-a"]),
-                ("b-d", ["b.to-d", "d.to-b"]),
-                ("c-d", ["c.to-d", "d.to-c"]),
-            ],
+            cables(&[
+                ("a", "to-b>b to-c>c"),
+                ("b", "to-a>a to-d>d"),
+                ("c", "to-a>a to-d>d"),
+                ("d", "to-b>b to-c>c"),
+            ]),
         ),
         (
             "one-controller",
-            &[("a", "nhi/to-b nhi/to-c"), ("b", "to-a"), ("c", "to-a")],
-            &[("a-b", ["a.to-b", "b.to-a"]), ("a-c", ["a.to-c", "c.to-a"])],
+            cables(&[("a", "nhi:to-b>b to-c>c"), ("b", "to-a>a"), ("c", "to-a>a")]),
+        ),
+        (
+            "three-in-a-row",
+            vec![
+                host::<Both>("a", "first-b>b", true),
+                host::<Both>("b", "first-a>a second>>second-switch", true),
+                host::<Both>("c", "second>>second-switch third-d>d", true),
+                host::<FewestHops>("d", "third-c>c", true),
+            ],
         ),
         (
             "mesh",
-            &[
-                ("a", "to-b"),
-                ("b", "to-a to-c to-e"),
-                ("c", "to-b to-d to-e"),
-                ("d", "to-c"),
-                ("e", "to-b to-c"),
-            ],
-            &[
-                ("a-b", ["a.to-b", "b.to-a"]),
-                ("b-c", ["b.to-c", "c.to-b"]),
-                ("c-d", ["c.to-d", "d.to-c"]),
-                ("b-e", ["b.to-e", "e.to-b"]),
-                ("e-c", ["e.to-c", "c.to-e"]),
-            ],
+            cables(&[
+                ("a", "to-b>b"),
+                ("b", "to-a>a to-c>c to-e>e"),
+                ("c", "to-b>b to-d>d to-e>e"),
+                ("d", "to-c>c"),
+                ("e", "to-b>b to-c>c"),
+            ]),
         ),
     ];
-    let cables = |laid: &mut Laid, cables: Cables| -> Vec<Cable> {
-        (cables.iter())
-            .map(|(name, ends)| laid.cable(name, *ends))
-            .collect()
-    };
 
-    for (name, hosts, joins) in of_cables {
-        let mut laid = Laid::out(hosts[0], &hosts[1..]);
-        let network = FewestHops.over(&cables(&mut laid, joins)).named("cables");
-        laid.is(name, &Cluster::new().network(&network));
-    }
-    for name in ["pair-slow", "pair-fast"] {
-        let (hosts, joins) = PAIR;
-        let mut laid = Laid::out(hosts[0], &hosts[1..]);
-        let network = Direct.over(&cables(&mut laid, joins)).named("wire");
-        laid.is(name, &Cluster::new().network(&network));
+    let names: Vec<_> = said.iter().map(|(name, _)| *name).collect();
+    let layouts: Vec<_> = testing::LAYOUTS.iter().map(|(name, ..)| *name).collect();
+    assert_eq!(names, layouts);
+    for (name, hosts) in said {
+        assert_eq!(Topology { hosts }, testing::layout(name).0, "{name}");
     }
 }
 
-/// The layouts of several networks, some over switches.
+/// What the networks of the layouts with several are called, in order.
 #[test]
-fn layouts_of_several_networks_are_said_in_code() {
-    let mut laid = Laid::out(
-        ("a", "cable-b"),
-        &[("b", "cable-a switch"), ("c", "switch")],
+fn networks_are_called_by_where_they_begin() {
+    let called = |name: &str| {
+        let resolved = layout(name);
+        let names = resolved
+            .networks()
+            .iter()
+            .map(|network| network.name.clone());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(called("mesh"), ["fewest-hops:a.to-b"]);
+    assert_eq!(
+        called("two-networks"),
+        ["fewest-hops:a.cable-b", "direct:b.switch"]
     );
-    let lan = Switch::new("switch-switch");
-    let cable = laid.cable("a-b", ["a.cable-b", "b.cable-a"]);
-    let into = ["b", "c"].map(|host| laid.plug(&lan, host, "switch", "switch"));
-    let cluster = Cluster::new()
-        .network(&FewestHops.over([&cable]).named("cable"))
-        .network(&Direct.over(&into).named("switch"));
-    laid.is("two-networks", &cluster);
-
-    let mut laid = Laid::out(
-        ("a", "switch cables-b cables-c"),
-        &[("b", "switch cables-a"), ("c", "switch cables-a")],
+    assert_eq!(
+        called("twice-joined"),
+        ["fewest-hops:a.cables-b", "direct:a.switch"]
     );
-    let lan = Switch::new("switch-switch");
-    let into = ["a", "b", "c"].map(|host| laid.plug(&lan, host, "switch", "switch"));
-    let cables = [
-        laid.cable("a-b", ["a.cables-b", "b.cables-a"]),
-        laid.cable("a-c", ["a.cables-c", "c.cables-a"]),
-    ];
-    let cluster = Cluster::new()
-        .network(&Direct.over(&into).named("switch"))
-        .network(&FewestHops.over(&cables).named("cables"));
-    laid.is("twice-joined", &cluster);
-
-    let mut laid = Laid::out(
-        ("a", "first-b"),
-        &[
-            ("b", "first-a second"),
-            ("c", "second third-d"),
-            ("d", "third-c"),
-        ],
+    assert_eq!(
+        called("three-in-a-row"),
+        [
+            "fewest-hops:a.first-b",
+            "direct:b.second",
+            "fewest-hops:c.third-d"
+        ]
     );
-    let lan = Switch::new("second-switch");
-    let first = laid.cable("a-b", ["a.first-b", "b.first-a"]);
-    let into = ["b", "c"].map(|host| laid.plug(&lan, host, "second", "second"));
-    let third = laid.cable("c-d", ["c.third-d", "d.third-c"]);
-    let cluster = Cluster::new()
-        .network(&FewestHops.over([&first]).named("first"))
-        .network(&Direct.over(&into).named("second"))
-        .network(&FewestHops.over([&third]).named("third"));
-    laid.is("three-in-a-row", &cluster);
 }
 
 /// The names of the lanes of the one hop between the hosts of a pair, from its first.
@@ -444,11 +374,11 @@ fn cables_into_one_controller_share_it() {
 fn a_switchs_ports_are_shared_by_a_hosts_peers() {
     let resolved = layout("twice-joined");
     assert_eq!(
-        lanes(&resolved, 0),
+        lanes(&resolved, 3),
         ["a.switch: out", "b.switch: in", "switch-switch"]
     );
     assert_eq!(
-        lanes(&resolved, 1),
+        lanes(&resolved, 4),
         ["a.switch: out", "c.switch: in", "switch-switch"]
     );
 }

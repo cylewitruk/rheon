@@ -1,53 +1,35 @@
 # Three networks in a row: two hosts relay on the way to the last.
-switches = ["second-switch"]
-
-[cables]
-a-b = ["a.first-b", "b.first-a"]
-c-d = ["c.third-d", "d.third-c"]
-b-second = ["b.second", "second-switch"]
-c-second = ["c.second", "second-switch"]
 
 [[hosts]]
 name = "a"
+networks = ["fewest-hops", "direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.first-b = { wire = {} }
+ports.first-b = { to = "b", wire = {} }
 
 [[hosts]]
 name = "b"
+networks = ["fewest-hops", "direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.first-a = { wire = {} }
-ports.second = { wire = {} }
+ports.first-a = { to = "a", wire = {} }
+ports.second = { to = { switch = "second-switch" }, wire = { kind = "direct" } }
 
 [[hosts]]
 name = "c"
+networks = ["fewest-hops", "direct"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.second = { wire = {} }
-ports.third-d = { wire = {} }
+ports.second = { to = { switch = "second-switch" }, wire = { kind = "direct" } }
+ports.third-d = { to = "d", wire = {} }
 
 [[hosts]]
 name = "d"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.third-c = { wire = {} }
-
-[[networks]]
-name = "first"
-kind = "fewest-hops"
-over = ["a-b"]
-
-[[networks]]
-name = "second"
-kind = "direct"
-over = ["b-second", "c-second"]
-
-[[networks]]
-name = "third"
-kind = "fewest-hops"
-over = ["c-d"]
+ports.third-c = { to = "c", wire = {} }

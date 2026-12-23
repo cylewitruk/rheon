@@ -139,15 +139,18 @@ impl<T: Copy> EachWay<T> {
     }
 }
 
-/// Fails if `profile` names something that `topology` doesn't have, whose networks are called `networks`.
-pub fn check(profile: &Profile, topology: &Topology, networks: &[String]) -> Result<()> {
+/// Fails if `profile` names something that isn't there: in `topology`, or among the `switches` and `networks` of its hosts.
+pub fn check<'a>(
+    profile: &Profile,
+    topology: &Topology,
+    switches: impl Iterator<Item = &'a str>,
+    networks: impl Iterator<Item = &'a &'a str>,
+) -> Result<()> {
     let hosts = topology.hosts.iter().map(|host| host.name.as_str());
     known("host", profile.hosts.keys(), hosts)?;
-    let switches = topology.switches.iter().map(String::as_str);
     known("switch", profile.switches.keys(), switches)?;
     known("lane", profile.lanes.keys(), shared_lanes(topology))?;
-    let networks = networks.iter().map(String::as_str);
-    known("network", profile.networks.keys(), networks)?;
+    known("network", profile.networks.keys(), networks.copied())?;
 
     for host in &topology.hosts {
         if let Some(costs) = profile.hosts.get(&host.name) {
@@ -189,10 +192,10 @@ fn names<T>(of: &BTreeMap<String, T>) -> impl Iterator<Item = &str> {
 }
 
 /// Fails unless each of `named` is one of `there`.
-fn known<'a>(
+fn known<'n, 't>(
     what: &str,
-    mut named: impl Iterator<Item = &'a String>,
-    there: impl IntoIterator<Item = &'a str>,
+    mut named: impl Iterator<Item = &'n String>,
+    there: impl IntoIterator<Item = &'t str>,
 ) -> Result<()> {
     let there: BTreeSet<_> = there.into_iter().collect();
     match named.find(|name| !there.contains(name.as_str())) {

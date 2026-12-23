@@ -1,26 +1,20 @@
-//! A cluster in plain data: read strictly from a file, held to what it names, and priced by a profile that is held to it.
+//! Hosts in plain data: read strictly from a file, held to what they name, and priced by a profile that is held to them.
 
 use rheon_settings::Layers;
 use rheon_topology::{
-    Cable, Cluster, EachWay, GbitsS, Host, LaneCosts, Micros, NetworkKind as _, Priced, Profile,
-    Rate, Result, SharedLane, Switch, Topology,
-    description::{self, Port},
+    EachWay, GbitsS, Host, LaneCosts, Micros, Network, Priced, Profile, Rate, Result, SharedLane,
+    Switch, Topology,
+    description::{self, Offer, Port, To},
     json,
-    testing::{self, Direct, FewestHops, Inside, Kinds, MadeUp, Wire},
+    testing::{self, Direct, FewestHops, Inside, Kinds, MadeUp, Socket, Wire},
 };
 use serde_json::Value;
 
 /// Every key there is.
 const WHOLE: &str = r#"
-switches = ["lan"]
-
-[cables]
-mesh = ["desk.left", "tower.left"]
-desk-lan = ["desk.right", "lan"]
-tower-lan = ["tower.right", "lan"]
-
 [[hosts]]
 name = "desk"
+networks = ["fewest-hops", "direct", "inside"]
 memory_gib = 40
 controllers = ["nhi"]
 
@@ -30,8 +24,8 @@ memory = "host"
 number = 0
 
 [hosts.ports]
-left = { controller = "nhi", wire = {} }
-right = { through = ["uplink"], wire = {} }
+left = { controller = "nhi", to = { host = "tower", port = "left" }, wire = { network = "mesh" } }
+right = { through = ["uplink"], to = { switch = "lan" }, wire = { kind = "direct" }, socket = {} }
 
 [hosts.disks]
 internal = "/"
@@ -39,61 +33,59 @@ external = "/Volumes/external"
 
 [[hosts]]
 name = "tower"
+networks = ["fewest-hops", "direct", "inside"]
 
 [hosts.devices]
 arc = { backend = "made-up", memory = "host", number = 0 }
 ada = { backend = "made-up", own_memory_gib = 6, number = 1 }
 
 [hosts.ports]
-left = { wire = {} }
-right = { wire = {} }
-
-[[networks]]
-name = "mesh"
-kind = "fewest-hops"
-over = ["mesh"]
-
-[[networks]]
-kind = "direct"
-over = ["desk-lan", "tower-lan"]
-
-[[networks]]
-kind = "inside"
-among = ["desk", "tower"]
+left = { to = "desk", wire = { network = "mesh" } }
+right = { to = { switch = "lan" }, wire = { kind = "direct" } }
 "#;
 
-/// [`WHOLE`], in code.
+/// The kinds that the hosts of [`WHOLE`] can connect.
+type Connects = (FewestHops, Direct, Inside);
+
+/// [`WHOLE`], in code: what each host says in a program of its own.
 fn whole() -> Topology {
+    let mesh = Network::new().named("mesh");
+    let straight = Network::new().of::<Direct>();
+    let lan = Switch::new("lan");
+
     let desk = Host::local("desk").memory_gib(40);
     desk.device("gpu").driven_by(MadeUp(0)).host_memory();
     desk.disk("internal").at("/");
     desk.disk("external").at("/Volumes/external");
     let nhi = desk.controller("nhi");
-    let left = desk.port("left").on(&nhi).offers(Wire);
-    let right = desk
-        .port("right")
-        .through(&SharedLane::new("uplink"))
-        .offers(Wire);
-
     let tower = Host::remote("tower");
-    let lan = Switch::new("lan");
-    let mesh = Cable::between(left, tower.port("left")).named("mesh");
-    let into = [
-        Cable::into(&lan, right).named("desk-lan"),
-        Cable::into(&lan, tower.port("right")).named("tower-lan"),
-    ];
-    let cluster = Cluster::new()
-        .network(&FewestHops.over([&mesh]).named("mesh"))
-        .network(&Direct.over(&into))
-        .network(&Inside.among(&desk).and(&tower));
+    desk.port("left")
+        .on(&nhi)
+        .offers_for(&mesh, Wire)
+        .leads_to(tower.port("left"));
+    desk.port("right")
+        .through(&SharedLane::new("uplink"))
+        .leads_to(&lan)
+        .offers_for(&straight, Wire)
+        .offers(Socket);
 
-    // What the tower says of itself.
-    let own = Host::local("tower");
-    own.device("arc").driven_by(MadeUp(0)).host_memory();
-    own.device("ada").driven_by(MadeUp(1)).own_memory_gib(6);
-    own.port("left").offers(Wire);
-    own.port("right").offers(Wire);
-    cluster.topology([own.description().unwrap()]).unwrap()
+    let tower = Host::local("tower");
+    tower.device("arc").driven_by(MadeUp(0)).host_memory();
+    tower.device("ada").driven_by(MadeUp(1)).own_memory_gib(6);
+    let desk_is = Host::remote("desk");
+    tower
+        .port("left")
+        .offers_for(&mesh, Wire)
+        .leads_to(&desk_is);
+    tower
+        .port("right")
+        .offers_for(&straight, Wire)
+        .leads_to(&lan);
+
+    let hosts = [desk, tower].map(|host| host.description().unwrap().connecting::<Connects>());
+    Topology {
+        hosts: hosts.into(),
+    }
 }
 
 /// [`WHOLE`] with the setting at each path changed.
@@ -123,8 +115,18 @@ fn a_file_and_code_say_the_same() {
     let whole = whole();
     assert_eq!(testing::read::<Topology>(WHOLE), whole);
     let resolved = whole.resolve::<Kinds>(&Profile::default()).unwrap();
-    let names = [0, 1, 2].map(|network| resolved.network(network));
-    assert_eq!(names, ["mesh", "direct", "inside"]);
+    let networks = resolved.networks().iter();
+    let networks: Vec<_> = networks
+        .map(|of| (of.name.as_str(), of.kind.as_str()))
+        .collect();
+    assert_eq!(
+        networks,
+        [
+            ("mesh", "fewest-hops"),
+            ("direct:desk.right", "direct"),
+            ("inside", "inside"),
+        ]
+    );
 
     // Written again, it reads the same.
     let written = serde_json::to_value(&whole).unwrap();
@@ -137,6 +139,7 @@ fn a_file_and_code_say_the_same() {
 fn a_host_has_a_file_of_its_own() {
     const TOWER: &str = r#"
 name = "tower"
+networks = ["jaccl-routed"]
 memory_gib = 24
 disks.internal = "/"
 
@@ -150,27 +153,113 @@ backend = "vulkan"
 memory = "host"
 
 [ports.left]
-rdma = { device = "/dev/rdma0", gid = "192.0.2.1" }
+to = "desk"
+rdma = { device = "/dev/rdma0", gid = "192.0.2.1", network = "fast" }
 "#;
     let tower = testing::read::<description::Host>(TOWER);
     assert_eq!(
         tower.devices["nvidia"].options,
         *json!({ "ordinal": 0 }).as_object().unwrap()
     );
-    assert_eq!(tower.ports["left"].offers["rdma"]["gid"], "192.0.2.1");
+    let left = &tower.ports["left"];
+    assert_eq!(left.to, Some(To::Host("desk".into())));
+    let rdma = &left.offers["rdma"];
+    assert_eq!(rdma.network.as_deref(), Some("fast"));
+    assert_eq!(
+        json!(rdma.open),
+        json!({ "device": "/dev/rdma0", "gid": "192.0.2.1" })
+    );
 }
 
-/// A host's name may have dots, which don't part it from its port.
+/// A host of several sorts of devices: its cores and its integrated GPU share its memory, and a card has its own. Of its four ports two
+/// lead to the leader's, and two to hosts that only it leads to.
+const STUDIO: &str = r#"
+name = "studio"
+networks = ["fewest-hops"]
+memory_gib = 48
+controllers = ["front", "back"]
+disks.internal = "/"
+
+[devices]
+cores = { backend = "made-up", memory = "host", number = 0 }
+arc = { backend = "made-up", memory = "host", number = 1 }
+nvidia = { backend = "made-up", own_memory_gib = 7, number = 2 }
+
+[ports]
+front-left = { controller = "front", to = { host = "desk", port = "first" }, wire = {} }
+front-right = { controller = "front", to = { host = "desk", port = "second" }, wire = {} }
+back-left = { controller = "back", to = "shelf", wire = {} }
+back-right = { controller = "back", to = "laptop", wire = {} }
+"#;
+
+#[test]
+fn a_mixed_host_leads_on_to_others() {
+    let desk = Host::remote("desk");
+    let studio = Host::local("studio").memory_gib(48);
+    studio.device("cores").driven_by(MadeUp(0)).host_memory();
+    studio.device("arc").driven_by(MadeUp(1)).host_memory();
+    studio
+        .device("nvidia")
+        .driven_by(MadeUp(2))
+        .own_memory_gib(7);
+    studio.disk("internal").at("/");
+    let (front, back) = (studio.controller("front"), studio.controller("back"));
+    for (port, there) in [("front-left", "first"), ("front-right", "second")] {
+        let port = studio.port(port).on(&front).offers(Wire);
+        port.leads_to(desk.port(there));
+    }
+    for (port, there) in [("back-left", "shelf"), ("back-right", "laptop")] {
+        let port = studio.port(port).on(&back).offers(Wire);
+        port.leads_to(&Host::remote(there));
+    }
+    let studio = studio.description().unwrap().connecting::<FewestHops>();
+    assert_eq!(testing::read::<description::Host>(STUDIO), studio);
+
+    let leading = |name: &str, ports: &[&str]| {
+        let host = Host::local(name);
+        for port in ports {
+            let port = host.port(*port).offers(Wire);
+            port.leads_to(&Host::remote("studio"));
+        }
+        host.description().unwrap().connecting::<FewestHops>()
+    };
+    let hosts = Topology {
+        hosts: vec![
+            leading("desk", &["first", "second"]),
+            leading("shelf", &["left"]),
+            leading("laptop", &["left"]),
+            studio,
+        ],
+    };
+    let resolved = hosts.resolve::<Kinds>(&Profile::default()).unwrap();
+    let order = resolved.topology().hosts.iter();
+    let order: Vec<_> = order.map(|host| host.name.as_str()).collect();
+    assert_eq!(order, ["desk", "studio", "shelf", "laptop"]);
+
+    let networks = resolved.networks().iter();
+    let networks: Vec<_> = networks.map(|of| (of.name.as_str(), &*of.hosts)).collect();
+    assert_eq!(
+        networks,
+        [
+            ("fewest-hops:desk.first", &[0, 1, 2, 3][..]),
+            ("fewest-hops:desk.second", &[0, 1][..]),
+        ]
+    );
+}
+
+/// A host's name may have dots: what a port leads to is never one text for a host and its port.
 #[test]
 fn a_host_may_have_dots_in_its_name() {
-    let changes = [
-        ("hosts[1].name", json!("tower.local")),
-        ("cables.mesh", json!(["desk.left", "tower.local.left"])),
-        ("cables.tower-lan", json!(["tower.local.right", "lan"])),
-        ("networks[2].among", json!(["desk", "tower.local"])),
-    ];
-    let dotted = changed(&changes).unwrap();
-    dotted.resolve::<Kinds>(&Profile::default()).unwrap();
+    let mut dotted = whole();
+    dotted.hosts[1].name = "tower.left".into();
+    let to = To::Port {
+        host: "tower.left".into(),
+        port: "left".into(),
+    };
+    dotted.hosts[0].ports.get_mut("left").unwrap().to = Some(to);
+    let resolved = dotted.resolve::<Kinds>(&Profile::default()).unwrap();
+    assert_eq!(resolved.networks()[0].hosts, [0, 1]);
+
     let written = serde_json::to_value(&dotted).unwrap();
     let again = rheon_settings::strictly::<Topology>(&written).unwrap();
     assert_eq!(again.settings, dotted);
@@ -181,9 +270,17 @@ fn a_key_that_nothing_reads_is_listed() {
     // But for a device's options and a port's interfaces, which are for what drives it and for transports to read.
     let layers = Layers::new().toml(WHOLE).change("message_mib=1").unwrap();
     let layers = layers.change("hosts[0].cores=12").unwrap();
+    let layers = layers.change("hosts[0].ports.left.to.prot=1").unwrap();
     let mut unread = layers.read::<Topology>().unwrap().unread;
     unread.sort();
-    assert_eq!(unread, ["hosts.0.cores", "message_mib"]);
+    assert_eq!(
+        unread,
+        [
+            "hosts.0.cores",
+            "hosts.0.ports.left.to.?.prot",
+            "message_mib"
+        ]
+    );
 }
 
 #[test]
@@ -205,7 +302,21 @@ fn a_wrong_value_is_refused_by_its_path() {
             json!(8),
             "works in its host's memory has no own_memory_gib",
         ),
-        ("cables.mesh", json!(["desk.left"]), "cables.mesh"),
+        (
+            "hosts[1].ports.left.to",
+            json!(["desk"]),
+            "a host's name, { host, port } or { switch }",
+        ),
+        (
+            "hosts[1].ports.left.to",
+            json!({ "host": "desk", "port": "left", "switch": "lan" }),
+            "a host's name, { host, port } or { switch }",
+        ),
+        (
+            "hosts[1].ports.left.to",
+            json!({ "host": "desk" }),
+            "a host's name, { host, port } or { switch }",
+        ),
         ("hosts[0].memory_gib", json!(-1), "negative"),
         // An option of a port that isn't one of its keys is an interface, which has what opens it.
         ("hosts[0].ports.left.controler", json!("nhi"), "ports.left"),
@@ -213,7 +324,7 @@ fn a_wrong_value_is_refused_by_its_path() {
 }
 
 #[test]
-fn a_name_that_isnt_there_is_refused() {
+fn a_name_that_isnt_there_or_is_there_twice_is_refused() {
     refuses(&[
         (
             "hosts[0].ports.left.controller",
@@ -221,45 +332,9 @@ fn a_name_that_isnt_there_is_refused() {
             r#"host "desk": port "left": no controller "x""#,
         ),
         (
-            "cables.mesh",
-            json!(["x.left", "tower.left"]),
-            r#"cable "mesh": no host "x""#,
-        ),
-        (
-            "cables.mesh",
-            json!(["desk.x", "tower.left"]),
-            r#"cable "mesh": host "desk" has no port "x""#,
-        ),
-        (
-            "cables.desk-lan",
-            json!(["desk.right", "x"]),
-            r#"cable "desk-lan": no switch "x""#,
-        ),
-        (
-            "networks[0].kind",
-            json!("x"),
-            r#"no kind "x" among those given (direct, "#,
-        ),
-        (
-            "networks[0].over",
+            "hosts[0].networks",
             json!(["x"]),
-            r#"network "mesh": no cable "x""#,
-        ),
-        (
-            "networks[2].among",
-            json!(["desk", "x"]),
-            r#"network "inside": no host "x""#,
-        ),
-    ]);
-}
-
-#[test]
-fn a_name_that_is_there_twice_is_refused() {
-    refuses(&[
-        (
-            "switches",
-            json!(["lan", "lan"]),
-            r#"two switches named "lan""#,
+            r#"no kind "x" among those given (direct, "#,
         ),
         ("hosts[1].name", json!("desk"), r#"two hosts named "desk""#),
         (
@@ -267,121 +342,44 @@ fn a_name_that_is_there_twice_is_refused() {
             json!(["nhi", "nhi"]),
             r#"host "desk": two controllers named "nhi""#,
         ),
-        // Said by one, and what another is called for want of a name.
-        (
-            "networks[0].name",
-            json!("direct"),
-            r#"two networks named "direct""#,
-        ),
-        (
-            "networks[0].over",
-            json!(["mesh", "mesh"]),
-            r#"network "mesh": "mesh" is there twice"#,
-        ),
-        (
-            "networks[2].among",
-            json!(["desk", "tower", "desk"]),
-            r#""desk" is there twice"#,
-        ),
         (
             "hosts[0].ports.right.through",
             json!(["uplink", "uplink"]),
             r#""uplink" is there twice"#,
         ),
     ]);
-}
 
-#[test]
-fn what_cant_be_is_refused() {
-    refuses(&[
-        (
-            "cables.again",
-            json!(["desk.left", "tower.left"]),
-            r#"cable "mesh": port "desk.left" is plugged in twice"#,
-        ),
-        (
-            "cables.mesh",
-            json!(["desk.left", "desk.left"]),
-            r#"port "desk.left" is plugged in twice"#,
-        ),
-        (
-            "cables.mesh",
-            json!(["desk", "tower"]),
-            r#"it joins "desk" and "tower", of which neither is a port"#,
-        ),
-        (
-            "networks[0].over",
-            json!(["mesh", "desk-lan", "tower-lan"]),
-            r#"it joins "desk" and "tower" twice, by ["left", "left"] and ["right", "right"]"#,
-        ),
-        (
-            "networks[1].over",
-            json!(["desk-lan"]),
-            r#"network "direct": it joins no two hosts"#,
-        ),
-        ("networks[1].over", json!([]), "it joins no two hosts"),
-        (
-            "switches",
-            json!(["lan", "lan.1"]),
-            r#"switch "lan.1" has a dot in its name, by which a cable's end would be a host's port"#,
-        ),
-        (
-            "networks[2].among",
-            json!(["desk"]),
-            "it joins no two hosts",
-        ),
-        (
-            "networks[1].among",
-            json!(["desk"]),
-            r#""direct" uses ports: it is over cables, among no hosts"#,
-        ),
-        (
-            "networks[2].over",
-            json!(["mesh"]),
-            r#""inside" uses no ports: it is among hosts, over no cables"#,
-        ),
-    ]);
+    // Said by one, and what another is called for want of a name.
+    let mut taken = whole();
+    for host in &mut taken.hosts {
+        let left = host.ports.get_mut("left").unwrap();
+        left.offers.get_mut("wire").unwrap().network = Some("inside".into());
+    }
+    assert_eq!(refused(Ok(taken)), r#"two networks named "inside""#);
 
-    let round = [
-        ("cables.round", json!(["desk.x", "desk.y"])),
-        ("hosts[0].ports.x", json!({ "wire": {} })),
-        ("hosts[0].ports.y", json!({ "wire": {} })),
-        ("networks[0].over", json!(["round"])),
-    ];
-    let says = r#"network "mesh": it joins host "desk" to itself"#;
-    assert_eq!(refused(changed(&round)), says);
-
-    // A cable names a port as its host's, after a dot.
+    // A port is told of as its host's, after a dot.
     let mut dotted = whole();
     dotted.hosts[1]
         .ports
         .insert("eth.0".into(), Port::default());
     let says = r#"host "tower": port "eth.0": it has a dot in its name, which parts a host from its port in tower.eth.0"#;
     assert_eq!(refused(Ok(dotted)), says);
-
-    let mut unoffered = whole();
-    unoffered.hosts[0]
-        .ports
-        .get_mut("left")
-        .unwrap()
-        .offers
-        .clear();
-    let says = r#"network "mesh": port "left" of host "desk" doesn't offer "wire", which "fewest-hops" uses"#;
-    assert_eq!(refused(Ok(unoffered)), says);
 }
 
-/// Every host of a network is reached from every other over it: one whose cables fall in two is two networks.
+/// No hosts are no mistake: nothing is connected.
 #[test]
-fn a_network_in_two_parts_is_refused() {
-    let (mut line, profile) = testing::layout("line");
-    line.networks[0].over.remove(1);
-    let why = line.resolve::<Kinds>(&profile).unwrap_err().to_string();
-    let says = r#"network "cables": nothing on it leads from "a" to "c" and back"#;
-    assert_eq!(why, says);
+fn without_hosts_there_is_nothing() {
+    let resolved = Topology::default().resolve::<Kinds>(&Profile::default());
+    assert_eq!(resolved.unwrap().networks(), []);
+}
 
-    // Where its transport doesn't forward, hosts that others reach need no way to each other.
+/// Where its transport doesn't forward, hosts of a network that others reach need no way to each other.
+#[test]
+fn a_network_neednt_forward() {
     let (mut star, profile) = testing::layout("star");
-    star.networks[0].kind = "direct".into();
+    for host in &mut star.hosts {
+        host.networks = vec!["direct".into()];
+    }
     let resolved = star.resolve::<Kinds>(&profile).unwrap();
     assert_eq!(resolved.pairs().len(), 3);
 }
@@ -414,14 +412,19 @@ fn a_lane_at_both_ends_of_a_cable_counts_once() {
     assert_eq!(there.alone(1 << 10, resolved.lanes()), Ok(5_024));
 }
 
-/// Two networks over one cable use the same lanes, so that what one sends slows the other.
+/// Two networks over one cable, by two interfaces, use the same lanes, so that what one sends slows the other.
 #[test]
 fn networks_over_one_cable_share_its_lanes() {
     let (mut pair, profile) = testing::layout("pair-fast");
-    let mut second = pair.networks[0].clone();
-    second.name = Some("second".into());
-    pair.networks.push(second);
+    for host in &mut pair.hosts {
+        host.networks.push("apart".into());
+        for port in host.ports.values_mut() {
+            port.offers.insert("socket".into(), Offer::default());
+        }
+    }
     let resolved = pair.resolve::<Kinds>(&profile).unwrap();
+    let names = resolved.networks().iter().map(|network| &network.name);
+    assert_eq!(names.collect::<Vec<_>>(), ["apart:a.to-b", "direct:a.to-b"]);
     let [first, second] = resolved.pairs() else {
         panic!("{:?}", resolved.pairs());
     };
@@ -597,14 +600,18 @@ fn every_layout_resolves_with_every_cost_said() {
     }
 }
 
-/// Which kinds a program knows is a type: one alone does as well.
+/// Which kinds a program knows is a type: one alone does as well. It has to have the leader's.
 #[test]
-fn one_kind_is_enough_for_a_network_of_it() {
-    let (pair, profile) = testing::layout("pair-fast");
+fn a_program_knows_the_leaders_kinds() {
+    let (mut pair, profile) = testing::layout("pair-fast");
     pair.resolve::<Direct>(&profile).unwrap();
     let why = pair.resolve::<(Inside, FewestHops)>(&profile).unwrap_err();
     assert!(
         why.to_string()
             .contains(r#"no kind "direct" among those given (inside, fewest-hops)"#)
     );
+
+    // What only another host can connect isn't used, known or not.
+    pair.hosts[1].networks.insert(0, "x".into());
+    pair.resolve::<Direct>(&profile).unwrap();
 }

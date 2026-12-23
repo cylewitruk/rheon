@@ -1,11 +1,9 @@
-//! Hosts, what is in them and what connects them, as values: what a program holds to say what it means.
+//! A host and what is in it, as values: what a program holds to say what it means.
 
 #![allow(
     clippy::return_self_not_must_use,
     reason = "a host has what is said of what is made from it"
 )]
-
-mod cluster;
 
 use std::{
     collections::BTreeMap,
@@ -18,12 +16,11 @@ use std::{
 use rheon_settings::{Error, Result};
 use serde_json::{Map, Value};
 
-pub use self::cluster::{Cable, Cluster, Network, Networks, Switch, With};
 use crate::{
-    description::{self, Memory},
+    description::{self, Memory, Offer, To},
     driver::Driver,
     names::once,
-    network::NetworkInterface,
+    network::{NetworkInterface, NetworkKind},
     units::Gib,
 };
 
@@ -31,7 +28,7 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub enum Local {}
 
-/// Another host. What is meant of it is named; what that is it says itself ([`Cluster::topology`](crate::Cluster::topology)).
+/// Another host. It is only named; what it is it says itself.
 #[derive(Clone, Copy, Debug)]
 pub enum Remote {}
 
@@ -83,7 +80,6 @@ struct Said(Arc<Mutex<Of>>);
 
 /// What has been said of a host. Things keep the order they are made in, and the places that has, also where two have one name.
 struct Of {
-    local: bool,
     name: String,
     memory: Option<Gib>,
     devices: Vec<(String, OfDevice)>,
@@ -104,9 +100,8 @@ struct OfDevice {
 }
 
 impl Said {
-    fn new(name: String, local: bool) -> Self {
+    fn new(name: String) -> Self {
         Self(Arc::new(Mutex::new(Of {
-            local,
             name,
             memory: None,
             devices: Vec::new(),
@@ -130,10 +125,6 @@ impl Said {
 
     fn name(&self) -> String {
         self.lock().name.clone()
-    }
-
-    fn is_local(&self) -> bool {
-        self.lock().local
     }
 
     /// Writes something of it, called as `name` finds. `f` may be anyone's, so nothing is held meanwhile.
@@ -160,19 +151,6 @@ impl Said {
         let failed = |error: Error| Error::new(format!("host {:?}: {error}", of.name));
         of.description().map_err(failed)
     }
-
-    /// Fails unless `described`, which the host says of itself, has all that is named of it here.
-    fn check(&self, described: &description::Host) -> Result<()> {
-        let of = self.lock();
-        let failed = |error: Error| Error::new(format!("host {:?}: {error}", of.name));
-        let devices = of.devices.iter().map(|(name, _)| name);
-        let ports = of.ports.iter().map(|(name, _)| name);
-        (once("devices", each(&of.devices)))
-            .and_then(|_| once("ports", each(&of.ports)))
-            .and_then(|_| has("device", devices, &described.devices))
-            .and_then(|()| has("port", ports, &described.ports))
-            .map_err(failed)
-    }
 }
 
 impl Of {
@@ -195,6 +173,7 @@ impl Of {
 
         Ok(description::Host {
             name: self.name.clone(),
+            networks: Vec::new(),
             memory_gib: self.memory,
             devices,
             controllers: self.controllers.clone(),
@@ -232,27 +211,10 @@ fn each<T>(named: &[(String, T)]) -> impl Iterator<Item = (&String, &T)> {
     named.iter().map(|(name, one)| (name, one))
 }
 
-/// Fails unless each of `named` is one of `there`, telling which are.
-fn has<'a, T>(
-    what: &str,
-    mut named: impl Iterator<Item = &'a String>,
-    there: &BTreeMap<String, T>,
-) -> Result<()> {
-    match named.find(|name| !there.contains_key(*name)) {
-        Some(name) => {
-            let there: Vec<_> = there.keys().collect();
-            Err(Error::new(format!(
-                "it has no {what} {name:?}, only {there:?}"
-            )))
-        }
-        None => Ok(()),
-    }
-}
-
 impl Host<Local> {
     /// The host that this program runs on, which others know by `name`.
     pub fn local(name: impl Into<String>) -> Self {
-        Self::new(name.into(), true)
+        Self::new(name.into())
     }
 
     /// The memory that may be used of it, for all its devices that work in it.
@@ -260,6 +222,19 @@ impl Host<Local> {
     pub fn memory_gib(self, size: u32) -> Self {
         self.said.lock().memory = Some(size.into());
         self
+    }
+
+    /// One of its devices: a GPU, or its cores.
+    pub fn device(&self, name: impl Into<String>) -> Device {
+        let name = name.into();
+        let mut of = self.said.lock();
+        of.devices.push((name, OfDevice::default()));
+        Device {
+            said: self.said.clone(),
+            place: of.devices.len() - 1,
+            driver: NoDriver,
+            is: PhantomData,
+        }
     }
 
     /// What several of its ports share, such as the chip that they are on.
@@ -287,7 +262,8 @@ impl Host<Local> {
         }
     }
 
-    /// What it says of itself, as it is now. Fails if something was said wrong, twice, or not at all.
+    /// What it says of itself, as it is now, but for the [kinds of network](description::Host::connecting) that its program can connect.
+    /// Fails if something was said wrong, twice, or not at all.
     pub fn description(&self) -> Result<description::Host> {
         self.said.description()
     }
@@ -296,28 +272,15 @@ impl Host<Local> {
 impl Host<Remote> {
     /// Another host, by the name that it calls itself.
     pub fn remote(name: impl Into<String>) -> Self {
-        Self::new(name.into(), false)
+        Self::new(name.into())
     }
 }
 
 impl<W> Host<W> {
-    fn new(name: String, local: bool) -> Self {
+    fn new(name: String) -> Self {
         Self {
-            said: Said::new(name, local),
+            said: Said::new(name),
             at: PhantomData,
-        }
-    }
-
-    /// One of its devices: a GPU, or its cores.
-    pub fn device(&self, name: impl Into<String>) -> Device<W> {
-        let name = name.into();
-        let mut of = self.said.lock();
-        of.devices.push((name, OfDevice::default()));
-        Device {
-            said: self.said.clone(),
-            place: of.devices.len() - 1,
-            driver: NoDriver,
-            is: PhantomData,
         }
     }
 
@@ -329,7 +292,7 @@ impl<W> Host<W> {
         Port {
             said: self.said.clone(),
             place: of.ports.len() - 1,
-            at: PhantomData,
+            is: PhantomData,
         }
     }
 }
@@ -352,8 +315,8 @@ pub enum NoMemory {}
 #[derive(Clone, Copy, Debug)]
 pub enum InMemory {}
 
-/// A device of a host: what computes there. A [`Remote`] host's is only named. A [`Local`] one has in its type what drives it (`D`) and
-/// whether it is said whose memory it works in (`M`), each of which is said once:
+/// A device of a host: what computes there. It has in its type what drives it (`D`) and whether it is said whose memory it works in
+/// (`M`), each of which is said once:
 ///
 /// ```compile_fail,E0599
 /// use rheon_topology::{Host, testing::MadeUp};
@@ -370,24 +333,24 @@ pub enum InMemory {}
 /// One driver's device isn't taken for another's, though their types differ by a lifetime alone:
 ///
 /// ```compile_fail,E0308
-/// # use rheon_topology::{Device, InMemory, Local};
-/// fn widened(gpu: Device<Local, fn(&()), InMemory>) -> Device<Local, fn(&'static ()), InMemory> {
+/// # use rheon_topology::{Device, InMemory};
+/// fn widened(gpu: Device<fn(&()), InMemory>) -> Device<fn(&'static ()), InMemory> {
 ///     gpu
 /// }
 /// ```
-pub struct Device<W, D = NoDriver, M = NoMemory> {
+pub struct Device<D = NoDriver, M = NoMemory> {
     said: Said,
     place: usize,
     driver: D,
-    is: PhantomData<Is<W, D, M>>,
+    is: PhantomData<Is<D, M>>,
 }
 
 /// What a device is, by its type. It takes and gives its driver, so that no type that a compiler could widen `D` to stands for it.
-type Is<W, D, M> = fn(D) -> (W, D, M);
+type Is<D, M> = fn(D) -> (D, M);
 
-impl<M> Device<Local, NoDriver, M> {
+impl<M> Device<NoDriver, M> {
     /// What drives it, and which of the devices that it drives this is.
-    pub fn driven_by<D: Driver>(self, driver: D) -> Device<Local, D, M> {
+    pub fn driven_by<D: Driver>(self, driver: D) -> Device<D, M> {
         let options = driver.options();
         let taken = ["backend", "memory", "own_memory_gib"];
         if let Some(name) = taken.into_iter().find(|name| options.contains_key(*name)) {
@@ -407,8 +370,8 @@ impl<M> Device<Local, NoDriver, M> {
     }
 }
 
-impl<D> Device<Local, D, NoMemory> {
-    fn works_in(self, memory: Memory) -> Device<Local, D, InMemory> {
+impl<D> Device<D, NoMemory> {
+    fn works_in(self, memory: Memory) -> Device<D, InMemory> {
         self.said.lock().devices[self.place].1.memory = Some(memory);
         Device {
             said: self.said,
@@ -419,42 +382,86 @@ impl<D> Device<Local, D, NoMemory> {
     }
 
     /// It works in its host's memory, with whatever else does. That is the device's to say, not its driver's: one may drive both sorts.
-    pub fn host_memory(self) -> Device<Local, D, InMemory> {
+    pub fn host_memory(self) -> Device<D, InMemory> {
         self.works_in(Memory::Host)
     }
 
     /// It has memory of its own.
-    pub fn own_memory(self) -> Device<Local, D, InMemory> {
+    pub fn own_memory(self) -> Device<D, InMemory> {
         self.works_in(Memory::Own(None))
     }
 
     /// It has memory of its own, of which this much may be used.
-    pub fn own_memory_gib(self, size: u32) -> Device<Local, D, InMemory> {
+    pub fn own_memory_gib(self, size: u32) -> Device<D, InMemory> {
         self.works_in(Memory::Own(Some(size.into())))
     }
 }
 
-impl<M, D: Driver> Device<Local, D, M> {
+impl<M, D: Driver> Device<D, M> {
     /// What drives it.
     pub const fn driver(&self) -> &D {
         &self.driver
     }
 }
 
-impl<W, D, M> fmt::Debug for Device<W, D, M> {
+impl<D, M> fmt::Debug for Device<D, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.said.write(f, "Device", |of| &of.devices[self.place].0)
     }
 }
 
-/// A port of a host. A [cable](Cable) uses it up: there is no second value of it to plug another into. A [`Remote`] host's is only named.
-pub struct Port<W> {
+/// Of a [`Port`]: nothing says yet what it leads to.
+#[derive(Clone, Copy, Debug)]
+pub enum Free {}
+
+/// Of a [`Port`]: it is said what it leads to.
+#[derive(Clone, Copy, Debug)]
+pub enum Led {}
+
+/// A port of a host. A [`Remote`] host's is only named: it is where a cable's other end is. A [`Local`] one has in its type whether it is
+/// said what it leads to (`T`), which is said once:
+///
+/// ```compile_fail,E0599
+/// use rheon_topology::Host;
+///
+/// let desk = Host::local("desk");
+/// desk.port("left").leads_to(&Host::remote("tower")).leads_to(&Host::remote("shelf"));
+/// ```
+///
+/// What another host's leads to is that host's to say:
+///
+/// ```compile_fail,E0599
+/// # use rheon_topology::Host;
+/// Host::remote("tower").port("left").leads_to(&Host::remote("shelf"));
+/// ```
+///
+/// A device is no port:
+///
+/// ```compile_fail,E0277
+/// # use rheon_topology::Host;
+/// # let desk = Host::local("desk");
+/// desk.port("left").leads_to(desk.device("gpu"));
+/// ```
+pub struct Port<W, T = Free> {
     said: Said,
     place: usize,
-    at: PhantomData<fn() -> W>,
+    is: PhantomData<fn() -> (W, T)>,
 }
 
 impl Port<Local> {
+    /// Its cable leads to `other`: another host, a port of one where several cables join the two, or a switch.
+    pub fn leads_to(self, other: impl Beyond) -> Port<Local, Led> {
+        let to = other.to();
+        self.said.lock().ports[self.place].1.to = Some(to);
+        Port {
+            said: self.said,
+            place: self.place,
+            is: PhantomData,
+        }
+    }
+}
+
+impl<T> Port<Local, T> {
     fn say(self, say: impl FnOnce(&mut Of, usize)) -> Self {
         say(&mut self.said.lock(), self.place);
         self
@@ -485,20 +492,122 @@ impl Port<Local> {
         })
     }
 
-    /// A transport finds `interface` there. A port may offer several.
+    /// A transport finds `interface` there. A port may offer several. Which networks they are for is found.
     pub fn offers<I: NetworkInterface>(self, interface: I) -> Self {
+        self.offers_for(&Network::new(), interface)
+    }
+
+    /// A transport finds `interface` there, and it is for `network`, as at the other end.
+    pub fn offers_for<I: NetworkInterface>(self, network: &Network, interface: I) -> Self {
         let open = interface.open();
-        if ["controller", "through"].contains(&I::NAME) {
-            let wrong = format!("an interface is called {:?}, as a port's own", I::NAME);
+        if ["", "controller", "through", "to"].contains(&I::NAME) {
+            let wrong = format!(
+                "an interface is called {:?}, which isn't a name for one",
+                I::NAME
+            );
             self.said.lock().is_wrong(wrong);
         }
+        let taken = ["network", "kind"];
+        if let Some(name) = taken.into_iter().find(|name| open.contains_key(*name)) {
+            let wrong = format!(
+                "{:?} is opened by {name:?}, which says what it is for",
+                I::NAME
+            );
+            self.said.lock().is_wrong(wrong);
+        }
+
+        let offer = Offer {
+            network: network.name.as_deref().map(str::to_owned),
+            kind: network.kind.map(str::to_owned),
+            open,
+        };
         self.say(|of, place| {
-            of.ports[place].1.offers.insert(I::NAME.to_owned(), open);
+            let (name, port) = &mut of.ports[place];
+            if port.offers.insert(I::NAME.to_owned(), offer).is_some() {
+                let wrong = format!("port {name:?} offers {:?} twice", I::NAME);
+                of.is_wrong(wrong);
+            }
         })
     }
 }
 
-impl<W> fmt::Debug for Port<W> {
+/// What a port of this host can lead to: [another host](Host::remote), a [port](Host::port) of one, or a [`Switch`].
+#[diagnostic::on_unimplemented(
+    message = "a port doesn't lead to a `{Self}`",
+    note = "it leads to another host, `&tower`; to a port of one, `tower.port(\"left\")`; or to a switch, `&lan`"
+)]
+pub trait Beyond {
+    /// It, by its name.
+    fn to(self) -> To;
+}
+
+impl Beyond for &Host<Remote> {
+    fn to(self) -> To {
+        To::Host(self.said.name())
+    }
+}
+
+impl Beyond for Port<Remote> {
+    fn to(self) -> To {
+        To::Port {
+            host: self.said.name(),
+            port: self.said.port(self.place),
+        }
+    }
+}
+
+impl Beyond for &Switch {
+    fn to(self) -> To {
+        To::Switch {
+            switch: self.name.to_string(),
+        }
+    }
+}
+
+/// A switch, which joins all ports that lead to it.
+#[derive(Clone, Debug)]
+pub struct Switch {
+    name: Arc<str>,
+}
+
+impl Switch {
+    /// One that is called `name`, by which hosts that describe themselves mean the same.
+    pub fn new(name: impl Into<Arc<str>>) -> Self {
+        Self { name: name.into() }
+    }
+}
+
+/// A network that a port says it is [for](Port::offers_for), where that isn't left to be found. The port at the other end says the same.
+#[derive(Clone, Debug, Default)]
+pub struct Network {
+    name: Option<Arc<str>>,
+    kind: Option<&'static str>,
+}
+
+impl Network {
+    /// One of which nothing is said yet: the same as none.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// It is called `name`, and is of all links whose ports say so.
+    pub fn named(self, name: impl Into<Arc<str>>) -> Self {
+        Self {
+            name: Some(name.into()),
+            ..self
+        }
+    }
+
+    /// It is of the kind `K`, though it isn't the first that both hosts can connect.
+    pub fn of<K: NetworkKind>(self) -> Self {
+        Self {
+            kind: Some(K::NAME),
+            ..self
+        }
+    }
+}
+
+impl<W, T> fmt::Debug for Port<W, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.said.write(f, "Port", |of| &of.ports[self.place].0)
     }

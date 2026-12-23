@@ -8,10 +8,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Map;
 
 use crate::{
-    Compute, DeviceCosts, DiskCosts, Driver, EachWay, GbitsS, HostCosts, LaneCosts, Limits,
+    Compute, DeviceCosts, DiskCosts, Driver, EachWay, Forms, GbitsS, HostCosts, LaneCosts, Limits,
     LinkCosts, NetworkInterface, NetworkKind, NoPort, Path, Paths, PerMessage, PortCosts, Profile,
     Rate, Topology, Wires,
-    description::{Cable, Device, End, Host, Memory, Network, Port, PortOf},
+    description::{Device, Host, Memory, Offer, Port, To},
 };
 
 macro_rules! layouts {
@@ -40,7 +40,7 @@ layouts!(
 );
 
 /// The kinds of the layouts' networks and of the made-up ones.
-pub type Kinds = (Direct, FewestHops, Quickest, Inside);
+pub type Kinds = (Direct, FewestHops, Quickest, Apart, Inside);
 
 /// The layout `name`.
 ///
@@ -73,12 +73,22 @@ impl NetworkInterface for Wire {
     const NAME: &'static str = "wire";
 }
 
+/// Another interface, which a port may offer beside a [`Wire`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Socket;
+
+impl NetworkInterface for Socket {
+    const NAME: &'static str = "socket";
+}
+
 /// A network that doesn't forward: a link or nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Direct;
 
 impl NetworkKind for Direct {
     const NAME: &'static str = "direct";
+
+    const FORMS: Forms = Forms::Together;
 
     type Interface = Wire;
 
@@ -90,12 +100,34 @@ impl NetworkKind for Direct {
     }
 }
 
+/// Two hosts and the link between them, by [`Socket`]s.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Apart;
+
+impl NetworkKind for Apart {
+    const NAME: &'static str = "apart";
+
+    const FORMS: Forms = Forms::Each;
+
+    type Interface = Socket;
+
+    fn paths(wires: &Wires<'_>) -> Result<Paths> {
+        let count = wires.hosts().len();
+        if count != 2 {
+            return Err(Error::new(format!("{count} hosts, not two")));
+        }
+        Direct::paths(wires)
+    }
+}
+
 /// A network that uses no ports: between threads of a process, or processes of one machine.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Inside;
 
 impl NetworkKind for Inside {
     const NAME: &'static str = "inside";
+
+    const FORMS: Forms = Forms::Together;
 
     type Interface = NoPort;
 
@@ -110,6 +142,8 @@ pub struct FewestHops;
 
 impl NetworkKind for FewestHops {
     const NAME: &'static str = "fewest-hops";
+
+    const FORMS: Forms = Forms::Together;
 
     type Interface = Wire;
 
@@ -127,6 +161,8 @@ pub struct Quickest;
 
 impl NetworkKind for Quickest {
     const NAME: &'static str = "quickest";
+
+    const FORMS: Forms = Forms::Together;
 
     type Interface = Wire;
 
@@ -228,8 +264,9 @@ impl Numbers {
     }
 }
 
-/// A topology that `seed` makes, and its profile: two to eight hosts, joined by cables and switches; networks of the kinds in [`Kinds`]
-/// over them, of which two may run over one cable. In one of eight a host is on none of the networks that join the others.
+/// A topology that `seed` makes, and its profile: two to eight hosts whose ports lead to each other and to switches, of which both ends say
+/// so or only one; networks of the kinds in [`Kinds`], some named by their ports and some to be found, of which two may be over one
+/// cable. In one of eight a host is on none of the networks that join the others.
 pub fn made_up(seed: u64, costs: Costs) -> (Topology, Profile) {
     let mut made = MakingUp {
         numbers: Numbers::new(seed),
@@ -253,7 +290,7 @@ pub fn made_up(seed: u64, costs: Costs) -> (Topology, Profile) {
     for (place, members) in memberships.iter().enumerate() {
         made.network(place, members);
     }
-    if on.len() > 1 && made.numbers.once_in(4) {
+    if left_out != Some(0) && on.len() > 1 && made.numbers.once_in(4) {
         made.inside(&on);
     }
     if !memberships.is_empty() && made.numbers.once_in(4) {
@@ -330,6 +367,9 @@ impl MakingUp {
         let name = format!("host-{place}");
         let mut host = Host {
             name: name.clone(),
+            networks: [Direct::NAME, FewestHops::NAME, Quickest::NAME, Apart::NAME]
+                .map(str::to_owned)
+                .into(),
             memory_gib: self.cost(&[32.0, 48.0, 64.0]),
             controllers: vec!["controller".into()],
             disks: [("disk".to_owned(), "/".into())].into(),
@@ -379,8 +419,8 @@ impl MakingUp {
         self.profile.hosts.insert(name, costs);
     }
 
-    /// Adds a port to the host at `host`.
-    fn port(&mut self, host: usize) -> PortOf {
+    /// Adds a port to the host at `host`, whose wire is `wire`, and gives its name.
+    fn port(&mut self, host: usize, wire: &Offer) -> String {
         let lanes = self.lanes.clone();
         let port = Port {
             controller: self.numbers.once_in(3).then(|| "controller".into()),
@@ -388,7 +428,8 @@ impl MakingUp {
                 .into_iter()
                 .filter(|_| self.numbers.once_in(6))
                 .collect(),
-            offers: [(Wire::NAME.to_owned(), Map::new())].into(),
+            to: None,
+            offers: [(Wire::NAME.to_owned(), wire.clone())].into(),
         };
         let costs = PortCosts {
             gbits_s: self.rates(),
@@ -396,14 +437,11 @@ impl MakingUp {
         };
 
         let on = &mut self.topology.hosts[host];
-        let of = PortOf {
-            host: on.name.clone(),
-            port: format!("port-{}", on.ports.len()),
-        };
+        let name = format!("port-{}", on.ports.len());
         let host_costs = self.profile.hosts.entry(on.name.clone()).or_default();
-        host_costs.ports.insert(of.port.clone(), costs);
-        on.ports.insert(of.port.clone(), port);
-        of
+        host_costs.ports.insert(name.clone(), costs);
+        on.ports.insert(name.clone(), port);
+        name
     }
 
     /// Which of the hosts `on` are on each network: one of them all, or enough networks to join them all and up to two more.
@@ -429,29 +467,63 @@ impl MakingUp {
         networks
     }
 
-    /// A cable between `ends`, by its name.
-    fn cable(&mut self, ends: [End; 2]) -> String {
-        let name = format!("cable-{}", self.topology.cables.len());
-        self.topology.cables.insert(name.clone(), Cable(ends));
-        name
+    /// Joins two hosts by a cable between new ports, of which one at least says where it leads.
+    fn cable(&mut self, hosts: [usize; 2], wire: &Offer) {
+        let ports = hosts.map(|host| self.port(host, wire));
+        let [here, there] = if self.numbers.once_in(2) {
+            [0, 1]
+        } else {
+            [1, 0]
+        };
+        let to = |at: usize| To::Port {
+            host: format!("host-{}", hosts[at]),
+            port: ports[at].clone(),
+        };
+        let back = match self.numbers.below(3) {
+            0 => None,
+            1 => Some(To::Host(format!("host-{}", hosts[here]))),
+            _ => Some(to(here)),
+        };
+        self.leads(hosts[here], &ports[here], Some(to(there)));
+        self.leads(hosts[there], &ports[there], back);
     }
 
-    /// A network of `members`, over a switch or cables of its own that join them all.
+    fn leads(&mut self, host: usize, port: &str, to: Option<To>) {
+        let ports = &mut self.topology.hosts[host].ports;
+        ports.get_mut(port).expect("a port").to = to;
+    }
+
+    /// Links of `members`, over a switch or cables of its own that join them all. Their ports say which network they are for, or its kind
+    /// alone, or nothing.
     fn network(&mut self, place: usize, members: &[usize]) {
-        let mut over = Vec::new();
+        let name = format!("network-{place}");
+        let kinds = [Direct::NAME, FewestHops::NAME, Quickest::NAME];
+        let kind = Some(self.numbers.one(&kinds).to_owned());
+        let wire = match self.numbers.below(4) {
+            0 => Offer::default(),
+            1 => Offer {
+                kind,
+                ..Offer::default()
+            },
+            _ => Offer {
+                network: Some(name.clone()),
+                kind,
+                ..Offer::default()
+            },
+        };
+
         let mut links = Vec::new();
         if self.numbers.once_in(2) {
             let switch = format!("switch-{place}");
             for (at, &host) in members.iter().enumerate() {
-                let mut ends = [End::Port(self.port(host)), End::Switch(switch.clone())];
-                if self.numbers.once_in(2) {
-                    ends.reverse();
-                }
-                over.push(self.cable(ends));
+                let port = self.port(host, &wire);
+                let to = To::Switch {
+                    switch: switch.clone(),
+                };
+                self.leads(host, &port, Some(to));
                 links.extend(members[..at].iter().map(|&other| [other, host]));
             }
             let costs = self.lane(&[40.0, 100.0]);
-            self.topology.switches.push(switch.clone());
             self.profile.switches.insert(switch, costs);
         } else {
             for b in 1..members.len() {
@@ -459,73 +531,60 @@ impl MakingUp {
                 for a in 0..b {
                     if a == first || self.numbers.once_in(4) {
                         let link = [members[a], members[b]];
-                        let ends = link.map(|host| End::Port(self.port(host)));
-                        over.push(self.cable(ends));
+                        self.cable(link, &wire);
                         links.push(link);
                     }
                 }
             }
         }
 
-        let kinds = [Direct::NAME, FewestHops::NAME, Quickest::NAME];
-        let network = Network {
-            name: Some(format!("network-{place}")),
-            kind: self.numbers.one(&kinds).into(),
-            over,
-            ..Network::default()
-        };
-        self.add(network, &links);
-    }
-
-    /// Adds `network`. Some of its `links` have costs of their own that are known; all of them where no port has any.
-    fn add(&mut self, network: Network, links: &[[usize; 2]]) {
-        let mut costs = Vec::new();
-        for link in links {
-            if network.over.is_empty() || self.numbers.once_in(4) {
-                let mut between = link.map(|host| self.topology.hosts[host].name.clone());
-                if self.numbers.once_in(2) {
-                    between.reverse();
-                }
-                costs.push(LinkCosts {
-                    between,
-                    ports: None,
-                    gbits_s: self.rates(),
-                    delay_us: self.time(&[1.0, 30.0]).map(EachWay::Same),
-                });
-            }
+        // What a network that is to be found will be called isn't known here.
+        if wire.network.is_some() {
+            links.retain(|_| self.numbers.once_in(4));
+            self.costs_of(name, &links);
         }
-        let name = network.name.clone().expect("a name");
-        self.profile.networks.insert(name, costs);
-        self.topology.networks.push(network);
     }
 
-    /// A network among two or three of the hosts `on`, over no ports.
+    /// Gives `links` of the network `name` costs of their own.
+    fn costs_of(&mut self, name: String, links: &[[usize; 2]]) {
+        let costs = links.iter().map(|link| {
+            let mut between = link.map(|host| self.topology.hosts[host].name.clone());
+            if self.numbers.once_in(2) {
+                between.reverse();
+            }
+            LinkCosts {
+                between,
+                ports: None,
+                gbits_s: self.rates(),
+                delay_us: self.time(&[1.0, 30.0]).map(EachWay::Same),
+            }
+        });
+        let costs = costs.collect();
+        self.profile.networks.insert(name, costs);
+    }
+
+    /// A network of the first host and one or two others of `on`, over no ports. All its links have costs, as no port has any.
     fn inside(&mut self, on: &[usize]) {
-        let mut among = self.some_of(on, 3);
-        if let [only] = among[..] {
-            among.extend(on.iter().find(|&&other| other != only));
+        let mut among = self.some_of(&on[1..], 2);
+        among.push(on[0]);
+        for &host in &among {
+            let networks = &mut self.topology.hosts[host].networks;
+            networks.push(Inside::NAME.into());
         }
         let links: Vec<_> = (0..among.len())
             .flat_map(|b| (0..b).map(move |a| [a, b]))
             .map(|link| link.map(|at| among[at]))
             .collect();
-        let network = Network {
-            name: Some("inside".into()),
-            kind: Inside::NAME.into(),
-            among: (among.iter())
-                .map(|&host| self.topology.hosts[host].name.clone())
-                .collect(),
-            ..Network::default()
-        };
-        self.add(network, &links);
+        self.costs_of(Inside::NAME.into(), &links);
     }
 
-    /// The first network once more, over the same cables, by another transport.
+    /// Networks once more over the links that there are, by another transport, whose interface each port offers too.
     fn again(&mut self) {
-        let mut network = self.topology.networks[0].clone();
-        network.name = Some("again".into());
-        network.kind = Direct::NAME.into();
-        self.add(network, &[]);
+        let hosts = self.topology.hosts.iter_mut();
+        for port in hosts.flat_map(|host| host.ports.values_mut()) {
+            port.offers
+                .insert(Socket::NAME.to_owned(), Offer::default());
+        }
     }
 
     /// One to `most` of `of`, all different, in any order.

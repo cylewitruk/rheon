@@ -1,35 +1,28 @@
 # A triangle with a slow side, which its transport takes all the same.
 
-[cables]
-a-b = ["a.to-b", "b.to-a"]
-b-c = ["b.to-c", "c.to-b"]
-a-c = ["a.to-c", "c.to-a"]
-
 [[hosts]]
 name = "a"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-b = { wire = {} }
-ports.to-c = { wire = {} }
+ports.to-b = { to = "b", wire = {} }
+ports.to-c = { to = "c", wire = {} }
 
 [[hosts]]
 name = "b"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-a = { wire = {} }
-ports.to-c = { wire = {} }
+ports.to-a = { to = "a", wire = {} }
+ports.to-c = { to = "c", wire = {} }
 
 [[hosts]]
 name = "c"
+networks = ["fewest-hops"]
 memory_gib = 48
 devices.gpu = { backend = "made-up", memory = "host" }
 disks.internal = "/"
-ports.to-b = { wire = {} }
-ports.to-a = { wire = {} }
-
-[[networks]]
-name = "cables"
-kind = "fewest-hops"
-over = ["a-b", "b-c", "a-c"]
+ports.to-b = { to = "b", wire = {} }
+ports.to-a = { to = "a", wire = {} }
