@@ -151,6 +151,152 @@ fn json_or_text_keeps_text_for_a_string_schema_only_where_asked() {
     );
 }
 
+#[test]
+fn only_digits_after_a_sign_make_a_whole_number() {
+    let typed = |raw: &str, schema: Value| BySchema.value(raw, Some(&schema));
+    let integer_or = |name: &str| json!({"type": ["integer", name]});
+
+    // Signs elsewhere, or alone, don't, so the next type is tried.
+    for raw in ["2024-01-02", "555-0100", "1+1", "-", "+", "--5", "5-", ""] {
+        let text = typed(raw, integer_or("string"));
+        assert_eq!(text, Ok(json!(raw)), "{raw:?}");
+        assert_eq!(typed(raw, json!({"type": "integer"})), text, "{raw:?}");
+    }
+    assert_eq!(typed("-", integer_or("null")), Ok(json!("-")));
+
+    assert_eq!(typed("-5", integer_or("string")), Ok(json!(-5)));
+    assert_eq!(typed(" +5 ", integer_or("string")), Ok(json!(5)));
+    // One too large to hold is refused, not read as a later type.
+    for raw in [
+        "18446744073709551616",
+        "+18446744073709551616",
+        "-9223372036854775809",
+    ] {
+        assert!(typed(raw, integer_or("string")).is_err(), "{raw}");
+    }
+}
+
+/// Each rule that reads JSON, reading `raw` where JSON is expected.
+fn as_json(raw: &str) -> [Result<Value, String>; 3] {
+    let any = json!({"type": ["object", "array"]});
+    [false, true]
+        .map(|text_if_string| JsonOrText { text_if_string }.value(raw, None))
+        .into_iter()
+        .chain([BySchema.value(raw, Some(&any))])
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
+#[test]
+fn whole_numbers_that_json_numbers_here_cant_hold_are_refused() {
+    for (number, held) in [
+        ("9223372036854775807", Some(json!(i64::MAX))),
+        (
+            "9223372036854775808",
+            Some(json!(9_223_372_036_854_775_808_u64)),
+        ),
+        ("18446744073709551615", Some(json!(u64::MAX))),
+        ("18446744073709551616", None),
+        ("99999999999999999999", None),
+        ("-9223372036854775808", Some(json!(i64::MIN))),
+        ("-9223372036854775809", None),
+    ] {
+        // At the top, and inside others.
+        let alone = JsonOrText::default().value(number, None);
+        assert_eq!(alone.ok(), held, "{number}");
+        for (raw, held) in [
+            (
+                format!("[1, {number}]"),
+                held.clone().map(|held| json!([1, held])),
+            ),
+            (
+                format!("{{\"a\": {{\"b\":{number}}}, \"c\": 2.5}}"),
+                held.map(|held| json!({"a": {"b": held}, "c": 2.5})),
+            ),
+        ] {
+            for got in as_json(&raw) {
+                if let Err(reason) = &got {
+                    assert!(reason.contains(number), "{raw}: {reason}");
+                }
+                assert_eq!(got.ok(), held, "{raw}");
+            }
+        }
+    }
+}
+
+#[test]
+fn numbers_past_a_floats_range_are_refused() {
+    let nines = "9".repeat(310);
+    let typed = |raw: &str| JsonOrText::default().value(raw, None);
+    for raw in [nines.as_str(), "1e400", "-1e400"] {
+        assert!(typed(raw).is_err(), "{raw}");
+    }
+    for raw in [format!("[1, {nines}]"), r#"{"a": [-1e400]}"#.to_owned()] {
+        for got in as_json(&raw) {
+            assert!(got.is_err(), "{raw}");
+        }
+    }
+    assert!(
+        BySchema
+            .value(&nines, Some(&json!({"type": "integer"})))
+            .is_err()
+    );
+
+    // Every number written counts, also one a later key replaces; text that isn't JSON stays text.
+    assert!(typed(r#"{"k": 99999999999999999999, "k": 0}"#).is_err());
+    assert_eq!(typed("1e400x"), Ok(json!("1e400x")));
+
+    // JSON that fails as a value for another reason says its own.
+    let surrogate = typed(r#""\uD800""#);
+    assert!(
+        surrogate.as_ref().is_err_and(|e| !e.contains("number")),
+        "{surrogate:?}"
+    );
+}
+
+#[test]
+fn digits_in_text_and_floats_arent_whole_numbers() {
+    // In a string or a key, after an escaped quote too.
+    let text = r#"{"99999999999999999999": ["99999999999999999999", "\"", "\\", "\" 99999999999999999999"]}"#;
+    let held = json!({
+        "99999999999999999999": ["99999999999999999999", "\"", "\\", "\" 99999999999999999999"]
+    });
+    for got in as_json(text) {
+        assert_eq!(got, Ok(held.clone()));
+    }
+    let quoted = JsonOrText::default().value("\"99999999999999999999\"", None);
+    assert_eq!(quoted, Ok(json!("99999999999999999999")));
+
+    // A float is one as written: with a point, an exponent or both.
+    for got in as_json("[99999999999999999999.0, 1e20, 1E+20, 1.5e20]") {
+        assert_eq!(got, Ok(json!([1e20, 1e20, 1e20, 1.5e20])));
+    }
+    // Text that isn't JSON stays text.
+    let dashed = JsonOrText::default().value("99999999999999999999-1", None);
+    assert_eq!(dashed, Ok(json!("99999999999999999999-1")));
+}
+
+#[test]
+fn a_float_reads_back_as_the_one_written() {
+    for x in [
+        907.303_832_202_868_9_f64,
+        0.1,
+        0.300_000_000_000_000_04,
+        5e-324,
+        2.225_073_858_507_201e-308,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        -1.0 / 3.0,
+    ] {
+        let raw = format!("[{x:?}]");
+        for got in as_json(&raw) {
+            let read = got.unwrap()[0].as_f64().unwrap();
+            assert_eq!(read.to_bits(), x.to_bits(), "{raw}");
+        }
+    }
+}
+
 /// Every value kept as its text, as an outside crate would type them.
 #[derive(Clone)]
 struct AsText;

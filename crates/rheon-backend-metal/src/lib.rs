@@ -125,7 +125,9 @@ impl Backend {
 
     /// The same backend, whose queues, plain and timed, write their command buffers' times to the file at `path`, made anew: a line
     /// of the clocks, then a line a command buffer as it completes, with its [`Ran`] and its queue's and batch's ids. For
-    /// diagnostics. Its clones share the file, which is complete once they, their queues and the work those were given have all gone.
+    /// diagnostics. Its clones share the file: when the last of them goes, it waits until the file has the line of every command buffer
+    /// whose completion has been waited for, unless writing it failed, which standard error says. Work still running then writes its
+    /// lines later.
     pub fn with_gpu_times(mut self, path: &Path) -> Result<Self> {
         self.gpu_times = Some(Arc::new(Sink::open(path)?));
         Ok(self)
@@ -133,7 +135,8 @@ impl Backend {
 
     /// A queue that notes when the GPU runs what it's given: [`Queue::take_times`].
     pub fn new_timed_queue(&self) -> Result<Queue> {
-        queue::spawn(&self.device, &self.ready, true, self.gpu_times.clone())
+        let lines = self.gpu_times.as_deref().map(Sink::lines);
+        queue::spawn(&self.device, &self.ready, true, lines)
     }
 
     /// The same backend, which commits each launch as a command buffer of its own if `apart`, so that a timed queue tells each one's
@@ -219,7 +222,8 @@ impl backend::Backend for Backend {
     }
 
     fn new_queue(&self) -> Result<Queue> {
-        queue::spawn(&self.device, &self.ready, false, self.gpu_times.clone())
+        let lines = self.gpu_times.as_deref().map(Sink::lines);
+        queue::spawn(&self.device, &self.ready, false, lines)
     }
 
     fn keep_ready(&self, changes: &[(&Buffer, bool)]) {

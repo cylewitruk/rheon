@@ -29,7 +29,7 @@ use rheon_core::{
     Error, ExpertCatalog, ExpertKey, Experts, QuantFormat as _, RecordLayout, Result, TensorDesc,
 };
 use rheon_experts::{Reader, Stacks, Ways};
-use rheon_weights_safetensors::{Places, value_size};
+use rheon_weights_safetensors::{Laid, Places, value_size};
 
 mod aligned;
 pub mod contiguous;
@@ -482,6 +482,35 @@ struct Located<'a> {
     raw: Option<&'a str>,
 }
 
+impl Located<'_> {
+    /// Whether it is of `desc`, over as many bytes, and of `raw_type`: a catalog's type for a tensor without a
+    /// [`DType`](rheon_core::DType).
+    fn is(&self, desc: &TensorDesc, raw_type: Option<&str>) -> bool {
+        let len = (self.range.end.checked_sub(self.range.start)).and_then(|n| n.try_into().ok());
+        *self.desc == *desc
+            && len.is_some_and(|n| desc.check_bytes(n).is_ok())
+            && self.raw == raw_type
+    }
+}
+
+/// Tensor `name` over `range` of a shard's data, such that it is [`located`] as `desc` and `raw_type`: of that type, if it has one, and
+/// the shape whose bytes `desc` describes.
+fn laid(name: &str, desc: &TensorDesc, raw_type: Option<&str>, range: Range<u64>) -> Result<Laid> {
+    let mut laid = Laid::new(name, desc, range);
+    if let Some(raw_type) = raw_type {
+        match (value_size(raw_type), laid.shape.last_mut()) {
+            (Some(size), Some(last)) if last.is_multiple_of(size) => *last /= size,
+            _ => {
+                return Err(Error::Shape(format!(
+                    "{name}, {desc:?}, isn't of whole values of {raw_type}"
+                )));
+            }
+        }
+        raw_type.clone_into(&mut laid.dtype);
+    }
+    Ok(laid)
+}
+
 /// Where tensor `name` of its own is.
 fn located<'a>(places: &'a Places, name: &str) -> Option<Located<'a>> {
     if let Some(own) = places.get(name) {
@@ -528,9 +557,38 @@ mod tests {
     use super::{
         Contiguous, Disks, Places, Reads, Safetensors, Source,
         contiguous::{self, Writing},
+        laid, located,
     };
 
     use crate::common::{Experts, TempDir, catalog, key, record, tensor};
+
+    #[test]
+    fn a_tensor_laid_out_by_its_bytes_and_type_is_the_one_located() {
+        let dir = TempDir::new("laid-located");
+        for (dtype, size) in [("I8", 1), ("I16", 2), ("F64", 8), ("F32", 4)] {
+            let shape = vec![2, 3];
+            let len = 6 * size;
+            let stored = Laid {
+                name: "x".into(),
+                dtype: dtype.into(),
+                shape,
+                range: 0..len,
+            };
+            let mut file = header([stored.clone()], &BTreeMap::new(), 8).unwrap();
+            file.extend(vec![0; usize::try_from(len).unwrap()]);
+            fs::write(dir.path().join("a.safetensors"), file).unwrap();
+            let places = Places::read(dir.path()).unwrap();
+            let there = located(&places, "x").unwrap();
+            assert_eq!(there.raw, (dtype != "F32").then_some(dtype));
+            assert_eq!(laid("x", &there.desc, there.raw, 0..len).unwrap(), stored);
+        }
+        // Ten bytes a row aren't whole values of eight, nor of a type nobody sizes.
+        let bytes = TensorDesc::new(DType::U8, [2, 10]);
+        for raw_type in ["I64", "X3"] {
+            let got = laid("x", &bytes, Some(raw_type), 0..20);
+            assert_matches!(got, Err(Error::Shape(_)), "{raw_type}");
+        }
+    }
 
     /// The checkpoint in `dir`, then each of `copies`, checked as a copy of it.
     fn opened(

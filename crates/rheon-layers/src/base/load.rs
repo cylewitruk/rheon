@@ -116,6 +116,12 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         Ok(stored.shape()[0])
     }
 
+    /// How matrix `name`, of `cols` columns, is stored. Reads only its tensors' descriptors.
+    pub fn layout(&self, name: &str, cols: usize) -> Result<Q::Layout> {
+        let stored = self.format.matrix(self.source, name, Some(cols))?;
+        Ok(stored.layout())
+    }
+
     /// `values` as a buffer of `f32`.
     pub fn f32s(&self, values: &[f32]) -> Result<B::Buffer> {
         f32s(self.backend, values)
@@ -332,6 +338,10 @@ impl<T: TensorSource> TensorSource for Joined<'_, T> {
         self.source.stored(name)
     }
 
+    fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
+        self.source.called(name)
+    }
+
     fn numbers(&self, name: &str) -> Option<&Numbers> {
         self.source.numbers(name)
     }
@@ -392,6 +402,10 @@ impl<T: TensorSource> TensorSource for Gathered<'_, T> {
         self.source.stored(name)
     }
 
+    fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
+        self.source.called(name)
+    }
+
     fn numbers(&self, name: &str) -> Option<&Numbers> {
         self.source.numbers(name)
     }
@@ -399,11 +413,11 @@ impl<T: TensorSource> TensorSource for Gathered<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{borrow::Cow, collections::HashMap};
 
     use rheon_core::{DType, TensorDesc, TensorSource, TensorView};
 
-    use super::Joined;
+    use super::{Gathered, Joined};
 
     /// Tensors of a type without a `DType`, by name: their type, shape and bytes.
     struct Raw(HashMap<&'static str, (&'static str, Vec<usize>, Vec<u8>)>);
@@ -417,6 +431,20 @@ mod tests {
             let (dtype, shape, bytes) = self.0.get(name)?;
             Some((dtype, shape, bytes))
         }
+
+        fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
+            vec![Cow::Borrowed(name), Cow::Owned(format!("also.{name}"))]
+        }
+    }
+
+    #[test]
+    fn joined_and_gathered_tensors_are_called_as_their_sources() {
+        let source = Raw(HashMap::from([("b", ("I64", vec![1, 4], vec![3; 32]))]));
+        let names = ["b".to_owned()];
+        let joined = Joined::new(&source, &[names.to_vec()]).unwrap();
+        let gathered = Gathered::new(&source, &names, 1, &[0..1, 0..1]).unwrap();
+        assert_eq!(joined.called("b"), source.called("b"));
+        assert_eq!(gathered.called("b"), source.called("b"));
     }
 
     #[test]

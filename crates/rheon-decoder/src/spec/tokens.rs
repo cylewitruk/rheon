@@ -5,14 +5,16 @@ use std::convert::Infallible;
 
 use rheon_core::{Backend, DType, Error, QuantFormat, Result, TableRows, TensorSource};
 use rheon_layers::{
-    base::{BiasedLinear, Elementwise, Embedding, Linear, RmsNormOnce},
+    base::{BiasedLinear, Elementwise, Embedding, ExactLinear, Linear, RmsNormOnce},
     embed::{NGramHash, NGramIds, StreamGate},
     ssm::ShortConv,
 };
 use rheon_states::{Recurrent, State};
 
 use super::{Choices, Describe, LoadCx, Named, NormWeight, joined};
-use crate::{Holds, NGrams, NGramsParams, NGramsWeights, Never, NoTokens, Tables, TokenPart};
+use crate::{
+    ExactPiece, Holds, NGrams, NGramsParams, NGramsWeights, Never, NoTokens, Tables, TokenPart,
+};
 
 /// A choice of the part that reads the step's tokens: whether it may read tables, and the part that runs, of the rows of its tables
 /// that the host gathers, `H`, which building chooses as it does the experts' store.
@@ -316,6 +318,10 @@ fn longs(source: &impl TensorSource, name: &str, len: usize) -> Result<Option<Ve
 impl<R: 'static> Describe for NGrams<R> {
     type Description = NGramsSpec;
 }
+
+/// A row's ids are of its own tokens and those before it in its sequence, its products give each row alone, and its convolution's
+/// sequences don't depend on each other nor on how their rows are cut.
+impl<B: ExactLinear<Q>, Q: QuantFormat, R: 'static> ExactPiece<B, Q> for NGrams<R> {}
 
 /// Its products', norms' and convolution's; its tables are read apart.
 impl Named for NGramsSpec {

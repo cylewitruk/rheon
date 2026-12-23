@@ -54,8 +54,8 @@ Linear::<Dense>::matmul(b, batch, t, WeightArithmetic::Stored, &m, &x, &mut out)
   (`bf16` or `f32`) and the order of its sums; everything else is `f32`. Where *Replay* and *Native* differ, it says so
   ([numbers](../../docs/design/numbers.md)).
 - **Exact markers** (`ExactLinear`, `ExactMoe`, `ExactResidual`, …) claim that a backend's family is deterministic and doesn't
-  depend on the rows beside a row. A backend claims them only once tests show it, and a model's crate implements `ExactOn<B>`
-  where its parts have them.
+  depend on the rows beside a row. A backend claims them only once tests show it, and a model is exact by its pieces' claims
+  (`rheon_decoder::ExactPiece`), which they make where the backend has them.
 - **Layouts are a backend's to read.** A backend declares which layouts a product reads as stored (`Reads<L>`); `checked` keeps
   that decision with the matrix, and other layouts are decoded to their plain form first, or refused.
 - Every family is always compiled; formats are the backends' features. Its one feature, `testing`, holds fixtures for other crates'

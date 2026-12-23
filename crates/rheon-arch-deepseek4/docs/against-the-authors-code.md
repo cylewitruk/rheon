@@ -12,7 +12,8 @@ distance here is provisional.
 
 No chip and no revision of rheon were noted. It came with [#65](https://github.com/cylewitruk/rheon/pull/65) (the format),
 [#67](https://github.com/cylewitruk/rheon/pull/67) (the parts), [#71](https://github.com/cylewitruk/rheon/pull/71) (the model)
-and [#82](https://github.com/cylewitruk/rheon/pull/82) (Metal). The tests named hold it.
+and [#82](https://github.com/cylewitruk/rheon/pull/82) (Metal). The tests named hold it. The distances on Metal were measured on the
+fixture's first prompt and tokenizer; the tests hold today's to the same bounds.
 
 ## Parts alone, on the CPU
 
@@ -55,8 +56,12 @@ Under `Replay`, against the reference (`rheon-arch-deepseek4/tests`):
 | Index scores | Bit for bit; picks and candidates the authors'. The fixture has no exact tie at a cutoff, which torch's `topk` breaks as it likes |
 | The heads' values, from the reference's inputs | Within a step of `bf16` |
 | The grouped output and every layer's attention | Bit for bit. Without the rounding of `wo_a`'s input, a fifth or more of the output's values differ |
-| Every row's logits after each layer | Within 10^-6 of the row's largest but one, the best tokens the same |
-| That row (layer 8, row 6) | 2.9 · 10^-5 of its largest: one value of the streams is a step of `bf16` apart after a write-back (-157 for -158), its experts and attention the reference's to the bit, the write-back's mixes being `f32` sums in another order. Held to 6 · 10^-5 |
+| Every row's logits after each layer | Within 10^-6 of the row's largest, the best tokens the same |
+
+A row can be further apart where a value of the streams falls a step of `bf16` to the other side: the write-back's mixes are `f32`
+sums in another order than the reference's. On the fixture's first prompt one row was (layer 8, row 6): 2.9 · 10^-5 of its largest
+logit, one value being -157 for -158, its experts and attention the reference's to the bit. The prompt is chosen with none, and with
+no exact tie at a cutoff.
 
 Under `Native`:
 

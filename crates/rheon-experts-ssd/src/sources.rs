@@ -17,7 +17,7 @@ use rheon_experts::{Stacks, Ways};
 use rheon_weights_safetensors::Places;
 
 use crate::{
-    Added, Disks, Located, Part,
+    Added, Disks, Part,
     aligned::{self, Counts, Shard},
     contiguous::{self, Manifest, Sum},
     found, found_in_copy, housed, place, skip_cache,
@@ -134,6 +134,16 @@ impl Contiguous {
     pub fn origin(&self) -> &[Sum] {
         &self.manifest.source
     }
+
+    /// Its manifest.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Its tensors' places.
+    pub fn places(&self) -> &Places {
+        &self.places
+    }
 }
 
 impl Origin for Contiguous {
@@ -236,26 +246,20 @@ impl<X: Experts> Disks<X> {
             let layout = self.catalog.layout(key)?;
             let (mut parts, mut lacks) = (Vec::with_capacity(names.len()), None);
             for ((name, stored), raw_type) in names.iter().zip(layout.parts()).zip(raw_types) {
-                let Some(Located {
-                    file,
-                    desc,
-                    range,
-                    raw,
-                }) = place(&source.places, &stacks, name)
-                else {
+                let Some(there) = place(&source.places, &stacks, name) else {
                     lacks = lacks.or(Some(name));
                     continue;
                 };
-                if *desc != stored.desc
-                    || range.end - range.start != stored.range.len() as u64
-                    || raw != raw_type.as_deref()
-                {
+                if !there.is(&stored.desc, raw_type.as_deref()) {
                     return Err(Error::Shape(format!(
-                        "{name} is {desc:?} of {raw:?}, not {:?} of {raw_type:?}",
-                        stored.desc
+                        "{name} is {:?} of {:?}, not {:?} of {raw_type:?}",
+                        there.desc, there.raw, stored.desc
                     )));
                 }
-                parts.push(Part { file, range });
+                parts.push(Part {
+                    file: there.file,
+                    range: there.range,
+                });
             }
             match lacks {
                 None => {

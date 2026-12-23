@@ -17,13 +17,15 @@ mod routed;
 
 pub use crate::base::{Binary, Elementwise, Unary};
 pub use cuts::{RouteBoundary, RoutedBlock, RoutedParts, boundaries};
-pub use parts::{ByParts, ExpertSteps, Formula, Steps, Values, check_take};
+pub use parts::{
+    ByParts, ExactExpertSteps, ExactFormula, ExpertSteps, Formula, Steps, Values, check_take,
+};
 pub use route::{
-    Best, DeviceRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores, OfScoresParams,
-    Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, Raw, RoundedSoftmax,
-    RouteSteps, Routes, Score, Sigmoid, Softmax, SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
-    check_finish, check_logits, check_packed, check_route_sizes, packed_router, parted_rows,
-    router_values,
+    Best, DeviceRoutes, ExactPackedRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores,
+    OfScoresParams, Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, Raw,
+    RoundedSoftmax, RouteSteps, Routes, Score, Sigmoid, Softmax, SoftmaxOfPicks, SqrtSoftplus,
+    Table, Weigh, check_finish, check_logits, check_packed, check_route_sizes, packed_router,
+    parted_rows, router_values,
 };
 pub use routed::{
     Early, ExactMoeRouted, ExactRouted, Kept, Listed, Lists, MakeRouted, MoeEarly, MoeRouted,
@@ -158,9 +160,12 @@ pub struct RouterWeights<B: Backend> {
     pub bias: B::Buffer,
 }
 
+/// What [`MoeRouter`] adds to the sum of a row's weights before dividing by it.
+pub const ROUTER_EPSILON: f32 = 1e-20;
+
 /// Routes rows to experts, in `f32`: the scores of a row are `sigmoid(matrix · x)`. Its picks are the `top` experts with
 /// the highest `score + bias`, the lower id first among equals, in that order. Their weights are their scores without
-/// bias, divided by `sum + 1e-20` if [normalized](RouterParams::normalize), times the scale.
+/// bias, divided by `sum + ROUTER_EPSILON` ([`ROUTER_EPSILON`]) if [normalized](RouterParams::normalize), times the scale.
 pub trait MoeRouter: Backend {
     /// Encodes the route of the rows of `x` into `out`, as [`RouterParams::route`] describes it.
     fn route(

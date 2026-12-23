@@ -1991,6 +1991,7 @@ dependencies = [
  "rheon-core",
  "rheon-sample",
  "rheon-tokens",
+ "serde",
  "serde_json",
 ]
 
@@ -2058,6 +2059,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
+ "rheon-layers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-weights-safetensors",

@@ -11,10 +11,10 @@ use rheon_core::{
 use rheon_layers::{
     ffn::{PickWeight, SwigluParams, SwigluWeights},
     moe::{
-        ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced,
-        MoeEarly, MoeExperts, MoeRouted, MoeRouter, PickRows, RouterParams, RouterWeights, Sum,
-        Swiglu, check_combine, check_early, check_experts, check_landed, check_list, check_rest,
-        check_routed, check_router, swiglu_record,
+        self, ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine,
+        MoeCombinePlaced, MoeEarly, MoeExperts, MoeRouted, MoeRouter, PickRows, RouterParams,
+        RouterWeights, Sum, Swiglu, check_combine, check_early, check_experts, check_landed,
+        check_list, check_rest, check_routed, check_router, swiglu_record,
     },
 };
 
@@ -74,7 +74,8 @@ impl Route {
             ids.truncate(p.top);
             let mut weights: Vec<f32> = ids.iter().map(|&(_, id)| scores[id as usize]).collect();
             if p.normalizes() {
-                let sum = weights.iter().copied().reduce(|a, b| a + b).unwrap_or(0.0) + 1e-20;
+                let sum = weights.iter().copied().reduce(|a, b| a + b).unwrap_or(0.0)
+                    + moe::ROUTER_EPSILON;
                 for w in &mut weights {
                     *w /= sum;
                 }

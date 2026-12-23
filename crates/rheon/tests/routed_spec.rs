@@ -4,7 +4,8 @@
 //! added to theirs; and what can't be is refused when it is resolved, or when it is built. A guesser's gates rank as the route does,
 //! by the bias it picks by too. A family's model that is its spec, and a release of it, is built from a folder, guessed in the order
 //! it runs its experts; its ranks, whatever its config's source, agree on the spec they serve and what its options change, unless both
-//! trust each other, and a release of it runs over them.
+//! trust each other, and a release of it runs over them. Experts declared for their records alone may be missing whole, on a rank alone
+//! or between ranks, but not in part.
 
 #![cfg(unix)]
 
@@ -23,9 +24,9 @@ use rheon::{
         Gated, NoDraft, NoTokens, Table, Work,
         spec::{
             AttentionSpec, Choices, Composed, Declaration, Describe, ExpertsOn, ExpertsSpec,
-            FusedSpec, GatedSpec, GroupedSpec, HeadSizes, Name, OfScoresSpec, Passed, PlainSpec,
-            Resolved, RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec, TableSpec,
-            TokenTable, UsedState, build_with,
+            GatedSpec, GroupedSpec, HeadSizes, Name, OfScoresSpec, Passed, PlainSpec, Resolved,
+            RouteSpec, RoutedExperts, RouterSpec, RoutesSpec, Spec, TableSpec, TokenTable,
+            UsedState, build_with,
         },
     },
     experts_store::Home,
@@ -39,7 +40,8 @@ use rheon::{
         ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
         moe::{
             Best, ByParts, Early, Fused, Listed, Normalize, OfScores, OfScoresParams, OnHost, Own,
-            Packed, Parted, PartedParams, Softmax, Swiglu, Table as ByTable, parted_rows,
+            Packed, Parted, PartedParams, ROUTER_EPSILON, Softmax, Swiglu, Table as ByTable,
+            parted_rows,
         },
         residual::{NormRounding, Plain},
         testing::{self as counted, Counting},
@@ -171,13 +173,18 @@ impl<S: 'static> Route for Packed<S, Best, OfScores> {
     }
 }
 
-/// The fused route, finished on the device: its scores a sigmoid, whatever the made-up route's.
+/// The fused route, finished on the device: its scores a sigmoid, whatever the made-up route's, and nothing rounded, its weights' sum
+/// added its kernel's epsilon, which is all it does.
 impl Route for Fused {
-    fn described(route: RouteSpec<OfScoresSpec>, _: &Config) -> FusedSpec {
-        FusedSpec {
-            normalize: route.weigh.normalize,
-            scale: route.weigh.scale,
-            order: route.order,
+    fn described(route: RouteSpec<OfScoresSpec>, _: &Config) -> RouteSpec<OfScoresSpec> {
+        RouteSpec {
+            rounded: false,
+            weigh: OfScoresSpec {
+                epsilon: ROUTER_EPSILON,
+                rounded: false,
+                ..route.weigh
+            },
+            ..route
         }
     }
 }
@@ -1457,4 +1464,92 @@ fn a_bias_to_pick_by_changes_a_routes_picks_and_a_packed_route_that_runs_refuses
     let (name, entry) = (Name::under("layers.0"), Name::under("layers.0.feed_norm"));
     records.declare_experts(picking(&c), name, entry, 5);
     composed(records, &unread).unwrap();
+}
+
+/// [`spec`]'s model, and extra experts declared for their records alone, which a checkpoint may lack, numbered after its layers.
+fn with_records(c: &Config) -> Spec<Landing> {
+    let mut spec = spec::<Landing, _, _, _>(c);
+    let records = ExpertsSpec {
+        optional: true,
+        ..experts(c)
+    };
+    let key = u16::try_from(c.layers).unwrap();
+    spec.declare_records(records, Name::under("extra"), key);
+    spec
+}
+
+/// `file`, and those of `held` of the extra experts: layer 0's records, under their name.
+fn with_extra(file: &TensorFile, held: &[usize]) -> TensorFile {
+    let mut extra = file.clone();
+    for (name, tensor) in &file.tensors {
+        let Some(record) = name.strip_prefix("layers.0.experts.") else {
+            continue;
+        };
+        let expert: usize = record.split('.').next().unwrap().parse().unwrap();
+        if held.contains(&expert) {
+            (extra.tensors).insert(format!("extra.experts.{record}"), tensor.clone());
+        }
+    }
+    extra
+}
+
+#[test]
+fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between_ranks() {
+    let c = Config::routed();
+    let file = weights(&c);
+    let (every, extra) = ((c.layers + 1) * c.experts, c.layers);
+    macro_rules! built {
+        ($spec:expr, $file:expr) => {
+            Engine::composed($spec)
+                .with_tensors(Tensors::of($file).stored_as::<Dense>())
+                .using_backend(Backend::new())
+                .with_settings(settings(every, &[]))
+        };
+    }
+    let alone = |spec: Spec<Landing>, file: &TensorFile| {
+        built!(spec, file).build().and_then(|mut ready| {
+            let got = picks(ready.engine(), &PROMPT, NEW);
+            ready.finish(Ok(got))
+        })
+    };
+    let want = alone(spec::<Landing, _, _, _>(&c), &file).unwrap();
+    let all: Vec<usize> = (0..c.experts).collect();
+
+    // Alone: none of them, or all, change nothing; some of them alone are refused, naming the first missing.
+    for held in [&[][..], &all] {
+        let got = alone(with_records(&c), &with_extra(&file, held));
+        assert_eq!(got.unwrap(), want, "{held:?}");
+    }
+    let got = alone(with_records(&c), &with_extra(&file, &[1, 2])).map(drop);
+    let first = format!("layer {extra}'s expert 0");
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(&first));
+
+    // Two ranks: all of them between them, or none, change nothing; some of them between them are refused.
+    let ranks = |lead: &[usize], helper: &[usize]| {
+        let (lead, helper) = (with_extra(&file, lead), with_extra(&file, helper));
+        let (requester, server) = inproc::link();
+        thread::scope(|scope| {
+            let serving = scope.spawn(|| {
+                built!(with_records(&c), &helper)
+                    .serving_over(server)
+                    .serve_experts()
+            });
+            let routing = built!(with_records(&c), &lead)
+                .routing_over(requester, |ranks| ranks)
+                .build()
+                .and_then(|mut ready| {
+                    let got = picks(ready.engine(), &PROMPT, NEW);
+                    ready.finish(Ok(got))
+                });
+            (routing, serving.join().unwrap())
+        })
+    };
+    for (lead, helper) in [(&[1, 3][..], &[0, 2, 4, 5][..]), (&[], &[])] {
+        let (got, served) = ranks(lead, helper);
+        assert_eq!(got.unwrap(), want, "{lead:?}, {helper:?}");
+        served.unwrap();
+    }
+    let (got, _) = ranks(&[1, 3], &[2]);
+    let why = got.unwrap_err().to_string();
+    assert!(why.contains(&first), "{why}");
 }

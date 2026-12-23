@@ -1,9 +1,10 @@
-//! The crate's mixer: alone, against its arithmetic in plain `f32`; and in a model composed of it, whose rows and what it keeps don't
-//! depend on how its steps are cut or which sequences share them.
+//! The crate's mixer: alone, against its arithmetic in plain `f32`; and in a model composed of it, exact as its claim says, whose rows
+//! and what it keeps don't depend on how its steps are cut or which sequences share them.
 
 use composed::{Shift, ShiftParams, ShiftSpec};
 use rheon::{
     Architecture, Backend as _, DType, Dense, Sequence, TensorDesc,
+    capability::ExactOn,
     cpu::{Backend, Buffer},
     decoder::spec::{Composed, GatedSpec},
     ir::StepShape,
@@ -250,9 +251,11 @@ const TOKENS: [u32; 10] = [1, 7, 3, 20, 8, 34, 6, 1, 12, 30];
 
 #[test]
 fn a_model_of_shifts_gives_the_same_bytes_however_its_steps_are_cut() {
+    fn exact<A: ExactOn<Backend>>(_: &A) {}
     let file = weights();
     let mut ready = built!(spec(), &file);
     let model = ready.engine().model();
+    exact(model);
 
     // The prompt whole, in pieces or a token a step, then decodes: the same scores of every row, and the same rows kept at the end.
     let (whole, kept) = read(model, &TOKENS, &[8, 1, 1]);

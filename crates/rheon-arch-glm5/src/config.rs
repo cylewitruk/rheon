@@ -5,12 +5,33 @@ use rheon_layers::{
     attn::{LatentParams, PooledIndex},
     ffn::{SwigluArithmetic, SwigluParams},
     moe::{Normalize, RouterParams},
-    residual::{HyperArithmetic, HyperParams},
     ssm::DeltaParams,
 };
 use serde::{Deserialize, Deserializer};
 
+use crate::mixers::{DeltaSpec, LatentSpec};
+
 pub const NO_TAIL: &str = "an index that leaves out the unfinished block";
+
+/// The most any one size may be: far above any real one, and low enough that products of a few, and their bytes, fit.
+const MOST: usize = 1 << 20;
+
+/// Fails unless each of `sizes`, of `what`, is from 1 to 2²⁰.
+pub fn sized(what: &str, sizes: &[usize]) -> Result<()> {
+    if sizes.iter().any(|&n| n == 0 || n > MOST) {
+        return Err(Error::InvalidConfig(format!("{what} of sizes {sizes:?}")));
+    }
+    Ok(())
+}
+
+/// Fails unless a tensor of `shape`, of 4 bytes an element, has as many bytes as an `isize` counts.
+pub fn fits(shape: &[usize]) -> Result<()> {
+    let total = shape.iter().try_fold(4_usize, |n, &m| n.checked_mul(m));
+    if total.is_none_or(|bytes| isize::try_from(bytes).is_err()) {
+        return Err(Error::InvalidConfig(format!("{shape:?} is too large")));
+    }
+    Ok(())
+}
 
 /// A layer's attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,19 +99,6 @@ pub struct Config {
 }
 
 impl Config {
-    /// Hyper-connection settings.
-    pub const fn hyper(&self) -> HyperParams {
-        HyperParams {
-            dtype: self.dtype,
-            hidden: self.hidden,
-            streams: self.streams,
-            norm_eps: self.norm_eps,
-            mix_eps: self.mix_eps,
-            rounds: self.rounds,
-            arithmetic: HyperArithmetic::DEFAULT,
-        }
-    }
-
     /// A SwiGLU of the model, `intermediate` wide between its projections, whose gate and up are separate products.
     pub const fn swiglu(&self, intermediate: usize) -> SwigluParams {
         SwigluParams {
@@ -103,11 +111,6 @@ impl Config {
         }
     }
 
-    /// The feed-forward layer of `layer`: the dense one, or the shared experts.
-    pub fn feed_forward(&self, layer: usize) -> SwigluParams {
-        self.feed_forward_of(self.kinds(layer).1)
-    }
-
     /// The kinds of `layer`, of the model's own or, after them, of those that guess.
     ///
     /// # Panics
@@ -118,14 +121,6 @@ impl Config {
             Some(draft) => self.drafts[draft],
             None => self.layers[layer],
         }
-    }
-
-    /// The same of a layer of kind `kind`.
-    fn feed_forward_of(&self, kind: FeedForwardKind) -> SwigluParams {
-        self.swiglu(match kind {
-            FeedForwardKind::Dense => self.intermediate,
-            FeedForwardKind::Experts => self.expert_intermediate * self.shared_experts,
-        })
     }
 }
 
@@ -532,14 +527,7 @@ impl Config {
                 "layers of widths {widths:?} and types {types:?}"
             )));
         }
-        let Some(index) = l.index else {
-            return Err(Error::InvalidConfig(
-                "latent attention without an index".into(),
-            ));
-        };
-        if !index.tail {
-            return Err(Error::Unsupported(NO_TAIL));
-        }
+        let latent = LatentSpec::of(self)?;
         let sizes = [
             self.hidden,
             self.vocab,
@@ -548,39 +536,17 @@ impl Config {
             self.expert_intermediate,
             self.router.experts,
             self.router.top,
-            d.heads,
-            d.dim,
-            d.taps,
-            l.heads,
-            l.query,
-            l.value,
-            l.latent,
-            index.heads,
-            index.dim,
-            index.topk,
-            index.block,
         ];
-        // Far above any real size, and low enough that the products below and their bytes fit.
-        if sizes.iter().any(|&n| n == 0 || n > 1 << 20) || self.shared_experts > 1 << 10 {
-            return Err(Error::InvalidConfig(format!("sizes {sizes:?}")));
+        sized("a model", &sizes)?;
+        if self.shared_experts > 1 << 10 {
+            return Err(Error::InvalidConfig(format!(
+                "{} shared experts",
+                self.shared_experts
+            )));
         }
-        let products = [
-            vec![2 + self.streams, self.streams, self.streams, self.hidden],
-            vec![3, d.taps, d.heads, d.dim],
-            vec![d.heads, d.dim, d.dim],
-            vec![l.heads, l.query + l.value, l.latent],
-            vec![index.heads, index.dim, l.hidden],
-            vec![index.block, index.dim],
-        ];
-        for product in products {
-            let total = product.iter().try_fold(4_usize, |n, &m| n.checked_mul(m));
-            if total.is_none_or(|bytes| isize::try_from(bytes).is_err()) {
-                return Err(Error::InvalidConfig(format!("{product:?} is too large")));
-            }
-        }
-        if !index.topk.is_multiple_of(index.block) {
-            return Err(Error::InvalidConfig(format!("an index of {index:?}")));
-        }
+        fits(&[2 + self.streams, self.streams, self.streams, self.hidden])?;
+        DeltaSpec::of(self).check()?;
+        latent.check(self.hidden)?;
         if self.router.top > self.router.experts || self.router.experts > 1 << 16 {
             return Err(Error::InvalidConfig(format!(
                 "a router of {:?}",

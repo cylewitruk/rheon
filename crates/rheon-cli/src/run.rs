@@ -504,10 +504,12 @@ where
     let mut ready = build()?;
     let recording = ready.recording();
     let ran = (|| {
-        for (n, later) in iter::once(None).chain(then.iter().map(Some)).enumerate() {
+        for (n, later) in iter::once(None)
+            .chain(then.into_iter().map(Some))
+            .enumerate()
+        {
             if let Some(later) = later {
-                let messages = Conversation::from_openai(later, &[])?.messages;
-                request.conversation.messages.extend(messages);
+                request.conversation.messages.extend(later);
                 out.later_turn();
             }
             let (engine, text) = ready.parts();

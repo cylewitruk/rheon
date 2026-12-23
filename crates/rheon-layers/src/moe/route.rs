@@ -591,6 +591,40 @@ pub trait PackedRoutes<S: Score, W: Weigh>: RouteSteps {
     ) -> Result<()>;
 }
 
+/// The claim that a backend's packed route is deterministic, and that a row's picks and weights don't depend on which other rows, or how
+/// many, are in the batch, as exact mode requires. Tests prove it; the trait records it, for [`Packed`]'s [`ExactRoutes`]:
+///
+/// ```
+/// use rheon_layers::moe::{Best, ExactPackedRoutes, ExactRoutes, OfScores, Packed, Softmax};
+///
+/// fn exact<R: ExactRoutes<B>, B: ExactPackedRoutes<Softmax, OfScores>>() {}
+///
+/// fn packed<B: ExactPackedRoutes<Softmax, OfScores>>() {
+///     exact::<Packed<Softmax, Best, OfScores>, B>();
+/// }
+/// ```
+///
+/// Not on a backend that finishes them and claims nothing:
+///
+/// ```compile_fail,E0277
+/// use rheon_layers::moe::{Best, ExactRoutes, OfScores, Packed, PackedRoutes, Softmax};
+///
+/// fn exact<R: ExactRoutes<B>, B: PackedRoutes<Softmax, OfScores>>() {}
+///
+/// fn packed<B: PackedRoutes<Softmax, OfScores>>() {
+///     exact::<Packed<Softmax, Best, OfScores>, B>();
+/// }
+/// ```
+pub trait ExactPackedRoutes<S: Score, W: Weigh>: PackedRoutes<S, W> {}
+
+impl<B, S, W> ExactRoutes<B> for Packed<S, Best, W>
+where
+    B: ExactPackedRoutes<S, W>,
+    S: Score,
+    W: Weigh,
+{
+}
+
 /// Checks a [`RouteSteps::logits`] call before anything is encoded, and returns its rows and experts: `x` holds rows of `hidden`
 /// values of the first type, one at least, `matrix` an `f32` row of `hidden` for each expert, `out` the experts' logits for each row in
 /// the second type, and `bias`, if any, an `f32` for each expert.

@@ -14,7 +14,7 @@ use rheon_layers::{
         RectifiedScores, Rotate, Softmax, sources::All,
     },
     base::{
-        BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Product, RmsNormOnce,
+        BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Product, RmsNorm, RmsNormOnce,
         load::{Loader, check_matrix, row_type, u32s},
     },
     ffn::{SwigluParams, SwigluWeights},
@@ -22,7 +22,7 @@ use rheon_layers::{
         GatedParams, GatedStreams, GatedWeights as StreamWeights, HyperConnections, HyperParams,
         HyperWeights, Plain, PlainParams, PlainWeights, ResidualKind,
     },
-    ssm::{GatedDeltaParams, GatedDeltaWeights},
+    ssm::{self, GatedDeltaParams, GatedDeltaWeights},
 };
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer,
@@ -33,15 +33,16 @@ use rheon_mixers::{
 use rheon_states::{PooledParams, Recurrent, RecurrentParams, Rows, State};
 
 use super::{
-    AttentionSpec, Choices, Declaration, Desc, DescribesShortcut, GatedDeltaSpec, GatedGroupedSpec,
-    GatedSpec, GatedStreamsSpec, GroupedSpec, HyperSpec, IndexedSpec, LoadTokens, Name, Named,
-    NamedJoin, NamedShortcut, NormWeight, OpenTables, PlainSpec, Resolved, RmsHeadsSpec,
-    ScaledSpec, StreamJoinSpec, TableSpec, TokenPartOf, joined,
+    AttentionSpec, Choices, ConcatJoinSpec, Declaration, Desc, DescribesShortcut, GatedDeltaSpec,
+    GatedGroupedSpec, GatedSpec, GatedStreamsSpec, GroupedSpec, HyperSpec, IndexedSpec, LoadTokens,
+    Name, Named, NamedJoin, NamedShortcut, NormWeight, OpenTables, PlainSpec, Resolved,
+    RmsHeadsSpec, ScaledSpec, StreamJoinSpec, TableSpec, TokenPartOf, joined,
 };
 use crate::{
-    DraftJoin, Ends, Feed, Gated, GatedWeights, Layout, Never, NoDraft, NoFeed, Picking, Scaled,
-    ScaledParams, ScaledWeights, StreamJoin, StreamJoinParams, StreamJoinWeights, Table,
-    TableParams, TableWeights, TokenPart, Work, ends::check_logits,
+    ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, Ends, Feed, Gated, GatedWeights,
+    Layout, Never, NoDraft, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights, StreamJoin,
+    StreamJoinParams, StreamJoinWeights, Table, TableParams, TableWeights, TokenPart, Work,
+    ends::check_logits,
 };
 
 /// What loading has at hand: what reads tensors onto the backend, the model's row type and width, and what several parts read, made
@@ -362,6 +363,8 @@ pub enum LoadedDeclaration<
     Experts(Option<FeedOf<C::Feed, B, Q>>, K::Weights<B>),
     /// A token part's, and whether the host gathers its tables' rows.
     Tokens(TokensLoaded<C, B, Q, H>, bool),
+    /// Nothing, of experts declared for their records alone: it keeps their place among the declarations.
+    Records,
 }
 
 /// The settings and weights of feed `F`.
@@ -626,6 +629,7 @@ where
                 .load(cx, &declared.name.full(prefix), &opening)?;
             LoadedDeclaration::Tokens(loaded, opening.opened.get())
         }
+        Declaration::Records(_) => LoadedDeclaration::Records,
     })
 }
 
@@ -1176,6 +1180,13 @@ where
             ));
         }
         let [gate, up, down] = self.named(Some(name));
+
+        // Stacked as described, or where gate and up are stored in one layout.
+        let stacked = match self.gate_up.fixed() {
+            Some(stacked) => stacked,
+            None => cx.loader.layout(&gate, hidden)? == cx.loader.layout(&up, hidden)?,
+        };
+
         let product = |name: &str, shape| cx.loader.product(name, shape, self.biased);
         let weights = SwigluWeights {
             gate: product(&gate, [inner, hidden])?,
@@ -1187,7 +1198,7 @@ where
             hidden,
             intermediate: inner,
             clamp: self.clamp,
-            stacked: self.stacked,
+            stacked,
             arithmetic: self.arithmetic,
         };
         let weights = if self.biased {
@@ -1358,9 +1369,7 @@ where
 
         // Stored channel by channel; read tap by tap.
         let conv = loader.values(&format!("{conv}.weight"), &[channels, taps])?;
-        let conv: Vec<f32> = (0..taps)
-            .flat_map(|tap| conv.iter().skip(tap).step_by(taps).copied())
-            .collect();
+        let conv = ssm::tap_major(&conv, taps);
 
         let heads = [p.value_heads];
         let weights = GatedDeltaWeights {
@@ -1564,6 +1573,83 @@ where
     }
 }
 
+impl ConcatJoinSpec {
+    /// The embedding's norm's, the row's norm's and the product's names, under `under`.
+    fn named(&self, under: Option<&str>) -> [String; 3] {
+        self.names.each_ref().map(|part| joined(under, part))
+    }
+}
+
+/// Its norms' and its product's.
+impl Named for ConcatJoinSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.named(under).into()
+    }
+}
+
+/// Its residual is its own, named as its description names it, whatever the trunk's.
+impl NamedJoin for ConcatJoinSpec {
+    fn entry_names<S: NamedShortcut>(&self, _: &S, under: Option<&str>) -> Vec<String> {
+        self.residual.names(under)
+    }
+
+    fn last_names<S: NamedShortcut>(&self, _: &S, under: Option<&str>) -> Vec<String> {
+        self.residual.last_names(under)
+    }
+}
+
+/// Its norms' weights are `{name}.weight`, stored as they are applied, a row each; its product is `[hidden, 2 · hidden]`. Its residual
+/// is its own, loaded by its description, whatever the trunk's.
+impl<B, Q, K> LoadJoin<B, Q, ConcatJoin, K> for ConcatJoinSpec
+where
+    B: Linear<Q> + RmsNorm + CopyRows,
+    Q: QuantFormat,
+    K: ResidualKind,
+{
+    fn params<D: LoadShortcut<B, Q, K>>(&self, _: &D, dtype: DType, hidden: usize) -> PlainParams {
+        self.residual.params(dtype, hidden)
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(ConcatJoinParams, ConcatJoinWeights<B::Matrix, B>)> {
+        let hidden = cx.hidden;
+        let [embed_norm, row_norm, join] = self.named(Some(name));
+        let norm = NormWeight::AsApplied;
+        let weights = ConcatJoinWeights {
+            embed_norm: norm.load(cx, &embed_norm, hidden)?,
+            row_norm: norm.load(cx, &row_norm, hidden)?,
+            join: cx.loader.matrix(&join, hidden, 2 * hidden)?,
+        };
+        let params = ConcatJoinParams {
+            dtype: cx.dtype,
+            hidden,
+            eps: self.eps,
+        };
+        Ok((params, weights))
+    }
+
+    fn entry<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        _: &D,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<PlainWeights<B>> {
+        LoadShortcut::<B, Q, Plain>::entry(&self.residual, cx, name)
+    }
+
+    fn last<D: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        _: &D,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<B::Buffer> {
+        LoadShortcut::<B, Q, Plain>::last(&self.residual, cx, name)
+    }
+}
+
 /// None: no join is described so.
 impl NamedJoin for Never {
     fn entry_names<S: NamedShortcut>(&self, _: &S, _: Option<&str>) -> Vec<String> {
@@ -1695,14 +1781,19 @@ impl GatedStreamsSpec {
 }
 
 impl HyperSpec {
-    /// The names of entry `entry`'s norm, mixing matrix, offsets and scales: each pattern of the entry's last segment, under what the
-    /// entry is under.
+    /// The names of entry `entry`'s norm, mixing matrix, offsets and scales, under what the entry is under: the norm named apart for the
+    /// entry's last segment, if it is, and otherwise each pattern of that segment.
     fn beside(&self, entry: &str) -> [String; 4] {
         let (under, word) = match entry.rsplit_once('.') {
             Some((under, word)) => (Some(under), word),
             None => (None, entry),
         };
-        (self.names.each_ref()).map(|pattern| joined(under, &pattern.replace("{}", word)))
+        let [norm, mix, base, scale] = &self.names;
+        let expand = |pattern: &str| pattern.replace("{}", word);
+
+        // The norm named apart, if it is; else by its pattern.
+        let norm = (self.norms.get(word)).map_or_else(|| expand(norm), String::clone);
+        [norm, expand(mix), expand(base), expand(scale)].map(|name| joined(under, &name))
     }
 }
 

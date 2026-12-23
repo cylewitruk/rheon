@@ -1,0 +1,6 @@
+//! Feed-forward layers, as the contract says: a row's bytes the same alone as among others.
+
+use rheon_backend_cpu::Backend;
+use rheon_testing::feeds_contract;
+
+feeds_contract!(Backend::new());

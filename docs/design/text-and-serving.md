@@ -117,7 +117,9 @@ is faster on Qwen4 ([measured](../benchmarks/text/sampled-picks.md)); `engine.ch
 - **Structure by id.** `Tagged` finds a part's edges by their tokens' ids, never by their spelling: a tag that the model spells in
   ordinary tokens is content. The last reasoning tag of the prompt says whether the reply begins inside reasoning. A call opens
   only in content, and only with tools offered; otherwise its markup is text.
-- **Arguments raw first.** Each one's text is kept, then converted by the family's rule.
+- **Arguments raw first.** Each one's text is kept, then converted by the family's rule. Read as JSON or as an `integer`, a number
+  past what 64 bits hold, or past a float's range, isn't rounded: it stays text, and the call says so (`Call::problems`). A
+  `number` reads as Python's `float` reads it, as transformers' `_coerce` does.
 - **Validation reports and changes nothing:** a name not offered, a missing argument, a value against its schema (the keywords
   tools commonly use) is listed with the call (`Call::problems`). A call whose markup can't be read is `Malformed`, with its raw
   text.
@@ -157,6 +159,8 @@ never the name encoded alone, as an id may cross its edges.
 | `required`, a named function | Until a call is met, the end tokens are banned, and outside reasoning only white space and the opener are allowed. After every opener, only the permitted names' headers |
 | Allowed functions | As `auto` or `required`, with their headers only |
 | `parallel_tool_calls: false`, with any | Headers are limited under `auto` too, so that no other call can come first |
+
+Without tools, Responses' `auto`, its default, is `none`; Chat Completions refuses any choice but `none`.
 
 A requirement is met by a closed call that could be read. Until then stop strings aren't matched, so only the limit can cut the
 reply short.
