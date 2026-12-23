@@ -89,7 +89,8 @@ jobs:
           build-warnings: warn
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      # Fails if `Cargo.lock` is out of date, as each workspace's Clippy step does in `outside`.
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features --doc
 
   # Builds the workspace's tests once; the shards below run them.
@@ -182,7 +183,7 @@ jobs:
           tool: cargo-nextest
       - run: cargo fmt --check
         working-directory: examples/foreign-expert
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: examples/foreign-expert
       - run: cargo nextest run
         working-directory: examples/foreign-expert
@@ -190,7 +191,7 @@ jobs:
         working-directory: examples/foreign-expert
       - run: cargo fmt --check
         working-directory: examples/composed
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: examples/composed
       - run: cargo nextest run
         working-directory: examples/composed
@@ -200,7 +201,7 @@ jobs:
         run: python3 -m unittest discover -s .agents/skills/bench-protocol/scripts
       - run: cargo fmt --check
         working-directory: bench
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: bench
       - run: cargo nextest run
         working-directory: bench

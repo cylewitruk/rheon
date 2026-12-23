@@ -1,0 +1,4 @@
+# It compares times it measures with times it predicts, and tests running beside it can distort them.
+[[profile.default.overrides]]
+filter = 'binary(react) & test(=a_reacting_replay_predicts_the_change_in_time_per_token_under_another_store)'
+threads-required = "num-test-threads"
