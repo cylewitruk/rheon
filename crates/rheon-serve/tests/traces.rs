@@ -4,7 +4,7 @@ mod common;
 
 use std::{fmt::Write as _, sync::mpsc};
 
-use common::{CREATED, WAIT, asking, hi, open, post, post_at, post_raw, streamed, traced};
+use common::{CREATED, WAIT, asking, hi, post, post_at, post_raw, traced};
 use rheon_chat::testing::{END, Made, Scripted, script};
 use rheon_serve::{Config, Lines, SealingKey, Stamps, router};
 use serde_json::{Value, json};
@@ -141,10 +141,11 @@ async fn a_client_gone_during_its_prompt_is_traced_as_cancelled_where_its_read_s
     let server = router(config, Made::new(), move || {
         Ok(Scripted::new(text).chunked(1, chunks).telling(prompts))
     });
-    let body = open(&server, &streamed(&asking(&hi()))).await;
+    let request = common::pending_stream(&server);
     // Its read has begun and waits for its first chunk; its client goes, so the read stops there, holding none of the prompt.
-    read.recv_timeout(WAIT).unwrap();
-    drop(body);
+    common::reading(&read).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
     gate.send(()).unwrap();
     drop(gate);
     let [request, engine] = <[Value; 2]>::try_from(next(&traces, 2)).unwrap();

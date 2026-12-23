@@ -91,6 +91,11 @@ impl ApiError {
         }
     }
 
+    /// Public response for a private execution failure.
+    pub fn execution() -> Self {
+        Self::engine("the engine failed")
+    }
+
     /// The engine failed: 500.
     pub fn engine(message: impl Into<String>) -> Self {
         Self {
@@ -126,9 +131,7 @@ impl From<rheon_chat::Error> for ApiError {
                 Self::invalid(Some("messages"), error.to_string())
             }
             Error::Unsupported { field, .. } => Self::unsupported_value(field, error.to_string()),
-            Error::Tokens(_) | Error::Engine(_) | Error::EngineLost(_) => {
-                Self::engine(error.to_string())
-            }
+            Error::Tokens(_) | Error::Engine(_) => Self::execution(),
         }
     }
 }

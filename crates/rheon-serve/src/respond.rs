@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
-    Answering, ApiError, Queued, Shared, Trace,
+    Answering, ApiError, Queued, Shared, StreamOutput, Trace,
     chat::Counts,
     engine::Out,
     enqueue, held, json_body,
@@ -46,7 +46,10 @@ where
             error.into_response()
         }
         Ok((admitted, queued)) if admitted.stream => {
-            streamed(shared, admitted, queued.answering(trace))
+            match StreamOutput::begin(queued.answering(trace)).await {
+                Ok(started) => streamed(shared, admitted, started),
+                Err(response) => response,
+            }
         }
         Ok((admitted, queued)) => whole(&shared, admitted, queued.answering(trace)).await,
     }
@@ -207,7 +210,7 @@ async fn whole<F: Format>(
 struct Streaming<F: Format> {
     shared: Arc<Shared<F>>,
     making: Making,
-    out: mpsc::Receiver<Out>,
+    out: StreamOutput,
     answering: Answering,
     sequence: u64,
     started: bool,
@@ -291,11 +294,11 @@ impl<F: Format> Streaming<F> {
     }
 }
 
-/// A streamed response: its events as the engine makes them, with comment lines while it waits.
+/// A streamed response: its events as the engine makes them, with keep-alives after the first output.
 fn streamed<F>(
     shared: Arc<Shared<F>>,
     admitted: Admitted,
-    (out, answering): (mpsc::Receiver<Out>, Answering),
+    (out, answering): (StreamOutput, Answering),
 ) -> Response
 where
     F: Format + Send + Sync + 'static,

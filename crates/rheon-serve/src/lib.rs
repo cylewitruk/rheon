@@ -51,12 +51,13 @@ use tokio::{
     task,
 };
 
+pub use engine::{Inspection, State as EngineState};
 pub use error::ApiError;
 pub use log::Lines;
 pub use stamp::Stamps;
 
 use chat::{Counts, Delta, Head, Shaping, Whole};
-use engine::{Ended, Job, Out, Queue, Refused, Status, Stop};
+use engine::{Ended, Job, Out, Queue, Refused, Stop};
 use log::Log;
 use progress::Progress;
 use seal::Sealer;
@@ -129,7 +130,7 @@ struct Shared<F: Format> {
     config: Config,
     format: Arc<F>,
     queue: Queue<F>,
-    status: Arc<Status>,
+    status: Arc<Inspection>,
     log: Log,
     /// Where traces go, if anywhere.
     traces: Option<Log>,
@@ -148,7 +149,29 @@ struct Shared<F: Format> {
 /// # Panics
 ///
 /// If no sealing key is given and the OS has no random source to make one.
-pub fn router<F, E, M>(mut config: Config, format: F, make: M) -> Router
+pub fn router<F, E, M>(config: Config, format: F, make: M) -> Router
+where
+    F: Format + Send + Sync + 'static,
+    F::Limits: Send + 'static,
+    E: TokenEngine + 'static,
+    M: FnOnce() -> Result<E, String> + Send + 'static,
+{
+    router_with_inspection(config, format, make, |_| {}).0
+}
+
+/// Starts a router with a local inspection handle. The engine thread invokes
+/// `on_fault` once after releasing queued callers, before waiting for shutdown.
+/// The handle can outlive both the router and the engine.
+///
+/// # Panics
+///
+/// If no sealing key is given and the OS has no random source to make one.
+pub fn router_with_inspection<F, E, M>(
+    mut config: Config,
+    format: F,
+    make: M,
+    on_fault: impl FnOnce(&mut E) + Send + 'static,
+) -> (Router, Arc<Inspection>)
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
@@ -157,7 +180,7 @@ where
 {
     let format = Arc::new(format);
     let (queue, inbox) = engine::queue(config.queue);
-    let status = Arc::new(Status::default());
+    let status = Arc::new(Inspection::default());
     let log = Log::start(mem::take(&mut config.telemetry));
     let traces = config.traces.take().map(Log::start);
     engine::spawn(
@@ -167,6 +190,7 @@ where
         Arc::clone(&status),
         (log.clone(), traces.clone()),
         config.send_budget,
+        on_fault,
     );
     let body_limit = config
         .body_limit
@@ -182,17 +206,18 @@ where
         config,
         format,
         queue,
-        status,
+        status: Arc::clone(&status),
         log,
     });
-    Router::new()
+    let router = Router::new()
         .route("/v1/chat/completions", post(chat_completions::<F>))
         .route("/v1/completions", post(text_completions::<F>))
         .route("/v1/responses", post(respond::create::<F>))
         .route("/v1/models", get(models::<F>))
         .route("/health", get(health::<F>))
         .layer(body_limit)
-        .with_state(shared)
+        .with_state(shared);
+    (router, status)
 }
 
 impl<F: Format> Shared<F> {
@@ -227,12 +252,11 @@ impl<F: Format> Shared<F> {
 
 /// `GET /health`: 200 once the engine is ready, 503 before, and once it stopped; with how many requests wait.
 async fn health<F: Format>(State(shared): State<Arc<Shared<F>>>) -> Response {
-    let (status, word) = if shared.status.ready() {
-        (StatusCode::OK, "ready")
-    } else if shared.status.stopped() {
-        (StatusCode::SERVICE_UNAVAILABLE, "stopped")
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "starting")
+    let (status, word) = match shared.status.state() {
+        EngineState::Ready => (StatusCode::OK, "ready"),
+        EngineState::Starting => (StatusCode::SERVICE_UNAVAILABLE, "starting"),
+        EngineState::Faulted => (StatusCode::SERVICE_UNAVAILABLE, "faulted"),
+        EngineState::Stopped => (StatusCode::SERVICE_UNAVAILABLE, "stopped"),
     };
     let body = json!({"status": word, "waiting": shared.queue.waiting()});
     (status, Json(body)).into_response()
@@ -627,17 +651,50 @@ impl Drop for Answering {
         if self.trace.written {
             return;
         }
-        let error = if self.stop.0.spent() {
-            Some(ApiError::send_budget())
-        } else {
-            match self.done.try_recv() {
-                Ok(Ended::Done | Ended::Cancelled) | Err(TryRecvError::Empty) => None,
-                Ok(ended) => unfinished(ended),
-                Err(TryRecvError::Closed) => Some(stopped_during()),
-            }
+        let error = match self.done.try_recv() {
+            Ok(ended @ Ended::Failed(_)) => unfinished(ended),
+            _ if self.stop.0.spent() => Some(ApiError::send_budget()),
+            Ok(Ended::Done | Ended::Cancelled) | Err(TryRecvError::Empty) => None,
+            Ok(ended) => unfinished(ended),
+            Err(TryRecvError::Closed) => Some(stopped_during()),
         };
         if let Some(error) = error {
             self.trace.refused(&error);
+        }
+    }
+}
+
+/// The first output decides whether to send stream headers or an HTTP error.
+struct StreamOutput {
+    first: Option<Out>,
+    rest: mpsc::Receiver<Out>,
+}
+
+impl StreamOutput {
+    /// Leave an early failure on the ordinary HTTP path for every endpoint.
+    async fn begin(
+        (mut rest, mut answering): (mpsc::Receiver<Out>, Answering),
+    ) -> Result<(Self, Answering), Response> {
+        let Some(first) = rest.recv().await else {
+            let error = answering.outcome().await.unwrap_or_else(stopped_during);
+            answering.trace.refused(&error);
+            return Err(error.into_response());
+        };
+        Ok((
+            Self {
+                first: Some(first),
+                rest,
+            },
+            answering,
+        ))
+    }
+
+    /// Consume the prefetched output before reading the rest of the stream.
+    async fn recv(&mut self) -> Option<Out> {
+        if let Some(first) = self.first.take() {
+            Some(first)
+        } else {
+            self.rest.recv().await
         }
     }
 }
@@ -692,8 +749,10 @@ where
     trace.set("seed", json!(seed));
     trace.set("settings", settings(&*shared.format, &prepared));
     trace.set("prompt", json!(prepared.encoded().ids.len()));
-    if shared.status.stopped() {
-        return Err(ApiError::engine("the engine has stopped"));
+    match shared.status.state() {
+        EngineState::Faulted => return Err(ApiError::execution()),
+        EngineState::Stopped => return Err(ApiError::engine("the engine has stopped")),
+        EngineState::Starting | EngineState::Ready => {}
     }
     let (sender, out) = mpsc::channel(shared.config.buffer.get());
     let (finished, done) = oneshot::channel();
@@ -713,6 +772,7 @@ where
             traced: trace.traced_id(),
         })
         .map_err(|refused| match refused {
+            _ if shared.status.fault().is_some() => ApiError::execution(),
             Refused::Full => ApiError::busy("the server is busy: its queue is full"),
             Refused::Stopped => ApiError::engine("the engine has stopped"),
         })?;
@@ -794,7 +854,7 @@ fn stopped_during() -> ApiError {
 fn unfinished(ended: Ended) -> Option<ApiError> {
     match ended {
         Ended::Done => None,
-        Ended::Failed(error) => Some(ApiError::engine(error)),
+        Ended::Failed(error) => Some(error.into()),
         Ended::OutOfBudget => Some(ApiError::send_budget()),
         Ended::Cancelled => Some(ApiError::engine("the request was cancelled")),
     }
@@ -812,7 +872,10 @@ where
     A: Envelope,
 {
     if admitted.stream {
-        streamed::<F, A>(shared, admitted, queued)
+        match StreamOutput::begin(queued).await {
+            Ok(started) => streamed::<F, A>(shared, admitted, started),
+            Err(response) => response,
+        }
     } else {
         whole::<F, A>(&shared, &admitted, queued).await
     }
@@ -851,7 +914,7 @@ async fn whole<F: Format, A: Envelope>(
 struct Streaming<F: Format, A: Envelope> {
     shared: Arc<Shared<F>>,
     admitted: Admitted,
-    out: mpsc::Receiver<Out>,
+    out: StreamOutput,
     answering: Answering,
     choices: Choices,
     sent: Vec<A::Choice>,
@@ -913,11 +976,11 @@ impl<F: Format, A: Envelope> Streaming<F, A> {
     }
 }
 
-/// A streamed reply: its chunks as the engine makes them, with comment lines while it waits.
+/// A streamed reply: its chunks as the engine makes them, with keep-alives after the first output.
 fn streamed<F, A>(
     shared: Arc<Shared<F>>,
     admitted: Admitted,
-    (out, answering): (mpsc::Receiver<Out>, Answering),
+    (out, answering): (StreamOutput, Answering),
 ) -> Response
 where
     F: Format + Send + Sync + 'static,
@@ -981,8 +1044,10 @@ mod tests {
             (&line["status"], &line["error"]["code"]),
             (&json!(503), &json!("send_budget"))
         );
-        let failed = Some(Ended::Failed("the engine failed".into()));
-        assert_eq!(dropped(Stop::default(), failed)["status"], 500);
+        let failed = Some(Ended::Failed(rheon_core::Error::WorkerLost.into()));
+        let spent = Stop::default();
+        spent.spend();
+        assert_eq!(dropped(spent, failed)["status"], 500);
         for ended in [None, Some(Ended::Done), Some(Ended::Cancelled)] {
             assert_eq!(dropped(Stop::default(), ended)["status"], "cancelled");
         }

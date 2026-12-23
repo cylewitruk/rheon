@@ -15,7 +15,7 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, mpsc},
+    sync::{Arc, atomic::Ordering, mpsc},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -221,10 +221,8 @@ pub struct Scripted {
     held: Option<Pick>,
     chunk: usize,
     gate: Option<mpsc::Receiver<()>>,
-    /// How many more picks it decodes before it fails.
-    failing: Option<usize>,
-    /// Whether that failure is a link lost for good.
-    losing: bool,
+    /// Remaining picks before the next scripted execution failure.
+    failing: Option<(usize, EngineError)>,
     /// After how many chunks of a prompt a read stops, as if asked to.
     stopping: Option<usize>,
     /// The ids each read says it reused and read again, as an engine with saved points says.
@@ -244,7 +242,6 @@ impl Scripted {
             chunk: usize::MAX,
             gate: None,
             failing: None,
-            losing: false,
             stopping: None,
             reporting: (0, 0),
             prompts: None,
@@ -258,19 +255,24 @@ impl Scripted {
         self
     }
 
-    /// Fails to decode after `picks` picks.
+    /// Fail one decode with `error` after `picks` successful picks.
     #[must_use]
-    pub const fn failing_after(mut self, picks: usize) -> Self {
-        self.failing = Some(picks);
+    pub fn failure_after(mut self, picks: usize, error: EngineError) -> Self {
+        self.failing = Some((picks, error));
         self
     }
 
-    /// Fails to decode after `picks` picks, as a link stopped for good.
+    /// Fail one decode after `picks` successful picks.
     #[must_use]
-    pub const fn losing_after(mut self, picks: usize) -> Self {
-        self.failing = Some(picks);
-        self.losing = true;
-        self
+    pub fn failing_after(self, picks: usize) -> Self {
+        self.failure_after(picks, EngineError::Shape("a device that failed".into()))
+    }
+
+    /// Lose an upstream peer after `picks` successful picks.
+    #[must_use]
+    pub fn losing_after(self, picks: usize) -> Self {
+        let lost = EngineError::Lost("a peer that went".into());
+        self.failure_after(picks, EngineError::Upstream(Arc::new(lost)))
     }
 
     /// Stops each read after `chunks` chunks of its prompt, as a read stops when asked to.
@@ -402,15 +404,11 @@ impl TokenEngine for Scripted {
 
     fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> EngineResult<Pick> {
         self.health().check()?;
-        if let Some(left) = &mut self.failing {
-            if *left == 0 {
-                return self.faults.observe(Err(if self.losing {
-                    EngineError::Lost("a peer that went".into())
-                } else {
-                    EngineError::Shape("a device that failed".into())
-                }));
+        if let Some((left, error)) = self.failing.take() {
+            if left == 0 {
+                return self.faults.observe(Err(error));
             }
-            *left -= 1;
+            self.failing = Some((left - 1, error));
         }
         Ok(match self.held.take() {
             Some(held) => held,
