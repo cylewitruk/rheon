@@ -22,6 +22,7 @@ use rheon::{
         DenseEngine, MakeRequesting, MakeServing, RoutedBackend, RoutedEngine, RoutedModel, Slot,
         Unlinked,
         detect::{self, Visit},
+        placement::ByUse,
         sections::{DenseSettings, LinkSettings, RoutedSettings},
         tensors::{Forms, VisitForm, find_form},
         text::HasText,
@@ -159,16 +160,26 @@ pub struct Head {
     pub affinity: Value,
 }
 
-/// The files a model's settings name: folders the engine reads, and files it writes itself.
+/// The files a model's settings name: those the engine reads, and those it writes itself.
 #[derive(Debug, Default)]
 pub struct Files {
     /// Folders it reads, such as the store's sources.
     pub reads: Vec<PathBuf>,
+    /// Files that only the rank that routes reads, such as a placement's counts.
+    pub routing_reads: Vec<PathBuf>,
     /// Files it writes, by their settings, such as the store's recording.
     pub writes: Vec<(&'static str, PathBuf)>,
 }
 
 impl Files {
+    /// What a rank of `role` reads of them. A file that only the rank that routes reads may not be there for another, which still mustn't
+    /// write over it.
+    fn read_by(&self, role: Role) -> impl Iterator<Item = &PathBuf> {
+        let routing =
+            (self.routing_reads.iter()).filter(move |path| role == Role::Lead || path.exists());
+        self.reads.iter().chain(routing)
+    }
+
     /// The files it writes, by name and path.
     fn kept(&self) -> Vec<(&'static str, &Path)> {
         (self.writes.iter())
@@ -603,6 +614,7 @@ macro_rules! routed {
                 let written = B::writes(&build.backend);
                 let files = Files {
                     reads: store.reader.sources,
+                    routing_reads: build.parts.placement.uses.into_iter().collect(),
                     writes: record.into_iter().chain(written).collect(),
                 };
                 Ok((files, build.parts.link))
@@ -639,11 +651,11 @@ macro_rules! routed {
                     (Role::Alone, _) => paths!(builder, run, head, io, chat),
                     (Role::Lead, Some((routed, connects))) => {
                         let links = RoutedRdma::peers_by(routed, connects);
-                        let builder = builder.routing_over(links, |ranks| ranks);
+                        let builder = builder.routing_over(links, |ranks| ranks.placed_by(ByUse));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Lead, None) => {
-                        let builder = builder.routing_over(linked::<B>(run.role)?, |ranks| ranks);
+                        let builder = builder.routing_over(linked::<B>(run.role)?, |ranks| ranks.placed_by(ByUse));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Helper, Some((routed, connects))) => {
@@ -680,7 +692,7 @@ macro_rules! routed {
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
                                 .using_backend(B::make()?)
                                 .with_settings(settings)
-                                .routing_over(links, |ranks| ranks)
+                                .routing_over(links, |ranks| ranks.placed_by(ByUse))
                                 .build()?)
                         })
                     });
@@ -693,7 +705,7 @@ macro_rules! routed {
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
                                 .using_backend(B::make()?)
                                 .with_settings(settings)
-                                .routing_over(link, |ranks| ranks)
+                                .routing_over(link, |ranks| ranks.placed_by(ByUse))
                                 .build()?)
                         })
                     }),
@@ -747,6 +759,7 @@ macro_rules! dense {
                 let build = DenseSettings::<B, Self>::read(settings)?;
                 let files = Files {
                     reads: Vec::new(),
+                    routing_reads: Vec::new(),
                     writes: B::writes(&build.backend),
                 };
                 Ok((files, LinkSettings::default()))

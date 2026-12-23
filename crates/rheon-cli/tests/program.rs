@@ -6,7 +6,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read as _, Write as _},
     net::TcpStream,
@@ -1161,6 +1161,46 @@ impl Linking for Here {
     }
 }
 
+/// The changes that place the last routed layer of `made` on helper 1, by the use of its experts alone that `uses`, written here,
+/// tells of, and the others on helper 2, by weight; and each layer with the helper that runs it.
+fn last_layer_on_helper_1(made: &Made, uses: &Path) -> (Vec<String>, BTreeSet<(u64, u64)>) {
+    let config: Value =
+        serde_json::from_slice(&fs::read(made.0.join("config.json")).unwrap()).unwrap();
+    let config = &config["text_config"];
+    let layers = config["num_hidden_layers"].as_u64().unwrap();
+    let experts = config["n_routed_experts"].as_u64().unwrap();
+    let kinds = config["mlp_layer_types"].as_array().unwrap();
+    let mut routed: Vec<u64> = (0..layers)
+        .zip(kinds)
+        .filter_map(|(layer, kind)| (kind == "sparse").then_some(layer))
+        .collect();
+    let last = routed.pop().unwrap();
+
+    let counts: Vec<_> = (0..experts).map(|expert| (last, expert, 1)).collect();
+    fs::write(uses, serde_json::to_vec(&counts).unwrap()).unwrap();
+    let changes = [
+        "placement.helper_share=1.0".to_owned(),
+        "placement.weights=[0.0, 0.0, 1.0]".to_owned(),
+        format!("placement.uses={:?}", at(uses)),
+        format!("placement.rooms=[0, {experts}]"),
+    ];
+    let changes = changes
+        .into_iter()
+        .flat_map(|change| ["--set".to_owned(), change]);
+
+    let mut placed = BTreeSet::from([(last, 1)]);
+    placed.extend(routed.into_iter().map(|layer| (layer, 2)));
+    (changes.collect(), placed)
+}
+
+/// Each layer with each helper that answered for it, in the lead's report.
+fn asked(lead: &Value) -> BTreeSet<(u64, u64)> {
+    let answers = &lead["rank"]["answers_step_layer_peer_rows_request_reply_landed_ns_at"];
+    (answers.as_array().unwrap().iter())
+        .map(|answer| (answer[1].as_u64().unwrap(), answer[2].as_u64().unwrap()))
+        .collect()
+}
+
 /// Ranks of the program over a routed set give the ids of a lone rank: a lead, a helper beside it, and one reached through a rank that
 /// only forwards, which reads no model.
 #[test]
@@ -1196,18 +1236,21 @@ fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
         .outcome
         .unwrap();
 
-    // The lead (rank 0) asks rank 1 beside it and rank 3 through rank 2, which only forwards; every expert runs on a helper.
+    // The lead (rank 0) asks rank 1 beside it, its helper 1, and rank 3 through rank 2, which only forwards, its helper 2. Every
+    // expert runs on a helper.
+    let (placed, want) = last_layer_on_helper_1(&made, &ids("uses.json"));
     let routed = ids("routed.tok");
     let mut lead = run(&routed);
-    lead.extend(["--role", "lead", "--set", "placement.helper_share=1.0"].map(str::to_owned));
+    lead.extend(["--role", "lead"].map(str::to_owned));
+    lead.extend(placed);
     let mut helper = run(&ids("unused.tok"));
     helper.extend(["--role", "helper"].map(str::to_owned));
     let relayed = ["relay".to_owned()];
     let fabric = Arc::new(Fabric::default());
     let on = OnFabric(Arc::clone(&fabric));
     let reports = [1, 3].map(|rank| ids(&format!("helper-{rank}.json")));
-    #[cfg(target_os = "linux")]
-    let (lead_report, lead_report_path) = (ids("lead.json"), ids("lead.json"));
+    let lead_report = ids("lead.json");
+    lead.extend(["--report".to_owned(), at(&lead_report).to_owned()]);
     let report_files = reports.clone();
     let ranks = in_process_ranks(&fabric, 4, &[(0, 1), (0, 2), (2, 3)], move |config| {
         let rank = config.rank();
@@ -1224,7 +1267,6 @@ fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
         if rank == 0 && rheon_transport_jaccl::affinity::allowed()?.len() > 1 {
             let cpu = rheon_transport_jaccl::affinity::allowed()?[0];
             args.extend(["--set".to_owned(), format!("link.router_cpu={cpu}")]);
-            args.extend(["--report".to_owned(), at(&lead_report_path).to_owned()]);
         }
         HERE.with(|here| *here.borrow_mut() = Some((Routed::new(config, 1, peers), on.clone())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1246,12 +1288,14 @@ fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
         let served = report(path)["rank"]["served"].as_u64().unwrap();
         assert!(served > 0, "{}: {served}", path.display());
     }
+    // Each ran the layers placed on it, and those alone.
+    let lead = report(&lead_report);
+    assert_eq!(asked(&lead), want);
     // The CPU kept for the lead's router: its own threads run on the rest, and the router there, as each read them back.
     #[cfg(target_os = "linux")]
     {
         let cpus = rheon_transport_jaccl::affinity::allowed().unwrap();
         if cpus.len() > 1 {
-            let lead = report(&lead_report);
             assert_eq!(
                 lead["affinity"],
                 json!({"router_cpu": cpus[0], "rank_cpus": cpus[1..]})

@@ -162,10 +162,15 @@ pub trait Lands<B: Pins>: Requests {
         until: Option<Instant>,
     ) -> Result<Option<Sending<B, Self>>>;
 
-    /// Waits for `landing`'s reply by `until` if given, checks it, keeps it where it landed and says where, then lets what reads it
-    /// go on. Fails, and fails what reads it, if the reply isn't the length asked for, didn't land in the arena, or is a failure;
+    /// Waits for `landing`'s reply by `until` if given, checks it, keeps it where it landed and says where, calls `landed`, then lets
+    /// what reads it go on. Fails, without calling it, and fails what reads it, if the reply isn't the length asked for, didn't land in the arena, or is a failure;
     /// the request isn't sent again.
-    fn wait_landed(&self, landing: Self::Landing, until: Option<Instant>) -> Result<()>;
+    fn wait_landed(
+        &self,
+        landing: Self::Landing,
+        until: Option<Instant>,
+        landed: impl FnOnce(),
+    ) -> Result<()>;
 }
 
 /// The end of a link that serves, whose requests land in pinned memory of `B`'s, where the device can read them.
@@ -194,7 +199,12 @@ impl<B: Pins, R: Lands<B> + ?Sized> Lands<B> for Arc<R> {
         (**self).submit_landing(tag, lengths, pack, until)
     }
 
-    fn wait_landed(&self, landing: Self::Landing, until: Option<Instant>) -> Result<()> {
-        (**self).wait_landed(landing, until)
+    fn wait_landed(
+        &self,
+        landing: Self::Landing,
+        until: Option<Instant>,
+        landed: impl FnOnce(),
+    ) -> Result<()> {
+        (**self).wait_landed(landing, until, landed)
     }
 }
