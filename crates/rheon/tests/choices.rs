@@ -5,7 +5,7 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{BuildError, placement::PlacementError},
+    builder::{BuildError, LinkedExperts, placement::PlacementError},
     parallel_expert::ObservationError,
     ranks::RankError,
     settings::Error as SettingsError,
@@ -25,7 +25,7 @@ use rheon::{
     Experts, FromFiles, Guesses, Lease, Need, Observing, Priority, Result, Routing, TensorSource,
     builder::{
         guesser::{GuessFor, MakeGuesser, NoGuesses},
-        placement::{AssignExperts, Held, Owners},
+        placement::{AssignExperts, Held, HelperShare, Owners},
         sections::SourceSettings,
         store::{Disks, ExpertFiles, Faded, Made, MakeReader, MakeStore, OnDemand},
     },
@@ -123,7 +123,7 @@ macro_rules! two_ranks {
                 .with_tensors(Tensors::new(lead, &tensors).stored_as::<Dense>())
                 .using_backend(cpu::Backend::new())
                 .with_experts($choose)
-                .routing_over(asks, $place)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks).placed_by($place)))
                 .with_settings($settings)
                 .build()
                 .and_then(|mut ready| {
@@ -148,7 +148,7 @@ macro_rules! same_tokens {
         let want = by_default(&made.0);
         let got = alone!(MadeUpRouted, &made.0, $settings, $choose);
         assert_eq!(got, want);
-        let (got, served) = two_ranks!((&made.0, &made.0), $settings, $choose, |ranks| ranks);
+        let (got, served) = two_ranks!((&made.0, &made.0), $settings, $choose, HelperShare);
         assert_eq!(got.unwrap(), want);
         let served = served.unwrap();
         assert!(served.answered > 0, "{served:?}");
@@ -413,7 +413,7 @@ fn a_guesser_that_reads_no_router_guesses_for_a_model_without_routers() {
         WithoutRouters<MadeUpRouted>: (&made.0, &made.0),
         guessing(),
         |experts| experts.guessed_by(Watch),
-        |ranks| ranks
+        HelperShare
     );
     assert_eq!(got.unwrap(), want);
     // Over two ranks: on the rank that serves, of each request.
@@ -558,7 +558,7 @@ macro_rules! guessed_on_two {
                 .with_tensors(folder())
                 .using_backend(cpu::Backend::new())
                 .with_experts(|experts| experts.guessed_by($lead))
-                .routing_over(asks, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .with_settings(settings(&[]))
                 .build()
                 .and_then(|mut ready| {
@@ -661,7 +661,7 @@ fn experts_run_where_a_placement_written_out_says() {
         (&made.0, &made.0),
         settings(&[]),
         |experts| experts,
-        |ranks| ranks.placed_by(uneven.clone())
+        uneven.clone()
     );
     assert_eq!(got.unwrap(), want);
     assert!(served.unwrap().answered > 0);
@@ -671,10 +671,12 @@ fn experts_run_where_a_placement_written_out_says() {
     let part = folder_of(&Config::routed(), ROUTED, lacks);
     let invalid = |lead: &Path, owners| {
         let placed = written(owners);
-        let (got, served) =
-            two_ranks!((lead, &made.0), settings(&[]), |experts| experts, |ranks| {
-                ranks.placed_by(placed.clone())
-            });
+        let (got, served) = two_ranks!(
+            (lead, &made.0),
+            settings(&[]),
+            |experts| experts,
+            placed.clone()
+        );
         std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
         got.unwrap_err()
     };

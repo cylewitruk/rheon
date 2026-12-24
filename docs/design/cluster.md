@@ -12,8 +12,8 @@
   that hold them and have room (`placement.rooms`, a number of experts for each rank), and the rest as `HelperShare` does; without a
   recording it is `HelperShare`. A placement says who runs an expert, not that it stays in memory. An expert given to a rank that lacks it is refused on the routing
   rank, and a serving rank checks what it is given too.
-- **The builder links any number of ranks.** `routing_over` takes what makes one link, or a list of them, whose ranks are numbered in
-  its order from 1. Over a two-host RDMA link a rank reaches one other; over a routed set (`RoutedRdma`), one value per logical peer,
+- **The builder links any number of ranks.** `LinkedExperts::over` takes what makes one link, or a list of them, whose ranks are numbered
+  in its order from 1. It is what [provides the experts](#what-provides-experts) that the routing rank doesn't run. Over a two-host RDMA link a rank reaches one other; over a routed set (`RoutedRdma`), one value per logical peer,
   sharing the rank's set, which the first that the builder makes connects.
 - **Nothing assumes two ranks.** Tests run 2, 3 and 4 ranks emulated in one process, with several placement rules, and
   require the single rank's tokens. Each rank has its own store and rule of what to keep: expert-cache budgets are
@@ -21,9 +21,10 @@
 
 ## Expert parallelism
 
-- **A plan pass.** `ExpertParallel` rewrites each `Moe` whose experts span ranks into `Dispatch` → `MoeLocal` ∥
-  `Exchange` per peer → `Combine` in the route's order, so model crates know nothing of it. A layer whose experts are
-  all local stays one block. The split plan gives the same bytes as the single-rank plan.
+- **A plan pass.** `ExpertParallel` rewrites each `Moe` whose experts span targets into `Dispatch` → `MoeLocal` ∥
+  `Exchange` per target → `Combine` in the route's order, so model crates know nothing of it. A layer whose experts are
+  all local stays one block. The split plan gives the same bytes as the single-rank plan. A target is what experts can be given to:
+  0 is the model's own device, and another rank is one each. The rest of this section is of those.
 - **Per exchange.** The routing rank sends a request once its route lands on the host. A serving rank (`serve`)
   computes on arrival and replies; one it can't answer gets a failure reply, so the requester never waits into its
   deadline, and the loop goes on. A per-link thread claims each reply. One that is copied it writes straight into the
@@ -56,6 +57,31 @@
 - **A failure lets every rank go.** Whichever rank fails before the first request, and when, the routing rank stops every link made so
   far and returns that failure, so no serving rank waits out its patience. While ranks make their stores, it waits for all of them at
   once: the first that fails stops the others, though one that is loading ends that first.
+
+## What provides experts
+
+The pass owns a layer's experts: it numbers the picks, gives each to its target, runs target 0's part and adds every result up in the
+model's order. What gets the other targets' shares run is a provider at work (`Provides`, in `rheon-parallel-expert`), which knows the
+backend and nothing of the model. `Linked`, whose targets are ranks over links, is one; an outside crate can bring its own.
+
+| Stage | The pass | The provider |
+| ---- | ---- | ---- |
+| `Dispatch` | Gives each pick to its target | – |
+| `Exchange`, one a target | Makes the share (`Share`), and the buffer of its rows | `land` or `send`: what goes elsewhere leaves |
+| `MoeLocal` | Runs target 0's part, with the engine's store and guesser | `run_here`: what a share has for the model's own device |
+| `Combine` | One sum | `receive`: what the batch waits for |
+
+- **Every share is sent before the model's device runs an expert** of the layer. A share has one row for each pick, in their order.
+- **What was sent is claimed by somebody before `send` returns,** so a step that fails later leaves nothing for the next to find. The
+  suites fail a step as a second share is sent, as work here is recorded, as rows are received and, where they land, as they are combined,
+  and hold the next step's bytes to one rank's.
+- **At most one share's rows land a combine.** The pass says which may, and refuses a second; the others are written into the step's
+  rows, which are held to their length. That a row is its pick's, and that the batch waits for all of them, only the provider can keep.
+- **The order rests on the pass.** `run_here` fills the buffer that the share's `Exchange` bound, which the plan doesn't say; a combine
+  whose shares haven't run here fails.
+- **A failure names its target,** by its number, as a rank's does.
+- **It ends as links do:** told that nothing more comes (`stop`), or made to fail whoever waits (`abort`), then ended once the engine has
+  let go of it (`finish`), all by one deadline.
 
 ## Transport
 

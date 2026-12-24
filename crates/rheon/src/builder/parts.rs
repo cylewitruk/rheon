@@ -235,14 +235,6 @@ pub fn runs<B: MoeCombine, X: Experts<By: RunsExperts<B, X>>>(
     Ok(())
 }
 
-/// Every expert of `catalog` on rank 0: one host alone.
-pub fn alone<X: Experts>(catalog: &ExpertCatalog<X>) -> Placement {
-    let layers = catalog
-        .layers()
-        .map(|(layer, experts)| (layer, experts.count()));
-    Placement::by_rule(0, layers.collect::<Vec<_>>(), |_| 0)
-}
-
 /// What the rank that routes and one that serves must share, as the rank that routes tells it at the strict level
 /// ([`Validation::Strict`]): the model, as `model` writes it; `shared`, an object of the settings both read alike, as the family names
 /// them; the arithmetic that the experts' format carries; and how the experts it has are quantized.
@@ -491,7 +483,9 @@ mod tests {
     #[test]
     fn a_rank_that_lacks_an_expert_its_placement_gives_it_fails() {
         let catalog = catalog();
-        let placement = alone(&catalog);
+        let layers = catalog.layers();
+        let counts = layers.map(|(layer, experts)| (layer, experts.count()));
+        let placement = Placement::by_rule(0, counts, |_| 0);
         holds(&placement, 0, |_| true).unwrap();
         let got = holds(&placement, 0, |key| key.expert == 0);
         assert_matches!(got, Err(PlacementError::Missing { rank: 0, .. }));

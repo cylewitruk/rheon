@@ -20,8 +20,8 @@ use std::{
 use rheon::{
     Backend, Dense, Engine, Error, Result,
     builder::{
-        BuildError, BuildResult, MakeRequesting, MakeServing, Requesting, Served, ServingLink,
-        link::MakeLink,
+        BuildError, BuildResult, LinkedExperts, MakeRequesting, MakeServing, Requesting, Served,
+        ServingLink, link::MakeLink,
     },
     cpu,
     error::Cause,
@@ -499,7 +499,7 @@ fn two_ranks(
                 .serve_experts()
         });
         let routing = builder()
-            .routing_over(To(address, dies[0]), |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(To(address, dies[0]))))
             .with_settings(settings(changes))
             .build()
             .and_then(|mut ready| {

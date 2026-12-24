@@ -7,6 +7,7 @@ use std::{sync::Arc, thread};
 
 use rheon::{
     CombineOrder, Dense, Engine, ExpertCatalog, Sequence, Set, TensorFile,
+    builder::LinkedExperts,
     cpu::Backend,
     decoder::{
         Gated, NGrams, Scaled, StreamJoin, Table,
@@ -457,7 +458,7 @@ fn a_model_of_every_newer_piece_composed_in_code_is_the_one_made_by_hand_alone_a
         let routing = Engine::composed(spec())
             .with_tensors(Tensors::of(&file).stored_as::<Dense>())
             .using_backend(Backend::new())
-            .routing_over(vec![ask], |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(vec![ask])))
             .with_settings(settings(8, &["placement.helper_share=0.5"]))
             .build()
             .and_then(|mut ready| {

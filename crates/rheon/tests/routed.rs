@@ -17,7 +17,7 @@ use jaccl_rs::fake::{Fabric, Stage};
 use rheon::{
     Dense, Engine, Error, Result,
     builder::{
-        BuildError, BuildResult, Ready, Served,
+        BuildError, BuildResult, LinkedExperts, Ready, Served,
         placement::{HelperShare, PlacementError},
     },
     cpu,
@@ -147,8 +147,8 @@ fn alone() -> Gave {
 /// Requests each link of a routing rank `$ready` has sent so far, by builder rank.
 macro_rules! asked {
     ($ready:expr) => {{
-        let (counts, _) = $ready.exchanges();
-        (counts.into_iter())
+        let ranks = $ready.counts().ranks;
+        (ranks.into_iter())
             .map(|(rank, counts)| (rank, counts.traffic.requests.load(Ordering::Relaxed)))
             .collect::<BTreeMap<u16, u64>>()
     }};
@@ -179,10 +179,15 @@ fn ranks(
                         .with_settings(settings(&changes));
                     let mut ready = match place {
                         Place::Written(placed) => builder
-                            .routing_over(links, |ranks| ranks.placed_by(placed))
+                            .with_experts(|experts| {
+                                experts.provided_by(LinkedExperts::over(links).placed_by(placed))
+                            })
                             .build()?,
                         Place::Shared => builder
-                            .routing_over(links, |ranks| ranks.placed_by(HelperShare))
+                            .with_experts(|experts| {
+                                experts
+                                    .provided_by(LinkedExperts::over(links).placed_by(HelperShare))
+                            })
                             .build()?,
                     };
                     let built = asked!(ready);

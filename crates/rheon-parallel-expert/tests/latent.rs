@@ -28,7 +28,7 @@ use rheon_layers::{
     base::{Add as _, Elementwise as _, Linear},
     moe::{ByParts, ExpertSteps, Formula, RunsExperts, Steps, Unary, Values, request},
 };
-use rheon_parallel_expert::{ExpertParallel, Placement, unpack};
+use rheon_parallel_expert::{ExpertParallel, Linked, Placement, unpack};
 use rheon_transport::{
     Requests,
     inproc::{self, Requester},
@@ -690,7 +690,7 @@ fn on_ranks<G: Guesses>(
     let pass = ExpertParallel::<Backend, Latent, _, _>::new(
         Arc::new(Backend::new()),
         placement,
-        links,
+        Arc::new(Linked::new(links)),
         Arc::clone(&own),
     )
     .guessing(guesses(own));

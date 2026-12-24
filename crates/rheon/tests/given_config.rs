@@ -13,7 +13,7 @@ use std::{assert_matches, fs, path::Path, thread};
 
 use rheon::{
     Dense, Engine,
-    builder::{BuildError, BuildResult, ExpertChoices, ModelError, Served},
+    builder::{BuildError, BuildResult, ExpertChoices, LinkedExperts, ModelError, Served},
     chat::{Format as _, testing as made},
     cpu::Backend,
     family::{ConfigSource, Tensors},
@@ -314,7 +314,7 @@ fn two_ranks(
             .using_backend(Backend::new())
             .with_settings(preset());
         let routing = sourced(builder, lead_config)
-            .routing_over(requester, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);

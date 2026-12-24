@@ -70,7 +70,7 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
     .using_backend(Backend::new())
     .with_settings(lead_settings)
-    .routing_over(requester, |ranks| ranks)
+    .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
     .build()?;
 ```
 

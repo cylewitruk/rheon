@@ -125,7 +125,8 @@ fn copied_and_placed_peers() {
                 assert_eq!(incoming.bytes(), bytes);
                 serves.reply(incoming, &reply(&bytes)).unwrap();
 
-                asks.wait_landed(landing, until(), || ()).unwrap();
+                asks.wait_landed(landing, until(), || (), |error| error)
+                    .unwrap();
                 assert_eq!(landed(&placed), reply(&bytes));
                 drop(placed);
 
@@ -149,9 +150,14 @@ fn replies_land_where_a_place_says_and_requests_are_read_where_they_landed() {
         let (landing, placed) = land(&asks, n).unwrap();
         // It is told of before what reads it goes on.
         let mut told = false;
-        asks.wait_landed(landing, until(), || {
-            told = placed.done().poll().is_none();
-        })
+        asks.wait_landed(
+            landing,
+            until(),
+            || {
+                told = placed.done().poll().is_none();
+            },
+            |error| error,
+        )
         .unwrap();
         assert!(told, "{n}");
         assert_eq!(landed(&placed), reply(&request(n)), "{n}");
@@ -180,11 +186,13 @@ fn a_request_without_a_free_part_or_a_fit_is_left_to_copy() {
     assert_eq!(asks.counts().unwrap().no_part.load(Ordering::Relaxed), 1);
     let serving = serve(serves);
     for (landing, _) in landings {
-        asks.wait_landed(landing, until(), || ()).unwrap();
+        asks.wait_landed(landing, until(), || (), |error| error)
+            .unwrap();
     }
     // The parts are free again once their replies are in.
     let (landing, _placed) = land(&asks, 5).unwrap();
-    asks.wait_landed(landing, until(), || ()).unwrap();
+    asks.wait_landed(landing, until(), || (), |error| error)
+        .unwrap();
     asks.stop(None).unwrap();
     serving.join().unwrap();
 }
@@ -199,7 +207,8 @@ fn replies_held_take_every_credit_until_one_is_let_go() {
     let mut held = Vec::new();
     for n in 0..30 {
         let (landing, placed) = land(&asks, n).unwrap();
-        asks.wait_landed(landing, until(), || ()).unwrap();
+        asks.wait_landed(landing, until(), || (), |error| error)
+            .unwrap();
         held.push(placed);
     }
     assert!(land(&asks, 30).is_none());
@@ -212,7 +221,8 @@ fn replies_held_take_every_credit_until_one_is_let_go() {
     // One let go: the next lands.
     drop(held.pop());
     let (landing, placed) = land(&asks, 31).unwrap();
-    asks.wait_landed(landing, until(), || ()).unwrap();
+    asks.wait_landed(landing, until(), || (), |error| error)
+        .unwrap();
     assert_eq!(landed(&placed), reply(&request(31)));
     assert!(
         held.iter()
@@ -235,18 +245,26 @@ fn a_reply_that_fails_fails_its_landing_with_its_reason() {
         serves
     });
     let (landing, placed) = land(&asks, 9).unwrap();
+    // It isn't told of a reply that landed, and both get what it makes of the failure.
     let told = || panic!("told of a reply that failed");
-    let failed = asks.wait_landed(landing, until(), told).unwrap_err();
+    let named = |error| Error::Rank {
+        rank: 3,
+        operation: "land",
+        source: Box::new(error),
+    };
+    let failed = asks.wait_landed(landing, until(), told, named).unwrap_err();
     let completion = placed.done().wait_host().unwrap_err();
     for error in [failed, completion] {
         assert!(error.fault().is_none());
+        assert!(error.to_string().contains("rank 3: land"), "{error}");
         assert_matches!(error.primary(), Error::Transport(TransportError::Rejected(why)) if why == "no such expert");
     }
     drop(placed);
 
     let answering = serve(serving.join().unwrap());
     let (next, placed) = land(&asks, 10).unwrap();
-    asks.wait_landed(next, until(), || ()).unwrap();
+    asks.wait_landed(next, until(), || (), |error| error)
+        .unwrap();
     assert_eq!(landed(&placed), reply(&request(10)));
     drop(placed);
     asks.stop(None).unwrap();
@@ -300,7 +318,8 @@ fn a_reply_held_past_the_links_end_is_let_go_after() {
         serves.close(until()).unwrap();
     });
     let (landing, placed) = land(&asks, 5).unwrap();
-    asks.wait_landed(landing, until(), || ()).unwrap();
+    asks.wait_landed(landing, until(), || (), |error| error)
+        .unwrap();
     asks.stop(None).unwrap();
     serving.join().unwrap();
     asks.close(until()).unwrap();
@@ -317,7 +336,8 @@ fn a_landing_whose_peer_goes_is_lost_and_tells_its_reader_so() {
     // Waits without a deadline, so that only the peer's going can end them; a watchdog bounds the test.
     let (done, results) = mpsc::channel();
     thread::spawn(move || {
-        done.send(asks.wait_landed(landing, None, || ())).unwrap();
+        done.send(asks.wait_landed(landing, None, || (), |error| error))
+            .unwrap();
         done.send(placed.done().wait_host()).unwrap();
         done.send(asks.submit(5, &[0; 8], 8, None).map(drop))
             .unwrap();

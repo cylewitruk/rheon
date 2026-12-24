@@ -11,6 +11,9 @@ or another host's disks and GPU should share the work; the split changes no byte
   crates know nothing of it. A guesser on any rank is shown the rows a layer's router read, by what they are; what the others
   acknowledged of theirs (`Peers`, `ExpertParallel::told`) is checked as each plan's layers are split. A pass that is never told
   checks no other rank's guesser: its caller owns that, as the builder does through the handshake.
+- **`Provides`** is what gets the experts of other targets run: `Linked` asks other ranks over links, and `()` has none. A crate with
+  another way to run them implements it, and `Underway` for a share that was sent, as
+  [`halves.rs`](../../examples/foreign-expert/src/halves.rs) does.
 - **`serve`** (and `serve_with`, `serve_in_place`, `serve_by`) is a serving rank's loop: it answers requests with its own store.
 - **`Placement`** names the routing rank and, by layer, the rank that runs each expert (`new`, or `by_rule`). The builder makes it
   with what assigns experts (`rheon::builder::placement::AssignExperts`, by default `HelperShare`; `ByUse` places the most picked
@@ -38,12 +41,13 @@ let (requester, link) = inproc::link();
 thread::spawn(move || rheon_parallel_expert::serve(&link, &backend, &queue, &catalog, &store));
 // `links`: each serving rank's requester, by its number.
 let placement = Placement::by_rule(0, counts, |key| key.expert % ranks);
-let pass = ExpertParallel::<Backend, X, _, _>::new(Arc::new(Backend::new()), placement, links, own_store);
+let provider = Arc::new(Linked::new(links));
+let pass = ExpertParallel::<Backend, X, _, _>::new(Arc::new(Backend::new()), placement, provider, own_store);
 let passes = ((), pass);
 passes.run(&mut plan)?;
 ```
 
-Through the builder, `routing_over(links, |ranks| ranks.placed_by(…))` on the routing rank and `serving_over(link)` on each other.
+Through the builder, `provided_by(LinkedExperts::over(links).placed_by(…))` on the routing rank and `serving_over(link)` on each other.
 The rest is in [the crate's documentation](src/lib.rs).
 
 ### Its suites
@@ -53,10 +57,10 @@ What the pass must do for any model with routed experts is a suite behind `testi
 
 | Macro | Subject | Tests |
 | ---- | ---- | ---- |
-| `ranks_suite!(s)`, or `links_suite!(s, links)` over other `Links` | `Routed`: the experts' catalog, a store, the model sharing its store with the pass, its routers as `Gate`s, `top`, and a clearance of its own if its routes round | Ranks give one rank's tokens however experts are placed, replies come late or fail; a whole prompt then decoding; one rank plans as the plain engine; each gate picks what its route picks; experts guessed ahead change nothing |
+| `ranks_suite!(s)`, or `links_suite!(s, links)` over other `Links` | `Routed`: the experts' catalog, a store, the model sharing its store with the pass, its routers as `Gate`s, `top`, and a clearance of its own if its routes round | Ranks give one rank's tokens however experts are placed, replies come late or fail; a whole prompt then decoding; one rank plans as the plain engine; each gate picks what its route picks; experts guessed ahead change nothing; a step that fails once shares are under way, or whose rows are too few, leaves the next one's bytes as they were |
 | `drafting_ranks_suite!(s)` | `RoutedDrafting`: the same model guessing its next token | Both guesses, on both ranks and one; each guesser runs |
 | `backward_suite!(s)` | `Trained`: any `Subject`, saying whether its plans have experts and a layer that guesses | Every trained stage of a prompt's trunk has a backward, and a layer that guesses none, on 1, 2 and 3 ranks where there are experts, with the same sums |
-| `landing_suite!(s, links)` | `Routed`, over `landing::Landed` links | Replies that land give one rank's tokens |
+| `landing_suite!(s, links)` | `Routed`, over `landing::Landed` links | Replies that land give one rank's tokens, also after a step that failed while one was under way |
 | `needed_suite!(s)` | `rheon-predict`'s guesser `Subject` | What a request needs takes the store's room before a guess |
 
 ```rust,ignore

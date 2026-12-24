@@ -15,6 +15,7 @@ use rheon_predict::{Far, Lookahead};
 use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_sched_single::testing::{Subject, prompt};
 
+use super::failing::{At, fails_at};
 use super::{
     Counts as _, How, Links, Over, Routed, Split, Talk, all_of_the_next, answered, conversation,
     experts, layers, lookahead, near, one_step, placed, plain, plain_engine, plain_engine_with,
@@ -156,6 +157,15 @@ pub fn a_failed_reply_fails_the_read_and_a_retry_gives_the_same<S: Routed, K: Li
     assert_eq!(conversation(subject, &mut engine), want);
     drop(engine);
     answered(&links, servers);
+}
+
+/// A step that fails once shares are under way, as another is sent, as work for this rank is recorded, as rows are received or as too few
+/// are, keeps nothing and leaves nothing: the next give the single rank's bytes.
+pub fn a_step_that_fails_after_sending_leaves_nothing_behind<S: Routed, K: Links<S::Backend>>(
+    over: &Over<S, K>,
+) {
+    let stages = [At::Sending, At::Here, At::Receiving, At::Short];
+    fails_at::<S, K, Copied>(over, &stages);
 }
 
 /// One rank alone, with no links and no guesser, lands its steps as the plain engine does.

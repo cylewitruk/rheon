@@ -9,7 +9,8 @@
 use rheon::testing::rejection;
 use rheon::{
     builder::{
-        BuildError, ModelError, TextError, parts::AgreementError, placement::PlacementError,
+        BuildError, LinkedExperts, ModelError, TextError, parts::AgreementError,
+        placement::PlacementError,
     },
     ranks::RankError,
     records::RecordError,
@@ -41,7 +42,7 @@ use rheon::{
     experts_store::{Resident, SourceReader, Ways},
     family::Tensors,
     ir::{Block, Observed, PlanCtx, StepPlan, StepShape},
-    parallel_expert::{ExpertParallel, Placement},
+    parallel_expert::{ExpertParallel, Linked, Placement},
     pass::Pass as _,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
@@ -505,7 +506,7 @@ fn two_ranks(
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
             .using_backend(Backend::new())
             .with_settings(lead_settings)
-            .routing_over(requester, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
@@ -635,10 +636,13 @@ fn fails_after_linking(
         let routing = match text {
             Some(text) => (builder
                 .with_text_from(text)
-                .routing_over(link, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(link)))
                 .build())
             .map(drop),
-            None => builder.routing_over(link, |ranks| ranks).build().map(drop),
+            None => builder
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(link)))
+                .build()
+                .map(drop),
         };
         (routing, serving.join().unwrap())
     });
@@ -671,7 +675,9 @@ fn a_fault_releases_the_peer_before_closing_the_link() {
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
             .using_backend(Backend::new())
             .with_settings(settings(&[]))
-            .routing_over(Watched(asks, Arc::clone(&seen)), |ranks| ranks)
+            .with_experts(|experts| {
+                experts.provided_by(LinkedExperts::over(Watched(asks, Arc::clone(&seen))))
+            })
             .build()
             .unwrap();
 
@@ -872,7 +878,7 @@ fn ranks_take_text_on_the_rank_that_routes() {
             .using_backend(Backend::new())
             .with_settings(settings(&[]))
             .with_text()
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
             .unwrap();
         let report = ready.run(&request("Say hello."), |_| {}).unwrap();
@@ -949,7 +955,7 @@ fn a_guesser_is_shown_the_made_up_models_router_rows_with_no_operand_of_their_ow
             let pass = ExpertParallel::<Backend, testing::Experts, _, ()>::new(
                 Arc::new(Backend::new()),
                 placement.clone(),
-                links,
+                Arc::new(Linked::new(links)),
                 (),
             );
             if shown {

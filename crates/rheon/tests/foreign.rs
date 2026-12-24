@@ -13,6 +13,7 @@ use rheon::{
     ExpertCatalog, ExpertKey, ExpertStore, Files, FromFiles, LayerNames, Listed, QuantFormat,
     Result, TensorDesc, TensorFile, TensorSource, Unchanged,
     builder::{
+        LinkedExperts,
         guesser::Routers,
         parts::AgreementError,
         tensors::{FormatError, VisitForm, find_form},
@@ -237,7 +238,9 @@ fn ranks_read_each_others_config_as_their_family_reads_its_own() {
     let (asks, answers) = inproc::link();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| builder().serving_over(answers).serve_experts());
-        let built = builder().routing_over(asks, |ranks| ranks).build();
+        let built = builder()
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+            .build();
         let got = built.and_then(|mut ready| {
             let got = said(ready.engine(), &PROMPT, NEW);
             ready.finish(Ok(got)).map_err(Into::into)
@@ -266,7 +269,8 @@ fn ranks_agree_on_what_a_family_calls_its_arithmetic() {
             let serving = builder("model.clamp=2.5").serving_over(answers);
             serving.serve_experts().map(drop)
         });
-        let built = builder("model.clamp=1.5").routing_over(asks, |ranks| ranks);
+        let built = builder("model.clamp=1.5")
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)));
         let routed = built
             .build()
             .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));

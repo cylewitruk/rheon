@@ -6,7 +6,7 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{BuildError, ModelError, TextError},
+    builder::{BuildError, LinkedExperts, ModelError, TextError},
     ranks::RankError,
     records::RecordError,
 };
@@ -106,10 +106,13 @@ fn fails_after_linking(
         let routing = match text {
             Some(text) => (builder
                 .with_text_from(text)
-                .routing_over(link, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(link)))
                 .build())
             .map(drop),
-            None => builder.routing_over(link, |ranks| ranks).build().map(drop),
+            None => builder
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(link)))
+                .build()
+                .map(drop),
         };
         (routing, serving.join().unwrap())
     });
@@ -230,7 +233,9 @@ fn ranks(
                 })
             })
             .collect();
-        let got = routing().routing_over(asks, |ranks| ranks).build();
+        let got = routing()
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+            .build();
         let got = got.and_then(|mut ready| {
             let got = picks(ready.engine(), &prompt, 8);
             ready.finish(Ok(got)).map_err(Into::into)
@@ -408,7 +413,7 @@ fn ranks_rounding_natively_agree_on_the_configs_they_read() {
                 .serve_experts()
         });
         let ready = built(&glm5.0, &lead, ConfigSource::Read)
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build();
         let got = ready.and_then(|mut ready| {
             let got = picks(ready.engine(), &LONG, 8);

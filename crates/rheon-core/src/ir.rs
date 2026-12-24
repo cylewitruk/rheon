@@ -317,7 +317,7 @@ pub enum Block {
         /// Whether the shared expert's output is a term of the experts' sum, before it rounds: a last input.
         shared: bool,
     },
-    /// Splits a route into `parts` sets of picks (local first, then one per peer).
+    /// Splits a route into `parts` sets of picks (local first, then one per target).
     Dispatch {
         /// Layer index.
         layer: u16,
@@ -333,12 +333,12 @@ pub enum Block {
         /// The rows the layer's router read, which its guesser is shown.
         observed: Observed,
     },
-    /// Sends picks to a peer and receives its per-pick outputs.
+    /// Has another target run picks, whose per-pick outputs come back.
     Exchange {
         /// Layer index.
         layer: u16,
-        /// Peer rank.
-        peer: u16,
+        /// The target, by its number.
+        target: u16,
         /// As in the block it was split from.
         arithmetic: RecordArithmetic,
     },
@@ -1091,6 +1091,14 @@ impl<B: Backend> Bindings<B> {
     /// `value`'s buffer.
     pub fn buffer(&self, value: ValueId) -> Result<&B::Buffer> {
         match self.get(value)? {
+            Bound::Buffer(buffer) => Ok(buffer),
+            _ => Err(unbound(value, BindingError::Buffer)),
+        }
+    }
+
+    /// Removes and returns `value`'s buffer, to pass it as `&mut`.
+    pub fn take_buffer(&mut self, value: ValueId) -> Result<B::Buffer> {
+        match self.take(value)? {
             Bound::Buffer(buffer) => Ok(buffer),
             _ => Err(unbound(value, BindingError::Buffer)),
         }

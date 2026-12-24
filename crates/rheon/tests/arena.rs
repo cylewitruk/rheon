@@ -22,6 +22,7 @@ use rheon::{
     Blocks, BufferWriter as _, DType, Engine, Error, ExpertCatalog, ExpertKey, ExpertStore,
     Experts, Fill, Lease, Priority, Resource, Result, Slot, SlotStatus,
     builder::{
+        LinkedExperts,
         placement::{AssignExperts, Held, Owners},
         sections::SourceSettings,
         store::{Disks, ExpertFiles, Made, MakeReader as _, MakeStore},
@@ -495,7 +496,9 @@ macro_rules! over_ranks {
                 .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
                 .using_backend($backend)
                 .with_experts(|experts| experts.cached_in(arenas[0].clone()))
-                .routing_over(asks, |ranks| ranks.placed_by(Written(placed.into())))
+                .with_experts(|experts| {
+                    experts.provided_by(LinkedExperts::over(asks).placed_by(Written(placed.into())))
+                })
                 .with_settings(settings(Some(rooms[0])))
                 .build()
                 .unwrap();

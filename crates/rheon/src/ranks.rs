@@ -1,17 +1,16 @@
 //! Ranks, for any architecture, backend, store and link: [`routing`] is the rank that runs the conversation, which splits the experts
-//! with [`ExpertParallel`] over links to the other ranks and tells them the placement; [`serving`] is a rank that runs experts for it.
-//! There may be any number of these.
+//! with [`ExpertParallel`] over what provides the others' and tells it the placement; [`serving`] is a rank that runs experts for it over
+//! a link. There may be any number of these.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use rheon_core::{
     Architecture, Backend, Drive, Error, Expert as _, ExpertCatalog, ExpertStore, Experts, Guesses,
-    ReadBack, Result, SequenceState, TransportError,
-    error::Cause,
+    ReadBack, Result, SequenceState,
     ir::{Scored, StepShape},
     observed_by,
 };
@@ -20,11 +19,11 @@ use rheon_layers::{
     moe::{MoeCombine, RunsExperts},
 };
 use rheon_parallel_expert::{
-    Acknowledged, Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Has, Marks, Peers,
-    Placement, Reads, Told,
+    Acknowledged, Answers, ExpertParallel, ExpertTensors, Has, Marks, Peers, Placement, Provides,
+    Reads, Told, finish_when_free,
 };
 use rheon_sched_single::{Engine, Settings, SettingsError};
-use rheon_transport::{Requests, Serves, once_free};
+use rheon_transport::Serves;
 
 /// Configuration or execution failure while starting a routing rank.
 #[derive(Debug, thiserror::Error)]
@@ -40,9 +39,6 @@ pub enum RoutingError {
 /// Failures setting up or releasing an expert rank.
 #[derive(Debug, thiserror::Error)]
 pub enum RankError {
-    /// A link remained in use through its close deadline.
-    #[error("a link still used when it was to close")]
-    Held,
     /// Routing stopped before placement.
     #[error("the rank that routes stopped first")]
     Stopped,
@@ -57,97 +53,94 @@ pub enum RankError {
 /// How long a rank's shutdown may take: stopping its links, waiting for them to be let go of, and closing them.
 pub const SHUTDOWN: Duration = Duration::from_secs(60);
 
-/// The engine of a rank that routes, with its experts split by a placement, its replies coming back as `M` says, choosing by slot
+/// The engine of a rank that routes, with its experts split by a placement, those that aren't its own provided by `P`, choosing by slot
 /// `C`.
-pub type Split<B, A, L, S, G, M = Copied, C = OnHost> = Engine<
+pub type Split<B, A, P, S, G, C = OnHost> = Engine<
     B,
     A,
-    ExpertParallel<B, <A as Architecture<B>>::Experts, Arc<L>, Arc<S>, G, M>,
+    ExpertParallel<B, <A as Architecture<B>>::Experts, P, Arc<S>, G>,
     <B as Backend>::Queue,
     (),
     C,
 >;
 
-/// The rank that routes: its engine, the links to the others, and where the exchanges spend their time.
-pub struct Routing<B, A, L, S, G, M = Copied, C = OnHost>
+/// The rank that routes: its engine, what provides the experts it doesn't run, and where the exchanges spend their time.
+pub struct Routing<B, A, P, S, G, C = OnHost>
 where
     B: Backend,
     A: Drive<B>,
-    L: Requests,
-    M: Exchange<B, Arc<L>>,
+    P: Provides<B>,
 {
-    engine: Split<B, A, L, S, G, M, C>,
-    links: BTreeMap<u16, Arc<L>>,
+    engine: Split<B, A, P, S, G, C>,
+    provider: Arc<P>,
     marks: Arc<Marks>,
-    /// Set once the peers have been notified, independently of closing links.
+    /// Set once the provider has been told to stop, independently of its end.
     released: bool,
 }
 
 /// Construction of a routing rank, before it can serve requests.
 pub type RoutingResult<T> = std::result::Result<T, RoutingError>;
 
-/// Puts the rank that routes together: splits `model`'s experts by `placement` over `links`, this rank's from `store`, telling
-/// `guesses` what each layer asked for and saw; makes the engine, choosing on the host; then tells each other rank its number, that of
-/// its link, and the placement. If it fails, the caller gives every link up ([`give_up`]).
+/// Puts the rank that routes together: splits `model`'s experts by `placement`, this rank's from `store`, the others' by `provider`,
+/// telling `guesses` what each layer asked for and saw; makes the engine, choosing on the host; then has `provider` tell the placement. If
+/// it fails, the caller gives the provider up ([`give_up`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts of a rank, until the builder"
 )]
-pub fn routing<B, A, L, S, G, M>(
+pub fn routing<B, A, P, S, G>(
     backend: Arc<B>,
     model: (A, A::Config, A::State),
     queue: B::Queue,
     placement: Placement,
-    links: BTreeMap<u16, Arc<L>>,
+    provider: Arc<P>,
     store: Arc<S>,
     guesses: G,
     settings: Settings,
-) -> RoutingResult<Routing<B, A, L, S, G, M>>
+) -> RoutingResult<Routing<B, A, P, S, G>>
 where
     B: Backend + BestTokens + ReadBack + MoeCombine,
     A: Drive<B>,
     <A::State as SequenceState>::Checkpoint: Clone,
-    L: Requests + 'static,
+    P: Provides<B>,
     S: ExpertStore<B> + 'static,
     G: Guesses + 'static,
-    M: Exchange<B, Arc<L>>,
     <A::Experts as Experts>::By: RunsExperts<B, A::Experts>,
 {
-    let parts = (placement, links, store, guesses);
+    let parts = (placement, provider, store, guesses);
     routing_on(backend, model, queue, parts, settings, OnHost)
 }
 
 /// As [`routing`], the engine choosing by slot `on`.
-pub fn routing_on<B, A, L, S, G, M, C>(
+pub fn routing_on<B, A, P, S, G, C>(
     backend: Arc<B>,
     (model, config, state): (A, A::Config, A::State),
     queue: B::Queue,
-    (placement, links, store, guesses): (Placement, BTreeMap<u16, Arc<L>>, Arc<S>, G),
+    (placement, provider, store, guesses): (Placement, Arc<P>, Arc<S>, G),
     settings: Settings,
     on: C,
-) -> RoutingResult<Routing<B, A, L, S, G, M, C>>
+) -> RoutingResult<Routing<B, A, P, S, G, C>>
 where
     B: Backend + BestTokens + ReadBack + MoeCombine,
     C: ChoosingOn<B>,
     A: Drive<B>,
     <A::State as SequenceState>::Checkpoint: Clone,
-    L: Requests + 'static,
+    P: Provides<B>,
     S: ExpertStore<B> + 'static,
     G: Guesses + 'static,
-    M: Exchange<B, Arc<L>>,
     <A::Experts as Experts>::By: RunsExperts<B, A::Experts>,
 {
     let told = placement.clone();
-    let pass = ExpertParallel::<B, A::Experts, _, _, (), M>::exchanging(
+    let pass = ExpertParallel::<B, A::Experts, _, _>::new(
         Arc::clone(&backend),
         placement,
-        links.clone(),
+        Arc::clone(&provider),
         store,
     )
     .guessing(guesses);
     let marks = pass.marks();
     let engine = Engine::new(backend, model, config, state, queue, pass, settings, ())?;
-    let acknowledged = rheon_parallel_expert::tell(&links, &told)?;
+    let acknowledged = provider.placed(&told)?;
     let engine = engine.choosing(on);
 
     // Each plan's layers are checked against what the others' guessers observe and the rows each layer's experts read: once now,
@@ -165,58 +158,29 @@ where
     Ok(Routing {
         released: false,
         engine,
-        links,
+        provider,
         marks,
     })
 }
 
-/// Aborts every link of `links` for `error` and stops each that isn't stopped yet, so that the ranks at their other ends return at
-/// once, and closes each with `close` once nothing else holds it, for a rank that routes that failed before it ran. Whatever that
-/// comes to, `error` is returned.
-pub fn give_up<L: Requests, T, E: std::fmt::Display>(
-    links: impl IntoIterator<Item = Arc<L>>,
-    close: impl Fn(L, Option<Instant>) -> Result<()>,
+/// Gives `provider` up for `error`, for a rank that routes that failed before it ran, so that whoever waits for it returns at once, and
+/// ends it. Whatever that comes to, `error` is returned.
+pub fn give_up<B: Backend, P: Provides<B>, T, E: std::fmt::Display>(
+    provider: Arc<P>,
     error: E,
 ) -> Result<T, E> {
-    let until = Instant::now() + SHUTDOWN;
-    let links: Vec<_> = links.into_iter().collect();
-    let why = error.to_string();
-    for link in &links {
-        link.abort(&why);
-    }
-    for link in &links {
-        drop(link.stop(Some(until)));
-    }
-    for link in links {
-        drop(close_when_free(link, until, &close));
-    }
+    rheon_parallel_expert::give_up(provider, &error.to_string(), SHUTDOWN);
     Err(error)
 }
 
-/// Closes `link` with `close` by `until`, once nothing else holds it.
-fn close_when_free<L: Requests>(
-    link: Arc<L>,
-    until: Instant,
-    close: impl Fn(L, Option<Instant>) -> Result<()>,
-) -> Result<()> {
-    let owned = once_free(link, Some(until)).map_err(|held| {
-        // Still held, so not closed: what shares its fate mustn't wait for it.
-        let why = RankError::Held;
-        held.abort(&why.to_string());
-        Error::Transport(TransportError::DeadlineLost(Cause::new(why)))
-    })?;
-    close(owned, Some(until))
-}
-
-impl<B, A, L, S, G, M, C> Routing<B, A, L, S, G, M, C>
+impl<B, A, P, S, G, C> Routing<B, A, P, S, G, C>
 where
     B: Backend,
     A: Drive<B>,
-    L: Requests,
-    M: Exchange<B, Arc<L>>,
+    P: Provides<B>,
 {
     /// The engine.
-    pub const fn engine(&mut self) -> &mut Split<B, A, L, S, G, M, C> {
+    pub const fn engine(&mut self) -> &mut Split<B, A, P, S, G, C> {
         &mut self.engine
     }
 
@@ -225,49 +189,43 @@ where
         &self.marks
     }
 
+    /// What provides the experts that aren't this rank's own.
+    pub fn provider(&self) -> &P {
+        &self.provider
+    }
+
     /// Abort and stop the peers while the engine remains available for inspection.
     pub fn release_peers(&mut self, cause: &Error) {
         // The original execution failure takes precedence over a failed stop.
         drop(self.stop(Some(cause), Instant::now() + SHUTDOWN));
     }
 
-    /// Notify every peer at most once, sharing the deadline across links.
+    /// Notify every peer at most once, sharing the deadline across them.
     fn stop(&mut self, failure: Option<&Error>, until: Instant) -> Result<()> {
         if self.released {
             return Ok(());
         }
         self.released = true;
         if let Some(error) = failure {
-            let why = error.to_string();
-            for link in self.links.values() {
-                link.abort(&why);
-            }
+            self.provider.abort(&error.to_string());
         }
-        self.links
-            .values()
-            .map(|link| link.stop(Some(until)))
-            .fold(Ok(()), Result::and)
+        self.provider.stop(Some(until))
     }
 
-    /// Ends the rank after a run that came to `outcome`: aborts every link first if the run failed, so that no other rank waits for
-    /// it; tells every other rank that no more requests come, and closes each link with `close` once the engine has let go of it, all by
-    /// one deadline. Every step is tried; the first failure is returned, the run's first, then the stop's, then the closes'.
-    pub fn finish<T>(
-        mut self,
-        outcome: Result<T>,
-        close: impl Fn(L, Option<Instant>) -> Result<()>,
-    ) -> Result<T> {
+    /// Ends the rank after a run that came to `outcome`: has the provider fail what waits for this rank first if the run failed, tells it
+    /// that no more requests come, and ends it once the engine has let go of it, all by one deadline. Every step is tried; the first
+    /// failure is returned, the run's first, then the stop's, then the end's.
+    pub fn finish<T>(mut self, outcome: Result<T>) -> Result<T> {
         let until = Instant::now() + SHUTDOWN;
         let stopped = self.stop(outcome.as_ref().err(), until);
-        let Self { engine, links, .. } = self;
-        // The pass's threads that wait for replies let go of the links once the engine is gone.
+        let Self {
+            engine, provider, ..
+        } = self;
         drop(engine);
-        let closed = (links.into_values())
-            .map(|link| close_when_free(link, until, &close))
-            .fold(Ok(()), Result::and);
+        let ended = finish_when_free(provider, until);
         let outcome = outcome?;
         stopped?;
-        closed.map(|()| outcome)
+        ended.map(|()| outcome)
     }
 }
 

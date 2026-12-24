@@ -29,7 +29,7 @@ use rheon_layers::{
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
 };
 use rheon_mixers::{Either, GatedDelta, Or};
-use rheon_parallel_expert::{ExpertParallel, Placement};
+use rheon_parallel_expert::{ExpertParallel, Linked, Placement};
 use rheon_states::{RecurrentParams, RowTensor, RowsParams, States};
 use rheon_testing::cause;
 use rheon_testing::host::HostRows;
@@ -540,7 +540,7 @@ fn experts_between_the_writer_and_its_readers_split_over_two_ranks_give_one_rank
     let pass = ExpertParallel::<Backend, Experts, _, _>::new(
         Arc::new(Backend::new()),
         placement,
-        BTreeMap::from([(1, requester)]),
+        Arc::new(Linked::new(BTreeMap::from([(1, requester)]))),
         store(&catalog, EXPERTS),
     );
     let mut split = plan();

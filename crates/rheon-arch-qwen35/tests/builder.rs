@@ -9,7 +9,7 @@ use std::{fs, path::Path, sync::Arc, thread};
 
 use rheon::{
     Backend as _, Dense, Engine, ExpertKey, QuantFormat, Sequence,
-    builder::BuildResult,
+    builder::{BuildResult, LinkedExperts},
     cpu::Backend,
     experts_store::{Resident, SourceReader, Stacked},
     family::{ConfigSource, Tensors},
@@ -219,7 +219,7 @@ fn two_qwen35_ranks_in_one_process_are_one() {
         });
         let routing = built()
             .with_settings(settings(&["placement.helper_share=0.5"]))
-            .routing_over(requester, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);

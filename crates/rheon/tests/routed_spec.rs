@@ -10,7 +10,9 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::parts::AgreementError, decoder::spec::Difference, records::RecordError,
+    builder::{LinkedExperts, parts::AgreementError},
+    decoder::spec::Difference,
+    records::RecordError,
     testing::rejection,
 };
 use std::{assert_matches, error::Error as _, path::Path, sync::Arc, thread};
@@ -664,7 +666,7 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
                 .serve_experts()
         });
         let routing = built!(spec_of::<InParts, _, _, _>(&c, &described))
-            .routing_over(requester, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
@@ -1162,7 +1164,7 @@ macro_rules! two_ranks {
                 .serve_experts()
             });
             let routing = sourced(built(lead, &lead_tensors, $lead_settings), $lead_source)
-                .routing_over(requester, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
                 .build()
                 .and_then(|mut ready| {
                     let got = picks(ready.engine(), &PROMPT, NEW);
@@ -1560,7 +1562,7 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
                     .serve_experts()
             });
             let routing = built!(with_records(&c), &lead)
-                .routing_over(requester, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
                 .build()
                 .and_then(|mut ready| {
                     let got = picks(ready.engine(), &PROMPT, NEW);

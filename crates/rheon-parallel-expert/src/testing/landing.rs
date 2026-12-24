@@ -1,13 +1,21 @@
 //! Replies that land where the device reads them give the single rank's tokens; with two peers, one's replies land and the
 //! other's are copied, as one lands a combine.
 
-use std::{collections::BTreeMap, sync::Arc, thread};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::Ordering},
+    thread,
+};
 
 use rheon_core::{Backend as _, ExpertKey, Pins};
 use rheon_layers::moe::MoeCombinePlaced;
 use rheon_transport::{Lands, Requests as _, ServesInPlace};
 
-use super::{Links, Over, Routed, Split, conversation, placed, plain, split};
+use super::{
+    Links, Over, Routed, Split, conversation,
+    failing::{At, fails_at},
+    placed, plain, split,
+};
 use crate::Landing;
 
 /// Links whose replies land, and whose requests are read where they landed: what they count.
@@ -55,7 +63,8 @@ where
         let mut engine: Split<S, Arc<K::Link>, (), Landing> =
             split::<S, _, _, Landing>(subject.shared(), &placement, kept.collect(), |_| ());
         assert_eq!(conversation(subject, &mut engine), want, "{ranks} ranks");
-        let policy = engine.passes().copied_by_policy();
+        let policy = engine.passes().provider().copied_by_policy();
+        let policy = policy.load(Ordering::Relaxed);
         // Each is marked before what it lets go on, so all are once the last step has ended.
         let kept = engine.passes().marks().answers().kept;
         drop(engine);
@@ -73,4 +82,21 @@ where
         );
         assert_eq!(policy > 0, ranks > 2, "{ranks} ranks");
     }
+}
+
+/// A step that fails once a share whose rows land is under way, also as they are combined, keeps nothing and leaves nothing: the next give
+/// the single rank's tokens.
+pub fn a_step_that_fails_after_sending_leaves_no_reply_that_lands_behind<S, K>(over: &Over<S, K>)
+where
+    S: Routed<Backend: Pins + MoeCombinePlaced>,
+    K: Landed<S::Backend>,
+{
+    let stages = [
+        At::Sending,
+        At::Here,
+        At::Receiving,
+        At::Combining,
+        At::LandingTwice,
+    ];
+    fails_at::<S, K, Landing>(over, &stages);
 }

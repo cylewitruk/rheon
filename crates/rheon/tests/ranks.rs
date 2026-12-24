@@ -22,7 +22,8 @@ use rheon::{
     Backend, DType, Dense, Engine, Error, ExpertCatalog, ExpertKey, Experts, Result, TensorFile,
     TransportError,
     builder::{
-        BuildError, BuildResult, MakeRequesting, Ready, Requesting, Served, StoreError,
+        BuildError, BuildResult, LinkedExperts, MakeRequesting, Ready, Requesting, Served,
+        StoreError,
         link::MakeLink,
         parts::{AgreementError, ExpertError},
         placement::{AssignExperts, ByUse, Held, HelperShare, Owners, PlacementError},
@@ -134,7 +135,9 @@ macro_rules! over_ranks {
                 .with_tensors(Tensors::new(lead.0, &tensors).stored_as::<$form>())
                 .using_backend(cpu::Backend::new())
                 .with_experts($choose)
-                .routing_over($link(asks), $place)
+                .with_experts(|experts| {
+                    experts.provided_by(LinkedExperts::over($link(asks)).placed_by($place))
+                })
                 .with_settings(settings(lead.1))
                 .build()
                 .and_then(|mut $ready| {
@@ -156,13 +159,9 @@ fn ranks<P: AssignExperts>(
     helpers: &[Rank<'_>],
     placed: P,
 ) -> (BuildResult<Said>, Vec<BuildResult<Served>>) {
-    over_ranks!(
-        Dense,
-        lead,
-        helpers,
-        |ranks| ranks.placed_by(placed),
-        |asks: Vec<inproc::Requester>| asks
-    )
+    over_ranks!(Dense, lead, helpers, placed, |asks: Vec<
+        inproc::Requester,
+    >| asks)
 }
 
 /// The experts `held` of each layer, of [`Config::routed`]'s six, in a folder with the rest of the model.
@@ -265,7 +264,7 @@ fn a_report_holds_each_answer_and_how_often_each_expert_was_picked() {
         Dense,
         rank,
         &[rank; 3],
-        |ranks| ranks.placed_by(Written(owners.clone())),
+        Written(owners.clone()),
         |asks| asks,
         |dir: &Path| Checkpoint::read(dir).unwrap(),
         |experts| experts,
@@ -365,7 +364,7 @@ fn a_run_is_placed_by_what_another_counted() {
             Dense,
             lead,
             &[Rank(&whole.0, &[]); 2],
-            |ranks| ranks.placed_by(ByUse),
+            ByUse,
             |asks| asks,
             |dir: &Path| Checkpoint::read(dir).unwrap(),
             |experts| experts,
@@ -583,7 +582,7 @@ fn affine_ranks(
         Affine,
         lead,
         helpers,
-        |ranks| ranks.placed_by(Written(placed.into())),
+        Written(placed.into()),
         |asks: Vec<inproc::Requester>| asks
     )
 }
@@ -685,7 +684,7 @@ fn given_ranks(
         Dense,
         lead,
         helpers,
-        |ranks| ranks,
+        HelperShare,
         |asks: Vec<inproc::Requester>| asks,
         |dir: &Path| Arc::new(Checkpoint::read(dir).unwrap()),
         |experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)),
@@ -933,7 +932,7 @@ fn an_expert_that_another_rank_describes_is_as_this_ranks_files_say() {
         let built = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&lead.0, &tensors).stored_with(Affine::from(four)))
             .using_backend(cpu::Backend::new())
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .with_settings(settings(&[]))
             .build();
         let error = built.map(drop).unwrap_err();
@@ -957,8 +956,12 @@ fn a_rank_that_routes_over_no_links_is_told_to_leave_the_step_out() {
             .using_backend(cpu::Backend::new())
     };
     let none: [inproc::Requester; 0] = [];
-    let array = builder().routing_over(none, |ranks| ranks).build();
-    let list = builder().routing_over(Vec::<inproc::Requester>::new(), |ranks| ranks);
+    let array = builder()
+        .with_experts(|experts| experts.provided_by(LinkedExperts::over(none)))
+        .build();
+    let list = builder().with_experts(|experts| {
+        experts.provided_by(LinkedExperts::over(Vec::<inproc::Requester>::new()))
+    });
     for refused in [array.map(drop), list.build().map(drop)] {
         assert_matches!(refused, Err(BuildError::NoLinks));
     }
@@ -1079,7 +1082,7 @@ fn a_link_that_breaks_at_any_message_lets_every_rank_go() {
                     .collect()
             };
             let error = refused(None, || {
-                over_ranks!(Dense, Rank(&lead.0, &[]), &helpers, |ranks| ranks, links)
+                over_ranks!(Dense, Rank(&lead.0, &[]), &helpers, HelperShare, links)
             });
             let BuildError::Rank(Error::Rank {
                 rank,
@@ -1224,13 +1227,12 @@ fn a_report_holds_each_links_counts() {
             let mut ready = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(rank.0, &tensors).stored_as::<Dense>())
                 .using_backend(cpu::Backend::new())
-                .routing_over(links, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(links)))
                 .with_settings(settings(&[]))
                 .build()
                 .unwrap();
             said(ready.engine(), &PROMPT, NEW);
-            let (counts, _) = ready.exchanges();
-            assert_eq!(counts.len(), others);
+            assert_eq!(ready.counts().ranks.len(), others);
             Ready::finish(ready, Ok(())).unwrap().1
         });
         let asked = seen.iter().map(|seen| seen.asked.load(Ordering::Relaxed));

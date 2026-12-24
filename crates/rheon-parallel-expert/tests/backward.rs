@@ -12,7 +12,7 @@ use rheon_core::{
     },
     pass::Pass as _,
 };
-use rheon_parallel_expert::{ExpertParallel, Placement};
+use rheon_parallel_expert::{ExpertParallel, Linked, Placement};
 use rheon_transport::inproc::{self, Requester};
 
 struct Kind;
@@ -29,7 +29,7 @@ impl Expert for Kind {
     }
 }
 
-type Split = ExpertParallel<Backend, Set<Kind, Dense, ()>, Requester, ()>;
+type Split = ExpertParallel<Backend, Set<Kind, Dense, ()>, Linked<Backend, Requester>, ()>;
 
 /// A routed layer whose rows come from a feed that trains: embed, feed, router, experts, shared expert, add, head, statistics.
 /// Returns the plan, and its statistics.
@@ -104,7 +104,12 @@ fn try_split_for(plan: &mut StepPlan<Backend>, ranks: u16, guesses: impl Guesses
     let owners = BTreeMap::from([(0, (0..8).map(|expert| expert % ranks).collect())]);
     let placement = Placement::new(0, owners);
     let links = (1..ranks).map(|rank| (rank, inproc::link().0)).collect();
-    let pass: Split = ExpertParallel::new(Arc::new(Backend::new()), placement, links, ());
+    let pass: Split = ExpertParallel::new(
+        Arc::new(Backend::new()),
+        placement,
+        Arc::new(Linked::new(links)),
+        (),
+    );
     pass.guessing(guesses).run(plan)
 }
 

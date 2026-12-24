@@ -11,8 +11,8 @@ use rheon::{
     Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Error, Lease, QueueId,
     ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
-    builder::BuildResult,
     builder::Served,
+    builder::{BuildResult, LinkedExperts},
     cpu,
     family::Tensors,
     layers::{
@@ -280,7 +280,7 @@ fn served_on(dir: &Path, backend: ExpertsOnly) -> (BuildResult<Vec<u8>>, BuildRe
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
             .using_backend(cpu::Backend::new())
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .with_settings(preset())
             .build()
             .and_then(|mut ready| {

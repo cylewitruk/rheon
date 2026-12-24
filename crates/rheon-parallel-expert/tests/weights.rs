@@ -28,7 +28,8 @@ use rheon_layers::{
     ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
     moe::{ExactExperts, MoeExperts, Own, RunsExperts, Swiglu, pick_order, request, swiglu_shapes},
 };
-use rheon_parallel_expert::{ExpertParallel, Placement, pack, unpack};
+use rheon_parallel_expert::{ExchangeError, ExpertParallel, Linked, Placement, pack, unpack};
+use rheon_testing::cause;
 use rheon_transport::{
     Serves as _,
     inproc::{self, Requester},
@@ -416,9 +417,13 @@ where
         catalog: Arc::clone(catalog),
         experts: of(0),
     };
-    let pass =
-        ExpertParallel::<Backend, X, _, _>::new(Arc::new(Backend::new()), placement, links, of(0))
-            .guessing(guesses);
+    let pass = ExpertParallel::<Backend, X, _, _>::new(
+        Arc::new(Backend::new()),
+        placement,
+        Arc::new(Linked::new(links)),
+        of(0),
+    )
+    .guessing(guesses);
     // In a tuple, as an engine's passes are.
     let passes = ((), pass);
     passes.run(&mut plan).unwrap();
@@ -529,7 +534,7 @@ fn a_short_reply_is_no_answer() {
         Placement::by_rule(0, [(0, catalog.layer(0).unwrap().count())], |key| {
             key.expert % 2
         }),
-        BTreeMap::from([(1, requester)]),
+        Arc::new(Linked::new(BTreeMap::from([(1, requester)]))),
         stored(&catalog, Tensors::new()),
     );
     pass.run(&mut plan).unwrap();
@@ -541,7 +546,10 @@ fn a_short_reply_is_no_answer() {
         &bytes(&[1.0, -2.0, 0.5, 3.0]),
         &routes,
     );
-    assert_matches!(made, Err(_));
+    // The failure names the rank, and what it sent.
+    let failed = made.unwrap_err();
+    assert!(failed.to_string().contains("rank 1"), "{failed}");
+    assert_matches!(cause(&failed), ExchangeError::Reply { got: 1, .. });
     let marks = pass.marks();
     assert!(marks.answers().kept.is_empty());
     assert_eq!(marks.picks(), [(0, 0, 1), (0, 1, 1)]);
@@ -758,7 +766,7 @@ fn ranks_of_plain_and_escaped_experts_give_one_plain_ranks_rows() {
         let pass = ExpertParallel::<Backend, Plain, _, _>::new(
             Arc::new(Backend::new()),
             placement,
-            links,
+            Arc::new(Linked::new(links)),
             store().unwrap(),
         );
         pass.run(&mut plan).unwrap();
@@ -922,10 +930,15 @@ mod unquantized {
 
     /// The pass over `ranks` ranks of the two layers, expert `e` on rank `e % ranks`, for what it makes of a plan: nobody serves
     /// its links, and it has no store.
-    fn rewriting(ranks: u16) -> ExpertParallel<Backend, Plain, Requester, ()> {
+    fn rewriting(ranks: u16) -> ExpertParallel<Backend, Plain, Linked<Backend, Requester>, ()> {
         let placement = Placement::by_rule(0, [(0, 8), (1, 8)], |key| key.expert % ranks);
         let links = (1..ranks).map(|rank| (rank, inproc::link().0));
-        ExpertParallel::new(Arc::new(Backend::new()), placement, links.collect(), ())
+        ExpertParallel::new(
+            Arc::new(Backend::new()),
+            placement,
+            Arc::new(Linked::new(links.collect())),
+            (),
+        )
     }
 
     /// The part of a split layer that `block` is, by its name, and the layer.

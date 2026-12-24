@@ -19,7 +19,7 @@ pub trait MakeLink: Sized {
 /// What makes the links of a rank that routes: what makes one, or an array or a [`Vec`] of such, all of one type.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't make links to other ranks",
-    label = "given to `routing_over`",
+    label = "given to `LinkedExperts::over`",
     note = "it takes a transport's value, which implements `rheon::builder::link::MakeLink`, or an array or a `Vec` of them"
 )]
 pub trait MakeLinks {
@@ -57,7 +57,7 @@ impl<L: MakeLink> MakeLinks for Vec<L> {
 /// What makes the link of a rank that routes on backend `B`, once the backend is prepared, whose memory replies may land in.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't make a link that a rank on the backend `{B}` routes over",
-    label = "given to `routing_over`",
+    label = "given to `LinkedExperts::over`",
     note = "a transport's value implements `rheon::builder::link::MakeRequesting` for the backends it can land replies on"
 )]
 pub trait MakeRequesting<B: Backend>: MakeLink {
@@ -85,7 +85,7 @@ pub trait MakeServing<B: Backend>: MakeLink {
 /// A link of the rank that routes, as the builder uses it.
 pub trait Requesting<B: Backend>: Requests + Send + Sync + Sized + 'static {
     /// How the replies come back.
-    type Exchange: Exchange<B, Arc<Self>>;
+    type Exchange: Exchange<B, Self>;
     /// What it counts of its exchanges.
     type Counts: Send + Sync + 'static;
 

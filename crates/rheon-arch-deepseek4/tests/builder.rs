@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{ModelError, parts::AgreementError},
+    builder::{LinkedExperts, ModelError, parts::AgreementError},
     decoder::spec::Difference,
     quant_fp::MetadataError,
     testing::rejection,
@@ -700,7 +700,7 @@ macro_rules! two_ranks {
                 .with_tensors(Tensors::new(dir, &tensors).stored_with($lead))
                 .using_backend(rheon::cpu::Backend::new())
                 .with_settings(settings(&["store.slots=40"]))
-                .routing_over(asks, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build();
             let routed = built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
             (routed, serving.join().unwrap())
@@ -739,7 +739,7 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
             .using_backend(rheon::cpu::Backend::new())
             .with_settings(settings(&["store.slots=40"]))
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine());
@@ -773,7 +773,7 @@ fn ranks_of(
             serving.serve_experts().map(drop)
         });
         let routed = sourced(builder(), lead)
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine());
@@ -891,7 +891,7 @@ fn ranks_whose_files_say_otherwise_how_weights_are_quantized_are_refused() {
             .with_tensors(Tensors::new(&routed.0, &tensors).stored_as::<BlockFloat>())
             .using_backend(rheon::cpu::Backend::new())
             .with_settings(settings(&["store.slots=40"]))
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
             .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
         (routed, serving.join().unwrap())

@@ -443,6 +443,7 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
         mut landing: Landing<L, B>,
         until: Option<Instant>,
         landed: impl FnOnce(),
+        failed: impl FnOnce(Error) -> Error,
     ) -> Result<()> {
         let signal =
             (landing.landed.take()).ok_or_else(|| Error::contract(LandingError::Claimed))?;
@@ -454,7 +455,7 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
             }
             Err(error) => {
                 // Both the caller and the completion need the original, non-cloneable cause.
-                let cause = Arc::new(error);
+                let cause = Arc::new(failed(error));
                 signal.complete(Err(Error::Upstream(Arc::clone(&cause))));
                 Err(Error::Upstream(cause))
             }
