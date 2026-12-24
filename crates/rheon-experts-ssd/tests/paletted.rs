@@ -252,10 +252,7 @@ fn encodings_are_named_by_the_format() {
     let dir = TempDir::new("paletted-named");
     let source = checkpoint(&dir);
     // A name the format hasn't, refused before anything is written.
-    assert_matches!(
-        named(&dir, &source, "zstd", "zstd"),
-        Err(Error::InvalidConfig(_))
-    );
+    assert_matches!(named(&dir, &source, "zstd", "zstd"), Err(Error::Request(_)));
     assert!(!dir.path().join("zstd").exists());
     // "plain" keeps every matrix as the source has it.
     let plain = named(&dir, &source, "plain", "plain").unwrap();

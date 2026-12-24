@@ -7,7 +7,22 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
 };
 
-use crate::{Error, Faults, Result, backend, records::RECORD_ALIGN};
+use crate::{Error, Faults, Resource, Result, backend, records::RECORD_ALIGN};
+
+/// Invalid slices of a shared host block.
+#[derive(Debug, thiserror::Error)]
+pub enum HostRangeError {
+    /// The range is empty, misaligned or outside the block.
+    #[error("bytes {range:?} of a block of {capacity}, from a multiple of {alignment} on")]
+    Invalid {
+        /// Requested range.
+        range: Range<usize>,
+        /// Available capacity.
+        capacity: usize,
+        /// Required alignment.
+        alignment: usize,
+    },
+}
 
 /// Outcome shared by a completion's handles. Failures are shared, not re-wrapped, along a chain of waits.
 pub type Outcome = std::result::Result<(), Arc<Error>>;
@@ -295,22 +310,23 @@ impl Reach {
     }
 
     /// Counts a handle of `bytes`, up to the next multiple of [`RECORD_ALIGN`], where the next may start, and returns what it counts.
-    /// Fails with [`Error::Pinned`] if a handle has any of those, and with [`Error::Shape`] if `bytes` are none, don't start at such a
+    /// Fails with [`Error::Pinned`] if a handle has any of those, and with [`Error::Mismatch`] if `bytes` are none, don't start at such a
     /// multiple, or aren't within the memory.
     pub fn take(&self, bytes: &Range<usize>) -> Result<Range<usize>> {
         let within = !bytes.is_empty() && bytes.end <= self.len;
         let end = bytes.end.checked_next_multiple_of(RECORD_ALIGN);
         let (Some(end), true, true) = (end, within, bytes.start.is_multiple_of(RECORD_ALIGN))
         else {
-            return Err(Error::Shape(format!(
-                "bytes {bytes:?} of a block of {}, from a multiple of {RECORD_ALIGN} on",
-                self.len
-            )));
+            return Err(Error::mismatch(HostRangeError::Invalid {
+                range: bytes.clone(),
+                capacity: self.len,
+                alignment: RECORD_ALIGN,
+            }));
         };
         let counted = bytes.start..end;
         let mut handles = self.lock();
         if handles.around(&counted).any(|(held, ())| !held.is_empty()) {
-            return Err(Error::Pinned);
+            return Err(Error::Pinned(Resource::Range(counted)));
         }
         handles.add(&counted, ());
         Ok(counted)
@@ -338,7 +354,7 @@ mod tests {
     use super::{Completion, Error, Outcome, Ranges, Reach, Signal};
 
     fn failed() -> Outcome {
-        Err(Arc::new(Error::Unassigned))
+        Err(Arc::new(Error::Unassigned(0)))
     }
 
     /// Gates that a completion still tells.
@@ -449,24 +465,24 @@ mod tests {
         let reach = Reach::new(100);
         let one = reach.take(&(0..18)).unwrap();
         assert_eq!(one, 0..32);
-        assert_matches!(reach.take(&(16..20)), Err(Error::Pinned));
+        assert_matches!(reach.take(&(16..20)), Err(Error::Pinned(_)));
         let two = reach.take(&(32..48)).unwrap();
         assert_eq!(two, 32..48);
         // Behind all, and joined.
         assert_eq!(reach.add_after(32, 4), None);
         assert_eq!(reach.add_after(48, 4), Some(52));
-        assert_matches!(reach.take(&(48..49)), Err(Error::Pinned));
+        assert_matches!(reach.take(&(48..49)), Err(Error::Pinned(_)));
         reach.add(&(32..52));
         reach.release(&two);
         reach.release(&(48..52));
-        assert_matches!(reach.take(&(32..33)), Err(Error::Pinned));
+        assert_matches!(reach.take(&(32..33)), Err(Error::Pinned(_)));
         reach.release(&(32..52));
         assert_eq!(reach.take(&(32..33)).unwrap(), 32..48);
         // The last one may end before the next multiple.
         assert_eq!(reach.take(&(96..100)).unwrap(), 96..112);
         #[expect(clippy::reversed_empty_ranges, reason = "refused")]
         for bytes in [0..0, 8..12, 96..101, 112..113, 48..32, 0..usize::MAX] {
-            assert_matches!(reach.take(&bytes), Err(Error::Shape(_)), "{bytes:?}");
+            assert_matches!(reach.take(&bytes), Err(Error::Mismatch(_)), "{bytes:?}");
         }
         reach.release(&one);
         assert_eq!(reach.take(&(16..32)).unwrap(), 16..32);

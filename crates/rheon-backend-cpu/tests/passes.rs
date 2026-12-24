@@ -1,13 +1,13 @@
 //! Lowerers of composed passes, run on this backend.
 
-use std::assert_matches;
+use std::{assert_matches, error::Error as _};
 
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture, Backend as _, Dense, Error, ExpertCatalog, Experts, NoExpert, RecordArithmetic,
     Result, Sequence, SequenceState, Set, Step,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
-    lower::{Arch, Lower, LowerCx},
+    lower::{Arch, Lower, LowerCx, LowerError},
     pass::{self, Pass, Takes},
 };
 
@@ -106,10 +106,16 @@ fn a_tuple_of_passes_gives_a_tuple_of_lowerers_each_for_its_own_blocks() {
     // One pass's lowerer doesn't lower another's block, and the model's none.
     let (first, (), last) = &passes;
     let lowerers = pass::lowerer::<Backend, Bare, _>(first, &Bare);
-    let refused = run(&plan, &lowerers, &x);
-    assert_matches!(refused, Err(Error::Unsupported("feed-forward")));
+    let missing = |result: Result<Vec<f32>>, expected| {
+        let Err(Error::Capability(cause)) = result else {
+            panic!("expected an unowned block")
+        };
+        assert_matches!(cause.source().and_then(|e| e.downcast_ref()),
+            Some(LowerError::Unowned { block }) if *block == expected);
+    };
+    missing(run(&plan, &lowerers, &x), "feed-forward");
+
     let lowerers = pass::lowerer::<Backend, Bare, _>(last, &Bare);
-    assert_matches!(run(&plan, &lowerers, &x), Err(Error::Unsupported("head")));
-    let refused = run(&plan, &(Arch(&Bare),), &x);
-    assert_matches!(refused, Err(Error::Unsupported("head")));
+    missing(run(&plan, &lowerers, &x), "head");
+    missing(run(&plan, &(Arch(&Bare),), &x), "head");
 }

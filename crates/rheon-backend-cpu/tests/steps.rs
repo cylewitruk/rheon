@@ -863,7 +863,11 @@ fn calls_whose_sizes_dont_fit_are_refused() {
         (&Buffer::from_f32s(&[1.0; DIM]), vec![span(0, 2)]),
     ] {
         let refused = rotated(t, table, &spans, &x);
-        assert_matches!(refused, Err(Error::Shape(_)), "{spans:?}");
+        assert_matches!(
+            refused,
+            Err(Error::Shape(_) | Error::Mismatch(_)),
+            "{spans:?}"
+        );
     }
 
     let odd = RotateParams {
@@ -1044,7 +1048,7 @@ fn reads_at_no_place_and_heads_without_a_value_are_refused() {
         let refused = reads(start, rows, &combining);
         assert_matches!(
             refused,
-            Err(Error::Shape(_)),
+            Err(Error::Shape(_) | Error::Mismatch(_)),
             "{start} {rows} {combining:?}"
         );
     }

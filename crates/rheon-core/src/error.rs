@@ -1,6 +1,6 @@
 //! Execution failures and their effect on the engine.
 
-use std::{error, io, sync::Arc};
+use std::{error, fmt, io, ops::Range, sync::Arc};
 
 /// Result with [`Error`] as the default error type.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -56,6 +56,33 @@ impl TransportError {
     }
 }
 
+/// The resource that must become available before the operation can proceed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resource {
+    /// A sequence with staged or retiring work.
+    Sequence,
+    /// A staged sequence with work still outstanding at publication.
+    Staged(usize),
+    /// An expert slot held by a fill, a lease or outstanding work.
+    Slot(u32),
+    /// The store has no reusable slot for a demand.
+    ExpertStore,
+    /// The requested aligned interval of host memory overlaps a live handle.
+    Range(Range<usize>),
+}
+
+impl fmt::Display for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sequence => f.write_str("sequence"),
+            Self::Staged(index) => write!(f, "staged sequence {index}"),
+            Self::Slot(slot) => write!(f, "slot {slot}"),
+            Self::ExpertStore => f.write_str("expert store"),
+            Self::Range(range) => write!(f, "range {range:?}"),
+        }
+    }
+}
+
 /// Errors raised by rheon crates.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -65,6 +92,12 @@ pub enum Error {
     /// A violated execution contract with no uncertain publication.
     #[error("{0}")]
     Contract(#[source] Cause),
+    /// An operand or buffer does not have the required shape.
+    #[error("shape mismatch: {0}")]
+    Mismatch(#[source] Cause),
+    /// The requested capability is unavailable.
+    #[error("unsupported: {0}")]
+    Capability(#[source] Cause),
     /// The backend or model does not support the requested operation.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
@@ -75,11 +108,11 @@ pub enum Error {
     #[error("shape mismatch: {0}")]
     Shape(String),
     /// A slot has no expert assigned.
-    #[error("slot has no expert assigned")]
-    Unassigned,
+    #[error("slot {0} has no expert assigned")]
+    Unassigned(u32),
     /// A slot is being filled or leased, or a sequence has outstanding steps.
-    #[error("resource is in use")]
-    Pinned,
+    #[error("resource is in use: {0}")]
+    Pinned(Resource),
     /// An unfinished step still holds the sequence.
     #[error("sequence is busy")]
     Busy,
@@ -138,6 +171,16 @@ impl Error {
         Self::Request(Cause::new(source))
     }
 
+    /// An operand has the wrong dimensions, type or extent.
+    pub fn mismatch(source: impl error::Error + Send + Sync + 'static) -> Self {
+        Self::Mismatch(Cause::new(source))
+    }
+
+    /// A capability is unavailable for this operation.
+    pub fn capability(source: impl error::Error + Send + Sync + 'static) -> Self {
+        Self::Capability(Cause::new(source))
+    }
+
     /// A broken contract for which committed state is still known.
     pub fn contract(source: impl error::Error + Send + Sync + 'static) -> Self {
         Self::Contract(Cause::new(source))
@@ -178,11 +221,13 @@ impl Error {
         match self {
             Self::Request(_)
             | Self::Contract(_)
+            | Self::Mismatch(_)
+            | Self::Capability(_)
             | Self::Unsupported(_)
             | Self::InvalidConfig(_)
             | Self::Shape(_)
-            | Self::Unassigned
-            | Self::Pinned
+            | Self::Unassigned(_)
+            | Self::Pinned(_)
             | Self::Busy
             | Self::Abandoned
             | Self::Backend(_)

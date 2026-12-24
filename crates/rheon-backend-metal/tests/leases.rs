@@ -35,7 +35,7 @@ fn outstanding_fill_pins_its_slot() {
     let fill = Slot::assign(&mut slot, key(1), &backend).unwrap();
     assert_matches!(
         Slot::assign(&mut slot, key(2), &backend),
-        Err(Error::Pinned)
+        Err(Error::Pinned(_))
     );
     fill.writer().write(0, &[1, 2]).unwrap();
     fill.finish(Ok(()));
@@ -73,7 +73,7 @@ fn queued_reader_pins_the_slot_after_its_lease_drops() {
     let done = queue.commit(batch);
     assert_matches!(
         Slot::assign(&mut slot, key(2), &backend),
-        Err(Error::Pinned)
+        Err(Error::Pinned(_))
     );
 
     gate.complete(Ok(()));

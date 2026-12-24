@@ -220,7 +220,7 @@ fn a_term_for_another_product_is_refused_whatever_its_bytes() {
     let record = low_rank(&[0.5, -0.5], &[1.0, 2.0, 3.0], 1, 1.0);
     let term = Some((&record, AddAt::Rounded));
     let got = product::<LowRank>(t, (&m, None), term, &values(t, 8, 13));
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     // Told the product is `[3, 2]`, which those factors fit: the matrix says otherwise.
     let told = product_as::<LowRank>((t, [3, 2]), (&m, None), term, &values(t, 8, 13));
     assert_matches!(told, Err(Error::Shape(_)));
@@ -246,7 +246,7 @@ fn a_refused_term_leaves_its_batch_as_it_was() {
         );
         let refused =
             biased.encode_with::<Dense, LowRank>(b, batch, usage, Some(&record), &x, &mut out);
-        assert_matches!(refused, Err(Error::Shape(_)));
+        assert_matches!(refused, Err(Error::Mismatch(_)));
         Ok(())
     })
     .unwrap();

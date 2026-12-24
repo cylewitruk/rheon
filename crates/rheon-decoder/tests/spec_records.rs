@@ -2,12 +2,12 @@
 //! told, while no part runs them and the decoder loads nothing of them; a catalog may lack them where they are optional, but holds them
 //! whole and of their settings where it has them; and ranks compare them by their kind, key and expert alone.
 
-use std::{assert_matches, sync::Arc};
+use std::{assert_matches, error::Error as _, sync::Arc};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
     CombineOrder, Dense, Error, ExpertArithmetic, ExpertCatalog, RecordArithmetic, Result,
-    TensorFile, WeightArithmetic,
+    TensorFile, WeightArithmetic, records::RecordError,
 };
 use rheon_decoder::{
     Gated, NoDraft, NoTokens, ProductsOf, Table,
@@ -255,7 +255,7 @@ fn a_catalog_may_lack_optional_records_alone_but_holds_them_whole_and_of_their_s
 
     // Some of them alone: refused, naming the first missing.
     let got = built(records(), &tensors(&[1, 3], INNER), None).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 1's expert 0"));
+    assert_matches!(got, Err(Error::Request(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::Gap { layer: 1,expert:0,.. })));
 
     // Of other settings than they are described with.
     let wider = tensors(&[0, 1, 2, 3], 6);
@@ -271,7 +271,7 @@ fn a_catalog_may_lack_optional_records_alone_but_holds_them_whole_and_of_their_s
     let file = tensors(&[], INNER);
     let without = catalog(described(&running(), |_| {}), &file);
     let got = built(required, &file, Some(without)).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 1 has no experts"));
+    assert_matches!(got, Err(Error::Request(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::MissingLayer { layer: 1 })));
 
     // Experts that run, optional and absent, are refused all the same.
     let optional = ExpertsSpec {
@@ -286,7 +286,10 @@ fn a_catalog_may_lack_optional_records_alone_but_holds_them_whole_and_of_their_s
         spec.declare_records(dormant_of(INNER), Name::root("extra"), RECORDS);
     });
     let got = built(spec, &lacking, None).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 0 has no experts"));
+    assert_matches!(
+        got, Err(Error::Request(cause))
+            if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::MissingLayer { layer: 0 }))
+    );
 }
 
 #[test]
@@ -311,7 +314,7 @@ fn experts_declared_to_run_may_be_missing_whole_while_nothing_runs_them() {
     let (mut spec, part) = declared();
     spec.run_part(part, None, Passed::default()).unwrap();
     let got = built(spec, &file, None).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 1 has no experts"));
+    assert_matches!(got, Err(Error::Request(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::MissingLayer { layer: 1 })));
 }
 
 #[test]

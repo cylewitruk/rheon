@@ -824,7 +824,7 @@ mod tests {
         }
         let failed = one.write_with(0, 2, |to| {
             to.fill(9);
-            Err(Error::Unassigned)
+            Err(Error::Unassigned(0))
         });
         assert!(failed.is_err());
         // Whoever writes next may.

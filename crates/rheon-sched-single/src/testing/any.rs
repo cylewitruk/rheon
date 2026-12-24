@@ -1,7 +1,11 @@
 //! What the plain engine does over any model: reading, decoding and checking as steps by hand do; choosing with a request's
 //! settings, on the host or the device; saved points, marks, stopped reads, follow-ups, ends and resets.
 
-use std::{assert_matches, sync::atomic::Ordering};
+use std::{
+    assert_matches,
+    error::Error as _,
+    sync::{Arc, atomic::Ordering},
+};
 
 use rheon_core::{
     Backend as _, Batch as _, Completion, Drive as _, EngineApi, Error, Signal, Step,
@@ -14,7 +18,7 @@ use super::{
     fresh_reply, new_engine, penalized_sampler, prompt, sampler, settings, stopped_read,
     stopping_engine, tokens_of,
 };
-use crate::{Engine, Held, PointError, Read, Settings, SettingsError, published};
+use crate::{Engine, Held, PointError, Read, Settings, SettingsError, StepError, published};
 
 /// Greedy, penalized, from the reply after a prompt of 6.
 fn penalized() -> Chooser {
@@ -715,7 +719,13 @@ pub fn an_incompatible_rollback_is_not_retried<S: Subject>(subject: &S) {
     let failure = engine.decode().unwrap_err();
     assert_matches!(failure.fault(), Some(Error::Integrity(_)));
     assert!(engine.pending.is_none());
-    assert_matches!(engine.decode(), Err(Error::Faulted(_)));
+
+    let retained = engine.health().fault().unwrap().clone();
+    assert_matches!(
+        retained.as_ref(), Error::Integrity(cause)
+            if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(StepError::IncompatibleCheckpoint))
+    );
+    assert_matches!(engine.decode(), Err(Error::Faulted(cause)) if Arc::ptr_eq(&cause, &retained));
 }
 
 /// Both reset forms preserve state and the caller can retry an explicit restore after retirement.
@@ -736,13 +746,13 @@ pub fn a_refused_restore_preserves_its_point<S: Subject>(subject: &S) {
     assert_eq!(point.tokens(), &tokens[..4]);
     assert_eq!(point.held(), held);
 
-    let original = engine.rollback_after((*point).clone(), Error::Unassigned);
-    assert_matches!(original, Error::Unassigned);
+    let original = engine.rollback_after((*point).clone(), Error::Unassigned(0));
+    assert_matches!(original, Error::Unassigned(0));
     assert_matches!(engine.reset(), Err(Error::Busy));
     assert_matches!(EngineApi::reset(&mut engine), Err(Error::Busy));
 
     assert_eq!(engine.pending.as_ref().unwrap().tokens(), point.tokens());
-    signal.complete(Err(Error::Unassigned));
+    signal.complete(Err(Error::Unassigned(0)));
     last.wait_host().unwrap_err();
     // Consume the held pick and run the next step before and after retrying.
     let expected = [fresh.decode().unwrap(), fresh.decode().unwrap()];

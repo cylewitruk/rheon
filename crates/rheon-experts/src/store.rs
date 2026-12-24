@@ -17,7 +17,7 @@ use std::{
 
 use rheon_core::{
     Backend, BufferWriter as _, DType, Error, ExpertKey, ExpertStore, Fill, Lease, Priority,
-    Result, Slot, SlotStatus, TensorDesc,
+    Resource, Result, Slot, SlotStatus, TensorDesc,
 };
 
 use crate::{
@@ -830,7 +830,7 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
                         for load in &mut loads {
                             ends.extend(load.noted.take().map(|noted| noted.at(at)));
                         }
-                        return Err(Error::Pinned);
+                        return Err(Error::Pinned(Resource::ExpertStore));
                     }
                     Priority::Prefetch => break,
                 }

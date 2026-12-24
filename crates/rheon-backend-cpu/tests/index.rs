@@ -359,7 +359,7 @@ fn calls_whose_sizes_dont_fit_are_refused() {
             None,
             &mut short
         ),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
     let long = PooledIndex {
         block: usize::MAX / 2,

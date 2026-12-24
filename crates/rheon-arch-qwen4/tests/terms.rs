@@ -403,7 +403,7 @@ fn terms_that_dont_fit_are_refused_as_the_model_is_built() {
         scale: SCALE,
     };
     terms.ends = Some((wide, AddAt::Rounded));
-    assert_matches!(refused(terms), Err(Error::Shape(_)));
+    assert_matches!(refused(terms), Err(Error::Mismatch(_)));
     // A rank of zero.
     let mut terms = identity(&plain);
     terms.ends = Some((
@@ -729,7 +729,7 @@ fn files_that_dont_fit_are_refused() {
     let (desc, bytes) = wide.tensors.get_mut("ends.head.a").unwrap();
     desc.shape[1] += 1;
     bytes.resize(desc.byte_len(), 0);
-    assert_matches!(refused(&wide), Err(Error::Shape(_)));
+    assert_matches!(refused(&wide), Err(Error::Mismatch(_)));
     // An address that starts with rheon's own prefix isn't written.
     let records = adapted.term_records().unwrap();
     let (_, head) = records.iter().next().unwrap();

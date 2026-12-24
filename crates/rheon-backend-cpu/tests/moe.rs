@@ -345,7 +345,7 @@ fn combine_rejects_missing_repeated_and_unknown_picks() {
     let (a, b, c) = (pick(0, 0), pick(0, 1), pick(1, 0));
     combine(&[a, b, c]).unwrap();
     for picks in [&[a, b][..], &[a, b, b], &[a, b, pick(2, 0)]] {
-        assert_matches!(combine(picks), Err(Error::Shape(_)), "{picks:?}");
+        assert_matches!(combine(picks), Err(Error::Mismatch(_)), "{picks:?}");
     }
 }
 
@@ -370,7 +370,7 @@ fn block(route: &Routing, leased: &Picks, x: usize, out: usize) -> Result<()> {
 fn block_rejects_picks_no_expert_serves() {
     let route = route();
     let some = Picks::select(&route, |e| e == 5);
-    assert_matches!(block(&route, &some, 4, 4), Err(Error::Shape(_)));
+    assert_matches!(block(&route, &some, 4, 4), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -390,11 +390,11 @@ fn block_needs_a_row_in_and_out_per_row_of_the_route() {
     let picks = Picks::all(&route);
     block(&route, &picks, 4, 4).unwrap();
     for (x, out) in [(6, 4), (2, 4), (4, 6), (4, 2), (6, 6)] {
-        assert_matches!(block(&route, &picks, x, out), Err(Error::Shape(_)));
+        assert_matches!(block(&route, &picks, x, out), Err(Error::Mismatch(_)));
     }
     assert_matches!(
         block(&Routing::default(), &Picks::default(), 4, 4),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
 }
 
@@ -407,7 +407,7 @@ fn a_route_without_picks_gives_zeros_of_the_right_width() {
     assert_eq!(run(&PARAMS, &X, &none), [0.0; 4]);
     for (x, out) in [(4, 2), (4, 8), (8, 8)] {
         let got = block(&none, &Picks::default(), x, out);
-        assert_matches!(got, Err(Error::Shape(_)), "{x} in, {out} out");
+        assert_matches!(got, Err(Error::Mismatch(_)), "{x} in, {out} out");
     }
 }
 
@@ -442,7 +442,10 @@ fn a_batch_keeps_its_experts_after_their_command_has_run() {
     while out.to_f32s() == [0.0; 2] || rheon_core::DeviceBuffer::in_use(&out) {
         std::thread::yield_now();
     }
-    assert_matches!(store.request(0, &[5], Priority::Demand), Err(Error::Pinned));
+    assert_matches!(
+        store.request(0, &[5], Priority::Demand),
+        Err(Error::Pinned(_))
+    );
 
     gate.complete(Ok(()));
     done.wait_host().unwrap();
@@ -547,7 +550,7 @@ fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
 fn sizes_that_overflow_are_rejected() {
     let backend = Backend::new();
     let huge = TensorDesc::new(DType::F32, [usize::MAX, 2]);
-    assert_matches!(backend.alloc(&huge), Err(Error::Shape(_)));
+    assert_matches!(backend.alloc(&huge), Err(Error::Mismatch(_)));
     // Fits a size, but not an allocation.
     let huge = TensorDesc::new(DType::U8, [usize::MAX]);
     assert_matches!(backend.alloc(&huge), Err(Error::Backend(_)));
@@ -577,7 +580,7 @@ fn sizes_that_overflow_are_rejected() {
             experts(&store, &picks),
             &mut out,
         );
-        assert_matches!(got, Err(Error::Shape(_)), "{params:?}");
+        assert_matches!(got, Err(Error::Shape(_) | Error::Mismatch(_)), "{params:?}");
         let got = MoeBlock::<Swiglu, Dense>::moe_block(
             &backend,
             &mut batch,
@@ -589,7 +592,7 @@ fn sizes_that_overflow_are_rejected() {
             experts(&store, &picks),
             &mut out,
         );
-        assert_matches!(got, Err(Error::Shape(_)), "{params:?}");
+        assert_matches!(got, Err(Error::Shape(_) | Error::Mismatch(_)), "{params:?}");
     }
 }
 
@@ -808,7 +811,7 @@ fn combine_rejects_rows_of_another_width() {
     };
     combine(2, 2).unwrap();
     for (rows, out) in [(4, 4), (1, 2), (2, 4), (2, 0)] {
-        assert_matches!(combine(rows, out), Err(Error::Shape(_)), "{rows}, {out}");
+        assert_matches!(combine(rows, out), Err(Error::Mismatch(_)), "{rows}, {out}");
     }
 }
 
@@ -848,7 +851,11 @@ fn experts_reject_sizes_that_do_not_fit() {
         (PARAMS, &X[..2], 6),
         (PARAMS, &X[..], 4),
     ] {
-        assert_matches!(run(params, x, out), Err(Error::Shape(_)), "{params:?}");
+        assert_matches!(
+            run(params, x, out),
+            Err(Error::Shape(_) | Error::Mismatch(_)),
+            "{params:?}"
+        );
     }
 }
 

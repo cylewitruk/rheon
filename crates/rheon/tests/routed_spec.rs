@@ -62,6 +62,7 @@ use rheon::{
     tokens::Tokens,
     transport::inproc,
 };
+use rheon_core::records::RecordError;
 use rheon_testing::{steps::step, values};
 
 /// The made-up model's attention: every head a query's and a key's, without places.
@@ -970,11 +971,15 @@ fn a_catalog_other_than_the_spec_describes_is_refused() {
     for (catalog, why) in [
         (clamped, "clamp: Some(1.0), stacked: false, arithmetic"),
         (fewer, "are 4 of"),
-        (gapped, "no tensors of layer 0's expert 5"),
     ] {
         let got = built(catalog);
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(why), "{why}");
     }
+
+    assert_matches!(
+        built(gapped), Err(Error::Request(cause))
+            if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::Gap { layer: 0, expert: 5, .. }))
+    );
 }
 
 /// The family of [`SpecOfMadeUp`]: the made-up family's config, options and names, its experts its spec's.
@@ -1528,7 +1533,10 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
     }
     let got = alone(with_records(&c), &with_extra(&file, &[1, 2])).map(drop);
     let first = format!("layer {extra}'s expert 0");
-    assert_matches!(got, Err(BuildError::Component(Error::InvalidConfig(m))) if m.contains(&first));
+    assert_matches!(
+        got, Err(BuildError::Component(Error::Request(cause)))
+            if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::Gap { layer, expert: 0, .. }) if usize::from(*layer) == extra)
+    );
 
     // Two ranks: all of them between them, or none, change nothing; some of them between them are refused.
     let ranks = |lead: &[usize], helper: &[usize]| {

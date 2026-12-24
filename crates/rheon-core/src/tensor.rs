@@ -6,6 +6,75 @@ use half::{bf16, f16};
 
 use crate::{DType, Error, Result};
 
+/// Tensor storage, addressing and lookup failures.
+#[derive(Debug, thiserror::Error)]
+pub enum TensorError {
+    /// The byte count overflows.
+    #[error("{desc:?} is too large")]
+    StorageOverflow {
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// The buffer does not contain whole nonempty rows.
+    #[error("{len} bytes don't hold rows of {width} {dtype:?}")]
+    IncompleteRows {
+        /// Requested length.
+        len: usize,
+        /// Row width.
+        width: usize,
+        /// Element type.
+        dtype: DType,
+    },
+    /// The buffer size differs from the descriptor.
+    #[error("{len} bytes for {desc:?}")]
+    StorageLength {
+        /// Requested length.
+        len: usize,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// The data cannot be read as floating point.
+    #[error("expected f32, f16 or bf16, not {dtype:?}")]
+    NotFloat {
+        /// Element type.
+        dtype: DType,
+    },
+    /// A scalar has no rows to slice.
+    #[error("can't slice a scalar")]
+    ScalarSlice,
+    /// The requested rows are out of bounds.
+    #[error("entries {range:?} of {entries}")]
+    Slice {
+        /// Requested range.
+        range: Range<usize>,
+        /// Available entries.
+        entries: usize,
+    },
+    /// A scalar has no rows to index.
+    #[error("can't index a scalar")]
+    ScalarIndex,
+    /// The index is out of bounds.
+    #[error("index {index} of {entries} entries")]
+    Index {
+        /// Requested index.
+        index: usize,
+        /// Available entries.
+        entries: usize,
+    },
+    /// The name is already present.
+    #[error("two tensors named {name}")]
+    Duplicate {
+        /// Name in the input.
+        name: String,
+    },
+    /// The requested tensor is absent.
+    #[error("no tensor named {name}")]
+    Missing {
+        /// Name in the input.
+        name: String,
+    },
+}
+
 /// Element type and shape of a tensor, without storage.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TensorDesc {
@@ -51,7 +120,7 @@ impl TensorDesc {
     /// The same, failing if it overflows: for memory to allocate.
     pub fn try_byte_len(&self) -> Result<usize> {
         let len = self.checked_byte_len();
-        len.ok_or_else(|| Error::Shape(format!("{self:?} is too large")))
+        len.ok_or_else(|| Error::mismatch(TensorError::StorageOverflow { desc: self.clone() }))
     }
 
     /// Rows of `width` values of type `dtype` in `len` bytes. Fails unless they fill them and there is at least one.
@@ -59,9 +128,11 @@ impl TensorDesc {
         let row = width.checked_mul(dtype.size_bytes()).unwrap_or(0);
         match len.checked_div(row) {
             Some(rows) if rows > 0 && rows * row == len => Ok(rows),
-            _ => Err(Error::Shape(format!(
-                "{len} bytes don't hold rows of {width} {dtype:?}"
-            ))),
+            _ => Err(Error::mismatch(TensorError::IncompleteRows {
+                len,
+                width,
+                dtype,
+            })),
         }
     }
 
@@ -82,7 +153,10 @@ impl TensorDesc {
         if self.checked_byte_len() == Some(len) {
             Ok(())
         } else {
-            Err(Error::Shape(format!("{len} bytes for {self:?}")))
+            Err(Error::mismatch(TensorError::StorageLength {
+                len,
+                desc: self.clone(),
+            }))
         }
     }
 }
@@ -119,9 +193,7 @@ impl<'a> TensorView<'a> {
             DType::F16 => decode(self.bytes, |b| f16::from_le_bytes(b).to_f32()),
             DType::BF16 => decode(self.bytes, |b| bf16::from_le_bytes(b).to_f32()),
             dtype => {
-                return Err(Error::Shape(format!(
-                    "expected f32, f16 or bf16, not {dtype:?}"
-                )));
+                return Err(Error::mismatch(TensorError::NotFloat { dtype }));
             }
         })
     }
@@ -129,10 +201,10 @@ impl<'a> TensorView<'a> {
     /// Entries `range` along the first dimension, without copying.
     pub fn slice(&self, range: Range<usize>) -> Result<Self> {
         let Some((&n, rest)) = self.desc.shape.split_first() else {
-            return Err(Error::Shape("can't slice a scalar".into()));
+            return Err(Error::mismatch(TensorError::ScalarSlice));
         };
         if range.start > range.end || range.end > n {
-            return Err(Error::Shape(format!("entries {range:?} of {n}")));
+            return Err(Error::mismatch(TensorError::Slice { range, entries: n }));
         }
         let len = self.bytes.len().checked_div(n).unwrap_or(0);
         let shape = [&[range.len()], rest].concat();
@@ -145,10 +217,13 @@ impl<'a> TensorView<'a> {
     /// Entry `i` along the first dimension, without copying: one expert of a stacked `[experts, …]` tensor.
     pub fn index(&self, i: usize) -> Result<Self> {
         let Some((&n, rest)) = self.desc.shape.split_first() else {
-            return Err(Error::Shape("can't index a scalar".into()));
+            return Err(Error::mismatch(TensorError::ScalarIndex));
         };
         if i >= n {
-            return Err(Error::Shape(format!("index {i} of {n} entries")));
+            return Err(Error::mismatch(TensorError::Index {
+                index: i,
+                entries: n,
+            }));
         }
         let len = self.bytes.len() / n;
         Self::new(
@@ -172,7 +247,7 @@ impl TensorFile {
     pub fn insert(&mut self, name: String, desc: TensorDesc, bytes: Vec<u8>) -> Result<()> {
         desc.check_bytes(bytes.len())?;
         if self.tensors.contains_key(&name) {
-            return Err(Error::InvalidConfig(format!("two tensors named {name}")));
+            return Err(Error::request(TensorError::Duplicate { name }));
         }
         self.tensors.insert(name, (desc, bytes));
         Ok(())
@@ -197,7 +272,7 @@ pub trait TensorSource {
     /// The tensor named `name`. Fails if there is none.
     fn require(&self, name: &str) -> Result<TensorView<'_>> {
         self.tensor(name)
-            .ok_or_else(|| Error::InvalidConfig(format!("no tensor named {name}")))
+            .ok_or_else(|| Error::request(TensorError::Missing { name: name.into() }))
     }
 
     /// The name that `name`, of a tensor or a matrix, is stored under, as a checkpoint's settings name it. By default, itself.
@@ -225,7 +300,7 @@ pub trait TensorSource {
     /// The tensor named `name` as [`any`](Self::any) gives it. Fails if there is none.
     fn require_any(&self, name: &str) -> Result<TensorView<'_>> {
         self.any(name)
-            .ok_or_else(|| Error::InvalidConfig(format!("no tensor named {name}")))
+            .ok_or_else(|| Error::request(TensorError::Missing { name: name.into() }))
     }
 
     /// The tensor named `name`, if there is one of a type that has no [`DType`]: its type as stored, its shape and its bytes. By
@@ -576,7 +651,7 @@ mod tests {
         for (width, len) in [(3, 0), (3, 11), (0, 12), (usize::MAX, 12)] {
             assert_matches!(
                 TensorDesc::count_rows(DType::BF16, width, len),
-                Err(Error::Shape(_))
+                Err(Error::Mismatch(_))
             );
         }
     }
@@ -607,8 +682,14 @@ mod tests {
     #[test]
     fn view_needs_exactly_the_bytes_its_shape_takes() {
         let desc = TensorDesc::new(DType::U8, [2, 2]);
-        assert_matches!(TensorView::new(desc.clone(), &[0; 3]), Err(Error::Shape(_)));
-        assert_matches!(TensorView::new(desc.clone(), &[0; 5]), Err(Error::Shape(_)));
+        assert_matches!(
+            TensorView::new(desc.clone(), &[0; 3]),
+            Err(Error::Mismatch(_))
+        );
+        assert_matches!(
+            TensorView::new(desc.clone(), &[0; 5]),
+            Err(Error::Mismatch(_))
+        );
         assert_eq!(
             TensorView::new(desc, &[1, 2, 3, 4]).unwrap().bytes().len(),
             4
@@ -623,8 +704,8 @@ mod tests {
         assert_eq!(last.desc().shape, [2, 2]);
         assert_eq!(last.bytes(), [3, 4, 5, 6]);
         assert_eq!(view.slice(3..3).unwrap().desc().shape, [0, 2]);
-        assert_matches!(view.slice(2..4), Err(Error::Shape(_)));
-        assert_matches!(view.index(0).unwrap().slice(0..3), Err(Error::Shape(_)));
+        assert_matches!(view.slice(2..4), Err(Error::Mismatch(_)));
+        assert_matches!(view.index(0).unwrap().slice(0..3), Err(Error::Mismatch(_)));
     }
 
     #[test]
@@ -634,7 +715,7 @@ mod tests {
         assert_eq!(view.to_f32s().unwrap(), [1.5]);
         let bytes = [0; 4];
         let view = TensorView::new(TensorDesc::new(DType::U32, [1]), &bytes).unwrap();
-        assert_matches!(view.to_f32s(), Err(Error::Shape(_)));
+        assert_matches!(view.to_f32s(), Err(Error::Mismatch(_)));
     }
 
     #[test]
@@ -644,8 +725,8 @@ mod tests {
         let second = view.index(1).unwrap();
         assert_eq!(second.desc().shape, [3]);
         assert_eq!(second.bytes(), [4, 5, 6]);
-        assert_matches!(view.index(2), Err(Error::Shape(_)));
-        assert_matches!(second.index(0).unwrap().index(0), Err(Error::Shape(_)));
+        assert_matches!(view.index(2), Err(Error::Mismatch(_)));
+        assert_matches!(second.index(0).unwrap().index(0), Err(Error::Mismatch(_)));
     }
 
     #[test]

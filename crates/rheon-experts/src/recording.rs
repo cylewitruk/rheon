@@ -295,7 +295,7 @@ impl Recording {
             Err(error) => (
                 None,
                 Some(error.to_string()),
-                matches!(error, Error::Pinned),
+                matches!(error, Error::Pinned(_)),
             ),
         };
         let event = Event::Call {

@@ -183,7 +183,7 @@ impl<P> Drop for Finish<P> {
 mod tests {
     use std::{assert_matches, error, fmt, io, panic};
 
-    use rheon_core::{Completion as _, host::Completion};
+    use rheon_core::{Completion as _, Resource, host::Completion};
 
     use super::{Arc, Error, Order, Owner, Signal};
 
@@ -232,10 +232,10 @@ mod tests {
         owner.ran();
         drop(owner);
         assert!(done.poll().is_none());
-        part.fail_at(0, Arc::new(Error::Unassigned));
-        part.fail_at(0, Arc::new(Error::Pinned));
+        part.fail_at(0, Arc::new(Error::Unassigned(0)));
+        part.fail_at(0, Arc::new(Error::Pinned(Resource::Sequence)));
         drop(part);
-        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Unassigned));
+        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Unassigned(0)));
     }
 
     /// Of the parts that failed, the earliest counts, whenever it is told.
@@ -243,12 +243,12 @@ mod tests {
     fn the_earliest_failed_part_counts() {
         let order = Order::new();
         let (owner, done, _) = add(&order);
-        owner.fail_at(2, Arc::new(Error::Pinned));
-        owner.fail_at(1, Arc::new(Error::Unassigned));
+        owner.fail_at(2, Arc::new(Error::Pinned(Resource::Sequence)));
+        owner.fail_at(1, Arc::new(Error::Unassigned(0)));
         owner.fail_at(1, Arc::new(Error::Abandoned));
         owner.fail_at(3, Arc::new(Error::Abandoned));
         drop(owner);
-        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Unassigned));
+        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Unassigned(0)));
     }
 
     #[test]
@@ -328,11 +328,11 @@ mod tests {
         let first = order.add(signal, Box::new(pin) as AnyPin, |owner| owner);
         let (signal, next_done) = Signal::new();
         finished(&order, signal, ());
-        first.fail_at(0, Arc::new(Error::Unassigned));
+        first.fail_at(0, Arc::new(Error::Unassigned(0)));
         drop(first);
 
         let error = done.wait_host().unwrap_err();
-        assert_matches!(error.primary(), Error::Unassigned);
+        assert_matches!(error.primary(), Error::Unassigned(0));
         assert_matches!(error.fault(), Some(Error::UnpinPanic));
         assert_matches!(next_done.poll(), Some(Ok(())));
     }
@@ -370,7 +370,10 @@ mod tests {
         for reversed in [false, true] {
             let order = Order::new();
             let (owner, done, _) = add(&order);
-            let mut parts = [(0, Error::Pinned), (1, Error::WorkerLost)];
+            let mut parts = [
+                (0, Error::Pinned(Resource::Sequence)),
+                (1, Error::WorkerLost),
+            ];
             if reversed {
                 parts.reverse();
             }
@@ -380,7 +383,7 @@ mod tests {
             drop(owner);
 
             let error = done.wait_host().unwrap_err();
-            assert_matches!(error.primary(), Error::Pinned);
+            assert_matches!(error.primary(), Error::Pinned(_));
             assert_matches!(error.fault(), Some(Error::WorkerLost));
         }
     }

@@ -281,7 +281,11 @@ fn feed_forward_layers_that_do_not_fit_are_refused() {
         if fits {
             got.unwrap();
         } else {
-            assert_matches!(got, Err(Error::Shape(_)), "{shapes:?}, {rows}, {out_rows}");
+            assert_matches!(
+                got,
+                Err(Error::Shape(_) | Error::Mismatch(_)),
+                "{shapes:?}, {rows}, {out_rows}"
+            );
         }
     }
     // A quantized matrix in a layer of unquantized ones.
@@ -300,10 +304,10 @@ fn feed_forward_layers_that_do_not_fit_are_refused() {
     let (full, short) = (buffer(2, 4), buffer(1, 4));
     let mut out = buffer(2, 4);
     let got = backend.swiglu(&mut batch, &params, &full, &short, &mut out);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let mut out = buffer(1, 4);
     let got = backend.swiglu(&mut batch, &params, &full, &full, &mut out);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }
 
 const fn pick(row: usize, position: usize) -> PickId {
@@ -1768,7 +1772,11 @@ fn routes_that_cannot_be_are_refused() {
         },
     ] {
         let got = backend.route(&mut batch, &bad, &weights, &x, &mut out);
-        assert_matches!(got, Err(Error::Shape(_) | Error::Unsupported(_)), "{bad:?}");
+        assert_matches!(
+            got,
+            Err(Error::Shape(_) | Error::Mismatch(_) | Error::Unsupported(_)),
+            "{bad:?}"
+        );
     }
     let buffer = |len| backend.alloc(&desc(DType::F32, 1, len)).unwrap();
     // Each with the route and the rows that it asks for.
@@ -1782,7 +1790,11 @@ fn routes_that_cannot_be_are_refused() {
             bias: buffer(bias),
         };
         let got = backend.route(&mut batch, &params, &bad, &x, &mut out);
-        assert_matches!(got, Err(Error::Shape(_)), "{matrix}, {bias}");
+        assert_matches!(
+            got,
+            Err(Error::Shape(_) | Error::Mismatch(_)),
+            "{matrix}, {bias}"
+        );
     }
     assert!(!out.in_use() && !x.in_use());
     // One past the last isn't an expert.
@@ -1860,7 +1872,7 @@ fn blocks_that_do_not_fit_record_nothing() {
         &mut short,
         Stored,
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let far = one_each(&[1, 3, 0]);
     let mut long = backend.alloc(&stack.params.rows(3)).unwrap();
     let got = call(&mut batch, &stack.params, leased(&far), &mut long, Stored);
@@ -1894,7 +1906,7 @@ fn blocks_that_do_not_fit_record_nothing() {
         Sum::Weighted,
         &mut out,
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     // All picks, with too few rows for them, then an output of too few rows, then a pick without a weight.
     let picks = [pick(0, 0), pick(1, 0)];
     let two = backend.alloc(&stack.params.rows(2)).unwrap();
@@ -1922,7 +1934,7 @@ fn blocks_that_do_not_fit_record_nothing() {
             Sum::Weighted,
             out,
         );
-        assert_matches!(got, Err(Error::Shape(_)));
+        assert_matches!(got, Err(Error::Mismatch(_)));
     }
     assert!(!out.in_use() && !short.in_use() && !two.in_use());
 }
@@ -2052,7 +2064,7 @@ fn queued_experts_hold_their_leases() {
     )
     .unwrap();
     let full = request(&store, 1, &Picks::all(&one_each(&[0])), Priority::Demand);
-    assert_matches!(full, Err(Error::Pinned));
+    assert_matches!(full, Err(Error::Pinned(_)));
     drop(rest);
     gate.complete(Ok(()));
     done.wait_host().unwrap();
@@ -2373,7 +2385,7 @@ fn a_list_in_two_queues_holds_its_experts_for_both() {
     drop(list);
     let mut outs = Vec::new();
     for (gate, done, out) in runs {
-        assert_matches!(ask(&[2]), Err(Error::Pinned));
+        assert_matches!(ask(&[2]), Err(Error::Pinned(_)));
         gate.complete(Ok(()));
         done.wait_host().unwrap();
         outs.push(out.to_bytes());
@@ -2449,7 +2461,7 @@ fn lists_hold_their_experts_until_the_gpu_is_done() {
         .unwrap();
     let done = queue.commit(batch);
     drop(list);
-    assert_matches!(ask(&[2]), Err(Error::Pinned));
+    assert_matches!(ask(&[2]), Err(Error::Pinned(_)));
     gate.complete(Ok(()));
     done.wait_host().unwrap();
     ask(&[2, 3]).unwrap();

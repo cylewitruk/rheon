@@ -24,7 +24,7 @@ pub fn buffers_start_zeroed_and_have_the_length_asked_for<B: ReadBack>(device: &
         let too_large = TensorDesc::new(DType::U8, shape);
         assert_matches!(
             backend.alloc(&too_large),
-            Err(Error::Shape(_) | Error::Backend(_))
+            Err(Error::Mismatch(_) | Error::Backend(_))
         );
     }
 }

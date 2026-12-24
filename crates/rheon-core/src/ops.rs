@@ -7,6 +7,42 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Result};
 
+/// A route and its picks or weights disagree.
+#[derive(Debug, thiserror::Error)]
+pub enum RouteError {
+    /// The pick is outside this route.
+    #[error("{pick:?} is not in the route")]
+    UnknownPick {
+        /// Pick.
+        pick: PickId,
+    },
+    /// The pick occurs more than once.
+    #[error("{pick:?} is repeated")]
+    RepeatedPick {
+        /// Pick.
+        pick: PickId,
+    },
+    /// A pick is missing.
+    #[error("not every pick of the route is covered")]
+    Incomplete,
+    /// A row needs one weight per ID.
+    #[error("{ids} route ids, {weights} weights")]
+    Row {
+        /// Ids.
+        ids: usize,
+        /// Number of weights.
+        weights: usize,
+    },
+    /// An explicit list needs one weight per pick.
+    #[error("{weights} weights for {picks} picks")]
+    Weights {
+        /// Picks.
+        picks: usize,
+        /// Number of weights.
+        weights: usize,
+    },
+}
+
 /// The order in which a row's picks are added up. Part of an architecture's arithmetic contract: changing it
 /// changes floating-point association.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -59,10 +95,9 @@ impl Routing {
                 .and_then(|row| row.get_mut(pick.position));
             match place {
                 Some(place @ None) => *place = Some(at),
-                _ => {
-                    return Err(Error::Shape(format!(
-                        "{pick:?} is not in the route, or is repeated"
-                    )));
+                Some(Some(_)) => return Err(Error::mismatch(RouteError::RepeatedPick { pick })),
+                None => {
+                    return Err(Error::mismatch(RouteError::UnknownPick { pick }));
                 }
             }
         }
@@ -70,18 +105,17 @@ impl Routing {
             .into_iter()
             .map(|row| row.into_iter().collect())
             .collect::<Option<_>>()
-            .ok_or_else(|| Error::Shape("not every pick of the route is covered".into()))
+            .ok_or_else(|| Error::mismatch(RouteError::Incomplete))
     }
 
     /// Checks that every row's ids and weights pair up.
     pub fn validate(&self) -> Result<()> {
         match self.rows.iter().find(|r| r.ids.len() != r.weights.len()) {
             None => Ok(()),
-            Some(r) => Err(Error::Shape(format!(
-                "{} route ids, {} weights",
-                r.ids.len(),
-                r.weights.len()
-            ))),
+            Some(r) => Err(Error::mismatch(RouteError::Row {
+                ids: r.ids.len(),
+                weights: r.weights.len(),
+            })),
         }
     }
 }
@@ -91,7 +125,7 @@ pub fn check_weights(picks: usize, weights: usize) -> Result<()> {
     if weights == 0 || weights == picks {
         Ok(())
     } else {
-        Err(Error::Shape(format!("{weights} weights for {picks} picks")))
+        Err(Error::mismatch(RouteError::Weights { picks, weights }))
     }
 }
 
@@ -243,7 +277,7 @@ mod tests {
         ] {
             assert_matches!(
                 route.locate(picks.iter().copied()),
-                Err(Error::Shape(_)),
+                Err(Error::Mismatch(_)),
                 "{picks:?}"
             );
         }
@@ -254,6 +288,6 @@ mod tests {
         let mut route = route(CombineOrder::Pick);
         route.validate().unwrap();
         route.rows[1].weights.pop();
-        assert_matches!(route.validate(), Err(Error::Shape(_)));
+        assert_matches!(route.validate(), Err(Error::Mismatch(_)));
     }
 }

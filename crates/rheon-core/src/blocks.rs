@@ -2,6 +2,78 @@
 
 use crate::{Error, Result};
 
+/// An invalid block encoding or a row that does not fit it.
+#[derive(Debug, thiserror::Error)]
+pub enum BlockError {
+    /// Packed codes do not fill their storage.
+    #[error("{count} codes of {bits} bits in {bytes} bytes")]
+    Codes {
+        /// Number of entries.
+        count: usize,
+        /// Bits per value.
+        bits: usize,
+        /// Byte count.
+        bytes: usize,
+    },
+    /// E8M0 can only represent scales.
+    #[error("a block encoding of E8M0 values")]
+    Elements,
+    /// E2M1 can only represent values.
+    #[error("a block encoding with E2M1 scales")]
+    Scales,
+    /// Nearest rounding needs a mantissa.
+    #[error("a block encoding with E8M0 scales rounded to the nearest")]
+    Rounding,
+    /// The block is empty or ends within a byte.
+    #[error("a block encoding of blocks of {block} {element:?} values")]
+    Width {
+        /// Block size.
+        block: usize,
+        /// Packed element format.
+        element: Minifloat,
+    },
+    /// The scale floor must be positive and finite.
+    #[error("a block encoding with a floor of {floor}")]
+    Floor {
+        /// Supplied minimum scale.
+        floor: f32,
+    },
+    /// Decoded elements or scales do not fit the row.
+    #[error("{values} elements and {scales} scales of a row of {width}")]
+    ElementsAndScales {
+        /// Number of values.
+        values: usize,
+        /// Number of scales.
+        scales: usize,
+        /// Row width.
+        width: usize,
+    },
+    /// The row is not a whole number of blocks.
+    #[error("a row of {width} values in blocks of {block}")]
+    Row {
+        /// Row width.
+        width: usize,
+        /// Block size.
+        block: usize,
+    },
+    /// The packed values or scales do not fit the row.
+    #[error(
+        "{values} bytes of values and {scales} of scales for a row of {width}, not {want_values} and {want_scales}"
+    )]
+    Packed {
+        /// Supplied bytes of packed values.
+        values: usize,
+        /// Supplied bytes of scales.
+        scales: usize,
+        /// Row width.
+        width: usize,
+        /// Required bytes of packed values.
+        want_values: usize,
+        /// Required bytes of scales.
+        want_scales: usize,
+    },
+}
+
 /// A small float type that blocks hold their values or scales in, one code to a byte, in its low bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Minifloat {
@@ -119,11 +191,11 @@ impl Minifloat {
         let bits = self.bits();
         let per_byte = 8 / bits;
         if codes.len() != bytes.len() * per_byte {
-            return Err(Error::Shape(format!(
-                "{} codes of {bits} bits in {} bytes",
-                codes.len(),
-                bytes.len()
-            )));
+            return Err(Error::mismatch(BlockError::Codes {
+                count: codes.len(),
+                bits,
+                bytes: bytes.len(),
+            }));
         }
         let mask = u8::try_from((1_u16 << bits) - 1).unwrap_or(u8::MAX);
         bytes.fill(0);
@@ -196,21 +268,20 @@ impl BlockEncoding {
         floor: f32,
         rule: ScaleRule,
     ) -> Result<Self> {
-        let refuse = |what: String| Err(Error::InvalidConfig(format!("a block encoding {what}")));
         if element == Minifloat::E8M0 {
-            return refuse("of E8M0 values".into());
+            return Err(Error::request(BlockError::Elements));
         }
         if scale == Minifloat::E2M1 {
-            return refuse("with E2M1 scales".into());
+            return Err(Error::request(BlockError::Scales));
         }
         if rule == ScaleRule::Nearest && scale == Minifloat::E8M0 {
-            return refuse("with E8M0 scales rounded to the nearest".into());
+            return Err(Error::request(BlockError::Rounding));
         }
         if block == 0 || !block.is_multiple_of(8 / element.bits()) {
-            return refuse(format!("of blocks of {block} {element:?} values"));
+            return Err(Error::request(BlockError::Width { block, element }));
         }
         if !(floor > 0.0 && floor.is_finite()) {
-            return refuse(format!("with a floor of {floor}"));
+            return Err(Error::request(BlockError::Floor { floor }));
         }
         Ok(Self {
             element,
@@ -285,12 +356,11 @@ impl BlockEncoding {
     pub fn split(&self, row: &[f32], elements: &mut [f32], scales: &mut [f32]) -> Result<()> {
         let blocks = self.blocks(row.len())?;
         if (elements.len(), scales.len()) != (row.len(), blocks) {
-            return Err(Error::Shape(format!(
-                "{} elements and {} scales of a row of {}",
-                elements.len(),
-                scales.len(),
-                row.len()
-            )));
+            return Err(Error::mismatch(BlockError::ElementsAndScales {
+                values: elements.len(),
+                scales: scales.len(),
+                width: row.len(),
+            }));
         }
         let parts = row
             .chunks_exact(self.block)
@@ -357,10 +427,10 @@ impl BlockEncoding {
         if width.is_multiple_of(self.block) {
             Ok(width / self.block)
         } else {
-            Err(Error::Shape(format!(
-                "a row of {width} values in blocks of {}",
-                self.block
-            )))
+            Err(Error::mismatch(BlockError::Row {
+                width,
+                block: self.block,
+            }))
         }
     }
 
@@ -369,11 +439,13 @@ impl BlockEncoding {
         if (values.len(), scales.len()) == (want_values, want_scales) {
             Ok(())
         } else {
-            Err(Error::Shape(format!(
-                "{} bytes of values and {} of scales for a row of {width}, not {want_values} and {want_scales}",
-                values.len(),
-                scales.len()
-            )))
+            Err(Error::mismatch(BlockError::Packed {
+                values: values.len(),
+                scales: scales.len(),
+                width,
+                want_values,
+                want_scales,
+            }))
         }
     }
 
@@ -636,7 +708,7 @@ mod tests {
         let refused = |element, block, scale, floor, rule| {
             assert_matches!(
                 BlockEncoding::new(element, block, scale, floor, rule),
-                Err(Error::InvalidConfig(_))
+                Err(Error::Request(_))
             );
         };
         refused(
@@ -670,6 +742,6 @@ mod tests {
             ScaleRule::PowerUp,
         );
         let [fp8, ..] = encodings();
-        assert_matches!(fp8.round(&mut [0.0; 33]), Err(Error::Shape(_)));
+        assert_matches!(fp8.round(&mut [0.0; 33]), Err(Error::Mismatch(_)));
     }
 }

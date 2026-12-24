@@ -318,7 +318,7 @@ fn delta_attention_rejects_sizes_that_do_not_fit() {
     for (rows, x, window) in [(1, 8, 36), (3, 8, 36), (2, 7, 36), (2, 4, 36), (2, 8, 18)] {
         assert_matches!(
             run(rows, x, window),
-            Err(Error::Shape(_)),
+            Err(Error::Shape(_) | Error::Mismatch(_)),
             "{rows} {x} {window}"
         );
     }

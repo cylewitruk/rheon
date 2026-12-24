@@ -765,7 +765,7 @@ fn operations_check_their_types_and_sizes() {
         buffer(DType::BF16, 8),
     );
     let got = backend.add(&mut batch, DType::BF16, &a, &b, &mut out);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let got = backend.add(&mut batch, DType::F16, &a, &a, &mut out);
     assert_matches!(got, Err(Error::Unsupported(_)));
     let params = NormParams {
@@ -775,11 +775,11 @@ fn operations_check_their_types_and_sizes() {
     };
     let (good, short) = (buffer(DType::F32, 8), buffer(DType::F32, 7));
     let got = backend.rms_norm(&mut batch, &params, &short, &a, &mut out);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let got = backend.rms_norm(&mut batch, &params, &good, &b, &mut out);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let got = backend.layer_norm(&mut batch, &params, &good, Some(&short), &a, &mut out);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 
     let bytes = [0; 16];
     let matrix = DenseMatrix::new(view(DType::BF16, 2, &bytes)).unwrap();
@@ -805,10 +805,10 @@ fn operations_check_their_types_and_sizes() {
         &x,
         &mut y,
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let ids = tokens(&backend, &[0]);
     let got = Embedding::<Dense>::embed(&backend, &mut batch, DType::BF16, &matrix, &ids, &mut y);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 
     let half = DenseMatrix::new(view(DType::F16, 2, &bytes)).unwrap();
     let got = Linear::<Dense>::matrix(&backend, &half.clone().into());

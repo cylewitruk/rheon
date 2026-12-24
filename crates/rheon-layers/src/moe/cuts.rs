@@ -271,7 +271,7 @@ where
         let picks = Picks::all(route);
         let ask = || request(self.store, layer, &picks, Priority::Demand);
         let mut experts = ask();
-        if let (Err(Error::Pinned), Some(early)) = (&experts, &mut early) {
+        if let (Err(Error::Pinned(_)), Some(early)) = (&experts, &mut early) {
             // What started early gives its pins back, but for those that were picked, which would only be loaded again.
             let picked =
                 |lease: &Lease<B>| picks.picks.iter().any(|(_, id)| *id == lease.key().expert);

@@ -418,7 +418,12 @@ fn layers_whose_settings_weights_or_effects_dont_fit_are_refused() {
     let writer = || full(used(0, true), keys(1, true, None));
     let reader = || full(used(0, false), keys(2, false, Some(3)));
     assert!(pair(writer(), reader(), vec![state(None)]).is_ok());
-    let refused = |toy: Result<Toy>| assert_matches!(toy.err(), Some(Error::InvalidConfig(_)));
+    let refused = |toy: Result<Toy>| {
+        assert_matches!(
+            toy.err(),
+            Some(Error::InvalidConfig(_) | Error::Contract(_))
+        );
+    };
     // A layer that writes without keys.
     refused(decoder(
         vec![Some((0, true))],

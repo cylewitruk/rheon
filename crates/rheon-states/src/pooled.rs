@@ -4,7 +4,7 @@ use rheon_core::{Backend, CacheRows, Error, Result};
 use rheon_layers::base::CopyRows;
 
 use crate::{
-    Access, Held, Place, State,
+    Access, Held, Place, RowError, State,
     rows::{self, KeptRows, RowTensor, Rows, RowsParams, RowsStep, Written},
 };
 
@@ -204,13 +204,13 @@ impl<'a, B: Backend> Held<'a, B, Pooled> {
     {
         let p = self.params;
         if p.raw.tensors.len() != 1 || p.pooled.tensors.len() != 1 {
-            return Err(Error::InvalidConfig(
-                "a state of several tensors, written each".into(),
-            ));
+            return Err(Error::contract(RowError::Multiple {
+                raw: p.raw.tensors.len(),
+                pooled: p.pooled.tensors.len(),
+            }));
         }
         let (raw, pooled) = self.write_each(backend, batch)?;
-        let raw =
-            (raw.into_iter().next()).ok_or_else(|| Error::InvalidConfig("no raw tensor".into()))?;
+        let raw = (raw.into_iter().next()).ok_or_else(|| Error::contract(RowError::Raw))?;
         Ok((raw, pooled.and_then(|pooled| pooled.into_iter().next())))
     }
 
@@ -241,7 +241,7 @@ impl<'a, B: Backend> Held<'a, B, Pooled> {
         B: CopyRows,
     {
         let Access::Write(step) = self.step else {
-            return Err(Error::InvalidConfig("a stage that only reads".into()));
+            return Err(Error::contract(RowError::ReadOnly));
         };
         let kept = self.kept;
         let raw = step.raw.record(&kept.raw, backend, batch)?;
@@ -261,13 +261,15 @@ impl<'a, B: Backend> Held<'a, B, Pooled> {
     /// The same, of raw tensor `tensor`.
     pub fn unfinished_of(&self, tensor: usize) -> Result<Vec<CacheRows<'a, B>>> {
         if tensor >= self.params.raw.tensors.len() {
-            return Err(Error::InvalidConfig(format!("no raw tensor {tensor}")));
+            return Err(Error::contract(RowError::RawIndex {
+                tensor,
+                count: self.params.raw.tensors.len(),
+            }));
         }
         let unfinished = self.at.start % self.params.block();
         let extra = self.kept.raw.rows().checked_sub(unfinished);
-        let mut extra = extra.ok_or_else(|| {
-            Error::Shape(format!("{unfinished} rows of a block that aren't kept"))
-        })?;
+        let mut extra =
+            extra.ok_or_else(|| Error::mismatch(RowError::Unfinished { unfinished }))?;
         let mut all: Vec<_> = self.kept.raw.tensor(tensor).collect();
         all.retain_mut(|r| {
             let some = extra.min(r.rows);

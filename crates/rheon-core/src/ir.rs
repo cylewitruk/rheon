@@ -7,8 +7,8 @@
 mod backward;
 
 pub use backward::{
-    Back, Backward, Fragment, FragmentInput, FragmentOutput, FragmentStage, GradientUse, Grads,
-    Operands, Seeds, Wiring, backward,
+    Back, BackError, Backward, BackwardError, Fragment, FragmentError, FragmentInput,
+    FragmentOutput, FragmentStage, GradientUse, Grads, Operands, Seeds, Wiring, backward,
 };
 
 use std::{collections::HashSet, marker::PhantomData, num::NonZeroUsize};
@@ -16,6 +16,103 @@ use std::{collections::HashSet, marker::PhantomData, num::NonZeroUsize};
 use crate::{
     Activations, Backend, Error, Lease, ParamUse, Picks, RecordArithmetic, Result, Routing,
 };
+
+/// A malformed stage in a step plan.
+#[derive(Debug, thiserror::Error)]
+pub enum StageError {
+    /// The backward declaration is invalid.
+    #[error("{0}")]
+    Backward(#[source] BackError),
+    /// A backward carries state effects belonging to its forward.
+    #[error("is a backward with a forward's states")]
+    ForwardState,
+    /// The writer already consumed the state gradient.
+    #[error("adds to a state's gradient after its writer read it")]
+    LateGradient {
+        /// State identifier.
+        state: u16,
+    },
+    /// Gradient marks do not match the signature.
+    #[error("declares grads that don't match its signature: {0}")]
+    Grads(#[source] Error),
+    /// A state occurs twice.
+    #[error("uses a state twice")]
+    RepeatedState {
+        /// State identifier.
+        state: u16,
+    },
+    /// Two stages write the same state.
+    #[error("writes a state already written")]
+    WrittenState {
+        /// State identifier.
+        state: u16,
+    },
+    /// A state is read before it is written.
+    #[error("reads a state no earlier stage writes")]
+    UnwrittenState {
+        /// State identifier.
+        state: u16,
+    },
+    /// Operand kinds disagree with the block signature.
+    #[error("has operands that don't match its signature")]
+    Operands {
+        /// Required kinds.
+        expected: Signature,
+        /// Supplied input kinds.
+        inputs: Vec<Option<ValueKind>>,
+        /// Supplied output kinds.
+        outputs: Vec<Option<ValueKind>>,
+    },
+    /// A value is read before it is written.
+    #[error("reads a value no earlier stage writes")]
+    UnwrittenValue {
+        /// Value being read.
+        value: ValueId,
+    },
+    /// Two stages write the same value.
+    #[error("writes a value already written")]
+    WrittenValue {
+        /// Value being written.
+        value: ValueId,
+    },
+    /// An output does not belong to the plan.
+    #[error("writes an undeclared value")]
+    UndeclaredValue {
+        /// Output identifier.
+        value: ValueId,
+    },
+}
+
+/// Invalid stages and bindings in a step plan.
+#[derive(Debug, thiserror::Error)]
+pub enum PlanError {
+    /// The requested stage is absent.
+    #[error("no stage {at} of {count}")]
+    StageIndex {
+        /// Stage index.
+        at: usize,
+        /// Number of entries.
+        count: usize,
+    },
+    /// A stage violates the plan contract.
+    #[error("plan stage {at} ({block}) {source}")]
+    Stage {
+        /// Stage index.
+        at: usize,
+        /// Block name.
+        block: &'static str,
+        /// Original failure.
+        source: StageError,
+    },
+    /// A value is unavailable or has the wrong kind.
+    #[error("value {value:?} {source}")]
+    Binding {
+        /// Supplied value.
+        value: ValueId,
+        /// Original failure.
+        source: BindingError,
+    },
+}
 
 /// The shape a plan is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -686,7 +783,7 @@ impl<B: Backend> StepPlan<B> {
         let count = self.stages.len();
         self.stages
             .get_mut(at)
-            .ok_or_else(|| Error::InvalidConfig(format!("no stage {at} of {count}")))
+            .ok_or_else(|| Error::contract(PlanError::StageIndex { at, count }))
     }
 
     /// The stages, in execution order.
@@ -808,67 +905,76 @@ impl<B: Backend> StepPlan<B> {
         let mut states = Vec::new();
         let mut read_gradients = Vec::new();
         for (at, stage) in self.stages.iter().enumerate() {
+            let invalid = |source| {
+                Error::contract(PlanError::Stage {
+                    at,
+                    block: stage.block.name(),
+                    source,
+                })
+            };
             if let Block::Back(back) = &stage.block {
-                back.check().map_err(|e| invalid(at, stage, &e))?;
+                back.check().map_err(|e| invalid(StageError::Backward(e)))?;
                 if !stage.states.is_empty() {
-                    return Err(invalid(at, stage, "is a backward with a forward's states"));
+                    return Err(invalid(StageError::ForwardState));
                 }
                 for used in &back.states {
                     if used.adds_step && read_gradients.contains(&used.state) {
-                        return Err(invalid(
-                            at,
-                            stage,
-                            "adds to a state's gradient after its writer read it",
-                        ));
+                        return Err(invalid(StageError::LateGradient { state: used.state }));
                     }
                     if used.reads {
                         read_gradients.push(used.state);
                     }
                 }
             }
+            let sig = stage.block.signature();
             stage
                 .grads
-                .check(&stage.block.signature())
-                .map_err(|_| invalid(at, stage, "declares grads that don't match its signature"))?;
+                .check(&sig)
+                .map_err(|e| invalid(StageError::Grads(e)))?;
             for (n, used) in stage.states.iter().enumerate() {
                 if stage.states[..n].iter().any(|u| u.state == used.state) {
-                    return Err(invalid(at, stage, "uses a state twice"));
+                    return Err(invalid(StageError::RepeatedState { state: used.state }));
                 }
                 let written = states.contains(&used.state);
                 match used.effect {
                     Effect::Writes if written => {
-                        return Err(invalid(at, stage, "writes a state already written"));
+                        return Err(invalid(StageError::WrittenState { state: used.state }));
                     }
                     Effect::Writes => states.push(used.state),
                     Effect::ReadsStep if !written => {
-                        return Err(invalid(at, stage, "reads a state no earlier stage writes"));
+                        return Err(invalid(StageError::UnwrittenState { state: used.state }));
                     }
                     Effect::ReadsStep | Effect::ReadsKept => {}
                 }
             }
-            let sig = stage.block.signature();
-            let kinds =
-                |values: &[ValueId]| values.iter().map(|&v| self.kind(v)).collect::<Vec<_>>();
-            let expected = |want: &[ValueKind]| want.iter().copied().map(Some).collect::<Vec<_>>();
-            if kinds(&stage.inputs) != expected(&sig.inputs)
-                || kinds(&stage.outputs) != expected(&sig.outputs)
-            {
-                return Err(invalid(
-                    at,
-                    stage,
-                    "has operands that don't match its signature",
-                ));
+            let fits = |values: &[ValueId], expected: &[ValueKind]| {
+                values
+                    .iter()
+                    .map(|&id| self.kind(id))
+                    .eq(expected.iter().copied().map(Some))
+            };
+            if !fits(&stage.inputs, &sig.inputs) || !fits(&stage.outputs, &sig.outputs) {
+                let kinds = |values: &[ValueId]| values.iter().map(|&id| self.kind(id)).collect();
+                return Err(invalid(StageError::Operands {
+                    expected: sig,
+                    inputs: kinds(&stage.inputs),
+                    outputs: kinds(&stage.outputs),
+                }));
             }
             for value in &stage.inputs {
                 if !defined.get(value.0 as usize).copied().unwrap_or(false) {
-                    return Err(invalid(at, stage, "reads a value no earlier stage writes"));
+                    return Err(invalid(StageError::UnwrittenValue { value: *value }));
                 }
             }
             for value in &stage.outputs {
                 match defined.get_mut(value.0 as usize) {
                     Some(slot @ false) => *slot = true,
-                    Some(true) => return Err(invalid(at, stage, "writes a value already written")),
-                    None => return Err(invalid(at, stage, "writes an undeclared value")),
+                    Some(true) => {
+                        return Err(invalid(StageError::WrittenValue { value: *value }));
+                    }
+                    None => {
+                        return Err(invalid(StageError::UndeclaredValue { value: *value }));
+                    }
                 }
             }
         }
@@ -880,10 +986,6 @@ impl<B: Backend> StepPlan<B> {
 fn adds(stage: &Stage) -> bool {
     matches!(&stage.block, Block::Back(back)
         if !stage.params.is_empty() || back.states.iter().any(|u| u.adds_step || u.adds_kept))
-}
-
-fn invalid(at: usize, stage: &Stage, what: &str) -> Error {
-    Error::InvalidConfig(format!("plan stage {at} ({:?}) {what}", stage.block))
 }
 
 /// A residual's mix.
@@ -973,7 +1075,7 @@ impl<B: Backend> Bindings<B> {
         let slot = self
             .values
             .get_mut(value.0 as usize)
-            .ok_or_else(|| unbound(value, "is not declared"))?;
+            .ok_or_else(|| unbound(value, BindingError::Undeclared))?;
         *slot = Some(bound);
         Ok(())
     }
@@ -983,14 +1085,14 @@ impl<B: Backend> Bindings<B> {
         self.values
             .get_mut(value.0 as usize)
             .and_then(Option::take)
-            .ok_or_else(|| unbound(value, "is not bound"))
+            .ok_or_else(|| unbound(value, BindingError::Absent))
     }
 
     /// `value`'s buffer.
     pub fn buffer(&self, value: ValueId) -> Result<&B::Buffer> {
         match self.get(value)? {
             Bound::Buffer(buffer) => Ok(buffer),
-            _ => Err(unbound(value, "is not a buffer")),
+            _ => Err(unbound(value, BindingError::Buffer)),
         }
     }
 
@@ -998,7 +1100,7 @@ impl<B: Backend> Bindings<B> {
     pub fn mix(&self, value: ValueId) -> Result<&Mix<B>> {
         match self.get(value)? {
             Bound::Mix(mix) => Ok(mix),
-            _ => Err(unbound(value, "is not a mix")),
+            _ => Err(unbound(value, BindingError::Mix)),
         }
     }
 
@@ -1006,7 +1108,7 @@ impl<B: Backend> Bindings<B> {
     pub fn device_route(&self, value: ValueId) -> Result<&B::Buffer> {
         match self.get(value)? {
             Bound::DeviceRoute(route) => Ok(route),
-            _ => Err(unbound(value, "is not a route on the device")),
+            _ => Err(unbound(value, BindingError::DeviceRoute)),
         }
     }
 
@@ -1014,7 +1116,7 @@ impl<B: Backend> Bindings<B> {
     pub fn route(&self, value: ValueId) -> Result<&Routing> {
         match self.get(value)? {
             Bound::Route(route) => Ok(route),
-            _ => Err(unbound(value, "is not a route")),
+            _ => Err(unbound(value, BindingError::Route)),
         }
     }
 
@@ -1022,7 +1124,7 @@ impl<B: Backend> Bindings<B> {
     pub fn picks(&self, value: ValueId) -> Result<&Picks> {
         match self.get(value)? {
             Bound::Picks(picks) => Ok(picks),
-            _ => Err(unbound(value, "is not a pick set")),
+            _ => Err(unbound(value, BindingError::Picks)),
         }
     }
 
@@ -1051,12 +1153,39 @@ impl<B: Backend> Bindings<B> {
         self.values
             .get(value.0 as usize)
             .and_then(Option::as_ref)
-            .ok_or_else(|| unbound(value, "is not bound"))
+            .ok_or_else(|| unbound(value, BindingError::Absent))
     }
 }
 
-fn unbound(value: ValueId, what: &str) -> Error {
-    Error::InvalidConfig(format!("value {} {what}", value.0))
+/// A binding missing or incompatible with its use.
+#[derive(Debug, thiserror::Error)]
+pub enum BindingError {
+    /// The value is not declared.
+    #[error("is not declared")]
+    Undeclared,
+    /// The value is not bound.
+    #[error("is not bound")]
+    Absent,
+    /// The value is not a buffer.
+    #[error("is not a buffer")]
+    Buffer,
+    /// The value is not a mix.
+    #[error("is not a mix")]
+    Mix,
+    /// The value is not a route on the device.
+    #[error("is not a route on the device")]
+    DeviceRoute,
+    /// The value is not a route.
+    #[error("is not a route")]
+    Route,
+    /// The value is not a pick set.
+    #[error("is not a pick set")]
+    Picks,
+}
+
+/// Identify the binding that broke the contract.
+fn unbound(value: ValueId, source: BindingError) -> Error {
+    Error::contract(PlanError::Binding { value, source })
 }
 
 /// What a training plan is asked for, as its model resolved it: the parameters that train, by where the plan uses them, and the

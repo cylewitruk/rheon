@@ -7,6 +7,31 @@ use rheon_core::{
 
 use crate::{Access, Held, Place, State};
 
+/// State addressing and staging failures.
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    /// The step would overflow the sequence position.
+    #[error("a step of {tokens} rows at {start}")]
+    Position {
+        /// Tokens in the step.
+        tokens: usize,
+        /// Starting offset.
+        start: usize,
+    },
+    /// No such state is present.
+    #[error("no state {state}")]
+    Missing {
+        /// State identifier.
+        state: u16,
+    },
+    /// The stage borrowed a state twice.
+    #[error("state {state} used twice")]
+    Duplicate {
+        /// State identifier.
+        state: u16,
+    },
+}
+
 /// All states of one sequence.
 pub struct States<B: Backend, S: State<B>> {
     backend: Arc<B>,
@@ -67,10 +92,10 @@ impl<B: Backend, S: State<B>> States<B, S> {
             rows: tokens,
         };
         if at.start.checked_add(at.rows).is_none() {
-            return Err(Error::Shape(format!(
-                "a step of {tokens} rows at {}",
-                at.start
-            )));
+            return Err(Error::mismatch(StateError::Position {
+                tokens,
+                start: at.start,
+            }));
         }
         let states = self.params.iter().zip(&self.kept);
         let steps = states.map(|(p, kept)| stage(&self.backend, p, kept, at));
@@ -117,7 +142,7 @@ impl<B: Backend, S: State<B>> States<B, S> {
 }
 
 fn no_state(state: u16) -> Error {
-    Error::InvalidConfig(format!("no state {state}"))
+    Error::contract(StateError::Missing { state })
 }
 
 impl<B: Backend, S: State<B>> Clone for StatesCheckpoint<B, S> {
@@ -210,9 +235,11 @@ impl<B: Backend, S: State<B>> SequenceState for States<B, S> {
         let (mut rest, mut first) = (&mut step.steps[..], 0);
         for at in order {
             let state = usize::from(used[at].state);
-            let skip = state
-                .checked_sub(first)
-                .ok_or_else(|| Error::InvalidConfig(format!("state {state} used twice")))?;
+            let skip = state.checked_sub(first).ok_or_else(|| {
+                Error::contract(StateError::Duplicate {
+                    state: used[at].state,
+                })
+            })?;
             let tail = mem::take(&mut rest).get_mut(skip..).unwrap_or_default();
             let (own, tail) = tail
                 .split_first_mut()

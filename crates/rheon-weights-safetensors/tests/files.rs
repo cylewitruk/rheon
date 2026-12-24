@@ -620,7 +620,7 @@ fn a_saved_file_replaces_the_one_there_and_reads_back_the_same() {
     assert_eq!(read.to_file().unwrap(), file);
     // Two tensors of one name can't be.
     let again = file.insert("a.b".into(), TensorDesc::new(DType::F32, [0]), Vec::new());
-    assert_matches!(again, Err(CoreError::InvalidConfig(_)));
+    assert_matches!(again, Err(CoreError::Request(_)));
 }
 
 /// Saves of one path at once, of files of other lengths, each leave a whole file there, and nothing beside it.

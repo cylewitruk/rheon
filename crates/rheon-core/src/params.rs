@@ -4,6 +4,20 @@ use std::fmt;
 
 use crate::{Error, Result};
 
+/// An invalid address for a trainable product.
+#[derive(Debug, thiserror::Error)]
+pub enum ProductKeyError {
+    /// The product has no address.
+    #[error("a product's address of no segments")]
+    Empty,
+    /// A segment is empty or contains a dot.
+    #[error("a product's address with a segment {bad:?}")]
+    Segment {
+        /// Invalid segment.
+        bad: String,
+    },
+}
+
 /// Trainable parameters a stage reads and adds gradients to. A plan names sets, as an expert's are known only once its route has landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ParamUse {
@@ -66,14 +80,12 @@ impl ProductKey {
             .map(|s| s.as_ref().to_owned())
             .collect();
         if segments.is_empty() {
-            return Err(Error::InvalidConfig(
-                "a product's address of no segments".into(),
-            ));
+            return Err(Error::request(ProductKeyError::Empty));
         }
         if let Some(bad) = segments.iter().find(|s| s.is_empty() || s.contains('.')) {
-            return Err(Error::InvalidConfig(format!(
-                "a product's address with a segment {bad:?}"
-            )));
+            return Err(Error::request(ProductKeyError::Segment {
+                bad: bad.clone(),
+            }));
         }
         Ok(Self(segments))
     }
@@ -107,12 +119,9 @@ mod tests {
         assert_eq!(key.to_string(), "parts.4.keys.queries");
         assert_eq!(ProductKey::parse("parts.4.keys.queries").unwrap(), key);
         for bad in [["parts", "4.1"], ["parts", ""]] {
-            assert_matches!(ProductKey::new(bad), Err(Error::InvalidConfig(_)));
+            assert_matches!(ProductKey::new(bad), Err(Error::Request(_)));
         }
-        assert_matches!(ProductKey::parse("parts..4"), Err(Error::InvalidConfig(_)));
-        assert_matches!(
-            ProductKey::new([] as [&str; 0]),
-            Err(Error::InvalidConfig(_))
-        );
+        assert_matches!(ProductKey::parse("parts..4"), Err(Error::Request(_)));
+        assert_matches!(ProductKey::new([] as [&str; 0]), Err(Error::Request(_)));
     }
 }

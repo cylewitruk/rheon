@@ -599,7 +599,7 @@ fn unsupported_products_fail_and_record_nothing() {
         &x,
         &mut out,
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let (x, mut out) = (buffer(DType::BF16, 23), buffer(DType::BF16, 512));
     let got = Linear::<Affine>::matmul_transposed(
         &backend,
@@ -610,5 +610,5 @@ fn unsupported_products_fail_and_record_nothing() {
         &x,
         &mut out,
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }
