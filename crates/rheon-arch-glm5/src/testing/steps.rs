@@ -1,5 +1,5 @@
-//! A GLM-5 of four small layers with made-up weights, dense or 4-bit, and a fifth that guesses further ahead; and steps of it on
-//! any backend.
+//! A GLM-5 of four small layers with made-up weights, dense or 4-bit, and a fifth that guesses further ahead, built of its spec or by
+//! its hand loader; and steps of either on any backend.
 
 use std::{
     borrow::Cow,
@@ -15,27 +15,38 @@ use std::{
 };
 
 use crate::{
-    AttentionKind, Checkpoint, Config, FeedForwardKind, Glm5, Glm5Ops, Parts, Preset, State,
-    catalog,
+    AttentionKind, Checkpoint, Config, FeedForwardKind, Glm5, Glm5Ops, GlmRoute, Parts, Preset,
+    State, catalog,
+    spec::{self, Glm5Choices, Route},
 };
 use rheon_core::{
-    Architecture, Backend, CacheRows, Commit, Cut, DType, Drive as _, Error, ExpertCatalog,
-    ExpertKey, ExpertStore, Priority, ReadBack, Result, Sequence, Step, TensorDesc, TensorFile,
-    TensorView,
+    Architecture, Backend, CacheRows, Commit, Cut, DType, Drive, Error, ExpertCatalog, ExpertKey,
+    ExpertStore, Priority, ReadBack, Result, Sequence, Step, TensorDesc, TensorFile, TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
-use rheon_decoder::Landing;
+use rheon_decoder::{
+    Landing,
+    spec::{Describe, OfScoresSpec, RouteOn, RouteSpec},
+};
 use rheon_experts::{Keep, OnDemand, Reader, SourceReader};
 use rheon_layers::{
     base::{CopyRows, load},
-    moe::{Fused, MoeBlock, MoeRouter, OnHost, RunsRouted, Swiglu},
+    moe::{
+        Best, MakeRouted, MoeBlock, MoeRouter, OfScores, OnHost, Parted, RouteSteps, RunsRouted,
+        Sigmoid, Swiglu,
+    },
 };
 use rheon_quant_mlx::{Affine, AffineParams};
 use rheon_states::Or;
 use rheon_weights_safetensors::write;
 
-use rheon_testing::values::bytes;
+use rheon_testing::{
+    baselines::{self, Named, Naming, Read},
+    values::bytes,
+};
+
+use super::{Decoded, Waiting, built};
 
 /// An injected failure in the expert reader.
 #[derive(Debug, thiserror::Error)]
@@ -248,10 +259,36 @@ impl Made {
         &self.tensors
     }
 
-    /// The catalog of its routed experts, for `config`.
+    /// The catalog of its routed experts, for `config`, as its spec's records name them.
     pub fn catalog(&self, config: &Config) -> Arc<ExpertCatalog<Packed>> {
         assert_eq!(config.dtype, self.dtype);
-        Arc::new(catalog(config, &self.format.affine(), &self.tensors).unwrap())
+        Arc::new(spec::catalog(config, &self.format.affine(), &*self.tensors).unwrap())
+    }
+
+    /// The same, as the hand loader names them.
+    pub fn hand_catalog(&self, config: &Config) -> Arc<ExpertCatalog<Packed>> {
+        assert_eq!(config.dtype, self.dtype);
+        Arc::new(catalog(config, &self.format.affine(), &*self.tensors).unwrap())
+    }
+
+    /// A store of `slots` experts that loads them as they are asked for, as its spec's records name them.
+    pub fn on_demand<B: Backend>(
+        &self,
+        backend: Arc<B>,
+        config: &Config,
+        slots: u32,
+    ) -> OnDemandStore<B> {
+        OnDemand::new(backend, slots, self.reader(config)).unwrap()
+    }
+
+    /// The same, as the hand loader names them.
+    pub fn hand_on_demand<B: Backend>(
+        &self,
+        backend: Arc<B>,
+        config: &Config,
+        slots: u32,
+    ) -> OnDemandStore<B> {
+        OnDemand::new(backend, slots, self.hand_reader(config)).unwrap()
     }
 
     /// Writes every tensor into one checkpoint file in `dir`.
@@ -268,7 +305,12 @@ impl Made {
         SourceReader::new(self.catalog(config), Arc::clone(&self.tensors))
     }
 
-    /// A store of `slots` experts that means to keep those below a number.
+    /// The same, of the hand loader's catalog.
+    pub fn hand_reader(&self, config: &Config) -> Source {
+        SourceReader::new(self.hand_catalog(config), Arc::clone(&self.tensors))
+    }
+
+    /// A store of `slots` experts that means to keep those below a number, as its spec's records name them.
     pub fn keeping<B: Backend>(
         &self,
         backend: Arc<B>,
@@ -277,6 +319,17 @@ impl Made {
         slots: u32,
     ) -> OnDemand<B, Source, Below> {
         OnDemand::with_rule(backend, slots, self.reader(config), Below(below)).unwrap()
+    }
+
+    /// The same, as the hand loader names them.
+    pub fn hand_keeping<B: Backend>(
+        &self,
+        backend: Arc<B>,
+        config: &Config,
+        below: u16,
+        slots: u32,
+    ) -> OnDemand<B, Source, Below> {
+        OnDemand::with_rule(backend, slots, self.hand_reader(config), Below(below)).unwrap()
     }
 
     /// A store whose loads fail while `fails` says so.
@@ -478,8 +531,11 @@ impl Writer {
             } else {
                 self.latent(&attention);
             }
-            if layer == 0 {
+            // The layer that guesses has a dense layer too, for a model whose layer that guesses is dense.
+            if layer == 0 || layer == LAYERS {
                 self.swiglu(&format!("{l}.mlp"), 64);
+            }
+            if layer == 0 {
                 continue;
             }
             self.swiglu(&format!("{l}.mlp.shared_experts"), 32);
@@ -530,27 +586,43 @@ pub const fn shape(tokens: usize) -> StepShape {
     }
 }
 
-type Model<B, S, D> = Glm5<B, Preset<Affine>, S, D>;
+/// The model built of its spec on `B`, of choices `C`, its experts from store `S`.
+pub type Spec<B, S = OnDemandStore<B>, C = Glm5Choices> = spec::Glm5<B, Affine, S, C>;
 
-/// A backend that runs the model, its matrices four-bit.
-pub trait Runs: Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + ReadBack {}
+/// The model of the hand loader on `B`, made of parts `P`, its experts from store `S` and run from routes on the device by `D`.
+pub type Hand<B, S = OnDemandStore<B>, D = OnHost, P = Preset<Affine>> = Glm5<B, P, S, D>;
 
-impl<B: Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + ReadBack> Runs for B {}
+/// How the hand-loaded model routes in parts, as its spec's [`Parted`] does.
+pub type PartedRoute = Parted<Sigmoid, Best, OfScores>;
+
+/// The model's own parts, but for its route, in parts: for the hand loader beside its spec of [`PartedRoute`].
+#[derive(Debug)]
+pub struct Apart;
+
+impl Parts for Apart {
+    type Experts = Packed;
+    type Route = PartedRoute;
+}
+
+/// A backend that runs the model, its matrices four-bit, routed by either of its routes.
+pub trait Runs:
+    Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + RouteSteps + ReadBack
+{
+}
+
+impl<B: Glm5Ops<Affine> + MoeBlock<Swiglu, Affine> + MoeRouter + RouteSteps + ReadBack> Runs for B {}
 /// One of the model's sequences.
 pub type Seq<B> = Sequence<State<B>, B>;
 
 /// Outputs of a step's blocks, each with its tag: an attention layer's, its sublayer.
 pub type Outputs = Vec<(u16, Vec<u8>)>;
 
-/// A model, and a queue that its steps run on.
-pub struct Engine<
-    B: Runs,
-    S: ExpertStore<B> + Send + Sync + 'static,
-    D: RunsRouted<B, Packed, Fused>,
-> {
+/// A model `A`, built of its spec or by hand, its settings beside it, and a queue that its steps run on.
+pub struct Engine<B: Runs, A> {
     backend: Arc<B>,
     queue: B::Queue,
-    model: Model<B, S, D>,
+    config: Config,
+    model: A,
 }
 
 /// What a step gives.
@@ -565,71 +637,159 @@ pub struct Ran {
     pub segments: usize,
 }
 
-impl<B: Runs> Engine<B, OnDemandStore<B>, OnHost> {
-    /// The model with a store of `slots` experts.
+impl<B: Runs> Engine<B, Spec<B>> {
+    /// The model built of its spec, with a store of `slots` experts.
     pub fn on_demand(backend: Arc<B>, config: Config, made: &Made, slots: u32) -> Self {
-        let reader = made.reader(&config);
-        let store = OnDemand::new(Arc::clone(&backend), slots, reader).unwrap();
-        Self::new(backend, config, made, store, |_, _, _| Ok(OnHost))
+        let store = made.on_demand(Arc::clone(&backend), &config, slots);
+        let model = of_spec::<Route, OnHost, _, _>(&backend, &config, made, store);
+        Self::of(backend, config, model.unwrap())
     }
 }
 
-impl<B, S, D> Engine<B, S, D>
-where
-    B: Runs,
-    S: ExpertStore<B> + Send + Sync + 'static,
-    D: RunsRouted<B, Packed, Fused>,
-{
-    /// The model with `store`, its routed experts run as `routed` gives; with its layer that guesses if `config` turns guessing on.
-    pub fn new(
-        backend: Arc<B>,
-        config: Config,
-        made: &Made,
-        store: S,
-        routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
-    ) -> Self {
-        let catalog = made.catalog(&config);
-        let format = made.format.affine();
-        let source = Checkpoint {
-            format: &format,
-            tensors: &made.tensors,
-        };
-        let model = crate::load_routed(
-            Arc::clone(&backend),
-            config,
-            (source, source),
-            (catalog, store),
-            routed,
-        );
+impl<B: Runs> Engine<B, Hand<B>> {
+    /// The model of the hand loader, with a store of `slots` experts.
+    pub fn hand_on_demand(backend: Arc<B>, config: Config, made: &Made, slots: u32) -> Self {
+        let store = made.hand_on_demand(Arc::clone(&backend), &config, slots);
+        let model =
+            by_hand::<Preset<Affine>, _, _, _>(&backend, &config, made, store, |_, _, _| {
+                Ok(OnHost)
+            });
+        Self::of(backend, config, model.unwrap())
+    }
+}
+
+impl<B: Runs, A> Engine<B, A> {
+    /// `model`, of `config`, on `backend`.
+    pub fn of(backend: Arc<B>, config: Config, model: A) -> Self {
         Self {
             queue: backend.new_queue().unwrap(),
-            model: model.unwrap(),
             backend,
+            config,
+            model,
         }
     }
 
     /// The model.
-    pub const fn model(&self) -> &Model<B, S, D> {
+    pub const fn model(&self) -> &A {
         &self.model
+    }
+
+    /// Its settings.
+    pub const fn config(&self) -> &Config {
+        &self.config
     }
 
     /// The backend it runs on.
     pub fn backend(&self) -> &B {
         &self.backend
     }
+}
 
+/// [`of_spec`]'s model, with its settings beside it.
+pub fn engine<R, W, B, S>(
+    backend: Arc<B>,
+    config: Config,
+    made: &Made,
+    store: S,
+) -> Engine<B, Spec<B, S, Glm5Choices<R, W>>>
+where
+    R: Describe<Description = RouteSpec<OfScoresSpec>>
+        + RouteOn<B, Params: Send + Sync, Weights: Send + Sync>,
+    W: MakeRouted<B, Packed, R>,
+    B: Runs,
+    S: ExpertStore<B> + Send + Sync + 'static,
+{
+    let model = of_spec::<R, W, _, _>(&backend, &config, made, store).unwrap();
+    Engine::of(backend, config, model)
+}
+
+/// [`by_hand`]'s model, with its settings beside it.
+pub fn hand_engine<P, B, S, D>(
+    backend: Arc<B>,
+    config: Config,
+    made: &Made,
+    store: S,
+    routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
+) -> Engine<B, Hand<B, S, D, P>>
+where
+    P: Parts<Experts = Packed, Route: GlmRoute<B>>,
+    B: Runs,
+    S: ExpertStore<B> + Send + Sync + 'static,
+    D: RunsRouted<B, Packed, P::Route>,
+{
+    let model = by_hand::<P, _, _, _>(&backend, &config, made, store, routed).unwrap();
+    Engine::of(backend, config, model)
+}
+
+/// The model of `config` built of its spec of choices `Glm5Choices<R, W>` on `backend`, with `store`, of its own catalog; with its
+/// layer that guesses if `config` turns guessing on.
+pub fn of_spec<R, W, B, S>(
+    backend: &Arc<B>,
+    config: &Config,
+    made: &Made,
+    store: S,
+) -> Result<Spec<B, S, Glm5Choices<R, W>>>
+where
+    R: Describe<Description = RouteSpec<OfScoresSpec>>
+        + RouteOn<B, Params: Send + Sync, Weights: Send + Sync>,
+    W: MakeRouted<B, Packed, R>,
+    B: Runs,
+    S: ExpertStore<B> + Send + Sync + 'static,
+{
+    let format = made.format.affine();
+    let held = (made.catalog(config), store);
+    built::<R, W, _, _, _>(Arc::clone(backend), config, (&format, &*made.tensors), held)
+}
+
+/// The model of `config` loaded by the hand loader, made of parts `P`, on `backend`, with `store`, its routed experts run as `routed`
+/// gives, of the hand loader's catalog; with its layer that guesses if `config` turns guessing on.
+pub fn by_hand<P, B, S, D>(
+    backend: &Arc<B>,
+    config: &Config,
+    made: &Made,
+    store: S,
+    routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
+) -> Result<Hand<B, S, D, P>>
+where
+    P: Parts<Experts = Packed, Route: GlmRoute<B>>,
+    B: Runs,
+    S: ExpertStore<B> + Send + Sync + 'static,
+    D: RunsRouted<B, Packed, P::Route>,
+{
+    let format = made.format.affine();
+    let source = Checkpoint {
+        format: &format,
+        tensors: &*made.tensors,
+    };
+    crate::load_routed(
+        Arc::clone(backend),
+        config.clone(),
+        (source, source),
+        (made.hand_catalog(config), store),
+        routed,
+    )
+}
+
+impl<B, A> Engine<B, A>
+where
+    B: Runs,
+    A: Decoded<B, Config: Waiting>,
+{
     /// A sequence that holds nothing yet.
     pub fn start(&self) -> Seq<B> {
-        Sequence::new(self.model.state().unwrap())
+        Sequence::new(self.model.empty().unwrap())
     }
 
     fn plan(&self, shape: StepShape) -> StepPlan<B> {
         let mut cx = PlanCtx::new(&*self.backend);
-        Model::<B, S, D>::plan(self.model.config(), shape, &mut cx).unwrap()
+        A::plan(self.model.settings(), shape, &mut cx).unwrap()
     }
 
     /// Where a plan is cut, and the layers whose routes come to the host.
-    pub fn cuts(&self, shape: StepShape) -> (Vec<Cut>, Vec<u16>) {
+    pub fn cuts<P>(&self, shape: StepShape) -> (Vec<Cut>, Vec<u16>)
+    where
+        A: Drive<B, Landing = Landing<P>>,
+    {
         let (cuts, lands) = self.model.cuts(&self.plan(shape));
         let layer = |land: &Landing<_>| match land {
             Landing::Route(route) => Some(route.layer),
@@ -698,7 +858,7 @@ where
             (Some(_), 1) => StepShape::Decode { sequences: 1 },
             (Some(_), rows) => StepShape::Verify { draft: rows - 1 },
         };
-        let after = super::successors(self.model.config(), sequence.state(), tokens, kept, next)?;
+        let after = super::successors(self.model.settings(), sequence.state(), tokens, kept, next)?;
         self.step_lowered(
             shape,
             &mut [sequence],
@@ -722,7 +882,7 @@ where
     {
         let copying = Copying {
             model: &self.model,
-            config: self.model.config(),
+            config: &self.config,
             backend: &*self.backend,
             held: RefCell::default(),
         };
@@ -826,4 +986,81 @@ where
             .flat_map(|token| self.run(shape(1), sequence, &[*token]).unwrap())
             .collect()
     }
+}
+
+/// A step of `tokens`, of which it keeps `kept` rows, after which `next` is read, as the model reads it: with no token after its rows,
+/// a prompt (whose last row waits, where the model guesses); with one, a decoded token or a check.
+pub const fn read((tokens, kept, next): (&[u32], usize, Option<u32>)) -> Read<'_> {
+    Read {
+        tokens,
+        next,
+        kept: if next.is_some() && tokens.len() > 1 {
+            Some(kept)
+        } else {
+            None
+        },
+    }
+}
+
+/// Steps without the layer that guesses, over `tokens` (26): a prompt in two chunks, a check of three rows that keeps two, a decoded
+/// token, a check of two rows that keeps both, and a decoded token.
+pub fn plain_steps(tokens: &[u32]) -> [Read<'_>; 6] {
+    let check = |tokens, kept| Read {
+        tokens,
+        next: None,
+        kept: Some(kept),
+    };
+    [
+        Read::of(&tokens[..9]),
+        Read::of(&tokens[9..20]),
+        check(&tokens[20..23], 2),
+        Read::of(&tokens[22..23]),
+        check(&tokens[23..25], 2),
+        Read::of(&tokens[25..26]),
+    ]
+}
+
+/// Names each step's logits `steps.{n}.logits`, and each state, of the trunk and of the layer that guesses, by its writer and its
+/// place among the writer's uses.
+pub fn naming<B: Runs, A: Decoded<B>>(model: &A) -> Naming {
+    let (layout, draft) = model.layout().unwrap();
+    let writers = baselines::writers(&layout, draft.as_ref());
+    Naming {
+        scores: "logits",
+        writers: (writers.iter())
+            .map(|(&state, writer)| (state, writer.by_use()))
+            .collect(),
+    }
+}
+
+/// What the model of `engine` keeps: after each of `steps` of one sequence, each step's logits (its guesses' after them) and what
+/// each state keeps ([`baselines::steps_of`]); then, under `fork.`, after each of `forked` of a sequence restored from the first's
+/// checkpoint after its first step.
+pub fn kept<B: Runs, A: Decoded<B, Config: Waiting>>(
+    engine: &Engine<B, A>,
+    steps: &[Read<'_>],
+    forked: &[Read<'_>],
+) -> Named {
+    let (model, b) = (engine.model(), engine.backend());
+    let of = (model, model.settings());
+    let naming = naming(model);
+
+    // The sequence, its first step, and a fork of it there; then the sequence's other steps.
+    let mut first = engine.start();
+    let mut named = baselines::steps_of(b, of, &mut first, &steps[..1], &naming, 0);
+    let mut fork = engine.start();
+    fork.restore(first.checkpoint()).unwrap();
+    named.extend(baselines::steps_of(
+        b,
+        of,
+        &mut first,
+        &steps[1..],
+        &naming,
+        1,
+    ));
+
+    // The fork's steps, after the first.
+    let forked = baselines::steps_of(b, of, &mut fork, forked, &naming, 1);
+    named.extend((forked.into_iter()).map(|(name, bytes)| (format!("fork.{name}"), bytes)));
+    named
 }

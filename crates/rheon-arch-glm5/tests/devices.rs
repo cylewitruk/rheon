@@ -11,9 +11,9 @@ use std::{
     },
 };
 
+use rheon_arch_glm5::spec::Route;
 use rheon_arch_glm5::testing::steps::{
-    self as made, Engine, Format, LAYERS, Made, OnDemandStore, VOCAB, config, guessing_steps,
-    tokens,
+    self as made, Engine, Format, LAYERS, Made, Spec, VOCAB, config, guessing_steps, tokens,
 };
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
@@ -23,7 +23,7 @@ use rheon_core::{
     ir::{Block, StepShape},
 };
 use rheon_experts::Resident;
-use rheon_layers::moe::OnHost;
+use rheon_layers::moe::{Fused, OnHost};
 use rheon_testing::values::{floats, near_largest as near};
 
 /// What the model asks of a backend, which the tests read from.
@@ -76,7 +76,7 @@ fn on<B: Runs>(
     dtype: DType,
     format: Format,
     profile: Profile,
-) -> Engine<B, OnDemandStore<B>, OnHost> {
+) -> Engine<B, Spec<B>> {
     let made = Made::new(dtype, format);
     let config = config(dtype).with_profile(profile);
     Engine::on_demand(device.backend(), config, &made, 12)
@@ -326,15 +326,13 @@ fn every_store_of_experts_gives_the_same<B: Runs>(device: &Device<B>) {
         let want = run!(&on(device, dtype, format, Native));
         let keys = made::experts_of(&config());
         let store = Resident::load(&*backend, &made.reader(&config()), keys).unwrap();
-        let resident = Engine::new(Arc::clone(&backend), config(), &made, store, |_, _, _| {
-            Ok(OnHost)
-        });
+        let resident =
+            made::engine::<Route, OnHost, _, _>(Arc::clone(&backend), config(), &made, store);
         assert!(run!(&resident) == want, "{dtype:?}, {format:?}");
         for (below, slots) in [(0, 8), (3, 12), (6, 18), (6, 8)] {
             let store = made.keeping(Arc::clone(&backend), &config(), below, slots);
-            let kept = Engine::new(Arc::clone(&backend), config(), &made, store, |_, _, _| {
-                Ok(OnHost)
-            });
+            let kept =
+                made::engine::<Route, OnHost, _, _>(Arc::clone(&backend), config(), &made, store);
             assert!(
                 run!(&kept) == want,
                 "{dtype:?}, {format:?}, {below}, {slots}"
@@ -351,7 +349,7 @@ fn steps_that_fail_change_nothing<B: Runs>(device: &Device<B>) {
     let backend = device.backend();
     let fails = Arc::new(AtomicBool::new(false));
     let store = made.failing(Arc::clone(&backend), &config, 8, Arc::clone(&fails));
-    let model = Engine::new(backend, config, &made, store, |_, _, _| Ok(OnHost));
+    let model = made::engine::<Fused, OnHost, _, _>(backend, config, &made, store);
     let tokens = tokens(12);
     let mut plain = model.start();
     let want = model.decode(&mut plain, &tokens);
@@ -406,7 +404,7 @@ mod disk {
 
     use rheon_arch_glm5::{
         Config,
-        testing::steps::{self as made, Engine, Format, Made, config},
+        testing::steps::{self as made, Format, Made, config},
     };
     use rheon_core::{
         Completion as _, DType, ExpertKey, ExpertStore as _, Priority, Profile::Native,
@@ -414,7 +412,7 @@ mod disk {
     };
     use rheon_experts::{Hosted, OnDemand, Reader, Resident};
     use rheon_experts_ssd::{Disks, Safetensors};
-    use rheon_layers::moe::OnHost;
+    use rheon_layers::moe::{Fused, OnHost};
 
     use super::{Device, KINDS, Runs, tokens};
 
@@ -528,23 +526,21 @@ mod disk {
             }
             let keys = made::experts_of(&config());
             let store = Resident::load(&*backend, &made.reader(&config()), keys).unwrap();
-            let want = run!(&Engine::new(
+            let want = run!(&made::engine::<Fused, OnHost, _, _>(
                 Arc::clone(&backend),
                 config(),
                 &made,
-                store,
-                |_, _, _| Ok(OnHost)
+                store
             ));
             let (_dir, disks) = on_disk(&made, &config());
             // Room for five records in host memory, and eight slots on the device, of the 18 experts of three layers.
             let hosted = Hosted::new(Shared(Arc::clone(&disks)), 5 * disks.size());
             let store = OnDemand::new(Arc::clone(&backend), 8, hosted).unwrap();
-            let got = run!(&Engine::new(
+            let got = run!(&made::engine::<Fused, OnHost, _, _>(
                 Arc::clone(&backend),
                 config(),
                 &made,
-                store,
-                |_, _, _| Ok(OnHost)
+                store
             ));
             assert!(got.0 == want.0, "{dtype:?}, {format:?}: logits");
             // Each delta layer's window and state; each latent layer's 31 latents, the unfinished block's index key and gate, and
@@ -571,15 +567,13 @@ mod disk {
 mod listed {
     use std::sync::Arc;
 
-    use rheon_arch_glm5::testing::steps::{
-        self as made, Engine, Format, LAYERS, Made, Ran, config,
-    };
+    use rheon_arch_glm5::testing::steps::{self as made, Format, LAYERS, Made, Ran, config};
     use rheon_core::{
         Cut, DType,
         Profile::{self, Replay},
     };
     use rheon_experts::Resident;
-    use rheon_layers::moe::{Kept, Lists, MoeEarly, Swiglu};
+    use rheon_layers::moe::{Early, Fused, Listed, MoeEarly, Swiglu};
     use rheon_quant_mlx::Affine;
 
     use super::{Device, KINDS, Runs, on, tokens};
@@ -636,7 +630,8 @@ mod listed {
 
         let keys = made::experts_of(&config());
         let store = Resident::load(&*backend, &made.reader(&config()), keys).unwrap();
-        let listed = Engine::new(Arc::clone(&backend), config(), &made, store, Lists::new);
+        let listed =
+            made::engine::<Fused, Listed, _, _>(Arc::clone(&backend), config(), &made, store);
         let (cuts, lands) = listed.cuts(made::shape(1));
         assert_eq!(cuts.len(), LAYERS - 1);
         // Quantized and unquantized experts alike are found by the device.
@@ -657,7 +652,8 @@ mod listed {
 
         for (below, slots) in [(0, 8), (3, 12), (6, 18), (6, 8)] {
             let store = made.keeping(Arc::clone(&backend), &config(), below, slots);
-            let kept = Engine::new(Arc::clone(&backend), config(), &made, store, Kept::new);
+            let kept =
+                made::engine::<Fused, Early, _, _>(Arc::clone(&backend), config(), &made, store);
             let mut sequence = kept.start();
             let mut early = 0;
             let mut got = Vec::new();
@@ -711,9 +707,10 @@ mod recordings {
 
     use rheon_arch_glm5::{
         Config, Glm5, Preset,
+        spec::Glm5 as Specced,
         testing::{
             loaded,
-            steps::{self as made, Engine, Format, LAYERS, Made, OnDemandStore, config},
+            steps::{self as made, Engine, Format, LAYERS, Made, OnDemandStore, Spec, config},
         },
     };
     use rheon_backend_cpu::Backend as Cpu;
@@ -724,7 +721,6 @@ mod recordings {
         capability::ExactOn,
     };
     use rheon_experts::Resident;
-    use rheon_layers::moe::OnHost;
     use rheon_quant_mlx::Affine;
 
     use super::{KINDS, MIXED, Runs, guessing_steps, pieces, shape, tokens};
@@ -791,7 +787,11 @@ mod recordings {
 
             let stacked: Vec<bool> = (0..LAYERS)
                 .map(|layer| u16::try_from(layer).unwrap())
-                .map(|layer| loaded::feed_forward(engine.model(), layer).unwrap().stacked)
+                .map(|layer| {
+                    loaded::feed_forward(engine.model().loaded(), layer)
+                        .unwrap()
+                        .stacked
+                })
                 .collect();
             let alike = format != Format::Mixed;
             assert_eq!(stacked, [alike, true, true, true], "{dtype:?}, {format:?}");
@@ -803,10 +803,14 @@ mod recordings {
         guesses(|| Arc::new(Cpu::new()), on_cpu);
     }
 
-    /// The model is exact on the CPU and CUDA, in each format.
+    /// The model is exact on the CPU and CUDA, in each format, built of its spec or by hand.
     #[test]
     fn the_model_is_exact_on_the_cpu_and_cuda() {
         fn exact<B: Backend, A: ExactOn<B>>() {}
+        exact::<Cpu, Specced<Cpu, Dense, Resident<Cpu>>>();
+        exact::<Cpu, Specced<Cpu, Affine, OnDemandStore<Cpu>>>();
+        exact::<Cuda, Specced<Cuda, Dense, Resident<Cuda>>>();
+        exact::<Cuda, Specced<Cuda, Affine, OnDemandStore<Cuda>>>();
         exact::<Cpu, Glm5<Cpu, Preset<Dense>, Resident<Cpu>>>();
         exact::<Cpu, Glm5<Cpu, Preset<Affine>, OnDemandStore<Cpu>>>();
         exact::<Cuda, Glm5<Cuda, Preset<Dense>, Resident<Cuda>>>();
@@ -814,17 +818,13 @@ mod recordings {
     }
 
     /// The model of `made` with `config` on `backend`.
-    pub fn engine<B: Runs>(
-        backend: Arc<B>,
-        config: Config,
-        made: &Made,
-    ) -> Engine<B, OnDemandStore<B>, OnHost> {
+    pub fn engine<B: Runs>(backend: Arc<B>, config: Config, made: &Made) -> Engine<B, Spec<B>> {
         Engine::on_demand(backend, config, made, 12)
     }
 
     /// The logits of each step over `tokens`: the rows of each range, a check if it says so.
     pub fn over<B: Runs>(
-        engine: &Engine<B, OnDemandStore<B>, OnHost>,
+        engine: &Engine<B, Spec<B>>,
         tokens: &[u32],
         steps: impl IntoIterator<Item = (Range<usize>, bool)>,
     ) -> Vec<u8> {
@@ -839,7 +839,7 @@ mod recordings {
 
     /// Each step's logits, then its guess's, one after another: steps of tokens, the rows they keep and the token after them.
     pub fn guessed<'a, B: Runs>(
-        engine: &Engine<B, OnDemandStore<B>, OnHost>,
+        engine: &Engine<B, Spec<B>>,
         steps: impl IntoIterator<Item = (&'a [u32], usize, Option<u32>)>,
     ) -> Vec<u8> {
         let mut sequence = engine.start();
@@ -858,7 +858,7 @@ mod recordings {
 
 #[cfg(target_os = "macos")]
 mod metal {
-    use rheon_arch_glm5::{Glm5, Preset};
+    use rheon_arch_glm5::{Glm5, Preset, spec::Glm5 as Specced};
     use rheon_backend_metal::Backend;
     use rheon_core::{
         Dense,
@@ -904,6 +904,7 @@ mod metal {
     #[test]
     fn the_model_is_exact_in_dense() {
         fn exact<A: ExactOn<Backend>>() {}
+        exact::<Specced<Backend, Dense, Resident<Backend>>>();
         exact::<Glm5<Backend, Preset<Dense>, Resident<Backend>>>();
     }
 

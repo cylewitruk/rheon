@@ -1,10 +1,10 @@
-//! The engine's suites over a tiny GLM-5 on the CPU backend: the plain engine over the model, and over one whose layer 3 guesses;
+//! The engine's suites over a tiny GLM-5 built of its spec, on the CPU backend: the plain engine over the model, and over one whose layer 3 guesses;
 //! its experts split over ranks in one process, guessed ahead beside the model's own guesses; and backwards on ranks.
 
 use std::{collections::BTreeMap, sync::Arc};
 
 use rheon_arch_glm5::{
-    Checkpoint, Config, Glm5, Preset, routers,
+    Config, HOME, spec,
     testing::{
         self as made, HIDDEN, VOCAB,
         loaded::{
@@ -15,8 +15,9 @@ use rheon_arch_glm5::{
 };
 use rheon_backend_cpu::Backend;
 use rheon_core::{DType, Dense, ExpertCatalog, Profile};
+use rheon_decoder::spec::RouteChoice;
 use rheon_experts::{OnDemand, SourceReader};
-use rheon_layers::moe::{Best, Sigmoid};
+use rheon_layers::moe::{Best, OnHost, Sigmoid};
 use rheon_parallel_expert::{
     backward_suite, drafting_ranks_suite, needed_suite, ranks_suite,
     testing::{Routed, RoutedDrafting, Sharing, Trained},
@@ -67,7 +68,7 @@ impl Subject for Guessing {
 
     fn model(&self) -> Loaded<Backend, Model<Backend>> {
         loaded(loaded::model_of(
-            drafting(DType::F32).with_profile(Profile::Native),
+            &drafting(DType::F32).with_profile(Profile::Native),
         ))
     }
 
@@ -86,6 +87,9 @@ impl Drafting for Guessing {
     }
 }
 
+/// The model built of its spec whose experts are in a store that the rank that routes shares with the pass.
+type SharedModel = spec::Glm5<Backend, Dense, Arc<Store<Backend>>>;
+
 /// The model of `config` whose store, of room for [`SLOTS`] experts, the rank that routes shares with the pass; with its layer 3
 /// guessing if `drafts`.
 fn shared(config: &Config, drafts: bool) -> Sharing<Tiny> {
@@ -93,15 +97,13 @@ fn shared(config: &Config, drafts: bool) -> Sharing<Tiny> {
     let reader = SourceReader::new(catalog_of(config), made::weights());
     let store = Arc::new(OnDemand::new(Arc::new(Backend::new()), SLOTS, reader).unwrap());
     let weights = made::weights();
-    let checkpoint = Checkpoint {
-        format: &Dense,
-        tensors: &weights,
-    };
     let mut config = config.clone();
     config.guessing = drafts;
     let experts = (catalog_of(&config), Arc::clone(&store));
-    let model: Glm5<Backend, Preset<Dense>, Arc<Store<Backend>>> =
-        rheon_arch_glm5::load(Arc::clone(&backend), config, checkpoint, experts).unwrap();
+    let source = (&Dense, &weights);
+    let model: SharedModel =
+        made::built::<spec::Route, OnHost, _, _, _>(Arc::clone(&backend), &config, source, experts)
+            .unwrap();
     let (config, state) = (model.config().clone(), model.state().unwrap());
     let loaded = Loaded {
         backend,
@@ -112,13 +114,27 @@ fn shared(config: &Config, drafts: bool) -> Sharing<Tiny> {
     (loaded, store)
 }
 
+/// The guesser's gates of the routers of the trunk of a model of `config`, as its spec reads them: ranking as its route does.
+fn gates(config: &Config) -> BTreeMap<u16, Gate<Sigmoid, Best>> {
+    let resolved = spec::spec(config, HOME).unwrap().resolve().unwrap();
+    let described = resolved.routes().unwrap();
+    let routers = resolved.routers(&Dense, &made::weights()).unwrap();
+    (routers.into_iter())
+        .map(|(layer, router)| {
+            let pick = <spec::Route as RouteChoice>::pick(&described.route, router.pick).unwrap();
+            let gate = Gate::new(router.matrix, described.experts, DType::F32, pick).unwrap();
+            (layer, gate)
+        })
+        .collect()
+}
+
 /// The routed experts of the model of `f32` and their routers, for any of its subjects.
 macro_rules! routed {
     ($subject:ty, $config:expr) => {
         impl Routed for $subject {
             type Experts = Experts;
             type Store = Store<Backend>;
-            type Shared = Glm5<Backend, Preset<Dense>, Arc<Store<Backend>>>;
+            type Shared = SharedModel;
             type Score = Sigmoid;
             type Pick = Best;
 
@@ -139,14 +155,7 @@ macro_rules! routed {
             }
 
             fn gates(&self) -> BTreeMap<u16, Gate<Sigmoid, Best>> {
-                let routers = routers(&config(DType::F32), &made::weights()).unwrap();
-                (routers.into_iter())
-                    .map(|(layer, router)| {
-                        let (experts, bias) = (router.bias.len(), router.bias);
-                        let gate = Gate::new(router.weight, experts, DType::F32, bias).unwrap();
-                        (layer, gate)
-                    })
-                    .collect()
+                gates(&config(DType::F32))
             }
 
             fn top(&self) -> usize {

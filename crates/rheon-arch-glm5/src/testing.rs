@@ -5,37 +5,136 @@
     reason = "a helper panics where its test would"
 )]
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
-use rheon_core::{Backend, DType, Result, TensorDesc, TensorFile, TensorView};
-
-use crate::{Config, State};
+use rheon_core::{
+    Backend, DType, Drive, ExpertCatalog, ExpertStore, QuantFormat, Result, Set, TensorDesc,
+    TensorFile, TensorSource, TensorView,
+};
+use rheon_decoder::{
+    Decoder, DraftJoin, DraftLayout, Ends, ExpertPart, Feed, Layout, Model, TermsOf, TokenPart,
+    spec::{Choices, Describe, OfScoresSpec, RouteOn, RouteSpec, Running, build_with},
+};
+use rheon_layers::{
+    base::ExactTerm,
+    moe::{MakeRouted, MoeBlock, Own, Swiglu},
+};
+use rheon_mixers::{Either, TokenMixer};
+use rheon_testing::{fixtures::Fixtures, folder::Folder};
 use rheon_weights_safetensors::write;
 use serde_json::{Value, json};
 
-use rheon_testing::{fixtures::Fixtures, folder::Folder};
+use crate::{
+    Config, Glm5Ops, HOME, LayerState, State,
+    mixers::{Delta, Latent},
+    spec::{self, Glm5, Glm5Choices},
+};
 
 pub mod loaded;
 pub mod steps;
 
-/// The tokens after the rows that a step of `tokens` pairs, for `state`, a sequence of a model of `config`, which keeps the first
-/// `kept` and after which `next` is read; without `next`, its last kept row waits. Fails unless it keeps at least one and at most all.
+/// A GLM-5, built of its spec or by hand, as steps drive it: its settings, its layout, and a sequence's state that holds nothing yet.
+pub trait Decoded<B: Backend>: Drive<B, State = State<B>> {
+    /// Its settings.
+    fn settings(&self) -> &Self::Config;
+
+    /// Its parts, as the decoder lays them out, and its layer that guesses', if it has one.
+    fn layout(&self) -> Result<(Layout, Option<DraftLayout>)>;
+
+    /// The state of a sequence that holds nothing yet.
+    fn empty(&self) -> Result<State<B>>;
+}
+
+impl<M, B, E, T, S> Decoded<B> for Decoder<M, B, E, T, S>
+where
+    M: Model<TokenMixer = Either<Delta, Latent>>,
+    B: Backend,
+    E: ExpertPart<B, M::Quant>,
+    T: ExactTerm<B>,
+    S: TermsOf<M, B>,
+    Either<Delta, Latent>: TokenMixer<B, M::Quant, State = LayerState>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, LayerState>,
+    M::Ends: Ends<B, M::Quant>,
+    M::Join: DraftJoin<B, M::Quant>,
+    Self: Drive<B, State = State<B>, Config = M::Config>,
+{
+    fn settings(&self) -> &M::Config {
+        self.config()
+    }
+
+    fn layout(&self) -> Result<(Layout, Option<DraftLayout>)> {
+        Ok((M::layout(self.config())?, M::draft(self.config())?))
+    }
+
+    fn empty(&self) -> Result<State<B>> {
+        self.state()
+    }
+}
+
+/// What steps of a GLM-5 ask of its settings, whether it is built of its spec or by hand: the state of the row that waits for the
+/// token after it, where it guesses.
+pub trait Waiting {
+    /// That state's number, if it guesses.
+    fn waiting(&self) -> Option<usize>;
+}
+
+/// After its layers' states and the one of its layer that guesses.
+impl Waiting for Config {
+    fn waiting(&self) -> Option<usize> {
+        self.guessing.then(|| self.layers.len() + 1)
+    }
+}
+
+/// As its layer that guesses' layout says.
+impl<C: Choices> Waiting for Running<C> {
+    fn waiting(&self) -> Option<usize> {
+        let draft = self.resolved().draft()?;
+        Some(usize::from(draft.layout().waiting))
+    }
+}
+
+/// The tokens after the rows that a step of `tokens` pairs, for `state`, a sequence of a model of settings `settings`, which keeps
+/// the first `kept` and after which `next` is read; without `next`, its last kept row waits. Fails unless it keeps at least one and at
+/// most all.
 pub fn successors<B: Backend>(
-    config: &Config,
+    settings: &impl Waiting,
     state: &State<B>,
     tokens: &[u32],
     kept: usize,
     next: Option<u32>,
 ) -> Result<Vec<u32>> {
-    rheon_states::successors(waits(config, state)?, tokens, kept, next)
+    rheon_states::successors(waits(settings, state)?, tokens, kept, next)
 }
 
-/// Whether a row of `state`, a sequence of a model of `config`, waits for the token after it.
-pub fn waits<B: Backend>(config: &Config, state: &State<B>) -> Result<bool> {
-    if !config.guessing {
-        return Ok(false);
-    }
-    state.waits(config.layers.len() + 1)
+/// Whether a row of `state`, a sequence of a model of settings `settings`, waits for the token after it.
+pub fn waits<B: Backend>(settings: &impl Waiting, state: &State<B>) -> Result<bool> {
+    settings
+        .waiting()
+        .map_or(Ok(false), |waiting| state.waits(waiting))
+}
+
+/// A model's routed experts with matrices in format `Q`: their catalog, and their store `S`.
+pub type ExpertsOf<Q, S> = (Arc<ExpertCatalog<Set<Swiglu, Q, Own>>>, S);
+
+/// GLM-5 of `config` built of its spec, of choices `Glm5Choices<R, W>`, on `backend`: its tensors read from `source` in `format`, its
+/// routed experts `held`'s, a catalog and a store.
+pub fn built<R, W, B, Q, S>(
+    backend: Arc<B>,
+    config: &Config,
+    (format, source): (&Q, &impl TensorSource),
+    held: ExpertsOf<Q, S>,
+) -> Result<Glm5<B, Q, S, Glm5Choices<R, W>>>
+where
+    R: Describe<Description = RouteSpec<OfScoresSpec>>
+        + RouteOn<B, Params: Send + Sync, Weights: Send + Sync>,
+    W: MakeRouted<B, Set<Swiglu, Q, Own>, R>,
+    B: Glm5Ops<Q> + MoeBlock<Swiglu, Q>,
+    Q: QuantFormat,
+    S: ExpertStore<B> + Send + Sync + 'static,
+{
+    let spec = spec::spec(config, HOME)?.chosen::<Glm5Choices<R, W>>();
+    build_with(spec.resolve()?, backend, format, source, held)
 }
 
 /// The model's width.
@@ -178,6 +277,15 @@ pub fn weights() -> TensorFile {
         }
     }
     w
+}
+
+/// Whether `name` is of an expert of layer `layer`, and of one that `held` doesn't name.
+pub fn lacks(name: &str, layer: usize, held: &[usize]) -> bool {
+    let of = format!("layers.{layer}.mlp.experts.");
+    let expert = name
+        .split_once(&of)
+        .and_then(|(_, rest)| rest.split_once('.'));
+    expert.is_some_and(|(expert, _)| !held.contains(&expert.parse().unwrap()))
 }
 
 /// The model, its weights rounded to `bf16`, unquantized, as a checkpoint's folder.

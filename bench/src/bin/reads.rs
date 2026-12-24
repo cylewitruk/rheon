@@ -173,7 +173,7 @@ mod macos {
             layers = layers.change(change)?;
         }
         let mut settings = layers.settings()?;
-        let options = Glm5::options(&mut settings)?;
+        let options = <Glm5>::options(&mut settings)?;
         let mut store: OnDemandSettings = OnDemandSettings::read(&mut settings)?;
         // The replay's own recording stays in memory: the input's file is never its output. It asks for what it loads.
         store.store.record = None;

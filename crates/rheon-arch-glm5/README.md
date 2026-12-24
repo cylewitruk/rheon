@@ -8,9 +8,9 @@ on one host or split over several.
 
 ## Where it fits
 
-- **For the builder** (`family`, on Unix): `Glm5`, a routed model of any size, and `Glm53Flash`, a `Release` held to
-  GLM-5.3-Flash's sizes; `REFERENCE` is the preset (`presets/glm5-flash.toml`). They implement the facade's
-  [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasText`.
+- **For the builder** (`family`, on Unix): `Glm5<C>`, a routed model of any size that is its spec (`Specced`), of choices `C` alike
+  its own, and `Glm53Flash`, a `Release` held to GLM-5.3-Flash's sizes; `REFERENCE` is the preset (`presets/glm5-flash.toml`). They
+  implement the facade's [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasText`.
 - **Depends on** [`rheon`](../rheon) for its adapters, `rheon-decoder` for what runs it, `rheon-mixers` and `rheon-layers` for its
   op families, and `rheon-chat` and `rheon-tokens` for its text; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family glm5`). Its tests run its made-up model on Metal and
   CUDA (`tests/devices.rs`), and so dev-depend on those backends.
@@ -103,13 +103,21 @@ The headline numbers are in [status](../../docs/status.md#latest-numbers).
 - **The preset is for two Apple hosts:** each host adds its own `store.gib` and `store.sources`. Its copies are paletted, so
   migrating a folder whose experts aren't quantized needs `--set migrate.encoding=plain`.
 - **Sublayers are numbered** `2 · layer` for attention and `2 · layer + 1` for the feed-forward layer or experts.
-- **Three types are named `Glm5`:** the model (`rheon_arch_glm5::Glm5`), the builder's (`family::Glm5`) and the chat format
-  (`chat::Glm5`).
+- **Four types are named `Glm5`:** the model (`rheon_arch_glm5::Glm5`), the one built of its spec (`spec::Glm5`), the builder's
+  (`family::Glm5`) and the chat format (`chat::Glm5`).
 - **Its attention is described** (`DeltaSpec`, `LatentSpec`; `mixers::attention` gives a layer's), apart from any backend or format,
   with the weights its profile chooses; its loader loads each layer's by its description (`tests/mixers.rs`).
 - **Its hyper-connections and feeds are described** (`spec::hyper`, each sublayer's norm named apart; `spec::feed`, a dense layer's
   or the shared experts', their gate and up stacked where the checkpoint stores both in one layout), and its loader loads them by
   those descriptions (`tests/described.rs`, which also shows on Metal that the flag changes a wide feed's bytes).
+- **The whole model is described too** (`spec::spec`, of `spec::Glm5Choices`; `spec::Glm5` is the decoder built of it), which the
+  builder runs, beside the hand-written loader. Its layer that guesses runs where the config guesses; where it doesn't, the
+  experts of each layer that guesses are declared for their records alone, which a checkpoint may lack. `spec::records` is that
+  model's without guessing, what a migration takes, and `spec::catalog` its catalog. `spec::spec_of` takes experts and a route of
+  one's own. Its names, reads, layout, states, experts and catalogs are the hand loader's (`tests/spec.rs`), and so are its bytes:
+  every form and profile, guessing or not, its experts run from routes on the host by either route, fused or in parts, and on the
+  device (`Listed`, `Early`) by the fused one, on the CPU and Metal (`tests/oracle.rs`). The made-up models of `testing` and the recordings are built of the spec; `testing::loaded::hand` and
+  `testing::steps::{by_hand, hand_engine}` keep the hand loader's.
 - **Latent attention is shared parts** (`mixers::latent_by_parts`); a backend runs it with `mixers::LatentParts`. Its tests on made-up
   layers are `tests/latent`.
 - **`testing`** adds made-up models with their weights and folders, for tests of what runs a model.

@@ -1,4 +1,4 @@
-//! The made-up GLM-5's bytes, as its hand loader recorded them, in each profile, on the CPU and on Metal: after each step, its logits
+//! The made-up GLM-5's bytes, built of its spec, as its hand loader recorded them, in each profile, on the CPU and on Metal: after each step, its logits
 //! and what each state keeps, named by the part that writes it and the state's place among that part's uses. Its layer that guesses
 //! runs: prompts whose last row waits, checks kept whole and in part, and decodes; then a fork of the sequence after its first step,
 //! whose waiting row is paired with a token of its own.
@@ -6,19 +6,16 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use rheon_arch_glm5::{
-    Config, Glm, Preset,
+    Config,
     testing::{
         fixtures,
-        steps::{self as made, Engine, Format, Made, OnDemandStore, Runs},
+        steps::{self as made, Engine, Format, Made, Runs},
     },
 };
 use rheon_backend_cpu::Backend as Cpu;
-use rheon_core::{DType, Profile, Sequence};
-use rheon_decoder::Model as _;
-use rheon_layers::moe::OnHost;
-use rheon_quant_mlx::Affine;
+use rheon_core::{DType, Profile};
 use rheon_testing::{
-    baselines::{self, Named, Naming, Read},
+    baselines::{self, Named, Read},
     recorded::Recorded,
 };
 
@@ -45,33 +42,9 @@ fn config(profile: Profile) -> Config {
     made::guessing(made::drafting(DType::BF16).with_profile(profile))
 }
 
-/// Each step's logits as `steps.{n}.logits`, and each state, of the trunk and of the layer that guesses, under its writer and its
-/// place among the writer's uses.
-fn naming(config: &Config) -> Naming {
-    let layout = Glm::<Preset<Affine>>::layout(config).unwrap();
-    let draft = Glm::<Preset<Affine>>::draft(config).unwrap();
-    let writers = baselines::writers(&layout, draft.as_ref());
-    Naming {
-        scores: "logits",
-        writers: (writers.iter())
-            .map(|(&state, writer)| (state, writer.by_use()))
-            .collect(),
-    }
-}
-
-/// A step of `tokens`, of which it keeps `kept` rows, after which `next` is read, as the model reads it: with no token after its rows,
-/// a prompt whose last row waits; with one, a decoded token or a check.
-fn read((tokens, kept, next): (&[u32], usize, Option<u32>)) -> Read<'_> {
-    Read {
-        tokens,
-        next,
-        kept: (next.is_some() && tokens.len() > 1).then_some(kept),
-    }
-}
-
 /// The steps of the recorded guesses ([`made::guessing_steps`]).
 fn steps(t: &[u32]) -> [Read<'_>; STEPS] {
-    made::guessing_steps(t).map(read)
+    made::guessing_steps(t).map(made::read)
 }
 
 /// The bytes of `named` that are named `name`.
@@ -89,34 +62,20 @@ fn keeps(named: &Named, step: usize, writer: &str) -> bool {
 /// The bytes of the model in `profile` on `backend`: [`steps`] of one sequence, then those after its first step again, of a fork
 /// made there whose waiting row is paired with other tokens, under `fork.`.
 fn bytes<B: Runs>(backend: Arc<B>, profile: Profile) -> Vec<u8> {
-    let config = config(profile);
-    let naming = naming(&config);
     let made = Made::new(DType::BF16, Format::FourBit);
-    let engine: Engine<B, OnDemandStore<B>, OnHost> = Engine::on_demand(backend, config, &made, 12);
-    let model = engine.model();
-    let (b, of) = (engine.backend(), (model, model.config()));
+    let engine = Engine::on_demand(backend, config(profile), &made, 12);
+    let naming = made::naming(engine.model());
     let t = made::tokens(24);
     let steps = steps(&t);
-
-    // The sequence, its first step, and a fork of it there; then the sequence's other steps.
-    let mut first = Sequence::new(model.state().unwrap());
-    let mut named = baselines::steps_of(b, of, &mut first, &steps[..1], &naming, 0);
-    let mut fork = Sequence::new(model.state().unwrap());
-    fork.restore(first.checkpoint()).unwrap();
-    named.extend(baselines::steps_of(
-        b,
-        of,
-        &mut first,
-        &steps[1..],
-        &naming,
-        1,
-    ));
 
     // The fork pairs the row that waits with other tokens, then reads what the sequence did: at step 2, the same tokens, after
     // other rows kept, give other logits.
     let mut after = steps;
-    after[1] = read((&t[13..20], 7, None));
-    let forked = baselines::steps_of(b, of, &mut fork, &after[1..], &naming, 1);
+    after[1] = made::read((&t[13..20], 7, None));
+    let named = made::kept(&engine, &steps, &after[1..]);
+    let forked: Named = (named.iter())
+        .filter_map(|(name, bytes)| Some((name.strip_prefix("fork.")?.to_owned(), bytes.clone())))
+        .collect();
     let logits = "steps.2.logits";
     assert_ne!(
         bytes_of(&forked, logits),
@@ -149,11 +108,6 @@ fn bytes<B: Runs>(backend: Arc<B>, profile: Profile) -> Vec<u8> {
         }
     }
 
-    named.extend(
-        forked
-            .into_iter()
-            .map(|(name, bytes)| (format!("fork.{name}"), bytes)),
-    );
     let once: BTreeSet<&str> = named.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(once.len(), named.len(), "{profile:?}: a name twice");
     baselines::file(&named)

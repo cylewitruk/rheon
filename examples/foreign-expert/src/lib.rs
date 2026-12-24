@@ -1,5 +1,6 @@
-//! An expert, a way to pick and a way to run experts that rheon doesn't have, for models that it does. Nothing of rheon is changed
-//! for them.
+//! An expert, a way to pick and a way to run experts that rheon doesn't have, for models that it does: GLM-5's spec with an expert and
+//! a route of its own ([`Words`]), and a way to run experts that a family's model takes as one of its choices ([`Counted`]). Nothing of
+//! rheon is changed for them.
 
 #![forbid(unsafe_code)]
 
@@ -8,25 +9,25 @@ pub mod halves;
 
 use std::{
     marker::PhantomData,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use rheon_arch_glm5::{Config, GlmExperts, GlmRoute, Parts};
-use rheon_core::{
-    Activations, Backend, Dense, Expert, ExpertCatalog, ExpertParams, ExpertStore, Experts,
-    LayerExperts, QuantFormat, RecordArithmetic, Records, Result, Routing, TensorDesc,
-    TensorSource, WeightArithmetic,
+use rheon_arch_glm5::{
+    Choices, Config, ConfigError, HOME,
+    spec::{Glm5Choices, spec_of},
 };
-use rheon_layers::{
-    ffn::SwigluWeights,
-    moe::{
-        Binary, ByParts, ExactRouted, ExpertRows, ExpertSteps, Formula, Listed, MakeRouted,
-        Normalize, OfScores, OfScoresParams, Parted, PartedParams, PartedWeights, RouteSteps,
-        Routes, RunsRouted, Sigmoid, Started, Steps, Table, Unary, Values,
-    },
+use rheon_core::{
+    Activations, Backend, Expert, ExpertCatalog, ExpertParams, ExpertStore, Experts, LayerExperts,
+    QuantFormat, RecordArithmetic, Records, Result, Routing, WeightArithmetic,
+};
+use rheon_decoder::spec::{
+    Desc, Describe, DescribesExpert, ExpertsSpec, Named, OfScoresSpec, RouteSpec, Spec, TokenTable,
+    joined,
+};
+use rheon_layers::moe::{
+    Binary, ByParts, ExactFormula, ExactRouted, ExpertRows, ExpertSteps, Formula, Listed,
+    MakeRouted, Normalize, OfScores, OnHost, Parted, ROUTER_EPSILON, Routes, RunsRouted, Sigmoid,
+    Started, Steps, Table, Unary, Values,
 };
 
 /// `down · (relu(up · x + offset)² )`: no gate, and a vector of its own.
@@ -69,142 +70,92 @@ impl Formula for Squared {
     }
 }
 
-/// Experts of this kind, unquantized, in whatever float type each is stored.
-#[derive(Debug)]
-pub struct Mine;
+/// Its steps are always the same five, each the backend's own, and the first that fails fails it.
+impl ExactFormula for Squared {}
 
-impl Experts for Mine {
-    type Kind = Squared;
-    type Quant = Dense;
-    type By = ByParts;
+/// A [`Squared`] described, as a part of a spec holds it: its width inside, its matrices' names under its record's, and the weights its
+/// up and down use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SquaredSpec {
+    /// Width between its matrices.
+    pub inner: usize,
+    /// Up's, offset's and down's names.
+    pub names: [String; 3],
+    /// The weights that up and down use; the offset is read as stored.
+    pub weights: WeightArithmetic,
 }
 
-impl GlmExperts for Mine {
-    fn params(config: &Config, _: usize) -> Result<ExpertParams<Self>> {
+impl Describe for Squared {
+    type Description = SquaredSpec;
+}
+
+impl Named for SquaredSpec {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.names.iter().map(|name| joined(under, name)).collect()
+    }
+}
+
+/// Of any rows, its record up, offset and down.
+impl DescribesExpert<Squared> for SquaredSpec {
+    fn params(&self, rows: Activations) -> Result<SquaredParams> {
         Ok(SquaredParams {
-            activations: Activations {
-                dtype: config.dtype,
-                width: config.hidden,
-            },
-            inner: config.expert_intermediate,
+            activations: rows,
+            inner: self.inner,
         })
     }
 
-    fn names(name: &str) -> Vec<String> {
-        ["up", "offset", "down"]
-            .map(|part| format!("{name}.{part}"))
-            .into()
-    }
-
-    /// Where the model rounds its own experts' weights, this one's up and down are rounded.
-    fn arithmetic(choices: SwigluWeights<WeightArithmetic>) -> RecordArithmetic {
-        [choices.up, WeightArithmetic::Stored, choices.down].into()
+    /// Up's and down's its own; the offset as stored.
+    fn arithmetic(&self) -> RecordArithmetic {
+        [self.weights, WeightArithmetic::Stored, self.weights].into()
     }
 }
 
-/// Picks by the word: a word's experts are those that follow its number. How much each counts still comes from the activations.
-#[derive(Debug)]
-pub struct ByWord;
+/// Picks by the word: a word's experts are those that follow its number ([`experts_of`]); how much each counts still comes from the
+/// activations. The decoder's route by a table of tokens.
+pub type ByWord = Parted<Sigmoid, Table, OfScores>;
 
-type Way = Parted<Sigmoid, Table, OfScores>;
-
-impl<B: RouteSteps> Routes<B> for ByWord {
-    type Params = PartedParams<OfScoresParams>;
-    type Weights = PartedWeights<B, Arc<[u16]>>;
-
-    const TOKENS: bool = true;
-
-    fn rows(params: &Self::Params) -> Activations {
-        <Way as Routes<B>>::rows(params)
-    }
-
-    fn route(params: &Self::Params, n: usize) -> TensorDesc {
-        <Way as Routes<B>>::route(params, n)
-    }
-
-    fn encode(
-        backend: &B,
-        batch: &mut B::Batch,
-        params: &Self::Params,
-        weights: &Self::Weights,
-        x: &B::Buffer,
-        tokens: Option<&B::Buffer>,
-        out: &mut B::Buffer,
-    ) -> Result<()> {
-        Way::encode(backend, batch, params, weights, x, tokens, out)
-    }
-
-    fn land(
-        backend: &B,
-        params: &Self::Params,
-        weights: &Self::Weights,
-        route: &B::Buffer,
-        tokens: Option<&B::Buffer>,
-    ) -> Result<Routing> {
-        Way::land(backend, params, weights, route, tokens)
-    }
-}
+/// GLM-5 with this crate's experts, run by parts, and picked by the word: GLM-5's spec with pieces of its own.
+pub type Words = Glm5Choices<ByWord, OnHost, Squared, ByParts>;
 
 /// The experts of `token`.
 pub fn experts_of(token: usize, top: usize, experts: usize) -> impl Iterator<Item = u16> {
     (0..top).map(move |i| u16::try_from((token + i) % experts).unwrap_or(u16::MAX))
 }
 
-impl<B: RouteSteps> GlmRoute<B> for ByWord {
-    fn params(config: &Config) -> Result<Self::Params> {
-        let p = &config.router;
-        Ok(PartedParams {
-            dtype: p.dtype,
-            logits: p.dtype,
-            hidden: p.hidden,
-            experts: p.experts,
-            top: p.top,
-            weigh: OfScoresParams {
-                normalize: Normalize::Always,
-                epsilon: 1e-20,
-                scale: p.scale,
-                to: None,
-            },
-            order: p.order,
-        })
-    }
-
-    fn load(
-        backend: &B,
-        config: &Config,
-        source: &impl TensorSource,
-        name: &str,
-    ) -> Result<Self::Weights> {
-        let p = &config.router;
-        let matrix = source.require(&format!("{name}.weight"))?;
-        matrix
-            .desc()
-            .check_bytes(p.experts * p.hidden * matrix.desc().dtype.size_bytes())?;
-        let bytes: Vec<u8> = matrix
-            .to_f32s()?
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let desc = TensorDesc::new(rheon_core::DType::F32, [p.experts, p.hidden]);
-        let matrix = rheon_core::TensorView::new(desc, &bytes)?;
-        Ok(PartedWeights {
-            matrix: backend.upload(&matrix)?,
-            bias: None,
-            pick: (0..config.vocab)
-                .flat_map(|token| experts_of(token, p.top, p.experts))
-                .collect(),
-            eligible: Vec::new(),
-        })
-    }
+/// The experts of a GLM-5 of `config` of this crate's kind: `up`, `offset` and `down` under `experts.{e}`, as wide inside as its
+/// experts are, where the model rounds its own experts' weights rounding up and down; routed by `gate`, which picks by nothing else.
+pub fn experts(config: &Config) -> ExpertsSpec<SquaredSpec> {
+    ExpertsSpec::new(SquaredSpec {
+        inner: config.expert_intermediate,
+        names: ["up", "offset", "down"].map(String::from),
+        weights: Choices::new(config).swiglu().up,
+    })
 }
 
-/// The model with both.
-#[derive(Debug)]
-pub struct MyParts;
+/// How the rows of a GLM-5 of `config` are routed by the word: logits of the rows' type, the weights of the picks divided by their sum
+/// and scaled as its router says, in its order; each token's experts those after its number. Fails for settings that don't make sense
+/// together ([`Config::validate`]), as experts that are none.
+pub fn route(config: &Config) -> Result<Desc<ByWord>> {
+    config.validate().map_err(ConfigError::into_execution)?;
+    let p = &config.router;
+    let table = (0..config.vocab).flat_map(|token| experts_of(token, p.top, p.experts));
+    Ok(RouteSpec {
+        rounded: true,
+        order: p.order,
+        weigh: OfScoresSpec {
+            normalize: Normalize::Always,
+            epsilon: ROUTER_EPSILON,
+            scale: p.scale,
+            rounded: false,
+        },
+        pick: TokenTable::given(table.collect::<Vec<_>>()),
+    })
+}
 
-impl Parts for MyParts {
-    type Experts = Mine;
-    type Route = ByWord;
+/// GLM-5 of `config` with this crate's experts and route ([`Words`]), its tensors named as its authors name them.
+pub fn spec(config: &Config) -> Result<Spec<Words>> {
+    let route = route(config)?;
+    Ok(spec_of::<Squared, ByWord>(config, HOME, experts(config), route)?.chosen())
 }
 
 /// Blocks of experts that a [`Counted`] runner has run, in this process.
