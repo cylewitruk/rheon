@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+autotests = false
 
 [features]
 # Made-up models with their weights and folders, steps of one on any backend and engines of one on the CPU's, for tests of what
@@ -61,6 +62,9 @@ tempfile = "3.27"
 rheon-transport-jaccl.workspace = true
 rheon = { workspace = true, features = ["backend-metal"] }
 rheon-backend-metal = { workspace = true, features = ["quant-mlx", "testing"] }
+
+[[test]]
+name = "suite"
 
 [lints]
 workspace = true

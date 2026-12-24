@@ -6,11 +6,9 @@
 // The tables read from disk need Unix.
 #![cfg(unix)]
 
-mod common;
-
 use std::collections::BTreeSet;
 
-use common::{disk, fixtures, whole};
+use crate::common::{disk, fixtures, whole};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{Drive, Profile, ReadBack};
 use rheon_decoder::Layout;

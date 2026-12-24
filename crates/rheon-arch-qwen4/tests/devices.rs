@@ -4,8 +4,6 @@
 
 #![cfg(unix)]
 
-mod common;
-
 use std::{
     assert_matches,
     collections::BTreeMap,
@@ -17,8 +15,9 @@ use std::{
     },
 };
 
-use common::{
-    Moe, Plain, Runs, Source, config, dense_on, fixture, moe_on, moe_with, routed, source, tokens,
+use crate::common::{
+    self, Moe, Plain, Runs, Source, config, dense_on, fixture, moe_on, moe_with, routed, source,
+    tokens,
 };
 use rheon_arch_qwen4::{
     Config, Experts, FeedKind, Qwen4Choices, Route as Packed, catalog, mlx_stacks,

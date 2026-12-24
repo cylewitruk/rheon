@@ -22,10 +22,8 @@ use rheon_testing::cause;
 use rheon_weights_safetensors::{Safetensors, save};
 use serde_json::{Map, Value};
 
-mod common;
-
-use common::{
-    Asked, Moe, Routing, Source, bits, config, fixture, guessing, moe, off, source, tokens,
+use crate::common::{
+    self, Asked, Moe, Routing, Source, bits, config, fixture, guessing, moe, off, source, tokens,
 };
 
 type Lora = LowRankRecord<Backend>;

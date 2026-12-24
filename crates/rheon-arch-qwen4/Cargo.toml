@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+autotests = false
 
 [features]
 # The made-up models of its fixtures as checkpoints' folders, for tests of what reads one.
@@ -50,6 +51,9 @@ rheon-experts-ssd.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rheon = { workspace = true, features = ["backend-metal"] }
 rheon-backend-metal = { workspace = true, features = ["quant-mlx"] }
+
+[[test]]
+name = "suite"
 
 [lints]
 workspace = true

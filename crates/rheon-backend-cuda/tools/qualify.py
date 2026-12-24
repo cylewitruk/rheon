@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 TOOLS = Path("crates/rheon-backend-cuda/tools")
-# Resolve the two "devices" binaries separately so the target name is unambiguous.
+# Resolve the two "suite" binaries separately so the target name is unambiguous.
 FIXTURES = {
     ("rheon-backend-cuda", None): (
         "candidates::device_candidates",
@@ -19,12 +19,12 @@ FIXTURES = {
     ),
     ("rheon-backend-cuda", "picked"): ("mixed_sources_in_blocks_read_ranges_as_listed",),
     ("rheon-backend-cuda", "ssm"): ("zero_gate_distinguishes_sigmoid_from_silu",),
-    ("rheon-arch-qwen4", "devices"): (
-        "cuda::the_models_are_near_the_cpus",
-        "cuda::the_packed_model_is_the_same_however_its_steps_are_cut",
+    ("rheon-arch-qwen4", "suite"): (
+        "devices::cuda::the_models_are_near_the_cpus",
+        "devices::cuda::the_packed_model_is_the_same_however_its_steps_are_cut",
     ),
-    ("rheon-arch-deepseek4", "devices"): (
-        "cuda::each_layers_attention_from_the_same_inputs_is_near_the_cpus",
+    ("rheon-arch-deepseek4", "suite"): (
+        "devices::cuda::each_layers_attention_from_the_same_inputs_is_near_the_cpus",
     ),
 }
 QUERY = [

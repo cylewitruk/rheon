@@ -189,7 +189,7 @@ These synthetic cases measure individual operations only.
 To exercise the Qwen4 and DeepSeek-V4.1 fixtures with CPU stand-ins, run
 
 ```bash
-cargo nextest run --locked -p rheon-arch-qwen4 -p rheon-arch-deepseek4 --test devices --run-ignored only -E 'test(/^reference::/)'
+cargo nextest run --locked -p rheon-arch-qwen4 -p rheon-arch-deepseek4 --test suite --run-ignored only -E 'test(/^devices::reference::/)'
 ```
 
 ## Run on one CUDA device

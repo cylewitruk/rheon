@@ -51,7 +51,7 @@ bench/target/release/paletted sweep --model DIR
 
 ## State
 
-Tested in CI on macOS (the `outside` job: format, clippy and tests): the kinds' programs and rheon's engine on the CPU at tiny
+Tested in CI on macOS (the `bench` job: format, clippy and tests): the kinds' programs and rheon's engine on the CPU at tiny
 sizes, and a store's recording replayed and checked on a made-up checkpoint. Their Metal engines run only on Apple silicon, by hand.
 
 Measured with it, among others ([the records' index](../docs/benchmarks/README.md) lists all):

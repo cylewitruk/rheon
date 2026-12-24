@@ -3,8 +3,7 @@
 
 #![cfg(unix)]
 
-mod common;
-
+use crate::common;
 use rheon_backend_cpu::Backend;
 use rheon_core::Profile;
 

@@ -1,11 +1,9 @@
 //! The made-up DeepSeek-V4.1 whole (`fixtures/generate.py`): its logits against the authors' code, run as they run it, layer by layer;
 //! and within rheon, the same whatever the cuts, checks and sequences beside.
 
-mod common;
-
 use std::{assert_matches, fs, sync::Arc};
 
-use common::{compare::logits_within, fixtures, format, whole};
+use crate::common::{compare::logits_within, fixtures, format, whole};
 use rheon::decoder::spec::Difference;
 use rheon_arch_deepseek4::{
     Config, ConfigError, HOME, NGrams, NGramsSpec, Sparse, SparseSpec, SparseState, SpecError,

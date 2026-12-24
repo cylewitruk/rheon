@@ -28,5 +28,5 @@ status=0
 "${test_command[@]}" -p rheon-backend-cuda \
     -E 'not test(memory_of_another_device_is_refused) and not test(host_kernel_bytes) and not test(time_candidates)' || status=$?
 "${test_command[@]}" -p rheon-arch-llama -p rheon-arch-glm5 -p rheon-arch-deepseek4 -p rheon-arch-qwen35 -p rheon-arch-qwen4 \
-    --test devices -E 'test(/^cuda::/)' || status=$?
+    --test suite -E 'test(/^devices::cuda::/)' || status=$?
 exit "$status"

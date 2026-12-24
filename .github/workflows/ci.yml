@@ -4,22 +4,33 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Refreshes `main`'s caches, which go unused with each new runner image and are dropped when the repository's are full.
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Each run of `main` is kept, as one may be the only one that refreshes the caches.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  # Line tables keep backtraces readable; full debug info only slows builds and the cache.
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Debug info slows builds and grows the caches. A panic still says where it was.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # The crates with code for macOS or bytes recorded on it. `build` and `test` run their tests on macOS, `portable` every other crate's
+  # on Linux.
+  MACOS_CRATES: >-
+    rheon rheon-arch-deepseek4 rheon-arch-glm5 rheon-arch-llama rheon-arch-qwen35 rheon-arch-qwen4 rheon-backend-cpu
+    rheon-backend-metal rheon-cli rheon-experts-ssd rheon-weights-safetensors
 
 jobs:
-  # Whether a pull request changes more than Markdown, which no build or test reads. If not, the jobs below are skipped. `main`
-  # always runs them.
+  # Whether the jobs below run. A pull request's are skipped if it changes only Markdown that no build or test reads. `main` takes only
+  # pull requests tested as they are merged, so a push there only saves the caches that pull requests restore: the jobs run if what
+  # those hold changed, which is third-party crates, Metal's compiled kernels and NVIDIA's archives.
   changes:
     runs-on: ubuntu-latest
     outputs:
@@ -30,10 +41,28 @@ jobs:
           # The pull request merged, and the base it is merged into.
           fetch-depth: 2
       - id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
+          third_party() {
+            for lock in Cargo.lock bench/Cargo.lock examples/{composed,foreign-expert}/Cargo.lock; do
+              git show "$1:$lock" | awk 'BEGIN { RS = ""; ORS = "\n\n" } /\nsource = /'
+            done
+          }
+
           code=true
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git diff --quiet --no-renames HEAD^1 HEAD -- ':(exclude)*.md'; then
-            code=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # The topology crate's readme is a doctest.
+            if git diff --quiet --no-renames HEAD^1 HEAD -- ':(exclude)*.md' \
+              && git diff --quiet HEAD^1 HEAD -- crates/rheon-topology/README.md; then
+              code=false
+            fi
+          elif [ "$GITHUB_EVENT_NAME" = push ] && git fetch --quiet --depth=1 origin "$BEFORE"; then
+            if git diff --quiet --no-renames "$BEFORE" HEAD -- .github/workflows rust-toolchain.toml \
+              crates/rheon-backend-metal/{src,kernels,vendor} crates/rheon-backend-cuda/tools/ptx.sh \
+              && [ "$(third_party "$BEFORE")" = "$(third_party HEAD)" ]; then
+              code=false
+            fi
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
@@ -59,7 +88,7 @@ jobs:
       - name: Check the device fixtures on CPU stand-ins
         run: >-
           cargo nextest run --locked --all-features -p rheon-arch-qwen4 -p rheon-arch-deepseek4
-          --test devices --run-ignored only -E 'test(/^reference::/)'
+          --test suite --run-ignored only -E 'test(/^devices::reference::/)'
       - name: Simulate warp and forward kernels on the host
         run: bash crates/rheon-backend-cuda/tools/check-warp.sh
       - name: Cache pinned NVIDIA archives
@@ -89,11 +118,18 @@ jobs:
           build-warnings: warn
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
-      # Fails if `Cargo.lock` is out of date, as each workspace's Clippy step does in `outside`.
+      # Fails if `Cargo.lock` is out of date, as each workspace's Clippy step does in `examples` and `bench`.
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features --doc
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-hack
+      # What `features` doesn't see on Linux: the crates with code for macOS, and the routed links' code for what isn't Linux.
+      - run: |
+          read -ra crates <<< "$MACOS_CRATES rheon-transport-jaccl"
+          cargo hack clippy "${crates[@]/#/--package=}" --each-feature --exclude-all-features --all-targets -- -D warnings
 
-  # Builds the workspace's tests once; the shards below run them.
+  # Builds the macOS crates' tests once; the shards below run them.
   build:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -107,7 +143,9 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest
-      - run: cargo nextest archive --all-features --archive-file nextest.tar.zst
+      - run: |
+          read -ra crates <<< "$MACOS_CRATES"
+          cargo nextest archive --all-features --archive-file nextest.tar.zst "${crates[@]/#/--package=}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
@@ -144,6 +182,8 @@ jobs:
           path: |
             ${{ steps.metal.outputs.dir }}com.apple.metal
             ${{ steps.metal.outputs.dir }}com.apple.metalfe
+          # Kernels whose sources didn't change are still found in an older cache.
+          restore-keys: ${{ steps.metal.outputs.key }}-
           key: >-
             ${{ steps.metal.outputs.key }}-${{ hashFiles('crates/rheon-backend-metal/src/**', 'crates/rheon-backend-metal/kernels/**',
             'crates/rheon-backend-metal/vendor/**') }}
@@ -163,11 +203,29 @@ jobs:
             ${{ steps.metal.outputs.dir }}com.apple.metalfe
           key: ${{ steps.shaders.outputs.cache-primary-key }}
 
-  # Crates outside the workspace: a foreign expert, models composed in code, and the benchmark's programs on the CPU.
-  outside:
+  # The tests of every crate but the macOS ones.
+  portable:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: warn
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+      - run: |
+          read -ra crates <<< "$MACOS_CRATES"
+          cargo nextest run --workspace "${crates[@]/#/--exclude=}" --all-features --no-fail-fast
+
+  # Crates outside the workspace: a foreign expert, and models composed in code.
+  examples:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
@@ -177,7 +235,6 @@ jobs:
           cache-workspaces: |
             examples/foreign-expert
             examples/composed
-            bench
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest
@@ -197,6 +254,22 @@ jobs:
         working-directory: examples/composed
       - run: cargo test --doc
         working-directory: examples/composed
+
+  # The benchmark, outside the workspace too: its programs on the CPU.
+  bench:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: warn
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-workspaces: bench
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
       - name: Check the benchmark token comparison tool
         run: python3 -m unittest discover -s .agents/skills/bench-protocol/scripts
       - run: cargo fmt --check
@@ -209,11 +282,11 @@ jobs:
         working-directory: bench
 
   # Clippy on each feature of each crate alone, and on none: code that only one feature uses is dead without it, which
-  # `--all-features` hides. One run per feature, never their combinations.
+  # `--all-features` hides. One run per feature, never their combinations. `lint` does so for code that only macOS has.
   features:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
@@ -281,10 +354,10 @@ jobs:
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-  # The check that `main` requires: passes only if every job above did, or all were skipped as only Markdown changed.
+  # The check that `main` requires: passes only if every job above did, or all were skipped, as `changes` says.
   ci:
     if: always()
-    needs: [changes, cuda-compile, lint, build, test, outside, features, linux-reads, linux-program, windows]
+    needs: [changes, cuda-compile, lint, build, test, portable, examples, bench, features, linux-reads, linux-program, windows]
     runs-on: ubuntu-latest
     steps:
       - run: |

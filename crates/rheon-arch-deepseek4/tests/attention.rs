@@ -1,13 +1,11 @@
 //! Each layer's attention of the made-up DeepSeek-V4.1 (`fixtures/generate.py`) from its own inputs, over the authors' steps, its
 //! states and the values passed between layers kept as the decoder keeps them: against the authors' outputs.
 
-mod common;
-
 use std::fs;
 
 use rheon_testing::values;
 
-use common::{RATIOS, T, fixtures, layers, steps_apart};
+use crate::common::{RATIOS, T, fixtures, layers, steps_apart};
 use rheon_arch_deepseek4::Config;
 use rheon_backend_cpu::Backend;
 use rheon_core::TensorSource as _;

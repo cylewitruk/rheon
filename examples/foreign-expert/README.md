@@ -47,7 +47,7 @@ cd examples/foreign-expert && cargo nextest run
 
 ## State
 
-Tested on the CPU, in CI (the `outside` job, on macOS: format, clippy and tests), on made-up weights:
+Tested on the CPU, in CI (the `examples` job, on Linux: format, clippy and tests), on made-up weights:
 
 - A layer of these experts, every second one stored in `bf16` and the others in `f32`, gives what its definition gives within
   10⁻⁵; split between two emulated hosts, each with its own store running half the picks, it gives the whole layer's bytes.

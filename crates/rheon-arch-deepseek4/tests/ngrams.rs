@@ -29,9 +29,7 @@ use rheon_weights_safetensors::Safetensors;
 
 use rheon_testing::values;
 
-use common::{HIDDEN, T, fixtures, format, steps_apart, whole};
-
-mod common;
+use crate::common::{HIDDEN, T, fixtures, format, steps_apart, whole};
 
 const STREAMS: usize = 4;
 const WIDTH: usize = 32;
