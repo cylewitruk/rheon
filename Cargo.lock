@@ -1996,6 +1996,7 @@ dependencies = [
  "rheon-tokens",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2013,6 +2014,7 @@ dependencies = [
  "rheon-testing",
  "rheon-transport-jaccl",
  "serde_json",
+ "thiserror",
  "tokio",
 ]
 

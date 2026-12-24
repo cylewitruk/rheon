@@ -164,21 +164,25 @@ where
         let _ = listening.send(local);
     }
     let (finished, ended) = mpsc::channel();
-    let router = rheon_serve::router(config, format, move || match make() {
-        Ok((mut ready, tensors)) => Ok(Served {
-            ends: ready.engine().ends().to_vec(),
-            health: ready.engine().health().clone(),
-            ready: Some(ready),
-            lost: None,
-            finished,
-            _tensors: tensors,
-        }),
-        Err(error) => {
-            let error = error.to_string();
-            let _ = finished.send(Err(error.clone()));
-            Err(error)
-        }
-    });
+    let (router, _) = rheon_serve::router_with_inspection(
+        config,
+        format,
+        move || match make() {
+            Ok((mut ready, tensors)) => Ok(Served {
+                ends: ready.engine().ends().to_vec(),
+                health: ready.engine().health().clone(),
+                ready: Some(ready),
+                finished,
+                _tensors: tensors,
+            }),
+            Err(error) => {
+                let error = error.to_string();
+                let _ = finished.send(Err(error.clone().into()));
+                Err(error)
+            }
+        },
+        Served::release_peers,
+    );
     let stop = io.stop.take();
     let served = runtime.block_on(async {
         axum::serve(listener, router)
@@ -218,9 +222,7 @@ struct Served<R: Ready> {
     ready: Option<R>,
     health: Health,
     ends: Vec<u32>,
-    /// The first failure that left the engine unable to go on, if one did: it finishes as failed.
-    lost: Option<String>,
-    finished: mpsc::Sender<Result<Value, String>>,
+    finished: mpsc::Sender<Result<Value, Failure>>,
     _tensors: Mapped,
 }
 
@@ -232,14 +234,11 @@ impl<R: Ready> Served<R> {
             .engine()
     }
 
-    /// `result`, keeping its failure if it left the engine unable to go on.
-    fn kept<T>(&mut self, result: rheon::Result<T>) -> rheon::Result<T> {
-        if let Err(error) = &result
-            && error.is_lost()
-        {
-            self.lost.get_or_insert_with(|| error.to_string());
+    /// Release the ranks waiting for this engine without ending its lifetime.
+    fn release_peers(&mut self) {
+        if let (Some(ready), Some(cause)) = (&mut self.ready, self.health.fault()) {
+            ready.release_peers(cause);
         }
-        result
     }
 }
 
@@ -249,13 +248,11 @@ impl<R: Ready> TokenEngine for Served<R> {
     }
 
     fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> rheon::Result<Read> {
-        let read = self.engine().read(ids, chooser, limit);
-        self.kept(read)
+        self.engine().read(ids, chooser, limit)
     }
 
     fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> rheon::Result<Pick> {
-        let picked = self.engine().decode(chooser, limit);
-        self.kept(picked)
+        self.engine().decode(chooser, limit)
     }
 
     fn ends(&self) -> &[u32] {
@@ -269,27 +266,28 @@ impl<R: Ready> TokenEngine for Served<R> {
         limit: &Limit,
         how: Reading<'_>,
     ) -> rheon::Result<Read> {
-        let read = self.engine().read_with(ids, chooser, limit, how);
-        self.kept(read)
+        self.engine().read_with(ids, chooser, limit, how)
     }
 }
+
+/// The serving thread is unwinding, independently of any queue worker.
+#[derive(Debug, thiserror::Error)]
+#[error("the engine panicked")]
+struct EnginePanicked;
 
 impl<R: Ready> Drop for Served<R> {
     fn drop(&mut self) {
         if let Some(ready) = self.ready.take() {
-            let panicked = thread::panicking();
-            let ran = match (&self.lost, panicked) {
-                (_, true) => Err(Error::Backend("the engine panicked".into())),
-                (Some(lost), false) => Err(Error::Lost(lost.clone())),
-                (None, false) => Ok(()),
+            let ran = match self.health.fault() {
+                Some(cause) => Err(Error::Upstream(cause.clone())),
+                None if thread::panicking() => Err(Error::backend(EnginePanicked)),
+                None => Ok(()),
             };
-            let finished = (ready.finish(ran))
-                .map(|((), link)| link)
-                .map_err(|error| error.to_string());
-            let outcome = if panicked {
-                Err("the engine panicked".to_owned())
+            let finished = ready.finish(ran);
+            let outcome = if thread::panicking() && self.health.fault().is_none() {
+                Err(EnginePanicked.into())
             } else {
-                finished
+                finished.map(|((), link)| link).map_err(Into::into)
             };
             let _ = self.finished.send(outcome);
         }

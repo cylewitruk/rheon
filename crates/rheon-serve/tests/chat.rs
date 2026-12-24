@@ -18,7 +18,7 @@ use common::{
 use futures_util::StreamExt as _;
 use rheon_chat::testing::{Made, Scripted, script};
 use rheon_sample::{Chooser, Health, Limit, Pick, Read, TokenEngine};
-use rheon_serve::{Config, router};
+use rheon_serve::{Config, EngineState, router, router_with_inspection};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -684,7 +684,13 @@ impl TokenEngine for Panics {
 #[tokio::test]
 async fn an_engine_that_panics_answers_500_and_every_later_request_too() {
     let (config, lines) = traced();
-    let server = router(config, Made::new(), || Ok(Panics(Health::default())));
+    let (hook, calls) = mpsc::channel();
+    let (server, handle) = router_with_inspection(
+        config,
+        Made::new(),
+        || Ok(Panics(Health::default())),
+        move |_| hook.send(()).unwrap(),
+    );
     let (status, body) = post(&server, &asking(&hi())).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     // Its line says its choice failed, and after how long.
@@ -697,6 +703,9 @@ async fn an_engine_that_panics_answers_500_and_every_later_request_too() {
         body["status"] == "stopped" && body["waiting"] == 0
     })
     .await;
+    assert_eq!(handle.state(), EngineState::Stopped);
+    assert!(handle.fault().is_none());
+    assert!(calls.try_recv().is_err());
     // Requests after it, at once, are each answered, none left waiting.
     let later: Vec<_> = (0..4)
         .map(|_| {
@@ -712,21 +721,32 @@ async fn an_engine_that_panics_answers_500_and_every_later_request_too() {
 
 #[tokio::test]
 async fn an_engine_that_fails_to_start_is_unhealthy_and_answers_500() {
-    let server = router(config(), Made::new(), || {
-        Err::<Scripted, _>("no model".to_owned())
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let (status, body) = get(&server, "/health").await;
-        if body.contains("stopped") {
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            break;
-        }
-        assert!(Instant::now() < deadline, "{body}");
-        tokio::task::yield_now().await;
+    for panics in [false, true] {
+        let (start, wait) = mpsc::channel();
+        let (hook, calls) = mpsc::channel();
+        let (server, handle) = router_with_inspection(
+            config(),
+            Made::new(),
+            move || {
+                wait.recv().unwrap();
+                assert!(!panics, "construction panicked");
+                Err::<Scripted, _>("no model".to_owned())
+            },
+            move |_| hook.send(()).unwrap(),
+        );
+        assert_eq!(handle.state(), EngineState::Starting);
+        start.send(()).unwrap();
+        health_until(&server, |body| body["status"] == "stopped").await;
+        assert_eq!(handle.state(), EngineState::Stopped);
+        assert!(handle.fault().is_none());
+        assert!(calls.try_recv().is_err());
+        assert_eq!(
+            get(&server, "/health").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (status, body) = post(&server, &asking(&hi())).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     }
-    let (status, body) = post(&server, &asking(&hi())).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
 }
 
 #[tokio::test]
@@ -957,7 +977,7 @@ async fn an_engine_failure_mid_stream_is_an_error_event_with_no_done() {
 }
 
 #[tokio::test]
-async fn an_engine_whose_link_is_lost_stops_and_every_request_fails() {
+async fn a_lost_link_faults_the_engine_and_every_request_fails() {
     let (config, lines) = traced();
     let (gate, chunks) = mpsc::channel();
     let (prompts, read) = mpsc::channel();
@@ -982,25 +1002,30 @@ async fn an_engine_whose_link_is_lost_stops_and_every_request_fails() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // The stream first: queued in order, it is dropped before the whole request behind it fails.
-    let queued_stream = open(&server, &streamed(&asking(&hi()))).await;
+    let queued_stream = common::pending_stream(&server);
     let queued = post_later(&server);
     health_until(&server, |health| health["waiting"] == 2).await;
     drop(gate);
-    for (request, which) in [(first, "first"), (queued, "queued")] {
+    for (request, which) in [
+        (first, "first"),
+        (queued, "queued"),
+        (queued_stream, "stream"),
+    ] {
         let (status, body) = request.await.unwrap();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{which}: {body}");
     }
-    // The engine has dropped what waited, the stream's job too: it goes unread.
-    drop(queued_stream);
     let (status, body) = get(&server, "/health").await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["status"],
+        "faulted"
+    );
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     let (status, body) = post(&server, &asking(&hi())).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    // The engine's line, and one of 500 for each request, the dropped stream's included.
+    // The engine's line, and one of 500 for each request, including the stream.
     let lines: Vec<Value> = (0..5).map(|_| lines.recv_timeout(WAIT).unwrap()).collect();
-    let stopped = lines.iter().filter(|line| line["engine"] == "stopped");
-    assert_eq!(stopped.count(), 1, "{lines:?}");
+    let faulted = lines.iter().filter(|line| line["engine"] == "faulted");
+    assert_eq!(faulted.count(), 1, "{lines:?}");
     let failed = lines.iter().filter(|line| line["status"] == 500);
     assert_eq!(failed.count(), 4, "{lines:?}");
 }
@@ -1048,6 +1073,8 @@ async fn an_engine_failure_that_isnt_a_lost_link_leaves_it_serving() {
         serde_json::from_str::<Value>(&body).unwrap()["status"],
         "ready"
     );
+    let (status, body) = post(&server, &asking(&hi())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// A server whose replies wait in a buffer of `buffer` chunks, with `budget` to wait for room, whose model writes many `x`s.
@@ -1172,17 +1199,15 @@ async fn a_client_gone_during_its_prompt_stops_the_read_between_chunks() {
     let (config, lines) = traced();
     let (gate, chunks) = mpsc::channel();
     let text = script("</think>a<end>");
+    let (prompts, read) = mpsc::channel();
     let server = router(config, Made::new(), move || {
-        Ok(Scripted::new(text).chunked(1, chunks))
+        Ok(Scripted::new(text).chunked(1, chunks).telling(prompts))
     });
-    let body = open(&server, &streamed(&asking(&hi()))).await;
-    // The engine has taken it, and waits to read its first chunk.
-    health_until(&server, |health| {
-        health["status"] == "ready" && health["waiting"] == 0
-    })
-    .await;
+    let request = common::pending_stream(&server);
+    common::reading(&read).await;
     gate.send(()).unwrap();
-    drop(body);
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
     drop(gate);
     let line = lines.recv_timeout(WAIT).unwrap();
     assert_eq!(line["status"], "cancelled", "{line}");

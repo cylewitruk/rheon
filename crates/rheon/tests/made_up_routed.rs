@@ -15,8 +15,8 @@ use std::{
 };
 
 use rheon::{
-    Architecture, Backend as _, Dense, Engine, ExpertKey, ExpertStore, Guesses, Need, Observing,
-    Result, Sequence,
+    Architecture, Backend as _, Dense, Engine, Error, ExpertKey, ExpertStore, Guesses, Need,
+    Observing, Result, Sequence,
     builder::{
         Ready, Served,
         sections::RoutedSettings,
@@ -633,6 +633,45 @@ fn fails_after_linking(
     let aborted = seen.aborted.lock().unwrap().clone();
     assert_eq!(aborted.as_deref(), Some(&*got));
     got
+}
+
+#[test]
+fn a_fault_releases_the_peer_before_closing_the_link() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let (asks, answers) = inproc::link();
+    let seen = Arc::new(Seen::default());
+    thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+                .using_backend(Backend::new())
+                .with_settings(settings(&[]))
+                .serving_over(answers)
+                .serve_experts()
+        });
+        let mut ready = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings(&[]))
+            .routing_over(Watched(asks, Arc::clone(&seen)), |ranks| ranks)
+            .build()
+            .unwrap();
+
+        let cause = Error::WorkerLost;
+        ready.release_peers(&cause);
+        serving.join().unwrap().unwrap();
+        assert!(seen.stopped.load(Ordering::Relaxed));
+        assert!(!seen.closed.load(Ordering::Relaxed));
+        assert_eq!(*seen.aborted.lock().unwrap(), Some(cause.to_string()));
+
+        // A repeated notification and failed finalization cannot abort again.
+        ready.release_peers(&Error::UnpinPanic);
+        let result = ready.finish::<()>(Err(Error::UnpinPanic));
+        std::assert_matches!(result, Err(Error::UnpinPanic));
+        assert_eq!(*seen.aborted.lock().unwrap(), Some(cause.to_string()));
+        assert!(seen.closed.load(Ordering::Relaxed));
+    });
 }
 
 #[test]

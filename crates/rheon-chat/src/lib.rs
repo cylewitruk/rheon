@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{fmt, fs, path::Path};
+use std::{fs, path::Path};
 
 mod blocks;
 pub mod json;
@@ -39,21 +39,25 @@ pub use typing::{BySchema, JsonOrText, Typing};
 use rheon_tokens::Tokens;
 
 /// What can go wrong encoding a conversation or reading a reply.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The request asks for something the format doesn't take.
+    #[error("a request rheon doesn't take: {0}")]
     Request(String),
     /// The template failed to load or render (its `raise_exception` included).
+    #[error("the chat template: {0}")]
     Template(String),
     /// The family's encoder refused the conversation.
+    #[error("encoding the conversation: {0}")]
     Encode(String),
     /// The tokenizer failed.
-    Tokens(rheon_tokens::Error),
+    #[error("{0}")]
+    Tokens(#[source] rheon_tokens::Error),
     /// The engine failed.
-    Engine(String),
-    /// The engine failed because a link it needs stopped for good: it can't run again.
-    EngineLost(String),
+    #[error("the engine: {0}")]
+    Engine(#[from] rheon_core::Error),
     /// A setting the family's encoding can't apply, by the request's name for it.
+    #[error("`{field}`: {why}")]
     Unsupported {
         /// The setting.
         field: &'static str,
@@ -61,44 +65,13 @@ pub enum Error {
         why: String,
     },
     /// A prompt longer than the context.
+    #[error("a prompt of {prompt} ids, which a context of {context} can't hold")]
     Context {
         /// The prompt's ids.
         prompt: usize,
         /// The context's.
         context: usize,
     },
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Request(what) => write!(f, "a request rheon doesn't take: {what}"),
-            Self::Template(what) => write!(f, "the chat template: {what}"),
-            Self::Encode(what) => write!(f, "encoding the conversation: {what}"),
-            Self::Tokens(error) => write!(f, "{error}"),
-            Self::Engine(error) | Self::EngineLost(error) => write!(f, "the engine: {error}"),
-            Self::Unsupported { field, why } => write!(f, "`{field}`: {why}"),
-            Self::Context { prompt, context } => {
-                write!(
-                    f,
-                    "a prompt of {prompt} ids, which a context of {context} can't hold"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-/// The engine's error, as a run reports it: [`Error::EngineLost`] if a link it needs stopped for good.
-impl From<rheon_core::Error> for Error {
-    fn from(error: rheon_core::Error) -> Self {
-        if error.is_lost() {
-            Self::EngineLost(error.to_string())
-        } else {
-            Self::Engine(error.to_string())
-        }
-    }
 }
 
 /// A result of this crate.

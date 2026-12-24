@@ -742,7 +742,10 @@ impl Requests for Watched {
     }
 
     fn stop(&self, until: Option<Instant>) -> Result<()> {
-        self.1.stopped.store(true, Ordering::Relaxed);
+        assert!(
+            !self.1.stopped.swap(true, Ordering::Relaxed),
+            "duplicate stop"
+        );
         self.0.stop(until)
     }
 
@@ -769,7 +772,10 @@ impl<B: Backend> Requesting<B> for Watched {
     }
 
     fn close(self, _: Option<Instant>) -> Result<()> {
-        self.1.closed.store(true, Ordering::Relaxed);
+        assert!(
+            !self.1.closed.swap(true, Ordering::Relaxed),
+            "duplicate close"
+        );
         Ok(())
     }
 }

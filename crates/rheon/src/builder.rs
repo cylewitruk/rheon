@@ -1855,6 +1855,9 @@ where
 
 /// A built engine, ready: what every role that builds one has, so that a caller runs each alike.
 pub trait Ready {
+    /// Abort and stop waiting peers without consuming the engine. Local ranks have none.
+    fn release_peers(&mut self, _cause: &Error) {}
+
     /// Its engine.
     type Engine: Timing;
     /// What it read of its text files.
@@ -1968,6 +1971,10 @@ where
             "landings_per_decode_and_check": self.landings()?, "tables": table_report(self.table_reads()),
             "guessed_new": self.guessed(), "accuracy": self.accuracy(),
         }))
+    }
+
+    fn release_peers(&mut self, cause: &Error) {
+        self.routing.release_peers(cause);
     }
 
     fn finish<R>(mut self, outcome: Result<R>) -> Result<(R, Value)> {

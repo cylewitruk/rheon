@@ -262,8 +262,10 @@ async fn a_request_cancelled_in_the_queue_never_started() {
         wait.recv().unwrap();
         Ok(Scripted::new(script("</think>a<end>")))
     });
-    let waiting = open(&server, &streamed(&asking(&hi()))).await;
-    drop(waiting);
+    let waiting = common::pending_stream(&server);
+    common::health_until(&server, |health| health["waiting"] == 1).await;
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
     let line = lines.recv_timeout(WAIT).unwrap();
     assert_eq!(line["status"], "cancelled", "{line}");
     assert!(seconds(&line["admitted_s"]) >= 0.0, "{line}");

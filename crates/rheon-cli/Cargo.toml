@@ -25,6 +25,7 @@ rheon-arch-qwen4.workspace = true
 rheon-serve = { path = "../rheon-serve" }
 rheon-transport-jaccl.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
