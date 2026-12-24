@@ -208,7 +208,7 @@ fn delta_attention_uses_the_weights_it_is_told_to() {
 #[test]
 fn rounded_weights_need_bf16_scales_and_activations() {
     for (scales, t) in [(DType::F32, T), (T, DType::F32)] {
-        let refused = |got: Result<Vec<f32>>| assert_matches!(got, Err(Error::Unsupported(_)));
+        let refused = |got: Result<Vec<f32>>| assert_matches!(got, Err(Error::Capability(_)));
         for at in 0..9 {
             refused(delta(scales, t, 20, Some(at), None));
         }

@@ -1927,6 +1927,7 @@ dependencies = [
  "rheon-transport",
  "rheon-weights-safetensors",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

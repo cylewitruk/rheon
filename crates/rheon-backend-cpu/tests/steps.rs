@@ -863,11 +863,7 @@ fn calls_whose_sizes_dont_fit_are_refused() {
         (&Buffer::from_f32s(&[1.0; DIM]), vec![span(0, 2)]),
     ] {
         let refused = rotated(t, table, &spans, &x);
-        assert_matches!(
-            refused,
-            Err(Error::Shape(_) | Error::Mismatch(_)),
-            "{spans:?}"
-        );
+        assert_matches!(refused, Err(Error::Mismatch(_)), "{spans:?}");
     }
 
     let odd = RotateParams {
@@ -1048,7 +1044,7 @@ fn reads_at_no_place_and_heads_without_a_value_are_refused() {
         let refused = reads(start, rows, &combining);
         assert_matches!(
             refused,
-            Err(Error::Shape(_) | Error::Mismatch(_)),
+            Err(Error::Mismatch(_)),
             "{start} {rows} {combining:?}"
         );
     }
@@ -1087,7 +1083,7 @@ fn rows_are_copied_in_order_and_only_those_that_are_there() {
         (usize::MAX, [(&a, 1, 1)], 2),
     ] {
         let refused = copied(width, &parts, values);
-        assert_matches!(refused, Err(Error::Shape(_)), "{width} {values}");
+        assert_matches!(refused, Err(Error::Mismatch(_)), "{width} {values}");
     }
 }
 
@@ -1178,7 +1174,7 @@ fn picks_out_of_order_or_out_of_reach_fail() {
         let first = 1;
         let got = attend_picked(&all, key_heads, (first, &[]), picks, width);
         // The batch that ran fails.
-        assert_matches!(got.err(), Some(Error::Upstream(e)) if matches!(*e, Error::Shape(_)));
+        assert_matches!(got.err(), Some(Error::Upstream(e)) if matches!(*e, Error::Mismatch(_)));
     }
 }
 

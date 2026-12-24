@@ -821,6 +821,7 @@ dependencies = [
  "rheon-queue",
  "rheon-sample",
  "rheon-settings",
+ "thiserror",
 ]
 
 [[package]]

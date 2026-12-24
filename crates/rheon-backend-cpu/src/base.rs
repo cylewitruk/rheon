@@ -28,6 +28,166 @@ use crate::{
     math::{dot, inverse_rms, layer_norm, rms_norm, unary},
 };
 
+/// The CPU cannot load or use a matrix with these dimensions.
+#[derive(Debug, thiserror::Error)]
+pub enum MatrixError {
+    /// The shape is empty or does not match the value count.
+    #[error("{actual} values for a [{rows}, {cols}] matrix")]
+    Dense {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Observed value.
+        actual: usize,
+    },
+    /// A block matrix has an empty axis.
+    #[error("empty [{rows}, {cols}] matrix")]
+    Empty {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// The requested embedding row is absent.
+    #[error("token {row} of {rows}")]
+    Token {
+        /// Row index.
+        row: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The matrix dimensions do not fit the operation.
+    #[error("a {actual:?} matrix where {expected:?} is needed")]
+    Shape {
+        /// Observed value.
+        actual: [usize; 2],
+        /// Required value.
+        expected: [usize; 2],
+    },
+    /// The layout requires a fixed number of tensors.
+    #[error("{actual} tensor parts, expected {expected}")]
+    Parts {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The escaped matrix dimensions or exception count are wrong.
+    #[error(
+        "escaped matrix {actual:?} with {escapes} escapes, expected {expected:?} with {declared}"
+    )]
+    Escaped {
+        /// Observed value.
+        actual: [usize; 2],
+        /// Required value.
+        expected: [usize; 2],
+        /// Number of exceptions in the tensor.
+        escapes: usize,
+        /// Exception count in the layout.
+        declared: usize,
+    },
+    /// Grouped products need at least one matrix.
+    #[error("grouped products of no groups")]
+    EmptyGroup,
+    /// Grouped matrices require the same dimensions.
+    #[error("group matrix {actual:?} differs from {expected:?}")]
+    Group {
+        /// Observed value.
+        actual: [usize; 2],
+        /// Required value.
+        expected: [usize; 2],
+    },
+}
+
+/// Unsupported CPU scalar or storage arithmetic.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    /// Rounded products need both operands in bf16.
+    #[error(
+        "rounded weights need bf16 scales and activations, got {dtype:?} activations, bf16 scales: {scales_bf16}"
+    )]
+    Rounded {
+        /// Element type.
+        dtype: DType,
+        /// Whether the scale type supports bf16 rounding.
+        scales_bf16: bool,
+    },
+    /// Escaped weights are unsupported inside a block layout.
+    #[error("escaped matrices in a block layout")]
+    EscapedBlock,
+    /// Activations must be f32 or bf16.
+    #[error("unsupported activation type {dtype:?}")]
+    Activation {
+        /// Element type.
+        dtype: DType,
+    },
+    /// Plain weights must be floating point.
+    #[error("unsupported plain weight type {dtype:?}")]
+    Weights {
+        /// Element type.
+        dtype: DType,
+    },
+    /// Scales must be floating point.
+    #[error("unsupported scale type {dtype:?}")]
+    Scales {
+        /// Element type.
+        dtype: DType,
+    },
+}
+
+/// Rows of an operation do not fit the supplied buffers.
+#[derive(Debug, thiserror::Error)]
+pub enum RowsError {
+    /// The requested rows exceed the source.
+    #[error("{rows} rows of {width} bytes at row {start} of a {held}-byte buffer")]
+    Slice {
+        /// Starting offset.
+        start: usize,
+        /// Number of rows.
+        rows: usize,
+        /// Row width.
+        width: usize,
+        /// Available bytes in the input buffer.
+        held: usize,
+    },
+    /// The copied rows must fill the output.
+    #[error("{actual} bytes into {expected}")]
+    Copy {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// Token selection requires scores for a row.
+    #[error("a choice of no rows")]
+    Empty,
+    /// Operands must have the same byte count.
+    #[error("{expected} and {actual} bytes")]
+    Length {
+        /// Required value.
+        expected: usize,
+        /// Observed value.
+        actual: usize,
+    },
+    /// Weight groups must evenly divide rows.
+    #[error("{rows} rows of {groups} groups")]
+    Groups {
+        /// Number of rows.
+        rows: usize,
+        /// Number of weight groups.
+        groups: usize,
+    },
+    /// A token does not index the map.
+    #[error("token {token} past a map of {entries}")]
+    TokenMap {
+        /// Token index.
+        token: u32,
+        /// Available entries.
+        entries: usize,
+    },
+}
+
 /// A matrix in host memory, in any format this backend reads.
 #[derive(Clone, Debug)]
 pub struct Matrix {
@@ -55,10 +215,11 @@ impl Matrix {
     /// A matrix of `rows × cols` values, row-major.
     fn dense(values: Vec<f32>, [rows, cols]: [usize; 2]) -> Result<Self> {
         if rows == 0 || cols == 0 || Some(values.len()) != rows.checked_mul(cols) {
-            return Err(Error::Shape(format!(
-                "{} values for a [{rows}, {cols}] matrix",
-                values.len()
-            )));
+            return Err(Error::mismatch(MatrixError::Dense {
+                rows,
+                cols,
+                actual: values.len(),
+            }));
         }
         Ok(Self {
             values: Values::Dense(values.into()),
@@ -72,7 +233,7 @@ impl Matrix {
     fn blocks(tensors: &BlockTensors<'_>) -> Result<Self> {
         let [rows, cols] = tensors.shape();
         if rows == 0 || cols == 0 {
-            return Err(Error::Shape(format!("a [{rows}, {cols}] matrix")));
+            return Err(Error::mismatch(MatrixError::Empty { rows, cols }));
         }
         let Some(split) = tensors.split() else {
             return Self::dense(tensors.values()?, [rows, cols]);
@@ -231,7 +392,10 @@ impl Matrix {
     /// Row `row`, as an embedding. Fails if there is none.
     fn embedding(&self, row: usize) -> Result<Vec<f32>> {
         if row >= self.rows {
-            return Err(Error::Shape(format!("token {row} of {}", self.rows)));
+            return Err(Error::mismatch(MatrixError::Token {
+                row,
+                rows: self.rows,
+            }));
         }
         Ok(match &self.values {
             Values::Dense(values) => values[row * self.cols..][..self.cols].to_vec(),
@@ -257,10 +421,10 @@ impl Matrix {
         if [self.rows, self.cols] == [rows, cols] {
             Ok(())
         } else {
-            Err(Error::Shape(format!(
-                "a [{}, {}] matrix where [{rows}, {cols}] is needed",
-                self.rows, self.cols
-            )))
+            Err(Error::mismatch(MatrixError::Shape {
+                actual: [self.rows, self.cols],
+                expected: [rows, cols],
+            }))
         }
     }
 }
@@ -317,9 +481,10 @@ pub fn check_rounded(t: Element, arithmetic: WeightArithmetic, rounds: Option<bo
     if rounded.is_none_or(|rounds| rounds && t == Element::Bf16) {
         Ok(())
     } else {
-        Err(Error::Unsupported(
-            "rounded weights unless scales and activations are bf16",
-        ))
+        Err(Error::capability(StorageError::Rounded {
+            dtype: t.dtype(),
+            scales_bf16: rounds == Some(true),
+        }))
     }
 }
 
@@ -686,11 +851,11 @@ pub trait Stored: Layout {
     fn values(&self) -> Result<()>;
 }
 
-/// Fails unless `dtype`, of a matrix's `what`, is a float type this backend reads.
-fn floats(dtype: DType, what: &'static str) -> Result<()> {
+/// Checks a matrix component against the supported floating-point formats.
+fn floats(dtype: DType, unsupported: StorageError) -> Result<()> {
     match dtype {
         DType::F32 | DType::F16 | DType::BF16 => Ok(()),
-        _ => Err(Error::Unsupported(what)),
+        _ => Err(Error::capability(unsupported)),
     }
 }
 
@@ -742,23 +907,29 @@ impl Stored for DenseLayout {
         match (self, parts) {
             (Self::Plain(_), [weight]) => Matrix::dense(weight.to_f32s()?, shape),
             (Self::Escaped { escapes }, parts) => {
-                let parts: [TensorView<'_>; 6] = parts
-                    .to_vec()
-                    .try_into()
-                    .map_err(|_| Error::Shape("an escaped matrix is six tensors".into()))?;
+                let parts: [TensorView<'_>; 6] = parts.to_vec().try_into().map_err(|_| {
+                    Error::mismatch(MatrixError::Parts {
+                        actual: parts.len(),
+                        expected: 6,
+                    })
+                })?;
                 let matrix = EscapedMatrix::new(parts)?;
                 if matrix.parts()[4].desc().numel() != *escapes || matrix.shape() != shape {
-                    return Err(Error::Shape(format!(
-                        "parts that aren't a {shape:?} matrix of layout {self:?}"
-                    )));
+                    return Err(Error::mismatch(MatrixError::Escaped {
+                        actual: matrix.shape(),
+                        expected: shape,
+                        escapes: matrix.parts()[4].desc().numel(),
+                        declared: *escapes,
+                    }));
                 }
                 let values = matrix.decode()?;
                 let values = TensorView::new(TensorDesc::new(DType::BF16, shape), &values)?;
                 Matrix::dense(values.to_f32s()?, shape)
             }
-            _ => Err(Error::Shape(format!(
-                "parts that aren't a matrix of layout {self:?}"
-            ))),
+            _ => Err(Error::mismatch(MatrixError::Parts {
+                actual: parts.len(),
+                expected: 1,
+            })),
         }
     }
 
@@ -773,7 +944,7 @@ impl Stored for DenseLayout {
     /// Plain values in a float type; escaped ones decode to `bf16`.
     fn values(&self) -> Result<()> {
         match self {
-            Self::Plain(dtype) => floats(*dtype, "plain weights other than f32, f16 and bf16"),
+            Self::Plain(dtype) => floats(*dtype, StorageError::Weights { dtype: *dtype }),
             Self::Escaped { .. } => Ok(()),
         }
     }
@@ -795,7 +966,10 @@ impl Stored for AffineLayout {
                 matrix.check(shape[0], shape[1])?;
                 Ok(matrix)
             }
-            _ => Err(Error::Shape("a quantized matrix is three tensors".into())),
+            _ => Err(Error::mismatch(MatrixError::Parts {
+                actual: parts.len(),
+                expected: 3,
+            })),
         }
     }
 
@@ -816,7 +990,7 @@ impl Stored for AffineLayout {
         match self {
             Self::Dense(layout) => layout.values(),
             Self::Quantized { scales, .. } | Self::Paletted { scales, .. } => {
-                floats(*scales, "scales other than f32, f16 and bf16")
+                floats(*scales, StorageError::Scales { dtype: *scales })
             }
         }
     }
@@ -841,7 +1015,7 @@ impl Stored for BlockLayout {
     fn values(&self) -> Result<()> {
         match self {
             Self::Dense(DenseLayout::Escaped { .. }) => {
-                Err(Error::Unsupported("escaped matrices in a block layout"))
+                Err(Error::capability(StorageError::EscapedBlock))
             }
             Self::Dense(layout) => layout.values(),
             _ => Ok(()),
@@ -1088,13 +1262,16 @@ fn grouped(
     let mut uses = Uses::default();
     let t = Element::new(dtype)?;
     let Some(first) = matrices.first() else {
-        return Err(Error::Shape("grouped products of no groups".into()));
+        return Err(Error::mismatch(MatrixError::EmptyGroup));
     };
-    if matrices
+    if let Some(other) = matrices
         .iter()
-        .any(|m| [m.rows, m.cols] != [first.rows, first.cols])
+        .find(|m| [m.rows, m.cols] != [first.rows, first.cols])
     {
-        return Err(Error::Shape("groups' matrices of unlike shapes".into()));
+        return Err(Error::mismatch(MatrixError::Group {
+            actual: [other.rows, other.cols],
+            expected: [first.rows, first.cols],
+        }));
     }
     let (groups, [from, to]) = (matrices.len(), first.ends(transposed));
     let rows = t.rows(x, groups * from)?;
@@ -1213,17 +1390,22 @@ impl CopyRows for Backend {
                     end.and_then(|end| Some(r.start.checked_mul(width)?..end.checked_mul(width)?));
                 let part = part.filter(|part| part.end <= r.buffer.byte_len());
                 let part = part.ok_or_else(|| {
-                    Error::Shape(format!("rows {} + {} of a buffer", r.start, r.rows))
+                    Error::mismatch(RowsError::Slice {
+                        start: r.start,
+                        rows: r.rows,
+                        width,
+                        held: r.buffer.byte_len(),
+                    })
                 })?;
                 total = total.saturating_add(part.len());
                 Ok((r.buffer.read_by(&mut uses), part))
             })
             .collect::<Result<_>>()?;
         if total != out.byte_len() {
-            return Err(Error::Shape(format!(
-                "{total} bytes into {}",
-                out.byte_len()
-            )));
+            return Err(Error::mismatch(RowsError::Copy {
+                actual: total,
+                expected: out.byte_len(),
+            }));
         }
         batch.run(
             Command::Base(Op::Copy {
@@ -1352,7 +1534,7 @@ impl ChooseTokens for Backend {
         let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         if t.rows(scores, width)? == 0 {
-            return Err(Error::Shape("a choice of no rows".into()));
+            return Err(Error::mismatch(RowsError::Empty));
         }
         TensorDesc::new(DType::U32, [2]).check_bytes(out.byte_len())?;
         batch.run(
@@ -1505,10 +1687,10 @@ pub fn same_size(t: Element, buffers: &[&Buffer]) -> Result<()> {
     TensorDesc::count_rows(t.dtype(), 1, len)?;
     match buffers.iter().find(|b| b.byte_len() != len) {
         None => Ok(()),
-        Some(other) => Err(Error::Shape(format!(
-            "{len} and {} bytes",
-            other.byte_len()
-        ))),
+        Some(other) => Err(Error::mismatch(RowsError::Length {
+            expected: len,
+            actual: other.byte_len(),
+        })),
     }
 }
 
@@ -1630,7 +1812,7 @@ impl RmsNormOnce for Backend {
         if let Some(weight) = weight {
             let groups = TensorDesc::count_rows(DType::F32, params.width, weight.byte_len())?;
             if !rows.is_multiple_of(groups) {
-                return Err(Error::Shape(format!("{rows} rows of {groups} groups")));
+                return Err(Error::mismatch(RowsError::Groups { rows, groups }));
             }
         }
         batch.run(

@@ -851,11 +851,11 @@ fn shapes_are_checked_when_encoded() {
     assert_matches!(unary, Err(Error::Mismatch(_)));
     assert_matches!(
         LinearGrad::<Running>::fold(&backend, 0, 3),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
     assert_matches!(
         LinearGrad::<Running>::fold(&backend, 3, 0),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
 }
 

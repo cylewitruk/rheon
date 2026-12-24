@@ -218,7 +218,7 @@ pub fn copies_need_buffers_of_one_size_and_may_be_empty<B: ReadBack>(device: &De
     let mut batch = queue.batch();
     assert_matches!(
         (device.copy)(&mut batch, &from, &mut to),
-        Err(Error::Shape(_))
+        Err(Error::Shape(_) | Error::Mismatch(_))
     );
     let nothing = upload_bytes(backend, &[]);
     let mut also_nothing = backend.alloc(&desc(0)).unwrap();

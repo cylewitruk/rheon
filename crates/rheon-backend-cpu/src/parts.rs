@@ -1,8 +1,8 @@
 //! The steps that experts are made of.
 
 use rheon_core::{
-    Activations, DType, Error, PickId, QuantFormat, Records, Result, TensorDesc, WeightArithmetic,
-    backend::DeviceBuffer as _,
+    Activations, DType, Error, ExpertKey, PickId, QuantFormat, Records, Result, TensorDesc,
+    WeightArithmetic, backend::DeviceBuffer as _,
 };
 use rheon_layers::moe::{
     Best, ExactExpertSteps, ExactPackedRoutes, ExpertRows, ExpertSteps, OfScores, OfScoresParams,
@@ -13,6 +13,29 @@ use rheon_layers::moe::{
 use crate::{
     Backend, Batch, Buffer, Command, Uses, base, cores, element::Element, math::dot, moe::Stored,
 };
+
+/// An expert record cannot supply a product operand.
+#[derive(Debug, thiserror::Error)]
+pub enum RecordProductError {
+    /// The record does not have this matrix.
+    #[error("no matrix {matrix} of {key:?}")]
+    Matrix {
+        /// Requested key.
+        key: ExpertKey,
+        /// Matrix index.
+        matrix: usize,
+    },
+    /// The operand must be a vector.
+    #[error("matrix {matrix} of {key:?} has {width} columns, expected one")]
+    Vector {
+        /// Requested key.
+        key: ExpertKey,
+        /// Matrix index.
+        matrix: usize,
+        /// Row width.
+        width: usize,
+    },
+}
 
 pub enum Op {
     Take {
@@ -163,8 +186,12 @@ fn served<Q: QuantFormat<Layout: base::Stored>>(
         .map(|expert| {
             let record = records.of(expert.lease.key())?;
             let stored = record.matrices().get(matrix);
-            let stored = stored
-                .ok_or_else(|| Error::Shape(format!("a record without a matrix {matrix}")))?;
+            let stored = stored.ok_or_else(|| {
+                Error::mismatch(RecordProductError::Matrix {
+                    key: expert.lease.key(),
+                    matrix,
+                })
+            })?;
             if let Some(arithmetic) = arithmetic {
                 let rounds = base::Stored::rounds(&stored.layout);
                 base::check_rounded(t, arithmetic, rounds)?;
@@ -172,7 +199,11 @@ fn served<Q: QuantFormat<Layout: base::Stored>>(
             let stored = Stored::new(stored);
             let ([height, width], rows) = (stored.shape(), expert.picks.len());
             if vector && width != 1 {
-                return Err(Error::Shape(format!("a vector of {width} columns")));
+                return Err(Error::mismatch(RecordProductError::Vector {
+                    key: expert.lease.key(),
+                    matrix,
+                    width,
+                }));
             }
             inputs += rows * if vector { height } else { width };
             outputs += rows * height;

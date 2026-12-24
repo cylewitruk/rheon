@@ -3,7 +3,7 @@
 use std::{assert_matches, sync::Arc};
 
 use half::bf16;
-use rheon_backend_cpu::{Backend, Buffer};
+use rheon_backend_cpu::{Backend, Buffer, ExpertError, Queue};
 use rheon_core::{
     Backend as _, Batch as _, CombineOrder, Completion as _, DType, Dense, DenseLayout,
     DeviceBuffer as _, Error, ExpertKey, ExpertStore as _, Lease, Picks, Priority, Queue as _,
@@ -14,8 +14,8 @@ use rheon_experts::{AccessError, Keep, MemoryReader, OnDemand, Resident};
 use rheon_layers::{
     ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
     moe::{
-        ExpertRows, MoeBlock, MoeEarly, MoeRouted, Normalize, RouterParams, Swiglu, request,
-        swiglu_shapes,
+        ExpertRows, MoeBlock, MoeEarly, MoeError, MoeRouted, Normalize, RouterParams, Swiglu,
+        request, swiglu_shapes,
     },
 };
 use rheon_testing::cause;
@@ -121,6 +121,7 @@ const ROUTE: [([u32; TOP], [f32; TOP]); 3] = [
 
 fn routed(
     backend: Backend,
+    queue: &Queue,
     dtype: DType,
     order: CombineOrder,
     list: &Arc<<Backend as MoeRouted<Swiglu, Dense>>::List>,
@@ -130,7 +131,6 @@ fn routed(
     let x = upload(backend, dtype, route.len(), &x);
     let picks = written(backend, route);
     let mut out = backend.alloc(&x_desc(dtype, route.len()))?;
-    let queue = backend.new_queue()?;
     let mut batch = queue.batch();
     MoeRouted::<Swiglu, Dense>::moe_routed(
         &backend,
@@ -204,7 +204,15 @@ fn routed_experts_are_those_of_a_route_on_the_host() {
         let store = resident(backend, dtype, &ALL);
         let list = list(backend, dtype, store.stay(3).unwrap()).unwrap();
         let orders = [CombineOrder::ExpertId, CombineOrder::Pick].map(|order| {
-            let got = routed(backend, dtype, order, &list, &ROUTE).unwrap();
+            let got = routed(
+                backend,
+                &backend.new_queue().unwrap(),
+                dtype,
+                order,
+                &list,
+                &ROUTE,
+            )
+            .unwrap();
             assert_eq!(got, block(backend, dtype, order), "{dtype:?} {order:?}");
             got
         });
@@ -220,13 +228,28 @@ fn picks_that_are_not_listed_fail_their_batch() {
     let store = resident(backend, DType::F32, &[0, 1, 2, 4]);
     let list = list(backend, DType::F32, store.stay(3).unwrap()).unwrap();
     let order = CombineOrder::Pick;
+    let queue = backend.new_queue().unwrap();
+
     for id in [3, 5, 65_536 + 1, u32::MAX] {
         let mut route = ROUTE;
         route[2].0 = [0, id, 1];
-        let got = routed(backend, DType::F32, order, &list, &route);
-        assert_matches!(got, Err(Error::Upstream(_)), "{id}");
+        let got = routed(backend, &queue, DType::F32, order, &list, &route);
+        let error = got.unwrap_err();
+        assert_matches!(&error, Error::Upstream(_), "{id}");
+        assert_matches!(error.primary(), Error::Contract(_));
+        assert!(error.fault().is_none());
+
+        if id == 3 {
+            assert_matches!(
+                cause::<ExpertError>(&error),
+                ExpertError::Unlisted { id: 3, row: 2 }
+            );
+        } else {
+            assert_matches!(cause::<MoeError>(&error), MoeError::Expert { id: got, experts: EXPERTS } if *got == id);
+        }
     }
-    routed(backend, DType::F32, order, &list, &ROUTE[..2]).unwrap();
+
+    routed(backend, &queue, DType::F32, order, &list, &ROUTE[..2]).unwrap();
 }
 
 /// They can't be evicted while a list, or a batch with it, is there.
@@ -597,5 +620,5 @@ fn the_rest_of_experts_that_weigh_their_own_picks_is_refused() {
         rest,
         &mut out,
     );
-    assert_matches!(rest, Err(Error::Unsupported(_)));
+    assert_matches!(rest, Err(Error::Capability(_)));
 }

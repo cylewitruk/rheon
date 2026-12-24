@@ -22,6 +22,41 @@ use crate::{
     math::{dot, inverse_rms, sigmoid},
 };
 
+/// A backward pass or optimizer step has incompatible inputs.
+#[derive(Debug, thiserror::Error)]
+pub enum GradientError {
+    /// The target is outside the score row.
+    #[error("target {target} of {width} scores")]
+    Target {
+        /// Requested class index.
+        target: u32,
+        /// Row width.
+        width: usize,
+    },
+    /// A gradient matrix has an empty axis.
+    #[error("the gradient of a [{outputs}, {inputs}] matrix")]
+    Matrix {
+        /// Output count.
+        outputs: usize,
+        /// Input count.
+        inputs: usize,
+    },
+    /// The input cannot be partitioned among weight rows.
+    #[error("{groups} rows of weights for rows of {bytes} bytes")]
+    Groups {
+        /// Number of weight groups.
+        groups: usize,
+        /// Byte count.
+        bytes: usize,
+    },
+    /// Every input and output must hold the same number of f32 elements.
+    #[error("an Adam step needs equal f32 buffers, got {bytes:?} bytes")]
+    Adam {
+        /// Byte count.
+        bytes: [usize; 7],
+    },
+}
+
 /// A gradient a command writes or adds to.
 pub struct Out {
     buffer: Buffer,
@@ -323,9 +358,9 @@ fn normalization(row: &[f32]) -> (f32, f64) {
 fn targeted(targets: &Buffer, width: usize) -> Result<Vec<usize>> {
     let words = decode(&targets.lock(), u32::from_le_bytes);
     let index = |t: u32| usize::try_from(t).ok().filter(|&t| t < width);
-    let rows = words
-        .into_iter()
-        .map(|t| index(t).ok_or_else(|| Error::Shape(format!("target {t} of {width} scores"))));
+    let rows = words.into_iter().map(|t| {
+        index(t).ok_or_else(|| Error::mismatch(GradientError::Target { target: t, width }))
+    });
     rows.collect()
 }
 
@@ -502,9 +537,7 @@ impl LinearGrad<Running> for Backend {
 
     fn fold(&self, outputs: usize, inputs: usize) -> Result<Fold> {
         if outputs == 0 || inputs == 0 {
-            return Err(Error::Shape(format!(
-                "the gradient of a [{outputs}, {inputs}] matrix"
-            )));
+            return Err(Error::mismatch(GradientError::Matrix { outputs, inputs }));
         }
         let sum = self.alloc(&TensorDesc::new(DType::F32, [outputs, inputs]))?;
         Ok(Fold {
@@ -626,10 +659,10 @@ impl RmsNormOnceBack for Backend {
         if let Some(weight) = weight {
             let groups = Element::F32.rows(weight, params.width)?;
             if !t.rows(x, params.width)?.is_multiple_of(groups) {
-                return Err(Error::Shape(format!(
-                    "{groups} rows of weights for rows of {} bytes",
-                    x.byte_len()
-                )));
+                return Err(Error::mismatch(GradientError::Groups {
+                    groups,
+                    bytes: x.byte_len(),
+                }));
             }
         }
         batch.run(
@@ -753,15 +786,12 @@ impl AdamStep for Backend {
         next: [&mut Buffer; 3],
     ) -> Result<()> {
         let mut uses = Uses::default();
-        let len = inputs[0].byte_len();
-        let sizes = inputs
-            .iter()
-            .map(|b| b.byte_len())
-            .chain(next.iter().map(|b| b.byte_len()));
-        if !len.is_multiple_of(4) || sizes.into_iter().any(|other| other != len) {
-            return Err(Error::Shape(
-                "an Adam step of tensors of other sizes".into(),
-            ));
+        let [param, grad, m, v] = inputs.map(Buffer::byte_len);
+        let [next_m, next_v, next_param] = next.each_ref().map(|output| output.byte_len());
+        let sizes = [param, grad, m, v, next_m, next_v, next_param];
+
+        if !param.is_multiple_of(4) || sizes.into_iter().any(|other| other != param) {
+            return Err(Error::mismatch(GradientError::Adam { bytes: sizes }));
         }
         batch.run(
             Command::Back(Op::Adam {

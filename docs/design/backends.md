@@ -78,6 +78,11 @@ backend has it (`GroupedLinearTransposed`), its transposed form.
 
 ## CPU backend
 
+The CPU backend distinguishes incompatible operands, unsupported storage and a broken operation contract.
+An unlisted expert in a device route reports the row and expert through the batch completion.
+A failed allocation records the requested byte count and the allocator error when available.
+These failures leave the queue usable.
+
 `backend-cpu` is the reference: the byte reference for the Portable profile (an option, not built yet) and the accuracy reference for
 the others. Each queue runs its batches on `rheon-queue`'s worker, on a thread of its own; commands are a closed `enum`. Products, attention's reads, experts and
 the streams' mixes share their rows (experts, their picks) over the host's cores where the work pays for the threads; a row's
