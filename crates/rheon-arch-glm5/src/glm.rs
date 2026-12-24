@@ -89,22 +89,8 @@ impl<P: Parts> Model for Glm<P> {
 
     /// The first of the layers that guess, if guessing is on: latent attention over pairs, then its experts.
     fn draft(config: &Config) -> Result<Option<DraftLayout>> {
-        if !config.guessing {
+        let Some(feed) = draft_feed(config)? else {
             return Ok(None);
-        }
-        let feed = match config.drafts[..] {
-            [(AttentionKind::Latent, feed)] => feed,
-            [] => {
-                return Err(Error::request(ConfigError::MissingDraft));
-            }
-            [(AttentionKind::Delta, _)] => {
-                return Err(Error::capability(LayoutError::DeltaDraft));
-            }
-            _ => {
-                return Err(Error::capability(LayoutError::Multiple {
-                    count: config.drafts.len(),
-                }));
-            }
         };
         let own = number(config.layers.len())?;
         Ok(Some(DraftLayout {
@@ -139,6 +125,22 @@ where
     Table<Copied>: ExactPiece<B, Quant<P>>,
     ConcatJoin: ExactPiece<B, Quant<P>>,
 {
+}
+
+/// What follows the attention of the layer that guesses, if guessing is on: the first after the trunk's, of latent attention. Fails for
+/// guessing without one, with delta attention, or with more than one.
+pub fn draft_feed(config: &Config) -> Result<Option<FeedForwardKind>> {
+    if !config.guessing {
+        return Ok(None);
+    }
+    match config.drafts[..] {
+        [(AttentionKind::Latent, feed)] => Ok(Some(feed)),
+        [] => Err(Error::request(ConfigError::MissingDraft)),
+        [(AttentionKind::Delta, _)] => Err(Error::capability(LayoutError::DeltaDraft)),
+        _ => Err(Error::capability(LayoutError::Multiple {
+            count: config.drafts.len(),
+        })),
+    }
 }
 
 /// Layer `layer`'s attention, which writes its own state, the layer's number.

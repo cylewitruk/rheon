@@ -7,9 +7,10 @@
 
 use rheon::{
     builder::{BuildError, LinkedExperts, ModelError, TextError},
+    decoder::spec::Difference,
     ranks::RankError,
     records::RecordError,
-    testing::cores,
+    testing::{cores, rejection},
 };
 use rheon_testing::cause;
 use std::{
@@ -40,7 +41,7 @@ use rheon_arch_glm5::{
     Config,
     family::{Glm5, REFERENCE},
     testing::{
-        TEXT_FILES, folder as glm5_folder, guessing_folder, text_folder as glm5_text_folder,
+        TEXT_FILES, folder as glm5_folder, guessing_folder, lacks, text_folder as glm5_text_folder,
     },
 };
 use rheon_testing::{fixtures, folder::Folder};
@@ -175,15 +176,6 @@ fn part(lacks: impl Fn(&str) -> bool) -> Folder {
     folder
 }
 
-/// Whether `name` is of an expert of layer `layer`, and of one that `held` doesn't name.
-fn lacks(name: &str, layer: usize, held: &[usize]) -> bool {
-    let of = format!("layers.{layer}.mlp.experts.");
-    let expert = name
-        .split_once(&of)
-        .and_then(|(_, rest)| rest.split_once('.'));
-    expert.is_some_and(|(expert, _)| !held.contains(&expert.parse().unwrap()))
-}
-
 /// What a routing rank of `lead` says that serving ranks of `helpers` run experts for, each rank guessing tokens if `drafts`, and what
 /// each of these did, or why each failed. Alone if there are none.
 fn ranks(
@@ -295,6 +287,35 @@ fn ranks_that_hold_parts_are_one_and_have_the_extra_layer_between_them() {
     for served in served {
         std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
     }
+}
+
+/// Ranks whose models round otherwise are refused once they have linked: the spec that each serves computes otherwise.
+#[test]
+fn ranks_of_other_profiles_are_refused() {
+    let glm5 = glm5_folder();
+    let tensors = Checkpoint::read(&glm5.0).unwrap();
+    let (asks, answers) = inproc::link();
+    let (got, served) = thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::for_model::<Glm5>()
+                .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
+                .on(&cores())
+                .with_settings(given_settings(&["model.profile=replay"]))
+                .serving_over(answers)
+                .serve_experts()
+        });
+        let routing = Engine::for_model::<Glm5>()
+            .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
+            .on(&cores())
+            .with_settings(given_settings(&["model.profile=native"]))
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+            .build()
+            .map(drop);
+        (routing, serving.join().unwrap())
+    });
+    // Ranks compare their specs before the settings they share: the profile is told apart there.
+    let refused = rejection((got, served));
+    std::assert_matches!(cause(&refused), Difference { path, .. } if path == "routes.route.settings.weigh.settings.normalize");
 }
 
 /// The reference's tuning, with room for every expert and none of its layers guessing, and each of `changes`.

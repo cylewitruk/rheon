@@ -1,27 +1,35 @@
-//! The tiny GLM-5 loaded on a backend that `Default` makes, unquantized, with a store that evicts; and steps of it.
+//! The tiny GLM-5 built of its spec on a backend that `Default` makes, unquantized, with a store that evicts ([`hand`] keeps the
+//! model of its hand loader); and steps of either.
 
 use std::sync::Arc;
 
-use crate::{Checkpoint, Config, Glm5, Glm5Ops, Kept, Parts, Preset, State, mixers::latent_cache};
+use crate::{
+    Config, Glm5Ops, Kept, State,
+    mixers::latent_cache,
+    spec::{self, Glm5Choices, Route},
+};
 use rheon_core::{
-    Architecture, Backend, Commit, DType, Dense, Drive as _, Error, ExpertCatalog, ExpertStore,
-    Experts, Profile, ReadBack, Result, Sequence, Step, TensorFile,
+    Backend, Commit, DType, Dense, Error, ExpertCatalog, Profile, ReadBack, Result, Sequence, Set,
+    Step, TensorFile,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape, ValueId},
     lower::{Arch, Lower},
 };
-use rheon_decoder::Work;
+use rheon_decoder::{
+    Decoder, DraftJoin, Ends, Feed, Gated, Loaded, Model as Layout, Routed as Part, StateOf,
+    TokenPart, Work, spec::Described,
+};
 use rheon_experts::{OnDemand, Recording, SourceReader};
 use rheon_layers::{
     attn::{Chunk, LatentState},
-    base::{CopyRows, ExactTerm, NoTerm, Picker, load},
+    base::{CopyRows, NoTerm, Picker, load},
     ffn::SwigluParams,
-    moe::{MoeBlock, MoeRouter, OnHost, Routes, RunsExperts, RunsRouted, Swiglu},
+    moe::{MoeBlock, MoeRouter, OnHost, Own, RouteSteps, Swiglu},
     ssm::DeltaState,
 };
-use rheon_mixers::{Or, delta_state};
+use rheon_mixers::{Or, TokenMixer, delta_state};
 use rheon_states::{Held, Place};
 
-use super::{EXPERTS, document, weights};
+use super::{Decoded, EXPERTS, built, document, weights};
 
 /// Wrong state variant in a fixture.
 #[derive(Debug, thiserror::Error)]
@@ -34,18 +42,25 @@ pub enum StateError {
     Delta,
 }
 
-/// A backend the model loads on. Each helper makes its own with `Default`, so any instance must do for another's buffers, as the
-/// CPU's do. One that has to be handed over, as a device's, has the model of [`steps`](super::steps).
-pub trait Loads: Glm5Ops<Dense> + MoeBlock<Swiglu, Dense> + MoeRouter + ReadBack + Default {}
+/// A backend the model loads on, routed by either of its routes. Each helper makes its own with `Default`, so any instance must do
+/// for another's buffers, as the CPU's do. One that has to be handed over, as a device's, has the model of [`steps`](super::steps).
+pub trait Loads:
+    Glm5Ops<Dense> + MoeBlock<Swiglu, Dense> + MoeRouter + RouteSteps + ReadBack + Default
+{
+}
 
-impl<B: Glm5Ops<Dense> + MoeBlock<Swiglu, Dense> + MoeRouter + ReadBack + Default> Loads for B {}
+impl<B> Loads for B where
+    B: Glm5Ops<Dense> + MoeBlock<Swiglu, Dense> + MoeRouter + RouteSteps + ReadBack + Default
+{
+}
 
 /// The model's routed experts.
-pub type Routed = <Preset<Dense> as Parts>::Experts;
+pub type Routed = Set<Swiglu, Dense, Own>;
 /// A store that loads them as they are asked for, from memory.
 pub type Store<B> = OnDemand<B, SourceReader<Routed, TensorFile>>;
 /// The model with terms `T`.
-pub type Termed<B, T> = Glm5<B, Preset<Dense>, Store<B>, OnHost, T>;
+pub type Termed<B, T> =
+    Decoder<Described<Glm5Choices, Dense>, B, Part<B, Routed, Route, Store<B>, OnHost>, T>;
 /// The model.
 pub type Model<B> = Termed<B, NoTerm>;
 /// One of the model's sequences.
@@ -72,14 +87,14 @@ pub fn drafting(t: DType) -> Config {
         .with_dtype(t)
 }
 
-/// The catalog of the model's routed experts.
+/// The catalog of the model's routed experts, as its spec's records name them.
 pub fn catalog() -> Arc<ExpertCatalog<Routed>> {
     catalog_of(&config(DType::F32))
 }
 
 /// The same, for `config`.
 pub fn catalog_of(config: &Config) -> Arc<ExpertCatalog<Routed>> {
-    Arc::new(crate::catalog(config, &Dense, &weights()).unwrap())
+    Arc::new(spec::catalog(config, &Dense, &weights()).unwrap())
 }
 
 /// How many experts a store holds: one layer's and a half, so some are evicted.
@@ -101,125 +116,156 @@ fn store<B: Backend + Default>(
 }
 
 /// The model, its activations of type `t`.
-pub fn model<B>(t: DType) -> Model<B>
-where
-    B: Loads,
-{
-    model_of(config(t))
+pub fn model<B: Loads>(t: DType) -> Model<B> {
+    model_of(&config(t))
 }
 
 /// The model, of `config`.
-pub fn model_of<B>(config: Config) -> Model<B>
-where
-    B: Loads,
-{
-    let catalog = catalog_of(&config);
-    let (dense, weights) = (Dense, weights());
-    let experts = store(Arc::clone(&catalog), weights.clone(), SLOTS);
-    let source = Checkpoint {
-        format: &dense,
-        tensors: &weights,
-    };
-    crate::load(Arc::new(B::default()), config, source, (catalog, experts)).unwrap()
-}
-
-/// The model of `config` with guessing on, its own layers from the made-up weights and its layer that guesses from `drafts`.
-pub fn guessing_with<B>(mut config: Config, drafts: &TensorFile) -> Result<Model<B>>
-where
-    B: Loads,
-{
-    config.guessing = true;
+pub fn model_of<B: Loads>(config: &Config) -> Model<B> {
     let weights = weights();
-    let catalog = Arc::new(crate::catalog(&config, &Dense, &weights)?);
-    let store = store(Arc::clone(&catalog), weights.clone(), SLOTS);
-    let checkpoint = |tensors| Checkpoint {
-        format: &Dense,
-        tensors,
-    };
-    let sources = (checkpoint(&weights), checkpoint(drafts));
-    let routed = |_: &B, _: &ExpertCatalog<Routed>, _: &Store<B>| Ok(OnHost);
-    crate::load_routed(
-        Arc::new(B::default()),
+    model_holding(
         config,
-        sources,
-        (catalog, store),
-        routed,
+        &weights,
+        store(catalog_of(config), weights.clone(), SLOTS),
     )
 }
 
+/// The model of `config`, its tensors in `weights`, its experts held by `store`, of its own catalog.
+fn model_holding<B: Loads>(config: &Config, weights: &TensorFile, store: Store<B>) -> Model<B> {
+    let catalog = Arc::new(spec::catalog(config, &Dense, weights).unwrap());
+    let backend = Arc::new(B::default());
+    built::<Route, OnHost, _, _, _>(backend, config, (&Dense, weights), (catalog, store)).unwrap()
+}
+
 /// A model whose layer 3 guesses further ahead, with guessing on. In the native profile, how steps are cut changes nothing.
-pub fn guessing_model<B>() -> Model<B>
-where
-    B: Loads,
-{
+pub fn guessing_model<B: Loads>() -> Model<B> {
     guessing_model_of(&weights())
 }
 
 /// The same, of `weights`.
-pub fn guessing_model_of<B>(weights: &TensorFile) -> Model<B>
-where
-    B: Loads,
-{
+pub fn guessing_model_of<B: Loads>(weights: &TensorFile) -> Model<B> {
     guessing_model_holding(weights, SLOTS)
 }
 
 /// The same, its store holding `slots` experts at once.
-pub fn guessing_model_holding<B>(weights: &TensorFile, slots: u32) -> Model<B>
-where
-    B: Loads,
-{
+pub fn guessing_model_holding<B: Loads>(weights: &TensorFile, slots: u32) -> Model<B> {
     guessing_model_recorded(weights, slots, None)
 }
 
 /// The same, its store noting its loads in `recording`, if given.
-pub fn guessing_model_recorded<B>(
+pub fn guessing_model_recorded<B: Loads>(
     weights: &TensorFile,
     slots: u32,
     recording: Option<Arc<Recording>>,
-) -> Model<B>
-where
-    B: Loads,
-{
-    let mut config = drafting(DType::F32).with_profile(Profile::Native);
-    config.guessing = true;
-    let catalog = catalog_of(&config);
-    let mut store = store(Arc::clone(&catalog), weights.clone(), slots);
+) -> Model<B> {
+    let config = guessing_config();
+    let mut store = store(catalog_of(&config), weights.clone(), slots);
     if let Some(recording) = recording {
         store = store.with_recording(recording);
     }
-    let source = Checkpoint {
-        format: &Dense,
-        tensors: weights,
-    };
-    crate::load(Arc::new(B::default()), config, source, (catalog, store)).unwrap()
+    model_holding(&config, weights, store)
 }
 
-/// The plan of a step of `shape`, every row scored.
-pub fn plan<B, T>(model: &Termed<B, T>, shape: StepShape) -> StepPlan<B>
-where
-    B: Loads,
-    T: ExactTerm<B>,
-    Termed<B, T>: Architecture<B, Config = Config>,
-{
+/// The settings of [`guessing_model`]: with a layer that guesses, guessing, in the native profile.
+pub fn guessing_config() -> Config {
+    Config {
+        guessing: true,
+        ..drafting(DType::F32).with_profile(Profile::Native)
+    }
+}
+
+/// The same models, loaded by the hand loader.
+pub mod hand {
+    use std::sync::Arc;
+
+    use rheon_core::{DType, Dense, ExpertCatalog, Result, TensorFile};
+    use rheon_layers::{base::NoTerm, moe::OnHost};
+
+    use super::{Loads, Routed, SLOTS, Store, config, guessing_config, store};
+    use crate::{Checkpoint, Config, Glm5, Preset, testing::weights};
+
+    /// The model with terms `T`.
+    pub type Termed<B, T> = Glm5<B, Preset<Dense>, Store<B>, OnHost, T>;
+    /// The model.
+    pub type Model<B> = Termed<B, NoTerm>;
+
+    /// The catalog of the model's routed experts for `config`, as the hand loader names them.
+    pub fn catalog_of(config: &Config) -> Arc<ExpertCatalog<Routed>> {
+        Arc::new(crate::catalog(config, &Dense, &weights()).unwrap())
+    }
+
+    /// The model, its activations of type `t`.
+    pub fn model<B: Loads>(t: DType) -> Model<B> {
+        model_of(config(t))
+    }
+
+    /// The model, of `config`.
+    pub fn model_of<B: Loads>(config: Config) -> Model<B> {
+        let catalog = catalog_of(&config);
+        let (dense, weights) = (Dense, weights());
+        let experts = store(Arc::clone(&catalog), weights.clone(), SLOTS);
+        let source = Checkpoint {
+            format: &dense,
+            tensors: &weights,
+        };
+        crate::load(Arc::new(B::default()), config, source, (catalog, experts)).unwrap()
+    }
+
+    /// The model of `config` with guessing on, its own layers from the made-up weights and its layer that guesses from `drafts`.
+    pub fn guessing_with<B: Loads>(mut config: Config, drafts: &TensorFile) -> Result<Model<B>> {
+        config.guessing = true;
+        let weights = weights();
+        let catalog = Arc::new(crate::catalog(&config, &Dense, &weights)?);
+        let store = store(Arc::clone(&catalog), weights.clone(), SLOTS);
+        let checkpoint = |tensors| Checkpoint {
+            format: &Dense,
+            tensors,
+        };
+        let sources = (checkpoint(&weights), checkpoint(drafts));
+        let routed = |_: &B, _: &ExpertCatalog<Routed>, _: &Store<B>| Ok(OnHost);
+        crate::load_routed(
+            Arc::new(B::default()),
+            config,
+            sources,
+            (catalog, store),
+            routed,
+        )
+    }
+
+    /// A model whose layer 3 guesses further ahead, with guessing on.
+    pub fn guessing_model<B: Loads>() -> Model<B> {
+        let config = guessing_config();
+        let catalog = catalog_of(&config);
+        let weights = weights();
+        let experts = store(Arc::clone(&catalog), weights.clone(), SLOTS);
+        let source = Checkpoint {
+            format: &Dense,
+            tensors: &weights,
+        };
+        crate::load(Arc::new(B::default()), config, source, (catalog, experts)).unwrap()
+    }
+}
+
+/// The plan of a step of `shape` of `model`, built of its spec or by hand, every row scored.
+pub fn plan<B: Loads, A: Decoded<B>>(model: &A, shape: StepShape) -> StepPlan<B> {
     plan_scoring(model, shape, Scored::Every)
 }
 
 /// The plan of a step of `shape`, the rows that `scored` says scored.
-pub fn plan_scoring<B, T>(model: &Termed<B, T>, shape: StepShape, scored: Scored) -> StepPlan<B>
-where
-    B: Loads,
-    T: ExactTerm<B>,
-    Termed<B, T>: Architecture<B, Config = Config>,
-{
+pub fn plan_scoring<B: Loads, A: Decoded<B>>(
+    model: &A,
+    shape: StepShape,
+    scored: Scored,
+) -> StepPlan<B> {
     let backend = B::default();
     let mut cx = PlanCtx::new(&backend).scoring(scored);
-    Termed::<B, T>::plan(model.config(), shape, &mut cx).unwrap()
+    A::plan(model.settings(), shape, &mut cx).unwrap()
 }
 
 /// Runs a step of `tokens`, which holds `each[i]` tokens for sequence `i`. Returns the logits' bytes, and how the step kept its
 /// first `accepted` tokens.
-pub fn step<B>(
-    model: &Model<B>,
+pub fn step<B, A>(
+    model: &A,
     shape: StepShape,
     tokens: &[u32],
     sequences: &mut [&mut Seq<B>],
@@ -227,8 +273,8 @@ pub fn step<B>(
     accepted: &[usize],
 ) -> Result<(Vec<u8>, Vec<Commit>)>
 where
-    B: Loads + ReadBack,
-    Model<B>: Architecture<B, Config = Config, State = State<B>>,
+    B: Loads,
+    A: Decoded<B>,
     for<'a> Picker<'a, B>: Lower<B, State<B>>,
 {
     let plan = plan(model, shape);
@@ -236,16 +282,16 @@ where
 }
 
 /// The same, of `plan`.
-pub fn step_of<B>(
-    model: &Model<B>,
+pub fn step_of<B, A>(
+    model: &A,
     plan: &StepPlan<B>,
     tokens: &[u32],
     sequences: &mut [&mut Seq<B>],
     (each, accepted): (&[usize], &[usize]),
 ) -> Result<(Vec<u8>, Vec<Commit>)>
 where
-    B: Loads + ReadBack,
-    Model<B>: Architecture<B, Config = Config, State = State<B>>,
+    B: Loads,
+    A: Decoded<B>,
     for<'a> Picker<'a, B>: Lower<B, State<B>>,
 {
     let shape = plan.shape();
@@ -268,10 +314,11 @@ where
     let (cuts, landings) = model.cuts(plan);
     let mut landings = landings.iter();
     let members: Vec<&Seq<B>> = sequences.iter().map(|s| &**s).collect();
+    let (dtype, width) = model.scores();
     let picker = Picker {
         backend: &backend,
-        dtype: model.config().dtype,
-        width: model.config().vocab,
+        dtype,
+        width,
     };
     step.encode_segmented(
         &queue,
@@ -296,10 +343,10 @@ where
 }
 
 /// Decodes `tokens` one by one, and returns all their logits.
-pub fn decode<B>(model: &Model<B>, sequence: &mut Seq<B>, tokens: &[u32]) -> Vec<u8>
+pub fn decode<B, A>(model: &A, sequence: &mut Seq<B>, tokens: &[u32]) -> Vec<u8>
 where
-    B: Loads + ReadBack,
-    Model<B>: Architecture<B, Config = Config, State = State<B>>,
+    B: Loads,
+    A: Decoded<B>,
     for<'a> Picker<'a, B>: Lower<B, State<B>>,
 {
     tokens
@@ -314,12 +361,8 @@ where
 }
 
 /// A sequence of `model` that holds nothing yet.
-pub fn sequence<B, T>(model: &Termed<B, T>) -> Seq<B>
-where
-    B: Loads,
-    T: ExactTerm<B>,
-{
-    Sequence::new(model.state().unwrap())
+pub fn sequence<B: Loads>(model: &impl Decoded<B>) -> Seq<B> {
+    Sequence::new(model.empty().unwrap())
 }
 
 /// Delta attention's state of a sequence, of the model's states, as the stage that writes it holds it.
@@ -342,17 +385,18 @@ pub fn latent_of<'a, B: CopyRows>(
     }
 }
 
-/// The settings of `model`'s dense layer or shared experts of layer `layer`, of its own or its layer that guesses, if it has either.
-pub fn feed_forward<B, P, S, D, T>(model: &Glm5<B, P, S, D, T>, layer: u16) -> Option<SwigluParams>
+/// The settings of the dense layer or shared experts of layer `layer` of a model loaded as `loaded`, built of its spec or by hand, of
+/// its own or its layer that guesses, if it has either.
+pub fn feed_forward<M, B>(loaded: &Loaded<M, B>, layer: u16) -> Option<SwigluParams>
 where
-    P: Parts<Route: Routes<B, Params: Send + Sync, Weights: Send + Sync>>,
-    B: Glm5Ops<<P::Experts as Experts>::Quant>,
-    S: ExpertStore<B> + Send + Sync + 'static,
-    D: RunsRouted<B, P::Experts, P::Route>,
-    <P::Experts as Experts>::By: RunsExperts<B, P::Experts>,
-    T: ExactTerm<B>,
+    M: Layout<Feed = Gated>,
+    B: Backend,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
+    Gated: Feed<B, M::Quant, Params = SwigluParams>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Ends: Ends<B, M::Quant>,
+    M::Join: DraftJoin<B, M::Quant>,
 {
-    let loaded = model.loaded();
     let at = usize::from(layer) * 2 + 1;
     let draft = (at.checked_sub(loaded.parts.len()))
         .and_then(|own| loaded.draft.as_ref()?.parts.get(own))

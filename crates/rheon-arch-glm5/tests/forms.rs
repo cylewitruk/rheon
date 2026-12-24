@@ -123,8 +123,8 @@ fn a_stacked_folders_experts_are_copied_under_the_familys_names() {
     let beside = Folder::new("glm5-copy");
     let (copy, options) = (beside.0.join("copy"), ModelSettings::default());
     let migrate = MigrateSettings::default();
-    Glm5::migrate(&opened, &options, &migrate, &copy, None).unwrap();
-    Glm5::verify(&opened, &options, &migrate, &copy).unwrap();
+    <Glm5>::migrate(&opened, &options, &migrate, &copy, None).unwrap();
+    <Glm5>::verify(&opened, &options, &migrate, &copy).unwrap();
     let want = says!(&stacked.0, Dense);
     let sources = [copy.to_str().unwrap().into()];
     let settings = layers()
@@ -357,8 +357,8 @@ fn a_copy_with_weights_keeps_every_matrixs_numbers() {
                     ..MigrateSettings::default()
                 };
                 let options = ModelSettings::default();
-                Glm5::migrate(&opened, &options, &migrate, &copy, None).unwrap();
-                Glm5::verify(&opened, &options, &migrate, &copy).unwrap();
+                <Glm5>::migrate(&opened, &options, &migrate, &copy, None).unwrap();
+                <Glm5>::verify(&opened, &options, &migrate, &copy).unwrap();
                 let (got, _) = two_say!(Affine, &copy, &whole.0);
                 assert_eq!(got.unwrap(), want, "{encoding}, {tag}");
                 if tag == "all" {
@@ -449,8 +449,8 @@ fn copies_open_wherever_their_folder_keeps_the_model() {
                     weights,
                     ..MigrateSettings::default()
                 };
-                Glm5::migrate(&opened, &options, &migrate, &copy, None).expect(&case);
-                Glm5::verify(&opened, &options, &migrate, &copy).expect(&case);
+                <Glm5>::migrate(&opened, &options, &migrate, &copy, None).expect(&case);
+                <Glm5>::verify(&opened, &options, &migrate, &copy).expect(&case);
                 copy
             };
             assert_eq!(says!(&copied(true), Dense), want, "{case}");
@@ -507,8 +507,8 @@ fn a_copy_of_stacks_with_weights_goes_by_the_configs_entries_for_them() {
             ..MigrateSettings::default()
         };
         let options = ModelSettings::default();
-        Glm5::migrate(&opened, &options, &migrate, &copy, None).unwrap();
-        Glm5::verify(&opened, &options, &migrate, &copy).unwrap();
+        <Glm5>::migrate(&opened, &options, &migrate, &copy, None).unwrap();
+        <Glm5>::verify(&opened, &options, &migrate, &copy).unwrap();
         assert_eq!(says!(&copy, Affine), want, "{encoding}");
         let written = Checkpoint::read(&copy).unwrap();
         assert!(written.metadata().all(BTreeMap::is_empty), "{encoding}");
@@ -527,8 +527,8 @@ fn options_that_guess_migrate_a_folder_without_a_layer_that_does() {
     };
     let (beside, migrate) = (Folder::new("glm5-drafted"), MigrateSettings::default());
     let copy = beside.0.join("copy");
-    Glm5::migrate(&opened, &options, &migrate, &copy, None).unwrap();
-    Glm5::verify(&opened, &options, &migrate, &copy).unwrap();
+    <Glm5>::migrate(&opened, &options, &migrate, &copy, None).unwrap();
+    <Glm5>::verify(&opened, &options, &migrate, &copy).unwrap();
 
     let drafting = layers().change("model.drafts=true").unwrap();
     let got = Engine::for_model::<Glm5>()

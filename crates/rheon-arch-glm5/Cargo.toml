@@ -13,6 +13,7 @@ autotests = false
 testing = [
     "dep:rheon-quant-mlx",
     "dep:rheon-testing",
+    "rheon-testing/baselines",
     "dep:rheon-weights-safetensors",
 ]
 

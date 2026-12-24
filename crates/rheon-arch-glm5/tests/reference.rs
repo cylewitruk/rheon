@@ -1,24 +1,29 @@
-//! Every stage of a made-up GLM-5, on the CPU backend, against the model authors' public code.
+//! Every stage of a made-up GLM-5 built of its spec, on the CPU backend, against the model authors' public code.
 //!
 //! Each stage gets the authors' inputs, so a difference is shown where it begins. `fixtures/generate.py` records their runs.
 
 use std::{cell::RefCell, collections::HashMap, path::Path, sync::Arc};
 
-use rheon_arch_glm5::{AttentionKind, Checkpoint, Config, Glm5, Parts, Preset, State, catalog};
+use rheon_arch_glm5::{
+    AttentionKind, Config, State,
+    spec::{self, Glm5},
+    testing::built,
+};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture as _, Backend as _, DType, Dense, Drive as _, ExpertCatalog, Profile, Result,
-    RouteRow, Routing, Sequence, Step, TensorDesc, TensorSource, TensorView,
+    RouteRow, Routing, Sequence, Set, Step, TensorDesc, TensorSource, TensorView,
     ir::{Bindings, Block, Bound, Mix, PlanCtx, Stage, StateUse, StepPlan, StepShape, ValueId},
     lower::{Lower, LowerCx},
 };
 use rheon_experts::{OnDemand, SourceReader};
+use rheon_layers::moe::{OnHost, Own, Swiglu};
 use rheon_weights_safetensors::Safetensors;
 
 type File = Safetensors<Vec<u8>>;
-type Routed = <Preset<Dense> as Parts>::Experts;
+type Routed = Set<Swiglu, Dense, Own>;
 type Store = OnDemand<Backend, SourceReader<Routed, Recorded>>;
-type Model = Glm5<Backend, Preset<Dense>, Store>;
+type Model = Glm5<Backend, Dense, Store>;
 
 /// The checkpoint in a recorded file.
 #[derive(Clone)]
@@ -99,24 +104,18 @@ impl Run {
         }
     }
 
+    /// The model of the run, built of its spec.
     fn model(&self) -> Model {
         let checkpoint = Recorded(Arc::clone(&self.file));
         let catalog: Arc<ExpertCatalog<Routed>> =
-            Arc::new(catalog(&self.config, &Dense, &checkpoint).unwrap());
+            Arc::new(spec::catalog(&self.config, &Dense, &checkpoint).unwrap());
         let reader = SourceReader::new(Arc::clone(&catalog), checkpoint.clone());
         let slots = u32::try_from(self.config.router.experts).unwrap();
         let store = OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap();
-        let source = Checkpoint {
-            format: &Dense,
-            tensors: &checkpoint,
-        };
-        rheon_arch_glm5::load(
-            Arc::new(Backend::new()),
-            self.config.clone(),
-            source,
-            (catalog, store),
-        )
-        .unwrap()
+        let backend = Arc::new(Backend::new());
+        let held = (catalog, store);
+        built::<spec::Route, OnHost, _, _, _>(backend, &self.config, (&Dense, &checkpoint), held)
+            .unwrap()
     }
 }
 

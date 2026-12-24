@@ -111,7 +111,7 @@ mod macos {
         quant_mlx::{Affine, palette},
         safetensors::{Checkpoint, Mmap},
     };
-    use rheon_arch_glm5::{Config, GlmExperts, expert_names, family};
+    use rheon_arch_glm5::{Config, HOME, family, spec};
     use rheon_bench::{protocol::Device, stats};
     use serde_json::{Value, json};
 
@@ -300,7 +300,8 @@ mod macos {
                 contiguous::manifest(dir)?.experts.into_iter().collect();
             let (mut catalog, mut held, mut params) =
                 (ExpertCatalog::default(), BTreeMap::new(), BTreeMap::new());
-            for layer in expert_names::<Experts>(&config)? {
+            let records = spec::records(&config, HOME)?.resolve()?.experts()?;
+            for (layer, p) in records {
                 let mut names = Vec::new();
                 let mut ids = Vec::new();
                 for (id, matrices) in (0..).zip(&layer.experts) {
@@ -312,7 +313,6 @@ mod macos {
                 if names.is_empty() {
                     continue;
                 }
-                let p = <Experts as GlmExperts>::params(&config, usize::from(layer.layer))?;
                 catalog.add(&format, &*checkpoint, layer.layer, p, &names)?;
                 held.insert(layer.layer, (ids, names));
                 params.insert(layer.layer, p);

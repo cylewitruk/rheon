@@ -4,43 +4,42 @@
 //!
 //! The routing rank's experts are those its disks hold; every other, the extra layer's included, runs on the rank that serves.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{marker::PhantomData, path::Path, sync::Arc};
 
 use rheon::{
-    Backend, DType, Dense, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore,
-    FromFiles, LayerNames, Listed, Profile, ReadBack, Result, TensorSource,
+    Backend, Error, ExpertCatalog, ExpertKey, FromFiles, LayerNames, Listed, Profile, Result, Set,
+    TensorSource,
     builder::{
-        guesser::Routers,
         store::{ExpertFiles, MakeStore, Saved},
         text::{HasText, HasTokenizer, tokenizer_json},
     },
     chat::{Fallback, Result as ChatResult},
+    decoder::spec::{Alike, Spec},
     experts_store::{Home, Stacks},
     family::{
-        self, DiskTables, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded,
-        Migrate, Names, Opened, OpenedExperts, Reads, Release, Routed, Size, Sizes, Tensors, Told,
-        cataloged, tagged_as,
+        self, Family, Form, Migrate, Names, Opened, Reads, Release, Routed, Size, Sizes, Specced,
+        Tensors, cataloged, tagged_as,
     },
-    layers::moe::{Best, MoeBlock, MoeRouter, Sigmoid, Swiglu},
-    predict::Gate,
+    layers::moe::{Own, Swiglu},
     settings::Section,
     tokens::Tokens,
 };
 use rheon_core::error::Cause;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub use rheon::migrate::MigrateSettings;
 
-use crate::{Checkpoint, Config, ConfigError, FeedForwardKind, Glm5Ops, Parts, Preset, chat};
+use crate::{
+    Config, ConfigError, FeedForwardKind, chat,
+    spec::{self, Glm5Choices},
+};
 
 /// The reference's tuning of GLM-5.3-Flash on two Apple hosts, in TOML: the first of the settings' layers.
 pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
 
 /// The model's experts, in format `Q`.
-pub type Experts<Q> = <Preset<Q> as Parts>::Experts;
-/// The model on backend `B`, its matrices in format `Q`, over store `S`.
-pub type Model<B, Q, S> = crate::Glm5<B, Preset<Q>, S>;
+pub type Experts<Q> = Set<Swiglu, Q, Own>;
 
 /// How a model's arithmetic rounds.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -101,9 +100,9 @@ impl Family for Glm5Family {
         }
     }
 
-    /// Those of the layers that guess too, whether or not they run.
-    fn experts(config: &Config, _: &ModelSettings, _: Home) -> Result<Vec<LayerNames>> {
-        crate::expert_names::<Experts<Dense>>(config)
+    /// Its spec's records: those of the layers that guess too, whether or not they run.
+    fn experts(config: &Config, _: &ModelSettings, home: Home) -> Result<Vec<LayerNames>> {
+        spec::records(config, home)?.resolve()?.layer_names()
     }
 
     /// Its text model's alone, the layers that guess included, not the vision tower's.
@@ -122,10 +121,10 @@ impl Family for Glm5Family {
     }
 }
 
-/// GLM-5, of any size.
-pub struct Glm5;
+/// GLM-5, of any size, of choices `C` alike its own ([`Glm5Choices`]).
+pub struct Glm5<C = Glm5Choices>(PhantomData<fn() -> C>);
 
-impl family::Model for Glm5 {
+impl<C: Alike<Glm5Choices>> family::Model for Glm5<C> {
     type Family = Glm5Family;
     type Kind = Routed;
 
@@ -139,6 +138,22 @@ impl family::Model for Glm5 {
             drafts: false,
             ..options.clone()
         }
+    }
+}
+
+/// Its spec of its config, which it loads by and runs with, of its choices; by default on any backend that has its layers, routing on
+/// the device, its matrices in any format that they read.
+impl<C: Alike<Glm5Choices>> Specced for Glm5<C> {
+    type Choices = C;
+
+    fn spec(config: &Config, _: &ModelSettings, home: Home, _: Option<&Tokens>) -> Result<Spec<C>> {
+        Ok(spec::spec(config, home)?.chosen())
+    }
+
+    /// The `model` section: how it rounds, and whether it guesses.
+    fn shared(options: &ModelSettings, _: &Value) -> Result<Map<String, Value>> {
+        let model = serde_json::to_value(options).map_err(Error::request)?;
+        Ok(Map::from_iter([("model".into(), model)]))
     }
 }
 
@@ -178,15 +193,6 @@ impl Sizes for Glm53FlashSizes {
     }
 }
 
-/// A folder of GLM-5, read once.
-pub struct Prepared<'a, T, Q> {
-    folder: Opened<'a, T, Q>,
-    /// Its config, as it runs: its extra layer's guesses too, if it guesses.
-    config: Config,
-    /// What both ranks must share, but the config.
-    shared: Value,
-}
-
 /// `read`, a model's config, rounding as `options` say.
 fn rounding(read: Config, options: &ModelSettings) -> Config {
     read.with_profile(match options.profile {
@@ -195,122 +201,22 @@ fn rounding(read: Config, options: &ModelSettings) -> Config {
     })
 }
 
-/// Its matrices in any format.
-impl<Q: FromFiles> ExpertSource<Q> for Glm5 {
-    type Experts = Experts<Q>;
-    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
-
-    fn opened<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T, Q>,
-    ) -> &'p Opened<'a, T, Q> {
-        &prepared.folder
-    }
-
-    fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T, Q>,
-        source: &impl TensorSource,
-    ) -> Result<ExpertCatalog<Experts<Q>>> {
-        crate::catalog(&prepared.config, &prepared.folder.experts.format, source)
-    }
-
-    /// The extra layer's only if it guesses.
-    fn runs<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>, key: ExpertKey) -> bool {
-        usize::from(key.layer) < prepared.config.layers.len() || prepared.config.guessing
-    }
-
-    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T, Q>,
-    ) -> &'p impl ExpertArithmetic<Experts<Q>> {
-        &prepared.config
-    }
-
-    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
-        prepared.config.router.top
-    }
-}
-
-impl<Q: FromFiles> FromFolder<Q> for Glm5 {
-    fn prepare<'a, T: TensorSource + 'a>(
-        folder: Opened<'a, T, Q>,
-        (config, _): (Config, &Value),
-        options: &ModelSettings,
-    ) -> Result<Prepared<'a, T, Q>> {
-        let model = serde_json::to_value(options).map_err(Error::request)?;
-        Ok(Prepared {
-            folder,
-            config,
-            shared: serde_json::json!({"model": model}),
-        })
-    }
-
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
-        prepared.shared.clone()
-    }
-}
-
-/// Its `config.json`, which the rank that routes must have.
-impl<Q: FromFiles> Told<Q> for Glm5 {}
-
-/// Its routers, for a guesser.
-impl<Q: FromFiles> Routers<Q> for Glm5 {
-    type Score = Sigmoid;
-    type Pick = Best;
-
-    /// Its routers rank as the model's route does: a sigmoid of `f32` logits, then the best with the correction bias.
-    fn routers<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T, Q>,
-    ) -> Result<BTreeMap<u16, Gate<Sigmoid, Best>>> {
-        let routers = crate::routers(&prepared.config, &prepared.folder.tensors)?;
-        (routers.into_iter())
-            .map(|(layer, router)| {
-                let experts = router.bias.len();
-                let gate =
-                    Gate::<Sigmoid, Best>::new(router.weight, experts, DType::F32, router.bias)?;
-                Ok((layer, gate))
-            })
-            .collect()
-    }
-}
-
-/// On any backend that has its layers, its matrices in any format that they read.
-impl<B, Q> LoadRouted<B, Q> for Glm5
-where
-    B: Glm5Ops<Q> + MoeBlock<Swiglu, Q> + MoeRouter + ReadBack,
-    Q: FromFiles,
-{
-    type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
-
-    /// With its extra layer if it guesses.
-    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
-        backend: Arc<B>,
-        prepared: &Prepared<'a, T, Q>,
-        (catalog, store): ExpertParts<Experts<Q>, S>,
-        _: &DiskTables,
-    ) -> Result<Loaded<B, Self::Model<S>>> {
-        let source = Checkpoint {
-            format: &prepared.folder.format,
-            tensors: &prepared.folder.tensors,
-        };
-        let model = crate::load(backend, prepared.config.clone(), source, (catalog, store))?;
-        let (config, state) = (model.config().clone(), model.state()?);
-        Ok(Loaded::new(model, config, state))
-    }
-}
-
-/// Its experts laid out contiguously, and with `weights`, its other weights and files too.
-impl<Q: FromFiles> Migrate<Q> for Glm5 {
+/// Its experts laid out contiguously, and with `weights`, its other weights and files too: of the checkpoint's records, as its authors
+/// store them, whatever its choices.
+impl<Q: FromFiles, C: Alike<Glm5Choices>> Migrate<Q> for Glm5<C> {
     type Experts = Experts<Q>;
 
-    /// The extra layer's too, where the folder has it.
+    /// Its spec's records: the extra layer's too, where the folder has it.
     fn every_expert<T: TensorSource>(
         tensors: &Opened<'_, T, Q>,
         config: Config,
         options: &ModelSettings,
     ) -> Result<ExpertCatalog<Experts<Q>>> {
-        let OpenedExperts {
-            format, tensors, ..
-        } = &tensors.experts;
-        crate::catalog(&rounding(config, options), format, tensors)
+        let records = spec::records(&rounding(config, options), tensors.home)?.resolve()?;
+        let experts = records.experts()?;
+        let layers = (experts.iter()).map(|(names, params)| (names, *params));
+        let held = &tensors.experts;
+        ExpertCatalog::held(&held.format, &held.tensors, layers)
     }
 }
 
@@ -357,7 +263,7 @@ pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T
 }
 
 /// Its text files: a `tokenizer.json`.
-impl HasTokenizer for Glm5 {
+impl<C: Alike<Glm5Choices>> HasTokenizer for Glm5<C> {
     fn tokenizer(dir: &Path) -> ChatResult<Tokens> {
         tokenizer_json(dir)
     }
@@ -368,7 +274,7 @@ impl HasTokenizer for Glm5 {
 }
 
 /// Its text files: its checkpoint's template.
-impl HasText for Glm5 {
+impl<C: Alike<Glm5Choices>> HasText for Glm5<C> {
     type Format = chat::Glm5;
 
     fn format(dir: &Path, ends: Fallback<'_>) -> ChatResult<chat::Glm5> {
@@ -507,8 +413,8 @@ mod tests {
             let mut other = flash.clone();
             change(&mut other["text_config"]);
             let other = config(&other);
-            assert!(Glm5::fits(&other) && !Glm53Flash::fits(&other));
-            Glm5::check(&other).unwrap();
+            assert!(<Glm5>::fits(&other) && !Glm53Flash::fits(&other));
+            <Glm5>::check(&other).unwrap();
             Glm53Flash::check(&other).unwrap_err()
         };
         let error = refused(&|text| {

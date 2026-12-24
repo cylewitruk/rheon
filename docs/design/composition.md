@@ -49,7 +49,7 @@ Everything is static by default:
 | ---- | ---- |
 | `Backend` | Generic parameter with associated types. No `dyn Backend` |
 | Op families | Trait bounds on the backend, so fused overrides inline |
-| Model | Generic parameter that carries its weight format: GLM-5's `Glm5<B, P, S, D>` through its `P: Parts`, a composed model's `Decoder<M, B, E>` through `M::Quant` |
+| Model | Generic parameter that carries its weight format: a composed model's `Decoder<M, B, E>`, every family's among them, through `M::Quant`; GLM-5's hand loader, which its tests hold its spec to, through its `P: Parts` |
 | Expert stores | Generic types: `OnDemand<B, R, K>` over a reader and a keep rule. A model loads over any (`LoadRouted::Model<S>`) |
 | Plan passes | A type parameter of the engine; tuples compose them, `()` is none |
 | Observer | Generic. `()` is the no-op implementation, so a disabled observer compiles to nothing |
@@ -198,10 +198,12 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   of two kinds of mixers, rheon's and its own. GLM-5's crate describes its two attentions (`DeltaSpec`, `LatentSpec`), each with the
   weights its profile chooses in its description and its sizes checked before its own loading reads anything: ranks read off their
   matrices (the delta's two apart; the latent query's, checked against the description's if it has one), each head's key and value
-  maps row views of one matrix, and the index's gate read as stored, never quantized, and not among its names. Its hand loader loads
-  each layer's attention by its description, and its hyper-connections' entries and its dense layers and shared experts by theirs
-  (`spec::hyper`: each sublayer's norm named apart; `spec::feed`: its gate and up stacked as laid out, as the authors' code stacks
-  them, its products of the profile's weights).
+  maps row views of one matrix, and the index's gate read as stored, never quantized, and not among its names. Its spec
+  (`spec::spec`) declares them, its hyper-connections' entries (`spec::hyper`: each sublayer's norm named apart) and its dense layers
+  and shared experts (`spec::feed`: their gate and up stacked as laid out, as the authors' code stacks them, their products of the
+  profile's weights); its routed experts are gated feeds apart, routed by its fused route. Where it doesn't guess, its layers that
+  guess have their experts declared for their records alone, which a checkpoint may lack. Its hand loader, which loads by the same
+  descriptions, stays as the model its tests hold the spec's bytes to.
 - **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W, E>`,
   their kind (`Swiglu`, described as a gated feed is, or one's own: `DescribesExpert`), their route, the way they run where routes
   stay on the device (`MakeRouted`: `OnHost`, `Listed`, which makes `Lists` of the backend, the catalog and the store, or `Early`, which
@@ -345,11 +347,11 @@ ends as the folder's files say where the config is the file's (read, or given eq
 `generation_config.json`'s end tokens, else the given config's; the chat format's defaults are read by the same rule. A family's model
 without a folder is composed in code: `Engine::composed` of its spec. A dense model's loaded model runs with a config of its own (`LoadDense::Model: Drive<B>`): a family's model that is
 its spec, as Llama's is, is loaded by the spec of the config it read, and runs with the resolved spec and what loading found
-(`Running`, `Loaded::of_decoder`), the model `Engine::composed` builds of that spec; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's, Qwen4's
-and DeepSeek-V4.1's run with their resolved specs.
+(`Running`, `Loaded::of_decoder`), the model `Engine::composed` builds of that spec; nothing of the read config stays. So does a routed model (`LoadRouted::Model: Drive<B>`): Qwen3.5's, Qwen4's,
+DeepSeek-V4.1's and GLM-5's run with their resolved specs.
 
 **A family's choices.** A family's model that is its spec takes its choices as a type parameter, its preset the default
-(`Qwen4Moe<C = Qwen4Choices>`, `Qwen4<C = DenseChoices>`, `Qwen35<C>`, `Llama<C>`, `DeepSeek4<C>`), so that one piece can be replaced
+(`Qwen4Moe<C = Qwen4Choices>`, `Qwen4<C = DenseChoices>`, `Qwen35<C>`, `Llama<C>`, `DeepSeek4<C>`, `Glm5<C = Glm5Choices>`), so that one piece can be replaced
 and the family's loading, checkpoint reading, settings and detection kept. It takes any choices alike its preset
 (`spec::Alike<P>`): each slot described as the preset's is (`Desc`), its experts of the same kind and routed by a route described the
 same. The family builds its preset's spec of its config, as it does today, and the builder runs it as the choices asked for
@@ -359,8 +361,8 @@ where it computes as that piece does; an experts' runner (`MakeRouted`: `Listed`
 is exact. Whether a model reads tables is its choices' (`family::has_tables`), and a migration copies the checkpoint's records,
 whatever its choices. Ranks compare each piece as it is (`Compared`): choices that run experts otherwise agree, and a route
 described the same but of another kind (`Parted` for `Packed`) doesn't. A piece described otherwise isn't alike, and is a model
-composed in code (`Engine::composed`) or a family of its own. GLM-5's model isn't its spec yet; it takes its choices the same way
-once it is.
+composed in code (`Engine::composed`) or a family of its own, as `examples/foreign-expert`'s GLM-5 of an expert and a route of its
+own is (GLM-5's spec of other pieces, `spec_of`), beside a runner of its own that GLM-5's model takes as a choice alike its preset's.
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
 ([above](#models-composed-in-code)), token parts and a layer that guesses among them: the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by
@@ -377,8 +379,9 @@ alone once the others are linked, with no folder's end tokens nor text.
 **What ranks agree on** is the routing and serving builds' alone, not the loading contract's (`family::Told`, asked only where ranks
 are built): for a family's model that is its spec, the spec a rank that serves runs (`Specced::served` of the config that runs, its
 rows' type the routing rank's own) as compared, whether its config was read, given or overridden, so folders that differ only in what
-a serving rank doesn't run (DeepSeek-V4.1's n-grams) agree; for another family's (GLM-5's), the folder's `config.json` of the rank that
-routes, which must parse as the config it selected, before options, and is compared with the config each rank that serves selected;
+a serving rank doesn't run (DeepSeek-V4.1's n-grams) agree; for a family's model that isn't its spec (none of rheon's families now), the
+folder's `config.json` of the rank that routes, which must parse as the config it selected, before options, and is compared with the
+config each rank that serves selected;
 and what its model shares, options among it (`FromFolder::shared`). For a model composed in code, whose choices are compared
 (`ComparedChoices`, which building alone never asks), it is its spec as compared. A spec is sent once by the rank that routes and
 checked by each rank that serves against its own, which names the first difference (`agree`); the experts' arithmetic and how they are

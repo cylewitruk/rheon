@@ -92,7 +92,7 @@ fn logits_of_each_step_are_written() {
     let ids = ids();
     let engine = ready.engine();
     let (model, passes) = (engine.model(), engine.passes());
-    let guesses = model.config().guessing;
+    let guesses = model.config().resolved().draft().is_some();
     let mut sequence = Sequence::new(model.state().unwrap());
     let steps_read = iter::once(0..PROMPT).chain((PROMPT..IDS).map(|at| at..at + 1));
     let scored: Vec<Vec<f32>> = (steps_read.map(|read| {
