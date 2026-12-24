@@ -2271,10 +2271,12 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-layers",
+ "rheon-testing",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]

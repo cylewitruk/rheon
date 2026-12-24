@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+thiserror.workspace = true
 rheon-core.workspace = true
 rheon-layers.workspace = true
 rheon-weights-safetensors.workspace = true
@@ -14,6 +15,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true
 
 [dev-dependencies]
+rheon-testing.workspace = true
 rheon-backend-cpu.workspace = true
 tempfile = "3.27"
 

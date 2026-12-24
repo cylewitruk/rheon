@@ -1,6 +1,6 @@
 //! A run's folder: versions current all at once, what a failed or stopped save leaves, and what reading refuses.
 
-use std::error::Error as _;
+use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::{
@@ -8,9 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rheon_core::{DType, Error, TensorDesc, TensorFile};
+use rheon_core::{DType, TensorDesc, TensorFile};
 use rheon_layers::base::Version;
-use rheon_train::{MANIFEST, Receipt, Run};
+use rheon_train::{MANIFEST, Receipt, Run, RunError};
 use rheon_weights_safetensors::{Error as FileError, PublishError};
 
 fn base() -> Version {
@@ -71,7 +71,7 @@ fn value(run: &Run, owner: &str) -> u8 {
 fn a_new_run_has_a_manifest_of_no_version_and_a_save_becomes_current() {
     let (_dir, path, mut run) = run();
     assert_eq!(run.manifest().generation, 0);
-    assert_matches!(run.read("a", "x.safetensors"), Err(Error::InvalidConfig(_)));
+    assert_matches!(run.read("a", "x.safetensors"), Err(RunError::MissingOwner { owner }) if owner == "a");
     assert_eq!(save(&mut run, 3), 1);
     assert_eq!(value(&run, "a"), 3);
     drop(run);
@@ -83,13 +83,13 @@ fn a_new_run_has_a_manifest_of_no_version_and_a_save_becomes_current() {
 #[test]
 fn a_run_is_open_for_one_writer_and_of_its_own_base() {
     let (_dir, path, run) = run();
-    assert_matches!(Run::open(&path, &base()), Err(Error::InvalidConfig(m)) if m.contains("another writer"));
+    assert_matches!(Run::open(&path, &base()), Err(RunError::Locked { .. }));
     drop(run);
     let other = Version {
         name: "base".into(),
         revision: "2".into(),
     };
-    assert_matches!(Run::open(&path, &other), Err(Error::InvalidConfig(m)) if m.contains("a run of"));
+    assert_matches!(Run::open(&path, &other), Err(RunError::Base { actual, expected }) if actual == base() && expected == other);
     Run::open(&path, &base()).unwrap();
 }
 
@@ -150,7 +150,12 @@ fn a_manifest_renamed_whose_folder_fails_to_sync_is_current_and_nothing_is_remov
     }
     let got = run.commit(generation, 2, vec![owned]);
     mode(0o755);
-    assert_matches!(got, Err(Error::Operation(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()),Some(FileError::Publish(PublishError::Sync{..}))));
+    assert_matches!(
+        got,
+        Err(RunError::Checkpoint(FileError::Publish(
+            PublishError::Sync { .. }
+        )))
+    );
     assert_eq!(run.manifest().generation, generation);
     drop(run);
     let run = Run::open(&path, &base()).unwrap();
@@ -198,11 +203,11 @@ fn a_file_of_other_bytes_size_or_none_is_refused() {
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() ^= 1;
     fs::write(&file, &changed).unwrap();
-    assert_matches!(run.read("a", "x.safetensors"), Err(Error::InvalidConfig(m)) if m.contains("isn't the file"));
+    assert_matches!(run.read("a", "x.safetensors"), Err(RunError::Integrity { path }) if path == file);
     fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
-    assert_matches!(run.read("a", "x.safetensors"), Err(Error::InvalidConfig(_)));
+    assert_matches!(run.read("a", "x.safetensors"), Err(RunError::Integrity { path }) if path == file);
     fs::remove_file(&file).unwrap();
-    assert_matches!(run.read("a", "x.safetensors"), Err(Error::Io(_)));
+    assert_matches!(run.read("a", "x.safetensors"), Err(RunError::File { path, source }) if path == file && source.kind() == ErrorKind::NotFound);
     fs::write(&file, &bytes).unwrap();
     assert_eq!(value(&run, "a"), 1);
 }
@@ -214,18 +219,25 @@ fn a_manifest_of_another_format_or_none_is_refused() {
     let manifest = path.join(MANIFEST);
     let json = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, json.replace("\"format\": 1", "\"format\": 2")).unwrap();
-    assert_matches!(Run::open(&path, &base()), Err(Error::InvalidConfig(m)) if m.contains("format 2"));
+    assert_matches!(
+        Run::open(&path, &base()),
+        Err(RunError::Format {
+            actual: 2,
+            expected: 1,
+            ..
+        })
+    );
     fs::write(&manifest, "{").unwrap();
-    assert_matches!(Run::open(&path, &base()), Err(Error::InvalidConfig(_)));
+    assert_matches!(Run::open(&path, &base()), Err(RunError::Manifest { path, source }) if path == manifest && source.is_eof());
     fs::remove_file(&manifest).unwrap();
-    assert_matches!(Run::open(&path, &base()), Err(Error::Io(_)));
+    assert_matches!(Run::open(&path, &base()), Err(RunError::File { path, source }) if path == manifest && source.kind() == ErrorKind::NotFound);
 }
 
 #[test]
 fn a_run_is_never_made_over_a_folder() {
     let (_dir, path, run) = run();
     drop(run);
-    assert_matches!(Run::create(&path, "terms", &base()), Err(Error::Operation(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()),Some(FileError::Publish(PublishError::Exists(dest))) if dest == &path));
+    assert_matches!(Run::create(&path, "terms", &base()), Err(RunError::Checkpoint(FileError::Publish(PublishError::Exists(dest)))) if dest == path);
 }
 
 #[test]
@@ -247,7 +259,10 @@ fn a_commit_takes_only_its_own_versions_folders() {
     let (_dir, _path, mut run) = run();
     let generation = run.next_generation().unwrap();
     let ahead = owned(&run, generation + 1, "a", 1);
-    assert_matches!(run.commit(generation, 1, vec![ahead]), Err(Error::InvalidConfig(m)) if m.contains("another run, save or version"));
+    assert_matches!(
+        run.commit(generation, 1, vec![ahead]),
+        Err(RunError::Receipt { .. })
+    );
     let (once, twice) = (
         owned(&run, generation, "a", 1),
         owned(&run, generation, "b", 1),
@@ -256,7 +271,10 @@ fn a_commit_takes_only_its_own_versions_folders() {
         let (_d, _p, other) = self::run();
         owned(&other, generation, "c", 1)
     };
-    assert_matches!(run.commit(generation, 1, vec![once, other]), Err(Error::InvalidConfig(m)) if m.contains("another run"));
+    assert_matches!(
+        run.commit(generation, 1, vec![once, other]),
+        Err(RunError::Receipt { .. })
+    );
     assert_eq!(run.manifest().generation, 0);
     run.commit(generation, 1, vec![twice]).unwrap();
     assert_eq!(value(&run, "b"), 1);
@@ -269,13 +287,13 @@ fn an_owners_file_is_a_plain_new_name_not_the_runs_own() {
     for name in ["../x", "a/b", ".rheon-run", ".rheon-staged", ""] {
         assert_matches!(
             owning.write(name, &file(1)),
-            Err(Error::InvalidConfig(_)),
+            Err(RunError::Name { .. }),
             "{name}"
         );
     }
     owning.write("x", &file(1)).unwrap();
-    assert_matches!(owning.write("x", &file(2)), Err(Error::InvalidConfig(_)));
-    assert_matches!(run.stage(1, "../b"), Err(Error::InvalidConfig(_)));
+    assert_matches!(owning.write("x", &file(2)), Err(RunError::Name { .. }));
+    assert_matches!(run.stage(1, "../b"), Err(RunError::Owner { .. }));
 }
 
 #[test]
@@ -292,7 +310,7 @@ fn a_manifest_naming_another_folder_or_file_is_refused() {
         fs::write(&manifest, json.replace(from, to)).unwrap();
         assert_matches!(
             Run::open(&path, &base()),
-            Err(Error::InvalidConfig(_)),
+            Err(RunError::Folder { .. } | RunError::Entry { .. }),
             "{to}"
         );
     }
@@ -310,7 +328,10 @@ fn a_receipt_of_a_save_attempt_before_is_refused_and_the_manifest_kept() {
     let kept = owned(&run, generation, "a", 2);
     // A new attempt removes that folder, and may reuse its generation.
     assert_eq!(run.next_generation().unwrap(), generation);
-    assert_matches!(run.commit(generation, 2, vec![kept]), Err(Error::InvalidConfig(m)) if m.contains("another run, save"));
+    assert_matches!(
+        run.commit(generation, 2, vec![kept]),
+        Err(RunError::Receipt { .. })
+    );
     assert_eq!((run.manifest().generation, value(&run, "a")), (1, 1));
     // Nor after the run is opened again: a first attempt's receipt, on the next opening's first attempt.
     drop(run);
@@ -320,7 +341,10 @@ fn a_receipt_of_a_save_attempt_before_is_refused_and_the_manifest_kept() {
     drop(run);
     let mut run = Run::open(&path, &base()).unwrap();
     assert_eq!(run.next_generation().unwrap(), generation);
-    assert_matches!(run.commit(generation, 2, vec![kept]), Err(Error::InvalidConfig(m)) if m.contains("another run, save"));
+    assert_matches!(
+        run.commit(generation, 2, vec![kept]),
+        Err(RunError::Receipt { .. })
+    );
     assert_eq!((run.manifest().generation, value(&run, "a")), (1, 1));
 }
 
@@ -356,10 +380,13 @@ fn a_commit_whose_manifest_is_unknown_stops_the_run_until_it_is_opened_again() {
     let generation = run.next_generation().unwrap();
     let owned = owned(&run, generation, "a", 2);
     assert_matches!(run.commit(generation, 2, vec![owned]), Err(_));
-    let unknown = |m: &str| m.contains("unknown");
-    assert_matches!(run.read("a", "x.safetensors"), Err(Error::InvalidConfig(m)) if unknown(&m));
-    assert_matches!(run.next_generation(), Err(Error::InvalidConfig(m)) if unknown(&m));
-    assert_matches!(run.stage(generation, "a"), Err(Error::InvalidConfig(m)) if unknown(&m));
+
+    assert_matches!(
+        run.read("a", "x.safetensors"),
+        Err(RunError::Uncertain { .. })
+    );
+    assert_matches!(run.next_generation(), Err(RunError::Uncertain { .. }));
+    assert_matches!(run.stage(generation, "a"), Err(RunError::Uncertain { .. }));
     fs::remove_dir(&manifest).unwrap();
     fs::write(&manifest, saved).unwrap();
     drop(run);

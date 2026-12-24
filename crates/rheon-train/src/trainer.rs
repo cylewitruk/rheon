@@ -17,11 +17,28 @@ use rheon_core::{
 };
 use rheon_layers::base::{AddGradient, CopyRows, load};
 
-use crate::{Example, Folds, Objective, Optimizer, Sums, add_partial};
+use crate::{Example, Folds, Objective, ObjectiveError, Optimizer, Sums, add_partial};
 
 mod saving;
 
-pub use saving::{OWNER, STATE, TERMS};
+pub use saving::{CheckpointError, OWNER, STATE, StateError, TERMS};
+
+/// The training plan or its backward is incomplete.
+#[derive(Debug, thiserror::Error)]
+pub enum TrainerError {
+    /// The backward does not accept the statistics seed.
+    #[error("a backward that takes no seeds")]
+    NoSeed,
+    /// No gradient was produced for a trained record.
+    #[error("no gradient of {key} in the update")]
+    MissingGradient {
+        /// Requested key.
+        key: ParamKey,
+    },
+    /// The plan omitted its head statistics.
+    #[error("a training plan without statistics")]
+    NoStatistics,
+}
 
 /// A model's trainer: its backend, queue and model, the records that train and what its optimizer keeps of each, its objective and
 /// optimizer, and how many updates it has published.
@@ -131,13 +148,23 @@ where
             return Ok(None);
         };
         // Every sequence's seeds, before anything runs.
-        let shaped = seeds.len() == update.len()
-            && (update.iter().zip(&seeds)).all(|(e, s)| s.len() == 2 * e.tokens.len());
-        if !shaped {
-            return Err(Error::Shape(
-                "seeds that aren't one pair a row of each sequence".into(),
-            ));
+        if seeds.len() != update.len() {
+            return Err(Error::mismatch(ObjectiveError::Sequences {
+                actual: seeds.len(),
+                expected: update.len(),
+            }));
         }
+        for (sequence, (example, values)) in update.iter().zip(&seeds).enumerate() {
+            let expected = 2 * example.tokens.len();
+            if values.len() != expected {
+                return Err(Error::mismatch(ObjectiveError::Seeds {
+                    sequence,
+                    actual: values.len(),
+                    expected,
+                }));
+            }
+        }
+
         let mut sums: BTreeMap<ParamKey, Option<Vec<B::Buffer>>> = BTreeMap::new();
         let mut stats = Vec::with_capacity(update.len());
         for (example, seeds) in update.iter().zip(&seeds) {
@@ -158,6 +185,7 @@ where
         seeds: &[f32],
         sums: &mut BTreeMap<ParamKey, Option<Vec<B::Buffer>>>,
     ) -> Result<Vec<f32>> {
+        // A custom objective may supply seeds without validating the example.
         example.check()?;
         let (b, model) = (&*self.backend, &self.model);
         let rows = example.tokens.len();
@@ -174,7 +202,7 @@ where
         let seed = (backward.seeds.iter())
             .find(|(of, _)| *of == statistics)
             .map(|&(_, input)| input)
-            .ok_or_else(|| Error::InvalidConfig("a backward that takes no seeds".into()))?;
+            .ok_or_else(|| Error::contract(TrainerError::NoSeed))?;
         let mut grads = BTreeMap::new();
         for key in &self.keys {
             grads.insert(key.clone(), model.grads(key)?);
@@ -231,7 +259,7 @@ where
         for key in &self.keys {
             let params = model.params(key)?;
             let sum = sums.get(key).ok_or_else(|| {
-                Error::InvalidConfig(format!("no gradient of {key} in the update"))
+                Error::contract(TrainerError::MissingGradient { key: key.clone() })
             })?;
             let gradients: Vec<&B::Buffer> = sum.iter().collect();
             let first;
@@ -271,8 +299,7 @@ fn head_stats<B: Backend>(plan: &StepPlan<B>) -> Result<(ValueId, ValueId)> {
         .stages()
         .iter()
         .find(|s| matches!(s.block, Block::HeadStats { .. }));
-    let stats =
-        stats.ok_or_else(|| Error::InvalidConfig("a training plan without statistics".into()))?;
+    let stats = stats.ok_or_else(|| Error::contract(TrainerError::NoStatistics))?;
     Ok((stats.outputs[0], stats.inputs[1]))
 }
 

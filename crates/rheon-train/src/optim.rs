@@ -7,6 +7,45 @@ use rheon_core::{
 };
 use rheon_layers::base::{AdamParams, AdamStep};
 
+/// Invalid inputs or saved moments for Adam.
+#[derive(Debug, thiserror::Error)]
+pub enum AdamError {
+    /// The parameter, gradient and moment counts differ.
+    #[error("a step of {params} tensors with {gradients} gradients and {moments} moments")]
+    Step {
+        /// Parameter tensor count.
+        params: usize,
+        /// Gradient tensor count.
+        gradients: usize,
+        /// Moment pair count.
+        moments: usize,
+    },
+    /// The state must hold two fields per parameter.
+    #[error("{actual} fields of Adam's state, not {expected}")]
+    Fields {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// An expected moment is absent.
+    #[error("Adam's state without {name}")]
+    Missing {
+        /// Name in the input.
+        name: String,
+    },
+    /// A moment has the wrong type or shape.
+    #[error("Adam's {name} of {actual:?}, not {want:?}")]
+    Moment {
+        /// Name in the input.
+        name: String,
+        /// Observed value.
+        actual: TensorDesc,
+        /// Required value.
+        want: TensorDesc,
+    },
+}
+
 /// How an update steps each trained record, from its gradient, into new memory: the record's parameters as they are, until the
 /// update publishes them.
 pub trait Optimizer<B: Backend> {
@@ -99,12 +138,11 @@ impl<B: AdamStep> Optimizer<B> for Adam {
         gradients: &[&B::Buffer],
     ) -> Result<(Vec<B::Buffer>, Self::State)> {
         if params.len() != gradients.len() || params.len() != state.len() {
-            return Err(Error::Shape(format!(
-                "a step of {} tensors with {} gradients and {} moments",
-                params.len(),
-                gradients.len(),
-                state.len()
-            )));
+            return Err(Error::mismatch(AdamError::Step {
+                params: params.len(),
+                gradients: gradients.len(),
+                moments: state.len(),
+            }));
         }
         let adam = AdamParams {
             rate: self.rate,
@@ -169,11 +207,10 @@ impl<B: AdamStep> SavesState<B> for Adam {
         fields: &BTreeMap<&str, TensorView<'_>>,
     ) -> Result<Self::State> {
         if fields.len() != 2 * params.len() {
-            return Err(Error::InvalidConfig(format!(
-                "{} fields of Adam's state, not {}",
-                fields.len(),
-                2 * params.len()
-            )));
+            return Err(Error::request(AdamError::Fields {
+                actual: fields.len(),
+                expected: 2 * params.len(),
+            }));
         }
         let mut state = Vec::with_capacity(params.len());
         for (i, param) in params.iter().enumerate() {
@@ -182,12 +219,13 @@ impl<B: AdamStep> SavesState<B> for Adam {
                 let name = format!("{name}{i}");
                 let view = fields
                     .get(name.as_str())
-                    .ok_or_else(|| Error::InvalidConfig(format!("Adam's state without {name}")))?;
+                    .ok_or_else(|| Error::request(AdamError::Missing { name: name.clone() }))?;
                 if *view.desc() != want {
-                    return Err(Error::Shape(format!(
-                        "Adam's {name} of {:?}, not {want:?}",
-                        view.desc()
-                    )));
+                    return Err(Error::mismatch(AdamError::Moment {
+                        name,
+                        actual: view.desc().clone(),
+                        want: want.clone(),
+                    }));
                 }
                 // Held as bytes, as `state` makes them.
                 let bytes = TensorDesc::new(DType::U8, [param.byte_len()]);
