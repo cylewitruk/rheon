@@ -3,14 +3,14 @@
 
 use std::collections::BTreeSet;
 
-use rheon_settings::{Error, Layers, Result};
+use rheon_settings::Layers;
 use serde::de::DeserializeOwned;
 use serde_json::Map;
 
 use crate::{
-    Compute, DeviceCosts, DiskCosts, Driver, EachWay, Forms, GbitsS, HostCosts, LaneCosts, Limits,
-    LinkCosts, NetworkInterface, NetworkKind, NoPort, Path, Paths, PerMessage, PortCosts, Profile,
-    Rate, Topology, Wires,
+    Compute, DeviceCosts, DiskCosts, Driver, EachWay, Error, Forms, GbitsS, HostCosts, LaneCosts,
+    Limits, LinkCosts, NetworkInterface, NetworkKind, NoPort, Path, Paths, PerMessage, PortCosts,
+    Profile, Rate, Result, Topology, UnitError, Wires,
     description::{Device, Host, Memory, Offer, Port, To},
 };
 
@@ -104,6 +104,11 @@ impl NetworkKind for Direct {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Apart;
 
+/// Why [`Apart`] can't connect a network: it has this many hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0} hosts, not two")]
+pub struct NotTwo(pub usize);
+
 impl NetworkKind for Apart {
     const NAME: &'static str = "apart";
 
@@ -114,7 +119,7 @@ impl NetworkKind for Apart {
     fn paths(wires: &Wires<'_>) -> Result<Paths> {
         let count = wires.hosts().len();
         if count != 2 {
-            return Err(Error::new(format!("{count} hosts, not two")));
+            return Err(Error::kind(NotTwo(count)));
         }
         Direct::paths(wires)
     }
@@ -322,7 +327,7 @@ struct MakingUp {
 
 impl MakingUp {
     /// One of `of`, or nothing if this cost is left out.
-    fn cost<T: TryFrom<f64, Error = Error>>(&mut self, of: &[f64]) -> Option<T> {
+    fn cost<T: TryFrom<f64, Error = UnitError>>(&mut self, of: &[f64]) -> Option<T> {
         if self.costs == Costs::Missing && self.numbers.once_in(16) {
             return None;
         }
@@ -331,7 +336,7 @@ impl MakingUp {
     }
 
     /// A time: one of `of`, zero where every way is to cost the same, or nothing.
-    fn time<T: TryFrom<f64, Error = Error>>(&mut self, of: &[f64]) -> Option<T> {
+    fn time<T: TryFrom<f64, Error = UnitError>>(&mut self, of: &[f64]) -> Option<T> {
         let of = if self.costs == Costs::Zero {
             &[0.0]
         } else {

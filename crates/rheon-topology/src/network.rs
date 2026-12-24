@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use rheon_settings::{Error, Result};
 use serde_json::{Map, Value};
 
 use crate::{
+    NetworkError, ProfileError, Result,
     description::Host,
     forming::Formed,
     hardware::{Hardware, Way},
@@ -365,13 +365,12 @@ pub fn connected<'a, K: Kinds>(
         hops,
         lanes: hardware.lanes(),
     };
-    let paths = K::paths(kind, &wires)
-        .ok_or_else(|| Error::new(format!("its kind {kind:?} is known, but gives no paths")))??;
+    let paths =
+        K::paths(kind, &wires).ok_or_else(|| NetworkError::NoPaths((*kind).to_owned()))??;
     let between = &paths.between;
     if between.len() != count || between.iter().any(|from| from.len() != count) {
-        return Err(Error::new(format!(
-            "its kind {kind:?} doesn't give a path or none from each of its {count} hosts to each"
-        )));
+        let kind = (*kind).to_owned();
+        return Err(NetworkError::Paths { kind, hosts: count }.into());
     }
     Ok(Connected { joints, paths })
 }
@@ -400,7 +399,11 @@ impl Linked {
     }
 
     /// Those of `network`, whose hosts are called `names`. On one network two hosts are joined once.
-    fn over(network: &Formed<'_>, names: &[String], hardware: &Hardware<'_>) -> Result<Self> {
+    fn over(
+        network: &Formed<'_>,
+        names: &[String],
+        hardware: &Hardware<'_>,
+    ) -> Result<Self, NetworkError> {
         let places: BTreeMap<_, _> = (network.hosts.iter().enumerate())
             .map(|(place, &host)| (host, place))
             .collect();
@@ -409,11 +412,11 @@ impl Linked {
             let hosts = link.hosts().map(|host| places[&host]);
             let ports = link.ends.map(|(_, port)| port.to_owned());
             if let Some(other) = linked.joined.insert(ordered(hosts), linked.links.len()) {
-                let [a, b] = hosts.map(|host| &names[host]);
                 let first = linked.links[other].0.ports.as_ref().unwrap_or(&ports);
-                return Err(Error::new(format!(
-                    "it joins {a:?} and {b:?} twice, by {first:?} and {ports:?}: a second link is for another network"
-                )));
+                return Err(NetworkError::Joined {
+                    hosts: hosts.map(|host| names[host].clone()),
+                    ports: Box::new([first.clone(), ports]),
+                });
             }
             let joint = Joint {
                 hosts,
@@ -444,15 +447,9 @@ fn costs(
         let [a, b] = &costs.between;
         let ends = (hosts.get(a.as_str()).copied()).zip(hosts.get(b.as_str()).copied());
         let link = ends.and_then(|(a, b)| joined.get(&ordered([a, b])).copied());
-        let link = link.ok_or_else(|| {
-            Error::new(format!(
-                "the profile has a link of {a:?} and {b:?}, which isn't there"
-            ))
-        })?;
+        let link = link.ok_or_else(|| ProfileError::Link(costs.between.clone()))?;
         if found[link].is_some() {
-            return Err(Error::new(format!(
-                "the profile has the link of {a:?} and {b:?} twice"
-            )));
+            return Err(ProfileError::Repeated(costs.between.clone()).into());
         }
 
         let joint = &links[link].0;
@@ -463,9 +460,11 @@ fn costs(
                 goes = goes.map(|[first, second]| [second, first]);
             }
             if goes.as_ref() != Some(measured) {
-                return Err(Error::new(format!(
-                    "the profile has the link of {a:?} and {b:?} by ports {measured:?}, which it doesn't go through"
-                )));
+                return Err(ProfileError::Ports {
+                    hosts: costs.between.clone(),
+                    ports: measured.clone(),
+                }
+                .into());
             }
         }
         found[link] = Some(costs.both_ways(turned));

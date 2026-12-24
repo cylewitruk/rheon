@@ -13,6 +13,7 @@
 #[allow(unsafe_code, reason = "a thread's CPUs, set and read through libc")]
 pub mod affinity;
 pub mod builder;
+mod network;
 mod routed;
 #[allow(
     unsafe_code,
@@ -34,6 +35,7 @@ use std::{
 
 use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId};
 pub use jaccl_rs::{Config, RdmaBackend, RdmaLink, RoutedLink};
+pub use network::{JacclPair, JacclRouted, PairError, Rdma};
 use rheon_core::{Error, Pins, Result, TransportError, error::Cause};
 use rheon_transport::{Requests, Serves, once_free};
 pub use routed::{
@@ -54,6 +56,8 @@ const SLOT_HEADER: usize = 64;
 const SLOTS: usize = 31;
 /// The largest message either end receives.
 const LARGEST: usize = 256 << 20;
+/// Requests under way on a channel at the same time.
+const UNDER_WAY: usize = 4;
 /// How long a send may wait for room.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// The tag of the one-way message that says no more requests come on its channel. Requests' own tags are any.
@@ -283,7 +287,7 @@ fn options(frames: usize, slots: usize) -> Result<ChannelOptions> {
         recv_slots: slots,
         inbox: 4,
         send_slots: slots,
-        max_outstanding: 4,
+        max_outstanding: UNDER_WAY,
     })
 }
 

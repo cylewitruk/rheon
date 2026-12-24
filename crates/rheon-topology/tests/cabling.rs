@@ -1,9 +1,12 @@
 //! What ports lead to, matched: cables, or why there is none.
 
+use std::assert_matches;
+
 use rheon_topology::{
-    FoundNetwork, Gathered, Kinds as SomeKinds, MissingHost, Profile, Resolved, Result, Topology,
+    Error, FoundNetwork, Gathered, Kinds as SomeKinds, MissingHost, Profile, Resolved, Result,
+    Topology,
     description::Host,
-    testing::{Direct, FewestHops, Kinds},
+    testing::{Direct, FewestHops, Kinds, NotTwo},
 };
 use serde_json::{Value, json};
 
@@ -486,6 +489,12 @@ fn a_kind_may_have_a_network_for_each_link() {
     let all = json!({ "a": of_one, "b": of_one, "c": of_one });
     let why = resolve::<Kinds>(&hosts(&["apart"], all)).unwrap_err();
     assert_eq!(why.to_string(), r#"network "one": 3 hosts, not two"#);
+
+    // The kind's own reason is kept as it gave it.
+    let Error::OfNetwork { source, .. } = why else {
+        panic!("{why:?}")
+    };
+    assert_matches!(*source, Error::Kind(why) if why.downcast_ref() == Some(&NotTwo(3)));
 }
 
 /// A cable that no kind fits is refused: the hosts have none in common, the leader lacks it, or the ports offer different things.

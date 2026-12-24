@@ -21,7 +21,8 @@ request gets from one host to another. It doesn't say what the hosts are for, an
   `Ways` to the others.
 - **`NetworkKind`** is what a transport's crate gives for each kind of network it connects.
   [`rheon-transport-jaccl`](../rheon-transport-jaccl) has `JacclRouted` and `JacclPair`, and `Rdma` for ports.
-- It builds on every target and depends on no crate of rheon's but `rheon-settings`. Nothing joins hosts or builds an engine over them yet
+- What is refused is a typed **`Error`**, which names the host, port or network. A transport's own reason stays in its source chain.
+- It builds on every target and depends on no crate of rheon's, but for its tests and fixtures. Nothing joins hosts or builds an engine over them yet
   ([#498](https://github.com/cylewitruk/rheon/issues/498)). [Cluster](../../docs/design/cluster.md#hosts-and-networks) owns the subject.
 
 ## How it is used
@@ -53,8 +54,7 @@ let hosts = [desk, tower, shelf].map(|host| Ok(host.description()?.connecting::<
 let topology = Topology { hosts: hosts.into_iter().collect::<rheon_topology::Result<_>>()? };
 # let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
 # let file = readme.split("```").find_map(|block| block.strip_prefix("toml")).unwrap();
-# let file = rheon_settings::Layers::new().toml(file).read::<Topology>()?;
-# assert_eq!((file.settings, file.unread), (topology.clone(), Vec::new()));
+# assert_eq!(rheon_topology::testing::read::<Topology>(file), topology);
 
 let resolved = topology.resolve::<(Direct, FewestHops)>(&Profile::default())?;
 assert_eq!(resolved.networks()[0].name, "fewest-hops:desk.left");

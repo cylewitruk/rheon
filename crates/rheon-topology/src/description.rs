@@ -10,14 +10,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rheon_settings::Error;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use serde_json::{Map, Value};
 
-use crate::{network::Kinds, units::Gib};
+use crate::{DescriptionError, network::Kinds, units::Gib};
 
 /// Hosts, the leader's first. How they are connected follows from what each says ([`resolve`](Topology::resolve)), whatever order the
 /// others come in.
@@ -112,22 +111,18 @@ enum Whose {
 }
 
 impl TryFrom<Written> for Device {
-    type Error = Error;
+    type Error = DescriptionError;
 
-    fn try_from(written: Written) -> Result<Self, Error> {
+    fn try_from(written: Written) -> Result<Self, DescriptionError> {
         let memory = match (written.memory, written.own_memory_gib) {
             (Some(Whose::Host), None) => Memory::Host,
             (Some(Whose::Host), Some(_)) => {
-                return Err(Error::new(
-                    "a device that works in its host's memory has no own_memory_gib",
-                ));
+                return Err(DescriptionError::BothMemories);
             }
             (Some(Whose::Own) | None, Some(size)) => Memory::Own(Some(size)),
             (Some(Whose::Own), None) => Memory::Own(None),
             (None, None) => {
-                return Err(Error::new(
-                    "a device says whose memory it works in: memory = \"host\" or \"own\", or own_memory_gib",
-                ));
+                return Err(DescriptionError::WrittenMemory);
             }
         };
         Ok(Self {

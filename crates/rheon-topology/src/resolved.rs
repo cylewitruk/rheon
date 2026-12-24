@@ -1,9 +1,7 @@
 //! What hosts come to together: networks, and every two hosts that can talk.
 
-use rheon_settings::{Error, Result};
-
 use crate::{
-    cabling,
+    Error, NetworkError, Result, cabling,
     description::Topology,
     forming::{self, Formed},
     hardware::{self, Hardware},
@@ -82,17 +80,19 @@ impl Topology {
         let mut hardware = Hardware::new(&topology, &joins, profile)?;
         let (mut networks, mut pairs) = (Vec::new(), Vec::new());
         for (place, network) in formed.iter().enumerate() {
-            let failed = |error: Error| Error::new(format!("network {:?}: {error}", network.name));
+            let failed = |source: Error| Error::OfNetwork {
+                network: network.name.clone(),
+                source: Box::new(source),
+            };
             let Connected { joints, paths } =
                 network::connected::<K>(network, &topology.hosts, profile, &mut hardware)
                     .map_err(failed)?;
 
             let of_network = pairs_of(place, &network.hosts, paths);
             if let Some(apart) = apart(&network.hosts, &of_network) {
-                let [from, to] = [network.hosts[0], apart].map(|host| &topology.hosts[host].name);
-                return Err(failed(Error::new(format!(
-                    "nothing on it leads from {from:?} to {to:?} and back"
-                ))));
+                let [from, to] =
+                    [network.hosts[0], apart].map(|host| topology.hosts[host].name.clone());
+                return Err(failed(NetworkError::Apart { from, to }.into()));
             }
             pairs.extend(of_network);
             let Formed {

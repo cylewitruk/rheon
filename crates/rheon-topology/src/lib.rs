@@ -19,6 +19,7 @@ struct Readme;
 mod cabling;
 pub mod description;
 mod driver;
+mod error;
 mod forming;
 mod hardware;
 mod names;
@@ -34,6 +35,9 @@ mod ways;
 pub use cabling::{Gathered, MissingHost};
 pub use description::Topology;
 pub use driver::Driver;
+pub use error::{
+    CableError, DescriptionError, Error, NameError, NetworkError, ProfileError, Result, UnitError,
+};
 pub use network::{
     Forms, Hop, Joint, Kinds, Known, Lane, Limits, Missing, NetworkInterface, NetworkKind, NoPort,
     Path, Paths, Wires,
@@ -43,7 +47,6 @@ pub use profile::{
     PortCosts, Profile,
 };
 pub use resolved::{FoundNetwork, Pair, Resolved};
-pub use rheon_settings::{Error, Result};
 pub use serde_json::{Map, Value, json};
 pub use units::{GbitsS, GbytesS, Gflops, Gib, Micros, Rate};
 pub use values::{

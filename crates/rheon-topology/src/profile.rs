@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rheon_settings::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    Error, ProfileError, Result,
     description::{Host, Topology},
     hardware::shared_lanes,
     units::{GbitsS, GbytesS, Gflops, Micros},
@@ -154,8 +154,10 @@ pub fn check<'a>(
 
     for host in &topology.hosts {
         if let Some(costs) = profile.hosts.get(&host.name) {
-            let failed = |error| Error::new(format!("{error} on host {:?}", host.name));
-            costs.check(host).map_err(failed)?;
+            costs.check(host).map_err(|source| Error::OfCosts {
+                host: host.name.clone(),
+                source,
+            })?;
         }
     }
     Ok(())
@@ -178,7 +180,7 @@ impl LinkCosts {
 }
 
 impl HostCosts {
-    fn check(&self, host: &Host) -> Result<()> {
+    fn check(&self, host: &Host) -> Result<(), ProfileError> {
         let controllers = host.controllers.iter().map(String::as_str);
         known("device", self.devices.keys(), names(&host.devices))?;
         known("controller", self.controllers.keys(), controllers)?;
@@ -193,15 +195,16 @@ fn names<T>(of: &BTreeMap<String, T>) -> impl Iterator<Item = &str> {
 
 /// Fails unless each of `named` is one of `there`.
 fn known<'n, 't>(
-    what: &str,
+    what: &'static str,
     mut named: impl Iterator<Item = &'n String>,
     there: impl IntoIterator<Item = &'t str>,
-) -> Result<()> {
+) -> Result<(), ProfileError> {
     let there: BTreeSet<_> = there.into_iter().collect();
     match named.find(|name| !there.contains(name.as_str())) {
-        Some(name) => Err(Error::new(format!(
-            "the profile's {what} {name:?} isn't there"
-        ))),
+        Some(name) => Err(ProfileError::Unknown {
+            what,
+            name: name.clone(),
+        }),
         None => Ok(()),
     }
 }

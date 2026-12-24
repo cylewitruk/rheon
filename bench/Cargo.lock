@@ -1368,9 +1368,9 @@ dependencies = [
 name = "rheon-topology"
 version = "0.1.0"
 dependencies = [
- "rheon-settings",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

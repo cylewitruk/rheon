@@ -11,13 +11,16 @@ use std::{
 };
 
 use jaccl_rs::fake::{Fabric, FakeLink};
+use rheon_testing::cause;
 use rheon_topology::{
     Host, NetworkInterface as _, NetworkKind as _, Pair, Path, Profile, Resolved, Topology,
     description::{self, To},
     testing::{self, Direct},
 };
 use rheon_transport::{Request as _, Requests as _, Serves as _};
-use rheon_transport_jaccl::{JacclPair, JacclRouted, Rdma, Routed, Set, in_process_routed};
+use rheon_transport_jaccl::{
+    JacclPair, JacclRouted, PairError, Rdma, Routed, Set, in_process_routed,
+};
 
 /// How long anything may take. A loss is noticed long before.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -299,6 +302,7 @@ fn what_cant_be_connected_is_refused() {
     }
     let four = line.resolve::<JacclPair>(&profile).map(drop).unwrap_err();
     assert_eq!(four.to_string(), r#"network "one": a pair of 4 hosts"#);
+    assert_eq!(*cause::<PairError>(&four), PairError(4));
 }
 
 /// Two hosts are joined by their cable, and a leg over it is held to what either of its link's channels has room for.

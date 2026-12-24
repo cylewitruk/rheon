@@ -13,10 +13,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use rheon_settings::{Error, Result};
 use serde_json::{Map, Value};
 
 use crate::{
+    DescriptionError, Error, NameError, Result,
     description::{self, Memory, Offer, To},
     driver::Driver,
     names::once,
@@ -89,7 +89,7 @@ struct Of {
     /// The lanes that its ports share with others.
     lanes: Vec<SharedLane>,
     /// What was said wrong, the first first: it is told when the host is used.
-    wrong: Option<Error>,
+    wrong: Option<DescriptionError>,
 }
 
 /// What has been said of a device.
@@ -148,13 +148,15 @@ impl Said {
     /// The host as it describes itself. Fails if something of it was said wrong, twice, or not at all.
     fn description(&self) -> Result<description::Host> {
         let of = self.lock();
-        let failed = |error: Error| Error::new(format!("host {:?}: {error}", of.name));
-        of.description().map_err(failed)
+        of.description().map_err(|error| Error::OfHost {
+            host: of.name.clone(),
+            source: Box::new(error.into()),
+        })
     }
 }
 
 impl Of {
-    fn description(&self) -> Result<description::Host> {
+    fn description(&self) -> Result<description::Host, DescriptionError> {
         if let Some(wrong) = &self.wrong {
             return Err(wrong.clone());
         }
@@ -165,7 +167,7 @@ impl Of {
         }
         let mut disks = BTreeMap::new();
         for (name, at) in once("disks", each(&self.disks))? {
-            let unsaid = || Error::new(format!("nothing says where disk {name:?} is mounted"));
+            let unsaid = || DescriptionError::Unmounted(name.to_owned());
             disks.insert(name.to_owned(), at.clone().ok_or_else(unsaid)?);
         }
         let ports = once("ports", each(&self.ports))?.into_iter();
@@ -183,21 +185,18 @@ impl Of {
     }
 
     /// Keeps `wrong` to be told when the host is used, unless something was wrong before.
-    fn is_wrong(&mut self, wrong: String) {
-        self.wrong.get_or_insert_with(|| Error::new(wrong));
+    fn is_wrong(&mut self, wrong: DescriptionError) {
+        self.wrong.get_or_insert(wrong);
     }
 }
 
 impl OfDevice {
     /// The device, called `name`.
-    fn description(&self, name: &str) -> Result<description::Device> {
-        let (backend, options) = (self.driver.clone())
-            .ok_or_else(|| Error::new(format!("nothing says what drives device {name:?}")))?;
-        let memory = self.memory.ok_or_else(|| {
-            Error::new(format!(
-                "nothing says whose memory device {name:?} works in"
-            ))
-        })?;
+    fn description(&self, name: &str) -> Result<description::Device, DescriptionError> {
+        let (backend, options) =
+            (self.driver.clone()).ok_or_else(|| DescriptionError::Driver(name.to_owned()))?;
+        let unsaid = || DescriptionError::Memory(name.to_owned());
+        let memory = self.memory.ok_or_else(unsaid)?;
         Ok(description::Device {
             backend: backend.to_owned(),
             memory,
@@ -242,7 +241,11 @@ impl Host<Local> {
         let name = name.into();
         let mut of = self.said.lock();
         if of.controllers.contains(&name) {
-            of.is_wrong(format!("two controllers named {name:?}"));
+            let shared = NameError::Shared {
+                of: "controllers",
+                name: name.clone(),
+            };
+            of.is_wrong(shared.into());
         }
         of.controllers.push(name.clone());
         Controller {
@@ -353,11 +356,11 @@ impl<M> Device<NoDriver, M> {
     pub fn driven_by<D: Driver>(self, driver: D) -> Device<D, M> {
         let options = driver.options();
         let taken = ["backend", "memory", "own_memory_gib"];
-        if let Some(name) = taken.into_iter().find(|name| options.contains_key(*name)) {
-            let wrong = format!(
-                "an option of {:?} is called {name:?}, as a device's own",
-                D::NAME
-            );
+        if let Some(option) = taken.into_iter().find(|name| options.contains_key(*name)) {
+            let wrong = DescriptionError::DriverOption {
+                driver: D::NAME,
+                option,
+            };
             self.said.lock().is_wrong(wrong);
         }
         self.said.lock().devices[self.place].1.driver = Some((D::NAME, options));
@@ -470,8 +473,10 @@ impl<T> Port<Local, T> {
     /// It is on `controller`, whose rate it shares with the other ports there.
     pub fn on(self, controller: &Controller) -> Self {
         if !self.said.is(&controller.said) {
-            let port = self.said.port(self.place);
-            let wrong = format!("port {port:?} is on a controller of another host, {controller:?}");
+            let wrong = DescriptionError::Controller {
+                port: self.said.port(self.place),
+                controller: format!("{controller:?}"),
+            };
             self.said.lock().is_wrong(wrong);
         }
         let name = controller.name.clone();
@@ -485,7 +490,11 @@ impl<T> Port<Local, T> {
             let same = |other: &&SharedLane| other.name == lane.name;
             let other = of.lanes.iter().find(same);
             if other.is_some_and(|other| !Arc::ptr_eq(&other.name, &lane.name)) {
-                of.is_wrong(format!("two shared lanes named {:?}", lane.name));
+                let shared = NameError::Shared {
+                    of: "shared lanes",
+                    name: lane.name.to_string(),
+                };
+                of.is_wrong(shared.into());
             }
             of.ports[place].1.through.push(lane.name.to_string());
             of.lanes.push(lane.clone());
@@ -501,18 +510,16 @@ impl<T> Port<Local, T> {
     pub fn offers_for<I: NetworkInterface>(self, network: &Network, interface: I) -> Self {
         let open = interface.open();
         if ["", "controller", "through", "to"].contains(&I::NAME) {
-            let wrong = format!(
-                "an interface is called {:?}, which isn't a name for one",
-                I::NAME
-            );
-            self.said.lock().is_wrong(wrong);
+            self.said
+                .lock()
+                .is_wrong(DescriptionError::Interface(I::NAME));
         }
         let taken = ["network", "kind"];
-        if let Some(name) = taken.into_iter().find(|name| open.contains_key(*name)) {
-            let wrong = format!(
-                "{:?} is opened by {name:?}, which says what it is for",
-                I::NAME
-            );
+        if let Some(option) = taken.into_iter().find(|name| open.contains_key(*name)) {
+            let wrong = DescriptionError::InterfaceOption {
+                interface: I::NAME,
+                option,
+            };
             self.said.lock().is_wrong(wrong);
         }
 
@@ -524,7 +531,10 @@ impl<T> Port<Local, T> {
         self.say(|of, place| {
             let (name, port) = &mut of.ports[place];
             if port.offers.insert(I::NAME.to_owned(), offer).is_some() {
-                let wrong = format!("port {name:?} offers {:?} twice", I::NAME);
+                let wrong = DescriptionError::Offered {
+                    port: name.clone(),
+                    interface: I::NAME,
+                };
                 of.is_wrong(wrong);
             }
         })

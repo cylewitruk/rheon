@@ -1,20 +1,19 @@
 //! Costs as a file writes them, kept in whole nanoseconds, bytes and operations, so that every host computes the same with them.
 
-use rheon_settings::Error;
 use serde::{Deserialize, Serialize};
+
+use crate::UnitError;
 
 /// Up to here a whole number is exact as the number a file has.
 const LARGEST: f64 = 9_007_199_254_740_992.0;
 
 /// `value` of `unit` as the whole number nearest to what an `f64` has of it, or why it can't be one.
-fn whole(value: f64, unit: u64) -> Result<u64, Error> {
+fn whole(value: f64, unit: u64) -> Result<u64, UnitError> {
     #[expect(clippy::cast_precision_loss, reason = "units are far below 2^53")]
     let scaled = (value * unit as f64).round();
     // A little below zero would round to it.
     if value < 0.0 || !(0.0..LARGEST).contains(&scaled) {
-        return Err(Error::new(format!(
-            "{value} is negative, too large or no number"
-        )));
+        return Err(UnitError::Range(value));
     }
 
     #[expect(
@@ -46,9 +45,9 @@ impl Micros {
 }
 
 impl TryFrom<f64> for Micros {
-    type Error = Error;
+    type Error = UnitError;
 
-    fn try_from(micros: f64) -> Result<Self, Error> {
+    fn try_from(micros: f64) -> Result<Self, UnitError> {
         whole(micros, 1_000).map(Self)
     }
 }
@@ -74,9 +73,9 @@ impl Gib {
 }
 
 impl TryFrom<f64> for Gib {
-    type Error = Error;
+    type Error = UnitError;
 
-    fn try_from(gib: f64) -> Result<Self, Error> {
+    fn try_from(gib: f64) -> Result<Self, UnitError> {
         whole(gib, 1 << 30).map(Self)
     }
 }
@@ -113,13 +112,11 @@ impl<const UNIT: u64> Rate<UNIT> {
 }
 
 impl<const UNIT: u64> TryFrom<f64> for Rate<UNIT> {
-    type Error = Error;
+    type Error = UnitError;
 
-    fn try_from(rate: f64) -> Result<Self, Error> {
+    fn try_from(rate: f64) -> Result<Self, UnitError> {
         match whole(rate, UNIT)? {
-            0 => Err(Error::new(format!(
-                "{rate} isn't a rate, which is above zero"
-            ))),
+            0 => Err(UnitError::Zero(rate)),
             rate => Ok(Self(rate)),
         }
     }

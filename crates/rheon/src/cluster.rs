@@ -24,7 +24,7 @@
 //! ];
 //! let resolved = Topology { hosts }.resolve::<Direct>(&Profile::default())?;
 //! assert_eq!(resolved.pairs().len(), 1);
-//! # Ok::<_, rheon::settings::Error>(())
+//! # Ok::<_, rheon::cluster::Error>(())
 //! ```
 
 pub use rheon_topology::*;

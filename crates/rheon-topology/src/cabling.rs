@@ -2,9 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use rheon_settings::{Error, Result};
-
 use crate::{
+    CableError, Result,
     description::{Host, To, Topology},
     names::{once, places},
 };
@@ -72,7 +71,7 @@ fn ends(hosts: &[Host]) -> impl Iterator<Item = (Plug<'_>, &To)> {
 }
 
 /// The switches that ports of `hosts` lead to. One that a single port leads to joins nothing, which is more likely a mistake.
-fn switches(hosts: &[Host]) -> Result<impl Iterator<Item = Joins<'_>>> {
+fn switches(hosts: &[Host]) -> Result<impl Iterator<Item = Joins<'_>>, CableError> {
     let mut switches = BTreeMap::<_, Vec<_>>::new();
     for (plug, to) in ends(hosts) {
         if let To::Switch { switch } = to {
@@ -80,10 +79,10 @@ fn switches(hosts: &[Host]) -> Result<impl Iterator<Item = Joins<'_>>> {
         }
     }
     if let Some((switch, plugs)) = switches.iter().find(|(_, plugs)| plugs.len() < 2) {
-        let only = named(plugs[0], hosts);
-        return Err(Error::new(format!(
-            "only {only} leads to switch {switch:?}"
-        )));
+        return Err(CableError::Switch {
+            port: named(plugs[0], hosts),
+            switch: (*switch).to_owned(),
+        });
     }
     Ok((switches.into_iter()).map(|(switch, plugs)| Joins::Switch(switch, plugs)))
 }
@@ -101,45 +100,49 @@ impl<'a> Matching<'a> {
         named(plug, self.hosts)
     }
 
-    fn host(&self, plug: Plug<'_>, name: &str) -> Result<usize> {
+    fn host(&self, plug: Plug<'_>, name: &str) -> Result<usize, CableError> {
         let at = self.places.get(name).copied();
-        let from = self.named(plug);
-        let at =
-            at.ok_or_else(|| Error::new(format!("{from} leads to {name}, which isn't here")))?;
+        let at = at.ok_or_else(|| CableError::Host {
+            port: self.named(plug),
+            host: name.to_owned(),
+        })?;
         if at == plug.0 {
-            return Err(Error::new(format!("{from} leads to its own host")));
+            return Err(CableError::Own(self.named(plug)));
         }
         Ok(at)
     }
 
     /// `plug` leads to the port `to`, which has nothing to say against it.
-    fn by_port(&mut self, plug: Plug<'a>, (name, port): (&str, &str)) -> Result<()> {
+    fn by_port(&mut self, plug: Plug<'a>, (name, port): (&str, &str)) -> Result<(), CableError> {
         let host = self.host(plug, name)?;
-        let from = self.named(plug);
         let Some((port, there)) = self.hosts[host].ports.get_key_value(port) else {
-            return Err(Error::new(format!(
-                "{from} leads to {name}.{port}, which {name} doesn't have"
-            )));
+            return Err(CableError::Port {
+                port: self.named(plug),
+                host: name.to_owned(),
+                other: port.to_owned(),
+            });
         };
 
         let (own, own_port) = (&self.hosts[plug.0].name, plug.1);
-        let agrees = match &there.to {
-            None => true,
-            Some(To::Host(host)) => host == own,
-            Some(To::Port { host, port }) => host == own && port == own_port,
-            Some(To::Switch { .. }) => false,
+        let agrees = |back: &To| match back {
+            To::Host(host) => host == own,
+            To::Port { host, port } => host == own && port == own_port,
+            To::Switch { .. } => false,
         };
-        if !agrees {
-            let back = there.to.as_ref().map_or_else(String::new, To::to_string);
-            return Err(Error::new(format!(
-                "{from} leads to {name}.{port}, but {name}.{port} leads to {back}"
-            )));
+        if let Some(back) = &there.to
+            && !agrees(back)
+        {
+            return Err(CableError::Disagree {
+                port: self.named(plug),
+                other: self.named((host, port)),
+                back: back.clone(),
+            });
         }
         self.join(plug, (host, port))
     }
 
     /// `plug` leads to the host `name`, where one port leads back that no other could mean.
-    fn by_host(&mut self, plug: Plug<'a>, name: &str) -> Result<()> {
+    fn by_host(&mut self, plug: Plug<'a>, name: &str) -> Result<(), CableError> {
         if self.across.contains_key(&plug) {
             return Ok(());
         }
@@ -148,17 +151,16 @@ impl<'a> Matching<'a> {
         let theirs = self.open(host, plug.0);
         match (&*ours, &*theirs) {
             ([_], &[back]) => self.join(plug, back),
-            (_, []) => Err(Error::new(format!(
-                "{} leads to {name}, but no port of {name} that is left leads back",
-                self.named(plug)
-            ))),
+            (_, []) => Err(CableError::Unanswered {
+                port: self.named(plug),
+                host: name.to_owned(),
+            }),
             _ => {
                 let ports = ours.iter().chain(&theirs).map(|&plug| self.named(plug));
-                let ports = ports.collect::<Vec<_>>().join(", ");
-                let own = &self.hosts[plug.0].name;
-                Err(Error::new(format!(
-                    "several ports of {own} and {name} lead to the other: {ports}: say which port each leads to"
-                )))
+                Err(CableError::Several {
+                    hosts: [self.hosts[plug.0].name.clone(), name.to_owned()],
+                    ports: ports.collect(),
+                })
             }
         }
     }
@@ -176,15 +178,15 @@ impl<'a> Matching<'a> {
             .collect()
     }
 
-    fn join(&mut self, a: Plug<'a>, b: Plug<'a>) -> Result<()> {
+    fn join(&mut self, a: Plug<'a>, b: Plug<'a>) -> Result<(), CableError> {
         for (end, other) in [(a, b), (b, a)] {
             if let Some(&before) = self.across.get(&end)
                 && before != other
             {
-                let [end, before, other] = [end, before, other].map(|plug| self.named(plug));
-                return Err(Error::new(format!(
-                    "both {before} and {other} lead to {end}"
-                )));
+                return Err(CableError::Taken {
+                    ports: [before, other].map(|plug| self.named(plug)),
+                    end: self.named(end),
+                });
             }
         }
         self.across.extend([(a, b), (b, a)]);

@@ -2282,6 +2282,7 @@ dependencies = [
  "rheon-topology",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2317,6 +2318,7 @@ dependencies = [
  "rheon",
  "rheon-backend-cpu",
  "rheon-core",
+ "rheon-testing",
  "rheon-topology",
  "rheon-transport",
  "rheon-transport-jaccl",

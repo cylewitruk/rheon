@@ -2,9 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rheon_settings::{Error, Result};
-
 use crate::{
+    DescriptionError, Error, NameError, Result,
     cabling::{Joins, Plug},
     description::{Host, Topology},
     forming::Link,
@@ -62,8 +61,11 @@ impl<'a> Hardware<'a> {
 
         let mut ports = BTreeMap::new();
         for (place, host) in topology.hosts.iter().enumerate() {
-            let of_host = ports_of(host, profile, &shared, &mut lane)
-                .map_err(|error| Error::new(format!("host {:?}: {error}", host.name)))?;
+            let of_host =
+                ports_of(host, profile, &shared, &mut lane).map_err(|source| Error::OfHost {
+                    host: host.name.clone(),
+                    source: Box::new(source),
+                })?;
             ports.extend((of_host.into_iter()).map(|(port, lanes)| ((place, port), lanes)));
         }
 
@@ -156,17 +158,22 @@ fn ports_of<'a>(
 
     let mut ports = Vec::new();
     for (port, described) in &host.ports {
-        let failed = |error: Error| Error::new(format!("port {port:?}: {error}"));
+        let failed = |source: DescriptionError| Error::OfPort {
+            port: port.clone(),
+            source,
+        };
         if port.contains('.') {
-            return Err(failed(Error::new(format!(
-                "it has a dot in its name, which parts a host from its port in {name}.{port}"
-            ))));
+            return Err(failed(DescriptionError::Dot {
+                host: name.clone(),
+                port: port.clone(),
+            }));
         }
         let on = found("controller", described.controller.as_slice(), |name| {
             controllers.get(name).copied()
         });
         let through = found("lane", &described.through, |name| shared.get(name).copied());
-        let beyond = [on.map_err(failed)?, through.map_err(failed)?].concat();
+        let failed_name = |error: NameError| failed(error.into());
+        let beyond = [on.map_err(failed_name)?, through.map_err(failed_name)?].concat();
 
         let costs = costs.ports.get(port).copied().unwrap_or_default();
         let [out, into] = match costs.gbits_s.map(EachWay::both) {

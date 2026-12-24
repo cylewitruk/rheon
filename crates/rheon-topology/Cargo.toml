@@ -8,14 +8,16 @@ repository.workspace = true
 
 [features]
 # The named layouts, topologies made up from a seed, and kinds of network, an interface and a driver for tests.
-testing = []
+testing = ["dep:rheon-settings"]
 
 [dependencies]
-rheon-settings.workspace = true
+rheon-settings = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
+rheon-settings.workspace = true
 rheon-topology = { path = ".", features = ["testing"] }
 
 [lints]

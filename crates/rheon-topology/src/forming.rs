@@ -5,9 +5,8 @@ use std::{
     fmt,
 };
 
-use rheon_settings::{Error, Result};
-
 use crate::{
+    NetworkError,
     cabling::{Joins, Plug, named},
     description::{Host, Offer},
     network::{Forms, Kinds, Known},
@@ -53,16 +52,22 @@ impl<'a> Formed<'a> {
 
 /// The networks that `hosts`, the leader's first, come to over what `joins` them: in the order of their first links, then by kind and
 /// name, those without ports last. The kinds are the leader's, which `K` has to have.
-pub fn formed<'a, K: Kinds>(hosts: &'a [Host], joins: &[Joins<'a>]) -> Result<Vec<Formed<'a>>> {
+pub fn formed<'a, K: Kinds>(
+    hosts: &'a [Host],
+    joins: &[Joins<'a>],
+) -> Result<Vec<Formed<'a>>, NetworkError> {
     let kinds = hosts.first().map_or(&[][..], |leader| &leader.networks);
     let known = |kind: &'a String| {
-        let known = K::known(kind).ok_or_else(|| {
-            let known = K::names().join(", ");
-            Error::new(format!("no kind {kind:?} among those given ({known})"))
+        let known = K::known(kind).ok_or_else(|| NetworkError::Kind {
+            kind: kind.clone(),
+            known: K::names(),
         })?;
         Ok((kind.as_str(), known))
     };
-    let kinds = kinds.iter().map(known).collect::<Result<_>>()?;
+    let kinds = kinds
+        .iter()
+        .map(known)
+        .collect::<Result<_, NetworkError>>()?;
 
     let forming = Forming { hosts, kinds };
     let mut networks = forming.over_ports(joins)?;
@@ -81,7 +86,7 @@ struct Forming<'a> {
 }
 
 impl<'a> Forming<'a> {
-    fn over_ports(&self, joins: &[Joins<'a>]) -> Result<Vec<Formed<'a>>> {
+    fn over_ports(&self, joins: &[Joins<'a>]) -> Result<Vec<Formed<'a>>, NetworkError> {
         let (mut by_name, mut others) = (BTreeMap::<_, OfKind<'a>>::new(), OfKind::new());
         let mut used = BTreeSet::new();
         for link in links(joins) {
@@ -99,10 +104,10 @@ impl<'a> Forming<'a> {
         let mut networks = Vec::new();
         for (name, kinds) in by_name {
             if kinds.len() > 1 {
-                let kinds: Vec<_> = kinds.into_keys().collect();
-                return Err(Error::new(format!(
-                    "network {name:?} would be of several kinds, {kinds:?}: say which at its ports"
-                )));
+                return Err(NetworkError::Kinds {
+                    network: name.to_owned(),
+                    kinds: kinds.into_keys().map(str::to_owned).collect(),
+                });
             }
             let named = |(kind, links)| Formed::over(links, kind, name.to_owned());
             networks.extend(kinds.into_iter().map(named));
@@ -153,20 +158,20 @@ impl<'a> Forming<'a> {
         &self,
         link: Link<'a>,
         interface: &str,
-    ) -> Result<Option<(Option<&'a str>, &'a str)>> {
+    ) -> Result<Option<(Option<&'a str>, &'a str)>, NetworkError> {
         let offers = link.ends.map(|plug| self.offer(plug, interface));
         let says = offers.map(Says::of);
-        let failed = |why: String| {
-            let [a, b] = link.ends.map(|plug| named(plug, self.hosts));
-            Err(Error::new(format!("{a} and {b}: {why}")))
-        };
+        let ports = || link.ends.map(|plug| named(plug, self.hosts));
         if says[0] != says[1] {
             // A switch joins ports that are for other networks too.
             return if link.switch.is_some() {
                 Ok(None)
             } else {
-                let [a, b] = says;
-                failed(format!("of {interface:?} one says {a}, and the other {b}"))
+                Err(NetworkError::Unlike {
+                    ports: ports(),
+                    interface: interface.to_owned(),
+                    says: Box::new(says.map(|says| says.to_string())),
+                })
             };
         }
         let [Some(_), Some(_)] = offers else {
@@ -183,15 +188,16 @@ impl<'a> Forming<'a> {
         match chosen {
             Some((chosen, _)) => Ok(Some((network, chosen))),
             None if says[0] == Says::default() => Ok(None),
-            None => failed(format!(
-                "of {interface:?} both say {}, which the leader and both hosts have no kind to connect with",
-                says[0]
-            )),
+            None => Err(NetworkError::Unconnectable {
+                ports: ports(),
+                interface: interface.to_owned(),
+                says: says[0].to_string(),
+            }),
         }
     }
 
     /// Fails unless every port that something joins is `used`.
-    fn all_used(&self, joins: &[Joins<'_>], used: &BTreeSet<Plug<'_>>) -> Result<()> {
+    fn all_used(&self, joins: &[Joins<'_>], used: &BTreeSet<Plug<'_>>) -> Result<(), NetworkError> {
         let unused = joins.iter().find_map(|joins| {
             let mut plugs = joins.plugs().iter();
             let unused = plugs.find(|plug| !used.contains(*plug))?;
@@ -201,22 +207,24 @@ impl<'a> Forming<'a> {
             return Ok(());
         };
 
-        let kinds: Vec<_> = self.kinds.iter().map(|(kind, _)| kind).collect();
-        let port = named(plug, self.hosts);
-        Err(Error::new(match joins {
+        let kinds = (self.kinds.iter())
+            .map(|(kind, _)| (*kind).to_owned())
+            .collect();
+        Err(match joins {
             Joins::Cable(ends) => {
-                let across = named(ends[usize::from(ends[0] == plug)], self.hosts);
-                format!(
-                    "{port} and {across} have no kind of network in common that uses what both offer, of the leader's {kinds:?}"
-                )
+                let across = ends[usize::from(ends[0] == plug)];
+                NetworkError::Cable {
+                    ports: [plug, across].map(|plug| named(plug, self.hosts)),
+                    kinds,
+                }
             }
-            Joins::Switch(switch, plugs) => {
-                let says = self.said_at(plugs);
-                format!(
-                    "no other port at switch {switch:?} can be linked to {port} by one of the leader's kinds, {kinds:?}{says}"
-                )
-            }
-        }))
+            Joins::Switch(switch, plugs) => NetworkError::Switch {
+                switch: (*switch).to_owned(),
+                port: named(plug, self.hosts),
+                kinds,
+                says: self.said_at(plugs),
+            },
+        })
     }
 
     /// What `plugs`, which are at one switch, say that they are for, if any does: those that don't say the same aren't linked.

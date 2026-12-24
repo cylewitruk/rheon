@@ -1,9 +1,9 @@
 //! Hosts in plain data: read strictly from a file, held to what they name, and priced by a profile that is held to them.
 
-use rheon_settings::Layers;
+use rheon_settings::{Layers, Result};
 use rheon_topology::{
-    EachWay, GbitsS, Host, LaneCosts, Micros, Network, Priced, Profile, Rate, Result, SharedLane,
-    Switch, Topology,
+    EachWay, GbitsS, Host, LaneCosts, Micros, Network, Priced, Profile, Rate, SharedLane, Switch,
+    Topology,
     description::{self, Offer, Port, To},
     json,
     testing::{self, Direct, FewestHops, Inside, Kinds, MadeUp, Socket, Wire},
@@ -98,8 +98,13 @@ fn changed(changes: &[(&str, Value)]) -> Result<Topology> {
 
 /// Why `described` can't be read, or resolved.
 fn refused(described: Result<Topology>) -> String {
-    let resolved = described.and_then(|topology| topology.resolve::<Kinds>(&Profile::default()));
-    resolved.map(drop).unwrap_err().to_string()
+    match described {
+        Ok(topology) => {
+            let resolved = topology.resolve::<Kinds>(&Profile::default());
+            resolved.map(drop).unwrap_err().to_string()
+        }
+        Err(unread) => unread.to_string(),
+    }
 }
 
 /// Holds each change of [`WHOLE`] to why it is refused.
@@ -582,8 +587,13 @@ fn a_profile_of_something_else_is_refused() {
         ("hosts.desk.disks.internal.at_once", json!(1.5), "at_once"),
     ];
     for (path, to, says) in cases {
-        let resolved = costs(path, to).and_then(|costs| whole().resolve::<Kinds>(&costs));
-        let why = resolved.map(drop).unwrap_err().to_string();
+        let why = match costs(path, to) {
+            Ok(costs) => {
+                let resolved = whole().resolve::<Kinds>(&costs);
+                resolved.map(drop).unwrap_err().to_string()
+            }
+            Err(unread) => unread.to_string(),
+        };
         assert!(why.contains(says), "{path}: {why}");
     }
 }

@@ -72,6 +72,11 @@ impl NetworkKind for JacclRouted {
     }
 }
 
+/// A pair of more or fewer hosts than two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a pair of {0} hosts")]
+pub struct PairError(pub usize);
+
 /// Two hosts and the cable between them, over a link of their own ([`Link`](crate::Link)), whose replies land in the asking device's
 /// memory where its backend can take them so.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,7 +92,7 @@ impl NetworkKind for JacclPair {
     fn paths(wires: &Wires<'_>) -> Result<Paths> {
         let count = wires.hosts().len();
         if count != 2 {
-            return Err(Error::new(format!("a pair of {count} hosts")));
+            return Err(Error::kind(PairError(count)));
         }
         Ok(Paths {
             limits: LIMITS,
