@@ -96,7 +96,7 @@ use super::{
     parts::ExpertError,
     parts::{self, Ending},
     routing,
-    sections::{self, ComposedRoutedSettings, ComposedSettings, Validation},
+    sections::{self, ComposedRoutedSettings, ComposedSettings, Own, ServingParts, Validation},
     serve,
     store::{Faded, Given, MakeStore, OnDemand},
     tensors::Dir,
@@ -327,7 +327,8 @@ where
             provider,
         } = experts;
         provider.check()?;
-        let settings = ComposedRoutedSettings::<B, (S::Settings, G::Settings, P::Settings)>::read(
+        let providing = provider.settings(&mut settings, device.id())?;
+        let settings = ComposedRoutedSettings::<B, Own<(S::Settings, G::Settings)>>::read(
             &mut settings,
             device.id(),
             has_tables::<C>(),
@@ -335,12 +336,12 @@ where
         no_folder_of_experts(tensors.experts)?;
         let tables = sections::opener(settings.tables.as_ref(), tensors.dir.folder())?;
         let made = opened(&device, &settings.backend)?;
-        let (_, _, providing) = &settings.parts;
-        with_provider(made, provider, providing, |made, stage| {
+        with_provider(device.id(), made, provider, &providing, |made, stage| {
             let own = RankFiles::of_spec(spec, &tensors, settings.build.validation)?;
             // No folder's end tokens nor text: the spec's stops alone.
             let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> BuildResult<()>);
-            let parts = (&settings.parts, (&settings.engine, &tables));
+            let parts = (device.id(), &settings.parts, &providing);
+            let parts = (parts, (&settings.engine, &tables));
             let chosen = (store, guesser);
             routing::<B, Spec<C>, F::Quant, T, _, P, _, S, G>(
                 &own, parts, made, stage, text, chosen,
@@ -372,16 +373,15 @@ where
     {
         let ServingOver(link) = self.role;
         let (tensors, mut settings, On(device)) = (self.tensors, self.settings, self.device);
-        let settings = ComposedRoutedSettings::<B, (S::Settings, G::Settings, L::Settings)>::read(
-            &mut settings,
-            device.id(),
-            has_tables::<C>(),
-        )?;
+        let settings = ComposedRoutedSettings::<
+            B,
+            ServingParts<S::Settings, G::Settings, L::Settings>,
+        >::read(&mut settings, device.id(), has_tables::<C>())?;
         no_folder_of_experts(tensors.experts)?;
         let level = settings.build.validation;
         let own = RankFiles::of_spec(self.model, &tensors, level)?;
         let made = opened(&device, &settings.backend)?;
-        let (stored, guessing, linking) = &settings.parts;
+        let (Own((stored, guessing)), linking) = &settings.parts;
         let parts = (stored, guessing, linking);
         serve(&own, made, parts, link, self.experts)
     }

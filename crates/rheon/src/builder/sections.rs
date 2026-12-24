@@ -100,7 +100,7 @@ pub struct ComposedRoutedSettings<B: Prepare, P> {
     pub backend: B::Settings,
 }
 
-impl<B: Prepare, P: Sections> ComposedRoutedSettings<B, P> {
+impl<B: Prepare, P: Parts> ComposedRoutedSettings<B, P> {
     /// Reads them, the backend's as they are for `device` and the tables' if `tables`, refusing settings that are gone, naming what replaced them.
     pub fn read(settings: &mut Settings, device: &DeviceId, tables: bool) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
@@ -113,7 +113,7 @@ impl<B: Prepare, P: Sections> ComposedRoutedSettings<B, P> {
             engine: settings.section()?,
             build: settings.section()?,
             tables: read_tables(settings, tables)?,
-            parts: P::read(settings)?,
+            parts: P::read(settings, device)?,
             backend: of_device::<B>(settings, device, true)?,
         })
     }
@@ -136,7 +136,7 @@ pub struct RoutedSettings<B: Prepare, M: Model, P = EveryPart> {
     pub backend: B::Settings,
 }
 
-impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
+impl<B: Prepare, M: Model, P: Parts> RoutedSettings<B, M, P> {
     /// Reads them, the backend's as they are for `device`, refusing settings that are gone, naming what replaced them.
     pub fn read(settings: &mut Settings, device: &DeviceId) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
@@ -178,6 +178,30 @@ fn read_tables(settings: &mut Settings, tables: bool) -> BuildResult<Option<Tabl
         .map_err(BuildError::Settings)
 }
 
+/// What the parts of an engine read of the settings, on the device that runs them.
+pub trait Parts: Sized {
+    /// Reads it.
+    fn read(settings: &mut Settings, device: &DeviceId) -> settings::Result<Self>;
+}
+
+/// What a device's own parts read, such as its store: as [`Sections`], those that the device has of its own over the host's.
+pub struct Own<P>(pub P);
+
+impl<P: Sections> Parts for Own<P> {
+    fn read(settings: &mut Settings, device: &DeviceId) -> settings::Result<Self> {
+        settings.over("devices", &device.name(), P::read).map(Self)
+    }
+}
+
+/// What a rank that serves experts reads for its parts: its store's, `S`, its guesser's, `G`, and its link's, `L`.
+pub type ServingParts<S, G, L> = (Own<(S, G)>, L);
+
+impl<P: Sections, L: Sections> Parts for (Own<P>, L) {
+    fn read(settings: &mut Settings, device: &DeviceId) -> settings::Result<Self> {
+        Ok((Parts::read(settings, device)?, L::read(settings)?))
+    }
+}
+
 /// What the parts that a builder takes unless told otherwise read, whatever a rank's role: for who reads one file of settings that
 /// serves every role.
 #[derive(Clone, Debug)]
@@ -192,11 +216,12 @@ pub struct EveryPart {
     pub placement: PlacementSettings,
 }
 
-impl Sections for EveryPart {
-    fn read(settings: &mut Settings) -> settings::Result<Self> {
+impl Parts for EveryPart {
+    fn read(settings: &mut Settings, device: &DeviceId) -> settings::Result<Self> {
+        let Own((store, guesses)) = Parts::read(settings, device)?;
         Ok(Self {
-            store: Sections::read(settings)?,
-            guesses: settings.section()?,
+            store,
+            guesses,
             link: settings.section()?,
             placement: settings.section()?,
         })

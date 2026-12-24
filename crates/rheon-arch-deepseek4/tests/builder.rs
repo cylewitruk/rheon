@@ -514,6 +514,14 @@ impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for FromHere {
         <OnDemand as MakeStore<B, X, T>>::has(opened, key)
     }
 
+    fn size(
+        opened: &Self::Opened,
+        owned: &[ExpertKey],
+        settings: &Self::Settings,
+    ) -> Result<[usize; 2]> {
+        <OnDemand as MakeStore<B, X, T>>::size(opened, owned, settings)
+    }
+
     fn make(
         opened: Self::Opened,
         backend: &Arc<B>,

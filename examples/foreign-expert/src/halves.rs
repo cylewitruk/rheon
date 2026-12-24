@@ -13,17 +13,20 @@ use rheon::{
     builder::{
         BuildResult, ExpertProvider,
         placement::{Held, Owners},
-        provider::{OwnExperts, Reports, Targets},
+        provider::{Names, OwnExperts, Reports, Start},
     },
+    cluster::DeviceId,
     experts_store::{OnDemand, SourceReader},
     parallel_expert::{
-        Acknowledged, Linked, Never, Placement, Provides, Share, Underway, needed, serve,
+        Acknowledged, Linked, Never, Placement, Provides, Share, SplitError, Underway, needed,
+        serve,
     },
+    settings::{self, Settings},
     transport::inproc::{self, Requester},
 };
 use rheon_core::{
-    Backend, DType, Dense, Error, ExpertCatalog, ExpertKey, Experts, ReadBack, Result, TensorDesc,
-    TensorSource, TensorView,
+    Backend, DType, Dense, Error, Expert as _, ExpertCatalog, ExpertKey, Experts, LayerNames,
+    ReadBack, Result, TensorDesc, TensorSource, TensorView,
 };
 use rheon_layers::{
     base::Add,
@@ -90,7 +93,7 @@ struct Half<X: Experts> {
 type Store<B, X> = OnDemand<B, SourceReader<X, Arc<Cut>>>;
 
 impl<X: Experts<Kind = Swiglu, Quant = Dense>> Half<X> {
-    /// The first or the `second` half of the experts of `whole`, whose tensors `source` has.
+    /// The first or the `second` half of the experts of `whole`, whose tensors `source` has. Each keeps its number: gaps stay gaps.
     fn of(whole: &ExpertCatalog<X>, source: &impl TensorSource, second: bool) -> Result<Self> {
         let (mut cut, mut catalog) = (Cut::default(), ExpertCatalog::default());
         for (layer, experts) in whole.layers() {
@@ -102,7 +105,8 @@ impl<X: Experts<Kind = Swiglu, Quant = Dense>> Half<X> {
                 0..middle
             };
 
-            let mut names = Vec::new();
+            // One of no name is a gap.
+            let mut names = vec![Vec::new(); experts.count()];
             for expert in experts.ids() {
                 let matrices = whole.matrices(ExpertKey { layer, expert })?;
                 for (at, name) in matrices.iter().enumerate() {
@@ -127,13 +131,19 @@ impl<X: Experts<Kind = Swiglu, Quant = Dense>> Half<X> {
                     let desc = TensorDesc::new(matrix.desc().dtype, shape);
                     cut.0.insert(name, (desc, bytes));
                 }
-                names.push(matrices.to_vec());
+                names[usize::from(expert)] = matrices.to_vec();
             }
             let params = SwigluParams {
                 intermediate: inner.len(),
                 ..params
             };
-            catalog.add(&Dense, &cut, layer, params, &names)?;
+            let names = LayerNames {
+                layer,
+                experts: names,
+                shapes: Swiglu::shapes(&params),
+                optional: false,
+            };
+            catalog.add_held(&Dense, &cut, params, &names)?;
         }
         Ok(Self {
             catalog: Arc::new(catalog),
@@ -168,14 +178,29 @@ where
     type Started = Self;
     type Running = Sharing<B, E::Experts>;
 
-    fn start(self, _: &Arc<B>, (): &()) -> BuildResult<Self> {
+    fn names(&self, _: &DeviceId, _: usize) -> Names {
+        Names {
+            own: false,
+            others: vec!["halves".into()],
+        }
+    }
+
+    fn settings(&self, _: &mut Settings, _: &DeviceId) -> settings::Result<()> {
+        Ok(())
+    }
+
+    fn start(self, _: &mut Start<'_, B>, (): &()) -> BuildResult<Self> {
         Ok(self)
     }
 
-    fn targets(_: &mut Self, own: &E) -> BuildResult<Targets<E::Experts>> {
-        let catalog = own.catalog()?;
-        let held = vec![catalog.keys().collect()];
-        Ok(Targets { catalog, held })
+    /// Those that this rank's files have, which are cut of them.
+    fn hold(
+        _: &mut Self,
+        own: &E,
+        _: &Arc<ExpertCatalog<E::Experts>>,
+        (): &(),
+    ) -> BuildResult<Vec<Held>> {
+        Ok(vec![own.catalog()?.keys().collect()])
     }
 
     fn assign(
@@ -203,9 +228,11 @@ where
         started: Self,
         own: &E,
         backend: &Arc<B>,
-        catalog: &Arc<ExpertCatalog<E::Experts>>,
+        _: &Arc<ExpertCatalog<E::Experts>>,
         _: &Placement,
+        (): &(),
     ) -> BuildResult<Self::Running> {
+        let catalog = &own.catalog()?;
         let [ours, theirs] = [false, true].map(|second| Half::of(catalog, own.tensors(), second));
         let (ours, theirs) = (ours?, theirs?);
         let store = ours.store(backend)?;
@@ -309,6 +336,11 @@ where
         batch: &mut B::Batch,
         _: &mut B::Buffer,
     ) -> Result<()> {
+        // As it was sent, also in a pool, where another target may have this number.
+        if share.target != BOTH {
+            let target = share.target;
+            return Err(Error::contract(SplitError::Target { target }));
+        }
         let (half, store) = &self.of.here;
         let records = half.catalog.layer(share.layer)?;
         let experts = needed(store, &(), share.layer, share.picks)?;
@@ -331,5 +363,73 @@ where
         self.asked.receive(backend, batch, &mut theirs)?;
         let ours = self.ours.ok_or(OutOfOrder).map_err(Error::contract)?;
         backend.add(batch, self.dtype, &ours, &theirs, rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rheon_core::Set;
+    use rheon_layers::{ffn::SwigluArithmetic, moe::ByParts};
+
+    use super::*;
+
+    /// The halves of experts of which files lack one in the middle have the numbers of those that they are cut of.
+    #[test]
+    fn halves_keep_their_experts_numbers() {
+        const HIDDEN: usize = 2;
+        const INNER: usize = 4;
+        let names = LayerNames {
+            layer: 5,
+            experts: (0..4)
+                .map(|n| {
+                    ["gate", "up", "down"]
+                        .map(|part| format!("{n}.{part}"))
+                        .into()
+                })
+                .collect(),
+            shapes: vec![[INNER, HIDDEN], [INNER, HIDDEN], [HIDDEN, INNER]],
+            optional: false,
+        };
+        let mut files = Cut::default();
+        for expert in [0_u8, 2, 3] {
+            for (name, &shape) in names.experts[usize::from(expert)].iter().zip(&names.shapes) {
+                let desc = TensorDesc::new(DType::F32, shape);
+                let values = [f32::from(expert); HIDDEN * INNER];
+                let bytes = values.iter().flat_map(|value| value.to_le_bytes());
+                let tensor = (desc, bytes.collect());
+                files.0.insert(format!("{name}.weight"), tensor);
+            }
+        }
+        let params = SwigluParams {
+            dtype: DType::F32,
+            hidden: HIDDEN,
+            intermediate: INNER,
+            clamp: None,
+            stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
+        };
+        let mut whole = ExpertCatalog::<Set<Swiglu, Dense, ByParts>>::default();
+        whole.add_held(&Dense, &files, params, &names).unwrap();
+
+        for second in [false, true] {
+            let half = Half::of(&whole, &files, second).unwrap();
+            assert!(half.catalog.keys().eq(whole.keys()));
+            for key in whole.keys() {
+                let matrices = half.catalog.matrices(key).unwrap();
+                assert_eq!(matrices, whole.matrices(key).unwrap());
+                let gate = half
+                    .cut
+                    .require(&format!("{}.weight", matrices[0]))
+                    .unwrap();
+                let value = f32::from(key.expert).to_le_bytes();
+                assert!(
+                    gate.bytes()
+                        .as_chunks()
+                        .0
+                        .iter()
+                        .all(|bytes| *bytes == value)
+                );
+            }
+        }
     }
 }

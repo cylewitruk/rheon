@@ -68,6 +68,16 @@ pub enum Error {
         /// Original validation error.
         source: serde_json::Error,
     },
+    /// A table by name has another than there are.
+    #[error("{path} names {name}, which isn't one of {}", names.join(", "))]
+    Named {
+        /// Setting path.
+        path: String,
+        /// The name.
+        name: String,
+        /// Those there are.
+        names: Vec<String>,
+    },
     /// JSON cannot represent this number.
     #[error("setting {path} is {value}")]
     NonFinite {
@@ -382,6 +392,66 @@ impl Settings {
         };
         found.beside(&mut self.own, (of, one.to_owned()));
         Ok(part)
+    }
+
+    /// What `read` reads, where each of the settings `lists` of the section `section` may be a table by `names`, in place of a list in their
+    /// order: one that isn't in the table is 0 in the list, and one without a name can't be. Without such, it reads these as they are. Fails for a name that isn't one of
+    /// `names`.
+    pub fn by_name<T>(
+        &mut self,
+        section: &'static str,
+        lists: &[&str],
+        names: &[String],
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        // Each table is held to the names before any is made a list.
+        let given = self.given.get(section);
+        let table = |name: &str| given?.get(name)?.as_object().cloned();
+        let tables = lists.iter().filter_map(|name| Some((*name, table(name)?)));
+        let tables: Vec<_> = tables.collect();
+        for (list, table) in &tables {
+            if let Some(unknown) = table
+                .keys()
+                .find(|name| name.is_empty() || !names.contains(name))
+            {
+                return Err(Error::Named {
+                    path: format!("{section}.{list}"),
+                    name: unknown.clone(),
+                    names: names
+                        .iter()
+                        .filter(|name| !name.is_empty())
+                        .cloned()
+                        .collect(),
+                });
+            }
+        }
+        for (list, table) in &tables {
+            let listed = names.iter().map(|name| table.get(name).cloned());
+            let listed = listed
+                .map(|value| value.unwrap_or_else(|| 0.into()))
+                .collect();
+            if let Some(value) = self
+                .given
+                .get_mut(section)
+                .and_then(|given| given.get_mut(list))
+            {
+                *value = listed;
+            }
+        }
+
+        let part = read(self);
+
+        // As they were given, also where it is told what was read.
+        let found = self.read.get_mut(section).map(|found| &mut found.settings);
+        let given = self.given.get_mut(section);
+        for section in [found, given].into_iter().flatten() {
+            for (name, table) in &tables {
+                if let Some(value) = section.get_mut(name) {
+                    *value = table.clone().into();
+                }
+            }
+        }
+        part
     }
 
     /// Every section read so far, with the defaults of what wasn't given; and by its name, what was read for a thing that has settings
@@ -1303,5 +1373,45 @@ mod tests {
         let given = "[host]\n\"a.b\" = 1\n[devices.gpu.host]\n\"a.b\" = \"x\"";
         let read = sections(given).over("devices", "gpu", Counts::read);
         assert_matches!(read, Err(Error::Setting { path, .. }) if path == "devices.gpu.host.a.b");
+    }
+
+    /// Weights by name are read as a list in the names' order, and told as they were given.
+    #[test]
+    fn a_list_may_be_given_by_name() {
+        #[derive(Debug, PartialEq, Deserialize, serde::Serialize)]
+        #[serde(default)]
+        #[derive(Default)]
+        struct Placed {
+            weights: Vec<f64>,
+            rooms: Vec<usize>,
+        }
+
+        impl Section for Placed {
+            const NAME: &'static str = "placement";
+        }
+
+        let names = ["desk.gpu", "desk.cores"].map(str::to_owned);
+        let read = |given| {
+            let mut settings = sections(given);
+            let read = settings.by_name("placement", &["weights", "rooms"], &names, Placed::read);
+            (read, settings)
+        };
+        let (placed, settings) =
+            read("[placement]\nweights = { \"desk.cores\" = 0.5 }\nrooms = [3, 4]\ntypo = 1");
+        let (weights, rooms) = (vec![0.0, 0.5], vec![3, 4]);
+        assert_eq!(placed.unwrap(), Placed { weights, rooms });
+        assert_eq!(
+            settings.as_read()["placement"]["weights"],
+            json!({"desk.cores": 0.5})
+        );
+        assert_eq!(settings.unread(), ["placement.typo"]);
+
+        let (none, _) = read("");
+        assert_eq!(none.unwrap(), Placed::default());
+        let (wrong, _) = read("[placement]\nrooms = { \"desk.arc\" = 1 }");
+        assert_matches!(wrong, Err(Error::Named { path, name, .. }) if path == "placement.rooms" && name == "desk.arc");
+        // What is in a table is held to what a list holds.
+        let (wrong, _) = read("[placement]\nrooms = { \"desk.gpu\" = 1.5 }");
+        assert_matches!(wrong, Err(Error::Setting { .. }));
     }
 }

@@ -1,18 +1,11 @@
 //! GLM-5 through the builder on the CPU: experts loaded first, and those that stay, change no byte; and, two ranks in one process, a
 //! routing rank that fails once it has linked, for a folder of experts it doesn't read or for text files that end at other ids than
-//! its engine, lets the other rank go; and three and four ranks that hold parts of its experts give one rank's bytes. Given its
-//! config in code, it holds to the tensors it reads, and ends as its folder's files say of a config that is theirs.
+//! its engine, lets the other rank go; and three and four ranks that hold parts of its experts, or two devices of one host that share
+//! them, give one rank's bytes. Given its config in code, it holds to the tensors it reads, and ends as its folder's files say of a
+//! config that is theirs.
 
 #![cfg(unix)]
 
-use rheon::{
-    builder::{BuildError, LinkedExperts, ModelError, TextError},
-    decoder::spec::Difference,
-    ranks::RankError,
-    records::RecordError,
-    testing::{cores, rejection},
-};
-use rheon_testing::cause;
 use std::{
     collections::BTreeMap,
     fs,
@@ -22,18 +15,25 @@ use std::{
 };
 
 use rheon::{
-    Engine,
-    builder::BuildResult,
-    builder::Served,
+    Engine, ExpertCatalog, Experts, Result,
+    builder::{
+        BuildError, BuildResult, ExpertPool, LinkedExperts, ModelError, Ready, Served, TextError,
+        placement::{AssignExperts, Held, Owners},
+        provider::ProviderError,
+    },
+    cluster::{Cpu, Host},
     cpu::Backend,
+    decoder::spec::Difference,
     family::{ConfigSource, Tensors},
     quant_mlx::Affine,
+    ranks::RankError,
+    records::RecordError,
     safetensors::{Checkpoint, Safetensors, write},
     settings::{Layers, Settings},
     testing::{
-        Seen, Watched,
+        Seen, Watched, cores,
         given::{Configs, holds_given_config, sourced, stepped, without_config},
-        picks,
+        picks, rejection,
     },
     transport::inproc,
 };
@@ -44,7 +44,7 @@ use rheon_arch_glm5::{
         TEXT_FILES, folder as glm5_folder, guessing_folder, lacks, text_folder as glm5_text_folder,
     },
 };
-use rheon_testing::{fixtures, folder::Folder};
+use rheon_testing::{cause, fixtures, folder::Folder};
 
 /// `load`'s settings are every routed model's: GLM-5's routes land all the same, over experts that are there.
 #[test]
@@ -287,6 +287,91 @@ fn ranks_that_hold_parts_are_one_and_have_the_extra_layer_between_them() {
     for served in served {
         std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
     }
+}
+
+/// Two devices of one host that share its experts, the extra layer's among them where it guesses, give one device's bytes.
+#[test]
+fn devices_of_one_host_that_share_experts_give_one_devices_bytes() {
+    let folder = guessing_folder();
+    let tensors = Checkpoint::read(&folder.0).unwrap();
+    let desk = Host::local("desk");
+    let [gpu, beside] = ["gpu", "cores"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+    let builder = |changes: &[&str]| {
+        Engine::for_model::<Glm5>()
+            .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
+            .on(&gpu)
+            .with_settings(given_settings(changes))
+    };
+    let prompt = [1, 7, 3, 2, 8, 4];
+
+    let mut alone = builder(&[]).build().unwrap();
+    let want = picks(alone.engine(), &prompt, 8);
+    alone.finish(Ok(())).unwrap();
+
+    for drafts in ["model.drafts=true", "model.drafts=false"] {
+        for share in ["placement.helper_share=0.5", "placement.helper_share=1.0"] {
+            let mut shared = builder(&[drafts, share])
+                .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&beside)))
+                .build()
+                .unwrap();
+            let got = picks(shared.engine(), &prompt, 8);
+            let ((), report) = Ready::finish(shared, Ok(())).unwrap();
+
+            assert_eq!(got, want, "{drafts} {share}");
+            let answered = report["exchanges"]["desk.cores"]["answered"].as_u64();
+            assert!(answered.unwrap() > 0, "{drafts} {share}");
+        }
+    }
+}
+
+/// Has a pool's second target run the layer that guesses, and the first all else.
+struct ExtraBeside;
+
+impl AssignExperts for ExtraBeside {
+    type Settings = ();
+
+    fn assign<X: Experts>(self, catalog: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
+        let layers = catalog.layers();
+        Ok(layers
+            .map(|(layer, experts)| (layer, vec![u16::from(layer == 3); experts.count()]))
+            .collect())
+    }
+}
+
+/// No rows are counted for a device whose experts are only described, as those of a layer that guesses are where the model doesn't: it
+/// takes its store alone.
+#[test]
+fn experts_that_a_model_does_not_run_are_sent_no_rows() {
+    let folder = guessing_folder();
+    let tensors = Checkpoint::read(&folder.0).unwrap();
+    // Bytes that the device beside the model's takes with `slots` slots, more than its host has.
+    let takes = |drafts: bool, slots: u64| {
+        let desk = Host::local("desk").memory_gib(1);
+        let [gpu, beside] =
+            ["gpu", "cores"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+        let changes = [
+            format!("model.drafts={drafts}"),
+            format!("devices.cores.store.slots={slots}"),
+        ];
+        let built = Engine::for_model::<Glm5>()
+            .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
+            .on(&gpu)
+            .with_settings(given_settings(&changes.each_ref().map(String::as_str)))
+            .with_experts(|experts| {
+                experts.provided_by(ExpertPool::over(&gpu).and(&beside).placed_by(ExtraBeside))
+            })
+            .build();
+        let refused = built.map(drop).unwrap_err();
+        let ProviderError::Memory { of, .. } = cause(&refused) else {
+            panic!("{refused}");
+        };
+        let (_, bytes) = of.rsplit_once("desk.cores ").unwrap();
+        bytes.parse::<u64>().unwrap()
+    };
+
+    let slots = 1 << 24;
+    assert_eq!(takes(false, 2 * slots), 2 * takes(false, slots));
+    assert!(takes(true, slots) > takes(false, slots));
 }
 
 /// Ranks whose models round otherwise are refused once they have linked: the spec that each serves computes otherwise.

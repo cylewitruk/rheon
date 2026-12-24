@@ -42,9 +42,10 @@
   them only when asked. The routing rank also keeps its last 65,536 answers one by one (`Answered`: step, layer, peer, rows, request and
   reply bytes, landed or copied, the time from sent to usable, and when), counting those it let go of, and counts how often each
   expert of a split layer was picked. Its report has both.
-- **Start-up handshake.** Before any request, the routing rank and each serving rank agree on the parsed model configuration, shared
-  settings, the arithmetic that the experts' format carries (`QuantFormat::arithmetic`, such as rounding a product's input) and how the
-  experts that both have are quantized (`agree`; weight bytes aren't compared). Each serving rank says which
+- **Start-up handshake.** Before any request, the routing rank and each serving rank agree on the model that each runs, as its family tells
+  it (a config, or the spec it resolves to) or as a composed model's spec, on shared settings, the arithmetic that the experts' format
+  carries (`QuantFormat::arithmetic`, such as rounding a product's input) and how the experts that both have are quantized (`agree`;
+  weight bytes aren't compared). Ranks that all [trust each other](composition.md#builder) compare none of these. Each serving rank says which
   experts its folder describes, how they are quantized, and which it holds (`has`), in runs of numbers. The routing rank learns
   the tensors of those it lacks from the first rank that describes them (`described`), with their types and their quantization's
   numbers, and no names, as each rank's folder may have its own; it takes one only if its own config, or its call, doesn't say otherwise
@@ -64,6 +65,15 @@ The pass owns a layer's experts: it numbers the picks, gives each to its target,
 model's order. What gets the other targets' shares run is a provider at work (`Provides`, in `rheon-parallel-expert`), which knows the
 backend and nothing of the model. `Linked`, whose targets are ranks over links, is one; an outside crate can bring its own.
 
+For the builder, a provider is what makes one (`ExpertProvider`):
+
+| Provider | Its targets |
+| ---- | ---- |
+| `OwnDevice`, the default | None: the model's device runs every expert |
+| `LinkedExperts::over(links)` | Other ranks |
+| `&device`, or `LocalExperts::on(&device)` with a store and a guesser of one's choosing | Another device of the host. For the model's own, none: its part is target 0 |
+| `ExpertPool::over(a).and(b).placed_by(rule)` | Those of several, in that order: devices, ranks, or one's own |
+
 | Stage | The pass | The provider |
 | ---- | ---- | ---- |
 | `Dispatch` | Gives each pick to its target | – |
@@ -82,6 +92,25 @@ backend and nothing of the model. `Linked`, whose targets are ranks over links, 
 - **A failure names its target,** by its number, as a rank's does.
 - **It ends as links do:** told that nothing more comes (`stop`), or made to fail whoever waits (`abort`), then ended once the engine has
   let go of it (`finish`), all by one deadline.
+
+### Several devices of one host
+
+- **A device beside the model's** has its backend, a queue, a store and a guesser of its own, on a thread that serves as a rank does, over a
+  link in the process. Rows go to it and back through the host's memory, in whole steps' rows as to a rank. Its backend needs the experts'
+  ops alone (`ExpertBackend`). It is opened beside the model's, once, with settings of its own over the host's (`devices.cores.store.gib`).
+- **The pool numbers targets** and gives each member its part of the placement in the member's own numbers, two members at a time (`And`), so
+  that nothing is dispatched at run time. Members can't be pools, and a device is in one once.
+- **Its rule goes by names.** `placement.weights` and `placement.rooms` may be tables by target: `{ "desk.cores" = 0.5 }`, a link by its
+  target's number, `link.2`. A name that isn't in the pool is refused, the model's device's too if it isn't.
+- **The model's device may be left out.** Then it runs no expert, whatever its disks hold, and each needs another target. Who is given no
+  expert, a rank too, makes no room for any.
+- **The host's memory is counted once,** before any store takes its room (`MakeStore::size`): where the host says `memory_gib`, the stores of
+  the devices that work in it, and the rows of a whole chunk, with as many picks as a device can get, on their way there and back, have to
+  fit together. A check of more guesses than a chunk has rows isn't counted. Without it each store's own setting is all there is.
+- **What a device beside the model's keeps outlasts the work there.** Its hold ends once nobody has its backend any more, neither its thread nor a
+  read still under way: finishing waits for them a while, then fails, and the hold ends when they have (`Devices::outlast`).
+- **Each store records in a file of its own,** or the build is refused.
+- **Bytes** are those of whichever device ran an expert. On one kind of backend they are one device's; Metal's and the CPU's differ.
 
 ## Transport
 

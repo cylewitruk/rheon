@@ -440,15 +440,16 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
 | ---- | ---- | ---- | ---- |
 | The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `OnDemand`, over a reader (`MakeReader`: `Disks`, a family's; or `Given`, a composed model's) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
 | What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
-| What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`) | Its own: `LinkedExperts`' are its links' and its placement's |
+| What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`); `&device` or `LocalExperts` another device of the host; `ExpertPool` several of these ([cluster](cluster.md#several-devices-of-one-host)) | Its own: `LinkedExperts`' are its links' and its placement's, a device's are at `devices.{its name}` |
 | The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | A rank alone needs no link. `inproc`'s ends make themselves. In `rheon_transport_jaccl::builder`, `CopiedRdma` and `ThunderboltRdma` make either end from JACCL's environment. The latter supports direct placement and explicit device and address selection. `RoutedRdma` makes links over a routed set | `link` |
-| Which rank runs which expert | `placement::AssignExperts`, of `LinkedExperts` | `HelperShare` | `placement` |
+| Which rank or device runs which expert | `placement::AssignExperts`, of `LinkedExperts` and `ExpertPool` | `HelperShare` | `placement` |
 
 **A provider is made in steps**, as the builder comes to know what each needs, and every engine of a model with routed experts is
 built by them. Whatever can't work whatever the model is is refused first (`check`). Once the backend is prepared the provider starts,
-before the model's files are read, so that files that can't be read let whoever waits elsewhere go. Then it says what each of its targets
-holds and describes the experts that this rank's files lack (`targets`), assigns every expert (`assign`), and once the placement is
-checked is set to work (`run`); the engine is made over it, and it tells its targets the placement (`Provides::placed`). If a step fails, or
+before the model's files are read, so that files that can't be read let whoever waits elsewhere go. Then it describes
+the experts that this rank's files lack (`describe`), says what each of its targets holds of all that are described (`hold`), and assigns
+every expert (`assign`). Once the placement is checked it says what room each device of this host takes for its part (`rooms`), so that
+what doesn't fit is refused before any store is made, and is set to work (`run`); the engine is made over it, and it tells its targets the placement (`Provides::placed`). If a step fails, or
 the builder does between two, what was started is ended: links by one deadline.
 
 A store is made in two phases. Its sources are opened first, which says what experts the rank holds. Once the placement is known, the

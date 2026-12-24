@@ -20,6 +20,7 @@
 //! #     type Store = Resident<B>;
 //! #     fn open(self, _: ExpertFiles<'_, X, T>, (): &()) -> Result<()> { Ok(()) }
 //! #     fn has((): &(), _: ExpertKey) -> bool { true }
+//! #     fn size((): &(), _: &[ExpertKey], (): &()) -> Result<[usize; 2]> { Ok([0; 2]) }
 //! #     fn make((): (), _: &Arc<B>, _: &[ExpertKey], (): &()) -> Result<Made<Resident<B>>> { todo!() }
 //! #     fn room(_: &Resident<B>) -> [usize; 2] { [0; 2] }
 //! }
@@ -98,6 +99,20 @@ pub trait MakeStore<B: Backend, X: Experts, T>: Sized {
 
     /// Whether what it `opened` holds the expert `key`.
     fn has(opened: &Self::Opened, key: ExpertKey) -> bool;
+
+    /// The room that a store made of what it `opened` for `owned` will take, as [`room`](Self::room) says it then: asked before any store
+    /// is made, so that what doesn't fit is refused before it takes anything.
+    fn size(
+        opened: &Self::Opened,
+        owned: &[ExpertKey],
+        settings: &Self::Settings,
+    ) -> Result<[usize; 2]>;
+
+    /// The file that the store will record in, if it will, which no other store may. By default none.
+    fn records(settings: &Self::Settings) -> Option<&Path> {
+        let _ = settings;
+        None
+    }
 
     /// Makes the store on `backend` for `owned`, the experts that the rank runs, by layer and number, each of which it
     /// [has](Self::has): loads those that are to be loaded first, and has them stay if they are to and it can.
@@ -331,6 +346,25 @@ where
         reader.has(key)
     }
 
+    /// As many slots as `store.gib` holds, or `store.slots`, each as large as the largest record that it reads; none for a rank that runs no
+    /// experts.
+    fn size(
+        (reader, _): &Self::Opened,
+        owned: &[ExpertKey],
+        settings: &Self::Settings,
+    ) -> Result<[usize; 2]> {
+        let slots = if owned.is_empty() {
+            0
+        } else {
+            slots(&settings.store, reader.size())?
+        };
+        Ok([slots, reader.size()])
+    }
+
+    fn records(settings: &Self::Settings) -> Option<&Path> {
+        settings.store.record.as_deref()
+    }
+
     /// They stay if `load.stay` and it has room for every one of them, and are loaded first, as many as it has room for, if
     /// `load.preload`.
     fn make(
@@ -339,8 +373,11 @@ where
         owned: &[ExpertKey],
         settings: &Self::Settings,
     ) -> Result<Made<Self::Store>> {
+        let opened = (reader, rule);
+        let [slots, _] = <Self as MakeStore<B, X, T>>::size(&opened, owned, settings)?;
+        let (reader, rule) = opened;
         let rule = rule.rule(&settings.rule)?;
-        let store = on_demand(backend, reader, rule, &settings.store)?;
+        let store = on_demand(backend, slots, reader, rule, &settings.store)?;
         let made = Made {
             stays: settings.load.stay && owned.len() <= store.slots(),
             saved: (store.recording().zip(settings.store.record.as_ref()))
@@ -363,22 +400,23 @@ where
     }
 }
 
-/// The store of the experts that `reader` reads on `backend`, as `settings` say: each slot as large as the largest record `reader` has,
-/// and as many as `settings.gib` holds of them, or `settings.slots`.
+/// The slots of `size` bytes that `settings.gib` holds, or `settings.slots`; none of no size, as of a reader that has no experts.
+fn slots(settings: &StoreSettings, size: usize) -> Result<usize> {
+    match settings.slots {
+        Some(slots) => usize::try_from(slots).map_err(Error::request),
+        None => Ok(bytes(settings.gib, 1 << 30)?.checked_div(size).unwrap_or(0)),
+    }
+}
+
+/// The store of the experts that `reader` reads on `backend`, of `slots` slots, as `settings` say.
 fn on_demand<B: Backend, R: Reader + 'static, K: Keep + 'static>(
     backend: &Arc<B>,
+    slots: usize,
     reader: R,
     rule: K,
     settings: &StoreSettings,
 ) -> Result<experts::OnDemand<B, R, K>> {
-    // A host that holds no experts has no room for any.
-    let slots = match (settings.slots, reader.size()) {
-        (Some(slots), _) => slots,
-        (None, 0) => 0,
-        (None, size) => {
-            u32::try_from(bytes(settings.gib, 1 << 30)? / size).map_err(Error::request)?
-        }
-    };
+    let slots = u32::try_from(slots).map_err(Error::request)?;
     let pieces = experts::OnDemand::with_rule(Arc::clone(backend), slots, reader, rule)?
         .with_pieces(bytes(settings.piece_kb, 1024)?)
         .with_soonest(settings.soonest)
@@ -529,14 +567,16 @@ mod tests {
             .size();
         let mut store: StoreSettings =
             serde_json::from_value(json!({"gib": 0, "readers": 1})).unwrap();
-        for (slots, want) in [(None, 0), (Some(3), 3)] {
-            store.slots = slots;
+        for (given, want) in [(None, 0), (Some(3), 3)] {
+            store.slots = given;
             let disks = disks(&catalog, Some(&experts.0), &settings(&[])).unwrap();
-            let store = on_demand(&backend, disks, experts::Recent::default(), &store).unwrap();
+            let slots = slots(&store, disks.size()).unwrap();
+            let store =
+                on_demand(&backend, slots, disks, experts::Recent::default(), &store).unwrap();
             assert_eq!(
                 (store.slots(), store.slot_bytes()),
                 (want, held),
-                "{slots:?}"
+                "{given:?}"
             );
         }
     }

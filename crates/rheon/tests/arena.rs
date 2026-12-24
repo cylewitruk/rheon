@@ -308,6 +308,10 @@ impl<B: Blocks, X: Experts, T> MakeStore<B, X, T> for InArena {
         disks.has(key)
     }
 
+    fn size(_: &Self::Opened, _: &[ExpertKey], settings: &ArenaSettings) -> Result<[usize; 2]> {
+        Ok([settings.blocks, settings.kib << 10])
+    }
+
     fn make(
         (disks, Self(did)): Self::Opened,
         backend: &Arc<B>,

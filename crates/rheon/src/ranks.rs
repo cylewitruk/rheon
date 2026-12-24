@@ -273,7 +273,7 @@ where
 
 /// What `guesses`, made for the experts that `told` gives this rank of `catalog`, acknowledges: what it observes, and where it observes
 /// the router's rows, the layers whose experts' rows it can't score, which are what the requests carry.
-fn acknowledged<X: Experts>(
+pub fn acknowledged<X: Experts>(
     guesses: &impl Guesses,
     catalog: &ExpertCatalog<X>,
     told: &Told,

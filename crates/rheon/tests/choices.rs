@@ -248,6 +248,10 @@ impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for Every {
         opened.has(key)
     }
 
+    fn size(opened: &ssd::Disks<X>, owned: &[ExpertKey], _: &EverySettings) -> Result<[usize; 2]> {
+        Ok([owned.len(), opened.size()])
+    }
+
     fn make(
         opened: ssd::Disks<X>,
         backend: &Arc<B>,

@@ -47,4 +47,4 @@ devices.finish()?;
 
 ## State
 
-Used by the builder for the model's device. Other devices of the host, for experts and for parts of a model, aren't yet.
+Used by the builder for the model's device, and for other devices of the host that run experts. For other parts of a model they aren't yet.

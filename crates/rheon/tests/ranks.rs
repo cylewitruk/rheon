@@ -224,7 +224,9 @@ fn ranks_of_any_number_holding_any_parts_are_one() {
                 assert_eq!(got.unwrap(), want, "{share}");
                 for (served, room) in served.into_iter().zip([12, 8, 6]) {
                     let served = served.unwrap();
-                    assert_eq!(served.room[0], room);
+                    // One that is given no experts takes no room for any.
+                    let idle = served.room[0] == 0 && served.answered == 0;
+                    assert!(served.room[0] == room || idle, "{served:?}");
                     assert_eq!(served.guessed.is_some(), guesses);
                     // It runs some, unless the routing rank keeps what it holds.
                     if std::ptr::eq(lead, &raw const none) || share.ends_with("1.0") {
@@ -704,9 +706,9 @@ fn ranks_reading_experts_from_the_tensors_given_run_what_their_stacks_hold() {
         Rank(&first.0, &["store.slots=8"]),
         Rank(&second.0, &["store.slots=6"]),
     ];
-    // A store's slots are as large as the largest record its rank holds, or of no bytes if it holds none.
+    // A store's slots are as large as the largest record its rank holds; there are none in a rank that holds none.
     let record = usize::try_from(RECORD).unwrap();
-    for (lead, room) in [(&none, [7, 0]), (&first, [7, record])] {
+    for (lead, room) in [(&none, [0, 0]), (&first, [7, record])] {
         let (got, served) = given_ranks(Rank(&lead.0, &leads), &helpers);
         assert_eq!(got.unwrap(), (want.clone(), room));
         let served: Vec<Served> = served.into_iter().map(BuildResult::unwrap).collect();

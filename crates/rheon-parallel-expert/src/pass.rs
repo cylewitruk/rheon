@@ -865,6 +865,7 @@ where
             step: self.step,
             layer,
             target,
+            placed: target,
             arithmetic,
             picks,
             x,

@@ -27,6 +27,8 @@ mod hosts;
 mod made_up;
 #[cfg(all(feature = "testing", feature = "backend-cpu"))]
 mod made_up_routed;
+#[cfg(all(feature = "testing", feature = "backend-cpu"))]
+mod pool;
 mod prompts;
 #[cfg(all(feature = "testing", feature = "backend-cpu", feature = "quant-mlx"))]
 mod ranks;
