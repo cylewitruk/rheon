@@ -8,14 +8,13 @@ use std::{fs, path::Path, sync::Arc};
 use foreign_expert::Counted;
 use rheon::{
     Engine,
-    cpu::Backend,
     experts_store::Stacked,
     family::{Family as _, Model as _, Tensors},
     layers::moe::OnHost,
     quant_mlx::Affine,
     safetensors::Checkpoint,
     settings::{Layers, Settings},
-    testing::picks,
+    testing::{cores, picks},
 };
 use rheon_arch_qwen4::{
     Config, Qwen4Choices, Route,
@@ -49,7 +48,7 @@ macro_rules! built {
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<$model>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings())
             .build()
             .unwrap();
@@ -74,7 +73,7 @@ fn by_hand(dir: &Path) -> Vec<u8> {
 
     let mut ready = Engine::composed(spec)
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings())
         .build()
         .unwrap();

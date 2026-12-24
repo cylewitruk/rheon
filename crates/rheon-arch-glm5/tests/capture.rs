@@ -26,6 +26,7 @@ use rheon::{
     quant_mlx::Affine,
     safetensors::{Checkpoint, save_new},
     settings::Layers,
+    testing::device_of,
 };
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 use rheon_testing::{prompts, steps};
@@ -78,7 +79,7 @@ fn logits_of_each_step_are_written() {
     let backend = metal::Backend::new().unwrap();
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<Affine>())
-        .using_backend(backend.clone())
+        .on(&device_of(backend.clone()))
         .with_settings(layers().settings().unwrap())
         .with_experts(|experts| {
             experts.provided_by(LinkedExperts::over(ThunderboltRdma::from_env()))

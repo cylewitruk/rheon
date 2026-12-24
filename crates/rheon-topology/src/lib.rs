@@ -50,7 +50,7 @@ pub use resolved::{FoundNetwork, Pair, Resolved};
 pub use serde_json::{Map, Value, json};
 pub use units::{GbitsS, GbytesS, Gflops, Gib, Micros, Rate};
 pub use values::{
-    Beyond, Controller, Device, Disk, Free, Host, InMemory, Led, Local, Network, NoDriver,
-    NoMemory, Port, Remote, SharedLane, Switch,
+    Beyond, Controller, Device, DeviceId, DeviceRef, Disk, Free, Host, InMemory, Led, Local,
+    Network, NoDriver, NoMemory, Port, Remote, SharedLane, Switch,
 };
 pub use ways::{Leg, Priced, Routes, Ways};

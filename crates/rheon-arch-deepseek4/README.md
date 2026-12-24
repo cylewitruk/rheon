@@ -33,14 +33,15 @@ From `tests/builder.rs`, with `rheon`'s features `backend-cpu` and `quant-fp`:
 
 ```rust,ignore
 use rheon::{
-    Engine, cpu::Backend, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint, settings::Layers,
+    Engine, cluster::{Cpu, Host}, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint, settings::Layers,
 };
 use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 
 let tensors = Checkpoint::read(&dir)?;
+let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<DeepSeek4>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<BlockFloat>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .with_settings(Layers::new().toml(TUNING).change("store.gib=1")?.settings()?)
     .build()?;
 ```

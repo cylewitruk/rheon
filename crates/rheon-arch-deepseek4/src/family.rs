@@ -116,6 +116,7 @@ impl<C: Alike<DeepSeekChoices>> Specced for DeepSeek4<C> {
 
 #[cfg(test)]
 mod tests {
+    use rheon::testing::cores;
     use serde_json::json;
 
     use super::{family::Model as _, *};
@@ -125,7 +126,10 @@ mod tests {
         use rheon::{builder::sections::RoutedSettings, cpu, settings::Layers};
 
         let mut settings = Layers::new().toml(TUNING).settings().unwrap();
-        let read = RoutedSettings::<cpu::Backend, DeepSeek4>::read(&mut settings);
+        let read = RoutedSettings::<cpu::Backend, DeepSeek4>::read(
+            &mut settings,
+            cores().reference().id(),
+        );
         let read = read.unwrap();
         assert_eq!(settings.unread(), [""; 0]);
         assert_eq!(read.tables.unwrap().on_disk, Some(true));

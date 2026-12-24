@@ -17,13 +17,14 @@ meet the families; [the crate's documentation](src/lib.rs) has the layout.
 A model's tensors read as affine (`rheon-arch-glm5/tests/builder.rs`, with the facade's `backend-cpu` and `quant-mlx` features):
 
 ```rust,ignore
-use rheon::{Engine, cpu::Backend, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon::{Engine, cluster::{Cpu, Host}, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 
 let tensors = Checkpoint::read(&dir)?;
+let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<Glm5>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .with_settings(Layers::new().toml(REFERENCE).change("store.gib=1")?.settings()?)
     .build()?;
 ```

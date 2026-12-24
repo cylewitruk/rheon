@@ -15,6 +15,7 @@ use rheon::{
     ranks::RankError,
     records::RecordError,
     settings::Error as SettingsError,
+    testing::cores,
 };
 use rheon_testing::cause;
 use std::{
@@ -79,7 +80,7 @@ fn alone(dir: &Path, settings: Settings) -> Vec<u8> {
     let tensors = Checkpoint::read(dir).unwrap();
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings)
         .build()
         .unwrap();
@@ -97,7 +98,7 @@ fn given(
 ) -> (Vec<u8>, Option<u64>) {
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)))
         .with_settings(settings)
         .build()
@@ -192,7 +193,7 @@ fn staying(dir: &Path, changes: &[&str]) -> (Vec<u8>, usize) {
     let tensors = Checkpoint::read(dir).unwrap();
     let mut ready = Engine::for_model::<MadeUpStaying>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(changes))
         .build()
         .unwrap();
@@ -212,13 +213,13 @@ fn experts_read_from_the_tensors_given_are_those_read_from_its_files() {
     let room = || settings(&["store.slots=9"]);
     let mut disks = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(room())
         .build()
         .unwrap();
     let mut held = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)))
         .with_settings(room())
         .build()
@@ -233,7 +234,7 @@ fn experts_read_from_the_tensors_given_are_those_read_from_its_files() {
     fs::remove_file(made.0.join("model.safetensors")).unwrap();
     let from_files = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]))
         .build();
     assert!(from_files.is_err());
@@ -281,7 +282,7 @@ macro_rules! built {
     ($made:expr, $tensors:ident, $settings:expr) => {
         Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&$made.0, &$tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings($settings)
             .build()
     };
@@ -384,10 +385,10 @@ fn without_settings_for_a_part_it_has_its_defaults_but_a_store_needs_its_room() 
     // None at all, or none of the room: refused before anything is read, the folder's config included.
     let nowhere = Tensors::new(Path::new("nowhere"), &tensors);
     let builder = || Engine::for_model::<MadeUpRouted>().with_tensors(nowhere.stored_as::<Dense>());
-    let none = builder().using_backend(Backend::new()).build().map(drop);
+    let none = builder().on(&cores()).build().map(drop);
     let chunk = Layers::new().change("engine.chunk=3").unwrap();
     let roomless = (builder().with_settings(chunk.settings().unwrap()))
-        .using_backend(Backend::new())
+        .on(&cores())
         .build()
         .map(drop);
     for refused in [none, roomless] {
@@ -402,7 +403,7 @@ fn without_settings_for_a_part_it_has_its_defaults_but_a_store_needs_its_room() 
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_settings(room.settings().unwrap())
         .with_text()
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .build()
         .unwrap();
@@ -418,7 +419,8 @@ fn without_settings_for_a_part_it_has_its_defaults_but_a_store_needs_its_room() 
 #[test]
 fn what_a_build_reads_is_told_and_a_setting_that_is_gone_is_refused() {
     let mut given = settings(&["store.typo=1", "model.clamp=0.5", "migrate.weights=true"]);
-    let read = RoutedSettings::<Backend, MadeUpRouted>::read(&mut given).unwrap();
+    let read = RoutedSettings::<Backend, MadeUpRouted>::read(&mut given, cores().reference().id())
+        .unwrap();
     assert_eq!(read.options.clamp, Some(0.5));
     assert_eq!(read.backend.keep_freed_mib, 0);
     assert_eq!(given.unread(), ["migrate", "store.typo"]);
@@ -431,7 +433,8 @@ fn what_a_build_reads_is_told_and_a_setting_that_is_gone_is_refused() {
         assert!(told[section].is_object(), "{section}: {told}");
     }
     let mut gone = settings(&["migrate.palette=true"]);
-    let gone = RoutedSettings::<Backend, MadeUpRouted>::read(&mut gone).map(drop);
+    let gone = RoutedSettings::<Backend, MadeUpRouted>::read(&mut gone, cores().reference().id())
+        .map(drop);
     std::assert_matches!(
         gone,
         Err(BuildError::Settings(SettingsError::Removed {
@@ -447,7 +450,7 @@ fn a_release_is_its_model_and_refuses_other_sizes() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUpRelease>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]))
         .with_text()
         .build()
@@ -465,7 +468,7 @@ fn a_release_is_its_model_and_refuses_other_sizes() {
     let tensors = Checkpoint::read(&other.0).unwrap();
     let refused = Engine::for_model::<MadeUpRelease>()
         .with_tensors(Tensors::new(&other.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]))
         .build()
         .map(drop)
@@ -497,14 +500,14 @@ fn two_ranks(
         let serving = scope.spawn(|| {
             Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(helper_settings)
                 .serving_over(server)
                 .serve_experts()
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(lead_settings)
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
             .build()
@@ -623,7 +626,7 @@ fn fails_after_linking(
         let serving = scope.spawn(|| {
             Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(helper, &tensors).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings(&[]))
                 .serving_over(answers)
                 .serve_experts()
@@ -631,7 +634,7 @@ fn fails_after_linking(
         let link = Watched(asks, Arc::clone(&seen));
         let builder = Engine::for_model::<MadeUpRouted>()
             .with_tensors(lead.stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(&[]));
         let routing = match text {
             Some(text) => (builder
@@ -666,14 +669,14 @@ fn a_fault_releases_the_peer_before_closing_the_link() {
         let serving = scope.spawn(|| {
             Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings(&[]))
                 .serving_over(answers)
                 .serve_experts()
         });
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(&[]))
             .with_experts(|experts| {
                 experts.provided_by(LinkedExperts::over(Watched(asks, Arc::clone(&seen))))
@@ -749,7 +752,7 @@ fn a_conversation_goes_in_and_its_reply_comes_out() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]))
         .with_text()
         .build()
@@ -775,7 +778,7 @@ fn a_conversation_goes_in_and_its_reply_comes_out() {
     fs::write(made.0.join("generation_config.json"), ends).unwrap();
     let mut ending = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]))
         .with_text()
         .build()
@@ -792,7 +795,7 @@ fn a_reply_comes_apart_as_the_familys_format_reads_it() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]))
         .with_text()
         .build()
@@ -814,7 +817,7 @@ fn text_files_are_the_folders_or_another_and_must_end_as_the_engine_does() {
     let from = |text: &Path| {
         Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(&[]))
             .with_text_from(text)
             .build()
@@ -857,7 +860,7 @@ fn ranks_take_text_on_the_rank_that_routes() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut alone = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]))
         .with_text()
         .build()
@@ -868,14 +871,14 @@ fn ranks_take_text_on_the_rank_that_routes() {
         let serving = scope.spawn(|| {
             Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings(&[]))
                 .serving_over(answers)
                 .serve_experts()
         });
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(&[]))
             .with_text()
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))

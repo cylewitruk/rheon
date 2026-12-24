@@ -4,7 +4,7 @@
 //! ```ignore
 //! let mut ready = rheon::Engine::composed(spec)
 //!     .with_tensors(Tensors::of(&source).stored_as::<Dense>())
-//!     .using_backend(backend)
+//!     .on(gpu)
 //!     .build()?;
 //! ```
 //!
@@ -41,12 +41,12 @@
 //! And a family's model, which its folder's `config.json` describes, isn't built from tensors without one:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, TensorFile, prepare::Prepare, family::Tensors};
+//! # use rheon::{Dense, Engine, TensorFile, builder::Opens, cluster::{Device, InMemory}, family::Tensors};
 //! # use rheon::{layers::base::{BestTokens, ChooseTokens}, testing::{MadeUp, Ops}};
-//! # fn folderless(backend: impl Prepare + Ops + BestTokens + ChooseTokens, file: &TensorFile) {
+//! # fn folderless(gpu: &Device<impl Opens<Backend: Ops + BestTokens + ChooseTokens>, InMemory>, file: &TensorFile) {
 //! let ready = Engine::for_model::<MadeUp>()
 //!     .with_tensors(Tensors::of(file).stored_as::<Dense>())
-//!     .using_backend(backend)
+//!     .on(gpu)
 //!     .build();
 //! # }
 //! ```
@@ -81,16 +81,18 @@ use rheon_layers::{
 use rheon_mixers::TokenMixer;
 use rheon_predict::{Gate, Order};
 use rheon_settings::Settings;
+use rheon_topology::DeviceRef;
 
 use super::{
-    Agreement, Backed, Build, BuildResult, Builder, EngineOn, ExpertBackend, ExpertChoices,
-    ExpertProvider, MakeServing, ModelError, NoText, RankFiles, ReadyAlone, ReadyOn, ReadyRouted,
+    Agreement, Build, BuildResult, Builder, EngineOn, ExpertBackend, ExpertChoices, ExpertProvider,
+    MakeServing, ModelError, NoText, On, Opens, RankFiles, ReadyAlone, ReadyOn, ReadyRouted,
     RoutedBackend, RoutedModel, RunsModel, Served, ServingOver, Slot, Source,
     family::{
         self, DiskTables, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Opened, Reads,
         Tensors, has_tables,
     },
     guesser::{MakeGuesser, Routers},
+    opened,
     parts::ExpertError,
     parts::{self, Ending},
     routing,
@@ -128,42 +130,44 @@ pub type ExpertsOf<C, Q> = <Spec<C> as ExpertSource<Q>>::Experts;
 
 /// Whether a model composed in code is dense ([`DenseKind`]) or routes to experts ([`RoutedKind`]): how the rank that runs it builds, of tensors `T`
 /// stored as `F` says in the folder `D` or none, with what `E` chooses about its experts.
-pub trait SpecKind<'a, B, C: Choices, T, F, D, E> {
+pub trait SpecKind<'a, V, C: Choices, T, F, D, E> {
     /// What it builds.
     type Ready;
 
     /// Builds the model `spec` describes.
     fn built(
         spec: Spec<C>,
-        backend: B,
+        device: DeviceRef<V>,
         tensors: Tensors<'a, T, F, D>,
         settings: Settings,
         experts: E,
     ) -> BuildResult<Self::Ready>;
 }
 
-impl<'a, B, C, T, F, D, E> Build<B, Spec<C>, Tensors<'a, T, F, D>, NoText, E> for RunsModel
+impl<'a, V, C, T, F, D, E> Build<DeviceRef<V>, Spec<C>, Tensors<'a, T, F, D>, NoText, E>
+    for RunsModel
 where
     C: Choices,
-    <C::Experts as ExpertsChoice>::Kind: SpecKind<'a, B, C, T, F, D, E>,
+    <C::Experts as ExpertsChoice>::Kind: SpecKind<'a, V, C, T, F, D, E>,
 {
-    type Ready = <<C::Experts as ExpertsChoice>::Kind as SpecKind<'a, B, C, T, F, D, E>>::Ready;
+    type Ready = <<C::Experts as ExpertsChoice>::Kind as SpecKind<'a, V, C, T, F, D, E>>::Ready;
 
     fn build(
         self,
         spec: Spec<C>,
-        backend: B,
+        device: DeviceRef<V>,
         tensors: Tensors<'a, T, F, D>,
         settings: Settings,
         NoText: NoText,
         experts: E,
     ) -> BuildResult<Self::Ready> {
-        <C::Experts as ExpertsChoice>::Kind::built(spec, backend, tensors, settings, experts)
+        <C::Experts as ExpertsChoice>::Kind::built(spec, device, tensors, settings, experts)
     }
 }
 
-impl<'a, B, C, T, F, D, E> SpecKind<'a, B, C, T, F, D, E> for DenseKind
+impl<'a, V, B, C, T, F, D, E> SpecKind<'a, V, C, T, F, D, E> for DenseKind
 where
+    V: Opens<Backend = B>,
     B: Prepare + BestTokens + ReadBack,
     C: Choices,
     Spec<C>: DenseSpec<B, F::Quant, Choices = C>,
@@ -190,12 +194,12 @@ where
     /// Fails for a folder of experts of their own, which it doesn't read.
     fn built(
         spec: Spec<C>,
-        backend: B,
+        device: DeviceRef<V>,
         tensors: Tensors<'a, T, F, D>,
         mut settings: Settings,
         _: E,
     ) -> BuildResult<Self::Ready> {
-        let settings = ComposedSettings::<B>::read(&mut settings, has_tables::<C>())?;
+        let settings = ComposedSettings::<B>::read(&mut settings, device.id(), has_tables::<C>())?;
         no_folder_of_experts(tensors.experts)?;
         let tables = sections::opener(settings.tables.as_ref(), tensors.dir.folder())?;
 
@@ -203,7 +207,7 @@ where
         let names = (resolved.names(), resolved.tables());
         let format = tensors.format(&|tensor: &str| reads::<F::Quant>(&names, None, tensor))?;
 
-        let (backend, hold) = backend.prepare(&settings.backend)?;
+        let (backend, devices) = opened(&device, &settings.backend)?;
         let source = tensors.source;
         let loaded = <Spec<C> as DenseSpec<B, F::Quant>>::load(
             resolved,
@@ -217,7 +221,12 @@ where
         let engine =
             parts::engine_settings(&settings.engine, Ending::Own, &[]).map_err(ModelError::from)?;
         let on_device = settings.engine.choose_on_device;
-        ReadyOn::new((backend, hold), (loaded, &tables), (engine, on_device), ())
+        ReadyOn::new(
+            (backend, devices),
+            (loaded, &tables),
+            (engine, on_device),
+            (),
+        )
     }
 }
 
@@ -280,8 +289,10 @@ where
     }
 }
 
-impl<'a, B, C, T, F, D, S, G, P> SpecKind<'a, B, C, T, F, D, ExpertChoices<S, G, P>> for RoutedKind
+impl<'a, V, B, C, T, F, D, S, G, P> SpecKind<'a, V, C, T, F, D, ExpertChoices<S, G, P>>
+    for RoutedKind
 where
+    V: Opens<Backend = B>,
     B: RoutedBackend<ExpertsOf<C, F::Quant>>,
     C: Choices,
     Spec<C>: FromSpec<F::Quant> + LoadRouted<B, F::Quant>,
@@ -305,7 +316,7 @@ where
     /// spec's stops. Fails for a folder of experts of their own, which it doesn't read.
     fn built(
         spec: Spec<C>,
-        backend: B,
+        device: DeviceRef<V>,
         tensors: Tensors<'a, T, F, D>,
         mut settings: Settings,
         experts: ExpertChoices<S, G, P>,
@@ -318,11 +329,12 @@ where
         provider.check()?;
         let settings = ComposedRoutedSettings::<B, (S::Settings, G::Settings, P::Settings)>::read(
             &mut settings,
+            device.id(),
             has_tables::<C>(),
         )?;
         no_folder_of_experts(tensors.experts)?;
         let tables = sections::opener(settings.tables.as_ref(), tensors.dir.folder())?;
-        let made = backend.prepare(&settings.backend)?;
+        let made = opened(&device, &settings.backend)?;
         let (_, _, providing) = &settings.parts;
         with_provider(made, provider, providing, |made, stage| {
             let own = RankFiles::of_spec(spec, &tensors, settings.build.validation)?;
@@ -337,14 +349,15 @@ where
     }
 }
 
-impl<C, T, F, D, B, L, S, G>
-    Builder<Spec<C>, Tensors<'_, T, F, D>, Backed<B>, ServingOver<L>, NoText, ExpertChoices<S, G>>
+impl<C, T, F, D, V, B, L, S, G>
+    Builder<Spec<C>, Tensors<'_, T, F, D>, On<V>, ServingOver<L>, NoText, ExpertChoices<S, G>>
 where
     C: ComparedChoices,
     Spec<C>: FromSpec<F::Quant, Choices = C>,
     T: Listed,
     F: Form,
     D: Dir,
+    V: Opens<Backend = B>,
     B: Prepare,
 {
     /// Serves this rank's experts to the rank that routes until it stops, as a family's rank that serves does, but of its spec, which it
@@ -358,15 +371,16 @@ where
         <ExpertsOf<C, F::Quant> as Experts>::By: RunsExperts<B, ExpertsOf<C, F::Quant>>,
     {
         let ServingOver(link) = self.role;
-        let (tensors, mut settings) = (self.tensors, self.settings);
+        let (tensors, mut settings, On(device)) = (self.tensors, self.settings, self.device);
         let settings = ComposedRoutedSettings::<B, (S::Settings, G::Settings, L::Settings)>::read(
             &mut settings,
+            device.id(),
             has_tables::<C>(),
         )?;
         no_folder_of_experts(tensors.experts)?;
         let level = settings.build.validation;
         let own = RankFiles::of_spec(self.model, &tensors, level)?;
-        let made = self.backend.0.prepare(&settings.backend)?;
+        let made = opened(&device, &settings.backend)?;
         let (stored, guessing, linking) = &settings.parts;
         let parts = (stored, guessing, linking);
         serve(&own, made, parts, link, self.experts)

@@ -20,7 +20,7 @@ use rheon::{
     safetensors::Checkpoint,
     settings::{Layers, Settings},
     testing::{
-        Config, MadeUp, MadeUpRelease, MadeUpRouted, ROUTED_PRESET,
+        Config, MadeUp, MadeUpRelease, MadeUpRouted, ROUTED_PRESET, cores,
         given::{Configs, holds_given_config, sourced, stepped, without_config},
         picks,
     },
@@ -44,7 +44,7 @@ fn dense(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new());
+        .on(&cores());
     let mut ready = sourced(builder, source).build()?;
     let model = ready.engine().model();
     let mut got = stepped(
@@ -63,7 +63,7 @@ fn routed(dir: &Path, source: ConfigSource<Config>) -> BuildResult<(Vec<u8>, Vec
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(preset())
         .with_experts(ExpertChoices::without_guesses);
     let mut ready = sourced(builder, source).build()?;
@@ -129,7 +129,7 @@ fn the_routed_model_holds_to_a_config_given_in_code_after_its_experts_are_chosen
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(preset())
         .with_config(Config::routed())
         .with_experts(ExpertChoices::without_guesses)
@@ -146,7 +146,7 @@ fn a_release_given_its_config_is_held_to_its_sizes() {
     let built = |config: Config| {
         Engine::for_model::<MadeUpRelease>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(preset())
             .override_config(config)
             .build()
@@ -206,7 +206,7 @@ fn ends(dir: &Path, text: Option<&Path>, source: ConfigSource<Config>) -> (Vec<u
     let tensors = Checkpoint::read(dir).unwrap();
     let builder = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(preset());
     let ready = sourced(builder.with_text_from(text.unwrap_or(dir)), source).build();
     let mut ready = ready.unwrap();
@@ -274,7 +274,7 @@ fn raw_texts_defaults_end_as_the_engine_does() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(preset())
         .with_tokenizer()
         .override_config(Config {
@@ -303,7 +303,7 @@ fn two_ranks(
         let serving = scope.spawn(|| {
             let builder = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(preset());
             sourced(builder, helper_config)
                 .serving_over(server)
@@ -311,7 +311,7 @@ fn two_ranks(
         });
         let builder = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(preset());
         let routing = sourced(builder, lead_config)
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))

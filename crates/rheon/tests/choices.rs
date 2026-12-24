@@ -9,6 +9,7 @@ use rheon::{
     parallel_expert::ObservationError,
     ranks::RankError,
     settings::Error as SettingsError,
+    testing::cores,
 };
 use rheon_testing::cause;
 use std::{
@@ -29,7 +30,7 @@ use rheon::{
         sections::SourceSettings,
         store::{Disks, ExpertFiles, Faded, Made, MakeReader, MakeStore, OnDemand},
     },
-    cpu, experts_ssd as ssd,
+    experts_ssd as ssd,
     experts_store::{Fading, Hosted, Most, Popular, Popularity, Reader as _, Recent, Resident},
     family::{ExpertSource, Tensors},
     safetensors::Checkpoint,
@@ -85,7 +86,7 @@ macro_rules! alone {
         let tensors = Checkpoint::read($dir).unwrap();
         let mut ready = Engine::for_model::<$model>()
             .with_tensors(Tensors::new($dir, &tensors).stored_as::<Dense>())
-            .using_backend(cpu::Backend::new())
+            .on(&cores())
             .with_experts($choose)
             .with_settings($settings)
             .build()
@@ -113,7 +114,7 @@ macro_rules! two_ranks {
             let serving = scope.spawn(|| {
                 Engine::for_model::<$model>()
                     .with_tensors(Tensors::new(helper, &theirs).stored_as::<Dense>())
-                    .using_backend(cpu::Backend::new())
+                    .on(&cores())
                     .with_experts($choose)
                     .serving_over(answers)
                     .with_settings($settings)
@@ -121,7 +122,7 @@ macro_rules! two_ranks {
             });
             let routing = Engine::for_model::<$model>()
                 .with_tensors(Tensors::new(lead, &tensors).stored_as::<Dense>())
-                .using_backend(cpu::Backend::new())
+                .on(&cores())
                 .with_experts($choose)
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks).placed_by($place)))
                 .with_settings($settings)
@@ -292,7 +293,7 @@ fn a_store_of_its_own_is_told_what_its_rank_runs_and_reads_its_own_settings() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUpStaying>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(cpu::Backend::new())
+        .on(&cores())
         .with_experts(|experts| experts.cached_in(Every))
         .with_settings(guessing)
         .build()
@@ -305,7 +306,7 @@ fn a_store_of_its_own_is_told_what_its_rank_runs_and_reads_its_own_settings() {
     let build = |given: &'static str| {
         let refused = Engine::for_model::<MadeUpStaying>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(cpu::Backend::new())
+            .on(&cores())
             .with_experts(|experts| experts.cached_in(Every))
             .with_settings(settings_of(given, &[]))
             .build()
@@ -398,7 +399,7 @@ fn a_guesser_that_reads_no_router_guesses_for_a_model_without_routers() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(cpu::Backend::new())
+        .on(&cores())
         .with_experts(|experts| experts.guessed_by(Watch))
         .with_settings(guessing())
         .build()
@@ -548,7 +549,7 @@ macro_rules! guessed_on_two {
             let serving = scope.spawn(|| {
                 Engine::for_model::<MadeUpRouted>()
                     .with_tensors(folder())
-                    .using_backend(cpu::Backend::new())
+                    .on(&cores())
                     .with_experts(|experts| experts.guessed_by($helper))
                     .serving_over(answers)
                     .with_settings(settings(&[]))
@@ -556,7 +557,7 @@ macro_rules! guessed_on_two {
             });
             let routing = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder())
-                .using_backend(cpu::Backend::new())
+                .on(&cores())
                 .with_experts(|experts| experts.guessed_by($lead))
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .with_settings(settings(&[]))
@@ -579,7 +580,7 @@ fn a_guesser_whose_gates_dont_fit_the_routers_rows_is_refused_when_built_unless_
     let tensors = Checkpoint::read(&made.0).unwrap();
     let built = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(cpu::Backend::new())
+        .on(&cores())
         .with_experts(|experts| experts.guessed_by(REFUSING))
         .with_settings(settings(&[]))
         .build();

@@ -4,7 +4,7 @@
 
 #![cfg(unix)]
 
-use rheon::{builder::TextError, tensor::TensorError};
+use rheon::{builder::TextError, tensor::TensorError, testing::cores};
 use std::{assert_matches, fs, sync::Arc};
 
 use rheon::{
@@ -48,7 +48,7 @@ fn built(made: &Made, settings: Settings) -> Vec<u8> {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings)
         .build()
         .unwrap();
@@ -62,7 +62,7 @@ fn refused(made: &Made) -> BuildError {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let got = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .build();
     got.err().expect("refused")
 }
@@ -75,7 +75,7 @@ fn bad_settings_leave_a_running_engine_ready() {
     let build = |settings| {
         Engine::for_model::<MadeUp>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings)
             .build()
     };
@@ -114,7 +114,7 @@ fn a_model_through_the_builder_is_the_model_made_by_hand() {
     // With no settings given, each part's defaults.
     let mut ready = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .build()
         .unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
@@ -129,7 +129,7 @@ fn chosen(made: &Made, settings: Settings, chooser: &Chooser) -> (Vec<u32>, [u64
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings)
         .build()
         .unwrap();
@@ -173,8 +173,20 @@ fn choosing_on_the_device_changes_no_token() {
 /// What the build reads of `layers`, and what it leaves unread; or why it fails.
 fn read(layers: Layers) -> BuildResult<(DenseSettings<Backend, MadeUp>, Vec<String>)> {
     let mut settings = layers.settings()?;
-    let read = DenseSettings::read(&mut settings)?;
+    let read = DenseSettings::read(&mut settings, cores().reference().id())?;
     Ok((read, settings.unread()))
+}
+
+/// The device's own settings are over the host's, and another device's aren't read.
+#[test]
+fn a_backend_reads_its_devices_settings_over_the_hosts() {
+    let layers = Layers::new().toml(
+        "[host]\nawake_launch_us = 7\n[devices.cores.host]\nawake = true\n[devices.gpu.host]\nawake = false",
+    );
+    let (read, unread) = read(layers).unwrap();
+    assert!(read.backend.host.awake);
+    assert_eq!(read.backend.host.awake_launch_us, 7);
+    assert_eq!(unread, ["devices.gpu"]);
 }
 
 #[test]
@@ -224,7 +236,7 @@ fn a_folder_of_experts_is_refused_by_a_family_that_reads_none() {
     let folder = Tensors::new(&made.0, &tensors).experts_from(&made.0, &tensors);
     let got = Engine::for_model::<MadeUp>()
         .with_tensors(folder.stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .build();
     let error = got.err().expect("refused");
     assert_matches!(
@@ -270,7 +282,7 @@ fn ends(made: &Made) -> Vec<u32> {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .build()
         .unwrap();
     ready.engine().ends().to_vec()
@@ -330,7 +342,7 @@ fn raw_text_goes_through_the_familys_tokenizer() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_tokenizer()
         .build()
         .unwrap();
@@ -344,7 +356,7 @@ fn raw_text_goes_through_the_familys_tokenizer() {
     // The ids are those the engine gives for the prompt's ids, with no text files.
     let mut ids = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .build()
         .unwrap();
     let want = greedy(ids.engine(), &prompt, NEW);
@@ -369,7 +381,7 @@ fn a_tokenizer_is_read_from_the_folder_named_and_refused_where_there_is_none() {
     fs::remove_file(made.0.join(made::RANKS)).unwrap();
     let refused = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_tokenizer()
         .build()
         .map(drop)
@@ -384,7 +396,7 @@ fn a_tokenizer_is_read_from_the_folder_named_and_refused_where_there_is_none() {
     made::write_tokens(&text.0);
     let ready = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_tokenizer_from(&text.0)
         .build()
         .unwrap();
@@ -398,7 +410,7 @@ fn raw_text_ends_as_its_engine_says() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let ready = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_tokenizer()
         .build()
         .unwrap();
@@ -441,7 +453,7 @@ fn what_is_built_reports_and_ends_as_any_does() {
     let build = || {
         Engine::for_model::<MadeUp>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .build()
             .unwrap()
     };

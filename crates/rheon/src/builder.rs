@@ -1,4 +1,4 @@
-//! The builder: [`Engine::for_model`] starts one for a model, whose steps collect its tensors, a backend, settings, text files, its config
+//! The builder: [`Engine::for_model`] starts one for a model, whose steps collect its tensors, the device it runs on, settings, text files, its config
 //! if not its folder's (`with_config`, `override_config`) and a rank's role among several; `build` (or `serve_experts`, for a rank that serves) does the work, in the order it must happen. A model
 //! is a type that implements the contracts in [`family`] and [`text`], in a crate of its family; [`detect`] tells which of a list of
 //! them a folder is; the ranks it puts together are in [`ranks`](crate::ranks). [`Engine::composed`] starts one for a model composed
@@ -8,29 +8,62 @@
 //! With `M` a model, from its family's crate:
 //!
 //! ```ignore
+//! let desk = Host::local("desk");
+//! let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+//!
 //! let mut ready = rheon::Engine::for_model::<M>()
 //!     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
-//!     .using_backend(metal::Backend::new()?)
+//!     .on(&gpu)
 //!     .with_settings(Layers::new().toml(TUNING).file(&host).settings()?)
 //!     .build()?;
 //! ```
 //!
 //! `stored_as` names the format that the folder's tensors are in, whose numbers its files say ([`tensors`]).
 //!
+//! `on` takes a device as its host [describes](crate::cluster) it, and opens it when the engine is built. Its driver has to open devices
+//! ([`Opens`]), as rheon's own do where the feature of their backend is on. One that only names what drives a device doesn't:
+//!
+//! ```compile_fail,E0277
+//! # use rheon::{Engine, testing::MadeUp};
+//! use rheon::cluster::{Driver, Host};
+//!
+//! struct Unknown;
+//!
+//! impl Driver for Unknown {
+//!     const NAME: &'static str = "unknown";
+//! }
+//!
+//! let npu = Host::local("desk").device("npu").driven_by(Unknown).host_memory();
+//! let builder = Engine::for_model::<MadeUp>().on(&npu);
+//! ```
+//!
+//! Nor does a device do that hasn't said whose memory it works in, or that another host has, which says itself what it is:
+//!
+//! ```compile_fail,E0308
+//! # use rheon::{Engine, cluster::{Cpu, Host}, testing::MadeUp};
+//! let cores = Host::local("desk").device("cores").driven_by(Cpu);
+//! let builder = Engine::for_model::<MadeUp>().on(&cores);
+//! ```
+//!
+//! ```compile_fail,E0599
+//! # use rheon::{Engine, cluster::Host, testing::MadeUp};
+//! let builder = Engine::for_model::<MadeUp>().on(&Host::remote("tower").device("gpu"));
+//! ```
+//!
 //! Without settings, each part has its defaults ([`sections`]), but for what has none: the room of a routed model's store. A step
-//! that's missing is named, whatever the backend:
+//! that's missing is named, whatever the device:
 //!
 //! ```compile_fail,E0277
 //! # use rheon::{Dense, Engine, family::Tensors, safetensors::Checkpoint, testing::MadeUp};
-//! # fn no_backend(tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
+//! # fn no_device(tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
 //! let ready = Engine::for_model::<MadeUp>().with_tensors(tensors.stored_as::<Dense>()).build();
 //! # }
 //! ```
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, prepare::Prepare, layers::base::{BestTokens, ChooseTokens}, testing::{MadeUp, Ops}};
-//! # fn no_tensors(backend: impl Prepare + Ops + BestTokens + ChooseTokens) {
-//! let ready = Engine::for_model::<MadeUp>().using_backend(backend).build();
+//! # use rheon::{Engine, builder::Opens, cluster::{Device, InMemory}, layers::base::{BestTokens, ChooseTokens}, testing::{MadeUp, Ops}};
+//! # fn no_tensors(gpu: &Device<impl Opens<Backend: Ops + BestTokens + ChooseTokens>, InMemory>) {
+//! let ready = Engine::for_model::<MadeUp>().on(gpu).build();
 //! # }
 //! ```
 //!
@@ -41,7 +74,7 @@
 //! ```ignore
 //! let ready = rheon::Engine::for_model::<M>()
 //!     .with_tensors(tensors.stored_as::<Affine>())
-//!     .using_backend(backend)
+//!     .on(gpu)
 //!     .with_experts(|experts| {
 //!         experts
 //!             .cached_in(OnDemand::keeping(Faded))
@@ -86,15 +119,15 @@
 //! What provides experts is an [`ExpertProvider`], which a bare link isn't:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+//! # use rheon::{Dense, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 //! # use rheon::{layers::base::{BestTokens, ChooseTokens}, testing::{MadeUpRouted, RoutedOps}, transport::inproc::Requester};
-//! # fn bare<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Requester)
+//! # fn bare<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Requester)
 //! # where
-//! #     B: Prepare + RoutedOps + BestTokens + ChooseTokens,
+//! #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens>,
 //! # {
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
-//!     .using_backend(backend)
+//!     .on(gpu)
 //!     .with_experts(|experts| experts.provided_by(link))
 //!     .build();
 //! # }
@@ -136,12 +169,12 @@
 //! And a rank that serves experts builds no engine:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+//! # use rheon::{Dense, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 //! # use rheon::{testing::{MadeUpRouted, RoutedOps}, transport::inproc::Server};
-//! # fn serving<B: Prepare + RoutedOps>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) {
+//! # fn serving<D: Opens<Backend: RoutedOps>>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) {
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
-//!     .using_backend(backend)
+//!     .on(gpu)
 //!     .serving_over(link)
 //!     .build();
 //! # }
@@ -179,6 +212,8 @@ use rheon_core::{
     prepare::{Hold as _, Prepare},
 };
 use rheon_decoder::spec::{Choices, ExpertsChoice, RoutedKind, Spec};
+use rheon_devices::Devices;
+pub use rheon_devices::Opens;
 use rheon_experts::Recording;
 use rheon_experts_ssd::{Reads as SourceReads, RowReads};
 use rheon_layers::{
@@ -191,6 +226,7 @@ use rheon_parallel_expert::{
 use rheon_predict::Accuracy;
 use rheon_sample::TokenEngine;
 use rheon_settings::Settings;
+use rheon_topology::{Device, DeviceRef, InMemory};
 use rheon_transport::{Requests, Serves as _};
 use serde_json::{Value, json};
 
@@ -239,7 +275,7 @@ impl Engine {
         Builder {
             model,
             tensors: Unset,
-            backend: Unset,
+            device: Unset,
             role: RunsModel,
             text: NoText,
             experts: ExpertChoices {
@@ -255,12 +291,12 @@ impl Engine {
 /// A family's model `M`, and where its config comes from: its folder's `config.json`, or code. What [`Engine::for_model`] builds.
 pub struct OfFamily<M: Model>(ConfigSource<ConfigOf<M>>);
 
-/// A builder for the model `M` ([`OfFamily`] or a [`Spec`]), with its tensors `T`, its backend `Bk`, its rank's role `R`, its text files
+/// A builder for the model `M` ([`OfFamily`] or a [`Spec`]), with its tensors `T`, its device `V`, its rank's role `R`, its text files
 /// `X` and what is chosen about its experts, `E`, each collected but not yet used. A dense model has no use for the last.
-pub struct Builder<M, T, Bk, R, X = NoText, E = ExpertChoices> {
+pub struct Builder<M, T, V, R, X = NoText, E = ExpertChoices> {
     model: M,
     tensors: T,
-    backend: Bk,
+    device: V,
     role: R,
     text: X,
     experts: E,
@@ -313,8 +349,8 @@ impl<S, G, P> ExpertChoices<S, G, P> {
 /// A step not taken yet.
 pub struct Unset;
 
-/// A backend given.
-pub struct Backed<B>(B);
+/// The device that the model runs on, or on a rank that serves experts, those.
+pub struct On<D>(DeviceRef<D>);
 
 /// The rank that runs the model, alone or with others that run experts for it.
 pub struct RunsModel;
@@ -354,15 +390,15 @@ impl<M: Model> TextFiles<M> for NoText {
 pub mod step {
     /// A model's tensors: `with_tensors`.
     pub struct Tensors;
-    /// A backend: `using_backend`.
-    pub struct Backend;
+    /// A device: `on`.
+    pub struct Device;
 }
 
 /// What a builder's state holds once the step `S` is taken.
 #[diagnostic::on_unimplemented(
     message = "this builder has no {S} step yet",
     label = "taken before every step it needs",
-    note = "call `with_tensors(…)` and `using_backend(…)` before `build`"
+    note = "call `with_tensors(…)` and `on(…)` before `build`"
 )]
 pub trait Given<S> {
     /// What the step gave.
@@ -372,10 +408,10 @@ pub trait Given<S> {
     fn given(self) -> Self::Value;
 }
 
-impl<B> Given<step::Backend> for Backed<B> {
-    type Value = B;
+impl<D> Given<step::Device> for On<D> {
+    type Value = DeviceRef<D>;
 
-    fn given(self) -> B {
+    fn given(self) -> DeviceRef<D> {
         self.0
     }
 }
@@ -388,17 +424,17 @@ impl<T, F, D> Given<step::Tensors> for Tensors<'_, T, F, D> {
     }
 }
 
-impl<M, Bk, R, X, E> Builder<M, Unset, Bk, R, X, E> {
+impl<M, V, R, X, E> Builder<M, Unset, V, R, X, E> {
     /// Reads the model from `tensors`, which say the format they are stored in ([`Tensors::stored_as`]): a family's of its folder
     /// ([`Tensors::new`]), a composed model's of a folder or without one ([`Tensors::of`]).
     pub fn with_tensors<T: Listed, F: Form, D: Dir>(
         self,
         tensors: Tensors<'_, T, F, D>,
-    ) -> Builder<M, Tensors<'_, T, F, D>, Bk, R, X, E> {
+    ) -> Builder<M, Tensors<'_, T, F, D>, V, R, X, E> {
         Builder {
             model: self.model,
             tensors,
-            backend: self.backend,
+            device: self.device,
             role: self.role,
             text: self.text,
             experts: self.experts,
@@ -408,13 +444,14 @@ impl<M, Bk, R, X, E> Builder<M, Unset, Bk, R, X, E> {
 }
 
 impl<M, T, R, X, E> Builder<M, T, Unset, R, X, E> {
-    /// The backend of this rank's own device, which its settings prepare once they are read. It runs the model, but for the experts that a
-    /// provider has run elsewhere ([`provided_by`](ExpertChoices::provided_by)); or, on a rank that serves experts, those.
-    pub fn using_backend<B: Prepare>(self, backend: B) -> Builder<M, T, Backed<B>, R, X, E> {
+    /// Runs the model on `device`, a device of this host, but for the experts that a provider has run elsewhere
+    /// ([`provided_by`](ExpertChoices::provided_by)); or, on a rank that serves experts, runs those. It is opened and prepared as the
+    /// settings say once they are read, those at `devices.{its name}` over the host's.
+    pub fn on<D: Opens>(self, device: &Device<D, InMemory>) -> Builder<M, T, On<D>, R, X, E> {
         Builder {
             model: self.model,
             tensors: self.tensors,
-            backend: Backed(backend),
+            device: On(device.reference()),
             role: self.role,
             text: self.text,
             experts: self.experts,
@@ -435,7 +472,7 @@ impl HasExperts for Routed {}
 
 impl HasExperts for RoutedKind {}
 
-impl<M: Model, T, Bk, R, X, E> Builder<OfFamily<M>, T, Bk, R, X, E> {
+impl<M: Model, T, V, R, X, E> Builder<OfFamily<M>, T, V, R, X, E> {
     /// Runs the model of `config`, which its folder's `config.json`, if it has one, must read as: else the build fails, and
     /// `override_config` takes it. Its tensors are held to it as they are read, as to a config read.
     #[must_use]
@@ -458,20 +495,20 @@ impl<M: Model, T, Bk, R, X, E> Builder<OfFamily<M>, T, Bk, R, X, E> {
     }
 }
 
-impl<M: Kinded, T, Bk, R, X, S, G, P> Builder<M, T, Bk, R, X, ExpertChoices<S, G, P>> {
+impl<M: Kinded, T, V, R, X, S, G, P> Builder<M, T, V, R, X, ExpertChoices<S, G, P>> {
     /// Chooses what holds the model's experts on this rank, what guesses them, and on the rank that runs the model what provides the others:
     /// `choose` is given what is chosen so far, at first the builder's own choices.
     pub fn with_experts<S2, G2, P2>(
         self,
         choose: impl FnOnce(ExpertChoices<S, G, P>) -> ExpertChoices<S2, G2, P2>,
-    ) -> Builder<M, T, Bk, R, X, ExpertChoices<S2, G2, P2>>
+    ) -> Builder<M, T, V, R, X, ExpertChoices<S2, G2, P2>>
     where
         M::Kind: HasExperts,
     {
         Builder {
             model: self.model,
             tensors: self.tensors,
-            backend: self.backend,
+            device: self.device,
             role: self.role,
             text: self.text,
             experts: choose(self.experts),
@@ -494,17 +531,17 @@ impl<C: Choices> Kinded for Spec<C> {
     type Kind = <C::Experts as ExpertsChoice>::Kind;
 }
 
-impl<M: Kinded, T, Bk, E> Builder<M, T, Bk, RunsModel, NoText, E> {
+impl<M: Kinded, T, V, E> Builder<M, T, V, RunsModel, NoText, E> {
     /// This rank serves experts to the rank that routes, over the link that `link` makes once the backend is prepared
     /// ([`MakeServing`]).
-    pub fn serving_over<L>(self, link: L) -> Builder<M, T, Bk, ServingOver<L>, NoText, E>
+    pub fn serving_over<L>(self, link: L) -> Builder<M, T, V, ServingOver<L>, NoText, E>
     where
         M::Kind: HasExperts,
     {
         Builder {
             model: self.model,
             tensors: self.tensors,
-            backend: self.backend,
+            device: self.device,
             role: ServingOver(link),
             text: self.text,
             experts: self.experts,
@@ -513,7 +550,7 @@ impl<M: Kinded, T, Bk, E> Builder<M, T, Bk, RunsModel, NoText, E> {
     }
 }
 
-impl<M, T, Bk, R, X, E> Builder<M, T, Bk, R, X, E> {
+impl<M, T, V, R, X, E> Builder<M, T, V, R, X, E> {
     /// Each part reads its own of `settings`, and has its defaults for what they don't give.
     #[must_use]
     pub fn with_settings(mut self, settings: Settings) -> Self {
@@ -542,25 +579,26 @@ pub trait Builds<Ready> {
     fn build(self) -> BuildResult<Ready>;
 }
 
-impl<M, T, Bk, R, X, E> Builds<R::Ready> for Builder<M, T, Bk, R, X, E>
+impl<M, T, V, R, X, E> Builds<R::Ready> for Builder<M, T, V, R, X, E>
 where
     T: Given<step::Tensors>,
-    Bk: Given<step::Backend>,
-    R: Build<Bk::Value, M, T::Value, X, E>,
+    V: Given<step::Device>,
+    R: Build<V::Value, M, T::Value, X, E>,
 {
     fn build(self) -> BuildResult<R::Ready> {
-        let (backend, tensors) = (self.backend.given(), self.tensors.given());
+        let (device, tensors) = (self.device.given(), self.tensors.given());
         let (settings, text, experts) = (self.settings, self.text, self.experts);
-        (self.role).build(self.model, backend, tensors, settings, text, experts)
+        (self.role).build(self.model, device, tensors, settings, text, experts)
     }
 }
 
-impl<M, T, F, B, L, S, G>
-    Builder<OfFamily<M>, Tensors<'_, T, F>, Backed<B>, ServingOver<L>, NoText, ExpertChoices<S, G>>
+impl<M, T, F, D, B, L, S, G>
+    Builder<OfFamily<M>, Tensors<'_, T, F>, On<D>, ServingOver<L>, NoText, ExpertChoices<S, G>>
 where
     M: family::Told<F::Quant>,
     T: Listed,
     F: Form,
+    D: Opens<Backend = B>,
     B: Prepare,
 {
     /// Serves this rank's experts to the rank that routes until it stops: everything this rank knows of its own first, then the link;
@@ -575,14 +613,17 @@ where
     {
         let ServingOver(link) = self.role;
         let (tensors, mut settings) = (self.tensors, self.settings);
-        let settings =
-            RoutedSettings::<B, M, (S::Settings, G::Settings, L::Settings)>::read(&mut settings)?;
+        let On(device) = self.device;
+        let settings = RoutedSettings::<B, M, (S::Settings, G::Settings, L::Settings)>::read(
+            &mut settings,
+            device.id(),
+        )?;
         let (stored, guessing, linking) = &settings.parts;
         tensors.read_by::<M>()?;
         let OfFamily(config) = self.model;
         let (said, level) = ((config, &settings.options), settings.build.validation);
         let own = RankFiles::<M, F::Quant, T, _>::serving(&tensors, said, level)?;
-        let made = self.backend.0.prepare(&settings.backend)?;
+        let made = opened(&device, &settings.backend)?;
         let parts = (stored, guessing, linking);
         serve(&own, made, parts, link, self.experts)
     }
@@ -611,12 +652,12 @@ pub trait RoutedBackend<X: Experts>: ExpertBackend<X> + BestTokens {}
 
 impl<B: ExpertBackend<X> + BestTokens, X: Experts> RoutedBackend<X> for B {}
 
-/// A role a builder builds an engine for, on backend `B` for the model `M` of the tensors `T`.
+/// A role a builder builds an engine for, on the device that `D` stands for ([`DeviceRef`]), for the model `M` of the tensors `T`.
 #[diagnostic::on_unimplemented(
-    message = "a builder whose rank is `{Self}` doesn't build an engine of this model on this backend",
-    note = "a rank that serves experts ends with `serve_experts()`; a provider of experts (`provided_by`) needs a model with routed experts, and links one that ranks can compare; a family's model reads its folder (`Tensors::new`); the model must load on the backend"
+    message = "a builder whose rank is `{Self}` doesn't build an engine of this model on this device",
+    note = "a rank that serves experts ends with `serve_experts()`; a provider of experts (`provided_by`) needs a model with routed experts, and links one that ranks can compare; a family's model reads its folder (`Tensors::new`); the model must load on the device's backend"
 )]
-pub trait Build<B, M, T, X, E> {
+pub trait Build<D, M, T, X, E> {
     /// What it builds.
     type Ready;
 
@@ -624,7 +665,7 @@ pub trait Build<B, M, T, X, E> {
     fn build(
         self,
         model: M,
-        backend: B,
+        device: D,
         tensors: T,
         settings: Settings,
         text: X,
@@ -634,14 +675,14 @@ pub trait Build<B, M, T, X, E> {
 
 /// Whether a model is dense or routes to experts: how the rank that runs it builds, of tensors `T` stored as `F` says, reading its text files as `X`
 /// says, with what `E` chooses about its experts.
-pub trait Kind<'a, B, M: Model, T, F, X, E> {
+pub trait Kind<'a, D, M: Model, T, F, X, E> {
     /// What it builds.
     type Ready;
 
     /// Builds it, of the config `config` selects.
     fn built(
         config: ConfigSource<ConfigOf<M>>,
-        backend: B,
+        device: DeviceRef<D>,
         tensors: Tensors<'a, T, F>,
         settings: Settings,
         text: X,
@@ -655,23 +696,23 @@ pub struct Dense;
 /// A model with routed experts.
 pub struct Routed;
 
-impl<'a, B, M, T, F, X, E> Build<B, OfFamily<M>, Tensors<'a, T, F>, X, E> for RunsModel
+impl<'a, D, M, T, F, X, E> Build<DeviceRef<D>, OfFamily<M>, Tensors<'a, T, F>, X, E> for RunsModel
 where
     M: Model,
-    M::Kind: Kind<'a, B, M, T, F, X, E>,
+    M::Kind: Kind<'a, D, M, T, F, X, E>,
 {
-    type Ready = <M::Kind as Kind<'a, B, M, T, F, X, E>>::Ready;
+    type Ready = <M::Kind as Kind<'a, D, M, T, F, X, E>>::Ready;
 
     fn build(
         self,
         OfFamily(config): OfFamily<M>,
-        backend: B,
+        device: DeviceRef<D>,
         tensors: Tensors<'a, T, F>,
         settings: Settings,
         text: X,
         experts: E,
     ) -> BuildResult<Self::Ready> {
-        M::Kind::built(config, backend, tensors, settings, text, experts)
+        M::Kind::built(config, device, tensors, settings, text, experts)
     }
 }
 
@@ -692,7 +733,7 @@ pub struct ReadyOn<B: Prepare, A: Drive<B>, X = ()> {
     engine: EngineOn<B, A>,
     tables: Tables,
     text: X,
-    hold: B::Hold,
+    devices: Devices,
 }
 
 /// A dense model's engine, ready, with what it read of its text files.
@@ -706,10 +747,10 @@ where
     <A::State as SequenceState>::Checkpoint: Clone,
     Slot: ChoosingOn<B>,
 {
-    /// The engine of `loaded` on `backend`, kept as `hold`, its tables those `tables` opened, with `settings`, choosing on the device if
+    /// The engine of `loaded` on `backend`, kept open by `devices`, its tables those `tables` opened, with `settings`, choosing on the device if
     /// `on_device`; with `text`.
     fn new(
-        (backend, hold): (Arc<B>, B::Hold),
+        (backend, devices): (Arc<B>, Devices),
         (loaded, tables): (Loaded<B, A>, &DiskTables),
         (settings, on_device): (rheon_sched_single::Settings, bool),
         text: X,
@@ -735,13 +776,14 @@ where
             engine: engine.choosing(on_device.then_some(OnDevice)),
             tables: tables.tables().clone(),
             text,
-            hold,
+            devices,
         })
     }
 }
 
-impl<'a, B, M, T, F, X, E> Kind<'a, B, M, T, F, X, E> for Dense
+impl<'a, D, B, M, T, F, X, E> Kind<'a, D, M, T, F, X, E> for Dense
 where
+    D: Opens<Backend = B>,
     B: Prepare + BestTokens + ReadBack,
     M: LoadDense<B, F::Quant>,
     T: Listed,
@@ -755,19 +797,19 @@ where
 
     fn built(
         config: ConfigSource<ConfigOf<M>>,
-        backend: B,
+        device: DeviceRef<D>,
         tensors: Tensors<'a, T, F>,
         mut settings: Settings,
         text: X,
         _: E,
     ) -> BuildResult<Self::Ready> {
-        let settings = DenseSettings::<B, M>::read(&mut settings)?;
+        let settings = DenseSettings::<B, M>::read(&mut settings, device.id())?;
         let options = &settings.options;
         tensors.read_by::<M>()?;
         let chosen = tensors.chosen::<M>(config, options)?;
         let text = text.read(tensors.dir, &chosen)?;
         let tables = sections::opener(settings.tables.as_ref(), Some(tensors.dir))?;
-        let (backend, hold) = backend.prepare(&settings.backend)?;
+        let (backend, devices) = opened(&device, &settings.backend)?;
 
         let ending = chosen.ending(tensors.dir);
         let Chosen {
@@ -781,7 +823,12 @@ where
         X::agrees(&text, engine_settings.ends_for(model_ends))?;
         let on_device = settings.engine.choose_on_device;
         let loaded = (loaded, &tables);
-        ReadyOn::new((backend, hold), loaded, (engine_settings, on_device), text)
+        ReadyOn::new(
+            (backend, devices),
+            loaded,
+            (engine_settings, on_device),
+            text,
+        )
     }
 }
 
@@ -803,9 +850,11 @@ impl<B: Prepare, A: Drive<B>, X> ReadyOn<B, A, X> {
 
     /// Ends it after a run that came to `outcome`, then what its backend kept: the run's failure first, then the hold's.
     pub fn finish<R>(self, outcome: Result<R>) -> Result<R> {
-        let Self { engine, hold, .. } = self;
+        let Self {
+            devices, engine, ..
+        } = self;
         drop(engine);
-        hold.after(outcome)
+        devices.after(outcome)
     }
 }
 
@@ -841,10 +890,9 @@ type RoutingRank<B, M, Q, T, R, S, G> = Routing<
     Slot,
 >;
 
-/// What a rank keeps while it runs: the backend, what the backend keeps, the catalog, and its store `S`.
-struct Host<B: Prepare, X: Experts, S> {
+/// What a rank keeps while it runs: the backend, the catalog, and its store `S`.
+struct Host<B: Backend, X: Experts, S> {
     backend: Arc<B>,
-    hold: B::Hold,
     catalog: Arc<ExpertCatalog<X>>,
     /// Last, so that if its recording isn't saved before, it saves what the rest let go of.
     made: Made<S>,
@@ -866,6 +914,8 @@ where
     tables: Tables,
     text: X,
     host: Host<B, M::Experts, S::Store>,
+    /// Last, as all of the others work on them.
+    devices: Devices,
 }
 
 /// A rank alone, ready.
@@ -944,15 +994,16 @@ where
     /// hold's. Callers with another error type can pass a typed abort signal as `outcome` and return their own error first.
     /// The command line does this to keep local file and request details off the links.
     pub fn finish<O>(self, outcome: Result<O>) -> Result<O> {
+        // Unwinding drops what is bound last first: the devices end after all that works on them.
         let Self {
-            routing,
-            guesses,
+            devices,
             host,
+            guesses,
+            routing,
             ..
         } = self;
         let Host {
             backend,
-            hold,
             catalog,
             made,
         } = host;
@@ -962,7 +1013,7 @@ where
 
         // What the backend kept ends last, once the engine and the store are let go of.
         drop((backend, catalog, made));
-        hold.after(finished.and_then(|outcome| saved.map(|()| outcome)))
+        devices.after(finished.and_then(|outcome| saved.map(|()| outcome)))
     }
 }
 
@@ -992,8 +1043,9 @@ where
     }
 }
 
-impl<'a, B, M, T, F, X, S, G, P> Kind<'a, B, M, T, F, X, ExpertChoices<S, G, P>> for Routed
+impl<'a, D, B, M, T, F, X, S, G, P> Kind<'a, D, M, T, F, X, ExpertChoices<S, G, P>> for Routed
 where
+    D: Opens<Backend = B>,
     B: RoutedBackend<M::Experts>,
     M: LoadRouted<B, F::Quant> + FromFolder<F::Quant>,
     T: Listed + 'a,
@@ -1012,7 +1064,7 @@ where
 
     fn built(
         config: ConfigSource<ConfigOf<M>>,
-        backend: B,
+        device: DeviceRef<D>,
         tensors: Tensors<'a, T, F>,
         mut settings: Settings,
         text: X,
@@ -1024,10 +1076,12 @@ where
             provider,
         } = experts;
         provider.check()?;
-        let settings =
-            RoutedSettings::<B, M, (S::Settings, G::Settings, P::Settings)>::read(&mut settings)?;
+        let settings = RoutedSettings::<B, M, (S::Settings, G::Settings, P::Settings)>::read(
+            &mut settings,
+            device.id(),
+        )?;
         let tables = sections::opener(settings.tables.as_ref(), Some(tensors.dir))?;
-        let made = backend.prepare(&settings.backend)?;
+        let made = opened(&device, &settings.backend)?;
         let (_, _, providing) = &settings.parts;
         with_provider(made, provider, providing, |made, stage| {
             tensors.read_by::<M>()?;
@@ -1045,6 +1099,16 @@ where
             routing::<B, M, F::Quant, T, _, P, _, S, G>(&own, parts, made, stage, text, chosen)
         })
     }
+}
+
+/// The backend of `device`, opened and prepared as `settings` say, and what has it open: the devices of this start, which end last.
+fn opened<D: Opens>(
+    device: &DeviceRef<D>,
+    settings: &<D::Backend as Prepare>::Settings,
+) -> Result<(Arc<D::Backend>, Devices)> {
+    let mut devices = Devices::new();
+    let backend = devices.open(device, settings)?;
+    Ok((backend, devices))
 }
 
 /// How far a provider has come: started, `S`, or at work, `R`.
@@ -1078,12 +1142,12 @@ impl<S, R> Stage<S, R> {
 }
 
 /// What `built` makes over `provider`, started with `settings` on the backend that `made` prepared. If it fails, the provider is given
-/// up, however far it has come.
+/// up, however far it has come, and then the devices are let go of, unless `built` took them.
 fn with_provider<B, E, P, Ready>(
-    made: (Arc<B>, B::Hold),
+    (backend, mut devices): (Arc<B>, Devices),
     provider: P,
     settings: &P::Settings,
-    built: impl FnOnce((Arc<B>, B::Hold), &mut Stage<P::Started, P::Running>) -> BuildResult<Ready>,
+    built: impl FnOnce((Arc<B>, &mut Devices), &mut Stage<P::Started, P::Running>) -> BuildResult<Ready>,
 ) -> BuildResult<Ready>
 where
     B: Prepare,
@@ -1092,8 +1156,8 @@ where
 {
     // After the backend, whose memory a link's small channel may use; before the model is read, so that a model that fails lets the
     // other ranks go.
-    let mut stage = Stage::Started(provider.start(&made.0, settings)?);
-    built(made, &mut stage).inspect_err(|error| {
+    let mut stage = Stage::Started(provider.start(&backend, settings)?);
+    built((backend, &mut devices), &mut stage).inspect_err(|error| {
         let why = error.to_string();
         match stage {
             Stage::Started(started) => P::give_up(started, &why),
@@ -1400,7 +1464,7 @@ fn routing<'a, B, M, Q, T, W, P, X, S, G>(
         &(S::Settings, G::Settings, P::Settings),
         (&EngineSettings, &DiskTables),
     ),
-    (backend, hold): (Arc<B>, B::Hold),
+    (backend, devices): (Arc<B>, &mut Devices),
     stage: &mut Stage<P::Started, P::Running>,
     (ending, text, agrees): (Ending<'_>, X, fn(&X, &[u32]) -> BuildResult<()>),
     makes: (S, G),
@@ -1439,7 +1503,6 @@ where
     let provider = stage.run(|started| P::run(started, own, &backend, &catalog, &placement))?;
     let host = Host {
         backend,
-        hold,
         catalog,
         made,
     };
@@ -1456,6 +1519,7 @@ where
         tables,
         text,
         host,
+        devices: mem::take(devices),
     })
 }
 
@@ -1536,7 +1600,7 @@ pub struct Served {
 /// the serving's failure first, then the hold's.
 fn serve<'a, B, M, Q, T, W, L, S, G>(
     own: &RankFiles<'a, M, Q, T, W>,
-    (backend, hold): (Arc<B>, B::Hold),
+    (backend, devices): (Arc<B>, Devices),
     settings: (&S::Settings, &G::Settings, &L::Settings),
     link: L,
     experts: ExpertChoices<S, G>,
@@ -1554,7 +1618,7 @@ where
 {
     let served = serve_on(own, &backend, settings, link, experts);
     drop(backend);
-    let finished = hold.finish();
+    let finished = devices.finish();
     let served = served?;
     finished?;
     Ok(served)
@@ -1653,9 +1717,9 @@ where
     })
 }
 
-impl<M: Model, T, Bk, E> Builder<OfFamily<M>, T, Bk, RunsModel, NoText, E> {
+impl<M: Model, T, V, E> Builder<OfFamily<M>, T, V, RunsModel, NoText, E> {
     /// Text in and out through the model's chat format, read from its folder.
-    pub fn with_text(self) -> Builder<OfFamily<M>, T, Bk, RunsModel, FromText, E>
+    pub fn with_text(self) -> Builder<OfFamily<M>, T, V, RunsModel, FromText, E>
     where
         M: HasText,
     {
@@ -1666,7 +1730,7 @@ impl<M: Model, T, Bk, E> Builder<OfFamily<M>, T, Bk, RunsModel, NoText, E> {
     pub fn with_text_from(
         self,
         dir: impl Into<PathBuf>,
-    ) -> Builder<OfFamily<M>, T, Bk, RunsModel, FromText, E>
+    ) -> Builder<OfFamily<M>, T, V, RunsModel, FromText, E>
     where
         M: HasText,
     {
@@ -1674,7 +1738,7 @@ impl<M: Model, T, Bk, E> Builder<OfFamily<M>, T, Bk, RunsModel, NoText, E> {
     }
 
     /// Raw text in and out through the model's tokenizer alone, read from its folder with the generation settings that choose.
-    pub fn with_tokenizer(self) -> Builder<OfFamily<M>, T, Bk, RunsModel, FromTokenizer, E>
+    pub fn with_tokenizer(self) -> Builder<OfFamily<M>, T, V, RunsModel, FromTokenizer, E>
     where
         M: HasTokenizer,
     {
@@ -1685,18 +1749,18 @@ impl<M: Model, T, Bk, E> Builder<OfFamily<M>, T, Bk, RunsModel, NoText, E> {
     pub fn with_tokenizer_from(
         self,
         dir: impl Into<PathBuf>,
-    ) -> Builder<OfFamily<M>, T, Bk, RunsModel, FromTokenizer, E>
+    ) -> Builder<OfFamily<M>, T, V, RunsModel, FromTokenizer, E>
     where
         M: HasTokenizer,
     {
         self.text(FromTokenizer(Some(dir.into())))
     }
 
-    fn text<Y>(self, text: Y) -> Builder<OfFamily<M>, T, Bk, RunsModel, Y, E> {
+    fn text<Y>(self, text: Y) -> Builder<OfFamily<M>, T, V, RunsModel, Y, E> {
         Builder {
             model: self.model,
             tensors: self.tensors,
-            backend: self.backend,
+            device: self.device,
             role: self.role,
             text,
             experts: self.experts,
@@ -1928,5 +1992,138 @@ where
 
     fn recording(&self) -> Option<Arc<Recording>> {
         Self::recording(self)
+    }
+}
+
+#[cfg(all(test, feature = "backend-cpu"))]
+mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use rheon_backend_cpu::Backend;
+    use rheon_core::{Dense, Set, TensorFile, prepare};
+    use rheon_layers::moe::{ByParts, Swiglu};
+
+    use super::*;
+    use crate::testing::device_of;
+
+    /// What has ended, in order.
+    #[derive(Clone, Default)]
+    struct Ended(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Ended {
+        fn tell(&self, what: &'static str) {
+            self.all().push(what);
+        }
+
+        fn all(&self) -> MutexGuard<'_, Vec<&'static str>> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    /// Kept by a device.
+    struct Kept(Ended);
+
+    impl prepare::Hold for Kept {
+        fn finish(self) -> Result<()> {
+            self.0.tell("device");
+            Ok(())
+        }
+    }
+
+    /// Files that nothing reads.
+    struct NoFiles(TensorFile);
+
+    impl OwnExperts for NoFiles {
+        type Experts = Set<Swiglu, Dense, ByParts>;
+
+        fn catalog(&self) -> Result<ExpertCatalog<Self::Experts>> {
+            Err(Error::Abandoned)
+        }
+
+        fn tensors(&self) -> &impl TensorSource {
+            &self.0
+        }
+    }
+
+    /// Provides nothing, and tells when it is given up.
+    struct Telling(Ended);
+
+    impl ExpertProvider<Backend, NoFiles> for Telling {
+        type Settings = ();
+        type Started = Ended;
+        type Running = ();
+
+        fn start(self, _: &Arc<Backend>, (): &()) -> BuildResult<Ended> {
+            Ok(self.0)
+        }
+
+        fn targets(
+            _: &mut Ended,
+            own: &NoFiles,
+        ) -> BuildResult<Targets<<NoFiles as OwnExperts>::Experts>> {
+            let held = Vec::new();
+            let catalog = own.catalog()?;
+            Ok(Targets { catalog, held })
+        }
+
+        fn assign(
+            _: &mut Ended,
+            _: &ExpertCatalog<<NoFiles as OwnExperts>::Experts>,
+            _: &[Held],
+            (): &(),
+        ) -> Result<placement::Owners> {
+            Err(Error::Abandoned)
+        }
+
+        fn run(
+            _: Ended,
+            _: &NoFiles,
+            _: &Arc<Backend>,
+            _: &Arc<ExpertCatalog<<NoFiles as OwnExperts>::Experts>>,
+            _: &Placement,
+        ) -> BuildResult<()> {
+            Ok(())
+        }
+
+        fn give_up(started: Ended, _: &str) {
+            started.tell("provider");
+        }
+    }
+
+    /// The backend of a device, and what has it open and tells `ended` when it ends.
+    fn on_device(ended: &Ended) -> (Arc<Backend>, Devices) {
+        let mut devices = Devices::new();
+        let device = device_of(Backend::new());
+        devices.keeping(&device.reference(), Kept(ended.clone()));
+        (Arc::new(Backend::new()), devices)
+    }
+
+    /// A build that fails lets its provider go before what its devices keep ends, as the provider may still work there.
+    #[test]
+    fn devices_end_after_the_provider_of_a_build_that_fails() {
+        let ended = Ended::default();
+        let provider = Telling(ended.clone());
+        let built = with_provider(
+            on_device(&ended),
+            provider,
+            &(),
+            |_, _| -> BuildResult<()> { Err(Error::Abandoned.into()) },
+        );
+        assert!(built.is_err());
+        assert_eq!(*ended.all(), ["provider", "device"]);
+    }
+
+    /// One that succeeds has them, and nothing has ended.
+    #[test]
+    fn an_engine_that_is_built_takes_its_devices() {
+        let ended = Ended::default();
+        let provider = Telling(ended.clone());
+        let taken = with_provider(on_device(&ended), provider, &(), |(_, devices), _| {
+            Ok(mem::take(devices))
+        });
+        let taken = taken.unwrap();
+        assert!(ended.all().is_empty());
+        taken.after(Ok(())).unwrap();
+        assert_eq!(*ended.all(), ["device"]);
     }
 }

@@ -131,7 +131,7 @@ fn every_setting_of_a_rotation_is_read_or_another_ones() {
         .collect();
     let document = with(&json!({ "rope_parameters": table }));
     let Read { unread, .. } = strictly::<Config>(&document).unwrap();
-    let others = OTHER_ROTATIONS.map(|name| format!("rope_parameters.?.{name}"));
+    let others = OTHER_ROTATIONS.map(|name| format!("rope_parameters.{name}"));
     assert_eq!(names(unread.iter().map(|n| &**n)), BTreeSet::from(others));
 }
 

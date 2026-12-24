@@ -25,7 +25,7 @@ As `tests/shift.rs` composes a model of shifts, each with rheon's gated feed, pl
 
 ```rust,ignore
 use composed::{Shift, ShiftSpec};
-use rheon::{Dense, Engine, cpu::Backend, decoder::spec::{Composed, Spec}, family::Tensors};
+use rheon::{Dense, Engine, cluster::{Cpu, Host}, decoder::spec::{Composed, Spec}, family::Tensors};
 
 let spec = Spec::<Composed<Shift>>::new(hidden)
     .joins(plain)
@@ -36,9 +36,10 @@ let spec = Spec::<Composed<Shift>>::new(hidden)
         layer.token_mixer(ShiftSpec::default(), "shift").after("input_layernorm");
         layer.feed(feed.clone(), "mlp").after("post_attention_layernorm");
     });
+let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::composed(spec)
     .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .build()?;
 ```
 

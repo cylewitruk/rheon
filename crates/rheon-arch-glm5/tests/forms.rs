@@ -13,12 +13,12 @@ use rheon::{
         LinkedExperts,
         tensors::{VisitForm, find_form},
     },
-    cpu::Backend,
     family::{Migrate as _, Tensors},
     quant_mlx::{Affine, AffineParams},
     safetensors::{Checkpoint, Safetensors},
     settings::{Layers, Settings},
     testing::{
+        cores,
         forms::{copies, folder, paletted, renamed, stacked},
         picks,
     },
@@ -54,7 +54,7 @@ macro_rules! says {
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<$form>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings())
             .build()
             .unwrap();
@@ -132,7 +132,7 @@ fn a_stacked_folders_experts_are_copied_under_the_familys_names() {
         .unwrap();
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(opened)
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings.settings().unwrap())
         .build()
         .unwrap();
@@ -168,14 +168,14 @@ fn a_rank_serves_from_a_folder_of_experts_and_routers_alone() {
             let serving = scope.spawn(|| {
                 Engine::for_model::<Glm5>()
                     .with_tensors(Tensors::new(&helper.0, &helper_tensors).stored_as::<Dense>())
-                    .using_backend(Backend::new())
+                    .on(&cores())
                     .with_settings(settings())
                     .serving_over(answers)
                     .serve_experts()
             });
             let mut ready = Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(&lead.0, &lead_tensors).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings())
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()
@@ -201,14 +201,14 @@ macro_rules! two_say {
             let serving = scope.spawn(|| {
                 Engine::for_model::<Glm5>()
                     .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<$form>())
-                    .using_backend(Backend::new())
+                    .on(&cores())
                     .with_settings(settings())
                     .serving_over(answers)
                     .serve_experts()
             });
             let built = Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<$form>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings())
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build();
@@ -463,7 +463,7 @@ fn copies_open_wherever_their_folder_keeps_the_model() {
                     .unwrap();
                 let built = Engine::for_model::<Glm5>()
                     .with_tensors(Tensors::new(&model.0, &tensors).stored_as::<Dense>())
-                    .using_backend(Backend::new())
+                    .on(&cores())
                     .with_settings(settings.settings().unwrap())
                     .build();
                 let mut ready = built.unwrap_or_else(|error| panic!("{case} beside {to}: {error}"));
@@ -533,7 +533,7 @@ fn options_that_guess_migrate_a_folder_without_a_layer_that_does() {
     let drafting = layers().change("model.drafts=true").unwrap();
     let got = Engine::for_model::<Glm5>()
         .with_tensors(opened)
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(drafting.settings().unwrap())
         .build()
         .map(drop);

@@ -40,14 +40,15 @@ From `tests/made_up.rs` and `tests/made_up_routed.rs`, over the made-up family; 
 
 ```rust,ignore
 use rheon::{
-    Dense, Engine, cpu::Backend, family::Tensors, safetensors::Checkpoint, settings::Layers,
+    Dense, Engine, cluster::{Cpu, Host}, family::Tensors, safetensors::Checkpoint, settings::Layers,
     testing::{MadeUp, picks},
 };
 
 let tensors = Checkpoint::read(&dir)?;
+let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<MadeUp>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .with_settings(Layers::new().change("engine.chunk=3")?.settings()?)
     .build()?;
 let got = picks(ready.engine(), &PROMPT, NEW);
@@ -61,14 +62,14 @@ let (requester, server) = inproc::link();
 // On a thread of its own:
 Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Dense>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .with_settings(helper_settings)
     .serving_over(server)
     .serve_experts()?;
 // Here:
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .with_settings(lead_settings)
     .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
     .build()?;
@@ -81,7 +82,7 @@ A model composed in code, over tensors in memory (`tests/composed.rs`):
 ```rust,ignore
 let mut ready = Engine::composed(spec)
     .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .build()?;
 ```
 

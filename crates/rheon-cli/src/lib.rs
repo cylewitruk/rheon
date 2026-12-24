@@ -16,11 +16,15 @@ use std::{
     sync::mpsc,
 };
 
+#[cfg(all(target_os = "linux", feature = "backend-cuda"))]
+use rheon::cluster::Cuda;
+#[cfg(target_os = "macos")]
+use rheon::cluster::Metal;
 use rheon::{
     Architecture, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
     builder::{
-        DenseEngine, LinkedExperts, MakeRequesting, MakeServing, RoutedBackend, RoutedEngine,
-        RoutedModel, Slot, Unlinked,
+        DenseEngine, LinkedExperts, MakeRequesting, MakeServing, Opens, RoutedBackend,
+        RoutedEngine, RoutedModel, Slot, Unlinked,
         detect::{self, Visit},
         placement::ByUse,
         provider::LinkedTo,
@@ -29,6 +33,7 @@ use rheon::{
         text::HasText,
     },
     chat::{Defaults, Format as _},
+    cluster::{Cpu, Device, Host, InMemory, Local},
     cpu,
     family::{
         self, ExpertSource, Family, LoadDense, LoadRouted, Migrate as MigrateExperts, Model as _,
@@ -212,13 +217,21 @@ impl Head {
     }
 }
 
+/// The host that the program runs on.
+fn this_host() -> Host<Local> {
+    Host::local("host")
+}
+
 /// A backend the program runs on.
 pub trait Platform: Prepare + Sized + 'static {
     /// What makes the link its ranks connect by, at either end.
     type Link: MakeRequesting<Self> + MakeServing<Self> + Send;
 
-    /// The backend.
-    fn make() -> rheon::Result<Self>;
+    /// What drives the device that it runs on.
+    type Driver: Opens<Backend = Self>;
+
+    /// The device.
+    fn device() -> Device<Self::Driver, InMemory>;
 
     /// What makes the link; none for a backend whose ranks run alone.
     fn link() -> Option<Self::Link>;
@@ -233,9 +246,11 @@ pub trait Platform: Prepare + Sized + 'static {
 #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
 impl Platform for rheon::cuda::Backend {
     type Link = CopiedRdma;
+    type Driver = Cuda;
 
-    fn make() -> rheon::Result<Self> {
-        Self::new()
+    fn device() -> Device<Cuda, InMemory> {
+        let gpu = this_host().device("gpu").driven_by(Cuda::ordinal(0));
+        gpu.own_memory()
     }
 
     fn link() -> Option<Self::Link> {
@@ -245,9 +260,10 @@ impl Platform for rheon::cuda::Backend {
 
 impl Platform for cpu::Backend {
     type Link = Unlinked;
+    type Driver = Cpu;
 
-    fn make() -> rheon::Result<Self> {
-        Ok(Self::new())
+    fn device() -> Device<Cpu, InMemory> {
+        this_host().device("cores").driven_by(Cpu).host_memory()
     }
 
     fn link() -> Option<Unlinked> {
@@ -258,9 +274,10 @@ impl Platform for cpu::Backend {
 #[cfg(target_os = "macos")]
 impl Platform for rheon::metal::Backend {
     type Link = ThunderboltRdma;
+    type Driver = Metal;
 
-    fn make() -> rheon::Result<Self> {
-        Self::new()
+    fn device() -> Device<Metal, InMemory> {
+        this_host().device("gpu").driven_by(Metal).host_memory()
     }
 
     fn link() -> Option<ThunderboltRdma> {
@@ -592,7 +609,7 @@ macro_rules! routed {
     ($model:ty) => {
         impl<B: Platform> Configured<B> for $model {
             fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure> {
-                let build = RoutedSettings::<B, Self>::read(settings)?;
+                let build = RoutedSettings::<B, Self>::read(settings, B::device().reference().id())?;
                 // Its migration's too, so that one file serves every command.
                 settings.section::<MigrateSettings>()?;
                 let store = build.parts.store;
@@ -630,7 +647,7 @@ macro_rules! routed {
             ) -> Result<(), Failure> {
                 let builder = Engine::for_model::<Self>()
                     .with_tensors(opened(&run.model, tensors).stored_as::<Q>())
-                    .using_backend(B::make()?)
+                    .on(&B::device())
                     .with_settings(settings);
                 let routed = if run.role == Role::Alone { None } else { K::routed()? };
                 match (run.role, routed) {
@@ -678,7 +695,7 @@ macro_rules! routed {
                         serve::made(tensors, &ends, &text, |tensors| {
                             Ok(Engine::for_model::<Self>()
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
-                                .using_backend(B::make()?)
+                                .on(&B::device())
                                 .with_settings(settings)
                                 .with_experts(|experts| {
                                     experts.provided_by(LinkedExperts::over(links).placed_by(ByUse))
@@ -693,7 +710,7 @@ macro_rules! routed {
                         serve::made(tensors, &ends, &text, |tensors| {
                             Ok(Engine::for_model::<Self>()
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
-                                .using_backend(B::make()?)
+                                .on(&B::device())
                                 .with_settings(settings)
                                 .with_experts(|experts| {
                                     experts.provided_by(LinkedExperts::over(link).placed_by(ByUse))
@@ -705,7 +722,7 @@ macro_rules! routed {
                         serve::made(tensors, &ends, &text, |tensors| {
                             Ok(Engine::for_model::<Self>()
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
-                                .using_backend(B::make()?)
+                                .on(&B::device())
                                 .with_settings(settings)
                                 .build()?)
                         })
@@ -745,7 +762,7 @@ macro_rules! dense {
     ($model:ty, $text:ident) => {
         impl<B: Platform> Configured<B> for $model {
             fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure> {
-                let build = DenseSettings::<B, Self>::read(settings)?;
+                let build = DenseSettings::<B, Self>::read(settings, B::device().reference().id())?;
                 let files = Files {
                     reads: Vec::new(),
                     routing_reads: Vec::new(),
@@ -777,7 +794,7 @@ macro_rules! dense {
                 }
                 let builder = Engine::for_model::<Self>()
                     .with_tensors(opened(&run.model, tensors).stored_as::<Q>())
-                    .using_backend(B::make()?)
+                    .on(&B::device())
                     .with_settings(settings);
                 paths!(builder, run, head, io, $text)
             }
@@ -815,7 +832,7 @@ macro_rules! dense {
             serve::made(tensors, &ends, &text, |tensors| {
                 Ok(Engine::for_model::<Self>()
                     .with_tensors(opened(&model, tensors).stored_as::<$q>())
-                    .using_backend(B::make()?)
+                    .on(&B::device())
                     .with_settings(settings)
                     .build()?)
             })

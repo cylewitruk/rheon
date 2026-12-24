@@ -23,7 +23,7 @@ use rheon::{
     prepare::{BackendSettings, Hold, Prepare},
     safetensors::Checkpoint,
     settings::{self, Layers, Settings},
-    testing::{MadeUpRouted, ROUTED_PRESET, picks, serves_experts},
+    testing::{MadeUpRouted, ROUTED_PRESET, cores, device_of, picks, serves_experts},
     transport::inproc,
 };
 
@@ -254,7 +254,7 @@ fn alone(dir: &Path) -> Vec<u8> {
     let tensors = Checkpoint::read(dir).unwrap();
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(cpu::Backend::new())
+        .on(&cores())
         .with_settings(preset())
         .build()
         .unwrap();
@@ -272,14 +272,14 @@ fn served_on(dir: &Path, backend: ExpertsOnly) -> (BuildResult<Vec<u8>>, BuildRe
         let serving = scope.spawn(|| {
             Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-                .using_backend(backend)
+                .on(&device_of(backend))
                 .serving_over(answers)
                 .with_settings(preset())
                 .serve_experts()
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-            .using_backend(cpu::Backend::new())
+            .on(&cores())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .with_settings(preset())
             .build()

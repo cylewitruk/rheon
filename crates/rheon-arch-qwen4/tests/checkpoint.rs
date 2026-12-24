@@ -11,7 +11,7 @@ use std::{env, iter, path::PathBuf};
 
 use rheon::{
     DType, Engine, TensorDesc, TensorFile, family::Tensors, metal, quant_mlx::Affine,
-    safetensors::Checkpoint, settings::Layers,
+    safetensors::Checkpoint, settings::Layers, testing::device_of,
 };
 use rheon_arch_qwen4::family::{Qwen4_35B_A3B, TUNING};
 use rheon_core::Sequence;
@@ -51,7 +51,7 @@ fn scores_of_each_step_are_written() {
     let backend = metal::Backend::new().unwrap();
     let mut ready = Engine::for_model::<Qwen4_35B_A3B>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<Affine>())
-        .using_backend(backend.clone())
+        .on(&device_of(backend.clone()))
         .with_settings(layers.settings().unwrap())
         .build()
         .unwrap();

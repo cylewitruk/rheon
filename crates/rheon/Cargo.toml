@@ -47,6 +47,7 @@ rheon-experts.workspace = true
 rheon-quant-mlx = { workspace = true, optional = true }
 rheon-quant-fp = { workspace = true, optional = true }
 rheon-decoder.workspace = true
+rheon-devices.workspace = true
 rheon-mixers.workspace = true
 rheon-settings.workspace = true
 rheon-states.workspace = true
@@ -68,6 +69,7 @@ serde_json.workspace = true
 rheon-backend-metal = { workspace = true, optional = true }
 
 [dev-dependencies]
+rheon-devices = { workspace = true, features = ["testing"] }
 rheon-topology = { workspace = true, features = ["testing"] }
 half.workspace = true
 rheon = { path = ".", features = ["testing"] }

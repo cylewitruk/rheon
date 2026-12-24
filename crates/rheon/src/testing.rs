@@ -9,6 +9,7 @@
     reason = "a helper panics where its test would"
 )]
 
+mod devices;
 #[cfg(feature = "quant-mlx")]
 pub mod forms;
 pub mod given;
@@ -66,6 +67,10 @@ use rheon_transport::{Requests, inproc};
 use rheon_weights_safetensors::write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[cfg(feature = "backend-cpu")]
+pub use devices::cores;
+pub use devices::{Given, device_of};
 
 use crate::builder::{
     BuildError, BuildResult, Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
@@ -388,15 +393,15 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// alone serves them:
 ///
 /// ```
-/// # use rheon::{Dense, Engine, builder::BuildResult, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, Engine, builder::{BuildResult, Opens}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::{testing::{ExpertOps, MadeUpRouted}, transport::inproc::Server};
-/// # fn serving<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) -> BuildResult<()>
+/// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) -> BuildResult<()>
 /// # where
-/// #     B: Prepare + ExpertOps,
+/// #     D: Opens<Backend: ExpertOps>,
 /// # {
 /// Engine::for_model::<MadeUpRouted>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
-///     .using_backend(backend)
+///     .on(gpu)
 ///     .serving_over(link)
 ///     .serve_experts()?;
 /// # Ok(())
@@ -406,12 +411,12 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// and builds no model, which asks for the ops of every layer:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, Engine, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::testing::{ExpertOps, MadeUpRouted};
-/// # fn alone<B: Prepare + ExpertOps>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
+/// # fn alone<D: Opens<Backend: ExpertOps>>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
 /// let ready = Engine::for_model::<MadeUpRouted>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
-///     .using_backend(backend)
+///     .on(gpu)
 ///     .build();
 /// # }
 /// ```
@@ -419,15 +424,15 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// A backend that doesn't run the experts themselves serves none, though it combines and reads them:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, Engine, ReadBack, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, ReadBack, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::{layers::{base::Reads, moe::MoeCombine}, testing::MadeUpRouted, transport::inproc::Server};
-/// # fn serving<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server)
+/// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server)
 /// # where
-/// #     B: Prepare + ReadBack + MoeCombine + Reads<DenseLayout>,
+/// #     D: Opens<Backend: ReadBack + MoeCombine + Reads<DenseLayout>>,
 /// # {
 /// let served = Engine::for_model::<MadeUpRouted>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
-///     .using_backend(backend)
+///     .on(gpu)
 ///     .serving_over(link)
 ///     .serve_experts();
 /// # }
@@ -1157,16 +1162,16 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// can, as can none:
 ///
 /// ```
-/// # use rheon::{Dense, DenseLayout, Engine, builder::BuildResult, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, builder::{BuildResult, Opens}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
-/// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) -> BuildResult<()>
+/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) -> BuildResult<()>
 /// # where
-/// #     B: Prepare + RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>,
+/// #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>>,
 /// # {
 /// let ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
-///     .using_backend(backend)
+///     .on(gpu)
 ///     .with_experts(|experts| experts.without_guesses())
 ///     .build()?;
 /// # ready.finish(Ok(())).map_err(Into::into)
@@ -1176,16 +1181,16 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// `Lookahead`, which reads them, can't, whether the builder takes it unless told otherwise:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, Engine, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
-/// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
+/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
 /// # where
-/// #     B: Prepare + RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>,
+/// #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>>,
 /// # {
 /// let ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
-///     .using_backend(backend)
+///     .on(gpu)
 ///     .build();
 /// # }
 /// ```
@@ -1193,16 +1198,16 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// or is told to:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, Engine, builder::guesser::Lookahead, prepare::Prepare, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, builder::{Opens, guesser::Lookahead}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
-/// # fn alone<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
+/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
 /// # where
-/// #     B: Prepare + RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>,
+/// #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>>,
 /// # {
 /// let ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
-///     .using_backend(backend)
+///     .on(gpu)
 ///     .with_experts(|experts| experts.guessed_by(Lookahead))
 ///     .build();
 /// # }

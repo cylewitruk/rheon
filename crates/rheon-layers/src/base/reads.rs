@@ -148,7 +148,7 @@ pub fn reading<B: Reads<L>, L: Layout>(
 /// checked(&Owner, usage, &matrix).unwrap();
 /// ```
 ///
-/// ```compile_fail,E0308
+/// ```compile_fail,E0271
 /// # use rheon_core::{DType, Layout, Result, TensorDesc, WeightArithmetic};
 /// # use rheon_layers::base::{CheckedCell, Operand, Operation, Reads, Usage, checked};
 /// # #[derive(Clone, Debug, PartialEq)]

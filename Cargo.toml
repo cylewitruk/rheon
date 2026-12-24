@@ -12,6 +12,7 @@ repository = "https://github.com/cylewitruk/rheon"
 rheon = { path = "crates/rheon" }
 rheon-core = { path = "crates/rheon-core" }
 rheon-decoder = { path = "crates/rheon-decoder" }
+rheon-devices = { path = "crates/rheon-devices" }
 rheon-mixers = { path = "crates/rheon-mixers" }
 rheon-queue = { path = "crates/rheon-queue" }
 rheon-sched-single = { path = "crates/rheon-sched-single" }

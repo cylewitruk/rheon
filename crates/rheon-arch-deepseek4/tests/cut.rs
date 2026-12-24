@@ -83,6 +83,7 @@ use rheon::{
     quant_fp::BlockFloat,
     safetensors::{Checkpoint, Mmap, Safetensors},
     settings::{Layers, Settings},
+    testing::device_of,
     tokens::Tokens,
 };
 use rheon_states::{Or, RowTensor};
@@ -316,7 +317,7 @@ macro_rules! on_cut {
         let $b = $backend;
         let mut ready: ReadyAlone<_, DeepSeek4, BlockFloat, _> = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&dir, &tensors).stored_as::<BlockFloat>())
-            .using_backend($b.clone())
+            .on(&device_of($b.clone()))
             .with_settings(settings)
             .build()
             .unwrap();

@@ -384,6 +384,7 @@ mod tests {
         cpu,
         family::Model as _,
         settings::{Error as SettingsError, Layers},
+        testing::cores,
     };
 
     use super::*;
@@ -398,7 +399,7 @@ mod tests {
 
     fn read(layers: Layers) -> BuildResult<Read> {
         let mut settings = layers.settings()?;
-        let build = RoutedSettings::read(&mut settings)?;
+        let build = RoutedSettings::read(&mut settings, cores().reference().id())?;
         let migrate = settings.section()?;
         Ok((build, migrate, settings.unread()))
     }

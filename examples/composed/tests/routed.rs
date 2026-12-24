@@ -37,7 +37,7 @@ use rheon_testing::steps::step_passed;
 #[macro_use]
 mod made;
 
-use made::{HIDDEN, INNER, LAYERS, VOCAB};
+use made::{HIDDEN, INNER, LAYERS, VOCAB, cores};
 
 /// Its attention: rheon's, of grouped keys, rotated.
 type Attended = Attention<Grouped, All, Combine, NoNorms, Rotary>;
@@ -330,7 +330,7 @@ macro_rules! over_ranks {
                     scope.spawn(move || {
                         Engine::composed(spec)
                             .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-                            .using_backend(Backend::new())
+                            .on(&cores())
                             .serving_over(link)
                             .with_settings(settings)
                             .serve_experts()
@@ -339,7 +339,7 @@ macro_rules! over_ranks {
                 .collect();
             let routing = Engine::composed(spec)
                 .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .with_settings(settings)
                 .build()
@@ -381,7 +381,7 @@ fn a_routed_model_composed_in_code_is_one_alone_and_over_ranks_of_uneven_budgets
     let file = Arc::new(weights());
     let mut ready = Engine::composed(spec::<Softmaxed>(SAME))
         .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(1, 12, &[]))
         .build()
         .unwrap();

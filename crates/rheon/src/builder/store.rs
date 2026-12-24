@@ -9,7 +9,8 @@
 //! # use std::sync::Arc;
 //! # use rheon::{Backend, Dense, Engine, ExpertKey, Experts, Pins, Result, experts_store::Resident, family::Tensors};
 //! # use rheon::{layers::base::ChooseTokens, safetensors::Checkpoint, testing::{self, MadeUpRouted, RoutedOps}};
-//! # use rheon::builder::{RoutedBackend, store::{ExpertFiles, Made, MakeStore}};
+//! # use rheon::builder::{Opens, RoutedBackend, store::{ExpertFiles, Made, MakeStore}};
+//! # use rheon::cluster::{Device, InMemory};
 //! struct Pinned;
 //!
 //! impl<B: Backend + Pins, X: Experts, T> MakeStore<B, X, T> for Pinned {
@@ -23,11 +24,11 @@
 //! #     fn room(_: &Resident<B>) -> [usize; 2] { [0; 2] }
 //! }
 //!
-//! # fn unpinned<B>(backend: B, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
-//! # where B: RoutedBackend<testing::Experts> + RoutedOps + ChooseTokens {
+//! # fn unpinned<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
+//! # where D: Opens<Backend: RoutedBackend<testing::Experts> + RoutedOps + ChooseTokens> {
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
-//!     .using_backend(backend)
+//!     .on(gpu)
 //!     .with_experts(|experts| experts.cached_in(Pinned))
 //!     .build();
 //! # }

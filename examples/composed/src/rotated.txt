@@ -1,7 +1,7 @@
 # // `Rotated`, shared by the crate's examples of a piece the backend lacks.
 # use composed::{Shift, ShiftParams, ShiftSpec};
 # use rheon::{
-#     Backend, Dense, Engine, QuantFormat, Result, TensorFile, TensorSource, cpu,
+#     Backend, Dense, Engine, QuantFormat, Result, TensorFile, TensorSource, cluster::{Cpu, Host}, cpu,
 #     decoder::spec::{Composed, Describe, LoadCx, LoadTokenMixer, Named, Spec},
 #     family::Tensors,
 #     ir::{Effect, Passing, StateUse, StepShape},

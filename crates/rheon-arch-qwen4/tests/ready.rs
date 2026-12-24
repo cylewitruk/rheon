@@ -15,7 +15,7 @@ use rheon::{
     sample::{Chooser, Limit, TokenEngine},
     sched_single,
     settings::Layers,
-    testing::paletted,
+    testing::{device_of, paletted},
 };
 use rheon_arch_qwen4::{
     Config, Qwen4Choices,
@@ -69,7 +69,7 @@ macro_rules! alone {
         let tensors = Checkpoint::read(&$folder.0).unwrap();
         let mut ready = Engine::for_model::<$model>()
             .with_tensors(Tensors::new(&$folder.0, &tensors).stored_as::<$form>())
-            .using_backend(metal::Backend::new().unwrap())
+            .on(&device_of(metal::Backend::new().unwrap()))
             .with_settings($settings)
             .build()
             .unwrap();

@@ -29,7 +29,7 @@ use rheon::{
     parallel_expert::Copied,
     safetensors::Checkpoint,
     settings::{Layers, Section, Settings},
-    testing::{MadeUpRouted, ROUTED_PRESET, picks},
+    testing::{MadeUpRouted, ROUTED_PRESET, cores, picks},
     transport::{Request, Requests, Serves, TransportError},
 };
 use serde::{Deserialize, Serialize};
@@ -489,7 +489,7 @@ fn two_ranks(
     let builder = || {
         Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-            .using_backend(cpu::Backend::new())
+            .on(&cores())
     };
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
@@ -525,7 +525,7 @@ fn alone(dir: &Path) -> Vec<u8> {
     let tensors = Checkpoint::read(dir).unwrap();
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(cpu::Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]))
         .build()
         .unwrap();

@@ -20,13 +20,12 @@ use rheon::{
         BuildError, BuildResult, LinkedExperts, Ready, Served,
         placement::{HelperShare, PlacementError},
     },
-    cpu,
     experts_store::PolicyError,
     family::Tensors,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     testing::{
-        Config, MadeUpRouted, ROUTED, Written, folder_of,
+        Config, MadeUpRouted, ROUTED, Written, cores, folder_of,
         forms::{Said, decoded},
         routed_settings as settings,
         steps::{Stepped, stepped},
@@ -134,7 +133,7 @@ fn alone() -> Gave {
     let tensors = Checkpoint::read(&whole.0).unwrap();
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&whole.0, &tensors).stored_as::<Dense>())
-        .using_backend(cpu::Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]))
         .build()
         .unwrap();
@@ -175,7 +174,7 @@ fn ranks(
                     let links = RoutedRdma::peers_by(Routed::new(config, 1, peers), on.clone());
                     let builder = Engine::for_model::<MadeUpRouted>()
                         .with_tensors(Tensors::new(&whole.0, &tensors).stored_as::<Dense>())
-                        .using_backend(cpu::Backend::new())
+                        .on(&cores())
                         .with_settings(settings(&changes));
                     let mut ready = match place {
                         Place::Written(placed) => builder
@@ -206,7 +205,7 @@ fn ranks(
                         RoutedRdma::peers_by(Routed::new(config, 1, [routing]), on.clone());
                     let served = Engine::for_model::<MadeUpRouted>()
                         .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
-                        .using_backend(cpu::Backend::new())
+                        .on(&cores())
                         .serving_over(link.remove(0))
                         .with_settings(settings(&changes))
                         .serve_experts()?;

@@ -29,7 +29,7 @@ use rheon::{
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     testing::{
-        Config, MadeUpRouted, ROUTED, Written, folder_of,
+        Config, MadeUpRouted, ROUTED, Written, device_of, folder_of,
         forms::{Said, decoded},
         recording::{self, Exchanged, Recorded, Recording, Refused, RouteRecorder},
         routed_settings as settings,
@@ -189,7 +189,7 @@ fn alone(dir: &Path, on: On) -> Gave {
     on!(on, backend => {
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-            .using_backend(backend)
+            .on(&device_of(backend))
             .with_settings(settings(&[]))
             .build()
             .unwrap();
@@ -238,7 +238,7 @@ macro_rules! rank {
             on!(on, backend => {
                 let builder = Engine::for_model::<MadeUpRouted>()
                     .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-                    .using_backend(backend)
+                    .on(&device_of(backend))
                     .with_settings(settings(changes));
                 match role {
                     Role::Routes(steps) => {
@@ -369,7 +369,7 @@ fn replayed(dir: &Path, record: &[Exchanged], on: On) -> Vec<Exchanged> {
         let serving = scope.spawn(|| {
             on!(on, backend => Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-                .using_backend(backend)
+                .on(&device_of(backend))
                 .with_settings(settings(&[]))
                 .serving_over(answers)
                 .serve_experts()

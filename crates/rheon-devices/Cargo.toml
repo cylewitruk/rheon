@@ -1,0 +1,24 @@
+[package]
+name = "rheon-devices"
+description = "The devices that an engine runs on, each opened once, whatever runs there."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# What a device's backend would keep, given by a test.
+testing = []
+
+[dependencies]
+rheon-core.workspace = true
+rheon-topology.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rheon-backend-cpu.workspace = true
+rheon-settings.workspace = true
+rheon-testing.workspace = true
+
+[lints]
+workspace = true

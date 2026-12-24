@@ -35,7 +35,7 @@ use rheon::{
     safetensors::Checkpoint,
     settings::{Layers, Section, Settings},
     testing::{
-        Config, MadeUpRouted, ROUTED, ROUTED_PRESET,
+        Config, MadeUpRouted, ROUTED, ROUTED_PRESET, device_of,
         forms::{copies, folder, said},
         weights,
     },
@@ -410,7 +410,7 @@ macro_rules! alone {
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
-            .using_backend($backend)
+            .on(&device_of($backend))
             .with_experts($choose)
             .with_settings($settings)
             .build()
@@ -482,7 +482,7 @@ macro_rules! over_ranks {
                 scope.spawn(move || {
                     let served = Engine::for_model::<MadeUpRouted>()
                         .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
-                        .using_backend($backend)
+                        .on(&device_of($backend))
                         .with_experts(|experts| experts.cached_in(arena.clone()))
                         .serving_over(link)
                         .with_settings(settings(Some(*room)))
@@ -494,7 +494,7 @@ macro_rules! over_ranks {
             }
             let mut ready = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
-                .using_backend($backend)
+                .on(&device_of($backend))
                 .with_experts(|experts| experts.cached_in(arenas[0].clone()))
                 .with_experts(|experts| {
                     experts.provided_by(LinkedExperts::over(asks).placed_by(Written(placed.into())))
