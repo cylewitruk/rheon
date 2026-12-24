@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 use std::{
+    assert_matches,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -20,7 +21,9 @@ use std::{
 use clap::Parser as _;
 use jaccl_rs::fake::Fabric;
 use rheon::{
-    DType, TensorDesc, TensorView, cpu,
+    DType, TensorDesc, TensorView,
+    chat::Unsupported,
+    cpu,
     quant_mlx::AffineParams,
     safetensors::{Safetensors, write},
     testing::forms,
@@ -35,7 +38,7 @@ use rheon_arch_qwen4::{
     testing::folder_of as qwen4_folder_of,
 };
 use rheon_cli::{Failure, FromEnv, Io, Linking, Listed as _, args, family_of, main_on, relay, tok};
-use rheon_testing::folder::Folder as Made;
+use rheon_testing::{cause, folder::Folder as Made};
 use rheon_transport_jaccl::{Routed, builder::OnFabric, in_process_ranks};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -963,14 +966,16 @@ fn thinking_takes_the_formats_levels() {
         .outcome
         .unwrap();
     // A level GLM-5's template can't express is refused, where the template would think at `max`.
-    for (level, refusal) in [
-        ("off", "always thinks"),
-        ("medium", "efforts are low, high and max"),
-    ] {
-        let ran = glm5_run(&made, &[&base[..], &["--thinking", level]].concat(), "Hi");
-        let error = ran.outcome.unwrap_err().to_string();
-        assert!(error.contains(refusal), "{level}: {error}");
-    }
+    let refused = |level| {
+        glm5_run(&made, &[&base[..], &["--thinking", level]].concat(), "Hi")
+            .outcome
+            .unwrap_err()
+    };
+    assert_matches!(
+        cause::<Unsupported>(&*refused("off")),
+        Unsupported::Thinking
+    );
+    assert_matches!(cause::<Unsupported>(&*refused("medium")), Unsupported::Level(level) if level == "medium");
 }
 
 #[test]
