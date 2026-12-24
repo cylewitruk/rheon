@@ -38,7 +38,7 @@ use rheon_testing::steps::{step, step_passed_before};
 #[macro_use]
 mod made;
 
-use made::{HIDDEN, INNER, VOCAB};
+use made::{HIDDEN, INNER, VOCAB, cores};
 
 /// Attention whose reading an index picks: gated keys, norms of heads, heads that turn in part.
 type Indexing = Attention<GatedGrouped, Indexed, Combine, RmsHeads, PartialRotary>;
@@ -434,7 +434,7 @@ fn a_model_of_every_newer_piece_composed_in_code_is_the_one_made_by_hand_alone_a
     // Alone.
     let mut ready = Engine::composed(spec())
         .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(12, &[]))
         .build()
         .unwrap();
@@ -450,14 +450,14 @@ fn a_model_of_every_newer_piece_composed_in_code_is_the_one_made_by_hand_alone_a
         let serving = scope.spawn(|| {
             Engine::composed(spec())
                 .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .serving_over(answer)
                 .with_settings(settings(8, &[]))
                 .serve_experts()
         });
         let routing = Engine::composed(spec())
             .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(vec![ask])))
             .with_settings(settings(8, &["placement.helper_share=0.5"]))
             .build()

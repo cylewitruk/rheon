@@ -5,7 +5,7 @@
 
 #![cfg(unix)]
 
-use rheon::{builder::tensors::FormatError, quant::QuantError};
+use rheon::{builder::tensors::FormatError, quant::QuantError, testing::cores};
 use std::{assert_matches, collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use rheon::{
@@ -68,7 +68,7 @@ fn a_builder_refusal_preserves_the_checkpoint_field() {
 
         Engine::for_model::<Llama>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .build()
             .map(drop)
             .unwrap_err()
@@ -89,7 +89,7 @@ fn a_llama_through_the_builder_is_the_llama_made_by_hand() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut built = Engine::for_model::<Llama>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .build()
         .unwrap();
     let config = serde_json::from_str(&fs::read_to_string(made.0.join("config.json")).unwrap());
@@ -123,7 +123,7 @@ fn a_folders_generation_ends_replace_its_models_and_a_composed_one_keeps_its_sto
     let composed = || {
         let spec = llama::spec(&config).unwrap();
         let built = Engine::composed(spec).with_tensors(folder);
-        built.using_backend(Backend::new()).build().unwrap()
+        built.on(&cores()).build().unwrap()
     };
 
     // A pick's record is as wide as a run of one pick.
@@ -146,7 +146,7 @@ fn a_folders_generation_ends_replace_its_models_and_a_composed_one_keeps_its_sto
 
     let mut family = Engine::for_model::<Llama>()
         .with_tensors(folder)
-        .using_backend(Backend::new())
+        .on(&cores())
         .build()
         .unwrap();
     assert_eq!(family.engine().ends(), &[end]);
@@ -165,7 +165,7 @@ fn a_folder_of_experts_is_refused_by_a_family_that_reads_none() {
     let folder = Tensors::new(&made.0, &tensors).experts_from(&made.0, &tensors);
     let got = Engine::for_model::<Llama>()
         .with_tensors(folder.stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .build();
     assert_matches!(
         cause(&got.err().expect("refused")),
@@ -225,7 +225,7 @@ macro_rules! says {
         let tensors = Checkpoint::read($dir).unwrap();
         let mut ready = Engine::for_model::<Llama>()
             .with_tensors(Tensors::new($dir, &tensors).stored_as::<$form>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .build()
             .unwrap();
         let got = said(ready.engine(), &PROMPT, NEW);
@@ -278,7 +278,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<Llama>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new());
+        .on(&cores());
     let mut ready = sourced(builder, source).build()?;
     let model = ready.engine().model();
     let mut got = stepped(
@@ -296,7 +296,7 @@ fn composed(dir: &Path, config: &Config) -> Vec<u8> {
     let tensors = Checkpoint::read(dir).unwrap();
     let mut ready = Engine::composed(llama::spec(config).unwrap())
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .build()
         .unwrap();
     let model = ready.engine().model();

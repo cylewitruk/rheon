@@ -9,6 +9,7 @@ use rheon::{
     builder::{BuildError, LinkedExperts, ModelError, TextError},
     ranks::RankError,
     records::RecordError,
+    testing::cores,
 };
 use rheon_testing::cause;
 use std::{
@@ -59,7 +60,7 @@ fn experts_loaded_first_or_held_for_good_change_no_byte() {
         }
         let mut ready = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(layers.settings().unwrap())
             .build()
             .unwrap();
@@ -93,7 +94,7 @@ fn fails_after_linking(
         let serving = scope.spawn(|| {
             Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(helper, &tensors).stored_as::<Affine>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings())
                 .serving_over(answers)
                 .serve_experts()
@@ -101,7 +102,7 @@ fn fails_after_linking(
         let link = Watched(asks, Arc::clone(&seen));
         let builder = Engine::for_model::<Glm5>()
             .with_tensors(lead.stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings());
         let routing = match text {
             Some(text) => (builder
@@ -207,7 +208,7 @@ fn ranks(
     let routing = || {
         Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(lead, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings())
     };
     let prompt = [1, 7, 3, 2, 8, 4];
@@ -226,7 +227,7 @@ fn ranks(
                     let tensors = Checkpoint::read(dir).unwrap();
                     Engine::for_model::<Glm5>()
                         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
-                        .using_backend(Backend::new())
+                        .on(&cores())
                         .with_settings(settings())
                         .serving_over(link)
                         .serve_experts()
@@ -317,7 +318,7 @@ fn given(
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(given_settings(changes));
     let mut ready = sourced(builder, source).build()?;
     let model = ready.engine().model();
@@ -374,7 +375,7 @@ fn a_config_given_as_its_folder_reads_ends_as_the_folders_files_say() {
     let ends = |source| {
         let builder = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(given_settings(&[]));
         let mut ready = sourced(builder, source).build().unwrap();
         let ends = ready.engine().ends().to_vec();
@@ -399,7 +400,7 @@ fn ranks_rounding_natively_agree_on_the_configs_they_read() {
     let built = |dir, tensors, source| {
         let builder = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(given_settings(&["placement.helper_share=0.5"]));
         sourced(builder, source)
     };

@@ -18,7 +18,6 @@ use rheon::{
         parts::AgreementError,
         tensors::{FormatError, VisitForm, find_form},
     },
-    cpu,
     error::Cause,
     experts_ssd::contiguous::{Manifest, Progress},
     experts_store::Home,
@@ -32,7 +31,7 @@ use rheon::{
     safetensors::Checkpoint,
     settings::{self, Layers, Settings},
     testing::{
-        self, Config, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
+        self, Config, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET, cores,
         forms::{Said, copies, folder, said},
         weights,
     },
@@ -216,7 +215,7 @@ fn alone(dir: &Path) -> Said {
     let tensors = Checkpoint::read(dir).unwrap();
     let mut ready = Engine::for_model::<NestedRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(cpu::Backend::new())
+        .on(&cores())
         .with_settings(settings())
         .build()
         .unwrap();
@@ -232,7 +231,7 @@ fn ranks_read_each_others_config_as_their_family_reads_its_own() {
     let builder = || {
         Engine::for_model::<NestedRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(cpu::Backend::new())
+            .on(&cores())
             .with_settings(settings())
     };
     let (asks, answers) = inproc::link();
@@ -260,7 +259,7 @@ fn ranks_agree_on_what_a_family_calls_its_arithmetic() {
         let layers = Layers::new().toml(ROUTED_PRESET).change(clamp).unwrap();
         Engine::for_model::<NestedRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(cpu::Backend::new())
+            .on(&cores())
             .with_settings(layers.settings().unwrap())
     };
     let (asks, answers) = inproc::link();

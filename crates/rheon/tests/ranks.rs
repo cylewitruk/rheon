@@ -30,7 +30,6 @@ use rheon::{
         sections::PlacementSettings,
         store::{Faded, Given, OnDemand},
     },
-    cpu,
     experts_ssd::contiguous::{self, Writing},
     experts_store::{PolicyError, Ways},
     family::Tensors,
@@ -42,7 +41,7 @@ use rheon::{
     sched_single::SettingsError,
     tensor::TensorError,
     testing::{
-        self, Config, MadeUpRouted, ROUTED, Seen, Watched, Written, folder_of,
+        self, Config, MadeUpRouted, ROUTED, Seen, Watched, Written, cores, folder_of,
         forms::{Said, copies, folder, in_groups, paletted, said, stacked},
         routed_settings as settings, weights,
     },
@@ -85,7 +84,7 @@ macro_rules! alone {
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<$form>())
-            .using_backend(cpu::Backend::new())
+            .on(&cores())
             .with_settings(settings(&[]))
             .build()
             .unwrap();
@@ -123,7 +122,7 @@ macro_rules! over_ranks {
                         let tensors = $open(dir);
                         Engine::for_model::<MadeUpRouted>()
                             .with_tensors(Tensors::new(dir, &tensors).stored_as::<$form>())
-                            .using_backend(cpu::Backend::new())
+                            .on(&cores())
                             .with_experts($choose)
                             .serving_over(link)
                             .with_settings(settings(changes))
@@ -133,7 +132,7 @@ macro_rules! over_ranks {
                 .collect();
             let routing = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(lead.0, &tensors).stored_as::<$form>())
-                .using_backend(cpu::Backend::new())
+                .on(&cores())
                 .with_experts($choose)
                 .with_experts(|experts| {
                     experts.provided_by(LinkedExperts::over($link(asks)).placed_by($place))
@@ -923,7 +922,7 @@ fn an_expert_that_another_rank_describes_is_as_this_ranks_files_say() {
             let tensors = Checkpoint::read(&helper.0).unwrap();
             let served = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(&helper.0, &tensors).stored_as::<Affine>())
-                .using_backend(cpu::Backend::new())
+                .on(&cores())
                 .serving_over(answers)
                 .with_settings(settings(&[]))
                 .serve_experts();
@@ -931,7 +930,7 @@ fn an_expert_that_another_rank_describes_is_as_this_ranks_files_say() {
         });
         let built = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&lead.0, &tensors).stored_with(Affine::from(four)))
-            .using_backend(cpu::Backend::new())
+            .on(&cores())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .with_settings(settings(&[]))
             .build();
@@ -953,7 +952,7 @@ fn a_rank_that_routes_over_no_links_is_told_to_leave_the_step_out() {
     let builder = || {
         Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-            .using_backend(cpu::Backend::new())
+            .on(&cores())
     };
     let none: [inproc::Requester; 0] = [];
     let array = builder()
@@ -1214,7 +1213,7 @@ fn a_report_holds_each_links_counts() {
             for link in answers {
                 let builder = Engine::for_model::<MadeUpRouted>()
                     .with_tensors(Tensors::new(rank.0, &tensors).stored_as::<Dense>())
-                    .using_backend(cpu::Backend::new());
+                    .on(&cores());
                 scope.spawn(move || {
                     let served = builder.serving_over(link).with_settings(settings(&[]));
                     served.serve_experts().unwrap()
@@ -1226,7 +1225,7 @@ fn a_report_holds_each_links_counts() {
                 .collect();
             let mut ready = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(rank.0, &tensors).stored_as::<Dense>())
-                .using_backend(cpu::Backend::new())
+                .on(&cores())
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(links)))
                 .with_settings(settings(&[]))
                 .build()

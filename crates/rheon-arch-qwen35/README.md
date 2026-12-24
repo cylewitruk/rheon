@@ -54,13 +54,14 @@ let model = load(backend, &config, &Dense, &source, catalog, store)?;
 From `tests/builder.rs`, through the builder from a checkpoint's folder, its experts read from disk as routes pick them:
 
 ```rust,ignore
-use rheon::{Dense, Engine, cpu::Backend, family::Tensors, safetensors::Checkpoint, settings::Layers};
+use rheon::{Dense, Engine, cluster::{Cpu, Host}, family::Tensors, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_qwen35::family::Qwen35;
 
 let tensors = Checkpoint::read(&dir)?;
+let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<Qwen35>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .with_settings(Layers::new().change("store.gib=1")?.settings()?)
     .build()?;
 ```

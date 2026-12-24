@@ -11,6 +11,7 @@ use rheon::{
     quant::QuantError,
     quant_mlx::MetadataError,
     sched_single::SettingsError,
+    testing::cores,
 };
 use rheon_testing::cause;
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, fs, iter, sync::Arc};
@@ -281,7 +282,7 @@ macro_rules! built {
     ($spec:expr, $tensors:expr, $settings:expr) => {
         Engine::composed($spec)
             .with_tensors($tensors)
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings($settings)
             .build()
     };
@@ -1028,12 +1029,12 @@ fn the_tables_section_is_read_where_the_models_choices_may_have_tables() {
 
     // Left unread for a model whose choices have no tables.
     let mut unread = given();
-    ComposedSettings::<Backend>::read(&mut unread, false).unwrap();
+    ComposedSettings::<Backend>::read(&mut unread, cores().reference().id(), false).unwrap();
     assert_eq!(unread.unread(), ["tables"]);
 
     // Read for one that may have them, a part of the section said, and what no setting is named left unread.
     let mut read = given();
-    let tables = ComposedSettings::<Backend>::read(&mut read, true)
+    let tables = ComposedSettings::<Backend>::read(&mut read, cores().reference().id(), true)
         .unwrap()
         .tables
         .unwrap();

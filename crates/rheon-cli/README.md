@@ -121,7 +121,8 @@ Linux Thunderbolt RDMA requires the experimental `tb_uc` driver. CUDA and the ha
 - **Reports.** `serve` writes a line to standard error when it listens, and one with what its links counted (for a lead) when it
   ends; `relay` writes one line to standard output when the set has closed.
 - **Settings** are layered: the model's preset, then `--settings HOST.toml`, then each `--set`, in order. A host adds its own
-  `store.gib` and `store.sources`. The report lists what nothing read.
+  `store.gib` and `store.sources`. The report lists what nothing read. What a backend reads may be set for its device alone, over
+  the rest: `--set devices.gpu.host.awake=true`. The program calls its device `gpu` on Metal and CUDA, and `cores` on the CPU.
 - **Placement by use.** A lead's report counts how often each expert was picked, in the layers it split:
   `jq .rank.picks_layer_expert_count report.json > uses.json`. Given back as `--set 'placement.uses="uses.json"'`, with
   `placement.rooms=[N, …]`, how many each rank is given this way, the most picked go to the first ranks with room, and the rest are

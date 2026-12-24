@@ -4,8 +4,12 @@
 #![cfg(unix)]
 
 use rheon::{
-    Dense, Engine, builder::BuildResult, family::Tensors, quant_mlx::Affine,
-    safetensors::Checkpoint, testing::loads_dense,
+    Dense, Engine,
+    builder::BuildResult,
+    family::Tensors,
+    quant_mlx::Affine,
+    safetensors::Checkpoint,
+    testing::{device_of, loads_dense},
 };
 use rheon_arch_llama::family::Llama;
 
@@ -19,12 +23,12 @@ macro_rules! builds_on {
             loads_dense::<$backend, Llama, $form>();
             let ids = Engine::for_model::<Llama>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .build()?;
             ids.finish(Ok(()))?;
             let raw = Engine::for_model::<Llama>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend)
+                .on(&device_of(backend))
                 .with_tokenizer()
                 .build()?;
             raw.finish(Ok(())).map_err(Into::into)

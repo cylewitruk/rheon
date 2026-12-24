@@ -25,6 +25,7 @@ use rheon::{
     sched_single::{self, Settings as EngineSettings},
     settings::{Layers, Settings},
     testing::{
+        cores,
         given::{Configs, holds_given_config, sourced, stepped},
         picks,
     },
@@ -171,7 +172,7 @@ fn a_qwen35_through_the_builder_is_the_one_its_load_builds() {
     let built = |changes: &[&str]| {
         Engine::for_model::<family::Qwen35>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(changes))
             .build()
             .unwrap()
@@ -196,7 +197,7 @@ fn two_qwen35_ranks_in_one_process_are_one() {
     let built = || {
         Engine::for_model::<family::Qwen35>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
     };
     let mut ready = built().with_settings(settings(&[])).build().unwrap();
     let want = picks(ready.engine(), &PROMPT, NEW);
@@ -237,7 +238,7 @@ macro_rules! built {
         let tensors = Checkpoint::read($dir).unwrap();
         let mut ready = Engine::for_model::<family::Qwen35>()
             .with_tensors(Tensors::new($dir, &tensors).stored_as::<$format>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(&[]))
             .build()
             .unwrap();
@@ -279,7 +280,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<family::Qwen35>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(&[]));
     let mut ready = sourced(builder, source).build()?;
     let model = ready.engine().model();

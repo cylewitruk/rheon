@@ -8,7 +8,7 @@ be a second place to measure speed. Use it to build for NVIDIA GPUs; don't rely 
 
 ## Where it fits
 
-It fills the backend slot of `Engine<…>` (the builder's `using_backend`). It implements `rheon-core`'s backend traits and the op
+It fills the backend slot of `Engine<…>` (the builder's `on`, for a device that `Cuda` drives). It implements `rheon-core`'s backend traits and the op
 families of [`rheon-layers`](../rheon-layers/README.md) for its own `Backend`, binds the driver through `cudarc`, and shares what
 a GPU queue does with Metal through [`rheon-queue`](../rheon-queue/README.md). The facade re-exports it as `rheon::cuda`, behind
 `rheon`'s `backend-cuda` feature. [Backends](../../docs/design/backends.md#cuda-backend) owns the subject.
@@ -20,13 +20,14 @@ In the builder, as `rheon-arch-glm5/tests/backends.rs` builds GLM-5 on it (compi
 `backend-cuda` and `quant-mlx` features and room for its store:
 
 ```rust,ignore
-use rheon::{Engine, cuda::Backend, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon::{Engine, cluster::{Cuda, Host}, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 
 let tensors = Checkpoint::read(&dir)?;
+let gpu = Host::local("desk").device("gpu").driven_by(Cuda::ordinal(0)).own_memory();
 let mut ready = Engine::for_model::<Glm5>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
-    .using_backend(Backend::new()?)
+    .on(&gpu)
     .with_settings(Layers::new().toml(REFERENCE).change("store.gib=1")?.settings()?)
     .build()?;
 ```

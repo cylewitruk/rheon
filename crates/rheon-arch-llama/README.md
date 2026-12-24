@@ -30,13 +30,14 @@ trainer; the rest is in [the crate's documentation](src/lib.rs).
 From `tests/builder.rs`:
 
 ```rust,ignore
-use rheon::{Dense, Engine, cpu::Backend, family::Tensors, safetensors::Checkpoint};
+use rheon::{Dense, Engine, cluster::{Cpu, Host}, family::Tensors, safetensors::Checkpoint};
 use rheon_arch_llama::family::Llama;
 
 let tensors = Checkpoint::read(&dir)?;
+let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut built = Engine::for_model::<Llama>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .build()?;
 ```
 

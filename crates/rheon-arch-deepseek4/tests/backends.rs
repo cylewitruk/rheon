@@ -4,8 +4,12 @@
 #![cfg(unix)]
 
 use rheon::{
-    Engine, builder::BuildResult, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint,
-    testing::loads_routed,
+    Engine,
+    builder::BuildResult,
+    family::Tensors,
+    quant_fp::BlockFloat,
+    safetensors::Checkpoint,
+    testing::{device_of, loads_routed},
 };
 use rheon_arch_deepseek4::family::DeepSeek4;
 
@@ -19,7 +23,7 @@ macro_rules! builds_on {
             loads_routed::<$backend, DeepSeek4, BlockFloat>();
             let ids = Engine::for_model::<DeepSeek4>()
                 .with_tensors(folder.stored_as::<BlockFloat>())
-                .using_backend(backend)
+                .on(&device_of(backend))
                 .build()?;
             ids.finish(Ok(())).map_err(Into::into)
         };

@@ -7,7 +7,7 @@ use rheon::{
     builder::{LinkedExperts, parts::AgreementError, tensors::FormatError},
     quant::QuantError,
     quant_mlx::MetadataError,
-    testing::rejection,
+    testing::{cores, device_of, rejection},
 };
 use rheon_testing::cause;
 use std::{collections::BTreeMap, path::Path, thread};
@@ -86,7 +86,7 @@ macro_rules! says {
         let tensors = Checkpoint::read(dir).unwrap();
         let built = Engine::for_model::<$model>()
             .with_tensors($form(Tensors::new(dir, &tensors)))
-            .using_backend($backend)
+            .on(&device_of($backend))
             .with_settings($settings)
             .build();
         built.and_then(|mut ready| {
@@ -158,7 +158,7 @@ fn a_quantized_folder_says_what_its_values_say_plain() {
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<MadeUp>()
             .with_tensors(Tensors::new(dir, &tensors).stored_with(Affine::from(params)))
-            .using_backend(Backend::new())
+            .on(&cores())
             .build()
             .unwrap();
         assert_eq!(said(ready.engine(), &PROMPT, NEW), first);
@@ -230,7 +230,7 @@ fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
     let said = Affine::from(AffineParams::new(4, 64).unwrap());
     let got = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&folder.0, &tensors).stored_with(said.clone()))
-        .using_backend(Backend::new())
+        .on(&cores())
         .build();
     std::assert_matches!(
         cause(&got.map(drop).unwrap_err()),
@@ -247,7 +247,7 @@ fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
     ] {
         let builder = Engine::for_model::<MadeUp>()
             .with_tensors(Tensors::new(&folder.0, &tensors).stored_with(said.clone()))
-            .using_backend(Backend::new());
+            .on(&cores());
         let got = sourced(builder, source).build();
         std::assert_matches!(
             cause(&got.map(drop).unwrap_err()),
@@ -389,7 +389,7 @@ fn two_ranks(lead: &Path, helper: &Path) -> (BuildResult<Said>, BuildResult<()>)
         let serving = scope.spawn(|| {
             Engine::for_model::<MadeUpRouted>()
                 .with_tensors(affine(Tensors::new(helper, &helper_tensors)))
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings())
                 .serving_over(answers)
                 .serve_experts()
@@ -397,7 +397,7 @@ fn two_ranks(lead: &Path, helper: &Path) -> (BuildResult<Said>, BuildResult<()>)
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(affine(Tensors::new(lead, &lead_tensors)))
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()

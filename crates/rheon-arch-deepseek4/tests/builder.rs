@@ -7,7 +7,7 @@ use rheon::{
     builder::{LinkedExperts, ModelError, parts::AgreementError},
     decoder::spec::Difference,
     quant_fp::MetadataError,
-    testing::rejection,
+    testing::{cores, device_of, rejection},
 };
 use rheon_arch_deepseek4::{ConfigError, SpecError};
 use rheon_testing::cause;
@@ -217,7 +217,7 @@ macro_rules! built {
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
-            .using_backend($backend)
+            .on(&device_of($backend))
             .with_settings($settings)
             .build()
             .unwrap();
@@ -362,7 +362,7 @@ fn in_affine_it_says_what_its_values_say_without_rounded_inputs() {
             let tensors = Checkpoint::read($dir).unwrap();
             let mut ready = Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new($dir, &tensors).stored_as::<$form>())
-                .using_backend(rheon::cpu::Backend::new())
+                .on(&cores())
                 .with_settings(settings(&["store.slots=40"]))
                 .build()
                 .unwrap();
@@ -378,7 +378,7 @@ fn in_affine_it_says_what_its_values_say_without_rounded_inputs() {
     let tensors = Checkpoint::read(&bare.0).unwrap();
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&bare.0, &tensors).stored_as::<BlockFloat>())
-        .using_backend(rheon::cpu::Backend::new())
+        .on(&cores())
         .with_settings(settings(&["store.slots=40"]))
         .with_config(serde_json::from_str(&config).unwrap())
         .build()
@@ -551,7 +551,7 @@ fn names_checked(dir: &Path) -> (usize, Vec<String>) {
     };
     Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &noted).stored_as::<BlockFloat>())
-        .using_backend(rheon::cpu::Backend::new())
+        .on(&cores())
         .with_experts(|experts| experts.cached_in(FromHere(Arc::clone(&noted.asked))))
         .with_settings(settings(&["store.slots=8"]))
         .build()
@@ -649,7 +649,11 @@ fn the_checkpoints_greedy_tokens_are_printed() {
         layers = layers.change(change).unwrap();
     }
     let mut settings = layers.settings().unwrap();
-    RoutedSettings::<rheon::metal::Backend, DeepSeek4>::read(&mut settings).unwrap();
+    RoutedSettings::<rheon::metal::Backend, DeepSeek4>::read(
+        &mut settings,
+        cores().reference().id(),
+    )
+    .unwrap();
     settings.section::<MigrateSettings>().unwrap();
     eprintln!("unread settings: {:?}", settings.unread());
 
@@ -657,7 +661,7 @@ fn the_checkpoints_greedy_tokens_are_printed() {
     let tensors = unsafe { Checkpoint::map(dir) }.unwrap();
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
-        .using_backend(rheon::metal::Backend::new().unwrap())
+        .on(&device_of(rheon::metal::Backend::new().unwrap()))
         .with_settings(settings)
         .build()
         .unwrap();
@@ -691,14 +695,14 @@ macro_rules! two_ranks {
         let builder = || {
             Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_with($helper))
-                .using_backend(rheon::cpu::Backend::new())
+                .on(&cores())
                 .with_settings(settings(&["store.slots=40"]))
         };
         thread::scope(|scope| {
             let serving = scope.spawn(|| builder().serving_over(answers).serve_experts().map(drop));
             let built = Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_with($lead))
-                .using_backend(rheon::cpu::Backend::new())
+                .on(&cores())
                 .with_settings(settings(&["store.slots=40"]))
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build();
@@ -730,14 +734,14 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
         let serving = scope.spawn(|| {
             Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new(&bare.0, &theirs).stored_as::<BlockFloat>())
-                .using_backend(rheon::cpu::Backend::new())
+                .on(&cores())
                 .with_settings(settings(&["store.slots=40", "tables.on_disk=false"]))
                 .serving_over(answers)
                 .serve_experts()
         });
         let routed = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
-            .using_backend(rheon::cpu::Backend::new())
+            .on(&cores())
             .with_settings(settings(&["store.slots=40"]))
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
@@ -763,7 +767,7 @@ fn ranks_of(
     let builder = || {
         Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
-            .using_backend(rheon::cpu::Backend::new())
+            .on(&cores())
             .with_settings(settings(&["store.slots=40"]))
     };
     let (asks, answers) = inproc::link();
@@ -882,14 +886,14 @@ fn ranks_whose_files_say_otherwise_how_weights_are_quantized_are_refused() {
         let serving = scope.spawn(|| {
             Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new(&named.0, &theirs).stored_as::<BlockFloat>())
-                .using_backend(rheon::cpu::Backend::new())
+                .on(&cores())
                 .with_settings(settings(&["store.slots=40"]))
                 .serving_over(answers)
                 .serve_experts()
         });
         let routed = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&routed.0, &tensors).stored_as::<BlockFloat>())
-            .using_backend(rheon::cpu::Backend::new())
+            .on(&cores())
             .with_settings(settings(&["store.slots=40"]))
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
@@ -912,7 +916,7 @@ fn a_rank_that_runs_the_model_reads_its_tokenizer_and_its_tables_from_disk() {
         let tensors = Checkpoint::read(&made.0).unwrap();
         let built = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
-            .using_backend(rheon::cpu::Backend::new())
+            .on(&cores())
             .with_settings(settings(changes))
             .build();
         built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
@@ -934,7 +938,7 @@ fn experts_are_stored_in_the_type_the_config_says() {
         let tensors = Checkpoint::read(&made.0).unwrap();
         let built = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
-            .using_backend(rheon::cpu::Backend::new())
+            .on(&cores())
             .with_settings(settings(&["store.slots=40"]))
             .build();
         built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
@@ -956,7 +960,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_with(deepseek4::testing::format()))
-        .using_backend(rheon::cpu::Backend::new())
+        .on(&cores())
         .with_settings(settings(&["store.slots=40"]));
     let mut ready = sourced(builder, source).build()?;
     let model = ready.engine().model();
@@ -998,7 +1002,7 @@ fn without_a_config_json_its_blocks_are_said_by_the_call() {
     let tensors = Checkpoint::read(&bare.0).unwrap();
     let got = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&bare.0, &tensors).stored_as::<BlockFloat>())
-        .using_backend(rheon::cpu::Backend::new())
+        .on(&cores())
         .with_settings(settings(&["store.slots=40"]))
         .with_config(read())
         .build()
@@ -1050,7 +1054,7 @@ fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
         let builder = || {
             Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new(&made.0, &none).stored_as::<BlockFloat>())
-                .using_backend(rheon::cpu::Backend::new())
+                .on(&cores())
                 .with_settings(settings(&["store.slots=40"]))
                 .override_config(config.clone())
         };

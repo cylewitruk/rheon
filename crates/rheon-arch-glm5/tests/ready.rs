@@ -12,6 +12,7 @@ use rheon::{
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Held},
     settings::Layers,
+    testing::device_of,
 };
 use rheon_arch_glm5::{
     family::{Glm5, REFERENCE},
@@ -114,7 +115,7 @@ fn glm5_picks(prompt: &[u32], changes: &[&str], guessing: bool) -> (Vec<u8>, Gue
         ($form:ty) => {{
             let mut ready = Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<$form>())
-                .using_backend(metal::Backend::new().unwrap())
+                .on(&device_of(metal::Backend::new().unwrap()))
                 .with_settings(layers.clone().settings().unwrap())
                 .build()
                 .unwrap();

@@ -11,7 +11,7 @@ use rheon::{
     cpu::Backend,
     family::Tensors,
     safetensors::{Checkpoint, write},
-    testing::{Config, MadeUpRouted, picks, routed_settings},
+    testing::{Config, MadeUpRouted, cores, picks, routed_settings},
 };
 use rheon_testing::steps::step_passed;
 
@@ -64,7 +64,7 @@ macro_rules! said {
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_experts($choose)
             .with_settings(routed_settings(&[]))
             .build()

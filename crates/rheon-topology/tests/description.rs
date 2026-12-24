@@ -280,11 +280,7 @@ fn a_key_that_nothing_reads_is_listed() {
     unread.sort();
     assert_eq!(
         unread,
-        [
-            "hosts.0.cores",
-            "hosts.0.ports.left.to.?.prot",
-            "message_mib"
-        ]
+        ["hosts.0.cores", "hosts.0.ports.left.to.prot", "message_mib"]
     );
 }
 

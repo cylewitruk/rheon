@@ -36,13 +36,14 @@ the rest is in [the crate's documentation](src/lib.rs).
 From `tests/builder.rs`:
 
 ```rust,ignore
-use rheon::{Engine, cpu::Backend, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon::{Engine, cluster::{Cpu, Host}, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_qwen4::family::{Qwen4Moe, TUNING};
 
 let tensors = Checkpoint::read(&dir)?;
+let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<Qwen4Moe>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .with_settings(Layers::new().toml(TUNING).change("store.gib=1")?.settings()?)
     .build()?;
 ```

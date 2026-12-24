@@ -407,6 +407,123 @@ impl<M, D: Driver> Device<D, M> {
     }
 }
 
+impl<D: Driver + Clone> Device<D, InMemory> {
+    /// What stands for it wherever it is named without being borrowed.
+    pub fn reference(&self) -> DeviceRef<D> {
+        DeviceRef {
+            id: DeviceId {
+                said: self.said.clone(),
+                place: self.place,
+            },
+            driver: self.driver.clone(),
+            is: PhantomData,
+        }
+    }
+}
+
+/// Stands for a [`Device`] that says what drives it and whose memory it works in, wherever that is named without being borrowed.
+/// [`Device::reference`] gives one.
+///
+/// ```
+/// use rheon_topology::{Host, testing::MadeUp};
+///
+/// let (desk, tower) = (Host::local("desk"), Host::local("desk"));
+/// let gpu = desk.device("gpu").driven_by(MadeUp(0)).host_memory();
+/// let other = tower.device("gpu").driven_by(MadeUp(0)).host_memory();
+///
+/// // The same device, not one of the same name.
+/// assert_eq!(gpu.reference(), gpu.reference());
+/// assert_ne!(gpu.reference(), other.reference());
+/// ```
+///
+/// A device that hasn't said both has none:
+///
+/// ```compile_fail,E0599
+/// # use rheon_topology::{Host, testing::MadeUp};
+/// Host::local("desk").device("gpu").driven_by(MadeUp(0)).reference();
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use rheon_topology::Host;
+/// Host::local("desk").device("gpu").host_memory().reference();
+/// ```
+#[derive(Clone)]
+pub struct DeviceRef<D> {
+    id: DeviceId,
+    driver: D,
+    is: PhantomData<Is<D, InMemory>>,
+}
+
+impl<D> DeviceRef<D> {
+    /// Which device it is, whatever drives it.
+    pub const fn id(&self) -> &DeviceId {
+        &self.id
+    }
+
+    /// What drives it.
+    pub const fn driver(&self) -> &D {
+        &self.driver
+    }
+}
+
+/// Whether both stand for one device.
+impl<D> PartialEq for DeviceRef<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<D> Eq for DeviceRef<D> {}
+
+impl<D> fmt::Debug for DeviceRef<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.id, f)
+    }
+}
+
+/// Tells a device from every other, whatever they and their hosts are called.
+#[derive(Clone)]
+pub struct DeviceId {
+    said: Said,
+    place: usize,
+}
+
+impl DeviceId {
+    /// What its host calls it.
+    pub fn name(&self) -> String {
+        self.said.lock().devices[self.place].0.clone()
+    }
+
+    /// What its host is called.
+    pub fn host(&self) -> String {
+        self.said.name()
+    }
+
+    /// Whether `other` is of the same host.
+    pub fn beside(&self, other: &Self) -> bool {
+        self.said.is(&other.said)
+    }
+
+    /// Its host as it describes itself. Fails if something of it was said wrong, twice, or not at all.
+    pub fn described(&self) -> Result<description::Host> {
+        self.said.description()
+    }
+}
+
+impl PartialEq for DeviceId {
+    fn eq(&self, other: &Self) -> bool {
+        self.beside(other) && self.place == other.place
+    }
+}
+
+impl Eq for DeviceId {}
+
+impl fmt::Debug for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.said.write(f, "Device", |of| &of.devices[self.place].0)
+    }
+}
+
 impl<D, M> fmt::Debug for Device<D, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.said.write(f, "Device", |of| &of.devices[self.place].0)

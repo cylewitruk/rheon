@@ -5,6 +5,7 @@
 use rheon::{
     DType, Dense, TensorDesc, TensorFile,
     builder::composed::ComposedModel,
+    cluster::{Cpu, Device, Host, InMemory},
     cpu::Backend,
     decoder::{
         Table,
@@ -18,6 +19,12 @@ pub const HIDDEN: usize = 16;
 pub const INNER: usize = 32;
 pub const VOCAB: usize = 40;
 pub const LAYERS: usize = 2;
+
+/// This host's cores.
+pub fn cores() -> Device<Cpu, InMemory> {
+    let desk = Host::local("desk");
+    desk.device("cores").driven_by(Cpu).host_memory()
+}
 
 /// A model of choices `C`, `HIDDEN` wide, joined by plain norms, of untied ends and a last norm, under `model`; nothing declared yet.
 pub fn bare<C: Choices<Shortcut = Plain, Ends = Table>>() -> Spec<C> {
@@ -89,7 +96,7 @@ macro_rules! built {
     ($spec:expr, $file:expr) => {
         rheon::Engine::composed($spec)
             .with_tensors(rheon::family::Tensors::of($file).stored_as::<rheon::Dense>())
-            .using_backend(rheon::cpu::Backend::new())
+            .on(&$crate::made::cores())
             .build()
             .unwrap()
     };

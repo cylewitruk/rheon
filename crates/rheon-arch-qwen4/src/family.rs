@@ -342,6 +342,7 @@ qwen4_text!(Qwen4Moe: Qwen4Choices, Qwen4: DenseChoices);
 
 #[cfg(test)]
 mod tests {
+    use rheon::testing::cores;
     use std::{assert_matches, collections::BTreeMap};
 
     use rheon::{
@@ -372,7 +373,7 @@ mod tests {
     /// What a build reads of `layers`, and what it and a migration leave unread.
     fn read(layers: Layers) -> BuildResult<(RoutedSettings<cpu::Backend, Qwen4Moe>, Vec<String>)> {
         let mut settings = layers.settings()?;
-        let build = RoutedSettings::read(&mut settings)?;
+        let build = RoutedSettings::read(&mut settings, cores().reference().id())?;
         let _: MigrateSettings = settings.section()?;
         Ok((build, settings.unread()))
     }
@@ -411,7 +412,10 @@ mod tests {
             };
             refused(read(layers(&[gone])).map(drop));
             let mut given = Layers::new().change(gone).unwrap().settings().unwrap();
-            refused(DenseSettings::<cpu::Backend, Qwen4>::read(&mut given).map(drop));
+            refused(
+                DenseSettings::<cpu::Backend, Qwen4>::read(&mut given, cores().reference().id())
+                    .map(drop),
+            );
         }
     }
 
@@ -446,7 +450,9 @@ mod tests {
     #[test]
     fn without_experts_it_reads_neither_their_settings_nor_tables() {
         let mut given = layers(&[]).settings().unwrap();
-        let build = DenseSettings::<cpu::Backend, Qwen4>::read(&mut given).unwrap();
+        let build =
+            DenseSettings::<cpu::Backend, Qwen4>::read(&mut given, cores().reference().id())
+                .unwrap();
         assert_eq!(build.options.model.guessing, Guessing::Auto(Auto::Auto));
         let unread = given.unread();
         let want = [
@@ -461,7 +467,7 @@ mod tests {
         assert_eq!(unread, want);
         // Its own preset leaves nothing unread.
         let mut given = Layers::new().toml(DENSE).settings().unwrap();
-        DenseSettings::<cpu::Backend, Qwen4>::read(&mut given).unwrap();
+        DenseSettings::<cpu::Backend, Qwen4>::read(&mut given, cores().reference().id()).unwrap();
         assert_eq!(given.unread(), [""; 0]);
     }
 

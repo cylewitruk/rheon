@@ -6,7 +6,7 @@
 //! times an engine's decoding. The builder ([`Engine`], [`builder`]) puts them together for a model, and `migrate` copies a model's
 //! folder; both on Unix. A family is a crate of its own that depends on this one and implements the builder's contracts for its
 //! models ([`family`]); `builder::detect` tells which of a list of models a folder is. In [`cluster`] hosts describe
-//! themselves and what they are connected to; nothing builds an engine over them yet.
+//! themselves, their devices, one of which an engine is built on, and what they are connected to; nothing builds an engine over several yet.
 //!
 //! A feature is named for the crate it brings:
 //!
@@ -28,6 +28,7 @@ pub mod builder;
 pub mod cluster;
 #[cfg(unix)]
 pub mod migrate;
+mod opens;
 pub mod ranks;
 #[cfg(all(unix, any(test, feature = "testing")))]
 pub mod testing;

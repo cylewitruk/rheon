@@ -1,7 +1,7 @@
 //! Hosts in code, each as it describes itself, and what rheon's own backends are called there.
 //!
-//! What is here says which device is meant and brings nothing that runs it, so a program can describe hosts unlike the one it is built
-//! for. A transport's crate has its own kinds of network and what they find at a port, and any crate can add to all of these.
+//! What is here says which device is meant and needs nothing that runs it, so a program can describe hosts unlike the one it is built
+//! for. Where the feature of its backend is on, a driver opens its device too ([`Opens`](rheon_devices::Opens)). A transport's crate has its own kinds of network and what they find at a port, and any crate can add to all of these.
 //!
 //! ```
 //! use rheon::cluster::{Cuda, Host, Metal, Profile, Topology};
@@ -56,6 +56,11 @@ impl Cuda {
     /// The device `ordinal`, as CUDA counts those of a host.
     pub const fn ordinal(ordinal: u32) -> Self {
         Self { ordinal }
+    }
+
+    /// Which device it is, as CUDA counts those of a host.
+    pub const fn number(&self) -> u32 {
+        self.ordinal
     }
 }
 

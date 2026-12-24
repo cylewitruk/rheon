@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     result,
 };
@@ -16,6 +16,7 @@ use std::{
 use config::{Config, ConfigError, File, FileFormat, Map, Source, ValueKind};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use serde_path_to_error::Segment;
 
 /// A settings layer could not be read, merged or validated.
 #[derive(Debug, thiserror::Error)]
@@ -174,7 +175,7 @@ impl Layers {
         match self.merged()? {
             Value::Object(given) => Ok(Settings {
                 given,
-                read: BTreeMap::new(),
+                ..Settings::default()
             }),
             other => Err(Error::Table(other)),
         }
@@ -259,15 +260,24 @@ pub struct Settings {
     given: serde_json::Map<String, Value>,
     /// The sections read so far, by name.
     read: BTreeMap<&'static str, Found>,
+    /// What was read for each thing that has settings over these, by its table and its name.
+    own: BTreeMap<(&'static str, String), Found>,
+    /// Where reading failed last.
+    failed: Option<Steps>,
 }
+
+/// The way to a setting, a name or an index a step.
+type Steps = Vec<String>;
 
 /// What was read of a section.
 #[derive(Clone, Debug)]
 struct Found {
-    /// The settings, with their defaults.
+    /// The settings, with their defaults; nothing if they were read only for something that has others over them.
     settings: Value,
-    /// Paths of those given that no part has read.
-    unread: Vec<String>,
+    /// Those given that no part has read.
+    unread: Vec<Steps>,
+    /// Those that no part has looked at, as each read what was over them.
+    under: Vec<Steps>,
 }
 
 impl Settings {
@@ -277,40 +287,149 @@ impl Settings {
         let given = given.unwrap_or_else(|| serde_json::Map::new().into());
         // Under its name, so that paths are whole.
         let document = Value::Object([(S::NAME.to_owned(), given)].into_iter().collect());
-        let Read {
-            mut settings,
-            unread,
-        } = strictly::<BTreeMap<String, S>>(&document)?;
+        let (mut settings, unread) = match tracked::<BTreeMap<String, S>>(&document) {
+            Ok(read) => read,
+            Err(failed) => {
+                let (error, at) = *failed;
+                self.failed = Some(at);
+                return Err(error);
+            }
+        };
         let section = (settings.remove(S::NAME)).ok_or(Error::Missing(S::NAME))?;
         let settings = serde_json::to_value(&section).map_err(|source| Error::Serialize {
             section: S::NAME,
             source,
         })?;
-        let found = match self.read.remove(S::NAME) {
-            Some(before) => before.and(Found { settings, unread }),
-            None => Found { settings, unread },
+        let found = Found {
+            settings,
+            unread,
+            under: Vec::new(),
         };
-        self.read.insert(S::NAME, found);
+        found.beside(&mut self.read, S::NAME);
         Ok(section)
     }
 
-    /// Every section read so far, with the defaults of what wasn't given.
+    /// What `read` reads for `one` of the things that the table `of` has settings for: these, with those at `{of}.{one}` over them, a
+    /// table of sections as these are. Without such, it reads these. What is over them is told apart, in [`as_read`](Self::as_read),
+    /// in [`unread`](Self::unread) and by a failure.
+    pub fn over<T>(
+        &mut self,
+        of: &'static str,
+        one: &str,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let over = match self.given.get(of) {
+            None => None,
+            Some(Value::Object(things)) => things.get(one),
+            Some(other) => return Err(Error::Table(other.clone())),
+        };
+        let over = match over {
+            None => return read(self),
+            Some(Value::Object(over)) => over.clone(),
+            Some(other) => return Err(Error::Table(other.clone())),
+        };
+
+        let mut both = Self {
+            given: self.given.clone(),
+            ..Self::default()
+        };
+        for (name, section) in &over {
+            let given = both.given.entry(name).or_insert(Value::Null);
+            join(given, section.clone());
+        }
+        let part = read(&mut both);
+        let at = both.failed.take();
+        let of_own = at.is_some_and(|steps| gives(&over, &steps));
+        let part = part.map_err(|error| match error {
+            Error::Setting { path, source } if of_own => Error::Setting {
+                path: format!("{of}.{one}.{path}"),
+                source,
+            },
+            error => error,
+        })?;
+
+        // What is given for all has been read as well, but for what these are over; what it came to is told as the thing's own.
+        let sections = over
+            .keys()
+            .filter(|name| !both.read.contains_key(name.as_str()));
+        let mut unread: Vec<Steps> = sections.map(|name| vec![name.clone()]).collect();
+        let mut read = serde_json::Map::new();
+        for (name, found) in both.read {
+            unread.extend(
+                found
+                    .unread
+                    .iter()
+                    .filter(|steps| gives(&over, steps))
+                    .cloned(),
+            );
+            let here = |steps: &Steps| gives(&self.given, steps) && !hides(&over, steps);
+            let mut under = Vec::new();
+            if let (Some(given), Some(over)) = (self.given.get(name), over.get(name)) {
+                replaced(given, over, &mut vec![name.to_owned()], &mut under);
+            }
+            let here = Found {
+                settings: Value::Null,
+                unread: found.unread.into_iter().filter(here).collect(),
+                under,
+            };
+            here.beside(&mut self.read, name);
+            read.insert(name.to_owned(), found.settings);
+        }
+        let found = Found {
+            settings: read.into(),
+            unread,
+            under: Vec::new(),
+        };
+        found.beside(&mut self.own, (of, one.to_owned()));
+        Ok(part)
+    }
+
+    /// Every section read so far, with the defaults of what wasn't given; and by its name, what was read for a thing that has settings
+    /// [over](Self::over) them.
     pub fn as_read(&self) -> Value {
-        (self.read.iter())
+        let read = (self.read.iter()).filter(|(_, found)| !found.settings.is_null());
+        let mut all: serde_json::Map<_, _> = read
             .map(|(&name, found)| (name.to_owned(), found.settings.clone()))
-            .collect()
+            .collect();
+        for ((of, one), found) in &self.own {
+            let of = all
+                .entry(*of)
+                .or_insert_with(|| serde_json::Map::new().into());
+            of[one] = found.settings.clone();
+        }
+        all.into()
     }
 
     /// Paths of the settings given that nobody has read so far, sorted: a section that nobody asked for by its name alone.
     pub fn unread(&self) -> Vec<String> {
-        let mut unread: Vec<_> = (self.given.keys())
-            .flat_map(|name| match self.read.get(name.as_str()) {
+        let unread =
+            (self.given.iter()).flat_map(|(name, given)| match self.read.get(name.as_str()) {
                 Some(found) => found.unread.clone(),
-                None => vec![name.clone()],
-            })
-            .collect();
+                None => self.unread_of(name, given),
+            });
+        let mut unread: Vec<_> = unread.map(|steps| steps.join(".")).collect();
         unread.sort();
         unread
+    }
+
+    /// What nobody has read of `given`, a table called `name` that is no section read: all of it, unless some was read as settings
+    /// [over](Self::over) these.
+    fn unread_of(&self, name: &str, given: &Value) -> Vec<Steps> {
+        let own =
+            |one: &str| (self.own.iter()).find(|((of, of_one), _)| *of == name && of_one == one);
+        match given {
+            Value::Object(things) if things.keys().any(|one| own(one).is_some()) => (things.keys())
+                .flat_map(|one| match own(one) {
+                    Some((_, found)) => {
+                        let within = [name, one].map(str::to_owned);
+                        let unread = found.unread.iter();
+                        unread.map(|steps| [&within, &steps[..]].concat()).collect()
+                    }
+                    None => vec![vec![name.to_owned(), one.clone()]],
+                })
+                .collect(),
+            _ => vec![vec![name.to_owned()]],
+        }
     }
 
     /// Whether the setting at `path` is given.
@@ -322,23 +441,102 @@ impl Settings {
 }
 
 impl Found {
+    /// Puts it among `read`, together with what another part read of the same.
+    fn beside<K: Ord>(self, read: &mut BTreeMap<K, Self>, of: K) {
+        let found = match read.remove(&of) {
+            Some(before) => before.and(self),
+            None => self,
+        };
+        read.insert(of, found);
+    }
+
     /// What two parts read of a section, together.
     fn and(self, other: Self) -> Self {
         let mut settings = self.settings;
-        join(&mut settings, other.settings);
-        // Unread by both: by each, itself or a table it is in.
-        let within = |path: &str, unread: &[String]| {
-            (unread.iter()).any(|above| {
-                path.strip_prefix(above.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-            })
-        };
-        let mut unread = self.unread.clone();
-        unread.retain(|path| within(path, &other.unread));
-        let more = (other.unread.into_iter()).filter(|path| within(path, &self.unread));
-        let more: Vec<_> = more.filter(|path| !unread.contains(path)).collect();
-        unread.extend(more);
-        Self { settings, unread }
+        if !other.settings.is_null() {
+            beside(&mut settings, other.settings);
+        }
+
+        // Unread by both: by one, and by the other as well, or not looked at.
+        let unread = (shared(&self.unread, &other.unread))
+            .chain(shared(&self.unread, &other.under))
+            .chain(shared(&self.under, &other.unread));
+        let unread: BTreeSet<_> = unread.cloned().collect();
+        let under = shared(&self.under, &other.under).cloned().collect();
+        Self {
+            settings,
+            unread: unread.into_iter().collect(),
+            under,
+        }
+    }
+}
+
+/// What both `one` and `two` name: of a table and something in it, the latter.
+fn shared<'a>(one: &'a [Steps], two: &'a [Steps]) -> impl Iterator<Item = &'a Steps> {
+    one.iter().flat_map(move |one| {
+        two.iter().filter_map(move |two| {
+            if one.starts_with(two) {
+                Some(one)
+            } else {
+                two.starts_with(one).then_some(two)
+            }
+        })
+    })
+}
+
+/// Adds what another part read, `two`, to what one read of the same, `one`: table by table, and lists by their places.
+fn beside(one: &mut Value, two: Value) {
+    match (one, two) {
+        (Value::Object(one), Value::Object(two)) => {
+            for (name, value) in two {
+                beside(one.entry(name).or_insert(Value::Null), value);
+            }
+        }
+        (Value::Array(one), Value::Array(two)) if one.len() == two.len() => {
+            for (one, two) in one.iter_mut().zip(two) {
+                beside(one, two);
+            }
+        }
+        (one, two) => *one = two,
+    }
+}
+
+/// Whether `given` has a value at `steps`, or on the way there one that is no table.
+fn gives(given: &serde_json::Map<String, Value>, steps: &[String]) -> bool {
+    match steps {
+        [] => true,
+        [first, rest @ ..] => match given.get(first) {
+            None => false,
+            Some(Value::Object(table)) => gives(table, rest),
+            Some(_) => true,
+        },
+    }
+}
+
+/// Whether `over` has a value that is no table on the way to `steps`, in place of whatever is under it.
+fn hides(over: &serde_json::Map<String, Value>, steps: &[String]) -> bool {
+    match steps {
+        [] | [_] => false,
+        [first, rest @ ..] => match over.get(first) {
+            None => false,
+            Some(Value::Object(table)) => hides(table, rest),
+            Some(_) => true,
+        },
+    }
+}
+
+/// Adds to `all` where, from `at` on, `over` has something in place of what `given` has.
+fn replaced(given: &Value, over: &Value, at: &mut Steps, all: &mut Vec<Steps>) {
+    let (Value::Object(given), Value::Object(over)) = (given, over) else {
+        all.push(at.clone());
+        return;
+    };
+    for (name, over) in over {
+        if let Some(given) = given.get(name) {
+            at.push(name.clone());
+            replaced(given, over, at, all);
+            at.pop();
+        }
     }
 }
 
@@ -356,18 +554,53 @@ fn join(one: &mut Value, two: Value) {
 
 /// Reads `value` without converting anything.
 pub fn strictly<T: DeserializeOwned>(value: &Value) -> Result<Read<T>> {
+    let (settings, unread) = tracked(value).map_err(|failed| failed.0)?;
+    let unread = unread.iter().map(|steps| steps.join(".")).collect();
+    Ok(Read { settings, unread })
+}
+
+/// Why a value isn't read, and the way to it.
+type Failed = Box<(Error, Steps)>;
+
+/// The same, with the way to each value that nobody read, or to the one that failed.
+fn tracked<T: DeserializeOwned>(value: &Value) -> Result<(T, Vec<Steps>), Failed> {
     let mut unread = Vec::new();
-    let mut note = |path: serde_ignored::Path<'_>| unread.push(path.to_string());
+    let mut note = |path: serde_ignored::Path<'_>| unread.push(steps_to(&path));
     let mut track = serde_path_to_error::Track::new();
     let layered = serde_path_to_error::Deserializer::new(value, &mut track);
     let settings: result::Result<T, _> = serde_ignored::deserialize(layered, &mut note);
     match settings {
-        Ok(settings) => Ok(Read { settings, unread }),
-        Err(source) => Err(Error::Setting {
-            path: track.path().to_string(),
-            source,
-        }),
+        Ok(settings) => Ok((settings, unread)),
+        Err(source) => {
+            let path = track.path();
+            let steps = path.iter().map(|segment| match segment {
+                Segment::Seq { index } => index.to_string(),
+                Segment::Map { key } => key.clone(),
+                Segment::Enum { variant } => variant.clone(),
+                Segment::Unknown => String::new(),
+            });
+            let at = steps.collect();
+            let path = path.to_string();
+            Err(Box::new((Error::Setting { path, source }, at)))
+        }
     }
+}
+
+/// The steps to what `path` leads to.
+fn steps_to(path: &serde_ignored::Path<'_>) -> Steps {
+    use serde_ignored::Path;
+
+    let (parent, step) = match path {
+        Path::Root => return Vec::new(),
+        Path::Seq { parent, index } => (parent, index.to_string()),
+        Path::Map { parent, key } => (parent, key.clone()),
+        Path::Some { parent }
+        | Path::NewtypeStruct { parent }
+        | Path::NewtypeVariant { parent } => return steps_to(parent),
+    };
+    let mut steps = steps_to(parent);
+    steps.push(step);
+    steps
 }
 
 #[derive(Clone, Debug)]
@@ -796,5 +1029,279 @@ mod tests {
             .read::<Settings>()
             .unwrap_err();
         assert_matches!(error, Error::File { path, source } if path == Path::new("no/such.json") && matches!(*source, Error::Parse(_)));
+    }
+
+    /// Two sections of a host, as parts read them.
+    #[derive(Debug, PartialEq, Deserialize, serde::Serialize)]
+    #[serde(default)]
+    struct Waking {
+        awake: bool,
+        launch: u32,
+    }
+
+    impl Default for Waking {
+        fn default() -> Self {
+            Self {
+                awake: false,
+                launch: 50,
+            }
+        }
+    }
+
+    impl Section for Waking {
+        const NAME: &'static str = "host";
+    }
+
+    #[derive(Debug, Default, PartialEq, Deserialize, serde::Serialize)]
+    #[serde(default)]
+    struct Freed {
+        keep: u32,
+    }
+
+    impl Section for Freed {
+        const NAME: &'static str = "store";
+    }
+
+    fn sections(toml: &'static str) -> super::Settings {
+        Layers::new().toml(toml).settings().unwrap()
+    }
+
+    #[test]
+    fn a_things_own_settings_are_over_those_of_all() {
+        let mut settings = sections(
+            "[host]\nawake = true\nlaunch = 7\ntypo = 1\n[store]\nkeep = 3\n\
+             [devices.gpu.host]\nlaunch = 9\nwrong = 2\n[devices.gpu.other]\nx = 1\n[devices.arc.host]\nlaunch = 1",
+        );
+
+        // One with settings of its own, and one without.
+        let gpu = settings
+            .over("devices", "gpu", <(Waking, Freed)>::read)
+            .unwrap();
+        let (awake, launch) = (true, 9);
+        assert_eq!(gpu, (Waking { awake, launch }, Freed { keep: 3 }));
+        assert_eq!(
+            settings.as_read(),
+            json!({"devices": {"gpu": {
+                "host": {"awake": true, "launch": 9}, "store": {"keep": 3},
+            }}})
+        );
+        let cores = settings.over("devices", "cores", Waking::read).unwrap();
+        assert_eq!(cores, Waking { awake, launch: 7 });
+        assert_eq!(
+            settings.as_read()["host"],
+            json!({"awake": true, "launch": 7})
+        );
+
+        // What nobody read is told where it was given: also all that is for a thing that isn't there.
+        let unread = [
+            "devices.arc",
+            "devices.gpu.host.wrong",
+            "devices.gpu.other",
+            "host.typo",
+        ];
+        assert_eq!(settings.unread(), unread);
+    }
+
+    #[test]
+    fn two_parts_read_a_things_own_settings_each() {
+        let mut settings =
+            sections("[devices.gpu.host]\nlaunch = 9\n[devices.gpu.store]\nkeep = 4");
+        let host = settings.over("devices", "gpu", Waking::read).unwrap();
+        assert_eq!(host.launch, 9);
+        assert_eq!(settings.unread(), ["devices.gpu.store"]);
+        let kept = settings.over("devices", "gpu", Freed::read).unwrap();
+        assert_eq!(kept.keep, 4);
+        assert_eq!(settings.unread(), [""; 0]);
+        assert_eq!(settings.as_read()["devices"]["gpu"]["host"]["launch"], 9);
+    }
+
+    #[test]
+    fn settings_for_things_that_nobody_reads_are_unread_whole() {
+        let mut settings = sections("[devices.gpu.host]\nlaunch = 9");
+        let read = Waking::read(&mut settings).unwrap();
+        assert_eq!(read, Waking::default());
+        assert_eq!(settings.unread(), ["devices"]);
+        let gpu = sections("devices.gpu = 3").over("devices", "gpu", Waking::read);
+        assert_matches!(gpu, Err(Error::Table(_)));
+    }
+
+    /// A section whose list has tables, read by two parts: each reads a name of its own in them.
+    #[derive(Debug, PartialEq, Deserialize, serde::Serialize)]
+    struct First {
+        list: Vec<BTreeMap<String, u32>>,
+    }
+
+    impl Section for First {
+        const NAME: &'static str = "store";
+    }
+
+    #[derive(Debug, PartialEq, Deserialize, serde::Serialize)]
+    struct Named {
+        list: Vec<Of>,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize, serde::Serialize)]
+    struct Of {
+        a: u32,
+    }
+
+    impl Section for Named {
+        const NAME: &'static str = "store";
+    }
+
+    /// What is unread in a list is told of who gave the list; one that is under another's stays unread if whoever read it left it so,
+    /// whichever comes first.
+    #[test]
+    fn what_a_list_has_unread_is_told_where_it_was_given() {
+        let given = "[[store.list]]\na = 1\ntypo = 2\n[[devices.gpu.store.list]]\na = 3\nwrong = 4";
+        let own = ["devices.gpu.store.list.0.wrong"];
+        let all = ["devices.gpu.store.list.0.wrong", "store.list.0.typo"];
+
+        let mut settings = sections(given);
+        let gpu = settings.over("devices", "gpu", Named::read).unwrap();
+        assert_eq!(gpu.list, [Of { a: 3 }]);
+        assert_eq!(settings.unread(), own);
+        Named::read(&mut settings).unwrap();
+        assert_eq!(settings.unread(), all);
+
+        let mut settings = sections(given);
+        Named::read(&mut settings).unwrap();
+        settings.over("devices", "gpu", Named::read).unwrap();
+        assert_eq!(settings.unread(), all);
+
+        // Given for all alone, it is all's, whoever reads it.
+        let mut settings =
+            sections("[[store.list]]\na = 1\ntypo = 2\n[devices.gpu.host]\nawake = true");
+        settings.over("devices", "gpu", Named::read).unwrap();
+        assert_eq!(settings.unread(), ["devices.gpu.host", "store.list.0.typo"]);
+        settings.over("devices", "gpu", First::read).unwrap();
+        assert_eq!(settings.unread(), ["devices.gpu.host"]);
+    }
+
+    /// A name with a dot in it is one name.
+    #[test]
+    fn a_name_may_have_a_dot() {
+        let mut settings = sections("[devices.gpu.host]\n\"a.b\" = 1\n[host]\n\"c.d\" = 1");
+        settings.over("devices", "gpu", Waking::read).unwrap();
+        assert_eq!(settings.unread(), ["devices.gpu.host.a.b", "host.c.d"]);
+    }
+
+    #[test]
+    fn a_wrong_setting_is_named_where_it_was_given() {
+        let wrong = |given| {
+            let read = sections(given).over("devices", "gpu", <(Waking, Named)>::read);
+            match read.unwrap_err() {
+                Error::Setting { path, .. } => path,
+                other => panic!("{other}"),
+            }
+        };
+        let own = "[host]\nlaunch = 1\n[devices.gpu.host]\nlaunch = \"x\"";
+        assert_eq!(wrong(own), "devices.gpu.host.launch");
+        let all = "[host]\nlaunch = \"x\"\n[devices.gpu.host]\nawake = true";
+        assert_eq!(wrong(all), "host.launch");
+        let list = "[[store.list]]\na = 1\n[[devices.gpu.store.list]]\na = \"x\"";
+        assert_eq!(wrong(list), "devices.gpu.store.list[0].a");
+
+        // Nor is a value read as a table of things.
+        let none = sections("devices = 3").over("devices", "gpu", Waking::read);
+        assert_matches!(none, Err(Error::Table(_)));
+    }
+
+    /// What is left unread is the same in whatever order parts read.
+    #[test]
+    fn readers_may_come_in_any_order() {
+        /// Leaves all of the table unread.
+        #[derive(Deserialize, serde::Serialize)]
+        struct Room {
+            gib: u32,
+        }
+
+        /// Reads one of its two names.
+        #[derive(Deserialize, serde::Serialize)]
+        struct Tuned<T> {
+            tuning: T,
+        }
+        #[derive(Deserialize, serde::Serialize)]
+        struct Fast {
+            fast: u32,
+        }
+        #[derive(Deserialize, serde::Serialize)]
+        struct Slow {
+            slow: u32,
+        }
+
+        impl Section for Room {
+            const NAME: &'static str = "store";
+        }
+        impl Section for Tuned<Fast> {
+            const NAME: &'static str = "store";
+        }
+        impl Section for Tuned<Slow> {
+            const NAME: &'static str = "store";
+        }
+
+        let room = |settings: &mut super::Settings| {
+            Room::read(settings).unwrap();
+        };
+        let fast = |settings: &mut super::Settings| {
+            let own = settings.over("devices", "gpu", Tuned::<Fast>::read);
+            own.unwrap();
+        };
+        let slow = |settings: &mut super::Settings| {
+            Tuned::<Slow>::read(settings).unwrap();
+        };
+        let parts: [&dyn Fn(&mut super::Settings); 3] = [&room, &fast, &slow];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut settings = sections(
+                "[store]\ngib = 1\ntuning = { fast = 2, slow = 3 }\n[devices.gpu.store.tuning]\nfast = 4",
+            );
+            for part in order {
+                parts[part](&mut settings);
+            }
+            // The device had its own, and nobody else asked for it.
+            assert_eq!(settings.unread(), ["store.tuning.fast"], "{order:?}");
+        }
+    }
+
+    /// Two parts that read a list's tables each are both told, whichever comes first.
+    #[test]
+    fn what_parts_read_of_a_list_is_told_together() {
+        let read = json!([{"a": 1, "b": 2}]);
+        for named_first in [false, true] {
+            let mut settings = sections("[[devices.gpu.store.list]]\na = 1\nb = 2");
+            let named = |settings: &mut super::Settings| {
+                settings.over("devices", "gpu", Named::read).unwrap();
+            };
+            if named_first {
+                named(&mut settings);
+            }
+            settings.over("devices", "gpu", First::read).unwrap();
+            if !named_first {
+                named(&mut settings);
+            }
+            assert_eq!(settings.as_read()["devices"]["gpu"]["store"]["list"], read);
+        }
+    }
+
+    /// A wrong setting whose name has a dot is told where it was given as well.
+    #[test]
+    fn a_wrong_setting_may_have_a_dot_in_its_name() {
+        #[derive(Debug, Deserialize, serde::Serialize)]
+        struct Counts(BTreeMap<String, u32>);
+
+        impl Section for Counts {
+            const NAME: &'static str = "host";
+        }
+
+        let given = "[host]\n\"a.b\" = 1\n[devices.gpu.host]\n\"a.b\" = \"x\"";
+        let read = sections(given).over("devices", "gpu", Counts::read);
+        assert_matches!(read, Err(Error::Setting { path, .. }) if path == "devices.gpu.host.a.b");
     }
 }

@@ -284,20 +284,30 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 ## Builder
 
 `rheon::Engine::for_model::<M>()` starts a builder for a model, whose steps collect its tensors, which the caller opens and says the
-format of (`with_tensors`), a backend (`using_backend`), what makes the parts of a model with routed experts (`with_experts`), a rank's
+format of (`with_tensors`), the device it runs on (`on`), as its host describes it (`rheon::cluster`), what makes the parts of a model with routed experts (`with_experts`), a rank's
 role if it only serves experts (`serving_over` a link), its text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither,
 and the engine takes ids), its config if not its folder's (`with_config`, `override_config`) and settings (`with_settings`), in any order
 that no step's bound forbids; `build` (or `serve_experts`) does
 the work, in order:
 
 ```rust
+let desk = Host::local("desk");
+let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+
 let mut ready = Engine::for_model::<Glm53Flash>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
-    .using_backend(metal::Backend::new()?)
+    .on(&gpu)
     .with_text()
     .with_settings(Layers::new().toml(REFERENCE).file(&host).settings()?)
     .build()?;
 ```
+
+**The device** is opened when the engine is built, not before. A `Driver` only names what drives a device, so a host can be described
+where nothing could drive it. One that `Opens` gives a backend too: `Metal`, `Cpu` and `Cuda` do where the feature of their backend is on,
+and a backend of one's own has a driver that does. `Devices` (`rheon-devices`) has a start's open devices, each opened once and told from
+others by its host and itself, never by name; all are of one host. What a backend keeps while it runs (`Hold`) stays there, and ends after
+the engine, the store and the links. A backend reads the host's settings, with those at `devices.{the device's name}` over them:
+`devices.gpu.host.awake = true`.
 
 **Families and models** (`rheon::family`). A `Family` is an architecture: its name, its config and its options. A `Model` is a type
 that names its family and says what a checkpoint of it can't be without: whether it routes to experts (`Dense` or `Routed`), the tags

@@ -16,6 +16,7 @@ use rheon::{
     quant_fp::BlockFloat,
     safetensors::{Checkpoint, save_new},
     settings::Layers,
+    testing::device_of,
 };
 use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 use rheon_testing::{prompts, steps};
@@ -60,7 +61,7 @@ fn logits_of_each_step_are_written() {
     let backend = metal::Backend::new().unwrap();
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<BlockFloat>())
-        .using_backend(backend.clone())
+        .on(&device_of(backend.clone()))
         .with_settings(layers.settings().unwrap())
         .build()
         .unwrap();

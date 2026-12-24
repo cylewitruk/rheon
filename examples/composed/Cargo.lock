@@ -794,6 +794,7 @@ dependencies = [
  "rheon-chat",
  "rheon-core",
  "rheon-decoder",
+ "rheon-devices",
  "rheon-experts",
  "rheon-experts-ssd",
  "rheon-layers",
@@ -862,6 +863,15 @@ dependencies = [
  "rheon-mixers",
  "rheon-states",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "rheon-devices"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-topology",
  "thiserror",
 ]
 

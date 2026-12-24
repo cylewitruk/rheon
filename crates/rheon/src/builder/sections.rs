@@ -13,6 +13,7 @@ use rheon_core::{
 };
 use rheon_experts_ssd::Reading;
 use rheon_settings::{self as settings, Section, Sections, Settings};
+use rheon_topology::DeviceId;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, IgnoredAny},
@@ -37,15 +38,15 @@ pub struct DenseSettings<B: Prepare, M: Model> {
 }
 
 impl<B: Prepare, M: Model> DenseSettings<B, M> {
-    /// Reads them, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings) -> BuildResult<Self> {
+    /// Reads them, the backend's as they are for `device`, refusing settings that are gone, naming what replaced them.
+    pub fn read(settings: &mut Settings, device: &DeviceId) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
         let options = M::options(settings)?;
         let ComposedSettings {
             engine,
             tables,
             backend,
-        } = ComposedSettings::<B>::sections(settings, M::TABLES)?;
+        } = ComposedSettings::<B>::sections(settings, device, M::TABLES)?;
         Ok(Self {
             options,
             engine,
@@ -67,18 +68,18 @@ pub struct ComposedSettings<B: Prepare> {
 }
 
 impl<B: Prepare> ComposedSettings<B> {
-    /// Reads them, the tables' if `tables`, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
+    /// Reads them, the backend's as they are for `device` and the tables' if `tables`, refusing settings that are gone, naming what replaced them.
+    pub fn read(settings: &mut Settings, device: &DeviceId, tables: bool) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
-        Self::sections(settings, tables)
+        Self::sections(settings, device, tables)
     }
 
     /// Reads their sections alone.
-    fn sections(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
+    fn sections(settings: &mut Settings, device: &DeviceId, tables: bool) -> BuildResult<Self> {
         Ok(Self {
             engine: settings.section()?,
             tables: read_tables(settings, tables)?,
-            backend: B::settings(settings, false)?,
+            backend: of_device::<B>(settings, device, false)?,
         })
     }
 }
@@ -100,20 +101,20 @@ pub struct ComposedRoutedSettings<B: Prepare, P> {
 }
 
 impl<B: Prepare, P: Sections> ComposedRoutedSettings<B, P> {
-    /// Reads them, the tables' if `tables`, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
+    /// Reads them, the backend's as they are for `device` and the tables' if `tables`, refusing settings that are gone, naming what replaced them.
+    pub fn read(settings: &mut Settings, device: &DeviceId, tables: bool) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
-        Self::sections(settings, tables)
+        Self::sections(settings, device, tables)
     }
 
     /// Reads their sections alone.
-    fn sections(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
+    fn sections(settings: &mut Settings, device: &DeviceId, tables: bool) -> BuildResult<Self> {
         Ok(Self {
             engine: settings.section()?,
             build: settings.section()?,
             tables: read_tables(settings, tables)?,
             parts: P::read(settings)?,
-            backend: B::settings(settings, true)?,
+            backend: of_device::<B>(settings, device, true)?,
         })
     }
 }
@@ -136,8 +137,8 @@ pub struct RoutedSettings<B: Prepare, M: Model, P = EveryPart> {
 }
 
 impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
-    /// Reads them, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings) -> BuildResult<Self> {
+    /// Reads them, the backend's as they are for `device`, refusing settings that are gone, naming what replaced them.
+    pub fn read(settings: &mut Settings, device: &DeviceId) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
         let options = M::options(settings)?;
         let ComposedRoutedSettings {
@@ -146,7 +147,7 @@ impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
             tables,
             parts,
             backend,
-        } = ComposedRoutedSettings::<B, P>::sections(settings, M::TABLES)?;
+        } = ComposedRoutedSettings::<B, P>::sections(settings, device, M::TABLES)?;
         Ok(Self {
             options,
             engine,
@@ -156,6 +157,18 @@ impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
             backend,
         })
     }
+}
+
+/// What backend `B` reads of the settings, for a model with routed experts if `experts`: the host's, with those that `device` has of its own,
+/// at `devices.{its name}`, over them.
+fn of_device<B: Prepare>(
+    settings: &mut Settings,
+    device: &DeviceId,
+    experts: bool,
+) -> settings::Result<B::Settings> {
+    settings.over("devices", &device.name(), |settings| {
+        B::settings(settings, experts)
+    })
 }
 
 /// The `tables` section, if `tables`; else none, and the section stays unread.

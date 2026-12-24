@@ -9,10 +9,10 @@ use std::{fs, path::Path};
 use rheon::{
     Engine,
     chat::{Conversation, Format as _, Settings, testing},
-    cpu::Backend,
     family::Tensors,
     quant_mlx::Affine,
     safetensors::Checkpoint,
+    testing::cores,
     tokens,
 };
 use rheon_arch_qwen4::{family::Qwen4, testing::folder_of as qwen4_folder_of};
@@ -64,7 +64,7 @@ fn a_conversations_ids_are_those_its_authors_code_gives() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let ready = Engine::for_model::<Qwen4>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_text_from(&text)
         .build()
         .unwrap();

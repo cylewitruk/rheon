@@ -13,7 +13,7 @@ use rheon::{
     builder::{LinkedExperts, parts::AgreementError},
     decoder::spec::Difference,
     records::RecordError,
-    testing::rejection,
+    testing::{cores, rejection},
 };
 use std::{assert_matches, error::Error as _, path::Path, sync::Arc, thread};
 
@@ -511,7 +511,7 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
     let want = composed(spec::<Landing, _, _, _>(&c), &file).unwrap();
     let mut ready = Engine::composed(spec::<Landing, _, _, _>(&c))
         .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(every, &[]))
         .build()
         .unwrap();
@@ -522,7 +522,7 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
     let want = composed(spec::<Staying, _, _, _>(&c), &file).unwrap();
     let mut ready = Engine::composed(spec::<Staying, _, _, _>(&c))
         .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings(every, &[]))
         .build()
         .unwrap();
@@ -537,7 +537,7 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
     let picked = |spec: Spec<Landing>, slots, changes: &[&str]| {
         let mut ready = Engine::composed(spec)
             .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(slots, changes))
             .build()
             .unwrap();
@@ -569,7 +569,7 @@ fn experts_run_by_parts_are_carried_through_the_builder_and_its_catalog() {
     let built = |slots, changes: &[&str]| {
         Engine::composed(spec::<InParts, _, _, _>(&c))
             .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(slots, changes))
             .build()
             .unwrap()
@@ -615,7 +615,7 @@ fn experts_run_by_parts_of_settings_their_steps_cant_run_are_refused_when_built(
 
         let built = Engine::composed(spec_of::<InParts, _, _, _>(&c, &described))
             .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(every, &[]))
             .build()
             .map(drop);
@@ -645,7 +645,7 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
         ($spec:expr) => {
             Engine::composed($spec)
                 .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings(every, &["placement.helper_share=1.0"]))
         };
     }
@@ -694,7 +694,7 @@ fn a_route_by_a_table_of_tokens_is_guessed_nothing_of_and_runs_through_the_build
     let built = |slots, changes: &[&str]| {
         Engine::composed(spec::<Tabled, _, _, _>(&c))
             .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings(slots, changes))
             .build()
             .unwrap()
@@ -725,7 +725,7 @@ fn layers_started_early_from_the_fused_route_through_the_builder_are_the_ones_bu
     let want = composed(spec_of::<FusedLanding, _, _, _>(&c, &picking(&c)), &file).unwrap();
     let mut ready = Engine::composed(spec_of::<FusedEarly, _, _, _>(&c, &picking(&c)))
         .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_experts(|experts| experts.cached_in(OnDemand::keeping(KeepAll).reading(Given)))
         .with_settings(settings(every, &[]))
         .build()
@@ -742,7 +742,7 @@ fn experts_without_a_folder_arent_read_from_disks() {
     let file = Arc::new(weights(&c));
     let got = Engine::composed(spec::<Landing, _, _, _>(&c))
         .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded)))
         .with_settings(settings(c.layers * c.experts, &[]))
         .build()
@@ -1112,7 +1112,7 @@ fn a_release_of_a_model_that_is_its_spec_guesses_in_the_order_it_runs_its_expert
     let alone = |settings| {
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(settings)
             .build()
             .unwrap();
@@ -1125,7 +1125,7 @@ fn a_release_of_a_model_that_is_its_spec_guesses_in_the_order_it_runs_its_expert
     let guessing = ["store.slots=7", "load.stay=false", "guesses.ahead=[1]"];
     let mut ready = Engine::for_model::<Release<SpecSizes>>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(preset(&guessing))
         .build()
         .unwrap();
@@ -1150,7 +1150,7 @@ macro_rules! two_ranks {
         let built = |dir, tensors, settings| {
             Engine::for_model::<$model>()
                 .with_tensors(Tensors::new(dir, tensors).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings)
         };
         let (requester, server) = inproc::link();
@@ -1180,7 +1180,7 @@ fn spec_alone(dir: &Path, settings: Settings, source: ConfigSource<Config>) -> V
     let tensors = Checkpoint::read(dir).unwrap();
     let builder = Engine::for_model::<SpecOfMadeUp>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings);
     let mut ready = sourced(builder, source).build().unwrap();
     let got = picks(ready.engine(), &PROMPT, NEW);
@@ -1349,7 +1349,7 @@ fn a_model_that_is_its_spec_reads_its_experts_by_its_specs_names_whatever_its_fa
         ($model:ty) => {{
             let mut ready = Engine::for_model::<$model>()
                 .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(preset(&[]))
                 .build()
                 .unwrap();
@@ -1526,7 +1526,7 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
         ($spec:expr, $file:expr) => {
             Engine::composed($spec)
                 .with_tensors(Tensors::of($file).stored_as::<Dense>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(settings(every, &[]))
         };
     }

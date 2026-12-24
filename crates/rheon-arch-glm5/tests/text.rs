@@ -8,6 +8,7 @@
 use rheon::{
     builder::TextError,
     chat::{ConfigError as ChatConfigError, Error as ChatError},
+    testing::cores,
 };
 use rheon_testing::cause;
 use std::{
@@ -119,7 +120,7 @@ fn a_conversations_ids_are_those_transformers_gives() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings())
         .with_text()
         .build()
@@ -151,7 +152,7 @@ fn chatting(
 ) -> ReadyAlone<Backend, Glm5, Affine, Checkpoint<Vec<u8>>, Chat<chat::Glm5>> {
     Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings())
         .with_text()
         .build()
@@ -223,7 +224,7 @@ fn raw_text_takes_no_template_and_replies_as_chat_does() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let refused = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings())
         .with_text()
         .build()
@@ -233,7 +234,7 @@ fn raw_text_takes_no_template_and_replies_as_chat_does() {
 
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings())
         .with_tokenizer()
         .build()
@@ -267,7 +268,7 @@ fn raw_text_ends_as_the_engine_says() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings())
         .with_tokenizer()
         .build()
@@ -315,7 +316,7 @@ fn ids_take_no_text_files_and_reply_as_chat_does() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings())
         .build()
         .unwrap();
@@ -385,7 +386,7 @@ fn text_files_with_other_ends_are_refused() {
     .unwrap();
     let refused = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings())
         .with_text_from(&text.0)
         .build()

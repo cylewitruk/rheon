@@ -5,7 +5,7 @@ backend's results, and to train, as the only backend with backward passes.
 
 ## Where it fits
 
-It fills the backend slot of `Engine<…>` (the builder's `using_backend`). It implements `rheon-core`'s backend traits and the op
+It fills the backend slot of `Engine<…>` (the builder's `on`, for a device that `Cpu` drives). It implements `rheon-core`'s backend traits and the op
 families of [`rheon-layers`](../rheon-layers/README.md) for its own `Backend`; memory it divides into blocks tracks its uses with
 [`rheon-queue`](../rheon-queue/README.md)'s `access`. A model's bounds name the families it needs; this backend has all of them.
 The facade re-exports it as `rheon::cpu`, behind `rheon`'s `backend-cpu` feature.
@@ -18,14 +18,15 @@ preset giving the store's room:
 
 ```rust,ignore
 use rheon::{
-    Dense, Engine, cpu::Backend, family::Tensors, safetensors::Checkpoint, settings::Layers,
+    Dense, Engine, cluster::{Cpu, Host}, family::Tensors, safetensors::Checkpoint, settings::Layers,
     testing::{MadeUpRouted, ROUTED_PRESET},
 };
 
 let tensors = Checkpoint::read(&dir)?;
+let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
-    .using_backend(Backend::new())
+    .on(&cores)
     .with_settings(Layers::new().toml(ROUTED_PRESET).settings()?)
     .build()?;
 ```

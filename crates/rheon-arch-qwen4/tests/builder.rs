@@ -10,7 +10,7 @@ use rheon::{
     builder::{LinkedExperts, ModelError},
     decoder::spec::Difference,
     ranks::RankError,
-    testing::rejection,
+    testing::{cores, rejection},
 };
 use rheon_testing::cause;
 use std::{
@@ -138,7 +138,7 @@ fn qwen4_by_hand(dir: &Path, tensors: &Checkpoint<Vec<u8>>) -> Vec<u8> {
 fn qwen4_alone(dir: &Path, tensors: &Checkpoint<Vec<u8>>, settings: Settings) -> Vec<u8> {
     let mut ready = Engine::for_model::<Qwen4Moe>()
         .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(settings)
         .build()
         .unwrap();
@@ -191,14 +191,14 @@ fn two_ranks_reading(
         let serving = scope.spawn(|| {
             Engine::for_model::<Qwen4Moe>()
                 .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Affine>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(helper_settings)
                 .serving_over(server)
                 .serve_experts()
         });
         let routing = Engine::for_model::<Qwen4Moe>()
             .with_tensors(lead_folder.stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(lead_settings)
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
             .build()
@@ -271,7 +271,7 @@ fn its_release_over_ranks_is_held_to_its_sizes_on_each() {
     let built = || {
         Engine::for_model::<Qwen4_35B_A3B>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(qwen4_settings(&[]))
     };
     let (requester, server) = inproc::link();
@@ -300,7 +300,7 @@ fn a_qwen4_without_experts_builds_from_its_preset() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut built = Engine::for_model::<Qwen4>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(Layers::new().toml(DENSE).settings().unwrap())
         .build()
         .unwrap();
@@ -355,14 +355,14 @@ fn fails_after_linking(helper: &Path, lead: &Path) {
         let serving = scope.spawn(|| {
             Engine::for_model::<Qwen4Moe>()
                 .with_tensors(Tensors::new(helper, &tensors).stored_as::<Affine>())
-                .using_backend(Backend::new())
+                .on(&cores())
                 .with_settings(qwen4_settings(&[]))
                 .serving_over(answers)
                 .serve_experts()
         });
         let routing = Engine::for_model::<Qwen4Moe>()
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(qwen4_settings(&[]))
             .with_experts(|experts| {
                 experts.provided_by(LinkedExperts::over(Watched(asks, Arc::clone(&seen))))
@@ -495,7 +495,7 @@ fn three_qwen4_ranks_that_hold_parts_are_one() {
                     let tensors = Checkpoint::read(&folder.0).unwrap();
                     Engine::for_model::<Qwen4Moe>()
                         .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
-                        .using_backend(Backend::new())
+                        .on(&cores())
                         .with_settings(qwen4_settings(changes))
                         .serving_over(link)
                         .serve_experts()
@@ -505,7 +505,7 @@ fn three_qwen4_ranks_that_hold_parts_are_one() {
         let tensors = Checkpoint::read(&lead.0).unwrap();
         let routing = Engine::for_model::<Qwen4Moe>()
             .with_tensors(Tensors::new(&lead.0, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(qwen4_settings(&["placement.helper_share=0.0"]))
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
@@ -554,7 +554,7 @@ fn a_qwen4_whose_device_picks_its_heads_best_tokens_reads_what_the_host_picks() 
         ];
         let mut ready = Engine::for_model::<Qwen4Moe>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(qwen4_settings(&changes))
             .build()
             .unwrap();
@@ -598,7 +598,7 @@ macro_rules! given {
         let tensors = Checkpoint::read($dir)?;
         let builder = Engine::for_model::<$model>()
             .with_tensors(Tensors::new($dir, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings($settings);
         let mut ready = sourced(builder, $source).build()?;
         let model = ready.engine().model();
@@ -632,7 +632,7 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
     let spec = <Qwen4Moe>::spec(&running, &options, home, None).unwrap();
     let mut ready = Engine::composed(spec)
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-        .using_backend(Backend::new())
+        .on(&cores())
         .with_settings(qwen4_settings(&[]))
         .build()
         .unwrap();
@@ -655,7 +655,7 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
         let changes: Vec<&str> = changes.iter().map(String::as_str).collect();
         let mut ready = Engine::for_model::<Qwen4Moe>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-            .using_backend(Backend::new())
+            .on(&cores())
             .with_settings(qwen4_settings(&changes))
             .override_config(insisting.clone())
             .build()

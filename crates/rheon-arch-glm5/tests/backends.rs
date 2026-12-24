@@ -9,7 +9,7 @@ use rheon::{
     family::Tensors,
     quant_mlx::Affine,
     safetensors::Checkpoint,
-    testing::loads_routed,
+    testing::{device_of, loads_routed},
     transport::inproc,
 };
 use rheon_arch_glm5::family::{Glm5, Glm53Flash};
@@ -25,38 +25,38 @@ macro_rules! builds_on {
             loads_routed::<$backend, Glm5, $form>();
             let ids = Engine::for_model::<Glm5>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .build()?;
             ids.finish(Ok(()))?;
             let raw = Engine::for_model::<Glm5>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_tokenizer()
                 .build()?;
             raw.finish(Ok(()))?;
             let release = Engine::for_model::<Glm53Flash>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_text()
                 .build()?;
             release.finish(Ok(()))?;
             let chat = Engine::for_model::<Glm5>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_text()
                 .build()?;
             chat.finish(Ok(()))?;
             let (asks, answers) = inproc::link();
             let routing = Engine::for_model::<Glm5>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_text()
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
             routing.finish(Ok(()))?;
             Engine::for_model::<Glm5>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend)
+                .on(&device_of(backend))
                 .serving_over(answers)
                 .serve_experts()
                 .map(drop)

@@ -17,7 +17,7 @@ use rheon::{
     experts_store::Recent,
     family::Tensors,
     safetensors::Checkpoint,
-    testing::{MadeUp, MadeUpRouted, loads_dense, loads_routed},
+    testing::{MadeUp, MadeUpRouted, device_of, loads_dense, loads_routed},
     transport::inproc,
 };
 
@@ -32,12 +32,12 @@ macro_rules! builds_on {
             loads_dense::<$backend, MadeUp, $form>();
             let ids = Engine::for_model::<MadeUp>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .build()?;
             ids.finish(Ok(()))?;
             let raw = Engine::for_model::<MadeUp>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend)
+                .on(&device_of(backend))
                 .with_tokenizer()
                 .build()?;
             raw.finish(Ok(())).map_err(Into::into)
@@ -47,26 +47,26 @@ macro_rules! builds_on {
             loads_routed::<$backend, MadeUpRouted, $form>();
             let ids = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .build()?;
             ids.finish(Ok(()))?;
             let chat = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_text()
                 .build()?;
             chat.finish(Ok(()))?;
             let (asks, answers) = inproc::link();
             let routing = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_text()
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
             routing.finish(Ok(()))?;
             Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend)
+                .on(&device_of(backend))
                 .with_experts(|experts| {
                     experts
                         .cached_in(OnDemand::keeping(Recent::default()))
@@ -97,7 +97,7 @@ mod staying {
         Dense, Engine,
         builder::BuildResult,
         family::Tensors,
-        testing::{MadeUpStaying, loads_routed},
+        testing::{MadeUpStaying, device_of, loads_routed},
     };
 
     use super::Source;
@@ -108,7 +108,7 @@ mod staying {
                 loads_routed::<$backend, MadeUpStaying, $form>();
                 let ids = Engine::for_model::<MadeUpStaying>()
                     .with_tensors(folder.stored_as::<$form>())
-                    .using_backend(backend)
+                    .on(&device_of(backend))
                     .build()?;
                 ids.finish(Ok(())).map_err(Into::into)
             };

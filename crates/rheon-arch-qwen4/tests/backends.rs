@@ -9,7 +9,7 @@ use rheon::{
     family::Tensors,
     quant_mlx::Affine,
     safetensors::Checkpoint,
-    testing::{loads_dense, loads_routed, serves_experts},
+    testing::{device_of, loads_dense, loads_routed, serves_experts},
     transport::inproc,
 };
 use rheon_arch_qwen4::family::{Qwen4, Qwen4_35B_A3B, Qwen4Moe};
@@ -25,18 +25,18 @@ macro_rules! dense_builds_on {
             loads_dense::<$backend, Qwen4, $form>();
             let ids = Engine::for_model::<Qwen4>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .build()?;
             ids.finish(Ok(()))?;
             let raw = Engine::for_model::<Qwen4>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_tokenizer()
                 .build()?;
             raw.finish(Ok(()))?;
             let chat = Engine::for_model::<Qwen4>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend)
+                .on(&device_of(backend))
                 .with_text()
                 .build()?;
             chat.finish(Ok(())).map_err(Into::into)
@@ -53,38 +53,38 @@ macro_rules! routed_builds_on {
             serves_experts::<$backend, Qwen4Moe, $form>();
             let ids = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .build()?;
             ids.finish(Ok(()))?;
             let raw = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_tokenizer()
                 .build()?;
             raw.finish(Ok(()))?;
             let release = Engine::for_model::<Qwen4_35B_A3B>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_text()
                 .build()?;
             release.finish(Ok(()))?;
             let chat = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_text()
                 .build()?;
             chat.finish(Ok(()))?;
             let (asks, answers) = inproc::link();
             let routing = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend.clone())
+                .on(&device_of(backend.clone()))
                 .with_text()
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
             routing.finish(Ok(()))?;
             Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.stored_as::<$form>())
-                .using_backend(backend)
+                .on(&device_of(backend))
                 .serving_over(answers)
                 .serve_experts()
                 .map(drop)
