@@ -3,7 +3,8 @@
 //! others.
 
 use rheon_core::{
-    Batch as _, DType, DeviceBuffer as _, Error, Records, Result, TensorDesc, WeightArithmetic,
+    Batch as _, DType, DeviceBuffer as _, Error, ExpertKey, Records, Result, TensorDesc,
+    WeightArithmetic,
 };
 use rheon_layers::{
     base::{Operation, Usage},
@@ -14,6 +15,31 @@ use crate::{
     Backend, Batch, Buffer,
     base::{self, Stored, view},
 };
+
+/// An expert record cannot supply the selected matrix.
+#[derive(Debug, thiserror::Error)]
+pub enum RecordError {
+    /// The record has no such matrix.
+    #[error("no matrix {matrix} in record {key:?}")]
+    Missing {
+        /// Matrix index.
+        matrix: usize,
+        /// Requested key.
+        key: ExpertKey,
+    },
+    /// Expert matrices must agree in size.
+    #[error("matrix {matrix} of {key:?} has dimensions {actual:?}, expected {expected:?}")]
+    Shape {
+        /// Matrix index.
+        matrix: usize,
+        /// Requested key.
+        key: ExpertKey,
+        /// Observed value.
+        actual: [usize; 2],
+        /// Required value.
+        expected: [usize; 2],
+    },
+}
 
 impl Backend {
     /// Encodes `out = T(x · Mᵀ)` for the rows of each expert's picks, where `M` is matrix `matrix` of the expert's record and `x`
@@ -37,9 +63,20 @@ impl Backend {
         for expert in experts.iter().filter(|e| !e.picks.is_empty()) {
             let record = records.of(expert.lease.key())?;
             let held = record.matrices().get(matrix);
-            let m = held.ok_or_else(|| Error::Shape(format!("no matrix {matrix} in a record")))?;
-            if *ends.get_or_insert([m.cols, m.rows]) != [m.cols, m.rows] {
-                return Err(Error::Shape("experts' matrices of other sizes".into()));
+            let m = held.ok_or_else(|| {
+                Error::mismatch(RecordError::Missing {
+                    matrix,
+                    key: expert.lease.key(),
+                })
+            })?;
+            let expected = *ends.get_or_insert([m.cols, m.rows]);
+            if expected != [m.cols, m.rows] {
+                return Err(Error::mismatch(RecordError::Shape {
+                    matrix,
+                    key: expert.lease.key(),
+                    actual: [m.cols, m.rows],
+                    expected,
+                }));
             }
             let lease = &expert.lease.buffer().0;
             let product = m.layout.matrix([m.rows, m.cols], &m.parts, lease)?;

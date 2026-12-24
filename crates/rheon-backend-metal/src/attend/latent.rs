@@ -14,7 +14,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer,
+    AttentionError, Backend, Batch, Buffer,
     access::Use,
     base::{self, Launch, Scalar, constant, view},
     dispatch::{Arguments, Grid},
@@ -197,7 +197,7 @@ pub unsafe fn staged(
     let keys = match listed {
         Some((picks, _)) => {
             let Some(gathered) = staging.gathered.clone() else {
-                return Err(Error::Unsupported("picks gathered without room for them"));
+                return Err(Error::capability(AttentionError::Gather));
             };
             let gather = Launch {
                 kernel: Kernel::new(Family::Attend, "gather_picked", &[scalar.to_string()]),

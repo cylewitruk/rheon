@@ -625,11 +625,7 @@ fn calls_that_do_not_fit_are_refused() {
     for (at, change) in changes.iter().enumerate() {
         let mut weights = case.weights(&backend);
         change(&mut weights);
-        assert_matches!(
-            run(&case.params, &weights),
-            Err(Error::Shape(_) | Error::Mismatch(_)),
-            "{at}"
-        );
+        assert_matches!(run(&case.params, &weights), Err(Error::Mismatch(_)), "{at}");
     }
     for params in [
         DeltaParams {
@@ -703,11 +699,7 @@ fn buffers_that_do_not_fit_are_refused() {
         for size in [good[at] - 1, good[at] + 1] {
             let mut sizes = good;
             sizes[at] = size;
-            assert_matches!(
-                call(sizes),
-                Err(Error::Shape(_) | Error::Mismatch(_)),
-                "{at}, {size}"
-            );
+            assert_matches!(call(sizes), Err(Error::Mismatch(_)), "{at}, {size}");
         }
     }
 }
@@ -742,7 +734,7 @@ fn quantized_matrices_are_not_dense_ones() {
         &mut sequences,
         &mut buffer(wide.params.rows(1)),
     );
-    assert_matches!(got, Err(Error::Unsupported(_)));
+    assert_matches!(got, Err(Error::Capability(_)));
 }
 
 /// The layers whose matrices are all unquantized, through the format that claims to be exact.

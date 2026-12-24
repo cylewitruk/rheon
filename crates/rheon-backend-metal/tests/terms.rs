@@ -403,7 +403,7 @@ fn a_term_inside_a_products_rounding_is_refused_on_metal() {
         &input,
         &mut out,
     );
-    assert_matches!(refused, Err(Error::Unsupported(_)));
+    assert_matches!(refused, Err(Error::Capability(_)));
     queue.commit(batch).wait_host().unwrap();
     assert_eq!(Metal::read(&out), bytes(t, &sentinel));
 }

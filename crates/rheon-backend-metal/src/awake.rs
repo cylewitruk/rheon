@@ -23,7 +23,8 @@ use rheon_core::{Error, Result, host::Outcome};
 use crate::{
     Backend,
     kernels::{Family, Kernel, Pipeline},
-    queue::{outcome, ran},
+    memory::AllocationError,
+    queue::{CommandError, outcome, ran},
 };
 
 /// Threads of the one threadgroup.
@@ -42,21 +43,23 @@ pub struct Awake {
     thread: Option<JoinHandle<Outcome>>,
 }
 
-/// What is said when Metal gives no queue, buffer or encoder, or the thread panicked.
-fn failed() -> Error {
-    Error::Backend("can't keep the GPU awake".into())
-}
-
 impl Backend {
     /// Keeps the GPU [awake](Awake), each launch meant to take `launch`.
     pub fn keep_awake(&self, launch: Duration) -> Result<Awake> {
         let kernel = Kernel::new(Family::Awake, "spin", &["uint".into()]);
         let pipeline = self.kernels.get(kernel)?;
-        let queue = self.device.newCommandQueue().ok_or_else(failed)?;
+        let queue = self
+            .device
+            .newCommandQueue()
+            .ok_or_else(|| Error::backend(CommandError::Queue))?;
         let options = MTLResourceOptions::StorageModePrivate;
         let out = (self.device)
             .newBufferWithLength_options(THREADS * size_of::<u32>(), options)
-            .ok_or_else(failed)?;
+            .ok_or_else(|| {
+                Error::backend(AllocationError::Reserve {
+                    bytes: THREADS * size_of::<u32>(),
+                })
+            })?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let mut spinning = Spinning {
@@ -95,7 +98,9 @@ impl Awake {
     fn end(&mut self) -> Outcome {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().map_or(Ok(()), |thread| {
-            thread.join().unwrap_or_else(|_| Err(Arc::new(failed())))
+            thread
+                .join()
+                .unwrap_or_else(|_| Err(Arc::new(Error::backend(CommandError::Awake))))
         })
     }
 }
@@ -129,7 +134,7 @@ impl Spinning {
     /// Submits a launch, and waits for the one before.
     fn next(&mut self) -> Outcome {
         autoreleasepool(|_| {
-            let launch = self.submit().ok_or_else(failed)?;
+            let launch = self.submit()?;
             let Some((before, rounds)) = self.last.replace(launch) else {
                 return Ok(());
             };
@@ -141,9 +146,14 @@ impl Spinning {
         })
     }
 
-    fn submit(&self) -> Option<Launch> {
-        let commands = self.queue.commandBuffer()?;
-        let encoder = commands.computeCommandEncoder()?;
+    fn submit(&self) -> Result<Launch> {
+        let commands = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| Error::backend(CommandError::Buffer))?;
+        let encoder = commands
+            .computeCommandEncoder()
+            .ok_or_else(|| Error::backend(CommandError::Compute))?;
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -165,7 +175,7 @@ impl Spinning {
         encoder.dispatchThreadgroups_threadsPerThreadgroup(size(1), size(THREADS));
         encoder.endEncoding();
         commands.commit();
-        Some((commands, self.rounds))
+        Ok((commands, self.rounds))
     }
 
     /// Waits for the launch under way.

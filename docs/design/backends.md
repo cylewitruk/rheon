@@ -155,6 +155,13 @@ Waiting on a shared event instead of a completion handler was put off: 2 to 3%.
 `unsafe` block says why it holds. Devices, queues, pipelines and rheon's buffer wrapper (`Send + Sync`) cross threads; command buffers and
 encoders don't, and stay on the queue's worker.
 
+A validation flag reports a typed reason through the batch completion. Building a kernel retains
+the failed stage and native error. A failed command retains the buffer status and any native cause.
+Device removal and access revocation in Metal's command-buffer domain fault the engine.
+
+A routed table falls back to the host when a matrix cannot run on the device. Record lookup and
+validation errors still propagate. A kernel or command failure cannot select the host route.
+
 ### Memory
 
 - **Shared storage**, addressed by host and GPU, zeroed unless `alloc_unset`. Metal has no empty buffers and copies whole words, so an

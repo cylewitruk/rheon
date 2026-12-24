@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn layers_that_fail_record_nothing() {
         let call = call([4, 7]);
-        assert_matches!(call.done, Err(Error::Shape(_)));
+        assert_matches!(call.done, Err(Error::Mismatch(_)));
         assert!(call.batch.steps.is_empty());
         assert_eq!(call.batch.launches(), []);
     }

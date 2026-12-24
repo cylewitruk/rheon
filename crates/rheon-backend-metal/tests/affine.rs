@@ -387,11 +387,7 @@ fn matrices_must_be_as_claimed() {
         with([24, 512], weight.clone(), scales.clone(), wide),
         case(&file, name).rows(0..0).unwrap(),
     ] {
-        assert_matches!(
-            upload(&bad).map(|_| ()),
-            Err(Error::Shape(_) | Error::Mismatch(_)),
-            "{bad:?}"
-        );
+        assert_matches!(upload(&bad).map(|_| ()), Err(Error::Mismatch(_)), "{bad:?}");
     }
     upload(&with([24, 512], weight, scales, biases)).unwrap();
     upload(&case(&file, name).rows(3..7).unwrap()).unwrap();
@@ -584,13 +580,13 @@ fn unsupported_products_fail_and_record_nothing() {
             &wide,
             &mut narrow,
         );
-        assert_matches!(got, Err(Error::Unsupported(_)));
+        assert_matches!(got, Err(Error::Capability(_)));
         assert!(!rheon_core::DeviceBuffer::in_use(&narrow));
         let (narrow, mut wide) = (buffer(dtype, 24), buffer(dtype, 512));
         let got = Linear::<Affine>::matmul_transposed(
             &backend, &mut batch, dtype, arithmetic, matrix, &narrow, &mut wide,
         );
-        assert_matches!(got, Err(Error::Unsupported(_)));
+        assert_matches!(got, Err(Error::Capability(_)));
     }
     // Buffers that don't fit, in both directions.
     let (x, mut out) = (buffer(DType::BF16, 512), buffer(DType::BF16, 23));

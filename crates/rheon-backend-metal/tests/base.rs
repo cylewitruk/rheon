@@ -500,7 +500,7 @@ fn quantized_matrices_are_not_dense_ones() {
         Embedding::<Dense>::embed(&backend, &mut batch, dtype, &matrix, &ids, &mut wide),
     ];
     for got in got {
-        assert_matches!(got, Err(Error::Unsupported(_)));
+        assert_matches!(got, Err(Error::Capability(_)));
     }
     assert!(!wide.in_use() && !narrow.in_use() && !ids.in_use());
 }
@@ -603,7 +603,7 @@ fn rows_of_2_byte_elements_are_copied_bit_for_bit() {
     assert!(!metal.copies(3) && metal.copies(2));
     assert_matches!(
         metal.copy_rows(&mut batch, 3, &rows, &mut out),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
 }
 
@@ -767,7 +767,7 @@ fn operations_check_their_types_and_sizes() {
     let got = backend.add(&mut batch, DType::BF16, &a, &b, &mut out);
     assert_matches!(got, Err(Error::Mismatch(_)));
     let got = backend.add(&mut batch, DType::F16, &a, &a, &mut out);
-    assert_matches!(got, Err(Error::Unsupported(_)));
+    assert_matches!(got, Err(Error::Capability(_)));
     let params = NormParams {
         dtype: DType::BF16,
         width: 8,
@@ -794,7 +794,7 @@ fn operations_check_their_types_and_sizes() {
         &x,
         &mut y,
     );
-    assert_matches!(got, Err(Error::Unsupported(_)));
+    assert_matches!(got, Err(Error::Capability(_)));
     let (x, mut y) = (buffer(DType::BF16, 4), buffer(DType::BF16, 3));
     let got = Linear::<Dense>::matmul(
         &backend,
@@ -812,7 +812,7 @@ fn operations_check_their_types_and_sizes() {
 
     let half = DenseMatrix::new(view(DType::F16, 2, &bytes)).unwrap();
     let got = Linear::<Dense>::matrix(&backend, &half.clone().into());
-    assert_matches!(got.map(|_| ()), Err(Error::Unsupported(_)));
+    assert_matches!(got.map(|_| ()), Err(Error::Capability(_)));
     // Nothing was recorded.
     assert!(!a.in_use() && !out.in_use() && !ids.in_use());
     queue.commit(batch).wait_host().unwrap();

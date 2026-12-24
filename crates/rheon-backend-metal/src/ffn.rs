@@ -21,6 +21,22 @@ use crate::{
     memory::View,
 };
 
+/// A feed-forward launch cannot use the supplied operands.
+#[derive(Debug, thiserror::Error)]
+pub enum FeedForwardError {
+    /// Each row needs a weight.
+    #[error("{actual} weights for {rows} rows of an activation")]
+    Weights {
+        /// Observed value.
+        actual: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// Only the rounded product accepts an additional term.
+    #[error("a term inside a product's rounding on Metal")]
+    Rounding,
+}
+
 /// The kernel's constants: whether the activation rounds once, and whether rows' weights multiply it.
 const SWIGLU_ONCE: usize = 372;
 const SWIGLU_WEIGHTED: usize = 373;
@@ -44,10 +60,10 @@ pub unsafe fn activation(
     if let Some(weights) = weights {
         let rows = values.checked_div(params.intermediate).unwrap_or(0);
         if weights.len() != rows {
-            return Err(Error::Shape(format!(
-                "{} weights for {rows} rows of an activation",
-                weights.len()
-            )));
+            return Err(Error::mismatch(FeedForwardError::Weights {
+                actual: weights.len(),
+                rows,
+            }));
         }
     }
     let constants = [
@@ -206,9 +222,7 @@ where
             return Ok(());
         };
         if at != AddAt::Rounded {
-            return Err(Error::Unsupported(
-                "a term inside a product's rounding on Metal",
-            ));
+            return Err(Error::capability(FeedForwardError::Rounding));
         }
         let usage = TermUse {
             dtype,
@@ -345,7 +359,7 @@ mod tests {
                 &mut out,
             );
             if fails {
-                assert_matches!(got, Err(Error::Unsupported(_)), "{types:?}");
+                assert_matches!(got, Err(Error::Capability(_)), "{types:?}");
                 assert!(batch.steps.is_empty(), "{types:?}");
             } else {
                 got.unwrap();

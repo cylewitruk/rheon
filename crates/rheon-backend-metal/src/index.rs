@@ -20,6 +20,29 @@ use crate::{
     memory::View,
 };
 
+/// A key lookup exceeds the supported layout or launch width.
+#[derive(Debug, thiserror::Error)]
+pub enum IndexError {
+    /// The query exceeds the threadgroup capacity.
+    #[error("index query of {width} values exceeds 4096")]
+    Query {
+        /// Number of channels.
+        width: usize,
+    },
+    /// A product requires one contiguous run.
+    #[error("key product spans {runs} runs")]
+    Runs {
+        /// Number of key runs.
+        runs: usize,
+    },
+    /// Each position needs a writer.
+    #[error("cannot count {places} places in one threadgroup")]
+    Places {
+        /// Number of positions.
+        places: usize,
+    },
+}
+
 /// Rows whose scores are made with one read of the keys.
 const ROWS: usize = 8;
 
@@ -127,9 +150,7 @@ impl RectifiedScores for Backend {
         let width = params.heads * params.dim;
         let per = (ASKED / width).min(ROWS);
         if per == 0 {
-            return Err(Error::Unsupported(
-                "index queries of more than 4,096 values, on Metal",
-            ));
+            return Err(Error::capability(IndexError::Query { width }));
         }
         batch.atomically(|batch| {
             let mut at = 0;
@@ -302,7 +323,7 @@ pub unsafe fn record_scores(
             match (form, &products) {
                 (Form::Product, Some(products)) if count > 0 => {
                     let [(keys, 0, _)] = runs else {
-                        return Err(Error::Shape("a product of keys of one run".into()));
+                        return Err(Error::mismatch(IndexError::Runs { runs: runs.len() }));
                     };
                     let keys = keys.clone().part(dtype, 0, count * params.dim);
                     multiply(
@@ -637,7 +658,7 @@ impl PickForm {
 ///
 /// # Errors
 ///
-/// As [`PickBest::pick_best`], and [`Error::Unsupported`] for counting more places than a threadgroup holds.
+/// As [`PickBest::pick_best`], and [`Error::Capability`] for counting more places than a threadgroup holds.
 pub fn pick_best_in(
     backend: &Backend,
     batch: &mut Batch,
@@ -668,9 +689,9 @@ pub fn pick_best_in(
     }
     let form = form.unwrap_or(PickForm::chosen(*params, rows));
     if form == PickForm::Counting && params.places > WRITERS {
-        return Err(Error::Unsupported(
-            "counting more places than a threadgroup holds",
-        ));
+        return Err(Error::capability(IndexError::Places {
+            places: params.places,
+        }));
     }
     if rows == 0 {
         return Ok(());

@@ -283,7 +283,7 @@ fn feed_forward_layers_that_do_not_fit_are_refused() {
         } else {
             assert_matches!(
                 got,
-                Err(Error::Shape(_) | Error::Mismatch(_)),
+                Err(Error::Mismatch(_)),
                 "{shapes:?}, {rows}, {out_rows}"
             );
         }
@@ -300,7 +300,7 @@ fn feed_forward_layers_that_do_not_fit_are_refused() {
     let (batch_, out) = (&mut batch, &mut out);
     let got =
         FeedForward::<Dense>::feed_forward(&backend, batch_, &large, &weights, &stored, &x, out);
-    assert_matches!(got, Err(Error::Unsupported(_)));
+    assert_matches!(got, Err(Error::Capability(_)));
     let (full, short) = (buffer(2, 4), buffer(1, 4));
     let mut out = buffer(2, 4);
     let got = backend.swiglu(&mut batch, &params, &full, &short, &mut out);
@@ -1774,7 +1774,7 @@ fn routes_that_cannot_be_are_refused() {
         let got = backend.route(&mut batch, &bad, &weights, &x, &mut out);
         assert_matches!(
             got,
-            Err(Error::Shape(_) | Error::Mismatch(_) | Error::Unsupported(_)),
+            Err(Error::Mismatch(_) | Error::Capability(_)),
             "{bad:?}"
         );
     }
@@ -1790,11 +1790,7 @@ fn routes_that_cannot_be_are_refused() {
             bias: buffer(bias),
         };
         let got = backend.route(&mut batch, &params, &bad, &x, &mut out);
-        assert_matches!(
-            got,
-            Err(Error::Shape(_) | Error::Mismatch(_)),
-            "{matrix}, {bias}"
-        );
+        assert_matches!(got, Err(Error::Mismatch(_)), "{matrix}, {bias}");
     }
     assert!(!out.in_use() && !x.in_use());
     // One past the last isn't an expert.
@@ -2507,7 +2503,7 @@ fn experts_that_the_gpu_cannot_find_are_not_taken() {
         [&picks, &x],
         &mut out,
     );
-    assert_matches!(got, Err(Error::Unsupported(_)));
+    assert_matches!(got, Err(Error::Capability(_)));
 }
 
 impl Stack {

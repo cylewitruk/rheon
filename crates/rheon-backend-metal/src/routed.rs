@@ -23,12 +23,40 @@ use crate::{
     Backend, Batch, Buffer,
     access::Use,
     base::{self, DensePlaces, Scalar, Size, Stored, constant, view},
-    dispatch::{Arguments, Found},
+    dispatch::{Arguments, Found, ValidationError},
     ffn,
     kernels::{Family, Kernel},
     memory::View,
     moe::{Rest, Sums},
 };
+
+/// A Metal route cannot use the supplied experts.
+#[derive(Debug, thiserror::Error)]
+pub enum RouteError {
+    /// The expert list or router has incompatible settings.
+    #[error("list settings {listed:?} do not fit experts {params:?} and router {router:?}")]
+    Settings {
+        /// Settings of the supplied table.
+        listed: SwigluParams,
+        /// Requested expert settings.
+        params: SwigluParams,
+        /// Settings used to route the inputs.
+        router: RouterParams,
+    },
+    /// The projections or arithmetic cannot execute on the GPU.
+    #[error("these experts by a route on the GPU")]
+    Unsupported,
+    /// The route exceeds the supported index range.
+    #[error("{rows} rows of {top} picks with width {intermediate} exceed the Metal route capacity")]
+    Capacity {
+        /// Number of rows.
+        rows: usize,
+        /// Picks per row.
+        top: usize,
+        /// Intermediate width.
+        intermediate: usize,
+    },
+}
 
 /// Where a layer's experts are.
 #[derive(Debug)]
@@ -92,6 +120,20 @@ impl ExactMoeRouted<Swiglu, Dense> for Backend {}
 #[cfg(feature = "quant-mlx")]
 impl ExactMoeRouted<Swiglu, Affine> for Backend {}
 
+/// Only a projection's capability refusal allows a host route. Inspect all three
+/// results so a refused projection cannot hide another projection's failure.
+fn projections<T>(matrices: [Result<T>; 3]) -> Result<Option<[T; 3]>> {
+    let [gate, up, down] = matrices.map(|result| match result {
+        Err(Error::Capability(_)) => Ok(None),
+        other => other.map(Some),
+    });
+
+    Ok(match (gate?, up?, down?) {
+        (Some(gate), Some(up), Some(down)) => Some([gate, up, down]),
+        _ => None,
+    })
+}
+
 /// With the stored weights of matrices that are alike: quantized, or dense, plain or escaped.
 impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     type List = List;
@@ -118,18 +160,31 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
                 found: Arc::new(Found::new(experts.into_iter().flatten().collect())),
             });
         }
-        let matrices = experts.iter().map(|lease| {
-            let Some(lease) = lease else { return Ok(None) };
-            let [gate, up, down] = swiglu_record(params, records.of(lease.key())?)?
-                .each_ref()
-                .map(|m| (m.layout).matrix([m.rows, m.cols], &m.parts, &lease.buffer().0));
-            Ok(Some([gate?, up?, down?]))
-        });
-        // What isn't supported runs, or fails, by a route on the host, if it's picked at all.
-        let matrices = match matrices.collect::<Result<Vec<_>>>() {
-            Err(Error::Unsupported(_)) => Vec::new(),
-            matrices => matrices?,
-        };
+        // After a refusal we still validate every remaining expert. A partial
+        // GPU table would treat an unsupported expert as an absent one.
+        let mut table = Some(Vec::with_capacity(experts.len()));
+        for lease in &experts {
+            let Some(lease) = lease else {
+                if let Some(entries) = &mut table {
+                    entries.push(None);
+                }
+                continue;
+            };
+
+            let record = records.of(lease.key())?;
+            let parts = swiglu_record(params, record)?;
+            let group = projections(parts.each_ref().map(|m| {
+                m.layout
+                    .matrix([m.rows, m.cols], &m.parts, &lease.buffer().0)
+            }))?;
+            match (&mut table, group) {
+                (_, None) => table = None,
+                (Some(entries), Some(group)) => entries.push(Some(group)),
+                (None, Some(_)) => {}
+            }
+        }
+
+        let matrices = table.unwrap_or_default();
         let of = |at: usize| -> Vec<_> {
             (matrices.iter())
                 .map(|matrices| matrices.as_ref().map(|all| &all[at]))
@@ -214,7 +269,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
                 ],
                 [constant(router.top)?, constant(count)?],
             );
-            let order = order.flag(self, 7, "a pick of an expert that isn't listed")?;
+            let order = order.flag(self, 7, ValidationError::UnlistedExpert)?;
             let by_id = router.order == CombineOrder::ExpertId;
             let arguments = [by_id.to_string(), stride.to_string()];
             let kernel = Kernel::new(Family::Moe, "order_route", &arguments);
@@ -261,7 +316,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
                 [(call.picks.route.clone(), Use::Read)],
                 [constant(router.top)?, constant(count)?],
             );
-            let check = check.flag(self, 3, "a pick that isn't an expert")?;
+            let check = check.flag(self, 3, ValidationError::ExpertIndex)?;
             let kernel = Kernel::new(Family::Moe, "check_route", &["2".into()]);
             // SAFETY: the route holds its rows.
             unsafe { base::values(self, batch, kernel, [rows, 1], check) }?;
@@ -337,13 +392,23 @@ impl<'a> Call<'a> {
     ) -> Result<Self> {
         let own = (router.dtype, router.hidden) == (params.dtype, params.hidden);
         if list.table.params != *params || !own {
-            return Err(Error::InvalidConfig("a list of other experts".into()));
+            return Err(Error::mismatch(RouteError::Settings {
+                listed: list.table.params,
+                params: *params,
+                router: *router,
+            }));
         }
         let taken = MoeRouted::<Swiglu, Q>::takes(backend, list, arithmetic);
         let Some(places) = list.table.places.as_ref().filter(|_| taken) else {
-            return Err(Error::Unsupported("these experts by a route on the GPU"));
+            return Err(Error::capability(RouteError::Unsupported));
         };
-        let too_large = || Error::Unsupported("as many picks on Metal");
+        let too_large = || {
+            Error::capability(RouteError::Capacity {
+                rows,
+                top: router.top,
+                intermediate: params.intermediate,
+            })
+        };
         let total = rows.checked_mul(router.top).ok_or_else(too_large)?;
         let values = total
             .checked_mul(params.intermediate)
@@ -478,5 +543,39 @@ impl Call<'_> {
         // SAFETY: all three hold `intermediate` values per pick.
         unsafe { ffn::activation(backend, batch, self.params, values, views, None) }?;
         product(batch, 2, true, [act, outputs])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::projections;
+    use crate::{CommandError, KernelError, MatrixError, ProductError};
+    use rheon_core::Error;
+    use std::assert_matches;
+
+    /// Only a direct refusal by a matrix can send the table to the host.
+    #[test]
+    fn a_host_route_cannot_hide_projection_failures() {
+        let refused = || Err(Error::capability(ProductError::Dense));
+        assert_eq!(projections([Ok(1), Ok(2), Ok(3)]).unwrap(), Some([1, 2, 3]));
+        assert_matches!(projections([Ok(1), refused(), Ok(3)]), Ok(None));
+
+        let invalid = Error::mismatch(MatrixError::Empty { rows: 0, cols: 4 });
+        assert_matches!(
+            projections([refused(), Err(invalid), Ok(3)]),
+            Err(Error::Mismatch(_))
+        );
+        let broken = Error::backend(KernelError::Broken {
+            kernel: "projection".into(),
+        });
+        assert_matches!(
+            projections([Ok(1), Err(broken), Ok(3)]),
+            Err(Error::Operation(_))
+        );
+        let missing = Error::backend(CommandError::Buffer);
+        assert_matches!(
+            projections([Ok(1), Ok(2), Err(missing)]),
+            Err(Error::Operation(_))
+        );
     }
 }
