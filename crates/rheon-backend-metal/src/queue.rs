@@ -15,10 +15,11 @@ use objc2::{
     rc::{Retained, autoreleasepool},
     runtime::ProtocolObject,
 };
+use objc2_foundation::NSError;
 use objc2_metal::{
-    MTLBarrierScope, MTLBlitCommandEncoder as _, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder as _, MTLCommandQueue, MTLComputeCommandEncoder as _, MTLDevice,
-    MTLDispatchType,
+    MTLBarrierScope, MTLBlitCommandEncoder as _, MTLCommandBuffer, MTLCommandBufferError,
+    MTLCommandBufferErrorDomain, MTLCommandBufferStatus, MTLCommandEncoder as _, MTLCommandQueue,
+    MTLComputeCommandEncoder as _, MTLDevice, MTLDispatchType,
 };
 use rheon_core::{
     BatchId, Error, Lease, QueueId, Result,
@@ -41,6 +42,45 @@ use crate::{
     noted::Lines,
     ready::Ready,
 };
+
+/// A Metal queue, encoder or submitted command failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    /// Metal did not provide a compute encoder.
+    #[error("no Metal compute encoder")]
+    Compute,
+    /// Metal did not provide a copy encoder.
+    #[error("no Metal blit encoder")]
+    Blit,
+    /// Copy lengths differ.
+    #[error("cannot copy {actual} bytes into {expected}")]
+    Copy {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// Metal did not provide a queue.
+    #[error("no Metal command queue")]
+    Queue,
+    /// The Metal completion handler caught a panic.
+    #[error("Metal completion handler panicked")]
+    Panic,
+    /// Metal did not provide a command buffer.
+    #[error("no Metal command buffer")]
+    Buffer,
+    /// The device did not complete the buffer successfully.
+    #[error("Metal command buffer ended with {status:?}: {source:?}")]
+    Failed {
+        /// Status at completion.
+        status: MTLCommandBufferStatus,
+        /// Original Metal error, if provided.
+        source: Option<Retained<NSError>>,
+    },
+    /// The auxiliary thread panicked.
+    #[error("Metal keep-awake thread panicked")]
+    Awake,
+}
 
 /// A step of a batch: Metal's commands, and checks of tokens.
 pub type Step = worker::Step<Command, Check>;
@@ -100,7 +140,7 @@ fn launch(
     dispatches: &[&Dispatch],
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
 ) -> Result<usize> {
-    let missing = || Error::Backend("no Metal command encoder".into());
+    let missing = || Error::backend(CommandError::Compute);
     if !dispatches.iter().any(|d| d.has_parts()) {
         let encoder = commands.computeCommandEncoder().ok_or_else(missing)?;
         Dispatch::encode_all(dispatches, &encoder, |_| ());
@@ -124,7 +164,7 @@ fn launch(
 
 /// Encodes `part`; returns how many steps it takes, each waiting for the one before.
 fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<usize> {
-    let missing = || Error::Backend("no Metal command encoder".into());
+    let missing = || Error::backend(CommandError::Blit);
     let mut steps = 0;
     let mut part = part.iter().peekable();
     while let Some(command) = part.next() {
@@ -207,11 +247,10 @@ impl Batch {
     /// Encodes a copy of `from` to `to`, which must have the same size.
     pub fn copy(&mut self, from: &Buffer, to: &mut Buffer) -> Result<()> {
         if from.byte_len() != to.byte_len() {
-            return Err(Error::Shape(format!(
-                "a copy of {} bytes to {}",
-                from.byte_len(),
-                to.byte_len()
-            )));
+            return Err(Error::mismatch(CommandError::Copy {
+                actual: from.byte_len(),
+                expected: to.byte_len(),
+            }));
         }
         // Metal has no empty copies.
         if from.byte_len() > 0 {
@@ -322,7 +361,7 @@ pub fn spawn(
 ) -> Result<Queue> {
     let metal = device
         .newCommandQueue()
-        .ok_or_else(|| Error::Backend("no Metal command queue".into()))?;
+        .ok_or_else(|| Error::backend(CommandError::Queue))?;
     ready.tell(&metal);
     let times = notes.then(Times::default);
     let id = QueueId::unique();
@@ -376,7 +415,7 @@ impl backend::Queue<Backend> for Queue {
 }
 
 fn panicked() -> Outcome {
-    Err(Arc::new(Error::Backend("Metal worker panicked".into())))
+    Err(Arc::new(Error::backend(CommandError::Panic)))
 }
 
 struct Worker {
@@ -422,7 +461,7 @@ impl Parts<Command> for Encoding<'_> {
         autoreleasepool(|_| {
             let commands = (self.worker.metal)
                 .commandBuffer()
-                .ok_or_else(|| Error::Backend("no Metal command buffer".into()))?;
+                .ok_or_else(|| Error::backend(CommandError::Buffer))?;
             let steps = encode(&part, &commands)?;
             let uses = part.iter().flat_map(Command::uses);
             let uses =
@@ -609,29 +648,95 @@ pub fn ran(commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<[f64; 2]> 
 
 /// How `commands`, which have completed, ended: the GPU's reason if they failed.
 pub fn outcome(commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Outcome {
-    if commands.status() == MTLCommandBufferStatus::Completed {
+    let status = commands.status();
+    if status == MTLCommandBufferStatus::Completed {
         return Ok(());
     }
-    let reason = commands.error().map_or_else(
-        || "no reason given".into(),
-        |e| e.localizedDescription().to_string(),
-    );
-    Err(Arc::new(Error::Backend(format!(
-        "Metal commands failed: {reason}"
-    ))))
+    Err(Arc::new(command_failure(status, commands.error())))
+}
+
+/// Only the command-buffer domain gives Metal's device removal and access revocation codes.
+fn command_failure(status: MTLCommandBufferStatus, source: Option<Retained<NSError>>) -> Error {
+    let lost = source.as_ref().is_some_and(|error| {
+        // SAFETY: Metal exports this immutable domain for the lifetime of the process.
+        let domain = unsafe { MTLCommandBufferErrorDomain };
+        &*error.domain() == domain
+            && matches!(
+                usize::try_from(error.code()).map(MTLCommandBufferError),
+                Ok(MTLCommandBufferError::DeviceRemoved | MTLCommandBufferError::AccessRevoked)
+            )
+    });
+    let failure = CommandError::Failed { status, source };
+    if lost {
+        Error::device_lost(failure)
+    } else {
+        Error::backend(failure)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, thread};
+    use std::{assert_matches, ptr, thread};
 
     use rheon_core::{
-        Backend as _, Batch as _, Completion as _, DType, Error, Queue as _, Signal as _,
+        Backend as _, Batch as _, Completion as _, DType, Error, Faults, Queue as _, Signal as _,
         TensorDesc, TensorView,
     };
 
-    use super::{Command, Step};
+    use super::{Command, CommandError, Step, command_failure};
     use crate::Backend;
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSError, NSString};
+    use objc2_metal::{MTLCommandBufferError, MTLCommandBufferErrorDomain, MTLCommandBufferStatus};
+    use rheon_testing::cause;
+
+    /// A removed device remains inspectable through the engine's health handle.
+    #[test]
+    fn only_permanent_command_failures_fault_the_owner() {
+        let backend = Backend::new().unwrap();
+        let faults = Faults::default();
+        let owner = faults.health().clone();
+        // SAFETY: Metal's domain is immutable and lives for the lifetime of the process.
+        let metal = unsafe { MTLCommandBufferErrorDomain };
+        let inject = |domain: &NSString, code: MTLCommandBufferError| {
+            let code = isize::try_from(code.0).unwrap();
+            // SAFETY: the domain is valid and there is no user info dictionary.
+            let native = unsafe { NSError::errorWithDomain_code_userInfo(domain, code, None) };
+            let error = command_failure(MTLCommandBufferStatus::Error, Some(native));
+            let (signal, done) = backend.host_completion().unwrap();
+            signal.complete(Err(error));
+            faults.observe(done.wait_host()).unwrap_err()
+        };
+
+        let removed = MTLCommandBufferError::DeviceRemoved;
+        assert_matches!(
+            inject(&NSString::from_str("other"), removed).primary(),
+            Error::Operation(_)
+        );
+        assert_matches!(
+            inject(metal, MTLCommandBufferError::OutOfMemory).primary(),
+            Error::Operation(_)
+        );
+        owner.check().unwrap();
+
+        let failure = inject(metal, removed);
+        assert_matches!(failure.fault(), Some(Error::DeviceLost(_)));
+        assert_matches!(owner.check(), Err(Error::Faulted(_)));
+        let retained = owner.fault().unwrap().as_ref();
+        assert_matches!(
+            cause::<CommandError>(retained),
+            CommandError::Failed {
+                status: MTLCommandBufferStatus::Error,
+                ..
+            }
+        );
+        let native = cause::<Retained<NSError>>(retained);
+        assert_eq!(usize::try_from(native.code()).unwrap(), removed.0);
+
+        let revoked = inject(metal, MTLCommandBufferError::AccessRevoked);
+        assert_matches!(revoked.fault(), Some(Error::DeviceLost(_)));
+        assert!(ptr::eq(owner.fault().unwrap().as_ref(), retained));
+    }
 
     #[test]
     fn a_panic_fails_its_batch_and_the_queue_keeps_running() {

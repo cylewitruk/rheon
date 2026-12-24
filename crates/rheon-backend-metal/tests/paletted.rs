@@ -986,7 +986,7 @@ fn routed_experts_of_either_kind_are_as_quantized_ones() {
             ));
             let route = three_each(3, ids.len(), CombineOrder::Pick);
             let got = fixture.routed(&backend, list, Rounded, (&route, CombineOrder::Pick));
-            assert_matches!(got, Err(Error::Unsupported(_)));
+            assert_matches!(got, Err(Error::Capability(_)));
         }
     }
 }
@@ -1017,11 +1017,11 @@ fn only_the_experts_picked_are_checked() {
             same(&format!("{arithmetic:?}"), &got, &want, params.dtype);
         } else {
             let got = picked(&fixture.stored, &[0, 2, 0]);
-            assert_matches!(got, Err(Error::Unsupported(_)), "{arithmetic:?}");
+            assert_matches!(got, Err(Error::Capability(_)), "{arithmetic:?}");
         }
         for ids in [&[1][..], &[0, 1, 2]] {
             let got = picked(&fixture.stored, ids);
-            assert_matches!(got, Err(Error::Unsupported(_)), "{arithmetic:?}, {ids:?}");
+            assert_matches!(got, Err(Error::Capability(_)), "{arithmetic:?}, {ids:?}");
         }
     }
 }
@@ -1037,7 +1037,7 @@ fn a_layer_of_both_kinds_runs_its_picks_from_the_host() {
         assert!(!MoeRouted::<Swiglu, Affine>::takes(&backend, &list, &fused));
         let route = three_each(1, 6, CombineOrder::Pick);
         let got = fixture.routed(&backend, &list, Fused, (&route, CombineOrder::Pick));
-        assert_matches!(got, Err(Error::Unsupported(_)));
+        assert_matches!(got, Err(Error::Capability(_)));
         // Picks that the GPU makes.
         let rows = 11;
         let router = fixture.router(3, CombineOrder::ExpertId);

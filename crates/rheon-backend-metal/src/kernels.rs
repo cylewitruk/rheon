@@ -13,13 +13,82 @@ use objc2::{
     rc::{Retained, autoreleasepool},
     runtime::ProtocolObject,
 };
-use objc2_foundation::NSString;
+use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
     MTLArgumentBuffersTier, MTLCompileOptions, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLanguageVersion,
     MTLLibrary as _, MTLMathFloatingPointFunctions, MTLMathMode, MTLPipelineOption,
 };
 use rheon_core::{Error, Result};
+
+/// The native operation that failed while building a kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileStage {
+    /// Compile the source library.
+    Library,
+    /// Specialize the function with its constants.
+    Function,
+    /// Create the compute pipeline.
+    Pipeline,
+}
+
+/// Loading or compiling a Metal kernel failed.
+#[derive(Debug, thiserror::Error)]
+pub enum KernelError {
+    /// The embedded function no longer matches its template.
+    #[error("{function} doesn't read as expected")]
+    Function {
+        /// Embedded kernel function.
+        function: &'static str,
+    },
+    /// Generating the source failed.
+    #[error("cannot format kernel source: {source}")]
+    Format {
+        /// Underlying failure.
+        source: fmt::Error,
+    },
+    /// An embedded header is missing.
+    #[error("no header {path}")]
+    Header {
+        /// Embedded header path.
+        path: String,
+    },
+    /// An embedded patch does not apply.
+    #[error("a patch to {path} doesn't apply")]
+    Patch {
+        /// Embedded header path.
+        path: String,
+    },
+    #[cfg(test)]
+    /// A test injected a compilation failure.
+    #[error("{kernel} is broken")]
+    Broken {
+        /// Specialized kernel name.
+        kernel: String,
+    },
+    /// The OS does not support the required language version.
+    #[error("Metal kernels before macOS 15")]
+    Version,
+    /// The device cannot read arguments by address.
+    #[error("GPUs that read nothing by address")]
+    Addresses,
+    /// A kernel requires a 32-lane SIMD group.
+    #[error("pipeline width {actual}, expected 32")]
+    Simd {
+        /// Observed value.
+        actual: usize,
+    },
+    /// Metal rejected the library, function constants or pipeline.
+    #[error("cannot build {kernel} at {stage:?}: {source}")]
+    Compile {
+        /// Specialized kernel name.
+        kernel: String,
+        /// Pipeline construction stage.
+        stage: CompileStage,
+        /// Underlying failure.
+        source: Retained<NSError>,
+    },
+}
 
 /// A compiled kernel.
 pub type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -523,7 +592,7 @@ const LANES: [(&str, &[(&str, &str)]); 3] = [
 fn keep_rows(text: &str) -> Result<String> {
     let mut text = text.to_string();
     for (function, changes) in LANES {
-        let unexpected = || Error::Backend(format!("{function} doesn't read as expected"));
+        let unexpected = || Error::contract(KernelError::Function { function });
         let start = text.find(function).ok_or_else(unexpected)?;
         let end = start + text[start..].find("\n}\n").ok_or_else(unexpected)?;
         let mut body = text[start..end].to_string();
@@ -787,7 +856,7 @@ impl Kernel {
             source,
             "\ntemplate [[host_name(\"{NAME}\")]] [[kernel]] decltype({self}) {self};"
         )
-        .map_err(|e| Error::Backend(e.to_string()))?;
+        .map_err(|e| Error::contract(KernelError::Format { source: e }))?;
         Ok(source)
     }
 
@@ -815,7 +884,9 @@ impl fmt::Display for Kernel {
 fn exchange(source: &str) -> Result<String> {
     let old = "mat[size_t(bm + tm) * marix_ld + out_col + tn]";
     if source.matches(old).count() != 2 {
-        return Err(Error::Backend("gemv_t doesn't read as expected".into()));
+        return Err(Error::contract(KernelError::Function {
+            function: "gemv_t",
+        }));
     }
     Ok(source.replace(old, "mat[size_t(out_col + tn) * marix_ld + bm + tm]"))
 }
@@ -834,11 +905,11 @@ fn include(path: &str, included: &mut Vec<String>, out: &mut String) -> Result<(
     let (_, text) = HEADERS
         .iter()
         .find(|(name, _)| *name == path)
-        .ok_or_else(|| Error::Backend(format!("no header {path}")))?;
+        .ok_or_else(|| Error::contract(KernelError::Header { path: path.into() }))?;
     let mut text = Cow::Borrowed(*text);
     for patch in PATCHES.iter().filter(|patch| patch.path == path) {
         if text.matches(patch.old).count() != 1 {
-            return Err(Error::Backend(format!("a patch to {path} doesn't apply")));
+            return Err(Error::contract(KernelError::Patch { path: path.into() }));
         }
         text = text.replace(patch.old, patch.new).into();
     }
@@ -928,7 +999,9 @@ impl Kernels {
         if (self.broken.lock().unwrap_or_else(PoisonError::into_inner))
             .is_some_and(|broken| [kernel.template, &kernel.to_string()].contains(&broken))
         {
-            return Err(Error::Backend(format!("{kernel} is broken")));
+            return Err(Error::backend(KernelError::Broken {
+                kernel: kernel.to_string(),
+            }));
         }
         let mut compiled = self.compiled.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pipeline) = compiled.get(&kernel) {
@@ -940,13 +1013,18 @@ impl Kernels {
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<Pipeline> {
-        let failed =
-            |why: &dyn fmt::Display| Error::Backend(format!("can't compile {kernel}: {why}"));
+        let failed = |stage, source| {
+            Error::backend(KernelError::Compile {
+                kernel: kernel.to_string(),
+                stage,
+                source,
+            })
+        };
         if !available!(macos = 15.0) {
-            return Err(Error::Unsupported("Metal kernels before macOS 15"));
+            return Err(Error::capability(KernelError::Version));
         }
         if kernel.reads_addresses() && !self.read_addresses() {
-            return Err(Error::Unsupported("GPUs that read nothing by address"));
+            return Err(Error::capability(KernelError::Addresses));
         }
         let options = MTLCompileOptions::new();
         options.setLanguageVersion(MTLLanguageVersion::Version3_2);
@@ -956,7 +1034,7 @@ impl Kernels {
         let library = self
             .device
             .newLibraryWithSource_options_error(&source, Some(&options))
-            .map_err(|e| failed(&e.localizedDescription()))?;
+            .map_err(|e| failed(CompileStage::Library, e))?;
         let constants = MTLFunctionConstantValues::new();
         for (index, value) in &kernel.constants {
             // SAFETY: a Metal `bool` is a byte, and Metal copies it.
@@ -970,7 +1048,7 @@ impl Kernels {
         }
         let function = library
             .newFunctionWithName_constantValues_error(&NSString::from_str(NAME), &constants)
-            .map_err(|e| failed(&e.localizedDescription()))?;
+            .map_err(|e| failed(CompileStage::Function, e))?;
         let descriptor = MTLComputePipelineDescriptor::new();
         descriptor.setComputeFunction(Some(&function));
         descriptor.setLabel(Some(&NSString::from_str(&kernel.label())));
@@ -981,9 +1059,11 @@ impl Kernels {
                 MTLPipelineOption::None,
                 None,
             )
-            .map_err(|e| failed(&e.localizedDescription()))?;
+            .map_err(|e| failed(CompileStage::Pipeline, e))?;
         if kernel.family.needs_simd() && pipeline.threadExecutionWidth() != SIMD {
-            return Err(Error::Unsupported("GPUs whose SIMD groups aren't 32 wide"));
+            return Err(Error::capability(KernelError::Simd {
+                actual: pipeline.threadExecutionWidth(),
+            }));
         }
         Ok(pipeline)
     }

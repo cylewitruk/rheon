@@ -48,7 +48,7 @@ fn a_fill_writes_within_its_slot() {
     let mut slot = slot(&backend);
     let fill = Slot::assign(&mut slot, key(1), &backend).unwrap();
     for (offset, bytes) in [(0, &[9; 3][..]), (2, &[9]), (usize::MAX, &[9])] {
-        assert_matches!(fill.writer().write(offset, bytes), Err(Error::Shape(_)));
+        assert_matches!(fill.writer().write(offset, bytes), Err(Error::Mismatch(_)));
     }
     fill.writer().write(1, &[5]).unwrap();
     fill.finish(Ok(()));

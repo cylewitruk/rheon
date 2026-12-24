@@ -2,7 +2,7 @@
 
 #![cfg(target_os = "macos")]
 
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{assert_matches, borrow::Cow, cell::Cell, io, ops::Range, sync::Arc};
 
 use half::bf16;
 use rheon_backend_metal::Backend;
@@ -17,6 +17,7 @@ use rheon_layers::{
     moe::{MoeBlock, MoeEarly, MoeRouted, Normalize, RouterParams, Swiglu, request, swiglu_shapes},
 };
 use rheon_testing::{
+    cause,
     device::output_over as run,
     values::{bytes, rows_view as view},
 };
@@ -103,6 +104,83 @@ impl Reader for Each {
             .ok_or(Error::InvalidConfig("no such part".into()))?;
         Ok(Cow::Borrowed(&self.records[usize::from(key.expert)][range]))
     }
+}
+
+/// A source that becomes unavailable between lease validation and matrix lookup.
+struct Once<'a> {
+    /// Valid layouts for the initial check.
+    records: &'a Each,
+    /// Whether the lookup has already succeeded.
+    used: Cell<bool>,
+}
+
+impl Records<DenseLayout> for Once<'_> {
+    fn of(&self, key: ExpertKey) -> Result<&RecordLayout<DenseLayout>> {
+        if self.used.replace(true) {
+            return Err(Error::capability(io::Error::from(
+                io::ErrorKind::Unsupported,
+            )));
+        }
+        self.records.of(key)
+    }
+
+    fn layouts(&self) -> &[RecordLayout<DenseLayout>] {
+        self.records.layouts()
+    }
+}
+
+/// Only an unsupported matrix can decline a table. A later bad record must still fail.
+#[test]
+fn a_refused_matrix_does_not_hide_record_errors() {
+    let backend = Backend::new().unwrap();
+    let params = params(DType::BF16, 128, 256, None);
+    let mut each = Each::dense(&params, false);
+    let single = Resident::load(&backend, &each, [key(0)]).unwrap();
+    let lookup = Once {
+        records: &each,
+        used: Cell::new(false),
+    };
+    let result = MoeRouted::<Swiglu, Dense>::list(
+        &backend,
+        &params,
+        &lookup,
+        1,
+        single.stay(0).unwrap(),
+        None,
+    );
+    let error = result.unwrap_err();
+    assert_matches!(&error, Error::Capability(_));
+    assert_eq!(
+        cause::<io::Error>(&error).kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    // F16 takes the same space as BF16 but cannot be read by the Metal dense kernel.
+    each.layouts[0] = RecordLayout::new(
+        swiglu_shapes(&params).map(|[r, c]| (r, c, DenseLayout::Plain(DType::F16))),
+    )
+    .unwrap();
+    let store = Resident::load(&backend, &each, (0..2).map(key)).unwrap();
+    let list = |records: &Each| {
+        MoeRouted::<Swiglu, Dense>::list(
+            &backend,
+            &params,
+            records,
+            2,
+            store.stay(0).unwrap(),
+            None,
+        )
+    };
+    let declined = list(&each).unwrap();
+    assert!(!MoeRouted::<Swiglu, Dense>::takes(
+        &backend,
+        &declined,
+        &choices(Stored)
+    ));
+    drop(declined);
+
+    each.layouts[1] = RecordLayout::new([(1, 1, DenseLayout::Plain(DType::BF16))]).unwrap();
+    assert_matches!(list(&each), Err(Error::Mismatch(_)));
 }
 
 /// Dense experts, plain and escaped with their own escape counts, routed on the device give the bytes of the same picks routed on the

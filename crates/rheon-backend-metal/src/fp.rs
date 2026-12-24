@@ -20,6 +20,74 @@ use crate::{
     memory::{Allocation, View},
 };
 
+/// The Metal block product does not support these operands.
+#[derive(Debug, thiserror::Error)]
+pub enum BlockProductError {
+    /// The matrix has no block encoding.
+    #[error("a dense matrix as one of small floats")]
+    Dense,
+    /// The input must be rounded.
+    #[error("products of small floats that don't round their input, on Metal")]
+    Rounding,
+    /// The input must round to E4M3.
+    #[error("products whose inputs round to other than E4M3, on Metal")]
+    Element,
+    /// Block products operate on runs of 32.
+    #[error("small floats in blocks of other than 32 values, on Metal")]
+    Run,
+    /// A matrix has an empty axis.
+    #[error("an empty [{rows}, {cols}] matrix")]
+    Empty {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// The kernel cannot transpose block weights.
+    #[error("transposed products of small floats, on Metal")]
+    Transposed,
+    /// The weights cannot be rounded.
+    #[error("rounded weights of small floats, on Metal")]
+    Rounded,
+    /// An operand exceeds a kernel word.
+    #[error("size {value} exceeds 32 bits")]
+    Word {
+        /// Supplied value.
+        value: usize,
+    },
+    /// All matrices must have block encoding.
+    #[error("a matrix of small floats among others")]
+    Mixed,
+    /// A row index exceeds 64 bits.
+    #[error("a row past 2^64")]
+    Row {
+        /// Row index.
+        row: usize,
+    },
+    /// The address exceeds a signed word.
+    #[error("product has {places} values, exceeding a signed word")]
+    Count {
+        /// Largest referenced element index.
+        places: usize,
+    },
+    /// Records cannot supply shared scales.
+    #[error("FP8 matrices whose rows share scales, from a record, on Metal")]
+    Shared,
+    /// Record parts disagree with the block layout.
+    #[error("parts do not fit [{rows}, {cols}] of {layout:?}")]
+    Parts {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Matrix storage layout.
+        layout: BlockLayout,
+    },
+    /// The operation has no block kernel.
+    #[error("this product of small floats, on Metal")]
+    Product,
+}
+
 /// Values that share a scale, of a row of weights and of the input: a run the kernels add.
 const RUN: usize = 32;
 
@@ -81,7 +149,7 @@ pub fn product_in(
     out: &mut Buffer,
 ) -> Result<()> {
     let Some(blocks) = matrix.blocks() else {
-        return Err(Error::Unsupported("a dense matrix as one of small floats"));
+        return Err(Error::capability(BlockProductError::Dense));
     };
     let [rows, cols] = blocks.shape;
     let size = Size::new(dtype, [cols, rows], x, out)?;
@@ -109,20 +177,14 @@ fn quantized(layout: BlockLayout) -> Result<Option<(Scaling, BlockEncoding)>> {
         return Ok(None);
     };
     let Some(inputs) = layout.inputs() else {
-        return Err(Error::Unsupported(
-            "products of small floats that don't round their input, on Metal",
-        ));
+        return Err(Error::capability(BlockProductError::Rounding));
     };
     // The kernels read an input's codes a byte each.
     if inputs.element() != Minifloat::E4M3 {
-        return Err(Error::Unsupported(
-            "products whose inputs round to other than E4M3, on Metal",
-        ));
+        return Err(Error::capability(BlockProductError::Element));
     }
     if scaling.block != RUN || inputs.block() != RUN {
-        return Err(Error::Unsupported(
-            "small floats in blocks of other than 32 values, on Metal",
-        ));
+        return Err(Error::capability(BlockProductError::Run));
     }
     Ok(Some((scaling, inputs)))
 }
@@ -135,7 +197,7 @@ pub fn matrix(backend: &Backend, tensors: &BlockTensors<'_>) -> Result<Matrix> {
         return base::dense(backend, &dense);
     };
     if rows == 0 || cols == 0 {
-        return Err(Error::Shape(format!("an empty [{rows}, {cols}] matrix")));
+        return Err(Error::mismatch(BlockProductError::Empty { rows, cols }));
     }
     let stored = tensors.parts()[1].bytes();
     let scales: Vec<u8> = scaling.row_scales(stored, rows, cols).collect();
@@ -174,14 +236,10 @@ pub unsafe fn product(
     form: Form,
 ) -> Result<()> {
     if transposed {
-        return Err(Error::Unsupported(
-            "transposed products of small floats, on Metal",
-        ));
+        return Err(Error::capability(BlockProductError::Transposed));
     }
     if arithmetic == WeightArithmetic::Rounded {
-        return Err(Error::Unsupported(
-            "rounded weights of small floats, on Metal",
-        ));
+        return Err(Error::capability(BlockProductError::Rounded));
     }
     if size.rows == 0 {
         return Ok(());
@@ -199,8 +257,9 @@ pub unsafe fn product(
         Minifloat::E2M1 => 1_u32,
         _ => 0,
     };
-    let word =
-        |n: usize| u32::try_from(n).map_err(|_| Error::Unsupported("sizes past 2^32, on Metal"));
+    let word = |n: usize| {
+        u32::try_from(n).map_err(|_| Error::capability(BlockProductError::Word { value: n }))
+    };
     let product: Vec<u8> = [word(size.rows)?, word(inputs)?, word(outputs)?, weights, 1]
         .iter()
         .flat_map(|w| w.to_ne_bytes())
@@ -311,9 +370,7 @@ pub unsafe fn gathered(
     size: Size,
 ) -> Result<()> {
     if arithmetic == WeightArithmetic::Rounded {
-        return Err(Error::Unsupported(
-            "rounded weights of small floats, on Metal",
-        ));
+        return Err(Error::capability(BlockProductError::Rounded));
     }
     let ends = [size.inputs, size.outputs];
     // SAFETY: as for this function.
@@ -323,7 +380,7 @@ pub unsafe fn gathered(
     let mut own = 0;
     for &(matrix, count) in matrices.iter().filter(|(_, count)| *count > 0) {
         let Some(blocks) = matrix.blocks() else {
-            return Err(Error::Unsupported("a matrix of small floats among others"));
+            return Err(Error::capability(BlockProductError::Mixed));
         };
         let x = x.clone().skip(dtype, rows[own] * size.inputs);
         let out = out
@@ -437,7 +494,9 @@ unsafe fn launch_listed(
         return Ok(());
     };
     let tiles = base::tiles(backend)?;
-    let word = |n: usize| u32::try_from(n).map_err(|_| Error::Shape("sizes past 2^32".into()));
+    let word = |n: usize| {
+        u32::try_from(n).map_err(|_| Error::mismatch(BlockProductError::Word { value: n }))
+    };
     // Of the matrices that take at most a tile of the vector form's rows, and of the others; and the most rows one of each takes.
     let (mut tables, mut most) = ([Vec::new(), Vec::new()], [0, 0]);
     let mut reached = Vec::new();
@@ -449,7 +508,8 @@ unsafe fn launch_listed(
         table.extend(codes.address().to_ne_bytes());
         table.extend(scales.address().to_ne_bytes());
         for row in [entry.x_row, entry.out_row] {
-            let row = u64::try_from(row).map_err(|_| Error::Shape("a row past 2^64".into()))?;
+            let row =
+                u64::try_from(row).map_err(|_| Error::mismatch(BlockProductError::Row { row }))?;
             table.extend(row.to_ne_bytes());
         }
         table.extend(
@@ -601,7 +661,7 @@ unsafe fn mlx(
         64 * outputs,
     ] {
         if i32::try_from(places).is_err() {
-            return Err(Error::Unsupported("MLX's products past 2^31 values"));
+            return Err(Error::capability(BlockProductError::Count { places }));
         }
     }
     let rounded = backend.alloc_unset(&TensorDesc::new(dtype, [size.rows, inputs]))?;
@@ -678,8 +738,8 @@ unsafe fn mlx(
 }
 
 /// FP8 matrices whose rows share scales aren't read from a record.
-const fn shared_refused() -> Error {
-    Error::Unsupported("FP8 matrices whose rows share scales, from a record, on Metal")
+fn shared_refused() -> Error {
+    Error::capability(BlockProductError::Shared)
 }
 
 /// FP4 matrices and FP8 ones with a scale per row's run are read in place; FP8 ones whose rows share scales aren't read from a record.
@@ -705,9 +765,11 @@ impl Stored for BlockLayout {
             && (parts.iter().zip(&wanted))
                 .all(|(part, want)| part.desc == *want && part.range.len() == want.byte_len());
         if !fits || rows == 0 || cols == 0 {
-            return Err(Error::Shape(format!(
-                "parts that aren't a [{rows}, {cols}] matrix of {self:?}"
-            )));
+            return Err(Error::mismatch(BlockProductError::Parts {
+                rows,
+                cols,
+                layout: *self,
+            }));
         }
         let view = |part: &RecordPart| View::from(Arc::clone(record)).range(&part.range);
         Ok(Matrix::from(Blocks {
@@ -728,15 +790,13 @@ impl Stored for BlockLayout {
         }
         Scalar::new(usage.dtype)?;
         if usage.arithmetic == WeightArithmetic::Rounded {
-            return Err(Error::Unsupported(
-                "rounded weights of small floats, on Metal",
-            ));
+            return Err(Error::capability(BlockProductError::Rounded));
         }
         if !matches!(
             usage.operation,
             Operation::Forward | Operation::Gathered | Operation::Picked
         ) {
-            return Err(Error::Unsupported("this product of small floats, on Metal"));
+            return Err(Error::capability(BlockProductError::Product));
         }
         Ok(())
     }

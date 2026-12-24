@@ -31,5 +31,5 @@ fn blocks_metal_cant_reduce_are_refused() {
     let got = output(&metal, &TensorDesc::new(DType::F32, [64]), |batch, out| {
         metal.round_blocks(batch, DType::F32, &encoding, &x, out)
     });
-    assert_matches!(got, Err(Error::Unsupported(_)));
+    assert_matches!(got, Err(Error::Capability(_)));
 }
