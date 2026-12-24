@@ -7,7 +7,7 @@ use rheon_core::{
     sequence::StepSequence,
 };
 use rheon_layers::{base::ExactTerm, residual::Streams as _};
-use rheon_mixers::Mixer;
+use rheon_mixers::TokenMixer;
 use rheon_states::{Decided, Held, Paired, State, States, successors as after_pairs};
 
 use super::{Decoder, KeptOf, StateOf, TermsOf, map_mix};
@@ -60,7 +60,7 @@ pub fn input<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsO
 ) -> Result<()>
 where
     B: Backend,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -226,7 +226,7 @@ pub fn picked<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: Terms
 ) -> Result<Option<Picked<B>>>
 where
     B: Backend,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -252,7 +252,7 @@ pub fn picked_streams<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, 
 ) -> Result<Option<B::Buffer>>
 where
     B: Backend,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -319,7 +319,7 @@ pub fn successors<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: T
 ) -> Result<Vec<u32>>
 where
     B: Backend,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,

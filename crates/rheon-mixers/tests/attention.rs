@@ -18,17 +18,17 @@ use rheon_layers::{
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, GatedGrouped,
     GatedGroupedWeights, Grouped, GroupedWeights, Indexed, IndexedParams, IndexedRows,
-    IndexedWeights, Mixer, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, pick_places,
+    IndexedWeights, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, TokenMixer, pick_places,
 };
 use rheon_states::{Access, Held, Place, State};
 use rheon_testing::values::bits;
 use rheon_weights_safetensors::Safetensors;
 
 type Layer = Attention<GatedGrouped, Indexed, Softmax, RmsHeads, PartialRotary>;
-type Params = <Layer as Mixer<Backend, Dense>>::Params;
-type Weights = <Layer as Mixer<Backend, Dense>>::Weights;
-type Kept = <<Layer as Mixer<Backend, Dense>>::State as State<Backend>>::Kept;
-type StateParams = <<Layer as Mixer<Backend, Dense>>::State as State<Backend>>::Params;
+type Params = <Layer as TokenMixer<Backend, Dense>>::Params;
+type Weights = <Layer as TokenMixer<Backend, Dense>>::Weights;
+type Kept = <<Layer as TokenMixer<Backend, Dense>>::State as State<Backend>>::Kept;
+type StateParams = <<Layer as TokenMixer<Backend, Dense>>::State as State<Backend>>::Params;
 
 const ROWS: usize = 27;
 const HIDDEN: usize = 24;
@@ -182,7 +182,7 @@ fn layer(case: &Case, topk: usize) -> (Params, Weights, StateParams) {
     (params, weights, state)
 }
 
-type LayerState = <Layer as Mixer<Backend, Dense>>::State;
+type LayerState = <Layer as TokenMixer<Backend, Dense>>::State;
 
 /// The layer's output for every row, each reading `topk` rows of blocks at most, run in steps that begin at `cuts`.
 fn run(case: &Case, topk: usize, cuts: &[usize]) -> Result<Vec<f32>> {
@@ -199,7 +199,7 @@ fn run_with(
     let (params, mut weights, state) = layer(case, topk);
     change(&mut weights);
     let b = Backend::new();
-    <Layer as Mixer<Backend, Dense>>::check(
+    <Layer as TokenMixer<Backend, Dense>>::check(
         &params,
         &weights,
         &[(&state, rheon_core::ir::Effect::Writes)],
@@ -224,7 +224,7 @@ fn run_with(
             at,
         }];
         let shape = StepShape::Prefill { tokens: at.rows };
-        <Layer as Mixer<Backend, Dense>>::encode::<NoTerm>(
+        <Layer as TokenMixer<Backend, Dense>>::encode::<NoTerm>(
             &b,
             &mut batch,
             &params,

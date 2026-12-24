@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use rheon_core::{
     Backend, Completion as _, Queue as _, ReadBack, TensorDesc, TensorSource, ir::Effect,
 };
-use rheon_decoder::spec::{LoadCx, LoadMixer as _};
+use rheon_decoder::spec::{LoadCx, LoadTokenMixer as _};
 use rheon_layers::{
     attn::Weighting,
     base::{Linear, Loader},

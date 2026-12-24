@@ -24,7 +24,7 @@ use rheon_layers::{
     moe::RouteBoundary,
     residual::{MixReads, Residual, ResidualKind, Streams},
 };
-use rheon_mixers::{Mixer, MixerSlots, Passed};
+use rheon_mixers::{Passed, TokenMixer, TokenMixerSlots};
 use rheon_states::{Held, Paired, Pairing, RowTensor, State, States, pair};
 
 use crate::{
@@ -292,7 +292,7 @@ pub enum ExecutionError {
 }
 
 /// What a model's layers keep of a sequence.
-pub type StateOf<M, B> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>::State;
+pub type StateOf<M, B> = <<M as Model>::TokenMixer as TokenMixer<B, <M as Model>::Quant>>::State;
 
 /// What a model keeps of a sequence: its layers' states, and those of its layer that guesses, if it has one.
 pub type KeptOf<M, B> = Paired<StateOf<M, B>>;
@@ -305,8 +305,10 @@ type StateParams<M, B> = <StateOf<M, B> as State<B>>::Params;
 type JoinParams<M, B> = <<M as Model>::Join as DraftJoin<B, <M as Model>::Quant>>::Params;
 type JoinWeights<M, B> = <<M as Model>::Join as DraftJoin<B, <M as Model>::Quant>>::Weights;
 
-type MixerParams<M, B> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>::Params;
-type MixerWeights<M, B> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>::Weights;
+type TokenMixerParams<M, B> =
+    <<M as Model>::TokenMixer as TokenMixer<B, <M as Model>::Quant>>::Params;
+type TokenMixerWeights<M, B> =
+    <<M as Model>::TokenMixer as TokenMixer<B, <M as Model>::Quant>>::Weights;
 type FeedParams<M, B> = <<M as Model>::Feed as Feed<B, <M as Model>::Quant>>::Params;
 type FeedWeights<M, B> = <<M as Model>::Feed as Feed<B, <M as Model>::Quant>>::Weights;
 type TokenParams<M, B> =
@@ -318,7 +320,8 @@ type TokenWeights<M, B> =
 type EndParams<M, B> = <<M as Model>::Ends as Ends<B, <M as Model>::Quant>>::Params;
 type EndWeights<M, B> = <<M as Model>::Ends as Ends<B, <M as Model>::Quant>>::Weights;
 
-type MixerTerms<M, B, R> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>::Terms<R>;
+type TokenMixerTerms<M, B, R> =
+    <<M as Model>::TokenMixer as TokenMixer<B, <M as Model>::Quant>>::Terms<R>;
 type FeedTerms<M, B, R> = <<M as Model>::Feed as Feed<B, <M as Model>::Quant>>::Terms<R>;
 type TokenTerms<M, B, R> =
     <<M as Model>::Tokens as TokenPart<B, <M as Model>::Quant, StateOf<M, B>>>::Terms<R>;
@@ -326,12 +329,13 @@ type EndTerms<M, B, R> = <<M as Model>::Ends as Ends<B, <M as Model>::Quant>>::T
 type JoinTerms<M, B, R> = <<M as Model>::Join as DraftJoin<B, <M as Model>::Quant>>::Terms<R>;
 
 /// The terms of a part's products, of records `R`, as its kind takes them: of the feed beside routed experts, if any.
-pub type PartTerms<M, B, R> = Work<MixerTerms<M, B, R>, FeedTerms<M, B, R>, TokenTerms<M, B, R>>;
+pub type PartTerms<M, B, R> =
+    Work<TokenMixerTerms<M, B, R>, FeedTerms<M, B, R>, TokenTerms<M, B, R>>;
 
 /// The terms of a model's products, of term `T`.
 pub struct DecoderTerms<M: Model, B: Backend, T: Term<B>>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -347,7 +351,7 @@ where
 
 impl<M: Model, B: Backend, T: Term<B>> DecoderTerms<M, B, T>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -357,7 +361,7 @@ where
     pub fn empty(loaded: &Loaded<M, B>) -> Self {
         let parts = (loaded.works())
             .map(|work| match work {
-                Work::Mixer(_) => Work::Mixer(Default::default()),
+                Work::TokenMixer(_) => Work::TokenMixer(Default::default()),
                 Work::Feed(_) => Work::Feed(Default::default()),
                 Work::Experts(layer, _) => Work::Experts(*layer, None),
                 Work::Tokens(_) => Work::Tokens(Default::default()),
@@ -381,9 +385,9 @@ where
         }
         for (at, (work, terms)) in parts.into_iter().zip(&self.parts).enumerate() {
             match (work, terms) {
-                (Work::Mixer((uses, params, weights)), Work::Mixer(terms)) => {
+                (Work::TokenMixer((uses, params, weights)), Work::TokenMixer(terms)) => {
                     let layer = (params, &**weights);
-                    M::Mixer::check_terms::<T>(backend, layer, terms, &uses.effects())?;
+                    M::TokenMixer::check_terms::<T>(backend, layer, terms, &uses.effects())?;
                 }
                 (Work::Feed((params, weights)), Work::Feed(terms)) => {
                     M::Feed::check_terms::<T>(backend, params, weights, terms)?;
@@ -417,7 +421,7 @@ where
 
 impl<M: Model, B: Backend, T: Term<B>> DecoderTerms<M, B, T>
 where
-    M::Mixer: MixerSlots<B, M::Quant>,
+    M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
     M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
     M::Ends: EndsSlots<B, M::Quant>,
@@ -449,7 +453,7 @@ fn visit_slots<M: Model, B: Backend, R: Send + Sync>(
     visit: &mut impl SlotVisit<R>,
 ) -> Result<()>
 where
-    M::Mixer: MixerSlots<B, M::Quant>,
+    M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
     M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
     M::Ends: EndsSlots<B, M::Quant>,
@@ -461,8 +465,8 @@ where
             let name = at.to_string();
             let mut visit = within(&name, &mut all);
             match (work, terms) {
-                (Work::Mixer((uses, params, weights)), Work::Mixer(terms)) => {
-                    M::Mixer::slots((params, weights), terms, &uses.effects(), &mut visit)?;
+                (Work::TokenMixer((uses, params, weights)), Work::TokenMixer(terms)) => {
+                    M::TokenMixer::slots((params, weights), terms, &uses.effects(), &mut visit)?;
                 }
                 (Work::Feed((params, weights)), Work::Feed(terms))
                 | (Work::Experts(_, Some((params, weights))), Work::Experts(_, Some(terms))) => {
@@ -491,9 +495,9 @@ where
             let name = declaration.to_string();
             let mut visit = within(&name, &mut all);
             match (&loaded.parts[usize::from(at[0])].work, terms) {
-                (Work::Mixer((_, params, weights)), Work::Mixer(terms)) => {
+                (Work::TokenMixer((_, params, weights)), Work::TokenMixer(terms)) => {
                     let effects = runs.effects(at[0]);
-                    M::Mixer::slots((params, weights), terms, effects, &mut visit)?;
+                    M::TokenMixer::slots((params, weights), terms, effects, &mut visit)?;
                 }
                 (Work::Feed((params, weights)), Work::Feed(terms)) => {
                     M::Feed::slots((params, weights), terms, &mut visit)?;
@@ -519,12 +523,12 @@ fn borrow_part<M: Model, B: Backend, R: Send + Sync>(
     terms: &PartTerms<M, B, R>,
 ) -> PartTerms<M, B, &R>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
 {
     match terms {
-        Work::Mixer(terms) => Work::Mixer(M::Mixer::borrow(terms)),
+        Work::TokenMixer(terms) => Work::TokenMixer(M::TokenMixer::borrow(terms)),
         Work::Feed(terms) => Work::Feed(M::Feed::borrow(terms)),
         Work::Experts(layer, terms) => Work::Experts(*layer, terms.as_ref().map(M::Feed::borrow)),
         Work::Tokens(terms) => Work::Tokens(M::Tokens::borrow(terms)),
@@ -533,7 +537,7 @@ where
 
 /// Settings and weights of what a part does: its weights shared with the other parts that run them.
 pub type WorkOf<M, B> = Work<
-    (Uses, MixerParams<M, B>, Arc<MixerWeights<M, B>>),
+    (Uses, TokenMixerParams<M, B>, Arc<TokenMixerWeights<M, B>>),
     (FeedParams<M, B>, Arc<FeedWeights<M, B>>),
     (StateUse, TokenParams<M, B>, Arc<TokenWeights<M, B>>),
 >;
@@ -541,7 +545,7 @@ pub type WorkOf<M, B> = Work<
 /// A part of a model, which joins the streams as `R` does: the trunk's, by default.
 pub struct Part<M: Model, B: Backend, R: ResidualKind = <M as Model>::Shortcut>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
 {
@@ -553,19 +557,19 @@ where
 
 impl<M: Model, B: Backend, R: ResidualKind> Part<M, B, R>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
 {
     /// A mixer of its own weights, which uses states as `uses` says, joining the streams by `shortcut`.
-    pub fn mixer(
+    pub fn token_mixer(
         uses: Uses,
-        params: MixerParams<M, B>,
-        weights: MixerWeights<M, B>,
+        params: TokenMixerParams<M, B>,
+        weights: TokenMixerWeights<M, B>,
         shortcut: R::Weights<B>,
     ) -> Self {
         Self {
-            work: Work::Mixer((uses, params, Arc::new(weights))),
+            work: Work::TokenMixer((uses, params, Arc::new(weights))),
             shortcut: Some(Arc::new(shortcut)),
         }
     }
@@ -607,7 +611,7 @@ where
 /// A model's settings and weights, loaded.
 pub struct Loaded<M: Model, B: Backend>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -629,7 +633,7 @@ where
 
 impl<M: Model, B: Backend> Loaded<M, B>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -646,7 +650,7 @@ where
 /// A layer that guesses, loaded: as [`Model::draft`] lays it out.
 pub struct LoadedDraft<M: Model, B: Backend>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Join: DraftJoin<B, M::Quant>,
@@ -667,7 +671,7 @@ where
 /// each part reading its terms as `S` does: its own, or, installed by address, its own over its declaration's.
 pub struct Decoder<M: Model, B: Backend, E = NoExperts, T: Term<B> = NoTerm, S = Own>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -692,7 +696,7 @@ where
 
 impl<M: Model, B: Backend> Decoder<M, B>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -706,7 +710,7 @@ where
 
 impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>> Decoder<M, B, E>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -845,7 +849,7 @@ where
         records: TermRecords<T::Record>,
     ) -> Result<Decoder<M, B, E, T, Overlaid>>
     where
-        M::Mixer: MixerSlots<B, M::Quant>,
+        M::TokenMixer: TokenMixerSlots<B, M::Quant>,
         M::Feed: FeedSlots<B, M::Quant>,
         M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
         M::Ends: EndsSlots<B, M::Quant>,
@@ -885,14 +889,14 @@ fn empty_declared<M: Model, B: Backend, R: Send + Sync>(
     runs: &Runs,
 ) -> BTreeMap<u32, PartTerms<M, B, R>>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
 {
     let kind = |at: &[u16]| match &loaded.parts[usize::from(at[0])].work {
-        Work::Mixer(_) => Work::Mixer(Default::default()),
+        Work::TokenMixer(_) => Work::TokenMixer(Default::default()),
         _ => Work::Feed(Default::default()),
     };
     runs.declarations().map(|(d, at)| (d, kind(at))).collect()
@@ -901,7 +905,7 @@ where
 impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>
     Decoder<M, B, E, T, S>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -929,7 +933,7 @@ where
     /// [`with_term_records`](Decoder::with_term_records) takes them.
     pub fn term_records(&self) -> Result<TermRecords<&T::Record>>
     where
-        M::Mixer: MixerSlots<B, M::Quant>,
+        M::TokenMixer: TokenMixerSlots<B, M::Quant>,
         M::Feed: FeedSlots<B, M::Quant>,
         M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
         M::Ends: EndsSlots<B, M::Quant>,
@@ -1023,20 +1027,22 @@ where
     }
 
     /// The terms that mixer part `at`, of `layer`, runs with: its own, and its declaration's where it reads them.
-    fn mixer_terms(
+    fn token_mixer_terms(
         &self,
         at: u16,
-        layer: (&MixerParams<M, B>, &MixerWeights<M, B>),
-    ) -> Result<MixerTerms<M, B, &T::Record>> {
-        let Work::Mixer(own) = self.part_terms(at)? else {
+        layer: (&TokenMixerParams<M, B>, &TokenMixerWeights<M, B>),
+    ) -> Result<TokenMixerTerms<M, B, &T::Record>> {
+        let Work::TokenMixer(own) = self.part_terms(at)? else {
             return Err(other_kind(at));
         };
         let overlay = match self.shared.overlay(at) {
             None => None,
-            Some((Work::Mixer(terms), taken, effects)) => Some(Overlay::new(terms, taken, effects)),
+            Some((Work::TokenMixer(terms), taken, effects)) => {
+                Some(Overlay::new(terms, taken, effects))
+            }
             Some(_) => return Err(other_kind(at)),
         };
-        S::mixer(layer, own, overlay)
+        S::token_mixer(layer, own, overlay)
     }
 
     /// The terms that feed part `at`, of `layer`, runs with, the feed beside routed experts among them: its own, and its
@@ -1226,7 +1232,7 @@ impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>
     for Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>>,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -1289,13 +1295,13 @@ where
         };
         let ours = |stage: &Stage| match stage.block {
             Block::Attention { sublayer, passing } => {
-                let Ok(Work::Mixer((uses, ..))) = self.work(sublayer) else {
+                let Ok(Work::TokenMixer((uses, ..))) = self.work(sublayer) else {
                     return false;
                 };
                 // The number of each value it reads, as the part that wrote it numbers it.
                 let number = |value| {
                     let (part, at) = made.written(value)?;
-                    let Ok(Work::Mixer((uses, ..))) = self.work(part) else {
+                    let Ok(Work::TokenMixer((uses, ..))) = self.work(part) else {
                         return None;
                     };
                     uses.writes.get(at).copied()
@@ -1489,7 +1495,7 @@ impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>
     Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>>,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -1515,10 +1521,10 @@ where
         cx: &mut LowerCx<'_, B, States<B, KeptOf<M, B>>>,
     ) -> Result<()> {
         let b = &*self.backend;
-        let Work::Mixer((uses, params, weights)) = self.work(sublayer)? else {
+        let Work::TokenMixer((uses, params, weights)) = self.work(sublayer)? else {
             return Err(other_kind(sublayer));
         };
-        let terms = self.mixer_terms(sublayer, (params, weights))?;
+        let terms = self.token_mixer_terms(sublayer, (params, weights))?;
         if let Some((first, guessing)) = &self.guessing
             && sublayer == *first
             && let Some(used) = uses.states.first()
@@ -1538,7 +1544,7 @@ where
         let ids: Vec<_> = uses.states.iter().map(|used| used.state).collect();
         let held = cx.sequences.held_each(&ids)?;
         let mut states = held.into_iter().map(layers).collect::<Result<Vec<_>>>()?;
-        M::Mixer::encode::<T>(
+        M::TokenMixer::encode::<T>(
             b,
             cx.batch,
             params,
@@ -1817,7 +1823,7 @@ where
                 effect: Effect::ReadsKept,
                 ..*used
             }],
-            Ok(Work::Mixer((uses, ..))) => uses.states.clone(),
+            Ok(Work::TokenMixer((uses, ..))) => uses.states.clone(),
             Ok(Work::Tokens((used, ..))) => vec![*used],
             _ => Vec::new(),
         }
@@ -1834,7 +1840,7 @@ fn check_parts<M: Model, B: Backend, E: ExpertPart<B, M::Quant>>(
     in_sum: impl Fn(u16) -> bool,
 ) -> Result<()>
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -1871,11 +1877,11 @@ where
                 let in_sum = in_sum(*layer);
                 check_shared(experts.catalog(), *layer, (shared.is_some(), in_sum))?;
             }
-            Work::Mixer((uses, params, weights)) => {
+            Work::TokenMixer((uses, params, weights)) => {
                 let states = (uses.states.iter())
                     .map(|used| Ok((state(used)?, used.effect)))
                     .collect::<Result<Vec<_>>>()?;
-                M::Mixer::check(params, weights, &states, uses.passing())?;
+                M::TokenMixer::check(params, weights, &states, uses.passing())?;
             }
             Work::Tokens((used, params, weights)) => {
                 let streams = &loaded.shortcut;
@@ -1890,7 +1896,7 @@ where
 /// The state that the stage that picks each sequence's last kept pair of `guessing` reads: its first part's.
 fn picks(guessing: &DraftLayout) -> Vec<StateUse> {
     match guessing.parts.first() {
-        Some(Work::Mixer(uses)) => (uses.states.first())
+        Some(Work::TokenMixer(uses)) => (uses.states.first())
             .map(|used| StateUse {
                 state: used.state,
                 effect: Effect::ReadsStep,
@@ -1924,7 +1930,7 @@ impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>
     for Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>> + ReadBack,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
@@ -2164,12 +2170,12 @@ fn same_parts<M: Model, B: Backend, R: ResidualKind>(
     layout: &Layout,
 ) -> bool
 where
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
 {
     let parts = parts.iter().map(|part| match &part.work {
-        Work::Mixer((uses, ..)) => Work::Mixer(uses.clone()),
+        Work::TokenMixer((uses, ..)) => Work::TokenMixer(uses.clone()),
         Work::Feed(_) => Work::Feed(()),
         Work::Experts(layer, feed) => Work::Experts(*layer, feed.as_ref().map(|_| ())),
         Work::Tokens((used, ..)) => Work::Tokens(*used),
@@ -2654,7 +2660,7 @@ fn part_stages<B: Backend>(
         push::<B, 1>(plan, block, &[entered], &[])[0]
     };
     match work {
-        Work::Mixer(uses) => {
+        Work::TokenMixer(uses) => {
             let read = |value: &u16| {
                 passed.get(value).copied().ok_or_else(|| {
                     Error::contract(PlanError::Read {

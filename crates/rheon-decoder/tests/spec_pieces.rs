@@ -26,7 +26,7 @@ use rheon_decoder::{
     spec::{
         self, AttentionSpec, ComparedChoices as _, Composed, GateUp, GatedDeltaNames,
         GatedDeltaSpec, GatedGroupedSpec, GatedSpec, GroupedSpec, HeadSizes, InMemory, Layer,
-        LoadCx, LoadFeed, LoadKeys as _, LoadMixer, LoadTokens, NGramsSpec, Name, Passed,
+        LoadCx, LoadFeed, LoadKeys as _, LoadTokenMixer, LoadTokens, NGramsSpec, Name, Passed,
         PlainSpec, RmsHeadsSpec, ScaledSpec, Spec, TableSpec, UsedState, build, build_shared, load,
     },
 };
@@ -38,7 +38,7 @@ use rheon_layers::{
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
     ssm::{GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate},
 };
-use rheon_mixers::MixerError;
+use rheon_mixers::TokenMixerError;
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer,
     GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, Or, PartialRotary, RmsHeads,
@@ -59,16 +59,16 @@ const EPS: f32 = 1e-6;
 /// Attention over all rows, gated, its heads normed and turned in part.
 type Full = Attention<GatedGrouped, All, Softmax, RmsHeads, PartialRotary>;
 
-type Mixer = Either<GatedDelta, Full>;
+type TokenMixer = Either<GatedDelta, Full>;
 
 type Feed = Scaled<Gated>;
 
-type Choices = Composed<Mixer, Feed>;
+type Choices = Composed<TokenMixer, Feed>;
 
 type Described = Decoder<spec::Described<Choices, Dense>, Backend>;
 
 /// The same, and n-grams.
-type Tokened = Composed<Mixer, Feed, Plain, Table, NGrams>;
+type Tokened = Composed<TokenMixer, Feed, Plain, Table, NGrams>;
 
 /// Gated delta attention, then attention, then gated delta attention again, each followed by a scaled feed.
 const KINDS: [bool; 3] = [true, false, true];
@@ -210,7 +210,7 @@ fn tokened() -> Spec<Tokened> {
 /// number.
 fn spec_with<C>(mut before: impl FnMut(&mut Layer<'_, C>, usize)) -> Spec<C>
 where
-    C: spec::Choices<Mixer = Mixer, Feed = Feed, Shortcut = Plain, Ends = Table>,
+    C: spec::Choices<TokenMixer = TokenMixer, Feed = Feed, Shortcut = Plain, Ends = Table>,
 {
     let mut kinds = KINDS.into_iter().enumerate();
     bare().layers(KINDS.len(), |layer| {
@@ -222,7 +222,7 @@ where
             Or::Second(attention())
         };
         layer
-            .mixer(mixer, mixer_name(delta_layer))
+            .token_mixer(mixer, mixer_name(delta_layer))
             .after("input_layernorm");
         layer
             .feed(scaled(), "mlp")
@@ -346,7 +346,7 @@ struct Hand;
 impl Model for Hand {
     type Config = Option<bool>;
     type Quant = Dense;
-    type Mixer = Mixer;
+    type TokenMixer = TokenMixer;
     type Feed = Feed;
     type Tokens = NGrams<HostRows>;
     type Shortcut = Plain;
@@ -364,7 +364,7 @@ impl Model for Hand {
             if ngrams.is_some() && tokened {
                 layout.push(Work::Tokens(written()));
             }
-            layout.extend([Work::Mixer(written().into()), Work::Feed(())]);
+            layout.extend([Work::TokenMixer(written().into()), Work::Feed(())]);
         }
         Ok(layout)
     }
@@ -595,7 +595,7 @@ fn by_hand(file: &TensorFile, ngrams: Option<bool>) -> HandModel {
             (Or::Second(state), Or::Second(params), Or::Second(weights))
         };
         states.push(state);
-        parts.push(Part::mixer(
+        parts.push(Part::token_mixer(
             used.into(),
             params,
             weights,
@@ -811,7 +811,7 @@ fn a_rotation_wider_than_keys_or_of_odd_width_is_refused_before_loading() {
         let mut cx = LoadCx::new(loader, T, HIDDEN);
         let mut wide = attention();
         wide.rotation.dim = dim;
-        let refused = LoadMixer::<_, _, Full>::load(&wide, &mut cx, "self_attn");
+        let refused = LoadTokenMixer::<_, _, Full>::load(&wide, &mut cx, "self_attn");
         let error = refused.map(drop).unwrap_err();
         assert_matches!(
             cause::<LayerLoadError>(&error),
@@ -826,7 +826,7 @@ fn gated_delta_that_doesnt_write_one_state_of_its_own_is_refused_before_loading(
     let used = |name, effect| UsedState::named(name, effect);
     let refused = |runs: Vec<Vec<UsedState>>| {
         let mut spec = bare::<Choices>().rows(T);
-        let delta = spec.declare_mixer(Or::First(delta()), "delta", "norm");
+        let delta = spec.declare_token_mixer(Or::First(delta()), "delta", "norm");
         for states in runs {
             spec.run_part(delta, Some(states), Passed::default())
                 .unwrap();
@@ -844,7 +844,10 @@ fn gated_delta_that_doesnt_write_one_state_of_its_own_is_refused_before_loading(
     assert_matches!(cause::<LayerLoadError>(&read), LayerLoadError::DeltaWrite);
 
     let two = refused(vec![vec![UsedState::own(), used("more", Effect::Writes)]]);
-    assert_matches!(cause::<MixerError>(&two), MixerError::States { count: 2 });
+    assert_matches!(
+        cause::<TokenMixerError>(&two),
+        TokenMixerError::States { count: 2 }
+    );
 }
 
 #[test]
@@ -1005,7 +1008,7 @@ fn a_spec_of_ngrams_names_their_matrices_and_their_tables_apart() {
         effect: Effect::Writes,
     };
     assert_eq!(layout[0], Work::Tokens(used(0)));
-    assert_eq!(layout[1], Work::Mixer(used(1).into()));
+    assert_eq!(layout[1], Work::TokenMixer(used(1).into()));
     assert_eq!(layout[5], Work::Tokens(used(3)));
 }
 
@@ -1055,7 +1058,7 @@ fn a_layer_of_ngrams_run_twice_loads_them_once_each_run_with_a_state_of_its_own(
     let layers = spec.declare_layers(1, |layer| {
         layer.tokens(ngrams(), "ple");
         layer
-            .mixer(Or::First(delta()), "linear_attn")
+            .token_mixer(Or::First(delta()), "linear_attn")
             .after("input_layernorm");
         layer
             .feed(scaled(), "mlp")

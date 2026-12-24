@@ -45,7 +45,7 @@ const KINDS: [bool; 6] = [true, false, true, true, false, true];
 impl Model for Lexical {
     type Config = bool;
     type Quant = Dense;
-    type Mixer = Either<GatedDelta, Full>;
+    type TokenMixer = Either<GatedDelta, Full>;
     type Feed = Gated;
     type Tokens = NGrams<HostRows>;
     type Shortcut = Plain;
@@ -62,7 +62,7 @@ impl Model for Lexical {
             if tokens {
                 Work::Tokens(used)
             } else {
-                Work::Mixer(used.into())
+                Work::TokenMixer(used.into())
             }
         };
         Ok(KINDS.iter().enumerate().map(work).collect())
@@ -142,7 +142,7 @@ fn loaded(from_host: bool) -> Loaded<Lexical, Backend> {
             norms: (),
             rotation: (),
         };
-        Part::mixer(
+        Part::token_mixer(
             used.into(),
             Or::Second(params),
             Or::Second(weights),

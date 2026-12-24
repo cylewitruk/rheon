@@ -1,12 +1,12 @@
 //! A mixer that rheon doesn't have, [`Shift`], which a model composed in code runs as it runs rheon's own. Nothing of rheon is
-//! changed for it: it describes itself ([`Describe`], [`Named`]), loads itself ([`LoadMixer`]) and runs ([`Mixer`]) with ops that
+//! changed for it: it describes itself ([`Describe`], [`Named`]), loads itself ([`LoadTokenMixer`]) and runs ([`TokenMixer`]) with ops that
 //! backends have, is compared with another rank's ([`Compared`]) when a model of it runs over ranks, and claims exact mode
 //! ([`ExactPiece`]) where the backend's products give each row alone.
 //! [`Interleaved`] replaces one piece of rheon's attention so: its rotation.
 //!
 //! # A piece the backend lacks
 //!
-//! A mixer runs on the backends that have the ops its [`Mixer`] implementation asks for. `Rotated` is [`Shift`] again, described and
+//! A mixer runs on the backends that have the ops its [`TokenMixer`] implementation asks for. `Rotated` is [`Shift`] again, described and
 //! loaded as it is, but it asks for an op of its crate's own, `RotateRows`, which no backend has; a model of it isn't built on the CPU:
 //!
 //! ```compile_fail,E0277
@@ -46,11 +46,11 @@ use rheon::{
     WeightArithmetic,
     decoder::{
         ExactPiece,
-        spec::{Compared, Describe, LoadCx, LoadMixer, Named, Value},
+        spec::{Compared, Describe, LoadCx, LoadTokenMixer, Named, Value},
     },
     ir::{Effect, Passing, StateUse, StepShape},
     layers::base::{CopyRows, ExactLinear, Linear, Term},
-    mixers::{self, Mixer, MixerLayer, Passed, UsedStates},
+    mixers::{self, Passed, TokenMixer, TokenMixerLayer, UsedStates},
     states::{RowTensor, Rows, RowsParams},
 };
 
@@ -150,7 +150,7 @@ impl Named for ShiftSpec {
     }
 }
 
-impl<B: Linear<Q> + CopyRows, Q: QuantFormat> Mixer<B, Q> for Shift {
+impl<B: Linear<Q> + CopyRows, Q: QuantFormat> TokenMixer<B, Q> for Shift {
     type Params = ShiftParams;
     type State = Rows;
     type Weights = B::Matrix;
@@ -188,7 +188,7 @@ impl<B: Linear<Q> + CopyRows, Q: QuantFormat> Mixer<B, Q> for Shift {
         backend: &B,
         batch: &mut B::Batch,
         params: &ShiftParams,
-        (matrix, (), _): MixerLayer<'_, '_, '_, B, Q, Self, T>,
+        (matrix, (), _): TokenMixerLayer<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, Rows>,
@@ -251,7 +251,7 @@ impl<B: Linear<Q> + CopyRows, Q: QuantFormat> Mixer<B, Q> for Shift {
     }
 }
 
-impl<B: Linear<Q> + CopyRows, Q: QuantFormat> LoadMixer<B, Q, Shift> for ShiftSpec {
+impl<B: Linear<Q> + CopyRows, Q: QuantFormat> LoadTokenMixer<B, Q, Shift> for ShiftSpec {
     /// Its own, if its run writes one; it reads no other's.
     fn states<T: TensorSource>(
         &self,

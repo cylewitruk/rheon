@@ -54,7 +54,7 @@ struct Carried;
 impl Model for Carried {
     type Config = Config;
     type Quant = Dense;
-    type Mixer = Either<GatedDelta, Probe>;
+    type TokenMixer = Either<GatedDelta, Probe>;
     type Feed = Echo;
     type Tokens = NGrams<HostRows>;
     type Shortcut = HyperConnections;
@@ -67,10 +67,10 @@ impl Model for Carried {
             effect: Effect::Writes,
         };
         Ok(vec![
-            Work::Mixer(writes(0).into()),
+            Work::TokenMixer(writes(0).into()),
             Work::Feed(()),
             Work::Tokens(writes(2)),
-            Work::Mixer(writes(1).into()),
+            Work::TokenMixer(writes(1).into()),
             Work::Feed(()),
         ])
     }
@@ -96,7 +96,7 @@ impl Model for Carried {
             effect: Effect::Writes,
         };
         Ok((guesses == 1).then(|| DraftLayout {
-            parts: vec![Work::Mixer(pairs.into())],
+            parts: vec![Work::TokenMixer(pairs.into())],
             waiting: PAIRS + 1,
         }))
     }
@@ -244,7 +244,7 @@ where
     M: Model<
             Config = Config,
             Quant = Dense,
-            Mixer = Either<GatedDelta, Probe>,
+            TokenMixer = Either<GatedDelta, Probe>,
             Feed = Echo,
             Tokens = NGrams<HostRows>,
             Shortcut = HyperConnections,
@@ -257,7 +257,9 @@ where
     let parts = layout.iter().enumerate().map(|(at, work)| {
         let shortcut = joins(10 * at);
         match work {
-            Work::Mixer(uses) => Part::mixer(uses.clone(), Or::Second(0), Or::Second(()), shortcut),
+            Work::TokenMixer(uses) => {
+                Part::token_mixer(uses.clone(), Or::Second(0), Or::Second(()), shortcut)
+            }
             Work::Tokens(used) => {
                 let width = p.widths().unwrap().0;
                 let weights = NGramsWeights {
@@ -313,13 +315,18 @@ fn rows() -> Or<RecurrentParams, RowsParams> {
 
 /// The layer that guesses of `config`, if it has one: a probe over pairs.
 fn guessing(config: Config) -> Option<LoadedDraft<Carried, Backend>> {
-    let Work::Mixer(uses) = Carried::draft(&config).unwrap()?.parts.remove(0) else {
+    let Work::TokenMixer(uses) = Carried::draft(&config).unwrap()?.parts.remove(0) else {
         unreachable!("a probe");
     };
     let norm = |seed| Buffer::from_f32s(&values(STREAMS * HIDDEN, seed));
     Some(LoadedDraft {
         states: vec![rows()],
-        parts: vec![Part::mixer(uses, Or::Second(0), Or::Second(()), joins(90))],
+        parts: vec![Part::token_mixer(
+            uses,
+            Or::Second(0),
+            Or::Second(()),
+            joins(90),
+        )],
         shortcut: hyper(config[1]),
         join: (
             StreamJoinParams {
@@ -701,7 +708,7 @@ struct Merged;
 impl Model for Merged {
     type Config = Config;
     type Quant = Dense;
-    type Mixer = Either<GatedDelta, Probe>;
+    type TokenMixer = Either<GatedDelta, Probe>;
     type Feed = Echo;
     type Tokens = NGrams<HostRows>;
     type Shortcut = HyperConnections;
@@ -722,7 +729,7 @@ impl Model for Merged {
             state: PAIRS,
             effect: Effect::Writes,
         };
-        let all = [Work::Mixer(pairs.into()), Work::Feed(())];
+        let all = [Work::TokenMixer(pairs.into()), Work::Feed(())];
         Ok((parts > 0).then(|| DraftLayout {
             parts: all[..usize::from(parts)].to_vec(),
             waiting: PAIRS + 1,
@@ -759,7 +766,9 @@ fn merged_loaded(config: Config) -> Loaded<Merged, Backend> {
                 norm: norm(91 + at),
             };
             match work {
-                Work::Mixer(uses) => Part::mixer(uses, Or::Second(0), Or::Second(()), shortcut),
+                Work::TokenMixer(uses) => {
+                    Part::token_mixer(uses, Or::Second(0), Or::Second(()), shortcut)
+                }
                 _ => Part::feed((), (), shortcut),
             }
         });
@@ -1174,7 +1183,7 @@ struct Long;
 impl Model for Long {
     type Config = (usize, bool);
     type Quant = Dense;
-    type Mixer = Probe;
+    type TokenMixer = Probe;
     type Feed = Echo;
     type Tokens = NoTokens;
     type Shortcut = Plain;
@@ -1191,7 +1200,7 @@ impl Model for Long {
             effect: Effect::Writes,
         };
         Ok(guesses.then(|| DraftLayout {
-            parts: vec![Work::Mixer(pairs.into())],
+            parts: vec![Work::TokenMixer(pairs.into())],
             waiting: 1,
         }))
     }

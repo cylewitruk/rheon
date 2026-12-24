@@ -11,7 +11,9 @@ use rheon_decoder::spec::CatalogMismatch;
 use rheon_decoder::{
     ConcatJoinParams, ConcatJoinWeights, Decoder, Gated, GatedWeights, Loaded, LoadedDraft,
     Model as _, Part, Routed, TableParams, TableWeights,
-    spec::{DescribesShortcut as _, HyperSpec, LoadCx, LoadFeed, LoadMixer as _, LoadShortcut},
+    spec::{
+        DescribesShortcut as _, HyperSpec, LoadCx, LoadFeed, LoadShortcut, LoadTokenMixer as _,
+    },
 };
 use rheon_experts::Home;
 use rheon_layers::{
@@ -201,7 +203,7 @@ pub type Quant<P> = <<P as Parts>::Experts as Experts>::Quant;
 type By<P> = <<P as Parts>::Experts as Experts>::By;
 
 /// Settings and weights of a layer's attention, of either kind, its matrices `M`.
-type MixerOf<M, B> = (
+type TokenMixerOf<M, B> = (
     Or<DeltaLayer, LatentLayer>,
     Or<DeltaWeights<M, B>, LatentWeights<M, B>>,
 );
@@ -310,7 +312,7 @@ where
     T: TensorSource,
 {
     /// Layer `layer`'s attention, of its kind, loaded by its description: its settings and weights.
-    fn attention(&self, c: &Config, layer: usize) -> Result<MixerOf<B::Matrix, B>> {
+    fn attention(&self, c: &Config, layer: usize) -> Result<TokenMixerOf<B::Matrix, B>> {
         let name = format!("{PREFIX}layers.{layer}.self_attn");
         let mut cx = LoadCx::new(self.0, c.dtype, c.hidden);
         mixers::attention(c, layer)?.load(&mut cx, &name)
@@ -672,7 +674,7 @@ where
 {
     let at = number(layer)?;
     let (params, weights) = loader.attention(config, layer)?;
-    let attention = Part::mixer(writes(at), params, weights, first);
+    let attention = Part::token_mixer(writes(at), params, weights, first);
     let follows = match (config.kinds(layer).1, loader.feed(config, layer)?) {
         (FeedForwardKind::Dense, Some((params, weights))) => Part::feed(params, weights, second),
         (FeedForwardKind::Experts, shared) => Part::experts(at, shared, second),

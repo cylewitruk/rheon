@@ -72,8 +72,8 @@ pub trait Model: Send + Sync + 'static {
     type Config: Send + Sync;
     /// How weights are stored.
     type Quant: QuantFormat;
-    /// What reads the past: a [`Mixer`](rheon_mixers::Mixer).
-    type Mixer: 'static;
+    /// What reads the past: a [`TokenMixer`](rheon_mixers::TokenMixer).
+    type TokenMixer: 'static;
     /// What else a layer does: a [`Feed`].
     type Feed: 'static;
     /// What adds to the streams from the step's tokens: a [`TokenPart`], or [`NoTokens`].
@@ -219,7 +219,7 @@ impl From<StateUse> for Uses {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Work<M, F, U = M> {
     /// It reads the past.
-    Mixer(M),
+    TokenMixer(M),
     /// It doesn't.
     Feed(F),
     /// The routed experts of layer `0`, and a feed beside them on the same input, if it has one, whose output is added to theirs.

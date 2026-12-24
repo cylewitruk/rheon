@@ -79,7 +79,7 @@ struct ByHand;
 impl Model for ByHand {
     type Config = Running<Choices>;
     type Quant = Dense;
-    type Mixer = Attention;
+    type TokenMixer = Attention;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = Plain;
@@ -229,7 +229,7 @@ fn guessing<J: JoinChoice>(join: Desc<J>) -> Spec<Joined<J>> {
     };
     layers(Fused).draft(join, Name::root("mtp"), |draft| {
         draft.layer("layers.0", |layer| {
-            layer.mixer(attention, "self_attn").after("attn_norm");
+            layer.token_mixer(attention, "self_attn").after("attn_norm");
             routed(layer, (Fused, Fused), ["mlp", "mlp_norm"]);
         });
         draft.last("norm");

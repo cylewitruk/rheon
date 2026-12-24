@@ -140,7 +140,7 @@ fn spec(stops: &[u32]) -> Spec<Llamalike> {
     let feed = GatedSpec::new(INNER, SwigluArithmetic::DEFAULT);
     bare(stops).layers(LAYERS, |layer| {
         layer
-            .mixer(attention(true), "self_attn")
+            .token_mixer(attention(true), "self_attn")
             .after("input_layernorm");
         layer
             .feed(feed.clone(), "mlp")
@@ -170,7 +170,7 @@ fn routed() -> Spec<Routedlike> {
         })
         .layers(LAYERS, |layer| {
             layer
-                .mixer(attention(true), "self_attn")
+                .token_mixer(attention(true), "self_attn")
                 .after("input_layernorm");
             layer
                 .experts(experts.clone(), "mlp")
@@ -187,7 +187,7 @@ fn sharing() -> Spec<Llamalike> {
             format!("layers.{n}.self_attn"),
             format!("layers.{n}.input_layernorm"),
         );
-        let mixer = spec.declare_mixer(attention(keyed), &mixer, &entry);
+        let mixer = spec.declare_token_mixer(attention(keyed), &mixer, &entry);
         let effect = if keyed {
             Effect::Writes
         } else {
@@ -867,7 +867,7 @@ fn guessing() -> Spec<Guessing> {
     let feed = GatedSpec::new(INNER, SwigluArithmetic::DEFAULT);
     let layer = |layer: &mut Layer<'_, Guessing>| {
         layer
-            .mixer(attention(true), "self_attn")
+            .token_mixer(attention(true), "self_attn")
             .after("input_layernorm");
         layer
             .feed(feed.clone(), "mlp")
@@ -963,7 +963,7 @@ fn tokened() -> Spec<Tokened> {
             layer.tokens(ngrams(), "ple");
         }
         layer
-            .mixer(Or::Second(attention(true)), "self_attn")
+            .token_mixer(Or::Second(attention(true)), "self_attn")
             .after("input_layernorm");
         layer
             .feed(feed.clone(), "mlp")

@@ -953,7 +953,7 @@ fn pooled(
 ) -> Vec<f32> {
     // The state of the pairs, which the layer that guesses' mixer writes.
     let draft = model.config().resolved().draft().unwrap().layout();
-    let Work::Mixer(uses) = &draft.parts[0] else {
+    let Work::TokenMixer(uses) = &draft.parts[0] else {
         panic!("the layer that guesses' mixer")
     };
     let state = usize::from(uses.states[0].state);

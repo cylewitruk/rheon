@@ -29,7 +29,8 @@ residual, ends and a layer that guesses, with the order of parts as data (a `Lay
 
 ### Reading the past
 
-A layer that reads the past is a `Mixer` (`rheon-mixers`). Two kinds in one model are `Either`, or `Same` if they share a state.
+A layer that reads the past is a `TokenMixer` (`rheon-mixers`): attention or a recurrent layer, the part that moves information between
+tokens. Two kinds in one model are `Either`, or `Same` if they share a state.
 
 | Architecture | Type | Status |
 | ---- | ---- | ---- |
@@ -39,7 +40,7 @@ A layer that reads the past is a `Mixer` (`rheon-mixers`). Two kinds in one mode
 | State space: a selective scan | | Not built |
 | Convolution: the last few rows, weighed | `ShortConv`, as a step inside n-grams, not as a mixer | Not built as a mixer |
 | Cross: rows of another input | | Not built |
-| One's own | A `Mixer` | Built |
+| One's own | A `TokenMixer` | Built |
 
 | Slot of `Attention` | Choices |
 | ---- | ---- |

@@ -263,7 +263,7 @@ pub struct Choices<Q = Stored>(PhantomData<fn() -> Q>);
 impl<Q: QuantFormat> Model for Choices<Q> {
     type Config = Config;
     type Quant = Q;
-    type Mixer = Attention<Grouped, All, SoftmaxOfScores, NoNorms, NoRotation>;
+    type TokenMixer = Attention<Grouped, All, SoftmaxOfScores, NoNorms, NoRotation>;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = Plain;
@@ -290,7 +290,7 @@ impl<Q: QuantFormat> Model for Choices<Q> {
                 })
             })?;
             let effect = Effect::Writes;
-            layout.push(Work::Mixer(StateUse { state, effect }.into()));
+            layout.push(Work::TokenMixer(StateUse { state, effect }.into()));
             layout.push(if config.experts == 0 {
                 Work::Feed(())
             } else {
@@ -532,7 +532,7 @@ fn loaded<B: Ops<Q>, Q: QuantFormat>(
     for (at, work) in layout.into_iter().enumerate() {
         let name = layer_name(at / 2);
         let (norm, work) = match work {
-            Work::Mixer(used) => {
+            Work::TokenMixer(used) => {
                 let product = |part: &str| {
                     loader.product(&format!("{name}.attn.{part}"), [c.hidden, c.hidden], false)
                 };
@@ -556,7 +556,10 @@ fn loaded<B: Ops<Q>, Q: QuantFormat>(
                     rotation: (),
                     shift: 0,
                 };
-                ("attn_norm", Work::Mixer((used, params, Arc::new(weights))))
+                (
+                    "attn_norm",
+                    Work::TokenMixer((used, params, Arc::new(weights))),
+                )
             }
             Work::Feed(()) => {
                 let matrix = |part: &str, rows, cols| {

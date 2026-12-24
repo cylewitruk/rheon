@@ -8,7 +8,7 @@ use rheon_mixers::{Attention, Either, GatedDelta, GatedGrouped, Indexed, Partial
 pub type IndexedAttention = Attention<GatedGrouped, Indexed, Softmax, RmsHeads, PartialRotary>;
 
 /// What reads the past: gated delta attention, or indexed attention.
-pub type Mixer = Either<GatedDelta, IndexedAttention>;
+pub type TokenMixer = Either<GatedDelta, IndexedAttention>;
 
 /// Where the checkpoint keeps its layers that guess.
 const GUESSES: &str = "mtp.";

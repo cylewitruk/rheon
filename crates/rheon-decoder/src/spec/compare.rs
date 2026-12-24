@@ -98,7 +98,7 @@ pub trait ComparedChoices: Choices + Sized {
 impl<C> ComparedChoices for C
 where
     C: Choices<
-            Mixer: Compared,
+            TokenMixer: Compared,
             Feed: Compared,
             Tokens: Compared,
             Shortcut: Compared,
@@ -139,7 +139,7 @@ where
 fn declarations<C>(declared: &[Declaration<C>]) -> Vec<Value>
 where
     C: Choices<
-            Mixer: Compared,
+            TokenMixer: Compared,
             Feed: Compared,
             Tokens: Compared,
             Experts: Compared + ExpertsChoice<Expert: Compared>,
@@ -147,8 +147,8 @@ where
 {
     (declared.iter())
         .map(|declaration| match declaration {
-            Declaration::Mixer(declared) => {
-                json!({ "mixer": tree::<C::Mixer>(&declared.piece) })
+            Declaration::TokenMixer(declared) => {
+                json!({ "token_mixer": tree::<C::TokenMixer>(&declared.piece) })
             }
             Declaration::Feed(declared) => json!({ "feed": tree::<C::Feed>(&declared.piece) }),
             Declaration::Experts(declared) => {
@@ -177,7 +177,7 @@ where
 fn runs(layout: &Layout, declared: &[u32]) -> Vec<Value> {
     (layout.iter().zip(declared))
         .map(|(work, declaration)| match work {
-            Work::Mixer(uses) => {
+            Work::TokenMixer(uses) => {
                 let states = uses
                     .states
                     .iter()

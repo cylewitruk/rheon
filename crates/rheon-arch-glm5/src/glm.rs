@@ -61,7 +61,7 @@ pub struct Glm<P>(PhantomData<fn() -> P>);
 impl<P: Parts> Model for Glm<P> {
     type Config = Config;
     type Quant = Quant<P>;
-    type Mixer = Either<Delta, Latent>;
+    type TokenMixer = Either<Delta, Latent>;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = HyperConnections;
@@ -81,7 +81,7 @@ impl<P: Parts> Model for Glm<P> {
         let mut layout = Vec::with_capacity(2 * config.layers.len());
         for (layer, &(_, feed)) in config.layers.iter().enumerate() {
             let layer = number(layer)?;
-            layout.push(Work::Mixer(writes(layer)));
+            layout.push(Work::TokenMixer(writes(layer)));
             layout.push(feed_part(config, layer, feed));
         }
         Ok(layout)
@@ -108,7 +108,7 @@ impl<P: Parts> Model for Glm<P> {
         };
         let own = number(config.layers.len())?;
         Ok(Some(DraftLayout {
-            parts: vec![Work::Mixer(writes(own)), feed_part(config, own, feed)],
+            parts: vec![Work::TokenMixer(writes(own)), feed_part(config, own, feed)],
             waiting: number(config.layers.len() + 1)?,
         }))
     }

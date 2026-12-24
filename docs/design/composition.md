@@ -15,8 +15,8 @@ or configuration is checked when the engine is made, and numerical promises are 
 | `Lookahead` (`rheon-predict`): guesses later layers' experts | a store (`S: ExpertStore<B>`) | the routers of the layers it guesses |
 | Guessing ahead with the model's own layer | the model drives drafts (`Drive<B>`, its `Draft`) | |
 | Exact arithmetic | the model is exact on this backend (`A: ExactOn<B>`), which whoever composes it implements where its pieces and the exact forms of `B`'s families it uses claim it | |
-| A model's experts | its experts are run by something that runs them on `B` (`RunsExperts<B, X>`); a composed model's parts implement `Mixer`, `Feed`, `Ends`, `TokenPart`, `DraftJoin` or `ExpertPart` for `B` and its format | |
-| A piece of a model composed in code | its description loads it on `B` in its format (`LoadMixer`, `LoadFeed`, `LoadShortcut`, `LoadEnds`), and it runs there ([below](#models-composed-in-code)) | the spec, when it is resolved; settings, shapes and tensors, when it is loaded |
+| A model's experts | its experts are run by something that runs them on `B` (`RunsExperts<B, X>`); a composed model's parts implement `TokenMixer`, `Feed`, `Ends`, `TokenPart`, `DraftJoin` or `ExpertPart` for `B` and its format | |
+| A piece of a model composed in code | its description loads it on `B` in its format (`LoadTokenMixer`, `LoadFeed`, `LoadShortcut`, `LoadEnds`), and it runs there ([below](#models-composed-in-code)) | the spec, when it is resolved; settings, shapes and tensors, when it is loaded |
 
 `rheon_core::capability` also holds bounds for capabilities that aren't built yet, each with a compile-fail doctest:
 `MtpHead` (speculative decoding with an MTP head), `Persist` (durable checkpoints, with a versioned format; an
@@ -78,12 +78,12 @@ Rules:
 
 A model can be written in code alone (`rheon_decoder::spec`), without a family's crate, a `config.json` or a folder:
 
-- **Choices know no backend or format.** `Choices` names a piece for each slot; `Composed<Mixer, Feed = Gated, Shortcut = Plain,
+- **Choices know no backend or format.** `Choices` names a piece for each slot; `Composed<TokenMixer, Feed = Gated, Shortcut = Plain,
   Ends = Table, …>` is the ready-made one, the other slots empty, so it is dense. The format is the call's (`stored_as`), which makes
   the choices a `rheon_decoder::Model` (`Described<C, Q>`).
 - **A piece describes itself** without `B` or `Q` (`Describe`): plain data, its sizes and the names of its tensors under its own,
   which it lists (`Named`). A piece without a description isn't held by a spec.
-- **A description loads its piece,** by a trait of its slot over `B` and `Q`: `LoadMixer<B, Q, M>` (its states' settings, its own
+- **A description loads its piece,** by a trait of its slot over `B` and `Q`: `LoadTokenMixer<B, Q, M>` (its states' settings, its own
   settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`, `LoadTokens` (a token part's kept state, as the model's states hold
   it, and its weights, handed what opens its tables), `LoadJoin` (how a layer that guesses joins the trunk, and its residual's
   weights, as `DraftJoin::Shortcut` has them: by the trunk's description, handed in, or by its own); and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its
@@ -91,7 +91,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   write), its norms of heads (`LoadHeadNorms<B, Q, N>`) and its rotation (`LoadRotation<B, Q, R>`). It is handed a `LoadCx`: the
   loader, the rows' type and width, and what several parts read, each made once a load: rotation tables by their frequencies
   (`LoadCx::table`), and arrays of ids by the `Arc` that holds them (`LoadCx::ids`). A family that loads by hand makes one
-  (`LoadCx::new`) to load described pieces among its own. The running traits (`Mixer`, `Feed`, …) don't change for it. A shortcut's settings are its
+  (`LoadCx::new`) to load described pieces among its own. The running traits (`TokenMixer`, `Feed`, …) don't change for it. A shortcut's settings are its
   description's, without a backend (`DescribesShortcut`, which `LoadShortcut` extends), so the mixes a composed model's residual
   reads (`Model::mix_reads`) come of the same arithmetic, worked out once when it is built (`Running`), not each step.
 - **A spec chooses its products' weights** in its descriptions, as a model made by hand does in `Model::arithmetic`: it carries no

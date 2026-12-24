@@ -15,7 +15,7 @@ DeepSeek-V4.1 and GLM-5 are decoders. The facade re-exports it as `rheon::decode
 
 | Slot of `Model` | Ready-made choices |
 | ---- | ---- |
-| `Mixer` | A [`rheon-mixers`](../rheon-mixers/README.md) mixer |
+| `TokenMixer` | A [`rheon-mixers`](../rheon-mixers/README.md) mixer |
 | `Feed` | `NoFeed` (a model of mixers alone), `Gated` (SwiGLU), `Scaled<F>` (a feed scaled per row by a sigmoid gate) |
 | `Tokens` | `NoTokens`, `NGrams` (n-gram embeddings, from tables in memory or rows the host gathers) |
 | `Shortcut` | A residual kind of `rheon-layers`: `Plain`, `HyperConnections`, `GatedStreams` |
@@ -36,7 +36,7 @@ let llama: Llama<B, Q> = spec::build(resolved, backend, &format, &source)?;
 ```
 
 A family that isn't described so implements `Model` itself: its choices as associated types, and `layout(config)`, its parts in
-order. A family's loader reads the weights into a `Loaded`, each part made by `Part::mixer`, `Part::feed`, `Part::experts` or
+order. A family's loader reads the weights into a `Loaded`, each part made by `Part::token_mixer`, `Part::feed`, `Part::experts` or
 `Part::tokens`, and calls `Decoder::new(backend, config, loaded)`. A part holds its weights and its entry into the streams, if it
 has one, by `Arc`, so parts may share them.
 

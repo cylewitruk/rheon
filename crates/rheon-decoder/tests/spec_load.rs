@@ -26,9 +26,9 @@ use rheon_decoder::{
     NoTokens, StreamJoin, Table, Uses, Work,
     spec::{
         self, AttentionSpec, Choices, ComparedChoices as _, Composed, Describe, GatedSpec,
-        GroupedSpec, HeadSizes, InMemory, Layer, LoadCx, LoadMixer, LoadedDeclaration, Name, Named,
-        Passed, PlainSpec, Resolved, Running, Spec, StreamJoinSpec, TableSpec, UsedState, build,
-        load,
+        GroupedSpec, HeadSizes, InMemory, Layer, LoadCx, LoadTokenMixer, LoadedDeclaration, Name,
+        Named, Passed, PlainSpec, Resolved, Running, Spec, StreamJoinSpec, TableSpec, UsedState,
+        build, load,
     },
 };
 use rheon_layers::{
@@ -36,7 +36,7 @@ use rheon_layers::{
     ffn::SwigluArithmetic,
     residual::{NormRounding, Plain, ResidualKind},
 };
-use rheon_mixers::{Attention, Grouped, Mixer, NoNorms, NoRotation};
+use rheon_mixers::{Attention, Grouped, NoNorms, NoRotation, TokenMixer};
 use rheon_states::{self, RowTensor, RowsParams};
 use rheon_testing::cause;
 use rheon_testing::{steps, values::bits};
@@ -165,9 +165,9 @@ impl TensorSource for Counted {
     }
 }
 
-fn layer<C: Choices<Mixer = Attention, Feed = Gated>>(declaring: &mut Layer<'_, C>) {
+fn layer<C: Choices<TokenMixer = Attention, Feed = Gated>>(declaring: &mut Layer<'_, C>) {
     declaring
-        .mixer(attention(), "self_attn")
+        .token_mixer(attention(), "self_attn")
         .after("input_layernorm");
     declaring
         .feed(GatedSpec::new(INNER, SwigluArithmetic::DEFAULT), "mlp")
@@ -182,7 +182,7 @@ fn resolved_of(spec: Spec<Llamalike>) -> Resolved<Llamalike> {
 fn an_ordinary_model_resolves_to_a_part_a_run_and_a_state_a_mixer() {
     let resolved = resolved_of(spec::<Llamalike>().layers(2, layer));
     let writes = |state| {
-        Work::Mixer(rheon_decoder::Uses::from(StateUse {
+        Work::TokenMixer(rheon_decoder::Uses::from(StateUse {
             state,
             effect: Effect::Writes,
         }))
@@ -258,7 +258,7 @@ fn a_rotation_table_is_made_once_for_its_frequencies() {
         let mut spec = spec::<Llamalike>();
         for (n, theta) in thetas.into_iter().enumerate() {
             let piece = attention_of(frequencies(theta), true);
-            let handle = spec.declare_mixer(
+            let handle = spec.declare_token_mixer(
                 piece,
                 &format!("layers.{n}.self_attn"),
                 &format!("layers.{n}.input_layernorm"),
@@ -270,8 +270,10 @@ fn a_rotation_table_is_made_once_for_its_frequencies() {
         let [first, second] = &loaded.declarations[..] else {
             unreachable!("two declarations");
         };
-        let (LoadedDeclaration::Mixer(_, first, _), LoadedDeclaration::Mixer(_, second, _)) =
-            (first, second)
+        let (
+            LoadedDeclaration::TokenMixer(_, first, _),
+            LoadedDeclaration::TokenMixer(_, second, _),
+        ) = (first, second)
         else {
             unreachable!("mixers");
         };
@@ -282,7 +284,7 @@ fn a_rotation_table_is_made_once_for_its_frequencies() {
 
     // None without a rotation.
     let mut spec = spec::<Unturned>();
-    let handle = spec.declare_mixer(
+    let handle = spec.declare_token_mixer(
         attention_of((), true),
         "layers.0.self_attn",
         "layers.0.input_layernorm",
@@ -304,7 +306,7 @@ fn runs(given: &[Option<Vec<UsedState>>], keyed: &[bool]) -> Spec<Llamalike> {
     let mut spec = spec::<Llamalike>();
     for (n, (states, &keyed)) in given.iter().zip(keyed).enumerate() {
         let piece = attention_of(frequencies(10_000.0), keyed);
-        let handle = spec.declare_mixer(
+        let handle = spec.declare_token_mixer(
             piece,
             &format!("layers.{n}.self_attn"),
             &format!("layers.{n}.input_layernorm"),
@@ -431,7 +433,7 @@ fn states_of_their_own_and_named_ones_are_numbered_together_as_their_writers_run
     // The first's window and entries, then each later window, numbered in turn; the entries read by their number.
     let used = |state, effect| StateUse { state, effect };
     let mixer = |states: [StateUse; 2]| {
-        Work::Mixer(Uses {
+        Work::TokenMixer(Uses {
             states: states.into(),
             reads: Vec::new(),
             writes: Vec::new(),
@@ -456,7 +458,7 @@ fn a_layer_run_again_that_writes_a_named_state_and_states_given_to_a_feed_are_re
         let mut spec = spec::<Llamalike>();
         let layers = spec.declare_layers(1, |declaring| {
             declaring
-                .mixer(attention(), "self_attn")
+                .token_mixer(attention(), "self_attn")
                 .after("input_layernorm")
                 .uses([named("keys", Effect::Writes)]);
         });
@@ -492,7 +494,7 @@ fn a_layer_run_again_that_writes_a_named_state_and_states_given_to_a_feed_are_re
 #[test]
 fn values_are_numbered_as_they_are_written_and_those_that_dont_resolve_are_refused() {
     let mixer = |spec: &mut Spec<Llamalike>, n: usize, reads: &[&str], writes: &[&str]| {
-        let handle = spec.declare_mixer(
+        let handle = spec.declare_token_mixer(
             attention(),
             &format!("layers.{n}.self_attn"),
             &format!("layers.{n}.input_layernorm"),
@@ -518,7 +520,7 @@ fn values_are_numbered_as_they_are_written_and_those_that_dont_resolve_are_refus
         (resolved.value("after"), resolved.value("other")),
         (Some(2), None)
     );
-    let Work::Mixer(uses) = &resolved.layout()[1] else {
+    let Work::TokenMixer(uses) = &resolved.layout()[1] else {
         unreachable!("a mixer")
     };
     assert_eq!((&uses.reads[..], &uses.writes[..]), (&[1][..], &[2][..]));
@@ -551,7 +553,7 @@ fn ranks_compare_states_and_values_by_number_not_by_name() {
     let compared = |state: &str, value: &str, effect: Effect| {
         let mut spec = spec::<Llamalike>();
         for (n, effect) in [Effect::Writes, effect].into_iter().enumerate() {
-            let handle = spec.declare_mixer(
+            let handle = spec.declare_token_mixer(
                 attention_of(frequencies(10_000.0), n == 0),
                 &format!("layers.{n}.self_attn"),
                 &format!("layers.{n}.input_layernorm"),
@@ -609,7 +611,7 @@ fn settings_that_dont_resolve_are_refused() {
 
     // A part without its entry's name.
     refused(spec::<Llamalike>().layers(1, |declaring| {
-        declaring.mixer(attention(), "self_attn");
+        declaring.token_mixer(attention(), "self_attn");
     }));
 
     // No ends, shortcut or last merge.
@@ -638,7 +640,7 @@ fn a_model_of_mixers_alone_loads_without_a_feed() {
     type Mixers = Composed<Attention, NoFeed, rheon_layers::residual::Plain, Table>;
     let spec = spec::<Mixers>().layers(2, |declaring| {
         declaring
-            .mixer(attention(), "self_attn")
+            .token_mixer(attention(), "self_attn")
             .after("input_layernorm");
     });
     let loaded = load(
@@ -658,7 +660,7 @@ fn rotations_of_another_width_than_keys_are_refused_before_loading() {
     odd.rotation.dim = 2;
     let spec = spec::<Llamalike>().layers(1, |declaring| {
         declaring
-            .mixer(odd.clone(), "self_attn")
+            .token_mixer(odd.clone(), "self_attn")
             .after("input_layernorm");
     });
     let loaded = load(
@@ -674,7 +676,7 @@ fn rotations_of_another_width_than_keys_are_refused_before_loading() {
 #[test]
 fn one_keyed_attention_writes_its_keys_in_one_run_and_reads_them_in_another() {
     let mut spec = spec::<Llamalike>();
-    let handle = spec.declare_mixer(
+    let handle = spec.declare_token_mixer(
         attention(),
         "layers.0.self_attn",
         "layers.0.input_layernorm",
@@ -711,7 +713,7 @@ impl Named for Keeping {
     }
 }
 
-impl LoadMixer<Backend, Dense, made::Probe> for Keeping {
+impl LoadTokenMixer<Backend, Dense, made::Probe> for Keeping {
     fn states<T: TensorSource>(
         &self,
         cx: &LoadCx<'_, Backend, Dense, T>,
@@ -743,7 +745,7 @@ fn a_mixer_keeps_exactly_the_states_its_run_writes() {
     // A run writing `writes` states of its own, of a mixer that keeps `kept`.
     let loads = |writes: usize, kept: usize| {
         let mut spec = spec::<Probed>();
-        let handle = spec.declare_mixer(
+        let handle = spec.declare_token_mixer(
             Keeping(kept),
             "layers.0.self_attn",
             "layers.0.input_layernorm",
@@ -780,7 +782,7 @@ fn a_model_of_a_mixer_of_ones_own_that_claims_it_is_exact() {
     type Probed = Composed<made::Probe, NoFeed>;
     let spec = spec::<Probed>().layers(2, |declaring| {
         declaring
-            .mixer(Keeping(1), "self_attn")
+            .token_mixer(Keeping(1), "self_attn")
             .after("input_layernorm");
     });
     let backend = Arc::new(Backend::new());
@@ -847,7 +849,7 @@ fn more_parts_than_the_decoder_numbers_or_a_declaration_without_its_entry_are_re
     // As many parts as a `u16` numbers, the decoder's bound, resolve; one more doesn't.
     let many = |parts| {
         let mut many = spec::<Llamalike>();
-        let handle = many.declare_mixer(
+        let handle = many.declare_token_mixer(
             attention(),
             "layers.0.self_attn",
             "layers.0.input_layernorm",
@@ -865,7 +867,7 @@ fn more_parts_than_the_decoder_numbers_or_a_declaration_without_its_entry_are_re
     // Declared without its entry, and run nowhere.
     let mut unused = spec::<Llamalike>().layers(1, layer);
     unused.declare_layers(1, |declaring| {
-        declaring.mixer(attention(), "self_attn");
+        declaring.token_mixer(attention(), "self_attn");
     });
     assert_matches!(unused.resolve().map(|_| ()), Err(Error::Request(_)));
 }
@@ -915,7 +917,7 @@ fn layers_run_twice_share_their_weights_and_give_the_bytes_of_their_copies() {
         let (a, b) = (&model.loaded().parts[a], &model.loaded().parts[b]);
         let entries = Arc::ptr_eq(a.shortcut.as_ref().unwrap(), b.shortcut.as_ref().unwrap());
         let weights = match (&a.work, &b.work) {
-            (Work::Mixer((_, _, a)), Work::Mixer((_, _, b))) => Arc::ptr_eq(a, b),
+            (Work::TokenMixer((_, _, a)), Work::TokenMixer((_, _, b))) => Arc::ptr_eq(a, b),
             (Work::Feed((_, a)), Work::Feed((_, b))) => Arc::ptr_eq(a, b),
             _ => unreachable!("parts of one kind"),
         };
@@ -927,7 +929,7 @@ fn layers_run_twice_share_their_weights_and_give_the_bytes_of_their_copies() {
         assert!(!shared(&copies, part, part + 4));
     }
     assert!(!shared(&twice, 0, 2));
-    let Work::Mixer((_, _, weights)) = &twice.loaded().parts[0].work else {
+    let Work::TokenMixer((_, _, weights)) = &twice.loaded().parts[0].work else {
         unreachable!()
     };
     assert_eq!(Arc::strong_count(weights), 2);
@@ -973,7 +975,7 @@ impl<C: Choices<Shortcut: ResidualKind>, const LAYOUT: bool> rheon_decoder::Mode
 {
     type Config = Arc<Resolved<C>>;
     type Quant = Dense;
-    type Mixer = C::Mixer;
+    type TokenMixer = C::TokenMixer;
     type Feed = C::Feed;
     type Tokens = NoTokens;
     type Shortcut = C::Shortcut;
@@ -1004,7 +1006,7 @@ type Guessing = Composed<Attention, Gated, Plain, Table, NoTokens, StreamJoin>;
 fn planned<C, const LAYOUT: bool>(resolved: Spec<C>) -> Vec<[usize; 2]>
 where
     C: Choices<Shortcut = Plain, Tokens = NoTokens>,
-    C::Mixer: Mixer<Backend, Dense>,
+    C::TokenMixer: TokenMixer<Backend, Dense>,
     C::Feed: Feed<Backend, Dense>,
     C::Ends: Ends<Backend, Dense>,
     C::Join: DraftJoin<Backend, Dense, Shortcut<Plain> = Plain>,

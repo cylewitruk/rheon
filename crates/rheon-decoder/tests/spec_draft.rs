@@ -124,7 +124,7 @@ fn trunk() -> Spec<Guessing> {
         .ends(ends())
         .layers(1, |layer| {
             layer
-                .mixer(attention(0), "self_attn")
+                .token_mixer(attention(0), "self_attn")
                 .after("attn_hyper_connection");
             (layer.experts(experts(), "mlp")).after("mlp_hyper_connection");
         })
@@ -137,7 +137,7 @@ fn guessing() -> Spec<Guessing> {
     trunk().draft(StreamJoinSpec::new(2, 1e-6), Name::root("mtp"), |draft| {
         draft.layer("layers.0", |layer| {
             layer
-                .mixer(attention(1), "self_attn")
+                .token_mixer(attention(1), "self_attn")
                 .after("attn_hyper_connection");
             (layer.experts(experts(), "mlp")).after("mlp_hyper_connection");
         });
@@ -177,7 +177,10 @@ fn a_layer_that_guesses_is_laid_out_after_the_trunk_its_states_after_theirs() {
     };
     let draft = resolved.draft().unwrap();
     let want = DraftLayout {
-        parts: vec![Work::Mixer(Uses::from(writes(1))), Work::Experts(1, None)],
+        parts: vec![
+            Work::TokenMixer(Uses::from(writes(1))),
+            Work::Experts(1, None),
+        ],
         waiting: 2,
     };
     assert_eq!(draft.layout(), &want);
@@ -189,7 +192,7 @@ fn a_layer_that_guesses_is_laid_out_after_the_trunk_its_states_after_theirs() {
     // A layer that guesses without its last merge, or whose experts are numbered as the trunk's, is refused.
     let unmerged = trunk().draft(StreamJoinSpec::new(2, 1e-6), Name::root("mtp"), |draft| {
         draft.layer("layers.0", |layer| {
-            layer.mixer(attention(1), "self_attn").after("attn");
+            layer.token_mixer(attention(1), "self_attn").after("attn");
         });
     });
     let error = unmerged.resolve().unwrap_err();
@@ -203,13 +206,13 @@ fn a_layer_that_guesses_is_laid_out_after_the_trunk_its_states_after_theirs() {
         })
         .ends(ends())
         .layers(1, |layer| {
-            layer.mixer(attention(0), "self_attn").after("norm");
+            layer.token_mixer(attention(0), "self_attn").after("norm");
         })
         .last("norm")
         .draft(StreamJoinSpec::new(1, 1e-6), Name::root("mtp"), |draft| {
             draft.layer("layers.0", |layer| {
                 layer.tokens(ngrams(), "ple");
-                layer.mixer(attention(1), "self_attn").after("norm");
+                layer.token_mixer(attention(1), "self_attn").after("norm");
             });
             draft.last("norm");
         });
@@ -217,8 +220,8 @@ fn a_layer_that_guesses_is_laid_out_after_the_trunk_its_states_after_theirs() {
     assert_matches!(cause::<JoinError>(&error), JoinError::Past { .. });
     let mixed = trunk().draft(StreamJoinSpec::new(2, 1e-6), Name::root("mtp"), |draft| {
         draft.layer("layers.0", |layer| {
-            layer.mixer(attention(1), "self_attn").after("attn");
-            layer.mixer(attention(1), "again").after("again_norm");
+            layer.token_mixer(attention(1), "self_attn").after("attn");
+            layer.token_mixer(attention(1), "again").after("again_norm");
         });
         draft.last("hyper_connection_mixer");
     });
@@ -248,14 +251,14 @@ fn a_layer_that_guesses_uses_only_states_of_its_own() {
     let guessing = |states: Vec<UsedState>| {
         let trunk = trunk().layers(1, |layer| {
             layer
-                .mixer(attention(0), "self_attn")
+                .token_mixer(attention(0), "self_attn")
                 .after("attn_hyper_connection")
                 .uses([UsedState::named("keys", Effect::Writes)]);
         });
         trunk.draft(StreamJoinSpec::new(2, 1e-6), Name::root("mtp"), |draft| {
             draft.layer("layers.0", |layer| {
                 layer
-                    .mixer(attention(1), "self_attn")
+                    .token_mixer(attention(1), "self_attn")
                     .after("attn_hyper_connection")
                     .uses(states);
             });
@@ -270,7 +273,7 @@ fn a_layer_that_guesses_uses_only_states_of_its_own() {
         state: 2,
         effect: Effect::Writes,
     });
-    assert_eq!(draft.layout().parts, [Work::Mixer(want)]);
+    assert_eq!(draft.layout().parts, [Work::TokenMixer(want)]);
     assert_eq!(resolved.state("keys"), Some(1));
 
     // The trunk's, read, or one it names and writes, are refused; so is one of its own given another way, or none.
@@ -389,7 +392,7 @@ fn a_feed_beside_experts_is_in_their_sum_by_key_where_they_weigh_the_layer_that_
         .joins(GatedStreamsSpec::new(2, 2, 1e-6))
         .ends(ends())
         .layers(3, |layer| {
-            layer.mixer(attention(0), "self_attn").after("attn");
+            layer.token_mixer(attention(0), "self_attn").after("attn");
             match at {
                 0 => {
                     (layer.experts(experts(), "mlp"))
@@ -406,7 +409,7 @@ fn a_feed_beside_experts_is_in_their_sum_by_key_where_they_weigh_the_layer_that_
         .last("norm")
         .draft(StreamJoinSpec::new(2, 1e-6), Name::root("mtp"), |draft| {
             draft.layer("layers.0", |layer| {
-                layer.mixer(attention(1), "self_attn").after("attn");
+                layer.token_mixer(attention(1), "self_attn").after("attn");
                 (layer.experts(weighing.clone(), "mlp"))
                     .beside(shared(), "shared")
                     .after("mlp");

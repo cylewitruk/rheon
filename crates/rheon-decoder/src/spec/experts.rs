@@ -189,7 +189,7 @@ impl ExpertsChoice for NoExperts {
 ///
 /// And it runs the backend's own kernels, listed:
 ///
-/// ```compile_fail,E0277
+/// ```compile_fail,E0271
 /// use rheon_backend_cpu::Backend;
 /// use rheon_core::Dense;
 /// use rheon_decoder::spec::{ExpertsOn, RoutedExperts};
@@ -203,7 +203,7 @@ impl ExpertsChoice for NoExperts {
 ///
 /// Or started early:
 ///
-/// ```compile_fail,E0277
+/// ```compile_fail,E0271
 /// use rheon_backend_cpu::Backend;
 /// use rheon_core::Dense;
 /// use rheon_decoder::spec::{ExpertsOn, RoutedExperts};

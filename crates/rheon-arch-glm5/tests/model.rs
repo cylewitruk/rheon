@@ -3211,7 +3211,7 @@ mod terms {
                 down: next(),
             };
             let layer = u16::try_from(layer).unwrap();
-            parts.push(Work::Mixer(None));
+            parts.push(Work::TokenMixer(None));
             parts.push(match layer {
                 0 => Work::Feed(feed),
                 _ => Work::Experts(layer, Some(feed)),

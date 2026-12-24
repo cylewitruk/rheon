@@ -12,10 +12,10 @@ use rheon_core::{
 use rheon_decoder::{
     Gated, Holds, NoDraft, Table, Tables, part_number,
     spec::{
-        Built, Compared, Composed, Describe, ExpertsSpec, GatedSpec, HyperSpec, LoadCx, LoadMixer,
-        LoadTokens, Name, Named, OfScoresSpec, OpenTables, Passed, RouteSpec, RoutedExperts,
-        RouterSpec, RoutesSpec, Spec, StateParamsOf, TableSpec, TokensChoice, UsedState, Value,
-        exact, frequencies, joined, named, ngram_hash,
+        Built, Compared, Composed, Describe, ExpertsSpec, GatedSpec, HyperSpec, LoadCx,
+        LoadTokenMixer, LoadTokens, Name, Named, OfScoresSpec, OpenTables, Passed, RouteSpec,
+        RoutedExperts, RouterSpec, RoutesSpec, Spec, StateParamsOf, TableSpec, TokensChoice,
+        UsedState, Value, exact, frequencies, joined, named, ngram_hash,
     },
 };
 use rheon_experts::Home;
@@ -296,7 +296,7 @@ fn spec_of(
                 layer.tokens(ngrams, "engram");
             }
             layer
-                .mixer(sparse, "attn")
+                .token_mixer(sparse, "attn")
                 .after("attn")
                 .uses(uses)
                 .passes(passed);
@@ -617,7 +617,7 @@ impl Named for SparseSpec {
 
 /// Its states are its run's uses: its window, which it writes, then the entries and keys it reads, if any, which it writes at a source.
 /// `wo_a` is read as row slices of one matrix, a group's each; its rotation table is that of its kind of layer, shared.
-impl<B: SparseOps<Q>, Q: QuantFormat> LoadMixer<B, Q, Sparse> for SparseSpec {
+impl<B: SparseOps<Q>, Q: QuantFormat> LoadTokenMixer<B, Q, Sparse> for SparseSpec {
     fn states<T: TensorSource>(
         &self,
         cx: &LoadCx<'_, B, Q, T>,

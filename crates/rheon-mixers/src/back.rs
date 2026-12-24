@@ -22,7 +22,7 @@ use rheon_states::{Either, Held, Or, Rows, StateBack};
 
 use crate::{
     Attention, GatedGrouped, GatedGroupedTerms, Grouped, GroupedTerms, GroupedWeights, HeadNorms,
-    Keys, KeysCx, Mixer, NoNorms, NoRotation, PartialRotary, RmsHeads, Rotary, Rotation, Same,
+    Keys, KeysCx, NoNorms, NoRotation, PartialRotary, RmsHeads, Rotary, Rotation, Same, TokenMixer,
     Which,
     attention::{rms_heads, rms_heads_norm, rotate_params},
     keys::no_keys,
@@ -91,18 +91,18 @@ pub struct StatesBack<'a, 'h, B: Backend, S: StateBack<B>> {
 
 /// A layer's weights, its terms, and the gradients in progress of those that train.
 pub type LayerBack<'a, 'r, 'g, B, Q, M, T> = (
-    &'a <M as Mixer<B, Q>>::Weights,
-    &'a <M as Mixer<B, Q>>::Terms<&'r <T as rheon_layers::base::Term<B>>::Record>,
-    &'g mut <M as Mixer<B, Q>>::Terms<<T as TermBack<B>>::Grads>,
+    &'a <M as TokenMixer<B, Q>>::Weights,
+    &'a <M as TokenMixer<B, Q>>::Terms<&'r <T as rheon_layers::base::Term<B>>::Record>,
+    &'g mut <M as TokenMixer<B, Q>>::Terms<<T as TermBack<B>>::Grads>,
     Option<&'a Keep<B>>,
 );
 
-/// The backward of a [`Mixer`].
+/// The backward of a [`TokenMixer`].
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no backward on `{B}` with weights in format `{Q}`",
-    label = "this doesn't implement `MixerBack<{B}, {Q}>`"
+    label = "this doesn't implement `TokenMixerBack<{B}, {Q}>`"
 )]
-pub trait MixerBack<B: LinearGrad, Q: QuantFormat>: Mixer<B, Q>
+pub trait TokenMixerBack<B: LinearGrad, Q: QuantFormat>: TokenMixer<B, Q>
 where
     Self::State: StateBack<B>,
 {
@@ -127,12 +127,12 @@ where
 }
 
 /// Its arm's.
-impl<B, Q, A, C> MixerBack<B, Q> for Either<A, C>
+impl<B, Q, A, C> TokenMixerBack<B, Q> for Either<A, C>
 where
     B: LinearGrad,
     Q: QuantFormat,
-    A: MixerBack<B, Q>,
-    C: MixerBack<B, Q>,
+    A: TokenMixerBack<B, Q>,
+    C: TokenMixerBack<B, Q>,
     A::State: StateBack<B>,
     C::State: StateBack<B>,
 {
@@ -212,12 +212,12 @@ where
 }
 
 /// Its arm's; the arms share their states.
-impl<B, Q, A, C> MixerBack<B, Q> for Same<A, C>
+impl<B, Q, A, C> TokenMixerBack<B, Q> for Same<A, C>
 where
     B: LinearGrad,
     Q: QuantFormat,
-    A: MixerBack<B, Q>,
-    C: MixerBack<B, Q, State = A::State>,
+    A: TokenMixerBack<B, Q>,
+    C: TokenMixerBack<B, Q, State = A::State>,
     A::State: StateBack<B>,
 {
     fn encode_back<T: TermBack<B>>(
@@ -1074,7 +1074,7 @@ where
 }
 
 /// Attention whose rows read by [`Sources`], and whose keys and values are kept as rows.
-impl<B, Q, K, S, C, N, R> MixerBack<B, Q> for Attention<K, S, C, N, R>
+impl<B, Q, K, S, C, N, R> TokenMixerBack<B, Q> for Attention<K, S, C, N, R>
 where
     B: AttendBack<S> + LinearGrad + AddGradient + CopyRows,
     Q: QuantFormat,

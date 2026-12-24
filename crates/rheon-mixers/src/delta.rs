@@ -9,7 +9,8 @@ use rheon_layers::{
 use rheon_states::{Access, Held, Recurrent, RecurrentParams};
 
 use crate::{
-    Mixer, MixerLayer, MixerSlots, Passed, UsedStates, one_use, one_use_mut, passes_nothing,
+    Passed, TokenMixer, TokenMixerLayer, TokenMixerSlots, UsedStates, one_use, one_use_mut,
+    passes_nothing,
 };
 
 /// Gated delta configuration and state access.
@@ -57,7 +58,7 @@ impl GatedDeltaLayer {
     }
 }
 
-impl<B, Q> Mixer<B, Q> for GatedDelta
+impl<B, Q> TokenMixer<B, Q> for GatedDelta
 where
     B: ssm::GatedDelta<Q>,
     Q: QuantFormat,
@@ -103,7 +104,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &GatedDeltaLayer,
-        (weights, (), _): MixerLayer<'_, '_, '_, B, Q, Self, T>,
+        (weights, (), _): TokenMixerLayer<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, Recurrent>,
@@ -127,7 +128,7 @@ where
 }
 
 /// None.
-impl<B, Q> MixerSlots<B, Q> for GatedDelta
+impl<B, Q> TokenMixerSlots<B, Q> for GatedDelta
 where
     B: ssm::GatedDelta<Q>,
     Q: QuantFormat,

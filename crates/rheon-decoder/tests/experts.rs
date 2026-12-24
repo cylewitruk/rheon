@@ -61,7 +61,7 @@ struct Block;
 impl Model for Block {
     type Config = ();
     type Quant = Dense;
-    type Mixer = Attention;
+    type TokenMixer = Attention;
     type Feed = Scaled<Gated>;
     type Tokens = NoTokens;
     type Shortcut = Plain;

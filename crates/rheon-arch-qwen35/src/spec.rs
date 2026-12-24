@@ -23,12 +23,12 @@ use rheon_layers::{
 };
 use rheon_mixers::Or;
 
-use crate::{Config, ConfigError, Experts, LayerKind, Mixer, Route, delta, names, shared};
+use crate::{Config, ConfigError, Experts, LayerKind, Route, TokenMixer, delta, names, shared};
 
 /// Qwen3.5's pieces: gated delta attention or attention over all rows, routed experts with a shared one scaled by its gate beside
 /// them, plain residuals rounded once, and table ends.
 pub type Qwen35Choices = Composed<
-    Mixer,
+    TokenMixer,
     Scaled<Gated>,
     Plain,
     Table<Copied>,
@@ -88,7 +88,7 @@ pub fn spec(c: &Config, home: Home) -> Result<Spec<Qwen35Choices>> {
             let Some((mixer, under)) = mixers.next() else {
                 return;
             };
-            layer.mixer(mixer, under).after("input_layernorm");
+            layer.token_mixer(mixer, under).after("input_layernorm");
             layer
                 .experts(experts.clone(), "mlp")
                 .beside(beside.clone(), "mlp")

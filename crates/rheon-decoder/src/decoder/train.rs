@@ -25,12 +25,12 @@ use rheon_layers::{
     },
     residual::{Residual, ResidualBack, Streams as _},
 };
-use rheon_mixers::{Mixer, MixerBack, MixerSlots, StatesBack};
+use rheon_mixers::{StatesBack, TokenMixer, TokenMixerBack, TokenMixerSlots};
 use rheon_states::{StateBack, States};
 
 use super::{
-    Decoder, DraftShortcut, FeedParams, FeedTerms, FeedWeights, KeptOf, MixerParams, MixerTerms,
-    MixerWeights, StateOf, TermsOf, layers,
+    Decoder, DraftShortcut, FeedParams, FeedTerms, FeedWeights, KeptOf, StateOf, TermsOf,
+    TokenMixerParams, TokenMixerTerms, TokenMixerWeights, layers,
 };
 use crate::{
     Asked, Blocking, DecoderError, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart,
@@ -135,7 +135,7 @@ impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>
     for Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>> + TokenStats + CopyRows,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: EndsStats<B, M::Quant, T>,
@@ -304,18 +304,18 @@ fn give_back<'a, R, G, W>(
 }
 
 /// The records of a mixer of `layer`'s `terms`, walked with `effects`, by their addresses in part `at`.
-fn mixer_records<'t, M: Model, B: Backend, R: Send + Sync>(
-    layer: (&MixerParams<M, B>, &MixerWeights<M, B>),
+fn token_mixer_records<'t, M: Model, B: Backend, R: Send + Sync>(
+    layer: (&TokenMixerParams<M, B>, &TokenMixerWeights<M, B>),
     effects: &[Effect],
     at: &str,
-    terms: &'t MixerTerms<M, B, R>,
+    terms: &'t TokenMixerTerms<M, B, R>,
 ) -> Result<TermRecords<&'t R>>
 where
-    M::Mixer: MixerSlots<B, M::Quant>,
+    M::TokenMixer: TokenMixerSlots<B, M::Quant>,
 {
     let mut records = Gather::new();
-    let mut borrowed = M::Mixer::borrow(terms);
-    M::Mixer::slots(
+    let mut borrowed = M::TokenMixer::borrow(terms);
+    M::TokenMixer::slots(
         layer,
         &mut borrowed,
         effects,
@@ -369,8 +369,8 @@ where
         + AddGradient
         + LinearGrad,
     T: ExactTerm<B> + TermBack<B>,
-    M::Mixer: MixerBack<B, M::Quant> + MixerSlots<B, M::Quant>,
-    <M::Mixer as Mixer<B, M::Quant>>::State: StateBack<B>,
+    M::TokenMixer: TokenMixerBack<B, M::Quant> + TokenMixerSlots<B, M::Quant>,
+    <M::TokenMixer as TokenMixer<B, M::Quant>>::State: StateBack<B>,
     M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
     M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
     M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
@@ -379,7 +379,7 @@ where
     type Grads = T::Grads;
     type Gradient = T::Gradient;
     type Record = T::Record;
-    type Written = <<M::Mixer as Mixer<B, M::Quant>>::State as StateBack<B>>::Written;
+    type Written = <<M::TokenMixer as TokenMixer<B, M::Quant>>::State as StateBack<B>>::Written;
 
     fn state(&self) -> Result<Self::State> {
         Decoder::state(self)
@@ -467,7 +467,7 @@ where
                 sublayer,
                 passing: Passing::NONE,
             } => self.work(sublayer).is_ok_and(|work| {
-                matches!(work, Work::Mixer((uses, ..)) if uses.states.len() == 1 && uses.passing() == Passing::NONE)
+                matches!(work, Work::TokenMixer((uses, ..)) if uses.states.len() == 1 && uses.passing() == Passing::NONE)
             }),
             Block::FeedForward { .. }
             | Block::ResidualEnter {
@@ -523,7 +523,7 @@ where
 impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Decoder<M, B, E, T, S>
 where
     T: ExactTerm<B> + TermBack<B>,
-    M::Mixer: MixerSlots<B, M::Quant>,
+    M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
     M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
     M::Ends: EndsSlots<B, M::Quant>,
@@ -573,7 +573,7 @@ impl<M: Model, B: ReadBack, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Sav
     for Decoder<M, B, E, T, S>
 where
     T: ExactTerm<B> + TermBack<B> + TermFile<B>,
-    M::Mixer: MixerSlots<B, M::Quant>,
+    M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
     M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
     M::Ends: EndsSlots<B, M::Quant>,
@@ -628,8 +628,8 @@ where
         + AddGradient
         + LinearGrad,
     T: ExactTerm<B> + TermBack<B>,
-    M::Mixer: MixerBack<B, M::Quant> + MixerSlots<B, M::Quant>,
-    <M::Mixer as Mixer<B, M::Quant>>::State: StateBack<B>,
+    M::TokenMixer: TokenMixerBack<B, M::Quant> + TokenMixerSlots<B, M::Quant>,
+    <M::TokenMixer as TokenMixer<B, M::Quant>>::State: StateBack<B>,
     M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
     M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
     M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
@@ -657,13 +657,13 @@ where
         cx: &mut Cx<'_, '_, M, B>,
     ) -> Result<()> {
         let b = &*self.backend;
-        let Work::Mixer((mixer, params, weights)) = self.work(sublayer)? else {
+        let Work::TokenMixer((mixer, params, weights)) = self.work(sublayer)? else {
             return Err(super::other_kind(sublayer));
         };
         let ([used], Passing::NONE) = (&mixer.states[..], mixer.passing()) else {
             return Err(Error::capability(TrainingError::MultiState));
         };
-        let Work::Mixer(terms) = self.part_terms(sublayer)? else {
+        let Work::TokenMixer(terms) = self.part_terms(sublayer)? else {
             return Err(super::other_kind(sublayer));
         };
         let kept = super::kept_of(cx, back.forward, self.owner(sublayer))?;
@@ -687,24 +687,24 @@ where
         let mut states = layers(cx.sequences.read(used.state)?)?;
         // Each slot's owner: the part, or the declaration it runs.
         let effects = [used.effect];
-        let mut owners = Owners::own(mixer_records::<M, B, T::Record>(
+        let mut owners = Owners::own(token_mixer_records::<M, B, T::Record>(
             layer, &effects, &at, terms,
         )?);
         if let Some(declaration) = self.owner(sublayer).declaration
-            && let Some(Work::Mixer(shared)) = self.declared_terms(declaration)
+            && let Some(Work::TokenMixer(shared)) = self.declared_terms(declaration)
         {
-            let records = mixer_records::<M, B, T::Record>(layer, &effects, &at, shared)?;
+            let records = token_mixer_records::<M, B, T::Record>(layer, &effects, &at, shared)?;
             owners = owners.and_declared(declaration, records);
         }
         // What the forward ran with, its declaration's terms among them.
-        let terms = self.mixer_terms(sublayer, layer)?;
+        let terms = self.token_mixer_terms(sublayer, layer)?;
         // The places of what the step wrote, where this stage adds there or takes them.
         let given = (back.states.iter())
             .any(|g: &GradientUse| g.state == used.state && (g.reads || g.adds_step));
         let mut places = given.then(|| lent.places(used.state, sequences));
         // Whatever lending or encoding gives, every loan goes back.
-        let mut grads = <M::Mixer as Mixer<B, M::Quant>>::Terms::<T::Grads>::default();
-        let encoded = M::Mixer::slots(
+        let mut grads = <M::TokenMixer as TokenMixer<B, M::Quant>>::Terms::<T::Grads>::default();
+        let encoded = M::TokenMixer::slots(
             layer,
             &mut grads,
             &[used.effect],
@@ -716,7 +716,7 @@ where
                 held: &mut states,
                 written: places.as_deref_mut(),
             };
-            M::Mixer::encode_back::<T>(
+            M::TokenMixer::encode_back::<T>(
                 b,
                 cx.batch,
                 params,
@@ -730,7 +730,7 @@ where
         if let Some(places) = places {
             lent.give_places(used.state, places);
         }
-        let returned = M::Mixer::slots(
+        let returned = M::TokenMixer::slots(
             layer,
             &mut grads,
             &[used.effect],

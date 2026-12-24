@@ -28,7 +28,7 @@ pub fn writers(layout: &Layout, draft: Option<&DraftLayout>) -> BTreeMap<u16, Wr
     let mut named = |under: &str, parts: &Layout| {
         for (at, work) in parts.iter().enumerate() {
             let used = match work {
-                Work::Mixer(uses) => uses.states.clone(),
+                Work::TokenMixer(uses) => uses.states.clone(),
                 Work::Tokens(used) => vec![*used],
                 Work::Feed(()) | Work::Experts(..) => Vec::new(),
             };

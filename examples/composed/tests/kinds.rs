@@ -60,9 +60,9 @@ fn spec() -> Spec<Kinds> {
     let mut layers = 0..;
     made::bare().layers(LAYERS, |layer| {
         if layers.next().unwrap() % 2 == 0 {
-            layer.mixer(Or::First(delta()), "linear_attn")
+            layer.token_mixer(Or::First(delta()), "linear_attn")
         } else {
-            layer.mixer(Or::Second(ShiftSpec::default()), "shift")
+            layer.token_mixer(Or::Second(ShiftSpec::default()), "shift")
         }
         .after("input_layernorm");
         layer

@@ -53,7 +53,7 @@ pub use experts::{
 };
 pub use load::{
     DraftKind, LayerLoadError, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys,
-    LoadMixer, LoadReading, LoadRotation, LoadShortcut, LoadedDeclaration, LoadedDraftSpec,
+    LoadReading, LoadRotation, LoadShortcut, LoadTokenMixer, LoadedDeclaration, LoadedDraftSpec,
     LoadedSpec, RowType, SpecState, StateParamsOf, load,
 };
 pub use resolve::{ResolveError, Resolved, ResolvedDraft};
@@ -142,7 +142,7 @@ pub enum NormWeight {
 /// A model's pieces, one a slot, apart from backend and format.
 pub trait Choices: 'static {
     /// What reads the past.
-    type Mixer: Describe;
+    type TokenMixer: Describe;
     /// What else a layer does: a [`FeedChoice`].
     type Feed: FeedChoice;
     /// What adds to the streams from the step's tokens: [`NoTokens`], or a [`TokensChoice`] of one's own.
@@ -245,7 +245,7 @@ pub trait JoinChoice: Describe {
 /// ```
 pub trait Alike<P: Choices>:
     Choices<
-        Mixer: Describe<Description = Desc<P::Mixer>>,
+        TokenMixer: Describe<Description = Desc<P::TokenMixer>>,
         Feed: Describe<Description = Desc<P::Feed>>,
         Tokens: Describe<Description = Desc<P::Tokens>>,
         Shortcut: Describe<Description = Desc<P::Shortcut>>,
@@ -265,7 +265,7 @@ impl<P, C> Alike<P> for C
 where
     P: Choices,
     C: Choices<
-            Mixer: Describe<Description = Desc<P::Mixer>>,
+            TokenMixer: Describe<Description = Desc<P::TokenMixer>>,
             Feed: Describe<Description = Desc<P::Feed>>,
             Tokens: Describe<Description = Desc<P::Tokens>>,
             Shortcut: Describe<Description = Desc<P::Shortcut>>,
@@ -292,14 +292,14 @@ where
 /// let spec = Spec::<Composed<Undescribed>>::new(64);
 /// ```
 pub struct Composed<
-    Mixer,
+    TokenMixer,
     Feed = Gated,
     Shortcut = Plain,
     Ends = Table,
     Tokens = NoTokens,
     Join = NoDraft,
     Experts = NoExperts,
->(PhantomData<Slots<Mixer, Feed, Shortcut, Ends, Tokens, Join, Experts>>);
+>(PhantomData<Slots<TokenMixer, Feed, Shortcut, Ends, Tokens, Join, Experts>>);
 
 /// [`Composed`]'s slots, as a type.
 type Slots<M, F, S, E, T, J, X> = fn() -> (M, F, S, E, T, J, X);
@@ -314,7 +314,7 @@ where
     J: JoinChoice,
     X: ExpertsChoice,
 {
-    type Mixer = M;
+    type TokenMixer = M;
     type Feed = F;
     type Tokens = T;
     type Shortcut = S;
@@ -836,24 +836,24 @@ impl Describe for GatedStreams {
 /// use rheon_core::{Dense, Result, TensorSource};
 /// use rheon_decoder::{
 ///     Ends, Feed, Gated, Table,
-///     spec::{AttentionSpec, Composed, GatedSpec, GroupedSpec, LoadEnds, LoadFeed, LoadMixer, Resolved, TableSpec, build},
+///     spec::{AttentionSpec, Composed, GatedSpec, GroupedSpec, LoadEnds, LoadFeed, LoadTokenMixer, Resolved, TableSpec, build},
 /// };
 /// use rheon_layers::{
 ///     attn::Frequencies,
 ///     base::Linear,
 ///     residual::{HyperConnections, Plain, Residual},
 /// };
-/// use rheon_mixers::{Attention, Mixer};
+/// use rheon_mixers::{Attention, TokenMixer};
 ///
 /// type Hyper = Composed<Attention, Gated, HyperConnections>;
 ///
 /// fn built<B>(resolved: Resolved<Hyper>, backend: Arc<B>, source: &impl TensorSource) -> Result<()>
 /// where
 ///     B: Linear<Dense> + Residual<Plain>,
-///     Attention: Mixer<B, Dense>,
+///     Attention: TokenMixer<B, Dense>,
 ///     Gated: Feed<B, Dense>,
 ///     Table: Ends<B, Dense>,
-///     AttentionSpec<GroupedSpec, (), (), (), Frequencies>: LoadMixer<B, Dense, Attention>,
+///     AttentionSpec<GroupedSpec, (), (), (), Frequencies>: LoadTokenMixer<B, Dense, Attention>,
 ///     GatedSpec: LoadFeed<B, Dense, Gated>,
 ///     TableSpec: LoadEnds<B, Dense, Table>,
 /// {
@@ -958,7 +958,7 @@ impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for StreamJoin {}
 /// use rheon_decoder::{
 ///     ConcatJoin, Ends, Feed, Gated, NoTokens, Table,
 ///     spec::{
-///         AttentionSpec, Composed, ConcatJoinSpec, GatedSpec, GroupedSpec, HyperSpec, LoadEnds, LoadFeed, LoadJoin, LoadMixer,
+///         AttentionSpec, Composed, ConcatJoinSpec, GatedSpec, GroupedSpec, HyperSpec, LoadEnds, LoadFeed, LoadJoin, LoadTokenMixer,
 ///         LoadShortcut, Resolved, TableSpec, build,
 ///     },
 /// };
@@ -967,17 +967,17 @@ impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for StreamJoin {}
 ///     base::{CopyRows, Linear, RmsNorm},
 ///     residual::{HyperConnections, Residual},
 /// };
-/// use rheon_mixers::{Attention, Mixer};
+/// use rheon_mixers::{Attention, TokenMixer};
 ///
 /// type Joined = Composed<Attention, Gated, HyperConnections, Table, NoTokens, ConcatJoin>;
 ///
 /// fn built<B>(resolved: Resolved<Joined>, backend: Arc<B>, source: &impl TensorSource) -> Result<()>
 /// where
 ///     B: Linear<Dense> + RmsNorm + CopyRows + Residual<HyperConnections>,
-///     Attention: Mixer<B, Dense>,
+///     Attention: TokenMixer<B, Dense>,
 ///     Gated: Feed<B, Dense>,
 ///     Table: Ends<B, Dense>,
-///     AttentionSpec<GroupedSpec, (), (), (), Frequencies>: LoadMixer<B, Dense, Attention>,
+///     AttentionSpec<GroupedSpec, (), (), (), Frequencies>: LoadTokenMixer<B, Dense, Attention>,
 ///     GatedSpec: LoadFeed<B, Dense, Gated>,
 ///     HyperSpec: LoadShortcut<B, Dense, HyperConnections>,
 ///     TableSpec: LoadEnds<B, Dense, Table>,
@@ -1122,7 +1122,7 @@ impl SpecId {
 /// A part's learned weights, declared once: its piece's description and the weights by which it enters the streams, named.
 pub enum Declaration<C: Choices> {
     /// What reads the past.
-    Mixer(Declared<Desc<C::Mixer>>),
+    TokenMixer(Declared<Desc<C::TokenMixer>>),
     /// What else a layer does.
     Feed(Declared<Desc<C::Feed>>),
     /// Routed experts, and a feed beside them.
@@ -1139,7 +1139,7 @@ impl<C: Choices> Declaration<C> {
         let (piece, name, key) = match self {
             Self::Experts(declared) => (&declared.piece, &declared.name, declared.key),
             Self::Records(declared) => (&declared.piece, &declared.name, declared.key),
-            Self::Mixer(_) | Self::Feed(_) | Self::Tokens(_) => return None,
+            Self::TokenMixer(_) | Self::Feed(_) | Self::Tokens(_) => return None,
         };
         Some(ExpertsDeclared { piece, name, key })
     }
@@ -1163,7 +1163,7 @@ impl<D> Copy for ExpertsDeclared<'_, D> {}
 impl<C: Choices> Clone for Declaration<C> {
     fn clone(&self) -> Self {
         match self {
-            Self::Mixer(declared) => Self::Mixer(declared.clone()),
+            Self::TokenMixer(declared) => Self::TokenMixer(declared.clone()),
             Self::Feed(declared) => Self::Feed(declared.clone()),
             Self::Experts(declared) => Self::Experts(declared.clone()),
             Self::Tokens(declared) => Self::Tokens(declared.clone()),
@@ -1175,7 +1175,7 @@ impl<C: Choices> Clone for Declaration<C> {
 impl<C: Choices> fmt::Debug for Declaration<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Mixer(declared) => f.debug_tuple("Mixer").field(declared).finish(),
+            Self::TokenMixer(declared) => f.debug_tuple("TokenMixer").field(declared).finish(),
             Self::Feed(declared) => f.debug_tuple("Feed").field(declared).finish(),
             Self::Experts(declared) => f.debug_tuple("Experts").field(declared).finish(),
             Self::Tokens(declared) => f.debug_tuple("Tokens").field(declared).finish(),
@@ -1187,7 +1187,7 @@ impl<C: Choices> fmt::Debug for Declaration<C> {
 impl<C: Choices> PartialEq for Declaration<C> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Mixer(a), Self::Mixer(b)) => a == b,
+            (Self::TokenMixer(a), Self::TokenMixer(b)) => a == b,
             (Self::Feed(a), Self::Feed(b)) => a == b,
             (Self::Experts(a), Self::Experts(b)) => a == b,
             (Self::Tokens(a), Self::Tokens(b)) => a == b,
@@ -1245,7 +1245,7 @@ pub struct Beside<F> {
     pub name: Name,
 }
 
-/// What a declaration is: [`MixerOf`], [`FeedOf`], [`ExpertsOf`] or [`TokensOf`].
+/// What a declaration is: [`TokenMixerOf`], [`FeedOf`], [`ExpertsOf`] or [`TokensOf`].
 pub trait Kind: 'static {
     /// As a part.
     const PART: PartKind;
@@ -1253,7 +1253,7 @@ pub trait Kind: 'static {
 
 /// A mixer's declaration.
 #[derive(Debug)]
-pub enum MixerOf {}
+pub enum TokenMixerOf {}
 
 /// A feed's declaration.
 #[derive(Debug)]
@@ -1267,8 +1267,8 @@ pub enum ExpertsOf {}
 #[derive(Debug)]
 pub enum TokensOf {}
 
-impl Kind for MixerOf {
-    const PART: PartKind = PartKind::Mixer;
+impl Kind for TokenMixerOf {
+    const PART: PartKind = PartKind::TokenMixer;
 }
 
 impl Kind for FeedOf {
@@ -1287,7 +1287,7 @@ impl Kind for TokensOf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartKind {
     /// The mixer's.
-    Mixer,
+    TokenMixer,
     /// The feed's.
     Feed,
     /// Routed experts'.
@@ -1507,7 +1507,7 @@ impl<P: Choices> Declaration<P> {
     /// This declaration, of choices `C` alike its own.
     fn chosen<C: Alike<P>>(self) -> Declaration<C> {
         match self {
-            Self::Mixer(declared) => Declaration::Mixer(declared),
+            Self::TokenMixer(declared) => Declaration::TokenMixer(declared),
             Self::Feed(declared) => Declaration::Feed(declared),
             Self::Experts(declared) => Declaration::Experts(declared),
             Self::Tokens(declared) => Declaration::Tokens(declared),
@@ -1614,14 +1614,14 @@ impl<C: Choices> Spec<C> {
     }
 
     /// Declares a mixer `piece`, its tensors named `name`, its part entering the streams by `entry`; runs it nowhere yet.
-    pub fn declare_mixer(
+    pub fn declare_token_mixer(
         &mut self,
-        piece: Desc<C::Mixer>,
+        piece: Desc<C::TokenMixer>,
         name: &str,
         entry: &str,
-    ) -> Handle<MixerOf> {
+    ) -> Handle<TokenMixerOf> {
         let declared = declared(piece, Name::under(name), Some(Name::under(entry)));
-        self.declare(Declaration::Mixer(declared))
+        self.declare(Declaration::TokenMixer(declared))
     }
 
     /// Declares a feed `piece`, its tensors named `name`, its part entering the streams by `entry`; runs it nowhere yet.
@@ -1875,9 +1875,9 @@ pub struct Layer<'s, C: Choices> {
 
 impl<C: Choices> Layer<'_, C> {
     /// Declares a mixer `piece`, its tensors named `name` under the layer's.
-    pub fn mixer(&mut self, piece: Desc<C::Mixer>, name: &str) -> &mut Self {
+    pub fn token_mixer(&mut self, piece: Desc<C::TokenMixer>, name: &str) -> &mut Self {
         let declared = declared(piece, self.prefix.part(name), None);
-        self.push::<MixerOf>(Declaration::Mixer(declared))
+        self.push::<TokenMixerOf>(Declaration::TokenMixer(declared))
     }
 
     /// Declares a feed `piece`, its tensors named `name` under the layer's.
@@ -1944,7 +1944,7 @@ impl<C: Choices> Layer<'_, C> {
         let last = self.runs.last().expect("a part declared before its entry");
         let entry = Some(self.prefix.child(entry));
         match &mut self.declared[last.part.at as usize] {
-            Declaration::Mixer(declared) => declared.entry = entry,
+            Declaration::TokenMixer(declared) => declared.entry = entry,
             Declaration::Feed(declared) => declared.entry = entry,
             Declaration::Experts(declared) => declared.entry = entry,
             Declaration::Tokens(_) => panic!("a part of tokens enters the streams by no weights"),

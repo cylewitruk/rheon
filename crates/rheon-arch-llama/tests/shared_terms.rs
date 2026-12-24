@@ -122,7 +122,12 @@ fn copied() -> Llama<Backend, Dense> {
 fn reading() -> Llama<Backend, Dense> {
     let (config, _) = fixture();
     let llama = llama::spec(&config).unwrap();
-    let [Declaration::Mixer(attention), Declaration::Feed(feed), ..] = llama.declarations() else {
+    let [
+        Declaration::TokenMixer(attention),
+        Declaration::Feed(feed),
+        ..,
+    ] = llama.declarations()
+    else {
         unreachable!("Llama's layers are attention and a feed")
     };
 
@@ -139,7 +144,7 @@ fn reading() -> Llama<Backend, Dense> {
     let mut first = true;
     let layers = spec.declare_layers(config.layers, |layer| {
         layer
-            .mixer(attention.piece.clone(), "self_attn")
+            .token_mixer(attention.piece.clone(), "self_attn")
             .after("input_layernorm");
         if first {
             layer.uses([UsedState::named("first", Effect::Writes)]);

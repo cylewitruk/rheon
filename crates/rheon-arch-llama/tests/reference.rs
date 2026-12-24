@@ -512,7 +512,7 @@ fn layers_share_one_table_of_frequencies() {
         .parts
         .iter()
         .filter_map(|part| match &part.work {
-            rheon_decoder::Work::Mixer((_, _, weights)) => Some(&weights.rotation),
+            rheon_decoder::Work::TokenMixer((_, _, weights)) => Some(&weights.rotation),
             rheon_decoder::Work::Feed(_)
             | rheon_decoder::Work::Experts(..)
             | rheon_decoder::Work::Tokens(_) => None,

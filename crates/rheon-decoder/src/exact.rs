@@ -6,7 +6,7 @@ use rheon_layers::{
     moe::{ExactExperts, ExactRouted, ExactRoutes, MoeCombine},
     residual::{ExactResidual, ResidualKind},
 };
-use rheon_mixers::Mixer;
+use rheon_mixers::TokenMixer;
 
 use crate::{
     Decoder, DraftJoin, DraftShortcut, Ends, Feed, Model, Routed, StateOf, TokenPart,
@@ -91,7 +91,7 @@ where
     C: Choices<Shortcut: ResidualKind>,
     Q: QuantFormat,
     H: TableRows,
-    C::Mixer: ExactPiece<B, Q>,
+    C::TokenMixer: ExactPiece<B, Q>,
     C::Feed: ExactPiece<B, Q>,
     TokenPartOf<C, H>: ExactPiece<B, Q>,
     C::Ends: ExactPiece<B, Q>,
@@ -119,7 +119,7 @@ where
     B: ExactResidual<M::Shortcut> + ExactResidual<DraftShortcut<M, B>>,
     E: ExactPiece<B, M::Quant>,
     T: ExactTerm<B>,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,
