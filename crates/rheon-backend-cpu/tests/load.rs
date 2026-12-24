@@ -125,11 +125,7 @@ where
         &[0..usize::MAX, 0..usize::MAX],
     ] {
         let refused = loader.rows(name, [ROWS, COLS], ranges).err();
-        assert_matches!(
-            refused,
-            Some(Error::Shape(_) | Error::Mismatch(_)),
-            "{ranges:?}"
-        );
+        assert_matches!(refused, Some(Error::Mismatch(_)), "{ranges:?}");
     }
 }
 

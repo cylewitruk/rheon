@@ -7,6 +7,19 @@ use rheon_layers::base::{AddTerm, LowRankBack, LowRankOuts, LowRankProduct, LowR
 
 use crate::{Backend, Batch, Buffer, Command, Uses, back::Out, element::Element, math::dot};
 
+/// Low-rank product dimensions disagree.
+#[derive(Debug, thiserror::Error)]
+pub enum TermError {
+    /// Each output needs one factor pair.
+    #[error("{actual} low-rank factors for {expected} outputs")]
+    Factors {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+}
+
 /// The low-rank operations a thread has encoded, by kind: to show in a measurement where each `x · Aᵀ` was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LowRankCounts {
@@ -283,11 +296,10 @@ impl LowRankStacked for Backend {
         let mut uses = Uses::default();
         let t = Element::new(dtype)?;
         if factors.len() != outs.len() {
-            return Err(Error::Shape(format!(
-                "{} low-rank factors for {} outputs",
-                factors.len(),
-                outs.len()
-            )));
+            return Err(Error::mismatch(TermError::Factors {
+                actual: factors.len(),
+                expected: outs.len(),
+            }));
         }
         let Some(&(first, rank)) = factors.first() else {
             return Ok(());

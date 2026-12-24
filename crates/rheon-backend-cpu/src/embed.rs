@@ -10,7 +10,7 @@ use rheon_layers::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command, Uses,
+    Backend, Batch, Buffer, Command, RowsError, Uses,
     element::{Element, decode},
     kept::Carried,
     math::{maximum, sigmoid},
@@ -61,7 +61,10 @@ impl Op {
                     for token in &mut tokens {
                         let entry = usize::try_from(*token).ok().and_then(|at| entries.get(at));
                         *token = u32::from_le_bytes(*entry.ok_or_else(|| {
-                            Error::Shape(format!("token {token} past a map of {}", entries.len()))
+                            Error::mismatch(RowsError::TokenMap {
+                                token: *token,
+                                entries: entries.len(),
+                            })
                         })?);
                     }
                 }

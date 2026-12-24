@@ -24,7 +24,7 @@ pub fn buffers_start_zeroed_and_have_the_length_asked_for<B: ReadBack>(device: &
         let too_large = TensorDesc::new(DType::U8, shape);
         assert_matches!(
             backend.alloc(&too_large),
-            Err(Error::Mismatch(_) | Error::Backend(_))
+            Err(Error::Mismatch(_) | Error::Operation(_) | Error::Backend(_))
         );
     }
 }
@@ -33,10 +33,13 @@ pub fn buffers_start_zeroed_and_have_the_length_asked_for<B: ReadBack>(device: &
 pub fn an_overwrite_must_fill_its_buffer<B: ReadBack>(device: &Device<B>) {
     let backend = &device.backend;
     let mut buffer = upload_bytes(backend, &[1, 2]);
-    assert_matches!((device.overwrite)(&mut buffer, &[3]), Err(Error::Shape(_)));
+    assert_matches!(
+        (device.overwrite)(&mut buffer, &[3]),
+        Err(Error::Shape(_) | Error::Mismatch(_))
+    );
     assert_matches!(
         (device.overwrite)(&mut buffer, &[3; 3]),
-        Err(Error::Shape(_))
+        Err(Error::Shape(_) | Error::Mismatch(_))
     );
     assert_eq!(read_bytes(backend, &buffer), [1, 2]);
     (device.overwrite)(&mut buffer, &[3, 4]).unwrap();

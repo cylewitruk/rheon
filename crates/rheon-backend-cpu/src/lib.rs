@@ -14,7 +14,8 @@
 //! ```
 
 use std::{
-    alloc::{self, Layout},
+    alloc::{self, Layout, LayoutError},
+    collections::TryReserveError,
     convert::Infallible,
     fmt,
     ops::{Deref, Range},
@@ -66,9 +67,86 @@ mod term;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use back::Fold;
-pub use base::{Matrix, Stored};
-pub use term::{LowRankCounts, low_rank_counts};
+pub use attend::AttentionError;
+pub use back::{Fold, GradientError};
+pub use base::{Matrix, MatrixError, RowsError, StorageError, Stored};
+pub use moe::ExpertError;
+pub use parts::RecordProductError;
+pub use term::{LowRankCounts, TermError, low_rank_counts};
+
+/// Reserving storage for a CPU buffer failed.
+#[derive(Debug, thiserror::Error)]
+pub enum AllocationError {
+    /// The tensor and additional capacity have no representable size.
+    #[error("{desc:?} and {room} bytes are too large")]
+    Room {
+        /// Tensor descriptor.
+        desc: TensorDesc,
+        /// Additional capacity in bytes.
+        room: usize,
+    },
+    /// Reserving the requested bytes failed.
+    #[error("cannot allocate {bytes} bytes: {source}")]
+    Reserve {
+        /// Byte count.
+        bytes: usize,
+        /// Original failure.
+        source: TryReserveError,
+    },
+    /// The allocator returned a null pointer.
+    #[error("cannot allocate {bytes} aligned bytes")]
+    Aligned {
+        /// Byte count.
+        bytes: usize,
+    },
+    /// The alignment or size cannot describe an aligned allocation.
+    #[error("invalid layout for {bytes} aligned bytes: {source}")]
+    Layout {
+        /// Byte count.
+        bytes: usize,
+        /// Original failure.
+        source: LayoutError,
+    },
+}
+
+/// A CPU buffer view or write is invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum BufferError {
+    /// A view extends beyond its backing storage.
+    #[error("{len} bytes at {offset} of {held}")]
+    Range {
+        /// Offset in bytes.
+        offset: usize,
+        /// Requested length.
+        len: usize,
+        /// Available bytes.
+        held: usize,
+    },
+    /// The write must fill the view exactly.
+    #[error("{actual} bytes into a {expected}-byte buffer")]
+    Write {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The number of values does not fill the output.
+    #[error("{values} f32 values into a {bytes}-byte buffer")]
+    Floats {
+        /// Number of values.
+        values: usize,
+        /// Byte count.
+        bytes: usize,
+    },
+    /// The pinned range must be within the allocation and word-aligned.
+    #[error("bytes {range:?} of a pinned memory of {len}")]
+    Pinned {
+        /// Requested range.
+        range: Range<usize>,
+        /// Requested length.
+        len: usize,
+    },
+}
 
 /// The CPU backend.
 #[derive(Clone, Copy, Debug, Default)]
@@ -103,7 +181,9 @@ impl backend::Backend for Backend {
     }
 
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
-        Ok(Buffer::from_bytes(tensor.bytes().to_vec()))
+        let mut bytes = reserved(tensor.bytes().len())?;
+        bytes.extend_from_slice(tensor.bytes());
+        Ok(Buffer::from_bytes(bytes))
     }
 
     fn new_queue(&self) -> Result<Queue> {
@@ -119,7 +199,12 @@ impl backend::Backend for Backend {
     }
 
     fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
-        let too_large = || Error::Shape(format!("{desc:?} and {room} bytes are too large"));
+        let too_large = || {
+            Error::mismatch(AllocationError::Room {
+                desc: desc.clone(),
+                room,
+            })
+        };
         let len = desc.checked_byte_len().ok_or_else(too_large)?;
         let all = len.checked_add(room).ok_or_else(too_large)?;
         Ok(Buffer::new(zeros(all)?, 0..len))
@@ -179,11 +264,20 @@ impl backend::Backend for Backend {
 
 /// `len` zeros, if there are that many.
 fn zeros(len: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|e| Error::Backend(format!("can't allocate {len} bytes: {e}")))?;
+    let mut bytes = reserved(len)?;
     bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+/// Reserves the complete buffer before any bytes are written.
+fn reserved(len: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|e| {
+        Error::backend(AllocationError::Reserve {
+            bytes: len,
+            source: e,
+        })
+    })?;
     Ok(bytes)
 }
 
@@ -227,13 +321,14 @@ struct Raw {
 
 impl Raw {
     /// The allocation of `len` bytes, if there can be one that large.
-    fn layout(len: usize) -> Option<Layout> {
-        Layout::from_size_align(len.max(1), COPY_BLOCK).ok()
+    fn layout(len: usize) -> Result<Layout, LayoutError> {
+        Layout::from_size_align(len.max(1), COPY_BLOCK)
     }
 
     fn zeroed(len: usize) -> Result<Self> {
-        let failed = || Error::Backend(format!("can't allocate {len} bytes"));
-        let layout = Self::layout(len).ok_or_else(failed)?;
+        let failed = || Error::backend(AllocationError::Aligned { bytes: len });
+        let layout = Self::layout(len)
+            .map_err(|source| Error::backend(AllocationError::Layout { bytes: len, source }))?;
         // SAFETY: it has a byte at least.
         let base = unsafe { alloc::alloc_zeroed(layout) };
         Ok(Self {
@@ -272,7 +367,7 @@ impl Raw {
 
 impl Drop for Raw {
     fn drop(&mut self) {
-        if let Some(layout) = Self::layout(self.len) {
+        if let Ok(layout) = Self::layout(self.len) {
             // SAFETY: allocated with this layout in `zeroed`, and given back once.
             unsafe { alloc::dealloc(self.base.as_ptr(), layout) };
         }
@@ -392,7 +487,7 @@ impl Part {
     fn within(&self, offset: usize, len: usize) -> Result<Range<usize>> {
         let held = self.range.len();
         if offset.checked_add(len).is_none_or(|end| end > held) {
-            return Err(Error::Shape(format!("{len} bytes at {offset} of {held}")));
+            return Err(Error::mismatch(BufferError::Range { offset, len, held }));
         }
         let start = self.range.start + offset;
         Ok(start..start + len)
@@ -547,10 +642,10 @@ impl Buffer {
     fn overwrite(&self, bytes: &[u8]) -> Result<()> {
         let len = self.0.range.len();
         if len != bytes.len() {
-            return Err(Error::Shape(format!(
-                "{} bytes into a {len}-byte buffer",
-                bytes.len()
-            )));
+            return Err(Error::mismatch(BufferError::Write {
+                actual: bytes.len(),
+                expected: len,
+            }));
         }
         self.0.change(|to| to.copy_from_slice(bytes));
         Ok(())
@@ -632,10 +727,10 @@ fn f32s(bytes: &[u8]) -> Vec<f32> {
 fn write_f32s(part: &Part, values: &[f32]) -> Result<()> {
     let len = part.range.len();
     if len != values.len() * 4 {
-        return Err(Error::Shape(format!(
-            "{} f32 values into a {len}-byte buffer",
-            values.len()
-        )));
+        return Err(Error::mismatch(BufferError::Floats {
+            values: values.len(),
+            bytes: len,
+        }));
     }
     part.change(|bytes| {
         for (dst, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
@@ -734,11 +829,10 @@ impl Batch {
     /// Encodes an overwrite of `dst` with `values`, which must fill it exactly.
     pub fn write_f32s(&mut self, dst: &mut Buffer, values: Vec<f32>) -> Result<()> {
         if dst.byte_len() != values.len() * 4 {
-            return Err(Error::Shape(format!(
-                "{} f32 values into a {}-byte buffer",
-                values.len(),
-                dst.byte_len()
-            )));
+            return Err(Error::mismatch(BufferError::Floats {
+                values: values.len(),
+                bytes: dst.byte_len(),
+            }));
         }
         let mut uses = Uses::default();
         let dst = dst.written_by(&mut uses);
@@ -832,9 +926,7 @@ unsafe impl Pins for Backend {
         let len = Self::bytes(pinned).1;
         let words = range.start.is_multiple_of(4) && range.end.is_multiple_of(4);
         if range.start > range.end || range.end > len || !words {
-            return Err(Error::Shape(format!(
-                "bytes {range:?} of a pinned memory of {len}"
-            )));
+            return Err(Error::mismatch(BufferError::Pinned { range, len }));
         }
         pinned.0.reach.add(&range);
         let owner: Arc<dyn Send + Sync> = Arc::new(owner);

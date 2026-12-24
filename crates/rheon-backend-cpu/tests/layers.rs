@@ -767,11 +767,7 @@ fn layers_reject_sizes_that_do_not_fit() {
             None,
             &mut x(input),
         );
-        assert_matches!(
-            got,
-            Err(Error::Shape(_) | Error::Mismatch(_)),
-            "{streams} {input}"
-        );
+        assert_matches!(got, Err(Error::Mismatch(_)), "{streams} {input}");
     }
     let got = Residual::<HyperConnections>::exit(
         &backend,

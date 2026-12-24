@@ -790,7 +790,7 @@ fn only_served_experts_decide_what_a_call_may_do() {
         );
         match expert {
             0 => got.unwrap(),
-            _ => assert_matches!(got, Err(Error::Unsupported(_))),
+            _ => assert_matches!(got, Err(Error::Capability(_))),
         }
         // Nor does one that comes without picks, when it is run either.
         if expert == 0 {
@@ -955,7 +955,7 @@ fn rounded_experts_need_bf16_scales_and_activations() {
             );
             match got {
                 Ok(()) => assert_eq!(choices, SwigluWeights::default()),
-                got => assert_matches!(got, Err(Error::Unsupported(_))),
+                got => assert_matches!(got, Err(Error::Capability(_))),
             }
         }
     }
@@ -1161,10 +1161,10 @@ fn a_products_input_gradient_uses_the_weights_its_forward_used() {
                 let narrowed: Vec<f32> = dy.iter().map(|&v| round(DType::BF16, v)).collect();
                 assert_ne!(bits(&got), bits(&back_by_rows(&narrowed, &rounded)), "{m}");
             } else {
-                assert_matches!(rounds, Err(Error::Unsupported(_)), "{m}");
+                assert_matches!(rounds, Err(Error::Capability(_)), "{m}");
             }
             let refused = gradient(DType::F32, WeightArithmetic::Rounded, &dy);
-            assert_matches!(refused, Err(Error::Unsupported(_)), "{m}");
+            assert_matches!(refused, Err(Error::Capability(_)), "{m}");
         }
     }
 }

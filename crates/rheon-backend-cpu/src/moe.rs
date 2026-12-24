@@ -1,6 +1,6 @@
 //! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
 
-use std::{iter, sync::Arc};
+use std::{iter, num::TryFromIntError, sync::Arc};
 
 use rheon_core::{
     Activations, BufferId, Error, Landed, Lease, PickId, QuantFormat, RecordArithmetic,
@@ -25,6 +25,60 @@ use crate::{
     element::Element,
     math::{dot, sigmoid, swiglu},
 };
+
+/// CPU execution of an expert record or a routed group failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ExpertError {
+    /// The record does not hold the matrix part.
+    #[error("{part:?} outside a {held}-byte record")]
+    Record {
+        /// Requested part.
+        part: RecordPart,
+        /// Available bytes.
+        held: usize,
+    },
+    /// The route selected an expert not on the supplied list.
+    #[error("row {row} picks expert {id}, absent from the list")]
+    Unlisted {
+        /// Selected expert.
+        id: u16,
+        /// Row index.
+        row: usize,
+    },
+    /// A device route cannot weight its own picks.
+    #[error("experts routed on the device that weigh their own picks")]
+    WeightedRoute,
+    /// The list or router has different settings.
+    #[error("list settings {listed:?} do not fit experts {params:?} and router {router:?}")]
+    Settings {
+        /// Requested expert settings.
+        params: SwigluParams,
+        /// Settings of the supplied list.
+        listed: SwigluParams,
+        /// Router settings.
+        router: RouterParams,
+    },
+    /// The experts cannot run with rounded weights.
+    #[error("rounded weights of these experts")]
+    Rounding,
+    /// The remaining experts cannot weight their own picks.
+    #[error("the rest of experts that weigh their own picks")]
+    WeightedRest,
+    /// The buffer has no complete word.
+    #[error("a place needs a word, got {bytes} bytes")]
+    Place {
+        /// Byte count.
+        bytes: usize,
+    },
+    /// The arena offset is not representable.
+    #[error("invalid arena position {value}: {source}")]
+    Offset {
+        /// Supplied value.
+        value: u32,
+        /// Original failure.
+        source: TryFromIntError,
+    },
+}
 
 pub enum Op {
     Route(Route),
@@ -129,8 +183,12 @@ impl Stored {
             .iter()
             .map(|p| {
                 let bytes = record.get(p.range.clone());
-                let bytes =
-                    bytes.ok_or_else(|| Error::Shape(format!("{p:?} outside its record")))?;
+                let bytes = bytes.ok_or_else(|| {
+                    Error::mismatch(ExpertError::Record {
+                        part: p.clone(),
+                        held: record.len(),
+                    })
+                })?;
                 TensorView::new(p.desc.clone(), bytes)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -257,9 +315,7 @@ impl Routed {
             let picks = picked.ids.iter().zip(&picked.weights);
             let outputs = picks.map(|(&id, &weight)| match self.pick(id, x, weight)? {
                 Some(output) => Ok(output),
-                None if self.sums => {
-                    Err(Error::Backend(format!("a pick of expert {id}, not listed")))
-                }
+                None if self.sums => Err(Error::contract(ExpertError::Unlisted { id, row: at })),
                 None => Ok(vec![0.0; hidden]),
             });
             let outputs = outputs.collect::<Result<Vec<_>>>()?;
@@ -291,16 +347,18 @@ impl Backend {
         let mut uses = Uses::default();
         let t = Element::new(params.dtype)?;
         if params.arithmetic.weight == PickWeight::Activation {
-            return Err(Error::Unsupported(
-                "experts routed on the device that weigh their own picks",
-            ));
+            return Err(Error::capability(ExpertError::WeightedRoute));
         }
         let own = (router.dtype, router.hidden) == (params.dtype, params.hidden);
         if list.table.params != *params || !own {
-            return Err(Error::InvalidConfig("a list of other experts".into()));
+            return Err(Error::mismatch(ExpertError::Settings {
+                params: *params,
+                listed: list.table.params,
+                router: *router,
+            }));
         }
         if !MoeRouted::<Swiglu, Q>::takes(&self, list, arithmetic) {
-            return Err(Error::Unsupported("rounded weights of these experts"));
+            return Err(Error::capability(ExpertError::Rounding));
         }
         // Which experts it reads, it learns from the route as it runs.
         for lease in list.leases.iter().flatten() {
@@ -441,9 +499,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeEarly<Swiglu, Q> for Backend {
         let mut uses = Uses::default();
         // The rest's outputs are weighed as they are combined.
         if params.arithmetic.weight == PickWeight::Activation {
-            return Err(Error::Unsupported(
-                "the rest of experts that weigh their own picks",
-            ));
+            return Err(Error::capability(ExpertError::WeightedRest));
         }
         let activations = params.activations();
         let sources = check_rest(&activations, x, route, outputs, &experts, out)?;
@@ -499,10 +555,13 @@ impl InArena {
         let word = self.place.bytes();
         let word = word
             .first_chunk::<4>()
-            .ok_or_else(|| Error::Shape("a place without its word".into()))?;
-        let at = usize::try_from(u32::from_ne_bytes(*word))
-            .map_err(|e| Error::Shape(e.to_string()))?
-            * size;
+            .ok_or_else(|| Error::mismatch(ExpertError::Place { bytes: word.len() }))?;
+        let at = usize::try_from(u32::from_ne_bytes(*word)).map_err(|e| {
+            Error::mismatch(ExpertError::Offset {
+                value: u32::from_ne_bytes(*word),
+                source: e,
+            })
+        })? * size;
         let bytes = self.arena.read(at..at + self.values * size);
         Ok(t.read(&Buffer::from_bytes(bytes)))
     }
@@ -703,7 +762,9 @@ impl MoeCombinePlaced for Backend {
         let t = Element::new(activations.dtype)?;
         check_combine(activations, route, parts, out)?;
         if landed.place().byte_len() < 4 {
-            return Err(Error::Shape("a place without its word".into()));
+            return Err(Error::mismatch(ExpertError::Place {
+                bytes: landed.place().byte_len(),
+            }));
         }
         let all = parts.iter().flat_map(|p| p.picks.iter()).chain(picks);
         let sources = route.locate(all.copied())?;
