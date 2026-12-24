@@ -15,7 +15,7 @@ use rheon::{
     Error,
     builder::{Ready, text::ends_agree},
     chat::Format,
-    sample::{Chooser, Limit, Pick, Read, Reading, TokenEngine},
+    sample::{Chooser, Health, Limit, Pick, Read, Reading, TokenEngine},
 };
 use rheon_serve::{Config, Lines, SealingKey};
 use serde_json::{Value, json};
@@ -167,6 +167,7 @@ where
     let router = rheon_serve::router(config, format, move || match make() {
         Ok((mut ready, tensors)) => Ok(Served {
             ends: ready.engine().ends().to_vec(),
+            health: ready.engine().health().clone(),
             ready: Some(ready),
             lost: None,
             finished,
@@ -215,6 +216,7 @@ where
 /// before its tensors go.
 struct Served<R: Ready> {
     ready: Option<R>,
+    health: Health,
     ends: Vec<u32>,
     /// The first failure that left the engine unable to go on, if one did: it finishes as failed.
     lost: Option<String>,
@@ -242,6 +244,10 @@ impl<R: Ready> Served<R> {
 }
 
 impl<R: Ready> TokenEngine for Served<R> {
+    fn health(&self) -> &Health {
+        &self.health
+    }
+
     fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> rheon::Result<Read> {
         let read = self.engine().read(ids, chooser, limit);
         self.kept(read)

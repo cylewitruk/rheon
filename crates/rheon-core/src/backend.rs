@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{Error, Lease, Result, TensorDesc, TensorView};
+use crate::{Error, Faults, Lease, Result, TensorDesc, TensorView};
 
 /// A compute backend, used as a generic parameter. There is no `dyn Backend`.
 ///
@@ -276,6 +276,9 @@ pub trait Batch<B: Backend>: Send + 'static {
 /// A one-shot completion point. Clones observe the same outcome. Completions are only created with their
 /// producer ([`Queue::commit`], [`Backend::host_completion`]), so every completion resolves.
 pub trait Completion: fmt::Debug + Clone + Send + Sync + 'static {
+    /// Reports any permanent fault to this record now or at resolution, without waiting.
+    /// Publish the fault before exposing readiness, then wake observers outside internal locks.
+    fn report_fault_to(&self, faults: &Faults);
     /// The outcome, if resolved.
     fn poll(&self) -> Option<Result<()>>;
     /// Blocks the calling thread until resolved. Control plane only.

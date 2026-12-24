@@ -50,6 +50,27 @@ Every backend uses the host completions of `rheon_core::host`:
 - **CPU:** each queue runs its batches on a worker thread. A panicking command fails its batch and the worker keeps
   running; a stopped queue fails its queued batches.
 
+## Execution failures
+
+An operation and its engine can fail for different reasons. [`Error::primary`](../../crates/rheon-core/src/error.rs)
+follows the earliest failing part in execution order, keeping the first diagnostic on ties. `Error::fault` reports
+the first observed cause that prevents reuse. An upstream wait preserves both, even when unpinning also fails.
+A backend can attach a typed source with `Error::backend`, `Error::device_lost` or `Error::integrity`.
+Use the typed distinction for recovery and the source chain for diagnostics.
+
+The scheduler shares one [fault record](../../crates/rheon-core/src/health.rs) with its sequence. A rejected
+operation or a dropped producer leaves it usable. Losing a required link, device or worker, an unpin panic, or
+uncertain committed state permanently faults it. The caller retains the engine for inspection. New mutations
+return `Faulted` with the retained cause. Both forms of reset and marking a point are fallible. While work is
+retiring, reset returns `Busy` and leaves pending rollback alone. It never schedules a future reset.
+
+`TokenEngine` and `EngineApi` expose the same read-only `Health`. Implementations record synchronous faults
+before returning. Retiring steps register each completion with `report_fault_to` before releasing the staging
+guard. A late fault is visible before the sequence becomes available, even without another call. Health
+subscribers wake outside completion locks. Keep the subscription alive to receive the notification. Subscriptions
+for the same task share a wake. Dropping the last cancels it. Subscribing after a fault wakes immediately.
+Marking during retirement saves the logical checkpoint, including any pending rollback.
+
 ## Step IR
 
 The step IR (`rheon_core::ir`) is in core because `Architecture::plan` returns it. A `StepPlan` is built for one
@@ -161,7 +182,7 @@ Optional cut preparation and landings for passes, for KV pages fetched from stor
 
 ## Sequence state
 
-- **Facade.** `EngineApi` is a single-sequence, object-safe facade (`prefill`, `decode`, `reset`).
+- **Facade.** `EngineApi` is a single-sequence, object-safe facade (`prefill`, `decode`, `reset`, `health`).
 - **`SequenceState`.** Each sequence owns its state and committed position, with `checkpoint`, `restore`,
   `stage(tokens)`, `stage_checked(tokens)` and `publish(step, accepted)`.
 - **Submission boundary** (`rheon_core::sequence`). A `Step` owns its batches and every sequence it advances, so staged

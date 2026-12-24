@@ -15,7 +15,7 @@ use std::sync::{
 
 use half::{bf16, f16};
 use rheon_core::{
-    Architecture, Backend, Commit, Completion as _, DType, Draft, Drive, EngineApi, Error,
+    Architecture, Backend, Commit, Completion as _, DType, Draft, Drive, EngineApi, Error, Health,
     NOT_A_NUMBER, Queue, ReadBack, Result, Sequence, SequenceState, Step, Submitted, best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, Stage, StepPlan, StepShape, ValueId, ValueKind},
     lower::{Arch, Lower},
@@ -189,7 +189,7 @@ pub struct Engine<B: Backend, A: Drive<B>, P, Q, O = (), C = OnHost> {
     mark: Option<usize>,
     points: Vec<Saved<CheckpointOf<B, A>>>,
     clock: u64,
-    /// A point to go back to once the sequence is free: a reset, or a round that couldn't be published, asked for while it was busy.
+    /// A point to go back to once the sequence is free: a round that could not be published.
     pending: Option<Point<CheckpointOf<B, A>>>,
     /// Where the last round of several rows began: gone on from if what it decided doesn't fit what comes, so that only its rows
     /// are read again.
@@ -304,6 +304,24 @@ where
         }
     }
 
+    /// The fault record shared with this engine's outstanding work.
+    pub fn health(&self) -> &Health {
+        self.sequence.faults().health()
+    }
+
+    /// Reap before the last health check. A retired completion publishes its fault
+    /// before it can make the sequence available to this operation.
+    fn mutate<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let busy = self.sequence.is_busy();
+        self.health().check()?;
+        if busy {
+            return Err(Error::Busy);
+        }
+
+        let result = run(self);
+        self.sequence.faults().observe(result)
+    }
+
     /// The model.
     pub const fn model(&self) -> &A {
         &self.model
@@ -350,8 +368,10 @@ where
 
     /// Brings the conversation to `tokens`, choosing greedily: [`TokenEngine::read`] with today's greedy chooser.
     pub fn read(&mut self, tokens: &[u32]) -> Result<Read> {
-        self.choice = Choice::greedy();
-        self.read_tokens(tokens, None)
+        self.mutate(|engine| {
+            engine.choice = Choice::greedy();
+            engine.read_tokens(tokens, None)
+        })
     }
 
     /// Goes back to the longest saved point that `tokens` start with, or stays where it is if that is as long, and reads the rest. A
@@ -578,8 +598,10 @@ where
 
     /// One token, chosen greedily: [`TokenEngine::decode`] with today's greedy chooser.
     pub fn decode(&mut self) -> Result<u32> {
-        self.choice = Choice::greedy();
-        self.next().map(|pick| pick.token)
+        self.mutate(|engine| {
+            engine.choice = Choice::greedy();
+            engine.next().map(|pick| pick.token)
+        })
     }
 
     /// One token: a pick that is held and wasn't returned, made to fit the current choice; else the next, which it holds. With a
@@ -634,6 +656,11 @@ where
     /// Checks a given draft after the held token: returns the part the model agrees with and its pick after that, or up to an end
     /// token; holds the last. A pick after a prompt that wasn't returned comes first. Greedy only.
     pub fn check(&mut self, draft: &[u32]) -> Result<Vec<u32>> {
+        self.mutate(|engine| engine.check_draft(draft))
+    }
+
+    /// Checks a draft after admission to the sequence.
+    fn check_draft(&mut self, draft: &[u32]) -> Result<Vec<u32>> {
         self.go_to_pending()?;
         self.choice = Choice::greedy();
         self.fit_held()?;
@@ -648,7 +675,7 @@ where
         };
         if draft.is_empty() || self.ends().contains(&held) {
             if out.is_empty() {
-                out.push(self.decode()?);
+                out.push(self.next()?.token);
             } else {
                 self.held = Held::Returned(held);
             }
@@ -1011,9 +1038,11 @@ where
 
     /// Goes back to `point`.
     pub fn restore(&mut self, point: Point<CheckpointOf<B, A>>) -> Result<()> {
-        self.go_to(point)?;
-        (self.pending, self.round_start) = (None, None);
-        Ok(())
+        self.mutate(|engine| {
+            engine.go_to(point)?;
+            (engine.pending, engine.round_start) = (None, None);
+            Ok(())
+        })
     }
 
     fn go_to(&mut self, point: Point<CheckpointOf<B, A>>) -> Result<()> {
@@ -1030,8 +1059,11 @@ where
     }
 
     /// Keeps the current point, for later requests that start the same: a start that the caller marks, such as its instructions.
-    pub fn mark(&mut self) {
+    pub fn mark(&mut self) -> Result<()> {
+        // Saving reads the logical checkpoint, even during pending rollback.
+        self.health().check()?;
         self.save();
+        Ok(())
     }
 
     fn save(&mut self) {
@@ -1059,9 +1091,11 @@ where
 
     /// Starts a new conversation. Saved points stay.
     pub fn reset(&mut self) -> Result<()> {
-        self.go_to(self.start.clone())?;
-        (self.pending, self.round_start) = (None, None);
-        Ok(())
+        self.mutate(|engine| {
+            engine.go_to(engine.start.clone())?;
+            (engine.pending, engine.round_start) = (None, None);
+            Ok(())
+        })
     }
 
     /// Goes to the point that waited for the sequence to be free, if one did.
@@ -1307,6 +1341,10 @@ where
     O: Observe,
     C: ChoosingOn<B>,
 {
+    fn health(&self) -> &Health {
+        Self::health(self)
+    }
+
     fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> Result<Read> {
         TokenEngine::read_with(self, ids, chooser, limit, Reading::default())
     }
@@ -1318,22 +1356,26 @@ where
         limit: &Limit,
         how: Reading<'_>,
     ) -> Result<Read> {
-        self.choice = Choice {
-            chooser: chooser.clone(),
-            limit: limit.clone(),
-        };
-        self.mark = how.mark;
-        let read = self.read_tokens(ids, how.stop);
-        self.mark = None;
-        read
+        self.mutate(|engine| {
+            engine.choice = Choice {
+                chooser: chooser.clone(),
+                limit: limit.clone(),
+            };
+            engine.mark = how.mark;
+            let read = engine.read_tokens(ids, how.stop);
+            engine.mark = None;
+            read
+        })
     }
 
     fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> Result<Pick> {
-        self.choice = Choice {
-            chooser: chooser.clone(),
-            limit: limit.clone(),
-        };
-        self.next()
+        self.mutate(|engine| {
+            engine.choice = Choice {
+                chooser: chooser.clone(),
+                limit: limit.clone(),
+            };
+            engine.next()
+        })
     }
 
     fn ends(&self) -> &[u32] {
@@ -1485,33 +1527,37 @@ where
     A::Config: Send,
     Self: Send,
 {
+    fn health(&self) -> &Health {
+        Self::health(self)
+    }
+
     fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
-        self.go_to_pending()?;
-        if tokens.is_empty() {
-            return Ok(());
-        }
-        // A returned pick goes on with them; one that wasn't returned is dropped. Read as the whole conversation, so that a point
-        // whose state already pairs a dropped pick isn't gone on from.
-        let returned = match self.held {
-            Held::Returned(token) => Some(token),
-            Held::Ready(_) | Held::Nothing => None,
-        };
-        let all: Vec<u32> = (self.tokens.iter().copied())
-            .chain(returned)
-            .chain(tokens.iter().copied())
-            .collect();
-        self.read(&all).map(drop)
+        self.mutate(|engine| {
+            engine.go_to_pending()?;
+            if tokens.is_empty() {
+                return Ok(());
+            }
+            // A returned pick goes on with them; one that wasn't returned is dropped. Read as the whole conversation, so that a point
+            // whose state already pairs a dropped pick isn't gone on from.
+            let returned = match engine.held {
+                Held::Returned(token) => Some(token),
+                Held::Ready(_) | Held::Nothing => None,
+            };
+            let all: Vec<u32> = (engine.tokens.iter().copied())
+                .chain(returned)
+                .chain(tokens.iter().copied())
+                .collect();
+            engine.choice = Choice::greedy();
+            engine.read_tokens(&all, None).map(drop)
+        })
     }
 
     fn decode(&mut self) -> Result<u32> {
         Self::decode(self)
     }
 
-    fn reset(&mut self) {
-        // A sequence that is still busy goes back once it is free, at the next call.
-        if Self::reset(self).is_err() {
-            self.pending = Some(self.start.clone());
-        }
+    fn reset(&mut self) -> Result<()> {
+        Self::reset(self)
     }
 }
 

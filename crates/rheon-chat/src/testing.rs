@@ -19,7 +19,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rheon_core::{Error as EngineError, Result as EngineResult};
+use rheon_core::{Error as EngineError, Faults, Health, Result as EngineResult};
 use rheon_sample::{Chooser, Fallback, Likely, Limit, Logprobs, Pick, Read, Reading, TokenEngine};
 use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
@@ -213,6 +213,7 @@ impl Format for Made {
 /// ids after it, each 1 less likely than the one before, the last negative infinity. It reads a prompt in chunks, stopping between
 /// them when asked, and may wait for word before each. It may fail after some picks, and may tell what each prompt it reads is.
 pub struct Scripted {
+    faults: Faults,
     script: Vec<u32>,
     at: usize,
     /// Every limit it was given for a pick it made.
@@ -236,6 +237,7 @@ impl Scripted {
     pub fn new(script: Vec<u32>) -> Self {
         Self {
             script,
+            faults: Faults::default(),
             at: 0,
             limits: Vec::new(),
             held: None,
@@ -351,6 +353,10 @@ impl Scripted {
 }
 
 impl TokenEngine for Scripted {
+    fn health(&self) -> &Health {
+        self.faults.health()
+    }
+
     fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> EngineResult<Read> {
         self.read_with(ids, chooser, limit, Reading::default())
     }
@@ -362,6 +368,7 @@ impl TokenEngine for Scripted {
         limit: &Limit,
         how: Reading<'_>,
     ) -> EngineResult<Read> {
+        self.health().check()?;
         if let Some(prompts) = &self.prompts {
             let _ = prompts.send(ids.to_vec());
         }
@@ -394,13 +401,14 @@ impl TokenEngine for Scripted {
     }
 
     fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> EngineResult<Pick> {
+        self.health().check()?;
         if let Some(left) = &mut self.failing {
             if *left == 0 {
-                return Err(if self.losing {
+                return self.faults.observe(Err(if self.losing {
                     EngineError::Lost("a peer that went".into())
                 } else {
                     EngineError::Shape("a device that failed".into())
-                });
+                }));
             }
             *left -= 1;
         }

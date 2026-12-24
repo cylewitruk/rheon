@@ -10,6 +10,7 @@ use std::{
 use rheon_core::{
     BatchId, Error, Result,
     backend::Completion as _,
+    error::Failures,
     host::{Completion, Outcome, Signal},
 };
 
@@ -81,10 +82,15 @@ fn after_running<T>(
     result: std::result::Result<T, Arc<Error>>,
     running: &mut Vec<Completion>,
 ) -> std::result::Result<T, Arc<Error>> {
-    if result.is_err() {
-        settle(running)?;
-    }
-    result
+    result.map_err(|error| match settle(running) {
+        Ok(()) => error,
+        Err(earlier) => {
+            let mut failures = Failures::default();
+            failures.record(0, earlier);
+            failures.record(1, error);
+            failures.into_error().expect("two failures")
+        }
+    })
 }
 
 /// Parts, and how many of them have been committed: the place of the next.
@@ -197,13 +203,24 @@ fn run<C, K: HostCheck, P: Parts<C>>(
                 let mut watched = running.clone();
                 watched.extend(failure.iter().cloned());
                 if !Completion::wait_all(&waits, &watched) {
-                    settle(&mut running)?;
-                    if let Some(wait) = waits.iter().find(|wait| failed(wait)) {
-                        wait.wait_outcome()?;
+                    // Keep the first diagnostic without hiding a known fault in
+                    // another dependency. Unresolved waits must not hold us up.
+                    let mut failures = Failures::default();
+                    if let Err(error) = settle(&mut running) {
+                        failures.record(0, error);
                     }
-                    if let Some(failure) = failure.filter(failed) {
-                        failure.wait_outcome()?;
+                    for wait in waits.iter().chain(failure.iter()) {
+                        if failed(wait)
+                            && let Err(error) = wait.wait_outcome()
+                        {
+                            failures.record(1, error);
+                        }
                     }
+                    if let Some(Err(error)) = prepared {
+                        failures.record(2, error);
+                    }
+                    // A false result requires a failed running part, wait or device signal.
+                    return Err(failures.into_error().expect("wait_all reported failure"));
                 }
                 running.retain(|done| !succeeded(done));
                 if let Some(prepared) = prepared {
@@ -275,8 +292,10 @@ impl<C, K, P> Commits<C, K, P> {
         let sent = self.order.add(signal, pinned, |owner| {
             self.submit.send(Job { id, steps, owner })
         });
-        // If the worker is gone, the job comes back, and dropping its owner fails `done`.
-        drop(sent);
+        // Only a disconnected receiver proves the worker was lost.
+        if let Err(mpsc::SendError(job)) = sent {
+            job.owner.fail_at(0, Arc::new(Error::WorkerLost));
+        }
         done
     }
 }
@@ -321,6 +340,7 @@ mod tests {
     use std::{
         assert_matches,
         collections::VecDeque,
+        convert::Infallible,
         sync::{Arc, mpsc},
         thread,
         time::Duration,
@@ -353,6 +373,34 @@ mod tests {
         let (signal, done) = Signal::new();
         signal.resolve(outcome);
         done
+    }
+
+    #[test]
+    fn a_disconnected_worker_faults_the_queue() {
+        let (commits, jobs) = Commits::<i32, Infallible, ()>::new();
+        drop(jobs);
+
+        let done = commits.commit(BatchId::unique(), Vec::new(), ());
+        let error = done.wait_host().unwrap_err();
+        assert_matches!(error.fault(), Some(Error::WorkerLost));
+    }
+
+    #[test]
+    fn a_dependent_batch_sees_both_the_first_failure_and_the_fault() {
+        let first = resolved(Err(Arc::new(Error::Pinned)));
+        let lost = resolved(Err(Arc::new(Error::WorkerLost)));
+        let steps = vec![Step::Wait(first), Step::Wait(lost)];
+        let outcome = run(steps, &mut |_| panic!("no commands"));
+        let error = outcome.unwrap_err();
+        assert_matches!(error.primary(), Error::Pinned);
+        assert_matches!(error.fault(), Some(Error::WorkerLost));
+
+        let next = run(vec![Step::Wait(resolved(Err(error)))], &mut |_| {
+            panic!("no commands")
+        });
+        let error = next.unwrap_err();
+        assert_matches!(error.primary(), Error::Pinned);
+        assert_matches!(error.fault(), Some(Error::WorkerLost));
     }
 
     /// A failed part stops its batch even though what the batch waits for next never resolves.

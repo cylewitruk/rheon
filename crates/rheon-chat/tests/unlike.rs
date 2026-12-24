@@ -17,7 +17,7 @@ use rheon_chat::{
     ToolCall, ToolChoice, json::dumps, prepare, run, run_prepared,
 };
 use rheon_core::Result as EngineResult;
-use rheon_sample::{Chooser, Limit, Pick, Read, TokenEngine};
+use rheon_sample::{Chooser, Health, Limit, Pick, Read, TokenEngine};
 use rheon_tokens::{Decoder, Specials, Tokens};
 use serde_json::{Map, Value, json};
 
@@ -479,12 +479,17 @@ impl Format for Headed {
 // ---- An engine that writes a script ------------------------------------------------------------------------------------
 
 struct Scripted {
+    health: Health,
     script: Vec<u32>,
     at: usize,
     ends: Vec<u32>,
 }
 
 impl TokenEngine for Scripted {
+    fn health(&self) -> &Health {
+        &self.health
+    }
+
     fn read(&mut self, ids: &[u32], _chooser: &Chooser, _limit: &Limit) -> EngineResult<Read> {
         Ok(Read {
             reused: 0,
@@ -536,6 +541,7 @@ fn talk<F: Format>(
     };
     let mut events = Vec::new();
     let mut engine = Scripted {
+        health: Health::default(),
         script,
         at: 0,
         ends: format.defaults().end_ids().to_vec(),
@@ -591,6 +597,7 @@ fn a_call_written_as_plain_json_is_read_at_the_end_and_encodes_back() {
         ..Request::default()
     };
     let mut engine = Scripted {
+        health: Health::default(),
         script: vec![TURN],
         at: 0,
         ends: vec![TURN],
@@ -669,6 +676,7 @@ fn a_call_found_at_the_reader_s_end_ends_a_limited_reply_as_a_call() {
     };
     let mut events = Vec::new();
     let mut engine = Scripted {
+        health: Health::default(),
         script,
         at: 0,
         ends: vec![TURN],
@@ -710,6 +718,7 @@ fn a_candidate_call_s_ids_settle_at_the_end_as_markup_or_text() {
     ] {
         let ids = format.tokens.encode(reply, Specials::Plain).unwrap();
         let mut engine = Scripted {
+            health: Health::default(),
             script: [&ids[..], &[TURN]].concat(),
             at: 0,
             ends: format.defaults().end_ids().to_vec(),
@@ -766,6 +775,7 @@ fn a_run_stopped_as_its_reader_settles_at_the_end_releases_nothing() {
         .encode(r#"{"q": 1} ok"#, Specials::Plain)
         .unwrap();
     let mut engine = Scripted {
+        health: Health::default(),
         script: [&ids[..], &[TURN]].concat(),
         at: 0,
         ends: format.defaults().end_ids().to_vec(),

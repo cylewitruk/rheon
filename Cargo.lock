@@ -2024,6 +2024,7 @@ dependencies = [
  "rheon-settings",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ pub mod engine;
 pub mod error;
 pub mod escaped;
 pub mod experts;
+pub mod health;
 pub mod host;
 pub mod ir;
 pub mod lower;
@@ -35,6 +36,7 @@ pub mod records;
 pub mod sequence;
 pub mod table;
 pub mod tensor;
+pub mod unwind;
 
 pub use arch::{Architecture, Commit, SequenceState};
 pub use arithmetic::{ExpertArithmetic, Profile, RecordArithmetic, WeightArithmetic};
@@ -51,6 +53,7 @@ pub use experts::{
     ExpertKey, ExpertStore, Fill, Guesses, Lease, LeaseTag, Need, Observing, Priority, Released,
     RequestScope, Slot, SlotStatus, observed_by,
 };
+pub use health::{Faults, Health};
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing, check_weights};
 pub use params::{ParamKey, ParamUse, ProductKey};
 pub use pins::{Landed, Pins};

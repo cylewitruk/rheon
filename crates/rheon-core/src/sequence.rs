@@ -27,14 +27,15 @@ use std::{
 };
 
 use crate::{
-    Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Queue, QueueId, Result,
-    SequenceState,
+    Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Faults, Queue, QueueId,
+    Result, SequenceState,
     ir::{Bindings, Effect, StateUse, StepPlan, StepShape},
     lower::{self, Captures, Lower},
 };
 
 /// Shared between a sequence and its outstanding step.
 struct Inner<S: SequenceState, B: Backend> {
+    faults: Faults,
     staged: AtomicBool,
     /// Steps abandoned while some of their batches were unresolved, kept until all of them resolve.
     retiring: Mutex<Vec<Retired<S, B>>>,
@@ -67,10 +68,16 @@ impl<S: SequenceState, B: Backend> Sequence<S, B> {
         Self {
             state,
             inner: Arc::new(Inner {
+                faults: Faults::default(),
                 staged: AtomicBool::new(false),
                 retiring: Mutex::default(),
             }),
         }
+    }
+
+    /// Faults observed by this sequence and its retired work.
+    pub fn faults(&self) -> &Faults {
+        &self.inner.faults
     }
 
     /// The committed state.
@@ -744,6 +751,13 @@ pub fn encode_stateless<B: Backend, S: SequenceState>(
 /// Discards `staged`, or hands each step to its sequence's retirement list while any of `pending` is
 /// unresolved.
 fn retire<S: SequenceState, B: Backend>(staged: &mut Vec<Staged<S, B>>, pending: &[B::Completion]) {
+    // Registration covers both sides of the race with resolution. Do it before
+    // filtering ready handles or releasing any sequence's staging guard.
+    for staged in staged.iter() {
+        for completion in pending {
+            completion.report_fault_to(&staged.guard.0.faults);
+        }
+    }
     let unresolved: Vec<_> = pending
         .iter()
         .filter(|c| c.poll().is_none())
@@ -869,9 +883,21 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
     /// Waits for every segment, and publishes nothing: the staged steps are dropped, and their sequences are as they were. Gives the
     /// first failure, if any.
     pub fn discard(self) -> Result<()> {
-        self.completions()
-            .map(Completion::wait_host)
-            .fold(Ok(()), Result::and)
+        self.wait()
+    }
+
+    /// Drain every segment, retaining a later fault alongside the first failure.
+    fn wait(&self) -> Result<()> {
+        let mut outcome = Ok(());
+        for done in self.completions() {
+            if let Err(error) = done.wait_host() {
+                outcome = Err(match outcome {
+                    Ok(()) => error,
+                    Err(first) => Error::followed_by(first, error),
+                });
+            }
+        }
+        outcome
     }
 
     /// The last batch's completion.
@@ -894,39 +920,12 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
         sequences: &mut [&mut Sequence<S, B>],
         accepted: &[usize],
     ) -> Result<Vec<Commit>> {
-        let outcome = self
-            .completions()
-            .map(Completion::wait_host)
-            .fold(Ok(()), Result::and);
-        check_members(&self.staged, sequences.iter().map(|s| &**s))?;
-        if accepted.len() != self.staged.len() {
-            return Err(Error::InvalidConfig(format!(
-                "{} accepted counts for {} steps",
-                accepted.len(),
-                self.staged.len()
-            )));
-        }
-        if let Some((s, &n)) = self
-            .staged
-            .iter()
-            .zip(accepted)
-            .find(|(s, n)| **n > s.tokens)
-        {
-            return Err(Error::Shape(format!(
-                "{n} accepted of a {}-token step",
-                s.tokens
-            )));
-        }
-        let stateful = |s: &&mut Sequence<S, B>| s.state.states() > 0;
-        if !self.writes
-            && sequences
-                .iter()
-                .zip(accepted)
-                .any(|(s, &n)| n > 0 && stateful(s))
-        {
-            return Err(Error::InvalidConfig(
-                "accepted tokens of a step that wrote no states".into(),
-            ));
+        let outcome = self.wait();
+        if let Err(validation) = self.validate(sequences, accepted) {
+            return Err(match outcome {
+                Ok(()) => validation,
+                Err(error) => validation.followed_by(error),
+            });
         }
         outcome?;
         if self
@@ -959,5 +958,40 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
             drop(guard);
         }
         Ok(commits)
+    }
+
+    /// Validate membership and counts without publishing any staged state.
+    fn validate(&self, sequences: &[&mut Sequence<S, B>], accepted: &[usize]) -> Result<()> {
+        check_members(&self.staged, sequences.iter().map(|s| &**s))?;
+        if accepted.len() != self.staged.len() {
+            return Err(Error::InvalidConfig(format!(
+                "{} accepted counts for {} steps",
+                accepted.len(),
+                self.staged.len()
+            )));
+        }
+        if let Some((s, &n)) = self
+            .staged
+            .iter()
+            .zip(accepted)
+            .find(|(s, n)| **n > s.tokens)
+        {
+            return Err(Error::Shape(format!(
+                "{n} accepted of a {}-token step",
+                s.tokens
+            )));
+        }
+        let stateful = |s: &&mut Sequence<S, B>| s.state.states() > 0;
+        if !self.writes
+            && sequences
+                .iter()
+                .zip(accepted)
+                .any(|(s, &n)| n > 0 && stateful(s))
+        {
+            return Err(Error::InvalidConfig(
+                "accepted tokens of a step that wrote no states".into(),
+            ));
+        }
+        Ok(())
     }
 }

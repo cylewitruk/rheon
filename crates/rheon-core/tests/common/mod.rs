@@ -4,8 +4,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rheon_core::{
-    BatchId, BufferId, BufferWriter, DeviceBuffer, Error, Lease, QueueId, Result, TensorDesc,
-    TensorView, backend,
+    BatchId, BufferId, BufferWriter, DeviceBuffer, Error, Faults, Lease, QueueId, Result,
+    TensorDesc, TensorView, backend,
 };
 
 /// What the stand-in answers to anything that would hold or run something.
@@ -126,6 +126,10 @@ impl backend::Batch<Backend> for Never {
 }
 
 impl backend::Completion for Never {
+    fn report_fault_to(&self, _: &Faults) {
+        match *self {}
+    }
+
     fn poll(&self) -> Option<Result<()>> {
         match *self {}
     }

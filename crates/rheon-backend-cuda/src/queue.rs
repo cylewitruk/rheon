@@ -15,6 +15,7 @@ use std::{
 use rheon_core::{
     BatchId, Error, Lease, QueueId, Result,
     backend::{self, DeviceBuffer as _},
+    host::Outcome,
 };
 pub use rheon_queue::kept::Kept;
 use rheon_queue::{
@@ -300,17 +301,19 @@ struct Held {
 impl Held {
     /// Lets go, once the device has finished: `finished` says whether that is known. If not, the device is broken, and the memory
     /// is never freed or used again; its uses end, so the host isn't kept waiting, and sees the device fail instead.
-    fn release(self, device: &Device, finished: bool) {
+    fn release(self, device: &Device, finished: Result<()>) -> Outcome {
         let Self { grants, part } = self;
-        if !finished {
-            device.fail();
+        if let Err(error) = finished {
+            let cause = device.fail(error);
             for grant in &grants {
                 mem::forget(Arc::clone(grant.held()));
             }
             // What the commands own, such as a host function's data, may still be in use.
             mem::forget(part);
+            return Err(cause);
         }
         drop(grants);
+        Ok(())
     }
 }
 
@@ -318,6 +321,8 @@ impl Held {
 /// it waits for the stream first.
 struct Retiring<'a> {
     stream: &'a Stream,
+    /// The submission may fail before the completer takes ownership.
+    owner: &'a Owner<Pins>,
     held: Option<Held>,
 }
 
@@ -336,8 +341,11 @@ impl Retiring<'_> {
 impl Drop for Retiring<'_> {
     fn drop(&mut self) {
         if let Some(held) = self.held.take() {
-            let finished = self.stream.synchronize().is_ok();
-            held.release(self.stream.device(), finished);
+            let finished = self.stream.synchronize();
+            if let Err(fault) = held.release(self.stream.device(), finished) {
+                // Cleanup ranks after the submit error, which the worker reports on return.
+                self.owner.fail_at(usize::MAX, fault);
+            }
         }
     }
 }
@@ -361,8 +369,7 @@ impl Drop for Submitted {
             return;
         };
         let ran = self.event.synchronize();
-        held.release(self.event.device(), ran.is_ok());
-        let outcome = ran.map_err(Arc::new);
+        let outcome = held.release(self.event.device(), ran);
         if let Err(error) = &outcome {
             self.owner.fail_at(self.at, Arc::clone(error));
         }
@@ -436,6 +443,7 @@ impl Parts<Command> for Encoding<'_> {
         let grants = wanted.grant();
         let retiring = Retiring {
             stream: self.stream,
+            owner: self.owner,
             held: Some(Held { grants, part }),
         };
         // Leave to submit is taken once the memory is granted, so a device that broke while waiting gets nothing more, and ends with
