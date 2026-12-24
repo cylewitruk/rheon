@@ -15,7 +15,7 @@ use std::{
 
 use rheon_core::{
     Backend, Error, ExpertKey, ExpertStore, FromFiles, Guesses, Need, Observing, Result, Routing,
-    TensorSource,
+    TensorSource, TransportError,
 };
 use rheon_parallel_expert::{Copied, Placement, unpack};
 use rheon_transport::{Request as _, Requests, Serves};
@@ -28,15 +28,16 @@ use crate::builder::{
     link::MakeLink,
 };
 
-/// Why a rank that refuses an expert fails, and what it answers the request with.
-pub const REFUSED: &str = "an expert of another rank";
+/// This rank was asked to serve an expert it does not own.
+#[derive(Debug, thiserror::Error)]
+#[error("an expert of another rank")]
+pub struct Refused;
 
-/// A failure's reason, as a record keeps it: a backend's own, without the kind's prefix, so that a failure recorded at either end
-/// reads the same.
+/// A peer's rejection already contains its diagnostic as wire data.
 fn reason(error: &Error) -> String {
-    match error {
-        Error::Backend(why) => why.clone(),
-        other => other.to_string(),
+    match error.primary() {
+        Error::Transport(TransportError::Rejected(why)) => why.clone(),
+        _ => error.to_string(),
     }
 }
 
@@ -230,9 +231,10 @@ impl<L: Serves> Serves for Recorded<L> {
         });
         if theirs {
             let at = self.sent(request.tag(), request.bytes());
-            self.link.fail(request, REFUSED)?;
-            self.replied(at, Err(REFUSED.into()));
-            return Err(Error::InvalidConfig(REFUSED.into()));
+            let why = Refused.to_string();
+            self.link.fail(request, &why)?;
+            self.replied(at, Err(why));
+            return Err(Error::request(Refused));
         }
         Ok(Some(request))
     }

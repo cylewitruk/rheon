@@ -36,7 +36,7 @@ pub fn config() -> Config {
 /// A server whose model wants to write `text`, each request going on where the last left off.
 pub fn serving(text: &str, config: Config) -> Router {
     let script = script(text);
-    router(config, Made::new(), move || Ok(Scripted::new(script)))
+    router(config, Made::new(), move || Ok(Scripted::new(script))).unwrap()
 }
 
 pub async fn send(server: &Router, request: Request<Body>) -> (StatusCode, String) {
@@ -239,6 +239,23 @@ pub async fn health_until(server: &Router, ready: impl Fn(&Value) -> bool) -> Va
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Wait for a scripted engine to begin reading without blocking the HTTP task.
+pub async fn reading<T>(read: &mpsc::Receiver<T>) {
+    tokio::time::timeout(WAIT, async {
+        while read.try_recv().is_err() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// An in-flight stream whose HTTP status is still pending.
+pub fn pending_stream(server: &Router) -> tokio::task::JoinHandle<(StatusCode, String)> {
+    let server = server.clone();
+    tokio::spawn(async move { post(&server, &streamed(&asking(&hi()))).await })
 }
 
 /// A streamed reply's body, opened.

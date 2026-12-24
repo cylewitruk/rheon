@@ -18,6 +18,7 @@ pub mod engine;
 pub mod error;
 pub mod escaped;
 pub mod experts;
+pub mod health;
 pub mod host;
 pub mod ir;
 pub mod lower;
@@ -35,6 +36,7 @@ pub mod records;
 pub mod sequence;
 pub mod table;
 pub mod tensor;
+pub mod unwind;
 
 pub use arch::{Architecture, Commit, SequenceState};
 pub use arithmetic::{ExpertArithmetic, Profile, RecordArithmetic, WeightArithmetic};
@@ -46,11 +48,12 @@ pub use blocks::{BlockEncoding, Minifloat, ScaleRule};
 pub use drive::{Draft, Drive, Scoring};
 pub use dtype::DType;
 pub use engine::{EngineApi, TokenId, token_ids};
-pub use error::{Error, Result};
+pub use error::{Error, Resource, Result, TransportError};
 pub use experts::{
     ExpertKey, ExpertStore, Fill, Guesses, Lease, LeaseTag, Need, Observing, Priority, Released,
     RequestScope, Slot, SlotStatus, observed_by,
 };
+pub use health::{Faults, Health};
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing, check_weights};
 pub use params::{ParamKey, ParamUse, ProductKey};
 pub use pins::{Landed, Pins};
@@ -64,7 +67,9 @@ pub use records::{
     LayerExperts, LayerNames, NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
     encode_record,
 };
-pub use sequence::{Boundary, Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
+pub use sequence::{
+    Boundary, Cut, RestoreError, Sequence, Staged, Step, StepSequence, StepSequences, Submitted,
+};
 pub use table::{GatherRows, TableRows};
 pub use tensor::{
     Described, Layered, Listed, Numbers, TensorDesc, TensorFile, TensorSource, TensorView,

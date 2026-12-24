@@ -11,6 +11,7 @@ repository.workspace = true
 testing = ["dep:rheon-testing", "dep:rheon-layers"]
 
 [dependencies]
+thiserror.workspace = true
 rheon-layers = { workspace = true, optional = true }
 half.workspace = true
 rheon-core.workspace = true
@@ -19,6 +20,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true
 
 [dev-dependencies]
+rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 
 [lints]

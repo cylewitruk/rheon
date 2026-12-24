@@ -34,6 +34,23 @@ pub enum Grid {
     Threads([usize; 3]),
 }
 
+/// The launch dimensions exceed a Metal limit.
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    /// A grid axis or threadgroup is too large.
+    #[error(
+        "grid {grid:?} with group {group:?} exceeds the index range or limit of {most} threads"
+    )]
+    Size {
+        /// Requested launch size.
+        grid: Grid,
+        /// Threads per group.
+        group: [usize; 3],
+        /// Maximum threads per group.
+        most: usize,
+    },
+}
+
 /// Checks that a launch fits a pipeline that takes `most` threads in a group: kernels count positions in 32 bits.
 fn check(grid: Grid, group: [usize; 3], most: usize) -> Result<()> {
     let (Grid::Groups(size) | Grid::Threads(size)) = grid;
@@ -42,9 +59,7 @@ fn check(grid: Grid, group: [usize; 3], most: usize) -> Result<()> {
     if counted && threads.is_some_and(|threads| threads <= most) {
         Ok(())
     } else {
-        Err(Error::Unsupported(
-            "launches larger than the GPU takes, on Metal",
-        ))
+        Err(Error::capability(LaunchError::Size { grid, group, most }))
     }
 }
 
@@ -102,18 +117,49 @@ fn tell<'a>(
     unsafe { encoder.useResources_count_usage(first, resources.len(), MTLResourceUsage::Read) };
 }
 
+/// A validation word set by a Metal launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ValidationError {
+    /// Pick indices, order or length were invalid.
+    #[error("invalid attention picks or read length")]
+    AttentionPicks,
+    /// A read cannot address a chosen key.
+    #[error("unreadable attention pick")]
+    AttentionKey,
+    /// A full route selected an absent expert.
+    #[error("unlisted expert")]
+    UnlistedExpert,
+    /// An expert id is outside the table.
+    #[error("invalid expert pick")]
+    ExpertIndex,
+    /// The token is outside the embedding table.
+    #[error("invalid token index")]
+    Token,
+    /// The token has no entry in the n-gram map.
+    #[error("token outside n-gram map")]
+    TokenMap,
+}
+
 /// A word that a launch sets if something is wrong.
 #[derive(Clone, Debug)]
 pub struct Flag {
     word: Arc<Allocation>,
-    means: &'static str,
+    means: ValidationError,
 }
 
 impl Flag {
     /// Fails if it's set. Only once the launch has ended.
     pub fn check(&self) -> Result<()> {
         if self.word.read().iter().any(|byte| *byte != 0) {
-            return Err(Error::Backend(self.means.into()));
+            return Err(match self.means {
+                ValidationError::UnlistedExpert | ValidationError::ExpertIndex => {
+                    Error::contract(self.means)
+                }
+                ValidationError::AttentionPicks
+                | ValidationError::AttentionKey
+                | ValidationError::Token
+                | ValidationError::TokenMap => Error::mismatch(self.means),
+            });
         }
         Ok(())
     }
@@ -165,7 +211,7 @@ impl Arguments {
     }
 
     /// Adds a word that the kernel sets if what it `means` has happened. Then its batch fails.
-    pub fn flag(mut self, backend: &Backend, index: usize, means: &'static str) -> Result<Self> {
+    pub fn flag(mut self, backend: &Backend, index: usize, means: ValidationError) -> Result<Self> {
         let word = Arc::new(Allocation::new(backend, size_of::<u32>())?);
         let view = View::from(Arc::clone(&word));
         self.flag = Some(Flag { word, means });
@@ -369,7 +415,7 @@ mod tests {
             (Threads([1, 1, last + 1]), [1, 1, 1], 1024),
         ] {
             let got = check(grid, group, most);
-            assert_matches!(got, Err(Error::Unsupported(_)), "{grid:?}, {group:?}");
+            assert_matches!(got, Err(Error::Capability(_)), "{grid:?}, {group:?}");
         }
     }
 }

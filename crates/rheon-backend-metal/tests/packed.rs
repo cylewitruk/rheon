@@ -138,7 +138,8 @@ fn routes_of_other_sizes_are_near_the_cpus_and_bad_sizes_fail() {
         );
     }
     // Sizes that no route has: refused by every backend's `finish` itself, before anything is encoded.
-    let shape = |result: rheon_core::Result<()>| matches!(result, Err(rheon_core::Error::Shape(_)));
+    let shape =
+        |result: rheon_core::Result<()>| matches!(result, Err(rheon_core::Error::Mismatch(_)));
     for (experts, top) in [(EXPERTS, 0), (8, 9), ((1 << 16) + 1, 8)] {
         let params = sized(experts, top, DType::F32, None, Normalize::Always);
         let out = packed_router(&params).route(1);

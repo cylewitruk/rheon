@@ -18,7 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use group::Group;
+pub use group::{Group, SumType};
+pub use rheon_core::TransportError;
 use rheon_core::{DeviceBuffer, Frozen, Landed, Pins, Result};
 
 /// The end of a link that sends requests.
@@ -40,7 +41,7 @@ pub trait Requests: Send + Sync {
     fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize>;
 
     /// Tells the peer that no more requests come, by `until` if given, else by the link's own patience: those sent before are still
-    /// served, and one submitted after fails at once, as a link that is [lost](rheon_core::Error::Lost). Stopping again does nothing.
+    /// served, and one submitted after fails at once, as a link that is [stopped](TransportError::Stopped). Stopping again does nothing.
     fn stop(&self, until: Option<Instant>) -> Result<()>;
 
     /// Ends whatever fails with this link, at once, for `why`: a link that shares its fate with others (a set of links between several

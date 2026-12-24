@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::NonZeroUsize,
+    num::{NonZeroUsize, ParseIntError},
     sync::Arc,
 };
 
@@ -33,9 +33,86 @@ use super::{
     MixerWeights, StateOf, TermsOf, layers,
 };
 use crate::{
-    Asked, Blocking, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart, Feed, FeedBack,
-    FeedSlots, JoinSlots, Model, TokenPart, TokenSlots, Work,
+    Asked, Blocking, DecoderError, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart,
+    Feed, FeedBack, FeedSlots, JoinSlots, Model, TokenPart, TokenSlots, Work,
 };
+
+/// Training operands, product addresses and replacement records.
+#[derive(Debug, thiserror::Error)]
+pub enum TrainingError {
+    /// The term address has an invalid part index.
+    #[error("a term of no part, at {product}")]
+    Part {
+        /// Product address.
+        product: ProductKey,
+        /// Original failure.
+        source: ParseIntError,
+    },
+    /// The term address has an invalid declaration index.
+    #[error("a term of no declaration, at {product}")]
+    Declaration {
+        /// Product address.
+        product: ProductKey,
+        /// Original failure.
+        source: ParseIntError,
+    },
+    /// Draft join training is unsupported.
+    #[error("training a term of the layer that guesses' join")]
+    Join,
+    /// The lent gradient has no corresponding term.
+    #[error("a gradient lent for {name}, which no term has")]
+    Gradient {
+        /// Name in the input.
+        name: String,
+    },
+    /// Required backward wiring is missing.
+    #[error("a backward without its {operand}")]
+    Operand {
+        /// Operation input.
+        operand: &'static str,
+    },
+    /// No term exists at this product.
+    #[error("cannot {operation} a missing term at {product}")]
+    Missing {
+        /// Requested action on the term.
+        operation: &'static str,
+        /// Product address.
+        product: ProductKey,
+    },
+    /// The term has no parameters to update.
+    #[error("a term at {product} with nothing to step")]
+    NoParameters {
+        /// Product address.
+        product: ProductKey,
+    },
+    /// Two updates target one product.
+    #[error("two terms for {product}")]
+    Duplicate {
+        /// Product address.
+        product: ProductKey,
+    },
+    /// The incoming term set differs from the model.
+    #[error("terms at {extra:?}, which the model hasn't, and none at the model's {missing:?}")]
+    Products {
+        /// Unexpected products.
+        extra: Vec<String>,
+        /// Absent products.
+        missing: Vec<String>,
+    },
+    /// A term has a different addition point.
+    #[error("the term at {product} added {at:?}, not {own_at:?} as the model's")]
+    Placement {
+        /// Product address.
+        product: ProductKey,
+        /// Requested index.
+        at: AddAt,
+        /// Model addition point.
+        own_at: AddAt,
+    },
+    /// A backward cannot pass values or use several states.
+    #[error("the backward of a part that uses several states or passes values")]
+    MultiState,
+}
 
 /// The rows of each block of `blocking`, none for the whole chunk.
 const fn rows_a_block(blocking: Blocking) -> Option<NonZeroUsize> {
@@ -76,7 +153,9 @@ where
 
     fn lower_stats(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()> {
         let Block::HeadStats { block, .. } = stage.block else {
-            return Err(Error::Unsupported(stage.block.name()));
+            return Err(Error::capability(DecoderError::Block {
+                block: stage.block.name(),
+            }));
         };
         let (b, ends) = (&*self.backend, &self.loaded.ends);
         let (x, targets) = (
@@ -122,18 +201,22 @@ where
 /// Where a trained term's product is used: its part's, its declaration's, or the head's.
 fn used(product: &ProductKey) -> Result<ParamUse> {
     match product.segments() {
-        [parts, at, ..] if parts == "parts" => at
-            .parse()
-            .map(ParamUse::Part)
-            .map_err(|_| Error::InvalidConfig(format!("a term of no part, at {product}"))),
+        [parts, at, ..] if parts == "parts" => at.parse().map(ParamUse::Part).map_err(|source| {
+            Error::request(TrainingError::Part {
+                product: product.clone(),
+                source,
+            })
+        }),
         [ends, ..] if ends == "ends" => Ok(ParamUse::Ends),
-        [declared, at, ..] if declared == "declared" => at
-            .parse()
-            .map(ParamUse::Declared)
-            .map_err(|_| Error::InvalidConfig(format!("a term of no declaration, at {product}"))),
-        _ => Err(Error::Unsupported(
-            "training a term of the layer that guesses' join",
-        )),
+        [declared, at, ..] if declared == "declared" => {
+            at.parse().map(ParamUse::Declared).map_err(|source| {
+                Error::request(TrainingError::Declaration {
+                    product: product.clone(),
+                    source,
+                })
+            })
+        }
+        _ => Err(Error::capability(TrainingError::Join)),
     }
 }
 
@@ -208,10 +291,9 @@ fn give_back<'a, R, G, W>(
                 ParamKey::Term(key)
             } else {
                 let (owner, _) = owners.of(key)?.ok_or_else(|| {
-                    Error::InvalidConfig(format!(
-                        "a gradient lent for {}, which no term has",
-                        path.join(".")
-                    ))
+                    Error::contract(TrainingError::Gradient {
+                        name: path.join("."),
+                    })
                 })?;
                 owner
             };
@@ -272,8 +354,8 @@ fn gradient_of<B: Backend>(backend: &B, desc: &TensorDesc) -> Result<B::Buffer> 
 }
 
 /// Value `id` of the wiring, which the stage must have.
-fn needed(value: Option<ValueId>, what: &str) -> Result<ValueId> {
-    value.ok_or_else(|| Error::InvalidConfig(format!("a backward without its {what}")))
+fn needed(value: Option<ValueId>, what: &'static str) -> Result<ValueId> {
+    value.ok_or_else(|| Error::contract(TrainingError::Operand { operand: what }))
 }
 
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Trains<B>
@@ -308,13 +390,16 @@ where
         let mut uses = BTreeSet::new();
         for key in keys {
             let ParamKey::Term(product) = key;
-            let (record, _) = records
-                .get(product)
-                .ok_or_else(|| Error::InvalidConfig(format!("no term at {product} to train")))?;
+            let (record, _) = records.get(product).ok_or_else(|| {
+                Error::request(TrainingError::Missing {
+                    operation: "train",
+                    product: product.clone(),
+                })
+            })?;
             if T::params(record).is_empty() {
-                return Err(Error::InvalidConfig(format!(
-                    "a term at {product} with nothing to step"
-                )));
+                return Err(Error::request(TrainingError::NoParameters {
+                    product: product.clone(),
+                }));
             }
             uses.insert(used(product)?);
         }
@@ -366,7 +451,7 @@ where
         let mut new = BTreeMap::new();
         for (ParamKey::Term(product), record) in records {
             if new.insert(product.clone(), record).is_some() {
-                return Err(Error::InvalidConfig(format!("two terms for {product}")));
+                return Err(Error::request(TrainingError::Duplicate { product }));
             }
         }
         self.replace_records(new)?;
@@ -412,10 +497,12 @@ where
             .iter()
             .all(|s| Arc::ptr_eq(s.model(), &self.states))
         {
-            return Err(Error::InvalidConfig("a sequence of another model".into()));
+            return Err(Error::contract(DecoderError::Sequence));
         }
         let Block::Back(back) = &stage.block else {
-            return Err(Error::Unsupported(stage.block.name()));
+            return Err(Error::capability(DecoderError::Block {
+                block: stage.block.name(),
+            }));
         };
         let wiring = back.wiring(&stage.inputs, &stage.outputs)?;
         match &back.of {
@@ -449,9 +536,12 @@ where
         // against the one it replaces.
         let full = self.term_records()?;
         for (product, record) in &records {
-            let (old, _) = full
-                .get(product)
-                .ok_or_else(|| Error::InvalidConfig(format!("no term at {product} to replace")))?;
+            let (old, _) = full.get(product).ok_or_else(|| {
+                Error::request(TrainingError::Missing {
+                    operation: "replace",
+                    product: product.clone(),
+                })
+            })?;
             T::fits_as(record, old)?;
         }
         // Then the visit that replaces, whose visitor never fails, so neither does the visit.
@@ -502,16 +592,16 @@ where
         let extra = names(read.keys().filter(|p| !own.contains_key(*p)).collect());
         let missing = names(own.keys().filter(|p| !read.contains_key(*p)).collect());
         if !extra.is_empty() || !missing.is_empty() {
-            return Err(Error::InvalidConfig(format!(
-                "terms at {extra:?}, which the model hasn't, and none at the model's {missing:?}"
-            )));
+            return Err(Error::request(TrainingError::Products { extra, missing }));
         }
         for (product, (_, at)) in &read {
             let (_, own_at) = own[product];
             if *at != own_at {
-                return Err(Error::InvalidConfig(format!(
-                    "the term at {product} added {at:?}, not {own_at:?} as the model's"
-                )));
+                return Err(Error::request(TrainingError::Placement {
+                    product: product.clone(),
+                    at: *at,
+                    own_at,
+                }));
             }
         }
         let records = read
@@ -550,7 +640,12 @@ where
         let ParamKey::Term(product) = key;
         let records = self.term_records()?;
         let found = records.get(product).map(|(record, _)| *record);
-        found.ok_or_else(|| Error::InvalidConfig(format!("no term at {product}")))
+        found.ok_or_else(|| {
+            Error::request(TrainingError::Missing {
+                operation: "read",
+                product: product.clone(),
+            })
+        })
     }
 
     /// The backward of part `sublayer`'s mixer.
@@ -566,9 +661,7 @@ where
             return Err(super::other_kind(sublayer));
         };
         let ([used], Passing::NONE) = (&mixer.states[..], mixer.passing()) else {
-            return Err(Error::Unsupported(
-                "the backward of a part that uses several states or passes values",
-            ));
+            return Err(Error::capability(TrainingError::MultiState));
         };
         let Work::Mixer(terms) = self.part_terms(sublayer)? else {
             return Err(super::other_kind(sublayer));
@@ -860,7 +953,7 @@ where
                 )?;
                 cx.values.bind(at, Bound::Buffer(dstreams))
             }
-            _ => Err(Error::Unsupported(of.name())),
+            _ => Err(Error::capability(DecoderError::Block { block: of.name() })),
         }
     }
 }

@@ -331,7 +331,7 @@ fn a_step_whose_rows_see_no_more_blocks_than_they_keep_asks_nothing_of_the_index
 
         // A step whose last row ranks uses them.
         let refused = run_with(&case, i.topk, (&[], fits + 1), wrong);
-        assert_matches!(refused, Err(Error::Shape(_)), "{t:?}");
+        assert_matches!(refused, Err(Error::Mismatch(_)), "{t:?}");
     }
 }
 

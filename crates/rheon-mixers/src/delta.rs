@@ -12,6 +12,28 @@ use crate::{
     Mixer, MixerLayer, MixerSlots, Passed, UsedStates, one_use, one_use_mut, passes_nothing,
 };
 
+/// Gated delta configuration and state access.
+#[derive(Debug, thiserror::Error)]
+pub enum DeltaLayerError {
+    /// The layer must write its own state.
+    #[error("gated delta attention that doesn't write its own state")]
+    Effect,
+    /// The state layout differs from the layer settings.
+    #[error("gated delta attention of {params:?} with a state of {state:?}")]
+    Mismatch {
+        /// Supplied settings.
+        params: GatedDeltaParams,
+        /// Supplied state settings.
+        state: RecurrentParams,
+    },
+    /// The step has no writable state.
+    #[error("delta attention without its state to write")]
+    MissingState,
+    /// The step uses a different state kind.
+    #[error("a step of another state")]
+    StateKind,
+}
+
 /// Gated delta attention, over a [`Recurrent`] state of its window and its state, in that order.
 #[derive(Clone, Copy, Debug)]
 pub struct GatedDelta;
@@ -66,15 +88,13 @@ where
         let &(state, effect) = one_use(states)?;
         passes_nothing(passing)?;
         if effect != Effect::Writes {
-            return Err(Error::InvalidConfig(
-                "gated delta attention that doesn't write its own state".into(),
-            ));
+            return Err(Error::request(DeltaLayerError::Effect));
         }
         if *state != params.state()? {
-            return Err(Error::InvalidConfig(format!(
-                "gated delta attention of {:?} with a state of {state:?}",
-                params.params
-            )));
+            return Err(Error::request(DeltaLayerError::Mismatch {
+                params: params.params,
+                state: state.clone(),
+            }));
         }
         Ok(())
     }
@@ -125,13 +145,11 @@ where
 /// A sequence's state of delta attention, as the stage that writes it holds it: the window and recurrence kept, and the step's.
 pub fn delta_state<B: Backend>(held: Held<'_, B, Recurrent>) -> Result<DeltaState<'_, B>> {
     let (Access::Write(step), [window, state]) = (held.step, &held.kept.tensors[..]) else {
-        return Err(Error::InvalidConfig(
-            "delta attention without its state to write".into(),
-        ));
+        return Err(Error::contract(DeltaLayerError::MissingState));
     };
     let every_row = step.every_row;
     let [next_window, next_state] = &mut step.tensors[..] else {
-        return Err(Error::InvalidConfig("a step of another state".into()));
+        return Err(Error::contract(DeltaLayerError::StateKind));
     };
     Ok(DeltaState {
         rows: held.at.rows,

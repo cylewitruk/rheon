@@ -1200,7 +1200,7 @@ fn a_dense_read_and_its_backward_refuse_weights_other_than_wide() {
     let queue = b.new_queue().unwrap();
     let mut batch = queue.batch();
     let refused = |r: rheon_core::Result<()>| {
-        assert_matches!(r, Err(rheon_core::Error::Unsupported(_)));
+        assert_matches!(r, Err(rheon_core::Error::Capability(_)));
     };
     let dy = empty(&TensorDesc::new(DType::F32, [1, 2 * blocks::D]));
     for weighting in weighings {

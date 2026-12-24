@@ -255,7 +255,7 @@ fn products_without_rounded_inputs_or_transposed_are_those_of_the_decoded_matrix
         );
         // Rounded weights are refused when the product is encoded.
         let refused = encode(&rounds, DType::BF16, WeightArithmetic::Rounded, false, &x);
-        assert_matches!(refused, Err(Error::Unsupported(_)), "{name}");
+        assert_matches!(refused, Err(Error::Capability(_)), "{name}");
     }
 }
 
@@ -302,7 +302,7 @@ fn rows_and_shards_of_block_matrices_load_as_those_rows() {
     }
     assert_matches!(
         loader.rows(name, [40, 64], &[0..1, 3..4]),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
 }
 

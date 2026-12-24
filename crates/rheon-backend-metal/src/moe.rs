@@ -28,6 +28,17 @@ use crate::{
     memory::View,
 };
 
+/// A Metal expert launch cannot use the supplied route.
+#[derive(Debug, thiserror::Error)]
+pub enum ExpertError {
+    /// The router cannot normalize a single pick.
+    #[error("a single pick divided by its weight")]
+    Normalize,
+    /// The arena offset requires a full word.
+    #[error("a place without its word")]
+    Place,
+}
+
 /// The kernels' constants: whether a combine adds outputs as they are, and whether it adds a shared row.
 const COMBINE_ADDED: usize = 370;
 const COMBINE_SHARED: usize = 371;
@@ -153,7 +164,7 @@ impl MoeRouter for Backend {
         let scalar = Scalar::new(params.dtype)?;
         let rows = check_router(params, weights, x, out)?;
         if params.top == 1 && params.normalizes() {
-            return Err(Error::Unsupported("a single pick divided by its weight"));
+            return Err(Error::capability(ExpertError::Normalize));
         }
         let (hidden, experts) = (params.hidden, params.experts);
         let size = Size {
@@ -439,7 +450,7 @@ fn combine(
         Some(placed) if placed.place.byte_len() >= 4 => {
             placed.arena.byte_len() / dtype.size_bytes()
         }
-        Some(_) => return Err(Error::Shape("a place without its word".into())),
+        Some(_) => return Err(Error::mismatch(ExpertError::Place)),
         None => 0,
     };
     let all = parts.iter().map(|p| p.picks).chain(placed.map(|p| p.picks));
@@ -928,7 +939,7 @@ mod tests {
             experts,
             &mut out,
         );
-        assert_matches!(got, Err(Error::Unsupported(_)));
+        assert_matches!(got, Err(Error::Capability(_)));
         assert!(batch.steps.is_empty());
         assert!(!slots.iter().any(Slot::is_busy));
     }
@@ -956,7 +967,7 @@ mod tests {
                     &mut out,
                 )?;
                 if fails {
-                    return Err(Error::Backend("later".into()));
+                    return Err(Error::Abandoned);
                 }
                 Ok(())
             });
@@ -1121,7 +1132,7 @@ mod tests {
         let held = (batch.steps.len(), batch.leases.len());
         backend.kernels.break_kernel("combine");
         let (done, undone) = call(&mut batch);
-        assert_matches!(done, Err(Error::Backend(_)));
+        assert_matches!(done, Err(Error::Operation(_)));
         assert_eq!((batch.steps.len(), batch.leases.len()), held);
         assert!(!undone.iter().any(Slot::is_busy));
         queue.commit(batch).wait_host().unwrap();

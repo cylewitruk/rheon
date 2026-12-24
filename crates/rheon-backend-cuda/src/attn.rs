@@ -10,15 +10,18 @@ use rheon_core::{
 use rheon_layers::{
     attn::{
         Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickOrder,
-        PickedReads, PickedSource, Rotate, RotateParams, ScoreStep, Sources, Span, UNPICKED,
-        Unrotate, Weighting, check_attend, check_attend_picked, check_rotate, range_picks,
+        PickedReads, PickedSource, Rotate, RotateParams, ScoreStep, Sources, Span, Unrotate,
+        Weighting, check_attend, check_attend_picked, check_rotate, range_picks,
     },
     base::load,
 };
 
 use crate::{
     Backend, Batch, Buffer, Candidate,
-    base::{Check, Element, Family, launch_over, launch_warps, native, record, u64_of, unary_args},
+    base::{
+        Check, Element, Family, OperandError, launch_over, launch_warps, native, record, u64_of,
+        unary_args,
+    },
     kernels::{Arg, Launch},
     latent,
     matrix::Kind,
@@ -31,6 +34,23 @@ const ROTATE: Family = Family::new("rotate_f32", "rotate_bf16");
 const ATTEND_WEIGHTS: Family = Family::new("attend_weights_f32", "attend_weights_bf16");
 const ATTEND_VALUES: Family = Family::new("attend_values_f32", "attend_values_bf16");
 
+/// The CUDA attention kernel cannot use these keys or picks.
+#[derive(Debug, thiserror::Error)]
+pub enum AttentionError {
+    /// Too many keys for the kernel.
+    #[error("too many keys to read")]
+    Keys,
+    /// The step count exceeds the kernel index type.
+    #[error("{count} attention steps exceed the index range")]
+    Steps {
+        /// Number of entries.
+        count: usize,
+    },
+    /// Staged latent attention requires replay arithmetic.
+    #[error("a staged latent read, which replays another engine's rounding, on CUDA")]
+    Staged,
+}
+
 /// How a step changes a score, as the kernels name it.
 const EACH: u32 = 0;
 const OFFSET: u32 = 1;
@@ -38,7 +58,7 @@ const DISTANCE: u32 = 2;
 
 /// A call that needs more than memory can number.
 pub fn too_many() -> Error {
-    Error::Shape("too many keys to read".into())
+    Error::mismatch(AttentionError::Keys)
 }
 
 fn u32_of(n: usize) -> Result<u32> {
@@ -211,7 +231,8 @@ fn score_steps(
     steps: &mut Vec<Step>,
 ) -> Result<Vec<Arg>> {
     let count = combining.steps.len();
-    let steps_arg = u32::try_from(count).map_err(|_| Error::Shape("too many steps".into()))?;
+    let steps_arg =
+        u32::try_from(count).map_err(|_| Error::mismatch(AttentionError::Steps { count }))?;
     let (mut kinds, mut codes, mut limits, mut settings) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let per_head = backend.alloc(&TensorDesc::new(DType::F32, [count.max(1), heads]))?;
@@ -564,16 +585,11 @@ impl AttendPicked for Backend {
         let latent = match combining.weighting {
             Weighting::Wide | Weighting::Blocks { .. } => false,
             Weighting::Once { profile } => {
-                native(
-                    profile,
-                    "a latent read that replays another engine's rounding",
-                )?;
+                native(profile, OperandError::ReplayAttention)?;
                 true
             }
             Weighting::Staged => {
-                return Err(Error::Unsupported(
-                    "a staged latent read, which replays another engine's rounding, on CUDA",
-                ));
+                return Err(Error::capability(AttentionError::Staged));
             }
         };
         let widths = params.widths()?;
@@ -714,7 +730,7 @@ impl<'a> BlockRow<'a> {
 
 impl Picked {
     /// Fails the batch if a row of picks names a place that isn't held or is after the row, isn't in its source's order or names a
-    /// place twice, or names one after [`UNPICKED`].
+    /// place twice, or names one after [`UNPICKED`](rheon_layers::attn::UNPICKED).
     pub fn run(&self) -> Result<()> {
         let words = (self.sources.iter())
             .map(|source| {
@@ -786,7 +802,7 @@ fn le_bytes<V: Word>(values: &[V]) -> Vec<u8> {
 
 impl Reads {
     /// Adds a row's `picks` of sequence `s` to its ranges, a run of adjacent ones a range, the row at `place`: places of the sequence's
-    /// held keys in `order`, none after the row, then [`UNPICKED`]. Returns how many there are.
+    /// held keys in `order`, none after the row, then [`UNPICKED`](rheon_layers::attn::UNPICKED). Returns how many there are.
     fn add_picks(
         &mut self,
         picks: &[u32],
@@ -794,25 +810,7 @@ impl Reads {
         s: &Held,
         order: PickOrder,
     ) -> Result<usize> {
-        let mut picks = picks.iter().copied();
-        let mut places = Vec::new();
-        for pick in picks.by_ref().take_while(|&p| p != UNPICKED) {
-            let at = usize::try_from(pick).ok();
-            let fits =
-                |p: &usize| p.checked_sub(s.first).is_some_and(|i| i < s.keys) && *p <= place;
-            let Some(at) = at.filter(fits) else {
-                return Err(Error::Shape(format!("row {place} picks {pick}")));
-            };
-            places.push(at);
-        }
-        if picks.any(|p| p != UNPICKED) {
-            return Err(Error::Shape(format!("row {place} picks after its last")));
-        }
-        if !order.holds(&places, place) {
-            return Err(Error::Shape(format!(
-                "row {place} picks {places:?}, not each once in {order:?}"
-            )));
-        }
+        let places = order.validate_row(picks.iter().copied(), place, s.first, s.keys)?;
         let mut last: Option<usize> = None;
         for &at in &places {
             let index = at - s.first;

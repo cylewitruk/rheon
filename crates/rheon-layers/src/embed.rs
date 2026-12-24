@@ -2,9 +2,80 @@
 //!
 //! `T` is the activation type; `T(…)` rounds to it and everything else is `f32`.
 
+use std::collections::TryReserveError;
+
 use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Result, TensorDesc};
 
 use crate::base::KeptTensor;
+
+/// N-gram tables, history and stream gate widths.
+#[derive(Debug, thiserror::Error)]
+pub enum EmbeddingError {
+    /// The table size vector cannot be reserved.
+    #[error("cannot reserve {count} tables")]
+    Allocation {
+        /// Number of entries.
+        count: usize,
+        /// Original failure.
+        source: TryReserveError,
+    },
+    /// The search for table sizes exhausted the integer range.
+    #[error("primes after {base}")]
+    Prime {
+        /// Lower bound of the table size search.
+        base: u64,
+    },
+    /// The table count is invalid.
+    #[error("{tables} tables of n-grams of {n}")]
+    Count {
+        /// Tables per n-gram length.
+        tables: usize,
+        /// Maximum n-gram length.
+        n: usize,
+    },
+    /// The total number of rows overflows.
+    #[error("tables of {sizes:?}")]
+    Sizes {
+        /// Operand dimensions.
+        sizes: Vec<u64>,
+    },
+    /// A hash can address a row outside its tables.
+    #[error("tables of {rows} rows, which a hash of sizes {sizes:?} at {offsets:?} reads past")]
+    Tables {
+        /// Number of rows.
+        rows: u64,
+        /// Operand dimensions.
+        sizes: Vec<u64>,
+        /// Table starting offsets.
+        offsets: Vec<u64>,
+    },
+    /// The hash settings disagree.
+    #[error("invalid hash {hash:?}")]
+    Hash {
+        /// Hash settings.
+        hash: NGramHash,
+    },
+    /// History spans do not cover the input.
+    #[error("{total} rows of sequences for {rows}")]
+    Sequences {
+        /// Combined row count.
+        total: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The stream gate width is zero or overflows.
+    #[error("a gate of {params:?}")]
+    Gate {
+        /// Supplied settings.
+        params: GateParams,
+    },
+    /// The keyed gate width is zero or overflows.
+    #[error("a gate of {params:?}")]
+    Keyed {
+        /// Supplied settings.
+        params: KeyedParams,
+    },
+}
 
 /// The `count` primes from `base` on, after the first `skip` of them: the sizes of tables that each take the smallest primes from `base`
 /// on that no table before them took.
@@ -12,7 +83,7 @@ pub fn prime_sizes(base: u64, skip: usize, count: usize) -> Result<Vec<u64>> {
     let mut sizes = Vec::new();
     sizes
         .try_reserve_exact(count)
-        .map_err(|e| Error::InvalidConfig(format!("{count} tables: {e}")))?;
+        .map_err(|e| Error::backend(EmbeddingError::Allocation { count, source: e }))?;
     let (mut candidate, mut seen) = (base, 0);
     while sizes.len() < count {
         if prime(candidate) {
@@ -23,7 +94,7 @@ pub fn prime_sizes(base: u64, skip: usize, count: usize) -> Result<Vec<u64>> {
         }
         candidate = candidate
             .checked_add(1)
-            .ok_or_else(|| Error::InvalidConfig(format!("primes after {base}")))?;
+            .ok_or_else(|| Error::request(EmbeddingError::Prime { base }))?;
     }
     Ok(sizes)
 }
@@ -80,16 +151,17 @@ impl NGramHash {
         (fill, stop): (u32, Option<u32>),
     ) -> Result<(Self, u64)> {
         let count = n.checked_sub(1).and_then(|m| m.checked_mul(tables));
-        let count = count
-            .ok_or_else(|| Error::InvalidConfig(format!("{tables} tables of n-grams of {n}")))?;
+        let count = count.ok_or_else(|| Error::request(EmbeddingError::Count { tables, n }))?;
         let sizes = prime_sizes(from, skip, count)?;
         let mut offsets = Vec::with_capacity(count);
         let mut rows: u64 = 0;
         for size in &sizes {
             offsets.push(rows);
-            rows = rows
-                .checked_add(*size)
-                .ok_or_else(|| Error::InvalidConfig(format!("tables of {sizes:?}")))?;
+            rows = rows.checked_add(*size).ok_or_else(|| {
+                Error::request(EmbeddingError::Sizes {
+                    sizes: sizes.clone(),
+                })
+            })?;
         }
         let hash = Self {
             n,
@@ -147,10 +219,11 @@ impl NGramHash {
             (self.offsets.iter().zip(&self.sizes)).map(|(offset, size)| offset.checked_add(*size));
         let within = |end: Option<u64>| end.is_some_and(|end| end <= rows);
         if self.offsets.len() != self.sizes.len() || !ends.all(within) {
-            return Err(Error::Shape(format!(
-                "tables of {rows} rows, which a hash of sizes {:?} at {:?} reads past",
-                self.sizes, self.offsets
-            )));
+            return Err(Error::mismatch(EmbeddingError::Tables {
+                rows,
+                sizes: self.sizes.clone(),
+                offsets: self.offsets.clone(),
+            }));
         }
         Ok(())
     }
@@ -173,7 +246,7 @@ impl NGramHash {
         if ok {
             Ok(())
         } else {
-            Err(Error::Shape(format!("a hash of {self:?}")))
+            Err(Error::mismatch(EmbeddingError::Hash { hash: self.clone() }))
         }
     }
 }
@@ -216,9 +289,7 @@ pub fn check_ngram_ids<B: Backend>(
         total = total.saturating_add(s.rows);
     }
     if total != rows {
-        return Err(Error::Shape(format!(
-            "{total} rows of sequences for {rows}"
-        )));
+        return Err(Error::mismatch(EmbeddingError::Sequences { total, rows }));
     }
     Ok(())
 }
@@ -259,7 +330,7 @@ pub fn check_stream_gate<B: Backend>(
     out: &B::Buffer,
 ) -> Result<()> {
     let width = params.streams.checked_mul(params.hidden).filter(|&w| w > 0);
-    let width = width.ok_or_else(|| Error::Shape(format!("a gate of {params:?}")))?;
+    let width = width.ok_or_else(|| Error::mismatch(EmbeddingError::Gate { params: *params }))?;
     let rows = TensorDesc::count_rows(params.dtype, width, keys.byte_len())?;
     for (buffer, width) in [(streams, width), (value, params.hidden), (out, width)] {
         TensorDesc::new(params.dtype, [rows, width]).check_bytes(buffer.byte_len())?;
@@ -308,7 +379,7 @@ pub fn check_keyed_gate<B: Backend>(
     out: &B::Buffer,
 ) -> Result<usize> {
     let width = params.streams.checked_mul(params.width).filter(|&w| w > 0);
-    let width = width.ok_or_else(|| Error::Shape(format!("a gate of {params:?}")))?;
+    let width = width.ok_or_else(|| Error::mismatch(EmbeddingError::Keyed { params: *params }))?;
     let rows = TensorDesc::count_rows(params.dtype, width, streams.byte_len())?;
     TensorDesc::new(DType::F32, [params.streams, params.width]).check_bytes(weights.byte_len())?;
     TensorDesc::new(params.dtype, [rows, width + params.width]).check_bytes(keyed.byte_len())?;

@@ -59,7 +59,7 @@ fn parts_of_a_pinned_buffer_are_its_bytes() {
     assert_eq!(part.to_bytes(), from.to_bytes());
     for range in [0..0, 2..10, len - 4..len + 4] {
         // SAFETY: as above; nothing is made of these.
-        assert_matches!(unsafe { pinned.part(range, None) }, Err(Error::Shape(_)));
+        assert_matches!(unsafe { pinned.part(range, None) }, Err(Error::Mismatch(_)));
     }
 }
 

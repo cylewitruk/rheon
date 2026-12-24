@@ -1408,7 +1408,7 @@ fn heads_together_give_the_same_bytes_split_any_way_and_with_scores_once() {
                     None,
                     (weighting, ReadForm::Heads { splits: 1 }),
                 );
-                assert_matches!(refused, Err(Error::Unsupported(_)));
+                assert_matches!(refused, Err(Error::Capability(_)));
                 continue;
             }
             let first = read(ReadForm::Heads { splits: 1 });
@@ -1650,7 +1650,7 @@ fn keys_too_wide_for_threadgroup_memory_read_as_their_fallback_alone_and_in_a_ba
                 None,
                 (weighting, ReadForm::Heads { splits: 1 }),
             );
-            assert_matches!(refused, Err(Error::Unsupported(_)));
+            assert_matches!(refused, Err(Error::Capability(_)));
         }
     }
 }

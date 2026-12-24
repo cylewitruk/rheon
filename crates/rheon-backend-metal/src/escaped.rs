@@ -11,6 +11,28 @@ use crate::{
     memory::{Allocation, View},
 };
 
+/// The escaped matrix cannot be decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum EscapeError {
+    /// The exception count exceeds 32 bits.
+    #[error("{escapes} escapes")]
+    Count {
+        /// Exception count.
+        escapes: usize,
+    },
+    /// The exception kernel requires bf16 weights.
+    #[error("an escaped matrix of another type than bf16")]
+    Scalar,
+    /// The decoded weights exceed the address space.
+    #[error("[{rows}, {cols}] escaped matrix exceeds address space")]
+    Size {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+}
+
 /// The function constant of the escaped kernels bound directly that says the matrix has escapes, which are then bound.
 const ESCAPES_BOUND: usize = 362;
 
@@ -26,7 +48,7 @@ impl Parts {
     pub fn new(views: [View; 6], [rows, cols]: [usize; 2], escapes: usize) -> Result<Self> {
         escaped::parts(rows, cols, escapes)?;
         let count =
-            u32::try_from(escapes).map_err(|_| Error::Shape(format!("{escapes} escapes")))?;
+            u32::try_from(escapes).map_err(|_| Error::mismatch(EscapeError::Count { escapes }))?;
         Ok(Self { views, count })
     }
 
@@ -132,13 +154,16 @@ pub unsafe fn decoded(
     parts: &Parts,
 ) -> Result<View> {
     if shape.scalar != Scalar::Bf16 {
-        return Err(Error::Shape(
-            "an escaped matrix of another type than bf16".into(),
-        ));
+        return Err(Error::mismatch(EscapeError::Scalar));
     }
     let bytes = (shape.rows.checked_mul(shape.cols))
         .and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| Error::Shape(format!("{shape:?}")))?;
+        .ok_or_else(|| {
+            Error::mismatch(EscapeError::Size {
+                rows: shape.rows,
+                cols: shape.cols,
+            })
+        })?;
     let out = View::from(std::sync::Arc::new(Allocation::new(backend, bytes)?));
     let arguments = parts
         .bound(Arguments::default())

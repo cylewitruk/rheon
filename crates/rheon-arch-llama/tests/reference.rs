@@ -563,7 +563,7 @@ fn a_sequence_of_another_model_is_refused() {
         )
         .unwrap();
     let outcome = step.encode(&plan, &Arch(&model), &mut values, &[&sequence]);
-    assert_matches!(outcome, Err(Error::InvalidConfig(_)));
+    assert_matches!(outcome, Err(Error::Contract(_)));
 }
 
 #[test]

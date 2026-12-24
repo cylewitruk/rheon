@@ -69,9 +69,9 @@ pub fn failed_read_leaves_output_untouched_and_propagates<B: ReadBack>(device: &
     (device.copy)(&mut third, &two, &mut other).unwrap();
     let unrelated = queue.commit(third);
 
-    read.complete(Err(Error::Backend("short read".into())));
-    assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Backend(_)));
-    assert_matches!(downstream.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Backend(_)));
+    read.complete(Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into())));
+    assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Io(_)));
+    assert_matches!(downstream.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Io(_)));
     unrelated.wait_host().unwrap();
     assert_eq!(read_bytes(backend, &out), [0]);
     assert_eq!(read_bytes(backend, &other), [2]);
@@ -89,7 +89,7 @@ pub fn a_failure_midway_keeps_what_ran_and_skips_the_rest<B: ReadBack>(device: &
     batch.wait(&loaded);
     (device.copy)(&mut batch, &one, &mut after).unwrap();
     let done = queue.commit(batch);
-    read.complete(Err(Error::Backend("short read".into())));
+    read.complete(Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into())));
     assert_matches!(done.wait_host(), Err(Error::Upstream(_)));
     assert_eq!(read_bytes(backend, &before), [1]);
     assert_eq!(read_bytes(backend, &after), [0]);
@@ -218,7 +218,7 @@ pub fn copies_need_buffers_of_one_size_and_may_be_empty<B: ReadBack>(device: &De
     let mut batch = queue.batch();
     assert_matches!(
         (device.copy)(&mut batch, &from, &mut to),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
     let nothing = upload_bytes(backend, &[]);
     let mut also_nothing = backend.alloc(&desc(0)).unwrap();

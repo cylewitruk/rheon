@@ -4,7 +4,7 @@
 //! recognised by id, never by spelling: text the model spells in ordinary tokens is content. A family gives it the grammar inside a
 //! call ([`Grammar`]) and its whitespace rule ([`Trim`]).
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, fmt};
 
 use rheon_tokens::{Decoder, Tokens};
 use serde_json::{Map, Value};
@@ -38,6 +38,96 @@ pub enum Event {
     Phase(Phase),
 }
 
+/// A diagnostic on a completed tool call. The reader keeps the call and its raw arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    /// The model named a tool that was not offered.
+    UnknownTool(String),
+    /// The grammar could not convert an argument, so its raw text was kept.
+    Argument {
+        /// Argument name.
+        key: String,
+        /// Diagnostic supplied by the family's converter.
+        reason: String,
+    },
+    /// The arguments did not conform to the tool's schema.
+    Schema {
+        /// Property or array path, empty for the whole object.
+        path: String,
+        /// Failed constraint.
+        violation: Violation,
+    },
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownTool(name) => write!(f, "no tool named {name:?} was offered"),
+            Self::Argument { key, reason } => write!(f, "argument {key:?}: {reason}"),
+            Self::Schema { path, violation } => {
+                if !path.is_empty() {
+                    write!(f, "{path}: ")?;
+                }
+                violation.fmt(f)
+            }
+        }
+    }
+}
+
+/// A failed constraint in a tool parameter schema.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum Violation {
+    /// None of the allowed types matched.
+    #[error("{value} isn't of type {expected}")]
+    Type {
+        /// Supplied value.
+        value: Value,
+        /// Allowed type names.
+        expected: String,
+    },
+    /// The value was not listed.
+    #[error("{value} isn't one of {choices}")]
+    Enum {
+        /// Supplied value.
+        value: Value,
+        /// Allowed choices.
+        choices: Value,
+    },
+    /// The constant differed.
+    #[error("{value} isn't {expected}")]
+    Constant {
+        /// Supplied value.
+        value: Value,
+        /// Required constant.
+        expected: Value,
+    },
+    /// No alternative matched.
+    #[error("{0} fits none of its `anyOf`")]
+    AnyOf(Value),
+    /// The number of matching alternatives differed from one.
+    #[error("{value} fits {count} of its `oneOf`, not exactly one")]
+    OneOf {
+        /// Supplied value.
+        value: Value,
+        /// Matching alternatives.
+        count: usize,
+    },
+    /// The number or string violated a bound.
+    #[error("{value} is outside its `{keyword}`")]
+    Bound {
+        /// Supplied value.
+        value: Value,
+        /// Schema keyword.
+        keyword: &'static str,
+    },
+    /// A property was missing.
+    #[error("missing required {0:?}")]
+    Required(String),
+    /// An undeclared property was supplied.
+    #[error("not a declared property")]
+    Extra,
+}
+
 /// A read call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
@@ -51,7 +141,7 @@ pub struct Call {
     pub raw: Vec<(String, String)>,
     /// What validation found, against the offered tools: an unknown name, a missing argument, a value against its schema, a value
     /// that didn't convert. The call is kept as read.
-    pub problems: Vec<String>,
+    pub problems: Vec<Problem>,
 }
 
 impl Call {
@@ -197,18 +287,23 @@ pub struct Tags {
     pub call: (u32, u32),
 }
 
+/// Tool name and argument pairs in the original order, before conversion.
+pub type RawCall = (String, Vec<(String, String)>);
+
 /// A family's grammar inside a call, and its rule for the types of arguments.
 pub trait Grammar {
+    /// The family's syntax error for a malformed tool call.
+    type ParseError: std::error::Error;
+
+    /// The family's error for an unrepresentable argument.
+    type ValueError: std::error::Error;
+
     /// The call's name and its arguments' raw text, from the ids between the call's opening and closing tokens.
-    fn parse(
-        &self,
-        tokens: &Tokens,
-        ids: &[u32],
-    ) -> Result<(String, Vec<(String, String)>), String>;
+    fn parse(&self, tokens: &Tokens, ids: &[u32]) -> Result<RawCall, Self::ParseError>;
 
     /// An argument's value from its raw text, by the family's rule, given its schema if the tool offers one; `Err` keeps the raw
     /// text, saying why.
-    fn convert(&self, raw: &str, schema: Option<&Value>) -> Result<Value, String>;
+    fn convert(&self, raw: &str, schema: Option<&Value>) -> Result<Value, Self::ValueError>;
 }
 
 /// How a family treats whitespace at the edges of a part when reading it back.
@@ -340,13 +435,13 @@ impl<'t, G: Grammar> Tagged<'t, G> {
         match self.grammar.parse(self.tokens, ids) {
             Err(reason) => Event::Malformed {
                 raw: raw_text(),
-                reason,
+                reason: reason.to_string(),
             },
             Ok((name, raw)) => {
                 let tool = self.tools.iter().find(|tool| tool.name == name);
                 let mut problems = Vec::new();
                 if tool.is_none() {
-                    problems.push(format!("no tool named {name:?} was offered"));
+                    problems.push(Problem::UnknownTool(name.clone()));
                 }
                 let parameters = tool.and_then(|tool| tool.function.get("parameters"));
                 let properties = parameters.and_then(|p| p.get("properties"));
@@ -354,7 +449,10 @@ impl<'t, G: Grammar> Tagged<'t, G> {
                 for (key, text) in &raw {
                     let schema = properties.and_then(|p| p.get(key));
                     let value = self.grammar.convert(text, schema).unwrap_or_else(|reason| {
-                        problems.push(format!("argument {key:?}: {reason}"));
+                        problems.push(Problem::Argument {
+                            key: key.clone(),
+                            reason: reason.to_string(),
+                        });
                         Value::String(text.clone())
                     });
                     arguments.insert(key.clone(), value);
@@ -378,18 +476,17 @@ impl<'t, G: Grammar> Tagged<'t, G> {
 /// What doesn't fit `schema` in `value`, by the JSON Schema keywords tools commonly use: `type`, `enum`, `const`, `anyOf` and
 /// `oneOf`, an object's `properties`, `required` and `additionalProperties: false`, an array's `items`, number bounds and string
 /// lengths. Others aren't checked.
-fn against(schema: &Value, value: &Value) -> Vec<String> {
+fn against(schema: &Value, value: &Value) -> Vec<Problem> {
     let mut problems = Vec::new();
     check(schema, value, "", &mut problems);
     problems
 }
 
-fn check(schema: &Value, value: &Value, at: &str, problems: &mut Vec<String>) {
-    let mut fail = |what: String| {
-        problems.push(if at.is_empty() {
-            what
-        } else {
-            format!("{at}: {what}")
+fn check(schema: &Value, value: &Value, at: &str, problems: &mut Vec<Problem>) {
+    let mut fail = |violation| {
+        problems.push(Problem::Schema {
+            path: at.to_owned(),
+            violation,
         });
     };
     let types: Vec<&str> = match schema.get("type") {
@@ -398,21 +495,27 @@ fn check(schema: &Value, value: &Value, at: &str, problems: &mut Vec<String>) {
         _ => Vec::new(),
     };
     if !types.is_empty() && !types.iter().any(|name| fits(name, value)) {
-        fail(format!("{value} isn't of type {}", types.join(" or ")));
+        fail(Violation::Type {
+            value: value.clone(),
+            expected: types.join(" or "),
+        });
         return;
     }
     if let Some(choices) = schema.get("enum").and_then(Value::as_array)
         && !choices.iter().any(|choice| same(choice, value))
     {
-        fail(format!(
-            "{value} isn't one of {}",
-            Value::Array(choices.clone())
-        ));
+        fail(Violation::Enum {
+            value: value.clone(),
+            choices: Value::Array(choices.clone()),
+        });
     }
     if let Some(constant) = schema.get("const")
         && !same(constant, value)
     {
-        fail(format!("{value} isn't {constant}"));
+        fail(Violation::Constant {
+            value: value.clone(),
+            expected: constant.clone(),
+        });
     }
     let matching = |key: &str| {
         schema.get(key).and_then(Value::as_array).map(|choices| {
@@ -423,17 +526,21 @@ fn check(schema: &Value, value: &Value, at: &str, problems: &mut Vec<String>) {
         })
     };
     if matching("anyOf") == Some(0) {
-        fail(format!("{value} fits none of its `anyOf`"));
+        fail(Violation::AnyOf(value.clone()));
     }
     if let Some(count) = matching("oneOf")
         && count != 1
     {
-        fail(format!(
-            "{value} fits {count} of its `oneOf`, not exactly one"
-        ));
+        fail(Violation::OneOf {
+            value: value.clone(),
+            count,
+        });
     }
     for broken in bounds(schema, value) {
-        fail(format!("{value} is outside its `{broken}`"));
+        fail(Violation::Bound {
+            value: value.clone(),
+            keyword: broken,
+        });
     }
     check_inside(schema, value, at, problems);
 }
@@ -544,7 +651,7 @@ fn same(a: &Value, b: &Value) -> bool {
 }
 
 /// What doesn't fit inside an object (its required and declared properties) or an array (its items).
-fn check_inside(schema: &Value, value: &Value, at: &str, problems: &mut Vec<String>) {
+fn check_inside(schema: &Value, value: &Value, at: &str, problems: &mut Vec<Problem>) {
     let path = |key: &str| {
         if at.is_empty() {
             key.to_owned()
@@ -562,21 +669,20 @@ fn check_inside(schema: &Value, value: &Value, at: &str, problems: &mut Vec<Stri
             .filter_map(Value::as_str)
         {
             if !map.contains_key(key) {
-                problems.push(format!(
-                    "{}missing required {key:?}",
-                    if at.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{at}: ")
-                    }
-                ));
+                problems.push(Problem::Schema {
+                    path: at.to_owned(),
+                    violation: Violation::Required(key.to_owned()),
+                });
             }
         }
         for (key, item) in map {
             match properties.and_then(|p| p.get(key)) {
                 Some(schema) => check(schema, item, &path(key), problems),
                 None if schema.get("additionalProperties") == Some(&Value::Bool(false)) => {
-                    problems.push(format!("{}: not a declared property", path(key)));
+                    problems.push(Problem::Schema {
+                        path: path(key),
+                        violation: Violation::Extra,
+                    });
                 }
                 None => {}
             }
@@ -716,24 +822,31 @@ mod tests {
         let schema = json!({"type": "object", "properties": {"n": {"type": "integer", "maximum": 9_007_199_254_740_993_u64},
             "u": {"enum": ["c", "f"]}, "x": {"oneOf": [{"type": "integer"}, {"type": "number"}]}},
             "required": ["n"], "additionalProperties": false});
-        assert_eq!(against(&schema, &json!({"n": 1})), Vec::<String>::new());
+        assert_eq!(against(&schema, &json!({"n": 1})), Vec::<Problem>::new());
         let problems = against(
             &schema,
             &json!({"n": 9_007_199_254_740_994_u64, "u": "kelvin", "x": 1, "extra": true}),
         );
-        let has = |part: &str| problems.iter().any(|p| p.contains(part));
-        assert!(
-            has("maximum")
-                && has("isn't one of")
-                && has("not exactly one")
-                && has("not a declared property"),
-            "{problems:?}"
-        );
-        assert!(
-            against(&schema, &json!({}))
+        let has = |check: fn(&Violation) -> bool| {
+            problems
                 .iter()
-                .any(|p| p.contains("missing required"))
+                .any(|p| matches!(p, Problem::Schema { violation, .. } if check(violation)))
+        };
+        assert!(has(|v| matches!(
+            v,
+            Violation::Bound {
+                keyword: "maximum",
+                ..
+            }
+        )));
+        assert!(has(|v| matches!(v, Violation::Enum { .. })));
+        assert!(has(|v| matches!(v, Violation::OneOf { count: 2, .. })));
+        assert!(has(|v| matches!(v, Violation::Extra)));
+        assert_matches!(
+            against(&schema, &json!({})).as_slice(),
+            [Problem::Schema { violation: Violation::Required(key), .. }] if key == "n"
         );
+
         // Numbers by value, exactly, across integer and float forms.
         let at_2_53 = json!({"maximum": 9_007_199_254_740_992.0_f64});
         assert_eq!(
@@ -750,15 +863,15 @@ mod tests {
         );
         assert_eq!(
             against(&at_2_53, &json!(9_007_199_254_740_992_u64)),
-            Vec::<String>::new()
+            Vec::<Problem>::new()
         );
         assert_eq!(
             against(&json!({"const": 1}), &json!(1.0)),
-            Vec::<String>::new()
+            Vec::<Problem>::new()
         );
         assert_eq!(
             against(&json!({"enum": [1.0, "a"]}), &json!(1)),
-            Vec::<String>::new()
+            Vec::<Problem>::new()
         );
         assert_eq!(
             against(&json!({"exclusiveMinimum": 2.5}), &json!(2)).len(),

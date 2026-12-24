@@ -15,11 +15,11 @@ mod spec;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use config::{Config, FeedKind, LayerKind, NGramSettings};
-pub use hash::hash;
+pub use config::{Config, ConfigError, FeedKind, LayerKind, NGramSettings};
+pub use hash::{HashError, hash};
 pub use model::{IndexedAttention, Mixer, of_guess, stacks};
 pub use rheon_arch_qwen35::{Experts, names, stacks as mlx_stacks};
 pub use spec::{
-    DenseChoices, Follows, Qwen4, Qwen4Choices, Qwen4Plain, Route, WithExperts, catalog, records,
-    spec,
+    DenseChoices, Follows, Qwen4, Qwen4Choices, Qwen4Plain, Route, SpecError, WithExperts, catalog,
+    records, spec,
 };

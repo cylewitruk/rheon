@@ -3,14 +3,15 @@
 //! The encoder writes segments, each tokenized alone: control tokens may appear only in the scaffolding, never in data, so a segment
 //! boundary is a BPE boundary and text that looks like a control token stays text.
 
-use std::{collections::HashSet, fmt::Write as _, fs, path::Path};
+use std::{collections::HashSet, fmt::Write as _, path::Path};
 
 use rheon_chat::{
-    Arguments, Assistant, Content, Conversation, Defaults, Encoded, Error, Fallback, Format,
-    FunctionBlocks, HeaderLimits, Headers, JsonOrText, Message, Names, Part, Piece, Repeats,
-    Result, Settings, Spacing, Tagged, Tags, Tool, ToolChoice, ToolResult, Trim, header_limits,
+    Arguments, Assistant, ConfigError, Content, Conversation, Defaults, Encoded, Error, Fallback,
+    Format, FunctionBlocks, HeaderLimits, Headers, JsonOrText, Message, Names, Part, Piece,
+    Repeats, RequestError, Result, Settings, Spacing, Tagged, Tags, Tool, ToolChoice, ToolResult,
+    Trim, Unsupported, header_limits,
     json::{dumps, py_lstrip, py_rstrip, py_strip},
-    tag,
+    tag, tokenizer_config,
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::{Value, json};
@@ -50,15 +51,10 @@ pub struct Qwen4 {
 /// The tokenizer of the checkpoint in `folder`: its ranks (`tiktoken.model`), split pattern and the special or reserved slots after
 /// them, named from `tokenizer_config.json` or `<|reserved_token_{id}|>`, as the authors' tokenizer names them.
 pub fn tokens(folder: &Path) -> Result<Tokens> {
-    let read = |name: &str| {
-        fs::read_to_string(folder.join(name))
-            .map_err(|error| Error::Request(format!("{name}: {error}")))
-    };
-    let config: Value = serde_json::from_str(&read("tokenizer_config.json")?)
-        .map_err(|error| Error::Request(format!("tokenizer_config.json: {error}")))?;
+    let config = tokenizer_config(folder)?;
     let pattern = config["pretokenize_regex"]
         .as_str()
-        .ok_or_else(|| Error::Request("tokenizer_config.json has no pretokenize_regex".into()))?;
+        .ok_or(ConfigError::MissingPattern)?;
     let known = &config["added_tokens_decoder"];
     let specials = (BASE..BASE + RESERVED).map(|id| {
         let name = known[id.to_string()]["content"]
@@ -211,7 +207,6 @@ fn calls() -> Calls {
         text_if_string: false,
     };
     FunctionBlocks::new(Spacing::Lines, Names::Shortest, Repeats::LastValue, typing)
-        .malformed_as("invalid tool-call function/parameter markup")
 }
 
 /// The effort a request's thinking settings resolve to, by the authors' table; a conflict is refused. `OpenAI`'s `none` is the
@@ -222,10 +217,7 @@ fn effort(thinking: Option<bool>, effort: Option<&str>) -> Result<&'static str> 
         Some("none") => Some("off"),
         Some(name @ ("xhigh" | "high" | "low" | "off")) => Some(name),
         Some(other) => {
-            return Err(Error::Unsupported {
-                field: "reasoning_effort",
-                why: format!("a reasoning effort Qwen4 doesn't have: {other:?}"),
-            });
+            return Err(Unsupported::Level(other.to_owned()).into());
         }
     };
     let resolved = match (thinking, effort) {
@@ -234,10 +226,7 @@ fn effort(thinking: Option<bool>, effort: Option<&str>) -> Result<&'static str> 
         (None | Some(true), Some("low")) => "low",
         (None | Some(true), Some("xhigh")) => "xhigh",
         _ => {
-            return Err(Error::Unsupported {
-                field: "reasoning_effort",
-                why: format!("thinking {thinking:?} conflicts with reasoning effort {effort:?}"),
-            });
+            return Err(Unsupported::Conflict.into());
         }
     };
     Ok(resolved)
@@ -340,7 +329,7 @@ impl Segments {
                 for part in parts {
                     match part {
                         Part::Text(text) => self.dt(text),
-                        _ => return Err(Error::Request("a content part other than text".into())),
+                        _ => return Err(RequestError::Part.into()),
                     }
                 }
             }
@@ -447,9 +436,7 @@ impl Segments {
 fn arguments(arguments: &Arguments) -> Result<Vec<(String, Value)>> {
     match arguments {
         Arguments::Raw(text) if py_strip(text).is_empty() => Ok(Vec::new()),
-        Arguments::Raw(text) => Err(Error::Encode(format!(
-            "tool arguments not valid JSON: {text:?}"
-        ))),
+        Arguments::Raw(_) => Err(RequestError::ArgumentJson.into()),
         Arguments::Json(Value::Object(map)) => {
             Ok(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         }
@@ -462,16 +449,12 @@ fn arguments(arguments: &Arguments) -> Result<Vec<(String, Value)>> {
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect::<Vec<_>>()
                     })
-                    .ok_or_else(|| {
-                        Error::Encode(format!("list argument element must be dict, got {item}"))
-                    })
+                    .ok_or_else(|| RequestError::ArgumentItem.into())
             })
             .collect::<Result<Vec<_>>>()
             .map(|lists| lists.into_iter().flatten().collect()),
         Arguments::Json(Value::Null) => Ok(Vec::new()),
-        Arguments::Json(other) => Err(Error::Encode(format!(
-            "unsupported arguments type: {other}"
-        ))),
+        Arguments::Json(_) => Err(RequestError::Arguments.into()),
     }
 }
 
@@ -507,7 +490,7 @@ mod tests {
         for schema in [None, Some(&string)] {
             assert!(calls().convert("99999999999999999999", schema).is_err());
             let quoted = calls().convert("\"99999999999999999999\"", schema);
-            assert_eq!(quoted, Ok(json!("99999999999999999999")));
+            assert_eq!(quoted.unwrap(), json!("99999999999999999999"));
         }
     }
 

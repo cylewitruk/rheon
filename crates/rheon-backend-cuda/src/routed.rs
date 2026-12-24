@@ -22,6 +22,27 @@ use crate::{
     tables::table,
 };
 
+/// The CUDA route cannot use these experts.
+#[derive(Debug, thiserror::Error)]
+pub enum RouteError {
+    /// The router, requested experts and list must agree.
+    #[error("expert list {listed:?} does not fit {params:?} and {router:?}")]
+    Shapes {
+        /// Settings in the supplied list.
+        listed: SwigluParams,
+        /// Requested expert settings.
+        params: SwigluParams,
+        /// Settings used to produce the route.
+        router: RouterParams,
+    },
+    /// The requested arithmetic or storage is unavailable.
+    #[error("routed expert arithmetic or storage")]
+    Unsupported,
+    /// The table has no device matrices.
+    #[error("routed storage")]
+    Storage,
+}
+
 impl PackedRoutes<Softmax, OfScores> for Backend {
     fn finish(
         &self,
@@ -174,16 +195,20 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     ) -> Result<()> {
         let t = Element::new(p.dtype)?;
         if list.table.params != *p || router.dtype != p.dtype || router.hidden != p.hidden {
-            return Err(Error::Shape("route and expert shapes differ".into()));
+            return Err(Error::mismatch(RouteError::Shapes {
+                listed: list.table.params,
+                params: *p,
+                router: *router,
+            }));
         }
         if !<Self as MoeRouted<Swiglu, Q>>::takes(self, list, arithmetic) {
-            return Err(Error::Unsupported("routed expert arithmetic or storage"));
+            return Err(Error::capability(RouteError::Unsupported));
         }
         let matrices = list
             .table
             .device
             .as_ref()
-            .ok_or(Error::Unsupported("routed storage"))?;
+            .ok_or_else(|| Error::capability(RouteError::Storage))?;
         let rows = check_routed::<Self>(router, list.table.identities.len(), picks, x, out)?;
         let total = rows * router.top;
         let gate = self.alloc_unset(&p.inner(total))?;

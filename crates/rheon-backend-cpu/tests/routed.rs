@@ -3,21 +3,22 @@
 use std::{assert_matches, sync::Arc};
 
 use half::bf16;
-use rheon_backend_cpu::{Backend, Buffer};
+use rheon_backend_cpu::{Backend, Buffer, ExpertError, Queue};
 use rheon_core::{
     Backend as _, Batch as _, CombineOrder, Completion as _, DType, Dense, DenseLayout,
     DeviceBuffer as _, Error, ExpertKey, ExpertStore as _, Lease, Picks, Priority, Queue as _,
     RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Slot, TensorDesc, TensorView,
     WeightArithmetic,
 };
-use rheon_experts::{Keep, MemoryReader, OnDemand, Resident};
+use rheon_experts::{AccessError, Keep, MemoryReader, OnDemand, Resident};
 use rheon_layers::{
     ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
     moe::{
-        ExpertRows, MoeBlock, MoeEarly, MoeRouted, Normalize, RouterParams, Swiglu, request,
-        swiglu_shapes,
+        ExpertRows, MoeBlock, MoeEarly, MoeError, MoeRouted, Normalize, RouterParams, Swiglu,
+        request, swiglu_shapes,
     },
 };
+use rheon_testing::cause;
 
 const EXPERTS: usize = 5;
 const TOP: usize = 3;
@@ -120,6 +121,7 @@ const ROUTE: [([u32; TOP], [f32; TOP]); 3] = [
 
 fn routed(
     backend: Backend,
+    queue: &Queue,
     dtype: DType,
     order: CombineOrder,
     list: &Arc<<Backend as MoeRouted<Swiglu, Dense>>::List>,
@@ -129,7 +131,6 @@ fn routed(
     let x = upload(backend, dtype, route.len(), &x);
     let picks = written(backend, route);
     let mut out = backend.alloc(&x_desc(dtype, route.len()))?;
-    let queue = backend.new_queue()?;
     let mut batch = queue.batch();
     MoeRouted::<Swiglu, Dense>::moe_routed(
         &backend,
@@ -203,7 +204,15 @@ fn routed_experts_are_those_of_a_route_on_the_host() {
         let store = resident(backend, dtype, &ALL);
         let list = list(backend, dtype, store.stay(3).unwrap()).unwrap();
         let orders = [CombineOrder::ExpertId, CombineOrder::Pick].map(|order| {
-            let got = routed(backend, dtype, order, &list, &ROUTE).unwrap();
+            let got = routed(
+                backend,
+                &backend.new_queue().unwrap(),
+                dtype,
+                order,
+                &list,
+                &ROUTE,
+            )
+            .unwrap();
             assert_eq!(got, block(backend, dtype, order), "{dtype:?} {order:?}");
             got
         });
@@ -219,13 +228,28 @@ fn picks_that_are_not_listed_fail_their_batch() {
     let store = resident(backend, DType::F32, &[0, 1, 2, 4]);
     let list = list(backend, DType::F32, store.stay(3).unwrap()).unwrap();
     let order = CombineOrder::Pick;
+    let queue = backend.new_queue().unwrap();
+
     for id in [3, 5, 65_536 + 1, u32::MAX] {
         let mut route = ROUTE;
         route[2].0 = [0, id, 1];
-        let got = routed(backend, DType::F32, order, &list, &route);
-        assert_matches!(got, Err(Error::Upstream(_)), "{id}");
+        let got = routed(backend, &queue, DType::F32, order, &list, &route);
+        let error = got.unwrap_err();
+        assert_matches!(&error, Error::Upstream(_), "{id}");
+        assert_matches!(error.primary(), Error::Contract(_));
+        assert!(error.fault().is_none());
+
+        if id == 3 {
+            assert_matches!(
+                cause::<ExpertError>(&error),
+                ExpertError::Unlisted { id: 3, row: 2 }
+            );
+        } else {
+            assert_matches!(cause::<MoeError>(&error), MoeError::Expert { id: got, experts: EXPERTS } if *got == id);
+        }
     }
-    routed(backend, DType::F32, order, &list, &ROUTE[..2]).unwrap();
+
+    routed(backend, &queue, DType::F32, order, &list, &ROUTE[..2]).unwrap();
 }
 
 /// They can't be evicted while a list, or a batch with it, is there.
@@ -236,7 +260,7 @@ fn lists_hold_their_experts() {
     let ask = |expert| store.request(3, &[expert], Priority::Demand);
     let leases = [0, 1].map(|expert| ask(expert).unwrap().remove(0));
     let list = list(backend, DType::F32, leases.into()).unwrap();
-    assert_matches!(ask(2), Err(Error::Pinned));
+    assert_matches!(ask(2), Err(Error::Pinned(_)));
     let (gate, opened) = backend.host_completion().unwrap();
     let x = upload(backend, DType::F32, 1, &bytes(DType::F32, made(4, 9)));
     let picks = written(backend, &[([0, 1, 0], [1.0; 3])]);
@@ -258,7 +282,7 @@ fn lists_hold_their_experts() {
     .unwrap();
     let done = queue.commit(batch);
     drop(list);
-    assert_matches!(ask(2), Err(Error::Pinned));
+    assert_matches!(ask(2), Err(Error::Pinned(_)));
     rheon_core::Signal::complete(gate, Ok(()));
     done.wait_host().unwrap();
     drop(queue);
@@ -275,7 +299,7 @@ fn lists_of_what_is_not_there_are_refused() {
         .collect();
     assert_matches!(
         list(backend, DType::F32, twice).err(),
-        Some(Error::InvalidConfig(_))
+        Some(Error::Contract(_))
     );
     // Too many, and of another type.
     let few = MoeRouted::<Swiglu, Dense>::list(
@@ -286,7 +310,7 @@ fn lists_of_what_is_not_there_are_refused() {
         store.stay(3).unwrap(),
         None,
     );
-    assert_matches!(few.err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(few.err(), Some(Error::Contract(_)));
     assert!(list(backend, DType::U8, Vec::new()).is_err());
     // Still loading, then failed.
     let desc = TensorDesc::new(DType::U8, [layout(DType::F32).size()]);
@@ -295,7 +319,7 @@ fn lists_of_what_is_not_there_are_refused() {
     let leases = || vec![Slot::lease(&slot).unwrap()];
     assert_matches!(
         list(backend, DType::F32, leases()).err(),
-        Some(Error::InvalidConfig(_))
+        Some(Error::Contract(_))
     );
     load.finish(Err(Error::Abandoned));
     assert_matches!(
@@ -371,7 +395,8 @@ fn resident_experts_are_there_by_number() {
     let size = one.buffer().byte_len();
     assert_eq!(one.buffer().to_bytes(), other.buffer().to_bytes()[..size]);
     let again = Resident::load(&backend, &reader(DType::F32), [key(1), key(1)]);
-    assert_matches!(again.err(), Some(Error::InvalidConfig(_)));
+    let error = again.unwrap_err();
+    assert_matches!(cause::<AccessError>(&error), AccessError::Duplicate{key:duplicate} if *duplicate==key(1));
     assert!(Resident::load(&backend, &reader(DType::F32), [key(9)]).is_err());
 }
 
@@ -475,17 +500,17 @@ fn rests_that_do_not_fit_are_refused() {
     let mut twice = ask(|id| id == 1);
     let again = twice[0].picks[0];
     twice[0].picks.push(again);
-    assert_matches!(run(twice), Err(Error::Shape(_)));
+    assert_matches!(run(twice), Err(Error::Mismatch(_)));
     let mut outside = ask(|id| id == 1);
     outside[0].picks[0].position = TOP;
-    assert_matches!(run(outside), Err(Error::Shape(_)));
+    assert_matches!(run(outside), Err(Error::Mismatch(_)));
     let mut other = ask(|id| id == 1 || id == 2);
     other.swap(0, 1);
     let [a, b] = &mut other[..] else {
         panic!("two")
     };
     std::mem::swap(&mut a.picks, &mut b.picks);
-    assert_matches!(run(other), Err(Error::Shape(_)));
+    assert_matches!(run(other), Err(Error::Mismatch(_)));
 }
 
 /// A table is used again for the same experts in the same places, and only then.
@@ -595,5 +620,5 @@ fn the_rest_of_experts_that_weigh_their_own_picks_is_refused() {
         rest,
         &mut out,
     );
-    assert_matches!(rest, Err(Error::Unsupported(_)));
+    assert_matches!(rest, Err(Error::Capability(_)));
 }

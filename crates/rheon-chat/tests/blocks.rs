@@ -1,19 +1,16 @@
 //! Calls as `<function=NAME>` blocks under each setting, and argument text read as typed values, on the made-up tokenizer.
 
 use rheon_chat::{
-    BySchema, Cause, FunctionBlocks, Grammar, JsonOrText, Names, Reader as _, Repeats, Reply,
-    Spacing, Tagged, Trim, Typing,
+    ArgumentError, BySchema, Cause, FunctionBlocks, Grammar, JsonOrText, MarkupError, Names,
+    Problem, RawCall, Reader as _, Repeats, Reply, Spacing, Tagged, Trim, Typing,
     testing::{self, CALL, CALL_END, TAGS},
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::{Value, json};
+use std::{assert_matches, convert::Infallible};
 
 /// The name and pairs `grammar` reads from a call's `text`, or why it can't.
-fn parse<G: Grammar>(
-    grammar: &G,
-    tokens: &Tokens,
-    text: &str,
-) -> Result<(String, Vec<(String, String)>), String> {
+fn parse<G: Grammar>(grammar: &G, tokens: &Tokens, text: &str) -> Result<RawCall, G::ParseError> {
     grammar.parse(tokens, &encode(tokens, text))
 }
 
@@ -45,7 +42,7 @@ fn loose_blocks_drop_white_space_and_keep_every_pair() {
     assert!(parse(&grammar, &tokens, "<function=a\nb>\n</function>").is_err());
     assert_eq!(
         parse(&grammar, &tokens, "text <function=f></function>"),
-        Err("not `<function=NAME>…</function>`".into())
+        Err(MarkupError::Function)
     );
 }
 
@@ -55,8 +52,7 @@ fn line_blocks_keep_values_as_written_and_a_repeated_keys_last_value() {
     let typing = JsonOrText {
         text_if_string: false,
     };
-    let grammar = FunctionBlocks::new(Spacing::Lines, Names::Shortest, Repeats::LastValue, typing)
-        .malformed_as("its reference's words");
+    let grammar = FunctionBlocks::new(Spacing::Lines, Names::Shortest, Repeats::LastValue, typing);
 
     // One line break around the call, after its header and around each value; `\r\n` counts as one.
     let text = "\n<function=f>\n<parameter=a>\nx\n</parameter>\r\n<parameter=b>\n 1 \n</parameter>\n\
@@ -81,7 +77,7 @@ fn line_blocks_keep_values_as_written_and_a_repeated_keys_last_value() {
     assert!(parse(&grammar, &tokens, "<function=f>\n</function>\n").is_err());
     assert_eq!(
         parse(&grammar, &tokens, "\n<function=f>\n</function>\n\n"),
-        Err("its reference's words".into())
+        Err(MarkupError::Lines)
     );
 }
 
@@ -159,13 +155,17 @@ fn only_digits_after_a_sign_make_a_whole_number() {
     // Signs elsewhere, or alone, don't, so the next type is tried.
     for raw in ["2024-01-02", "555-0100", "1+1", "-", "+", "--5", "5-", ""] {
         let text = typed(raw, integer_or("string"));
-        assert_eq!(text, Ok(json!(raw)), "{raw:?}");
-        assert_eq!(typed(raw, json!({"type": "integer"})), text, "{raw:?}");
+        assert_eq!(text.as_ref().unwrap(), &json!(raw), "{raw:?}");
+        assert_eq!(
+            typed(raw, json!({"type": "integer"})).unwrap(),
+            text.unwrap(),
+            "{raw:?}"
+        );
     }
-    assert_eq!(typed("-", integer_or("null")), Ok(json!("-")));
+    assert_eq!(typed("-", integer_or("null")).unwrap(), json!("-"));
 
-    assert_eq!(typed("-5", integer_or("string")), Ok(json!(-5)));
-    assert_eq!(typed(" +5 ", integer_or("string")), Ok(json!(5)));
+    assert_eq!(typed("-5", integer_or("string")).unwrap(), json!(-5));
+    assert_eq!(typed(" +5 ", integer_or("string")).unwrap(), json!(5));
     // One too large to hold is refused, not read as a later type.
     for raw in [
         "18446744073709551616",
@@ -177,7 +177,7 @@ fn only_digits_after_a_sign_make_a_whole_number() {
 }
 
 /// Each rule that reads JSON, reading `raw` where JSON is expected.
-fn as_json(raw: &str) -> [Result<Value, String>; 3] {
+fn as_json(raw: &str) -> [Result<Value, ArgumentError>; 3] {
     let any = json!({"type": ["object", "array"]});
     [false, true]
         .map(|text_if_string| JsonOrText { text_if_string }.value(raw, None))
@@ -217,7 +217,7 @@ fn whole_numbers_that_json_numbers_here_cant_hold_are_refused() {
         ] {
             for got in as_json(&raw) {
                 if let Err(reason) = &got {
-                    assert!(reason.contains(number), "{raw}: {reason}");
+                    assert_matches!(reason, ArgumentError::Integer(value) if value == number, "{raw}: {reason}");
                 }
                 assert_eq!(got.ok(), held, "{raw}");
             }
@@ -245,14 +245,11 @@ fn numbers_past_a_floats_range_are_refused() {
 
     // Every number written counts, also one a later key replaces; text that isn't JSON stays text.
     assert!(typed(r#"{"k": 99999999999999999999, "k": 0}"#).is_err());
-    assert_eq!(typed("1e400x"), Ok(json!("1e400x")));
+    assert_eq!(typed("1e400x").unwrap(), json!("1e400x"));
 
     // JSON that fails as a value for another reason says its own.
     let surrogate = typed(r#""\uD800""#);
-    assert!(
-        surrogate.as_ref().is_err_and(|e| !e.contains("number")),
-        "{surrogate:?}"
-    );
+    assert_matches!(surrogate, Err(ArgumentError::Json(_)));
 }
 
 #[test]
@@ -263,18 +260,18 @@ fn digits_in_text_and_floats_arent_whole_numbers() {
         "99999999999999999999": ["99999999999999999999", "\"", "\\", "\" 99999999999999999999"]
     });
     for got in as_json(text) {
-        assert_eq!(got, Ok(held.clone()));
+        assert_eq!(got.unwrap(), held.clone());
     }
     let quoted = JsonOrText::default().value("\"99999999999999999999\"", None);
-    assert_eq!(quoted, Ok(json!("99999999999999999999")));
+    assert_eq!(quoted.unwrap(), json!("99999999999999999999"));
 
     // A float is one as written: with a point, an exponent or both.
     for got in as_json("[99999999999999999999.0, 1e20, 1E+20, 1.5e20]") {
-        assert_eq!(got, Ok(json!([1e20, 1e20, 1e20, 1.5e20])));
+        assert_eq!(got.unwrap(), json!([1e20, 1e20, 1e20, 1.5e20]));
     }
     // Text that isn't JSON stays text.
     let dashed = JsonOrText::default().value("99999999999999999999-1", None);
-    assert_eq!(dashed, Ok(json!("99999999999999999999-1")));
+    assert_eq!(dashed.unwrap(), json!("99999999999999999999-1"));
 }
 
 #[test]
@@ -302,7 +299,9 @@ fn a_float_reads_back_as_the_one_written() {
 struct AsText;
 
 impl Typing for AsText {
-    fn value(&self, raw: &str, _schema: Option<&Value>) -> Result<Value, String> {
+    type Error = Infallible;
+
+    fn value(&self, raw: &str, _schema: Option<&Value>) -> Result<Value, Self::Error> {
         Ok(Value::String(raw.to_owned()))
     }
 }
@@ -339,7 +338,9 @@ fn a_typing_of_ones_own_types_a_calls_values() {
         json!({"city": "Paris", "days": "3"})
     );
     assert!(
-        call.problems.iter().any(|problem| problem.contains("days")),
+        call.problems
+            .iter()
+            .any(|problem| matches!(problem, Problem::Schema { path, .. } if path == "days")),
         "{:?}",
         call.problems
     );

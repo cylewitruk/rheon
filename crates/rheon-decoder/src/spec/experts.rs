@@ -29,6 +29,52 @@ use super::{
 };
 use crate::{ExpertPart, Layout, Never, NoExperts, ProductsOf, Routed, Work};
 
+/// Expert records, token tables and supported router settings.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum ExpertSpecError {
+    /// The route accepts no selection bias.
+    #[error("a bias to pick by, for a route that takes none")]
+    Bias,
+    /// The token table lacks whole rows of picks.
+    #[error("a table of {entries} entries, for {vocab} tokens that pick {top} experts each")]
+    Table {
+        /// Available entries.
+        entries: usize,
+        /// Vocabulary size.
+        vocab: usize,
+        /// Picks per row.
+        top: usize,
+    },
+    /// The table names an unknown expert.
+    #[error("a table that picks expert {past} of {experts}")]
+    Pick {
+        /// Invalid expert index.
+        past: u16,
+        /// Expert count.
+        experts: usize,
+    },
+    /// The fused route requires unrounded logits.
+    #[error("the fused route with logits rounded to the rows' type")]
+    RoundedLogits,
+    /// The fused route requires unrounded weights.
+    #[error("the fused route with weights rounded to the rows' type")]
+    RoundedWeights,
+    /// The fused route requires its kernel epsilon.
+    #[error("the fused route with epsilon {actual}, expected {expected}")]
+    Epsilon {
+        /// Observed value.
+        actual: f32,
+        /// Required value.
+        expected: f32,
+    },
+    /// Expert records cannot hold biases.
+    #[error("experts have biased products, which an expert's record doesn't hold")]
+    Biased,
+    /// Stacking must be specified for the record.
+    #[error("experts whose gate and up are stacked as laid out")]
+    Layout,
+}
+
 /// What [`ExpertsChoice::Kind`] is for a model without routed experts.
 #[derive(Debug)]
 pub enum DenseKind {}
@@ -454,7 +500,7 @@ impl WeighChoice for OfScores {
 
 /// The refusal of a bias to pick by, to a route that takes none.
 fn no_bias() -> Error {
-    Error::InvalidConfig("a bias to pick by, for a route that takes none".into())
+    Error::request(ExpertSpecError::Bias)
 }
 
 /// The type of the logits of a route that [`RouteSpec`] describes, for rows of `rows`: theirs if it rounds them, else `f32`.
@@ -593,15 +639,17 @@ impl PickChoice for Table {
 
         let entries = table.entries();
         if !entries.len().is_multiple_of(top) || entries.len() / top < vocab {
-            return Err(Error::InvalidConfig(format!(
-                "a table of {} entries, for {vocab} tokens that pick {top} experts each",
-                entries.len()
-            )));
+            return Err(Error::request(ExpertSpecError::Table {
+                entries: entries.len(),
+                vocab,
+                top,
+            }));
         }
         if let Some(past) = entries.iter().find(|&&e| usize::from(e) >= experts) {
-            return Err(Error::InvalidConfig(format!(
-                "a table that picks expert {past} of {experts}"
-            )));
+            return Err(Error::request(ExpertSpecError::Pick {
+                past: *past,
+                experts,
+            }));
         }
         Ok(())
     }
@@ -682,17 +730,18 @@ impl RouteChoice for Fused {
     fn check(desc: &RouteSpec<OfScoresSpec>, _: PickSizes) -> Result<()> {
         let weigh = &desc.weigh;
         let refused = if desc.rounded {
-            "logits rounded to the rows' type"
+            ExpertSpecError::RoundedLogits
         } else if weigh.rounded {
-            "weights rounded to the rows' type"
+            ExpertSpecError::RoundedWeights
         } else if weigh.epsilon.to_bits() != ROUTER_EPSILON.to_bits() {
-            "an epsilon other than its kernel's"
+            ExpertSpecError::Epsilon {
+                actual: weigh.epsilon,
+                expected: ROUTER_EPSILON,
+            }
         } else {
             return Ok(());
         };
-        Err(Error::InvalidConfig(format!(
-            "the fused route with {refused}: {desc:?}"
-        )))
+        Err(Error::capability(refused))
     }
 
     fn pick(desc: &RouteSpec<OfScoresSpec>, bias: Option<Vec<f32>>) -> Result<Vec<f32>> {
@@ -779,13 +828,12 @@ impl Describe for Swiglu {
 impl DescribesExpert<Swiglu> for GatedSpec {
     fn params(&self, rows: Activations) -> Result<SwigluParams> {
         if self.biased {
-            return Err(Error::InvalidConfig(
-                "experts have biased products, which an expert's record doesn't hold".into(),
-            ));
+            return Err(Error::capability(ExpertSpecError::Biased));
         }
-        let stacked = self.gate_up.fixed().ok_or_else(|| {
-            Error::InvalidConfig("experts whose gate and up are stacked as laid out".into())
-        })?;
+        let stacked = self
+            .gate_up
+            .fixed()
+            .ok_or_else(|| Error::capability(ExpertSpecError::Layout))?;
         Ok(SwigluParams {
             dtype: rows.dtype,
             hidden: rows.width,
@@ -847,9 +895,8 @@ where
         let experts = self.routes()?.experts;
         let mut layers = Vec::new();
         for declared in self.experts_declared() {
-            let shapes = (declared.piece.expert.shapes(self.hidden())).map_err(|error| {
-                Error::InvalidConfig(format!("layer {}'s {error}", declared.key))
-            })?;
+            let shapes = (declared.piece.expert.shapes(self.hidden()))
+                .map_err(|error| error.at_layer(declared.key))?;
             layers.push(LayerNames {
                 layer: declared.key,
                 experts: self.records_of(declared, experts).collect(),
@@ -1033,8 +1080,7 @@ where
     K: Expert + Describe,
     Desc<K>: DescribesExpert<K>,
 {
-    (experts.expert.params(rows))
-        .map_err(|error| Error::InvalidConfig(format!("layer {key}'s {error}")))
+    (experts.expert.params(rows)).map_err(|error| error.at_layer(key))
 }
 
 /// How the experts of a spec of these choices are made on backend `B`, their matrices in format `Q`, of a store `S` of them: none for a
@@ -1157,12 +1203,13 @@ where
                 Err(error) => return Err(error),
             };
             if layer.count() != experts || *layer.params() != params {
-                return Err(Error::InvalidConfig(format!(
-                    "layer {}'s experts in the catalog are {} of {:?}, not the {experts} of {params:?} that the spec describes",
-                    declared.key,
-                    layer.count(),
-                    layer.params(),
-                )));
+                return Err(Error::request(CatalogMismatch {
+                    layer: declared.key,
+                    actual: layer.count(),
+                    actual_params: layer.params().clone(),
+                    expected: experts,
+                    expected_params: params,
+                }));
             }
         }
         Ok(())
@@ -1173,9 +1220,7 @@ where
         let rows = resolved.activations()?;
         for declared in resolved.experts_run() {
             let params = params_of::<K>(&declared.piece, declared.key, rows)?;
-            E::check(&params).map_err(|error| {
-                Error::InvalidConfig(format!("layer {}'s experts: {error}", declared.key))
-            })?;
+            E::check(&params).map_err(|error| error.at_layer(declared.key))?;
         }
         Ok(())
     }
@@ -1213,4 +1258,22 @@ where
             routed: way,
         })
     }
+}
+
+/// A supplied expert catalog disagrees with a layer's declaration.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "layer {layer}'s experts in the catalog are {actual} of {actual_params:?}, expected {expected} of {expected_params:?}"
+)]
+pub struct CatalogMismatch<P: fmt::Debug> {
+    /// Declaring layer.
+    pub layer: u16,
+    /// Number of experts in the catalog.
+    pub actual: usize,
+    /// Catalog parameters.
+    pub actual_params: P,
+    /// Declared expert count.
+    pub expected: usize,
+    /// Declared parameters.
+    pub expected_params: P,
 }

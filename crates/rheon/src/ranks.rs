@@ -10,7 +10,8 @@ use std::{
 
 use rheon_core::{
     Architecture, Backend, Drive, Error, Expert as _, ExpertCatalog, ExpertStore, Experts, Guesses,
-    ReadBack, Result, SequenceState,
+    ReadBack, Result, SequenceState, TransportError,
+    error::Cause,
     ir::{Scored, StepShape},
     observed_by,
 };
@@ -22,8 +23,36 @@ use rheon_parallel_expert::{
     Acknowledged, Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Has, Marks, Peers,
     Placement, Reads, Told,
 };
-use rheon_sched_single::{Engine, Settings};
+use rheon_sched_single::{Engine, Settings, SettingsError};
 use rheon_transport::{Requests, Serves, once_free};
+
+/// Configuration or execution failure while starting a routing rank.
+#[derive(Debug, thiserror::Error)]
+pub enum RoutingError {
+    /// Invalid scheduler settings.
+    #[error("{0}")]
+    Scheduler(#[from] SettingsError),
+    /// Placement, observation or landing failed.
+    #[error("{0}")]
+    Component(#[from] Error),
+}
+
+/// Failures setting up or releasing an expert rank.
+#[derive(Debug, thiserror::Error)]
+pub enum RankError {
+    /// A link remained in use through its close deadline.
+    #[error("a link still used when it was to close")]
+    Held,
+    /// Routing stopped before placement.
+    #[error("the rank that routes stopped first")]
+    Stopped,
+    /// Placement did not supply a store.
+    #[error("no store")]
+    Store,
+    /// Placement was announced twice.
+    #[error("told twice")]
+    Repeated,
+}
 
 /// How long a rank's shutdown may take: stopping its links, waiting for them to be let go of, and closing them.
 pub const SHUTDOWN: Duration = Duration::from_secs(60);
@@ -50,7 +79,12 @@ where
     engine: Split<B, A, L, S, G, M, C>,
     links: BTreeMap<u16, Arc<L>>,
     marks: Arc<Marks>,
+    /// Set once the peers have been notified, independently of closing links.
+    released: bool,
 }
+
+/// Construction of a routing rank, before it can serve requests.
+pub type RoutingResult<T> = std::result::Result<T, RoutingError>;
 
 /// Puts the rank that routes together: splits `model`'s experts by `placement` over `links`, this rank's from `store`, telling
 /// `guesses` what each layer asked for and saw; makes the engine, choosing on the host; then tells each other rank its number, that of
@@ -68,7 +102,7 @@ pub fn routing<B, A, L, S, G, M>(
     store: Arc<S>,
     guesses: G,
     settings: Settings,
-) -> Result<Routing<B, A, L, S, G, M>>
+) -> RoutingResult<Routing<B, A, L, S, G, M>>
 where
     B: Backend + BestTokens + ReadBack + MoeCombine,
     A: Drive<B>,
@@ -91,7 +125,7 @@ pub fn routing_on<B, A, L, S, G, M, C>(
     (placement, links, store, guesses): (Placement, BTreeMap<u16, Arc<L>>, Arc<S>, G),
     settings: Settings,
     on: C,
-) -> Result<Routing<B, A, L, S, G, M, C>>
+) -> RoutingResult<Routing<B, A, L, S, G, M, C>>
 where
     B: Backend + BestTokens + ReadBack + MoeCombine,
     C: ChoosingOn<B>,
@@ -129,6 +163,7 @@ where
     engine.landings(StepShape::Decode { sequences: 1 }, Scored::Every)?;
 
     Ok(Routing {
+        released: false,
         engine,
         links,
         marks,
@@ -138,11 +173,11 @@ where
 /// Aborts every link of `links` for `error` and stops each that isn't stopped yet, so that the ranks at their other ends return at
 /// once, and closes each with `close` once nothing else holds it, for a rank that routes that failed before it ran. Whatever that
 /// comes to, `error` is returned.
-pub fn give_up<L: Requests, T>(
+pub fn give_up<L: Requests, T, E: std::fmt::Display>(
     links: impl IntoIterator<Item = Arc<L>>,
     close: impl Fn(L, Option<Instant>) -> Result<()>,
-    error: Error,
-) -> Result<T> {
+    error: E,
+) -> Result<T, E> {
     let until = Instant::now() + SHUTDOWN;
     let links: Vec<_> = links.into_iter().collect();
     let why = error.to_string();
@@ -166,9 +201,9 @@ fn close_when_free<L: Requests>(
 ) -> Result<()> {
     let owned = once_free(link, Some(until)).map_err(|held| {
         // Still held, so not closed: what shares its fate mustn't wait for it.
-        let why = "a link still used when it was to close";
-        held.abort(why);
-        Error::Backend(why.into())
+        let why = RankError::Held;
+        held.abort(&why.to_string());
+        Error::Transport(TransportError::DeadlineLost(Cause::new(why)))
     })?;
     close(owned, Some(until))
 }
@@ -190,25 +225,41 @@ where
         &self.marks
     }
 
+    /// Abort and stop the peers while the engine remains available for inspection.
+    pub fn release_peers(&mut self, cause: &Error) {
+        // The original execution failure takes precedence over a failed stop.
+        drop(self.stop(Some(cause), Instant::now() + SHUTDOWN));
+    }
+
+    /// Notify every peer at most once, sharing the deadline across links.
+    fn stop(&mut self, failure: Option<&Error>, until: Instant) -> Result<()> {
+        if self.released {
+            return Ok(());
+        }
+        self.released = true;
+        if let Some(error) = failure {
+            let why = error.to_string();
+            for link in self.links.values() {
+                link.abort(&why);
+            }
+        }
+        self.links
+            .values()
+            .map(|link| link.stop(Some(until)))
+            .fold(Ok(()), Result::and)
+    }
+
     /// Ends the rank after a run that came to `outcome`: aborts every link first if the run failed, so that no other rank waits for
     /// it; tells every other rank that no more requests come, and closes each link with `close` once the engine has let go of it, all by
     /// one deadline. Every step is tried; the first failure is returned, the run's first, then the stop's, then the closes'.
     pub fn finish<T>(
-        self,
+        mut self,
         outcome: Result<T>,
         close: impl Fn(L, Option<Instant>) -> Result<()>,
     ) -> Result<T> {
         let until = Instant::now() + SHUTDOWN;
+        let stopped = self.stop(outcome.as_ref().err(), until);
         let Self { engine, links, .. } = self;
-        if let Err(error) = &outcome {
-            let why = error.to_string();
-            for link in links.values() {
-                link.abort(&why);
-            }
-        }
-        let stopped = (links.values())
-            .map(|link| link.stop(Some(until)))
-            .fold(Ok(()), Result::and);
         // The pass's threads that wait for replies let go of the links once the engine is gone.
         drop(engine);
         let closed = (links.into_values())
@@ -250,8 +301,8 @@ where
         made: None,
     };
     rheon_parallel_expert::hear(link, &mut ready)?
-        .ok_or_else(|| Error::InvalidConfig("the rank that routes stopped first".into()))?;
-    let (store, guesses) = (ready.made).ok_or_else(|| Error::InvalidConfig("no store".into()))?;
+        .ok_or_else(|| Error::contract(RankError::Stopped))?;
+    let (store, guesses) = (ready.made).ok_or_else(|| Error::contract(RankError::Store))?;
     let served = rheon_parallel_expert::serve_by::<R, _, _, _, _, _>(
         link,
         (backend, queue),
@@ -305,7 +356,7 @@ impl<A: Answers, F: FnOnce(&Told) -> Result<(T, Acknowledged)>, T> Answers for M
 
     fn ready(&mut self, told: &Told) -> Result<Acknowledged> {
         self.answers.ready(told)?;
-        let make = (self.make.take()).ok_or_else(|| Error::InvalidConfig("told twice".into()))?;
+        let make = (self.make.take()).ok_or_else(|| Error::contract(RankError::Repeated))?;
         let (parts, acknowledged) = make(told)?;
         self.made = Some(parts);
         Ok(acknowledged)

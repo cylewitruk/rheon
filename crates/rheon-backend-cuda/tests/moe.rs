@@ -23,6 +23,14 @@ use rheon_testing::{
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The layer is absent.
+    #[error("no such layer")]
+    Layer,
+}
+
 /// The backend checked against the CPU.
 type Device = Cuda;
 
@@ -525,7 +533,7 @@ impl rheon_core::Records<DenseLayout> for ByLayer {
     fn of(&self, key: rheon_core::ExpertKey) -> rheon_core::Result<&RecordLayout<DenseLayout>> {
         self.0
             .get(usize::from(key.layer))
-            .ok_or_else(|| rheon_core::Error::Shape("no such layer".into()))
+            .ok_or_else(|| rheon_core::Error::mismatch(FixtureError::Layer))
     }
 
     fn layouts(&self) -> &[RecordLayout<DenseLayout>] {

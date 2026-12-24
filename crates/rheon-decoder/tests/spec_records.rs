@@ -2,13 +2,16 @@
 //! told, while no part runs them and the decoder loads nothing of them; a catalog may lack them where they are optional, but holds them
 //! whole and of their settings where it has them; and ranks compare them by their kind, key and expert alone.
 
-use std::{assert_matches, sync::Arc};
+use std::{assert_matches, error::Error as _, sync::Arc};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
     CombineOrder, Dense, Error, ExpertArithmetic, ExpertCatalog, RecordArithmetic, Result,
-    TensorFile, WeightArithmetic,
+    TensorFile, WeightArithmetic, records::RecordError,
 };
+use rheon_decoder::spec::CatalogMismatch;
+use rheon_decoder::spec::Difference;
+use rheon_decoder::spec::ResolveError;
 use rheon_decoder::{
     Gated, NoDraft, NoTokens, ProductsOf, Table,
     spec::{
@@ -18,12 +21,14 @@ use rheon_decoder::{
     },
 };
 use rheon_experts::Resident;
+use rheon_layers::ffn::SwigluParams;
 use rheon_layers::{
     ffn::SwigluArithmetic,
     moe::{Best, Normalize, OfScores, Parted, Softmax, Swiglu},
     residual::{NormRounding, Plain},
 };
 use rheon_mixers::Attention;
+use rheon_testing::cause;
 
 use made::{
     Experts,
@@ -255,13 +260,17 @@ fn a_catalog_may_lack_optional_records_alone_but_holds_them_whole_and_of_their_s
 
     // Some of them alone: refused, naming the first missing.
     let got = built(records(), &tensors(&[1, 3], INNER), None).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 1's expert 0"));
+    assert_matches!(got, Err(Error::Request(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::Gap { layer: 1,expert:0,.. })));
 
     // Of other settings than they are described with.
     let wider = tensors(&[0, 1, 2, 3], 6);
     let other = catalog(with_records(dormant_of(6)), &wider);
     let got = built(records(), &wider, Some(other)).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 1's experts in the catalog"));
+    let error = got.unwrap_err();
+    let mismatch = cause::<CatalogMismatch<SwigluParams>>(&error);
+    assert_eq!(mismatch.layer, 1);
+    assert_eq!(mismatch.actual_params.intermediate, 6);
+    assert_eq!(mismatch.expected_params.intermediate, INNER);
 
     // Required, absent: refused.
     let required = with_records(ExpertsSpec {
@@ -271,7 +280,7 @@ fn a_catalog_may_lack_optional_records_alone_but_holds_them_whole_and_of_their_s
     let file = tensors(&[], INNER);
     let without = catalog(described(&running(), |_| {}), &file);
     let got = built(required, &file, Some(without)).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 1 has no experts"));
+    assert_matches!(got, Err(Error::Request(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::MissingLayer { layer: 1 })));
 
     // Experts that run, optional and absent, are refused all the same.
     let optional = ExpertsSpec {
@@ -286,7 +295,10 @@ fn a_catalog_may_lack_optional_records_alone_but_holds_them_whole_and_of_their_s
         spec.declare_records(dormant_of(INNER), Name::root("extra"), RECORDS);
     });
     let got = built(spec, &lacking, None).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 0 has no experts"));
+    assert_matches!(
+        got, Err(Error::Request(cause))
+            if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::MissingLayer { layer: 0 }))
+    );
 }
 
 #[test]
@@ -311,7 +323,7 @@ fn experts_declared_to_run_may_be_missing_whole_while_nothing_runs_them() {
     let (mut spec, part) = declared();
     spec.run_part(part, None, Passed::default()).unwrap();
     let got = built(spec, &file, None).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 1 has no experts"));
+    assert_matches!(got, Err(Error::Request(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::MissingLayer { layer: 1 })));
 }
 
 #[test]
@@ -321,7 +333,10 @@ fn records_alone_are_numbered_apart_from_every_other_experts() {
         spec.declare_records(dormant_of(INNER), Name::root("extra"), 0);
     });
     let error = twice.resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("two declarations of experts numbered 0"));
+    assert_matches!(
+        cause::<ResolveError>(&error),
+        ResolveError::Duplicate { layer: 0 }
+    );
 
     // Without the spec's routes.
     let mut unrouted = Spec::<Choices>::new(HIDDEN)
@@ -339,7 +354,7 @@ fn records_alone_are_numbered_apart_from_every_other_experts() {
         .last("norm");
     unrouted.declare_records(dormant_of(INNER), Name::root("extra"), RECORDS);
     let error = unrouted.resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("without its routes"));
+    assert_matches!(cause::<ResolveError>(&error), ResolveError::Routes);
 }
 
 #[test]
@@ -366,23 +381,34 @@ fn ranks_compare_records_alone_by_their_kind_key_and_expert() {
 
     // Of other weights, or numbered otherwise.
     let fused = compared(with_records(dormant(INNER, WeightArithmetic::Fused)));
-    let error = spec::agree(&here, &fused).unwrap_err().to_string();
-    assert!(error.contains("declarations.0.records.settings"), "{error}");
+    let error = spec::agree(&here, &fused).unwrap_err();
+    assert!(
+        cause::<Difference>(&error)
+            .path
+            .starts_with("declarations.0.records.settings"),
+        "{error}"
+    );
     let renumbered = described(&running(), |spec| {
         spec.declare_records(dormant_of(INNER), Name::root("extra"), 7);
     });
-    let error = spec::agree(&here, &compared(renumbered))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("declarations.0.key"), "{error}");
+    let error = spec::agree(&here, &compared(renumbered)).unwrap_err();
+    assert!(
+        cause::<Difference>(&error)
+            .path
+            .starts_with("declarations.0.key"),
+        "{error}"
+    );
 
     // Experts declared to run, though none does, aren't records alone.
     let declared = described(&running(), |spec| {
         let (name, entry) = (Name::root("extra"), Name::root("extra_norm"));
         spec.declare_experts(dormant_of(INNER), name, entry, RECORDS);
     });
-    let error = spec::agree(&here, &compared(declared))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("declarations.0"), "{error}");
+    let error = spec::agree(&here, &compared(declared)).unwrap_err();
+    assert!(
+        cause::<Difference>(&error)
+            .path
+            .starts_with("declarations.0"),
+        "{error}"
+    );
 }

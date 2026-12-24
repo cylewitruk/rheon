@@ -19,7 +19,7 @@ is static: no `dyn` in a backend's traits, and a model that needs an op a backen
 | Memory a batch uses | A batch runs in parts, split at its waits for what hasn't succeeded (and on a GPU at its checks and cuts). While a part runs it holds the bytes its commands use, by buffer: what it writes alone, what it only reads beside other readers. The host's reads of bytes a part writes, and its writes of bytes a part uses, wait for it, and it for them, so a host read never sees half of a part and a write never lands inside one. A callback of `read_with` or `write_with` uses no buffer but through the slice it is given, and doesn't wait, itself or through other work, for anything that waits for what the callback holds: its bytes, or a lock of their memory. Other threads may use other bytes meanwhile |
 | `Completion`, `Signal` | One producer each, resolved once. A dropped `Signal` fails with `Error::Abandoned`. Both come from `rheon_core::host` on every backend |
 | `keep_ready` | A residency hint, by buffer: a memory is kept ready while any of its buffers wishes it, and a wish goes with its buffer. It never changes an answer; a backend without such memory does nothing |
-| `Blocks` | Memory that its user divides: `block` makes one (`largest_block` says how large it can be), which starts at a multiple of `COPY_BLOCK`, and `take` gives a part as a buffer like any other. A part starts at a multiple of `RECORD_ALIGN`, may have any length, and has its bytes up to the next such multiple until its last handle, writer or command has gone, or that of anything frozen of it or put behind it. `take` refuses bytes in use (`Error::Pinned`) and ranges that can't be (`Error::Shape`). Safe, as the backend counts every handle's range (`core::host::Reach`) |
+| `Blocks` | Memory that its user divides: `block` makes one (`largest_block` says how large it can be), which starts at a multiple of `COPY_BLOCK`, and `take` gives a part as a buffer like any other. A part starts at a multiple of `RECORD_ALIGN`, may have any length, and has its bytes up to the next such multiple until its last handle, writer or command has gone, or that of anything frozen of it or put behind it. `take` refuses bytes in use (`Error::Pinned`) and ranges that can't be (`Error::Mismatch`). Safe, as the backend counts every handle's range (`core::host::Reach`) |
 | `ReadBack` | The host reads a buffer once the work that wrote it has completed: in place where it can, else a copy |
 
 **Checks on the host.** A command that can reject values (an embedding of an unknown token) can't fail on a GPU as on the CPU. A GPU
@@ -77,6 +77,11 @@ don't depend on the rows, picks or experts around it. `ExactGroupedLinear` claim
 backend has it (`GroupedLinearTransposed`), its transposed form.
 
 ## CPU backend
+
+The CPU backend distinguishes incompatible operands, unsupported storage and a broken operation contract.
+An unlisted expert in a device route reports the row and expert through the batch completion.
+A failed allocation records the requested byte count and the allocator error when available.
+These failures leave the queue usable.
 
 `backend-cpu` is the reference: the byte reference for the Portable profile (an option, not built yet) and the accuracy reference for
 the others. Each queue runs its batches on `rheon-queue`'s worker, on a thread of its own; commands are a closed `enum`. Products, attention's reads, experts and
@@ -149,6 +154,13 @@ Waiting on a shared event instead of a completion handler was put off: 2 to 3%.
 `backend-metal` binds Metal through `objc2-metal` and compiles to nothing outside macOS. It is the workspace's only Objective-C; each
 `unsafe` block says why it holds. Devices, queues, pipelines and rheon's buffer wrapper (`Send + Sync`) cross threads; command buffers and
 encoders don't, and stay on the queue's worker.
+
+A validation flag reports a typed reason through the batch completion. Building a kernel retains
+the failed stage and native error. A failed command retains the buffer status and any native cause.
+Device removal and access revocation in Metal's command-buffer domain fault the engine.
+
+A routed table falls back to the host when a matrix cannot run on the device. Record lookup and
+validation errors still propagate. A kernel or command failure cannot select the host route.
 
 ### Memory
 
@@ -329,6 +341,11 @@ container. Compare both PTX and assembled cubins by target and retain the assemb
 runs on a CPU. Only device tests can establish numerical agreement and runtime behavior.
 
 `backend-cuda` runs on a GPU with memory of its own, mainly to test which contracts hold off shared memory.
+
+The module cache shares its first failure with each caller. NVRTC diagnostics retain the target,
+options and compiler log when available. Driver errors identify the operation and native result.
+An invalid launch can fail one batch. Loss of the context, or failure to prove submitted work has
+retired, faults the engine and leaves its first cause available for inspection.
 
 - **Bindings.** `cudarc` on the driver API, with a pinned CUDA binding version and dynamic loading: the crate builds and passes clippy
   on any host, macOS included, without a toolkit. `Backend::new` (or `on(ordinal)`) fails without a driver or device, and compiles

@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    num::ParseIntError,
 };
 
 use rheon_core::{
@@ -11,6 +12,131 @@ use rheon_core::{
 };
 
 use crate::base::{AddAt, AddTerm, LowRank, LowRankProduct, LowRankRecord, Term, TermSlot};
+
+/// Product addresses, metadata and tensors of a term file.
+#[derive(Debug, thiserror::Error)]
+pub enum TermFileError {
+    /// The product address uses a reserved prefix.
+    #[error("a product at {key}, of the prefix term files keep for their own")]
+    Reserved {
+        /// Requested key.
+        key: ProductKey,
+    },
+    /// Two fields use the same name.
+    #[error("two of {name} in a term file")]
+    Duplicate {
+        /// Name in the input.
+        name: String,
+    },
+    /// The file holds another term kind.
+    #[error("a term file of {kind}, expected {expected}")]
+    Kind {
+        /// Term kind recorded in the file.
+        kind: String,
+        /// Required value.
+        expected: &'static str,
+    },
+    /// The file targets another base version.
+    #[error("terms for {actual}, not {base}")]
+    Base {
+        /// Observed value.
+        actual: Version,
+        /// Expected base version.
+        base: Version,
+    },
+    /// The file contains unrecognized metadata.
+    #[error("a term file's {name}, which rheon doesn't write")]
+    UnknownMetadata {
+        /// Name in the input.
+        name: String,
+    },
+    /// The record has a different set of fields.
+    #[error("fields of {key} are {actual:?}, expected {expected:?}")]
+    Fields {
+        /// Requested key.
+        key: ProductKey,
+        /// Observed value.
+        actual: Vec<String>,
+        /// Required value.
+        expected: &'static [&'static str],
+    },
+    /// The term omits its addition point.
+    #[error("the record of {key} without where it is added")]
+    MissingPosition {
+        /// Requested key.
+        key: ProductKey,
+    },
+    /// A required metadata key is missing.
+    #[error("a file without {key}")]
+    MissingMetadata {
+        /// Requested key.
+        key: String,
+    },
+    /// A name has no product prefix.
+    #[error("a term file's {name}, of no product")]
+    NoProduct {
+        /// Name in the input.
+        name: String,
+    },
+    /// The addition point is unknown.
+    #[error("a term added at {other}")]
+    Position {
+        /// Unrecognized position value.
+        other: String,
+    },
+    /// The model has no such product.
+    #[error("a term for {key}, which no product of the model is")]
+    UnknownProduct {
+        /// Requested key.
+        key: ProductKey,
+    },
+    /// The product has two term slots.
+    #[error("two slots at {key}")]
+    DuplicateSlot {
+        /// Requested key.
+        key: ProductKey,
+    },
+    /// A required factor is missing.
+    #[error("no field {name}")]
+    MissingField {
+        /// Name in the input.
+        name: String,
+    },
+    /// The factor must be a floating-point matrix.
+    #[error("low-rank factor {name} has {desc:?}")]
+    Factor {
+        /// Name in the input.
+        name: String,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// The factors disagree on rank.
+    #[error("factors of ranks {rank} and {b_rank}, told {told:?}")]
+    Rank {
+        /// Factor rank.
+        rank: usize,
+        /// Second factor rank.
+        b_rank: usize,
+        /// Declared rank.
+        told: Option<usize>,
+    },
+    /// A factor's rank or scale does not encode an integer.
+    #[error("invalid low-rank {key} {value:?}: {source}")]
+    Number {
+        /// Metadata field.
+        key: &'static str,
+        /// Encoded number.
+        value: String,
+        /// Invalid digits or overflow.
+        source: ParseIntError,
+    },
+    /// The factor metadata contains extra keys.
+    #[error("unexpected low-rank metadata {names:?}")]
+    Metadata {
+        /// Names.
+        names: Vec<String>,
+    },
+}
 
 /// A term whose records are written to files and read from them: each record's fields as tensors, and metadata of its own.
 pub trait TermFile<B: Backend>: Term<B> {
@@ -113,9 +239,7 @@ where
     name_adapted(meta, adapted);
     for (key, (record, at)) in records {
         if key.segments()[0] == RESERVED {
-            return Err(Error::InvalidConfig(format!(
-                "a product at {key}, of the prefix term files keep for their own"
-            )));
+            return Err(Error::request(TermFileError::Reserved { key: key.clone() }));
         }
         let written = T::write(backend, record)?;
         let own =
@@ -126,9 +250,7 @@ where
         for (name, value) in metadata {
             let name = own(name)?.to_string();
             if file.metadata.insert(name.clone(), value).is_some() {
-                return Err(Error::InvalidConfig(format!(
-                    "two of {name} in a term file"
-                )));
+                return Err(Error::request(TermFileError::Duplicate { name }));
             }
         }
         for (name, (desc, bytes)) in written.fields {
@@ -147,17 +269,17 @@ pub fn decode<B: Backend, T: TermFile<B>>(
 ) -> Result<(Adapted, TermRecords<T::Record>)> {
     let kind = meta(file, KIND)?;
     if kind != T::KIND {
-        return Err(Error::InvalidConfig(format!(
-            "a term file of {kind}, not {}",
-            T::KIND
-        )));
+        return Err(Error::request(TermFileError::Kind {
+            kind: kind.clone(),
+            expected: T::KIND,
+        }));
     }
     let adapted = adapted_of(file)?;
     if adapted.base != *base {
-        return Err(Error::InvalidConfig(format!(
-            "terms for {}, not {base}",
-            adapted.base
-        )));
+        return Err(Error::request(TermFileError::Base {
+            actual: adapted.base,
+            base: base.clone(),
+        }));
     }
     // Each record's fields and metadata, by its product's address.
     let mut fields: BTreeMap<ProductKey, BTreeMap<&str, TensorView<'_>>> = BTreeMap::new();
@@ -173,9 +295,9 @@ pub fn decode<B: Backend, T: TermFile<B>>(
             continue;
         }
         if name.split('.').next() == Some(RESERVED) {
-            return Err(Error::InvalidConfig(format!(
-                "a term file's {name}, which rheon doesn't write"
-            )));
+            return Err(Error::request(TermFileError::UnknownMetadata {
+                name: name.to_owned(),
+            }));
         }
         let (key, field) = split(name)?;
         own.entry(key.clone()).or_default().insert(field, value);
@@ -184,16 +306,16 @@ pub fn decode<B: Backend, T: TermFile<B>>(
     let mut records = BTreeMap::new();
     for (key, fields) in fields {
         if fields.len() != T::FIELDS.len() || !T::FIELDS.iter().all(|f| fields.contains_key(f)) {
-            return Err(Error::InvalidConfig(format!(
-                "the record of {key} has {:?}, not {:?}",
-                fields.keys().collect::<Vec<_>>(),
-                T::FIELDS
-            )));
+            return Err(Error::request(TermFileError::Fields {
+                key: key.clone(),
+                actual: fields.keys().copied().map(str::to_owned).collect(),
+                expected: T::FIELDS,
+            }));
         }
         let mut metadata = own.remove(&key).unwrap_or_default();
-        let at = metadata.remove(AT).ok_or_else(|| {
-            Error::InvalidConfig(format!("the record of {key} without where it is added"))
-        })?;
+        let at = metadata
+            .remove(AT)
+            .ok_or_else(|| Error::request(TermFileError::MissingPosition { key: key.clone() }))?;
         let at = at_of(at)?;
         let record = T::read(backend, &fields, &metadata)?;
         records.insert(key, (record, at));
@@ -225,14 +347,15 @@ pub fn adapted_of(file: &TensorFile) -> Result<Adapted> {
 
 /// A file's metadata `key`.
 fn meta<'f>(file: &'f TensorFile, key: &str) -> Result<&'f String> {
-    (file.metadata.get(key)).ok_or_else(|| Error::InvalidConfig(format!("a file without {key}")))
+    (file.metadata.get(key))
+        .ok_or_else(|| Error::request(TermFileError::MissingMetadata { key: key.into() }))
 }
 
 /// A tensor's or metadata's name, as its record's address and its own field.
 fn split(name: &str) -> Result<(ProductKey, &str)> {
     let (key, field) = name
         .rsplit_once('.')
-        .ok_or_else(|| Error::InvalidConfig(format!("a term file's {name}, of no product")))?;
+        .ok_or_else(|| Error::request(TermFileError::NoProduct { name: name.into() }))?;
     Ok((ProductKey::parse(key)?, field))
 }
 
@@ -247,7 +370,9 @@ fn at_of(name: &str) -> Result<AddAt> {
     match name {
         "rounded" => Ok(AddAt::Rounded),
         "inside" => Ok(AddAt::Inside),
-        other => Err(Error::InvalidConfig(format!("a term added at {other}"))),
+        other => Err(Error::request(TermFileError::Position {
+            other: other.into(),
+        })),
     }
 }
 
@@ -323,9 +448,9 @@ impl<R> Fill<R> {
     /// Fails on a record that no slot took.
     pub fn finish(self) -> Result<()> {
         match self.records.keys().next() {
-            Some(key) => Err(Error::InvalidConfig(format!(
-                "a term for {key}, which no product of the model is"
-            ))),
+            Some(key) => Err(Error::request(TermFileError::UnknownProduct {
+                key: key.clone(),
+            })),
             None => Ok(()),
         }
     }
@@ -345,7 +470,7 @@ fn once(seen: &mut BTreeSet<ProductKey>, path: &[&str]) -> Result<ProductKey> {
     if seen.insert(key.clone()) {
         Ok(key)
     } else {
-        Err(Error::InvalidConfig(format!("two slots at {key}")))
+        Err(Error::request(TermFileError::DuplicateSlot { key }))
     }
 }
 
@@ -403,32 +528,42 @@ impl<B: LowRankProduct + AddTerm> TermFile<B> for LowRank {
         let field = |name: &str| {
             let view = fields
                 .get(name)
-                .ok_or_else(|| Error::InvalidConfig(format!("no field {name}")))?;
+                .ok_or_else(|| Error::request(TermFileError::MissingField { name: name.into() }))?;
             match view.desc().shape[..] {
                 [rows, cols] if view.desc().dtype == DType::F32 => Ok((view, [rows, cols])),
-                _ => Err(Error::Shape(format!(
-                    "a low-rank factor of {:?}",
-                    view.desc()
-                ))),
+                _ => Err(Error::mismatch(TermFileError::Factor {
+                    name: name.into(),
+                    desc: view.desc().clone(),
+                })),
             }
         };
         let ((a, [rank, _]), (b, [_, b_rank])) = (field("a")?, field("b")?);
-        let told = metadata.get("rank").and_then(|r| r.parse::<usize>().ok());
+        let invalid = |key, value: &str, source| {
+            Error::request(TermFileError::Number {
+                key,
+                value: value.into(),
+                source,
+            })
+        };
+        let told = metadata
+            .get("rank")
+            .map(|r| r.parse::<usize>().map_err(|e| invalid("rank", r, e)))
+            .transpose()?;
         if rank == 0 || b_rank != rank || told != Some(rank) {
-            return Err(Error::Shape(format!(
-                "factors of ranks {rank} and {b_rank}, told {told:?}"
-            )));
+            return Err(Error::mismatch(TermFileError::Rank { rank, b_rank, told }));
         }
-        let scale = metadata
-            .get("scale")
-            .and_then(|bits| u32::from_str_radix(bits, 16).ok())
+        let bits = metadata.get("scale").ok_or_else(|| {
+            Error::request(TermFileError::MissingMetadata {
+                key: "scale".into(),
+            })
+        })?;
+        let scale = u32::from_str_radix(bits, 16)
             .map(f32::from_bits)
-            .ok_or_else(|| Error::InvalidConfig("a low-rank term without its scale".into()))?;
+            .map_err(|e| invalid("scale", bits, e))?;
         if metadata.len() != 2 {
-            return Err(Error::InvalidConfig(format!(
-                "a low-rank term's metadata {:?}",
-                metadata.keys().collect::<Vec<_>>()
-            )));
+            return Err(Error::request(TermFileError::Metadata {
+                names: metadata.keys().copied().map(str::to_owned).collect(),
+            }));
         }
         Ok(LowRankRecord {
             a: backend.upload(a)?,
@@ -455,16 +590,10 @@ mod tests {
         gather
             .slot(&["head"], &mut Some((1, AddAt::Rounded)))
             .unwrap();
-        assert_matches!(
-            gather.slot(&["head"], &mut None),
-            Err(Error::InvalidConfig(_))
-        );
+        assert_matches!(gather.slot(&["head"], &mut None), Err(Error::Request(_)));
         let key = ProductKey::new(["head"]).unwrap();
         let mut fill = Fill::new(TermRecords::from([(key, (1_u8, AddAt::Rounded))]));
         fill.slot(&["head"], &mut None).unwrap();
-        assert_matches!(
-            fill.slot(&["head"], &mut None),
-            Err(Error::InvalidConfig(_))
-        );
+        assert_matches!(fill.slot(&["head"], &mut None), Err(Error::Request(_)));
     }
 }

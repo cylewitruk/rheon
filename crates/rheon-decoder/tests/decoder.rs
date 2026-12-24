@@ -9,6 +9,7 @@ use rheon_core::{
     ir::{Bindings, Block, Bound, Effect, Passing, PlanCtx, Scored, StateUse, StepShape},
     lower::Arch,
 };
+use rheon_decoder::SharedError;
 use rheon_decoder::{
     Copied, Decoder, DecoderTerms, Feed, FeedSlots, Layout, Loaded, Model, NoTokens, Part, Table,
     TableParams, TableWeights, Work, WorkOf,
@@ -26,6 +27,7 @@ use rheon_mixers::{
     GroupedWeights, Mixer, NoNorms, NoRotation, Or, Same,
 };
 use rheon_states::RowsParams;
+use rheon_testing::cause;
 
 mod made;
 
@@ -349,7 +351,7 @@ fn an_exit_that_names_another_part_than_the_one_it_leaves_is_refused() {
             *sublayer = 0;
         }
     }
-    assert_matches!(toy.accepts(&other), Err(Error::InvalidConfig(_)));
+    assert_matches!(toy.accepts(&other), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -402,7 +404,7 @@ fn parts_that_arent_those_of_the_settings_are_refused() {
         (vec![mixer], 0, vec![writer()]),
     ] {
         let refused = decoder(config, states, works).err();
-        assert_matches!(refused, Some(Error::InvalidConfig(_)));
+        assert_matches!(refused, Some(Error::Request(_)));
     }
 }
 
@@ -418,7 +420,9 @@ fn layers_whose_settings_weights_or_effects_dont_fit_are_refused() {
     let writer = || full(used(0, true), keys(1, true, None));
     let reader = || full(used(0, false), keys(2, false, Some(3)));
     assert!(pair(writer(), reader(), vec![state(None)]).is_ok());
-    let refused = |toy: Result<Toy>| assert_matches!(toy.err(), Some(Error::InvalidConfig(_)));
+    let refused = |toy: Result<Toy>| {
+        assert_matches!(toy.err(), Some(Error::Request(_) | Error::Contract(_)));
+    };
     // A layer that writes without keys.
     refused(decoder(
         vec![Some((0, true))],
@@ -488,7 +492,7 @@ fn layers_whose_settings_weights_or_effects_dont_fit_are_refused() {
         )
     };
     assert!(check(Effect::ReadsStep).is_ok());
-    assert_matches!(check(Effect::ReadsKept), Err(Error::InvalidConfig(_)));
+    assert_matches!(check(Effect::ReadsKept), Err(Error::Contract(_)));
     let slides = |window, writes: bool| {
         let keys = keys(2, writes, Some(3));
         sliding(used(0, writes), window, keys, true)
@@ -529,8 +533,8 @@ fn a_layer_that_reads_takes_no_terms_of_keys_or_values() {
     };
     with(0, 1).unwrap();
     with(1, 0).unwrap();
-    assert_matches!(with(1, 1), Err(Error::InvalidConfig(_)));
-    assert_matches!(with(1, 2), Err(Error::InvalidConfig(_)));
+    assert_matches!(with(1, 1), Err(Error::Request(_)));
+    assert_matches!(with(1, 2), Err(Error::Request(_)));
 }
 
 /// A window of no rows reads nothing, at the first place too, and needs no rows of its step.
@@ -783,7 +787,7 @@ mod either {
         assert!(model(&[true], &[true]).is_ok());
         for (kinds, states) in [([true], [false]), ([false], [true])] {
             let refused = model(&kinds, &states).err();
-            assert_matches!(refused, Some(Error::InvalidConfig(_)));
+            assert_matches!(refused, Some(Error::Request(_)));
         }
     }
 }
@@ -965,9 +969,15 @@ fn declarations_that_dont_fit_the_layout_are_refused() {
 
     // One for each part, and those of one declaration of one kind.
     let short = declared::<Echo>(vec![0, 1, 0]).map(drop);
-    assert_matches!(short, Err(Error::InvalidConfig(why)) if why.contains("3 parts"));
+    assert_matches!(
+        cause::<SharedError>(&short.unwrap_err()),
+        SharedError::Parts { actual: 3, .. }
+    );
     let spanning = declared::<Echo>(vec![0, 0, 1, 1]).map(drop);
-    assert_matches!(spanning, Err(Error::InvalidConfig(why)) if why.contains("other kinds"));
+    assert_matches!(
+        cause::<SharedError>(&spanning.unwrap_err()),
+        SharedError::Kinds { .. }
+    );
 }
 
 #[test]
@@ -994,5 +1004,8 @@ fn a_walk_whose_order_its_terms_decide_is_refused_when_shared_terms_are_installe
     // Part 1 walks its declaration's terms `b` first and its own `a` first.
     let reordering = declared::<Slotted<true>>(vec![0, 1, 2, 1]).unwrap();
     let refused = reordering.with_term_records::<LowRank>(records()).map(drop);
-    assert_matches!(refused, Err(Error::InvalidConfig(why)) if why.contains("walks the slots"));
+    assert_matches!(
+        cause::<SharedError>(&refused.unwrap_err()),
+        SharedError::Slots { .. }
+    );
 }

@@ -14,16 +14,15 @@ use std::{
 };
 
 use rheon_bench::{
-    Engine, Error, Result, Times,
-    protocol::{self, Hello, NotRun, Prepared},
+    Engine, Times,
+    protocol::{self, Hello, Prepared},
 };
 use rheon_weights_safetensors::write;
-use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::{
-    files::told,
-    parts::said,
+    Error, Result, RunError,
+    parts::case_of,
     table::{self, skip_cache},
 };
 
@@ -36,19 +35,6 @@ fn hello(name: &str, device: &str) -> Hello {
     }
 }
 
-/// What `case` says, if it is of `kind` and has inputs.
-fn case_of<C: DeserializeOwned>(
-    case: &protocol::Case,
-    kind: &str,
-) -> std::result::Result<(C, std::path::PathBuf), NotRun> {
-    let not = |why: String| NotRun { why };
-    if case.kind != kind {
-        return Err(not(format!("this engine runs {kind}, not {}", case.kind)));
-    }
-    let folder = case.inputs.clone().ok_or_else(|| not("no inputs".into()))?;
-    Ok((said(case).map_err(|e| not(e.to_string()))?, folder))
-}
-
 /// Writes `tensors`, each a name, a type, a shape and bytes, to `to`.
 fn output(to: &Path, tensors: &[(&str, rheon_core::DType, Vec<usize>, Vec<u8>)]) -> Result<()> {
     let views = (tensors.iter())
@@ -56,13 +42,10 @@ fn output(to: &Path, tensors: &[(&str, rheon_core::DType, Vec<usize>, Vec<u8>)])
             let desc = rheon_core::TensorDesc::new(*dtype, shape.as_slice());
             rheon_core::TensorView::new(desc, bytes)
                 .map(|view| (*name, view))
-                .map_err(told)
+                .map_err(Error::from)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(std::fs::write(
-        to,
-        write(views, &BTreeMap::new()).map_err(told)?,
-    )?)
+    Ok(std::fs::write(to, write(views, &BTreeMap::new())?)?)
 }
 
 #[cfg(target_os = "macos")]
@@ -78,8 +61,8 @@ mod metal {
         pick_best_in, product_in,
     };
     use rheon_bench::{
-        Engine, Error, Result, Times,
-        protocol::{self, Hello, NotRun, Prepared},
+        Engine, Times,
+        protocol::{self, Hello, Prepared},
     };
     use rheon_core::{
         Backend as _, Batch as _, CacheRows, Completion as _, DType, DeviceBuffer as _,
@@ -101,9 +84,8 @@ mod metal {
 
     use super::{case_of, hello, output};
     use crate::{
-        Flags,
+        CaseError, Error, Flags, Result, RunError,
         engine::device,
-        files::told,
         flags, fp, mix,
         parts::{BATCHES, launch_times, open},
         read, scan, weighted,
@@ -153,12 +135,12 @@ mod metal {
             } else {
                 self.backend.new_queue()
             };
-            queue.map_err(told)
+            queue.map_err(Error::from)
         }
 
         fn upload(&self, dtype: DType, shape: &[usize], bytes: &[u8]) -> Result<Buffer> {
-            let view = TensorView::new(TensorDesc::new(dtype, shape), bytes).map_err(told)?;
-            self.backend.upload(&view).map_err(told)
+            let view = TensorView::new(TensorDesc::new(dtype, shape), bytes)?;
+            self.backend.upload(&view).map_err(Error::from)
         }
 
         /// Records with `record`, commits, waits, and notes what the GPU ran.
@@ -170,8 +152,8 @@ mod metal {
         ) -> Result<T> {
             let mut batch = queue.batch();
             let id = batch.id();
-            let made = record(&mut batch).map_err(told)?;
-            queue.commit(batch).wait_host().map_err(told)?;
+            let made = record(&mut batch)?;
+            queue.commit(batch).wait_host()?;
             if self.flags.timed {
                 let ran = queue.take_times(id);
                 times.device(device(&ran.iter().map(|r| r.gpu).collect::<Vec<_>>()));
@@ -205,7 +187,7 @@ mod metal {
         pub fn new(name: &'static str, flags: Flags) -> Result<Self> {
             Ok(Self {
                 name,
-                device: Device::new(Backend::new().map_err(told)?, flags)?,
+                device: Device::new(Backend::new()?, flags)?,
                 ready: None,
             })
         }
@@ -216,7 +198,7 @@ mod metal {
             let file = open(&folder.join("weights.safetensors"))?;
             let get = |name: &str| {
                 file.get(name)
-                    .ok_or_else(|| Error::new(format!("no {name}")))
+                    .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
             };
             let mut mixers = Vec::new();
             for m in 0..case.mixers.max(1) {
@@ -234,9 +216,7 @@ mod metal {
                 });
             }
             let rows = open(&folder.join("rows.safetensors"))?;
-            let streams = rows
-                .get("streams")
-                .ok_or_else(|| Error::new("no streams"))?;
+            let streams = rows.get("streams").ok_or(Error::Case(CaseError::Streams))?;
             let dtype = case.activations.dtype();
             let set = s.rows * width * dtype.size_bytes();
             let sets = (0..BATCHES)
@@ -265,15 +245,15 @@ mod metal {
     }
 
     impl Engine for RheonMix {
+        type Error = Error;
+
         fn hello(&self) -> Hello {
             hello(self.name, "Metal")
         }
 
-        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared> {
             let (said, folder): (mix::Case, _) = case_of(case, mix::KIND)?;
-            let ready = self
-                .load(&said, &folder)
-                .map_err(|e| NotRun { why: e.to_string() })?;
+            let ready = self.load(&said, folder)?;
             self.ready = Some(ready);
             Ok(Prepared {
                 what: json!({ "runs": self.device.flags(), "language": "Rust" }),
@@ -287,11 +267,11 @@ mod metal {
         }
 
         fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let (p, rows) = (&ready.params, ready.sets[0].byte_len_rows(&ready.params));
             let weights = &ready.mixers[id % ready.mixers.len()];
             let streams = &ready.sets[id % BATCHES];
-            let mut input = self.device.backend.alloc(&p.rows(rows)).map_err(told)?;
+            let mut input = self.device.backend.alloc(&p.rows(rows))?;
             let mix = self.device.run(&ready.queue, times, |batch| {
                 Residual::<GatedStreams>::enter(
                     &self.device.backend,
@@ -304,7 +284,7 @@ mod metal {
                 )
             })?;
             let Mix::Buffers(mut mix) = mix else {
-                return Err(Error::new("a gated mix"));
+                return Err(Error::Case(CaseError::Gated));
             };
             let inject = mix.remove(0);
             if let Some(ready) = &mut self.ready {
@@ -314,9 +294,9 @@ mod metal {
         }
 
         fn output(&mut self, id: usize, to: &Path) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let Some((_, input, inject)) = ready.out.as_ref().filter(|out| out.0 == id) else {
-                return Err(Error::new(format!("sample {id} wasn't the last")));
+                return Err(Error::Run(RunError::Stale(id)));
             };
             let p = &ready.params;
             let rows = input.byte_len() / (p.hidden * p.dtype.size_bytes());
@@ -385,7 +365,7 @@ mod metal {
                 name,
                 form,
                 grouping,
-                device: Device::new(Backend::new().map_err(told)?, flags)?,
+                device: Device::new(Backend::new()?, flags)?,
                 ready: None,
             })
         }
@@ -394,7 +374,7 @@ mod metal {
             let file = open(&folder.join("product.safetensors"))?;
             let get = |name: &str| {
                 file.get(name)
-                    .ok_or_else(|| Error::new(format!("no {name}")))
+                    .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
             };
             let inputs = Some(fp::inputs());
             let layout = match case.weights {
@@ -410,13 +390,11 @@ mod metal {
             };
             let parts = [get("codes")?.clone(), get("scales")?.clone()];
             let whole = [case.groups * case.outputs, case.inputs];
-            let tensors = BlockTensors::new(layout, whole, &parts).map_err(told)?;
+            let tensors = BlockTensors::new(layout, whole, &parts)?;
             let matrices = (0..case.groups)
                 .map(|g| {
-                    let own = tensors
-                        .rows(g * case.outputs..(g + 1) * case.outputs)
-                        .map_err(told)?;
-                    Linear::<BlockFloat>::matrix(&self.device.backend, &own).map_err(told)
+                    let own = tensors.rows(g * case.outputs..(g + 1) * case.outputs)?;
+                    Linear::<BlockFloat>::matrix(&self.device.backend, &own).map_err(Error::from)
                 })
                 .collect::<Result<_>>()?;
             let dtype = case.activations.dtype();
@@ -443,15 +421,15 @@ mod metal {
     }
 
     impl Engine for RheonFp {
+        type Error = Error;
+
         fn hello(&self) -> Hello {
             hello(self.name, "Metal")
         }
 
-        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared> {
             let (said, folder): (fp::Case, _) = case_of(case, fp::KIND)?;
-            let ready = self
-                .load(&said, &folder)
-                .map_err(|e| NotRun { why: e.to_string() })?;
+            let ready = self.load(&said, folder)?;
             // What the form allocates beside the output: the input packed, or rounded; and copied, each group's rows and products.
             let rows = said.rows * said.groups;
             let packed = rows * (said.inputs + said.inputs / fp::RUN);
@@ -464,9 +442,7 @@ mod metal {
                 && matches!(self.grouping, Grouping::Grouped)
                 && self.form != Form::Packed
             {
-                return Err(NotRun {
-                    why: format!("grouped products in form {:?}", self.form),
-                });
+                return Err(CaseError::Grouped(self.form).into());
             }
             if said.groups > 1 && matches!(self.grouping, Grouping::Copied) {
                 let size = said.activations.dtype().size_bytes();
@@ -491,11 +467,11 @@ mod metal {
         }
 
         fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let case = &ready.case;
             let dtype = case.activations.dtype();
             let desc = TensorDesc::new(dtype, [case.rows, case.groups * case.outputs]);
-            let mut out = self.device.backend.alloc_unset(&desc).map_err(told)?;
+            let mut out = self.device.backend.alloc_unset(&desc)?;
             let x = &ready.sets[id % BATCHES];
             let backend = &self.device.backend;
             self.device.run(&ready.queue, times, |batch| {
@@ -530,9 +506,9 @@ mod metal {
         }
 
         fn output(&mut self, id: usize, to: &Path) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let Some((_, out)) = ready.out.as_ref().filter(|out| out.0 == id) else {
-                return Err(Error::new(format!("sample {id} wasn't the last")));
+                return Err(Error::Run(RunError::Stale(id)));
             };
             let shape = vec![ready.case.rows, ready.case.groups * ready.case.outputs];
             output(
@@ -610,7 +586,7 @@ mod metal {
             Ok(Self {
                 name,
                 form,
-                device: Device::new(Backend::new().map_err(told)?, flags)?,
+                device: Device::new(Backend::new()?, flags)?,
                 ready: None,
             })
         }
@@ -641,7 +617,7 @@ mod metal {
             let file = open(&folder.join("read.safetensors"))?;
             let get = |name: &str| {
                 file.get(name)
-                    .ok_or_else(|| Error::new(format!("no {name}")))
+                    .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
             };
             let dtype = case.activations.dtype();
             #[expect(clippy::cast_precision_loss, reason = "small")]
@@ -745,20 +721,18 @@ mod metal {
     }
 
     impl Engine for RheonRead {
+        type Error = Error;
+
         fn hello(&self) -> Hello {
             hello(self.name, "Metal")
         }
 
-        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared> {
             let (said, folder): (read::Case, _) = case_of(case, read::KIND)?;
             if self.form == Some(ReadForm::Tree) && said.weighting == read::Weigh::Blocks {
-                return Err(NotRun {
-                    why: "weights in blocks, as a tree".into(),
-                });
+                return Err(CaseError::Tree.into());
             }
-            let ready = self
-                .load(&said, &folder)
-                .map_err(|e| NotRun { why: e.to_string() })?;
+            let ready = self.load(&said, folder)?;
             // What the read allocates beside the output: a cut cache joined, once for its keys and values; scores made once.
             let grown = said.layout == read::Layout::Grown;
             let joined = |rows: usize| {
@@ -788,8 +762,7 @@ mod metal {
                     &combining,
                     sources,
                     rows,
-                )
-                .map_err(|e| NotRun { why: e.to_string() })?,
+                )?,
             };
             let once = matches!(form, ReadForm::ScoresOnce { .. });
             if once {
@@ -814,11 +787,11 @@ mod metal {
         }
 
         fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let case = &ready.case;
             let p = &ready.params;
             let desc = TensorDesc::new(p.dtype, [case.rows, case.heads * case.dim]);
-            let mut out = self.device.backend.alloc_unset(&desc).map_err(told)?;
+            let mut out = self.device.backend.alloc_unset(&desc)?;
             let [queries, window_picks, entry_picks] = &ready.sets[id % BATCHES];
             let window = keyed(case, &ready.windows, case.first());
             let entries = keyed(case, &ready.entries, 0);
@@ -852,9 +825,9 @@ mod metal {
         }
 
         fn output(&mut self, id: usize, to: &Path) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let Some((_, out)) = ready.out.as_ref().filter(|out| out.0 == id) else {
-                return Err(Error::new(format!("sample {id} wasn't the last")));
+                return Err(Error::Run(RunError::Stale(id)));
             };
             let case = &ready.case;
             let shape = vec![case.rows, case.heads * case.dim];
@@ -903,7 +876,7 @@ mod metal {
             Ok(Self {
                 name,
                 arm,
-                device: Device::new(Backend::new().map_err(told)?, flags)?,
+                device: Device::new(Backend::new()?, flags)?,
                 ready: None,
             })
         }
@@ -912,7 +885,7 @@ mod metal {
             let file = open(&folder.join("index.safetensors"))?;
             let get = |name: &str| {
                 file.get(name)
-                    .ok_or_else(|| Error::new(format!("no {name}")))
+                    .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
             };
             let dtype = case.activations.dtype();
             // Set `b` of `name`, `rows` rows of `width` values of `dtype` a set.
@@ -1074,24 +1047,22 @@ mod metal {
     }
 
     impl Engine for RheonIndex {
+        type Error = Error;
+
         fn hello(&self) -> Hello {
             hello(self.name, "Metal")
         }
 
-        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared> {
             let (said, folder): (weighted::Case, _) = case_of(case, weighted::KIND)?;
             let fits = matches!(
                 (self.arm, said.piece),
                 (IndexArm::Chosen, _) | (IndexArm::Pick(_), weighted::Piece::Pick)
             );
             if !fits {
-                return Err(NotRun {
-                    why: format!("{:?} of {:?}", self.arm, said.piece),
-                });
+                return Err(CaseError::Piece(self.arm, said.piece).into());
             }
-            let ready = self
-                .load(&said, &folder)
-                .map_err(|e| NotRun { why: e.to_string() })?;
+            let ready = self.load(&said, folder)?;
             let (launches, copies, scratch) = self.launches(&said);
             self.ready = Some(ready);
             Ok(Prepared {
@@ -1113,7 +1084,7 @@ mod metal {
         }
 
         fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let case = &ready.case;
             let inputs = &ready.sets[id % BATCHES];
             let backend = &self.device.backend;
@@ -1131,7 +1102,7 @@ mod metal {
             if case.piece == weighted::Piece::Candidates {
                 out = TensorDesc::new(DType::U32, [1]);
             }
-            let mut out = backend.alloc_unset(&out).map_err(told)?;
+            let mut out = backend.alloc_unset(&out)?;
             let arm = self.arm;
             // Each row scores all its sequence's keys.
             let rows = case.own_rows() * ready.keys.len();
@@ -1276,9 +1247,9 @@ mod metal {
         }
 
         fn output(&mut self, id: usize, to: &Path) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let Some((_, out)) = ready.out.as_ref().filter(|out| out.0 == id) else {
-                return Err(Error::new(format!("sample {id} wasn't the last")));
+                return Err(Error::Run(RunError::Stale(id)));
             };
             let case = &ready.case;
             let (name, dtype, shape) = match case.piece {
@@ -1326,7 +1297,7 @@ mod metal {
         pub fn new(name: &'static str, flags: Flags) -> Result<Self> {
             Ok(Self {
                 name,
-                device: Device::new(Backend::new().map_err(told)?, flags)?,
+                device: Device::new(Backend::new()?, flags)?,
                 ready: None,
             })
         }
@@ -1336,7 +1307,7 @@ mod metal {
             let file = open(&folder.join("index.safetensors"))?;
             let get = |name: &str| {
                 file.get(name)
-                    .ok_or_else(|| Error::new(format!("no {name}")))
+                    .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
             };
             let dtype = case.activations.dtype();
             let width = i.heads * i.dim;
@@ -1379,15 +1350,15 @@ mod metal {
     }
 
     impl Engine for RheonScan {
+        type Error = Error;
+
         fn hello(&self) -> Hello {
             hello(self.name, "Metal")
         }
 
-        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared> {
             let (said, folder): (scan::Case, _) = case_of(case, scan::KIND)?;
-            let ready = self
-                .load(&said, &folder)
-                .map_err(|e| NotRun { why: e.to_string() })?;
+            let ready = self.load(&said, folder)?;
             let segments = ready.pooled.len();
             self.ready = Some(ready);
             Ok(Prepared {
@@ -1402,7 +1373,7 @@ mod metal {
         }
 
         fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let case = &ready.case;
             let dtype = case.activations.dtype();
             let pooled = || {
@@ -1434,7 +1405,7 @@ mod metal {
                 )?);
                 Ok(())
             })?;
-            let out = out.ok_or_else(|| Error::new("no picks"))?;
+            let out = out.ok_or_else(|| Error::Case(CaseError::Tensor("picks".into())))?;
             if let Some(ready) = &mut self.ready {
                 ready.out = Some((id, out));
             }
@@ -1442,9 +1413,9 @@ mod metal {
         }
 
         fn output(&mut self, id: usize, to: &Path) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let Some((_, out)) = ready.out.as_ref().filter(|out| out.0 == id) else {
-                return Err(Error::new(format!("sample {id} wasn't the last")));
+                return Err(Error::Run(RunError::Stale(id)));
             };
             let shape = vec![ready.case.all_rows(), ready.case.picks()];
             output(to, &[("picks", DType::U32, shape, out.to_bytes())])
@@ -1613,15 +1584,15 @@ fn work(job: &Job, files: &[Shard], row_bytes: usize, size: usize) -> std::io::R
 }
 
 impl Engine for RheonRows {
+    type Error = Error;
+
     fn hello(&self) -> Hello {
         hello(&self.name, "disk")
     }
 
-    fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
+    fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared> {
         let (said, folder): (table::Case, _) = case_of(case, table::KIND)?;
-        let ready = self
-            .load(&said, &folder)
-            .map_err(|e| NotRun { why: e.to_string() })?;
+        let ready = self.load(&said, folder)?;
         self.ready = Some(ready);
         Ok(Prepared {
             what: json!({
@@ -1641,11 +1612,11 @@ impl Engine for RheonRows {
     }
 
     fn sample(&mut self, id: usize, _: &mut Times) -> Result<()> {
-        let ready = self.ready.as_mut().ok_or_else(|| Error::new("not ready"))?;
+        let ready = self.ready.as_mut().ok_or(Error::Run(RunError::NotReady))?;
         let layout = &ready.layout;
         let each = ready.case.token_rows * layout.tables.len();
         let places = ready.places.get(id * each..(id + 1) * each);
-        let places = places.ok_or_else(|| Error::new(format!("no sample {id}")))?;
+        let places = places.ok_or(Error::Run(RunError::Sample(id)))?;
         let asked: Vec<Asked> = (places.iter().enumerate())
             .map(|(i, &p)| {
                 let (file, at) = layout.place(p);
@@ -1666,13 +1637,13 @@ impl Engine for RheonRows {
         for worker in &ready.workers {
             worker
                 .send(Arc::clone(&job))
-                .map_err(|_| Error::new("a reader is gone"))?;
+                .map_err(|_| Error::Run(RunError::Reader))?;
         }
         for _ in &ready.workers {
             ready
                 .done
                 .recv()
-                .map_err(|_| Error::new("a reader is gone"))??;
+                .map_err(|_| Error::Run(RunError::Reader))??;
         }
         let read = std::mem::take(
             &mut *job
@@ -1687,9 +1658,9 @@ impl Engine for RheonRows {
     }
 
     fn output(&mut self, id: usize, to: &Path) -> Result<()> {
-        let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+        let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
         let Some((_, read)) = ready.out.as_ref().filter(|out| out.0 == id) else {
-            return Err(Error::new(format!("sample {id} wasn't the last")));
+            return Err(Error::Run(RunError::Stale(id)));
         };
         let row = ready.layout.row_bytes;
         output(

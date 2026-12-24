@@ -3,8 +3,86 @@
 use std::{borrow::Cow, collections::HashMap, fmt, ops::Range, sync::Arc};
 
 use rheon_core::{
-    Error, ExpertCatalog, ExpertKey, Experts, Layout, RecordLayout, Result, TensorSource,
+    Error, ExpertCatalog, ExpertKey, Experts, Layout, RecordLayout, Result, TensorDesc,
+    TensorSource,
 };
+
+/// Reading or placing an expert record failed.
+#[derive(Debug, thiserror::Error)]
+pub enum AccessError {
+    /// The part does not fit its placement or the read extends beyond it.
+    #[error(
+        "{bytes} bytes at {at} of part {part} of {key:?}, of {held} read and {placed:?} placed"
+    )]
+    Bounds {
+        /// Requested key.
+        key: ExpertKey,
+        /// Tensor part.
+        part: usize,
+        /// Offset in the part.
+        at: usize,
+        /// Byte count.
+        bytes: usize,
+        /// Available bytes.
+        held: usize,
+        /// Bytes assigned to the part.
+        placed: Option<usize>,
+    },
+    /// The record has no such part.
+    #[error("no part {part} of {key:?}")]
+    Part {
+        /// Requested key.
+        key: ExpertKey,
+        /// Tensor part.
+        part: usize,
+    },
+    /// The tensor type or dimensions disagree with the catalog.
+    #[error("{name} of {key:?} is {actual:?} of {raw:?}, expected {expected:?} of {raw_type:?}")]
+    Layout {
+        /// Requested key.
+        key: ExpertKey,
+        /// Name in the input.
+        name: String,
+        /// Observed value.
+        actual: TensorDesc,
+        /// Stored scalar name.
+        raw: Option<String>,
+        /// Required value.
+        expected: TensorDesc,
+        /// Expected scalar name.
+        raw_type: Option<String>,
+    },
+    /// A layer was already installed.
+    #[error("layer {layer} added twice")]
+    DuplicateLayer {
+        /// Layer index.
+        layer: u16,
+    },
+    /// A record has the wrong byte count.
+    #[error("expert {expert} of layer {layer} has {actual} of {expected} bytes")]
+    Size {
+        /// Expert index.
+        expert: u16,
+        /// Layer index.
+        layer: u16,
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The reader does not hold this expert.
+    #[error("no expert {key:?}")]
+    Missing {
+        /// Requested key.
+        key: ExpertKey,
+    },
+    /// The resident set lists the same expert twice.
+    #[error("{key:?} twice")]
+    Duplicate {
+        /// Requested key.
+        key: ExpertKey,
+    },
+}
 
 /// Reads the parts of experts' records.
 pub trait Reader: Send + Sync {
@@ -32,11 +110,14 @@ pub trait Reader: Send + Sync {
             .then(|| bytes.get(at..at.checked_add(to.len())?))
             .flatten();
         let Some(piece) = piece else {
-            return Err(Error::Shape(format!(
-                "{} bytes at {at} of part {part} of {key:?}, of {} read and {len:?} placed",
-                to.len(),
-                bytes.len(),
-            )));
+            return Err(Error::mismatch(AccessError::Bounds {
+                key,
+                part,
+                at,
+                bytes: to.len(),
+                held: bytes.len(),
+                placed: len,
+            }));
         };
         to.copy_from_slice(piece);
         Ok(())
@@ -112,7 +193,7 @@ impl<X: Experts, T: TensorSource + Send + Sync> Reader for SourceReader<X, T> {
     }
 
     fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
-        let missing = || Error::InvalidConfig(format!("no part {part} of {key:?}"));
+        let missing = || Error::request(AccessError::Part { key, part });
         let name = self.catalog.tensors(key)?.get(part).ok_or_else(missing)?;
         let layout = self.catalog.layout(key)?;
         let stored = layout.parts().nth(part).ok_or_else(missing)?;
@@ -122,11 +203,14 @@ impl<X: Experts, T: TensorSource + Send + Sync> Reader for SourceReader<X, T> {
             .flatten();
         let raw_type = self.catalog.raw_types(key)?.get(part).ok_or_else(missing)?;
         if *tensor.desc() != stored.desc || raw != raw_type.as_deref() {
-            return Err(Error::Shape(format!(
-                "{name} is {:?} of {raw:?}, not {:?} of {raw_type:?}",
-                tensor.desc(),
-                stored.desc
-            )));
+            return Err(Error::mismatch(AccessError::Layout {
+                key,
+                name: name.clone(),
+                actual: tensor.desc().clone(),
+                raw: raw.map(str::to_owned),
+                expected: stored.desc.clone(),
+                raw_type: raw_type.clone(),
+            }));
         }
         Ok(Cow::Borrowed(tensor.bytes()))
     }
@@ -155,16 +239,17 @@ impl MemoryReader {
         records: impl IntoIterator<Item = (u16, Vec<u8>)>,
     ) -> Result<()> {
         if self.layers.contains_key(&layer) {
-            return Err(Error::InvalidConfig(format!("layer {layer} added twice")));
+            return Err(Error::request(AccessError::DuplicateLayer { layer }));
         }
         let records: Vec<_> = records.into_iter().collect();
         for (expert, record) in &records {
             if record.len() != layout.size() {
-                return Err(Error::Shape(format!(
-                    "expert {expert} of layer {layer} has {} of {} bytes",
-                    record.len(),
-                    layout.size()
-                )));
+                return Err(Error::mismatch(AccessError::Size {
+                    expert: *expert,
+                    layer,
+                    actual: record.len(),
+                    expected: layout.size(),
+                }));
             }
         }
         self.layers
@@ -192,7 +277,7 @@ impl Reader for MemoryReader {
             .get(&key.layer)
             .filter(|_| self.records.contains_key(&key))
             .cloned()
-            .ok_or_else(|| Error::InvalidConfig(format!("no expert {key:?}")))
+            .ok_or_else(|| Error::request(AccessError::Missing { key }))
     }
 
     fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
@@ -201,6 +286,6 @@ impl Reader for MemoryReader {
             .get(part)
             .and_then(|range| self.records[&key].get(range.clone()))
             .map(Cow::Borrowed)
-            .ok_or_else(|| Error::InvalidConfig(format!("no part {part} of {key:?}")))
+            .ok_or_else(|| Error::request(AccessError::Part { key, part }))
     }
 }

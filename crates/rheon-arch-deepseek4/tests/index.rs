@@ -787,7 +787,7 @@ fn a_newest_block_is_pinned_even_past_a_block_of_minus_infinity() {
     };
     let mut batch = queue.batch();
     let refused = candidates::<Backend, BlockFloat>(&b, &mut batch, (&params, 1), &short, &at);
-    assert_matches!(refused, Err(Error::Shape(_)));
+    assert_matches!(refused, Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -845,7 +845,7 @@ fn sequences_of_other_histories_side_by_side_pick_as_each_alone() {
             Profile::Replay,
             &[Sequence::of(layer, at(0, 5), (&x, &keys), allowed), short],
         );
-        assert_matches!(refused, Err(Error::Shape(_)));
+        assert_matches!(refused, Err(Error::Mismatch(_)));
     }
 }
 

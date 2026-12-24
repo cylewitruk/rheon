@@ -5,6 +5,9 @@
 
 #![cfg(unix)]
 
+use rheon::Error;
+use rheon::{builder::ModelError, decoder::spec::Difference, ranks::RankError, testing::rejection};
+use rheon_testing::cause;
 use std::{
     collections::BTreeMap,
     fs,
@@ -16,6 +19,7 @@ use std::{
 use rheon::{
     Backend as _, DType, Drive as _, Engine, ExpertKey, Result, TensorDesc, TensorView,
     builder::Served,
+    builder::{BuildError, BuildResult},
     cpu::Backend,
     decoder::spec::{InMemory, build_shared},
     experts_ssd::DiskRows,
@@ -159,7 +163,7 @@ fn a_qwen4_through_the_builder_is_the_qwen4_made_by_hand() {
 fn two_ranks(
     (lead, lead_settings): (&Path, Settings),
     (helper, helper_settings): (&Path, Settings),
-) -> (Result<Vec<u8>>, Result<Served>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     two_ranks_reading((lead, None, lead_settings), (helper, helper_settings))
 }
 
@@ -167,7 +171,7 @@ fn two_ranks(
 fn two_ranks_reading(
     (lead, experts, lead_settings): (&Path, Option<&Path>, Settings),
     (helper, helper_settings): (&Path, Settings),
-) -> (Result<Vec<u8>>, Result<Served>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let (requester, server) = inproc::link();
     let (lead_tensors, helper_tensors) = (
         Checkpoint::read(lead).unwrap(),
@@ -195,7 +199,7 @@ fn two_ranks_reading(
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })
@@ -247,16 +251,11 @@ fn ranks_that_dont_run_the_same_model_both_fail() {
         (&made.0, qwen4_settings(&[])),
         (&other.0, qwen4_settings(&[])),
     );
-    let (got, served) = (
-        got.unwrap_err().to_string(),
-        served.unwrap_err().to_string(),
+    std::assert_matches!(
+        cause(&rejection((got, served))),
+        Difference { path, .. }
+            if path == "joins.settings.eps"
     );
-    for why in [got, served] {
-        assert!(
-            why.contains("specs differ at `joins.settings.eps`"),
-            "{why}"
-        );
-    }
 }
 
 /// Its release builds over ranks, each held to its sizes: the made-up folder's are refused on both.
@@ -274,12 +273,17 @@ fn its_release_over_ranks_is_held_to_its_sizes_on_each() {
     let (routing, serving) = thread::scope(|scope| {
         let serving = scope.spawn(|| built().serving_over(server).serve_experts().map(drop));
         let routing = (built().routing_over(requester, |ranks| ranks).build())
-            .and_then(|ready| ready.finish(Ok(())));
+            .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
         (routing, serving.join().unwrap())
     });
     for got in [routing, serving] {
-        let why = got.unwrap_err().to_string();
-        assert!(why.contains("not Qwen4-35B-A3B"), "{why}");
+        std::assert_matches!(
+            cause(cause::<Error>(&got.unwrap_err())),
+            ModelError::Size {
+                model: "Qwen4-35B-A3B",
+                ..
+            }
+        );
     }
 }
 
@@ -359,8 +363,7 @@ fn fails_after_linking(helper: &Path, lead: &Path) {
     });
     let flags = [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
     assert_eq!(flags, [true; 3]);
-    let served = served.unwrap_err().to_string();
-    assert!(served.contains("stopped first"), "{served}");
+    std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
     got.unwrap_err();
 }
 
@@ -413,12 +416,7 @@ fn ranks_whose_activations_differ_fail_before_descriptions() {
         (&lead.0, qwen4_settings(&[])),
         (&helper.0, qwen4_settings(&[])),
     );
-    let (got, served) = (
-        got.unwrap_err().to_string(),
-        served.unwrap_err().to_string(),
-    );
-    assert!(got.contains("rows differ"), "{got}");
-    assert!(served.contains("rows differ"), "{served}");
+    std::assert_matches!(cause(&rejection((got, served))), Difference { path, .. } if path == "rows");
 }
 
 /// A routing rank whose folder of experts holds none of them takes how they are stored from the other's descriptions: plain, so that no
@@ -504,7 +502,7 @@ fn three_qwen4_ranks_that_hold_parts_are_one() {
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         let served = serving.into_iter().map(|rank| rank.join().unwrap());
         (routing, served.collect::<Vec<_>>())
@@ -598,7 +596,7 @@ macro_rules! given {
         let (config, state) = (model.config(), model.state()?);
         let mut got = stepped(&Backend::new(), (model, config), state, &PROMPT);
         got.extend(picks(ready.engine(), &PROMPT, NEW));
-        ready.finish(Ok(got))
+        ready.finish(Ok(got)).map_err(BuildError::from)
     }};
 }
 
@@ -662,8 +660,13 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
     // A release of other sizes is refused, its config overridden or not.
     let release = |source| given!(Qwen4_35B_A3B, &made.0, qwen4_settings(&[]), source);
     for source in [ConfigSource::Read, ConfigSource::Overridden(read)] {
-        let refused = release(source).unwrap_err().to_string();
-        assert!(refused.contains("not Qwen4-35B-A3B"), "{refused}");
+        std::assert_matches!(
+            cause(cause::<Error>(&release(source).unwrap_err())),
+            ModelError::Size {
+                model: "Qwen4-35B-A3B",
+                ..
+            }
+        );
     }
 }
 

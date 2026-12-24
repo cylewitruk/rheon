@@ -11,7 +11,25 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{Error, Lease, Result, TensorDesc, TensorView};
+use crate::{Error, Faults, Lease, Result, TensorDesc, TensorView};
+
+/// Buffer operations refused by a backend.
+#[derive(Debug, thiserror::Error)]
+pub enum BufferError {
+    /// The backend cannot move rows.
+    #[error("rows that move")]
+    MoveRows,
+    /// The write exceeds the allocation.
+    #[error("{len} bytes at {offset} of {held}")]
+    Write {
+        /// Offset in bytes.
+        offset: usize,
+        /// Requested length.
+        len: usize,
+        /// Available bytes.
+        held: usize,
+    },
+}
 
 /// A compute backend, used as a generic parameter. There is no `dyn Backend`.
 ///
@@ -88,7 +106,7 @@ pub trait Backend: Send + Sync + Sized + 'static {
         _from: &[CacheRows<'_, Self>],
         _out: &mut Self::Buffer,
     ) -> Result<()> {
-        Err(Error::Unsupported("rows that move"))
+        Err(Error::capability(BufferError::MoveRows))
     }
 }
 
@@ -118,7 +136,7 @@ pub trait Blocks: Backend {
     /// [put behind them](Backend::alloc_after) too: then they can be taken again. Work on a part waits for none on another part, and
     /// threads that write other bytes of one part don't wait for each other.
     ///
-    /// Fails with [`Error::Pinned`] while any of them are another buffer's, and with [`Error::Shape`] if there can't be such a part:
+    /// Fails with [`Error::Pinned`] while any of them are another buffer's, and with [`Error::Mismatch`] if there can't be such a part:
     /// one that is empty, doesn't start at a multiple of `RECORD_ALIGN`, or isn't within the block.
     fn take(block: &Self::Block, range: Range<usize>) -> Result<Self::Buffer>;
 }
@@ -198,7 +216,7 @@ pub trait BufferWriter: fmt::Debug + Send + Sync + 'static {
     ) -> Result<()> {
         let held = self.byte_len();
         if offset.checked_add(len).is_none_or(|end| end > held) {
-            return Err(Error::Shape(format!("{len} bytes at {offset} of {held}")));
+            return Err(Error::mismatch(BufferError::Write { offset, len, held }));
         }
         let mut bytes = vec![0; len];
         fill(&mut bytes)?;
@@ -276,6 +294,9 @@ pub trait Batch<B: Backend>: Send + 'static {
 /// A one-shot completion point. Clones observe the same outcome. Completions are only created with their
 /// producer ([`Queue::commit`], [`Backend::host_completion`]), so every completion resolves.
 pub trait Completion: fmt::Debug + Clone + Send + Sync + 'static {
+    /// Reports any permanent fault to this record now or at resolution, without waiting.
+    /// Publish the fault before exposing readiness, then wake observers outside internal locks.
+    fn report_fault_to(&self, faults: &Faults);
     /// The outcome, if resolved.
     fn poll(&self) -> Option<Result<()>>;
     /// Blocks the calling thread until resolved. Control plane only.

@@ -24,6 +24,62 @@ use crate::{
     ready::{Ready, Wish},
 };
 
+/// Metal could not allocate, pin or access a buffer.
+#[derive(Debug, thiserror::Error)]
+pub enum AllocationError {
+    /// The device cannot allocate this many bytes.
+    #[error("cannot allocate {bytes} bytes")]
+    Reserve {
+        /// Byte count.
+        bytes: usize,
+    },
+    /// The padded size overflows with the requested capacity.
+    #[error("can't allocate {len} and {room} bytes")]
+    Room {
+        /// Requested length.
+        len: usize,
+        /// Additional capacity in bytes.
+        room: usize,
+    },
+    /// A shared allocation cannot be pinned independently.
+    #[error("only a buffer with a memory of its own is pinned")]
+    Shared,
+    /// The write exceeds the allocation.
+    #[error("{len} bytes at {offset} of {held}")]
+    Bounds {
+        /// Requested length.
+        len: usize,
+        /// Offset in bytes.
+        offset: usize,
+        /// Available bytes.
+        held: usize,
+    },
+    /// The view extends beyond the available bytes.
+    #[error("bytes {range:?} of {held}")]
+    View {
+        /// Requested range.
+        range: Range<usize>,
+        /// Available bytes.
+        held: usize,
+    },
+    /// The requested range does not fit the pinned allocation.
+    #[error("bytes {range:?} of a pinned buffer of {held}")]
+    Pinned {
+        /// Requested range.
+        range: Range<usize>,
+        /// Available bytes.
+        held: usize,
+    },
+    /// The write must fill the view exactly.
+    #[error("{actual} bytes into a {expected}-byte buffer")]
+    Write {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+}
+
 /// What Metal copies, and binds, whole.
 pub const WORD: usize = 4;
 
@@ -49,7 +105,7 @@ impl Memory {
     /// A memory of `len` bytes, the first of which are `zeroed`.
     fn new(backend: &Backend, len: usize, zeroed: usize) -> Result<Self> {
         let device = &backend.device;
-        let failed = || Error::Backend(format!("can't allocate {len} bytes"));
+        let failed = || Error::backend(AllocationError::Reserve { bytes: len });
         if len > device.maxBufferLength() {
             return Err(failed());
         }
@@ -141,7 +197,7 @@ impl Allocation {
 
     /// Allocates `len` bytes, with room for `room` more behind them. The memory starts with `zeros` zeros, and holds anything after.
     fn zeroed(backend: &Backend, len: usize, room: usize, zeros: usize) -> Result<Self> {
-        let failed = || Error::Backend(format!("can't allocate {len} and {room} bytes"));
+        let failed = || Error::backend(AllocationError::Room { len, room });
         let own = padded(len).ok_or_else(failed)?;
         let all = own.checked_add(room).and_then(padded).ok_or_else(failed)?;
         let memory = Memory::new(backend, all, zeros)?;
@@ -275,9 +331,7 @@ impl Allocation {
     pub fn pin(self: &Arc<Self>) -> Result<Pinned> {
         let whole = self.start == 0 && self.memory.raw.0.length() == padded(self.len).unwrap_or(0);
         if !whole {
-            return Err(Error::Backend(
-                "only a buffer with a memory of its own is pinned".into(),
-            ));
+            return Err(Error::backend(AllocationError::Shared));
         }
         self.memory.pinned.fetch_add(1, Ordering::AcqRel);
         Ok(Pinned {
@@ -335,10 +389,11 @@ impl Allocation {
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
         if offset.checked_add(len).is_none_or(|end| end > self.len) {
-            return Err(Error::Shape(format!(
-                "{len} bytes at {offset} of {}",
-                self.len
-            )));
+            return Err(Error::mismatch(AllocationError::Bounds {
+                len,
+                offset,
+                held: self.len,
+            }));
         }
         if len == 0 {
             return fill(&mut []);
@@ -452,7 +507,10 @@ impl View {
     pub fn range(&self, range: &Range<usize>) -> Result<Self> {
         let held = self.held() - self.offset;
         if range.start > range.end || range.end > held {
-            return Err(Error::Shape(format!("bytes {range:?} of {held}")));
+            return Err(Error::mismatch(AllocationError::View {
+                range: range.clone(),
+                held,
+            }));
         }
         Ok(Self {
             allocation: Arc::clone(&self.allocation),
@@ -513,7 +571,12 @@ impl Block {
     /// A block of `len` bytes that hold anything, from a multiple of [`COPY_BLOCK`] on.
     pub fn new(backend: &Backend, len: usize) -> Result<Self> {
         let all = len.checked_add(COPY_BLOCK).and_then(padded);
-        let all = all.ok_or_else(|| Error::Backend(format!("can't allocate {len} bytes")))?;
+        let all = all.ok_or_else(|| {
+            Error::backend(AllocationError::Room {
+                len,
+                room: COPY_BLOCK,
+            })
+        })?;
         let mut memory = Memory::new(backend, all, 0)?;
         let start = memory.raw.0.contents().addr().get();
         memory.base = start.next_multiple_of(COPY_BLOCK) - start;
@@ -591,10 +654,10 @@ impl Pinned {
     ) -> Result<crate::Buffer> {
         let part = self.allocation.part(range.clone());
         let mut part = part.ok_or_else(|| {
-            Error::Shape(format!(
-                "bytes {range:?} of a pinned buffer of {}",
-                self.len
-            ))
+            Error::mismatch(AllocationError::Pinned {
+                range: range.clone(),
+                held: self.len,
+            })
         })?;
         part.owner = owner.map(Owner);
         Ok(crate::Buffer(Arc::new(part)))
@@ -656,7 +719,7 @@ mod tests {
         assert_eq!(part.range(&(2..12)).unwrap().offset(), 6);
         #[expect(clippy::reversed_empty_ranges, reason = "refused")]
         for range in [0..13, 13..13, 3..2] {
-            assert_matches!(part.range(&range), Err(Error::Shape(_)), "{range:?}");
+            assert_matches!(part.range(&range), Err(Error::Mismatch(_)), "{range:?}");
         }
     }
 
@@ -824,7 +887,7 @@ mod tests {
         }
         let failed = one.write_with(0, 2, |to| {
             to.fill(9);
-            Err(Error::Unassigned)
+            Err(Error::Unassigned(0))
         });
         assert!(failed.is_err());
         // Whoever writes next may.

@@ -4,7 +4,7 @@ mod common;
 
 use std::{fmt::Write as _, sync::mpsc};
 
-use common::{CREATED, WAIT, asking, hi, open, post, post_at, post_raw, streamed, traced};
+use common::{CREATED, WAIT, asking, hi, post, post_at, post_raw, traced};
 use rheon_chat::testing::{END, Made, Scripted, script};
 use rheon_serve::{Config, Lines, SealingKey, Stamps, router};
 use serde_json::{Value, json};
@@ -51,7 +51,8 @@ async fn a_request_and_its_run_each_write_a_line_joined_by_its_id() {
     let text = script(&replies.concat());
     let server = router(config, Made::new(), move || {
         Ok(Scripted::new(text).telling(prompts))
-    });
+    })
+    .unwrap();
     let body = asking(&hi());
     for (served, reply_text) in replies.iter().enumerate() {
         let (status, reply) = post(&server, &body).await;
@@ -120,7 +121,8 @@ async fn each_choice_traces_the_ids_its_read_reused_and_read_again() {
     let text = script("</think>a<end>");
     let server = router(config, Made::new(), move || {
         Ok(Scripted::new(text).reporting(5, 2))
-    });
+    })
+    .unwrap();
     let (status, _) = post(&server, &asking(&hi())).await;
     assert_eq!(status.as_u16(), 200);
     let [_, engine] = <[Value; 2]>::try_from(next(&traces, 2)).unwrap();
@@ -140,11 +142,13 @@ async fn a_client_gone_during_its_prompt_is_traced_as_cancelled_where_its_read_s
     let text = script("</think>a<end>");
     let server = router(config, Made::new(), move || {
         Ok(Scripted::new(text).chunked(1, chunks).telling(prompts))
-    });
-    let body = open(&server, &streamed(&asking(&hi()))).await;
+    })
+    .unwrap();
+    let request = common::pending_stream(&server);
     // Its read has begun and waits for its first chunk; its client goes, so the read stops there, holding none of the prompt.
-    read.recv_timeout(WAIT).unwrap();
-    drop(body);
+    common::reading(&read).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
     gate.send(()).unwrap();
     drop(gate);
     let [request, engine] = <[Value; 2]>::try_from(next(&traces, 2)).unwrap();
@@ -164,7 +168,8 @@ async fn a_read_stopped_during_its_prompt_traces_where_it_stopped() {
             .reading_in(3)
             .stopping_after(2)
             .telling(prompts))
-    });
+    })
+    .unwrap();
     let (status, _) = post(&server, &asking(&hi())).await;
     assert_eq!(status.as_u16(), 500);
     assert!(
@@ -252,7 +257,8 @@ async fn a_raw_prompt_s_read_stopped_traces_its_ids_seed_and_where_it_stopped() 
     let text = script("a<end>");
     let server = router(config, Made::new(), move || {
         Ok(Scripted::new(text).reading_in(3).stopping_after(2))
-    });
+    })
+    .unwrap();
     let prompt = script("a raw prompt");
     let body = json!({"model": "made", "prompt": "a raw prompt", "seed": 7});
     let (status, _) = post_at(&server, "/v1/completions", body.to_string()).await;

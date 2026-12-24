@@ -11,6 +11,44 @@ use rheon_layers::{
 use rheon_mixers::KeysCx;
 use rheon_states::{Held, Pooled, RowTensor, Rows, starts};
 
+/// Updating the sliding window and compressed rows.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    /// The retained state tensors differ from the writer's.
+    #[error("a state of {got:?} for {want:?}")]
+    Tensors {
+        /// Observed value.
+        got: Vec<RowTensor>,
+        /// Required value.
+        want: Vec<RowTensor>,
+    },
+    /// A compressed group source needs gates.
+    #[error("a source of groups without gates")]
+    Gate,
+    /// The held group size differs from the writer's.
+    #[error("groups of {block} rows for {ratio}")]
+    Ratio {
+        /// Block size.
+        block: usize,
+        /// Rows per compressed group.
+        ratio: usize,
+    },
+    /// Each result requires its own destination.
+    #[error("{destinations} tensors for {produced}")]
+    TensorsCount {
+        /// Destination tensors.
+        destinations: usize,
+        /// Produced tensors.
+        produced: usize,
+    },
+    /// A row writer cannot compress multiple rows.
+    #[error("groups of {ratio} rows, written a row each")]
+    Rows {
+        /// Rows per compressed group.
+        ratio: usize,
+    },
+}
+
 /// Inputs of FP8 products, and the window's rows: E4M3 in blocks of 32, a power of two above each block's largest.
 pub fn fp8_rows() -> Result<BlockEncoding> {
     BlockEncoding::new(
@@ -91,9 +129,10 @@ fn check_tensors(got: &[RowTensor], want: &[RowTensor]) -> Result<()> {
     if got == want {
         Ok(())
     } else {
-        Err(Error::InvalidConfig(format!(
-            "a state of {got:?} for {want:?}"
-        )))
+        Err(Error::contract(WriteError::Tensors {
+            got: got.to_vec(),
+            want: want.to_vec(),
+        }))
     }
 }
 
@@ -269,8 +308,7 @@ pub fn compress_pooled<B: WriteOps<Q>, Q: QuantFormat>(
     x: &B::Buffer,
     held: &mut [Held<'_, B, Pooled>],
 ) -> Result<Option<(B::Buffer, B::Buffer)>> {
-    let wgate = (weights.wgate.as_ref())
-        .ok_or_else(|| Error::InvalidConfig("a source of groups without gates".into()))?;
+    let wgate = (weights.wgate.as_ref()).ok_or_else(|| Error::contract(WriteError::Gate))?;
     let raw = RowTensor {
         dtype: DType::F32,
         width: params.head,
@@ -278,11 +316,10 @@ pub fn compress_pooled<B: WriteOps<Q>, Q: QuantFormat>(
     for held in held.iter() {
         let p = held.params;
         if p.block() != params.ratio {
-            return Err(Error::InvalidConfig(format!(
-                "groups of {} rows for {}",
-                p.block(),
-                params.ratio
-            )));
+            return Err(Error::contract(WriteError::Ratio {
+                block: p.block(),
+                ratio: params.ratio,
+            }));
         }
         check_tensors(p.raw(), &[raw, raw])?;
         check_tensors(p.pooled(), &params.made())?;
@@ -412,11 +449,10 @@ fn keep<B: CopyRows>(
     (start, rows): (usize, usize),
 ) -> Result<()> {
     if to.len() != made.len() {
-        return Err(Error::InvalidConfig(format!(
-            "{} tensors for {}",
-            to.len(),
-            made.len()
-        )));
+        return Err(Error::contract(WriteError::TensorsCount {
+            destinations: to.len(),
+            produced: made.len(),
+        }));
     }
     for (to, &(buffer, width, dtype)) in to.iter_mut().zip(made) {
         b.copy_rows(
@@ -444,10 +480,9 @@ pub fn compress_rows<B: WriteOps<Q>, Q: QuantFormat>(
     held: &mut [Held<'_, B, Rows>],
 ) -> Result<(B::Buffer, B::Buffer)> {
     if params.ratio != 1 {
-        return Err(Error::InvalidConfig(format!(
-            "groups of {} rows, written a row each",
-            params.ratio
-        )));
+        return Err(Error::contract(WriteError::Rows {
+            ratio: params.ratio,
+        }));
     }
     for held in held.iter() {
         check_tensors(&held.params.tensors, &params.made())?;

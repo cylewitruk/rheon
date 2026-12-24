@@ -11,14 +11,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rheon_core::{ExpertCatalog, Experts, Files, FromFiles, QuantFormat as _, Result};
+use rheon_core::{Error, ExpertCatalog, Experts, Files, FromFiles, QuantFormat as _, Result};
 use rheon_experts::Ways;
 use rheon_weights_safetensors::{FileSum, Laid, Places, Streaming};
 use serde_json::Value;
 
 use super::{
-    CHUNK, Hashing, INDEX, MANIFEST, Model, OWNER, PADDING, Sum, Writing, checksum_of,
-    expert_names, hash_file, header_sum, manifest, origin_of_files, refused,
+    CHUNK, CopyError, Hashing, INDEX, MANIFEST, Model, OWNER, PADDING, Sum, VerificationError,
+    WeightsError, Writing, checksum_of, expert_names, hash_file, header_sum, manifest,
+    origin_of_files, refused,
 };
 use crate::matrices_of;
 
@@ -93,7 +94,9 @@ fn others<X: Experts>(
             }
             return Err(refused(
                 dir,
-                &format!("its tensor {name} is named like this tool's padding"),
+                WeightsError::Padding {
+                    name: name.to_owned(),
+                },
             ));
         }
         others.extend(other(places, name));
@@ -111,10 +114,7 @@ fn metadata(dir: &Path, places: &Places) -> Result<BTreeMap<String, String>> {
                 .insert(key.clone(), value.clone())
                 .is_some_and(|was| was != *value)
             {
-                return Err(refused(
-                    dir,
-                    &format!("its shards' metadata give {key} different values"),
-                ));
+                return Err(refused(dir, WeightsError::Metadata { name: key.clone() }));
             }
         }
     }
@@ -123,7 +123,7 @@ fn metadata(dir: &Path, places: &Places) -> Result<BTreeMap<String, String>> {
 
 /// The metadata of the source in `source`'s shards, as one.
 pub fn metadata_of(source: &Path) -> Result<BTreeMap<String, String>> {
-    metadata(source, &Places::read(source)?)
+    metadata(source, &Places::read(source).map_err(Error::backend)?)
 }
 
 /// The format that the files of the source in `source`, whose shards' metadata is `metadata`, say its matrices are stored in, as a copy's
@@ -132,7 +132,7 @@ pub fn format_of<Q: FromFiles>(source: &Path, metadata: &BTreeMap<String, String
     let path = source.join("config.json");
     let config = match fs::read(&path) {
         Ok(text) => serde_json::from_slice(&text)
-            .map_err(|error| refused(source, &format!("its config.json: {error}")))?,
+            .map_err(|error| refused(source, WeightsError::Config { source: error }))?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
         Err(error) => return Err(error.into()),
     };
@@ -153,7 +153,7 @@ pub fn write<X: Experts>(
     metadata: &BTreeMap<String, String>,
     writing: &Writing,
 ) -> Result<(Model, BTreeMap<String, String>)> {
-    let (places, files) = Places::open(source)?;
+    let (places, files) = Places::open(source).map_err(Error::backend)?;
     let mut input = origin_of_files(places.files(), &files)?;
     if writing.checksums {
         for (sum, file) in input.iter_mut().zip(&files) {
@@ -190,19 +190,19 @@ pub fn write<X: Experts>(
             })
             .collect();
         let out = Hashing::new(BufWriter::new(File::create(&path)?), writing.checksums);
-        let mut file = Streaming::new(out, &laid, metadata, 8)?;
+        let mut file = Streaming::new(out, &laid, metadata, 8).map_err(Error::backend)?;
         for other in shard {
             let range = &other.laid.range;
             let mut at = range.start;
             while at < range.end {
                 let len = usize::try_from(range.end - at).map_or(CHUNK, |left| left.min(CHUNK));
                 files[other.file].read_exact_at(&mut chunk[..len], at)?;
-                file.write(&chunk[..len])?;
+                file.write(&chunk[..len]).map_err(Error::backend)?;
                 at += len as u64;
             }
             index.insert(other.laid.name.clone(), name.clone());
         }
-        let (writer, sha256) = file.finish()?.finish();
+        let (writer, sha256) = file.finish().map_err(Error::backend)?.finish();
         writer
             .into_inner()
             .map_err(io::IntoInnerError::into_error)?
@@ -210,10 +210,7 @@ pub fn write<X: Experts>(
         if let Some(sha256) = &sha256
             && hash_file(&path, &[])?.1 != *sha256
         {
-            return Err(refused(
-                staging,
-                &format!("{name} reads back unlike what was written"),
-            ));
+            return Err(Error::backend(CopyError::ReadBack { name: name.clone() }));
         }
         weights.push(Sum {
             name: name.clone(),
@@ -234,7 +231,7 @@ pub fn write<X: Experts>(
 /// Checks that `source` is the folder `model` was migrated from, as its copy in `dir` records: the same shards, by names, lengths,
 /// header hashes, and checksums where recorded.
 pub fn input(dir: &Path, source: &Path, model: &Model) -> Result<()> {
-    let (places, files) = Places::open(source)?;
+    let (places, files) = Places::open(source).map_err(Error::backend)?;
     let mut theirs = origin_of_files(places.files(), &files)?;
     for (sum, file) in theirs.iter_mut().zip(&files) {
         let summed = (model.input.iter()).any(|it| it.name == sum.name && it.sha256.is_some());
@@ -246,10 +243,7 @@ pub fn input(dir: &Path, source: &Path, model: &Model) -> Result<()> {
     recorded.sort_by(|a, b| a.name.cmp(&b.name));
     theirs.sort_by(|a, b| a.name.cmp(&b.name));
     if theirs != recorded {
-        return Err(refused(
-            dir,
-            "its source isn't the folder it was migrated from",
-        ));
+        return Err(refused(dir, WeightsError::Migration));
     }
     Ok(())
 }
@@ -270,7 +264,9 @@ pub fn check<X: Experts>(
     if let Some((name, _)) = misplaced {
         return Err(refused(
             dir,
-            &format!("its other weights' shards hold {name}"),
+            WeightsError::Unexpected {
+                name: name.to_owned(),
+            },
         ));
     }
     Ok(())
@@ -294,12 +290,10 @@ fn files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     while let Some((prefix, folder)) = folders.pop() {
         for entry in fs::read_dir(&folder)? {
             let entry = entry?;
-            let name = entry.file_name().into_string().map_err(|name| {
-                refused(
-                    dir,
-                    &format!("{} isn't a name a manifest can hold", name.display()),
-                )
-            })?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|name| refused(dir, VerificationError::FileName { path: name.into() }))?;
             if skipped(&name, prefix.is_empty()) {
                 continue;
             }
@@ -376,9 +370,16 @@ pub fn verify<X: Experts>(
     source: &Path,
     model: &Model,
 ) -> Result<()> {
-    let changed = |what: &str| refused(dir, &format!("{what} has changed"));
-    let (theirs, their_files) = Places::open(source)?;
-    let (ours, our_files) = Places::open(dir)?;
+    let changed = |what: &str| {
+        refused(
+            dir,
+            VerificationError::Changed {
+                name: what.to_owned(),
+            },
+        )
+    };
+    let (theirs, their_files) = Places::open(source).map_err(Error::backend)?;
+    let (ours, our_files) = Places::open(dir).map_err(Error::backend)?;
     let shards: BTreeSet<&str> = model.weights.iter().map(|sum| sum.name.as_str()).collect();
     let names: BTreeSet<&str> = (ours.tensors())
         .filter(|(_, file)| shards.contains(ours.files()[*file].as_str()))
@@ -390,7 +391,7 @@ pub fn verify<X: Experts>(
         .copied()
         .eq(others.iter().map(|other| other.laid.name.as_str()))
     {
-        return Err(changed("its other weights' list"));
+        return Err(refused(dir, WeightsError::Weights));
     }
     let mut scratch = (vec![0; CHUNK], vec![0; CHUNK]);
     for their in &others {
@@ -425,7 +426,7 @@ pub fn verify<X: Experts>(
         .eq(listed.clone())
         || !ours.iter().map(|(name, _)| name.as_str()).eq(listed)
     {
-        return Err(changed("its files' list"));
+        return Err(refused(dir, WeightsError::Files));
     }
     for (((_, mine), (_, their)), summed) in ours.iter().zip(&theirs).zip(&model.files) {
         let (mine, their) = (File::open(mine)?, File::open(their)?);

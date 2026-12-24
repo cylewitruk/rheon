@@ -2,20 +2,16 @@
 
 use std::{collections::BTreeSet, path::Path};
 
-use rheon_bench::{Error, Result};
+use crate::{CaseError, Error, Result, RunError};
+
 use rheon_core::{DType, TensorDesc, TensorSource, TensorView};
 use rheon_weights_safetensors::Safetensors;
 use serde_json::{Value, json};
 
-/// `error` for the harness.
-pub fn told(error: rheon_core::Error) -> Error {
-    Error::new(error.to_string())
-}
-
 /// A tensor that a file has to have.
 pub fn tensor<'a, S: AsRef<[u8]>>(file: &'a Safetensors<S>, name: &str) -> Result<TensorView<'a>> {
     file.get(name)
-        .ok_or_else(|| Error::new(format!("no {name} in the inputs")))
+        .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
 }
 
 /// Experts' tensors, each a part of one that is stacked over all of them. Expert 3's gate has its scales in `3.gate.scales`.
@@ -55,10 +51,10 @@ pub struct Trace {
 impl Trace {
     /// The trace in `folder`.
     pub fn read(folder: &Path) -> Result<Self> {
-        let file = Safetensors::read(&folder.join("trace.safetensors")).map_err(told)?;
+        let file = Safetensors::read(&folder.join("trace.safetensors"))?;
         let shape = tensor(&file, "picks")?.desc().shape.clone();
         let [samples, rows, top] = shape[..] else {
-            return Err(Error::new("picks that aren't by sample, row and place"));
+            return Err(Error::Case(CaseError::Picks));
         };
         let batches = tensor(&file, "x")?.desc().shape[0];
         Ok(Self {
@@ -75,9 +71,7 @@ impl Trace {
         let words = tensor(&self.file, name)?.bytes().as_chunks().0;
         let each = self.rows * self.top;
         let own = words.get(id * each..(id + 1) * each);
-        Ok(own
-            .ok_or_else(|| Error::new(format!("no sample {id}")))?
-            .to_vec())
+        Ok(own.ok_or(Error::Run(RunError::Sample(id)))?.to_vec())
     }
 
     /// Its picks, row by row.
@@ -107,7 +101,7 @@ impl Trace {
         (0..self.batches)
             .map(|batch| {
                 let own = &bytes[batch * size..][..size];
-                TensorView::new(desc.clone(), own).map_err(told)
+                TensorView::new(desc.clone(), own).map_err(Error::from)
             })
             .collect()
     }

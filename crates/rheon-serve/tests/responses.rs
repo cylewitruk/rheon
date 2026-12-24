@@ -50,7 +50,8 @@ fn telling(text: &str, config: Config) -> (Router, mpsc::Receiver<Vec<u32>>) {
     let script = script(text);
     let server = router(config, Made::new(), move || {
         Ok(Scripted::new(script).telling(prompts))
-    });
+    })
+    .unwrap();
     (server, read)
 }
 
@@ -545,7 +546,8 @@ async fn sealed_reasoning_reads_back_as_its_text_and_only_under_its_key_and_mode
         let model = config.model.clone();
         let server = router(config, Made::new(), || {
             Ok(Scripted::new(script("</think>ok<end>")))
-        });
+        })
+        .unwrap();
         let mut request = asking(turn(
             json!({"type": "reasoning", "summary": [], "encrypted_content": sealed}),
         ));

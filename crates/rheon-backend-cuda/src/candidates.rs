@@ -24,12 +24,13 @@ use rheon_layers::{
 };
 use rheon_quant_mlx::{Affine, fused};
 use rheon_testing::{
+    cause,
     device::{matrix, output, upload, upload_bytes},
     values::{bytes, floats, group_of, hashed, scaled},
 };
 
 use crate::{
-    Backend, Candidate,
+    Backend, Candidate, DriverFailure, DriverOperation,
     base::{Element, Family},
     kernels::Kernels,
 };
@@ -85,8 +86,13 @@ impl<B: ReadBack> Pilot<B> {
             record(control, &mut queue.batch(), &mut left).unwrap();
             let failed = record(&candidate, &mut queue.batch(), &mut left);
             kernels.break_kernel(None);
-            let expected = format!("{entry} is broken");
-            assert_matches!(failed, Err(Error::Backend(msg)) if msg == expected, "{name}");
+            let error = failed.unwrap_err();
+            assert_matches!(&error, Error::Operation(_), "{name}");
+            assert_matches!(
+                cause::<DriverFailure>(&error).operation,
+                DriverOperation::Lookup { name: missing } if missing == entry,
+                "{name}"
+            );
         }
 
         let baseline = run(control, &mut left).1;

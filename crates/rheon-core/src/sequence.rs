@@ -27,14 +27,144 @@ use std::{
 };
 
 use crate::{
-    Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Queue, QueueId, Result,
-    SequenceState,
+    Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Faults, Queue, QueueId,
+    Resource, Result, SequenceState,
     ir::{Bindings, Effect, StateUse, StepPlan, StepShape},
     lower::{self, Captures, Lower},
 };
 
+/// Invalid staging, encoding or publication of a sequence step.
+#[derive(Debug, thiserror::Error)]
+pub enum StepError {
+    /// The step has no recording batch.
+    #[error("step has no batch")]
+    NoBatch,
+    /// Membership cannot change after encoding begins.
+    #[error("step membership is frozen once encoding starts")]
+    Frozen,
+    /// The step has already been encoded.
+    #[error("step already encoded")]
+    Encoded,
+    /// Encoding previously failed.
+    #[error("step failed to encode")]
+    Poisoned,
+    /// Cuts must be ordered and inside the plan.
+    #[error("{cuts:?} don't split a {len}-stage plan")]
+    Cuts {
+        /// Proposed segment boundaries.
+        cuts: Vec<Cut>,
+        /// Requested length.
+        len: usize,
+    },
+    /// The plan was rejected.
+    #[error("step's plan was rejected")]
+    Rejected,
+    /// The queue changed across segments.
+    #[error(
+        "a segment in another queue than the one it follows: {actual:?}, expected {expected:?}"
+    )]
+    Queue {
+        /// Required value.
+        expected: QueueId,
+        /// Observed value.
+        actual: QueueId,
+    },
+    /// The early recorder replaced its batch.
+    #[error("early batch was replaced: {actual:?}, expected {expected:?}")]
+    EarlyBatch {
+        /// Required value.
+        expected: BatchId,
+        /// Observed value.
+        actual: BatchId,
+    },
+    /// The recorder replaced the step batch.
+    #[error("step's batch was replaced: {actual:?}, expected {expected:?}")]
+    Batch {
+        /// Required value.
+        expected: BatchId,
+        /// Observed value.
+        actual: BatchId,
+    },
+    /// The staged lengths differ from the plan.
+    #[error("staged steps {tokens:?} don't fit {shape:?}")]
+    Shape {
+        /// Tokens in the step.
+        tokens: Vec<usize>,
+        /// Requested shape.
+        shape: StepShape,
+    },
+    /// The plan and sequence disagree on state use.
+    #[error("a plan that writes {count} states, and uses state {top:?}, of {states}")]
+    States {
+        /// Number of entries.
+        count: usize,
+        /// Highest referenced state index.
+        top: Option<usize>,
+        /// Available state count.
+        states: usize,
+    },
+    /// A sequence must be supplied for every step.
+    #[error("{actual} sequences for {expected} staged steps")]
+    Sequences {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// A sequence does not own the corresponding step.
+    #[error("sequences don't match the staged steps")]
+    Membership,
+    /// A sequence had already decided a different prefix.
+    #[error("another count of tokens than the step decided: {accepted} for sequence {index}")]
+    Decision {
+        /// Requested index.
+        index: usize,
+        /// Tokens accepted.
+        accepted: usize,
+    },
+    /// Staged storage changed before publication.
+    #[error(
+        "a step's buffers were exchanged for others: sequence {index}, {expected:?} became {actual:?}"
+    )]
+    Buffers {
+        /// Requested index.
+        index: usize,
+        /// Required value.
+        expected: Vec<BufferId>,
+        /// Observed value.
+        actual: Vec<BufferId>,
+    },
+    /// The caller must name one accepted count per sequence.
+    #[error("{actual} accepted counts for {expected} steps")]
+    Counts {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The accepted prefix exceeds the step.
+    #[error("sequence {index} accepted {accepted} of a {tokens}-token step")]
+    Accepted {
+        /// Sequence in staging order.
+        index: usize,
+        /// Tokens accepted.
+        accepted: usize,
+        /// Tokens in the step.
+        tokens: usize,
+    },
+    /// A stateful step must write before publication.
+    #[error("accepted tokens of a step that wrote no states: {accepted} for sequence {index}")]
+    Unwritten {
+        /// Requested index.
+        index: usize,
+        /// Tokens accepted.
+        accepted: usize,
+    },
+}
+
 /// Shared between a sequence and its outstanding step.
 struct Inner<S: SequenceState, B: Backend> {
+    faults: Faults,
     staged: AtomicBool,
     /// Steps abandoned while some of their batches were unresolved, kept until all of them resolve.
     retiring: Mutex<Vec<Retired<S, B>>>,
@@ -61,16 +191,33 @@ impl<S: SequenceState + fmt::Debug, B: Backend> fmt::Debug for Sequence<S, B> {
     }
 }
 
+/// A refused restore always returns the caller's checkpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreError<C> {
+    /// A staged or retiring step still owns the sequence.
+    #[error("sequence is busy")]
+    Busy(C),
+    /// The state rejected this checkpoint.
+    #[error("incompatible checkpoint")]
+    Incompatible(C),
+}
+
 impl<S: SequenceState, B: Backend> Sequence<S, B> {
     /// Wraps `state`.
     pub fn new(state: S) -> Self {
         Self {
             state,
             inner: Arc::new(Inner {
+                faults: Faults::default(),
                 staged: AtomicBool::new(false),
                 retiring: Mutex::default(),
             }),
         }
+    }
+
+    /// Faults observed by this sequence and its retired work.
+    pub fn faults(&self) -> &Faults {
+        &self.inner.faults
     }
 
     /// The committed state.
@@ -104,11 +251,16 @@ impl<S: SequenceState, B: Backend> Sequence<S, B> {
 
     /// Returns to `checkpoint`. While the sequence [is busy](Self::is_busy), or if `checkpoint` doesn't fit its
     /// state, refuses and hands `checkpoint` back.
-    pub fn restore(&mut self, checkpoint: S::Checkpoint) -> std::result::Result<(), S::Checkpoint> {
+    pub fn restore(
+        &mut self,
+        checkpoint: S::Checkpoint,
+    ) -> Result<(), RestoreError<S::Checkpoint>> {
         if self.is_busy() {
-            return Err(checkpoint);
+            return Err(RestoreError::Busy(checkpoint));
         }
-        self.state.restore(checkpoint)
+        self.state
+            .restore(checkpoint)
+            .map_err(RestoreError::Incompatible)
     }
 
     fn owns(&self, staged: &Staged<S, B>) -> bool {
@@ -314,11 +466,11 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     pub fn batch_mut(&mut self) -> Result<&mut B::Batch> {
         self.batch
             .as_mut()
-            .ok_or_else(|| Error::InvalidConfig("step has no batch".into()))
+            .ok_or_else(|| Error::contract(StepError::NoBatch))
     }
 
     /// Reserves a step of `tokens` tokens for `sequence`. Fails with [`Error::Pinned`] while the sequence
-    /// [is busy](Sequence::is_busy), and with [`Error::InvalidConfig`] once encoding has started.
+    /// [is busy](Sequence::is_busy), and with [`Error::Contract`] once encoding has started.
     pub fn stage(&mut self, sequence: &mut Sequence<S, B>, tokens: usize) -> Result<()> {
         self.stage_as(sequence, tokens, false)
     }
@@ -335,12 +487,10 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         checked: bool,
     ) -> Result<()> {
         if !matches!(self.state, StepState::Staging | StepState::Rejected) {
-            return Err(Error::InvalidConfig(
-                "step membership is frozen once encoding starts".into(),
-            ));
+            return Err(Error::contract(StepError::Frozen));
         }
         if sequence.is_busy() || sequence.inner.staged.swap(true, Ordering::AcqRel) {
-            return Err(Error::Pinned);
+            return Err(Error::Pinned(Resource::Sequence));
         }
         let guard = Release(Arc::clone(&sequence.inner));
         let step = if checked {
@@ -519,9 +669,9 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     ) -> Result<()> {
         match self.state {
             StepState::Staging | StepState::Rejected => {}
-            StepState::Encoded => return Err(Error::InvalidConfig("step already encoded".into())),
+            StepState::Encoded => return Err(Error::contract(StepError::Encoded)),
             StepState::Poisoned => {
-                return Err(Error::InvalidConfig("step failed to encode".into()));
+                return Err(Error::contract(StepError::Poisoned));
             }
         }
         let len = plan.stages().len();
@@ -537,9 +687,10 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
                 if increasing && inside {
                     Ok(())
                 } else {
-                    Err(Error::InvalidConfig(format!(
-                        "{cuts:?} don't split a {len}-stage plan"
-                    )))
+                    Err(Error::request(StepError::Cuts {
+                        cuts: cuts.to_vec(),
+                        len,
+                    }))
                 }
             });
         if outcome.is_err() {
@@ -621,17 +772,20 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     pub fn submit<Q: Queue<B>>(mut self, queue: &Q) -> Result<Submitted<S, B>> {
         match self.state {
             StepState::Rejected => {
-                return Err(Error::InvalidConfig("step's plan was rejected".into()));
+                return Err(Error::contract(StepError::Rejected));
             }
             StepState::Poisoned => {
-                return Err(Error::InvalidConfig("step failed to encode".into()));
+                return Err(Error::contract(StepError::Poisoned));
             }
             StepState::Staging | StepState::Encoded => {}
         }
-        if self.bound.is_some_and(|id| id != queue.id()) {
-            return Err(Error::InvalidConfig(
-                "a segment in another queue than the one it follows".into(),
-            ));
+        if let Some(expected) = self.bound
+            && expected != queue.id()
+        {
+            return Err(Error::contract(StepError::Queue {
+                expected,
+                actual: queue.id(),
+            }));
         }
         let batch = self.take_batch()?;
         // Commit before taking the earlier segments: if committing unwinds, dropping the step still
@@ -650,7 +804,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         own_batch::<B>(&mut self.batch, self.id)?;
         self.batch
             .take()
-            .ok_or_else(|| Error::InvalidConfig("step has no batch".into()))
+            .ok_or_else(|| Error::contract(StepError::NoBatch))
     }
 }
 
@@ -706,7 +860,10 @@ impl<B: Backend, Q: Queue<B>> Boundary<'_, B, Q> {
         let id = batch.id();
         record(&mut batch)?;
         if batch.id() != id {
-            return Err(Error::InvalidConfig("early batch was replaced".into()));
+            return Err(Error::contract(StepError::EarlyBatch {
+                expected: id,
+                actual: batch.id(),
+            }));
         }
         let done = self.queue.commit(batch);
         self.segments.push(done.clone());
@@ -716,11 +873,17 @@ impl<B: Backend, Q: Queue<B>> Boundary<'_, B, Q> {
 
 /// The step's batch, if it is still the one with `id`.
 fn own_batch<B: Backend>(batch: &mut Option<B::Batch>, id: BatchId) -> Result<&mut B::Batch> {
-    match batch {
-        Some(batch) if batch.id() == id => Ok(batch),
-        Some(_) => Err(Error::InvalidConfig("step's batch was replaced".into())),
-        None => Err(Error::InvalidConfig("step has no batch".into())),
+    let batch = batch
+        .as_mut()
+        .ok_or_else(|| Error::contract(StepError::NoBatch))?;
+    let actual = batch.id();
+    if actual != id {
+        return Err(Error::contract(StepError::Batch {
+            expected: id,
+            actual,
+        }));
     }
+    Ok(batch)
 }
 
 /// [Encodes](lower::encode) a plan that uses no sequences, outside a step. Call [`lower::check`] on it first.
@@ -744,6 +907,13 @@ pub fn encode_stateless<B: Backend, S: SequenceState>(
 /// Discards `staged`, or hands each step to its sequence's retirement list while any of `pending` is
 /// unresolved.
 fn retire<S: SequenceState, B: Backend>(staged: &mut Vec<Staged<S, B>>, pending: &[B::Completion]) {
+    // Registration covers both sides of the race with resolution. Do it before
+    // filtering ready handles or releasing any sequence's staging guard.
+    for staged in staged.iter() {
+        for completion in pending {
+            completion.report_fault_to(&staged.guard.0.faults);
+        }
+    }
     let unresolved: Vec<_> = pending
         .iter()
         .filter(|c| c.poll().is_none())
@@ -784,10 +954,10 @@ fn check_shape<S: SequenceState, B: Backend>(
     if fits {
         Ok(())
     } else {
-        Err(Error::Shape(format!(
-            "staged steps {:?} don't fit {shape:?}",
-            staged.iter().map(Staged::tokens).collect::<Vec<_>>()
-        )))
+        Err(Error::mismatch(StepError::Shape {
+            tokens: staged.iter().map(Staged::tokens).collect(),
+            shape,
+        }))
     }
 }
 
@@ -809,9 +979,7 @@ fn check_used<S: SequenceState, B: Backend>(
     for sequence in sequences {
         let states = sequence.state.states();
         if top.is_some_and(|top| top >= states) || (count > 0 && count != states) {
-            return Err(Error::InvalidConfig(format!(
-                "a plan that writes {count} states, and uses state {top:?}, of {states}"
-            )));
+            return Err(Error::contract(StepError::States { count, top, states }));
         }
     }
     Ok(())
@@ -822,18 +990,15 @@ fn check_members<'s, S: SequenceState + 's, B: Backend>(
     sequences: impl ExactSizeIterator<Item = &'s Sequence<S, B>>,
 ) -> Result<()> {
     if sequences.len() != staged.len() {
-        return Err(Error::InvalidConfig(format!(
-            "{} sequences for {} staged steps",
-            sequences.len(),
-            staged.len()
-        )));
+        return Err(Error::contract(StepError::Sequences {
+            actual: sequences.len(),
+            expected: staged.len(),
+        }));
     }
     if sequences.zip(staged).all(|(seq, staged)| seq.owns(staged)) {
         Ok(())
     } else {
-        Err(Error::InvalidConfig(
-            "sequences don't match the staged steps".into(),
-        ))
+        Err(Error::contract(StepError::Membership))
     }
 }
 
@@ -869,9 +1034,21 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
     /// Waits for every segment, and publishes nothing: the staged steps are dropped, and their sequences are as they were. Gives the
     /// first failure, if any.
     pub fn discard(self) -> Result<()> {
-        self.completions()
-            .map(Completion::wait_host)
-            .fold(Ok(()), Result::and)
+        self.wait()
+    }
+
+    /// Drain every segment, retaining a later fault alongside the first failure.
+    fn wait(&self) -> Result<()> {
+        let mut outcome = Ok(());
+        for done in self.completions() {
+            if let Err(error) = done.wait_host() {
+                outcome = Err(match outcome {
+                    Ok(()) => error,
+                    Err(first) => Error::followed_by(first, error),
+                });
+            }
+        }
+        outcome
     }
 
     /// The last batch's completion.
@@ -887,66 +1064,39 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
     /// Waits for every segment. On success of all, publishes each sequence's first `accepted[i]` tokens and
     /// returns how each was committed. On any failure, discards every step and returns the first failure;
     /// committed state is unchanged. Fails with [`Error::Pinned`] if a step isn't
-    /// [settled](SequenceState::settled), and with [`Error::InvalidConfig`] if one accepts tokens though no plan wrote its states, or
+    /// [settled](SequenceState::settled), and with [`Error::Contract`] if one accepts tokens though no plan wrote its states, or
     /// another count than it [decided](SequenceState::accepts). `sequences` and `accepted` follow staging order.
     pub fn finish(
         mut self,
         sequences: &mut [&mut Sequence<S, B>],
         accepted: &[usize],
     ) -> Result<Vec<Commit>> {
-        let outcome = self
-            .completions()
-            .map(Completion::wait_host)
-            .fold(Ok(()), Result::and);
-        check_members(&self.staged, sequences.iter().map(|s| &**s))?;
-        if accepted.len() != self.staged.len() {
-            return Err(Error::InvalidConfig(format!(
-                "{} accepted counts for {} steps",
-                accepted.len(),
-                self.staged.len()
-            )));
-        }
-        if let Some((s, &n)) = self
-            .staged
-            .iter()
-            .zip(accepted)
-            .find(|(s, n)| **n > s.tokens)
-        {
-            return Err(Error::Shape(format!(
-                "{n} accepted of a {}-token step",
-                s.tokens
-            )));
-        }
-        let stateful = |s: &&mut Sequence<S, B>| s.state.states() > 0;
-        if !self.writes
-            && sequences
-                .iter()
-                .zip(accepted)
-                .any(|(s, &n)| n > 0 && stateful(s))
-        {
-            return Err(Error::InvalidConfig(
-                "accepted tokens of a step that wrote no states".into(),
-            ));
+        let outcome = self.wait();
+        if let Err(validation) = self.validate(sequences, accepted) {
+            return Err(match outcome {
+                Ok(()) => validation,
+                Err(error) => validation.followed_by(error),
+            });
         }
         outcome?;
-        if self
-            .staged
-            .iter()
-            .zip(accepted)
-            .any(|(s, &n)| !S::accepts(&s.step, n))
-        {
-            return Err(Error::InvalidConfig(
-                "another count of tokens than the step decided".into(),
-            ));
+        for (index, (s, &n)) in self.staged.iter().zip(accepted).enumerate() {
+            if !S::accepts(&s.step, n) {
+                return Err(Error::contract(StepError::Decision { index, accepted: n }));
+            }
         }
         let mut steps = self.staged.iter().zip(accepted);
-        if !steps.all(|(s, &n)| S::settled(&s.step, n)) {
-            return Err(Error::Pinned);
+        if let Some(index) = steps.position(|(s, &n)| !S::settled(&s.step, n)) {
+            return Err(Error::Pinned(Resource::Staged(index)));
         }
-        if self.staged.iter().any(|s| S::buffers(&s.step) != s.ids) {
-            return Err(Error::InvalidConfig(
-                "a step's buffers were exchanged for others".into(),
-            ));
+        for (index, s) in self.staged.iter().enumerate() {
+            let actual = S::buffers(&s.step);
+            if actual != s.ids {
+                return Err(Error::contract(StepError::Buffers {
+                    index,
+                    expected: s.ids.clone(),
+                    actual,
+                }));
+            }
         }
         let mut commits = Vec::with_capacity(accepted.len());
         for ((Staged { step, guard, .. }, seq), &n) in self
@@ -959,5 +1109,37 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
             drop(guard);
         }
         Ok(commits)
+    }
+
+    /// Validate membership and counts without publishing any staged state.
+    fn validate(&self, sequences: &[&mut Sequence<S, B>], accepted: &[usize]) -> Result<()> {
+        check_members(&self.staged, sequences.iter().map(|s| &**s))?;
+        if accepted.len() != self.staged.len() {
+            return Err(Error::contract(StepError::Counts {
+                actual: accepted.len(),
+                expected: self.staged.len(),
+            }));
+        }
+        if let Some((index, (s, &n))) = self
+            .staged
+            .iter()
+            .zip(accepted)
+            .enumerate()
+            .find(|(_, (s, n))| **n > s.tokens)
+        {
+            return Err(Error::mismatch(StepError::Accepted {
+                index,
+                accepted: n,
+                tokens: s.tokens,
+            }));
+        }
+        if !self.writes {
+            for (index, (s, &n)) in sequences.iter().zip(accepted).enumerate() {
+                if n > 0 && s.state.states() > 0 {
+                    return Err(Error::contract(StepError::Unwritten { index, accepted: n }));
+                }
+            }
+        }
+        Ok(())
     }
 }

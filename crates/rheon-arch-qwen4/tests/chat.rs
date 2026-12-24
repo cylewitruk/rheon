@@ -5,7 +5,7 @@ use std::assert_matches;
 
 use rheon_arch_qwen4::chat::Qwen4;
 use rheon_chat::{
-    Conversation, Event, Fallback, Format as _, Settings,
+    Conversation, Event, Fallback, Format as _, Problem, Settings,
     testing::{self, Case, Fixture},
 };
 use rheon_tokens::Specials;
@@ -139,9 +139,8 @@ fn a_calls_numbers_are_the_ones_written_or_its_text() {
         json!({"city": big, "days": big, "where": {"lat": 907.303_832_202_868_9}})
     );
     for key in ["city", "days"] {
-        let argument = format!("argument {key:?}: ");
-        let refused =
-            (call.problems.iter()).any(|p| p.starts_with(&argument) && p.contains("whole number"));
+        let refused = (call.problems.iter())
+            .any(|p| matches!(p, Problem::Argument { key: name, .. } if name == key));
         assert!(refused, "{key}: {:?}", call.problems);
     }
 }

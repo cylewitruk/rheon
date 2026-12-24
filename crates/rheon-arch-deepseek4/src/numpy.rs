@@ -1,6 +1,7 @@
 //! numpy's `default_rng(seed).integers(0, high, n, dtype=int64)`, which the authors' hash multipliers are drawn by: a `SeedSequence`
 //! of the seed, `PCG64` seeded by it, and Lemire's bounded draw with its rejection.
 
+use crate::TokenMapError;
 use rheon_core::{Error, Result};
 
 const POOL: usize = 4;
@@ -18,7 +19,7 @@ const PCG: u128 = (2_549_297_995_355_413_924 << 64) + 4_865_540_595_714_422_341;
 /// 64 bits at a time. Each by Lemire's method, drawn again as numpy draws it again.
 pub fn integers(seed: u64, high: u64, n: usize) -> Result<Vec<u64>> {
     if high == 0 || high > 1 << 63 {
-        return Err(Error::InvalidConfig(format!("numpy's draws below {high}")));
+        return Err(Error::request(TokenMapError::Draw { high }));
     }
     let mut bits = Pcg64::new(seed);
     let range = high - 1;

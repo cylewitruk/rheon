@@ -19,14 +19,174 @@ use crate::affine::{self, Quantized};
 #[cfg(feature = "quant-fp")]
 use crate::fp::{self, Blocks};
 use crate::{
-    Backend, Batch, Buffer,
+    Backend, Batch, Buffer, KernelError,
     access::Use,
-    dispatch::{Arguments, Dispatch, Grid},
+    dispatch::{Arguments, Dispatch, Grid, ValidationError},
     escaped,
     kernels::{Family, Kernel},
     memory::{Allocation, View, WORD},
     queue::{Check, Command, Step},
 };
+
+/// A matrix or product does not fit the Metal operation.
+#[derive(Debug, thiserror::Error)]
+pub enum MatrixError {
+    /// The matrix has the wrong shape.
+    #[error("matrix {actual:?} where {expected:?} was required")]
+    Shape {
+        /// Supplied value.
+        actual: [usize; 2],
+        /// Required value.
+        expected: [usize; 2],
+    },
+    /// Input and output counts differ from the effective shape.
+    #[error("matrix {actual:?} after transpose selection, expected {expected:?}")]
+    Product {
+        /// Supplied value.
+        actual: [usize; 2],
+        /// Required value.
+        expected: [usize; 2],
+    },
+    /// A matrix has an empty axis.
+    #[error("an empty [{rows}, {cols}] matrix")]
+    Empty {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// There must be at least one group.
+    #[error("grouped products of no groups")]
+    EmptyGroup,
+    /// Grouped matrices must have the same shape.
+    #[error("group matrix {actual:?} differs from {expected:?}")]
+    Group {
+        /// Required value.
+        expected: [usize; 2],
+        /// Supplied value.
+        actual: [usize; 2],
+    },
+    /// The rows cannot be divided into groups.
+    #[error("{rows} rows of {inputs} values as rows of {groups} groups")]
+    GroupRows {
+        /// Number of rows.
+        rows: usize,
+        /// Input count.
+        inputs: usize,
+        /// Number of groups.
+        groups: usize,
+    },
+    /// Record parts must match the dense layout.
+    #[error("record parts do not fit [{rows}, {cols}] with layout {layout:?}")]
+    Layout {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Matrix storage layout.
+        layout: DenseLayout,
+    },
+    /// An escaped matrix requires six views.
+    #[error("an escaped matrix is six tensors")]
+    Escaped,
+    /// Groups must partition the supplied rows.
+    #[error("{rows} rows of {groups} groups")]
+    Groups {
+        /// Number of rows.
+        rows: usize,
+        /// Number of groups.
+        groups: usize,
+    },
+}
+
+/// Metal cannot execute the requested matrix operation.
+#[derive(Debug, thiserror::Error)]
+pub enum ProductError {
+    /// The matrix must be unquantized.
+    #[error("a quantized matrix as a dense one")]
+    Dense,
+    /// The backend supports f32 and bf16.
+    #[error("unsupported Metal scalar {dtype:?}")]
+    Scalar {
+        /// Element type.
+        dtype: DType,
+    },
+    /// Weights or values exceed the kernel address range.
+    #[error("products past 2^31 bytes of weights, or values, on Metal")]
+    Address,
+    /// The batch mixes dense and quantized matrices.
+    #[error("a quantized matrix among dense ones")]
+    Mixed,
+    /// Activation and weight types must agree.
+    #[error("{activations:?} activations with {weights:?} weights")]
+    Types {
+        /// Weight type.
+        weights: DType,
+        /// Activation type.
+        activations: DType,
+    },
+    /// Wide outputs require a dense matrix.
+    #[error("quantized products with f32 outputs on Metal")]
+    Wide,
+    /// A block product cannot add bias.
+    #[error("biased products of small floats, on Metal")]
+    Bias,
+    /// A block matrix cannot serve as an embedding table.
+    #[error("embeddings of small floats, on Metal")]
+    Embedding,
+    /// This product cannot decode an escaped matrix.
+    #[error("escaped matrices, but decoded, in this product on Metal")]
+    Escaped,
+}
+
+/// A Metal operand or index exceeds its representation.
+#[derive(Debug, thiserror::Error)]
+pub enum SizeError {
+    /// The constant exceeds a signed kernel word.
+    #[error("{value} is too large for a kernel")]
+    Constant {
+        /// Supplied value.
+        value: usize,
+    },
+    /// The copy length cannot be represented.
+    #[error("{limit} values to copy from")]
+    Limit {
+        /// Requested copy length.
+        limit: usize,
+    },
+    /// The row width must be a multiple of the element size.
+    #[error("odd row width of {width} bytes")]
+    Width {
+        /// Bytes per row.
+        width: usize,
+    },
+    /// The row range exceeds the buffer.
+    #[error("{rows} rows of {width} bytes at row {start} exceed {held} bytes")]
+    Range {
+        /// First row.
+        start: usize,
+        /// Number of rows.
+        rows: usize,
+        /// Bytes per row.
+        width: usize,
+        /// Available bytes.
+        held: usize,
+    },
+    /// The copy must fill the output.
+    #[error("{actual} bytes into {expected}")]
+    Copy {
+        /// Supplied value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The row index exceeds 64 bits.
+    #[error("a row past 2^64")]
+    Row,
+    /// The tile index exceeds 32 bits.
+    #[error("a tile past 2^32")]
+    Tile,
+}
 
 /// A matrix on the device, in any format this backend reads.
 #[derive(Debug)]
@@ -59,7 +219,10 @@ impl Matrix {
             return Ok(());
         }
         let held = self.shape();
-        Err(Error::Shape(format!("a {held:?} matrix as {shape:?}")))
+        Err(Error::mismatch(MatrixError::Shape {
+            actual: held,
+            expected: shape,
+        }))
     }
 
     /// Checks that the matrix has the inputs and outputs of `size`.
@@ -71,10 +234,10 @@ impl Matrix {
         if ends == [size.outputs, size.inputs] {
             Ok(())
         } else {
-            Err(Error::Shape(format!(
-                "a product of {size:?} with a {:?} matrix",
-                self.shape()
-            )))
+            Err(Error::mismatch(MatrixError::Product {
+                actual: ends,
+                expected: [size.outputs, size.inputs],
+            }))
         }
     }
 
@@ -149,9 +312,9 @@ impl Matrix {
         match &self.0 {
             Kind::Dense(_) => Ok(()),
             #[cfg(feature = "quant-mlx")]
-            Kind::Quantized(_) => Err(Error::Unsupported("a quantized matrix as a dense one")),
+            Kind::Quantized(_) => Err(Error::capability(ProductError::Dense)),
             #[cfg(feature = "quant-fp")]
-            Kind::Blocks(_) => Err(Error::Unsupported("a quantized matrix as a dense one")),
+            Kind::Blocks(_) => Err(Error::capability(ProductError::Dense)),
         }
     }
 }
@@ -223,7 +386,6 @@ pub enum Scalar {
 
 impl Scalar {
     /// Its type.
-    #[cfg(feature = "quant-mlx")]
     pub const fn dtype(self) -> DType {
         match self {
             Self::F32 => DType::F32,
@@ -236,9 +398,7 @@ impl Scalar {
         match dtype {
             DType::F32 => Ok(Self::F32),
             DType::BF16 => Ok(Self::Bf16),
-            _ => Err(Error::Unsupported(
-                "weights or activations other than f32 and bf16 on Metal",
-            )),
+            _ => Err(Error::capability(ProductError::Scalar { dtype })),
         }
     }
 }
@@ -299,9 +459,7 @@ impl Size {
                 .zip(bits)
                 .and_then(|(rows, bits)| rows.checked_mul(bits));
             if end.is_none_or(|end| i32::try_from(end / 8).is_err()) {
-                return Err(Error::Unsupported(
-                    "products past 2^31 bytes of weights, or values, on Metal",
-                ));
+                return Err(Error::capability(ProductError::Address));
             }
         }
         Ok(())
@@ -310,7 +468,7 @@ impl Size {
 
 /// `value`, as kernels take their sizes.
 pub fn constant(value: usize) -> Result<i32> {
-    i32::try_from(value).map_err(|_| Error::Shape(format!("{value} is too large for a kernel")))
+    i32::try_from(value).map_err(|_| Error::mismatch(SizeError::Constant { value }))
 }
 
 /// All of `buffer`.
@@ -330,7 +488,7 @@ pub fn copy(backend: &Backend, tensor: &TensorView<'_>, padding: usize) -> Resul
 pub fn dense(backend: &Backend, tensors: &DenseTensors<'_>) -> Result<Matrix> {
     let [rows, cols] = tensors.shape();
     if rows == 0 || cols == 0 {
-        return Err(Error::Shape(format!("an empty [{rows}, {cols}] matrix")));
+        return Err(Error::mismatch(MatrixError::Empty { rows, cols }));
     }
     let dtype = tensors.layout().dtype();
     let values = tensors.plain_bytes()?;
@@ -520,7 +678,7 @@ pub unsafe fn gathered(
                 for &(matrix, count) in alike.iter().filter(|(_, count)| *count > 0) {
                     let matrix = matrix
                         .dense()
-                        .ok_or(Error::Unsupported("a quantized matrix among dense ones"))?;
+                        .ok_or_else(|| Error::capability(ProductError::Mixed))?;
                     let x = x.clone().skip(dtype, taken[own] * inputs);
                     let out = out.clone().part(dtype, own * outputs, count * outputs);
                     let size = Size {
@@ -827,9 +985,10 @@ fn check_dense(scalar: Scalar, dtype: DType) -> Result<()> {
     if Scalar::new(dtype)? == scalar {
         Ok(())
     } else {
-        Err(Error::Unsupported(
-            "activations of another type than the weights on Metal",
-        ))
+        Err(Error::capability(ProductError::Types {
+            weights: scalar.dtype(),
+            activations: dtype,
+        }))
     }
 }
 
@@ -878,11 +1037,14 @@ pub fn grouped(
     out: &Buffer,
 ) -> Result<()> {
     let Some(first) = matrices.first() else {
-        return Err(Error::Shape("grouped products of no groups".into()));
+        return Err(Error::mismatch(MatrixError::EmptyGroup));
     };
     let [rows, cols] = first.shape();
-    if matrices.iter().any(|m| m.shape() != [rows, cols]) {
-        return Err(Error::Shape("groups' matrices of unlike shapes".into()));
+    if let Some(other) = matrices.iter().find(|m| m.shape() != [rows, cols]) {
+        return Err(Error::mismatch(MatrixError::Group {
+            expected: [rows, cols],
+            actual: other.shape(),
+        }));
     }
     let [inputs, outputs] = if transposed {
         [rows, cols]
@@ -894,10 +1056,11 @@ pub fn grouped(
     // A row of each group is a row here.
     let size = Size::new(dtype, [inputs, outputs], x, out)?;
     if !size.rows.is_multiple_of(groups) {
-        return Err(Error::Shape(format!(
-            "{} rows of {inputs} values as rows of {groups} groups",
-            size.rows
-        )));
+        return Err(Error::mismatch(MatrixError::GroupRows {
+            rows: size.rows,
+            inputs,
+            groups,
+        }));
     }
     let views = [view(x), view(out)];
     // SAFETY: `size` is what both hold, and matrices of records don't leave this crate.
@@ -1100,10 +1263,6 @@ pub unsafe fn summed(
     unsafe { launch(backend, batch, &chosen, arguments) }
 }
 
-/// What [`wide`] refuses.
-#[cfg(any(feature = "quant-mlx", feature = "quant-fp"))]
-const WIDE_QUANTIZED: &str = "products with f32 outputs of quantized matrices, on Metal";
-
 /// Records `out = x · matrixᵀ` in `f32`, unrounded, for rows `x` of `dtype`: a row's bits are the same whatever the rows beside it.
 pub fn wide(
     backend: &Backend,
@@ -1127,9 +1286,9 @@ pub fn wide(
     let dense = match &matrix.0 {
         Kind::Dense(dense) => dense,
         #[cfg(feature = "quant-mlx")]
-        Kind::Quantized(_) => return Err(Error::Unsupported(WIDE_QUANTIZED)),
+        Kind::Quantized(_) => return Err(Error::capability(ProductError::Wide)),
         #[cfg(feature = "quant-fp")]
-        Kind::Blocks(_) => return Err(Error::Unsupported(WIDE_QUANTIZED)),
+        Kind::Blocks(_) => return Err(Error::capability(ProductError::Wide)),
     };
     let (sizes, weight) = ([inputs, outputs, rows], dense.plain(backend, batch)?);
     // SAFETY: the sizes are checked, and the matrix holds its weights.
@@ -1169,9 +1328,10 @@ pub fn biased(
             // Dense weights give the same product with either arithmetic.
             let _ = arithmetic;
             if dense.shape.scalar != scalar {
-                return Err(Error::Unsupported(
-                    "activations of another type than the weights on Metal",
-                ));
+                return Err(Error::capability(ProductError::Types {
+                    weights: dense.shape.scalar.dtype(),
+                    activations: scalar.dtype(),
+                }));
             }
             let (sizes, weight) = ([inputs, outputs, rows], dense.plain(backend, batch)?);
             // SAFETY: the sizes are checked, and the matrix holds its weights.
@@ -1195,9 +1355,7 @@ pub fn biased(
             unsafe { affine::biased(backend, batch, dtype, arithmetic, quantized, views, rows) }
         }
         #[cfg(feature = "quant-fp")]
-        Kind::Blocks(_) => Err(Error::Unsupported(
-            "biased products of small floats, on Metal",
-        )),
+        Kind::Blocks(_) => Err(Error::capability(ProductError::Bias)),
     }
 }
 
@@ -1316,8 +1474,7 @@ pub unsafe fn convert_placed(
     [count, limit]: [usize; 2],
     [x, place, out]: [View; 3],
 ) -> Result<()> {
-    let limit =
-        i32::try_from(limit).map_err(|_| Error::Shape(format!("{limit} values to copy from")))?;
+    let limit = i32::try_from(limit).map_err(|_| Error::mismatch(SizeError::Limit { limit }))?;
     let kernel = Kernel::new(
         Family::Elementwise,
         "convert_placed",
@@ -1384,7 +1541,7 @@ pub unsafe fn embedding(
     let (grid, group) = (Grid::Threads([cols, count, 1]), [cols.min(32), 1, 1]);
     if written {
         let arguments = arguments(view(tokens), view(out), constant(cols)?)
-            .flag(backend, TOKEN_FLAG, "a token out of range")?
+            .flag(backend, TOKEN_FLAG, ValidationError::Token)?
             .constant(TOKEN_LIMIT, constant(rows)?.to_ne_bytes());
         let launch = Launch {
             kernel: kernel.with_constants(&[(WRITTEN_TOKENS, true)]),
@@ -1443,7 +1600,7 @@ pub fn embed_rows(
         #[cfg(feature = "quant-mlx")]
         Kind::Quantized(matrix) => affine::embed(backend, batch, dtype, matrix, tokens, out),
         #[cfg(feature = "quant-fp")]
-        Kind::Blocks(_) => Err(Error::Unsupported("embeddings of small floats, on Metal")),
+        Kind::Blocks(_) => Err(Error::capability(ProductError::Embedding)),
     }
 }
 
@@ -1458,7 +1615,7 @@ fn copied_parts<'a>(
     out: usize,
 ) -> Result<Vec<(&'a Buffer, usize, usize, usize)>> {
     if !width.is_multiple_of(ELEMENT) {
-        return Err(Error::Unsupported("copies of rows of odd sizes on Metal"));
+        return Err(Error::capability(SizeError::Width { width }));
     }
     let mut parts = Vec::with_capacity(from.len());
     let mut at = 0_usize;
@@ -1471,13 +1628,21 @@ fn copied_parts<'a>(
         let range =
             range.filter(|(start, len)| start.checked_add(*len).is_some_and(|end| end <= held));
         let (start, len) = range.ok_or_else(|| {
-            Error::Shape(format!("rows {} + {} of a buffer", rows.start, rows.rows))
+            Error::mismatch(SizeError::Range {
+                start: rows.start,
+                rows: rows.rows,
+                width,
+                held,
+            })
         })?;
         parts.push((rows.buffer, start, at, len));
         at = at.saturating_add(len);
     }
     if at != out {
-        return Err(Error::Shape(format!("{at} bytes into {out}")));
+        return Err(Error::mismatch(SizeError::Copy {
+            actual: at,
+            expected: out,
+        }));
     }
     Ok(parts)
 }
@@ -1784,11 +1949,11 @@ unsafe fn listed<'a>(
                 }
             };
             for base in [rows[at], at].map(u64::try_from) {
-                let base = base.map_err(|_| Error::Shape("a row past 2^64".into()))?;
+                let base = base.map_err(|_| Error::mismatch(SizeError::Row))?;
                 table.extend(base.to_ne_bytes());
             }
             for value in [out, count].map(u32::try_from) {
-                let value = value.map_err(|_| Error::Shape("a tile past 2^32".into()))?;
+                let value = value.map_err(|_| Error::mismatch(SizeError::Tile))?;
                 table.extend(value.to_ne_bytes());
             }
             if let Some(held) = count_of {
@@ -1967,16 +2132,18 @@ impl Stored for DenseLayout {
         record: &Arc<Allocation>,
     ) -> Result<Matrix> {
         if rows == 0 || cols == 0 {
-            return Err(Error::Shape(format!("an empty [{rows}, {cols}] matrix")));
+            return Err(Error::mismatch(MatrixError::Empty { rows, cols }));
         }
         let wanted = self.parts(rows, cols)?;
         let fits = parts.len() == wanted.len()
             && (parts.iter().zip(&wanted))
                 .all(|(part, want)| part.desc == *want && part.range.len() == want.byte_len());
         if !fits {
-            return Err(Error::Shape(format!(
-                "parts that aren't a [{rows}, {cols}] matrix of {self:?}"
-            )));
+            return Err(Error::mismatch(MatrixError::Layout {
+                rows,
+                cols,
+                layout: *self,
+            }));
         }
         let view = |part: &RecordPart| View::from(Arc::clone(record)).range(&part.range);
         let weight = match self {
@@ -1985,7 +2152,7 @@ impl Stored for DenseLayout {
                 let views: Vec<_> = parts.iter().map(view).collect::<Result<_>>()?;
                 let views: [View; 6] = views
                     .try_into()
-                    .map_err(|_| Error::Shape("an escaped matrix is six tensors".into()))?;
+                    .map_err(|_| Error::mismatch(MatrixError::Escaped))?;
                 Weight::Escaped(Box::new(escaped::Parts::new(
                     views,
                     [rows, cols],
@@ -2008,16 +2175,14 @@ impl Stored for DenseLayout {
     /// kind by address, which the GPU must do.
     fn reads(&self, backend: &Backend, usage: Usage) -> Result<()> {
         if usage.operation == Operation::Routed && !backend.kernels.read_addresses() {
-            return Err(Error::Unsupported("GPUs that read nothing by address"));
+            return Err(Error::capability(KernelError::Addresses));
         }
         let in_place = matches!(
             usage.operation,
             Operation::Forward | Operation::Gathered | Operation::Routed
         );
         if matches!(self, Self::Escaped { .. }) && !in_place {
-            return Err(Error::Unsupported(
-                "escaped matrices, but decoded, in this product on Metal",
-            ));
+            return Err(Error::capability(ProductError::Escaped));
         }
         check_dense(Scalar::new(self.dtype())?, usage.dtype)
     }
@@ -2208,7 +2373,9 @@ impl BestTokens for Backend {
         // The kernel reduces whole SIMD groups of 32, at most 32 of them a threadgroup.
         let pipeline = self.kernels.get(kernel.clone())?;
         if pipeline.threadExecutionWidth() != 32 {
-            return Err(Error::Unsupported("GPUs whose SIMD groups aren't 32 wide"));
+            return Err(Error::capability(KernelError::Simd {
+                actual: pipeline.threadExecutionWidth(),
+            }));
         }
         let most = pipeline.maxTotalThreadsPerThreadgroup().min(1024) / 32 * 32;
         let launched = Launch {
@@ -2337,7 +2504,7 @@ impl RmsNormOnce for Backend {
             Some(weight) => {
                 let groups = TensorDesc::count_rows(DType::F32, params.width, weight.byte_len())?;
                 if groups == 0 || !rows.is_multiple_of(groups) {
-                    return Err(Error::Shape(format!("{rows} rows of {groups} groups")));
+                    return Err(Error::mismatch(MatrixError::Groups { rows, groups }));
                 }
                 groups
             }
@@ -2583,7 +2750,7 @@ mod tests {
             let got = check(rows, inputs, outputs, matrix);
             assert_matches!(
                 got,
-                Err(Error::Unsupported(_)),
+                Err(Error::Capability(_)),
                 "{rows}, {inputs}, {outputs}"
             );
         }
@@ -4083,7 +4250,7 @@ mod tests {
                 got.unwrap();
                 assert_eq!(batch.launches().len(), 1);
             } else {
-                assert_matches!(got, Err(Error::Unsupported(_)));
+                assert_matches!(got, Err(Error::Capability(_)));
                 assert!(batch.steps.is_empty());
             }
         }
@@ -4114,7 +4281,7 @@ mod tests {
             let got = unsafe {
                 dense_product(&backend, batch_, dtype, transposed, &matrix, x, out, size)
             };
-            assert_matches!(got, Err(Error::Unsupported(_)));
+            assert_matches!(got, Err(Error::Capability(_)));
             assert!(batch.steps.is_empty());
         }
     }

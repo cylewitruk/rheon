@@ -4,7 +4,7 @@ use regex::Regex;
 use rheon_tokens::Tokens;
 use serde_json::Value;
 
-use crate::{Grammar, Typing};
+use crate::{Grammar, RawCall, Typing};
 
 /// Where white space goes around a call's blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +34,17 @@ pub enum Repeats {
     LastValue,
 }
 
+/// Invalid function or parameter markup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MarkupError {
+    /// A function block is absent or malformed.
+    #[error("not `<function=NAME>…</function>`")]
+    Function,
+    /// The call violates the line-delimited grammar.
+    #[error("invalid tool-call function/parameter markup")]
+    Lines,
+}
+
 /// A grammar for calls written as `<function=NAME>` then a `<parameter=KEY>VALUE</parameter>` block for each argument, then
 /// `</function>`, read from the call's decoded text; text between parameter blocks is skipped. Its values are typed by `T`.
 #[derive(Clone, Debug)]
@@ -42,7 +53,7 @@ pub struct FunctionBlocks<T> {
     parameter: Regex,
     repeats: Repeats,
     typing: T,
-    malformed: &'static str,
+    malformed: MarkupError,
 }
 
 impl<T> FunctionBlocks<T> {
@@ -69,26 +80,19 @@ impl<T> FunctionBlocks<T> {
             parameter: compile(&parameter),
             repeats,
             typing,
-            malformed: "not `<function=NAME>…</function>`",
-        }
-    }
-
-    /// The grammar, saying `reason` of a call it can't read, as a reference's parser says it.
-    #[must_use]
-    pub fn malformed_as(self, reason: &'static str) -> Self {
-        Self {
-            malformed: reason,
-            ..self
+            malformed: match spacing {
+                Spacing::Loose => MarkupError::Function,
+                Spacing::Lines => MarkupError::Lines,
+            },
         }
     }
 }
 
 impl<T: Typing> Grammar for FunctionBlocks<T> {
-    fn parse(
-        &self,
-        tokens: &Tokens,
-        ids: &[u32],
-    ) -> Result<(String, Vec<(String, String)>), String> {
+    type ParseError = MarkupError;
+    type ValueError = T::Error;
+
+    fn parse(&self, tokens: &Tokens, ids: &[u32]) -> Result<RawCall, Self::ParseError> {
         let text = tokens.decode(ids);
         let call = self.call.captures(&text).ok_or(self.malformed)?;
 
@@ -107,7 +111,7 @@ impl<T: Typing> Grammar for FunctionBlocks<T> {
         Ok((call[1].to_owned(), arguments))
     }
 
-    fn convert(&self, raw: &str, schema: Option<&Value>) -> Result<Value, String> {
+    fn convert(&self, raw: &str, schema: Option<&Value>) -> Result<Value, Self::ValueError> {
         self.typing.value(raw, schema)
     }
 }

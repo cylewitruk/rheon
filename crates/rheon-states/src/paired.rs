@@ -4,6 +4,63 @@ use rheon_core::{Backend, Error, Result, TensorDesc, lower::LowerCx};
 
 use crate::{Access, Held, Place, RowTensor, State, States};
 
+/// Failures aligning the rows of a paired state with accepted tokens.
+#[derive(Debug, thiserror::Error)]
+pub enum PairError {
+    /// The retained pairs leave more than one waiting row.
+    #[error("{pairs} pairs kept of {rows} rows")]
+    History {
+        /// Pairs.
+        pairs: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The requested pairs have no step.
+    #[error("pairs of no step")]
+    MissingStep,
+    /// The requested state is a waiting row.
+    #[error("a waiting row as a layer's state")]
+    Waiting,
+    /// The decision does not fit the pending step.
+    #[error("{decided:?} of a step of {rows} rows after {waited} that waited")]
+    Decision {
+        /// Proposed pairs and waiting row.
+        decided: Decided,
+        /// Number of rows.
+        rows: usize,
+        /// Rows that waited before this step.
+        waited: usize,
+    },
+    /// Only the writer can decide the pairs.
+    #[error("pairs decided by a stage that doesn't write them")]
+    ReadOnly,
+    /// The writer already decided how many pairs to keep.
+    #[error("pairs already decided as {first:?}, cannot change to {decided:?}")]
+    Repeated {
+        /// Decision already recorded.
+        first: Decided,
+        /// Proposed replacement.
+        decided: Decided,
+    },
+    /// The prefix must be nonempty and fit the supplied tokens.
+    #[error("{kept} of {tokens} tokens kept")]
+    Kept {
+        /// Prefix length.
+        kept: usize,
+        /// Tokens in the step.
+        tokens: usize,
+    },
+    /// The writer has not decided the pairs.
+    #[error("pairs of state {state} that no stage decided")]
+    Undecided {
+        /// State identifier.
+        state: u16,
+    },
+    /// The requested waiting row is a layer state.
+    #[error("a layer's state as a waiting row")]
+    NotWaiting,
+}
+
 /// States `S` of a model with a layer that guesses: a pair of a row and the token after it is its row.
 ///
 /// A trunk's state is `S` as it is ([`Pairing::Plain`]). The layer that guesses has two more: the trunk's row that waits for the
@@ -121,8 +178,12 @@ const MIXED: &str = "a state is of one kind";
 /// Where the pairs of a step at `at` are, of `pairs` kept: from the row that waits, if one does.
 fn span(at: Place, pairs: usize) -> Result<Place> {
     let waited = at.start.checked_sub(pairs).filter(|&w| w <= 1);
-    let waited =
-        waited.ok_or_else(|| Error::Shape(format!("{pairs} pairs kept of {} rows", at.start)))?;
+    let waited = waited.ok_or_else(|| {
+        Error::mismatch(PairError::History {
+            pairs,
+            rows: at.start,
+        })
+    })?;
     Ok(Place {
         start: pairs,
         rows: at.rows + waited,
@@ -307,14 +368,12 @@ impl<'a, B: Backend, S: State<B>> Held<'a, B, Paired<S>> {
             (Pairing::Pairs(p), KeptPaired::Pairs { inner, .. }, step) => {
                 let span = match step.get() {
                     Some(PairedStep::Pairs { span, .. }) => *span,
-                    _ => return Err(Error::InvalidConfig("pairs of no step".into())),
+                    _ => return Err(Error::contract(PairError::MissingStep)),
                 };
                 (p, inner, span)
             }
             _ => {
-                return Err(Error::InvalidConfig(
-                    "a waiting row as a layer's state".into(),
-                ));
+                return Err(Error::contract(PairError::Waiting));
             }
         };
         let step = match self.step {
@@ -351,7 +410,7 @@ impl<'a, B: Backend, S: State<B>> Held<'a, B, Paired<S>> {
                 start: self.at.start - usize::from(*waited),
                 rows: self.at.rows + usize::from(*waited),
             }),
-            _ => Err(Error::InvalidConfig("pairs of no step".into())),
+            _ => Err(Error::contract(PairError::MissingStep)),
         }
     }
 
@@ -374,25 +433,22 @@ impl<'a, B: Backend, S: State<B>> Held<'a, B, Paired<S>> {
         let kept = (decided.pairs.checked_add(usize::from(decided.waits)))
             .and_then(|all| all.checked_sub(waited));
         if !kept.is_some_and(|kept| (1..=self.at.rows).contains(&kept)) {
-            return Err(Error::Shape(format!(
-                "{decided:?} of a step of {} rows after {waited} that waited",
-                self.at.rows
-            )));
+            return Err(Error::mismatch(PairError::Decision {
+                decided,
+                rows: self.at.rows,
+                waited,
+            }));
         }
         let Access::Write(step) = &mut self.step else {
-            return Err(Error::InvalidConfig(
-                "pairs decided by a stage that doesn't write them".into(),
-            ));
+            return Err(Error::contract(PairError::ReadOnly));
         };
         let (own, row) = match step {
             PairedStep::Waiting { row, decided, .. } => (decided, Some(row)),
             PairedStep::Pairs { decided, .. } => (decided, None),
             PairedStep::Plain(_) => return Err(not_waiting()),
         };
-        if own.is_some() || decided.pairs > room {
-            return Err(Error::Shape(format!(
-                "{decided:?} of a room of {room}, decided before as {own:?}"
-            )));
+        if let Some(first) = *own {
+            return Err(Error::contract(PairError::Repeated { first, decided }));
         }
         *own = Some(decided);
         Ok(row)
@@ -418,10 +474,10 @@ pub fn successors(
     next: Option<u32>,
 ) -> Result<Vec<u32>> {
     if kept == 0 || kept > tokens.len() {
-        return Err(Error::Shape(format!(
-            "{kept} of {} tokens kept",
-            tokens.len()
-        )));
+        return Err(Error::mismatch(PairError::Kept {
+            kept,
+            tokens: tokens.len(),
+        }));
     }
     // A row that waited takes the step's first token; the step's first row takes its second.
     let from = usize::from(!waited);
@@ -438,7 +494,7 @@ pub fn pair<B: Backend, S: State<B>>(
     let decided = (decided.iter())
         .map(|held| {
             held.decided()
-                .ok_or_else(|| Error::InvalidConfig("pairs that no stage decided".into()))
+                .ok_or_else(|| Error::contract(PairError::Undecided { state: waiting }))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut held = cx.sequences.held(pairs)?;
@@ -449,5 +505,5 @@ pub fn pair<B: Backend, S: State<B>>(
 }
 
 fn not_waiting() -> Error {
-    Error::InvalidConfig("a layer's state as a waiting row".into())
+    Error::contract(PairError::NotWaiting)
 }

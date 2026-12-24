@@ -9,9 +9,10 @@ use std::{assert_matches, collections::BTreeMap, sync::Arc};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    DType, Dense, Drive, Error, Sequence, TensorFile, WeightArithmetic,
+    DType, Dense, Drive, Sequence, TensorFile, WeightArithmetic,
     ir::{Effect, StateUse},
 };
+use rheon_decoder::spec::Difference;
 use rheon_decoder::{
     ConcatJoin, ConcatJoinParams, ConcatJoinWeights, Decoder, DraftJoin, DraftLayout, Gated,
     Layout, Loaded, LoadedDraft, Model, NoDraft, NoTokens, Part, Table, Work,
@@ -22,6 +23,7 @@ use rheon_decoder::{
         PlainSpec, Running, Spec, TableSpec, build, joined,
     },
 };
+use rheon_layers::residual::ResidualError;
 use rheon_layers::{
     attn::{Frequencies, Scaling},
     base::load::Loader,
@@ -32,6 +34,7 @@ use rheon_layers::{
     },
 };
 use rheon_mixers::Attention;
+use rheon_testing::cause;
 use rheon_testing::steps::step;
 
 mod made;
@@ -677,7 +680,11 @@ fn an_entry_of_no_streams_or_of_more_than_a_number_holds_is_refused_before_anyth
     for streams in [0, usize::MAX, usize::MAX / 4] {
         let spec = HyperSpec::new(streams, ROUNDS, 1e-6, 1e-5);
         let entry = LoadShortcut::<_, _, HyperConnections>::entry(&spec, &mut cx, "layers.0.attn");
-        assert_matches!(entry.map(|_| ()), Err(Error::Shape(m)) if m.contains("streams of"), "{streams}");
+        assert_matches!(
+            cause::<ResidualError>(&entry.map(drop).unwrap_err()),
+            ResidualError::Hyper { .. },
+            "{streams} streams"
+        );
     }
 }
 
@@ -791,7 +798,10 @@ fn ranks_compare_a_specs_hyper_connections() {
     // Specs alike but for how the head reads the streams.
     spec::agree(&carried, &carried.clone()).unwrap();
     let error = spec::agree(&entries, &carried).unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `joins.settings.arithmetic.merge`: \"Mean\" here, \"ByPre\" there"));
+    assert_eq!(
+        cause::<Difference>(&error).path,
+        "joins.settings.arithmetic.merge"
+    );
 }
 
 #[test]
@@ -945,7 +955,7 @@ fn a_join_side_by_side_is_compared_with_its_residual() {
     ];
     for (join, at) in changed {
         let error = spec::agree(&own, &compared(join)).unwrap_err();
-        let at = format!("at `draft.join.settings.{at}`");
-        assert_matches!(error, Error::InvalidConfig(m) if m.contains(&at), "{at}");
+        let at = format!("draft.join.settings.{at}");
+        assert_eq!(cause::<Difference>(&error).path, at);
     }
 }

@@ -5,7 +5,7 @@ use std::ops::Range;
 use half::bf16;
 use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 
-use crate::Buffer;
+use crate::{Buffer, StorageError};
 
 /// An activation type. Values are handled as `f32`; those of a narrower type are the `f32`s it can hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ impl Element {
         match dtype {
             DType::F32 => Ok(Self::F32),
             DType::BF16 => Ok(Self::Bf16),
-            _ => Err(Error::Unsupported("activations other than f32 and bf16")),
+            _ => Err(Error::capability(StorageError::Activation { dtype })),
         }
     }
 

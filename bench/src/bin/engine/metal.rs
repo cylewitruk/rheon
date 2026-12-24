@@ -1,17 +1,14 @@
 //! Metal benchmark arms and the positional modifiers shared by their TOML commands.
 
-use std::{
-    io::{stdin, stdout},
-    time::Duration,
-};
+use std::time::Duration;
 
+use super::serve;
 use bench_experts::{
-    Flags, Grouping, IndexArm, RheonExperts, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan,
-    copies::RheonCopies, latent::RheonLatent,
+    Flags, Grouping, IndexArm, Result, RheonExperts, RheonFp, RheonIndex, RheonMix, RheonRead,
+    RheonScan, copies::RheonCopies, latent::RheonLatent,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use rheon_backend_metal::{Awake, Backend, Form, PickForm, ReadForm};
-use rheon_bench::{Error, Result, serve};
 
 use super::Kernels;
 
@@ -208,10 +205,9 @@ fn product_option(word: &str) -> Result<ProductOption, String> {
 impl Engine {
     /// Start the selected Metal engine on the benchmark protocol.
     pub fn run(self) -> Result<()> {
-        let (input, output) = (stdin().lock(), stdout().lock());
         match self {
             Self::Metal(ref memory) | Self::MetalTimes(ref memory) => {
-                let backend = Backend::new().map_err(|e| Error::new(e.to_string()))?;
+                let backend = Backend::new()?;
                 if let Some(bytes) = memory.bytes {
                     backend.keep_freed(bytes);
                 }
@@ -219,38 +215,22 @@ impl Engine {
                 if matches!(self, Self::MetalTimes(_)) {
                     engine = engine.timed();
                 }
-                serve(&mut engine, input, output)
+                serve(&mut engine)
             }
-            Self::Mix(options) => serve(
-                &mut RheonMix::new("rheon-mix", options.flags())?,
-                input,
-                output,
-            ),
-            Self::Scan(options) => serve(
-                &mut RheonScan::new("rheon-scan", options.flags())?,
-                input,
-                output,
-            ),
-            Self::Copies(options) => serve(&mut RheonCopies::new(options.flags())?, input, output),
-            Self::Latent { options, .. } => {
-                serve(&mut RheonLatent::new(options.flags())?, input, output)
+            Self::Mix(options) => serve(&mut RheonMix::new("rheon-mix", options.flags())?),
+            Self::Scan(options) => serve(&mut RheonScan::new("rheon-scan", options.flags())?),
+            Self::Copies(options) => serve(&mut RheonCopies::new(options.flags())?),
+            Self::Latent { options, .. } => serve(&mut RheonLatent::new(options.flags())?),
+            Self::Read { form, options } => {
+                serve(&mut RheonRead::new("rheon-read", form.0, options.flags())?)
             }
-            Self::Read { form, options } => serve(
-                &mut RheonRead::new("rheon-read", form.0, options.flags())?,
-                input,
-                output,
-            ),
             Self::Index { form, options } => {
                 let arm = match form {
                     Pick::Chosen => IndexArm::Chosen,
                     Pick::Counting => IndexArm::Pick(PickForm::Counting),
                     Pick::Threshold => IndexArm::Pick(PickForm::Threshold),
                 };
-                serve(
-                    &mut RheonIndex::new("rheon-index", arm, options.flags())?,
-                    input,
-                    output,
-                )
+                serve(&mut RheonIndex::new("rheon-index", arm, options.flags())?)
             }
             Self::Fp { form, modifiers } => {
                 let form = match form {
@@ -266,11 +246,7 @@ impl Engine {
                         ProductOption::Common(modifier) => modifier.apply(&mut flags),
                     }
                 }
-                serve(
-                    &mut RheonFp::new("rheon-fp", form, grouping, flags)?,
-                    input,
-                    output,
-                )
+                serve(&mut RheonFp::new("rheon-fp", form, grouping, flags)?)
             }
         }
     }

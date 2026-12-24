@@ -28,6 +28,17 @@ const RECORD: usize = 16;
 const PER_CALL: usize = 8;
 const MISSES: [usize; 5] = [0, 1, 2, 4, 8];
 
+/// The pool cannot provide the requested expert set.
+#[derive(Debug, thiserror::Error)]
+enum PoolError {
+    /// An expert lies outside the pool.
+    #[error("no {0:?}")]
+    Absent(ExpertKey),
+    /// No layer offers the selected mix of hits and misses.
+    #[error("no layer has {0} experts out and {1} in")]
+    Combination(usize, usize),
+}
+
 /// Every expert below `per_layer` of any layer, of one part, all zeros.
 struct Zeros {
     per_layer: u16,
@@ -43,7 +54,7 @@ impl Reader for Zeros {
         if key.expert < self.per_layer {
             Ok(vec![0..RECORD])
         } else {
-            Err(Error::InvalidConfig(format!("no {key:?}")))
+            Err(Error::request(PoolError::Absent(key)))
         }
     }
 
@@ -93,9 +104,9 @@ fn draw<K: Keep>(
             return Ok((layer, ids));
         }
     }
-    Err(Error::InvalidConfig(format!(
-        "no layer has {misses} experts out and {} in",
-        PER_CALL - misses
+    Err(Error::request(PoolError::Combination(
+        misses,
+        PER_CALL - misses,
     )))
 }
 

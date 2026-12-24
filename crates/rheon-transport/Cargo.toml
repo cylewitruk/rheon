@@ -8,6 +8,10 @@ repository.workspace = true
 
 [dependencies]
 rheon-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rheon-testing.workspace = true
 
 [lints]
 workspace = true

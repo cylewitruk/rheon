@@ -35,7 +35,7 @@ fn a_part_is_not_pinned() {
     let block = backend.block(1 << 16).unwrap();
     for len in [1 << 16, 64] {
         let part = Backend::take(&block, 0..len).unwrap();
-        assert_matches!(part.pin(), Err(Error::Backend(_)));
+        assert_matches!(part.pin(), Err(Error::Operation(_)));
     }
 }
 

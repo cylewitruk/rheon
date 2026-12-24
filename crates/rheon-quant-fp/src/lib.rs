@@ -18,7 +18,7 @@ mod table;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use table::{ScaledGather, ScaledRows};
+pub use table::{ScaledGather, ScaledRows, TableError};
 
 use std::ops::Range;
 
@@ -28,6 +28,198 @@ use rheon_core::{
     TensorSource, TensorView, Unchanged, part_of, unknown_encoding,
 };
 use serde::Deserialize;
+use serde_json::{Error as JsonError, Value};
+
+/// Conversion of a block-float quantization document.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// Invalid checkpoint document.
+    #[error("invalid block-float document: {0}")]
+    Document(#[from] JsonError),
+    /// The input block encoding is invalid.
+    #[error("invalid input encoding: {0}")]
+    Encoding(#[from] Error),
+
+    /// Unsupported value for the named field.
+    #[error("block-scaled weights with {what} {value}")]
+    Field {
+        /// Checkpoint field.
+        what: &'static str,
+        /// Supplied value.
+        value: String,
+    },
+    /// Both block dimensions must be positive.
+    #[error("block-scaled weights with blocks of {rows} × {cols}")]
+    Block {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+}
+
+/// Agreement of the checkpoint, tensor metadata and requested block format.
+#[derive(Debug, thiserror::Error)]
+pub enum MetadataError {
+    /// Unexpected quantization section.
+    #[error("{from} describes another quantization than blocks of small floats")]
+    Format {
+        /// Origin of the declaration.
+        from: String,
+    },
+    /// Invalid settings in the named section.
+    #[error("{from} doesn't describe blocks of small floats: {source}")]
+    Section {
+        /// Origin of the declaration.
+        from: String,
+        /// Original failure.
+        source: ConfigError,
+    },
+    /// Checkpoint and caller disagree.
+    #[error("block-scaled matrices: {read:?} by {from}, {said:?} by the call")]
+    Conflict {
+        /// Checkpoint format.
+        read: BlockFloat,
+        /// Origin of the declaration.
+        from: String,
+        /// Declared settings.
+        said: BlockFloat,
+    },
+    /// Block weights require rounding settings.
+    #[error(
+        "{name} is in blocks of small floats, and config.json has no quantization_config, which says how its products round"
+    )]
+    Missing {
+        /// Name in the input.
+        name: String,
+    },
+    /// Scale grid differs from the declared block dimensions.
+    #[error(
+        "{name}, {own} × {width}, is stored with {scales:?} scales, and said to have one a block of {rows} × {cols}"
+    )]
+    Scales {
+        /// Name in the input.
+        name: String,
+        /// Stored matrix rows.
+        own: usize,
+        /// Row width.
+        width: usize,
+        /// Scale tensor shape.
+        scales: Vec<usize>,
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// Stored expert type differs from its declaration.
+    #[error("{name} is stored as {}, and its expert_dtype is said to be {}", .stored.map_or_else(|| "unquantized".into(), type_name), type_name(*.said))]
+    Expert {
+        /// Name in the input.
+        name: String,
+        /// Stored parameters.
+        stored: Option<Minifloat>,
+        /// Declared settings.
+        said: Minifloat,
+    },
+}
+
+/// Storage of a matrix of block-scaled floats.
+#[derive(Debug, thiserror::Error)]
+pub enum LayoutError {
+    /// A matrix must have two dimensions.
+    #[error("{weight} is {shape:?}, not a matrix")]
+    Matrix {
+        /// Weight tensor name.
+        weight: String,
+        /// Requested shape.
+        shape: Vec<usize>,
+    },
+    /// Missing or malformed scale matrix.
+    #[error("{name} has no F8_E8M0 scales of a matrix")]
+    Scales {
+        /// Name in the input.
+        name: String,
+    },
+    /// Packed row width overflows.
+    #[error("{weight} of {stored} bytes a row")]
+    Width {
+        /// Weight tensor name.
+        weight: String,
+        /// Bytes per stored row.
+        stored: usize,
+    },
+    /// Columns must fill complete scale blocks.
+    #[error("{cols} columns of {name} in {scales} blocks")]
+    Columns {
+        /// Number of columns.
+        cols: usize,
+        /// Name in the input.
+        name: String,
+        /// Number of scales.
+        scales: usize,
+    },
+    /// Unrecognized weight type.
+    #[error("{weight} of type {dtype}")]
+    Type {
+        /// Weight tensor name.
+        weight: String,
+        /// Activation type in the document.
+        dtype: String,
+    },
+    /// A tensor holds an incomplete value.
+    #[error("{name}'s tensors aren't whole values")]
+    Partial {
+        /// Name in the input.
+        name: String,
+    },
+    /// The FP8 submatrix is not block aligned.
+    #[error("{rows} × {cols} from row {offset} of blocks of {block_rows} × {block_cols}")]
+    Grid {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Starting row.
+        offset: usize,
+        /// Rows per block.
+        block_rows: usize,
+        /// Values per block along a row.
+        block_cols: usize,
+    },
+    /// FP4 pairs do not fill the blocks.
+    #[error("{cols} columns in blocks of {block}")]
+    Block {
+        /// Number of columns.
+        cols: usize,
+        /// Block size.
+        block: usize,
+    },
+    /// The stored tensors differ from the layout.
+    #[error("a {rows} × {cols} matrix of {layout:?} in {got:?}, not {wanted:?}")]
+    Parts {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Requested matrix layout.
+        layout: BlockLayout,
+        /// Observed value.
+        got: Vec<TensorDesc>,
+        /// Requested count.
+        wanted: Vec<TensorDesc>,
+    },
+    /// The row range lies outside the matrix.
+    #[error("rows {range:?} of {rows}")]
+    Rows {
+        /// Requested range.
+        range: Range<usize>,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// Escaped encodings require the dense format.
+    #[error("escaped matrices in a block-scaled checkpoint")]
+    Escaped,
+}
 
 /// What a block's largest magnitude is raised to when a product rounds its input in blocks: as checkpoints of FP8 weights with
 /// `dynamic` inputs were made.
@@ -67,13 +259,14 @@ struct Settings {
 /// `dynamic`, a product rounds its input to E4M3 in blocks of the block's columns, each scale the power of two at or above the
 /// block's largest magnitude, at least [`INPUT_FLOOR`], over 448. `expert_dtype`, if given, is `fp4` or `fp8`.
 impl TryFrom<Settings> for BlockFloat {
-    type Error = Error;
+    type Error = ConfigError;
 
-    fn try_from(settings: Settings) -> Result<Self> {
-        let refuse = |what: &str, value: &str| {
-            Err(Error::InvalidConfig(format!(
-                "block-scaled weights with {what} {value}"
-            )))
+    fn try_from(settings: Settings) -> Result<Self, ConfigError> {
+        let refuse = |what: &'static str, value: &str| {
+            Err(ConfigError::Field {
+                what,
+                value: value.into(),
+            })
         };
         if settings.quant_method != "fp8" {
             return refuse("quant_method", &settings.quant_method);
@@ -89,7 +282,7 @@ impl TryFrom<Settings> for BlockFloat {
         }
         let [rows, cols] = settings.weight_block_size;
         if rows == 0 || cols == 0 {
-            return refuse("blocks of", &format!("{rows} × {cols}"));
+            return Err(ConfigError::Block { rows, cols });
         }
         let inputs = match settings.activation_scheme.as_str() {
             "dynamic" => BlockEncoding::new(
@@ -117,6 +310,14 @@ impl TryFrom<Settings> for BlockFloat {
     }
 }
 
+impl TryFrom<&Value> for BlockFloat {
+    type Error = ConfigError;
+
+    fn try_from(value: &Value) -> Result<Self, ConfigError> {
+        Self::try_from(Settings::deserialize(value)?)
+    }
+}
+
 impl FromFiles for BlockFloat {
     /// What the config's `quantization_config` says, which nothing else does, and the call.
     fn from_files(files: &Files<'_>, said: Option<&Self>) -> Result<Self> {
@@ -124,14 +325,13 @@ impl FromFiles for BlockFloat {
         for (name, section) in files.sections() {
             let from = format!("config.json's {name}");
             if name != "quantization_config" {
-                return Err(Error::InvalidConfig(format!(
-                    "{from} describes another quantization than blocks of small floats"
-                )));
+                return Err(Error::request(MetadataError::Format { from }));
             }
-            let section = Self::deserialize(section).map_err(|error| {
-                Error::InvalidConfig(format!(
-                    "{from} doesn't describe blocks of small floats: {error}"
-                ))
+            let section = Self::try_from(section).map_err(|error| {
+                Error::request(MetadataError::Section {
+                    from: from.clone(),
+                    source: error,
+                })
             })?;
             read = Some((from, section));
         }
@@ -144,9 +344,7 @@ impl FromFiles for BlockFloat {
                 if (Self { experts, ..read }) == said {
                     return Ok(said);
                 }
-                Err(Error::InvalidConfig(format!(
-                    "block-scaled matrices: {read:?} by {from}, {said:?} by the call"
-                )))
+                Err(Error::request(MetadataError::Conflict { read, from, said }))
             }
             (Some((_, read)), None) => Ok(read),
             (None, Some(said)) => Ok(*said),
@@ -165,9 +363,7 @@ impl FromFiles for BlockFloat {
         }
         let [rows, cols] = self.block;
         if rows == 0 || cols == 0 {
-            return Err(Error::InvalidConfig(format!(
-                "{name} is in blocks of small floats, and config.json has no quantization_config, which says how its products round"
-            )));
+            return Err(Error::request(MetadataError::Missing { name: name.into() }));
         }
         let raw = |part: &str| source.raw(&format!("{name}.{part}"));
         let (Some(("F8_E4M3", &[own, width], _)), Some((_, scales, _))) =
@@ -178,9 +374,14 @@ impl FromFiles for BlockFloat {
         if *scales == [own.div_ceil(rows), width / cols] && width.is_multiple_of(cols) {
             return Ok(());
         }
-        Err(Error::InvalidConfig(format!(
-            "{name}, {own} × {width}, is stored with {scales:?} scales, and said to have one a block of {rows} × {cols}"
-        )))
+        Err(Error::request(MetadataError::Scales {
+            name: name.into(),
+            own,
+            width,
+            scales: scales.to_vec(),
+            rows,
+            cols,
+        }))
     }
 
     /// And is of the type that they say routed experts are stored in.
@@ -198,11 +399,11 @@ impl FromFiles for BlockFloat {
         if stored == Some(said) {
             return Ok(());
         }
-        let stored = stored.map_or_else(|| "unquantized".to_owned(), type_name);
-        Err(Error::InvalidConfig(format!(
-            "{name} is stored as {stored}, and its expert_dtype is said to be {}",
-            type_name(said)
-        )))
+        Err(Error::request(MetadataError::Expert {
+            name: name.into(),
+            stored,
+            said,
+        }))
     }
 }
 
@@ -266,12 +467,13 @@ impl QuantFormat for BlockFloat {
             };
         };
         let &[rows, stored] = shape else {
-            return Err(Error::Shape(format!("{weight} is {shape:?}, not a matrix")));
+            return Err(Error::mismatch(LayoutError::Matrix {
+                weight,
+                shape: shape.to_vec(),
+            }));
         };
         let Some(("F8_E8M0", &[_, scales], _)) = source.raw(&scale) else {
-            return Err(Error::InvalidConfig(format!(
-                "{name} has no F8_E8M0 scales of a matrix"
-            )));
+            return Err(Error::mismatch(LayoutError::Scales { name: name.into() }));
         };
         let (layout, cols) = match dtype {
             "F8_E4M3" => (
@@ -283,14 +485,21 @@ impl QuantFormat for BlockFloat {
                 stored,
             ),
             "I8" => {
-                let cols = stored
-                    .checked_mul(2)
-                    .ok_or_else(|| Error::Shape(format!("{weight} of {stored} bytes a row")))?;
+                let cols = stored.checked_mul(2).ok_or_else(|| {
+                    Error::mismatch(LayoutError::Width {
+                        weight: weight.clone(),
+                        stored,
+                    })
+                })?;
                 let block = cols
                     .checked_div(scales)
                     .filter(|block| block * scales == cols);
                 let block = block.ok_or_else(|| {
-                    Error::Shape(format!("{cols} columns of {name} in {scales} blocks"))
+                    Error::mismatch(LayoutError::Columns {
+                        cols,
+                        name: name.into(),
+                        scales,
+                    })
                 })?;
                 (
                     BlockLayout::Fp4 {
@@ -300,13 +509,16 @@ impl QuantFormat for BlockFloat {
                     cols,
                 )
             }
-            other => return Err(Error::Shape(format!("{weight} of type {other}"))),
+            other => {
+                return Err(Error::mismatch(LayoutError::Type {
+                    weight,
+                    dtype: other.into(),
+                }));
+            }
         };
         let parts = [weight, scale].map(|name| source.any(&name));
         let [Some(values), Some(scales)] = parts else {
-            return Err(Error::Shape(format!(
-                "{name}'s tensors aren't whole values"
-            )));
+            return Err(Error::mismatch(LayoutError::Partial { name: name.into() }));
         };
         BlockTensors::new(layout, [rows, cols], &[values, scales])
     }
@@ -469,14 +681,18 @@ impl Layout for BlockLayout {
                             bytes([scale_rows, cols / block_cols]),
                         ])
                     }
-                    _ => Err(Error::Shape(format!(
-                        "{rows} × {cols} from row {offset} of blocks of {block_rows} × {block_cols}"
-                    ))),
+                    _ => Err(Error::mismatch(LayoutError::Grid {
+                        rows,
+                        cols,
+                        offset,
+                        block_rows,
+                        block_cols,
+                    })),
                 }
             }
             Self::Fp4 { block, .. } => {
                 if block == 0 || !block.is_multiple_of(2) || !cols.is_multiple_of(block) {
-                    return Err(Error::Shape(format!("{cols} columns in blocks of {block}")));
+                    return Err(Error::mismatch(LayoutError::Block { cols, block }));
                 }
                 Ok(vec![bytes([rows, cols / 2]), bytes([rows, cols / block])])
             }
@@ -522,10 +738,14 @@ impl<'a> BlockTensors<'a> {
         let [rows, cols] = shape;
         let wanted = layout.parts(rows, cols)?;
         if !parts.iter().map(TensorView::desc).eq(&wanted) {
-            let got: Vec<_> = parts.iter().map(TensorView::desc).collect();
-            return Err(Error::Shape(format!(
-                "a {rows} × {cols} matrix of {layout:?} in {got:?}, not {wanted:?}"
-            )));
+            let got: Vec<_> = parts.iter().map(TensorView::desc).cloned().collect();
+            return Err(Error::mismatch(LayoutError::Parts {
+                rows,
+                cols,
+                layout,
+                got,
+                wanted,
+            }));
         }
         Ok(Self {
             layout,
@@ -559,7 +779,7 @@ impl HostMatrix for BlockTensors<'_> {
     fn rows(&self, range: Range<usize>) -> Result<Self> {
         let [rows, cols] = self.shape;
         if range.start > range.end || range.end > rows {
-            return Err(Error::Shape(format!("rows {range:?} of {rows}")));
+            return Err(Error::mismatch(LayoutError::Rows { range, rows }));
         }
         let (layout, parts) = match (self.layout, self.parts.as_slice()) {
             (
@@ -668,6 +888,6 @@ impl BlockTensors<'_> {
 }
 
 /// Escaped matrices are the dense format's: block-scaled checkpoints don't hold them.
-const fn escaped_refused() -> Error {
-    Error::Unsupported("escaped matrices in a block-scaled checkpoint")
+fn escaped_refused() -> Error {
+    Error::capability(LayoutError::Escaped)
 }

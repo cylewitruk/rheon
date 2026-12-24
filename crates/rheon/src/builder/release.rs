@@ -33,6 +33,7 @@ use rheon_tokens::Tokens;
 use serde_json::Value;
 
 use super::{
+    ModelError,
     family::{
         Chosen, ConfigOf, DiskTables, ExpertParts, ExpertSource, Form, FromFolder, LoadDense,
         LoadRouted, Loaded, Migrate, Model, Opened, OptionsOf, Tensors, Told,
@@ -98,13 +99,12 @@ impl<S: Sizes> Model for Release<S> {
         S::Model::check(config)?;
         let other = (S::sizes(config).into_iter()).find(|size| size.config != size.release);
         other.map_or(Ok(()), |size| {
-            Err(Error::InvalidConfig(format!(
-                "not {}: its {} is {}, and this config's {}",
-                S::NAME,
-                size.name,
-                size.release,
-                size.config
-            )))
+            Err(Error::request(ModelError::Size {
+                model: S::NAME,
+                name: size.name,
+                release: size.release,
+                config: size.config,
+            }))
         })
     }
 
@@ -154,7 +154,7 @@ impl<Q: FromFiles, S: Sizes<Model: Migrate<Q>>> Migrate<Q> for Release<S> {
         dest: &Path,
         progress: Option<fn(Progress)>,
     ) -> Result<Manifest> {
-        tensors.config::<Self>()?;
+        tensors.config::<Self>().map_err(Error::request)?;
         S::Model::migrate(tensors, options, settings, dest, progress)
     }
 
@@ -165,7 +165,7 @@ impl<Q: FromFiles, S: Sizes<Model: Migrate<Q>>> Migrate<Q> for Release<S> {
         settings: &MigrateSettings,
         dest: &Path,
     ) -> Result<Manifest> {
-        tensors.config::<Self>()?;
+        tensors.config::<Self>().map_err(Error::request)?;
         S::Model::verify(tensors, options, settings, dest)
     }
 }

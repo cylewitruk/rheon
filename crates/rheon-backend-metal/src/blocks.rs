@@ -12,6 +12,17 @@ use crate::{
     memory::View,
 };
 
+/// A block does not fit a Metal SIMD group.
+#[derive(Debug, thiserror::Error)]
+pub enum BlockError {
+    /// The block must be a power of two up to 32.
+    #[error("unsupported Metal block of {block} values")]
+    Size {
+        /// Block size.
+        block: usize,
+    },
+}
+
 /// Values a SIMD group rounds.
 const LANES: usize = 32;
 
@@ -20,9 +31,7 @@ pub fn blocks(encoding: &BlockEncoding) -> Result<Vec<u8>> {
     let block = encoding.block();
     // A block is reduced within a SIMD group.
     if !block.is_power_of_two() || block > LANES {
-        return Err(Error::Unsupported(
-            "blocks of other than a power of two up to 32 values, on Metal",
-        ));
+        return Err(Error::capability(BlockError::Size { block }));
     }
     let kind = |ty: Minifloat| -> u32 {
         match ty {
@@ -35,7 +44,7 @@ pub fn blocks(encoding: &BlockEncoding) -> Result<Vec<u8>> {
         ScaleRule::PowerUp => 0_u32,
         ScaleRule::Nearest => 1,
     };
-    let block = u32::try_from(block).map_err(|_| Error::Shape(format!("blocks of {block}")))?;
+    let block = u32::try_from(block).map_err(|_| Error::capability(BlockError::Size { block }))?;
     let words = [
         kind(encoding.element()),
         kind(encoding.scale()),

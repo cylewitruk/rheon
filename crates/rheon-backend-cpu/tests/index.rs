@@ -342,7 +342,7 @@ fn calls_whose_sizes_dont_fit_are_refused() {
     ] {
         assert_matches!(
             refused(&index, &sequences),
-            Err(Error::Shape(_)),
+            Err(Error::Mismatch(_)),
             "{index:?}"
         );
     }
@@ -359,7 +359,7 @@ fn calls_whose_sizes_dont_fit_are_refused() {
             None,
             &mut short
         ),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
     let long = PooledIndex {
         block: usize::MAX / 2,
@@ -374,7 +374,7 @@ fn calls_whose_sizes_dont_fit_are_refused() {
     }];
     let mut out = empty(&INDEX.keys(t, 0));
     let got = backend.pool_keys(&mut batch, t, &long, &[&rows], &mut out);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }
 
 /// A row scores the first of its keys that its count says, however many its sequence holds; more than fit its places are refused.
@@ -421,5 +421,5 @@ fn a_row_scores_its_count_of_the_keys_held() {
         got.map(|()| read(DType::F32, &out))
     };
     assert_eq!(scored(2).unwrap(), [2.0, 2.0]);
-    assert_matches!(scored(3), Err(Error::Shape(_)));
+    assert_matches!(scored(3), Err(Error::Mismatch(_)));
 }

@@ -6,6 +6,55 @@ use rheon_core::{
 
 use crate::RowTensor;
 
+/// Failures reserving or appending rows of a sequence.
+#[derive(Debug, thiserror::Error)]
+pub enum GrowthError {
+    /// The rounded capacity overflows.
+    #[error("room for {rows} rows")]
+    Room {
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The row width in bytes overflows.
+    #[error("rows of {tensor:?}")]
+    Width {
+        /// Tensor index.
+        tensor: RowTensor,
+    },
+    /// The combined allocation overflows.
+    #[error("{kept} and {rows} rows")]
+    Rows {
+        /// Kept.
+        kept: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The backend could not use the reserved space.
+    #[error("a new memory for {capacity} rows without room for {rows} after {kept}")]
+    Reservation {
+        /// Kept.
+        kept: usize,
+        /// Number of rows.
+        rows: usize,
+        /// Available capacity.
+        capacity: usize,
+    },
+    /// The rows belong to a different tensor or set of buffers.
+    #[error(
+        "a step of other rows: {actual_tensor:?} {actual:?}, expected {expected_tensor:?} {expected:?}"
+    )]
+    Source {
+        /// Tensor the step was staged against.
+        expected_tensor: RowTensor,
+        /// Tensor supplied for recording.
+        actual_tensor: RowTensor,
+        /// Required value.
+        expected: Vec<(BufferId, usize, usize)>,
+        /// Observed value.
+        actual: Vec<(BufferId, usize, usize)>,
+    },
+}
+
 /// Rows that a new memory has room for at least, and that its room is a multiple of.
 const ROOM: usize = 256;
 
@@ -90,7 +139,7 @@ impl<B: Backend> fmt::Debug for GrownStep<B> {
 fn room_for(rows: usize) -> Result<usize> {
     let room = rows.checked_add(rows / 4);
     let room = room.and_then(|room| room.max(1).checked_next_multiple_of(ROOM));
-    room.ok_or_else(|| Error::Shape(format!("room for {rows} rows")))
+    room.ok_or_else(|| Error::mismatch(GrowthError::Room { rows }))
 }
 
 impl<B: Backend> Grown<B> {
@@ -149,7 +198,11 @@ impl<B: Backend> Grown<B> {
     fn row_bytes(&self) -> Result<usize> {
         let RowTensor { dtype, width } = self.tensor;
         let bytes = width.checked_mul(dtype.size_bytes());
-        bytes.ok_or_else(|| Error::Shape(format!("rows of {:?}", self.tensor)))
+        bytes.ok_or_else(|| {
+            Error::mismatch(GrowthError::Width {
+                tensor: self.tensor,
+            })
+        })
     }
 
     fn desc(&self, rows: usize) -> TensorDesc {
@@ -172,7 +225,7 @@ impl<B: Backend> Grown<B> {
         if rows == 0 || !backend.row_align().is_some_and(aligned) {
             return Ok(step(backend.alloc(&next)?, None, 0));
         }
-        let too_many = || Error::Shape(format!("{kept} and {rows} rows"));
+        let too_many = || Error::mismatch(GrowthError::Rows { kept, rows });
         let wanted = room_for(kept.checked_add(rows).ok_or_else(too_many)?)?;
         // A memory much larger than that is given up. What isn't kept may be behind what is.
         if let ([all], true) = (&self.parts[..], self.room / 2 <= wanted)
@@ -188,7 +241,13 @@ impl<B: Backend> Grown<B> {
         }
         let moved = backend.alloc_with_room(&self.desc(kept), behind(kept)?)?;
         let next = backend.alloc_after(&moved, &next)?;
-        let next = next.ok_or_else(|| Error::Backend("a new memory without room".into()))?;
+        let next = next.ok_or_else(|| {
+            Error::contract(GrowthError::Reservation {
+                kept,
+                rows,
+                capacity: wanted,
+            })
+        })?;
         Ok(step(next, Some(moved), wanted))
     }
 
@@ -259,8 +318,14 @@ impl<B: Backend> GrownStep<B> {
         backend: &B,
         batch: &mut B::Batch,
     ) -> Result<(Vec<CacheRows<'a, B>>, &'a mut B::Buffer)> {
-        if self.from != kept.source() {
-            return Err(Error::InvalidConfig("a step of other rows".into()));
+        let actual = kept.source();
+        if self.from != actual {
+            return Err(Error::contract(GrowthError::Source {
+                expected_tensor: self.from.tensor,
+                actual_tensor: actual.tensor,
+                expected: self.from.parts.clone(),
+                actual: actual.parts,
+            }));
         }
         if let Some(moved) = &mut self.moved {
             backend.move_rows(batch, kept.row_bytes()?, &kept.cached(), moved)?;

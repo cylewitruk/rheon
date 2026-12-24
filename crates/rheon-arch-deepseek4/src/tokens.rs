@@ -2,9 +2,44 @@
 
 use rheon_core::{Error, Result};
 use rheon_layers::embed::NGramHash;
-use rheon_tokens::{Normal, Normalizer, Tokens};
+use rheon_tokens::{Error as TokenizerError, Normal, Normalizer, Tokens};
 
 use crate::numpy;
+
+/// `DeepSeek` token normalization and n-gram hashing.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenMapError {
+    /// A token has no recoverable spelling.
+    #[error("token {id} has no spelling")]
+    Spelling {
+        /// Identifier.
+        id: u32,
+    },
+    /// The table dimensions are invalid.
+    #[error("n-grams of {settings:?}")]
+    Hash {
+        /// Hash and table settings.
+        settings: HashSettings,
+    },
+    /// The tokenizer could not decode or normalize a token.
+    #[error("the token map: {source}")]
+    Tokenizer {
+        /// Original failure.
+        source: TokenizerError,
+    },
+    /// The token or table count overflows.
+    #[error("too many tokens or n-grams")]
+    Count,
+    /// The random draw bound is empty or too large.
+    #[error("numpy's draws below {high}")]
+    Draw {
+        /// Exclusive upper bound.
+        high: u64,
+    },
+    /// The table requires the tokenizer's remapping.
+    #[error("DeepSeek-V4.1's n-grams hash its tokenizer's ids")]
+    Unmapped,
+}
 
 /// A private-use character that a token of one space becomes while it is stripped, so that it stays a space.
 const SPACE: &str = "\u{e000}";
@@ -33,7 +68,7 @@ pub fn token_map(tokens: &Tokens) -> Result<(Vec<u32>, u32)> {
         let text = tokens.decode_kept(&[id]).map_err(tokenizer)?;
         let key = if text.contains('\u{fffd}') {
             let spelling = tokens.spelling(id).map_err(tokenizer)?;
-            spelling.ok_or_else(|| Error::InvalidConfig(format!("token {id} has no spelling")))?
+            spelling.ok_or_else(|| Error::request(TokenMapError::Spelling { id }))?
         } else {
             let key = normalizer.normalize(&text).map_err(tokenizer)?;
             if key.is_empty() { text } else { key }
@@ -69,7 +104,9 @@ pub fn hash(settings: &HashSettings, (layer, at): (u16, usize), fill: u32) -> Re
         vocabulary,
     } = *settings;
     if n < 2 || heads == 0 || vocabulary == 0 {
-        return Err(Error::InvalidConfig(format!("n-grams of {settings:?}")));
+        return Err(Error::request(TokenMapError::Hash {
+            settings: *settings,
+        }));
     }
     let tables = (n - 1).checked_mul(heads).ok_or_else(too_many)?;
     let bound = (u64::try_from(i64::MAX).map_err(|_| too_many())? / vocabulary / 2).max(1);
@@ -80,11 +117,11 @@ pub fn hash(settings: &HashSettings, (layer, at): (u16, usize), fill: u32) -> Re
     Ok(hash)
 }
 
-#[expect(clippy::needless_pass_by_value, reason = "taken as `map_err` gives it")]
-fn tokenizer(error: rheon_tokens::Error) -> Error {
-    Error::InvalidConfig(format!("the token map: {error}"))
+/// Keep the tokenization source.
+fn tokenizer(error: TokenizerError) -> Error {
+    Error::request(TokenMapError::Tokenizer { source: error })
 }
 
 fn too_many() -> Error {
-    Error::InvalidConfig("too many tokens or n-grams".into())
+    Error::request(TokenMapError::Count)
 }

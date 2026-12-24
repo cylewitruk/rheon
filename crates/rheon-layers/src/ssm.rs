@@ -15,7 +15,7 @@
 
 mod conv;
 
-pub use conv::{ShortConv, ShortConvParams, check_short_conv};
+pub use conv::{ConvError, ShortConv, ShortConvParams, check_short_conv};
 
 use rheon_core::{
     Backend, DType, DeviceBuffer as _, Error, Profile, QuantFormat, Result, TensorDesc,
@@ -23,6 +23,47 @@ use rheon_core::{
 };
 
 use crate::base::Linear;
+
+/// Delta attention, sequence state and slot extents.
+#[derive(Debug, thiserror::Error)]
+pub enum DeltaError {
+    /// Attention dimensions are invalid.
+    #[error("delta attention of {params:?}")]
+    Dimensions {
+        /// Supplied settings.
+        params: DeltaParams,
+    },
+    /// The state buffer cannot hold the required slots.
+    #[error("{len} bytes for {slots:?} of {desc:?}")]
+    Slots {
+        /// Requested length.
+        len: usize,
+        /// Number of slots.
+        slots: Option<usize>,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// The row descriptor is not a matrix.
+    #[error("rows of {rows:?}")]
+    Rows {
+        /// Input row descriptor.
+        rows: TensorDesc,
+    },
+    /// Sequence spans do not cover the input.
+    #[error("sequences have {held:?} rows, expected {count}")]
+    Sequences {
+        /// Number of entries.
+        count: usize,
+        /// Rows in the step across all sequences, if the sum fits.
+        held: Option<usize>,
+    },
+    /// Gated delta dimensions are invalid.
+    #[error("gated delta attention of {params:?}")]
+    Gated {
+        /// Supplied settings.
+        params: GatedDeltaParams,
+    },
+}
 
 /// Sizes and settings of a delta-attention layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,7 +199,7 @@ pub fn check_delta<M, B: Backend>(
 ) -> Result<usize> {
     let width = params.heads.checked_mul(params.dim).unwrap_or(0);
     if width == 0 || params.taps == 0 {
-        return Err(Error::Shape(format!("delta attention of {params:?}")));
+        return Err(Error::mismatch(DeltaError::Dimensions { params: *params }));
     }
     let rows = check_rows(&params.rows(1), x, sequences, out)?;
     for (buffer, shape) in [
@@ -195,9 +236,11 @@ fn check_sequences<B: Backend>(
             if fits {
                 Ok(())
             } else {
-                Err(Error::Shape(format!(
-                    "{len} bytes for {slots:?} of {desc:?}"
-                )))
+                Err(Error::mismatch(DeltaError::Slots {
+                    len,
+                    slots,
+                    desc: desc.clone(),
+                }))
             }
         };
         let kept = s.slot.checked_add(1);
@@ -217,7 +260,7 @@ fn check_rows<B: Backend>(
     out: &B::Buffer,
 ) -> Result<usize> {
     let [_, hidden] = rows.shape[..] else {
-        return Err(Error::Shape(format!("rows of {rows:?}")));
+        return Err(Error::mismatch(DeltaError::Rows { rows: rows.clone() }));
     };
     let count = TensorDesc::count_rows(rows.dtype, hidden, x.byte_len())?;
     TensorDesc::new(rows.dtype, [count, hidden]).check_bytes(out.byte_len())?;
@@ -225,9 +268,7 @@ fn check_rows<B: Backend>(
         .iter()
         .try_fold(0_usize, |all, s| all.checked_add(s.rows));
     if held != Some(count) {
-        return Err(Error::Shape(format!(
-            "sequences don't have {count} rows in all"
-        )));
+        return Err(Error::mismatch(DeltaError::Sequences { count, held }));
     }
     Ok(count)
 }
@@ -317,7 +358,7 @@ impl GatedDeltaParams {
     /// don't overflow; returns the descriptors of the window and the state. Until then, the other methods may overflow.
     pub fn checked(&self) -> Result<(TensorDesc, TensorDesc)> {
         let p = self;
-        let refused = || Error::Shape(format!("gated delta attention of {p:?}"));
+        let refused = || Error::mismatch(DeltaError::Gated { params: *p });
         let sizes = [
             p.hidden,
             p.key_heads,
@@ -506,7 +547,7 @@ mod tests {
                 ..PARAMS
             },
         ] {
-            assert_matches!(p.checked(), Err(Error::Shape(_)), "{p:?}");
+            assert_matches!(p.checked(), Err(Error::Mismatch(_)), "{p:?}");
         }
     }
 }

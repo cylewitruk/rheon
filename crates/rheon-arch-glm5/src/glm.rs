@@ -18,10 +18,30 @@ use rheon_states::{
 };
 
 use crate::{
-    AttentionKind, Choices, Config, FeedForwardKind, GlmExperts as _, Parts,
+    AttentionKind, Choices, Config, ConfigError, FeedForwardKind, GlmExperts as _, Parts,
     mixers::{Delta, Latent},
     model::Quant,
 };
+
+/// GLM layer numbers and draft layout.
+#[derive(Debug, thiserror::Error)]
+pub enum LayoutError {
+    /// Drafting with delta attention is unsupported.
+    #[error("guessing with delta attention")]
+    DeltaDraft,
+    /// Only one draft layer can run.
+    #[error("more than one layer that guesses ({count})")]
+    Multiple {
+        /// Number of entries.
+        count: usize,
+    },
+    /// The layer index overflows.
+    #[error("too many layers (layer {layer})")]
+    Depth {
+        /// Layer index.
+        layer: usize,
+    },
+}
 
 /// What one layer keeps: delta attention's window and recurrence, or latent attention's latents beside its index.
 pub type LayerState = Either<Recurrent, Both<Rows, Pooled>>;
@@ -57,7 +77,7 @@ impl<P: Parts> Model for Glm<P> {
     }
 
     fn layout(config: &Config) -> Result<Layout> {
-        config.validate()?;
+        config.validate().map_err(ConfigError::into_execution)?;
         let mut layout = Vec::with_capacity(2 * config.layers.len());
         for (layer, &(_, feed)) in config.layers.iter().enumerate() {
             let layer = number(layer)?;
@@ -75,14 +95,16 @@ impl<P: Parts> Model for Glm<P> {
         let feed = match config.drafts[..] {
             [(AttentionKind::Latent, feed)] => feed,
             [] => {
-                return Err(Error::InvalidConfig(
-                    "guessing without layers that guess".into(),
-                ));
+                return Err(Error::request(ConfigError::MissingDraft));
             }
             [(AttentionKind::Delta, _)] => {
-                return Err(Error::Unsupported("guessing with delta attention"));
+                return Err(Error::capability(LayoutError::DeltaDraft));
             }
-            _ => return Err(Error::Unsupported("more than one layer that guesses")),
+            _ => {
+                return Err(Error::capability(LayoutError::Multiple {
+                    count: config.drafts.len(),
+                }));
+            }
         };
         let own = number(config.layers.len())?;
         Ok(Some(DraftLayout {
@@ -138,5 +160,5 @@ fn feed_part(config: &Config, layer: u16, kind: FeedForwardKind) -> Work<Uses, (
 }
 
 pub fn number(layer: usize) -> Result<u16> {
-    u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))
+    u16::try_from(layer).map_err(|_| Error::request(LayoutError::Depth { layer }))
 }

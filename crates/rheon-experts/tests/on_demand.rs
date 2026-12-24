@@ -5,7 +5,7 @@ use std::{
     assert_matches,
     borrow::Cow,
     collections::HashMap,
-    mem,
+    io, mem,
     ops::Range,
     sync::{
         Arc, Condvar, Mutex,
@@ -22,9 +22,10 @@ use rheon_core::{
     TensorFile,
 };
 use rheon_experts::{
-    Faded, Fading, Hosted, Keep, MemoryReader, Most, OnDemand, Popular, Popularity, Reader, Recent,
-    SourceReader,
+    AccessError, Faded, Fading, Hosted, Keep, MemoryReader, Most, OnDemand, PlacementError,
+    Popular, Popularity, Reader, Recent, SourceReader,
 };
+use rheon_testing::cause;
 
 const fn key(expert: u16) -> ExpertKey {
     ExpertKey { layer: 0, expert }
@@ -59,10 +60,10 @@ impl Reader for Fake {
 
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
         if self.0.no_places.load(Ordering::SeqCst) {
-            return Err(Error::Backend("no places".into()));
+            return Err(Error::request(AccessError::Missing { key }));
         }
         if key.expert > 9 {
-            return Err(Error::InvalidConfig(format!("no {key:?}")));
+            return Err(Error::request(AccessError::Missing { key }));
         }
         let [a, b] = lens(key.expert);
         Ok(vec![0..a, 16..16 + b])
@@ -79,7 +80,7 @@ impl Reader for Fake {
         self.0.reads.fetch_add(1, Ordering::SeqCst);
         assert!(!self.0.panic.load(Ordering::SeqCst), "a reader that panics");
         if self.0.fail.load(Ordering::SeqCst) {
-            return Err(Error::Backend("read failed".into()));
+            return Err(Error::Io(io::ErrorKind::UnexpectedEof.into()));
         }
         let short = usize::from(self.0.short.load(Ordering::SeqCst) && part == 1);
         let byte = u8::try_from(key.expert).unwrap() + 1;
@@ -94,7 +95,14 @@ impl Reader for Fake {
             .then(|| bytes.get(at..at + to.len()))
             .flatten();
         let piece = piece.ok_or_else(|| {
-            Error::Shape(format!("{} bytes of part {part} of {key:?}", bytes.len()))
+            Error::mismatch(AccessError::Bounds {
+                key,
+                part,
+                at,
+                bytes: to.len(),
+                held: bytes.len(),
+                placed: Some(len),
+            })
         })?;
         to.copy_from_slice(piece);
         Ok(())
@@ -375,7 +383,7 @@ fn requests_that_fail_leave_nothing_ready() {
     let held = store.request(0, &[1], Priority::Demand).unwrap();
     // Room for two more: both others are taken, then there is none.
     let got = store.request(0, &[4, 5, 6], Priority::Demand);
-    assert_matches!(got, Err(Error::Pinned));
+    assert_matches!(got, Err(Error::Pinned(_)));
     assert_eq!(store.ready_slots(), 1);
     assert!(store.is_ready(key(1)));
     drop(held);
@@ -406,11 +414,11 @@ fn a_shorter_record_after_a_longer_one_reads_only_its_own() {
 fn without_a_slot_the_request_fails_and_keeps_nothing() {
     let (_, store) = store(2);
     let held = request(&store, &[1]).unwrap();
-    assert_matches!(request(&store, &[2, 3]), Err(Error::Pinned));
+    assert_matches!(request(&store, &[2, 3]), Err(Error::Pinned(_)));
     // Nothing of the failed request stays pinned.
     request(&store, &[2]).unwrap().iter().for_each(check);
     held.iter().for_each(check);
-    assert_matches!(request(&store, &[1, 99]), Err(Error::InvalidConfig(_)));
+    assert_matches!(request(&store, &[1, 99]), Err(Error::Request(_)));
 }
 
 #[test]
@@ -423,7 +431,7 @@ fn a_failed_read_fails_its_lease_and_a_retry_loads_again() {
     // The failed lease still holds its slot, so the retry uses the other one.
     let retry = request(&store, &[1]).unwrap();
     retry.iter().for_each(check);
-    assert_matches!(request(&store, &[2]), Err(Error::Pinned));
+    assert_matches!(request(&store, &[2]), Err(Error::Pinned(_)));
     assert_matches!(failed[0].loaded().wait_host(), Err(Error::Upstream(_)));
     drop(failed);
     request(&store, &[2]).unwrap().iter().for_each(check);
@@ -444,7 +452,7 @@ fn a_short_read_is_a_failed_read() {
     request(&store, &[9]).unwrap().iter().for_each(check);
     fake.0.short.store(true, Ordering::SeqCst);
     let lease = request(&store, &[4]).unwrap();
-    assert_matches!(lease[0].loaded().wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Shape(_)));
+    assert_matches!(lease[0].loaded().wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Mismatch(_)));
 }
 
 #[test]
@@ -572,7 +580,7 @@ fn requests_return_before_threads_have_read() {
         let second = request(&store, &[4, 5]).unwrap();
         let mut leases = first.iter().chain(&second);
         assert!(leases.all(|lease| lease.loaded().poll().is_none()));
-        assert_matches!(request(&store, &[6, 7]), Err(Error::Pinned));
+        assert_matches!(request(&store, &[6, 7]), Err(Error::Pinned(_)));
         fake.open();
         first.iter().chain(&second).for_each(check);
         assert_eq!(fake.reads(), 5 * 2);
@@ -594,7 +602,7 @@ fn threads_go_on_after_reads_that_fail_or_panic() {
         let until = Instant::now() + Duration::from_secs(10);
         let retry = loop {
             match request(&store, &[1, 2]) {
-                Err(Error::Pinned) if Instant::now() < until => thread::yield_now(),
+                Err(Error::Pinned(_)) if Instant::now() < until => thread::yield_now(),
                 leases => break leases.unwrap(),
             }
         };
@@ -655,7 +663,7 @@ fn threads_share_a_load() {
     // A part that is short fails the load, whatever the other did.
     fake.0.short.store(true, Ordering::SeqCst);
     let failed = request(&store, &[4]).unwrap();
-    assert_matches!(failed[0].loaded().wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Shape(_)));
+    assert_matches!(failed[0].loaded().wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Mismatch(_)));
     fake.0.short.store(false, Ordering::SeqCst);
     drop(failed);
     drop(lease);
@@ -815,7 +823,7 @@ fn guesses_that_nobody_holds_make_room() {
         thread::yield_now();
     }
     let guessed = store.request(0, &[2], Priority::Prefetch).unwrap();
-    assert_matches!(request(&store, &[3]), Err(Error::Pinned));
+    assert_matches!(request(&store, &[3]), Err(Error::Pinned(_)));
     let loaded = guessed[0].loaded().clone();
     drop(guessed);
     let second = request(&store, &[3]).unwrap();
@@ -861,7 +869,7 @@ fn steps_without_rows_do_not_count() {
     let ask =
         |ids: &[u16], rows, used: &[usize]| store.request_for(0, ids, rows, used, Priority::Demand);
     assert!(ask(&[], 0, &[]).unwrap().is_empty());
-    assert_matches!(ask(&[1], 0, &[1]), Err(Error::Shape(_)));
+    assert_matches!(ask(&[1], 0, &[1]), Err(Error::Mismatch(_)));
     assert_eq!(rule.0.load(Ordering::SeqCst), 0);
     // One whose rows use no expert of this store is one.
     assert!(ask(&[], 4, &[]).unwrap().is_empty());
@@ -882,8 +890,8 @@ fn what_many_rows_pick_stays() {
     let many =
         |rows, used: &[usize]| store.request_for(0, &[1, 2, 3], rows, used, Priority::Demand);
     many(100, &[5, 90, 60]).unwrap().iter().for_each(check);
-    assert_matches!(many(100, &[5, 90]), Err(Error::Shape(_)));
-    assert_matches!(many(0, &[5, 90, 60]), Err(Error::Shape(_)));
+    assert_matches!(many(100, &[5, 90]), Err(Error::Mismatch(_)));
+    assert_matches!(many(0, &[5, 90, 60]), Err(Error::Mismatch(_)));
     // Guesses don't count.
     let guess = store.request_for(0, &[1], 100, &[100], Priority::Prefetch);
     guess.unwrap().iter().for_each(check);
@@ -945,7 +953,7 @@ fn guesses_without_room_are_left_out() {
     assert_eq!(fake.reads(), 3 * 2);
     let none = store.request(0, &[4, 5], Priority::Prefetch).unwrap();
     assert!(none.is_empty());
-    assert_matches!(request(&store, &[4]), Err(Error::Pinned));
+    assert_matches!(request(&store, &[4]), Err(Error::Pinned(_)));
 }
 
 /// Those before end once they have done what was asked of them.
@@ -1000,7 +1008,7 @@ impl Reader for Straight {
         assert_eq!((at, to.len()), (0, [6, 8][part]));
         to.fill(u8::try_from(key.expert).unwrap());
         if self.fails.load(Ordering::SeqCst) {
-            return Err(Error::Backend("read failed".into()));
+            return Err(Error::Io(io::ErrorKind::UnexpectedEof.into()));
         }
         Ok(())
     }
@@ -1134,13 +1142,13 @@ fn records_in_memory_must_be_whole() {
         let mut record = whole.clone();
         record.resize(len, 9);
         let got = MemoryReader::new().add(0, &layout, [(0, whole.clone()), (1, record)]);
-        assert_matches!(got, Err(Error::Shape(_)), "{len}");
+        assert_matches!(cause::<AccessError>(&got.unwrap_err()),AccessError::Size { layer:0,expert:1, actual,expected } if *actual==len && *expected==whole.len());
     }
     let mut reader = MemoryReader::new();
     reader.add(0, &layout, [(0, whole)]).unwrap();
     assert_eq!(*reader.read(key(0), 1).unwrap(), [2; 4]);
-    assert_matches!(reader.parts(key(1)), Err(Error::InvalidConfig(_)));
-    assert_matches!(reader.read(key(0), 2), Err(Error::InvalidConfig(_)));
+    assert_matches!(reader.parts(key(1)), Err(Error::Request(_)));
+    assert_matches!(reader.read(key(0), 2), Err(Error::Request(_)));
 }
 
 #[test]
@@ -1152,10 +1160,10 @@ fn a_layer_in_memory_is_added_once() {
     let record = long.pack([&[1; 3][..], &[2; 4]]).unwrap();
     reader.add(0, &long, [(0, record.clone())]).unwrap();
     let again = reader.add(0, &short, [(1, short.pack([&[9; 2][..]]).unwrap())]);
-    assert_matches!(again, Err(Error::InvalidConfig(_)));
+    assert_matches!(again, Err(Error::Request(_)));
 
     // The first expert still loads in full, and the refused one isn't there.
-    assert_matches!(reader.parts(key(1)), Err(Error::InvalidConfig(_)));
+    assert_matches!(reader.parts(key(1)), Err(Error::Request(_)));
     let store = OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap();
     let lease = store.request(0, &[0], Priority::Demand).unwrap();
     lease[0].loaded().wait_host().unwrap();
@@ -1286,7 +1294,7 @@ fn parts_outside_a_slot_are_refused_before_anything_is_reserved() {
     let store = store.with_pieces(1).with_workers(1).unwrap();
     for expert in [0, 1] {
         let got = store.request(0, &[expert], Priority::Demand);
-        assert_matches!(got, Err(Error::Shape(_)), "{expert}");
+        assert_matches!(cause::<PlacementError>(&got.unwrap_err()),PlacementError::Run{key,size:8,..} if key.expert==expert);
         assert!(!store.is_reserved(key(expert)));
     }
 }

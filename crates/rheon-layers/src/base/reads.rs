@@ -7,6 +7,19 @@ use std::{
 
 use rheon_core::{DType, Error, Layout, Result, WeightArithmetic};
 
+/// Decoding a stored matrix.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    /// The decoder returned the wrong number of matrices.
+    #[error("{actual} matrices decoded of {expected}")]
+    Decoded {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+}
+
 /// A product that reads a matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Operation {
@@ -391,11 +404,10 @@ where
         .collect();
     let decoded = decode(&stored)?;
     if decoded.len() != stored.len() {
-        return Err(Error::Shape(format!(
-            "{} matrices decoded of {}",
-            decoded.len(),
-            stored.len()
-        )));
+        return Err(Error::mismatch(ReadError::Decoded {
+            actual: decoded.len(),
+            expected: stored.len(),
+        }));
     }
     let mut decoded = decoded.into_iter();
     Ok(Some(
@@ -412,11 +424,22 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, cell::Cell};
+    use std::{assert_matches, cell::Cell, error::Error as _};
 
     use rheon_core::TensorDesc;
 
     use super::*;
+
+    /// Reads rejected by the fixture backend.
+    #[derive(Debug, thiserror::Error)]
+    enum Refusal {
+        /// Embeddings.
+        #[error("embeddings")]
+        Embeddings,
+        /// Packed.
+        #[error("packed matrices")]
+        Packed,
+    }
 
     /// A layout of a matrix that is stored plain, or packed and decoded to plain.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,14 +479,14 @@ mod tests {
             self.0.set(self.0.get() + 1);
             let fused = self.1 && usage.arithmetic == WeightArithmetic::Fused;
             match (layout, usage.operation) {
-                (_, Operation::Embedding) => Err(Error::Unsupported("embeddings")),
+                (_, Operation::Embedding) => Err(Error::capability(Refusal::Embeddings)),
                 (Packing::Plain, _) => Ok(()),
                 (Packing::Packed, Operation::Forward | Operation::Picked | Operation::Routed)
                     if fused =>
                 {
                     Ok(())
                 }
-                _ => Err(Error::Unsupported("packed")),
+                _ => Err(Error::capability(Refusal::Packed)),
             }
         }
 
@@ -563,7 +586,11 @@ mod tests {
                 ];
                 let got = checked_then_read(&backend, usage, &matrices, &decodes);
                 if operation == Operation::Embedding {
-                    assert_matches!(got, Err(Error::Unsupported("embeddings")), "{name}");
+                    assert_matches!(
+                        got, Err(Error::Capability(cause))
+                            if matches!(cause.source().and_then(|e| e.downcast_ref()),
+                        Some(Refusal::Embeddings)), "{name}"
+                    );
                     assert_eq!(decodes.get(), 0, "{name}");
                     continue;
                 }
@@ -593,7 +620,11 @@ mod tests {
                     ],
                 ] {
                     let got = checked_then_read(&backend, usage, opaque, &refused);
-                    assert_matches!(got, Err(Error::Unsupported("packed")), "{name}");
+                    assert_matches!(
+                        got, Err(Error::Capability(cause))
+                            if matches!(cause.source().and_then(|e| e.downcast_ref()),
+                        Some(Refusal::Packed)), "{name}"
+                    );
                 }
                 assert_eq!(refused.get(), 0, "{name}");
             }

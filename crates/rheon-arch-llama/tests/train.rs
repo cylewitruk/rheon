@@ -12,19 +12,22 @@ use std::{
     assert_matches,
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
+    io,
     path::{Path, PathBuf},
+    ptr,
     sync::Arc,
 };
 
 use rheon_arch_llama::{self as llama, Config, Llama, LlamaChoices};
-use rheon_backend_cpu::{Backend, Buffer};
+use rheon_backend_cpu::{Backend, Buffer, Completion, Signal};
 use rheon_core::{
-    Architecture, Backend as Device, Completion as _, DType, Dense, Error, ParamKey, ParamUse,
-    ProductKey, Queue as _, Result, Sequence, Step, TensorSource, TensorView,
+    Architecture, Backend as Device, Batch as _, Completion as _, DType, Dense, Error, ParamKey,
+    ParamUse, ProductKey, Queue as _, Result, Sequence, Step, TensorSource, TensorView,
     capability::{Stats as _, Trains},
     ir::{Bindings, Block, Bound, PlanCtx, Seeds, StepPlan, StepShape, backward},
     lower::{self, Arch, ArchBack, ArchStats, Lower},
 };
+use rheon_decoder::DecoderError;
 use rheon_decoder::{
     Decoder, NoExperts, Overlaid,
     spec::{self, Described},
@@ -32,6 +35,7 @@ use rheon_decoder::{
 use rheon_layers::base::{
     AddAt, ExactTerm, LowRank, LowRankRecord, SavesTerms, TermRecords, TokenStats as _, Version,
 };
+use rheon_testing::cause;
 use rheon_testing::{
     fixtures,
     values::{bits, near},
@@ -437,7 +441,14 @@ fn an_update_with_nothing_to_learn_changes_nothing() {
 }
 
 /// Adam that fails on the step of its `n`th record, after the ones before were stepped.
-struct Failing(usize, Cell<usize>);
+struct Failing {
+    /// Records to process before failure.
+    after: usize,
+    /// Records visited.
+    visited: Cell<usize>,
+    /// When given, surface the failure through the batch completion.
+    wait: Option<Completion>,
+}
 
 impl Optimizer<Backend> for Failing {
     type State = <Adam as Optimizer<Backend>>::State;
@@ -454,13 +465,41 @@ impl Optimizer<Backend> for Failing {
         params: &[&Buffer],
         gradients: &[&Buffer],
     ) -> Result<(Vec<Buffer>, Self::State)> {
-        let at = self.1.get();
-        self.1.set(at + 1);
-        if at == self.0 {
-            return Err(Error::Unsupported("a step that fails"));
+        let at = self.visited.get();
+        self.visited.set(at + 1);
+        if at == self.after {
+            if let Some(done) = &self.wait {
+                batch.wait(done);
+            } else {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
         }
         adam().step(backend, batch, numbered, params, gradients)
     }
+}
+
+/// A failed dependency reaches the caller with its fault and source before publication.
+#[test]
+fn optimizer_completion_preserves_device_loss() {
+    let (signal, done) = Signal::new();
+    let failure = Arc::new(Error::device_lost(io::Error::from(
+        io::ErrorKind::BrokenPipe,
+    )));
+    signal.resolve(Err(Arc::clone(&failure)));
+    let failing = Failing {
+        after: 1,
+        visited: Cell::new(0),
+        wait: Some(done),
+    };
+    let mut trainer = trainer(fixture_model(), &products(), failing);
+    let before = snapshot(trainer.model());
+
+    let error = trainer.update(&update()).unwrap_err();
+    assert_matches!(error.fault(), Some(Error::DeviceLost(_)));
+    assert!(ptr::eq(error.primary(), Arc::as_ptr(&failure)));
+    assert_eq!(cause::<io::Error>(&error).kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(trainer.count(), 0);
+    assert_eq!(snapshot(trainer.model()), before);
 }
 
 #[test]
@@ -470,9 +509,17 @@ fn a_failed_update_leaves_the_model_and_the_count_as_they_were() {
         all.iter().map(|p| bits(&records(model, p))).collect()
     };
     // A failure in the step after a record was stepped.
-    let mut failing = trainer(fixture_model(), &all, Failing(1, Cell::new(0)));
+    let mut failing = trainer(
+        fixture_model(),
+        &all,
+        Failing {
+            after: 1,
+            visited: Cell::new(0),
+            wait: None,
+        },
+    );
     let before = snapshot(failing.model());
-    assert_matches!(failing.update(&update()), Err(Error::Unsupported(_)));
+    assert_matches!(failing.update(&update()), Err(Error::Io(source)) if source.kind() == io::ErrorKind::Interrupted);
     assert_eq!(failing.count(), 0);
     assert_eq!(snapshot(failing.model()), before);
     // A failure in the second sequence's step after the first's ran: a token the model has no row of.
@@ -526,10 +573,8 @@ fn a_sequence_of_the_model_before_an_update_is_refused_after_it() {
     let mut trainer = trainer(fixture_model(), &products(), adam());
     let old = trainer.model().state().unwrap();
     trainer.update(&update()).unwrap();
-    let Err(Error::InvalidConfig(why)) = run_in(trainer.model(), old) else {
-        panic!("a sequence of the model before the update ran");
-    };
-    assert!(why.contains("another model"), "{why}");
+    let error = run_in(trainer.model(), old).map(drop).unwrap_err();
+    assert_matches!(cause::<DecoderError>(&error), DecoderError::Sequence);
 }
 
 #[test]
@@ -562,7 +607,7 @@ fn a_publication_with_a_record_of_other_sizes_changes_nothing() {
         let [a, b] = factored(gate);
         let fits = record([a.iter().map(|v| v + 1.0).collect(), b], RANK);
         let published = model.publish(vec![(key(gate), fits), (key(up), other)]);
-        assert_matches!(published, Err(Error::Shape(_)));
+        assert_matches!(published, Err(Error::Mismatch(_)));
         let after: Vec<_> = all.iter().map(|p| bits(&records(&model, p))).collect();
         assert_eq!(after, before);
     }
@@ -595,7 +640,7 @@ fn a_backward_of_a_stage_without_one_is_refused_before_encoding() {
         Folds::new(BTreeMap::new());
     let lowerer = ArchBack(&model, &folds);
     let checked = lower::check(&derived.plan, &lowerer);
-    assert_matches!(checked, Err(Error::Unsupported(_)));
+    assert_matches!(checked, Err(Error::Capability(_)));
     // The one stage refused is the step's backward.
     let refused: Vec<_> = (derived.plan.stages().iter())
         .filter(|s| !Lower::<Backend, _>::owns(&lowerer, &s.block))

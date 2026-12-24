@@ -15,5 +15,8 @@ completions_contract!(device());
 fn write_must_fill_its_buffer() {
     let mut out = Buffer::from_f32s(&[0.0, 0.0]);
     let mut batch = Backend::new().new_queue().unwrap().batch();
-    assert_matches!(batch.write_f32s(&mut out, vec![1.0]), Err(Error::Shape(_)));
+    assert_matches!(
+        batch.write_f32s(&mut out, vec![1.0]),
+        Err(Error::Mismatch(_))
+    );
 }

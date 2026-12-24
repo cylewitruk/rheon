@@ -1,6 +1,7 @@
 //! DeepSeek-V4.1 as a spec ([`spec`], and its records' [`records`]), and its own pieces, described: its attention ([`SparseSpec`]) and
 //! its n-grams ([`NGramsSpec`]), each of a model's config, loaded by its description as rheon's pieces are.
 
+use crate::ConfigError;
 use std::{fmt, slice, sync::Arc};
 
 use rheon_core::{
@@ -38,6 +39,97 @@ use crate::{
     NGramsWeights, OutputParams, OutputWeights, SourceWeights, Sparse, SparseOps, SparseParams,
     SparseWeights, WindowWeights, WriteParams, hash,
 };
+
+/// Sparse attention and token table declarations.
+#[derive(Debug, thiserror::Error)]
+pub enum SpecError {
+    /// The output groups or index dimensions do not fit.
+    #[error(
+        "a DeepSeek-V4.1 attention of {heads} heads of {head} in {groups} groups of rank {rank}, its index {index:?}"
+    )]
+    Widths {
+        /// Number of attention heads.
+        heads: usize,
+        /// Channels per head.
+        head: usize,
+        /// Number of groups.
+        groups: usize,
+        /// Projection rank.
+        rank: usize,
+        /// Index dimensions.
+        index: [usize; 3],
+    },
+    /// Rotated pairs must fit the head and the index.
+    #[error(
+        "a DeepSeek-V4.1 attention turning {rope} channels by frequencies {dim} wide, of a head of {head} and keys of {key}"
+    )]
+    Rotation {
+        /// Number of rotated channels.
+        rope: usize,
+        /// Frequency width.
+        dim: usize,
+        /// Channels per head.
+        head: usize,
+        /// Channels per index key.
+        key: usize,
+    },
+    /// Declared state effects disagree with the layer.
+    #[error("a DeepSeek-V4.1 attention of {effects:?} run with {uses:?}")]
+    Effects {
+        /// Expected state accesses.
+        effects: Vec<Effect>,
+        /// State bindings in the description.
+        uses: Vec<StateUse>,
+    },
+    /// The token map and compressed vocabulary have different sizes.
+    #[error("a token map of {count} ids for n-grams of {compressed}")]
+    Map {
+        /// Number of entries.
+        count: u32,
+        /// Declared compressed vocabulary size.
+        compressed: u32,
+    },
+    /// The padding token has no mapping.
+    #[error("pad {pad} past the token map of {count} entries")]
+    Pad {
+        /// Padding token identifier.
+        pad: u32,
+        /// Number of entries.
+        count: usize,
+    },
+    /// N-gram layer number overflows.
+    #[error("n-grams before layer {layer}")]
+    Layer {
+        /// Layer index.
+        layer: usize,
+    },
+    /// The table plane must be gathered on the host.
+    #[error("DeepSeek-V4.1's n-gram tables are gathered by the host: {plane} was left to memory")]
+    Plane {
+        /// Name of the missing plane.
+        plane: String,
+    },
+    /// Table row count differs from its description.
+    #[error("n-gram tables of {rows} rows for {expected}")]
+    Rows {
+        /// Number of rows.
+        rows: u64,
+        /// Required value.
+        expected: usize,
+    },
+    /// N-gram projection widths overflow.
+    #[error("n-grams of {streams} streams and {ids} ids of width {width} in rows {hidden} wide")]
+    Table {
+        /// Streams per row.
+        streams: usize,
+        /// Row width.
+        width: usize,
+        /// Identifiers per row.
+        ids: usize,
+        /// Hidden width.
+        hidden: usize,
+    },
+}
 
 /// Its routed experts: `SwiGLU`s of format `Q`.
 pub type Experts<Q> = rheon_core::Set<Swiglu, Q, Own>;
@@ -155,7 +247,7 @@ fn spec_of(
     map: Option<(&Arc<[u32]>, u32)>,
     home: Home,
 ) -> Result<Spec<DeepSeekChoices>> {
-    c.validate()?;
+    c.validate().map_err(Error::request)?;
 
     // What can fail is made first, a layer at a time, so that declaring layers can't.
     let made = (0..c.layers.len())
@@ -232,11 +324,7 @@ fn made(c: &Config, map: Option<(&Arc<[u32]>, u32)>, layer: usize) -> Result<Mad
     let mut uses = vec![UsedState::own()];
     let mut passed = Passed::default();
     if at.ratio > 0 {
-        let unread = || {
-            Error::InvalidConfig(format!(
-                "layer {layer} reads entries that no layer before it writes or picks"
-            ))
-        };
+        let unread = || Error::request(ConfigError::Source { at: layer });
         let source = at.entries.ok_or_else(unread)?;
         let effect = if c.writes_entries(layer) {
             Effect::Writes
@@ -432,10 +520,13 @@ impl SparseSpec {
             .transpose();
         let (Some(heads), Some(group), Some(ranks), Ok(index)) = (heads, group, ranks, index)
         else {
-            return Err(Error::Shape(format!(
-                "a DeepSeek-V4.1 attention of {} heads of {} in {} groups of rank {}, its index {:?}",
-                self.heads, self.head, self.groups, self.o_lora, self.index
-            )));
+            return Err(Error::mismatch(SpecError::Widths {
+                heads: self.heads,
+                head: self.head,
+                groups: self.groups,
+                rank: self.o_lora,
+                index: self.index,
+            }));
         };
 
         // Turned channels come in pairs, in the head and in the index keys its role uses.
@@ -443,10 +534,12 @@ impl SparseSpec {
         let paired = self.rope > 0 && self.rope.is_multiple_of(2);
         let fits = self.rope <= self.head && (!keyed || self.rope <= key);
         if !paired || !fits || self.frequencies.dim != self.rope {
-            return Err(Error::Shape(format!(
-                "a DeepSeek-V4.1 attention turning {} channels by frequencies {} wide, of a head of {} and keys of {key}",
-                self.rope, self.frequencies.dim, self.head
-            )));
+            return Err(Error::mismatch(SpecError::Rotation {
+                rope: self.rope,
+                dim: self.frequencies.dim,
+                head: self.head,
+                key,
+            }));
         }
         Ok(SparseWidths {
             heads,
@@ -537,9 +630,10 @@ impl<B: SparseOps<Q>, Q: QuantFormat> LoadMixer<B, Q, Sparse> for SparseSpec {
             .copied()
             .eq(uses.iter().map(|used| used.effect))
         {
-            return Err(Error::InvalidConfig(format!(
-                "a DeepSeek-V4.1 attention of {effects:?} run with {uses:?}"
-            )));
+            return Err(Error::request(SpecError::Effects {
+                effects,
+                uses: uses.to_vec(),
+            }));
         }
         let written = own
             .into_iter()
@@ -675,23 +769,26 @@ impl NGramsSpec {
             return Ok(None);
         };
         if n.compressed != count {
-            return Err(Error::InvalidConfig(format!(
-                "a token map of {count} ids for n-grams of {}",
-                n.compressed
-            )));
+            return Err(Error::mismatch(SpecError::Map {
+                count,
+                compressed: n.compressed,
+            }));
         }
 
         // A history before the sequence is the pad's compressed id.
-        let fill = (map.get(n.pad as usize).copied())
-            .ok_or_else(|| Error::InvalidConfig("a pad past the token map".into()))?;
+        let fill = (map.get(n.pad as usize).copied()).ok_or_else(|| {
+            Error::request(SpecError::Pad {
+                pad: n.pad,
+                count: map.len(),
+            })
+        })?;
         let settings = HashSettings {
             n: n.longest,
             heads: n.heads,
             base: n.base,
             vocabulary: u64::from(n.compressed),
         };
-        let layer = u16::try_from(layer)
-            .map_err(|_| Error::InvalidConfig(format!("n-grams before layer {layer}")))?;
+        let layer = u16::try_from(layer).map_err(|_| Error::request(SpecError::Layer { layer }))?;
         Ok(Some(Self {
             hash: hash(&settings, (layer, at), fill)?,
             rows: n.rows.get(at).copied().unwrap_or(0),
@@ -723,20 +820,16 @@ impl NGramsSpec {
     ) -> Result<ScaledRows<H, H>> {
         let plane = |part: &str| {
             let plane = joined(Some(name), &format!("embed.{part}"));
-            open.open(slice::from_ref(&plane))?.ok_or_else(|| {
-                Error::InvalidConfig(format!(
-                    "DeepSeek-V4.1's n-gram tables are gathered by the host: {plane} was left to memory"
-                ))
-            })
+            open.open(slice::from_ref(&plane))?
+                .ok_or_else(|| Error::request(SpecError::Plane { plane }))
         };
         let [values, scales] = PLANES;
         let rows = ScaledRows::new(plane(values)?, plane(scales)?)?;
         if rows.rows() != self.rows as u64 {
-            return Err(Error::InvalidConfig(format!(
-                "n-gram tables of {} rows for {}",
-                rows.rows(),
-                self.rows
-            )));
+            return Err(Error::mismatch(SpecError::Rows {
+                rows: rows.rows(),
+                expected: self.rows,
+            }));
         }
         Ok(rows)
     }
@@ -802,10 +895,12 @@ where
             (self.streams.checked_add(1)).and_then(|streams| streams.checked_mul(cx.hidden));
         let ids = self.hash.ids().checked_mul(self.width);
         let (Some(keyed), Some(ids)) = (keyed, ids) else {
-            return Err(Error::Shape(format!(
-                "n-grams of {self:?} in rows {} wide",
-                cx.hidden
-            )));
+            return Err(Error::mismatch(SpecError::Table {
+                streams: self.streams,
+                width: self.width,
+                ids: self.hash.ids(),
+                hidden: cx.hidden,
+            }));
         };
         let tables = self.tables(name, open)?;
 

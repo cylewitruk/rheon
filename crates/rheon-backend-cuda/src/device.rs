@@ -6,15 +6,15 @@ use std::{
     ptr::{self, NonNull},
     slice,
     sync::{
-        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, Weak,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 use cudarc::driver::{
     CudaContext,
-    result::{self, stream::StreamKind},
-    sys,
+    result::{self, DriverError, stream::StreamKind},
+    sys::{self, CUresult as Code},
 };
 use rheon_core::{
     Error, Result,
@@ -22,9 +22,147 @@ use rheon_core::{
 };
 use rheon_queue::freed::Freed;
 
-/// An error of the driver, as rheon's.
-pub fn failed(what: &str, error: impl fmt::Display) -> Error {
-    Error::Backend(format!("CUDA {what}: {error}"))
+/// The CUDA device or its bindings are unavailable.
+#[derive(Debug, thiserror::Error)]
+pub enum DeviceError {
+    /// The driver library could not be loaded.
+    #[error("no CUDA driver")]
+    Driver,
+    /// The ordinal cannot be represented.
+    #[error("CUDA device ordinal {ordinal} exceeds the driver range")]
+    Ordinal {
+        /// Requested device ordinal.
+        ordinal: usize,
+    },
+    /// The driver predates the required bindings.
+    #[error("CUDA driver {version} is older than {DRIVER}")]
+    Version {
+        /// Version reported by the driver.
+        version: i32,
+    },
+    /// Opening the backend panicked while resolving driver or compiler functions.
+    #[error("the CUDA driver or compiler lacks functions this backend needs")]
+    Bindings,
+    /// The host allocator returned null.
+    #[error("CUDA returned null for {bytes} pinned bytes")]
+    Null {
+        /// Byte count.
+        bytes: usize,
+    },
+}
+
+/// The driver call whose native result is preserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverOperation {
+    /// Query the driver version.
+    Version,
+    /// Open the primary context.
+    Open {
+        /// Requested device ordinal.
+        ordinal: usize,
+    },
+    /// Query the grid limit.
+    GridLimit,
+    /// Query device memory.
+    Memory,
+    /// Read the compute capability.
+    Architecture,
+    /// Bind the current thread to the context.
+    Bind,
+    /// Load the compiled module.
+    Load,
+    /// Look up a kernel by entry point.
+    Lookup {
+        /// Device entry point.
+        name: &'static str,
+    },
+    /// Submit a kernel.
+    Launch {
+        /// Device entry point.
+        name: &'static str,
+        /// Blocks in the grid.
+        blocks: u32,
+        /// Threads per block.
+        threads: u32,
+    },
+    /// Allocate device memory.
+    Allocate {
+        /// Requested bytes.
+        bytes: usize,
+    },
+    /// Allocate pinned host memory.
+    Pin {
+        /// Requested bytes.
+        bytes: usize,
+    },
+    /// Initialize device storage.
+    Zero,
+    /// Read from device memory.
+    Read,
+    /// Write to device memory.
+    Write,
+    /// Copy between device buffers.
+    Copy,
+    /// Wait for the default stream.
+    Fence,
+    /// Create a non-blocking stream.
+    Stream,
+    /// Wait for a submission stream.
+    Synchronize,
+    /// Create a completion event.
+    Event,
+    /// Record an event on a stream.
+    Record,
+    /// Wait for a completion event.
+    Complete,
+    /// Enqueue a host function.
+    Callback,
+}
+
+/// The failing driver call and its original CUDA result.
+#[derive(thiserror::Error)]
+#[error("CUDA {operation:?}: {code:?}", code = .source.0)]
+pub struct DriverFailure {
+    /// The operation that returned the error.
+    pub operation: DriverOperation,
+    /// The original driver error.
+    #[source]
+    pub source: DriverError,
+}
+
+// DriverError's Debug calls the driver again, which may no longer be available.
+impl fmt::Debug for DriverFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriverFailure")
+            .field("operation", &self.operation)
+            .field("code", &self.source.0)
+            .finish()
+    }
+}
+
+/// Codes that invalidate an established context or leave the process unable to launch work.
+pub fn failed(operation: DriverOperation, source: DriverError) -> Error {
+    let failure = DriverFailure { operation, source };
+    match source.0 {
+        Code::CUDA_ERROR_DEINITIALIZED
+        | Code::CUDA_ERROR_CONTEXT_IS_DESTROYED
+        // Uncorrectable memory errors leave device data untrustworthy.
+        | Code::CUDA_ERROR_ECC_UNCORRECTABLE
+        | Code::CUDA_ERROR_CONTAINED
+        | Code::CUDA_ERROR_ILLEGAL_ADDRESS
+        | Code::CUDA_ERROR_LAUNCH_TIMEOUT
+        | Code::CUDA_ERROR_ASSERT
+        | Code::CUDA_ERROR_HARDWARE_STACK_ERROR
+        | Code::CUDA_ERROR_ILLEGAL_INSTRUCTION
+        | Code::CUDA_ERROR_MISALIGNED_ADDRESS
+        | Code::CUDA_ERROR_INVALID_ADDRESS_SPACE
+        | Code::CUDA_ERROR_INVALID_PC
+        | Code::CUDA_ERROR_LAUNCH_FAILED
+        | Code::CUDA_ERROR_TENSOR_MEMORY_LEAK
+        | Code::CUDA_ERROR_MPS_CLIENT_TERMINATED
+        | Code::CUDA_ERROR_EXTERNAL_DEVICE => Error::device_lost(failure),
+        _ => Error::backend(failure),
+    }
 }
 
 /// The oldest driver this backend binds to: CUDA 12.8.
@@ -39,7 +177,7 @@ pub struct Device {
     context: Arc<CudaContext>,
     staging: Freed<Staging>,
     /// Whether work on the device failed in a way that leaves it unknown what is still running: nothing may use it any more.
-    broken: AtomicBool,
+    broken: OnceLock<Arc<Error>>,
     /// Held to put work on the device, and taken whole to mark it broken, so nothing is put there after.
     gate: RwLock<()>,
     /// Fails when the device breaks, for those who wait for something else meanwhile.
@@ -74,11 +212,11 @@ impl Device {
     pub fn new(ordinal: usize) -> Result<Arc<Self>> {
         // SAFETY: it only tries to load the driver's library.
         if !unsafe { sys::is_culib_present() } {
-            return Err(Error::Backend("no CUDA driver".into()));
+            return Err(Error::capability(DeviceError::Driver));
         }
         // The driver numbers devices with an `i32`; a larger ordinal would name another device.
         if i32::try_from(ordinal).is_err() {
-            return Err(Error::Backend(format!("no CUDA device {ordinal}")));
+            return Err(Error::request(DeviceError::Ordinal { ordinal }));
         }
         let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(device) = open.get(&ordinal).and_then(Weak::upgrade) {
@@ -94,22 +232,23 @@ impl Device {
         // SAFETY: it writes one integer, which is there.
         unsafe { sys::cuDriverGetVersion(&raw mut version) }
             .result()
-            .map_err(|e| failed("driver", e))?;
+            .map_err(|e| failed(DriverOperation::Version, e))?;
         if version < DRIVER {
-            return Err(Error::Backend(format!(
-                "CUDA driver {version} is older than {DRIVER}"
-            )));
+            return Err(Error::capability(DeviceError::Version { version }));
         }
-        let context = CudaContext::new(ordinal).map_err(|e| failed("device", e))?;
+        let context =
+            CudaContext::new(ordinal).map_err(|e| failed(DriverOperation::Open { ordinal }, e))?;
         let max_grid = context
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X)
-            .map_err(|e| failed("device", e))?;
-        let memory = context.total_mem().map_err(|e| failed("device", e))?;
+            .map_err(|e| failed(DriverOperation::GridLimit, e))?;
+        let memory = context
+            .total_mem()
+            .map_err(|e| failed(DriverOperation::Memory, e))?;
         let (signal, failure) = Signal::new();
         Ok(Arc::new(Self {
             context,
             staging: Freed::default(),
-            broken: AtomicBool::new(false),
+            broken: OnceLock::new(),
             gate: RwLock::new(()),
             failure: (Mutex::new(Some(signal)), failure),
             max_grid: u32::try_from(max_grid).unwrap_or(u32::MAX),
@@ -136,27 +275,47 @@ impl Device {
         }
     }
 
-    /// Makes the context current on this thread, for the driver's calls. Fails once the device is [broken](Self::is_broken).
+    /// Makes the context current on this thread, for the driver's calls. Fails once the device is [broken](Self::check).
     pub fn bind(&self) -> Result<()> {
+        self.bind_thread().map_err(|error| self.observe(error))
+    }
+
+    /// Binds without publishing under the submission gate. Event recording publishes after release.
+    pub fn bind_thread(&self) -> Result<()> {
         self.check()?;
         self.context
             .bind_to_thread()
-            .map_err(|e| failed("context", e))
+            .map_err(|e| failed(DriverOperation::Bind, e))
     }
 
     /// Fails once the device is broken.
     pub fn check(&self) -> Result<()> {
-        if self.broken.load(Ordering::Acquire) {
-            return Err(Error::Backend("the CUDA device failed earlier".into()));
+        if let Some(error) = self.broken.get() {
+            return Err(Error::Upstream(Arc::clone(error)));
         }
         Ok(())
     }
 
-    /// Marks the device as broken: work on it failed, and what still runs isn't known. It waits until nothing is being put on the
-    /// device, and nothing is put there after.
-    pub fn fail(&self) {
-        let _gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
-        self.broken.store(true, Ordering::Release);
+    /// Publish permanent driver failures to the other queues sharing this context.
+    /// Call only after releasing submission permission.
+    pub fn observe(&self, error: Error) -> Error {
+        match error {
+            Error::DeviceLost(_) => Error::Upstream(self.fail(error)),
+            other => other,
+        }
+    }
+
+    /// Waits for active submissions and stops further work after loss or uncertain retirement.
+    pub fn fail(&self, error: Error) -> Arc<Error> {
+        let gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
+        let cause = self.broken.get_or_init(|| {
+            Arc::new(match error {
+                Error::DeviceLost(_) => error,
+                other => Error::device_lost(other),
+            })
+        });
+        drop(gate);
+
         let signal = self
             .failure
             .0
@@ -164,10 +323,9 @@ impl Device {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(signal) = signal {
-            signal.resolve(Err(Arc::new(Error::Backend(
-                "the CUDA device failed".into(),
-            ))));
+            signal.resolve(Err(Arc::clone(cause)));
         }
+        Arc::clone(cause)
     }
 
     /// Leave to put work on the device, until it is dropped. Fails once the device is broken.
@@ -226,31 +384,23 @@ impl Device {
             let _submitting = self.submitting()?;
             self.context
                 .bind_to_thread()
-                .map_err(|e| failed("context", e))?;
+                .map_err(|e| failed(DriverOperation::Bind, e))?;
             issued = true;
             self.traffic[count].fetch_add(1, Ordering::Relaxed);
             let copied = copy()?;
             if fence {
                 // SAFETY: the default stream of the context just bound always exists.
                 unsafe { result::stream::synchronize(result::stream::null()) }
-                    .map_err(|e| failed("fence", e))?;
+                    .map_err(|e| failed(DriverOperation::Fence, e))?;
             }
             Ok(copied)
         })();
         // A failure before the copy changes nothing on the device; after it, what runs isn't known.
         match done {
             Ok(copied) => Ok(copied),
-            Err(error) if issued => Err((self.checked::<()>(Err(error)).unwrap_err(), true)),
-            Err(error) => Err((error, false)),
+            Err(error) if issued => Err((Error::Upstream(self.fail(error)), true)),
+            Err(error) => Err((self.observe(error), false)),
         }
-    }
-
-    /// `result`; a failure breaks the device, since what the failed call left running isn't known.
-    pub fn checked<T>(&self, result: Result<T>) -> Result<T> {
-        if result.is_err() {
-            self.fail();
-        }
-        result
     }
 
     /// The context.
@@ -262,7 +412,7 @@ impl Device {
     pub fn staging(&self, len: usize) -> Result<Staging> {
         match self.staging.take(len) {
             Some(staging) => Ok(staging),
-            None => Staging::new(Arc::clone(&self.context), len),
+            None => Staging::new(Arc::clone(&self.context), len).map_err(|e| self.observe(e)),
         }
     }
 
@@ -279,11 +429,7 @@ impl Device {
 
 /// `open`'s result; a panic, such as a binding's for a function the driver lacks, as an error.
 pub fn contained<T>(open: impl FnOnce() -> Result<T>) -> Result<T> {
-    rheon_queue::contain(open).unwrap_or_else(|| {
-        Err(Error::Backend(
-            "the CUDA driver or compiler lacks functions this backend needs".into(),
-        ))
-    })
+    rheon_queue::contain(open).unwrap_or_else(|| Err(Error::capability(DeviceError::Bindings)))
 }
 
 /// Pinned host memory, which copies to and from the device read and write without another copy.
@@ -301,12 +447,14 @@ unsafe impl Sync for Staging {}
 
 impl Staging {
     fn new(context: Arc<CudaContext>, len: usize) -> Result<Self> {
-        context.bind_to_thread().map_err(|e| failed("context", e))?;
+        context
+            .bind_to_thread()
+            .map_err(|e| failed(DriverOperation::Bind, e))?;
         // SAFETY: allocates host memory; the driver has no empty allocations, so there is at least a byte.
         let bytes = unsafe { result::malloc_host(len.max(1), 0) }
-            .map_err(|e| failed(&format!("allocating {len} pinned bytes"), e))?;
+            .map_err(|e| failed(DriverOperation::Pin { bytes: len }, e))?;
         let bytes = NonNull::new(bytes.cast::<u8>())
-            .ok_or_else(|| Error::Backend("CUDA gave pinned memory at null".into()))?;
+            .ok_or_else(|| Error::backend(DeviceError::Null { bytes: len }))?;
         // SAFETY: `len` bytes that only this value has; they hold anything until written, and a slice of them must be initialized.
         unsafe { ptr::write_bytes(bytes.as_ptr(), 0, len) };
         Ok(Self {
@@ -353,8 +501,8 @@ impl Stream {
     /// A stream that doesn't wait for the device's default stream.
     pub fn new(device: &Arc<Device>) -> Result<Self> {
         device.bind()?;
-        let raw =
-            result::stream::create(StreamKind::NonBlocking).map_err(|e| failed("stream", e))?;
+        let raw = result::stream::create(StreamKind::NonBlocking)
+            .map_err(|e| device.observe(failed(DriverOperation::Stream, e)))?;
         Ok(Self {
             device: Arc::clone(device),
             raw,
@@ -376,15 +524,16 @@ impl Stream {
         self.device
             .context
             .bind_to_thread()
-            .map_err(|e| failed("context", e))?;
+            .map_err(|e| failed(DriverOperation::Bind, e))?;
         // SAFETY: the stream is alive.
-        unsafe { result::stream::synchronize(self.raw) }.map_err(|e| failed("stream", e))
+        unsafe { result::stream::synchronize(self.raw) }
+            .map_err(|e| failed(DriverOperation::Synchronize, e))
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if self.device.bind().is_ok() {
+        if self.device.bind_thread().is_ok() {
             // SAFETY: the stream is alive and dropped once. Work still on it runs, and its resources go after.
             let _ = unsafe { result::stream::destroy(self.raw) };
         }
@@ -405,7 +554,7 @@ impl Event {
     /// An event at the end of the work put on `stream` so far.
     pub fn record(stream: &Stream) -> Result<Self> {
         let device = Arc::clone(&stream.device);
-        device.bind()?;
+        device.bind_thread()?;
         let mut raw = ptr::null_mut();
         // A thread that waits for it sleeps; it keeps no times.
         let flags = sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC as u32
@@ -413,10 +562,11 @@ impl Event {
         // SAFETY: it writes one handle, which is there.
         unsafe { sys::cuEventCreate(&raw mut raw, flags) }
             .result()
-            .map_err(|e| failed("event", e))?;
+            .map_err(|e| failed(DriverOperation::Event, e))?;
         let event = Self { device, raw };
         // SAFETY: both are alive.
-        unsafe { result::event::record(event.raw, stream.raw) }.map_err(|e| failed("event", e))?;
+        unsafe { result::event::record(event.raw, stream.raw) }
+            .map_err(|e| failed(DriverOperation::Record, e))?;
         Ok(event)
     }
 
@@ -430,15 +580,16 @@ impl Event {
         self.device
             .context
             .bind_to_thread()
-            .map_err(|e| failed("context", e))?;
+            .map_err(|e| failed(DriverOperation::Bind, e))?;
         // SAFETY: the event is alive and recorded.
-        unsafe { result::event::synchronize(self.raw) }.map_err(|e| failed("work", e))
+        unsafe { result::event::synchronize(self.raw) }
+            .map_err(|e| failed(DriverOperation::Complete, e))
     }
 }
 
 impl Drop for Event {
     fn drop(&mut self) {
-        if self.device.bind().is_ok() {
+        if self.device.bind_thread().is_ok() {
             // SAFETY: the event is alive and dropped once.
             let _ = unsafe { result::event::destroy(self.raw) };
         }

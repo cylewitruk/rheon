@@ -3,11 +3,15 @@
 
 #![cfg(unix)]
 
-use std::{any, fs};
+use std::{any, assert_matches, error::Error as _, fs};
 
 use rheon::{
-    Error, LayerNames, Result,
-    builder::detect::{Visit, detect},
+    LayerNames, Result,
+    builder::{
+        ModelError,
+        detect::{Visit, detect},
+    },
+    error::Cause,
     experts_store::Home,
     family::{Dense, Family, Model},
     testing::{self, Config, MadeUp, MadeUpFamily, MadeUpRelease, MadeUpRouted},
@@ -45,13 +49,18 @@ impl<M: Model> Visit<M> for Never {
 /// A family of the made-up one's name, whose parser refuses every config.
 struct RefusingFamily;
 
+/// A failure unique to this test family.
+#[derive(Debug, thiserror::Error)]
+#[error("a config it refuses")]
+struct Refused;
+
 impl Family for RefusingFamily {
     const NAME: &'static str = MadeUpFamily::NAME;
     type Config = Config;
     type Options = ();
 
-    fn config(_: &Value) -> Result<Config> {
-        Err(Error::InvalidConfig("a config it refuses".into()))
+    fn config(_: &Value) -> Result<Config, Cause> {
+        Err(Cause::new(Refused))
     }
 
     fn validate(config: &Config) -> Result<()> {
@@ -148,23 +157,17 @@ fn a_model_is_found_by_its_tags_or_its_familys_name() {
 
 #[test]
 fn a_release_is_found_by_its_sizes() {
-    let found = |made: &Made| {
-        detect::<(MadeUp, MadeUpRelease), _>(&made.0, None, Visited).map_err(|e| e.to_string())
-    };
+    let found = |made: &Made| detect::<(MadeUp, MadeUpRelease), _>(&made.0, None, Visited);
     assert_eq!(
-        found(&MadeUpRouted::folder()),
-        Ok(visited::<MadeUpRelease>())
+        found(&MadeUpRouted::folder()).unwrap(),
+        visited::<MadeUpRelease>()
     );
     let other = Config {
         experts: 5,
         ..Config::routed()
     };
     let other = testing::folder_of(&other, testing::ROUTED, |_| false);
-    let refused = found(&other).unwrap_err();
-    assert!(
-        refused.contains("no model of the family loads"),
-        "{refused}"
-    );
+    assert_matches!(found(&other),Err(ModelError::Unsupported(path)) if path == other.0.join("config.json"));
 }
 
 #[test]
@@ -187,9 +190,8 @@ fn a_parsers_error_is_kept_only_if_no_model_fits() {
         let last = detect::<(MadeUp, MadeUpRouted, Refusing), _>(&dense.0, family, Visited);
         assert_eq!(first.unwrap(), visited::<MadeUp>());
         assert_eq!(last.unwrap(), visited::<MadeUp>());
-        let refused = detect::<(Refusing, MadeUpRouted), _>(&dense.0, family, Never)
-            .unwrap_err()
-            .to_string();
-        assert!(refused.contains("a config it refuses"), "{refused}");
+        let refused = detect::<(Refusing, MadeUpRouted), _>(&dense.0, family, Never);
+        assert_matches!(refused, Err(ModelError::Family {path,source,..})
+            if path == dense.0.join("config.json") && source.source().and_then(|cause|cause.downcast_ref::<Refused>()).is_some());
     }
 }

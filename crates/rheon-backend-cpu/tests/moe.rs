@@ -1,15 +1,17 @@
 //! The CPU backend's MoE op families, called through their bounds.
 
 use std::{
+    alloc::LayoutError,
     assert_matches,
+    collections::TryReserveError,
     sync::{Arc, Mutex, PoisonError},
 };
 
 use half::bf16;
-use rheon_backend_cpu::{Backend, Buffer};
+use rheon_backend_cpu::{AllocationError, Backend, Buffer, StorageError};
 use rheon_core::{
-    Backend as _, Batch as _, BufferWriter as _, CombineOrder, Completion as _, DType, Dense,
-    DenseLayout, Error, ExpertKey, ExpertStore, Lease, PickId, Picks, Priority, Queue as _,
+    Backend as _, Batch as _, Blocks as _, BufferWriter as _, CombineOrder, Completion as _, DType,
+    Dense, DenseLayout, Error, ExpertKey, ExpertStore, Lease, PickId, Picks, Priority, Queue as _,
     RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Set, Signal as _, Slot, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
@@ -21,6 +23,7 @@ use rheon_layers::{
         request, swiglu_shapes,
     },
 };
+use rheon_testing::cause;
 
 const PARAMS: SwigluParams = SwigluParams {
     dtype: DType::F32,
@@ -59,6 +62,14 @@ fn stored(slots: u32, experts: impl IntoIterator<Item = (ExpertKey, Vec<f32>)>) 
     let mut reader = MemoryReader::new();
     reader.add(0, &dense_layout(&PARAMS), records).unwrap();
     OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap()
+}
+
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Reading the fixture failed.
+    #[error("read failed")]
+    Read,
 }
 
 /// Experts 3 and 5, each `gate [1×2]`, `up [1×2]`, `down [2×1]`.
@@ -345,7 +356,7 @@ fn combine_rejects_missing_repeated_and_unknown_picks() {
     let (a, b, c) = (pick(0, 0), pick(0, 1), pick(1, 0));
     combine(&[a, b, c]).unwrap();
     for picks in [&[a, b][..], &[a, b, b], &[a, b, pick(2, 0)]] {
-        assert_matches!(combine(picks), Err(Error::Shape(_)), "{picks:?}");
+        assert_matches!(combine(picks), Err(Error::Mismatch(_)), "{picks:?}");
     }
 }
 
@@ -370,7 +381,7 @@ fn block(route: &Routing, leased: &Picks, x: usize, out: usize) -> Result<()> {
 fn block_rejects_picks_no_expert_serves() {
     let route = route();
     let some = Picks::select(&route, |e| e == 5);
-    assert_matches!(block(&route, &some, 4, 4), Err(Error::Shape(_)));
+    assert_matches!(block(&route, &some, 4, 4), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -381,7 +392,7 @@ fn block_rejects_experts_leased_for_another_route() {
     };
     let leased = Picks::all(&one(&[3, 5]));
     block(&one(&[3, 5]), &leased, 2, 2).unwrap();
-    assert_matches!(block(&one(&[5, 3]), &leased, 2, 2), Err(Error::Shape(_)));
+    assert_matches!(block(&one(&[5, 3]), &leased, 2, 2), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -390,11 +401,11 @@ fn block_needs_a_row_in_and_out_per_row_of_the_route() {
     let picks = Picks::all(&route);
     block(&route, &picks, 4, 4).unwrap();
     for (x, out) in [(6, 4), (2, 4), (4, 6), (4, 2), (6, 6)] {
-        assert_matches!(block(&route, &picks, x, out), Err(Error::Shape(_)));
+        assert_matches!(block(&route, &picks, x, out), Err(Error::Mismatch(_)));
     }
     assert_matches!(
         block(&Routing::default(), &Picks::default(), 4, 4),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
 }
 
@@ -407,7 +418,7 @@ fn a_route_without_picks_gives_zeros_of_the_right_width() {
     assert_eq!(run(&PARAMS, &X, &none), [0.0; 4]);
     for (x, out) in [(4, 2), (4, 8), (8, 8)] {
         let got = block(&none, &Picks::default(), x, out);
-        assert_matches!(got, Err(Error::Shape(_)), "{x} in, {out} out");
+        assert_matches!(got, Err(Error::Mismatch(_)), "{x} in, {out} out");
     }
 }
 
@@ -442,7 +453,10 @@ fn a_batch_keeps_its_experts_after_their_command_has_run() {
     while out.to_f32s() == [0.0; 2] || rheon_core::DeviceBuffer::in_use(&out) {
         std::thread::yield_now();
     }
-    assert_matches!(store.request(0, &[5], Priority::Demand), Err(Error::Pinned));
+    assert_matches!(
+        store.request(0, &[5], Priority::Demand),
+        Err(Error::Pinned(_))
+    );
 
     gate.complete(Ok(()));
     done.wait_host().unwrap();
@@ -537,7 +551,7 @@ fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
     fill.writer()
         .write(0, &dense_record(&PARAMS, &[1.0; 6]))
         .unwrap();
-    fill.finish(Err(Error::Backend("read failed".into())));
+    fill.finish(Err(Error::backend(FixtureError::Read)));
     assert_matches!(done.wait_host(), Err(Error::Upstream(_)));
     assert_eq!(out.to_f32s(), [7.0; 2]);
     assert!(!Slot::is_busy(&slot));
@@ -547,10 +561,37 @@ fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
 fn sizes_that_overflow_are_rejected() {
     let backend = Backend::new();
     let huge = TensorDesc::new(DType::F32, [usize::MAX, 2]);
-    assert_matches!(backend.alloc(&huge), Err(Error::Shape(_)));
+    assert_matches!(backend.alloc(&huge), Err(Error::Mismatch(_)));
     // Fits a size, but not an allocation.
     let huge = TensorDesc::new(DType::U8, [usize::MAX]);
-    assert_matches!(backend.alloc(&huge), Err(Error::Backend(_)));
+    let error = backend.alloc(&huge).unwrap_err();
+    assert_matches!(&error, Error::Operation(_));
+    assert_matches!(
+        cause::<AllocationError>(&error),
+        AllocationError::Reserve {
+            bytes: usize::MAX,
+            ..
+        }
+    );
+    cause::<TryReserveError>(&error);
+    assert!(error.fault().is_none());
+    backend.alloc(&TensorDesc::new(DType::U8, [8])).unwrap();
+
+    // Blocks use aligned storage, whose layout must fit before asking the allocator.
+    let Err(error) = backend.block(usize::MAX) else {
+        panic!("accepted a block larger than the address space");
+    };
+    assert_matches!(&error, Error::Operation(_));
+    assert_matches!(
+        cause::<AllocationError>(&error),
+        AllocationError::Layout {
+            bytes: usize::MAX,
+            ..
+        }
+    );
+    cause::<LayoutError>(&error);
+    assert!(error.fault().is_none());
+    backend.block(8).unwrap();
 
     let mut batch = backend.new_queue().unwrap().batch();
     let store = store();
@@ -577,7 +618,7 @@ fn sizes_that_overflow_are_rejected() {
             experts(&store, &picks),
             &mut out,
         );
-        assert_matches!(got, Err(Error::Shape(_)), "{params:?}");
+        assert_matches!(got, Err(Error::Mismatch(_)), "{params:?}");
         let got = MoeBlock::<Swiglu, Dense>::moe_block(
             &backend,
             &mut batch,
@@ -589,7 +630,7 @@ fn sizes_that_overflow_are_rejected() {
             experts(&store, &picks),
             &mut out,
         );
-        assert_matches!(got, Err(Error::Shape(_)), "{params:?}");
+        assert_matches!(got, Err(Error::Mismatch(_)), "{params:?}");
     }
 }
 
@@ -750,18 +791,21 @@ fn other_element_types_are_unsupported() {
     let route = route();
     let experts = experts(&store(), &Picks::all(&route));
     let picks = pick_order(&experts);
+    let failure = MoeExperts::<Swiglu, Dense>::moe_experts(
+        &backend,
+        &mut batch,
+        &params,
+        &dense_layout(&params),
+        &RecordArithmetic::default(),
+        &x,
+        experts,
+        &mut rows,
+    )
+    .unwrap_err();
+    assert_matches!(&failure, Error::Capability(_));
     assert_matches!(
-        MoeExperts::<Swiglu, Dense>::moe_experts(
-            &backend,
-            &mut batch,
-            &params,
-            &dense_layout(&params),
-            &RecordArithmetic::default(),
-            &x,
-            experts,
-            &mut rows
-        ),
-        Err(Error::Unsupported(_))
+        cause::<StorageError>(&failure),
+        StorageError::Activation { dtype: DType::F16 }
     );
 
     let mut out = Buffer::from_f32s(&[0.0; 4]);
@@ -778,7 +822,7 @@ fn other_element_types_are_unsupported() {
             Sum::Weighted,
             &mut out
         ),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
 }
 
@@ -808,7 +852,7 @@ fn combine_rejects_rows_of_another_width() {
     };
     combine(2, 2).unwrap();
     for (rows, out) in [(4, 4), (1, 2), (2, 4), (2, 0)] {
-        assert_matches!(combine(rows, out), Err(Error::Shape(_)), "{rows}, {out}");
+        assert_matches!(combine(rows, out), Err(Error::Mismatch(_)), "{rows}, {out}");
     }
 }
 
@@ -848,7 +892,7 @@ fn experts_reject_sizes_that_do_not_fit() {
         (PARAMS, &X[..2], 6),
         (PARAMS, &X[..], 4),
     ] {
-        assert_matches!(run(params, x, out), Err(Error::Shape(_)), "{params:?}");
+        assert_matches!(run(params, x, out), Err(Error::Mismatch(_)), "{params:?}");
     }
 }
 
@@ -884,6 +928,6 @@ fn steps_refuse_experts_that_round_once_or_weigh_their_picks() {
         (SwigluRounding::Once, PickWeight::Activation),
     ] {
         let case = format!("{rounding:?}, {weight:?}");
-        assert_matches!(run(rounding, weight), Err(Error::Unsupported(_)), "{case}");
+        assert_matches!(run(rounding, weight), Err(Error::Capability(_)), "{case}");
     }
 }

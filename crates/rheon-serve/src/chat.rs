@@ -127,8 +127,7 @@ pub fn parse(body: &Value, config: &Config) -> Result<Parsed, ApiError> {
     for (i, tool) in tools.iter().enumerate() {
         check_tool(i, tool)?;
     }
-    let conversation = Conversation::from_openai(messages, tools)
-        .map_err(|error| ApiError::invalid(Some("messages"), error.to_string()))?;
+    let conversation = Conversation::from_openai(messages, tools)?;
     let tool_choice = tool_choice(
         fields.get("tool_choice"),
         &conversation.tools,
@@ -485,7 +484,11 @@ pub fn tool_choice(
             "this tool choice needs tools",
         ));
     }
-    permitted(&choice, tools).map_err(|error| ApiError::invalid(Some(param), error.to_string()))?;
+    permitted(&choice, tools).map_err(|error| {
+        let mut public = ApiError::from(error);
+        public.param = Some(param.to_owned());
+        public
+    })?;
     Ok(choice)
 }
 

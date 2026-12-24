@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     process,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
 };
 
@@ -15,14 +15,16 @@ use rheon::{
     Error,
     builder::{Ready, text::ends_agree},
     chat::Format,
-    sample::{Chooser, Limit, Pick, Read, Reading, TokenEngine},
+    error::Cause,
+    sample::{Chooser, Health, Limit, Pick, Read, Reading, TokenEngine},
 };
 use rheon_serve::{Config, Lines, SealingKey};
 use serde_json::{Value, json};
 
 use crate::{
-    Failure, Head, Io, Mapped,
+    Failure, Head, Io, Mapped, OutputError, ServeError,
     args::Serve,
+    error::Aborted,
     run::{context_of, open_outputs},
 };
 
@@ -32,7 +34,7 @@ impl Serve {
         let id = match &self.id {
             Some(id) => id.clone(),
             None => (text.file_name())
-                .ok_or("--id, as the text folder has no name")?
+                .ok_or(ServeError::Id)?
                 .to_string_lossy()
                 .into_owned(),
         };
@@ -81,14 +83,17 @@ fn trace_file(
 
 /// The key in `file`: 64 hexadecimal digits.
 fn sealing_key(file: &Path) -> Result<SealingKey, Failure> {
-    let text = fs::read_to_string(file)?;
+    let text = fs::read_to_string(file).map_err(|error| Failure::at(file, error))?;
     let digits = text.trim();
     if digits.len() != 64 {
-        return Err(format!("{}: 64 hexadecimal digits", file.display()).into());
+        return Err(Failure::at(file, ServeError::Key));
     }
     let mut key = [0; 32];
     for (byte, pair) in key.iter_mut().zip(digits.as_bytes().chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+        let pair =
+            std::str::from_utf8(pair).map_err(|e| Failure::at(file, ServeError::Encoding(e)))?;
+        *byte =
+            u8::from_str_radix(pair, 16).map_err(|e| Failure::at(file, ServeError::Digit(e)))?;
     }
     Ok(SealingKey(key))
 }
@@ -104,7 +109,7 @@ pub fn made<R: Ready>(
     let agreed = ends_agree(ready.engine().ends(), ends, text);
     if let Err(error) = agreed {
         // Finished as failed, so that other ranks are let go at once; this failure is what it returns.
-        drop(ready.finish(Err::<(), _>(Error::InvalidConfig(error.to_string()))));
+        drop(ready.finish(Err::<(), _>(Error::request(Aborted))));
         return Err(error.into());
     }
     Ok((ready, tensors))
@@ -131,6 +136,7 @@ where
     let runtime = tokio::runtime::Runtime::new()?;
     let address = args.address.as_deref().unwrap_or("127.0.0.1:8000");
     let listener = runtime.block_on(tokio::net::TcpListener::bind(address))?;
+    let local = listener.local_addr()?;
     // The files the engine writes, apart from each other and the files it reads; then the traces, made new, so apart from all of
     // them.
     let model = &args.model;
@@ -141,7 +147,8 @@ where
     let read: Vec<&Path> = (read.map(PathBuf::as_path)).chain([text]).collect();
     let opened = open_outputs(&[], &read, &head.files.kept())?;
     let traces = (args.traces.as_deref()).map(|path| {
-        trace_file(path).map_err(|error| format!("--traces {}: {error}", path.display()).into())
+        trace_file(path)
+            .map_err(|error| OutputError::Open("--traces", path.to_owned(), error).into())
     });
     let writer = match traces
         .transpose()
@@ -154,32 +161,41 @@ where
         None => None,
     };
 
-    let local = listener.local_addr()?;
-    writeln!(
-        io.stderr,
-        "{}",
-        head.report(json!({"listening": local.to_string()}))
-    )?;
-    if let Some(listening) = io.listening.take() {
-        let _ = listening.send(local);
-    }
     let (finished, ended) = mpsc::channel();
-    let router = rheon_serve::router(config, format, move || match make() {
-        Ok((mut ready, tensors)) => Ok(Served {
-            ends: ready.engine().ends().to_vec(),
-            ready: Some(ready),
-            lost: None,
-            finished,
-            _tensors: tensors,
-        }),
-        Err(error) => {
-            let error = error.to_string();
-            let _ = finished.send(Err(error.clone()));
-            Err(error)
-        }
-    });
-    let stop = io.stop.take();
+    let router = rheon_serve::router_with_inspection(
+        config,
+        format,
+        move || match make() {
+            Ok((mut ready, tensors)) => Ok(Served {
+                ends: ready.engine().ends().to_vec(),
+                health: ready.engine().health().clone(),
+                ready: Some(ready),
+                finished,
+                _tensors: tensors,
+            }),
+            Err(error) => {
+                let error = Arc::new(error);
+                let _ = finished.send(Err(ServeError::Startup(Arc::clone(&error)).into()));
+                Err(Cause::new(error))
+            }
+        },
+        Served::release_peers,
+    );
+
     let served = runtime.block_on(async {
+        // Even startup errors must reach the trace writer join below.
+        let (router, _) =
+            router.map_err(|error| opened.made.undone(ServeError::Seal(error).into()))?;
+        writeln!(
+            io.stderr,
+            "{}",
+            head.report(json!({"listening": local.to_string()}))
+        )
+        .map_err(|error| opened.made.undone(error.into()))?;
+        if let Some(listening) = io.listening.take() {
+            let _ = listening.send(local);
+        }
+        let stop = io.stop.take();
         axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 if let Some(stop) = stop {
@@ -196,12 +212,12 @@ where
             .await?;
         // The engine finishes once the last request that holds its queue is gone.
         let outcome = tokio::task::spawn_blocking(move || ended.recv()).await?;
-        let link = outcome.map_err(|_| "the engine stopped before it was made")??;
+        let link = outcome.map_err(ServeError::Stopped)??;
         Ok::<_, Failure>(link)
     });
     // Every trace line sent is written before the program ends: the writer ends once the engine thread has let go of its sender.
     if let Some(writer) = writer {
-        writer.join().map_err(|_| "the trace writer panicked")??;
+        writer.join().map_err(|_| ServeError::Writer)??;
     }
     // What its links counted once they ended, such as the CPUs a routed set's router ran on.
     let link = served?;
@@ -215,10 +231,9 @@ where
 /// before its tensors go.
 struct Served<R: Ready> {
     ready: Option<R>,
+    health: Health,
     ends: Vec<u32>,
-    /// The first failure that left the engine unable to go on, if one did: it finishes as failed.
-    lost: Option<String>,
-    finished: mpsc::Sender<Result<Value, String>>,
+    finished: mpsc::Sender<Result<Value, Failure>>,
     _tensors: Mapped,
 }
 
@@ -230,26 +245,25 @@ impl<R: Ready> Served<R> {
             .engine()
     }
 
-    /// `result`, keeping its failure if it left the engine unable to go on.
-    fn kept<T>(&mut self, result: rheon::Result<T>) -> rheon::Result<T> {
-        if let Err(error) = &result
-            && error.is_lost()
-        {
-            self.lost.get_or_insert_with(|| error.to_string());
+    /// Release the ranks waiting for this engine without ending its lifetime.
+    fn release_peers(&mut self) {
+        if let (Some(ready), Some(cause)) = (&mut self.ready, self.health.fault()) {
+            ready.release_peers(cause);
         }
-        result
     }
 }
 
 impl<R: Ready> TokenEngine for Served<R> {
+    fn health(&self) -> &Health {
+        &self.health
+    }
+
     fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> rheon::Result<Read> {
-        let read = self.engine().read(ids, chooser, limit);
-        self.kept(read)
+        self.engine().read(ids, chooser, limit)
     }
 
     fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> rheon::Result<Pick> {
-        let picked = self.engine().decode(chooser, limit);
-        self.kept(picked)
+        self.engine().decode(chooser, limit)
     }
 
     fn ends(&self) -> &[u32] {
@@ -263,27 +277,23 @@ impl<R: Ready> TokenEngine for Served<R> {
         limit: &Limit,
         how: Reading<'_>,
     ) -> rheon::Result<Read> {
-        let read = self.engine().read_with(ids, chooser, limit, how);
-        self.kept(read)
+        self.engine().read_with(ids, chooser, limit, how)
     }
 }
 
 impl<R: Ready> Drop for Served<R> {
     fn drop(&mut self) {
         if let Some(ready) = self.ready.take() {
-            let panicked = thread::panicking();
-            let ran = match (&self.lost, panicked) {
-                (_, true) => Err(Error::Backend("the engine panicked".into())),
-                (Some(lost), false) => Err(Error::Lost(lost.clone())),
-                (None, false) => Ok(()),
+            let ran = match self.health.fault() {
+                Some(cause) => Err(Error::Upstream(cause.clone())),
+                None if thread::panicking() => Err(Error::backend(ServeError::Panicked)),
+                None => Ok(()),
             };
-            let finished = (ready.finish(ran))
-                .map(|((), link)| link)
-                .map_err(|error| error.to_string());
-            let outcome = if panicked {
-                Err("the engine panicked".to_owned())
+            let finished = ready.finish(ran);
+            let outcome = if thread::panicking() && self.health.fault().is_none() {
+                Err(ServeError::Panicked.into())
             } else {
-                finished
+                finished.map(|((), link)| link).map_err(Into::into)
             };
             let _ = self.finished.send(outcome);
         }

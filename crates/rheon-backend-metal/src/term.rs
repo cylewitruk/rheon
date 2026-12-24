@@ -103,7 +103,7 @@ mod tests {
         low_rank(&mut batch).unwrap();
         let held = batch.steps.len();
         backend.kernels.break_kernel("low_rank_up");
-        assert_matches!(low_rank(&mut batch), Err(Error::Backend(_)));
+        assert_matches!(low_rank(&mut batch), Err(Error::Operation(_)));
         assert_eq!(batch.steps.len(), held);
         queue.commit(batch).wait_host().unwrap();
     }

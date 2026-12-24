@@ -6,8 +6,8 @@ use std::assert_matches;
 
 use rheon_arch_glm5::chat;
 use rheon_chat::{
-    Conversation, Defaults, DeveloperAs, Event, Fallback, Format as _, Reply, Settings, Template,
-    Templated,
+    Conversation, Defaults, DeveloperAs, Event, Fallback, Format as _, Problem, Reply, Settings,
+    Template, Templated,
     testing::{self, Fixture},
 };
 use rheon_tokens::{Specials, Tokens};
@@ -84,8 +84,8 @@ fn a_calls_numbers_are_the_ones_written_or_its_text() {
         json!({"city": big, "days": big, "where": {"lat": lat, "lon": i64::MIN}})
     );
     let refused = |key: &str| {
-        let argument = format!("argument {key:?}: ");
-        (call.problems.iter()).any(|p| p.starts_with(&argument) && p.contains("whole number"))
+        (call.problems.iter())
+            .any(|p| matches!(p, Problem::Argument { key: name, .. } if name == key))
     };
     assert!(refused("days") && !refused("city"), "{:?}", call.problems);
 }
@@ -109,7 +109,7 @@ fn calls_read_back_as_the_template_writes_them() {
         Value::Object(call.arguments.clone()),
         json!({"city": "Paris", "days": 3, "where": {"lat": 48.85, "lon": 2.35}, "detailed": true})
     );
-    assert_eq!(call.problems, Vec::<String>::new());
+    assert_eq!(call.problems, Vec::<Problem>::new());
 
     // Ambiguous: a string "1" and the integer 1 are written alike; without a string schema it reads as the integer.
     let reply = read_reply(
@@ -127,11 +127,7 @@ fn calls_read_back_as_the_template_writes_them() {
     );
     let call = reply.calls().next().unwrap();
     assert_eq!(Value::Object(call.arguments.clone()), json!({"q": 1}));
-    assert!(
-        call.problems[0].contains("no tool named"),
-        "{:?}",
-        call.problems
-    );
+    std::assert_matches!(&call.problems[0], Problem::UnknownTool(name) if name == "unknown_tool");
 
     // A string value holding `</arg_value>` is tokenized with that token, so the value ends there and the rest is malformed.
     let reply = read_reply(

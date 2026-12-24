@@ -6,11 +6,11 @@
 
 use std::path::Path;
 
-use rheon_bench::{Error, Result, protocol::Verdict, stats::Draws};
+use rheon_bench::{protocol::Verdict, stats::Draws};
 use serde::Deserialize;
 
 use crate::{
-    Float,
+    CaseError, Error, Float, Result,
     parts::{BATCHES, Named, bytes, evens, floats, open, save},
 };
 
@@ -153,7 +153,7 @@ fn scores(case: &Case, folder: &Path, id: usize) -> Result<Vec<Vec<f64>>> {
     let get = |name: &str| {
         let view = file
             .get(name)
-            .ok_or_else(|| Error::new(format!("no {name}")))?;
+            .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))?;
         floats(view.desc().dtype, view.bytes())
     };
     let (queries, pooled) = (get("queries")?, get("pooled")?);
@@ -238,7 +238,9 @@ pub fn check(
     let mut swaps = 0;
     for output in outputs {
         let file = open(&output.file)?;
-        let view = file.get("picks").ok_or_else(|| Error::new("no picks"))?;
+        let view = file
+            .get("picks")
+            .ok_or_else(|| Error::Case(CaseError::Tensor("picks".into())))?;
         let desc = view.desc();
         if desc.dtype != rheon_core::DType::U32 || desc.shape != [case.all_rows(), case.picks()] {
             return Ok(wrong(format!(

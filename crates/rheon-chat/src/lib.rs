@@ -6,9 +6,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::{fmt, fs, path::Path};
+use std::{fs, io, path::Path};
 
 mod blocks;
+mod error;
 pub mod json;
 mod message;
 mod reply;
@@ -19,87 +20,29 @@ pub mod testing;
 mod tool;
 mod typing;
 
-pub use blocks::{FunctionBlocks, Names, Repeats, Spacing};
+pub use blocks::{FunctionBlocks, MarkupError, Names, Repeats, Spacing};
+pub use error::{ConfigError, Error, MessageField, RequestError, Unsupported};
 pub use message::{
     Arguments, Assistant, Content, Conversation, Message, Part, Phase, Piece, Settings, Tool,
     ToolCall, ToolResult,
 };
-pub use reply::{Call, Cause, Event, Grammar, Plain, Reader, Region, Reply, Tagged, Tags, Trim};
+pub use reply::{
+    Call, Cause, Event, Grammar, Plain, Problem, RawCall, Reader, Region, Reply, Tagged, Tags,
+    Trim, Violation,
+};
 pub use rheon_sample::Fallback;
 pub use run::{
     Choosing, Completion, Defaults, Finish, Listen, Prepared, Raw, Report, Request, complete,
     complete_ids, generate, prepare, prepare_raw, run, run_prepared,
 };
-pub use template::{Args, DeveloperAs, Template};
+pub use template::{Args, DeveloperAs, Template, TemplateError};
 pub use tool::{
     HeaderLimits, Headers, Limits, ToolChoice, header_limits, opens_reasoning, permitted,
 };
-pub use typing::{BySchema, JsonOrText, Typing};
+pub use typing::{ArgumentError, BySchema, JsonOrText, Typing};
 
+use rheon_sample::settings;
 use rheon_tokens::Tokens;
-
-/// What can go wrong encoding a conversation or reading a reply.
-#[derive(Debug)]
-pub enum Error {
-    /// The request asks for something the format doesn't take.
-    Request(String),
-    /// The template failed to load or render (its `raise_exception` included).
-    Template(String),
-    /// The family's encoder refused the conversation.
-    Encode(String),
-    /// The tokenizer failed.
-    Tokens(rheon_tokens::Error),
-    /// The engine failed.
-    Engine(String),
-    /// The engine failed because a link it needs stopped for good: it can't run again.
-    EngineLost(String),
-    /// A setting the family's encoding can't apply, by the request's name for it.
-    Unsupported {
-        /// The setting.
-        field: &'static str,
-        /// Why.
-        why: String,
-    },
-    /// A prompt longer than the context.
-    Context {
-        /// The prompt's ids.
-        prompt: usize,
-        /// The context's.
-        context: usize,
-    },
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Request(what) => write!(f, "a request rheon doesn't take: {what}"),
-            Self::Template(what) => write!(f, "the chat template: {what}"),
-            Self::Encode(what) => write!(f, "encoding the conversation: {what}"),
-            Self::Tokens(error) => write!(f, "{error}"),
-            Self::Engine(error) | Self::EngineLost(error) => write!(f, "the engine: {error}"),
-            Self::Unsupported { field, why } => write!(f, "`{field}`: {why}"),
-            Self::Context { prompt, context } => {
-                write!(
-                    f,
-                    "a prompt of {prompt} ids, which a context of {context} can't hold"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-/// The engine's error, as a run reports it: [`Error::EngineLost`] if a link it needs stopped for good.
-impl From<rheon_core::Error> for Error {
-    fn from(error: rheon_core::Error) -> Self {
-        if error.is_lost() {
-            Self::EngineLost(error.to_string())
-        } else {
-            Self::Engine(error.to_string())
-        }
-    }
-}
 
 /// A result of this crate.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -158,7 +101,7 @@ pub trait Format {
 pub fn tag(tokens: &Tokens, spelling: &str) -> Result<u32> {
     tokens
         .added(spelling)
-        .ok_or_else(|| Error::Request(format!("the tokenizer has no token {spelling:?}")))
+        .ok_or_else(|| ConfigError::MissingToken(spelling.to_owned()).into())
 }
 
 /// A format that is a checkpoint's template and its tokenizer.
@@ -170,25 +113,26 @@ pub struct Templated {
     pub tokens: Tokens,
 }
 
+/// Read the tokenizer settings shared by templated and native chat encoders.
+pub fn tokenizer_config(folder: &Path) -> Result<serde_json::Value> {
+    settings(folder, "tokenizer_config.json")?
+        .ok_or_else(|| ConfigError::MissingConfig(folder.join("tokenizer_config.json")).into())
+}
+
 impl Templated {
     /// The format of the checkpoint in `folder`: its template (`chat_template.jinja`, else `tokenizer_config.json`'s), the special
     /// tokens transformers passes to it, and its `tokenizer.json`; with how the family's settings become template arguments and how
     /// its template sees a developer message.
     pub fn from_folder(folder: &Path, args: Args, developer: DeveloperAs) -> Result<Self> {
-        let read = |name: &str| {
-            fs::read_to_string(folder.join(name))
-                .map_err(|error| Error::Request(format!("{name}: {error}")))
-        };
-        let config: serde_json::Value = serde_json::from_str(&read("tokenizer_config.json")?)
-            .map_err(|error| Error::Request(format!("tokenizer_config.json: {error}")))?;
-        let source = match read("chat_template.jinja") {
+        let config = tokenizer_config(folder)?;
+        let path = folder.join("chat_template.jinja");
+        let source = match fs::read_to_string(&path) {
             Ok(source) => source,
-            Err(_) => config["chat_template"]
+            Err(error) if error.kind() == io::ErrorKind::NotFound => config["chat_template"]
                 .as_str()
                 .map(str::to_owned)
-                .ok_or_else(|| {
-                    Error::Request("the checkpoint has no single chat template".into())
-                })?,
+                .ok_or(ConfigError::MissingTemplate)?,
+            Err(source) => return Err(ConfigError::Read { path, source }.into()),
         };
         let template = Template::new(&source, special_tokens(&config), args, developer)?;
         let tokens =
@@ -232,4 +176,37 @@ pub fn special_tokens(config: &serde_json::Value) -> serde_json::Map<String, ser
         out.extend(extra.clone());
     }
     out
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    use rheon_sample::SettingsFileError;
+    use serde_json::Map;
+    use std::assert_matches;
+
+    /// Malformed settings and unreadable templates preserve the file and the cause.
+    #[test]
+    fn format_sources() {
+        let folder = tempfile::tempdir().unwrap();
+        let config = folder.path().join("tokenizer_config.json");
+        assert_matches!(tokenizer_config(folder.path()),
+            Err(Error::Config(ConfigError::MissingConfig(path))) if path == config);
+
+        fs::write(&config, "[]").unwrap();
+        assert_matches!(tokenizer_config(folder.path()),
+            Err(Error::Settings(SettingsFileError::Object(path))) if path == config);
+
+        fs::write(&config, "{").unwrap();
+        assert_matches!(tokenizer_config(folder.path()),
+            Err(Error::Settings(SettingsFileError::Json { path, source })) if path == config && source.is_eof());
+
+        fs::write(&config, r#"{"chat_template":"fallback"}"#).unwrap();
+        let template = folder.path().join("chat_template.jinja");
+        fs::write(&template, [0xff]).unwrap();
+        let result =
+            Templated::from_folder(folder.path(), |_| Ok(Map::new()), DeveloperAs::Developer);
+        assert_matches!(result, Err(Error::Config(ConfigError::Read { path, source }))
+            if path == template && source.kind() == io::ErrorKind::InvalidData);
+    }
 }

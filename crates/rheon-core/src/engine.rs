@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Deserializer};
 
-use crate::Result;
+use crate::{Health, Result};
 
 /// Token id.
 pub type TokenId = u32;
@@ -32,12 +32,14 @@ pub fn token_ids<'de, D: Deserializer<'de>>(
 ///
 /// Object-safe: no generic methods or associated types, so a `dyn` adapter could box any engine.
 pub trait EngineApi: Send {
+    /// Shares the engine's fault state. Implementations record faults before returning them.
+    fn health(&self) -> &Health;
     /// Feeds prompt tokens.
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()>;
     /// Generates the next token.
     fn decode(&mut self) -> Result<TokenId>;
     /// Clears the sequence state.
-    fn reset(&mut self);
+    fn reset(&mut self) -> Result<()>;
 }
 
 // Fails to compile if `EngineApi` stops being object-safe.

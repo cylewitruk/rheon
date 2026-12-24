@@ -11,9 +11,44 @@ use rheon_mixers::Mixer;
 use rheon_states::{Decided, Held, Paired, State, States, successors as after_pairs};
 
 use super::{Decoder, KeptOf, StateOf, TermsOf, map_mix};
-use crate::{DraftJoin, Ends, ExpertPart, Feed, Model, ProductsOf, TokenPart};
+use crate::{DraftJoin, Ends, ExpertPart, Feed, JoinError, Model, ProductsOf, TokenPart};
 
 type Cx<'a, 'b, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
+
+/// Draft execution over pairs of tokens.
+#[derive(Debug, thiserror::Error)]
+pub enum DraftError {
+    /// The token count differs from the paired rows.
+    #[error("{count} tokens after the rows of {pairs:?} pairs")]
+    Tokens {
+        /// Number of entries.
+        count: usize,
+        /// Pairs per sequence.
+        pairs: Vec<usize>,
+    },
+    /// The pairs exceed the input rows.
+    #[error("{pairs} pairs of {own} rows")]
+    Rows {
+        /// Pairs per sequence.
+        pairs: usize,
+        /// Available rows.
+        own: usize,
+    },
+    /// Picks have no associated state.
+    #[error("pairs picked without their state")]
+    State,
+    /// A guess requires at least one pair.
+    #[error("a guess after no pair")]
+    Empty,
+    /// The pair buffer cannot be divided into rows.
+    #[error("{bytes} bytes of {room} pairs")]
+    Storage {
+        /// Byte count.
+        bytes: usize,
+        /// Available pair capacity.
+        room: usize,
+    },
+}
 
 /// The input of the layer that guesses: for each sequence, the row that waited, if one did, and the step's rows, what it's fed of each,
 /// joined with the embedding of the token after it into its own streams. Decides how many pairs there are, and keeps the row that waits after the step, if one does. The
@@ -33,7 +68,7 @@ where
 {
     let (b, shortcut) = (&*d.backend, &d.loaded.shortcut);
     let (Some(draft), Some((_, guessing))) = (&d.loaded.draft, &d.guessing) else {
-        return Err(Error::Unsupported("a layer that guesses"));
+        return Err(Error::capability(JoinError::Unavailable));
     };
     let waits = matches!(cx.shape(), StepShape::Prefill { .. });
     let tokens: Vec<_> = cx.sequences.iter().map(StepSequence::tokens).collect();
@@ -57,9 +92,7 @@ where
         _ => rooms.iter().map(|room| room - usize::from(waits)).collect(),
     };
     if pairs.iter().sum::<usize>() != count {
-        return Err(Error::Shape(format!(
-            "{count} tokens after the rows of {pairs:?} pairs"
-        )));
+        return Err(Error::mismatch(DraftError::Tokens { count, pairs }));
     }
     let rows = cx.values.buffer(stage.inputs[0])?;
     // In a prompt chunk, each sequence's last kept row waits: of `pairs` after a row that waited, if one did, the row after them.
@@ -71,7 +104,7 @@ where
             let last = kept
                 .filter(|&k| (1..=own).contains(&k))
                 .map(|k| start + k - 1);
-            let last = last.ok_or_else(|| Error::Shape(format!("{pairs} pairs of {own} rows")))?;
+            let last = last.ok_or_else(|| Error::mismatch(DraftError::Rows { pairs, own }))?;
             let from = CacheRows {
                 buffer: rows,
                 start: last,
@@ -238,15 +271,14 @@ fn last_pairs<B: Backend, S: State<B>>(
     stage: &Stage,
     cx: &mut LowerCx<'_, B, States<B, Paired<S>>>,
 ) -> Result<Option<(Vec<usize>, usize)>> {
-    let pairs = (stage.states.first())
-        .ok_or_else(|| Error::InvalidConfig("pairs picked without their state".into()))?;
+    let pairs = (stage.states.first()).ok_or_else(|| Error::contract(DraftError::State))?;
     let held = cx.sequences.held(pairs.state)?;
     let mut last = Vec::with_capacity(held.len());
     let mut room = 0;
     for held in &held {
         let span = held.span()?;
         let pair = held.decided().and_then(|d| d.pairs.checked_sub(1));
-        let pair = pair.ok_or_else(|| Error::Shape("a guess after no pair".into()))?;
+        let pair = pair.ok_or_else(|| Error::mismatch(DraftError::Empty))?;
         last.push(room + pair);
         room += span.rows;
     }
@@ -263,7 +295,7 @@ fn gather<B: Backend, Q: QuantFormat, J: DraftJoin<B, Q>>(
     let bytes = buffer.byte_len();
     let width = (bytes.checked_div(*room))
         .filter(|&w| w > 0 && w * room == bytes)
-        .ok_or_else(|| Error::Shape(format!("{bytes} bytes of {room} pairs")))?;
+        .ok_or_else(|| Error::mismatch(DraftError::Storage { bytes, room: *room }))?;
     let from: Vec<_> = (last.iter())
         .map(|&start| CacheRows {
             buffer,

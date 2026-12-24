@@ -68,6 +68,14 @@ fn activations_equal_mlxs() {
     }
 }
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Short read.
+    #[error("short read")]
+    ShortRead,
+}
+
 /// The CPU's answers are MLX's here too, but for rounding.
 #[test]
 fn activations_of_odd_values_equal_mlxs() {
@@ -281,7 +289,11 @@ fn feed_forward_layers_that_do_not_fit_are_refused() {
         if fits {
             got.unwrap();
         } else {
-            assert_matches!(got, Err(Error::Shape(_)), "{shapes:?}, {rows}, {out_rows}");
+            assert_matches!(
+                got,
+                Err(Error::Mismatch(_)),
+                "{shapes:?}, {rows}, {out_rows}"
+            );
         }
     }
     // A quantized matrix in a layer of unquantized ones.
@@ -296,14 +308,14 @@ fn feed_forward_layers_that_do_not_fit_are_refused() {
     let (batch_, out) = (&mut batch, &mut out);
     let got =
         FeedForward::<Dense>::feed_forward(&backend, batch_, &large, &weights, &stored, &x, out);
-    assert_matches!(got, Err(Error::Unsupported(_)));
+    assert_matches!(got, Err(Error::Capability(_)));
     let (full, short) = (buffer(2, 4), buffer(1, 4));
     let mut out = buffer(2, 4);
     let got = backend.swiglu(&mut batch, &params, &full, &short, &mut out);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let mut out = buffer(1, 4);
     let got = backend.swiglu(&mut batch, &params, &full, &full, &mut out);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }
 
 const fn pick(row: usize, position: usize) -> PickId {
@@ -1768,21 +1780,25 @@ fn routes_that_cannot_be_are_refused() {
         },
     ] {
         let got = backend.route(&mut batch, &bad, &weights, &x, &mut out);
-        assert_matches!(got, Err(Error::Shape(_) | Error::Unsupported(_)), "{bad:?}");
+        assert_matches!(
+            got,
+            Err(Error::Mismatch(_) | Error::Capability(_)),
+            "{bad:?}"
+        );
     }
     let buffer = |len| backend.alloc(&desc(DType::F32, 1, len)).unwrap();
     // Each with the route and the rows that it asks for.
     let bad = RouterParams { top: 41, ..params };
     let mut large = backend.alloc(&bad.route(rows)).unwrap();
     let got = backend.route(&mut batch, &bad, &weights, &x, &mut large);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     for (matrix, bias) in [(40 * 63, 40), (40 * 64, 39)] {
         let bad = RouterWeights {
             matrix: buffer(matrix),
             bias: buffer(bias),
         };
         let got = backend.route(&mut batch, &params, &bad, &x, &mut out);
-        assert_matches!(got, Err(Error::Shape(_)), "{matrix}, {bias}");
+        assert_matches!(got, Err(Error::Mismatch(_)), "{matrix}, {bias}");
     }
     assert!(!out.in_use() && !x.in_use());
     // One past the last isn't an expert.
@@ -1791,7 +1807,7 @@ fn routes_that_cannot_be_are_refused() {
         .flat_map(u32::to_le_bytes)
         .collect();
     let route = backend.upload(&view(DType::U32, 1, &words)).unwrap();
-    assert_matches!(backend.read_route(&params, &route), Err(Error::Backend(_)));
+    assert_matches!(backend.read_route(&params, &route), Err(Error::Contract(_)));
 }
 
 /// Weights are divided by a sum that isn't zero, even where all scores are.
@@ -1852,7 +1868,7 @@ fn blocks_that_do_not_fit_record_nothing() {
     };
     let wider = params(DType::BF16, 128, 128, None);
     let got = call(&mut batch, &wider, leased(&route), &mut out, Stored);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let got = call(
         &mut batch,
         &stack.params,
@@ -1860,11 +1876,11 @@ fn blocks_that_do_not_fit_record_nothing() {
         &mut short,
         Stored,
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let far = one_each(&[1, 3, 0]);
     let mut long = backend.alloc(&stack.params.rows(3)).unwrap();
     let got = call(&mut batch, &stack.params, leased(&far), &mut long, Stored);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     // A record that is shorter than its layout.
     let mut slot = Slot::new(&backend, 0, &desc(DType::U8, 1, 64)).unwrap();
     Slot::assign(&mut slot, key(1), &backend)
@@ -1876,7 +1892,7 @@ fn blocks_that_do_not_fit_record_nothing() {
         weights: Vec::new(),
     }];
     let got = call(&mut batch, &stack.params, experts, &mut out, Stored);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     assert!(!Slot::is_busy(&slot));
     assert!(!x.in_use() && !out.in_use() && !short.in_use());
     // All four slots are free again.
@@ -1894,7 +1910,7 @@ fn blocks_that_do_not_fit_record_nothing() {
         Sum::Weighted,
         &mut out,
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     // All picks, with too few rows for them, then an output of too few rows, then a pick without a weight.
     let picks = [pick(0, 0), pick(1, 0)];
     let two = backend.alloc(&stack.params.rows(2)).unwrap();
@@ -1922,7 +1938,7 @@ fn blocks_that_do_not_fit_record_nothing() {
             Sum::Weighted,
             out,
         );
-        assert_matches!(got, Err(Error::Shape(_)));
+        assert_matches!(got, Err(Error::Mismatch(_)));
     }
     assert!(!out.in_use() && !short.in_use() && !two.in_use());
 }
@@ -1976,7 +1992,7 @@ fn experts_wait_for_their_loads_and_hold_their_leases() {
         assert!(done.poll().is_none());
         assert!(slots.iter().all(Slot::is_busy));
         second.finish(if fails {
-            Err(Error::Backend("short read".into()))
+            Err(Error::backend(FixtureError::ShortRead))
         } else {
             Ok(())
         });
@@ -2052,7 +2068,7 @@ fn queued_experts_hold_their_leases() {
     )
     .unwrap();
     let full = request(&store, 1, &Picks::all(&one_each(&[0])), Priority::Demand);
-    assert_matches!(full, Err(Error::Pinned));
+    assert_matches!(full, Err(Error::Pinned(_)));
     drop(rest);
     gate.complete(Ok(()));
     done.wait_host().unwrap();
@@ -2373,7 +2389,7 @@ fn a_list_in_two_queues_holds_its_experts_for_both() {
     drop(list);
     let mut outs = Vec::new();
     for (gate, done, out) in runs {
-        assert_matches!(ask(&[2]), Err(Error::Pinned));
+        assert_matches!(ask(&[2]), Err(Error::Pinned(_)));
         gate.complete(Ok(()));
         done.wait_host().unwrap();
         outs.push(out.to_bytes());
@@ -2449,7 +2465,7 @@ fn lists_hold_their_experts_until_the_gpu_is_done() {
         .unwrap();
     let done = queue.commit(batch);
     drop(list);
-    assert_matches!(ask(&[2]), Err(Error::Pinned));
+    assert_matches!(ask(&[2]), Err(Error::Pinned(_)));
     gate.complete(Ok(()));
     done.wait_host().unwrap();
     ask(&[2, 3]).unwrap();
@@ -2495,7 +2511,7 @@ fn experts_that_the_gpu_cannot_find_are_not_taken() {
         [&picks, &x],
         &mut out,
     );
-    assert_matches!(got, Err(Error::Unsupported(_)));
+    assert_matches!(got, Err(Error::Capability(_)));
 }
 
 impl Stack {

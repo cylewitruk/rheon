@@ -17,6 +17,14 @@ use crate::{
     UsedStates, one_use, one_use_mut, passes_nothing,
 };
 
+/// Invalid attention access.
+#[derive(Debug, thiserror::Error)]
+pub enum AttentionError {
+    /// The layer cannot access the requested rows.
+    #[error("a layer that reads rows of a step that it has no access to")]
+    MissingAccess,
+}
+
 /// Attention, made of choices:
 ///
 /// | | Choice | Ready-made |
@@ -117,9 +125,7 @@ where
         let window = A::window(&params.reading);
         params.attend.widths()?;
         if effect == Effect::ReadsKept && A::read_the_step(&params.reading) {
-            return Err(Error::InvalidConfig(
-                "a layer that reads rows of a step that it has no access to".into(),
-            ));
+            return Err(Error::contract(AttentionError::MissingAccess));
         }
         A::check::<K::State>(
             &params.attend,

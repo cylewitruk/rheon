@@ -61,7 +61,6 @@ use std::{ops::Range, path::Path, sync::Arc};
 
 use kernels::Kernels;
 use memory::{Allocation, Raw, WORD};
-pub use memory::{Block, Pinned, Reserved};
 use noted::Sink;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
@@ -72,23 +71,44 @@ use rheon_core::{
 };
 use rheon_queue::{access, freed::Freed};
 
-pub use attend::{ReadForm, attend_picked_in};
+#[cfg(feature = "quant-mlx")]
+pub use affine::AffineError;
+pub use attend::{AttentionError, ReadForm, attend_picked_in};
 pub use awake::Awake;
-pub use base::{Format, Matrix, Stored, tiles};
+pub use base::{Format, Matrix, MatrixError, ProductError, SizeError, Stored, tiles};
+pub use blocks::BlockError;
+pub use choose::ChoiceError;
+pub use dispatch::{Grid, LaunchError, ValidationError};
+pub use escaped::EscapeError;
+pub use ffn::FeedForwardError;
 #[cfg(feature = "quant-fp")]
-pub use fp::{Form, product_in};
-pub use index::{PickForm, pick_best_in};
-pub use queue::{Queue, Ran, host_time};
+pub use fp::{BlockProductError, Form, product_in};
+pub use gated::StreamError;
+pub use index::{IndexError, PickForm, pick_best_in};
+pub use kernels::{CompileStage, KernelError};
+pub use memory::{AllocationError, Block, Pinned, Reserved};
+pub use moe::ExpertError;
+pub use products::RecordError;
+pub use queue::{CommandError, Queue, Ran, host_time};
 pub use rheon_core::host::{Completion, Signal};
+pub use routed::RouteError;
 
 // `MTLCreateSystemDefaultDevice` needs it.
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {}
 
+/// The Metal device could not be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum DeviceError {
+    /// There is no default Metal device.
+    #[error("no Metal device")]
+    Missing,
+}
+
 /// The architecture of the system's default GPU, as Metal names it, such as `applegpu_g16s`. Fails if there is none.
 pub fn architecture() -> Result<String> {
     let device =
-        MTLCreateSystemDefaultDevice().ok_or_else(|| Error::Backend("no Metal device".into()))?;
+        MTLCreateSystemDefaultDevice().ok_or_else(|| Error::backend(DeviceError::Missing))?;
     Ok(device.architecture().name().to_string())
 }
 
@@ -110,8 +130,8 @@ pub struct Backend {
 impl Backend {
     /// Creates the backend on the system's default device. Fails if there is none.
     pub fn new() -> Result<Self> {
-        let device = MTLCreateSystemDefaultDevice()
-            .ok_or_else(|| Error::Backend("no Metal device".into()))?;
+        let device =
+            MTLCreateSystemDefaultDevice().ok_or_else(|| Error::backend(DeviceError::Missing))?;
         Ok(Self {
             kernels: Arc::new(Kernels::new(device.clone())),
             ready: Arc::new(Ready::new(&device)),
@@ -397,11 +417,10 @@ impl Buffer {
     /// Overwrites the contents with `bytes`, once nothing uses them. Fails unless `bytes` fill the buffer exactly.
     pub fn overwrite(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.len() != self.0.len() {
-            return Err(Error::Shape(format!(
-                "{} bytes into a {}-byte buffer",
-                bytes.len(),
-                self.0.len()
-            )));
+            return Err(Error::mismatch(AllocationError::Write {
+                actual: bytes.len(),
+                expected: self.0.len(),
+            }));
         }
         self.0.write(0, bytes)
     }

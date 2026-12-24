@@ -11,18 +11,19 @@ use std::{
     },
 };
 
+use crate::{CaseError, Error, Result, RunError, parts::case_of};
 use memmap2::Mmap;
 use rheon_backend_cuda::WarpExperts;
 #[cfg(target_os = "macos")]
 use rheon_backend_metal::Ran;
 use rheon_bench::{
-    Engine, Error, Result, Times,
-    protocol::{self, Device, Hello, NotRun, Prepared},
+    Engine, Times,
+    protocol::{self, Device, Hello, Prepared},
 };
 use rheon_core::{
-    Backend, Batch as _, BatchId, CombineOrder, Completion as _, ExpertCatalog, ExpertKey,
-    ExpertStore, Experts, Picks, Priority, Queue as _, ReadBack, RecordArithmetic, Records,
-    TensorDesc, TensorView, WeightArithmetic,
+    Backend, Batch as _, BatchId, CombineOrder, Completion as _, Error as ExecutionError,
+    ExpertCatalog, ExpertKey, ExpertStore, Experts, Picks, Priority, Queue as _, ReadBack,
+    RecordArithmetic, Records, TensorDesc, TensorView, WeightArithmetic,
 };
 use rheon_experts::{OnDemand, Reader, SourceReader};
 use rheon_layers::{
@@ -36,10 +37,7 @@ use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, fused::task::Matrices}
 use rheon_weights_safetensors::{Safetensors, write};
 use serde_json::json;
 
-use crate::{
-    Case, KIND, PARTS, Trace,
-    files::{Stacked, told},
-};
+use crate::{Case, KIND, PARTS, Trace, files::Stacked};
 
 /// A backend that may say when its device ran a batch.
 pub trait Timed: Backend {
@@ -239,7 +237,7 @@ where
     X: Experts<Kind = Swiglu, Quant = Affine>,
     X::By: RunsExperts<B, X> + BenchProducts,
 {
-    fn load(&self, case: &Case, folder: &Path) -> rheon_core::Result<Ready<B, X>> {
+    fn load(&self, case: &Case, folder: &Path) -> Result<Ready<B, X>> {
         let path = folder.join("weights.safetensors");
         // SAFETY: the inputs are put in place whole, and nobody changes them.
         let source = Stacked(unsafe { Safetensors::map(&path) }?);
@@ -253,7 +251,8 @@ where
             arithmetic: SwigluArithmetic::DEFAULT,
         };
         X::By::check(&params)?;
-        let stored = AffineParams::new(case.weights.bits, case.weights.group)?;
+        let stored = AffineParams::new(case.weights.bits, case.weights.group)
+            .map_err(ExecutionError::capability)?;
         let format = Affine {
             default: Some(stored),
             overrides: BTreeMap::new(),
@@ -280,13 +279,12 @@ where
         let store = OnDemand::new(Arc::clone(&self.backend), slots, reader)?;
         for expert in 0..sizes.experts {
             let expert = u16::try_from(expert);
-            let expert = expert.map_err(|e| rheon_core::Error::InvalidConfig(e.to_string()))?;
+            let expert = expert.map_err(RunError::Expert)?;
             for lease in store.request(0, &[expert], Priority::Demand)? {
                 lease.loaded().wait_host()?;
             }
         }
-        let bad = |error: Error| rheon_core::Error::InvalidConfig(error.to_string());
-        let trace = Trace::read(folder).map_err(bad)?;
+        let trace = Trace::read(folder)?;
         let router = RouterParams {
             dtype: params.dtype,
             hidden: sizes.hidden,
@@ -296,15 +294,15 @@ where
             scale: 1.0,
             order: CombineOrder::ExpertId,
         };
-        let batches = trace.batches().map_err(bad)?;
+        let batches = trace.batches()?;
         let rows = batches.iter().map(|x| self.backend.upload(x));
         let rows = rows.collect::<rheon_core::Result<_>>()?;
-        let routes = (0..trace.samples).map(|id| {
-            let bytes = trace.route(id).map_err(bad)?;
+        let routes = (0..trace.samples).map(|id| -> Result<_> {
+            let bytes = trace.route(id)?;
             let view = TensorView::new(router.route(sizes.rows), &bytes)?;
-            self.backend.upload(&view)
+            Ok(self.backend.upload(&view)?)
         });
-        let routes = routes.collect::<rheon_core::Result<_>>()?;
+        let routes = routes.collect::<Result<_>>()?;
         let before = reads.load(Ordering::Relaxed);
         Ok(Ready {
             catalog,
@@ -326,15 +324,9 @@ where
         })
     }
 
-    fn run(
-        &self,
-        ready: &Ready<B, X>,
-        id: usize,
-        times: &mut Times,
-    ) -> rheon_core::Result<B::Buffer> {
+    fn run(&self, ready: &Ready<B, X>, id: usize, times: &mut Times) -> Result<B::Buffer> {
         let backend = &*self.backend;
-        let missing = || rheon_core::Error::InvalidConfig(format!("no sample {id}"));
-        let route = ready.routes.get(id).ok_or_else(missing)?;
+        let route = ready.routes.get(id).ok_or(RunError::Sample(id))?;
         let x = &ready.rows[ready.trace.batch(id)];
         // Only where they were asked for: they cost time.
         let mut part = Parts(self.timed.then_some(times));
@@ -358,7 +350,7 @@ where
                 &mut out,
             )?;
             let id = batch.id();
-            Ok::<_, rheon_core::Error>((batch, id, out))
+            Ok::<_, ExecutionError>((batch, id, out))
         })?;
         let done = part.of("hand over", || ready.queue.commit(batch));
         part.of("wait", || done.wait_host())?;
@@ -366,7 +358,7 @@ where
             times.device(B::ran(&ready.queue, id));
         }
         if ready.reads.load(Ordering::Relaxed) != ready.before {
-            return Err(rheon_core::Error::Unsupported("a load while timing"));
+            return Err(RunError::Load.into());
         }
         Ok(out)
     }
@@ -384,26 +376,18 @@ impl Parts<'_> {
     }
 }
 
-/// What of `case` this engine can't do.
-fn refused(case: &protocol::Case) -> Result<Case, NotRun> {
-    let no = |why: String| Err(NotRun { why });
-    if case.kind != KIND {
-        return no(format!("no {}", case.kind));
-    }
-    let said: Case = match serde_json::from_value(case.with.clone()) {
-        Ok(said) => said,
-        Err(error) => return no(error.to_string()),
-    };
+/// Reject arithmetic choices the engine does not implement.
+fn supported(said: &Case) -> Result<()> {
     for (what, known) in [
         (&said.formula, &["swiglu-1"][..]),
         (&said.combine, &["by-id-1"]),
         (&said.weight_rounding, &["stored", "rounded"]),
     ] {
         if !known.contains(&what.as_str()) {
-            return no(format!("no {what}"));
+            return Err(CaseError::Arithmetic(what.clone()).into());
         }
     }
-    Ok(said)
+    Ok(())
 }
 
 impl<B, X> Engine for RheonExperts<B, X>
@@ -412,6 +396,8 @@ where
     X: Experts<Kind = Swiglu, Quant = Affine>,
     X::By: RunsExperts<B, X> + BenchProducts,
 {
+    type Error = Error;
+
     fn hello(&self) -> Hello {
         let version = env!("CARGO_PKG_VERSION").to_owned();
         Hello {
@@ -421,14 +407,10 @@ where
         }
     }
 
-    fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
-        let said = refused(case)?;
-        let folder = case.inputs.as_deref().ok_or_else(|| NotRun {
-            why: "no inputs".into(),
-        })?;
-        let ready = self.load(&said, folder).map_err(|error| NotRun {
-            why: error.to_string(),
-        })?;
+    fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared> {
+        let (said, folder) = case_of(case, KIND)?;
+        supported(&said)?;
+        let ready = self.load(&said, folder)?;
         let layout = ready.catalog.size();
         let what = json!({
             "product": format!("{:?}", ready.arithmetic.at(0)),
@@ -450,8 +432,8 @@ where
     }
 
     fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
-        let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
-        let out = self.run(ready, id, times).map_err(told)?;
+        let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
+        let out = self.run(ready, id, times)?;
         if let Some(ready) = &mut self.ready {
             ready.out = Some((id, out));
         }
@@ -459,13 +441,13 @@ where
     }
 
     fn output(&mut self, id: usize, to: &Path) -> Result<()> {
-        let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+        let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
         let out = ready.out.as_ref().filter(|out| out.0 == id);
-        let (_, out) = out.ok_or_else(|| Error::new(format!("sample {id} wasn't the last")))?;
+        let (_, out) = out.ok_or(Error::Run(RunError::Stale(id)))?;
         let desc = TensorDesc::new(ready.params.dtype, [ready.trace.rows, ready.params.hidden]);
-        let bytes = self.backend.read_back(out).map_err(told)?;
-        let view = TensorView::new(desc, &bytes).map_err(told)?;
-        let file = write([("out", view)], &BTreeMap::new()).map_err(told)?;
+        let bytes = self.backend.read_back(out)?;
+        let view = TensorView::new(desc, &bytes)?;
+        let file = write([("out", view)], &BTreeMap::new())?;
         Ok(std::fs::write(to, file)?)
     }
 

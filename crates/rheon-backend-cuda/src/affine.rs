@@ -23,6 +23,81 @@ const MATMUL_TRANSPOSED: Family = Family::new(
     "affine_matmul_transposed_f32",
     "affine_matmul_transposed_bf16",
 );
+/// A CUDA affine record or projection cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum AffineError {
+    /// The scratch size overflowed.
+    #[error("packed row size overflow for {groups} groups of {inputs} inputs")]
+    Scratch {
+        /// Number of groups.
+        groups: usize,
+        /// Input count.
+        inputs: usize,
+    },
+    /// The scratch buffer cannot hold one row.
+    #[error("packed row needs {bytes} scratch bytes, budget is {budget}")]
+    Capacity {
+        /// Byte count.
+        bytes: usize,
+        /// Available scratch bytes.
+        budget: usize,
+    },
+    /// Packed projections require affine weights.
+    #[error("a packed projection without affine weights")]
+    Packed,
+    /// The tensors disagree with the matrix shape.
+    #[error("matrix declared {shape:?} holds {actual:?}")]
+    Shape {
+        /// Matrix dimensions.
+        shape: [usize; 2],
+        /// Supplied value.
+        actual: [usize; 2],
+    },
+    /// Scale and bias types disagree.
+    #[error("scales of {scales:?} and biases of {biases:?}")]
+    Types {
+        /// Scale type.
+        scales: DType,
+        /// Bias type.
+        biases: DType,
+    },
+    /// The tensors disagree with the paletted shape.
+    #[error("the tensors of a paletted matrix, as {shape:?}")]
+    Palette {
+        /// Matrix dimensions.
+        shape: [usize; 2],
+    },
+    /// The projection requires a quantized matrix.
+    #[error("an unquantized matrix isn't packed")]
+    Plain,
+    /// The palette index width is wrong.
+    #[error("palette declares {bits} bits but uses {actual}")]
+    Width {
+        /// Index width in bits.
+        bits: u8,
+        /// Supplied value.
+        actual: u8,
+    },
+    /// An affine matrix requires three tensors.
+    #[error("affine matrix has {actual} tensors, expected three")]
+    Count {
+        /// Supplied value.
+        actual: usize,
+    },
+    /// Too many groups for the palette decoder.
+    #[error("palettes of matrices past 2^32 groups")]
+    Groups,
+    /// This decoder requires paletted matrices.
+    #[error("matrices decoded are paletted")]
+    Decode,
+    /// Rounded weights require bf16 scales and activations.
+    #[error("rounded weights unless scales and activations are bf16")]
+    Rounded,
+    /// The product cannot read a palette directly.
+    #[error("paletted scales and biases read in place on CUDA")]
+    InPlace,
+}
+
 /// Embeddings of rows.
 pub const EMBED: Family = Family::new("affine_embed_f32", "affine_embed_bf16");
 
@@ -41,12 +116,13 @@ pub fn tiled(backend: &Backend, t: Element, arithmetic: WeightArithmetic, matrix
 fn capacity(budget: Option<usize>, rows: usize, groups: usize, inputs: usize) -> Result<usize> {
     let per_row = TensorDesc::new(DType::F32, [groups, inputs / fused::VALUES, fused::TERMS])
         .checked_byte_len()
-        .ok_or_else(|| Error::Shape("packed row size overflow".into()))?;
+        .ok_or_else(|| Error::mismatch(AffineError::Scratch { groups, inputs }))?;
     let capacity = budget.map_or(rows, |bytes| rows.min(bytes / per_row));
     if capacity == 0 && rows != 0 {
-        return Err(Error::Shape(format!(
-            "packed row needs {per_row} scratch bytes"
-        )));
+        return Err(Error::mismatch(AffineError::Capacity {
+            bytes: per_row,
+            budget: budget.unwrap_or_default(),
+        }));
     }
     Ok(capacity)
 }
@@ -66,9 +142,7 @@ pub fn projections(
     let mut held = Vec::with_capacity(groups * 3);
     for matrix in matrices {
         let Values::Affine(packed) = matrix.values() else {
-            return Err(Error::Unsupported(
-                "a packed projection without affine weights",
-            ));
+            return Err(Error::capability(AffineError::Packed));
         };
         let (first, second, packing) = packed.pairs();
         let parts = [&packed.values, first, second];
@@ -155,15 +229,16 @@ fn checked(
 ) -> Result<Kind> {
     let held = params.shape(weight, scales, biases)?;
     if held != shape {
-        return Err(Error::Shape(format!(
-            "a matrix said to be {shape:?} that holds {held:?}"
-        )));
+        return Err(Error::mismatch(AffineError::Shape {
+            shape,
+            actual: held,
+        }));
     }
     if scales.dtype != biases.dtype {
-        return Err(Error::Shape(format!(
-            "scales of {:?} and biases of {:?}",
-            scales.dtype, biases.dtype
-        )));
+        return Err(Error::mismatch(AffineError::Types {
+            scales: scales.dtype,
+            biases: biases.dtype,
+        }));
     }
     Kind::of(scales.dtype)
 }
@@ -178,9 +253,7 @@ fn checked_paletted(
 ) -> Result<(Kind, u8)> {
     let groups = TensorDesc::new(palette.dtype, [rows, cols / params.group_size()]);
     if params.shape(weight, &groups, &groups)? != shape {
-        return Err(Error::Shape(format!(
-            "the tensors of a paletted matrix, as {shape:?}"
-        )));
+        return Err(Error::mismatch(AffineError::Palette { shape }));
     }
     let width = palette::checked(palette, indices, offset, groups.numel())?;
     Ok((Kind::of(palette.dtype)?, width))
@@ -229,7 +302,7 @@ impl Packed {
                 (shape, weight, groups, kind, params)
             }
             AffineTensors::Dense(_) => {
-                return Err(Error::Shape("an unquantized matrix isn't packed".into()));
+                return Err(Error::mismatch(AffineError::Plain));
             }
         };
         let [rows, cols] = *shape;
@@ -357,10 +430,10 @@ impl Stored for AffineLayout {
                 let descs = [&weight.desc, &palette.desc, &indices.desc];
                 let (kind, held) = checked_paletted(descs, *params, 0, shape)?;
                 if held != *width {
-                    return Err(Error::Shape(format!(
-                        "indices of {width} bits for a palette {:?}",
-                        palette.desc
-                    )));
+                    return Err(Error::mismatch(AffineError::Width {
+                        bits: *width,
+                        actual: held,
+                    }));
                 }
                 let groups = Groups::Paletted {
                     palette: Place::new(record, palette)?,
@@ -370,7 +443,11 @@ impl Stored for AffineLayout {
                 };
                 (weight, groups, kind, params)
             }
-            _ => return Err(Error::Shape("a quantized matrix is three tensors".into())),
+            _ => {
+                return Err(Error::mismatch(AffineError::Count {
+                    actual: parts.len(),
+                }));
+            }
         };
         let [rows, cols] = shape;
         Ok(Matrix::new(
@@ -419,7 +496,7 @@ impl Stored for AffineLayout {
 /// `matrices`, whose scales and biases are a palette, decoded in one launch: each one's packed values as they are, and its scales and
 /// biases in scratch, of the size of each one's own.
 pub fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Result<Vec<Matrix>> {
-    let too_large = || Error::Shape("palettes of matrices past 2^32 groups".into());
+    let too_large = || Error::mismatch(AffineError::Groups);
     let (mut words, mut held, mut placed) = (Vec::new(), Vec::new(), Vec::new());
     let (mut len, mut most) = (0_usize, 1_usize);
     for matrix in matrices {
@@ -436,7 +513,7 @@ pub fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Res
             },
         ) = matrix.values()
         else {
-            return Err(Error::Shape("matrices decoded are paletted".into()));
+            return Err(Error::contract(AffineError::Decode));
         };
         let size = packed.kind.dtype().size_bytes();
         let groups = matrix.rows() * (matrix.cols() / packed.params.group_size());
@@ -475,7 +552,7 @@ pub fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Res
     let mut decoded = Vec::with_capacity(matrices.len());
     for (matrix, [scales, biases]) in matrices.iter().zip(placed) {
         let Values::Affine(packed) = matrix.values() else {
-            return Err(Error::Shape("matrices decoded are paletted".into()));
+            return Err(Error::contract(AffineError::Decode));
         };
         let place = |at| Place::at(Arc::clone(&scratch.0), at);
         let plain = Packed {
@@ -498,13 +575,13 @@ pub fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Res
 }
 
 /// Rounded weights where the scales or activations aren't `bf16`.
-const fn rounded() -> Error {
-    Error::Unsupported("rounded weights unless scales and activations are bf16")
+fn rounded() -> Error {
+    Error::capability(AffineError::Rounded)
 }
 
 /// Matrices whose scales and biases are a palette, read in place.
-const fn paletted() -> Error {
-    Error::Unsupported("paletted scales and biases read in place on CUDA")
+fn paletted() -> Error {
+    Error::capability(AffineError::InPlace)
 }
 
 #[cfg(test)]
@@ -530,7 +607,7 @@ mod tests {
         assert_eq!(fit(Some(9 * row)).unwrap(), 7);
         assert_eq!(fit(Some(3 * row - 1)).unwrap(), 2);
         assert_eq!(fit(Some(row)).unwrap(), 1);
-        assert_matches!(fit(Some(row - 1)), Err(Error::Shape(_)));
+        assert_matches!(fit(Some(row - 1)), Err(Error::Mismatch(_)));
         assert_eq!(capacity(Some(0), 0, 3, 256).unwrap(), 0);
     }
 
@@ -645,7 +722,7 @@ mod tests {
                     &mut rows,
                 )
             };
-            assert_matches!(got, Err(Error::Backend(_)), "{broken}");
+            assert_matches!(got, Err(Error::Operation(_)), "{broken}");
             assert_eq!(batch.steps.len(), before, "{broken}");
         }
     }

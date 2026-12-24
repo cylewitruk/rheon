@@ -9,7 +9,6 @@
 
 use std::{
     collections::BTreeMap,
-    error, fmt,
     path::{Path, PathBuf},
     result,
 };
@@ -18,33 +17,79 @@ use config::{Config, ConfigError, File, FileFormat, Map, Source, ValueKind};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-/// What went wrong, for a reader.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error(String);
+/// A settings layer could not be read, merged or validated.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A file failed to load.
+    #[error("{}: {source}", path.display())]
+    File {
+        /// Settings file.
+        path: PathBuf,
+        /// Failure in this layer.
+        source: Box<Error>,
+    },
+    /// A built-in TOML layer was invalid.
+    #[error("settings built in: {0}")]
+    BuiltIn(#[source] Box<Error>),
+    /// The configuration parser or merge failed.
+    #[error("{0}")]
+    Parse(#[from] ConfigError),
+    /// An override had no value.
+    #[error("{0:?} isn't path=value")]
+    Change(String),
+    /// An override named an invalid setting.
+    #[error("setting {path}: {source}")]
+    Path {
+        /// Override path.
+        path: String,
+        /// Parser failure.
+        source: Box<ConfigError>,
+    },
+    /// The root must be a table.
+    #[error("settings that are {0}, not a table")]
+    Table(Value),
+    /// A requested section was absent.
+    #[error("no section {0}")]
+    Missing(&'static str),
+    /// The resolved section could not be serialized.
+    #[error("{section}: {source}")]
+    Serialize {
+        /// Section name.
+        section: &'static str,
+        /// Serialization failure.
+        source: serde_json::Error,
+    },
+    /// A setting failed to deserialize.
+    #[error("setting {path}: {source}")]
+    Setting {
+        /// Full path through the layer.
+        path: String,
+        /// Original validation error.
+        source: serde_json::Error,
+    },
+    /// JSON cannot represent this number.
+    #[error("setting {path} is {value}")]
+    NonFinite {
+        /// Setting path.
+        path: String,
+        /// Nonfinite input.
+        value: f64,
+    },
+    /// The input exceeds the configuration number range.
+    #[error("{0} is too large")]
+    TooLarge(serde_json::Number),
+    /// The named setting has been retired.
+    #[error("{path} is gone: {reason}")]
+    Removed {
+        /// Former setting.
+        path: &'static str,
+        /// Where to specify this option now.
+        reason: &'static str,
+    },
+}
 
 /// A result of this crate.
 pub type Result<T, E = Error> = result::Result<T, E>;
-
-impl Error {
-    /// What a part that reads its section finds wrong there, such as a setting that is gone.
-    pub fn new(what: impl Into<String>) -> Self {
-        Self(what.into())
-    }
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl error::Error for Error {}
-
-impl From<ConfigError> for Error {
-    fn from(error: ConfigError) -> Self {
-        Self(error.to_string())
-    }
-}
 
 /// Settings that were read.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,7 +126,14 @@ impl Layers {
     pub fn set(self, path: &str, value: Value) -> Result<Self> {
         let value = plain(value)?;
         // Added as a layer, a path that isn't one would become a name.
-        drop(Config::builder().set_override(path, value.clone())?);
+        drop(
+            Config::builder()
+                .set_override(path, value.clone())
+                .map_err(|source| Error::Path {
+                    path: path.into(),
+                    source: Box::new(source),
+                })?,
+        );
         Ok(self.with(Layer::One(One(path.into(), value))))
     }
 
@@ -89,7 +141,7 @@ impl Layers {
     pub fn change(self, change: &str) -> Result<Self> {
         let (path, value) = change
             .split_once('=')
-            .ok_or_else(|| Error(format!("{change:?} isn't path=value")))?;
+            .ok_or_else(|| Error::Change(change.into()))?;
         self.set(path, json_or_text(value))
     }
 
@@ -124,7 +176,7 @@ impl Layers {
                 given,
                 read: BTreeMap::new(),
             }),
-            other => Err(Error(format!("settings that are {other}, not a table"))),
+            other => Err(Error::Table(other)),
         }
     }
 
@@ -136,16 +188,19 @@ impl Layers {
                 Layer::File(file) => {
                     merge(
                         &mut all,
-                        read(&File::from(file.as_path()), &file.display())?,
+                        read(&File::from(file.as_path())).map_err(|source| Error::File {
+                            path: file,
+                            source: Box::new(source),
+                        })?,
                     );
                 }
-                Layer::Toml(text) => merge(
-                    &mut all,
-                    read(
-                        &File::from_str(text, FileFormat::Toml),
-                        &"settings built in",
-                    )?,
-                ),
+                Layer::Toml(text) => {
+                    merge(
+                        &mut all,
+                        read(&File::from_str(text, FileFormat::Toml))
+                            .map_err(|error| Error::BuiltIn(Box::new(error)))?,
+                    );
+                }
                 Layer::One(one) => one.collect_to(&mut all)?,
             }
         }
@@ -226,10 +281,11 @@ impl Settings {
             mut settings,
             unread,
         } = strictly::<BTreeMap<String, S>>(&document)?;
-        let section =
-            (settings.remove(S::NAME)).ok_or_else(|| Error(format!("no section {}", S::NAME)))?;
-        let settings =
-            serde_json::to_value(&section).map_err(|e| Error(format!("{}: {e}", S::NAME)))?;
+        let section = (settings.remove(S::NAME)).ok_or(Error::Missing(S::NAME))?;
+        let settings = serde_json::to_value(&section).map_err(|source| Error::Serialize {
+            section: S::NAME,
+            source,
+        })?;
         let found = match self.read.remove(S::NAME) {
             Some(before) => before.and(Found { settings, unread }),
             None => Found { settings, unread },
@@ -307,7 +363,10 @@ pub fn strictly<T: DeserializeOwned>(value: &Value) -> Result<Read<T>> {
     let settings: result::Result<T, _> = serde_ignored::deserialize(layered, &mut note);
     match settings {
         Ok(settings) => Ok(Read { settings, unread }),
-        Err(error) => Err(Error(format!("setting {}: {error}", track.path()))),
+        Err(source) => Err(Error::Setting {
+            path: track.path().to_string(),
+            source,
+        }),
     }
 }
 
@@ -320,9 +379,9 @@ enum Layer {
     One(One),
 }
 
-fn read(source: &impl Source, name: &dyn fmt::Display) -> Result<config::Value> {
+fn read(source: &impl Source) -> Result<config::Value> {
     let table = config::Value::from(source.collect()?);
-    check_numbers(&table, &mut Vec::new()).map_err(|e| Error(format!("{name}: {e}")))?;
+    check_numbers(&table, &mut Vec::new())?;
     Ok(table)
 }
 
@@ -343,9 +402,10 @@ fn merge(under: &mut config::Value, over: config::Value) {
 /// Fails on a number that JSON doesn't have, which would become nothing.
 fn check_numbers<'a>(value: &'a config::Value, path: &mut Vec<&'a str>) -> Result<()> {
     match &value.kind {
-        ValueKind::Float(v) if !v.is_finite() => {
-            Err(Error(format!("setting {} is {v}", path.join("."))))
-        }
+        ValueKind::Float(v) if !v.is_finite() => Err(Error::NonFinite {
+            path: path.join("."),
+            value: *v,
+        }),
         ValueKind::Table(table) => table.iter().try_for_each(|(name, value)| {
             path.push(name);
             check_numbers(value, path)?;
@@ -384,7 +444,7 @@ fn plain(value: Value) -> Result<config::Value> {
             (Some(v), ..) => v.into(),
             (_, Some(v), _) => v.into(),
             (.., Some(v)) => v.into(),
-            _ => return Err(Error(format!("{n} is too large"))),
+            _ => return Err(Error::TooLarge(n)),
         },
         Value::String(v) => v.into(),
         Value::Array(v) => ValueKind::Array(v.into_iter().map(plain).collect::<Result<_>>()?),
@@ -399,7 +459,7 @@ fn plain(value: Value) -> Result<config::Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, fs};
+    use std::{assert_matches, collections::BTreeMap, fs};
 
     use serde::Deserialize;
     use serde_json::json;
@@ -537,13 +597,11 @@ mod tests {
     #[test]
     fn nothing_is_converted() {
         for value in [json!(2.7), json!("3"), json!(true), json!(-1), json!(null)] {
-            let error = files(TOML, &json!({ "count": value }))
-                .unwrap_err()
-                .to_string();
-            assert!(error.starts_with("setting count: "), "{error}");
+            let error = files(TOML, &json!({ "count": value })).unwrap_err();
+            assert_matches!(error, Error::Setting { path, .. } if path == "count");
         }
         let error = files(TOML, &json!({"list": [{"name": "a"}, {"name": 1}]})).unwrap_err();
-        assert!(error.to_string().contains("list[1].name"), "{error}");
+        assert_matches!(error, Error::Setting { path, .. } if path == "list[1].name");
         let large = toml()
             .set("large", json!(u64::MAX))
             .unwrap()
@@ -572,9 +630,18 @@ mod tests {
     }
 
     #[test]
+    fn a_parse_failure_is_distinct_from_an_invalid_setting() {
+        assert_matches!(
+            Layers::new().toml("[").read::<Settings>(),
+            Err(Error::BuiltIn(source)) if matches!(*source,Error::Parse(_))
+        );
+        assert_matches!(toml().set("count", json!(false)).unwrap().read::<Settings>(), Err(Error::Setting { path, .. }) if path == "count");
+    }
+
+    #[test]
     fn a_change_of_no_path_is_an_error() {
         for path in ["list[0.name", "a..b", ""] {
-            assert!(toml().set(path, json!(1)).is_err(), "{path}");
+            assert_matches!(toml().set(path, json!(1)), Err(Error::Path { path: p, .. }) if p == path);
         }
         let variables = [("RHEON_A[", "1")].map(|(k, v)| (k.into(), v.into()));
         assert!(Layers::new().environment("RHEON_", variables).is_err());
@@ -643,19 +710,13 @@ mod tests {
         // Not given, it has its defaults, or names what has none.
         let mut none = Layers::new().settings().unwrap();
         assert_eq!(none.section::<Kept>().unwrap(), Kept::default());
-        let error = none.section::<Room>().unwrap_err().to_string();
-        assert!(
-            error.contains("store") && error.contains("`gib`"),
-            "{error}"
-        );
+        let error = none.section::<Room>().unwrap_err();
+        assert_matches!(error, Error::Setting { path, .. } if path == "store");
         assert_eq!(none.unread(), [""; 0]);
         // Nothing is converted, and the whole path is named.
         let wrong = Layers::new().change("store.gib=2.5").unwrap();
         let error = wrong.settings().unwrap().section::<Room>().unwrap_err();
-        assert!(
-            error.to_string().starts_with("setting store.gib: "),
-            "{error}"
-        );
+        assert_matches!(error, Error::Setting { path, .. } if path == "store.gib");
     }
 
     #[test]
@@ -717,11 +778,14 @@ mod tests {
     #[test]
     fn a_number_that_json_has_not_is_an_error() {
         for (line, what) in [
-            ("share = nan", "share is NaN"),
-            ("inner = { a = [1, inf] }", "inner.a is inf"),
+            ("share = nan", "share"),
+            ("inner = { a = [1, inf] }", "inner.a"),
         ] {
             let error = files(&format!("count = 1\n{line}"), &json!({})).unwrap_err();
-            assert!(error.to_string().contains(what), "{error}");
+            let Error::File { source, .. } = error else {
+                panic!("expected a file error, got {error}");
+            };
+            assert_matches!(*source, Error::NonFinite { path, value } if path == what && !value.is_finite());
         }
     }
 
@@ -731,6 +795,6 @@ mod tests {
             .file(Path::new("no/such.json"))
             .read::<Settings>()
             .unwrap_err();
-        assert!(error.to_string().contains("no/such.json"), "{error}");
+        assert_matches!(error, Error::File { path, source } if path == Path::new("no/such.json") && matches!(*source, Error::Parse(_)));
     }
 }

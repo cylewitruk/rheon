@@ -30,8 +30,136 @@ use rheon_transport::{Lengths, Requests};
 use crate::{
     Acknowledged, Mark, Marks, Placement, Sent,
     landing::{Copied, Exchange},
+    of_rank,
     request::{counted, needed, pack, pack_into, packed_len},
 };
+
+/// A serving rank cannot observe the inputs its guesser requires.
+#[derive(Debug, thiserror::Error)]
+pub enum ObservationError {
+    /// Peers have already been installed.
+    #[error("the other ranks' guessers, told twice")]
+    Repeated,
+    /// The peer requires the complete route.
+    #[error(
+        "rank {peer}'s guesser needs each layer's whole route, which a rank that serves isn't sent"
+    )]
+    Whole {
+        /// Remote rank.
+        peer: u16,
+    },
+    /// The peer needs router inputs.
+    #[error(
+        "rank {peer}'s guesser needs layer {layer}'s router rows, which its requests don't carry"
+    )]
+    Rows {
+        /// Remote rank.
+        peer: u16,
+        /// Layer index.
+        layer: u16,
+    },
+    /// Expert and router rows differ.
+    #[error("layer {layer}'s router reads rows of {rows:?}, which aren't its experts' {experts:?}")]
+    Layout {
+        /// Layer index.
+        layer: u16,
+        /// Router input layout.
+        rows: Activations,
+        /// Expert input layout, if declared.
+        experts: Option<Activations>,
+    },
+    /// The peer cannot score the rows.
+    #[error(
+        "rank {peer}'s guesser can't score layer {layer}'s router rows, {width} wide, of {dtype:?}"
+    )]
+    Score {
+        /// Remote rank.
+        peer: u16,
+        /// Layer index.
+        layer: u16,
+        /// Row width.
+        width: usize,
+        /// Element type.
+        dtype: DType,
+    },
+    /// No router describes the input.
+    #[error(
+        "layer {layer}'s route comes from no router whose model says what rows it reads, which its guesser must be shown"
+    )]
+    Undescribed {
+        /// Layer index.
+        layer: u16,
+    },
+}
+
+/// The expert block is incompatible with the requested split.
+#[derive(Debug, thiserror::Error)]
+pub enum SplitError {
+    /// Too many ranks to address.
+    #[error("too many ranks")]
+    Ranks,
+    /// An expert block was required.
+    #[error("a block of experts")]
+    Block,
+    /// Training a split stateful block is unsupported.
+    #[error("training a block of experts that uses a state, split over ranks")]
+    State,
+    /// Training a split sum with a shared expert is unsupported.
+    #[error("training a block of experts with a shared expert in their sum, split over ranks")]
+    Shared,
+    /// Dispatch or combine is missing.
+    #[error("a split block of experts without its dispatch or combine")]
+    Incomplete,
+    /// No part consumes the pick set.
+    #[error("a pick set no part of a split block runs")]
+    Unused,
+    /// The model has no experts.
+    #[error("a model without experts")]
+    Empty,
+    /// The split belongs to a different placement.
+    #[error("a split of another placement")]
+    Placement,
+    /// A local expert block was expected.
+    #[error("a rank's own experts")]
+    Local,
+    /// An exchange block was expected.
+    #[error("an exchange")]
+    Exchange,
+    /// The sum has no inputs.
+    #[error("a sum of experts")]
+    Sum,
+    /// The block belongs to another rank.
+    #[error("a block of somebody else's")]
+    Foreign,
+}
+
+/// An expert exchange could not be performed.
+#[derive(Debug, thiserror::Error)]
+pub enum ExchangeError {
+    /// The same exchange was claimed twice.
+    #[error("a second claim")]
+    Claim,
+    /// The reply has the wrong size.
+    #[error("a reply of {got} bytes for {len}")]
+    Reply {
+        /// Observed value.
+        got: usize,
+        /// Requested length.
+        len: usize,
+    },
+    /// The peer has no link.
+    #[error("no link to rank {peer}")]
+    Link {
+        /// Remote rank.
+        peer: u16,
+    },
+    /// The request exceeds the message format.
+    #[error("a request too large to send")]
+    Length,
+    /// The request does not fit the reserved buffer.
+    #[error("a request that doesn't fit its bytes")]
+    Packing,
+}
 
 /// How long a rank waits for another's reply.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -154,13 +282,13 @@ where
                     let (link, mut ticket) = (&links[&peer], Some(job.ticket));
                     // Straight into the rows the step reads.
                     let outcome = job.writer.write_with(0, job.len, |into| {
-                        let ticket = ticket.take().ok_or(Error::Unsupported("a second claim"))?;
+                        let ticket = ticket.take().ok_or(Error::contract(ExchangeError::Claim))?;
                         let got = link.wait(ticket, into, Some(job.until))?;
                         if got == into.len() {
                             Ok(())
                         } else {
                             let len = into.len();
-                            Err(Error::Shape(format!("a reply of {got} bytes for {len}")))
+                            Err(Error::mismatch(ExchangeError::Reply { got, len }))
                         }
                     });
                     // Every ticket is claimed, even one whose rows couldn't be written.
@@ -225,8 +353,7 @@ where
     /// Keeps what the other ranks acknowledged of their guessers, and what each layer's experts read: each plan's layers are checked
     /// against them from now on. Before, no other rank's guesser is checked. Only once.
     pub fn told(&self, peers: Peers) -> Result<()> {
-        (self.peers.set(peers))
-            .map_err(|_| Error::InvalidConfig("the other ranks' guessers, told twice".into()))
+        (self.peers.set(peers)).map_err(|_| Error::contract(ObservationError::Repeated))
     }
 
     /// Exchanges that could have landed, but were copied as another peer's reply of the same layer landed: one lands a combine.
@@ -292,8 +419,7 @@ where
                 stage.params.clone_from(&moe.params);
                 stage
             };
-            let count =
-                u16::try_from(parts).map_err(|_| Error::InvalidConfig("too many ranks".into()))?;
+            let count = u16::try_from(parts).map_err(|_| Error::request(SplitError::Ranks))?;
             let mut stages = vec![stage(
                 Block::Dispatch {
                     layer,
@@ -408,9 +534,7 @@ where
 
         // Whole routes, which only the rank that routes has.
         if let Some((peer, ..)) = others().find(|(_, a, _)| a.observing.picks == Need::Required) {
-            return Err(Error::InvalidConfig(format!(
-                "rank {peer}'s guesser needs each layer's whole route, which a rank that serves isn't sent"
-            )));
+            return Err(Error::request(ObservationError::Whole { peer }));
         }
 
         // The router's rows, looked for only where a guesser needs them.
@@ -437,21 +561,22 @@ where
         // The others': their requests carry the experts' rows, the router's only where they are the same.
         for (peer, acknowledged, peers) in others().filter(reading) {
             let Observed::X(rows) = observed else {
-                return Err(Error::InvalidConfig(format!(
-                    "rank {peer}'s guesser needs layer {layer}'s router rows, which its requests don't carry"
-                )));
+                return Err(Error::request(ObservationError::Rows { peer, layer }));
             };
             if peers.rows.get(&layer) != Some(&rows) {
-                return Err(Error::InvalidConfig(format!(
-                    "layer {layer}'s router reads rows of {rows:?}, which aren't its experts' {:?}",
-                    peers.rows.get(&layer)
-                )));
+                return Err(Error::request(ObservationError::Layout {
+                    layer,
+                    rows,
+                    experts: peers.rows.get(&layer).copied(),
+                }));
             }
             if acknowledged.refused.contains(&layer) {
-                return Err(Error::InvalidConfig(format!(
-                    "rank {peer}'s guesser can't score layer {layer}'s router rows, {} wide, of {:?}",
-                    rows.width, rows.dtype
-                )));
+                return Err(Error::request(ObservationError::Score {
+                    peer,
+                    layer,
+                    width: rows.width,
+                    dtype: rows.dtype,
+                }));
             }
         }
 
@@ -485,9 +610,7 @@ fn router_rows<B: Backend>(
 
 /// Why a guesser can't be shown `layer`'s router rows: no router that says what it reads routes it.
 fn undescribed(layer: u16) -> Error {
-    Error::InvalidConfig(format!(
-        "layer {layer}'s route comes from no router whose model says what rows it reads, which its guesser must be shown"
-    ))
+    Error::request(ObservationError::Undescribed { layer })
 }
 
 /// The rows, the route, and the shared expert's outputs if they are a term of the sum (`in_sum`), of block of experts `moe`. Refuses,
@@ -500,17 +623,13 @@ fn operands(
     let operands = match moe.inputs[..] {
         [x, route] if !in_sum => (x, route, None),
         [x, route, term] if in_sum => (x, route, Some(term)),
-        _ => return Err(Error::InvalidConfig("a block of experts".into())),
+        _ => return Err(Error::contract(SplitError::Block)),
     };
     if trains && !moe.states.is_empty() {
-        return Err(Error::Unsupported(
-            "training a block of experts that uses a state, split over ranks",
-        ));
+        return Err(Error::capability(SplitError::State));
     }
     if trains && in_sum {
-        return Err(Error::Unsupported(
-            "training a block of experts with a shared expert in their sum, split over ranks",
-        ));
+        return Err(Error::capability(SplitError::Shared));
     }
     Ok(operands)
 }
@@ -521,7 +640,7 @@ fn carry(moe: &Stage, stages: &mut [Stage], trains: bool) -> Result<Option<Fragm
     let (&[x, route, ..], &[into_x, into_route, ..]) =
         (&moe.inputs[..], &moe.grads.differentiable[..])
     else {
-        return Err(Error::InvalidConfig("a block of experts".into()));
+        return Err(Error::contract(SplitError::Block));
     };
     for stage in &mut *stages {
         match stage.block {
@@ -579,9 +698,7 @@ fn fragment(
         .iter()
         .find(|s| matches!(s.block, Block::Dispatch { .. }));
     let (Some(combine), Some(dispatch)) = (combine, dispatch) else {
-        return Err(Error::InvalidConfig(
-            "a split block of experts without its dispatch or combine".into(),
-        ));
+        return Err(Error::contract(SplitError::Incomplete));
     };
     let gradient = FragmentInput::Gradient(combine.outputs[0]);
     let mut parts = Vec::new();
@@ -599,16 +716,13 @@ fn fragment(
                 matches!(s.block, Block::MoeLocal { .. } | Block::Exchange { .. })
                     && s.inputs[1] == picks
             })
-            .ok_or_else(|| {
-                Error::InvalidConfig("a pick set no part of a split block runs".into())
-            })?;
+            .ok_or_else(|| Error::contract(SplitError::Unused))?;
         let mut kinds = Vec::new();
         let mut outputs = Vec::new();
         gather_kinds.push(Picks);
         gather.push(FragmentInput::Saved(picks));
         for (k, kind) in gives.iter().enumerate() {
-            let local = u32::try_from(2 * n + k)
-                .map_err(|_| Error::InvalidConfig("too many ranks".into()))?;
+            let local = u32::try_from(2 * n + k).map_err(|_| Error::request(SplitError::Ranks))?;
             kinds.push(*kind);
             outputs.push(FragmentOutput::Local(local));
             gather_kinds.push(*kind);
@@ -697,9 +811,7 @@ where
     Y::By: RunsExperts<B, Y>,
 {
     fn layer(&self, layer: u16) -> Result<&LayerExperts<Y>> {
-        let experts = self
-            .experts
-            .ok_or(Error::Unsupported("a model without experts"))?;
+        let experts = self.experts.ok_or(Error::capability(SplitError::Empty))?;
         experts.layer(layer)
     }
 
@@ -720,7 +832,7 @@ where
         let placement = &self.pass.placement;
         let peers = placement.peers(layer);
         if 1 + peers.len() != stage.outputs.len() {
-            return Err(Error::InvalidConfig("a split of another placement".into()));
+            return Err(Error::request(SplitError::Placement));
         }
         // This rank's picks first, then each peer's, each in expert order.
         let mut sets = vec![Vec::new(); stage.outputs.len()];
@@ -758,7 +870,7 @@ where
         let (x, picks, apart) = match (&stage.inputs[..], observed) {
             (&[x, picks], Observed::No | Observed::X(_)) => (x, picks, None),
             (&[x, picks, apart], Observed::Apart(rows)) => (x, picks, Some((apart, rows))),
-            _ => return Err(Error::InvalidConfig("a rank's own experts".into())),
+            _ => return Err(Error::contract(SplitError::Local)),
         };
         let records = self.layer(layer)?;
         let params = records.params();
@@ -771,9 +883,11 @@ where
         // many.
         let shown = match (observed, apart) {
             (Observed::X(rows), _) if rows != activations => {
-                return Err(Error::InvalidConfig(format!(
-                    "layer {layer}'s router reads rows of {rows:?}, which aren't its experts' {activations:?}"
-                )));
+                return Err(Error::request(ObservationError::Layout {
+                    layer,
+                    rows,
+                    experts: Some(activations),
+                }));
             }
             (Observed::X(rows), _) => Some((x, rows)),
             (_, Some((apart, rows))) => {
@@ -826,7 +940,7 @@ where
         cx: &mut LowerCx<'_, B, T>,
     ) -> Result<()> {
         let [x, picks] = stage.inputs[..] else {
-            return Err(Error::InvalidConfig("an exchange".into()));
+            return Err(Error::contract(SplitError::Exchange));
         };
         let picks = cx.values.picks(picks)?;
         let activations = Y::Kind::activations(self.layer(layer)?.params());
@@ -842,7 +956,7 @@ where
         let (Some(link), Some(replies)) =
             (self.pass.links.get(&peer), self.pass.replies.get(&peer))
         else {
-            return Err(Error::InvalidConfig(format!("no link to rank {peer}")));
+            return Err(Error::contract(ExchangeError::Link { peer }));
         };
         let begun = Instant::now();
         if M::LANDS {
@@ -856,7 +970,7 @@ where
         // The route is on the host, so the rows it was made from are done.
         let pack = |x: &[u8]| pack(layer, arithmetic, picks, x);
         let asked = (self.pass.backend.read_with(cx.values.buffer(x)?, pack)?)
-            .ok_or_else(|| Error::Shape("a request too large to send".into()))?;
+            .ok_or_else(|| Error::mismatch(ExchangeError::Length))?;
         let (signal, completion) = self.pass.backend.host_completion()?;
         let writer = rows.writer();
         let until = Instant::now() + PATIENCE;
@@ -881,7 +995,11 @@ where
         (replies.lock().unwrap_or_else(PoisonError::into_inner))
             .send(Job::Copied(job))
             .map_err(|_| {
-                Error::InvalidConfig(format!("the thread of rank {peer}'s replies has ended"))
+                of_rank(
+                    usize::from(peer),
+                    "receive expert replies",
+                    Error::WorkerLost,
+                )
             })?;
         (self.waits.lock().unwrap_or_else(PoisonError::into_inner))
             .insert(stage.outputs[0], completion);
@@ -901,7 +1019,7 @@ where
     ) -> Result<Option<B::Buffer>> {
         let activations = Y::Kind::activations(self.layer(layer)?.params());
         let request = packed_len(arithmetic, picks.picks.len(), x.byte_len())
-            .ok_or_else(|| Error::Shape("a request too large to send".into()))?;
+            .ok_or_else(|| Error::mismatch(ExchangeError::Length))?;
         let lengths = Lengths {
             request,
             reply: activations.rows(picks.picks.len()).byte_len(),
@@ -919,7 +1037,7 @@ where
         let submitted = self.pass.backend.read_with(x, |x| {
             let pack = |into: &mut [u8]| {
                 pack_into(into, layer, arithmetic, picks, x)
-                    .ok_or_else(|| Error::Shape("a request that doesn't fit its bytes".into()))
+                    .ok_or_else(|| Error::contract(ExchangeError::Packing))
             };
             M::submit(link, u64::from(layer), lengths, pack, Some(until))
         })??;
@@ -944,7 +1062,11 @@ where
         (replies.lock().unwrap_or_else(PoisonError::into_inner))
             .send(job)
             .map_err(|_| {
-                Error::InvalidConfig(format!("the thread of rank {peer}'s replies has ended"))
+                of_rank(
+                    usize::from(peer),
+                    "receive expert replies",
+                    Error::WorkerLost,
+                )
             })?;
         landed.insert(out, (layer, peer, placed));
         // The exchange's output is only a name here: the combine reads what landed.
@@ -964,14 +1086,14 @@ where
         let (&route, sets) = stage
             .inputs
             .split_first()
-            .ok_or_else(|| Error::InvalidConfig("a sum of experts".into()))?;
+            .ok_or_else(|| Error::contract(SplitError::Sum))?;
         // A shared expert's outputs in the sum come last.
         let shared = match stage.block {
             Block::Combine { shared: true, .. } => Some(
                 *stage
                     .inputs
                     .last()
-                    .ok_or_else(|| Error::InvalidConfig("a sum of experts".into()))?,
+                    .ok_or_else(|| Error::contract(SplitError::Sum))?,
             ),
             _ => None,
         };
@@ -1084,7 +1206,7 @@ where
                 arithmetic,
             } => self.exchange((*layer, *peer), arithmetic, stage, cx),
             Block::Combine { layer, .. } => self.combine(*layer, stage, cx),
-            _ => Err(Error::Unsupported("a block of somebody else's")),
+            _ => Err(Error::capability(SplitError::Foreign)),
         }
     }
 }

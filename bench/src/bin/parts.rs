@@ -4,8 +4,10 @@
 
 use std::{path::Path, process::ExitCode};
 
-use bench_experts::{copies, fp, latent, mix, read, scan, table, weighted};
-use rheon_bench::{Error, Result, protocol};
+use bench_experts::{
+    CaseError, Error, Result, copies, fp, latent, mix, read, scan, table, weighted,
+};
+use rheon_bench::protocol;
 use serde_json::from_value;
 
 mod kind;
@@ -26,7 +28,7 @@ fn generate(case: &protocol::Case, folder: &Path) -> Result<()> {
             let (said, samples) = generated(case)?;
             table::generate(&said, samples, folder)
         }
-        other => Err(Error::new(format!("no kind {other}"))),
+        other => Err(Error::Case(CaseError::Kind(other.into()))),
     }
 }
 
@@ -35,7 +37,7 @@ fn check(case: protocol::Case, limit: f64, list: &[protocol::Output]) -> Result<
     let folder = case
         .inputs
         .as_deref()
-        .ok_or_else(|| Error::new("no inputs"))?;
+        .ok_or(Error::Case(CaseError::Inputs))?;
     match case.kind.as_str() {
         copies::KIND => copies::check(&from_value(case.with)?, folder, list),
         fp::KIND => fp::check(&from_value(case.with)?, folder, list),
@@ -45,7 +47,7 @@ fn check(case: protocol::Case, limit: f64, list: &[protocol::Output]) -> Result<
         scan::KIND => scan::check(&from_value(case.with)?, folder, list, limit),
         table::KIND => table::check(&from_value(case.with)?, folder, list),
         weighted::KIND => weighted::check(&from_value(case.with)?, folder, list, limit),
-        other => Err(Error::new(format!("no kind {other}"))),
+        other => Err(Error::Case(CaseError::Kind(other.into()))),
     }
 }
 

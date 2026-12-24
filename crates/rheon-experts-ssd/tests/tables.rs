@@ -2,10 +2,11 @@
 
 #![cfg(unix)]
 
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{assert_matches, collections::BTreeMap, fs, io, path::PathBuf};
 
 use rheon_core::{DType, GatherRows as _, TableRows, TensorDesc, TensorView};
-use rheon_experts_ssd::{DiskRows, Reading};
+use rheon_experts_ssd::{DiskRows, GatherError, Reading, TableError};
+use rheon_testing::cause;
 use rheon_weights_safetensors::write;
 
 /// Bytes of a row: 64 `bf16` values.
@@ -173,7 +174,15 @@ fn rows_past_the_table_and_failing_reads_fail() {
         .unwrap();
     file.set_len(100).unwrap();
     let mut out = vec![0; ROW];
-    assert!(table.gather(&[15]).unwrap().finish(&mut out).is_err());
+    let error = table.gather(&[15]).unwrap().finish(&mut out).unwrap_err();
+    assert_matches!(
+        cause::<GatherError>(&error),
+        GatherError::Read { row: 15, .. }
+    );
+    assert_eq!(
+        cause::<io::Error>(&error).kind(),
+        io::ErrorKind::UnexpectedEof
+    );
 }
 
 #[test]
@@ -195,8 +204,10 @@ fn shards_unlike_each_other_are_refused() {
         threads: 1,
         budget: 0,
     };
-    assert!(DiskRows::open(&folder.0, &[names[0].clone(), "odd".into()], reading).is_err());
-    assert!(DiskRows::open(&folder.0, &["missing".into()], reading).is_err());
+    let error = DiskRows::open(&folder.0, &[names[0].clone(), "odd".into()], reading).unwrap_err();
+    assert_matches!(cause::<TableError>(&error),TableError::Incompatible{name,..} if name=="odd");
+    let error = DiskRows::open(&folder.0, &["missing".into()], reading).unwrap_err();
+    assert_matches!(cause::<TableError>(&error),TableError::Missing{name,path} if name=="missing" && path==&folder.0);
 }
 
 #[test]

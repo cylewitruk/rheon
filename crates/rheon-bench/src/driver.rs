@@ -14,7 +14,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    CaseSettings, Error, Result, Settings, VERSION, host,
+    CaseSettings, Error, ProtocolError, Result, RunError, Settings, VERSION, error, host,
     process::{self, Running},
     protocol::{Case, Hello, Prepared, Ran, Reply, Request, Verdict},
     report,
@@ -154,21 +154,18 @@ impl Driver<'_> {
         Running::start(&engine.command, &engine.env, self.timeout())
     }
 
-    /// Starts `engine` and gets it ready for `case`. `Err` is how it stands then.
-    fn ready(&self, engine: &str, case: &Case) -> Result<(Running, Hello, Prepared), Standing> {
-        let failed = |error: Error| Standing::Failed {
-            why: error.to_string(),
-        };
-        let mut running = self.start(engine).map_err(failed)?;
-        let hello = match running.ask(&Request::Hello).map_err(failed)? {
+    /// Starts `engine` and gets it ready for `case`.
+    fn ready(&self, engine: &str, case: &Case) -> Result<(Running, Hello, Prepared)> {
+        let mut running = self.start(engine)?;
+        let hello = match running.ask(&Request::Hello)? {
             Reply::Hello(hello) => hello,
-            other => return Err(failed(unexpected(&other))),
+            other => return Err(unexpected(other)),
         };
         let case = case.clone();
-        match running.ask(&Request::Prepare { case }).map_err(failed)? {
+        match running.ask(&Request::Prepare { case })? {
             Reply::Prepared(prepared) => Ok((running, hello, prepared)),
-            Reply::NotRun(not_run) => Err(Standing::NotRun { why: not_run.why }),
-            other => Err(failed(unexpected(&other))),
+            Reply::NotRun(not_run) => Err(ProtocolError::NotRun(not_run.why).into()),
+            other => Err(unexpected(other)),
         }
     }
 
@@ -176,7 +173,13 @@ impl Driver<'_> {
     fn enter(&self, engine: &str, at: usize, settings: &CaseSettings, case: &Case) -> Entered {
         let (mut running, hello, prepared) = match self.ready(engine, case) {
             Ok(ready) => ready,
-            Err(standing) => {
+            Err(error) => {
+                let standing = match error {
+                    Error::Protocol(ProtocolError::NotRun(why)) => Standing::NotRun { why },
+                    other => Standing::Failed {
+                        why: other.to_string(),
+                    },
+                };
                 return Entered {
                     hello: None,
                     prepared: None,
@@ -215,36 +218,36 @@ impl Driver<'_> {
         let folder = format!("{at}-{}", number.unwrap_or_default());
         let folder = self.to.join("outputs").join(folder);
         let kept = folder.join("kept");
-        fs::create_dir_all(&kept)?;
+        fs::create_dir_all(&kept).map_err(error::file(&kept))?;
         let request = Request::Check {
             samples: settings.samples,
             keep: keep.clone(),
-            to: fs::canonicalize(&kept)?,
+            to: fs::canonicalize(&kept).map_err(error::file(&kept))?,
         };
         let outputs = match running.ask(&request)? {
             Reply::Checked { outputs } => outputs,
-            other => return Err(unexpected(&other)),
+            other => return Err(unexpected(other)),
         };
         let mut ids: Vec<usize> = outputs.iter().map(|o| o.id).collect();
         ids.sort_unstable();
         let mut asked = keep;
         asked.sort_unstable();
         if ids != asked {
-            return Err(Error::new(format!(
-                "outputs of samples {ids:?}, not {asked:?}"
-            )));
+            return Err(RunError::Outputs {
+                actual: ids,
+                expected: asked,
+            }
+            .into());
         }
         if let Some(lost) = outputs.iter().find(|o| !o.file.is_file()) {
-            let file = lost.file.display();
-            return Err(Error::new(format!("no output in {file}")));
+            return Err(RunError::Missing(lost.file.clone()).into());
         }
         let file = folder.join("case.json");
-        fs::write(&file, serde_json::to_vec_pretty(case)?)?;
+        write_json(&file, case)?;
         let list = folder.join("outputs.json");
-        fs::write(&list, serde_json::to_vec_pretty(&outputs)?)?;
+        write_json(&list, &outputs)?;
         let said = process::output(check, &[&file, &list], self.timeout())?;
-        let verdict: Verdict = serde_json::from_slice(&said)
-            .map_err(|e| Error::from(e).during("a verdict that can't be read"))?;
+        let verdict: Verdict = serde_json::from_slice(&said).map_err(ProtocolError::Verdict)?;
         Ok(if verdict.right {
             Standing::Right { verdict }
         } else {
@@ -260,37 +263,33 @@ impl Driver<'_> {
         case: &Case,
         half: &mut Half,
     ) -> Result<Ran> {
-        let (mut running, hello, prepared) = self.ready(engine, case).map_err(|standing| {
-            Error::new(match standing {
-                Standing::NotRun { why } | Standing::Failed { why } => why,
-                other => format!("{other:?}"),
-            })
-        })?;
+        let (mut running, hello, prepared) = self.ready(engine, case)?;
         half.hello = Some(hello);
         half.prepared = Some(prepared);
         let checked = &entered.engines[engine];
         if (&half.hello, &half.prepared) != (&checked.hello, &checked.prepared) {
-            return Err(Error::new("it isn't, or doesn't run, what was checked"));
+            return Err(RunError::Changed.into());
         }
         let samples = entered.case.samples;
         let ran = match running.ask(&Request::Run { samples })? {
             Reply::Ran(ran) => ran,
-            other => return Err(unexpected(&other)),
+            other => return Err(unexpected(other)),
         };
         if !ran.samples.iter().map(|s| s.id).eq(0..samples.total()) {
-            return Err(Error::new(format!(
-                "{} samples that aren't the {} asked for",
-                ran.samples.len(),
-                samples.total()
-            )));
+            return Err(RunError::Samples {
+                actual: ran.samples.len(),
+                expected: samples.total(),
+            }
+            .into());
         }
         running.end()?;
         Ok(ran)
     }
 }
 
-fn unexpected(reply: &Reply) -> Error {
-    Error::new(format!("an unexpected answer: {reply:?}"))
+/// Preserve the out-of-sequence response for inspection.
+fn unexpected(reply: Reply) -> Error {
+    ProtocolError::Unexpected(Box::new(reply)).into()
 }
 
 /// SHA-256 of each program that `settings` run and name by a path (with a folder in it), by that name.
@@ -316,10 +315,10 @@ fn programs(settings: &Settings) -> Result<BTreeMap<String, String>> {
 
 /// SHA-256 of `file`'s bytes.
 fn hash(file: &Path) -> Result<String> {
-    let mut file = File::open(file)?;
+    let mut input = File::open(file).map_err(error::file(file))?;
     let (mut hash, mut bytes) = (Sha256::new(), vec![0; 1 << 20]);
     loop {
-        match file.read(&mut bytes)? {
+        match input.read(&mut bytes).map_err(error::file(file))? {
             0 => break,
             read => hash.update(&bytes[..read]),
         }
@@ -357,8 +356,8 @@ fn hashes(folder: &Path) -> Result<BTreeMap<String, String>> {
     let mut found = BTreeMap::new();
     let mut folders = vec![folder.to_owned()];
     while let Some(at) = folders.pop() {
-        for file in fs::read_dir(&at)? {
-            let file = file?.path();
+        for file in fs::read_dir(&at).map_err(error::file(&at))? {
+            let file = file.map_err(error::file(&at))?.path();
             if file.is_dir() {
                 folders.push(file);
                 continue;
@@ -377,13 +376,14 @@ const MANIFEST: &str = "manifest.json";
 
 /// The hashes of the inputs in `folder`, which have to be what they were.
 fn unchanged(folder: &Path) -> Result<BTreeMap<String, String>> {
+    let path = folder.join(MANIFEST);
+    let bytes = fs::read(&path).map_err(error::file(&path))?;
     let known: BTreeMap<String, String> =
-        serde_json::from_slice(&fs::read(folder.join(MANIFEST))?)?;
+        serde_json::from_slice(&bytes).map_err(error::document(&path))?;
     if hashes(folder)? == known {
         Ok(known)
     } else {
-        let folder = folder.display();
-        Err(Error::new(format!("the inputs in {folder} have changed")))
+        Err(RunError::Inputs(folder.to_owned()).into())
     }
 }
 
@@ -403,20 +403,23 @@ fn inputs(
     let folder = settings.run.inputs.join(&name);
     if !folder.exists() {
         // Made apart, and put in place whole. If another run was faster, its are used.
-        fs::create_dir_all(&settings.run.inputs)?;
+        fs::create_dir_all(&settings.run.inputs).map_err(error::file(&settings.run.inputs))?;
         let own = private(&settings.run.inputs, &name)?;
         let made = make(settings, case, generate, &own);
-        let placed = made.and_then(|()| Ok(fs::rename(&own, &folder)?));
+        let placed = made.and_then(|()| fs::rename(&own, &folder).map_err(error::file(&folder)));
         if let Err(error) = placed {
             // Only here is the folder still this call's.
-            fs::remove_dir_all(&own)?;
+            fs::remove_dir_all(&own).map_err(error::file(&own))?;
             if !folder.exists() {
                 return Err(error);
             }
         }
     }
     let known = unchanged(&folder)?;
-    Ok((Some(fs::canonicalize(&folder)?), known))
+    Ok((
+        Some(fs::canonicalize(&folder).map_err(error::file(&folder))?),
+        known,
+    ))
 }
 
 /// A new folder in `parent`, for this call alone, called after `name`.
@@ -426,10 +429,10 @@ fn private(parent: &Path, name: &str) -> Result<PathBuf> {
         match fs::create_dir(&folder) {
             Ok(()) => return Ok(folder),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
+            Err(source) => return Err(error::file(&folder)(source)),
         }
     }
-    Err(Error::new("no folder is free"))
+    Err(RunError::Folder.into())
 }
 
 /// Makes the inputs of `case` in `folder`.
@@ -453,7 +456,8 @@ fn make(
 }
 
 fn write_json(file: &Path, value: &impl Serialize) -> Result<()> {
-    Ok(fs::write(file, serde_json::to_vec_pretty(value)?)?)
+    let bytes = serde_json::to_vec_pretty(value).map_err(error::document(file))?;
+    fs::write(file, bytes).map_err(error::file(file))
 }
 
 /// Runs everything in `settings`, and writes the results. Settings that nobody read are noted with them.
@@ -463,8 +467,7 @@ pub fn drive(settings: &Settings, unread: &[String], options: &Options) -> Resul
         host::check(&settings.host, &before)?;
     }
     let all = settings.all_cases()?;
-    fs::create_dir(&options.to)
-        .map_err(|e| Error::from(e).during(format!("folder {}", options.to.display())))?;
+    fs::create_dir(&options.to).map_err(error::file(&options.to))?;
     let driver = Driver {
         settings,
         to: &options.to,
@@ -506,7 +509,8 @@ pub fn drive(settings: &Settings, unread: &[String], options: &Options) -> Resul
         });
     }
     write_json(&options.to.join("run.json"), &run)?;
-    let mut lines = BufWriter::new(File::create(options.to.join("blocks.jsonl"))?);
+    let blocks = options.to.join("blocks.jsonl");
+    let mut lines = BufWriter::new(File::create(&blocks).map_err(error::file(&blocks))?);
     for (case, entered) in run.cases.iter().enumerate() {
         for (pair, names) in settings.compare.iter().enumerate() {
             let runs = |name: &String| entered.engines[name].standing.runs();
@@ -535,8 +539,13 @@ pub fn drive(settings: &Settings, unread: &[String], options: &Options) -> Resul
                         Ok(ran) => half.ran = Some(ran),
                         Err(error) => half.failed = Some(error.to_string()),
                     }
-                    writeln!(lines, "{}", serde_json::to_string(&half)?)?;
-                    lines.flush()?;
+                    writeln!(
+                        lines,
+                        "{}",
+                        serde_json::to_string(&half).map_err(error::document(&blocks))?
+                    )
+                    .map_err(error::file(&blocks))?;
+                    lines.flush().map_err(error::file(&blocks))?;
                 }
             }
         }
@@ -544,7 +553,8 @@ pub fn drive(settings: &Settings, unread: &[String], options: &Options) -> Resul
     run.host.push(host::state());
     run.finished = true;
     write_json(&options.to.join("run.json"), &run)?;
-    fs::write(options.to.join("report.md"), report(&options.to)?)?;
+    let path = options.to.join("report.md");
+    fs::write(&path, report(&options.to)?).map_err(error::file(&path))?;
     Ok(())
 }
 

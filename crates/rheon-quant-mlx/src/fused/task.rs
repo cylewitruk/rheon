@@ -1,8 +1,80 @@
 //! Word layout for fused, indirect 4-bit matrix products on devices.
 
 use rheon_core::{DType, Error, RecordMatrix, RecordPart, Result};
+use std::ops::Range;
 
 use crate::{AffineLayout, palette};
+
+/// Encoding a fused affine product from a leased record.
+#[derive(Debug, thiserror::Error)]
+pub enum TaskError {
+    /// This layout is unsupported.
+    #[error("expected affine weights with BF16 pairs, got {layout:?}")]
+    Layout {
+        /// Requested matrix layout.
+        layout: AffineLayout,
+    },
+    /// Unsupported tiling parameters.
+    #[error("expected 4 bits in groups of 32, 64 or 128, got {bits} in groups of {group}")]
+    Precision {
+        /// Bits per value.
+        bits: u8,
+        /// Values per group.
+        group: usize,
+    },
+    /// A parameter does not fit a kernel word.
+    #[error("{value} past what a kernel's words count")]
+    Word {
+        /// Supplied value.
+        value: usize,
+    },
+    /// The record must contain three tensors.
+    #[error("expected three affine parts, got {count}")]
+    Parts {
+        /// Number of entries.
+        count: usize,
+    },
+    /// The tile dimensions or alignment are invalid.
+    #[error("invalid tiled affine record of {rows} × {cols} at {offset}")]
+    Tile {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Offset in bytes.
+        offset: usize,
+    },
+    /// The packed size overflows.
+    #[error("too many packed weights ({rows} × {cols})")]
+    Quads {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// The scale and bias size overflows.
+    #[error("too many pairs ({groups})")]
+    Pairs {
+        /// Number of groups.
+        groups: usize,
+    },
+    /// The weight size overflows.
+    #[error("too many weights ({quads} packed words)")]
+    Weights {
+        /// Groups of 32 packed weights.
+        quads: usize,
+    },
+    /// A read extends beyond its part or lease.
+    #[error("need {needed} bytes in {range:?} of {bytes}")]
+    Range {
+        /// Bytes required by this part.
+        needed: usize,
+        /// Requested range.
+        range: Range<usize>,
+        /// Byte count.
+        bytes: usize,
+    },
+}
 
 /// Six words per matrix, for three matrices.
 const MATRICES: usize = 18;
@@ -30,15 +102,14 @@ pub fn packing(layout: &AffineLayout) -> Result<(usize, Option<u8>)> {
             width,
         } if *width <= palette::MAX_WIDTH => (params, Some(*width)),
         _ => {
-            return Err(Error::Unsupported(
-                "expected affine weights with BF16 pairs",
-            ));
+            return Err(Error::capability(TaskError::Layout { layout: *layout }));
         }
     };
     if params.bits() != 4 || ![32, 64, 128].contains(&params.group_size()) {
-        return Err(Error::Unsupported(
-            "expected 4 bits in groups of 32, 64 or 128",
-        ));
+        return Err(Error::capability(TaskError::Precision {
+            bits: params.bits(),
+            group: params.group_size(),
+        }));
     }
     Ok((params.group_size(), width))
 }
@@ -49,8 +120,7 @@ pub fn packing(layout: &AffineLayout) -> Result<(usize, Option<u8>)> {
 ///
 /// If the value exceeds 32 bits.
 pub fn word(value: usize) -> Result<u32> {
-    u32::try_from(value)
-        .map_err(|_| Error::Shape(format!("{value} past what a kernel's words count")))
+    u32::try_from(value).map_err(|_| Error::mismatch(TaskError::Word { value }))
 }
 
 impl Matrices {
@@ -63,22 +133,27 @@ impl Matrices {
         let mut words = [0; MATRICES];
         for (matrix, to) in record.iter().zip(words.as_chunks_mut::<6>().0) {
             let (group, width) = packing(&matrix.layout)?;
-            let [weight, first, second]: &[RecordPart; 3] = matrix
-                .parts
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::Shape("expected three affine parts".into()))?;
+            let [weight, first, second]: &[RecordPart; 3] =
+                matrix.parts.as_slice().try_into().map_err(|_| {
+                    Error::mismatch(TaskError::Parts {
+                        count: matrix.parts.len(),
+                    })
+                })?;
             if !super::tiled(matrix.rows, matrix.cols) || !weight.range.start.is_multiple_of(16) {
-                return Err(Error::Shape(
-                    "invalid tiled affine record or short lease".into(),
-                ));
+                return Err(Error::mismatch(TaskError::Tile {
+                    rows: matrix.rows,
+                    cols: matrix.cols,
+                    offset: weight.range.start,
+                }));
             }
 
             // One 16-byte load per 32 weights. Group and palette bit positions follow from that index.
-            let quads = matrix
-                .rows
-                .checked_mul(matrix.cols / 32)
-                .ok_or_else(|| Error::Shape("too many packed weights".into()))?;
+            let quads = matrix.rows.checked_mul(matrix.cols / 32).ok_or_else(|| {
+                Error::mismatch(TaskError::Quads {
+                    rows: matrix.rows,
+                    cols: matrix.cols,
+                })
+            })?;
             word(quads)?;
             // Each index is confined to its power-of-two palette, even for arbitrary record contents.
             let groups = quads / (group / 32);
@@ -87,12 +162,12 @@ impl Matrices {
             } else {
                 let bytes = groups
                     .checked_mul(2)
-                    .ok_or_else(|| Error::Shape("too many pairs".into()))?;
+                    .ok_or_else(|| Error::mismatch(TaskError::Pairs { groups }))?;
                 (bytes, bytes)
             };
             let weights = quads
                 .checked_mul(16)
-                .ok_or_else(|| Error::Shape("too many weights".into()))?;
+                .ok_or_else(|| Error::mismatch(TaskError::Weights { quads }))?;
             for (part, needed) in [(weight, weights), (first, pairs), (second, indices)] {
                 check_part(part, needed, bytes)?;
             }
@@ -129,9 +204,11 @@ fn check_part(part: &RecordPart, needed: usize, bytes: usize) -> Result<()> {
             .checked_sub(range.start)
             .is_none_or(|len| len < needed)
     {
-        return Err(Error::Shape(format!(
-            "need {needed} bytes in {range:?} of {bytes}"
-        )));
+        return Err(Error::mismatch(TaskError::Range {
+            needed,
+            range: range.clone(),
+            bytes,
+        }));
     }
     Ok(())
 }

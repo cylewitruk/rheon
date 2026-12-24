@@ -115,6 +115,62 @@ mod macos {
     use rheon_bench::{protocol::Device, stats};
     use serde_json::{Value, json};
 
+    /// A palette comparison failed.
+    #[derive(Debug, thiserror::Error)]
+    enum PaletteError {
+        /// Manifest names a missing expert.
+        #[error("the manifest lists expert {1} of layer {0}, which the model hasn't")]
+        Absent(u16, u16),
+        /// Missing expert layer.
+        #[error("no held experts in layer {0}")]
+        Layer(u16),
+        /// The device returned no time.
+        #[error("the GPU's times: {0:?}")]
+        Timing(Device),
+        /// Mismatched matrix products.
+        #[error("{0} products differ")]
+        Products(usize),
+        /// No comparison ran.
+        #[error("nothing was compared")]
+        Empty,
+        /// No matrix used the selected encoding.
+        #[error("no matrix compared has a palette")]
+        Palette,
+        /// Expert and use counts differ.
+        #[error("layer {0}: {1} experts but {2} counts of their rows")]
+        Counts(u16, usize, usize),
+        /// Expert count exceeds row count.
+        #[error("layer {0}: expert {1} used by {2} of {3} rows")]
+        Usage(u16, u16, usize, usize),
+        /// Mismatched selection outputs.
+        #[error("{0} selections' outputs differ")]
+        Selections(usize),
+        /// Invalid decoded request.
+        #[error("the request at {0} s: {1}")]
+        Request(f64, #[source] Box<dyn Error>),
+    }
+
+    /// Every recording that failed in a multi-file timing command.
+    #[derive(Debug)]
+    struct Failures(Vec<(std::path::PathBuf, Box<dyn Error>)>);
+
+    impl std::fmt::Display for Failures {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            for (i, (path, error)) in self.0.iter().enumerate() {
+                if i > 0 {
+                    f.write_str("; ")?;
+                }
+                write!(f, "{}: {error}", path.display())?;
+            }
+            Ok(())
+        }
+    }
+    impl Error for Failures {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.0.first().map(|(_, error)| error.as_ref())
+        }
+    }
+
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
     const FUSED: WeightArithmetic = WeightArithmetic::Fused;
@@ -139,13 +195,13 @@ mod macos {
                 let mut failed = Vec::new();
                 for recording in inputs.files {
                     if let Err(error) = timing(&copy, &recording, inputs.selections, rounds.get()) {
-                        failed.push(format!("{}: {error}", recording.display()));
+                        failed.push((recording, error));
                     }
                 }
                 if failed.is_empty() {
                     Ok(())
                 } else {
-                    Err(failed.join("; ").into())
+                    Err(Failures(failed).into())
                 }
             }
         }
@@ -262,10 +318,7 @@ mod macos {
                 params.insert(layer.layer, p);
             }
             if let Some([layer, expert]) = listed.first() {
-                return Err(format!(
-                    "the manifest lists expert {expert} of layer {layer}, which the model hasn't"
-                )
-                .into());
+                return Err(PaletteError::Absent(*layer, *expert).into());
             }
             Ok(Self {
                 backend: Backend::new()?,
@@ -280,10 +333,7 @@ mod macos {
         /// Layer `layer`'s held experts, as they are stored and plain: each matrix with a palette has its scales and biases rebuilt;
         /// others, such as unquantized ones, are as they are.
         fn layer(&self, layer: u16) -> Result<Layer<T>> {
-            let (_, names) = self
-                .held
-                .get(&layer)
-                .ok_or("a layer the folder holds none of")?;
+            let (_, names) = self.held.get(&layer).ok_or(PaletteError::Layer(layer))?;
             let (mut groups, mut rebuilt) = (HashMap::new(), HashSet::new());
             for name in names.iter().flatten() {
                 let Some(decoded) = self
@@ -376,7 +426,7 @@ mod macos {
         queue.commit(batch).wait_host()?;
         match <Backend as Timed>::ran(queue, id) {
             Device::Timed { sum_ns, .. } => Ok(sum_ns as f64 * 1e-9),
-            other => Err(format!("the GPU's times: {other:?}").into()),
+            other => Err(PaletteError::Timing(other).into()),
         }
     }
 
@@ -510,13 +560,13 @@ mod macos {
         });
         println!("{report}");
         if mismatches > 0 {
-            return Err(format!("{mismatches} products differ").into());
+            return Err(PaletteError::Products(mismatches).into());
         }
         if bytes == 0 {
-            return Err("nothing was compared".into());
+            return Err(PaletteError::Empty.into());
         }
         if paletted == 0 {
-            return Err("no matrix compared has a palette".into());
+            return Err(PaletteError::Palette.into());
         }
         Ok(())
     }
@@ -550,17 +600,10 @@ mod macos {
         /// row uses are left out. Fails unless each has a count, of at most `rows`.
         fn new(layer: u16, ids: &[u16], rows: usize, used: &[usize]) -> Result<Self> {
             if ids.len() != used.len() {
-                return Err(format!(
-                    "layer {layer}: {} experts but {} counts of their rows",
-                    ids.len(),
-                    used.len()
-                )
-                .into());
+                return Err(PaletteError::Counts(layer, ids.len(), used.len()).into());
             }
             if let Some((id, count)) = ids.iter().zip(used).find(|(_, used)| **used > rows) {
-                return Err(
-                    format!("layer {layer}: expert {id} used by {count} of {rows} rows").into(),
-                );
+                return Err(PaletteError::Usage(layer, *id, *count, rows).into());
             }
             let experts = (ids.iter().copied().zip(used.iter().copied()))
                 .filter(|(_, used)| *used > 0)
@@ -606,7 +649,7 @@ mod macos {
                 continue;
             }
             let selection = Selection::new(*layer, ids, *rows, used)
-                .map_err(|e| format!("the request at {} s: {e}", request.first))?;
+                .map_err(|e| PaletteError::Request(request.first, e))?;
             selections.push(selection);
         }
         Ok(grouped(selections, count))
@@ -865,13 +908,13 @@ mod macos {
         });
         println!("{report}");
         if differ > 0 {
-            return Err(format!("{differ} selections' outputs differ").into());
+            return Err(PaletteError::Selections(differ).into());
         }
         if equal == 0 {
-            return Err("nothing was compared".into());
+            return Err(PaletteError::Empty.into());
         }
         if paletted == 0 {
-            return Err("no matrix the selections ran has a palette".into());
+            return Err(PaletteError::Palette.into());
         }
         Ok(())
     }

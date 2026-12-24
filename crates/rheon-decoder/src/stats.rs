@@ -15,6 +15,58 @@ use rheon_layers::base::{
 
 use crate::ends::{Ends, Picking, Table, TableParams, TableWeights};
 
+/// Statistics and backward buffers for the output head.
+#[derive(Debug, thiserror::Error)]
+pub enum StatsError {
+    /// The row width is invalid.
+    #[error("rows of {hidden} values")]
+    Width {
+        /// Hidden width.
+        hidden: usize,
+    },
+    /// Score storage overflows.
+    #[error("room for {shape:?}")]
+    Storage {
+        /// Requested shape.
+        shape: Vec<usize>,
+    },
+    /// Statistics storage overflows.
+    #[error("room for a head's statistics")]
+    Slots,
+    /// Term storage overflows.
+    #[error("room for a head's terms")]
+    Terms,
+    /// A backward slot lacks its gradient.
+    #[error("a backward's slot without its gradient")]
+    MissingGradient,
+    /// The score shape is invalid.
+    #[error("scores of {shape:?}")]
+    Scores {
+        /// Requested shape.
+        shape: Vec<usize>,
+    },
+    /// The statistics do not fit the available budget.
+    #[error("a head's statistics whose room doesn't fit the budget")]
+    Budget,
+    /// Input bytes do not fit the target count.
+    #[error("{len} bytes of rows for {rows} targets")]
+    Rows {
+        /// Requested length.
+        len: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The backend or head cannot process blocks.
+    #[error("blocks of a head that doesn't take them, or whose rows its backend doesn't copy")]
+    Blocking,
+    /// The backward size overflows.
+    #[error("a head's backward of {rows} rows")]
+    Backward {
+        /// Number of rows.
+        rows: usize,
+    },
+}
+
 /// How a chunk's rows are scored for their statistics: whole, or in blocks of rows, holding one block's scores at a time. Blocks
 /// are taken only by a head whose rows' scores, and their gradients, don't depend on the call's width; [`EndsStats::path`] and
 /// [`EndsBack::path`] choose before the step.
@@ -164,7 +216,11 @@ impl Layout {
         }
         let wide = |size: usize| {
             let width = self.hidden.checked_mul(size);
-            width.ok_or_else(|| Error::Shape(format!("rows of {} values", self.hidden)))
+            width.ok_or_else(|| {
+                Error::mismatch(StatsError::Width {
+                    hidden: self.hidden,
+                })
+            })
         };
         let mut widths = vec![wide(self.dtype.size_bytes())?, 4];
         if self.gives() {
@@ -185,13 +241,17 @@ impl Layout {
     ) -> Result<usize> {
         let bytes = |desc: TensorDesc| {
             let len = desc.checked_byte_len();
-            len.ok_or_else(|| Error::Shape(format!("room for {:?}", desc.shape)))
+            len.ok_or_else(|| {
+                Error::mismatch(StatsError::Storage {
+                    shape: desc.shape.clone(),
+                })
+            })
         };
         let mut room = 0_usize;
         let mut add = |len: usize| {
             room = room
                 .checked_add(len)
-                .ok_or_else(|| Error::Shape("room for a head's statistics".into()))?;
+                .ok_or_else(|| Error::mismatch(StatsError::Slots))?;
             Ok::<_, Error>(())
         };
         for rows in self.blocking.sizes(self.rows) {
@@ -204,7 +264,7 @@ impl Layout {
         let size = self.blocking.size(self.rows);
         let (full, tail) = (self.rows / size, self.rows % size);
         let kept = scratch(size)?.checked_mul(full);
-        add(kept.ok_or_else(|| Error::Shape("room for a head's terms".into()))?)?;
+        add(kept.ok_or_else(|| Error::mismatch(StatsError::Terms))?)?;
         if tail != 0 {
             add(scratch(tail)?)?;
         }
@@ -468,7 +528,7 @@ where
                 let seeds = seeds.as_ref().unwrap_or(dstats);
                 let dscores = dscores
                     .as_mut()
-                    .ok_or_else(|| Error::Shape("a backward's slot without its gradient".into()))?;
+                    .ok_or_else(|| Error::contract(StatsError::MissingGradient))?;
                 let written = Contribution::written(&mut *dscores);
                 backend.token_stats_back(batch, dtype, vocab, [scores, targets], seeds, written)?;
                 let rows_of = TermRows {
@@ -529,7 +589,9 @@ fn layout<B: Backend, Q: QuantFormat, E: Ends<B, Q> + ?Sized>(
     E::check_statistics(params)?;
     let scores = E::scores(params, 1);
     let [1, vocab] = scores.shape[..] else {
-        return Err(Error::Shape(format!("scores of {:?}", scores.shape)));
+        return Err(Error::mismatch(StatsError::Scores {
+            shape: scores.shape.clone(),
+        }));
     };
     Ok(Layout {
         rows,
@@ -578,9 +640,7 @@ where
     if fits(Blocking::Whole)? {
         return Ok(Blocking::Whole);
     }
-    Err(Error::Unsupported(
-        "a head's statistics whose room doesn't fit the budget",
-    ))
+    Err(Error::capability(StatsError::Budget))
 }
 
 /// A chunk's rows and targets, and the call over it.
@@ -605,18 +665,16 @@ impl<'a, B: TokenStats + CopyRows> Chunk<'a, B> {
         let width = x.byte_len() / rows;
         let size = layout.dtype.size_bytes();
         if width == 0 || width * rows != x.byte_len() || !width.is_multiple_of(size) {
-            return Err(Error::Shape(format!(
-                "{} bytes of rows for {rows} targets",
-                x.byte_len()
-            )));
+            return Err(Error::mismatch(StatsError::Rows {
+                len: x.byte_len(),
+                rows,
+            }));
         }
         layout.hidden = width / size;
         let copied = E::copied(params, [rows, layout.hidden], blocking, pass.copying())?;
         let blocks = takes && copies(backend, &copied);
         if !(layout.single() || blocks) {
-            return Err(Error::Unsupported(
-                "blocks of a head that doesn't take them, or whose rows its backend doesn't copy",
-            ));
+            return Err(Error::capability(StatsError::Blocking));
         }
         Ok(Self { x, targets, layout })
     }
@@ -1001,7 +1059,7 @@ fn table_scratch_back<B: Backend, T: TermBack<B>>(
             ..TermAsked::default()
         });
     }
-    let overflow = || Error::Shape(format!("a head's backward of {rows} rows"));
+    let overflow = || Error::mismatch(StatsError::Backward { rows });
     let wide = |width: usize, size: usize| {
         let bytes = rows.checked_mul(width).and_then(|n| n.checked_mul(size));
         bytes.ok_or_else(overflow)

@@ -36,7 +36,17 @@ use rheon_states::{KeptPaired, Or};
 use rheon_weights_safetensors::Safetensors;
 use serde_json::Value;
 
+use rheon::decoder::spec::TokenLoadError;
+use rheon_testing::cause;
 use rheon_testing::host::{Copied, HostRows};
+
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The requested rows are unavailable.
+    #[error("rows asked for while failing")]
+    Rows,
+}
 
 /// The model with experts, its tables' rows the host's if it was loaded so.
 type WithRows = Moe<Backend, HostRows>;
@@ -537,7 +547,7 @@ impl TableRows for Failing {
 
     fn gather(&self, ids: &[u64]) -> Result<FailingGather> {
         match *self.fails.lock().unwrap_or_else(PoisonError::into_inner) {
-            Some(Fails::Asked) => Err(Error::Unsupported("rows asked for while failing")),
+            Some(Fails::Asked) => Err(Error::capability(FixtureError::Rows)),
             Some(Fails::Read) => Ok(FailingGather::Fails),
             None => self.rows.gather(ids).map(FailingGather::Rows),
         }
@@ -611,7 +621,7 @@ fn a_step_whose_rows_fail_to_be_read_publishes_nothing() {
             *fails.lock().unwrap() = Some(failing);
             let error = failed_step(at_hand, &mut sequence, rows);
             match failing {
-                Fails::Asked => assert_matches!(error, Error::Unsupported(_), "{at}"),
+                Fails::Asked => assert_matches!(error, Error::Capability(_), "{at}"),
                 Fails::Read => assert_matches!(error, Error::Io(_), "{at}"),
             }
             assert_eq!(sequence.position(), at, "{failing:?} at {at}");
@@ -1295,19 +1305,20 @@ fn hash_buffers_kept_in_a_checkpoint_must_be_the_settings() {
         let Err(error) = loaded(&with_hash(&config, "I64", Some(part), false), &config) else {
             panic!("{part} unlike the settings loads");
         };
-        assert!(error.to_string().contains(part), "{error}");
+        std::assert_matches!(cause(&error), TokenLoadError::Hash { name, .. } if name.ends_with(part));
     }
     // Of another type, raw or a tensor's, or of another shape.
-    for (dtype, reshaped, why) in [
-        ("U64", false, "not I64"),
-        ("I32", false, "not I64"),
-        ("I64", true, "not ["),
-    ] {
-        let Err(error) = loaded(&with_hash(&config, dtype, None, reshaped), &config) else {
-            panic!("buffers of {dtype}, reshaped {reshaped}, load");
-        };
-        assert!(error.to_string().contains(why), "{error}");
-    }
+    let failure = |dtype, reshaped| {
+        loaded(&with_hash(&config, dtype, None, reshaped), &config)
+            .map(drop)
+            .unwrap_err()
+    };
+    std::assert_matches!(cause(&failure("U64", false)), TokenLoadError::Raw { .. });
+    std::assert_matches!(
+        cause(&failure("I32", false)),
+        TokenLoadError::Element { .. }
+    );
+    std::assert_matches!(cause(&failure("I64", true)), TokenLoadError::Length { .. });
 }
 
 /// Every layer's routed experts run as stored, whatever the step: as the decoder plans them, of the spec.

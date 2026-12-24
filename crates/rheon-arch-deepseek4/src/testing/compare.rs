@@ -135,32 +135,45 @@ pub fn logits_share(got: &[f32], want: &[f32]) -> f32 {
     worst / largest
 }
 
+/// A difference between a logit row and the reference.
+#[derive(Debug, thiserror::Error)]
+pub enum LogitError {
+    /// Actual and expected row lengths.
+    #[error("{0} logits for {1}")]
+    Length(usize, usize),
+    /// A non-finite value in either row.
+    #[error("a logit isn't finite")]
+    NonFinite,
+    /// Largest deviation, allowance and relative deviation.
+    #[error("{0} past {1} ({2} of the largest)")]
+    Deviation(f32, f32, f32),
+    /// Actual and expected winners, and the reference margin.
+    #[error("best token {0} for {1}, the authors' {2} clear")]
+    Best(u32, u32, f32),
+}
+
 /// Whether a row's logits `got` are the authors' `want` within `share` of the largest of `want` in magnitude: each finite, each within
 /// that, and the best token the same where the authors' two best are more than twice that apart. Says how they aren't, if not.
-pub fn logits_within(got: &[f32], want: &[f32], share: f32) -> Result<(), String> {
+pub fn logits_within(got: &[f32], want: &[f32], share: f32) -> Result<(), LogitError> {
     if got.len() != want.len() {
-        return Err(format!("{} logits for {}", got.len(), want.len()));
+        return Err(LogitError::Length(got.len(), want.len()));
     }
     if !got.iter().chain(want).all(|v| v.is_finite()) {
-        return Err("a logit isn't finite".into());
+        return Err(LogitError::NonFinite);
     }
     let (worst, largest) = worst_of(got, want);
     let allowed = share * largest;
     if worst > allowed {
-        return Err(format!(
-            "{worst} past {allowed} ({} of the largest)",
-            worst / largest
-        ));
+        return Err(LogitError::Deviation(worst, allowed, worst / largest));
     }
     let mut sorted = want.to_vec();
     sorted.sort_by(|a, b| b.total_cmp(a));
     let best = |row: &[f32]| rheon_core::best_token(row.iter().copied());
     if sorted.len() > 1 && sorted[0] - sorted[1] > 2.0 * allowed && best(got) != best(want) {
-        return Err(format!(
-            "best token {} for {}, the authors' {} clear",
+        return Err(LogitError::Best(
             best(got),
             best(want),
-            sorted[0] - sorted[1]
+            sorted[0] - sorted[1],
         ));
     }
     Ok(())

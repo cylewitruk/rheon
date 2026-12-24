@@ -2,8 +2,9 @@
 
 use std::{assert_matches, collections::BTreeMap};
 
-use rheon_core::{Error, ParamKey, ProductKey, params::Lent as _};
-use rheon_train::Folds;
+use rheon_core::{ParamKey, ProductKey, params::Lent as _};
+use rheon_testing::cause;
+use rheon_train::{Folds, LoanError};
 
 fn key(product: &str) -> ParamKey {
     ParamKey::Term(ProductKey::parse(product).unwrap())
@@ -12,14 +13,13 @@ fn key(product: &str) -> ParamKey {
 #[test]
 fn a_key_no_stage_takes_is_refused() {
     let (taken, untaken) = (key("parts.0.gate"), key("parts.0.up"));
-    let grads = BTreeMap::from([(taken.clone(), 1), (untaken, 2)]);
+    let grads = BTreeMap::from([(taken.clone(), 1), (untaken.clone(), 2)]);
     let folds: Folds<i32, ()> = Folds::new(grads);
     let lent = folds.take(&taken).unwrap();
     folds.give(&taken, lent + 1);
-    let Err(Error::InvalidConfig(why)) = folds.into_grads() else {
-        panic!("a key no stage took was given back as a gradient");
-    };
-    assert!(why.starts_with("parts.0.up"), "{why}");
+
+    let error = folds.into_grads().unwrap_err();
+    assert_matches!(cause::<LoanError>(&error), LoanError::Unused { key } if key == &untaken);
 }
 
 #[test]
@@ -36,10 +36,9 @@ fn a_key_lent_and_not_given_back_is_refused() {
     let only = key("ends.head");
     let folds: Folds<i32, ()> = Folds::new(BTreeMap::from([(only.clone(), 1)]));
     folds.take(&only).unwrap();
-    let Err(Error::InvalidConfig(why)) = folds.into_grads() else {
-        panic!("a key lent and not given back was left out of the gradients");
-    };
-    assert!(why.contains("not given back"), "{why}");
+
+    let error = folds.into_grads().unwrap_err();
+    assert_matches!(cause::<LoanError>(&error), LoanError::Outstanding { key } if key == &only);
 }
 
 #[test]

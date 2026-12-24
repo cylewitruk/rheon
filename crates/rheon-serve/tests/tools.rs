@@ -304,7 +304,8 @@ async fn a_call_its_result_with_the_same_id_and_the_next_reply() {
             script("look it up</think><call>find q=1</call><end></think>It is found.<end>");
         let server = router(config(), Made::new(), move || {
             Ok(Scripted::new(script).telling(prompts))
-        });
+        })
+        .unwrap();
         let ask = |messages: &[Value]| {
             let request = with_tools(asking(messages));
             if stream { streamed(&request) } else { request }

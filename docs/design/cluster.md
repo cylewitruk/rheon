@@ -65,6 +65,12 @@ Every reply is waited for with a deadline. A link that was stopped still serves 
 `abort` ends a link at once: one that shares its fate with others (a routed set's) fails them all, on every rank, so that a rank that
 fails can let every other go without waiting for their deadlines.
 
+[`TransportError`](../../crates/rheon-core/src/error.rs) distinguishes a peer's rejection from a deadline, a stopped
+link and permanent loss. Rejection text is opaque. A private in-process reply channel isolates a late reply. An idle
+JACCL server can also time out without losing its channel. A JACCL reply timeout poisons its channel and ends the
+links sharing its fate. A group deadline ends the group for every rank. Both return `DeadlineLost`.
+Rank context carries the operation and original local error through upstream waits.
+
 For ranks that all take part in the same operation it has another contract, `Group`: a rank knows its number and how many there
 are, gives its bytes to a tagged gather and waits by a deadline for every rank's, in the ranks' order. A sum is made of a gather:
 each rank adds the parts in `f32` in that order and rounds once, so every transport gives the same bytes. A group fails as one, for

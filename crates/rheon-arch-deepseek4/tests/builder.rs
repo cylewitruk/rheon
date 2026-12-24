@@ -3,6 +3,14 @@
 
 #![cfg(unix)]
 
+use rheon::{
+    builder::{ModelError, parts::AgreementError},
+    decoder::spec::Difference,
+    quant_fp::MetadataError,
+    testing::rejection,
+};
+use rheon_arch_deepseek4::{ConfigError, SpecError};
+use rheon_testing::cause;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -15,6 +23,7 @@ use std::{
 use rheon::{
     Backend, BlockEncoding, DType, Engine, ExpertCatalog, ExpertKey, ExpertStore, Experts, Listed,
     Minifloat, Result, ScaleRule, TensorSource, TensorView,
+    builder::BuildResult,
     builder::store::{self, ExpertFiles, MakeStore, OnDemand},
     decoder::spec::build_shared,
     experts_ssd::{DiskRows, Reading},
@@ -693,7 +702,7 @@ macro_rules! two_ranks {
                 .with_settings(settings(&["store.slots=40"]))
                 .routing_over(asks, |ranks| ranks)
                 .build();
-            let routed = built.and_then(|ready| ready.finish(Ok(())));
+            let routed = built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
             (routed, serving.join().unwrap())
         })
     }};
@@ -734,7 +743,7 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine());
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routed, serving.join().unwrap())
     });
@@ -749,7 +758,7 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
 fn ranks_of(
     dir: &Path,
     (lead, helper): (ConfigSource<Config>, ConfigSource<Config>),
-) -> (Result<Vec<u8>>, Result<()>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<()>) {
     let tensors = Checkpoint::read(dir).unwrap();
     let builder = || {
         Engine::for_model::<DeepSeek4>()
@@ -768,7 +777,7 @@ fn ranks_of(
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine());
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routed, serving.join().unwrap())
     })
@@ -809,13 +818,11 @@ fn ranks_agree_on_its_records_spec_whatever_their_configs_source() {
 
     let eps = Config { eps: 0.25, ..read };
     let (got, served) = ranks_of(&made.0, (ConfigSource::Read, ConfigSource::Overridden(eps)));
-    for got in [got.map(drop), served] {
-        let why = got.unwrap_err().to_string();
-        assert!(
-            why.contains("specs differ at") && why.contains("eps"),
-            "{why}"
-        );
-    }
+    std::assert_matches!(
+        cause(&rejection((got, served))),
+        Difference { path, .. }
+            if path == "joins.settings.norm_eps"
+    );
 }
 
 /// A copy of the made-up model's folder whose `config.json` is as `change` makes it.
@@ -849,14 +856,11 @@ fn ranks_agree_on_how_products_round_their_inputs() {
     }
     for (lead, helper) in [(rounded, unrounded), (unrounded, rounded)] {
         let (routed, served) = two_ranks!(&silent.0, lead, helper);
-        for got in [routed, served] {
-            let why = got.unwrap_err().to_string();
-            assert!(why.contains("arithmetic differ"), "{why}");
-            assert!(
-                why.contains("inputs") && why.contains("in blocks of 32"),
-                "{why}"
-            );
-        }
+        std::assert_matches!(
+            cause(&rejection((routed, served))),
+            AgreementError::Arithmetic { here, there }
+                if here.get("inputs") != there.get("inputs")
+        );
     }
 }
 
@@ -889,16 +893,15 @@ fn ranks_whose_files_say_otherwise_how_weights_are_quantized_are_refused() {
             .with_settings(settings(&["store.slots=40"]))
             .routing_over(asks, |ranks| ranks)
             .build()
-            .and_then(|ready| ready.finish(Ok(())));
+            .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
         (routed, serving.join().unwrap())
     });
 
-    let why = got.unwrap_err().to_string();
-    assert!(
-        why.contains("settings differ") && why.contains("quantization_config"),
-        "{why}"
+    std::assert_matches!(
+        cause(&rejection((got, served))),
+        AgreementError::Setting { key, here, there }
+            if key == "settings" && here["quantization_config"] != there["quantization_config"]
     );
-    assert!(served.is_err());
 }
 
 /// A rank that runs the model reads its folder's tokenizer, whose ids its n-grams hash, whether or not the engine takes text; and reads
@@ -912,16 +915,16 @@ fn a_rank_that_runs_the_model_reads_its_tokenizer_and_its_tables_from_disk() {
             .using_backend(rheon::cpu::Backend::new())
             .with_settings(settings(changes))
             .build();
-        built.and_then(|ready| ready.finish(Ok(())))
+        built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
     };
     let bare = made_up();
     fs::remove_file(bare.0.join("tokenizer.json")).unwrap();
-    let why = built(&bare, &["store.slots=40"]).unwrap_err().to_string();
-    assert!(why.contains("tokenizer.json"), "{why}");
+    let error = built(&bare, &["store.slots=40"]).unwrap_err();
+    std::assert_matches!(cause(&error), ModelError::Tokenizer { path, .. } if path.ends_with("tokenizer.json"));
 
     let made = made_up();
     let why = built(&made, &["store.slots=40", "tables.on_disk=false"]).unwrap_err();
-    assert!(why.to_string().contains("left to memory"), "{why}");
+    std::assert_matches!(cause(&why), SpecError::Plane { .. });
 }
 
 /// What the config says routed experts are stored in is what they are, or the folder is refused before a weight is read.
@@ -934,24 +937,22 @@ fn experts_are_stored_in_the_type_the_config_says() {
             .using_backend(rheon::cpu::Backend::new())
             .with_settings(settings(&["store.slots=40"]))
             .build();
-        built.and_then(|ready| ready.finish(Ok(())))
+        built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
     };
     let typed =
         |dtype: Value| changed(|config| config["quantization_config"]["expert_dtype"] = dtype);
     for dtype in ["fp4".into(), Value::Null] {
         built(&typed(dtype)).unwrap();
     }
-    let why = built(&typed("fp8".into())).unwrap_err().to_string();
-    for part in ["layers.0.ffn.experts.0.w1", "fp4", "expert_dtype", "fp8"] {
-        assert!(why.contains(part), "{why}: {part}");
-    }
-    let why = built(&typed("fp2".into())).unwrap_err().to_string();
-    assert!(why.contains("expert_dtype fp2"), "{why}");
+    let error = built(&typed("fp8".into())).unwrap_err();
+    std::assert_matches!(cause(&error), MetadataError::Expert { name, .. } if name == "layers.0.ffn.experts.0.w1");
+    let error = built(&typed("fp2".into())).unwrap_err();
+    std::assert_matches!(cause(&error), MetadataError::Section { .. });
 }
 
 /// The made-up model of `dir` alone, its matrices in the blocks its checkpoint has whatever its files say, its config taken as `source`
 /// says: what it scores and keeps of a prompt, and decodes after it.
-fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
+fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_with(deepseek4::testing::format()))
@@ -962,7 +963,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
     let (config, state) = (model.config(), model.state()?);
     let mut got = stepped(&rheon::cpu::Backend::new(), (model, config), state, &PROMPT);
     got.extend(picks(ready.engine()));
-    ready.finish(Ok(got))
+    ready.finish(Ok(got)).map_err(Into::into)
 }
 
 /// The made-up model's config.
@@ -1002,8 +1003,7 @@ fn without_a_config_json_its_blocks_are_said_by_the_call() {
         .with_config(read())
         .build()
         .map(drop);
-    let refused = got.unwrap_err().to_string();
-    assert!(refused.contains("no quantization_config"), "{refused}");
+    std::assert_matches!(cause(&got.unwrap_err()), MetadataError::Missing { .. });
     let want = given(&made.0, ConfigSource::Read).unwrap();
     assert_eq!(given(&bare.0, ConfigSource::Given(read())).unwrap(), want);
 }
@@ -1023,13 +1023,13 @@ fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
         config.layers[at] = changed;
         config
     };
-    for (config, why) in [
+    for (config, layer) in [
         (
             Config {
                 groups: 0,
                 ..read.clone()
             },
-            "groups",
+            None,
         ),
         // Heads whose width overflows.
         (
@@ -1037,14 +1037,14 @@ fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
                 heads: usize::MAX,
                 ..read.clone()
             },
-            "groups",
+            None,
         ),
         // Reading layer 2's entries, of another ratio.
-        (with_layer(3, layer(1, 2, 2)), "layer 3"),
+        (with_layer(3, layer(1, 2, 2)), Some(3)),
         // Picks of layer 2, before layer 4 wrote the entries it reads.
-        (with_layer(5, layer(2, 4, 2)), "layer 5"),
+        (with_layer(5, layer(2, 4, 2)), Some(5)),
         // Layer 2's entries, picked by layer 4 among its own.
-        (with_layer(5, layer(2, 2, 4)), "layer 5"),
+        (with_layer(5, layer(2, 2, 4)), Some(5)),
     ] {
         // Alone, and serving, over tensors that hold nothing.
         let builder = || {
@@ -1058,8 +1058,13 @@ fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
         let (_, answers) = inproc::link();
         let serving = builder().serving_over(answers).serve_experts().map(drop);
         for got in [alone, serving] {
-            let refused = got.unwrap_err().to_string();
-            assert!(refused.contains(why), "{why}: {refused}");
+            let error = got.unwrap_err();
+            match layer {
+                Some(layer) => {
+                    std::assert_matches!(cause(&error), ConfigError::Ratio { at, .. } if *at == layer);
+                }
+                None => std::assert_matches!(cause(&error), ConfigError::Groups { .. }),
+            }
         }
     }
 

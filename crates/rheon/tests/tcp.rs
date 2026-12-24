@@ -19,16 +19,59 @@ use std::{
 
 use rheon::{
     Backend, Dense, Engine, Error, Result,
-    builder::{MakeRequesting, MakeServing, Requesting, Served, ServingLink, link::MakeLink},
+    builder::{
+        BuildError, BuildResult, MakeRequesting, MakeServing, Requesting, Served, ServingLink,
+        link::MakeLink,
+    },
     cpu,
+    error::Cause,
     family::Tensors,
     parallel_expert::Copied,
     safetensors::Checkpoint,
     settings::{Layers, Section, Settings},
     testing::{MadeUpRouted, ROUTED_PRESET, picks},
-    transport::{Request, Requests, Serves},
+    transport::{Request, Requests, Serves, TransportError},
 };
 use serde::{Deserialize, Serialize};
+
+/// A test TCP frame or connection could not be used.
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    /// Message too long.
+    #[error("a message of {len} bytes, of at most {limit}")]
+    Message {
+        /// Requested length.
+        len: usize,
+        /// Upper bound.
+        limit: usize,
+    },
+    /// Reply too long.
+    #[error("a reply of {got} bytes into {room}")]
+    Reply {
+        /// Observed value.
+        got: usize,
+        /// Bytes available in the reply buffer.
+        room: usize,
+    },
+    /// Disconnected peer.
+    #[error("the other end has gone")]
+    Gone,
+    /// Request tag missing.
+    #[error("a request without a tag")]
+    Tag,
+    /// Accept timeout.
+    #[error("nobody connected")]
+    Accept,
+    /// Unexpected end of stream.
+    #[error("no stop came: {source}")]
+    Stop {
+        /// Original failure.
+        source: io::Error,
+    },
+    /// Invalid message type or length.
+    #[error("not a message")]
+    Invalid,
+}
 
 /// What a link over TCP reads of the settings.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -62,8 +105,8 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lost(why: &(impl ToString + ?Sized)) -> Error {
-    Error::Lost(why.to_string())
+fn lost(why: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::link_lost(why)
 }
 
 /// One end's connection: whoever holds it sends whole messages. It ends with the link.
@@ -107,19 +150,17 @@ impl Connection {
     fn send(&self, kind: Kind, number: u64, parts: &[&[u8]]) -> Result<()> {
         let len: usize = parts.iter().map(|part| part.len()).sum();
         if len > self.most {
-            return Err(Error::Shape(format!(
-                "a message of {len} bytes, of at most {}",
-                self.most
-            )));
+            return Err(Error::mismatch(FrameError::Message {
+                len,
+                limit: self.most,
+            }));
         }
         let mut message = Vec::with_capacity(HEAD + len);
         message.push(kind as u8);
         message.extend(number.to_le_bytes());
         message.extend((len as u64).to_le_bytes());
         message.extend(parts.concat());
-        lock(&self.stream)
-            .write_all(&message)
-            .map_err(|error| lost(&error))
+        lock(&self.stream).write_all(&message).map_err(lost)
     }
 
     /// Counts a use, and goes away if it is time.
@@ -143,7 +184,10 @@ fn receive(from: &mut TcpStream, most: usize) -> io::Result<Message> {
     let word = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().unwrap());
     let len = usize::try_from(word(9)).ok().filter(|len| *len <= most);
     let (Some(kind), Some(len)) = (kinds.get(usize::from(head[0])), len) else {
-        return Err(io::Error::other("not a message"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            FrameError::Invalid,
+        ));
     };
     let mut bytes = vec![0; len];
     from.read_exact(&mut bytes)?;
@@ -175,11 +219,9 @@ impl Requests for Asks {
         let number = self.next.fetch_add(1, Ordering::Relaxed) as u64;
         let (answer, ticket) = mpsc::channel();
         let mut waiting = lock(&self.waiting);
-        let waiting = waiting
-            .as_mut()
-            .ok_or_else(|| lost("the other end has gone"))?;
+        let waiting = waiting.as_mut().ok_or_else(|| lost(FrameError::Gone))?;
         if self.stopped.load(Ordering::Relaxed) {
-            return Err(lost("the link was stopped"));
+            return Err(TransportError::Stopped.into());
         }
         waiting.insert(number, answer);
         let sent = [&tag.to_le_bytes(), request];
@@ -194,20 +236,20 @@ impl Requests for Asks {
         into: &mut [u8],
         until: Option<Instant>,
     ) -> Result<usize> {
-        let gone = || lost("the other end has gone");
+        let gone = || lost(FrameError::Gone);
         let answer = match until {
             None => ticket.recv().map_err(|_| gone())?,
             Some(until) => ticket
                 .recv_timeout(until.saturating_duration_since(Instant::now()))
                 .map_err(|error| match error {
-                    RecvTimeoutError::Timeout => Error::Backend("no answer in time".into()),
+                    RecvTimeoutError::Timeout => TransportError::Deadline(Cause::new(error)).into(),
                     RecvTimeoutError::Disconnected => gone(),
                 })?,
         };
-        let reply = answer.map_err(Error::Backend)?;
+        let reply = answer.map_err(TransportError::Rejected)?;
         let (got, room) = (reply.len(), into.len());
         let to = into.get_mut(..got);
-        to.ok_or_else(|| Error::Shape(format!("a reply of {got} bytes into {room}")))?
+        to.ok_or_else(|| Error::mismatch(FrameError::Reply { got, room }))?
             .copy_from_slice(&reply);
         Ok(got)
     }
@@ -286,18 +328,23 @@ impl Serves for Answers {
     fn next(&self, until: Option<Instant>) -> Result<Option<Asked>> {
         let requests = lock(&self.requests);
         let next = match until {
-            None => requests.recv().map_err(|error| lost(&error))?,
+            None => requests.recv().map_err(lost)?,
             Some(until) => requests
                 .recv_timeout(until.saturating_duration_since(Instant::now()))
-                .map_err(|error| Error::Backend(format!("no request: {error}")))?,
+                .map_err(|error| match error {
+                    RecvTimeoutError::Timeout => {
+                        Error::from(TransportError::Deadline(Cause::new(error)))
+                    }
+                    RecvTimeoutError::Disconnected => lost(error),
+                })?,
         };
         let (kind, number, mut bytes) =
-            next.map_err(|error| lost(&format!("no stop came: {error}")))?;
+            next.map_err(|error| lost(FrameError::Stop { source: error }))?;
         if kind == Kind::Stop {
             return Ok(None);
         }
         let Some((tag, _)) = bytes.split_first_chunk::<8>() else {
-            return Err(lost("a request without a tag"));
+            return Err(lost(FrameError::Tag));
         };
         let tag = u64::from_le_bytes(*tag);
         bytes.drain(..8);
@@ -396,7 +443,7 @@ impl<B: Backend> MakeServing<B> for At {
                 Ok((stream, _)) => break stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() > until {
-                        return Err(Error::Backend("nobody connected".into()));
+                        return Err(TransportError::Deadline(Cause::new(FrameError::Accept)).into());
                     }
                     thread::sleep(Duration::from_millis(1));
                 }
@@ -435,7 +482,7 @@ fn two_ranks(
     dir: &Path,
     changes: &[&str],
     dies: [Option<usize>; 2],
-) -> (Result<Vec<u8>>, Result<Served>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let tensors = Checkpoint::read(dir).unwrap();
@@ -459,7 +506,7 @@ fn two_ranks(
                 let engine = ready.engine();
                 if dies == [None; 2] {
                     let got = picks(engine, &PROMPT, NEW);
-                    return ready.finish(Ok(got));
+                    return ready.finish(Ok(got)).map_err(Into::into);
                 }
                 let mut ran = engine.read(&PROMPT).map(drop);
                 while ran.is_ok() {
@@ -467,7 +514,7 @@ fn two_ranks(
                 }
                 // It is gone for good: nothing new is read.
                 assert!(engine.read(&PROMPT[1..]).is_err());
-                ready.finish(ran.map(|()| Vec::new()))
+                ready.finish(ran.map(|()| Vec::new())).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })
@@ -515,7 +562,10 @@ fn an_end_that_goes_away_ends_the_other_soon() {
             assert!(took < SOON, "{took:?}");
             let left = if other == "serving" { served } else { got };
             let left = left.expect_err("the other end has gone");
-            assert!(left.is_lost(), "{at}, {other}: {left}");
+            assert!(
+                matches!(&left, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost()),
+                "{at}, {other}: {left}"
+            );
         }
     }
 }

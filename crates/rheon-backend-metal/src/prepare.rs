@@ -39,7 +39,7 @@ impl Prepare for Backend {
 /// Keeping the GPU awake ends with the engine: a launch that failed fails it, as the run's times aren't then what was asked for.
 impl Hold for Awake {
     fn finish(self) -> Result<()> {
-        Self::finish(self).map_err(|e| Error::Backend(format!("the GPU wasn't kept awake: {e}")))
+        Self::finish(self).map_err(Error::Upstream)
     }
 }
 

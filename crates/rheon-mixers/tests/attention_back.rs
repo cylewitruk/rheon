@@ -32,6 +32,14 @@ use rheon_testing::{
     values::{bits, near, numerical, rounded},
 };
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Writing output failed.
+    #[error("an output that fails")]
+    Output,
+}
+
 /// Tensor `name` of fixture `file`, as `f32`s, read once a thread: numerical gradients ask for it for each value they move.
 fn fixture(file: &str, name: &str) -> Vec<f32> {
     thread_local! {
@@ -877,7 +885,7 @@ fn a_gradient_for_a_product_without_a_term_is_refused_with_nothing_encoded() {
         &mut grads,
         Ask::Written,
     );
-    assert_matches!(refused, Err(Error::InvalidConfig(_)));
+    assert_matches!(refused, Err(Error::Contract(_)));
     // Nothing was encoded into the queries' gradient: it finishes as zeros.
     let (name, zeros) = finished(&mut grads).remove(0);
     assert_eq!(name, "queries");
@@ -975,7 +983,7 @@ macro_rules! runs_as_arm {
 
         let mut other = Some(Or::$other(<$terms>::default()));
         let refused = arm_back::<$mixer>(layer, states, (&x, &dy), &mut other);
-        assert_matches!(refused, Err(Error::InvalidConfig(_)), $case);
+        assert_matches!(refused, Err(Error::Contract(_)), $case);
     }};
 }
 
@@ -1109,7 +1117,7 @@ fn a_late_refusal_leaves_the_places_of_what_a_step_wrote_as_they_were() {
     };
     // A rows' gradient of one row too few is refused only once the read's backward is encoded.
     let mut places = vec![None];
-    assert_matches!(read(&mut places, Ask::Rows(1)), Err(Error::Shape(_)));
+    assert_matches!(read(&mut places, Ask::Rows(1)), Err(Error::Mismatch(_)));
     assert!(places[0].is_none());
     read(&mut places, Ask::No).unwrap();
     let held = |places: &[Option<Vec<Buffer>>]| {
@@ -1120,7 +1128,7 @@ fn a_late_refusal_leaves_the_places_of_what_a_step_wrote_as_they_were() {
             .collect::<Vec<_>>()
     };
     let first = held(&places);
-    assert_matches!(read(&mut places, Ask::Rows(1)), Err(Error::Shape(_)));
+    assert_matches!(read(&mut places, Ask::Rows(1)), Err(Error::Mismatch(_)));
     assert_eq!(held(&places), first);
     let mut grads = grads_of(&writer, &["keys"]);
     let states = (Effect::Writes, Some(&mut places[..]));
@@ -1132,7 +1140,7 @@ fn a_late_refusal_leaves_the_places_of_what_a_step_wrote_as_they_were() {
         &mut grads,
         Ask::Rows(1),
     );
-    assert_matches!(refused, Err(Error::Shape(_)));
+    assert_matches!(refused, Err(Error::Mismatch(_)));
     assert_eq!(held(&places), first);
     let states = (Effect::Writes, Some(&mut places[..]));
     back(
@@ -1307,7 +1315,7 @@ impl Term<Backend> for LateFail {
     {
         // The output's product reads what the heads read, not a row of the layer's input.
         if usage.inputs != HIDDEN && FAIL.replace(false) {
-            return Err(Error::Unsupported("an output that fails"));
+            return Err(Error::capability(FixtureError::Output));
         }
         <Stacked<LowRank> as Term<Backend>>::product::<Q>(
             backend, batch, usage, matrix, record, x, out,
@@ -1334,7 +1342,7 @@ fn an_attention_that_fails_after_its_keys_group_keeps_nothing_and_its_retry_keep
     let keep = RefCell::new(Keep::wanting(names.clone()));
     FAIL.set(true);
     let failed = forward_as::<Plain, LateFail>((&layer, &layer), None, &prefix, (&x, Some(&keep)));
-    assert_matches!(failed.map(|(out, _)| out), Err(Error::Unsupported(_)));
+    assert_matches!(failed.map(|(out, _)| out), Err(Error::Capability(_)));
     assert!(
         names.iter().all(|n| keep.borrow().get(n).is_none()),
         "kept after a failure"
@@ -1362,7 +1370,7 @@ fn an_attention_whose_keeping_is_refused_writes_nothing_and_keeps_what_was_kept(
         .unwrap();
     let refused =
         forward_as::<Plain, Stacked<LowRank>>((&layer, &layer), None, &prefix, (&x, Some(&keep)));
-    assert_matches!(refused.map(|(out, _)| out), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused.map(|(out, _)| out), Err(Error::Contract(_)));
     assert_eq!(keep.borrow().get("keys.queries").unwrap().to_f32s(), [7.0]);
     assert!(keep.borrow().get("keys.keys").is_none());
 }

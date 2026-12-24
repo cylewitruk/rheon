@@ -1,9 +1,110 @@
 //! A DeepSeek-V4.1's settings, as its checkpoint's `config.json` has them.
 
-use rheon_core::{DType, Error, Profile, Result};
+use rheon_core::{DType, Profile};
 use serde::Deserialize;
+use serde_json::{Error as DocumentError, Value};
 
 use crate::CandidateParams;
+
+/// Conversion and validation within this family.
+type Result<T> = std::result::Result<T, ConfigError>;
+
+/// DeepSeek-V4.1 checkpoint settings that cannot describe a supported model.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The checkpoint document does not match the family schema.
+    #[error("invalid model document: {0}")]
+    Document(#[from] DocumentError),
+
+    /// The output groups must divide the combined head width.
+    #[error("{heads} heads of {head} in {groups} groups")]
+    Groups {
+        /// Number of groups.
+        groups: usize,
+        /// Number of attention heads.
+        heads: usize,
+        /// Channels per head.
+        head: usize,
+    },
+    /// Entry and index sources disagree with the compression ratio.
+    #[error("layer {at} of {layer:?}")]
+    Placement {
+        /// Index of the affected layer.
+        at: usize,
+        /// Layer settings.
+        layer: Layer,
+    },
+    /// The reader precedes its source.
+    #[error("layer {at} reads entries that no layer before it writes or picks")]
+    Source {
+        /// Index of the affected layer.
+        at: usize,
+    },
+    /// Sources do not share the reader's groups.
+    #[error(
+        "layer {at} reads entries of other groups, or picked of others (writer {entries}, index {index})"
+    )]
+    Ratio {
+        /// Index of the affected layer.
+        at: usize,
+        /// Layer writing entries.
+        entries: usize,
+        /// Layer choosing entries.
+        index: usize,
+    },
+    /// The candidate layer does not pick.
+    #[error("candidates of layer {at} without an index")]
+    Candidates {
+        /// Index of the affected layer.
+        at: usize,
+    },
+    /// The n-gram tables do not map to model layers.
+    #[error("n-gram tables of other layers ({tables} for {layers:?})")]
+    Tables {
+        /// Configured layer indices.
+        layers: Vec<usize>,
+        /// Table count.
+        tables: usize,
+    },
+    /// There are fewer ratios than layers.
+    #[error("{count} layers' ratios missing after {ratios}")]
+    Ratios {
+        /// Number of entries.
+        count: usize,
+        /// Number of declared ratios.
+        ratios: usize,
+    },
+    /// Unsupported key head count.
+    #[error("expected one key head, got {heads}")]
+    KeyHeads {
+        /// Number of attention heads.
+        heads: usize,
+    },
+    /// Unsupported shared expert count.
+    #[error("expected one shared expert, got {count}")]
+    Shared {
+        /// Number of entries.
+        count: usize,
+    },
+    /// Unknown routing score.
+    #[error("unsupported scoring function {name}")]
+    Scoring {
+        /// Name in the input.
+        name: String,
+    },
+    /// The router needs normalized scores.
+    #[error("expert scores require normalization")]
+    Normalize,
+    /// The output head needs separate weights.
+    #[error("tied embeddings are unsupported")]
+    Tied,
+    /// Unknown rotation.
+    #[error("unsupported rotation {kind}")]
+    Rope {
+        /// Value in the document.
+        kind: String,
+    },
+}
 
 /// What one of the model's layers is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,42 +220,44 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         let (groups, width) = (self.groups, self.heads.checked_mul(self.head));
         if groups == 0 || width.is_none_or(|width| !width.is_multiple_of(groups)) {
-            return Err(invalid(format!(
-                "{} heads of {} in {groups} groups",
-                self.heads, self.head
-            )));
+            return Err(ConfigError::Groups {
+                groups,
+                heads: self.heads,
+                head: self.head,
+            });
         }
 
         for (at, layer) in self.layers.iter().enumerate() {
             let (entries, index) = match (layer.ratio, layer.entries, layer.index) {
                 (0, None, None) => continue,
                 (ratio, Some(entries), Some(index)) if ratio > 0 => (entries, index),
-                _ => return Err(invalid(format!("layer {at} of {layer:?}"))),
+                _ => return Err(ConfigError::Placement { at, layer: *layer }),
             };
             // Both are of its ratio, at or before it, and the layer that picks picks among the entries it reads.
             let writer = self.layers.get(entries).filter(|_| entries <= at);
             let indexer = self.layers.get(index).filter(|_| index <= at);
             let (Some(writer), Some(indexer)) = (writer, indexer) else {
-                return Err(invalid(format!(
-                    "layer {at} reads entries that no layer before it writes or picks"
-                )));
+                return Err(ConfigError::Source { at });
             };
             let entries_ok = writer.entries == Some(entries) && writer.ratio == layer.ratio;
             let index_ok = indexer.index == Some(index) && indexer.ratio == layer.ratio;
             if !entries_ok || !index_ok || index < entries || indexer.entries != Some(entries) {
-                return Err(invalid(format!(
-                    "layer {at} reads entries of other groups, or picked of others"
-                )));
+                return Err(ConfigError::Ratio { at, entries, index });
             }
         }
 
-        if self.candidates.is_some_and(|(at, _)| !self.indexes(at)) {
-            return Err(invalid("candidates of a layer without an index"));
+        if let Some((at, _)) = self.candidates
+            && !self.indexes(at)
+        {
+            return Err(ConfigError::Candidates { at });
         }
         if let Some(ngrams) = &self.ngrams {
             let of_layers = ngrams.layers.iter().all(|&at| at < self.layers.len());
             if ngrams.rows.len() != ngrams.layers.len() || !of_layers {
-                return Err(invalid("n-gram tables of other layers"));
+                return Err(ConfigError::Tables {
+                    layers: ngrams.layers.clone(),
+                    tables: ngrams.rows.len(),
+                });
             }
         }
         Ok(())
@@ -277,16 +380,14 @@ impl<'de> Deserialize<'de> for Config {
     }
 }
 
-fn invalid(what: impl Into<String>) -> Error {
-    Error::InvalidConfig(what.into())
-}
-
 impl Text {
     /// What each layer reads: its ratio, the last layer at or before it that writes entries, and the last that picks them.
     fn layers(&self) -> Result<Vec<Layer>> {
         let count = self.num_hidden_layers;
-        let ratios = (self.compress_ratios.get(..count))
-            .ok_or_else(|| invalid(format!("{count} layers' ratios")))?;
+        let ratios = (self.compress_ratios.get(..count)).ok_or(ConfigError::Ratios {
+            count,
+            ratios: self.compress_ratios.len(),
+        })?;
         let last = |of: &[usize], at: usize| of.iter().copied().filter(|&l| l <= at).max();
         ratios
             .iter()
@@ -304,9 +405,7 @@ impl Text {
                     last(&self.index_source_layer_ids, at),
                 );
                 let (Some(entries), Some(index)) = (entries, index) else {
-                    return Err(invalid(format!(
-                        "layer {at} reads entries that no layer before it writes or picks"
-                    )));
+                    return Err(ConfigError::Source { at });
                 };
                 Ok(Layer {
                     ratio,
@@ -322,7 +421,10 @@ impl Text {
             return Ok(None);
         }
         if self.engram_num_embeddings.len() != self.engram_layer_ids.len() {
-            return Err(invalid("n-gram tables of other layers"));
+            return Err(ConfigError::Tables {
+                layers: self.engram_layer_ids.clone(),
+                tables: self.engram_num_embeddings.len(),
+            });
         }
         Ok(Some(NGramSettings {
             layers: self.engram_layer_ids.clone(),
@@ -337,21 +439,44 @@ impl Text {
     }
 }
 
+impl TryFrom<&Value> for Config {
+    type Error = ConfigError;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        Self::try_from(Document::deserialize(value)?)
+    }
+}
+
 impl TryFrom<Document> for Config {
-    type Error = Error;
+    type Error = ConfigError;
 
     fn try_from(document: Document) -> Result<Self> {
         let t = document.text_config;
-        let supported = t.num_key_value_heads == 1
-            && t.n_shared_experts == 1
-            && t.scoring_func == "sqrtsoftplus"
-            && t.norm_topk_prob
-            && !t.tie_word_embeddings
-            && t.rope_scaling.rope_type == "yarn";
-        if !supported {
-            return Err(Error::Unsupported(
-                "DeepSeek-V4.1 settings other than its checkpoint's",
-            ));
+        if t.num_key_value_heads != 1 {
+            return Err(ConfigError::KeyHeads {
+                heads: t.num_key_value_heads,
+            });
+        }
+        if t.n_shared_experts != 1 {
+            return Err(ConfigError::Shared {
+                count: t.n_shared_experts,
+            });
+        }
+        if t.scoring_func != "sqrtsoftplus" {
+            return Err(ConfigError::Scoring {
+                name: t.scoring_func,
+            });
+        }
+        if !t.norm_topk_prob {
+            return Err(ConfigError::Normalize);
+        }
+        if t.tie_word_embeddings {
+            return Err(ConfigError::Tied);
+        }
+        if t.rope_scaling.rope_type != "yarn" {
+            return Err(ConfigError::Rope {
+                kind: t.rope_scaling.rope_type,
+            });
         }
         let layers = t.layers()?;
         let candidates = usize::try_from(t.candidate_source_layer_id)

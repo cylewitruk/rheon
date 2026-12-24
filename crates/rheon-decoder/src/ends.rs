@@ -9,6 +9,23 @@ use rheon_layers::base::{
 
 use crate::stats::AtOnce;
 
+/// Unsupported head and score operations.
+#[derive(Debug, thiserror::Error)]
+pub enum HeadError {
+    /// The head cannot score a row subset.
+    #[error("scoring some rows alone")]
+    Selection,
+    /// Statistics require scores no wider than the rows.
+    #[error("statistics of a head whose scores are wider than its rows")]
+    Statistics,
+    /// The head cannot apply a term at wider precision.
+    #[error("a term on a head whose scores are wider than its rows")]
+    Term,
+    /// The head cannot use the requested score type.
+    #[error("a head's scores of other than its rows' type or f32")]
+    ScoreType,
+}
+
 /// From tokens to rows, and from rows to scores, with weights in format `Q`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't run on `{B}` with weights in format `{Q}`",
@@ -123,7 +140,7 @@ impl<B: Backend> Picking<B> for Whole {
         _: (usize, &[usize]),
         _: &mut B::Buffer,
     ) -> Result<()> {
-        Err(Error::Unsupported("scoring some rows alone"))
+        Err(Error::capability(HeadError::Selection))
     }
 }
 
@@ -224,9 +241,7 @@ impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> Ends<B, Q> for 
         if params.logits() == params.dtype {
             Ok(())
         } else {
-            Err(Error::Unsupported(
-                "statistics of a head whose scores are wider than its rows",
-            ))
+            Err(Error::capability(HeadError::Statistics))
         }
     }
 
@@ -304,12 +319,8 @@ impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> EndsSlots<B, Q>
 pub fn check_logits(params: &TableParams, termed: bool) -> Result<()> {
     match params.logits() {
         logits if logits == params.dtype => Ok(()),
-        DType::F32 if termed => Err(Error::Unsupported(
-            "a term on a head whose scores are wider than its rows",
-        )),
+        DType::F32 if termed => Err(Error::capability(HeadError::Term)),
         DType::F32 => Ok(()),
-        _ => Err(Error::Unsupported(
-            "a head's scores of other than its rows' type or f32",
-        )),
+        _ => Err(Error::capability(HeadError::ScoreType)),
     }
 }

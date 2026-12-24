@@ -489,7 +489,7 @@ fn a_gradient_for_a_product_without_a_term_is_refused() {
     }
     grads.gate = inside;
     let refused = layer.back_with(&dy, &mut grads, Dx::Written);
-    assert_matches!(refused, Err(Error::InvalidConfig(_)));
+    assert_matches!(refused, Err(Error::Contract(_)));
     layer.records.swap(0, 1);
     let mut grads: Grads = SwigluWeights {
         gate: None,
@@ -527,7 +527,7 @@ fn a_gradient_for_a_product_without_a_term_is_refused() {
             Some(Contribution::written(&mut dx)),
         )
     };
-    assert_matches!(refused, Err(Error::InvalidConfig(_)));
+    assert_matches!(refused, Err(Error::Contract(_)));
     queue.commit(batch).wait_host().unwrap();
     assert_eq!(dx.to_f32s(), vec![7.0; FIXTURE.rows * FIXTURE.hidden]);
 }

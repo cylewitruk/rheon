@@ -14,6 +14,7 @@ testing = ["dep:rheon-testing"]
 
 # The crate is macOS-only.
 [target.'cfg(target_os = "macos")'.dependencies]
+thiserror.workspace = true
 rheon-core.workspace = true
 rheon-settings.workspace = true
 rheon-layers.workspace = true
@@ -25,7 +26,7 @@ rheon-testing = { workspace = true, optional = true }
 block2.workspace = true
 serde_json.workspace = true
 objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["NSError", "NSString"] }
+objc2-foundation = { workspace = true, features = ["NSError", "NSString", "std"] }
 objc2-metal = { workspace = true, features = [
     "MTLAllocation",
     "MTLBlitCommandEncoder",

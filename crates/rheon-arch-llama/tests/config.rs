@@ -2,11 +2,12 @@
 
 use std::{collections::BTreeSet, fs, path::Path};
 
-use rheon_arch_llama::{Config, spec};
+use rheon_arch_llama::{Config, ConfigError, spec};
 use rheon_core::DType;
 use rheon_layers::attn::{Frequencies, Scaling};
 use rheon_settings::{Read, Result, strictly};
 use serde_json::{Map, Value, json};
+use std::assert_matches;
 
 /// Settings that change what the model calculates.
 const READ: [&str; 27] = [
@@ -97,8 +98,8 @@ fn with(more: &Value) -> Value {
     document
 }
 
-fn refused(more: &Value) -> String {
-    read(&with(more)).unwrap_err().to_string()
+fn refused(more: &Value) -> ConfigError {
+    Config::try_from(&with(more)).unwrap_err()
 }
 
 fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
@@ -142,8 +143,8 @@ fn documents_are_read_as_the_authors_do() {
         let (given, expected) = (&case["given"], &case["read"]);
         let config = read(given);
         if !expected["reads_all"].as_bool().unwrap() {
-            let error = config.unwrap_err().to_string();
-            assert!(error.contains("don't read all"), "{given}: {error}");
+            assert!(config.is_err());
+            assert_matches!(Config::try_from(given), Err(ConfigError::Window));
             others += 1;
             continue;
         }
@@ -255,40 +256,42 @@ fn a_tables_bits_are_these() {
 
 #[test]
 fn what_cant_be_calculated_is_refused() {
-    for (more, why) in [
-        (json!({"hidden_act": "gelu"}), "activations other than SiLU"),
-        (
-            json!({"per_layer_config": {"0": {"head_dim": 8}}}),
-            "layers with settings of their own",
-        ),
-        (
-            json!({"rope_parameters": {"rope_type": "yarn", "factor": 2.0}}),
-            "type yarn",
-        ),
-        (
-            json!({"rope_scaling": {"type": "linear", "factor": 2.0}}),
-            "type linear",
-        ),
-        (json!({"num_kv_shared_layers": 1}), "layers that share keys"),
-        (json!({"dtype": "float64"}), "type float64"),
-        (
-            json!({"rope_scaling": {"type": "llama3", "factor": 2.0, "low_freq_factor": 1}}),
-            "without high_freq_factor",
-        ),
-        (
-            json!({"rope_scaling": {"type": "llama3", "factor": 2.0, "low_freq_factor": 1, "high_freq_factor": 4,
-                                 "partial_rotary_factor": 0.5}}),
-            "rotated in part",
-        ),
-        (
-            json!({"partial_rotary_factor": 1.5, "rope_scaling": {"type": "llama3", "factor": 2.0, "low_freq_factor": 1,
-                                                               "high_freq_factor": 4}}),
-            "rotated in part",
-        ),
+    assert_matches!(refused(&json!({ "hidden_act": "gelu" })), ConfigError::Activation { name } if name == "gelu");
+    assert_matches!(
+        refused(&json!({"per_layer_config":{"0":{"head_dim":8}}})),
+        ConfigError::Overrides
+    );
+    for (key, field, kind) in [
+        ("rope_parameters", "rope_type", "yarn"),
+        ("rope_scaling", "type", "linear"),
     ] {
-        let error = refused(&more);
-        assert!(error.contains(why), "{error}");
+        let error = refused(&json!({(key): {(field):kind,"factor":2.0}}));
+        assert_matches!(error, ConfigError::RotationKind { kind: actual } if actual == kind);
     }
+    assert_matches!(
+        refused(&json!({"num_kv_shared_layers":1})),
+        ConfigError::SharedKeys
+    );
+    assert_matches!(refused(&json!({ "dtype": "float64" })), ConfigError::Dtype { dtype } if dtype == "float64");
+
+    let mut scaling = json!({"type":"llama3","factor":2.0,"low_freq_factor":1});
+    assert_matches!(
+        refused(&json!({"rope_scaling":scaling})),
+        ConfigError::RotationField {
+            name: "high_freq_factor"
+        }
+    );
+    scaling["high_freq_factor"] = json!(4);
+
+    assert_matches!(
+        refused(&json!({"partial_rotary_factor":1.5,"rope_scaling":scaling})),
+        ConfigError::PartialRotation { .. }
+    );
+    scaling["partial_rotary_factor"] = json!(0.5);
+    assert_matches!(
+        refused(&json!({"rope_scaling":scaling})),
+        ConfigError::PartialRotation { .. }
+    );
 }
 
 #[test]
@@ -309,8 +312,12 @@ fn settings_that_dont_fit_each_other_are_refused() {
     ] {
         refused(&more);
     }
-    let error = refused(&json!({"rope_parameters": {"factor": "8"}}));
-    assert!(error.contains("rope_parameters"), "{error}");
+    let invalid = with(&json!({"rope_parameters": {"factor": "8"}}));
+    assert_matches!(
+        read(&invalid),
+        Err(rheon_settings::Error::Setting { path, .. })
+            if path.starts_with("rope_parameters")
+    );
     // Unusual, but all right.
     for more in [
         json!({"head_dim": 10}),

@@ -795,7 +795,7 @@ pub fn a_step_that_fails_records_nothing<D: Residuals, C: Residuals>(pair: &Pair
             let failed = Residual::<Kind>::step(
                 backend, batch, &params, &bad, &old, &output, &mix, &mut next, &mut input,
             );
-            assert_matches!(failed, Err(Error::Shape(_)));
+            assert_matches!(failed, Err(Error::Mismatch(_)));
             Ok(())
         })
         .unwrap();
@@ -875,7 +875,7 @@ pub fn calls_that_do_not_fit_are_refused<D: Residuals, C: Residuals>(pair: &Pair
                 let mut sizes = good;
                 sizes[at] = size;
                 for (call, done) in calls(sizes).into_iter().enumerate() {
-                    let failed = matches!(done, Err(Error::Shape(_)));
+                    let failed = matches!(done, Err(Error::Mismatch(_)));
                     assert_eq!(failed, used.contains(&call), "{at}, {size}, {call}");
                 }
             }
@@ -894,7 +894,7 @@ pub fn calls_that_do_not_fit_are_refused<D: Residuals, C: Residuals>(pair: &Pair
             let mut next = alloc(next);
             let done =
                 Residual::<Kind>::exit(backend, &mut batch, &params, &streams, &x, &mix, &mut next);
-            assert_matches!(done, Err(Error::Shape(_)));
+            assert_matches!(done, Err(Error::Mismatch(_)));
         }
         for (streams, hidden) in [(0, d), (s, 0), (usize::MAX / 2, d), (s, usize::MAX / 2)] {
             let params = HyperParams {
@@ -904,7 +904,7 @@ pub fn calls_that_do_not_fit_are_refused<D: Residuals, C: Residuals>(pair: &Pair
             };
             let mut out = alloc(good[0]);
             let done = Residual::<Kind>::start(backend, &mut batch, &params, &x, &mut out);
-            assert_matches!(done, Err(Error::Shape(_)));
+            assert_matches!(done, Err(Error::Mismatch(_)));
         }
     }
     check(&pair.device);

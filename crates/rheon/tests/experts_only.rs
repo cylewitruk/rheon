@@ -11,6 +11,7 @@ use rheon::{
     Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Error, Lease, QueueId,
     ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
+    builder::BuildResult,
     builder::Served,
     cpu,
     family::Tensors,
@@ -33,16 +34,23 @@ const NEW: usize = 12;
 
 // ---- a backend with only the experts' ops ----
 
+use rheon_testing::cause;
+
+/// Failure injected at the end of a hold.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("a launch failed")]
+struct LaunchFailed;
+
 /// The CPU backend, narrowed to what a rank that serves experts runs; its hold fails with the reason given, if one is.
 #[derive(Clone, Copy, Debug, Default)]
-struct ExpertsOnly(cpu::Backend, Option<&'static str>);
+struct ExpertsOnly(cpu::Backend, Option<LaunchFailed>);
 
 /// What `ExpertsOnly` keeps while it runs: a hold that fails with its reason when finished, if it has one.
-struct Kept(Option<&'static str>);
+struct Kept(Option<LaunchFailed>);
 
 impl Hold for Kept {
     fn finish(self) -> Result<()> {
-        self.0.map_or(Ok(()), |why| Err(Error::Backend(why.into())))
+        self.0.map_or(Ok(()), |why| Err(Error::backend(why)))
     }
 }
 
@@ -257,7 +265,7 @@ fn alone(dir: &Path) -> Vec<u8> {
 
 /// The picks of the made-up model in `dir` on a rank that routes on the CPU, and of how the one that serves half of the experts on
 /// `backend` went.
-fn served_on(dir: &Path, backend: ExpertsOnly) -> (Result<Vec<u8>>, Result<Served>) {
+fn served_on(dir: &Path, backend: ExpertsOnly) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let (asks, answers) = inproc::link();
     let tensors = Checkpoint::read(dir).unwrap();
     thread::scope(|scope| {
@@ -277,7 +285,7 @@ fn served_on(dir: &Path, backend: ExpertsOnly) -> (Result<Vec<u8>>, Result<Serve
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })
@@ -303,11 +311,11 @@ fn a_hold_that_fails_fails_the_rank_that_serves_once_it_has_served() {
     let dir = &made.0;
     let want = alone(dir);
 
-    let backend = ExpertsOnly(cpu::Backend::new(), Some("a launch failed"));
+    let backend = ExpertsOnly(cpu::Backend::new(), Some(LaunchFailed));
     let (got, served) = served_on(dir, backend);
 
     // The rank that routes is answered in full; the one that serves says why its hold failed.
     assert_eq!(got.unwrap(), want);
     let error = served.unwrap_err();
-    assert!(error.to_string().contains("a launch failed"), "{error}");
+    let _ = cause::<LaunchFailed>(&error);
 }

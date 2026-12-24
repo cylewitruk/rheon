@@ -6,8 +6,8 @@ use std::assert_matches;
 
 use rheon_arch_qwen35::chat;
 use rheon_chat::{
-    Conversation, Defaults, DeveloperAs, Event, Format as _, Settings, Template, Templated,
-    ToolChoice,
+    Conversation, Defaults, DeveloperAs, Error, Event, Format as _, Problem, Settings, Template,
+    Templated, ToolChoice, Unsupported,
     testing::{self, Fixture},
 };
 use rheon_sample::Limit;
@@ -81,8 +81,8 @@ fn a_calls_values_are_read_by_their_schemas_types() {
         json!({"city": "2024-01-02", "days": -5, "precision": precision, "where": place})
     );
     let refused = |key: &str| {
-        let argument = format!("argument {key:?}: ");
-        (call.problems.iter()).any(|p| p.starts_with(&argument) && p.contains("whole number"))
+        (call.problems.iter())
+            .any(|p| matches!(p, Problem::Argument { key: name, .. } if name == key))
     };
     assert!(
         refused("where") && !refused("city") && !refused("days"),
@@ -189,9 +189,6 @@ fn a_reasoning_effort_is_refused_by_name() {
     };
     assert_matches!(
         chat::args(&settings),
-        Err(rheon_chat::Error::Unsupported {
-            field: "reasoning_effort",
-            ..
-        })
+        Err(Error::Unsupported(Unsupported::Effort))
     );
 }

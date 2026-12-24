@@ -7,7 +7,10 @@ use rheon_core::{
     BlockEncoding, DType, Dense, DenseLayout, Error, Files, FromFiles as _, HostMatrix as _,
     Minifloat, QuantFormat as _, ScaleRule, TensorDesc, TensorSource, TensorView, escape, named,
 };
-use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors, INPUT_FLOOR};
+use rheon_quant_fp::{
+    BlockFloat, BlockLayout, BlockTensors, ConfigError, INPUT_FLOOR, MetadataError,
+};
+use rheon_testing::cause;
 use rheon_weights_safetensors::Safetensors;
 use serde_json::{Value, json};
 
@@ -77,7 +80,7 @@ fn files_say_how_matrices_are_scaled_or_one_is_named() {
             config,
             metadata: Vec::new(),
         };
-        BlockFloat::from_files(&files, said).map_err(|error| error.to_string())
+        BlockFloat::from_files(&files, said)
     };
     let config = json!({"quantization_config": section});
     let read = made(config.clone(), None).unwrap();
@@ -93,36 +96,27 @@ fn files_say_how_matrices_are_scaled_or_one_is_named() {
     assert_eq!(BlockFloat::held(&file, "layers.0.missing"), None);
     // Without the config's section, a block-scaled matrix is refused, and an unquantized one isn't.
     let unsaid = made(Value::Null, None).unwrap();
-    let error = unsaid
-        .agrees(&file, MATRICES[1], None)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains(MATRICES[1]) && error.contains("quantization_config"),
-        "{error}"
-    );
+    let error = unsaid.agrees(&file, MATRICES[1], None).unwrap_err();
+    assert_matches!(cause::<MetadataError>(&error), MetadataError::Missing {name} if name == MATRICES[1]);
     unsaid.agrees(&file, "head", None).unwrap();
     // Blocks that its scales don't fit.
     let other = BlockFloat {
         block: [64, 32],
         ..read
     };
-    let error = other
-        .agrees(&file, MATRICES[0], None)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains(MATRICES[0]) && error.contains("64 × 32"),
-        "{error}"
+    let error = other.agrees(&file, MATRICES[0], None).unwrap_err();
+    assert_matches!(
+        cause::<MetadataError>(&error),
+        MetadataError::Scales { name, rows: 64, cols: 32, .. } if name == MATRICES[0]
     );
     let error = made(config, Some(&other)).unwrap_err();
-    assert!(error.contains("by the call"), "{error}");
-    // Another quantization's description.
+    assert_matches!(cause::<MetadataError>(&error), MetadataError::Conflict {said, ..} if *said == other);
+
     let affine = json!({"bits": 4, "group_size": 64});
-    for name in ["quantization", "quantization_config"] {
-        let error = made(json!({name: affine}), None).unwrap_err();
-        assert!(error.contains(name), "{error}");
-    }
+    let wrong = made(json!({"quantization": affine}), None).unwrap_err();
+    assert_matches!(cause::<MetadataError>(&wrong), MetadataError::Format { .. });
+    let malformed = made(json!({"quantization_config": affine}), None).unwrap_err();
+    assert_matches!(cause::<ConfigError>(&malformed), ConfigError::Document(_));
 }
 
 #[test]
@@ -201,7 +195,7 @@ fn rows_of_a_matrix_are_the_matrix_of_those_rows() {
                 );
             }
         }
-        assert_matches!(matrix.rows(0..rows + 1), Err(Error::Shape(_)));
+        assert_matches!(matrix.rows(0..rows + 1), Err(Error::Mismatch(_)));
     }
 }
 
@@ -306,7 +300,7 @@ fn escaped_matrices_are_refused() {
     assert!(Dense.matrix(&tensors, "m", None).is_ok());
     assert_matches!(
         format(&fixture()).matrix(&tensors, "m", None),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
     // Nor is its layout one of this format's.
     let views: Vec<_> = (tensors.0.iter())
@@ -314,6 +308,6 @@ fn escaped_matrices_are_refused() {
         .collect();
     assert_matches!(
         BlockTensors::new(BlockLayout::Dense(layout), [1, 128], &views),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
 }

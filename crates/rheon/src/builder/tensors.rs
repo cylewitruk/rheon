@@ -14,7 +14,12 @@
 //! # }
 //! ```
 
-use std::{borrow::Cow, collections::BTreeMap, ops::Range, path::Path};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use rheon_core::{Error, Files, FromFiles, LayerNames, Listed, QuantFormat, Result, TensorSource};
 use rheon_experts::{Home, Stacked, Stacks, Ways};
@@ -22,9 +27,96 @@ use rheon_sample::{Fallback, settings};
 use serde_json::Value;
 
 use super::{
+    ModelError,
     family::{ConfigOf, Family as _, Model, OptionsOf},
-    parts::{Ending, failed},
+    parts::Ending,
 };
+
+/// Failures selecting or validating the storage format of model tensors.
+#[derive(Debug, thiserror::Error)]
+pub enum FormatError {
+    /// The operation needs a folder.
+    #[error("these tensors have no folder to read")]
+    Folder,
+    /// The format rejected the supplied metadata or weights.
+    #[error("{path:?}: {source}")]
+    Invalid {
+        /// Folder, if any.
+        path: Option<PathBuf>,
+        /// Format error.
+        source: Error,
+    },
+    /// A matrix has the wrong format.
+    #[error("{path:?}: {stored}, which isn't {expected}")]
+    Matrix {
+        /// Folder, if any.
+        path: Option<PathBuf>,
+        /// Matrix name.
+        name: String,
+        /// Storage description.
+        stored: String,
+        /// Requested format.
+        expected: &'static str,
+    },
+    /// No matrix uses the declared quantization.
+    #[error(
+        "{path:?}: config.json has a {section}, but {name} isn't quantized, nor any other matrix"
+    )]
+    Quantization {
+        /// Folder, if any.
+        path: Option<PathBuf>,
+        /// Matrix name.
+        name: String,
+        /// Configuration section.
+        section: String,
+    },
+    /// No embedding matches the model.
+    #[error("{path:?} has no embedding of {model}: {sought:?}")]
+    Embedding {
+        /// Folder, if any.
+        path: Option<PathBuf>,
+        /// Model name.
+        model: &'static str,
+        /// Candidate tensor names.
+        sought: Vec<String>,
+    },
+    /// The caller named an unavailable format.
+    #[error("a form {name:?} isn't built in for {model}: `--stored-as` takes {available}")]
+    Unknown {
+        /// Requested format.
+        name: String,
+        /// Model name.
+        model: &'static str,
+        /// Built-in formats.
+        available: String,
+    },
+    /// No built-in format matches the matrices.
+    #[error(
+        "{path:?}: {stored}, and the model's matrices together in no form built in for {model}: {available}"
+    )]
+    Incompatible {
+        /// Folder, if any.
+        path: Option<PathBuf>,
+        /// Matrix name.
+        name: String,
+        /// Storage description.
+        stored: String,
+        /// Model name.
+        model: &'static str,
+        /// Built-in formats.
+        available: String,
+    },
+    /// Storage cannot be inferred without an expert.
+    #[error(
+        "{path:?} holds no routed expert, which doesn't tell how they are stored: `--stored-as` says it, one of {available}"
+    )]
+    NoExpert {
+        /// Expert folder.
+        path: PathBuf,
+        /// Built-in formats.
+        available: String,
+    },
+}
 
 /// A model's tensors, which the caller has opened: mapping them is a promise that they don't change, which only the caller can
 /// make. With `F`, the form they are stored in, once it is said; and `D`, their folder, or [`NoFolder`].
@@ -172,7 +264,10 @@ impl<T: Listed, F: Form, D: Dir> Tensors<'_, T, F, D> {
     /// some matrix is quantized. Fails naming the matrix. Reads descriptors alone.
     pub fn format(&self, read_as: &impl Fn(&str) -> Reads) -> Result<F::Quant> {
         let dir = self.dir.folder();
-        let config = dir.map(|dir| settings(dir, "config.json")).transpose()?;
+        let config = dir
+            .map(|dir| settings(dir, "config.json"))
+            .transpose()
+            .map_err(Error::request)?;
         let folder = Folder {
             dir,
             config: config.flatten().unwrap_or_default(),
@@ -188,19 +283,19 @@ impl<T, F> Tensors<'_, T, F> {
     /// Fails for a folder of experts given to model `M`, if it reads none.
     pub fn read_by<M: Model>(&self) -> Result<()> {
         if self.experts.is_some() && !M::OWN_EXPERTS {
-            return Err(Error::InvalidConfig(format!(
-                "{} reads no folder of experts of their own",
-                M::NAME
-            )));
+            return Err(Error::request(ModelError::ExpertFolder(M::NAME)));
         }
         Ok(())
     }
 
     /// The folder's `config.json`, as model `M`'s family reads it and as it is. Fails unless `M` is of the sizes it says.
-    pub fn config<M: Model>(&self) -> Result<(ConfigOf<M>, Value)> {
+    pub fn config<M: Model>(&self) -> Result<(ConfigOf<M>, Value), ModelError> {
         let whole = settings(self.dir, "config.json")?.ok_or_else(|| self.no_config())?;
-        let config = M::Family::config(&whole)?;
-        M::check(&config)?;
+        let config = self.parse_config::<M>(&whole)?;
+        M::check(&config).map_err(|source| ModelError::Validation {
+            model: M::NAME,
+            source,
+        })?;
         Ok((config, whole))
     }
 
@@ -211,18 +306,17 @@ impl<T, F> Tensors<'_, T, F> {
         &self,
         source: ConfigSource<ConfigOf<M>>,
         options: &OptionsOf<M>,
-    ) -> Result<Chosen<ConfigOf<M>>> {
+    ) -> Result<Chosen<ConfigOf<M>>, ModelError> {
         let document = settings(self.dir, "config.json")?;
         let (selected, file) = match (source, &document) {
-            (ConfigSource::Read, Some(whole)) => (M::Family::config(whole)?, true),
+            (ConfigSource::Read, Some(whole)) => (self.parse_config::<M>(whole)?, true),
             (ConfigSource::Read, None) => return Err(self.no_config()),
             (ConfigSource::Given(given), Some(whole)) => {
-                let read = M::Family::config(whole);
-                if read.as_ref().ok() != Some(&given) {
-                    return Err(failed(format!(
-                        "the config given isn't what {}'s config.json reads as: `override_config` takes one that differs",
-                        self.dir.display()
-                    )));
+                let read = self
+                    .parse_config::<M>(whole)
+                    .map_err(|source| ModelError::Given(Box::new(source)))?;
+                if read != given {
+                    return Err(ModelError::Conflict(self.dir.into()));
                 }
                 (given, true)
             }
@@ -232,8 +326,14 @@ impl<T, F> Tensors<'_, T, F> {
         };
 
         let running = M::Family::running(selected.clone(), options);
-        M::Family::validate(&running)?;
-        M::check(&running)?;
+        M::Family::validate(&running).map_err(|source| ModelError::Validation {
+            model: M::NAME,
+            source,
+        })?;
+        M::check(&running).map_err(|source| ModelError::Validation {
+            model: M::NAME,
+            source,
+        })?;
         Ok(Chosen {
             selected,
             running,
@@ -242,9 +342,18 @@ impl<T, F> Tensors<'_, T, F> {
         })
     }
 
-    /// That the folder has no `config.json`, where one is read.
-    fn no_config(&self) -> Error {
-        failed(format!("{} has no config.json", self.dir.display()))
+    /// Parses a family configuration without dropping its file and parser.
+    fn parse_config<M: Model>(&self, document: &Value) -> Result<ConfigOf<M>, ModelError> {
+        M::Family::config(document).map_err(|source| ModelError::Family {
+            path: self.dir.join("config.json"),
+            family: M::Family::NAME,
+            source,
+        })
+    }
+
+    /// The folder has no configuration document.
+    fn no_config(&self) -> ModelError {
+        ModelError::Missing(self.dir.into())
     }
 }
 
@@ -448,7 +557,9 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
         };
         if let Some((dir, source)) = tensors.experts {
             let folder = Folder {
-                config: settings(dir, "config.json")?.unwrap_or_default(),
+                config: settings(dir, "config.json")
+                    .map_err(Error::request)?
+                    .unwrap_or_default(),
                 ..Folder::of(dir, source, &names, &read_as)
             };
             let format = folder.format::<Q>(said, |reads| reads == Reads::Expert, false)?;
@@ -485,7 +596,10 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
         experts: impl FnOnce(&Q, &Stacked<&'a T>) -> Result<(Vec<LayerNames>, E)>,
     ) -> Result<(Self, E)> {
         let dir = tensors.dir.folder();
-        let config = dir.map(|dir| settings(dir, "config.json")).transpose()?;
+        let config = dir
+            .map(|dir| settings(dir, "config.json"))
+            .transpose()
+            .map_err(Error::request)?;
         let ways = Ways::default();
         let folder = Folder {
             dir,
@@ -546,7 +660,7 @@ impl<'a, T, Q> OpenedExperts<'a, T, Q> {
 
 /// That tensors have no folder, where one is read.
 fn no_folder() -> Error {
-    Error::InvalidConfig("these tensors have no folder to read".into())
+    Error::request(FormatError::Folder)
 }
 
 /// One folder, or tensors without one, and how its matrices are seen: as a family stacks its experts, `V`, or as they are.
@@ -580,12 +694,6 @@ impl<'a, 'r, T: Listed, R: Fn(&str) -> Reads> Folder<'a, 'r, T, R> {
 }
 
 impl<T: Listed, R: Fn(&str) -> Reads, V: TensorSource> Folder<'_, '_, T, R, V> {
-    /// What messages call it: its path, or "the tensors" without a folder.
-    fn called(&self) -> Cow<'_, str> {
-        self.dir
-            .map_or(Cow::Borrowed("the tensors"), |dir| dir.to_string_lossy())
-    }
-
     /// The matrices, and what else is called `weight`, of those tensors that `reads` picks by what the family reads them as, in order:
     /// those that one of `formats` names a part of, each with what it is read as.
     fn matrices(
@@ -623,19 +731,30 @@ impl<T: Listed, R: Fn(&str) -> Reads, V: TensorSource> Folder<'_, '_, T, R, V> {
             config: self.config.clone(),
             metadata: self.source.metadata().collect(),
         };
-        let wrong = |what: String| Error::InvalidConfig(format!("{}: {what}", self.called()));
-        let format = Q::from_files(&files, said).map_err(|error| wrong(error.to_string()))?;
+        let wrong = |source| {
+            Error::request(FormatError::Invalid {
+                path: self.dir.map(Path::to_owned),
+                source,
+            })
+        };
+        let format = Q::from_files(&files, said).map_err(wrong)?;
         let section = files.sections().next();
         let (mut quantized, mut plain) = (false, None);
         for (name, read) in self.matrices(reads, &[Q::matrix_of]) {
-            let held = Q::held(&self.view, name)
-                .ok_or_else(|| wrong(format!("{}, which isn't {}", self.stored(name), Q::NAME)))?;
+            let held = Q::held(&self.view, name).ok_or_else(|| {
+                Error::request(FormatError::Matrix {
+                    path: self.dir.map(Path::to_owned),
+                    name: name.to_owned(),
+                    stored: self.stored(name),
+                    expected: Q::NAME,
+                })
+            })?;
             let agrees = if read == Reads::Expert {
                 format.expert_agrees(&self.view, name, None)
             } else {
                 format.agrees(&self.view, name, None)
             };
-            agrees.map_err(|error| wrong(error.to_string()))?;
+            agrees.map_err(wrong)?;
             quantized |= held;
             // Whether the config exempts this one, by the first name it may be called that it has a word for; asked only while a plain
             // matrix that it doesn't exempt is still sought.
@@ -653,9 +772,11 @@ impl<T: Listed, R: Fn(&str) -> Reads, V: TensorSource> Folder<'_, '_, T, R, V> {
         if let (Some((section, _)), Some(plain), false) = (section, plain, quantized)
             && (whole || (reads(Reads::Expert) && self.has_experts()))
         {
-            return Err(wrong(format!(
-                "config.json has a {section}, but {plain} isn't quantized, nor any other matrix"
-            )));
+            return Err(Error::request(FormatError::Quantization {
+                path: self.dir.map(Path::to_owned),
+                section: section.to_owned(),
+                name: plain.to_owned(),
+            }));
         }
         Ok(format)
     }
@@ -706,12 +827,11 @@ impl<T: Listed, R: Fn(&str) -> Reads, V: TensorSource> Folder<'_, '_, T, R, V> {
         let sought = names.homes.iter();
         let sought = sought.map(|home| format!("{}{}", home.prefix, names.embedding));
         let sought: Vec<String> = sought.collect();
-        Error::InvalidConfig(format!(
-            "{} has no embedding of {}: {}",
-            self.called(),
-            M::NAME,
-            sought.join(", ")
-        ))
+        Error::request(FormatError::Embedding {
+            path: self.dir.map(Path::to_owned),
+            model: M::NAME,
+            sought,
+        })
     }
 
     /// How it keeps `experts`, of `ways`, stored as `format` holds them: as the most are whole, else as it has parts of the most; none if it
@@ -847,11 +967,11 @@ where
     if let Some(name) = given {
         let at = all.iter().position(|asked| asked.name == name);
         let at = at.ok_or_else(|| {
-            Error::InvalidConfig(format!(
-                "a form {name:?} isn't built in for {}: `--stored-as` takes {}",
-                M::NAME,
-                built_in()
-            ))
+            Error::request(FormatError::Unknown {
+                name: name.into(),
+                model: M::NAME,
+                available: built_in(),
+            })
         })?;
         return Ok(L::visit(at, visit));
     }
@@ -881,13 +1001,13 @@ where
                     .map(|(any, quantized)| any || quantized);
             }
             if fitting.iter().all(Option::is_none) {
-                return Err(Error::InvalidConfig(format!(
-                    "{}: {}, and the model's matrices together in no form built in for {}: {}",
-                    folder.called(),
-                    folder.stored(name),
-                    M::NAME,
-                    built_in()
-                )));
+                return Err(Error::request(FormatError::Incompatible {
+                    path: folder.dir.map(Path::to_owned),
+                    name: name.to_owned(),
+                    stored: folder.stored(name),
+                    model: M::NAME,
+                    available: built_in(),
+                }));
             }
         }
     }
@@ -895,11 +1015,10 @@ where
     if let (None, Some((dir, _))) = (quantized, tensors.experts)
         && !folders[1].0.has_experts()
     {
-        return Err(Error::InvalidConfig(format!(
-            "{} holds no routed expert, which doesn't tell how they are stored: `--stored-as` says it, one of {}",
-            dir.display(),
-            built_in()
-        )));
+        return Err(Error::request(FormatError::NoExpert {
+            path: dir.to_owned(),
+            available: built_in(),
+        }));
     }
     let at = quantized.or_else(|| fitting.iter().position(Option::is_some));
     Ok(L::visit(at.unwrap_or(0), visit))

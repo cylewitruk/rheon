@@ -330,11 +330,16 @@ macro_rules! scheduler_suite {
             a_held_pick_chosen_on_the_device_is_chosen_again_by_reading_again,
             a_row_the_device_leaves_to_the_host_is_chosen_there_and_kept,
             what_the_device_s_choice_gives_is_checked,
+            a_failed_rewind_can_be_retried,
             a_follow_up_reads_only_what_it_adds,
             a_given_draft_keeps_what_the_model_agrees_with,
             an_end_token_is_returned_once_and_a_tool_goes_on_after_it,
             the_least_recently_used_point_goes_first,
             a_reset_reuses_saved_points_and_marks_keep_what_is_held,
+            a_retired_fault_refuses_every_mutation,
+            an_incompatible_rollback_is_not_retried,
+            a_refused_restore_preserves_its_point,
+            errors_are_scoped_to_construction_requests_and_steps,
         }
     };
 }

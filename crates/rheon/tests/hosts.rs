@@ -18,8 +18,11 @@ use std::{
 
 use jaccl_rs::fake::{Fabric, FakeLink};
 use rheon::{
-    Dense, Engine, Error, ExpertKey, PickId, Result, Routing,
-    builder::{Ready, RoutedEngine, Unlinked, sections::LinkSettings, store::OnDemand},
+    Dense, Engine, Error, ExpertKey, PickId, Result, Routing, TransportError,
+    builder::{
+        BuildError, BuildResult, Ready, RoutedEngine, Unlinked, sections::LinkSettings,
+        store::OnDemand,
+    },
     cpu,
     family::Tensors,
     parallel_expert::{Placement, unpack},
@@ -28,13 +31,13 @@ use rheon::{
     testing::{
         Config, MadeUpRouted, ROUTED, Written, folder_of,
         forms::{Said, decoded},
-        recording::{self, Exchanged, REFUSED, Recorded, Recording, RouteRecorder},
+        recording::{self, Exchanged, Recorded, Recording, Refused, RouteRecorder},
         routed_settings as settings,
         steps::{Stepped, stepped},
     },
     transport::{Requests as _, inproc},
 };
-use rheon_testing::folder::Folder;
+use rheon_testing::{cause, folder::Folder};
 use rheon_transport_jaccl::{
     PeerLink, RdmaLink, Routed,
     builder::{Connects, OnFabric, Rdma, RoutedRdma},
@@ -221,7 +224,7 @@ enum Role {
 /// model in `$dir`; on Linux, its links receiving and staging in memory the driver maps if `$mapped`: what it came to.
 macro_rules! rank {
     ($on:expr, $routed:expr, $connects:expr, $dir:expr, $role:expr, $mapped:expr $(,)?) => {
-        (|| -> Result<Came> {
+        (|| -> BuildResult<Came> {
             let (on, routed, connects, dir, role, mapped): (On, Routed, _, &Path, Role, bool) =
                 ($on, $routed, $connects, $dir, $role, $mapped);
             if let Role::Forwards = role {
@@ -386,7 +389,7 @@ fn in_process(
     refusing: &Placement,
     steps: bool,
     on: fn(usize) -> On,
-) -> Vec<Result<Came>> {
+) -> Vec<BuildResult<Came>> {
     let (dir, refusing) = (dir.to_path_buf(), refusing.clone());
     let (came, coming) = mpsc::channel();
     thread::spawn(move || {
@@ -523,9 +526,23 @@ fn a_rank_asked_for_an_expert_it_refuses_fails_every_rank() {
     {
         let error = came.map(drop).unwrap_err();
         // The refusal itself, on a serving rank; anywhere else, it lost its peers or was told of the refusal.
-        refused |= rank != ROUTING && matches!(&error, Error::InvalidConfig(why) if why == REFUSED);
-        let told = error.to_string().contains(REFUSED);
-        assert!(error.is_lost() || told, "rank {rank}: {error}");
+        let (BuildError::Component(cause_error) | BuildError::Rank(cause_error)) = &error else {
+            panic!("rank {rank}: {error}");
+        };
+        if matches!(cause_error, Error::Request(_)) {
+            let _ = cause::<Refused>(cause_error);
+            assert_ne!(rank, ROUTING);
+            refused = true;
+        } else {
+            assert!(
+                cause_error.is_lost()
+                    || matches!(
+                        cause_error.primary(),
+                        Error::Transport(TransportError::Rejected(_))
+                    ),
+                "rank {rank}: {error}"
+            );
+        }
     }
     assert!(refused, "no serving rank refused");
 }
@@ -585,13 +602,23 @@ fn hosts_rank() {
     }
 }
 
+/// A required replay setting could not be read.
+#[derive(Debug, thiserror::Error)]
+#[error("reading {name}: {source}")]
+struct ReplaySetting {
+    /// Name of the harness variable.
+    name: &'static str,
+    /// Original environment error.
+    source: env::VarError,
+}
+
 /// A serving rank's record (`RHEON_HARNESS_RECORD`) compared with the routing rank's of its link (`RHEON_HARNESS_ROUTING`), then
 /// replayed to the same model alone on this host, on the backend `RHEON_HARNESS_BACKEND` names, and compared byte for byte.
 #[test]
 #[ignore = "needs records from hosts_rank"]
 fn hosts_replay() -> Result<()> {
     let var =
-        |name: &str| env::var(name).map_err(|_| Error::InvalidConfig(format!("{name} isn't set")));
+        |name| env::var(name).map_err(|source| Error::request(ReplaySetting { name, source }));
     let record = recording::read(Path::new(&var("RHEON_HARNESS_RECORD")?))?;
     let routing = recording::read(Path::new(&var("RHEON_HARNESS_ROUTING")?))?;
     records_agree(&[routing], &[(1, record.clone())]);

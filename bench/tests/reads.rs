@@ -202,7 +202,7 @@ fn needed(store: &Store, layer: u16, ids: &[u16]) -> Vec<Lease<Backend>> {
                 leases.iter().for_each(|l| l.loaded().wait_host().unwrap());
                 return leases;
             }
-            Err(rheon_core::Error::Pinned) => thread::yield_now(),
+            Err(rheon_core::Error::Pinned(_)) => thread::yield_now(),
             Err(e) => panic!("{e}"),
         }
     }

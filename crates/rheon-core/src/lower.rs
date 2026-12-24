@@ -18,6 +18,65 @@ use crate::{
     sequence::{StepSequence, StepSequences},
 };
 
+/// A stage cannot be lowered with the supplied captures, states or implementation.
+#[derive(Debug, thiserror::Error)]
+pub enum LowerError {
+    /// No backward requested the capture.
+    #[error("a capture of {key} at stage {at}, which no backward reads")]
+    Capture {
+        /// Requested key.
+        key: ParamKey,
+        /// Stage index.
+        at: usize,
+    },
+    /// The stage already captured this parameter.
+    #[error("{key} captured twice at stage {at}")]
+    Duplicate {
+        /// Requested key.
+        key: ParamKey,
+        /// Stage index.
+        at: usize,
+    },
+    /// The requested state is not used.
+    #[error("a stage doesn't use state {id}")]
+    State {
+        /// Identifier.
+        id: u16,
+    },
+    /// The backward does not read the requested state.
+    #[error("a backward stage doesn't read state {id}")]
+    Gradient {
+        /// Identifier.
+        id: u16,
+    },
+    /// No lowerer owns the block.
+    #[error("{block}")]
+    Unowned {
+        /// Block name.
+        block: &'static str,
+    },
+    /// The block and its owner disagree about state use.
+    #[error("plan stage {at} ({block}) uses states {used:?} and not {states:?}")]
+    States {
+        /// Stage index.
+        at: usize,
+        /// Block name.
+        block: &'static str,
+        /// Used.
+        used: Vec<StateUse>,
+        /// States.
+        states: Vec<StateUse>,
+    },
+    /// The requested stages are outside the plan.
+    #[error("stage range {range:?} outside the plan of {count} stages")]
+    Range {
+        /// Requested range.
+        range: Range<usize>,
+        /// Number of entries.
+        count: usize,
+    },
+}
+
 /// What a lowerer works with.
 pub struct LowerCx<'a, B: Backend, S: SequenceState> {
     shape: StepShape,
@@ -71,15 +130,13 @@ impl<B: Backend> Captures<B> {
     /// Keeps `buffer` for the stage at `at` and `key`. Fails if it isn't wanted, or something is kept there.
     pub fn put(&mut self, at: usize, key: ParamKey, buffer: B::Buffer) -> Result<()> {
         if !self.stages.contains(&at) || !self.keys.contains(&key) {
-            return Err(Error::InvalidConfig(format!(
-                "a capture of {key} at stage {at}, which no backward reads"
-            )));
+            return Err(Error::contract(LowerError::Capture { key, at }));
         }
         match self.kept.entry(at).or_default().entry(key) {
-            btree_map::Entry::Occupied(entry) => Err(Error::InvalidConfig(format!(
-                "{} captured twice at stage {at}",
-                entry.key()
-            ))),
+            btree_map::Entry::Occupied(entry) => Err(Error::contract(LowerError::Duplicate {
+                key: entry.key().clone(),
+                at,
+            })),
             btree_map::Entry::Vacant(entry) => {
                 entry.insert(buffer);
                 self.puts += 1;
@@ -123,8 +180,7 @@ impl<'a, B: Backend, S: SequenceState> StageSequences<'a, B, S> {
     /// State `id` of each sequence, which the stage must use.
     pub fn held(&mut self, id: u16) -> Result<Vec<S::Held<'_>>> {
         let used = self.uses.iter().find(|used| used.state == id);
-        let used =
-            used.ok_or_else(|| Error::InvalidConfig(format!("a stage doesn't use state {id}")))?;
+        let used = used.ok_or_else(|| Error::contract(LowerError::State { id }))?;
         self.all.held(*used)
     }
 
@@ -134,7 +190,7 @@ impl<'a, B: Backend, S: SequenceState> StageSequences<'a, B, S> {
             .map(|&id| {
                 let used = self.uses.iter().find(|used| used.state == id);
                 used.copied()
-                    .ok_or_else(|| Error::InvalidConfig(format!("a stage doesn't use state {id}")))
+                    .ok_or_else(|| Error::contract(LowerError::State { id }))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut each: Vec<Vec<S::Held<'_>>> = ids.iter().map(|_| Vec::new()).collect();
@@ -150,9 +206,7 @@ impl<'a, B: Backend, S: SequenceState> StageSequences<'a, B, S> {
     /// block wrote or read it, none where it read only what was kept.
     pub fn read(&mut self, id: u16) -> Result<Vec<S::Held<'_>>> {
         let used = self.reads.iter().find(|used| used.state == id);
-        let used = used.ok_or_else(|| {
-            Error::InvalidConfig(format!("a backward stage doesn't read state {id}"))
-        })?;
+        let used = used.ok_or_else(|| Error::contract(LowerError::Gradient { id }))?;
         let effect = match used.effect {
             Effect::Writes | Effect::ReadsStep => Effect::ReadsStep,
             Effect::ReadsKept => Effect::ReadsKept,
@@ -196,7 +250,9 @@ impl<B: Backend, S: SequenceState> Lower<B, S> for () {
     }
 
     fn lower(&self, stage: &Stage, _cx: &mut LowerCx<'_, B, S>) -> Result<()> {
-        Err(Error::Unsupported(stage.block.name()))
+        Err(Error::capability(LowerError::Unowned {
+            block: stage.block.name(),
+        }))
     }
 }
 
@@ -309,7 +365,7 @@ macro_rules! impl_lower_tuple {
                 $(if $l.owns(&stage.block) {
                     return $l.lower(stage, cx);
                 })+
-                Err(Error::Unsupported(stage.block.name()))
+                Err(Error::capability(LowerError::Unowned { block: stage.block.name() }))
             }
         }
     };
@@ -333,7 +389,9 @@ pub fn check<B: Backend, S: SequenceState>(
     plan.validate()?;
     for (at, stage) in plan.stages().iter().enumerate() {
         if !lowerers.owns(&stage.block) {
-            return Err(Error::Unsupported(stage.block.name()));
+            return Err(Error::capability(LowerError::Unowned {
+                block: stage.block.name(),
+            }));
         }
         let states = lowerers.states(&stage.block);
         // A backward's are what its forward block used, which it reads.
@@ -342,10 +400,12 @@ pub fn check<B: Backend, S: SequenceState>(
             _ => &stage.states,
         };
         if *used != states {
-            return Err(Error::InvalidConfig(format!(
-                "plan stage {at} ({:?}) uses states {used:?} and not {states:?}",
-                stage.block
-            )));
+            return Err(Error::contract(LowerError::States {
+                at,
+                block: stage.block.name(),
+                used: used.clone(),
+                states,
+            }));
         }
     }
     lowerers.accepts(plan)
@@ -362,8 +422,11 @@ pub fn encode<'a, B: Backend, S: SequenceState>(
     (sequences, captures): (&'a mut StepSequences<'a, S, B>, Option<&'a mut Captures<B>>),
 ) -> Result<()> {
     let first = stages.start;
-    let Some(stages) = plan.stages().get(stages) else {
-        return Err(Error::InvalidConfig("stage range outside the plan".into()));
+    let Some(stages) = plan.stages().get(stages.clone()) else {
+        return Err(Error::contract(LowerError::Range {
+            range: stages,
+            count: plan.stages().len(),
+        }));
     };
     let cx = &mut LowerCx {
         shape: plan.shape(),
@@ -384,7 +447,9 @@ pub fn encode<'a, B: Backend, S: SequenceState>(
             cx.values.drop_read(before, &plan.stages()[before]);
         }
         if !lowerers.owns(&stage.block) {
-            return Err(Error::Unsupported(stage.block.name()));
+            return Err(Error::capability(LowerError::Unowned {
+                block: stage.block.name(),
+            }));
         }
         cx.sequences.uses.clone_from(&stage.states);
         match &stage.block {

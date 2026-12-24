@@ -187,7 +187,7 @@ fn grouped_transposed_products_check_their_sizes() {
         &x,
         &mut out,
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -363,11 +363,11 @@ fn a_layer_norm_checks_its_sizes() {
     let mut batch = queue.batch();
     for (weight, bias) in [(&short, None), (&good, Some(&short))] {
         let got = backend.layer_norm(&mut batch, &params, weight, bias, &x, &mut out);
-        assert_matches!(got, Err(Error::Shape(_)));
+        assert_matches!(got, Err(Error::Mismatch(_)));
     }
     let mut wide = empty(&params.rows(3));
     let got = backend.layer_norm(&mut batch, &params, &good, None, &x, &mut wide);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -754,7 +754,7 @@ fn layers_reject_sizes_that_do_not_fit() {
             &x(from),
             &mut x(to),
         );
-        assert_matches!(got, Err(Error::Shape(_)), "{from} {to}");
+        assert_matches!(got, Err(Error::Mismatch(_)), "{from} {to}");
     }
     let params = hyper(t);
     for (streams, input) in [(5, 2), (6, 4), (0, 0)] {
@@ -767,7 +767,7 @@ fn layers_reject_sizes_that_do_not_fit() {
             None,
             &mut x(input),
         );
-        assert_matches!(got, Err(Error::Shape(_)), "{streams} {input}");
+        assert_matches!(got, Err(Error::Mismatch(_)), "{streams} {input}");
     }
     let got = Residual::<HyperConnections>::exit(
         &backend,
@@ -778,5 +778,5 @@ fn layers_reject_sizes_that_do_not_fit() {
         &Mix::Unit,
         &mut x(6),
     );
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }

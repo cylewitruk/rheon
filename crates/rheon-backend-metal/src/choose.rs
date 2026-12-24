@@ -8,13 +8,32 @@ use rheon_layers::base::{ChooseTokens, Choosing, kernel_chooses, kernel_counts, 
 use rheon_sample::Chooser;
 
 use crate::{
-    Backend, Batch, Buffer,
+    Backend, Batch, Buffer, KernelError,
     access::Use,
     base::{Launch, Scalar, copy, launch, view},
     dispatch::{Arguments, Grid},
     kernels::{Family, Kernel},
     memory::{Allocation, View},
 };
+
+/// The requested token selection is unavailable.
+#[derive(Debug, thiserror::Error)]
+pub enum ChoiceError {
+    /// The kernel requires at least 256 threads.
+    #[error("only {threads} threads available for token selection")]
+    Threads {
+        /// Available threads per group.
+        threads: usize,
+    },
+    /// The requested selection or score layout is unsupported.
+    #[error("cannot choose from {rows} rows of {width} scores")]
+    Choice {
+        /// Number of rows.
+        rows: usize,
+        /// Number of channels.
+        width: usize,
+    },
+}
 
 /// The most tokens the kernel keeps after top-k: its threadgroup sorts them.
 const CHOSEN_MOST: u32 = 1024;
@@ -25,11 +44,13 @@ fn kernel(backend: &Backend, scalar: Scalar) -> Result<(Kernel, usize)> {
     let kernel = Kernel::new(Family::Choose, "choose", &[scalar.to_string()]);
     let pipeline = backend.kernels.get(kernel.clone())?;
     if pipeline.threadExecutionWidth() != 32 {
-        return Err(Error::Unsupported("GPUs whose SIMD groups aren't 32 wide"));
+        return Err(Error::capability(KernelError::Simd {
+            actual: pipeline.threadExecutionWidth(),
+        }));
     }
     let threads = pipeline.maxTotalThreadsPerThreadgroup().min(1024) / 32 * 32;
     if threads < 256 {
-        return Err(Error::Unsupported("threadgroups of fewer than 256 threads"));
+        return Err(Error::capability(ChoiceError::Threads { threads }));
     }
     Ok((kernel, threads))
 }
@@ -54,7 +75,7 @@ impl ChooseTokens for Backend {
         let scalar = Scalar::new(dtype)?;
         let rows = TensorDesc::count_rows(dtype, width, scores.byte_len())?;
         if rows == 0 || !self.chooses(choosing.chooser, dtype, width) {
-            return Err(Error::Unsupported("that choice on Metal"));
+            return Err(Error::capability(ChoiceError::Choice { rows, width }));
         }
         TensorDesc::new(DType::U32, [2]).check_bytes(out.byte_len())?;
         let settings: Vec<u8> = (kernel_settings(width, rows, &choosing)?.into_iter())

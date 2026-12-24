@@ -7,6 +7,7 @@ use rheon_core::{
     Experts, LayerNames, QuantFormat, RecordArithmetic, Result, Set, TensorSource,
     WeightArithmetic,
 };
+use rheon_decoder::spec::CatalogMismatch;
 use rheon_decoder::{
     ConcatJoinParams, ConcatJoinWeights, Decoder, Gated, GatedWeights, Loaded, LoadedDraft,
     Model as _, Part, Routed, TableParams, TableWeights,
@@ -35,12 +36,29 @@ use rheon_mixers::Or;
 use rheon_states::{PooledParams, RecurrentParams, RowsParams};
 
 use crate::{
-    Config, FeedForwardKind, Glm,
+    Config, ConfigError, FeedForwardKind, Glm,
     choices::Choices,
     glm::{number, writes},
     mixers::{self, DeltaLayer, LatentLayer, LatentParts},
     spec,
 };
+
+/// GLM checkpoint layer contents.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// The draft projection is absent.
+    #[error("no layer {layer} that guesses")]
+    Draft {
+        /// Layer index.
+        layer: usize,
+    },
+    /// The loader skipped the declared dense feed.
+    #[error("layer {layer} without its dense layer")]
+    Dense {
+        /// Layer index.
+        layer: usize,
+    },
+}
 
 /// Where its tensors' names are, as its authors have them.
 pub const HOME: Home = Home::new("model.language_model.", "lm_head");
@@ -246,9 +264,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
     fn join(&self, p: &Config, layer: usize) -> Result<(JoinOf<B::Matrix, B>, B::Buffer)> {
         let name = format!("{PREFIX}layers.{layer}");
         if Q::held(self.source, &format!("{name}.eh_proj")).is_none() {
-            return Err(Error::InvalidConfig(format!(
-                "no layer {layer} that guesses"
-            )));
+            return Err(Error::request(LoadError::Draft { layer }));
         }
         let norm = |part: &str| self.tensor(&format!("{name}.{part}.weight"), &[p.hidden]);
         let params = ConcatJoinParams {
@@ -310,21 +326,17 @@ fn check_experts<X: GlmExperts>(
     if config.kinds(layer).1 != FeedForwardKind::Experts {
         return Ok(());
     }
-    let at = u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+    let at = number(layer)?;
     let experts = catalog.layer(at)?;
     let params = X::params(config, layer)?;
-    if *experts.params() != params {
-        return Err(Error::InvalidConfig(format!(
-            "layer {layer}'s experts are {:?}, not {params:?}",
-            experts.params()
-        )));
-    }
-    if experts.count() != config.router.experts {
-        return Err(Error::InvalidConfig(format!(
-            "layer {layer} has {} of {} experts",
-            experts.count(),
-            config.router.experts
-        )));
+    if *experts.params() != params || experts.count() != config.router.experts {
+        return Err(Error::request(CatalogMismatch {
+            layer: at,
+            actual: experts.count(),
+            actual_params: experts.params().clone(),
+            expected: config.router.experts,
+            expected_params: params,
+        }));
     }
     Ok(())
 }
@@ -353,7 +365,7 @@ pub fn routers(config: &Config, source: &impl TensorSource) -> Result<BTreeMap<u
                 &format!("{name}.e_score_correction_bias"),
                 &[experts],
             )?;
-            let layer = u16::try_from(layer).map_err(|_| Error::Shape("too many layers".into()))?;
+            let layer = number(layer)?;
             Ok((layer, HostRouter { weight, bias }))
         })
         .collect()
@@ -362,7 +374,7 @@ pub fn routers(config: &Config, source: &impl TensorSource) -> Result<BTreeMap<u
 /// The matrices of each layer's routed experts, as a checkpoint names them: those of the layers that guess further ahead too, which a
 /// checkpoint may lack.
 pub fn expert_names<X: GlmExperts>(config: &Config) -> Result<Vec<LayerNames>> {
-    config.validate()?;
+    config.validate().map_err(ConfigError::into_execution)?;
     let routed = (config.layers.iter().enumerate())
         .filter(|(_, (_, kind))| *kind == FeedForwardKind::Experts)
         .map(|(layer, _)| (layer, false));
@@ -373,8 +385,7 @@ pub fn expert_names<X: GlmExperts>(config: &Config) -> Result<Vec<LayerNames>> {
     routed
         .chain(guessing)
         .map(|(layer, optional)| {
-            let at =
-                u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+            let at = number(layer)?;
             let experts = (0..config.router.experts)
                 .map(|e| X::names(&format!("{PREFIX}layers.{layer}.mlp.experts.{e}")))
                 .collect();
@@ -554,7 +565,7 @@ where
     By<P>: RunsExperts<B, P::Experts>,
     D: RunsRouted<B, P::Experts, P::Route>,
 {
-    config.validate()?;
+    config.validate().map_err(ConfigError::into_execution)?;
     let c = &config;
     let layers = c.layers.len();
     // The first layer that guesses, if guessing is on.
@@ -666,9 +677,7 @@ where
         (FeedForwardKind::Dense, Some((params, weights))) => Part::feed(params, weights, second),
         (FeedForwardKind::Experts, shared) => Part::experts(at, shared, second),
         (FeedForwardKind::Dense, None) => {
-            return Err(Error::InvalidConfig(format!(
-                "layer {layer} without its dense layer"
-            )));
+            return Err(Error::contract(LoadError::Dense { layer }));
         }
     };
     Ok((

@@ -6,7 +6,7 @@ use std::path::Path;
 use rheon_chat::{
     BySchema, Conversation, Defaults, DeveloperAs, Encoded, Error, Fallback, Format,
     FunctionBlocks, HeaderLimits, Headers, Names, Repeats, Result, Settings, Spacing, Tagged, Tags,
-    Templated, Tool, ToolChoice, Trim, header_limits, tag,
+    Templated, Tool, ToolChoice, Trim, Unsupported, header_limits, tag,
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::{Map, Value};
@@ -52,10 +52,7 @@ impl Qwen35 {
 /// Qwen3.5's template arguments for `settings`; its template has no reasoning effort, so one is refused.
 pub fn args(settings: &Settings) -> rheon_chat::Result<Map<String, Value>> {
     if settings.reasoning_effort.is_some() {
-        return Err(rheon_chat::Error::Unsupported {
-            field: "reasoning_effort",
-            why: "Qwen3.5's template has no reasoning effort".into(),
-        });
+        return Err(Unsupported::Effort.into());
     }
     let mut out = Map::new();
     if let Some(thinking) = settings.thinking {

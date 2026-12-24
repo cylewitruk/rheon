@@ -14,7 +14,7 @@ use clap::Parser as _;
 #[cfg(all(unix, not(target_os = "macos")))]
 use rheon_cli::Loads;
 #[cfg(unix)]
-use rheon_cli::{FromEnv, Io, args, main_on, relay};
+use rheon_cli::{CommandError, FromEnv, Io, args, main_on, relay};
 
 #[cfg(unix)]
 fn main() {
@@ -36,7 +36,7 @@ fn main() {
                 main_on::<rheon::cuda::Backend, FromEnv>(&command, &mut io)
             }
             #[cfg(not(all(target_os = "linux", feature = "backend-cuda")))]
-            Err("CUDA requires a Linux build with --features backend-cuda".into())
+            Err(CommandError::Cuda.into())
         }
         _ => on_platform(&command, &mut io),
     };
@@ -64,9 +64,7 @@ fn on_platform(command: &args::Command, io: &mut Io<'_>) -> Result<(), rheon_cli
     };
     let routed = linked && env::var_os("JACCL_RS_ROUTED").is_some();
     if !(dense && alone || routed) {
-        return Err(
-            "off macOS, rheon runs a dense family alone (`run`, on the CPU), or a rank over a routed set (JACCL_RS_ROUTED)".into(),
-        );
+        return Err(CommandError::Platform.into());
     }
     main_on::<rheon::cpu::Backend, FromEnv>(command, io)
 }

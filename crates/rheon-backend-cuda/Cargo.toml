@@ -11,6 +11,7 @@ quant-fp = ["dep:rheon-quant-fp"]
 quant-mlx = ["dep:rheon-quant-mlx"]
 
 [dependencies]
+thiserror.workspace = true
 cudarc.workspace = true
 half.workspace = true
 serde = { workspace = true, features = ["derive"] }

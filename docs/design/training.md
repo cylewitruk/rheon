@@ -204,7 +204,20 @@ Metal and CUDA have none of them.
 - **An update is all or nothing.** Records, moments and the count are published together once the step has succeeded, and the model gets
   a new identity; a failure before leaves all of them as they were, and the next update is the one a clean trainer makes.
 
+### Training failures
+
+`ObjectiveError` identifies invalid rows and seed counts. `GradientError` distinguishes an empty sum from
+a partial with the wrong count or byte lengths. A partial is checked before adding its first tensor.
+A failed optimizer completion keeps its execution cause and impact. The trainer publishes neither
+parameters nor moments and leaves the update count unchanged. `LoanError` and `TrainerError` identify
+incomplete gradient loans and training plans. `AdamError` describes invalid steps or moments.
+
 ## Saved runs
+
+`RunError` identifies failed run operations and keeps file paths and I/O or decoding causes.
+`Trainer::save`, `files` and `go_on` return `CheckpointError`. Its `Run` variant covers persistence,
+`State` covers trainer metadata and tensor names, and `Component` preserves model, tensor and optimizer
+errors, including incompatible saved moments or terms. Inspect the component error's `fault()` for impact.
 
 A `Run` is a folder of one run of one base model, open to one writer. Its `manifest.json` names the current version: a number that each
 save moves on, the count of updates, and each owner's folder with every file's length and sha256. A run has no version until its

@@ -23,6 +23,17 @@ use rheon_states::{Held, Place};
 
 use super::{EXPERTS, document, weights};
 
+/// Wrong state variant in a fixture.
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    /// The fixture expected delta state.
+    #[error("latent attention's state")]
+    Latent,
+    /// The fixture expected latent state.
+    #[error("delta attention's state")]
+    Delta,
+}
+
 /// A backend the model loads on. Each helper makes its own with `Default`, so any instance must do for another's buffers, as the
 /// CPU's do. One that has to be handed over, as a device's, has the model of [`steps`](super::steps).
 pub trait Loads: Glm5Ops<Dense> + MoeBlock<Swiglu, Dense> + MoeRouter + ReadBack + Default {}
@@ -315,7 +326,7 @@ where
 pub fn delta_of<B: Backend>(held: Held<'_, B, Kept>) -> Result<DeltaState<'_, B>> {
     match held.inner()?.split() {
         Or::First(held) => delta_state(held),
-        Or::Second(_) => Err(Error::InvalidConfig("latent attention's state".into())),
+        Or::Second(_) => Err(Error::contract(StateError::Latent)),
     }
 }
 
@@ -327,7 +338,7 @@ pub fn latent_of<'a, B: CopyRows>(
 ) -> Result<LatentState<'a, B>> {
     match held.inner()?.split() {
         Or::Second(held) => latent_cache(held, to, chunks),
-        Or::First(_) => Err(Error::InvalidConfig("delta attention's state".into())),
+        Or::First(_) => Err(Error::contract(StateError::Delta)),
     }
 }
 

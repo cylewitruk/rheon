@@ -6,10 +6,13 @@
 use std::{assert_matches, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Buffer};
+use rheon_core::tensor::TensorError;
 use rheon_core::{
-    CombineOrder, DType, Dense, Error, ExpertCatalog, ExpertStore, Result, TensorDesc, TensorFile,
+    CombineOrder, DType, Dense, ExpertCatalog, ExpertStore, Result, TensorDesc, TensorFile,
     capability::ExactOn,
 };
+use rheon_decoder::spec::Difference;
+use rheon_decoder::spec::ExpertSpecError;
 use rheon_decoder::{
     Decoder, Gated, NoDraft, NoTokens, Routed, Table,
     spec::{
@@ -28,6 +31,7 @@ use rheon_layers::{
     testing::{self as counted, Counting},
 };
 use rheon_mixers::Attention;
+use rheon_testing::cause;
 
 use made::{
     Experts,
@@ -290,12 +294,11 @@ fn a_fused_route_is_described_as_the_route_in_parts_and_ranks_tell_them_apart() 
     let parted = described::<OnHost>(Some("bias")).chosen::<RoutedBy<InParts, OnHost>>();
     let parted =
         <RoutedBy<InParts, OnHost> as ComparedChoices>::compared(&parted.resolve().unwrap());
-    let error = spec::agree(&fused, &parted).unwrap_err().to_string();
-    assert!(error.contains("routes.route.piece"), "{error}");
-    assert!(
-        error.contains("\"fused\" here, \"parted\" there"),
-        "{error}"
-    );
+    let error = spec::agree(&fused, &parted).unwrap_err();
+    let difference = cause::<Difference>(&error);
+    assert!(difference.path.ends_with("routes.route.piece"), "{error}");
+    assert_eq!(difference.here.as_ref().unwrap(), "fused");
+    assert_eq!(difference.there.as_ref().unwrap(), "parted");
 }
 
 #[test]
@@ -310,14 +313,14 @@ fn a_fused_route_refuses_what_its_kernel_does_not_do() {
     // Logits rounded to the rows' type, weights rounded so, or an epsilon of another sum.
     let refused = [
         (
-            "logits rounded",
+            ExpertSpecError::RoundedLogits,
             RouteSpec {
                 rounded: true,
                 ..route()
             },
         ),
         (
-            "weights rounded",
+            ExpertSpecError::RoundedWeights,
             RouteSpec {
                 weigh: OfScoresSpec {
                     rounded: true,
@@ -327,7 +330,10 @@ fn a_fused_route_refuses_what_its_kernel_does_not_do() {
             },
         ),
         (
-            "an epsilon other",
+            ExpertSpecError::Epsilon {
+                actual: 0.0,
+                expected: ROUTER_EPSILON,
+            },
             RouteSpec {
                 weigh: OfScoresSpec {
                     epsilon: 0.0,
@@ -339,7 +345,7 @@ fn a_fused_route_refuses_what_its_kernel_does_not_do() {
     ];
     for (why, desc) in refused {
         let got = Fused::check(&desc, sizes);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(why), "{why}");
+        assert_eq!(cause::<ExpertSpecError>(&got.unwrap_err()), &why);
     }
 
     // Asked before the decoder's weights are read: a missing one is refused otherwise, but the route first.
@@ -354,13 +360,19 @@ fn a_fused_route_refuses_what_its_kernel_does_not_do() {
         })
     };
     let got = built::<OnHost, Resident<Backend>>(rounded()).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("logits rounded"));
+    assert_matches!(
+        cause::<ExpertSpecError>(&got.unwrap_err()),
+        ExpertSpecError::RoundedLogits
+    );
 
     let mut lacking = tensors();
     lacking.tensors.remove("norm.weight").unwrap();
     let lacks = built_of::<OnHost, Resident<Backend>>(described(Some("bias")), lacking.clone());
-    let lacks = lacks.map(drop).unwrap_err().to_string();
-    assert!(lacks.contains("norm.weight"), "{lacks}");
+    let error = lacks.map(drop).unwrap_err();
+    assert_matches!(cause(&error), TensorError::Missing { name } if name == "norm.weight");
     let got = built_of::<OnHost, Resident<Backend>>(rounded(), lacking).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("logits rounded"));
+    assert_matches!(
+        cause::<ExpertSpecError>(&got.unwrap_err()),
+        ExpertSpecError::RoundedLogits
+    );
 }

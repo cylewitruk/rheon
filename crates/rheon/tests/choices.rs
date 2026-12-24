@@ -4,6 +4,13 @@
 
 #![cfg(unix)]
 
+use rheon::{
+    builder::{BuildError, placement::PlacementError},
+    parallel_expert::ObservationError,
+    ranks::RankError,
+    settings::Error as SettingsError,
+};
+use rheon_testing::cause;
 use std::{
     path::Path,
     sync::{
@@ -34,6 +41,25 @@ use rheon::{
     transport::inproc,
 };
 use serde::{Deserialize, Serialize};
+
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Too many resident experts.
+    #[error("{actual} experts, of at most {limit} resident")]
+    Capacity {
+        /// Observed value.
+        actual: usize,
+        /// Upper bound.
+        limit: usize,
+    },
+    /// The gate refused this layer.
+    #[error("no gate fits layer {layer}'s rows")]
+    Gate {
+        /// Layer index.
+        layer: u16,
+    },
+}
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
@@ -102,7 +128,7 @@ macro_rules! two_ranks {
                 .build()
                 .and_then(|mut ready| {
                     let got = picks(ready.engine(), &PROMPT, NEW);
-                    ready.finish(Ok(got))
+                    ready.finish(Ok(got)).map_err(Into::into)
                 });
             (routing, serving.join().unwrap())
         })
@@ -228,11 +254,10 @@ impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for Every {
         settings: &EverySettings,
     ) -> Result<Made<EveryStore<B>>> {
         if owned.len() > settings.most {
-            return Err(Error::InvalidConfig(format!(
-                "{} experts, of at most {} resident",
-                owned.len(),
-                settings.most
-            )));
+            return Err(Error::request(FixtureError::Capacity {
+                actual: owned.len(),
+                limit: settings.most,
+            }));
         }
         let room = [owned.len(), opened.size()];
         let resident = Resident::load(&**backend, &opened, owned.iter().copied())?;
@@ -277,10 +302,7 @@ fn a_store_of_its_own_is_told_what_its_rank_runs_and_reads_its_own_settings() {
     assert_eq!(ready.landings().unwrap()[0], 0);
     ready.finish(Ok(())).unwrap();
     // Its settings are read before anything else is, and what it refuses fails the build.
-    for (given, why) in [
-        ("", "most"),
-        ("[resident]\nmost = 11", "12 experts, of at most 11"),
-    ] {
+    let build = |given: &'static str| {
         let refused = Engine::for_model::<MadeUpStaying>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
             .using_backend(cpu::Backend::new())
@@ -288,9 +310,21 @@ fn a_store_of_its_own_is_told_what_its_rank_runs_and_reads_its_own_settings() {
             .with_settings(settings_of(given, &[]))
             .build()
             .map(drop);
-        let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains(why), "{refused}");
-    }
+        refused.unwrap_err()
+    };
+    std::assert_matches!(
+        build(""),
+        BuildError::Settings(SettingsError::Setting { path, .. })
+            if path == "resident"
+    );
+    let error = build("[resident]\nmost = 11");
+    std::assert_matches!(
+        cause(&error),
+        FixtureError::Capacity {
+            actual: 12,
+            limit: 11
+        }
+    );
 }
 
 /// Makes a guesser that guesses nothing, and counts the layers that asked for their experts.
@@ -430,9 +464,7 @@ impl Guesses for Observer {
 
     fn accepts(&self, layer: u16, _: Activations) -> Result<()> {
         if self.made.refuses {
-            return Err(Error::InvalidConfig(format!(
-                "no gate fits layer {layer}'s rows"
-            )));
+            return Err(Error::request(FixtureError::Gate { layer }));
         }
         Ok(())
     }
@@ -532,7 +564,7 @@ macro_rules! guessed_on_two {
                 .and_then(|mut ready| {
                     picks(ready.engine(), &PROMPT, NEW);
                     let shown = ready.guessed();
-                    ready.finish(Ok(shown))
+                    ready.finish(Ok(shown)).map_err(Into::into)
                 });
             (routing, serving.join().unwrap())
         })
@@ -551,15 +583,20 @@ fn a_guesser_whose_gates_dont_fit_the_routers_rows_is_refused_when_built_unless_
         .with_experts(|experts| experts.guessed_by(REFUSING))
         .with_settings(settings(&[]))
         .build();
-    let why = built.map(drop).unwrap_err().to_string();
-    assert!(why.contains("no gate fits layer 0's rows"), "{why}");
+    std::assert_matches!(
+        cause(&built.map(drop).unwrap_err()),
+        FixtureError::Gate { layer: 0 }
+    );
 
     // On the rank that serves: the rank that routes is refused, naming it and the layer.
     let (routing, _) = guessed_on_two!(NoGuesses, REFUSING);
-    let why = routing.unwrap_err().to_string();
-    assert!(
-        why.contains("rank 1's guesser can't score layer 0's"),
-        "{why}"
+    std::assert_matches!(
+        cause(&routing.unwrap_err()),
+        ObservationError::Score {
+            peer: 1,
+            layer: 0,
+            ..
+        }
     );
 
     // One that guesses nothing is held to nothing, on either rank.
@@ -596,8 +633,10 @@ fn whole_routes_are_shown_on_the_rank_that_routes_and_optional_elsewhere() {
 
     // Required there: refused.
     let (routing, _) = guessed_on_two!(NoGuesses, routes(Need::Required));
-    let why = routing.unwrap_err().to_string();
-    assert!(why.contains("whole route"), "{why}");
+    std::assert_matches!(
+        cause(&routing.unwrap_err()),
+        ObservationError::Whole { peer: 1 }
+    );
 }
 
 /// A placement written out.
@@ -630,33 +669,33 @@ fn experts_run_where_a_placement_written_out_says() {
     // rank that routes, whose disks lack it.
     let lacks = |name: &str| name.starts_with("layers.0.experts.2.");
     let part = folder_of(&Config::routed(), ROUTED, lacks);
-    for (lead, owners, why) in [
-        (
-            &made.0,
-            [vec![0, 1, 2, 0, 1, 0], vec![1; 6]],
-            "layer 0's expert 2 to rank 2, of 2 ranks",
-        ),
-        (
-            &made.0,
-            [vec![0; 6], vec![1; 5]],
-            "layer 1's expert 5 to no rank",
-        ),
-        (
-            &part.0,
-            [vec![0; 6], vec![1; 6]],
-            "isn't among what rank 0 holds",
-        ),
-    ] {
+    let invalid = |lead: &Path, owners| {
         let placed = written(owners);
         let (got, served) =
             two_ranks!((lead, &made.0), settings(&[]), |experts| experts, |ranks| {
                 ranks.placed_by(placed.clone())
             });
-        let (got, served) = (
-            got.unwrap_err().to_string(),
-            served.unwrap_err().to_string(),
-        );
-        assert!(got.contains(why), "{got}");
-        assert!(served.contains("stopped first"), "{served}");
-    }
+        std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
+        got.unwrap_err()
+    };
+    std::assert_matches!(
+        invalid(&made.0, [vec![0, 1, 2, 0, 1, 0], vec![1; 6]]),
+        BuildError::Placement(PlacementError::Unknown {
+            layer: 0,
+            expert: 2,
+            rank: 2,
+            ranks: 2
+        })
+    );
+    std::assert_matches!(
+        invalid(&made.0, [vec![0; 6], vec![1; 5]]),
+        BuildError::Placement(PlacementError::Unassigned {
+            layer: 1,
+            expert: 5
+        })
+    );
+    std::assert_matches!(
+        invalid(&part.0, [vec![0; 6], vec![1; 6]]),
+        BuildError::Placement(PlacementError::Missing { rank: 0, .. })
+    );
 }

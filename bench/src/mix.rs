@@ -6,12 +6,12 @@
 
 use std::path::Path;
 
-use rheon_bench::{Error, Result, protocol::Verdict, stats::Draws};
+use rheon_bench::{protocol::Verdict, stats::Draws};
 use rheon_core::DType;
 use serde::Deserialize;
 
 use crate::{
-    Float,
+    CaseError, Error, Float, Result, RunError,
     parts::{BATCHES, Named, apart, evens, floats, open, save},
 };
 
@@ -121,7 +121,7 @@ fn exact(case: &Case, folder: &Path, id: usize) -> Result<(Vec<f64>, Vec<f64>)> 
     let get = |file: &rheon_weights_safetensors::Safetensors<Vec<u8>>, name: &str| {
         let view = file
             .get(name)
-            .ok_or_else(|| Error::new(format!("no {name}")))?;
+            .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))?;
         floats(view.desc().dtype, view.bytes())
     };
     let (norm, down, up, inject) = (
@@ -179,7 +179,7 @@ pub fn check(
         for (name, want) in [("input", &input), ("inject", &inject)] {
             let view = got
                 .get(name)
-                .ok_or_else(|| Error::new(format!("no {name} in output {}", output.id)))?;
+                .ok_or_else(|| Error::Run(RunError::Missing(output.id, name.into())))?;
             far = far.max(apart(&floats(view.desc().dtype, view.bytes())?, want)?);
         }
     }

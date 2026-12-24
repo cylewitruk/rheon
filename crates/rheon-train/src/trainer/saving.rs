@@ -1,14 +1,135 @@
 //! A trainer's versions: saved into a run's folder, and gone on from.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use rheon_core::{
-    Backend, Error, ParamKey, ReadBack, Result, TensorFile, TensorView, capability::Trains,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::ParseIntError,
 };
+
+use rheon_core::{Backend, Error, ParamKey, ReadBack, TensorFile, TensorView, capability::Trains};
 use rheon_layers::base::{Adapted, SavesTerms, Version, adapted_of, name_adapted};
 
 use super::Trainer;
-use crate::{Run, SavesState};
+use crate::{Run, RunError, SavesState};
+
+/// Failures reading or writing a trainer checkpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckpointError {
+    /// Reading or publishing a generation failed.
+    #[error("{0}")]
+    Run(#[from] RunError),
+    /// Model, tensor or optimizer validation or execution failed. See [`Error::fault`] for impact.
+    #[error("{0}")]
+    Component(#[from] Error),
+    /// The trainer metadata or tensor names are invalid.
+    #[error("{0}")]
+    State(#[from] StateError),
+}
+
+/// The outcome of a trainer checkpoint operation.
+type Result<T> = std::result::Result<T, CheckpointError>;
+
+/// Invalid trainer metadata or tensor keys.
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    /// A list of keys could not be serialized.
+    #[error("encoding {key}: {source}")]
+    Encode {
+        /// Metadata key.
+        key: &'static str,
+        /// Serialization error.
+        source: serde_json::Error,
+    },
+    /// The optimizer returned a field name containing a separator.
+    #[error("optimizer field {field} contains a separator")]
+    Field {
+        /// Optimizer field name.
+        field: String,
+    },
+    /// An expected metadata key is absent.
+    #[error("a trainer's state without {key}")]
+    Missing {
+        /// Requested key.
+        key: &'static str,
+    },
+    /// The optimizer kind differs.
+    #[error("saved optimizer {actual}, expected {expected}")]
+    Optimizer {
+        /// Observed value.
+        actual: String,
+        /// Required value.
+        expected: &'static str,
+    },
+    /// Optimizer settings differ.
+    #[error("optimizer settings {actual:?}, expected {expected:?}")]
+    Settings {
+        /// Observed value.
+        actual: BTreeMap<String, String>,
+        /// Required value.
+        expected: BTreeMap<String, String>,
+    },
+    /// The trainer and manifest refer to different generations.
+    #[error("trainer generation {actual}, expected {expected}")]
+    Generation {
+        /// Observed value.
+        actual: u64,
+        /// Required value.
+        expected: u64,
+    },
+    /// The number of published updates differs.
+    #[error("trainer update count {actual}, expected {expected}")]
+    Count {
+        /// Observed value.
+        actual: u64,
+        /// Required value.
+        expected: u32,
+    },
+    /// The base or terms differ.
+    #[error("trainer model {actual}, expected {expected}")]
+    Model {
+        /// Observed value.
+        actual: Box<Adapted>,
+        /// Required value.
+        expected: Box<Adapted>,
+    },
+    /// The list of parameters or states differs.
+    #[error("{key} names {actual:?}, expected {expected:?}")]
+    Keys {
+        /// Requested key.
+        key: &'static str,
+        /// Observed value.
+        actual: BTreeSet<String>,
+        /// Required value.
+        expected: BTreeSet<String>,
+    },
+    /// An integer field is malformed.
+    #[error("invalid integer at {key}: {source}")]
+    Number {
+        /// Requested key.
+        key: &'static str,
+        /// Original failure.
+        source: ParseIntError,
+    },
+    /// The list of keys is malformed.
+    #[error("invalid list at {key}: {source}")]
+    List {
+        /// Requested key.
+        key: &'static str,
+        /// Original failure.
+        source: serde_json::Error,
+    },
+    /// The tensor name does not identify a parameter.
+    #[error("a trainer's state's {name}, of no key")]
+    Unqualified {
+        /// Name in the input.
+        name: String,
+    },
+    /// There is no corresponding state.
+    #[error("a state's {name}, of no state it names")]
+    Unlisted {
+        /// Name in the input.
+        name: String,
+    },
+}
 
 /// The trainer's owner name in a run.
 pub const OWNER: &str = "trainer";
@@ -61,16 +182,14 @@ where
         }
         meta.insert(COUNT.into(), self.count.to_string());
         meta.insert(GENERATION.into(), generation.to_string());
-        meta.insert(KEYS.into(), names(&self.keys)?);
-        meta.insert(STATES.into(), names(self.states.keys())?);
+        meta.insert(KEYS.into(), names(KEYS, &self.keys)?);
+        meta.insert(STATES.into(), names(STATES, self.states.keys())?);
         meta.insert(DATA.into(), data.into());
         name_adapted(meta, &adapted);
         for (key, record) in &self.states {
             for (field, desc, bytes) in P::write(&self.backend, record)? {
                 if field.contains('.') {
-                    return Err(Error::InvalidConfig(format!(
-                        "a state's field named {field}"
-                    )));
+                    return Err(StateError::Field { field }.into());
                 }
                 state.insert(format!("{key}.{field}"), desc, bytes)?;
             }
@@ -84,18 +203,22 @@ where
         let manifest = run.manifest();
         let terms = run.read(OWNER, TERMS)?;
         let state = run.read(OWNER, STATE)?;
-        let meta = |key: &str| {
-            (state.metadata.get(key).map(String::as_str))
-                .ok_or_else(|| Error::InvalidConfig(format!("a trainer's state without {key}")))
+        let meta = |key: &'static str| {
+            state
+                .metadata
+                .get(key)
+                .map(String::as_str)
+                .ok_or(StateError::Missing { key })
         };
-        let refused = |what: &str, saved: &str, here: &str| {
-            Err(Error::InvalidConfig(format!(
-                "a trainer's state of {what} {saved}, not {here}"
-            )))
-        };
-        if meta(KIND)? != P::KIND {
-            return refused("optimizer", meta(KIND)?, P::KIND);
+        let kind = meta(KIND)?;
+        if kind != P::KIND {
+            return Err(StateError::Optimizer {
+                actual: kind.into(),
+                expected: P::KIND,
+            }
+            .into());
         }
+
         let saved: BTreeMap<&str, &str> = (state.metadata.iter())
             .filter_map(|(k, v)| Some((k.strip_prefix(SETTING)?, v.as_str())))
             .collect();
@@ -105,47 +228,76 @@ where
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         if saved != here {
-            return refused("settings", &format!("{saved:?}"), &format!("{here:?}"));
+            let actual = saved
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            return Err(StateError::Settings {
+                actual,
+                expected: settings,
+            }
+            .into());
         }
-        let number = |key: &str| {
-            meta(key)?.parse::<u64>().map_err(|_| {
-                Error::InvalidConfig(format!("a trainer's state whose {key} isn't a number"))
-            })
+
+        let number = |key: &'static str| {
+            meta(key)?
+                .parse::<u64>()
+                .map_err(|source| StateError::Number { key, source })
         };
         let generation = number(GENERATION)?;
         if generation != manifest.generation {
-            return refused(
-                "generation",
-                &generation.to_string(),
-                &manifest.generation.to_string(),
-            );
+            return Err(StateError::Generation {
+                actual: generation,
+                expected: manifest.generation,
+            }
+            .into());
         }
         let count = number(COUNT)?;
         if count != u64::from(manifest.count) {
-            return refused("count", &count.to_string(), &manifest.count.to_string());
+            return Err(StateError::Count {
+                actual: count,
+                expected: manifest.count,
+            }
+            .into());
         }
         let expected = adapted(run, generation);
         for named in [adapted_of(&state)?, adapted_of(&terms)?] {
             if named != expected {
-                return refused("model", &named.to_string(), &expected.to_string());
+                return Err(StateError::Model {
+                    actual: Box::new(named),
+                    expected: Box::new(expected),
+                }
+                .into());
             }
         }
-        let listed = |key: &str| {
+
+        let listed = |key: &'static str| {
             serde_json::from_str::<BTreeSet<String>>(meta(key)?)
-                .map_err(|e| Error::InvalidConfig(format!("a trainer's state's {key}: {e}")))
+                .map_err(|source| StateError::List { key, source })
         };
         let (keys, ours) = (
             listed(KEYS)?,
             (self.keys.iter()).map(ToString::to_string).collect(),
         );
         if keys != ours {
-            return refused("keys", &format!("{keys:?}"), &format!("{ours:?}"));
+            return Err(StateError::Keys {
+                key: KEYS,
+                actual: keys,
+                expected: ours,
+            }
+            .into());
         }
         let holding = listed(STATES)?;
         let every = if count == 0 { BTreeSet::new() } else { ours };
         if holding != every {
-            return refused("states of", &format!("{holding:?}"), &format!("{every:?}"));
+            return Err(StateError::Keys {
+                key: STATES,
+                actual: holding,
+                expected: every,
+            }
+            .into());
         }
+
         let data = meta(DATA)?.to_owned();
         let states = self.states_of(&state, &holding)?;
         self.model.read_terms(&terms, &expected.base)?;
@@ -162,13 +314,11 @@ where
     ) -> Result<BTreeMap<ParamKey, P::State>> {
         let mut fields: BTreeMap<&str, BTreeMap<&str, TensorView<'_>>> = BTreeMap::new();
         for (name, (desc, bytes)) in &file.tensors {
-            let (key, field) = name.rsplit_once('.').ok_or_else(|| {
-                Error::InvalidConfig(format!("a trainer's state's {name}, of no key"))
-            })?;
+            let (key, field) = name
+                .rsplit_once('.')
+                .ok_or_else(|| StateError::Unqualified { name: name.clone() })?;
             if !holding.contains(key) {
-                return Err(Error::InvalidConfig(format!(
-                    "a state's {name}, of no state it names"
-                )));
+                return Err(StateError::Unlisted { name: name.clone() }.into());
             }
             let view = TensorView::new(desc.clone(), bytes)?;
             fields.entry(key).or_default().insert(field, view);
@@ -187,9 +337,12 @@ where
 }
 
 /// `keys`' names, as a JSON list.
-fn names<'k>(keys: impl IntoIterator<Item = &'k ParamKey>) -> Result<String> {
+fn names<'k>(
+    key: &'static str,
+    keys: impl IntoIterator<Item = &'k ParamKey>,
+) -> std::result::Result<String, StateError> {
     let names: Vec<String> = keys.into_iter().map(ToString::to_string).collect();
-    serde_json::to_string(&names).map_err(|e| Error::Backend(e.to_string()))
+    serde_json::to_string(&names).map_err(|source| StateError::Encode { key, source })
 }
 
 /// The model a trainer's version `generation` of `run` is: its base, and its terms named for the run, revised by the generation.

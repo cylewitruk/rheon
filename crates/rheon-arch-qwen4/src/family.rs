@@ -9,11 +9,8 @@
 use std::{marker::PhantomData, path::Path};
 
 use rheon::{
-    ExpertCatalog, FromFiles, LayerNames, Result, TensorSource,
-    builder::{
-        parts::failed,
-        text::{HasText, HasTokenizer},
-    },
+    Error, ExpertCatalog, FromFiles, LayerNames, Result, TensorSource,
+    builder::text::{HasText, HasTokenizer},
     chat::{Fallback, Result as ChatResult},
     decoder::spec::{Alike, Spec},
     experts_store::Home,
@@ -24,13 +21,15 @@ use rheon::{
     settings::{self, Section, Sections, Settings},
     tokens::Tokens,
 };
+use rheon_core::error::Cause;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use rheon::migrate::MigrateSettings;
 
 use crate::{
-    Config, DenseChoices, Experts, FeedKind, Qwen4Choices, chat, mlx_stacks, of_guess, records,
+    Config, ConfigError, DenseChoices, Experts, FeedKind, Qwen4Choices, chat, mlx_stacks, of_guess,
+    records,
     spec::{self, held},
     stacks,
 };
@@ -64,8 +63,12 @@ impl Family for Qwen4Family {
         running(config, options.model.guessing)
     }
 
+    fn config(document: &Value) -> Result<Config, Cause> {
+        Config::try_from(document).map_err(Cause::new)
+    }
+
     fn validate(config: &Config) -> Result<()> {
-        config.validate()
+        config.validate().map_err(ConfigError::into_execution)
     }
 
     /// Its routed model's records, the layer that guesses' too where it guesses, whether or not rheon runs a layer of its kind; none
@@ -120,9 +123,10 @@ impl Sections for Options {
 fn check_replaced(settings: &Settings) -> settings::Result<()> {
     let gone = ["model.bits", "model.group_size"];
     match gone.into_iter().find(|name| settings.has(name)) {
-        Some(name) => Err(settings::Error::new(format!(
-            "{name} is gone: the files say how their experts are quantized, by config.json, their metadata or their tensors' shapes"
-        ))),
+        Some(path) => Err(settings::Error::Removed {
+            path,
+            reason: "the files say how their experts are quantized, by config.json, their metadata or their tensors' shapes",
+        }),
         None => Ok(()),
     }
 }
@@ -257,7 +261,7 @@ impl<C: Alike<Qwen4Choices>> Specced for Qwen4Moe<C> {
 
     /// The `model` section, which says whether it guesses.
     fn shared(options: &Options, _: &Value) -> Result<Map<String, Value>> {
-        let model = serde_json::to_value(&options.model).map_err(failed)?;
+        let model = serde_json::to_value(&options.model).map_err(Error::request)?;
         Ok(Map::from_iter([("model".into(), model)]))
     }
 }
@@ -341,19 +345,20 @@ mod tests {
     use std::{assert_matches, collections::BTreeMap};
 
     use rheon::{
-        DType, Described, Error, ExpertKey, Layered, Numbers, QuantFormat, TensorDesc, TensorFile,
+        DType, Described, ExpertKey, Layered, Numbers, QuantFormat, TensorDesc, TensorFile,
         builder::{
-            parts,
+            BuildError, BuildResult, ModelError, parts,
             sections::{DenseSettings, RoutedSettings, TableSettings},
         },
         cpu,
         family::{FromFolder, Model as _, Tensors},
         parallel_expert::{self as parallel, Quantized},
         quant_mlx::Affine,
-        settings::Layers,
+        settings::{Error as SettingsError, Layers},
     };
 
     use super::*;
+    use rheon_testing::cause;
 
     /// The tuning with a host's room and each of `changes`.
     fn layers(changes: &[&str]) -> Layers {
@@ -365,10 +370,10 @@ mod tests {
     }
 
     /// What a build reads of `layers`, and what it and a migration leave unread.
-    fn read(layers: Layers) -> Result<(RoutedSettings<cpu::Backend, Qwen4Moe>, Vec<String>)> {
-        let mut settings = layers.settings().map_err(failed)?;
+    fn read(layers: Layers) -> BuildResult<(RoutedSettings<cpu::Backend, Qwen4Moe>, Vec<String>)> {
+        let mut settings = layers.settings()?;
         let build = RoutedSettings::read(&mut settings)?;
-        let _: MigrateSettings = settings.section().map_err(failed)?;
+        let _: MigrateSettings = settings.section()?;
         Ok((build, settings.unread()))
     }
 
@@ -387,12 +392,22 @@ mod tests {
         assert!(read(Layers::new().toml(TUNING)).is_err());
         // The setting that `migrate.encoding` replaced is refused, naming it.
         let got = read(layers(&["migrate.palette=true"])).map(drop);
-        assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
+        assert_matches!(
+            &got,
+            Err(BuildError::Settings(SettingsError::Removed {
+                path: "migrate.palette",
+                ..
+            }))
+        );
         // So are those the files took the place of, with experts or without.
         for gone in ["model.bits=4", "model.group_size=64"] {
             let name = gone.split('=').next().unwrap();
-            let refused = |got: Result<()>| {
-                assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains(name) && m.contains("the files say"));
+            let refused = |got: BuildResult<()>| {
+                assert_matches!(
+                    &got,
+                    Err(BuildError::Settings(SettingsError::Removed { path, .. }))
+                        if *path == name
+                );
             };
             refused(read(layers(&[gone])).map(drop));
             let mut given = Layers::new().change(gone).unwrap().settings().unwrap();
@@ -482,14 +497,27 @@ mod tests {
         other["text_config"]["num_experts_per_tok"] = 10.into();
         let other = config(&other);
         assert!(<Qwen4Moe>::fits(&other) && !Qwen4_35B_A3B::fits(&other));
-        let error = Qwen4_35B_A3B::check(&other).unwrap_err().to_string();
-        let named = "not Qwen4-35B-A3B: its num_experts is 256, and this config's 512";
-        assert!(error.contains(named), "{error}");
+        let error = Qwen4_35B_A3B::check(&other).unwrap_err();
+        assert_matches!(
+            cause(&error),
+            ModelError::Size {
+                model: "Qwen4-35B-A3B",
+                name: "num_experts",
+                release: 256,
+                config: 512
+            }
+        );
         // So is one without experts.
         let dense = include_str!("../tests/fixtures/dense.json");
         let dense = config(&serde_json::from_str(dense).unwrap());
-        let error = Qwen4_35B_A3B::check(&dense).unwrap_err().to_string();
-        assert!(error.contains("num_experts"), "{error}");
+        let error = Qwen4_35B_A3B::check(&dense).unwrap_err();
+        assert_matches!(
+            cause(&error),
+            ModelError::Size {
+                name: "num_experts",
+                ..
+            }
+        );
     }
 
     #[test]
@@ -614,7 +642,7 @@ mod tests {
         let same = |c: &Value| parts::agrees(c, &config);
         let error =
             parts::check(&theirs, same, &shared(DType::BF16), &Numbers::new(), &none).unwrap_err();
-        assert!(error.to_string().contains("activations differ"), "{error}");
+        assert_matches!(cause(&error), parts::AgreementError::Setting { key, .. } if key == "activations");
         parts::check(&theirs, same, &shared(DType::F16), &Numbers::new(), &none).unwrap();
 
         // Nor do hosts that guess and don't.
@@ -776,8 +804,14 @@ mod tests {
         }
         agree(&plain(1), &four).unwrap();
         for (theirs, ours) in [(plain(0), &four), (packed(8), &four)] {
-            let error = agree(&theirs, ours).unwrap_err().to_string();
-            assert!(error.contains("layer 0"), "{error}");
+            let error = agree(&theirs, ours).unwrap_err();
+            assert_matches!(
+                cause(&error),
+                parts::AgreementError::Expert {
+                    key: ExpertKey { layer: 0, .. },
+                    ..
+                }
+            );
         }
     }
 

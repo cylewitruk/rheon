@@ -14,7 +14,7 @@ use jaccl_rs::Link as JacclLink;
 use rheon::{
     Backend, Error, Result,
     builder::{
-        MakeRequesting, MakeServing, Requesting, ServingLink, link::MakeLink, parts::failed,
+        MakeRequesting, MakeServing, Requesting, ServingLink, link::MakeLink,
         sections::LinkSettings,
     },
     layers::moe::MoeCombinePlaced,
@@ -24,8 +24,8 @@ use rheon::{
 use serde_json::{Value, json};
 
 use crate::{
-    Config, Counts, Link, Measuring, PeerLink, PeerTimes, RdmaBackend, RdmaLink, Routed, Set,
-    Slots, Traffic, Zero,
+    Config, Counts, Link, Measuring, PeerLink, PeerTimes, RdmaBackend, RdmaLink, Routed,
+    RoutedError, Set, Slots, Traffic, Zero,
 };
 
 /// A link to the other host over Thunderbolt RDMA, its small channel without copies landing in backend `B`'s memory.
@@ -82,7 +82,7 @@ impl ThunderboltRdma {
             Reaches::Environment => Link::connect_zero_copy(slots, asks, backend),
             Reaches::Direct { device, routing } => {
                 let config = pair(&device, routing, asks)?;
-                let rdma = &mut RdmaBackend::new().map_err(failed)?;
+                let rdma = &mut RdmaBackend::new().map_err(Error::backend)?;
                 Link::connect_zero_copy_on(rdma, &config, (slots, asks), backend)
             }
         }
@@ -94,7 +94,7 @@ impl ThunderboltRdma {
 fn pair(device: &str, routing: String, asks: bool) -> Result<Config> {
     let through = || vec![device.to_owned()];
     let devices = vec![vec![vec![], through()], vec![through(), vec![]]];
-    let config = Config::new(usize::from(!asks), devices).map_err(failed)?;
+    let config = Config::new(usize::from(!asks), devices).map_err(Error::backend)?;
     Ok(config.with_coordinator(routing))
 }
 
@@ -290,7 +290,7 @@ impl<C: Connects> RoutedRdma<C> {
             .unwrap_or_else(PoisonError::into_inner);
         if connection.set.is_none() {
             let (routed, mut connects) = (connection.unconnected.take())
-                .ok_or_else(|| Error::Lost("the routed set failed to connect".into()))?;
+                .ok_or_else(|| Error::link_lost(RoutedError::ConnectionFailed))?;
             let mut routed = (routed.frames(settings.routed_frames))
                 .mapped(settings.mapped[0], settings.mapped[1]);
             if settings.measure {
@@ -304,7 +304,7 @@ impl<C: Connects> RoutedRdma<C> {
         let set = connection
             .set
             .as_ref()
-            .ok_or_else(|| failed("no routed set"))?;
+            .ok_or_else(|| Error::contract(RoutedError::NoSet))?;
         set.link(self.peer)
     }
 }

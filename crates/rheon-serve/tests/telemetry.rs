@@ -172,7 +172,8 @@ async fn times_follow_a_request_from_its_arrival_through_the_queue_to_its_last_i
         Ok(Scripted::new(text)
             .chunked(usize::MAX, chunks)
             .telling(prompts))
-    });
+    })
+    .unwrap();
     let reply = tokio::spawn({
         let server = server.clone();
         async move { post(&server, &asking(&hi())).await }
@@ -261,9 +262,12 @@ async fn a_request_cancelled_in_the_queue_never_started() {
     let server = router(config, Made::new(), move || {
         wait.recv().unwrap();
         Ok(Scripted::new(script("</think>a<end>")))
-    });
-    let waiting = open(&server, &streamed(&asking(&hi()))).await;
-    drop(waiting);
+    })
+    .unwrap();
+    let waiting = common::pending_stream(&server);
+    common::health_until(&server, |health| health["waiting"] == 1).await;
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
     let line = lines.recv_timeout(WAIT).unwrap();
     assert_eq!(line["status"], "cancelled", "{line}");
     assert!(seconds(&line["admitted_s"]) >= 0.0, "{line}");
@@ -281,7 +285,8 @@ async fn a_failed_request_s_line_gives_what_came_before() {
         Ok(Scripted::new(script("</think>abcdef<end>"))
             .reporting(2, 1)
             .failing_after(3))
-    });
+    })
+    .unwrap();
     let (status, _) = post(&server, &asking(&hi())).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     let line = lines.recv_timeout(WAIT).unwrap();

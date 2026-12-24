@@ -125,7 +125,7 @@ where
         &[0..usize::MAX, 0..usize::MAX],
     ] {
         let refused = loader.rows(name, [ROWS, COLS], ranges).err();
-        assert_matches!(refused, Some(Error::Shape(_)), "{ranges:?}");
+        assert_matches!(refused, Some(Error::Mismatch(_)), "{ranges:?}");
     }
 }
 
@@ -156,5 +156,5 @@ fn rows_whose_count_overflows_are_refused() {
     let refused = loader
         .rows("empty", [usize::MAX, 0], &[0..usize::MAX, 0..1])
         .err();
-    assert_matches!(refused, Some(Error::Shape(_)));
+    assert_matches!(refused, Some(Error::Mismatch(_)));
 }

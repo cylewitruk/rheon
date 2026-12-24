@@ -7,6 +7,32 @@ use rheon_core::{
 };
 use rheon_layers::base::{AddGradient, CopyRows};
 
+/// Invalid contributions to a gradient sum.
+#[derive(Debug, thiserror::Error)]
+pub enum GradientError {
+    /// The plan supplied no contributions.
+    #[error("a sum of no gradients")]
+    Empty,
+    /// The partial has a different number of tensors.
+    #[error("a partial of {actual} tensors for a sum of {expected}")]
+    Count {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The tensor does not fit its accumulator.
+    #[error("gradient {tensor} has {actual} bytes, expected {expected}")]
+    Size {
+        /// Tensor index.
+        tensor: usize,
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+}
+
 /// The trainer's lowerer, on its backend, of [`Block::GradSum`] stages of activations' gradients: the first contribution copied,
 /// each next added, in the stage's order.
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +56,7 @@ impl<B: AddGradient + CopyRows, S: SequenceState> Lower<B, S> for Sums<'_, B> {
             add_partial(self.0, cx.batch, &mut sum, &[part])?;
         }
         let Some([sum]) = sum.and_then(|sum| <[B::Buffer; 1]>::try_from(sum).ok()) else {
-            return Err(Error::InvalidConfig("a sum of no gradients".into()));
+            return Err(Error::contract(GradientError::Empty));
         };
         cx.values.bind(stage.outputs[0], Bound::Buffer(sum))
     }
@@ -61,12 +87,23 @@ pub fn add_partial<B: AddGradient + CopyRows>(
         return Ok(());
     };
     if sum.len() != partial.len() {
-        return Err(Error::Shape(format!(
-            "a partial of {} tensors for a sum of {}",
-            partial.len(),
-            sum.len()
-        )));
+        return Err(Error::mismatch(GradientError::Count {
+            actual: partial.len(),
+            expected: sum.len(),
+        }));
     }
+    // Validate the whole record before adding its first contribution.
+    for (tensor, (acc, part)) in sum.iter().zip(partial).enumerate() {
+        let (expected, actual) = (acc.byte_len(), part.byte_len());
+        if actual != expected {
+            return Err(Error::mismatch(GradientError::Size {
+                tensor,
+                expected,
+                actual,
+            }));
+        }
+    }
+
     for (sum, part) in sum.iter_mut().zip(partial) {
         backend.add_gradient(batch, part, sum)?;
     }

@@ -50,6 +50,48 @@ Every backend uses the host completions of `rheon_core::host`:
 - **CPU:** each queue runs its batches on a worker thread. A panicking command fails its batch and the worker keeps
   running; a stopped queue fails its queued batches.
 
+## Execution failures
+
+An operation and its engine can fail for different reasons. [`Error::primary`](../../crates/rheon-core/src/error.rs)
+follows the earliest failing part in execution order, keeping the first diagnostic on ties. `Error::fault` reports
+the first observed cause that prevents reuse. An upstream wait preserves both, even when unpinning also fails.
+`Error::request` rejects invalid input. `Error::contract` reports an invariant failure with known committed state.
+A backend can attach a typed source with `Error::backend`, `Error::device_lost` or `Error::integrity`.
+Use the typed distinction for recovery and the source chain for diagnostics. Implementations supply a
+concrete error implementing `std::error::Error + Send + Sync + 'static`. The type survives erasure at
+the execution boundary. Use `rheon_testing::cause` to assert its fields in tests. Display text never
+determines whether work can continue.
+
+Routing keeps scheduler configuration errors separate from execution failures. A local placement,
+agreement or handshake failure keeps its typed cause. Across a link, a peer's refusal is protocol data
+in `TransportError::Rejected`. Its contents do not determine whether the link was lost.
+
+An invalid extent, element type or shape returns `Mismatch`. A missing implementation returns `Capability`.
+A plan or binding violation returns `Contract`. The source identifies the specific operand, stage, value or state.
+A pinned resource reports a busy sequence, slot, host range or expert store. If a staged sequence is still busy
+at publication, `finish` identifies its index and discards the step.
+
+A step checks every accepted count, sequence, decision and buffer identity before publishing the first sequence.
+Failure discards staged state. If the producer cannot establish that committed state is intact, it reports
+`Integrity` and the engine refuses further work.
+
+The scheduler shares one [fault record](../../crates/rheon-core/src/health.rs) with its sequence. A rejected
+operation or a dropped producer leaves it usable. Losing a required link, device or worker, an unpin panic, or
+uncertain committed state permanently faults it. The caller retains the engine for inspection. New mutations
+return `Faulted` with the retained cause. Both forms of reset and marking a point are fallible. While work is
+retiring, reset returns `Busy` and leaves pending rollback alone. It never schedules a future reset.
+
+`TokenEngine` and `EngineApi` expose the same read-only `Health`. Implementations record synchronous faults
+before returning. Retiring steps register each completion with `report_fault_to` before releasing the staging
+guard. A late fault is visible before the sequence becomes available, even without another call. Health
+subscribers wake outside completion locks. Keep the subscription alive to receive the notification. Subscriptions
+for the same task share a wake. Dropping the last cancels it. Subscribing after a fault wakes immediately.
+Marking during retirement saves the logical checkpoint, including any pending rollback.
+
+The single-sequence scheduler distinguishes invalid construction settings, refused requests and step contract
+violations. A missing landing identifies the cut stage. A failure before publication discards the step. After
+publication a result that cannot be reconciled with the conversation is an integrity fault.
+
 ## Step IR
 
 The step IR (`rheon_core::ir`) is in core because `Architecture::plan` returns it. A `StepPlan` is built for one
@@ -97,6 +139,10 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   from the host only if one is given. `Infallible`, the default, is no such table.
 - **Lowering.** `lower::check` validates the plan and confirms a lowerer owns every stage; `lower::encode` hands each
   stage to the first owner in a tuple of `Lower`s, the architecture first, then each pass's lowerer.
+  An unowned block returns `Capability` with `LowerError::Unowned`. An owner's error is final, including a
+  shape mismatch or unsupported operation. Backend alternatives belong inside that owner.
+  Decoder loading, composition, plan checks and execution have separate causes. `Error::Layer` adds the
+  model's layer number while preserving the underlying failure and its effect on health.
 - **Values go after their last reader.** `Bindings` drops a value once the stage after its last reader is lowered,
   unless a driver keeps it. About 4 GB less in a 1,024-token prompt chunk of GLM-5.3-Flash, counted from tensor sizes.
 
@@ -161,7 +207,7 @@ Optional cut preparation and landings for passes, for KV pages fetched from stor
 
 ## Sequence state
 
-- **Facade.** `EngineApi` is a single-sequence, object-safe facade (`prefill`, `decode`, `reset`).
+- **Facade.** `EngineApi` is a single-sequence, object-safe facade (`prefill`, `decode`, `reset`, `health`).
 - **`SequenceState`.** Each sequence owns its state and committed position, with `checkpoint`, `restore`,
   `stage(tokens)`, `stage_checked(tokens)` and `publish(step, accepted)`.
 - **Submission boundary** (`rheon_core::sequence`). A `Step` owns its batches and every sequence it advances, so staged
@@ -178,12 +224,15 @@ Optional cut preparation and landings for passes, for KV pages fetched from stor
   verify. A plan rejected before anything is encoded leaves the step retryable but unsubmittable; a failure once
   encoding started poisons it. Every batch carries a backend-assigned `BatchId`, so a batch swapped out through
   `batch_mut` or `LowerCx::batch` is refused.
-- **Identity.** A plan lowered over a sequence of another model is refused (`Error::InvalidConfig`), as is the engine's point of one; a
+- **Identity.** A plan lowered over a sequence of another model is refused, as is the engine's point of one; a
   checkpoint of another model is handed back by `restore` and changes nothing.
 - **Cancellation never blocks.** Dropping a `Submitted`, or a `Step` with committed segments, while any segment is
   unresolved hands its staged state to the sequence's retirement list; the sequence stays busy (`stage` and `restore`
   are refused) until they resolve. Dropping a `Step` that committed nothing discards its steps. A refused `restore`
-  hands the checkpoint back.
+  hands the checkpoint back as `RestoreError::Busy` during retirement or `Incompatible` on state rejection.
+  An explicit scheduler restore returns the whole point on either refusal or a prior engine fault. Only an internal
+  rollback may wait for retirement. Incompatible rollback or an uncertain publication faults the engine and stops
+  retries. An incompatible caller point alone leaves the conversation unchanged.
 - **Dropping a sequence mid-flight** may return its memory to a pool early. This is deliberately not prevented by
   having the queue own retired state, which would need type erasure on the data plane. Safety comes from the
   memory-reuse rule: memory is not reused while its buffer is `in_use`.

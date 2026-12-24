@@ -11,7 +11,7 @@ use rheon_core::{
 use rheon_layers::{
     attn::{
         Attend, AttendParams, AttendPicked, ExpandBlocks, Frequencies, PickBest, PoolKeys,
-        RectifiedScores, Rotate, Softmax, sources::All,
+        PooledIndex, RectifiedScores, Rotate, Softmax, sources::All,
     },
     base::{
         BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Product, RmsNorm, RmsNormOnce,
@@ -44,6 +44,92 @@ use crate::{
     StreamJoinParams, StreamJoinWeights, Table, TableParams, TableWeights, TokenPart, Work,
     ends::check_logits,
 };
+
+/// State layout and operands of a layer loaded from a spec.
+#[derive(Debug, thiserror::Error)]
+pub enum LayerLoadError {
+    /// The state index lies outside the declared range.
+    #[error("state {state} isn't of {numbered:?}")]
+    State {
+        /// State identifier.
+        state: u16,
+        /// State range.
+        numbered: Range<usize>,
+    },
+    /// The writer count differs from the mixer state count.
+    #[error("a run that writes {writes} states, of a mixer that keeps {expected}")]
+    Writes {
+        /// Number of states written.
+        writes: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The state has no settings.
+    #[error("no settings of state {state}")]
+    MissingState {
+        /// State identifier.
+        state: usize,
+    },
+    /// The part has no entry name.
+    #[error("a part without its entry's name")]
+    Entry,
+    /// Key projections and state writes disagree.
+    #[error("attention with own keys {keyed}, writing {writes} states")]
+    Keys {
+        /// Whether the layer provides keys.
+        keyed: bool,
+        /// Number of states written.
+        writes: usize,
+    },
+    /// An index must write its own state.
+    #[error("an index that doesn't write its state")]
+    IndexWrite,
+    /// Index dimensions overflow.
+    #[error("an index of {index:?}")]
+    Index {
+        /// Pooled index settings.
+        index: PooledIndex,
+    },
+    /// Gated attention dimensions overflow.
+    #[error("gated attention of {attend:?}")]
+    Gate {
+        /// Attention settings.
+        attend: AttendParams,
+    },
+    /// A rotation exceeds its head width.
+    #[error("heads of width {key} that rotate {dim}")]
+    Rotation {
+        /// Head width.
+        key: usize,
+        /// Rotated channels.
+        dim: usize,
+    },
+    /// The rotated channels do not fit the head.
+    #[error("heads of width {key} of which {dim} turn")]
+    Channels {
+        /// Head width.
+        key: usize,
+        /// Rotated channels.
+        dim: usize,
+    },
+    /// A feed-forward layer has no intermediate width.
+    #[error("a feed of no width between its products")]
+    EmptyFeed,
+    /// Delta attention must write its own state.
+    #[error("gated delta attention that doesn't write its own state")]
+    DeltaWrite,
+    /// Stream dimensions overflow.
+    #[error("{streams} streams of {hidden}")]
+    Streams {
+        /// Stream layout.
+        streams: usize,
+        /// Hidden width.
+        hidden: usize,
+    },
+    /// The vocabulary is empty.
+    #[error("ends of no tokens")]
+    EmptyTable,
+}
 
 /// What loading has at hand: what reads tensors onto the backend, the model's row type and width, and what several parts read, made
 /// once: rotation tables, and arrays of ids.
@@ -538,9 +624,12 @@ where
     states.resize_with(numbered.len(), || None);
     let mut put = |state: u16, params| {
         let at = usize::from(state).checked_sub(numbered.start);
-        let slot = at
-            .and_then(|at| states.get_mut(at))
-            .ok_or_else(|| Error::InvalidConfig(format!("state {state} isn't of {numbered:?}")))?;
+        let slot = at.and_then(|at| states.get_mut(at)).ok_or_else(|| {
+            Error::contract(LayerLoadError::State {
+                state,
+                numbered: numbered.clone(),
+            })
+        })?;
         *slot = Some(params);
         Ok::<_, Error>(())
     };
@@ -560,10 +649,10 @@ where
         let made = declared.piece.states(cx, &uses.states)?;
         let writes = written.clone().count();
         if made.len() != writes {
-            return Err(Error::InvalidConfig(format!(
-                "a run that writes {writes} states, of a mixer that keeps {}",
-                made.len()
-            )));
+            return Err(Error::contract(LayerLoadError::Writes {
+                writes,
+                expected: made.len(),
+            }));
         }
         for (used, params) in written.zip(made) {
             put(used.state, params)?;
@@ -571,7 +660,7 @@ where
     }
     (states.into_iter().zip(numbered))
         .map(|(params, state)| {
-            params.ok_or_else(|| Error::InvalidConfig(format!("no settings of state {state}")))
+            params.ok_or_else(|| Error::contract(LayerLoadError::MissingState { state }))
         })
         .collect()
 }
@@ -600,8 +689,7 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
 {
     let mut entered = |cx: &mut LoadCx<'_, B, Q, T>, name: &Option<Name>| {
-        let name = (name.as_ref())
-            .ok_or_else(|| Error::InvalidConfig("a part without its entry's name".into()))?;
+        let name = (name.as_ref()).ok_or_else(|| Error::request(LayerLoadError::Entry))?;
         entry(cx, &name.full(prefix))
     };
     Ok(match declaration {
@@ -686,10 +774,7 @@ where
         // A keyed layer writes its keys, or reads them where another run of it wrote them; one without keys only reads.
         let keyed = self.keys.keyed();
         if writes > usize::from(keyed) {
-            return Err(Error::InvalidConfig(format!(
-                "attention that {} keys of its own, run writing {writes} states",
-                if keyed { "makes" } else { "makes no" }
-            )));
+            return Err(Error::request(LayerLoadError::Keys { keyed, writes }));
         }
 
         let attend = attend(self, cx.dtype);
@@ -781,9 +866,7 @@ where
         uses: &[StateUse],
     ) -> Result<Vec<(K::Params, PooledParams)>> {
         if one_use(uses)?.effect != Effect::Writes {
-            return Err(Error::InvalidConfig(
-                "an index that doesn't write its state".into(),
-            ));
+            return Err(Error::request(LayerLoadError::IndexWrite));
         }
         Ok(vec![(keys, Indexed::state(attend.dtype, &self.params())?)])
     }
@@ -801,7 +884,7 @@ where
         let queries = i.heads.checked_mul(i.dim);
         let rows = queries.and_then(|queries| queries.checked_add(i.dim));
         let (Some(queries), Some(rows)) = (queries, rows) else {
-            return Err(Error::Shape(format!("an index of {i:?}")));
+            return Err(Error::mismatch(LayerLoadError::Index { index: *i }));
         };
 
         let frequencies = cx.table(&self.frequencies)?;
@@ -939,7 +1022,7 @@ where
         let head = key.checked_add(value);
         let rows = head.and_then(|head| heads.checked_mul(head));
         let (Some(head), Some(rows)) = (head, rows) else {
-            return Err(Error::Shape(format!("gated attention of {attend:?}")));
+            return Err(Error::mismatch(LayerLoadError::Gate { attend: *attend }));
         };
         let of = |start: usize, width: usize| -> Vec<_> {
             (0..heads)
@@ -1110,10 +1193,10 @@ where
         if key.is_multiple_of(2) && self.dim == key {
             Ok(())
         } else {
-            Err(Error::InvalidConfig(format!(
-                "heads of width {key} that rotate {}",
-                self.dim
-            )))
+            Err(Error::request(LayerLoadError::Rotation {
+                key,
+                dim: self.dim,
+            }))
         }
     }
 
@@ -1136,9 +1219,7 @@ where
         if dim > 0 && dim.is_multiple_of(2) && dim <= key {
             Ok(())
         } else {
-            Err(Error::InvalidConfig(format!(
-                "heads of width {key} of which {dim} turn"
-            )))
+            Err(Error::request(LayerLoadError::Channels { key, dim }))
         }
     }
 
@@ -1175,9 +1256,7 @@ where
     ) -> Result<(SwigluParams, GatedWeights<B::Matrix, B>)> {
         let (hidden, inner) = (cx.hidden, self.intermediate);
         if inner == 0 {
-            return Err(Error::InvalidConfig(
-                "a feed of no width between its products".into(),
-            ));
+            return Err(Error::request(LayerLoadError::EmptyFeed));
         }
         let [gate, up, down] = self.named(Some(name));
 
@@ -1339,9 +1418,7 @@ where
         uses: &[StateUse],
     ) -> Result<Vec<RecurrentParams>> {
         if one_use(uses)?.effect != Effect::Writes {
-            return Err(Error::InvalidConfig(
-                "gated delta attention that doesn't write its own state".into(),
-            ));
+            return Err(Error::request(LayerLoadError::DeltaWrite));
         }
         Ok(vec![self.layer(cx.dtype, cx.hidden).state()?])
     }
@@ -1536,7 +1613,7 @@ where
     ) -> Result<(StreamJoinParams, StreamJoinWeights<B::Matrix, B>)> {
         let (hidden, streams) = (cx.hidden, self.streams);
         let wide = (streams.checked_mul(hidden))
-            .ok_or_else(|| Error::Shape(format!("{streams} streams of {hidden}")))?;
+            .ok_or_else(|| Error::mismatch(LayerLoadError::Streams { streams, hidden }))?;
         let [embed_norm, stream_norm, embed, stream] =
             self.names.each_ref().map(|part| joined(Some(name), part));
         let weights = StreamJoinWeights {
@@ -1899,7 +1976,7 @@ where
 {
     fn check(&self, dtype: DType) -> Result<()> {
         if self.vocab == 0 {
-            return Err(Error::InvalidConfig("ends of no tokens".into()));
+            return Err(Error::request(LayerLoadError::EmptyTable));
         }
         let params = TableParams {
             dtype,

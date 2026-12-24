@@ -131,8 +131,8 @@ pub fn planes<'s>(
 
 /// The fixture tokenizer's token map and count, as `map` makes them.
 fn token_map_of(map: impl FnOnce(Vec<u32>, u32) -> (Vec<u32>, u32)) -> Result<(Arc<[u32]>, u32)> {
-    let tokens = Tokens::from_tokenizer_json(fixtures().path("tokenizer.json"))
-        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    let tokens =
+        Tokens::from_tokenizer_json(fixtures().path("tokenizer.json")).map_err(Error::request)?;
     let (ids, count) = token_map(&tokens)?;
     let (ids, count) = map(ids, count);
     Ok((ids.into(), count))
@@ -198,17 +198,28 @@ impl Seen {
     }
 }
 
+/// A difference between routed experts and the reference.
+#[derive(Debug, thiserror::Error)]
+pub enum ChoiceError {
+    /// Actual and expected expert ids.
+    #[error("experts {0:?} for {1:?}")]
+    Ids(Vec<u16>, Vec<u16>),
+    /// Expert id, actual weight and expected weight.
+    #[error("expert {0}: {1} for {2}")]
+    Weight(u16, f32, f32),
+}
+
 /// Whether a row's picks `got`, its experts and their weights by expert, are `want`'s: the same experts, their weights within `part`
 /// of each other. Says how they aren't, if not.
-pub fn chose_alike(got: &[(u16, f32)], want: &[(u16, f32)], part: f32) -> Result<(), String> {
+pub fn chose_alike(got: &[(u16, f32)], want: &[(u16, f32)], part: f32) -> Result<(), ChoiceError> {
     let ids = |picks: &[(u16, f32)]| picks.iter().map(|&(id, _)| id).collect::<Vec<_>>();
-    if ids(got) != ids(want) {
-        return Err(format!("experts {:?} for {:?}", ids(got), ids(want)));
+    if got.iter().map(|p| p.0).ne(want.iter().map(|p| p.0)) {
+        return Err(ChoiceError::Ids(ids(got), ids(want)));
     }
     for (&(id, g), &(_, w)) in got.iter().zip(want) {
         let close = (g - w).abs() <= part * w.abs().max(1.0);
         if !close {
-            return Err(format!("expert {id}: {g} for {w}"));
+            return Err(ChoiceError::Weight(id, g, w));
         }
     }
     Ok(())

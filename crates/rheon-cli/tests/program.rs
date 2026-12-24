@@ -5,10 +5,11 @@
 #![cfg(unix)]
 
 use std::{
+    assert_matches,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     iter,
     net::TcpStream,
     path::{Path, PathBuf},
@@ -20,7 +21,9 @@ use std::{
 use clap::Parser as _;
 use jaccl_rs::fake::Fabric;
 use rheon::{
-    DType, TensorDesc, TensorView, cpu,
+    DType, TensorDesc, TensorView,
+    chat::Unsupported,
+    cpu,
     quant_mlx::AffineParams,
     safetensors::{Safetensors, write},
     testing::forms,
@@ -35,7 +38,7 @@ use rheon_arch_qwen4::{
     testing::folder_of as qwen4_folder_of,
 };
 use rheon_cli::{Failure, FromEnv, Io, Linking, Listed as _, args, family_of, main_on, relay, tok};
-use rheon_testing::folder::Folder as Made;
+use rheon_testing::{cause, folder::Folder as Made};
 use rheon_transport_jaccl::{Routed, builder::OnFabric, in_process_ranks};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -417,6 +420,12 @@ fn command_output_and_exit_codes() {
     assert_eq!(bad.stdout, b"");
     let message = String::from_utf8(bad.stderr).unwrap();
     assert!(message.contains("--raw") && message.contains("--input-tokens"));
+
+    let empty = Made::new("no-checkpoint");
+    let failed = invoke(&["run", "--model", at(&empty.0)]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(failed.stdout, b"");
+    assert!(failed.stderr.starts_with(b"rheon: "));
 }
 
 #[test]
@@ -882,16 +891,21 @@ fn outputs_go_where_they_are_asked_and_never_over_the_model() {
 fn input_fails_before_the_engine_is_built() {
     let made = glm5(&TEXT_FILES);
     let missing = made.0.join("missing.tok");
-    let ran = glm5_run(&made, &["--input-tokens", at(&missing)], "");
-    assert!(ran.outcome.unwrap_err().to_string().contains("missing.tok"));
-    let conversation = glm5_run(&made, &["--conversation", at(&missing)], "");
-    assert!(
-        conversation
+    for option in ["--input-tokens", "--conversation"] {
+        let error = glm5_run(&made, &[option, at(&missing)], "")
             .outcome
-            .unwrap_err()
-            .to_string()
-            .contains("missing.tok")
-    );
+            .unwrap_err();
+        assert_matches!(&error, Failure::File { path, .. } if path == &missing);
+        assert_eq!(cause::<io::Error>(&error).kind(), io::ErrorKind::NotFound);
+    }
+
+    fs::write(&missing, "{").unwrap();
+    let error = glm5_run(&made, &["--conversation", at(&missing)], "")
+        .outcome
+        .unwrap_err();
+    let source = cause::<serde_json::Error>(&error);
+    assert!(source.is_eof());
+    assert_eq!(error.to_string().matches(&source.to_string()).count(), 1);
 }
 
 #[test]
@@ -963,14 +977,13 @@ fn thinking_takes_the_formats_levels() {
         .outcome
         .unwrap();
     // A level GLM-5's template can't express is refused, where the template would think at `max`.
-    for (level, refusal) in [
-        ("off", "always thinks"),
-        ("medium", "efforts are low, high and max"),
-    ] {
-        let ran = glm5_run(&made, &[&base[..], &["--thinking", level]].concat(), "Hi");
-        let error = ran.outcome.unwrap_err().to_string();
-        assert!(error.contains(refusal), "{level}: {error}");
-    }
+    let refused = |level| {
+        glm5_run(&made, &[&base[..], &["--thinking", level]].concat(), "Hi")
+            .outcome
+            .unwrap_err()
+    };
+    assert_matches!(cause::<Unsupported>(&refused("off")), Unsupported::Thinking);
+    assert_matches!(cause::<Unsupported>(&refused("medium")), Unsupported::Level(level) if level == "medium");
 }
 
 #[test]
@@ -1268,7 +1281,7 @@ fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
         HERE.with(|here| *here.borrow_mut() = Some((Routed::new(config, 1, peers), on.clone())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let ran = program_linked::<Here>(&args, "");
-        Ok((ran.outcome.map_err(|error| error.to_string()), ran.stdout))
+        Ok::<_, rheon::Error>((ran.outcome.map_err(|error| error.to_string()), ran.stdout))
     });
     for (rank, ran) in ranks.unwrap().into_iter().enumerate() {
         let (outcome, stdout) = ran.unwrap();

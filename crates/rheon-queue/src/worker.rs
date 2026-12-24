@@ -10,6 +10,7 @@ use std::{
 use rheon_core::{
     BatchId, Error, Result,
     backend::Completion as _,
+    error::Failures,
     host::{Completion, Outcome, Signal},
 };
 
@@ -18,6 +19,11 @@ use crate::{
     contain,
     order::{Order, Owner},
 };
+
+/// A contained batch panic leaves the worker available.
+#[derive(Debug, thiserror::Error)]
+#[error("a queue worker panicked")]
+pub struct BatchPanic;
 
 /// A check that the worker runs on the host once the commands before it have succeeded, before it encodes those after it. A panic in
 /// it fails the batch, as [`run_batch`] contains it.
@@ -81,10 +87,15 @@ fn after_running<T>(
     result: std::result::Result<T, Arc<Error>>,
     running: &mut Vec<Completion>,
 ) -> std::result::Result<T, Arc<Error>> {
-    if result.is_err() {
-        settle(running)?;
-    }
-    result
+    result.map_err(|error| match settle(running) {
+        Ok(()) => error,
+        Err(earlier) => {
+            let mut failures = Failures::default();
+            failures.record(0, earlier);
+            failures.record(1, error);
+            failures.into_error().expect("two failures")
+        }
+    })
 }
 
 /// Parts, and how many of them have been committed: the place of the next.
@@ -197,13 +208,24 @@ fn run<C, K: HostCheck, P: Parts<C>>(
                 let mut watched = running.clone();
                 watched.extend(failure.iter().cloned());
                 if !Completion::wait_all(&waits, &watched) {
-                    settle(&mut running)?;
-                    if let Some(wait) = waits.iter().find(|wait| failed(wait)) {
-                        wait.wait_outcome()?;
+                    // Keep the first diagnostic without hiding a known fault in
+                    // another dependency. Unresolved waits must not hold us up.
+                    let mut failures = Failures::default();
+                    if let Err(error) = settle(&mut running) {
+                        failures.record(0, error);
                     }
-                    if let Some(failure) = failure.filter(failed) {
-                        failure.wait_outcome()?;
+                    for wait in waits.iter().chain(failure.iter()) {
+                        if failed(wait)
+                            && let Err(error) = wait.wait_outcome()
+                        {
+                            failures.record(1, error);
+                        }
                     }
+                    if let Some(Err(error)) = prepared {
+                        failures.record(2, error);
+                    }
+                    // A false result requires a failed running part, wait or device signal.
+                    return Err(failures.into_error().expect("wait_all reported failure"));
                 }
                 running.retain(|done| !succeeded(done));
                 if let Some(prepared) = prepared {
@@ -275,8 +297,10 @@ impl<C, K, P> Commits<C, K, P> {
         let sent = self.order.add(signal, pinned, |owner| {
             self.submit.send(Job { id, steps, owner })
         });
-        // If the worker is gone, the job comes back, and dropping its owner fails `done`.
-        drop(sent);
+        // Only a disconnected receiver proves the worker was lost.
+        if let Err(mpsc::SendError(job)) = sent {
+            job.owner.fail_at(0, Arc::new(Error::WorkerLost));
+        }
         done
     }
 }
@@ -302,7 +326,7 @@ impl<C, F: FnMut(Vec<C>) -> Result<Completion>> Parts<C> for F {
 }
 
 fn panic() -> Arc<Error> {
-    Arc::new(Error::Backend("a queue worker panicked".into()))
+    Arc::new(Error::backend(BatchPanic))
 }
 
 /// Each id's value once, with its strongest use, in order of the ids. The ids tell the values apart: bytes of one memory that
@@ -321,18 +345,22 @@ mod tests {
     use std::{
         assert_matches,
         collections::VecDeque,
+        convert::Infallible,
+        error::Error as _,
         sync::{Arc, mpsc},
         thread,
         time::Duration,
     };
 
     use rheon_core::{
-        BatchId, Error, Result,
+        BatchId, Error, Resource, Result,
         backend::Completion as _,
         host::{Completion, Outcome, Signal},
     };
 
-    use super::{Commits, Counted, Parts, run as run_counted, run_batch, strongest, succeeded};
+    use super::{
+        BatchPanic, Commits, Counted, Parts, run as run_counted, run_batch, strongest, succeeded,
+    };
     use crate::{access::Use, order::Owner};
 
     /// Steps of numbered commands, without checks.
@@ -355,6 +383,34 @@ mod tests {
         done
     }
 
+    #[test]
+    fn a_disconnected_worker_faults_the_queue() {
+        let (commits, jobs) = Commits::<i32, Infallible, ()>::new();
+        drop(jobs);
+
+        let done = commits.commit(BatchId::unique(), Vec::new(), ());
+        let error = done.wait_host().unwrap_err();
+        assert_matches!(error.fault(), Some(Error::WorkerLost));
+    }
+
+    #[test]
+    fn a_dependent_batch_sees_both_the_first_failure_and_the_fault() {
+        let first = resolved(Err(Arc::new(Error::Pinned(Resource::Sequence))));
+        let lost = resolved(Err(Arc::new(Error::WorkerLost)));
+        let steps = vec![Step::Wait(first), Step::Wait(lost)];
+        let outcome = run(steps, &mut |_| panic!("no commands"));
+        let error = outcome.unwrap_err();
+        assert_matches!(error.primary(), Error::Pinned(_));
+        assert_matches!(error.fault(), Some(Error::WorkerLost));
+
+        let next = run(vec![Step::Wait(resolved(Err(error)))], &mut |_| {
+            panic!("no commands")
+        });
+        let error = next.unwrap_err();
+        assert_matches!(error.primary(), Error::Pinned(_));
+        assert_matches!(error.fault(), Some(Error::WorkerLost));
+    }
+
     /// A failed part stops its batch even though what the batch waits for next never resolves.
     #[test]
     fn a_failed_part_is_seen_before_the_next_wait() {
@@ -363,9 +419,9 @@ mod tests {
         let mut parts = Vec::new();
         let outcome = run(steps, &mut |part| {
             parts.push(part);
-            Ok(resolved(Err(Arc::new(Error::Unassigned))))
+            Ok(resolved(Err(Arc::new(Error::Unassigned(0)))))
         });
-        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned(0)));
         assert_eq!(parts, [[1, 2]]);
     }
 
@@ -390,7 +446,7 @@ mod tests {
             fn commit(&mut self, part: Vec<i32>, _at: usize) -> Result<Completion> {
                 self.committed.push(part.clone());
                 if part.contains(&1) {
-                    return Err(Error::Unassigned);
+                    return Err(Error::Unassigned(0));
                 }
                 Ok(resolved(Ok(())))
             }
@@ -416,7 +472,7 @@ mod tests {
         b.resolve(Ok(()));
         a.resolve(Ok(()));
         let (outcome, committed) = worker.join().unwrap();
-        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned(0)));
         assert_eq!(committed, [[1]]);
     }
 
@@ -479,13 +535,50 @@ mod tests {
         assert_eq!(parts, [vec![1, 2], vec![3]]);
     }
 
-    fn failed(why: &str) -> Outcome {
-        Err(Arc::new(Error::Backend(why.into())))
+    /// Which part of the fixture failed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+    #[error("{self:?}")]
+    enum Failure {
+        /// The prefix failed.
+        Prefix,
+        /// A dependency failed.
+        Dependency,
+        /// Preparation failed.
+        Prepare,
+        /// An earlier operation failed.
+        Earlier,
+        /// An individual part failed.
+        Part,
+        /// The device reported a failure.
+        Device,
+        /// The third operation failed.
+        Third,
+        /// The second operation failed.
+        Second,
+        /// The first operation failed.
+        First,
+        /// Enqueueing failed.
+        Enqueue,
+        /// A command panicked.
+        Panic,
     }
 
-    /// Whether `outcome` failed for `why`.
-    fn failed_for(outcome: &Outcome, why: &str) -> bool {
-        matches!(outcome, Err(e) if matches!(&**e, Error::Backend(m) if m == why))
+    /// Inject a recoverable failure at this point.
+    fn failed(why: Failure) -> Outcome {
+        Err(Arc::new(Error::backend(why)))
+    }
+
+    /// Read the injected failure, distinguishing a real, contained panic.
+    fn failed_for(outcome: &Outcome, why: Failure) -> bool {
+        let Err(error) = outcome else { return false };
+        let Error::Operation(cause) = error.primary() else {
+            return false;
+        };
+        let source = cause.source().unwrap();
+        match why {
+            Failure::Panic => source.is::<BatchPanic>(),
+            _ => source.downcast_ref::<Failure>() == Some(&why),
+        }
     }
 
     /// Parts that tell what is done with them, and in which order.
@@ -529,7 +622,7 @@ mod tests {
             match self.prepare_fails {
                 Some((first, true)) if part.first() == Some(&first) => panic!("preparing failed"),
                 Some((first, false)) if part.first() == Some(&first) => {
-                    Err(Error::Backend("prepare".into()))
+                    Err(Error::backend(Failure::Prepare))
                 }
                 _ => Ok(part),
             }
@@ -633,12 +726,27 @@ mod tests {
     #[test]
     fn failures_are_seen_in_order_and_preparing_last() {
         let cases = [
-            (failed("prefix"), failed("dependency"), false, "prefix"),
-            (Ok(()), failed("dependency"), false, "dependency"),
-            (Ok(()), Ok(()), false, "prepare"),
-            (failed("prefix"), Ok(()), true, "prefix"),
-            (Ok(()), failed("dependency"), true, "dependency"),
-            (Ok(()), Ok(()), true, "a queue worker panicked"),
+            (
+                failed(Failure::Prefix),
+                failed(Failure::Dependency),
+                false,
+                Failure::Prefix,
+            ),
+            (
+                Ok(()),
+                failed(Failure::Dependency),
+                false,
+                Failure::Dependency,
+            ),
+            (Ok(()), Ok(()), false, Failure::Prepare),
+            (failed(Failure::Prefix), Ok(()), true, Failure::Prefix),
+            (
+                Ok(()),
+                failed(Failure::Dependency),
+                true,
+                Failure::Dependency,
+            ),
+            (Ok(()), Ok(()), true, Failure::Panic),
         ];
         for (prefix, dependency, panics, why) in cases {
             let (signal, later) = Signal::new();
@@ -740,9 +848,9 @@ mod tests {
         let patience = Duration::from_secs(10);
         was_prepared.recv_timeout(patience).unwrap();
         was_prepared.recv_timeout(patience).unwrap();
-        prefix_done.resolve(failed("prefix"));
+        prefix_done.resolve(failed(Failure::Prefix));
         let (outcome, done) = outcome.recv_timeout(patience).unwrap();
-        assert!(failed_for(&outcome, "prefix"), "{outcome:?}");
+        assert!(failed_for(&outcome, Failure::Prefix), "{outcome:?}");
         // Prepared and committed the first part, and prepared the second.
         assert_eq!(done, 3);
     }
@@ -767,12 +875,12 @@ mod tests {
             }
             let mut told = Told {
                 waits: vec![(1, first, one, Ok(())), (1, second, two, Ok(()))],
-                commits: vec![(1, resolved(failed("earlier")))],
+                commits: vec![(1, resolved(failed(Failure::Earlier)))],
                 prepare_fails: Some((2, panics)),
                 ..Told::default()
             };
             let outcome = run(steps, &mut told);
-            assert!(failed_for(&outcome, "earlier"), "{outcome:?}");
+            assert!(failed_for(&outcome, Failure::Earlier), "{outcome:?}");
             assert_eq!(told.done().last(), Some(&("prepare", &[2][..])));
         }
     }
@@ -791,11 +899,11 @@ mod tests {
         ];
         let mut told = Told {
             waits: vec![(2, first, one, Ok(())), (3, second, two, Ok(()))],
-            commits: vec![(2, resolved(failed("part")))],
+            commits: vec![(2, resolved(failed(Failure::Part)))],
             ..Told::default()
         };
         let outcome = run(steps, &mut told);
-        assert!(failed_for(&outcome, "part"), "{outcome:?}");
+        assert!(failed_for(&outcome, Failure::Part), "{outcome:?}");
         let committed: Vec<_> = told
             .done()
             .into_iter()
@@ -809,12 +917,12 @@ mod tests {
     fn a_failed_wait_drops_the_part_after_it() {
         let steps = vec![
             Step::Run(1),
-            Step::Wait(resolved(failed("dependency"))),
+            Step::Wait(resolved(failed(Failure::Dependency))),
             Step::Run(2),
         ];
         let mut told = Told::default();
         let outcome = run(steps, &mut told);
-        assert!(failed_for(&outcome, "dependency"), "{outcome:?}");
+        assert!(failed_for(&outcome, Failure::Dependency), "{outcome:?}");
         assert_eq!(told.done(), [("prepare", &[1][..]), ("commit", &[1])]);
     }
 
@@ -829,7 +937,7 @@ mod tests {
         assert_matches!(outcome, Ok(()));
         assert!(committed.is_none(), "the part was committed");
         assert!(finished.poll().is_none());
-        finish.resolve(Err(Arc::new(Error::Unassigned)));
+        finish.resolve(Err(Arc::new(Error::Unassigned(0))));
         assert_matches!(finished.poll(), Some(Err(_)));
     }
 
@@ -850,25 +958,25 @@ mod tests {
             }
         }
         let (_never, later) = Signal::new();
-        let mut parts = Failing(resolved(failed("device")));
+        let mut parts = Failing(resolved(failed(Failure::Device)));
         let outcome = run(
             vec![Step::Run(1), Step::Wait(later), Step::Run(2)],
             &mut parts,
         );
-        assert!(failed_for(&outcome, "device"), "{outcome:?}");
+        assert!(failed_for(&outcome, Failure::Device), "{outcome:?}");
     }
 
     /// What was recorded before it is submitted, and what comes after it isn't.
     #[test]
     fn a_wait_for_what_failed_fails_the_batch() {
-        let failed = resolved(Err(Arc::new(Error::Unassigned)));
+        let failed = resolved(Err(Arc::new(Error::Unassigned(0))));
         let steps = vec![Step::Run(1), Step::Wait(failed), Step::Run(2)];
         let mut parts = Vec::new();
         let outcome = run(steps, &mut |part| {
             parts.push(part);
             Ok(resolved(Ok(())))
         });
-        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned(0)));
         assert_eq!(parts, [[1]]);
     }
 
@@ -884,7 +992,7 @@ mod tests {
             fn commit(&mut self, part: Vec<i32>, at: usize) -> Result<Completion> {
                 self.0.push(at);
                 if part == [3] {
-                    return Err(Error::Backend("third".into()));
+                    return Err(Error::backend(Failure::Third));
                 }
                 Ok(resolved(Ok(())))
             }
@@ -908,7 +1016,7 @@ mod tests {
         let mut placed = Placed(Vec::new());
         run_batch(job.steps, &mut placed, &job.owner);
         drop(job.owner);
-        assert!(failed_for(&done.wait_outcome(), "third"));
+        assert!(failed_for(&done.wait_outcome(), Failure::Third));
         assert_eq!(placed.0, [0, 1, 2]);
     }
 
@@ -927,7 +1035,7 @@ mod tests {
             }
             fn commit(&mut self, part: Vec<i32>, at: usize) -> Result<Completion> {
                 if part == [2] {
-                    return Err(Error::Backend("second".into()));
+                    return Err(Error::backend(Failure::Second));
                 }
                 assert_eq!(at, 0);
                 self.running = Some(self.owner.clone());
@@ -948,9 +1056,9 @@ mod tests {
         // The first part is still running.
         assert!(done.poll().is_none());
         let running = parts.running.take().unwrap();
-        running.fail_at(0, Arc::new(Error::Backend("first".into())));
+        running.fail_at(0, Arc::new(Error::backend(Failure::First)));
         drop(running);
-        assert!(failed_for(&done.wait_outcome(), "first"));
+        assert!(failed_for(&done.wait_outcome(), Failure::First));
     }
 
     /// A part whose commit fails after it took its place, and that is still running, fails its batch at that place: what it reports
@@ -968,7 +1076,7 @@ mod tests {
             }
             fn commit(&mut self, _part: Vec<i32>, at: usize) -> Result<Completion> {
                 self.running = Some((at, self.owner.clone()));
-                Err(Error::Backend("enqueue".into()))
+                Err(Error::backend(Failure::Enqueue))
             }
         }
         let (commits, jobs) = Commits::<i32, _, ()>::new();
@@ -983,9 +1091,9 @@ mod tests {
 
         assert!(done.poll().is_none());
         let (at, running) = parts.running.take().unwrap();
-        running.fail_at(at, Arc::new(Error::Backend("device".into())));
+        running.fail_at(at, Arc::new(Error::backend(Failure::Device)));
         drop(running);
-        assert!(failed_for(&done.wait_outcome(), "device"));
+        assert!(failed_for(&done.wait_outcome(), Failure::Device));
     }
 
     #[test]

@@ -8,11 +8,67 @@ use rheon_core::{
     WeightArithmetic,
 };
 
+use super::MoeError;
 use crate::{
     base::{Binary, Elementwise, Unary},
     ffn::SwigluParams,
     moe::{ExactExperts, ExpertRows, MoeCombine, RunsExperts, Swiglu, check_experts, pick_order},
 };
+
+/// Expert formula operands and matrix shapes.
+#[derive(Debug, thiserror::Error)]
+pub enum PartError {
+    /// A matrix is missing.
+    #[error("an expert without a matrix {matrix}")]
+    Matrix {
+        /// Index in the matrix list.
+        matrix: usize,
+    },
+    /// The input width differs from the projection width.
+    #[error("matrix {matrix} of {inputs} inputs for {actual}")]
+    Product {
+        /// Index in the matrix list.
+        matrix: usize,
+        /// Input count.
+        inputs: usize,
+        /// Observed value.
+        actual: usize,
+    },
+    /// The vector cannot be added to these rows.
+    #[error("vector {matrix} of {shape:?} for {actual}")]
+    Vector {
+        /// Index in the matrix list.
+        matrix: usize,
+        /// Requested shape.
+        shape: [usize; 2],
+        /// Observed value.
+        actual: usize,
+    },
+    /// Elementwise operands have different widths.
+    #[error("{actual} and {expected} values")]
+    Widths {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The record differs from the expert formula.
+    #[error("record matrices {actual:?}, expected {expected:?}")]
+    Record {
+        /// Required value.
+        expected: Vec<[usize; 2]>,
+        /// Observed value.
+        actual: Vec<[usize; 2]>,
+    },
+    /// The formula produced the wrong width.
+    #[error("an expert that makes {actual} values of {width}")]
+    Output {
+        /// Observed value.
+        actual: usize,
+        /// Row width.
+        width: usize,
+    },
+}
 
 /// Checks an [`ExpertSteps::take`] call before anything is encoded, and returns the rows of `x`: `x` holds rows of `activations`, one
 /// at least, each pick names one of them, and `out` holds a row for each pick.
@@ -25,7 +81,7 @@ pub fn check_take<B: Backend>(
     let rows = TensorDesc::count_rows(activations.dtype, activations.width, x.byte_len())?;
     activations.rows(picks.len()).check_bytes(out.byte_len())?;
     if let Some(pick) = picks.iter().find(|p| p.row >= rows) {
-        return Err(Error::Shape(format!("{pick:?} of {rows} rows")));
+        return Err(Error::mismatch(MoeError::Pick { pick: *pick, rows }));
     }
     Ok(rows)
 }
@@ -111,17 +167,18 @@ impl<B: ExpertSteps<Q>, Q: QuantFormat, R: Records<Q::Layout>> Steps<'_, B, Q, R
         self.shapes
             .get(matrix)
             .copied()
-            .ok_or_else(|| Error::Shape(format!("an expert without a matrix {matrix}")))
+            .ok_or_else(|| Error::mismatch(PartError::Matrix { matrix }))
     }
 
     /// `T(x · Mᵀ)`, for matrix `matrix` of each expert.
     pub fn product(&mut self, matrix: usize, x: &Values<B>) -> Result<Values<B>> {
         let [outputs, inputs] = self.shape(matrix)?;
         if inputs != x.width {
-            return Err(Error::Shape(format!(
-                "matrix {matrix} of {inputs} inputs for {}",
-                x.width
-            )));
+            return Err(Error::mismatch(PartError::Product {
+                matrix,
+                inputs,
+                actual: x.width,
+            }));
         }
         let mut out = self.alloc(outputs)?;
         self.backend.record_product(
@@ -140,10 +197,11 @@ impl<B: ExpertSteps<Q>, Q: QuantFormat, R: Records<Q::Layout>> Steps<'_, B, Q, R
     /// `T(x + v)`, for vector `matrix` of each expert.
     pub fn plus(&mut self, matrix: usize, x: &Values<B>) -> Result<Values<B>> {
         if self.shape(matrix)? != [x.width, 1] {
-            return Err(Error::Shape(format!(
-                "vector {matrix} of {:?} for {}",
-                self.shapes[matrix], x.width
-            )));
+            return Err(Error::mismatch(PartError::Vector {
+                matrix,
+                shape: self.shapes[matrix],
+                actual: x.width,
+            }));
         }
         let mut out = self.alloc(x.width)?;
         self.backend.record_sum(
@@ -169,7 +227,10 @@ impl<B: ExpertSteps<Q>, Q: QuantFormat, R: Records<Q::Layout>> Steps<'_, B, Q, R
     /// `T(op(a, b))`.
     pub fn binary(&mut self, op: Binary, a: &Values<B>, b: &Values<B>) -> Result<Values<B>> {
         if a.width != b.width {
-            return Err(Error::Shape(format!("{} and {} values", a.width, b.width)));
+            return Err(Error::mismatch(PartError::Widths {
+                actual: a.width,
+                expected: b.width,
+            }));
         }
         let mut out = self.alloc(a.width)?;
         self.backend.binary(
@@ -265,7 +326,10 @@ where
         for layout in records.layouts() {
             let stored = layout.matrices().iter().map(|m| [m.rows, m.cols]);
             if !stored.eq(shapes.iter().copied()) {
-                return Err(Error::Shape(format!("a record that isn't of {params:?}")));
+                return Err(Error::mismatch(PartError::Record {
+                    expected: shapes,
+                    actual: layout.matrices().iter().map(|m| [m.rows, m.cols]).collect(),
+                }));
             }
         }
         let rows = TensorDesc::count_rows(dtype, width, x.byte_len())?;
@@ -294,10 +358,10 @@ where
             backend.take(steps.batch, &activations, x, &picks, &mut taken.buffer)?;
             let made = X::Kind::encode(&mut steps, params, &taken)?;
             if made.width != width {
-                return Err(Error::Shape(format!(
-                    "an expert that makes {} values of {width}",
-                    made.width
-                )));
+                return Err(Error::mismatch(PartError::Output {
+                    actual: made.width,
+                    width,
+                }));
             }
             backend.unary(batch, dtype, Unary::Copy, &made.buffer, out)
         })?;

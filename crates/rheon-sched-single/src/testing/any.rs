@@ -1,18 +1,24 @@
 //! What the plain engine does over any model: reading, decoding and checking as steps by hand do; choosing with a request's
 //! settings, on the host or the device; saved points, marks, stopped reads, follow-ups, ends and resets.
 
-use std::{assert_matches, sync::atomic::Ordering};
+use std::{
+    assert_matches,
+    error::Error as _,
+    sync::{Arc, atomic::Ordering},
+};
 
-use rheon_core::{Drive as _, EngineApi, Error};
+use rheon_core::{
+    Backend as _, Batch as _, Completion, Drive as _, EngineApi, Error, Signal, Step,
+};
 use rheon_layers::base::Outcome;
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Reading, Sampling, TokenEngine};
 
 use super::{
-    Gives, Subject, by_hand, choose_reply, choosing_engine, chunked, fresh_read, fresh_reply,
-    new_engine, penalized_sampler, prompt, sampler, settings, stopped_read, stopping_engine,
-    tokens_of,
+    Gives, Loaded, On, Subject, by_hand, choose_reply, choosing_engine, chunked, fresh_read,
+    fresh_reply, new_engine, penalized_sampler, prompt, sampler, settings, stopped_read,
+    stopping_engine, tokens_of,
 };
-use crate::{Held, Read, Settings};
+use crate::{Engine, Held, PointError, Read, Settings, SettingsError, StepError, published};
 
 /// Greedy, penalized, from the reply after a prompt of 6.
 fn penalized() -> Chooser {
@@ -291,7 +297,7 @@ pub fn limits_narrow_the_engine_s_picks<S: Subject>(subject: &S) {
     let past = Limit::Forced(subject.vocab());
     assert_matches!(
         TokenEngine::decode(&mut engine, &greedy, &past),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
 }
 
@@ -455,8 +461,41 @@ pub fn what_the_device_s_choice_gives_is_checked<S: Subject>(subject: &S) {
         let mut engine = choosing_engine(subject, 4, &Gives::outcome(outcome));
         assert_matches!(
             TokenEngine::read(&mut engine, prompt, &sampler(1), &Limit::None),
-            Err(Error::Shape(_)),
+            Err(Error::Contract(_)),
             "{outcome:?}"
+        );
+        engine.health().check().unwrap();
+        assert_eq!(engine.tokens(), &prompt[..4]);
+        let mut engine = engine.choosing(Gives::default());
+        assert_eq!(
+            choose_reply(&mut engine, prompt, &sampler(1), 2).1,
+            fresh_reply(subject, prompt, &sampler(1), 2)
+        );
+    }
+}
+
+/// A failed re-choice must leave the original prompt and held pick available for retry.
+pub fn a_failed_rewind_can_be_retried<S: Subject>(subject: &S) {
+    let prompt = &prompt(subject)[..6];
+    let mut engine = choosing_engine(subject, 4, &Gives::default());
+    TokenEngine::read(&mut engine, prompt, &sampler(1), &Limit::None).unwrap();
+    let held = engine.held();
+
+    let mut engine = engine.choosing(Gives::outcome(Outcome::NotNumbers));
+    let retry = sampler(2);
+    assert_matches!(
+        TokenEngine::decode(&mut engine, &retry, &Limit::None),
+        Err(Error::Contract(_))
+    );
+    engine.health().check().unwrap();
+    assert_eq!(engine.tokens(), prompt);
+    assert_eq!(engine.held(), held);
+
+    let mut engine = engine.choosing(Gives::default());
+    for expected in fresh_reply(subject, prompt, &retry, 2) {
+        assert_eq!(
+            TokenEngine::decode(&mut engine, &retry, &Limit::None).unwrap(),
+            expected
         );
     }
 }
@@ -521,7 +560,7 @@ pub fn an_end_token_is_returned_once_and_a_tool_goes_on_after_it<S: Subject>(sub
     );
     engine.read(prompt).unwrap();
     assert_eq!(engine.decode().unwrap(), end);
-    assert_matches!(engine.decode(), Err(Error::InvalidConfig(_)));
+    assert_matches!(engine.decode(), Err(Error::Request(_)));
     let tool = [prompt, &[end], &[4 % subject.vocab(); 2]].concat();
     let want = Read {
         reused: 5,
@@ -548,7 +587,7 @@ pub fn the_least_recently_used_point_goes_first<S: Subject>(subject: &S) {
     engine.read(second).unwrap();
     assert_eq!(engine.read(first).unwrap(), fresh_read(4));
     // A marked start is kept like any point.
-    engine.mark();
+    engine.mark().unwrap();
     engine.read(second).unwrap();
     let longer = [first, &[1]].concat();
     assert_eq!(engine.read(&longer).unwrap(), fresh_read(5));
@@ -561,7 +600,7 @@ pub fn a_reset_reuses_saved_points_and_marks_keep_what_is_held<S: Subject>(subje
     engine.read(prompt).unwrap();
     let pick = engine.decode().unwrap();
     // Marked after the pick was returned: a point of its own, beside the prompt's end where it wasn't.
-    engine.mark();
+    engine.mark().unwrap();
     engine.reset().unwrap();
     let want = Read {
         reused: 5,
@@ -578,4 +617,181 @@ pub fn a_reset_reuses_saved_points_and_marks_keep_what_is_held<S: Subject>(subje
     );
     EngineApi::prefill(&mut engine, &[3]).unwrap();
     assert_eq!(engine.tokens(), [prompt, &[pick, 3]].concat());
+}
+
+/// Hold one abandoned step open until the test resolves its host signal.
+fn retiring<S: Subject>(engine: &mut On<S>) -> (impl Signal + use<S>, impl Completion + use<S>) {
+    let (signal, gate) = engine.backend().host_completion().unwrap();
+    let mut step = Step::new(&engine.queue);
+    step.stage(&mut engine.sequence, 1).unwrap();
+    step.batch_mut().unwrap().wait(&gate);
+    let submitted = step.submit(&engine.queue).unwrap();
+    let last = submitted.done().clone();
+    drop(submitted);
+    (signal, last)
+}
+
+/// Fault delivery can race the last retirement, including through a trait adapter.
+pub fn a_retired_fault_refuses_every_mutation<S: Subject>(subject: &S) {
+    let tokens = prompt(subject);
+    let mut engine = new_engine(subject, settings());
+    engine.read(&tokens[..4]).unwrap();
+    let point = engine.checkpoint();
+    let held = engine.held();
+    let health = TokenEngine::health(&engine).clone();
+    let position = engine.sequence.position();
+
+    // An unpublished step waits on a host producer. Both resets must refuse it.
+    let (signal, last) = retiring::<S>(&mut engine);
+
+    assert_matches!(engine.reset(), Err(Error::Busy));
+    assert_matches!(EngineApi::reset(&mut engine), Err(Error::Busy));
+    assert!(engine.pending.is_none());
+
+    // A failed round can owe a rollback to a nonempty conversation.
+    engine.pending = Some(point.clone());
+    assert_matches!(engine.reset(), Err(Error::Busy));
+    assert_matches!(EngineApi::reset(&mut engine), Err(Error::Busy));
+    assert_eq!(engine.pending.as_ref().unwrap().tokens, tokens[..4]);
+    engine.mark().unwrap();
+    let saved = (engine.points.len(), engine.clock);
+    health.check().unwrap();
+
+    signal.complete(Err(Error::WorkerLost));
+    assert_matches!(engine.decode(), Err(Error::Busy | Error::Faulted(_)));
+    last.wait_host().unwrap_err();
+    assert_matches!(health.check(), Err(Error::Faulted(_)));
+    assert_matches!(EngineApi::health(&engine).check(), Err(Error::Faulted(_)));
+
+    let chooser = Chooser::greedy();
+    let limit = Limit::None;
+    assert_matches!(engine.read(&tokens), Err(Error::Faulted(_)));
+    assert_matches!(engine.decode(), Err(Error::Faulted(_)));
+    assert_matches!(engine.check(&tokens), Err(Error::Faulted(_)));
+    let Err(PointError::Faulted { point, cause }) = engine.restore(point) else {
+        panic!("a faulted engine must return the caller's point")
+    };
+    assert_eq!(point.tokens(), &tokens[..4]);
+    assert_matches!(cause.as_ref(), Error::WorkerLost);
+    assert_matches!(engine.mark(), Err(Error::Faulted(_)));
+    assert_matches!(engine.reset(), Err(Error::Faulted(_)));
+    assert_matches!(EngineApi::reset(&mut engine), Err(Error::Faulted(_)));
+    assert_matches!(EngineApi::prefill(&mut engine, &[]), Err(Error::Faulted(_)));
+    assert_matches!(EngineApi::decode(&mut engine), Err(Error::Faulted(_)));
+    assert_matches!(
+        TokenEngine::read(&mut engine, &tokens, &chooser, &limit),
+        Err(Error::Faulted(_))
+    );
+    assert_matches!(
+        TokenEngine::read_with(&mut engine, &tokens, &chooser, &limit, Reading::default()),
+        Err(Error::Faulted(_))
+    );
+    assert_matches!(
+        TokenEngine::decode(&mut engine, &chooser, &limit),
+        Err(Error::Faulted(_))
+    );
+    assert_eq!((engine.tokens(), engine.held()), (&tokens[..4], held));
+    assert_eq!(engine.pending.as_ref().unwrap().tokens, tokens[..4]);
+    assert_eq!((engine.points.len(), engine.clock), saved);
+    assert_eq!(engine.sequence.position(), position);
+
+    let mut independent = new_engine(subject, settings());
+    independent.read(&tokens[..4]).unwrap();
+}
+
+/// An incompatible explicit point is returned. The same failure on a pending rollback is permanent.
+pub fn an_incompatible_rollback_is_not_retried<S: Subject>(subject: &S) {
+    let tokens = prompt(subject);
+    let mut other = new_engine(subject, settings());
+    other.read(&tokens[..3]).unwrap();
+    let mut engine = new_engine(subject, settings());
+    engine.read(&tokens[..4]).unwrap();
+
+    let Err(PointError::Incompatible(point)) = engine.restore(other.checkpoint()) else {
+        panic!("a checkpoint from another model should be returned")
+    };
+    assert_eq!(point.tokens(), &tokens[..3]);
+    assert_eq!(point.held(), other.held());
+    assert_eq!(engine.tokens(), &tokens[..4]);
+    engine.health().check().unwrap();
+
+    engine.pending = Some(*point);
+    let failure = engine.decode().unwrap_err();
+    assert_matches!(failure.fault(), Some(Error::Integrity(_)));
+    assert!(engine.pending.is_none());
+
+    let retained = engine.health().fault().unwrap().clone();
+    assert_matches!(
+        retained.as_ref(), Error::Integrity(cause)
+            if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(StepError::IncompatibleCheckpoint))
+    );
+    assert_matches!(engine.decode(), Err(Error::Faulted(cause)) if Arc::ptr_eq(&cause, &retained));
+}
+
+/// Both reset forms preserve state and the caller can retry an explicit restore after retirement.
+pub fn a_refused_restore_preserves_its_point<S: Subject>(subject: &S) {
+    let tokens = prompt(subject);
+    let mut engine = new_engine(subject, settings());
+    engine.read(&tokens[..4]).unwrap();
+    let point = engine.checkpoint();
+    let held = engine.held();
+    let mut fresh = new_engine(subject, settings());
+    fresh.read(&tokens[..4]).unwrap();
+
+    let (signal, last) = retiring::<S>(&mut engine);
+
+    let Err(PointError::Busy(point)) = engine.restore(point) else {
+        panic!("a retiring sequence should be busy")
+    };
+    assert_eq!(point.tokens(), &tokens[..4]);
+    assert_eq!(point.held(), held);
+
+    let original = engine.rollback_after((*point).clone(), Error::Unassigned(0));
+    assert_matches!(original, Error::Unassigned(0));
+    assert_matches!(engine.reset(), Err(Error::Busy));
+    assert_matches!(EngineApi::reset(&mut engine), Err(Error::Busy));
+
+    assert_eq!(engine.pending.as_ref().unwrap().tokens(), point.tokens());
+    signal.complete(Err(Error::Unassigned(0)));
+    last.wait_host().unwrap_err();
+    // Consume the held pick and run the next step before and after retrying.
+    let expected = [fresh.decode().unwrap(), fresh.decode().unwrap()];
+    assert_eq!(
+        [engine.decode().unwrap(), engine.decode().unwrap()],
+        expected
+    );
+
+    assert!(engine.restore(*point).is_ok());
+    assert_eq!(
+        [engine.decode().unwrap(), engine.decode().unwrap()],
+        expected
+    );
+}
+
+/// Configuration, request and execution failures have different types and recovery effects.
+pub fn errors_are_scoped_to_construction_requests_and_steps<S: Subject>(subject: &S) {
+    let Loaded {
+        backend,
+        model,
+        config,
+        state,
+    } = subject.model();
+    let queue = backend.new_queue().unwrap();
+    let invalid = Settings {
+        chunk: 0,
+        ..settings()
+    };
+    let made = Engine::new(backend, model, config, state, queue, (), invalid, ());
+    assert_matches!(made.err(), Some(SettingsError::ZeroChunk));
+
+    let mut engine = new_engine(subject, settings());
+    assert_matches!(engine.decode(), Err(Error::Request(_)));
+    engine.read(&prompt(subject)[..4]).unwrap();
+    let before = engine.checkpoint();
+
+    // Exercise the defensive post-publication check without a broken backend.
+    let error = engine.mutate(|_| published(&[])).unwrap_err();
+    assert_matches!(error.fault(), Some(Error::Integrity(_)));
+    assert_eq!(engine.tokens(), before.tokens());
+    assert_matches!(engine.decode(), Err(Error::Faulted(_)));
 }

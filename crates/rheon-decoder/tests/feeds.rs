@@ -163,7 +163,7 @@ fn a_scaled_feed_whose_keeping_is_refused_writes_nothing_and_its_retry_keeps_all
     let names = ["feed.gate".to_owned(), "feed.up".to_owned()];
     let mut keep = Keep::wanting(names.clone());
     keep.put("feed.gate", Buffer::from_f32s(&[7.0])).unwrap();
-    assert_matches!(run(&mut keep), Err(Error::InvalidConfig(_)));
+    assert_matches!(run(&mut keep), Err(Error::Contract(_)));
     assert_eq!(keep.get("feed.gate").unwrap().to_f32s(), [7.0]);
     assert!(keep.get("feed.up").is_none());
     let mut keep = Keep::wanting(names);

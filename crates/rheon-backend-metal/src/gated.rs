@@ -16,6 +16,17 @@ use crate::{
     residual::start,
 };
 
+/// A gated update exceeds the Metal SIMD width.
+#[derive(Debug, thiserror::Error)]
+pub enum StreamError {
+    /// All streams must fit one SIMD group.
+    #[error("{streams} gated streams exceed 32")]
+    Streams {
+        /// Number of independent streams.
+        streams: usize,
+    },
+}
+
 /// SIMD groups of a product of `down` or `inject`, and of a stream's norm.
 const DOWN: usize = 8;
 
@@ -42,7 +53,9 @@ impl<'a> Mixer<'a> {
         rows: usize,
     ) -> Result<Self> {
         if params.streams > SIMD {
-            return Err(Error::Unsupported("more than 32 gated streams, on Metal"));
+            return Err(Error::capability(StreamError::Streams {
+                streams: params.streams,
+            }));
         }
         // Kernels count a row's values, the low-rank values and injections, and one step of a product past either, in 31 bits.
         constant(params.streams * params.hidden + 256 * DOWN)?;

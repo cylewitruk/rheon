@@ -136,7 +136,7 @@ impl Memory {
 #[test]
 fn delta_slots_that_no_buffer_has_are_refused() {
     let memory = Memory::new(DType::F32);
-    assert_matches!(memory.slot_past_all(DType::F32), Err(Error::Shape(_)));
+    assert_matches!(memory.slot_past_all(DType::F32), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -318,7 +318,7 @@ fn delta_attention_rejects_sizes_that_do_not_fit() {
     for (rows, x, window) in [(1, 8, 36), (3, 8, 36), (2, 7, 36), (2, 4, 36), (2, 8, 18)] {
         assert_matches!(
             run(rows, x, window),
-            Err(Error::Shape(_)),
+            Err(Error::Mismatch(_)),
             "{rows} {x} {window}"
         );
     }

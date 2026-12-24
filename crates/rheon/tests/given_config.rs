@@ -5,11 +5,15 @@
 
 #![cfg(unix)]
 
-use std::{fs, path::Path, thread};
+use rheon::Error;
+use rheon::builder::parts::AgreementError;
+use rheon::testing::rejection;
+use rheon_testing::cause;
+use std::{assert_matches, fs, path::Path, thread};
 
 use rheon::{
-    Dense, Engine, Result,
-    builder::{ExpertChoices, Served},
+    Dense, Engine,
+    builder::{BuildError, BuildResult, ExpertChoices, ModelError, Served},
     chat::{Format as _, testing as made},
     cpu::Backend,
     family::{ConfigSource, Tensors},
@@ -36,7 +40,7 @@ fn preset() -> Settings {
 }
 
 /// The dense model of `dir`, its config taken as `source` says: what it scores and keeps of a prompt, and decodes after it.
-fn dense(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
+fn dense(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
@@ -50,12 +54,12 @@ fn dense(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
         &PROMPT,
     );
     got.extend(picks(ready.engine(), &PROMPT, NEW));
-    ready.finish(Ok(got))
+    ready.finish(Ok(got)).map_err(Into::into)
 }
 
 /// The routed model of `dir` alone, its config taken as `source` says once its experts are chosen for: what it scores and keeps of a
 /// prompt, and apart, what it picks after it.
-fn routed(dir: &Path, source: ConfigSource<Config>) -> Result<(Vec<u8>, Vec<u8>)> {
+fn routed(dir: &Path, source: ConfigSource<Config>) -> BuildResult<(Vec<u8>, Vec<u8>)> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
@@ -71,7 +75,7 @@ fn routed(dir: &Path, source: ConfigSource<Config>) -> Result<(Vec<u8>, Vec<u8>)
         &PROMPT,
     );
     let picked = picks(ready.engine(), &PROMPT, NEW);
-    ready.finish(Ok((kept, picked)))
+    ready.finish(Ok((kept, picked))).map_err(Into::into)
 }
 
 #[test]
@@ -114,7 +118,7 @@ fn the_routed_model_holds_to_a_config_given_in_code_after_its_experts_are_chosen
     // Rows that pick three: a setting the tensors allow too.
     let three = Config { top: 3, ..read };
     let refused = routed(&made.0, ConfigSource::Given(three.clone())).unwrap_err();
-    assert!(refused.to_string().contains("override_config"), "{refused}");
+    assert_matches!(refused, BuildError::Model(ModelError::Conflict(path)) if path == made.0);
     let want = routed(&made.0, ConfigSource::Read).unwrap();
     assert_ne!(
         routed(&made.0, ConfigSource::Overridden(three)).unwrap(),
@@ -146,15 +150,21 @@ fn a_release_given_its_config_is_held_to_its_sizes() {
             .with_settings(preset())
             .override_config(config)
             .build()
-            .and_then(|ready| ready.finish(Ok(())))
+            .and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
     };
     built(Config::routed()).unwrap();
     let three = Config {
         top: 3,
         ..Config::routed()
     };
-    let refused = built(three).unwrap_err().to_string();
-    assert!(refused.contains("not Made-Up-6x2"), "{refused}");
+    let error = built(three).unwrap_err();
+    assert_matches!(
+        cause(cause::<Error>(&error)),
+        ModelError::Size {
+            model: "Made-Up-6x2",
+            ..
+        }
+    );
 }
 
 #[test]
@@ -169,8 +179,10 @@ fn a_config_json_is_json_and_one_the_family_cant_read_is_overridden() {
         ConfigSource::Given(read.clone()),
         ConfigSource::Overridden(read.clone()),
     ] {
-        let refused = dense(&made.0, source).unwrap_err().to_string();
-        assert!(refused.contains("config.json"), "{refused}");
+        assert_matches!(
+            dense(&made.0, source).map(drop),
+            Err(BuildError::Model(ModelError::Document(_)))
+        );
     }
 
     // JSON the family can't read: given, refused; overridden, taken.
@@ -180,7 +192,8 @@ fn a_config_json_is_json_and_one_the_family_cant_read_is_overridden() {
     )
     .unwrap();
     let refused = dense(&made.0, ConfigSource::Given(read.clone())).unwrap_err();
-    assert!(refused.to_string().contains("override_config"), "{refused}");
+    assert_matches!(refused, BuildError::Model(ModelError::Given(source))
+        if matches!(*source, ModelError::Family { ref path, .. } if path == &made.0.join("config.json")));
     assert_eq!(
         dense(&made.0, ConfigSource::Overridden(read)).unwrap(),
         want
@@ -280,7 +293,7 @@ fn raw_texts_defaults_end_as_the_engine_does() {
 fn two_ranks(
     (lead, lead_config): (&Path, ConfigSource<Config>),
     (helper, helper_config): (&Path, ConfigSource<Config>),
-) -> (Result<Vec<u8>>, Result<Served>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let (requester, server) = inproc::link();
     let (lead_tensors, helper_tensors) = (
         Checkpoint::read(lead).unwrap(),
@@ -305,7 +318,7 @@ fn two_ranks(
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })
@@ -348,8 +361,7 @@ fn ranks_agree_on_the_config_each_selected() {
         (&made.0, ConfigSource::Overridden(clamped.clone())),
         (&made.0, ConfigSource::Overridden(clamped.clone())),
     );
-    let got = got.unwrap_err().to_string();
-    assert!(got.contains("folder's config.json"), "{got}");
+    assert_matches!(cause(&got.unwrap_err()), AgreementError::Different);
     assert!(served.is_err());
 
     // One that serves another config is refused by both.
@@ -357,10 +369,6 @@ fn ranks_agree_on_the_config_each_selected() {
         (&made.0, ConfigSource::Read),
         (&made.0, ConfigSource::Overridden(clamped)),
     );
-    let (got, served) = (
-        got.unwrap_err().to_string(),
-        served.unwrap_err().to_string(),
-    );
-    assert!(got.contains("model settings differ"), "{got}");
-    assert!(served.contains("model settings differ"), "{served}");
+    let local = rejection((got, served));
+    assert_matches!(cause(&local), AgreementError::Model);
 }

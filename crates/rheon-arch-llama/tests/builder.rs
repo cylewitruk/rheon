@@ -5,15 +5,17 @@
 
 #![cfg(unix)]
 
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+use rheon::{builder::tensors::FormatError, quant::QuantError};
+use std::{assert_matches, collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use rheon::{
-    Backend as _, DType, Dense, Engine, Result, TensorDesc, TensorFile,
+    Backend as _, DType, Dense, Engine, TensorDesc, TensorFile,
+    builder::{BuildError, BuildResult, ModelError},
     cpu::Backend,
     decoder::spec,
     family::{ConfigSource, Tensors},
     layers::attn::Frequencies,
-    quant_mlx::{Affine, AffineParams},
+    quant_mlx::{Affine, AffineParams, ConfigError as AffineError, ParamsError},
     safetensors::{Checkpoint, Safetensors, write},
     sample::checkpoint_ends,
     sched_single::{self, Settings as EngineSettings},
@@ -24,8 +26,8 @@ use rheon::{
     },
 };
 use rheon_arch_llama::{self as llama, Config, family::Llama};
-use rheon_testing::{fixtures, folder::Folder as Made, values};
-use serde_json::json;
+use rheon_testing::{cause, fixtures, folder::Folder as Made, values};
+use serde_json::{Value, json};
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -42,6 +44,43 @@ fn llama_folder() -> Made {
     let bytes = write(weights, &BTreeMap::new()).unwrap();
     fs::write(made.0.join("model.safetensors"), bytes).unwrap();
     made
+}
+
+/// Both family conversion and quantization keep the original cause through engine construction.
+#[test]
+fn a_builder_refusal_preserves_the_checkpoint_field() {
+    let made = llama_folder();
+    let path = made.0.join("config.json");
+    let document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut invalid = document.clone();
+    invalid["hidden_act"] = json!("gelu");
+    fs::write(&path, invalid.to_string()).unwrap();
+
+    let error = given(&made.0, ConfigSource::Read).unwrap_err();
+    assert_matches!(&error, BuildError::Model(ModelError::Family { path: source, .. }) if source == &path);
+    assert_matches!(cause::<llama::ConfigError>(&error), llama::ConfigError::Activation {name} if name == "gelu");
+
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let refused = |quantization: Value| {
+        let mut config = document.clone();
+        config["quantization"] = quantization;
+        fs::write(&path, config.to_string()).unwrap();
+
+        Engine::for_model::<Llama>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+            .using_backend(Backend::new())
+            .build()
+            .map(drop)
+            .unwrap_err()
+    };
+
+    let unsupported = refused(json!({"bits":4,"group_size":32,"mode":"other"}));
+    assert_matches!(cause::<AffineError>(&unsupported), AffineError::Mode {mode, ..} if mode == "other");
+    let group = refused(json!({"bits":4,"group_size":48}));
+    assert_matches!(
+        cause::<ParamsError>(&group),
+        ParamsError::Group { group_size: 48 }
+    );
 }
 
 #[test]
@@ -128,10 +167,9 @@ fn a_folder_of_experts_is_refused_by_a_family_that_reads_none() {
         .with_tensors(folder.stored_as::<Dense>())
         .using_backend(Backend::new())
         .build();
-    let error = got.err().expect("refused").to_string();
-    assert!(
-        error.contains("llama reads no folder of experts"),
-        "{error}"
+    assert_matches!(
+        cause(&got.err().expect("refused")),
+        ModelError::ExpertFolder("llama")
     );
 }
 
@@ -236,7 +274,7 @@ fn an_escaped_llamas_embedding_gives_its_activations_type() {
 }
 
 /// The Llama of `dir`, its config taken as `source` says: what it scores and keeps of a prompt, and decodes after it.
-fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
+fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<Llama>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
@@ -250,7 +288,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
         &PROMPT,
     );
     got.extend(picks(ready.engine(), &PROMPT, NEW));
-    ready.finish(Ok(got))
+    ready.finish(Ok(got)).map_err(Into::into)
 }
 
 /// Its spec of `config`, composed in code over the tensors of `dir`: the same.
@@ -303,7 +341,7 @@ fn a_llama_given_its_config_holds_to_the_tensors_it_reads() {
         ..read.clone()
     };
     let refused = given(&made.0, ConfigSource::Overridden(more)).unwrap_err();
-    assert!(refused.to_string().contains("model.layers.3"), "{refused}");
+    assert_matches!(cause(&refused), QuantError::MissingWeight { name } if name.starts_with("model.layers.3."));
 
     // Tied over a head of its own that differs, both are read.
     let want = given(&made.0, ConfigSource::Read).unwrap();
@@ -327,8 +365,5 @@ fn a_llama_given_its_config_holds_to_the_tensors_it_reads() {
     let config = fs::read_to_string(made.0.join("config.json")).unwrap();
     let odd = folder("llama-odd", &config, &file);
     let refused = given(&odd.0, ConfigSource::Overridden(read)).unwrap_err();
-    assert!(
-        refused.to_string().contains("model.layers.0.mlp.extra"),
-        "{refused}"
-    );
+    assert_matches!(cause(&refused), FormatError::Matrix { name, .. } if name == "model.layers.0.mlp.extra");
 }

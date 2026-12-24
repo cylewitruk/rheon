@@ -5,13 +5,19 @@
 
 #![cfg(unix)]
 
-use std::{fs, path::Path, sync::Arc, thread};
+use rheon::{
+    builder::parts::AgreementError, experts_ssd::contiguous::CopyError, quant_mlx::MetadataError,
+    records::RecordError, testing::rejection,
+};
+use rheon_testing::cause;
+use std::{assert_matches, error::Error as _, fs, path::Path, sync::Arc, thread};
 
 use rheon::{
-    DType, Dense, Engine, Error, FromFiles, Result, TensorDesc, TensorFile, TensorSource as _,
+    DType, Dense, Engine, Error, FromFiles, TensorDesc, TensorFile, TensorSource as _,
     builder::{
+        BuildResult,
         store::{Faded, Given, OnDemand},
-        tensors::{VisitForm, find_form},
+        tensors::{FormatError, VisitForm, find_form},
     },
     cpu::Backend,
     family::{
@@ -81,7 +87,7 @@ macro_rules! run {
         built.and_then(|mut ready| {
             let $engine = ready.engine();
             let got = $with;
-            ready.finish(Ok(got))
+            ready.finish(Ok(got)).map_err(Into::into)
         })
     }};
 }
@@ -191,8 +197,10 @@ fn wherever_its_tensors_are_and_however_stacked_it_is_the_same_model() {
     let lost = renamed(&file, |name| name.replace("model.", "lost."));
     let lost = folder("qwen4-lost", &config, &lost);
     let got = run!(Qwen4Moe, Dense, &lost.0, None, settings(), |_engine| ());
-    let error = got.unwrap_err().to_string();
-    assert!(error.contains("no embedding of qwen4"), "{error}");
+    assert_matches!(
+        cause(&got.unwrap_err()),
+        FormatError::Embedding { model: "qwen4", .. }
+    );
 }
 
 /// A model whose experts' matrices all have rows of whole groups of 32: its tensors, and its `config.json`.
@@ -245,7 +253,7 @@ impl Apart {
     }
 
     /// What the model says with its experts of `dir`, in affine.
-    fn affine(&self, dir: &Path) -> Result<Said> {
+    fn affine(&self, dir: &Path) -> BuildResult<Said> {
         run!(
             Qwen4Moe,
             Affine,
@@ -352,8 +360,11 @@ fn a_copy_of_experts_alone_is_read_by_itself() {
             .unwrap();
     }
     save(&bare.0, &file);
-    let error = made.affine(&bare.0).unwrap_err().to_string();
-    assert!(error.contains("_proj has a palette"), "{error}");
+    assert_matches!(
+        cause(&made.affine(&bare.0).unwrap_err()),
+        MetadataError::Palette { name }
+            if name.ends_with("_proj")
+    );
 }
 
 /// An escaped copy of unquantized experts alone, read by itself in either form.
@@ -427,7 +438,7 @@ fn experts_read_from_the_tensors_given_say_what_their_files_say() {
 }
 
 /// Two ranks in one process, the routing one reading its experts from `lead` and the serving one from `helper`.
-fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (Result<Said>, Result<()>) {
+fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (BuildResult<Said>, BuildResult<()>) {
     let (asks, answers) = inproc::link();
     let read = |dir: &Path| Checkpoint::read(dir).unwrap();
     let (tensors, lead_experts, helper_experts) = (read(model), read(lead), read(helper));
@@ -448,7 +459,7 @@ fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (Result<Said>, Result<
             .build()
             .and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })
@@ -465,13 +476,7 @@ fn a_rank_alone_in_having_quantized_experts_runs_them_for_the_other() {
     served.unwrap();
     // Two that have unlike ones are refused, before descriptions are taken.
     let (got, served) = two_ranks(&made.model.0, &made.plain.0, &made.quantized.0);
-    for got in [got.map(drop), served] {
-        let why = got.unwrap_err().to_string();
-        assert!(
-            why.contains("the hosts' experts of layer 0 differ"),
-            "{why}"
-        );
-    }
+    assert_matches!(cause(&rejection((got, served))), AgreementError::Expert { key, .. } if key.layer == 0);
 }
 
 /// The name of the format it visits.
@@ -509,9 +514,9 @@ fn the_folder_its_experts_are_read_from_tells_its_form() {
     // One that holds none doesn't tell, and what says it is named.
     let none = Folder::new("qwen4-none");
     save(&none.0, &TensorFile::default());
-    let Err(Error::InvalidConfig(why)) = find(Some(&none.0), None) else {
-        panic!("a form of nothing")
-    };
+    let failure = find(Some(&none.0), None).unwrap_err();
+    assert_matches!(&failure,Error::Request(cause) if matches!(cause.source().and_then(|e|e.downcast_ref()),Some(FormatError::NoExpert{..})));
+    let why = failure.to_string();
     for part in ["holds no routed expert", "--stored-as", "dense, affine"] {
         assert!(why.contains(part), "{why}");
     }
@@ -622,7 +627,7 @@ macro_rules! two_folders {
                 .build();
             let got = built.and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
             (got, serving.join().unwrap())
         })
@@ -1048,9 +1053,7 @@ fn a_stacked_folder_and_its_unstacked_copy_stand_in_for_each_other() {
         };
         let empty = beside.0.join("empty");
         let got = <Qwen4Moe>::migrate(&opened, &options, &named, &empty, None);
-        let why = got.unwrap_err().to_string();
-        assert!(why.contains(none.0.to_str().unwrap()), "{why}");
-        assert!(why.contains("none of the experts"), "{why}");
+        assert_matches!(cause(&got.unwrap_err()), CopyError::Empty { path } if path == &none.0);
         assert!(!empty.exists());
     }
 }
@@ -1209,10 +1212,15 @@ fn a_folder_of_parts_of_experts_alone_is_refused() {
         file.tensors.retain(|name, _| !lacks(name));
         let part = folder("qwen4-part", &config, &file);
         let got = run!(Qwen4Moe, Dense, &part.0, None, settings(), |_engine| ());
-        let why = got.unwrap_err().to_string();
-        assert!(
-            why.contains("expert 0 has 2 of its 3 matrices"),
-            "{tag}: {why}"
+        assert_matches!(
+            cause(&got.unwrap_err()),
+            RecordError::Incomplete {
+                expert: 0,
+                n: 2,
+                expected: 3,
+                ..
+            },
+            "{tag}"
         );
     }
 }

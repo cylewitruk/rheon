@@ -18,11 +18,89 @@ use crate::{
     Backend, Batch, Buffer,
     access::Use,
     base::{self, Launch, Scalar, view},
-    dispatch::{Arguments, Grid},
+    dispatch::{Arguments, Grid, ValidationError},
     elementwise,
     kernels::{Family, Kernel},
     memory::{Allocation, View},
 };
+
+/// A Metal attention read cannot use the requested launch.
+#[derive(Debug, thiserror::Error)]
+pub enum AttentionError {
+    /// A size or index exceeds a kernel word.
+    #[error("attention size {value} exceeds 32 bits")]
+    Word {
+        /// Supplied value.
+        value: usize,
+    },
+    /// A key position does not fit the kernel.
+    #[error("attention position {value} exceeds 64 bits")]
+    Place {
+        /// Supplied value.
+        value: usize,
+    },
+    /// Tree reads cannot combine blocks of picks.
+    #[error("weights in blocks of picks, as a tree")]
+    Tree,
+    /// Block size is fixed by the kernel.
+    #[error("blocks of {slots} slots instead of 64")]
+    Slots {
+        /// Slots per block.
+        slots: usize,
+    },
+    /// Value channels must divide evenly.
+    #[error("value channels of {value} split {splits} ways")]
+    Split {
+        /// Supplied value.
+        value: usize,
+        /// Number of value partitions.
+        splits: usize,
+    },
+    /// The grouped head or channel count violates tiling requirements.
+    #[error("heads read together other than 8 of a key head, channels in 8s, on Metal")]
+    Heads,
+    /// The device cannot use the required tiles.
+    #[error("heads read together on a GPU whose 8 × 8 multiply-adds aren't as tiles take them")]
+    Tiles,
+    /// The read exceeds threadgroup memory.
+    #[error("attention needs {required} threadgroup bytes, device has {available}")]
+    Memory {
+        /// Required threadgroup memory in bytes.
+        required: usize,
+        /// Available threadgroup memory in bytes.
+        available: usize,
+    },
+    /// A kernel takes at most four steps.
+    #[error("{actual} score steps exceed the limit of four")]
+    Steps {
+        /// Supplied count.
+        actual: usize,
+    },
+    /// The number of splits must fit the parameter table.
+    #[error("{splits} splits exceed 32 bits")]
+    Splits {
+        /// Number of value partitions.
+        splits: usize,
+    },
+    /// Each row can read one range.
+    #[error("Metal cannot read {actual} disjoint ranges in a row")]
+    Ranges {
+        /// Supplied count.
+        actual: usize,
+    },
+    /// A latent read needs its own form.
+    #[error("a latent read in another form")]
+    Latent,
+    /// A picked read takes at most four sources.
+    #[error("{actual} attention sources exceed four")]
+    Sources {
+        /// Supplied count.
+        actual: usize,
+    },
+    /// A gathered read needs staging space.
+    #[error("picks gathered without room for them")]
+    Gather,
+}
 
 /// Places of a leaf, and leaves of a run, as `attend.metal` has them.
 const LEAF: usize = 32;
@@ -71,7 +149,7 @@ const MORE: usize = 16;
 /// scaled by `2^−k` with.
 fn read(begin: usize, count: usize) -> Result<[u32; 3]> {
     let word = |v: usize| {
-        u32::try_from(v).map_err(|_| Error::Unsupported("reads past 2^32 places, on Metal"))
+        u32::try_from(v).map_err(|_| Error::capability(AttentionError::Word { value: v }))
     };
     let count = word(count)?;
     // Of a `u64`, whose powers of two hold every count's.
@@ -107,13 +185,15 @@ fn source(
     held: usize,
     (width, order): (usize, PickOrder),
 ) -> Result<()> {
-    let word =
-        |v: usize| u32::try_from(v).map_err(|_| Error::Unsupported("sizes past 2^32, on Metal"));
+    let word = |v: usize| {
+        u32::try_from(v).map_err(|_| Error::capability(AttentionError::Word { value: v }))
+    };
     let block = match order {
         PickOrder::Ascending => 0,
         PickOrder::Blocks { block } => block,
     };
-    let first = u64::try_from(first).map_err(|_| Error::Unsupported("places past 2^64"))?;
+    let first = u64::try_from(first)
+        .map_err(|_| Error::capability(AttentionError::Place { value: first }))?;
     table.extend(first.to_ne_bytes());
     for v in [held, width, block, 0] {
         table.extend(word(v)?.to_ne_bytes());
@@ -141,7 +221,8 @@ unsafe fn check_picks(
         grid: Grid::Groups([rows, 1, 1]),
         group: [CHECKING, 1, 1],
     };
-    let start = u64::try_from(start).map_err(|_| Error::Unsupported("places past 2^64"))?;
+    let start = u64::try_from(start)
+        .map_err(|_| Error::capability(AttentionError::Place { value: start }))?;
     let lengthed = u32::from(lengths.is_some());
     // Without lengths, the kernel reads none: the counts stand in for them.
     let lengths = lengths.unwrap_or_else(|| counts.clone());
@@ -152,13 +233,10 @@ unsafe fn check_picks(
         .constant(3, start.to_ne_bytes())
         .buffer(4, lengths, Use::Read)
         .constant(5, lengthed.to_ne_bytes())
-        .flag(backend, 6, WRONG_PICKS)?;
+        .flag(backend, 6, ValidationError::AttentionPicks)?;
     // SAFETY: as for this function.
     unsafe { base::launch(backend, batch, &launch, arguments) }
 }
-
-/// What a batch fails with whose [`check_picks`] finds a row wrong.
-const WRONG_PICKS: &str = "a pick that its row can't read, or a read length other than its picks";
 
 /// Threads of a threadgroup of [`check_picks`].
 const CHECKING: usize = 256;
@@ -291,39 +369,38 @@ const fn threadgroup_bytes(form: ReadForm, key: usize) -> usize {
 /// Fails unless a read of `params` weighed by `weighting` can take `form` on `gpu`.
 fn fits(form: ReadForm, params: &AttendParams, weighting: Weighting, gpu: Gpu) -> Result<()> {
     match (form, weighting) {
-        (ReadForm::Tree, Weighting::Blocks { .. }) => {
-            Err(Error::Unsupported("weights in blocks of picks, as a tree"))
+        (ReadForm::Tree, Weighting::Blocks { .. }) => Err(Error::capability(AttentionError::Tree)),
+        (_, Weighting::Blocks { slots, .. }) if slots != BLOCK => {
+            Err(Error::capability(AttentionError::Slots { slots }))
         }
-        (_, Weighting::Blocks { slots, .. }) if slots != BLOCK => Err(Error::Unsupported(
-            "blocks of other than 64 slots, on Metal",
-        )),
         (
             ReadForm::ByHead { splits }
             | ReadForm::Heads { splits }
             | ReadForm::ScoresOnce { splits },
             _,
-        ) if splits == 0 || !params.value.is_multiple_of(splits) => Err(Error::Shape(format!(
-            "value channels of {} split {splits} ways",
-            params.value
-        ))),
+        ) if splits == 0 || !params.value.is_multiple_of(splits) => {
+            Err(Error::mismatch(AttentionError::Split {
+                value: params.value,
+                splits,
+            }))
+        }
         (ReadForm::Heads { splits } | ReadForm::ScoresOnce { splits }, _)
             if !(params.heads / params.key_heads).is_multiple_of(TOGETHER)
                 || !params.key.is_multiple_of(8)
                 || !(params.value / splits).is_multiple_of(8) =>
         {
-            Err(Error::Unsupported(
-                "heads read together other than 8 of a key head, channels in 8s, on Metal",
-            ))
+            Err(Error::capability(AttentionError::Heads))
         }
         (ReadForm::Heads { .. } | ReadForm::ScoresOnce { .. }, _) if !gpu.tiles => {
-            Err(Error::Unsupported(
-                "heads read together on a GPU whose 8 × 8 multiply-adds aren't as tiles take them",
-            ))
+            Err(Error::capability(AttentionError::Tiles))
         }
         (ReadForm::Tree, _) => Ok(()),
-        _ if threadgroup_bytes(form, params.key) > gpu.memory => Err(Error::Unsupported(
-            "a read by blocks of keys too wide for the GPU's threadgroup memory",
-        )),
+        _ if threadgroup_bytes(form, params.key) > gpu.memory => {
+            Err(Error::capability(AttentionError::Memory {
+                required: threadgroup_bytes(form, params.key),
+                available: gpu.memory,
+            }))
+        }
         _ => Ok(()),
     }
 }
@@ -344,7 +421,9 @@ impl Reading<'_> {
     fn steps(&self) -> Result<(Vec<u8>, Vec<Option<View>>)> {
         let steps = &self.combining.steps;
         if steps.len() > MOST_STEPS {
-            return Err(Error::Unsupported("more than 4 steps of scores, on Metal"));
+            return Err(Error::capability(AttentionError::Steps {
+                actual: steps.len(),
+            }));
         }
         let mut bytes = Vec::new();
         let mut buffers = Vec::new();
@@ -411,9 +490,11 @@ impl Reading<'_> {
         };
         let held = |source: &KeyedRows<'_, Backend>| source.keys.iter().map(|part| part.rows).sum();
         let word = |v: usize| {
-            u32::try_from(v).map_err(|_| Error::Unsupported("sizes past 2^32, on Metal"))
+            u32::try_from(v).map_err(|_| Error::capability(AttentionError::Word { value: v }))
         };
-        let place = |v: usize| u64::try_from(v).map_err(|_| Error::Unsupported("places past 2^64"));
+        let place = |v: usize| {
+            u64::try_from(v).map_err(|_| Error::capability(AttentionError::Place { value: v }))
+        };
         let mut sizes = Vec::new();
         sizes.extend(place(s.start)?.to_ne_bytes());
         sizes.extend(place(s.first)?.to_ne_bytes());
@@ -488,7 +569,8 @@ impl Reading<'_> {
             } => 2,
             _ => 0,
         };
-        let splits_word = u32::try_from(splits).map_err(|_| Error::Shape("splits".into()))?;
+        let splits_word = u32::try_from(splits)
+            .map_err(|_| Error::mismatch(AttentionError::Splits { splits }))?;
         let read = [rounded, splits_word]
             .iter()
             .flat_map(|w| w.to_ne_bytes())
@@ -602,7 +684,7 @@ impl Reading<'_> {
             arguments = picked(arguments, &prepared, own, true).flag(
                 self.backend,
                 WRONG,
-                "a pick that its row can't read",
+                ValidationError::AttentionKey,
             )?;
         }
         if !self.combining.steps.is_empty() {
@@ -726,9 +808,9 @@ impl<S: Sources> Attend<S> for Backend {
                 [] => read(0, 0)?,
                 [range] => read(range.start, range.len())?,
                 _ => {
-                    return Err(Error::Unsupported(
-                        "rows that read more than one range of keys, on Metal",
-                    ));
+                    return Err(Error::capability(AttentionError::Ranges {
+                        actual: ranges.len(),
+                    }));
                 }
             });
         }
@@ -798,7 +880,7 @@ pub fn attend_picked_in(
     let rows = check_attend_picked(params, combining, queries, sources, out)?;
     if let weighting @ (Weighting::Once { .. } | Weighting::Staged) = combining.weighting {
         if form.is_some() {
-            return Err(Error::Unsupported("a latent read in another form"));
+            return Err(Error::capability(AttentionError::Latent));
         }
         return latent::read(backend, batch, params, weighting, queries, &sources[0], out);
     }
@@ -814,9 +896,9 @@ pub fn attend_picked_in(
         fits(form, params, combining.weighting, gpu)?;
     }
     if sources.len() > MOST_SOURCES {
-        return Err(Error::Unsupported(
-            "a read of more than four sources by picks, on Metal",
-        ));
+        return Err(Error::capability(AttentionError::Sources {
+            actual: sources.len(),
+        }));
     }
     let width: usize = sources.iter().map(|source| source.reads.width()).sum();
     let reads = vec![read(0, width)?; rows];
@@ -898,8 +980,10 @@ mod tests {
         base::load,
     };
 
-    use super::{Backend, SOURCE, WRONG_PICKS, check_picks, source};
+    use super::{Backend, SOURCE, ValidationError, check_picks, source};
     use crate::base::view;
+    use rheon_testing::cause;
+    use std::assert_matches;
 
     /// Places of a block, and the block ids that `check_picks`' bitset holds, as `attend.metal`'s `SEEN` words have them.
     const BLOCK: usize = 4;
@@ -946,7 +1030,12 @@ mod tests {
                 assert_eq!(found, count, "{ids:?} from block {offset}");
                 Some(found)
             }
-            Err(Error::Upstream(wrong)) if matches!(&*wrong, Error::Backend(wrong) if wrong == WRONG_PICKS) => {
+            Err(Error::Upstream(wrong)) => {
+                assert_matches!(&*wrong, Error::Mismatch(_));
+                assert_matches!(
+                    cause::<ValidationError>(&*wrong),
+                    ValidationError::AttentionPicks
+                );
                 None
             }
             Err(other) => panic!("{ids:?} from block {offset}: {other}"),

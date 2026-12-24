@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rheon_core::{DType, Error, Result};
+use rheon_core::{DType, Error};
 use rheon_layers::{
     attn::{AttendParams, Frequencies, PooledIndex, Scaling},
     residual::GatedParams,
@@ -10,6 +10,162 @@ use rheon_layers::{
 };
 use rheon_mixers::IndexedParams;
 use serde::{Deserialize, de::IgnoredAny};
+use serde_json::{Error as DocumentError, Value};
+
+/// Conversion and validation within this family.
+type Result<T> = std::result::Result<T, ConfigError>;
+
+/// Qwen4 checkpoint settings that cannot describe a supported model.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The checkpoint document does not match the family schema.
+    #[error("invalid model document: {0}")]
+    Document(#[from] DocumentError),
+    /// A layer rejected its dimensions or settings.
+    #[error("invalid layer settings: {0}")]
+    Layer(#[from] Error),
+
+    /// An indexed layer needs index settings.
+    #[error("indexed attention without an index")]
+    MissingIndex,
+    /// A required dimension is zero.
+    #[error("a model of width {hidden}, vocabulary {vocab} and {layers} layers")]
+    Dimensions {
+        /// Hidden width.
+        hidden: usize,
+        /// Vocabulary size.
+        vocab: usize,
+        /// Number of layers.
+        layers: usize,
+    },
+    /// Rotation does not fit the key or index.
+    #[error("heads of width {head} and an index of {index:?}, of which {turned} turn")]
+    Rotation {
+        /// Channels per head.
+        head: usize,
+        /// Optional index dimension.
+        index: Option<usize>,
+        /// Channels to rotate.
+        turned: usize,
+    },
+    /// Insufficient streams or zero rank.
+    #[error("{streams} streams of rank {rank}")]
+    Streams {
+        /// Streams per row.
+        streams: usize,
+        /// Projection rank.
+        rank: usize,
+    },
+    /// Incompatible routing count or widths.
+    #[error("{top} of {experts} experts a row, widths {inner} and {shared}")]
+    Experts {
+        /// Picks per row.
+        top: usize,
+        /// Available experts.
+        experts: usize,
+        /// Routed expert width.
+        inner: usize,
+        /// Shared feed width.
+        shared: usize,
+    },
+    /// The draft layer requires an index.
+    #[error("a layer that guesses with an index, without one")]
+    DraftIndex,
+    /// The draft layer is missing.
+    #[error("guessing without a layer that guesses")]
+    MissingDraft,
+    /// N-gram dimensions or layers are incompatible.
+    #[error("n-grams of {settings:?}")]
+    Ngrams {
+        /// Hash and table settings.
+        settings: Box<NGramSettings>,
+    },
+    /// Unsupported draft layer.
+    #[error("a layer that guesses of another kind")]
+    DraftKind,
+    /// N-grams at the draft layer are unsupported.
+    #[error("a layer that guesses with n-grams")]
+    DraftNgrams,
+    /// Unknown model type.
+    #[error("a model of type {kind}")]
+    Model {
+        /// Value in the document.
+        kind: String,
+    },
+    /// The layer count differs from the number of layer kinds.
+    #[error("{types} layer types of {count} layers")]
+    LayerCount {
+        /// Layer types supplied.
+        types: usize,
+        /// Number of entries.
+        count: usize,
+    },
+    /// Unknown layer type.
+    #[error("a layer of {kind}")]
+    Kind {
+        /// Value in the document.
+        kind: String,
+    },
+    /// Unsupported activation.
+    #[error("activations other than SiLU ({name})")]
+    Activation {
+        /// Name in the input.
+        name: String,
+    },
+    /// Unknown gate type.
+    #[error("an output gate of {kind}")]
+    Gate {
+        /// Value in the document.
+        kind: String,
+    },
+    /// Unknown activation type.
+    #[error("activations of {dtype}")]
+    Dtype {
+        /// Activation type in the document.
+        dtype: String,
+    },
+    /// Unsupported rotation.
+    #[error("rotations other than the default ({kind})")]
+    Rope {
+        /// Value in the document.
+        kind: String,
+    },
+    /// Unsupported rotation field.
+    #[error("rotations with settings other than the default's ({name})")]
+    RopeField {
+        /// Name in the input.
+        name: String,
+    },
+    /// Incomplete index settings.
+    #[error("an index of {fields:?}")]
+    Index {
+        /// Index heads, key heads, dimension, budget and compression ratio.
+        fields: [Option<usize>; 5],
+    },
+    /// The index must use one key head.
+    #[error("an index of {key_heads} key heads")]
+    KeyHeads {
+        /// Number of key heads.
+        key_heads: usize,
+    },
+    /// N-gram layer outside the model.
+    #[error("n-grams before layers {layers:?} of {count}")]
+    Tables {
+        /// Configured layer indices.
+        layers: Vec<usize>,
+        /// Number of entries.
+        count: usize,
+    },
+    /// N-grams require an end token.
+    #[error("n-grams without an end token of the text model")]
+    MissingEnd,
+    /// The checkpoint lacks a model type.
+    #[error("a model of no type")]
+    MissingType,
+    /// Attention biases are unsupported.
+    #[error("attention with biases")]
+    Bias,
+}
 
 /// What a layer reads the past with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +260,16 @@ pub struct Config {
     pub guessing: bool,
 }
 
+impl ConfigError {
+    /// Retains a layer's execution classification when validating a live component.
+    pub fn into_execution(self) -> Error {
+        match self {
+            Self::Layer(source) => source,
+            setting => Error::request(setting),
+        }
+    }
+}
+
 impl Config {
     /// These settings, with activations of type `dtype` where the settings don't say.
     #[must_use]
@@ -119,7 +285,6 @@ impl Config {
 
     /// Checks that the settings fit each other.
     pub fn validate(&self) -> Result<()> {
-        let refused = |what: String| Err(Error::InvalidConfig(what));
         self.delta.checked()?;
         self.attend.widths()?;
         let indexed = self.layers.contains(&LayerKind::Indexed);
@@ -128,11 +293,15 @@ impl Config {
                 index.index.check()?;
                 Some(index.index.dim)
             }
-            None if indexed => return refused("indexed attention without an index".into()),
+            None if indexed => return Err(ConfigError::MissingIndex),
             None => None,
         };
         if [self.hidden, self.vocab].contains(&0) || self.layers.is_empty() {
-            return refused(format!("a model of {self:?}"));
+            return Err(ConfigError::Dimensions {
+                hidden: self.hidden,
+                vocab: self.vocab,
+                layers: self.layers.len(),
+            });
         }
         let turned = self.frequencies.dim;
         if turned == 0
@@ -140,13 +309,17 @@ impl Config {
             || turned > self.attend.key
             || index.is_some_and(|dim| turned > dim)
         {
-            return refused(format!(
-                "heads of width {} and an index of {index:?}, of which {turned} turn",
-                self.attend.key
-            ));
+            return Err(ConfigError::Rotation {
+                head: self.attend.key,
+                index,
+                turned,
+            });
         }
         if self.streams.streams < 2 || self.streams.rank == 0 {
-            return refused(format!("streams of {:?}", self.streams));
+            return Err(ConfigError::Streams {
+                streams: self.streams.streams,
+                rank: self.streams.rank,
+            });
         }
         if let FeedKind::Experts {
             experts,
@@ -157,21 +330,26 @@ impl Config {
         } = self.feed
             && (top == 0 || top > experts || experts > 1 << 16 || inner == 0 || shared == 0)
         {
-            return refused(format!("{top} of {experts} experts a row"));
+            return Err(ConfigError::Experts {
+                top,
+                experts,
+                inner,
+                shared,
+            });
         }
         if self.guessing {
             // The first runs; it reads the past with an index.
             match self.guesses.first() {
                 Some(Some(LayerKind::Indexed)) if self.index.is_some() => {}
                 Some(Some(LayerKind::Indexed)) => {
-                    return refused("a layer that guesses with an index, without one".into());
+                    return Err(ConfigError::DraftIndex);
                 }
-                Some(_) => return Err(Error::Unsupported("a layer that guesses of another kind")),
-                None => return refused("guessing without a layer that guesses".into()),
+                Some(_) => return Err(ConfigError::DraftKind),
+                None => return Err(ConfigError::MissingDraft),
             }
             // The authors' layer that guesses has n-grams if its place, one after the layers', is the first's.
             if self.ngrams.as_ref().is_some_and(|n| n.layers.contains(&0)) {
-                return Err(Error::Unsupported("a layer that guesses with n-grams"));
+                return Err(ConfigError::DraftNgrams);
             }
         }
         if let Some(n) = &self.ngrams {
@@ -185,7 +363,9 @@ impl Config {
                 .iter()
                 .all(|&l| self.layers.get(l) == Some(&LayerKind::Delta));
             if !fits || !deltas || n.base == 0 || n.divisible == 0 {
-                return refused(format!("n-grams of {n:?}"));
+                return Err(ConfigError::Ngrams {
+                    settings: Box::new(n.clone()),
+                });
             }
         }
         Ok(())
@@ -206,7 +386,7 @@ impl Kind {
             "qwen4" | "qwen4_text" => Ok(Self::Dense),
             "qwen4_moe" | "qwen4_moe_text" => Ok(Self::Moe),
             "qwen4_exp" | "qwen4_exp_text" => Ok(Self::Exp),
-            other => Err(Error::InvalidConfig(format!("a model of type {other}"))),
+            other => Err(ConfigError::Model { kind: other.into() }),
         }
     }
 
@@ -313,12 +493,14 @@ impl Rotation {
     }
 }
 
-fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Vec<u32>>, D::Error> {
+fn present<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<Vec<u32>>, D::Error> {
     rheon_core::token_ids(value).map(Some)
 }
 
 impl<'de> Deserialize<'de> for Config {
-    fn deserialize<D: serde::Deserializer<'de>>(value: D) -> Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(value: D) -> std::result::Result<Self, D::Error> {
         let document = Document::deserialize(value)?;
         Self::try_from(document).map_err(serde::de::Error::custom)
     }
@@ -338,16 +520,16 @@ fn layers(t: &Text, count: usize) -> Result<Vec<LayerKind>> {
         return Ok((0..count).map(kind).collect());
     };
     if types.len() != count {
-        return Err(Error::InvalidConfig(format!(
-            "{} layer types of {count} layers",
-            types.len()
-        )));
+        return Err(ConfigError::LayerCount {
+            types: types.len(),
+            count,
+        });
     }
     (types.iter())
         .map(|kind| match kind.as_str() {
             "linear_attention" => Ok(LayerKind::Delta),
             "indexed_attention" | "full_attention" => Ok(LayerKind::Indexed),
-            other => Err(Error::InvalidConfig(format!("a layer of {other}"))),
+            other => Err(ConfigError::Kind { kind: other.into() }),
         })
         .collect()
 }
@@ -379,12 +561,14 @@ impl Text {
     fn gate(&self) -> Result<OutputGate> {
         let activation = self.hidden_act.as_deref().unwrap_or("silu");
         if activation != "silu" {
-            return Err(Error::Unsupported("activations other than SiLU"));
+            return Err(ConfigError::Activation {
+                name: activation.into(),
+            });
         }
         match self.output_gate_type.as_deref().unwrap_or(activation) {
             "silu" => Ok(OutputGate::Silu),
             "sigmoid" => Ok(OutputGate::Sigmoid),
-            other => Err(Error::InvalidConfig(format!("an output gate of {other}"))),
+            other => Err(ConfigError::Gate { kind: other.into() }),
         }
     }
 
@@ -395,7 +579,9 @@ impl Text {
             Some("bfloat16") => Ok(Some(DType::BF16)),
             Some("float32") => Ok(Some(DType::F32)),
             Some("float16") => Ok(Some(DType::F16)),
-            Some(other) => Err(Error::InvalidConfig(format!("activations of {other}"))),
+            Some(other) => Err(ConfigError::Dtype {
+                dtype: other.into(),
+            }),
         }
     }
 
@@ -404,17 +590,15 @@ impl Text {
         // As the authors read it: an old `rope_scaling` in place of the parameters.
         let scaling = self.rope_scaling.as_ref().filter(|r| !r.is_empty());
         let rope = scaling.or(self.rope_parameters.as_ref());
-        if rope
+        if let Some(kind) = rope
             .and_then(|r| r.rope_type.as_deref())
-            .is_some_and(|r| r != "default")
+            .filter(|&r| r != "default")
         {
-            return Err(Error::Unsupported("rotations other than the default"));
+            return Err(ConfigError::Rope { kind: kind.into() });
         }
         // Positions of text are the same in each of the sections of `mrope_section`, so those keys change nothing.
-        if rope.is_some_and(|r| r.rest.keys().any(|k| !k.starts_with("mrope_"))) {
-            return Err(Error::Unsupported(
-                "rotations with settings other than the default's",
-            ));
+        if let Some(name) = rope.and_then(|r| r.rest.keys().find(|k| !k.starts_with("mrope_"))) {
+            return Err(ConfigError::RopeField { name: name.clone() });
         }
         let theta = rope.and_then(|r| r.rope_theta).or(self.rope_theta);
         let factor = rope
@@ -441,9 +625,9 @@ impl Text {
         }
         let [heads, key_heads, dim, budget, block] = index
             .and_then(|i| <[usize; 5]>::try_from(i).ok())
-            .ok_or_else(|| Error::InvalidConfig(format!("an index of {said:?}")))?;
+            .ok_or(ConfigError::Index { fields: said })?;
         if key_heads != 1 {
-            return Err(Error::Unsupported("an index of other than one key head"));
+            return Err(ConfigError::KeyHeads { key_heads });
         }
         Ok(Some(PooledIndex {
             heads,
@@ -478,15 +662,19 @@ impl Text {
         let mut layers = (ple.iter())
             .map(|&l| l.checked_sub(1).filter(|&l| l < count))
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                Error::InvalidConfig(format!("n-grams before layers {ple:?} of {count}"))
+            .ok_or_else(|| ConfigError::Tables {
+                layers: ple.to_vec(),
+                count,
             })?;
         layers.sort_unstable();
         layers.dedup();
         // The text model's own, not the reply's.
-        let end = *self.eos_token_id.iter().flatten().next().ok_or_else(|| {
-            Error::InvalidConfig("n-grams without an end token of the text model".into())
-        })?;
+        let end = *self
+            .eos_token_id
+            .iter()
+            .flatten()
+            .next()
+            .ok_or(ConfigError::MissingEnd)?;
         Ok(Some(NGramSettings {
             layers,
             embed: self.ple_embed_dim.unwrap_or(hidden),
@@ -501,8 +689,16 @@ impl Text {
     }
 }
 
+impl TryFrom<&Value> for Config {
+    type Error = ConfigError;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        Self::try_from(Document::deserialize(value)?)
+    }
+}
+
 impl TryFrom<Document> for Config {
-    type Error = Error;
+    type Error = ConfigError;
 
     fn try_from(document: Document) -> Result<Self> {
         let (text, top) = match document.text_config {
@@ -515,10 +711,9 @@ impl TryFrom<Document> for Config {
         let tied = top.as_ref().and_then(|top| top.tie_word_embeddings);
         let t = &text;
         let kind = t.model_type.as_deref().or(outer.as_deref());
-        let kind =
-            Kind::of(kind.ok_or_else(|| Error::InvalidConfig("a model of no type".into()))?)?;
+        let kind = Kind::of(kind.ok_or(ConfigError::MissingType)?)?;
         if t.attention_bias {
-            return Err(Error::Unsupported("attention with biases"));
+            return Err(ConfigError::Bias);
         }
         let (dtype, (theta, factor)) = (t.dtype()?, t.rotation()?);
         let hidden = t.hidden_size.unwrap_or(2048);

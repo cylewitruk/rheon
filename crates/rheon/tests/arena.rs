@@ -20,7 +20,7 @@ use std::{
 
 use rheon::{
     Blocks, BufferWriter as _, DType, Engine, Error, ExpertCatalog, ExpertKey, ExpertStore,
-    Experts, Fill, Lease, Priority, Result, Slot, SlotStatus,
+    Experts, Fill, Lease, Priority, Resource, Result, Slot, SlotStatus,
     builder::{
         placement::{AssignExperts, Held, Owners},
         sections::SourceSettings,
@@ -173,7 +173,9 @@ impl<B: Blocks> Places<B> {
 
     /// Makes room for `size` bytes of `key`'s record, and begins to load it there.
     fn load(&mut self, backend: &B, key: ExpertKey, size: usize) -> Result<(Lease<B>, Fill<B>)> {
-        let Place { block, start, gone } = self.place(size).ok_or(Error::Pinned)?;
+        let Place { block, start, gone } = self
+            .place(size)
+            .ok_or(Error::Pinned(Resource::ExpertStore))?;
         let (block, held) = &mut self.blocks[block];
         self.did.placed(size, gone.len());
         for at in gone {
@@ -274,7 +276,7 @@ impl<B: Blocks, X: Experts> ExpertStore<B> for Arena<B, X> {
         places.asked += 1;
         let (leases, fills) = match places.all(&self.backend, &wanted) {
             // Not around those that are there: each anew, in a room as clear as it can be.
-            Err(Error::Pinned) => {
+            Err(Error::Pinned(_)) => {
                 for (_, held) in &mut places.blocks {
                     held.retain(|_, record| Slot::is_busy(&record.slot));
                 }

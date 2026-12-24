@@ -5,6 +5,7 @@
 use std::{
     assert_matches,
     collections::{BTreeMap, HashMap},
+    error::Error as _,
     slice,
     sync::Arc,
     thread,
@@ -18,7 +19,7 @@ use rheon_core::{
     RouteRow, Routing, Sequence, Set, Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
-    lower::{Arch, Lower, LowerCx},
+    lower::{Arch, Lower, LowerCx, LowerError},
     pass::{self, Pass as _},
     quant,
 };
@@ -991,8 +992,8 @@ mod unquantized {
         let catalog = catalog::<Plain>(&tensors, SwigluArithmetic::DEFAULT);
         let step = (&bytes(&ROWS[..HIDDEN])[..], &two_layers()[..]);
         let ([single, split], _) = on_ranks((2, ()), (&catalog, &tensors), step, |_| ());
-        assert_matches!(single, Err(Error::Shape(_)));
-        assert_matches!(split, Err(Error::Shape(_)));
+        assert_matches!(single, Err(Error::Mismatch(_)));
+        assert_matches!(split, Err(Error::Mismatch(_)));
     }
 
     #[test]
@@ -1001,7 +1002,7 @@ mod unquantized {
         let (plan, routes) = planned(&two_layers());
         let rows = bytes(&[ROWS, ROWS].concat());
         let made = run_on(&plan, &(Arch(&model),), &rows, &routes);
-        assert_matches!(made, Err(Error::Shape(_)));
+        assert_matches!(made, Err(Error::Mismatch(_)));
     }
 
     #[test]
@@ -1013,7 +1014,7 @@ mod unquantized {
         rewriting(2).run(&mut plan).unwrap();
         assert_matches!(
             run_on(&plan, &(Arch(&model),), &rows, &routes),
-            Err(Error::Unsupported("dispatch"))
+            Err(Error::Capability(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(LowerError::Unowned { block: "dispatch" }))
         );
     }
 
@@ -1087,7 +1088,7 @@ mod unquantized {
         let model = whole::<Stepped>(by_expert(), WEIGHING);
         let (plan, routes) = planned(&two_layers());
         let made = run_on(&plan, &(Arch(&model),), &bytes(&ROWS), &routes);
-        assert_matches!(made, Err(Error::Unsupported(_)));
+        assert_matches!(made, Err(Error::Capability(_)));
     }
 
     /// An expert that no crate of rheon has: `down · (relu(gate · x) + up · x)`.

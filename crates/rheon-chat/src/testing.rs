@@ -13,22 +13,27 @@
 )]
 
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, mpsc},
+    sync::{Arc, atomic::Ordering, mpsc},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rheon_core::{Error as EngineError, Result as EngineResult};
+use rheon_core::{Error as EngineError, Faults, Health, Result as EngineResult};
 use rheon_sample::{Chooser, Fallback, Likely, Limit, Logprobs, Pick, Read, Reading, TokenEngine};
 use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
 
 use crate::{
-    Args, Cause, Conversation, Defaults, DeveloperAs, Encoded, Format, Grammar, HeaderLimits,
-    Headers, JsonOrText, Reader as _, Reply, Result, Settings, Tagged, Tags, Template, Tool,
-    ToolChoice, Trim, Typing as _, header_limits, special_tokens,
+    Args, ArgumentError, Cause, Conversation, Defaults, DeveloperAs, Encoded, Format, Grammar,
+    HeaderLimits, Headers, JsonOrText, RawCall, Reader as _, Reply, Result, Settings, Tagged, Tags,
+    Template, Tool, ToolChoice, Trim, Typing as _, header_limits, special_tokens,
 };
+
+/// A recoverable execution failure in a scripted decode.
+#[derive(Debug, thiserror::Error)]
+#[error("a device that failed")]
+pub struct DecodeFailed;
 
 /// `<think>`.
 pub const THINK: u32 = 256;
@@ -79,26 +84,44 @@ pub fn tokens() -> Tokens {
 #[derive(Clone)]
 pub struct Simple;
 
+/// Malformed input to the test grammar.
+#[derive(Debug, thiserror::Error)]
+pub enum SimpleError {
+    /// The input is empty.
+    #[error("no name")]
+    Name,
+    /// An argument lacks a separator.
+    #[error("not key=value: {0}")]
+    Pair(String),
+}
+
 impl Grammar for Simple {
+    type ParseError = SimpleError;
+    type ValueError = ArgumentError;
+
     fn parse(
         &self,
         tokens: &Tokens,
         ids: &[u32],
-    ) -> std::result::Result<(String, Vec<(String, String)>), String> {
+    ) -> std::result::Result<RawCall, Self::ParseError> {
         let text = tokens.decode(ids);
         let mut words = text.split_whitespace();
-        let name = words.next().ok_or("no name")?.to_owned();
+        let name = words.next().ok_or(SimpleError::Name)?.to_owned();
         let arguments = words
             .map(|w| {
                 w.split_once('=')
                     .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                    .ok_or_else(|| format!("not key=value: {w}"))
+                    .ok_or_else(|| SimpleError::Pair(w.to_owned()))
             })
             .collect::<std::result::Result<_, _>>()?;
         Ok((name, arguments))
     }
 
-    fn convert(&self, raw: &str, schema: Option<&Value>) -> std::result::Result<Value, String> {
+    fn convert(
+        &self,
+        raw: &str,
+        schema: Option<&Value>,
+    ) -> std::result::Result<Value, Self::ValueError> {
         JsonOrText::default().value(raw, schema)
     }
 }
@@ -213,6 +236,7 @@ impl Format for Made {
 /// ids after it, each 1 less likely than the one before, the last negative infinity. It reads a prompt in chunks, stopping between
 /// them when asked, and may wait for word before each. It may fail after some picks, and may tell what each prompt it reads is.
 pub struct Scripted {
+    faults: Faults,
     script: Vec<u32>,
     at: usize,
     /// Every limit it was given for a pick it made.
@@ -220,10 +244,8 @@ pub struct Scripted {
     held: Option<Pick>,
     chunk: usize,
     gate: Option<mpsc::Receiver<()>>,
-    /// How many more picks it decodes before it fails.
-    failing: Option<usize>,
-    /// Whether that failure is a link lost for good.
-    losing: bool,
+    /// Remaining picks before the next scripted execution failure.
+    failing: Option<(usize, EngineError)>,
     /// After how many chunks of a prompt a read stops, as if asked to.
     stopping: Option<usize>,
     /// The ids each read says it reused and read again, as an engine with saved points says.
@@ -236,13 +258,13 @@ impl Scripted {
     pub fn new(script: Vec<u32>) -> Self {
         Self {
             script,
+            faults: Faults::default(),
             at: 0,
             limits: Vec::new(),
             held: None,
             chunk: usize::MAX,
             gate: None,
             failing: None,
-            losing: false,
             stopping: None,
             reporting: (0, 0),
             prompts: None,
@@ -256,19 +278,24 @@ impl Scripted {
         self
     }
 
-    /// Fails to decode after `picks` picks.
+    /// Fail one decode with `error` after `picks` successful picks.
     #[must_use]
-    pub const fn failing_after(mut self, picks: usize) -> Self {
-        self.failing = Some(picks);
+    pub fn failure_after(mut self, picks: usize, error: EngineError) -> Self {
+        self.failing = Some((picks, error));
         self
     }
 
-    /// Fails to decode after `picks` picks, as a link stopped for good.
+    /// Fail one decode after `picks` successful picks.
     #[must_use]
-    pub const fn losing_after(mut self, picks: usize) -> Self {
-        self.failing = Some(picks);
-        self.losing = true;
-        self
+    pub fn failing_after(self, picks: usize) -> Self {
+        self.failure_after(picks, EngineError::backend(DecodeFailed))
+    }
+
+    /// Lose an upstream peer after `picks` successful picks.
+    #[must_use]
+    pub fn losing_after(self, picks: usize) -> Self {
+        let lost = EngineError::link_lost(io::Error::other("a peer that went"));
+        self.failure_after(picks, EngineError::Upstream(Arc::new(lost)))
     }
 
     /// Stops each read after `chunks` chunks of its prompt, as a read stops when asked to.
@@ -351,6 +378,10 @@ impl Scripted {
 }
 
 impl TokenEngine for Scripted {
+    fn health(&self) -> &Health {
+        self.faults.health()
+    }
+
     fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> EngineResult<Read> {
         self.read_with(ids, chooser, limit, Reading::default())
     }
@@ -362,6 +393,7 @@ impl TokenEngine for Scripted {
         limit: &Limit,
         how: Reading<'_>,
     ) -> EngineResult<Read> {
+        self.health().check()?;
         if let Some(prompts) = &self.prompts {
             let _ = prompts.send(ids.to_vec());
         }
@@ -394,15 +426,12 @@ impl TokenEngine for Scripted {
     }
 
     fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> EngineResult<Pick> {
-        if let Some(left) = &mut self.failing {
-            if *left == 0 {
-                return Err(if self.losing {
-                    EngineError::Lost("a peer that went".into())
-                } else {
-                    EngineError::Shape("a device that failed".into())
-                });
+        self.health().check()?;
+        if let Some((left, error)) = self.failing.take() {
+            if left == 0 {
+                return self.faults.observe(Err(error));
             }
-            *left -= 1;
+            self.failing = Some((left - 1, error));
         }
         Ok(match self.held.take() {
             Some(held) => held,
@@ -545,10 +574,14 @@ impl Fixture {
                 want.get("error"),
             ) {
                 (Ok(value), Some(expected), None) => assert_eq!(&value, expected, "{name}"),
-                (Err(error), None, Some(message)) => assert!(
-                    error.to_string().contains(message.as_str().unwrap()),
-                    "{name}: {error}"
-                ),
+                (Err(error), None, Some(message)) => {
+                    // The fixture also specifies the template's public diagnostic.
+                    std::assert_matches!(&error, crate::Error::Template(_), "{name}");
+                    assert!(
+                        error.to_string().contains(message.as_str().unwrap()),
+                        "{name}: {error}"
+                    );
+                }
                 (got, _, _) => panic!("{name}: {got:?} against {want}"),
             }
         }

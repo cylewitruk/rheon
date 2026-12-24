@@ -4,13 +4,13 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     time::Instant,
 };
 
-use rheon_core::{Error, Result};
+use rheon_core::{Error, Result, TransportError, error::Cause};
 
 use crate::{Group, Request, Requests, Serves};
 
@@ -30,12 +30,16 @@ pub struct Incoming {
 
 /// The requester's end.
 pub struct Requester {
+    /// Distinguishes a dropped request from a dropped server.
+    serving: Weak<()>,
     /// Until it is stopped.
     to: Mutex<Option<Sender<Message>>>,
 }
 
 /// The serving end.
 pub struct Server {
+    /// Drop before the receiver disconnects queued tickets.
+    _alive: Arc<()>,
     from: Mutex<Receiver<Message>>,
 }
 
@@ -46,33 +50,36 @@ pub struct Ticket(Receiver<std::result::Result<Vec<u8>, String>>);
 /// A link: its requester's end, and its serving end.
 pub fn link() -> (Requester, Server) {
     let (to, from) = mpsc::channel();
+    let alive = Arc::new(());
     (
         Requester {
+            serving: Arc::downgrade(&alive),
             to: Mutex::new(Some(to)),
         },
         Server {
+            _alive: alive,
             from: Mutex::new(from),
         },
     )
 }
 
-/// A reply that won't come: the request was dropped unanswered, or the peer stopped.
-fn stopped() -> Error {
-    Error::Backend("the peer has stopped".into())
-}
-
-/// The peer is gone for good: no request reaches it again.
-fn gone() -> Error {
-    Error::Lost("the peer has stopped".into())
-}
-
-/// This end was stopped: it sends nothing more.
-fn ended() -> Error {
-    Error::Lost("the link was stopped".into())
-}
-
-fn late() -> Error {
-    Error::Backend("a link's deadline passed".into())
+/// Failures at a single in-process endpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum ExchangeError {
+    /// Nobody can receive further requests.
+    #[error("the peer has stopped")]
+    Gone,
+    /// A request lost its responder while the link stayed open.
+    #[error("the peer dropped the request")]
+    Unanswered,
+    /// The provided buffer is too small.
+    #[error("a reply of {got} bytes into {room}")]
+    ReplySize {
+        /// Bytes sent.
+        got: usize,
+        /// Bytes available.
+        room: usize,
+    },
 }
 
 impl Requests for Requester {
@@ -92,26 +99,34 @@ impl Requests for Requester {
             reply,
         });
         let to = self.to.lock().unwrap_or_else(PoisonError::into_inner);
-        let to = to.as_ref().ok_or_else(ended)?;
-        to.send(message).map_err(|_| gone())?;
+        let to = to.as_ref().ok_or(TransportError::Stopped)?;
+        to.send(message)
+            .map_err(|_| Error::link_lost(ExchangeError::Gone))?;
         Ok(Ticket(ticket))
     }
 
     fn wait(&self, ticket: Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize> {
+        let disconnected = || {
+            if self.serving.strong_count() == 0 {
+                Error::link_lost(ExchangeError::Gone)
+            } else {
+                Error::backend(ExchangeError::Unanswered)
+            }
+        };
         let reply = match until {
             Some(until) => ticket
                 .0
                 .recv_timeout(until.saturating_duration_since(Instant::now()))
                 .map_err(|e| match e {
-                    RecvTimeoutError::Timeout => late(),
-                    RecvTimeoutError::Disconnected => stopped(),
+                    RecvTimeoutError::Timeout => TransportError::Deadline(Cause::new(e)).into(),
+                    RecvTimeoutError::Disconnected => disconnected(),
                 })?,
-            None => ticket.0.recv().map_err(|_| stopped())?,
+            None => ticket.0.recv().map_err(|_| disconnected())?,
         };
-        let reply = reply.map_err(Error::Backend)?;
+        let reply = reply.map_err(TransportError::Rejected)?;
         let (got, room) = (reply.len(), into.len());
         let to = (into.get_mut(..got))
-            .ok_or_else(|| Error::Shape(format!("a reply of {got} bytes into {room}")))?;
+            .ok_or_else(|| Error::contract(ExchangeError::ReplySize { got, room }))?;
         to.copy_from_slice(&reply);
         Ok(reply.len())
     }
@@ -147,7 +162,9 @@ impl Serves for Server {
             Some(until) => {
                 match from.recv_timeout(until.saturating_duration_since(Instant::now())) {
                     Ok(message) => message,
-                    Err(RecvTimeoutError::Timeout) => return Err(late()),
+                    Err(error @ RecvTimeoutError::Timeout) => {
+                        return Err(TransportError::Deadline(Cause::new(error)).into());
+                    }
                     Err(RecvTimeoutError::Disconnected) => return Ok(None),
                 }
             }
@@ -206,9 +223,97 @@ struct State {
 /// Why a group has ended.
 enum End {
     /// A rank left: gathers that have every part can still be waited for.
-    Left(String),
+    Left(Arc<GroupError>),
     /// A rank failed: none can.
-    Failed(String),
+    Failed(Arc<GroupError>),
+}
+
+/// The first failure shared by members of an in-process group.
+#[derive(Debug, thiserror::Error)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub enum GroupError {
+    /// A rank dropped its end.
+    #[error("rank {0} has left the group")]
+    Left(usize),
+    /// A participant explicitly failed the group.
+    #[error("{0}")]
+    Aborted(String),
+    /// A rank submitted its part too late.
+    #[error("rank {rank} ran out of time to give its part to gather {tag}")]
+    SubmitDeadline {
+        /// Submitting rank.
+        rank: usize,
+        /// Gather identifier.
+        tag: u64,
+    },
+    /// A rank waited too long for the other parts.
+    #[error("rank {rank} ran out of time for gather {tag}, missing ranks {missing:?}")]
+    WaitDeadline {
+        /// Waiting rank.
+        rank: usize,
+        /// Gather identifier.
+        tag: u64,
+        /// Parts that have yet to arrive.
+        missing: Vec<usize>,
+    },
+    /// Submitted lengths do not describe the part or group.
+    #[error("rank {rank} of {ranks} gave gather {tag} {given} bytes and the lengths {lengths:?}")]
+    Part {
+        /// Submitting rank.
+        rank: usize,
+        /// Group size.
+        ranks: usize,
+        /// Gather identifier.
+        tag: u64,
+        /// Part length.
+        given: usize,
+        /// Declared lengths.
+        lengths: Vec<usize>,
+    },
+    /// Ranks supplied different layouts.
+    #[error("rank {rank} gave gather {tag} the lengths {lengths:?}, not {others:?}")]
+    Layout {
+        /// Submitting rank.
+        rank: usize,
+        /// Gather identifier.
+        tag: u64,
+        /// Supplied lengths.
+        lengths: Vec<usize>,
+        /// Layout of the gather.
+        others: Vec<usize>,
+    },
+    /// One rank submitted twice.
+    #[error("rank {rank} gave gather {tag} two parts")]
+    Duplicate {
+        /// Submitting rank.
+        rank: usize,
+        /// Gather identifier.
+        tag: u64,
+    },
+    /// The destination cannot hold the gathered parts exactly.
+    #[error("rank {rank} waits for gather {tag}'s {bytes} bytes with room for {room}")]
+    Destination {
+        /// Waiting rank.
+        rank: usize,
+        /// Gather identifier.
+        tag: u64,
+        /// Gather size.
+        bytes: usize,
+        /// Destination size.
+        room: usize,
+    },
+}
+
+impl GroupError {
+    /// Every participant sees the same cause, including a deadline that ends the group.
+    fn loss(self: &Arc<Self>) -> Error {
+        match self.as_ref() {
+            Self::SubmitDeadline { .. } | Self::WaitDeadline { .. } => {
+                TransportError::DeadlineLost(Cause::new(Arc::clone(self))).into()
+            }
+            _ => Error::link_lost(Arc::clone(self)),
+        }
+    }
 }
 
 /// A gather: every rank's length, and the parts given so far.
@@ -265,9 +370,10 @@ impl Shared {
     }
 
     /// Fails the group, whose `state` this is, and gives the error.
-    fn failed(&self, state: &mut State, why: String) -> Error {
-        self.end(state, End::Failed(why.clone()));
-        Error::Lost(why)
+    fn failed(&self, state: &mut State, why: GroupError) -> Error {
+        let cause = Arc::new(why);
+        self.end(state, End::Failed(Arc::clone(&cause)));
+        cause.loss()
     }
 }
 
@@ -293,29 +399,35 @@ impl Group for Member {
         let part = part.to_vec();
         let mut state = self.shared.lock();
         if let Some(End::Left(why) | End::Failed(why)) = &state.end {
-            return Err(Error::Lost(why.clone()));
+            return Err(why.loss());
         }
         if Instant::now() >= until {
-            let why = format!("rank {rank} ran out of time to give its part to gather {tag}");
+            let why = GroupError::SubmitDeadline { rank, tag };
             return Err(self.shared.failed(&mut state, why));
         }
         if lengths.len() != self.ranks || lengths[rank] != given {
-            let why = format!(
-                "rank {rank} of {} gave gather {tag} {given} bytes and the lengths {lengths:?}",
-                self.ranks
-            );
+            let why = GroupError::Part {
+                rank,
+                ranks: self.ranks,
+                tag,
+                given,
+                lengths: lengths.to_vec(),
+            };
             return Err(self.shared.failed(&mut state, why));
         }
         let gather = state.under_way.entry(tag);
         let gather = Arc::clone(gather.or_insert_with(|| Arc::new(Gather::new(lengths))));
         if gather.lengths != lengths {
-            let others = &gather.lengths;
-            let why =
-                format!("rank {rank} gave gather {tag} the lengths {lengths:?}, not {others:?}");
+            let why = GroupError::Layout {
+                rank,
+                tag,
+                lengths: lengths.to_vec(),
+                others: gather.lengths.clone(),
+            };
             return Err(self.shared.failed(&mut state, why));
         }
         if gather.parts[rank].set(part).is_err() {
-            let why = format!("rank {rank} gave gather {tag} two parts");
+            let why = GroupError::Duplicate { rank, tag };
             return Err(self.shared.failed(&mut state, why));
         }
         if gather.is_complete() {
@@ -330,24 +442,23 @@ impl Group for Member {
         let mut state = self.shared.lock();
         let (bytes, room) = (gather.lengths.iter().sum::<usize>(), into.len());
         if bytes != room {
-            let why =
-                format!("rank {rank} waits for gather {tag}'s {bytes} bytes with room for {room}");
+            let why = GroupError::Destination {
+                rank,
+                tag,
+                bytes,
+                room,
+            };
             return Err(self.shared.failed(&mut state, why));
         }
         loop {
             let left = until.saturating_duration_since(Instant::now());
             let complete = gather.is_complete();
             match &state.end {
-                Some(End::Failed(why)) => return Err(Error::Lost(why.clone())),
-                Some(End::Left(why)) if !complete => return Err(Error::Lost(why.clone())),
+                Some(End::Failed(why)) => return Err(why.loss()),
+                Some(End::Left(why)) if !complete => return Err(why.loss()),
                 _ if left.is_zero() => {
                     let missing: Vec<_> = gather.missing().collect();
-                    let lacks = if complete {
-                        String::new()
-                    } else {
-                        format!(", which lacks the parts of ranks {missing:?}")
-                    };
-                    let why = format!("rank {rank} ran out of time for gather {tag}{lacks}");
+                    let why = GroupError::WaitDeadline { rank, tag, missing };
                     return Err(self.shared.failed(&mut state, why));
                 }
                 _ if complete => break,
@@ -367,14 +478,16 @@ impl Group for Member {
     }
 
     fn fail(&self, why: &str) {
-        self.shared
-            .end(&mut self.shared.lock(), End::Failed(why.into()));
+        self.shared.end(
+            &mut self.shared.lock(),
+            End::Failed(Arc::new(GroupError::Aborted(why.into()))),
+        );
     }
 }
 
 impl Drop for Member {
     fn drop(&mut self) {
-        let left = End::Left(format!("rank {} has left the group", self.rank));
+        let left = End::Left(Arc::new(GroupError::Left(self.rank)));
         self.shared.end(&mut self.shared.lock(), left);
     }
 }
@@ -386,6 +499,8 @@ mod tests {
     use rheon_core::DType;
 
     use super::*;
+    use crate::SumType;
+    use rheon_testing::cause;
 
     #[test]
     fn requests_get_their_replies_and_failures() {
@@ -404,11 +519,62 @@ mod tests {
         let mut into = [0; 3];
         assert_eq!(requester.wait(a, &mut into, None).unwrap(), 2);
         assert_eq!(into[..2], [2, 3]);
-        assert_matches!(requester.wait(b, &mut into, None), Err(Error::Backend(why)) if why == "no");
+        assert_matches!(requester.wait(b, &mut into, None), Err(Error::Transport(TransportError::Rejected(why))) if why == "no");
         requester.stop(None).unwrap();
         serving.join().unwrap();
         // The serving end is gone: a request fails, and the link is lost.
-        assert_matches!(requester.submit(3, &[], 0, None), Err(Error::Lost(_)));
+        assert_matches!(
+            requester.submit(3, &[], 0, None),
+            Err(Error::Transport(TransportError::Stopped))
+        );
+    }
+
+    #[test]
+    fn a_late_reply_cannot_answer_another_request() {
+        let (requester, server) = link();
+        let submit = || requester.submit(1, &[], 1, None).unwrap();
+        let receive = || server.next(None).unwrap().unwrap();
+        let mut into = [0];
+
+        let first = submit();
+        let late = receive();
+        let error = requester
+            .wait(first, &mut into, Some(Instant::now()))
+            .unwrap_err();
+        assert!(error.fault().is_none());
+        assert_matches!(error, Error::Transport(TransportError::Deadline(_)));
+
+        let second = submit();
+        server.reply(late, &[1]).unwrap();
+        server.reply(receive(), &[2]).unwrap();
+        requester.wait(second, &mut into, None).unwrap();
+        assert_eq!(into, [2]);
+    }
+
+    #[test]
+    fn diagnostics_do_not_decide_whether_the_peer_was_lost() {
+        let (requester, server) = link();
+        let submit = || requester.submit(1, &[], 1, None).unwrap();
+        let wait = |ticket| requester.wait(ticket, &mut [0], None);
+        let diagnostic = ExchangeError::Gone.to_string();
+        let first = submit();
+        server
+            .fail(server.next(None).unwrap().unwrap(), &diagnostic)
+            .unwrap();
+        let refused = wait(first).unwrap_err();
+        assert!(refused.fault().is_none());
+        assert_matches!(refused, Error::Transport(TransportError::Rejected(why)) if why == diagnostic);
+
+        let second = submit();
+        server
+            .reply(server.next(None).unwrap().unwrap(), &[1])
+            .unwrap();
+        assert_eq!(wait(second).unwrap(), 1);
+
+        let pending = submit();
+        drop(server);
+        assert!(wait(pending).unwrap_err().is_lost());
+        assert!(requester.submit(1, &[], 1, None).unwrap_err().is_lost());
     }
 
     /// A link that was stopped takes no request, though its other end is there; one sent before is served.
@@ -418,7 +584,10 @@ mod tests {
         let before = requester.submit(1, &[1], 1, None).unwrap();
         requester.stop(None).unwrap();
         requester.stop(None).unwrap();
-        assert_matches!(requester.submit(2, &[2], 1, None), Err(Error::Lost(_)));
+        assert_matches!(
+            requester.submit(2, &[2], 1, None),
+            Err(Error::Transport(TransportError::Stopped))
+        );
         let request = server.next(None).unwrap().unwrap();
         server.reply(request, &[3]).unwrap();
         let mut into = [0];
@@ -442,14 +611,12 @@ mod tests {
         })
     }
 
-    /// Checks that `result` failed with the group, for a reason that says `why`.
+    /// Checks that the original group failure survives on all outstanding tickets.
     #[track_caller]
-    fn assert_lost<V>(result: Result<V>, why: &str) {
-        match result {
-            Err(Error::Lost(reason)) => assert!(reason.contains(why), "{reason}"),
-            Err(error) => panic!("{error:?}"),
-            Ok(_) => panic!("nothing failed"),
-        }
+    fn assert_lost<V>(result: Result<V>, expected: &GroupError) {
+        let error = result.err().expect("the group has failed");
+        assert!(error.is_lost(), "{error:?}");
+        assert_eq!(cause::<Arc<GroupError>>(&error).as_ref(), expected);
     }
 
     #[test]
@@ -507,10 +674,10 @@ mod tests {
         thread::scope(|scope| {
             let waiting = scope.spawn(|| a.wait(first, &mut [0; 3], later()));
             drop(c);
-            assert_lost(waiting.join().unwrap(), "rank 2 has left");
+            assert_lost(waiting.join().unwrap(), &GroupError::Left(2));
         });
-        assert_lost(b.wait(second, &mut [0; 3], later()), "rank 2 has left");
-        assert_lost(b.submit(3, &[], &[0; 3], later()), "rank 2 has left");
+        assert_lost(b.wait(second, &mut [0; 3], later()), &GroupError::Left(2));
+        assert_lost(b.submit(3, &[], &[0; 3], later()), &GroupError::Left(2));
         // Every part of this one was in.
         for (end, ticket) in [&a, &b].into_iter().zip(whole) {
             let mut into = [0; 3];
@@ -526,12 +693,18 @@ mod tests {
         let lacking = a.submit(2, &[4], &[1; 2], later()).unwrap();
         b.fail("out of paper");
         for ticket in whole.into_iter().chain([lacking]) {
-            assert_lost(a.wait(ticket, &mut [0; 2], later()), "out of paper");
+            assert_lost(
+                a.wait(ticket, &mut [0; 2], later()),
+                &GroupError::Aborted("out of paper".into()),
+            );
         }
         // The first reason stays.
         a.fail("another");
         drop(b);
-        assert_lost(a.submit(3, &[], &[0; 2], later()), "out of paper");
+        assert_lost(
+            a.submit(3, &[], &[0; 2], later()),
+            &GroupError::Aborted("out of paper".into()),
+        );
     }
 
     #[test]
@@ -541,10 +714,14 @@ mod tests {
         thread::scope(|scope| {
             let waiting = scope.spawn(|| b.wait(second, &mut [0; 3], later()));
             let soon = Instant::now() + Duration::from_millis(10);
-            let why = "rank 0 ran out of time for gather 1, which lacks the parts of ranks [2]";
-            assert_lost(a.wait(first, &mut [0; 3], soon), why);
-            assert_lost(waiting.join().unwrap(), why);
-            assert_lost(c.submit(1, &[1], &[1; 3], later()), why);
+            for error in [
+                a.wait(first, &mut [0; 3], soon).unwrap_err(),
+                waiting.join().unwrap().unwrap_err(),
+                c.submit(1, &[1], &[1; 3], later()).unwrap_err(),
+            ] {
+                assert!(error.is_lost());
+                assert_matches!(error, Error::Transport(TransportError::DeadlineLost(_)));
+            }
         });
     }
 
@@ -553,7 +730,7 @@ mod tests {
         let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
         let first = a.submit(1, &[1], &[1; 2], later()).unwrap();
         // The last part, which would complete it.
-        let why = "rank 1 ran out of time to give its part to gather 1";
+        let why = &GroupError::SubmitDeadline { rank: 1, tag: 1 };
         assert_lost(b.submit(1, &[1], &[1; 2], Instant::now()), why);
         assert_lost(a.wait(first, &mut [0; 2], later()), why);
         assert_lost(a.submit(2, &[1], &[1; 2], later()), why);
@@ -563,7 +740,11 @@ mod tests {
     fn a_wait_past_its_deadline_fails_though_every_part_is_in() {
         let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
         let [first, second] = [&a, &b].map(|end| end.submit(1, &[1], &[1; 2], later()).unwrap());
-        let why = "rank 0 ran out of time for gather 1";
+        let why = &GroupError::WaitDeadline {
+            rank: 0,
+            tag: 1,
+            missing: vec![],
+        };
         assert_lost(a.wait(first, &mut [0; 2], Instant::now()), why);
         assert_lost(b.wait(second, &mut [0; 2], later()), why);
     }
@@ -574,10 +755,35 @@ mod tests {
             (
                 &[1, 2][..],
                 &[1, 2, 2][..],
-                "the lengths [1, 2, 2], not [1, 2, 3]",
+                &GroupError::Layout {
+                    rank: 1,
+                    tag: 1,
+                    lengths: vec![1, 2, 2],
+                    others: vec![1, 2, 3],
+                },
             ),
-            (&[1], &[1, 2, 3], "1 bytes and the lengths [1, 2, 3]"),
-            (&[1, 2], &[1, 2], "rank 1 of 3"),
+            (
+                &[1],
+                &[1, 2, 3],
+                &GroupError::Part {
+                    rank: 1,
+                    ranks: 3,
+                    tag: 1,
+                    given: 1,
+                    lengths: vec![1, 2, 3],
+                },
+            ),
+            (
+                &[1, 2],
+                &[1, 2],
+                &GroupError::Part {
+                    rank: 1,
+                    ranks: 3,
+                    tag: 1,
+                    given: 2,
+                    lengths: vec![1, 2],
+                },
+            ),
         ] {
             let [a, b, c] = <[Member; 3]>::try_from(group(3)).ok().unwrap();
             let ticket = a.submit(1, &[1], &[1, 2, 3], later()).unwrap();
@@ -591,8 +797,14 @@ mod tests {
     fn a_tag_under_way_takes_one_part_of_each_rank() {
         let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
         let _first = a.submit(1, &[1], &[1; 2], later()).unwrap();
-        assert_lost(a.submit(1, &[1], &[1; 2], later()), "two parts");
-        assert_lost(b.submit(1, &[1], &[1; 2], later()), "two parts");
+        assert_lost(
+            a.submit(1, &[1], &[1; 2], later()),
+            &GroupError::Duplicate { rank: 0, tag: 1 },
+        );
+        assert_lost(
+            b.submit(1, &[1], &[1; 2], later()),
+            &GroupError::Duplicate { rank: 0, tag: 1 },
+        );
     }
 
     #[test]
@@ -601,7 +813,12 @@ mod tests {
             let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
             let [first, second] =
                 [&a, &b].map(|end| end.submit(1, &[1], &[1; 2], later()).unwrap());
-            let why = format!("2 bytes with room for {room}");
+            let why = GroupError::Destination {
+                rank: 0,
+                tag: 1,
+                bytes: 2,
+                room,
+            };
             assert_lost(a.wait(first, &mut vec![0; room], later()), &why);
             assert_lost(b.wait(second, &mut [0; 2], later()), &why);
         }
@@ -648,7 +865,24 @@ mod tests {
     fn a_sum_of_whole_numbers_ends_the_group() {
         let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
         let [first, second] = [&a, &b].map(|end| end.submit_sum(1, &[1.0], later()).unwrap());
-        assert_lost(a.wait_sum(first, DType::U32, &mut [0.0], later()), "U32");
-        assert_lost(b.wait_sum(second, DType::F32, &mut [0.0], later()), "U32");
+        let error = a
+            .wait_sum(first, DType::U32, &mut [0.0], later())
+            .unwrap_err();
+        assert!(error.is_lost());
+        assert_matches!(
+            cause(&error),
+            SumType {
+                rank: 0,
+                dtype: DType::U32
+            }
+        );
+        let peer = b
+            .wait_sum(second, DType::F32, &mut [0.0], later())
+            .unwrap_err();
+        assert!(peer.is_lost());
+        assert_matches!(
+            cause::<Arc<GroupError>>(&peer).as_ref(),
+            GroupError::Aborted(_)
+        );
     }
 }

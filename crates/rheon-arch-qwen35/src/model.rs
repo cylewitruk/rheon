@@ -11,6 +11,14 @@ use rheon_layers::{
 };
 use rheon_mixers::{Attention, Either, GatedDelta, GatedGrouped, PartialRotary, RmsHeads};
 
+/// Finding the input embedding in a Qwen checkpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum EmbeddingError {
+    /// No supported home has an embedding.
+    #[error("no embedding of a Qwen")]
+    Missing,
+}
+
 /// Attention over all rows: a gate on its output, norms of query and key heads, and heads that turn in part.
 pub type FullAttention =
     Attention<GatedGrouped, All, rheon_layers::attn::Softmax, RmsHeads, PartialRotary>;
@@ -29,7 +37,7 @@ pub type Route = Parted<rheon_layers::moe::Softmax, Best, OfScores>;
 pub fn names<Q: QuantFormat>(source: &impl TensorSource) -> Result<Home> {
     (Home::USUAL.into_iter())
         .find(|home| Q::held(source, &format!("{}embed_tokens", home.prefix)).is_some())
-        .ok_or_else(|| Error::InvalidConfig("no embedding of a Qwen".into()))
+        .ok_or_else(|| Error::request(EmbeddingError::Missing))
 }
 
 /// Experts whose tensors are stacked: each layer's `mlp.switch_mlp` holds those of all of its `mlp.experts`. Wrap a checkpoint's tensors

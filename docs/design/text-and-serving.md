@@ -67,6 +67,18 @@ and `str()` as Python writes them, which is what encoders and templates put in a
 - **Qwen4 encodes segments,** each alone: a segment's edge is an edge for BPE too, and control tokens appear only outside data.
   The `tokenizer.json` that its checkpoint also has isn't equivalent, as it turns some reserved spellings in data into one id.
 
+## Text errors
+
+A tokenizer distinguishes unreadable input, malformed data and unsupported operations. Rank files retain
+line numbers and parser errors. Chat keeps template loading and rendering separate from configuration,
+conversation and sampling failures. A missing template file can use the tokenizer configuration's template.
+Other read failures keep the path and I/O cause.
+
+The server maps known request failures to public fields and fixed explanations. Template-supplied text,
+tokenizer diagnostics, checkpoint paths and engine causes stay private. A tool call in generated output
+keeps its raw arguments and typed validation problems. Grammar and conversion implementations own their
+error types. The reader records their diagnostics when it releases an event.
+
 ## Tokenizers
 
 `Tokens` reads a `tokenizer.json`, whose ordinary tokens must be byte-level, or a file of ranks with its split pattern and
@@ -181,14 +193,18 @@ shared header limits are a helper and no rule.
 
 ## The server
 
-`rheon_serve::router(config, format, make)` makes the engine on a thread of its own and serves one model.
+`rheon_serve::router(config, format, make)` and `router_with_inspection` return a `Result`. If the OS
+cannot supply a missing reasoning key, they return `SealError` before starting the engine thread.
+The router serves one model. A failure sealing an output or joining a preparation task sends a generic
+execution error to the client. When enabled, local traces record the sealing diagnostic or whether
+the preparation task panicked or was cancelled. Panic payloads stay out of the trace.
 
 | Endpoint | Serves |
 | ---- | ---- |
 | `POST /v1/chat/completions` | Whole and streamed |
 | `POST /v1/responses` | Whole and streamed, `previous_response_id` from responses held in memory |
 | `POST /v1/completions` | A raw prompt, text or ids, one a request; plain text out |
-| `GET /v1/models`, `GET /health` | The one model; `starting`, `ready` or `stopped`, and how many requests wait |
+| `GET /v1/models`, `GET /health` | The one model; `starting`, `ready`, `faulted` or `stopped`, and how many requests wait |
 
 **Promises:**
 
@@ -219,8 +235,17 @@ given, each process makes one, so what was sealed before a restart doesn't open.
   wait over the whole request, and `queue` how many may wait; both off unless set. A request past the queue's bound is refused
   with 503; one past its budget is cancelled, answered with 503 if nothing was sent yet.
 - *Failures.* Before a reply, a 500 with OpenAI's error body. In a stream, an error event and no `[DONE]`, or `response.failed`.
-  An engine that lost its link for good (`Error::Lost`, kept through the runner as `EngineLost`) stops: that request, those
-  waiting and later ones get 500, and health says `stopped`. A failure that the peer reports for one request leaves it serving.
+  Stream headers and keep-alives wait for the first engine output. Chat preserves the typed execution cause. Clients
+  get a generic server error. A peer refusing one request leaves the engine ready.
+
+**Engine lifetime.** `router_with_inspection` also returns a local handle. It reports `starting` until the worker
+subscribes to the engine's [fault record](execution.md#execution-failures). Construction failure or a panic means
+`stopped`. A permanent fault, including one reported by retiring work, makes health return 503 and `faulted`.
+The handle shares the original cause. It holds neither the engine nor the queue open.
+
+The engine thread releases queued callers before invoking the peer hook once, even when idle. The CLI aborts
+and stops the links then. The worker retains the engine until the last queue owner goes away. At shutdown the
+rank drops engine-held references and closes the links, keeping the original error.
 
 **Logs.** One JSON line a request, however it ends, with no prompts, arguments or token values:
 
@@ -244,6 +269,11 @@ It listens on this host unless told otherwise, over plain HTTP, and checks no to
 
 `rheon --help` lists commands and `rheon <command> --help` lists their options. The command line is parsed before opening
 files or selecting a device. Each `--set` applies in order after the settings file. A relay takes only these settings options.
+
+Clap handles help and usage errors. Command execution returns `rheon_cli::Failure`, retaining file paths and causes from
+configuration, loading, execution and serving. The program renders the diagnostic once on standard error and exits with
+status 1. Invalid arguments exit with status 2. Engine startup errors stay available to the command while HTTP clients
+receive a fixed response.
 
 `rheon run` takes one of three paths, by its input:
 

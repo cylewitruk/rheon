@@ -951,7 +951,7 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
                 seen.sooner += usize::from(!matches!(live, Outcome::Leases(_)));
                 return (Some(leases), first);
             }
-            Err(Error::Pinned) if matches!(live, Outcome::Leases(_)) => {
+            Err(Error::Pinned(_)) if matches!(live, Outcome::Leases(_)) => {
                 if !request.retries {
                     seen.failed += 1;
                     return (None, first);
@@ -960,7 +960,7 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
                 let until = *until.get_or_insert(now + patience);
                 return match retry(store, &request.call, until, releaser).0 {
                     Ok(leases) => (Some(leases), first),
-                    Err(Error::Pinned) => {
+                    Err(Error::Pinned(_)) => {
                         seen.gave_up += 1;
                         (None, first)
                     }
@@ -970,11 +970,11 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
                     }
                 };
             }
-            Err(Error::Pinned) if matches!(live, Outcome::Pinned) => {
+            Err(Error::Pinned(_)) if matches!(live, Outcome::Pinned) => {
                 until.get_or_insert(now + patience);
             }
             // Failed live too: as recorded.
-            Err(error) if !matches!(error, Error::Pinned) && matches!(live, Outcome::Failed) => {
+            Err(error) if !matches!(error, Error::Pinned(_)) && matches!(live, Outcome::Failed) => {
                 return (None, first);
             }
             Err(_) => {
@@ -1007,7 +1007,7 @@ fn retry<B: Backend, S: ExpertStore<B>>(
         wait = (wait * 2).clamp(BACKOFF.0, BACKOFF.1);
         let at = Instant::now();
         match ask(store, call) {
-            Err(Error::Pinned) if Instant::now() < until => {}
+            Err(Error::Pinned(_)) if Instant::now() < until => {}
             answer => return (answer, at),
         }
     }
@@ -1035,7 +1035,7 @@ fn reacting<B: Backend, S: ExpertStore<B>>(
     asked();
     // The live attempt this answer is set against: the first, or once retried, the last.
     let mut against = live_first;
-    if matches!(answer, Err(Error::Pinned)) && request.retries {
+    if matches!(answer, Err(Error::Pinned(_))) && request.retries {
         seen.retried += usize::from(matches!(live_first, Outcome::Leases(_)));
         (answer, last) = retry(store, &request.call, first + patience, releaser);
         against = live;
@@ -1045,12 +1045,12 @@ fn reacting<B: Backend, S: ExpertStore<B>>(
             seen.sooner += usize::from(!matches!(against, Outcome::Leases(_)));
             Some(leases)
         }
-        (Err(Error::Pinned), Outcome::Pinned) => None,
-        (Err(Error::Pinned), Outcome::Leases(_)) if request.retries => {
+        (Err(Error::Pinned(_)), Outcome::Pinned) => None,
+        (Err(Error::Pinned(_)), Outcome::Leases(_)) if request.retries => {
             seen.gave_up += 1;
             None
         }
-        (Err(error), Outcome::Failed) if !matches!(error, Error::Pinned) => None,
+        (Err(error), Outcome::Failed) if !matches!(error, Error::Pinned(_)) => None,
         (Err(_), _) => {
             seen.failed += 1;
             None

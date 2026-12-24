@@ -23,6 +23,97 @@ use crate::{
     routed::Picks,
 };
 
+/// A Metal affine product or record cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum AffineError {
+    /// Activation and scale types differ.
+    #[error("{dtype:?} activations with {scales:?} scales")]
+    Types {
+        /// Element type.
+        dtype: DType,
+        /// Scale type.
+        scales: DType,
+    },
+    /// Rounded weights require bf16 operands.
+    #[error("rounded weights unless scales and activations are bf16")]
+    Rounded,
+    /// Picked products need address reads.
+    #[error("experts' products on GPUs that read nothing by address")]
+    Addresses,
+    /// Routed weights cannot be rounded here.
+    #[error("rounded weights of picks on the GPU")]
+    RoundedRoute,
+    /// A successful decode must supply a matrix.
+    #[error("decoder returned no matrix")]
+    Decode,
+    /// Scale types or palette layouts disagree.
+    #[error("matrices decoded together are paletted, with scales of one type")]
+    Palettes,
+    /// The palette has too many groups.
+    #[error("palettes of matrices past 2^32 groups on Metal")]
+    Groups,
+    /// The tensor dimensions disagree with the matrix.
+    #[error("the tensors of a [{rows}, {cols}] matrix, as {claimed:?}")]
+    Shape {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Declared matrix shape.
+        claimed: [usize; 2],
+    },
+    /// The tensors do not fit the paletted layout.
+    #[error("the tensors of a paletted matrix, as [{rows}, {cols}]")]
+    Paletted {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// Record parts have the wrong shape.
+    #[error("parts have shape {actual:?}, expected {shape:?}")]
+    Parts {
+        /// Requested shape.
+        shape: [usize; 2],
+        /// Observed value.
+        actual: [usize; 2],
+    },
+    /// Scale types disagree.
+    #[error("scales of {held:?} as {dtype:?}")]
+    Scales {
+        /// Stored scalar type.
+        held: DType,
+        /// Element type.
+        dtype: DType,
+    },
+    /// The index width disagrees with the palette.
+    #[error("indices of {width} bits for palette {palette:?}")]
+    Width {
+        /// Declared index width in bits.
+        width: u8,
+        /// Palette descriptor.
+        palette: TensorDesc,
+    },
+    /// An affine record requires three tensors.
+    #[error("quantized matrix has {actual} parts, expected three")]
+    Count {
+        /// Observed value.
+        actual: usize,
+    },
+    /// The product cannot decode paletted scales in place.
+    #[error("paletted scales and biases read in place by other than fused products")]
+    InPlace,
+    /// The route does not support these weights.
+    #[error("these weights of these experts by a route on the GPU")]
+    Route,
+    /// Routed tables must agree on expert count and scale type.
+    #[error("routed matrices decoded together are of as many experts, with scales of one type")]
+    Routed,
+    /// The routed palette still needs decoding.
+    #[error("paletted routed matrices, not decoded")]
+    Undecoded,
+}
+
 /// A quantized matrix on the device.
 #[derive(Clone, Debug)]
 pub struct Quantized {
@@ -402,14 +493,13 @@ impl Shape {
 /// of type `dtype`.
 fn check(scalar: Scalar, dtype: DType, arithmetic: WeightArithmetic) -> Result<()> {
     if Scalar::new(dtype)? != scalar {
-        return Err(Error::Unsupported(
-            "activations of another type than the scales on Metal",
-        ));
+        return Err(Error::capability(AffineError::Types {
+            dtype,
+            scales: scalar.dtype(),
+        }));
     }
     if arithmetic == WeightArithmetic::Rounded && scalar != Scalar::Bf16 {
-        return Err(Error::Unsupported(
-            "rounded weights unless scales and activations are bf16",
-        ));
+        return Err(Error::capability(AffineError::Rounded));
     }
     Ok(())
 }
@@ -433,12 +523,10 @@ fn reads(scalar: Scalar, palette: bool, usage: Usage, addresses: bool) -> Result
         Operation::Gathered | Operation::Picked | Operation::Routed
     );
     if picks && arithmetic != WeightArithmetic::Rounded && !addresses {
-        return Err(Error::Unsupported(
-            "experts' products on GPUs that read nothing by address",
-        ));
+        return Err(Error::capability(AffineError::Addresses));
     }
     if operation == Operation::Routed && arithmetic == WeightArithmetic::Rounded {
-        return Err(Error::Unsupported("rounded weights of picks on the GPU"));
+        return Err(Error::capability(AffineError::RoundedRoute));
     }
     let in_place = operation == Operation::Embedding
         || arithmetic == WeightArithmetic::Fused
@@ -502,7 +590,7 @@ fn with_read<T>(
     batch.atomically(|batch| {
         let read = rheon_layers::base::read(checked, |matrix| {
             let mut decoded = decode(backend, batch, &[matrix])?;
-            (decoded.pop()).ok_or_else(|| Error::Shape("a matrix decoded".into()))
+            (decoded.pop()).ok_or_else(|| Error::contract(AffineError::Decode))
         })?;
         product(batch, &read)
     })
@@ -542,9 +630,7 @@ fn decode_with(
             true,
         ) = (&matrix.groups, matrix.shape.scalar == scalar)
         else {
-            return Err(Error::Shape(
-                "matrices decoded together are paletted, with scales of one type".into(),
-            ));
+            return Err(Error::mismatch(AffineError::Palettes));
         };
         let Shape {
             rows, cols, params, ..
@@ -626,8 +712,8 @@ fn decoders(template: &'static str, scalar: Scalar, [groups, y, z]: [usize; 3]) 
 }
 
 /// More values than a decoder takes.
-const fn too_large() -> Error {
-    Error::Unsupported("palettes of matrices past 2^32 groups on Metal")
+fn too_large() -> Error {
+    Error::capability(AffineError::Groups)
 }
 
 /// MLX's choice of how many parts a forward product of many rows is split into along its inputs: about 512 threadgroups
@@ -650,9 +736,11 @@ fn quantized(
     let [weight, scales, biases] = tensors;
     let [rows, cols] = params.shape(weight.desc(), scales.desc(), biases.desc())?;
     if [rows, cols] != claimed {
-        return Err(Error::Shape(format!(
-            "the tensors of a [{rows}, {cols}] matrix, as {claimed:?}"
-        )));
+        return Err(Error::mismatch(AffineError::Shape {
+            rows,
+            cols,
+            claimed,
+        }));
     }
     let shape = Shape {
         rows,
@@ -685,9 +773,7 @@ fn paletted_matrix(
     let dtype = palette.desc().dtype;
     let groups = TensorDesc::new(dtype, [rows, cols / params.group_size()]);
     if params.shape(weight.desc(), &groups, &groups)? != [rows, cols] {
-        return Err(Error::Shape(format!(
-            "the tensors of a paletted matrix, as [{rows}, {cols}]"
-        )));
+        return Err(Error::mismatch(AffineError::Paletted { rows, cols }));
     }
     let width = palette::checked(palette.desc(), indices.desc(), offset, groups.numel())?;
     // From the byte the first index starts in.
@@ -728,16 +814,17 @@ impl Stored for AffineLayout {
             if held == shape {
                 Ok(())
             } else {
-                Err(Error::Shape(format!(
-                    "parts that aren't a {shape:?} matrix"
-                )))
+                Err(Error::mismatch(AffineError::Parts {
+                    shape,
+                    actual: held,
+                }))
             }
         };
         let declared = |dtype: DType, held: DType| {
             if dtype == held {
                 Ok(())
             } else {
-                Err(Error::Shape(format!("scales of {held:?} as {dtype:?}")))
+                Err(Error::mismatch(AffineError::Scales { held, dtype }))
             }
         };
         let [rows, cols] = shape;
@@ -770,10 +857,10 @@ impl Stored for AffineLayout {
                 declared(*dtype, palette.desc.dtype)?;
                 let groups = rows * (cols / params.group_size());
                 if palette::checked(&palette.desc, &indices.desc, 0, groups)? != *width {
-                    return Err(Error::Shape(format!(
-                        "indices of {width} bits for a palette {:?}",
-                        palette.desc
-                    )));
+                    return Err(Error::mismatch(AffineError::Width {
+                        width: *width,
+                        palette: palette.desc.clone(),
+                    }));
                 }
                 let groups = Groups::Paletted {
                     palette: view(palette)?,
@@ -783,7 +870,11 @@ impl Stored for AffineLayout {
                 };
                 (*params, weight, groups, palette.desc.dtype)
             }
-            _ => return Err(Error::Shape("a quantized matrix is three tensors".into())),
+            _ => {
+                return Err(Error::mismatch(AffineError::Count {
+                    actual: parts.len(),
+                }));
+            }
         };
         Ok(Matrix::from(Quantized {
             checked: CheckedCell::new(),
@@ -838,8 +929,8 @@ matrix_families!(Affine, |backend, tensors| match tensors {
 });
 
 /// Matrices whose scales and biases are a palette, read in place by other than fused products.
-const fn paletted() -> Error {
-    Error::Unsupported("paletted scales and biases read in place by other than fused products")
+fn paletted() -> Error {
+    Error::capability(AffineError::InPlace)
 }
 
 impl Format for Affine {
@@ -1272,9 +1363,7 @@ impl Places {
             WeightArithmetic::Rounded => 1,
             WeightArithmetic::Fused => 2,
         };
-        self.decodes[at].ok_or(Error::Unsupported(
-            "these weights of these experts by a route on the GPU",
-        ))
+        self.decodes[at].ok_or_else(|| Error::capability(AffineError::Route))
     }
 
     /// A table of an entry per expert, whose first word is zero if it isn't there; how many there are; and words of an entry.
@@ -1329,10 +1418,7 @@ pub unsafe fn decode_routed<const N: usize>(
         .iter()
         .any(|p| (p.count, p.shape.scalar) != (count, scalar))
     {
-        return Err(Error::Shape(
-            "routed matrices decoded together are of as many experts, with scales of one type"
-                .into(),
-        ));
+        return Err(Error::mismatch(AffineError::Routed));
     }
     let size = scalar.dtype().size_bytes();
     // A route of few picks has a slot for each, those of picks of an expert picked before unused; others one for each expert picked.
@@ -1437,7 +1523,7 @@ pub unsafe fn routed(
             (decoded.table.clone(), shape, Some(decoded.scratch.clone()))
         }
         (true, None) => {
-            return Err(Error::Shape("paletted routed matrices, not decoded".into()));
+            return Err(Error::contract(AffineError::Undecoded));
         }
     };
     // The kernel finds a row's place in 64 bits.
@@ -1456,7 +1542,7 @@ pub unsafe fn routed(
         WeightArithmetic::Stored => shape.routed_stored(size.rows, own),
         WeightArithmetic::Fused => shape.fused("fused_routed", 1, size.rows, [&own]),
         WeightArithmetic::Rounded => {
-            return Err(Error::Unsupported("rounded weights of picks on the GPU"));
+            return Err(Error::capability(AffineError::RoundedRoute));
         }
     };
     // SAFETY: as for this function: the kernel uses no address but those in the table.
@@ -1839,7 +1925,11 @@ mod tests {
     };
 
     use rheon_core::RecordLayout;
-    use rheon_quant_mlx::palette::Palette;
+    use rheon_quant_mlx::{
+        LayoutError,
+        palette::{Palette, PaletteError},
+    };
+    use rheon_testing::cause;
 
     use crate::base::view as all_of;
 
@@ -2257,22 +2347,25 @@ mod tests {
         let entries = 1 << palette.width;
         let indices = palette.indices.len();
         let width = palette.width;
+        // Descriptor validation belongs to the quantization format.
+        let malformed = |parts: &[RecordPart]| {
+            let Err(error) = matrix(layout(width), parts) else {
+                panic!("accepted invalid palette parts")
+            };
+            assert_matches!(&error, Error::Mismatch(_));
+            error
+        };
+        let rank = malformed(&changed(1, &[entries, 2, 1], entries * 4));
+        assert_matches!(cause::<LayoutError>(&rank), LayoutError::Palette { .. });
+
+        let count = malformed(&changed(1, &[entries - 1, 2], entries * 4 - 4));
+        assert_matches!(cause::<PaletteError>(&count), PaletteError::Entries { entries: n } if *n == entries - 1);
+
+        let short = malformed(&changed(2, &[indices - 3], indices - 3));
+        assert_matches!(cause::<LayoutError>(&short), LayoutError::Indices { .. });
+
+        // The backend checks that valid parts match the declared layout.
         for (what, layout, parts) in [
-            (
-                "a palette of three dimensions",
-                layout(width),
-                changed(1, &[entries, 2, 1], entries * 4),
-            ),
-            (
-                "one of other than 2^width entries",
-                layout(width),
-                changed(1, &[entries - 1, 2], entries * 4 - 4),
-            ),
-            (
-                "indices too short",
-                layout(width),
-                changed(2, &[indices - 3], indices - 3),
-            ),
             (
                 "a width that isn't the palette's",
                 layout(width + 1),
@@ -2281,7 +2374,7 @@ mod tests {
             ("scales of another type", f32s, parts.clone()),
         ] {
             let got = matrix(layout, &parts);
-            assert_matches!(got, Err(Error::Shape(_)), "{what}");
+            assert_matches!(got, Err(Error::Mismatch(_)), "{what}");
         }
         // Scales and biases of another type than a plain layout says.
         let plain = |scales| AffineLayout::Quantized { params, scales };
@@ -2292,7 +2385,7 @@ mod tests {
         let (allocation, parts) = (Arc::new(allocation), &record.matrices()[0].parts);
         Stored::matrix(&plain(DType::BF16), [rows, cols], parts, &allocation).unwrap();
         let got = Stored::matrix(&plain(DType::F32), [rows, cols], parts, &allocation);
-        assert_matches!(got, Err(Error::Shape(_)));
+        assert_matches!(got, Err(Error::Mismatch(_)));
     }
 
     /// Experts' picks find their matrices by address unless their weights are rounded; palettes are read in place by fused products of
@@ -2328,21 +2421,21 @@ mod tests {
                         let name = format!("{palette}, {addresses}, {operation:?}, {arithmetic:?}");
                         assert_eq!(got.is_ok(), want, "{name}");
                         if !want {
-                            assert_matches!(got, Err(Error::Unsupported(_)), "{name}");
+                            assert_matches!(got, Err(Error::Capability(_)), "{name}");
                         }
                     }
                 }
             }
             let usage = |dtype, arithmetic| Usage::new(Operation::Picked, dtype, arithmetic);
             let got = reads(Scalar::F32, palette, usage(DType::BF16, FusedWeights), true);
-            assert_matches!(got, Err(Error::Unsupported(_)));
+            assert_matches!(got, Err(Error::Capability(_)));
             let got = reads(
                 Scalar::F32,
                 palette,
                 usage(DType::F32, RoundedWeights),
                 true,
             );
-            assert_matches!(got, Err(Error::Unsupported(_)));
+            assert_matches!(got, Err(Error::Capability(_)));
             // Embeddings take activations of any type Metal has, and read palettes.
             let embedding = Usage::new(Operation::Embedding, DType::F32, StoredWeights);
             reads(Scalar::Bf16, palette, embedding, true).unwrap();
@@ -2514,7 +2607,7 @@ mod tests {
                     size,
                 )
             };
-            assert_matches!(got, Err(Error::Backend(_)), "{broken}");
+            assert_matches!(got, Err(Error::Operation(_)), "{broken}");
             assert_eq!(batch.launches().len(), 1, "{broken}");
             assert!(!out2.in_use());
             drop(out);
@@ -2546,7 +2639,7 @@ mod tests {
         for forward in [true, false] {
             for arithmetic in [StoredWeights, RoundedWeights] {
                 let (done, batch, _, out) = record(&backend, &matrix, forward, arithmetic, 1);
-                assert_matches!(done, Err(Error::Unsupported(_)));
+                assert_matches!(done, Err(Error::Capability(_)));
                 assert!(batch.steps.is_empty());
                 assert!(!out.in_use());
             }
@@ -2718,7 +2811,7 @@ mod tests {
         ] {
             assert_matches!(
                 check(size, bits, calls),
-                Err(Error::Unsupported(_)),
+                Err(Error::Capability(_)),
                 "{size:?}, {calls} rows"
             );
         }
@@ -2847,7 +2940,7 @@ mod tests {
             assert_eq!(batch.steps.len(), 2);
             let broken = "fused_rows<bfloat16_t, 64, 4, 1, true, false>";
             backend.kernels.break_kernel(broken);
-            assert_matches!(record(&mut batch), Err(Error::Backend(_)));
+            assert_matches!(record(&mut batch), Err(Error::Operation(_)));
             assert_eq!(batch.steps.len(), 2);
         }
 
@@ -2884,7 +2977,7 @@ mod tests {
             };
             for arithmetic in [StoredWeights, RoundedWeights, WeightArithmetic::Fused] {
                 let (done, batch) = gather(&matrix, &backend, arithmetic);
-                assert_matches!(done, Err(Error::Unsupported(_)));
+                assert_matches!(done, Err(Error::Capability(_)));
                 assert!(batch.steps.is_empty());
             }
         }

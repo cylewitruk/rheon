@@ -8,7 +8,7 @@ use std::{
 };
 
 use rheon_core::{
-    Error, Result,
+    Result,
     prepare::{Prepare, bytes},
 };
 use rheon_experts_ssd::Reading;
@@ -19,8 +19,8 @@ use serde::{
 };
 
 use super::{
+    BuildError, BuildResult,
     family::{DiskTables, Model, OptionsOf},
-    parts::failed,
 };
 use crate::migrate;
 
@@ -38,9 +38,9 @@ pub struct DenseSettings<B: Prepare, M: Model> {
 
 impl<B: Prepare, M: Model> DenseSettings<B, M> {
     /// Reads them, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings) -> Result<Self> {
+    pub fn read(settings: &mut Settings) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
-        let options = M::options(settings).map_err(failed)?;
+        let options = M::options(settings)?;
         let ComposedSettings {
             engine,
             tables,
@@ -68,17 +68,17 @@ pub struct ComposedSettings<B: Prepare> {
 
 impl<B: Prepare> ComposedSettings<B> {
     /// Reads them, the tables' if `tables`, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings, tables: bool) -> Result<Self> {
+    pub fn read(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
         Self::sections(settings, tables)
     }
 
     /// Reads their sections alone.
-    fn sections(settings: &mut Settings, tables: bool) -> Result<Self> {
+    fn sections(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
         Ok(Self {
-            engine: settings.section().map_err(failed)?,
+            engine: settings.section()?,
             tables: read_tables(settings, tables)?,
-            backend: B::settings(settings, false).map_err(failed)?,
+            backend: B::settings(settings, false)?,
         })
     }
 }
@@ -101,19 +101,19 @@ pub struct ComposedRoutedSettings<B: Prepare, P> {
 
 impl<B: Prepare, P: Sections> ComposedRoutedSettings<B, P> {
     /// Reads them, the tables' if `tables`, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings, tables: bool) -> Result<Self> {
+    pub fn read(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
         Self::sections(settings, tables)
     }
 
     /// Reads their sections alone.
-    fn sections(settings: &mut Settings, tables: bool) -> Result<Self> {
+    fn sections(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
         Ok(Self {
-            engine: settings.section().map_err(failed)?,
-            build: settings.section().map_err(failed)?,
+            engine: settings.section()?,
+            build: settings.section()?,
             tables: read_tables(settings, tables)?,
-            parts: P::read(settings).map_err(failed)?,
-            backend: B::settings(settings, true).map_err(failed)?,
+            parts: P::read(settings)?,
+            backend: B::settings(settings, true)?,
         })
     }
 }
@@ -137,9 +137,9 @@ pub struct RoutedSettings<B: Prepare, M: Model, P = EveryPart> {
 
 impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
     /// Reads them, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings) -> Result<Self> {
+    pub fn read(settings: &mut Settings) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
-        let options = M::options(settings).map_err(failed)?;
+        let options = M::options(settings)?;
         let ComposedRoutedSettings {
             engine,
             build,
@@ -159,10 +159,10 @@ impl<B: Prepare, M: Model, P: Sections> RoutedSettings<B, M, P> {
 }
 
 /// The `tables` section, if `tables`; else none, and the section stays unread.
-fn read_tables(settings: &mut Settings, tables: bool) -> Result<Option<TableSettings>> {
+fn read_tables(settings: &mut Settings, tables: bool) -> BuildResult<Option<TableSettings>> {
     (tables.then(|| settings.section()))
         .transpose()
-        .map_err(failed)
+        .map_err(BuildError::Settings)
 }
 
 /// What the parts that a builder takes unless told otherwise read, whatever a rank's role: for who reads one file of settings that
@@ -460,20 +460,18 @@ impl TableSettings {
     /// What opens the tables of a model whose tensors are in the folder `dir`, if they have one: their rows read from its files as
     /// these settings say, unless `on_disk` is `false`, or unsaid where there is no folder; then none, read into memory. Fails where
     /// `on_disk` is `true` and there is no folder.
-    pub fn opener(&self, dir: Option<&Path>) -> Result<DiskTables> {
+    pub fn opener(&self, dir: Option<&Path>) -> BuildResult<DiskTables> {
         match (self.on_disk, dir) {
             (Some(false), _) | (None, None) => Ok(DiskTables::in_memory()),
             (Some(true) | None, Some(dir)) => Ok(DiskTables::reading(dir, self.reading()?)),
-            (Some(true), None) => Err(Error::InvalidConfig(
-                "tables.on_disk is true, but these tensors have no folder to read rows from".into(),
-            )),
+            (Some(true), None) => Err(BuildError::TablesWithoutFolder),
         }
     }
 }
 
 /// What opens the tables of a model whose tensors are in the folder `dir`, if they have one, as `tables` say ([`TableSettings::opener`]):
 /// none, read into memory, without them, as for a model whose type has no tables.
-pub fn opener(tables: Option<&TableSettings>, dir: Option<&Path>) -> Result<DiskTables> {
+pub fn opener(tables: Option<&TableSettings>, dir: Option<&Path>) -> BuildResult<DiskTables> {
     tables.map_or_else(|| Ok(DiskTables::in_memory()), |tables| tables.opener(dir))
 }
 
@@ -539,7 +537,7 @@ impl Section for PlacementSettings {
 mod tests {
     use std::{assert_matches, path::Path};
 
-    use rheon_core::Error;
+    use super::BuildError;
     use rheon_settings::Layers;
 
     use super::{TableSettings, opener};
@@ -571,7 +569,7 @@ mod tests {
         // `true`, refused without files; `false`, into memory.
         assert!(on_disk(said(Some(true)), dir));
         let refused = said(Some(true)).opener(None).map(drop);
-        assert_matches!(refused, Err(Error::InvalidConfig(m)) if m.contains("tables.on_disk"));
+        assert_matches!(refused, Err(BuildError::TablesWithoutFolder));
         assert!(!on_disk(said(Some(false)), dir));
 
         // A model whose type has no tables reads none of the settings, and opens none.

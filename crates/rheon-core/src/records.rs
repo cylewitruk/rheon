@@ -1,7 +1,7 @@
 //! Expert records: the bytes of one expert, and the catalog of a model's experts.
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, TryReserveError, btree_map::Entry},
     fmt,
     marker::PhantomData,
     ops::Range,
@@ -12,6 +12,150 @@ use crate::{
     DType, Encoding, Error, ExpertKey, HostMatrix as _, Layout, QuantFormat, Result, TensorDesc,
     TensorSource, TensorView,
 };
+
+/// Packing a record or matching its matrices to an expert catalog failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RecordError {
+    /// The packed size overflows.
+    #[error("a record too large for {desc:?}")]
+    Overflow {
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// The record allocation failed.
+    #[error("a record of {bytes} bytes: {source}")]
+    Allocation {
+        /// Byte count.
+        bytes: usize,
+        /// Original failure.
+        source: TryReserveError,
+    },
+    /// A tensor is absent from the record.
+    #[error("no tensor for {desc:?}")]
+    MissingPart {
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// More tensors were supplied than the layout declares.
+    #[error("more tensors than the record has parts")]
+    ExtraPart,
+    /// The layer lacks the requested expert.
+    #[error("no {key:?} in layer {layer}")]
+    Missing {
+        /// Requested key.
+        key: ExpertKey,
+        /// Layer index.
+        layer: u16,
+    },
+    /// Only part of an expert is present.
+    #[error(
+        "layer {layer}'s expert {expert} has {n} of its {expected} matrices, of which {matrix} is one"
+    )]
+    Incomplete {
+        /// Layer index.
+        layer: u16,
+        /// Expert index.
+        expert: usize,
+        /// Available matrices.
+        n: usize,
+        /// Required value.
+        expected: usize,
+        /// Matrix name.
+        matrix: String,
+    },
+    /// No experts were declared for this layer.
+    #[error("layer {layer} has no experts")]
+    Empty {
+        /// Layer index.
+        layer: u16,
+    },
+    /// No record catalog exists for this layer.
+    #[error("no catalog of experts for layer {layer}")]
+    MissingLayer {
+        /// Layer index.
+        layer: u16,
+    },
+    /// The layer was added twice.
+    #[error("layer {layer} added twice")]
+    Duplicate {
+        /// Layer index.
+        layer: u16,
+    },
+    /// An expert is missing from the catalog.
+    #[error("no tensors of layer {layer}'s expert {expert}, {}", .matrices.join(", "))]
+    Gap {
+        /// Layer index.
+        layer: u16,
+        /// Expert index.
+        expert: usize,
+        /// Matrices.
+        matrices: Vec<String>,
+    },
+    /// The expert index does not fit the key.
+    #[error("expert {expert}")]
+    ExpertIndex {
+        /// Expert index.
+        expert: usize,
+    },
+    /// Encoding changed the logical dimensions.
+    #[error("{key:?} encoded as other matrices: {actual:?}, expected {expected:?}")]
+    Encoded {
+        /// Requested key.
+        key: ExpertKey,
+        /// Required value.
+        expected: Vec<[usize; 2]>,
+        /// Observed value.
+        actual: Vec<[usize; 2]>,
+    },
+    /// The record length differs from its layout.
+    #[error("a record of {actual} bytes, not {expected}")]
+    Bytes {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// Each matrix needs one name.
+    #[error("{actual} of {expected} matrices")]
+    Matrices {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The stored matrix has the wrong dimensions.
+    #[error("{name} is {actual:?}, not [{rows}, {cols}]")]
+    Dimensions {
+        /// Name in the input.
+        name: String,
+        /// Observed value.
+        actual: [usize; 2],
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// Each tensor part needs a name.
+    #[error("{actual} names for the {expected} tensors of {name}")]
+    Parts {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+        /// Name in the input.
+        name: String,
+    },
+    /// The tensor descriptor disagrees with the part.
+    #[error("{name} is {desc:?}, not {expected:?}")]
+    Descriptor {
+        /// Name in the input.
+        name: String,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+        /// Required value.
+        expected: TensorDesc,
+    },
+}
 
 /// Every tensor of a record starts at a multiple of this many bytes.
 pub const RECORD_ALIGN: usize = 16;
@@ -59,7 +203,7 @@ impl<L: Layout> RecordLayout<L> {
                 .zip(desc.checked_byte_len())
                 .and_then(|(s, n)| s.checked_add(n));
             let (Some(start), Some(end)) = (start, end) else {
-                return Err(Error::Shape(format!("a record too large for {desc:?}")));
+                return Err(Error::mismatch(RecordError::Overflow { desc }));
             };
             size = end;
             Ok(RecordPart {
@@ -106,23 +250,26 @@ impl<L: Layout> RecordLayout<L> {
     /// The record with `tensors`, the bytes of its parts in order.
     pub fn pack<'a>(&self, tensors: impl IntoIterator<Item = &'a [u8]>) -> Result<Vec<u8>> {
         let mut record = Vec::new();
-        record
-            .try_reserve_exact(self.size)
-            .map_err(|e| Error::Shape(format!("a record of {} bytes: {e}", self.size)))?;
+        record.try_reserve_exact(self.size).map_err(|e| {
+            Error::backend(RecordError::Allocation {
+                bytes: self.size,
+                source: e,
+            })
+        })?;
         record.resize(self.size, 0);
         let mut tensors = tensors.into_iter();
         for part in self.parts() {
-            let bytes = tensors
-                .next()
-                .ok_or_else(|| Error::Shape(format!("no tensor for {:?}", part.desc)))?;
+            let bytes = tensors.next().ok_or_else(|| {
+                Error::mismatch(RecordError::MissingPart {
+                    desc: part.desc.clone(),
+                })
+            })?;
             part.desc.check_bytes(bytes.len())?;
             record[part.range.clone()].copy_from_slice(bytes);
         }
         match tensors.next() {
             None => Ok(record),
-            Some(_) => Err(Error::Shape(
-                "more tensors than the record has parts".into(),
-            )),
+            Some(_) => Err(Error::mismatch(RecordError::ExtraPart)),
         }
     }
 }
@@ -288,7 +435,7 @@ impl<X: Experts> LayerExperts<X> {
         let own = self.experts.get(usize::from(key.expert));
         own.filter(|_| key.layer == layer)
             .and_then(|own| Some((&*own.matrices, own.stored.as_ref()?)))
-            .ok_or_else(|| Error::InvalidConfig(format!("no {key:?} in layer {layer}")))
+            .ok_or_else(|| Error::request(RecordError::Missing { key, layer }))
     }
 }
 
@@ -368,11 +515,13 @@ impl<X: Experts> ExpertCatalog<X> {
             match held.count() {
                 0 => Ok(false),
                 n if n == matrices.len() => Ok(true),
-                n => Err(Error::InvalidConfig(format!(
-                    "layer {layer}'s expert {expert} has {n} of its {} matrices, of which {} is one",
-                    matrices.len(),
-                    matrices[0]
-                ))),
+                n => Err(Error::request(RecordError::Incomplete {
+                    layer,
+                    expert,
+                    n,
+                    expected: matrices.len(),
+                    matrix: matrices[0].clone(),
+                })),
             }
         };
         if names.optional {
@@ -411,9 +560,7 @@ impl<X: Experts> ExpertCatalog<X> {
         held: impl Fn(usize, &[String]) -> Result<bool>,
     ) -> Result<()> {
         if names.is_empty() {
-            return Err(Error::InvalidConfig(format!(
-                "layer {layer} has no experts"
-            )));
+            return Err(Error::request(RecordError::Empty { layer }));
         }
         let shapes = X::Kind::shapes(&params);
         let mut layouts: Vec<RecordLayout<_>> = Vec::new();
@@ -445,7 +592,7 @@ impl<X: Experts> ExpertCatalog<X> {
                 });
                 Ok(())
             }
-            Entry::Occupied(_) => Err(Error::InvalidConfig(format!("layer {layer} added twice"))),
+            Entry::Occupied(_) => Err(Error::request(RecordError::Duplicate { layer })),
         }
     }
 
@@ -454,10 +601,11 @@ impl<X: Experts> ExpertCatalog<X> {
         for (layer, experts) in self.layers() {
             let gap = (experts.experts.iter().enumerate()).find(|(_, own)| own.stored.is_none());
             if let Some((expert, Numbered { matrices, .. })) = gap {
-                return Err(Error::InvalidConfig(format!(
-                    "no tensors of layer {layer}'s expert {expert}, {}",
-                    matrices.join(", ")
-                )));
+                return Err(Error::request(RecordError::Gap {
+                    layer,
+                    expert,
+                    matrices: matrices.clone(),
+                }));
             }
         }
         Ok(())
@@ -467,7 +615,7 @@ impl<X: Experts> ExpertCatalog<X> {
     pub fn layer(&self, layer: u16) -> Result<&LayerExperts<X>> {
         self.layers
             .get(&layer)
-            .ok_or_else(|| Error::InvalidConfig(format!("layer {layer} has no experts")))
+            .ok_or_else(|| Error::request(RecordError::MissingLayer { layer }))
     }
 
     /// The layers that have experts.
@@ -566,7 +714,7 @@ impl<X: Experts> ExpertCatalog<X> {
                 let key = ExpertKey {
                     layer,
                     expert: u16::try_from(expert)
-                        .map_err(|_| Error::Shape(format!("expert {expert}")))?,
+                        .map_err(|_| Error::mismatch(RecordError::ExpertIndex { expert }))?,
                 };
                 let Some(stored) = &own.stored else {
                     encoded.push(own.clone());
@@ -583,7 +731,11 @@ impl<X: Experts> ExpertCatalog<X> {
                                 .collect::<Vec<_>>()
                         };
                         if shapes(&new) != shapes(old) {
-                            return Err(Error::Shape(format!("{key:?} encoded as other matrices")));
+                            return Err(Error::mismatch(RecordError::Encoded {
+                                key,
+                                expected: shapes(old),
+                                actual: shapes(&new),
+                            }));
                         }
                         let (mut tensors, mut raw) = (Vec::new(), Vec::new());
                         let mut theirs = stored.raw.as_slice();
@@ -645,11 +797,10 @@ pub fn encode_record<Q: QuantFormat>(
     encoding: &impl Encoding<Q>,
 ) -> Result<Option<EncodedRecord<Q::Layout>>> {
     if record.len() != layout.size() {
-        return Err(Error::Shape(format!(
-            "a record of {} bytes, not {}",
-            record.len(),
-            layout.size()
-        )));
+        return Err(Error::mismatch(RecordError::Bytes {
+            actual: record.len(),
+            expected: layout.size(),
+        }));
     }
     let (mut matrices, mut parts, mut changed) = (Vec::new(), Vec::new(), false);
     for matrix in layout.matrices() {
@@ -686,19 +837,20 @@ fn expert<Q: QuantFormat>(
     names: &[String],
 ) -> Result<(RecordLayout<Q::Layout>, Vec<String>, RawTypes)> {
     if names.len() != shapes.len() {
-        return Err(Error::InvalidConfig(format!(
-            "{} of {} matrices",
-            names.len(),
-            shapes.len()
-        )));
+        return Err(Error::request(RecordError::Matrices {
+            actual: names.len(),
+            expected: shapes.len(),
+        }));
     }
     let matrices = names.iter().zip(shapes).map(|(name, &[rows, cols])| {
         let stored = format.matrix(source, name, Some(cols))?;
         if stored.shape() != [rows, cols] {
-            return Err(Error::Shape(format!(
-                "{name} is {:?}, not [{rows}, {cols}]",
-                stored.shape()
-            )));
+            return Err(Error::mismatch(RecordError::Dimensions {
+                name: name.clone(),
+                actual: stored.shape(),
+                rows,
+                cols,
+            }));
         }
         Ok((rows, cols, stored.layout()))
     });
@@ -707,19 +859,20 @@ fn expert<Q: QuantFormat>(
     for (name, matrix) in names.iter().zip(layout.matrices()) {
         let parts = Q::part_names(&matrix.layout, name);
         if parts.len() != matrix.parts.len() {
-            return Err(Error::InvalidConfig(format!(
-                "{} names for the {} tensors of {name}",
-                parts.len(),
-                matrix.parts.len()
-            )));
+            return Err(Error::request(RecordError::Parts {
+                actual: parts.len(),
+                expected: matrix.parts.len(),
+                name: name.clone(),
+            }));
         }
         for (part, name) in matrix.parts.iter().zip(&parts) {
             let desc = source.require_any(name)?.desc().clone();
             if desc != part.desc {
-                return Err(Error::Shape(format!(
-                    "{name} is {desc:?}, not {:?}",
-                    part.desc
-                )));
+                return Err(Error::mismatch(RecordError::Descriptor {
+                    name: name.clone(),
+                    desc,
+                    expected: part.desc.clone(),
+                }));
             }
             let typed = source.tensor(name).is_some();
             raw.push(
@@ -735,7 +888,7 @@ fn expert<Q: QuantFormat>(
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, collections::HashMap};
+    use std::{assert_matches, collections::HashMap, error::Error as _};
 
     use super::*;
     use crate::{Dense, DenseLayout, TensorView};
@@ -789,7 +942,7 @@ mod tests {
             &[&[1, 2, 3], &[4; 4], &[5; 4], &[6]],
         ] {
             let got = layout().pack(tensors.iter().copied());
-            assert_matches!(got, Err(Error::Shape(_)), "{tensors:?}");
+            assert_matches!(got, Err(Error::Mismatch(_)), "{tensors:?}");
         }
     }
 
@@ -798,13 +951,13 @@ mod tests {
         let byte = DenseLayout::Plain(DType::U8);
         let layout = RecordLayout::new([(1, 2, byte), (0, 3, byte)]).unwrap();
         layout.pack([&[1, 2][..], &[]]).unwrap();
-        assert_matches!(layout.pack([&[1, 2][..]]), Err(Error::Shape(_)));
+        assert_matches!(layout.pack([&[1, 2][..]]), Err(Error::Mismatch(_)));
     }
 
     #[test]
     fn a_record_too_large_to_hold_is_refused() {
         let layout = RecordLayout::new([(usize::MAX, 1, DenseLayout::Plain(DType::U8))]).unwrap();
-        assert_matches!(layout.pack([&[][..]]), Err(Error::Shape(_)));
+        assert_matches!(layout.pack([&[][..]]), Err(Error::Operation(_)));
     }
 
     #[test]
@@ -813,7 +966,7 @@ mod tests {
             (usize::MAX, 1, DenseLayout::Plain(DType::U8)),
             (1, 1, DenseLayout::Plain(DType::U8)),
         ]);
-        assert_matches!(huge, Err(Error::Shape(_)));
+        assert_matches!(huge, Err(Error::Mismatch(_)));
     }
 
     struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
@@ -873,7 +1026,7 @@ mod tests {
                 expert: 0,
             },
         ] {
-            assert_matches!(catalog.tensors(key), Err(Error::InvalidConfig(_)));
+            assert_matches!(catalog.tensors(key), Err(Error::Request(_)));
         }
     }
 
@@ -919,10 +1072,18 @@ mod tests {
                 ["2.a.weight", "2.b.weight"]
             );
             assert_eq!(catalog.quantized(key(2)).unwrap(), ["not quantized"; 2]);
-            assert_matches!(catalog.layout(key(1)), Err(Error::InvalidConfig(_)));
-            assert_matches!(catalog.matrices(key(1)), Err(Error::InvalidConfig(_)));
-            let why = catalog.whole().unwrap_err().to_string();
-            assert!(why.contains("layer 4's expert 1, 1.a, 1.b"), "{why}");
+            assert_matches!(catalog.layout(key(1)), Err(Error::Request(_)));
+            assert_matches!(catalog.matrices(key(1)), Err(Error::Request(_)));
+            let error = catalog.whole().unwrap_err();
+            let Error::Request(reason) = &error else {
+                panic!("expected a missing matrix: {error:?}")
+            };
+            let record = reason.source().and_then(|e| e.downcast_ref());
+            assert_matches!(
+                record,
+                Some(RecordError::Gap { layer: 4, expert: 1, matrices })
+                    if matrices == &["1.a","1.b"]
+            );
             // Encoded, the gap is one still.
             let encoded = catalog.encoded(|_| None).unwrap();
             assert_eq!(encoded.keys().collect::<Vec<_>>(), [key(0), key(2)]);
@@ -930,13 +1091,25 @@ mod tests {
             let mut strict = ExpertCatalog::<Plain>::default();
             let params = vec![[2, 3], [3, 2]];
             let got = strict.add(&Dense, &source, 4, params, &three(optional).experts);
-            assert_matches!(got, Err(Error::InvalidConfig(_)));
+            assert_matches!(got, Err(Error::Request(_)));
         }
         // One of whose matrices some are there is refused, also where the layer may be missing.
         source.0.remove("2.b.weight");
         for optional in [false, true] {
-            let why = held(&source, optional).unwrap_err().to_string();
-            assert!(why.contains("expert 2 has 1 of its 2 matrices"), "{why}");
+            let error = held(&source, optional).unwrap_err();
+            let Error::Request(reason) = &error else {
+                panic!("expected a missing matrix: {error:?}")
+            };
+            let record = reason.source().and_then(|e| e.downcast_ref());
+            assert_matches!(
+                record,
+                Some(RecordError::Incomplete {
+                    expert: 2,
+                    n: 1,
+                    expected: 2,
+                    ..
+                })
+            );
         }
         // A layer of which nothing is there is all gaps, or none if it may be missing.
         let none = Source(HashMap::new());
@@ -955,11 +1128,11 @@ mod tests {
             let desc = TensorDesc::new(DType::U8, shape);
             let bytes = vec![0; desc.byte_len()];
             source.0.insert("1.b.weight".into(), (desc, bytes));
-            assert_matches!(catalog(&source), Err(Error::Shape(_)), "{shape:?}");
+            assert_matches!(catalog(&source), Err(Error::Mismatch(_)), "{shape:?}");
         }
         let mut missing = source();
         missing.0.remove("1.a.weight");
-        assert_matches!(catalog(&missing), Err(Error::InvalidConfig(_)));
+        assert_matches!(catalog(&missing), Err(Error::Request(_)));
     }
 
     #[test]
@@ -979,7 +1152,7 @@ mod tests {
             layer.of(key(4, 1)).unwrap()
         );
         for other in [key(4, 2), key(3, 1)] {
-            assert_matches!(layer.of(other), Err(Error::InvalidConfig(_)));
+            assert_matches!(layer.of(other), Err(Error::Request(_)));
         }
     }
 
@@ -989,7 +1162,7 @@ mod tests {
         // Other experts for the same layer, valid in themselves.
         let swapped: Vec<Vec<String>> = names().into_iter().rev().collect();
         let again = catalog.add(&Dense, &source(), 4, vec![[2, 3], [3, 2]], &swapped);
-        assert_matches!(again, Err(Error::InvalidConfig(_)));
+        assert_matches!(again, Err(Error::Request(_)));
         for expert in 0..2 {
             let key = ExpertKey { layer: 4, expert };
             let want = ["a", "b"].map(|m| format!("{expert}.{m}.weight"));
@@ -997,7 +1170,7 @@ mod tests {
         }
         assert_matches!(
             catalog.add(&Dense, &source(), 5, Vec::new(), &[]),
-            Err(Error::InvalidConfig(_))
+            Err(Error::Request(_))
         );
     }
 }

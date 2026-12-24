@@ -13,6 +13,35 @@ use crate::{
     tables::table,
 };
 
+/// An escaped CUDA matrix cannot be decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum EscapeError {
+    /// The descriptors do not match the codec.
+    #[error("{descs:?} for a [{rows}, {cols}] escaped matrix with {escapes} escapes")]
+    Parts {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Number of exceptions.
+        escapes: usize,
+        /// Actual tensor descriptors.
+        descs: Vec<TensorDesc>,
+    },
+    /// The record has the wrong number of parts.
+    #[error("escaped matrix has {actual} tensors, expected six")]
+    Count {
+        /// Supplied value.
+        actual: usize,
+    },
+    /// The decoded byte count exceeds the address space.
+    #[error("escaped matrices decoded past 2^64 bytes")]
+    Overflow,
+    /// The input must be an escaped matrix.
+    #[error("matrices decoded are escaped")]
+    Encoded,
+}
+
 /// An escaped matrix in an expert's record: its six parts, and its escapes.
 #[derive(Debug)]
 pub struct Escaped {
@@ -33,15 +62,21 @@ impl Escaped {
         let descs: Vec<&TensorDesc> = parts.iter().map(|part| &part.desc).collect();
         if descs.len() != wanted.len() || descs.iter().zip(&wanted).any(|(got, want)| *got != want)
         {
-            return Err(Error::Shape(format!(
-                "{descs:?} for a [{rows}, {cols}] escaped matrix with {escapes} escapes"
-            )));
+            return Err(Error::mismatch(EscapeError::Parts {
+                rows,
+                cols,
+                escapes,
+                descs: descs.into_iter().cloned().collect(),
+            }));
         }
         let places: Vec<Place> = (parts.iter())
             .map(|part| Place::new(record, part))
             .collect::<Result<_>>()?;
-        let parts = <[Place; 6]>::try_from(places)
-            .map_err(|_| Error::Shape("an escaped matrix is six tensors".into()))?;
+        let parts = <[Place; 6]>::try_from(places).map_err(|_| {
+            Error::mismatch(EscapeError::Count {
+                actual: parts.len(),
+            })
+        })?;
         Ok(Self { parts, escapes })
     }
 
@@ -75,12 +110,12 @@ fn decoded(
     batch: &mut Batch,
     matrices: &[&Matrix],
 ) -> Result<(Buffer, Vec<usize>)> {
-    let too_large = || Error::Shape("escaped matrices decoded past 2^64 bytes".into());
+    let too_large = || Error::mismatch(EscapeError::Overflow);
     let (mut words, mut held, mut placed) = (Vec::new(), Vec::new(), Vec::new());
     let (mut len, mut most) = (0_usize, 1_usize);
     for matrix in matrices {
         let Values::Escaped(escaped) = matrix.values() else {
-            return Err(Error::Shape("matrices decoded are escaped".into()));
+            return Err(Error::contract(EscapeError::Encoded));
         };
         let (rows, cols) = (matrix.rows(), matrix.cols());
         // The codec holds fewer than 2^32 values, rows, columns and escapes.

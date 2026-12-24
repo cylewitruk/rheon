@@ -210,6 +210,17 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 | **Observer** | None, hooks on each step (`Observe`), marks of the exchanges between ranks |
 | **Backend** | CPU, Metal, CUDA. One's own |
 
+## Construction failures
+
+`Builder::build` and `serve_experts` return `BuildResult`. A failed build leaves other engines' health alone.
+`BuildError` identifies the failed operation. A rank failure keeps the rank, operation and local cause. A component
+that uses the execution contract keeps its original error. The owner can inspect the cause and try another build.
+
+Settings distinguish parsing from validation at a setting path. Model selection distinguishes a family parser's error
+from a valid configuration no model supports. Checkpoint reads name the file and tensor where known, including
+the expected dimensions or byte count. Saving a store recording distinguishes creation from writing or flushing
+and keeps the path and I/O error.
+
 ## What doesn't go together
 
 | Doesn't work | Why | Seen |

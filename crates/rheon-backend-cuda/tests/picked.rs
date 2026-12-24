@@ -8,12 +8,13 @@ use rheon_core::{
 };
 use rheon_layers::{
     attn::{
-        AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedReads, PickedSource,
-        ScoreStep, UNPICKED, Weighting,
+        AttendParams, AttendPicked, Combining, KeyedRows, PickError, PickOrder, PickedReads,
+        PickedSource, ScoreStep, UNPICKED, Weighting,
     },
     base::CopyRows,
 };
 use rheon_testing::{
+    cause,
     device::upload_bytes,
     values::{bytes, function_limit, pattern, within_steps as same},
 };
@@ -326,7 +327,18 @@ fn sinks_that_are_not_finite_are_the_cpus() {
 #[test]
 #[ignore = "needs a CUDA device"]
 fn a_wrong_pick_fails_its_batch() {
-    let (device, cpu) = (device(), Cpu::new());
+    wrong_picks(&device());
+}
+
+/// A second CPU queue exercises the same invalid rows without a CUDA installation.
+#[test]
+fn wrong_pick_reference() {
+    wrong_picks(&Cpu::new());
+}
+
+/// Compare the exact bad row and reason across the reference and the tested backend.
+fn wrong_picks<B: AttendPicked + CopyRows + ReadBack>(device: &B) {
+    let cpu = Cpu::new();
     // Of the window's or the entries' source, a row, a slot and its pick. The row at place 44 (row 4) picks 37 to 44 of the window
     // (keys 30 to 45) and 2, 4, 6, 8, 10 of the entries (keys 2 to 21); the row at place 900, 100 to 115 by 3 of the entries.
     let wrong: [(&str, bool, usize, usize, u32); 7] = [
@@ -359,7 +371,7 @@ fn a_wrong_pick_fails_its_batch() {
             (
                 "device",
                 read_written(
-                    &device,
+                    device,
                     &PARAMS,
                     (&sources, Some(&written)),
                     false,
@@ -373,11 +385,12 @@ fn a_wrong_pick_fails_its_batch() {
             let Err(Error::Upstream(error)) = done else {
                 panic!("{what}, {backend}: {done:?}");
             };
-            assert_matches!(&*error, Error::Shape(e) if e.contains(" picks "), "{what}, {backend}");
+            assert_matches!(&*error, Error::Mismatch(_), "{what}, {backend}");
             assert_eq!(out, vec![0xee; len], "{what}, {backend}: the output");
-            errors.push(error.to_string());
+            errors.push(error);
         }
-        assert_eq!(errors[0], errors[1], "{what}");
+        let reason = |i: usize| cause::<PickError>(&*errors[i]);
+        assert_eq!(reason(0), reason(1), "{what}");
     }
 }
 
@@ -464,7 +477,7 @@ fn staged_and_once_replay_are_refused() {
         let queue = device.new_queue().unwrap();
         let mut batch = queue.batch();
         let result = device.attend_picked(&mut batch, &p, &combining, &queries, &sources, &mut out);
-        assert_matches!(result, Err(Error::Unsupported(_)), "{weighting:?}");
+        assert_matches!(result, Err(Error::Capability(_)), "{weighting:?}");
     }
 }
 

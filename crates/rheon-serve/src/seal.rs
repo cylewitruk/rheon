@@ -11,6 +11,21 @@ use chacha20poly1305::{
     aead::{Aead as _, Payload},
 };
 
+/// A failure obtaining randomness or sealing reasoning.
+#[derive(Debug, thiserror::Error)]
+pub enum SealError {
+    /// The system could not provide a key or nonce.
+    #[error("obtaining randomness for reasoning: {0}")]
+    Random(#[from] getrandom::Error),
+    /// The authenticated encryption operation failed.
+    #[error("sealing reasoning: {0}")]
+    Encrypt(#[from] chacha20poly1305::Error),
+    /// A test source declined to issue a nonce.
+    #[cfg(test)]
+    #[error("no nonce")]
+    MissingNonce,
+}
+
 /// A nonce's length.
 const NONCE: usize = 24;
 
@@ -38,9 +53,9 @@ impl fmt::Debug for SealingKey {
 }
 
 /// A key from the OS's random source.
-fn own_key() -> Result<[u8; 32], String> {
+fn own_key() -> Result<[u8; 32], SealError> {
     let mut key = [0; 32];
-    getrandom::fill(&mut key).map_err(|error| error.to_string())?;
+    getrandom::fill(&mut key)?;
     Ok(key)
 }
 
@@ -53,11 +68,11 @@ pub struct Sealer {
 
 impl Sealer {
     /// A sealer under `key`, or a key of its own; for the served model `model`. Its nonces are random.
-    pub fn new(key: Option<SealingKey>, model: &str) -> Result<Self, String> {
+    pub fn new(key: Option<SealingKey>, model: &str) -> Result<Self, SealError> {
         Self::with(key, model, Nonces::Random)
     }
 
-    fn with(key: Option<SealingKey>, model: &str, nonces: Nonces) -> Result<Self, String> {
+    fn with(key: Option<SealingKey>, model: &str, nonces: Nonces) -> Result<Self, SealError> {
         let key = key.map_or_else(own_key, |key| Ok(key.0))?;
         Ok(Self {
             cipher: XChaCha20Poly1305::new(&key.into()),
@@ -73,27 +88,24 @@ impl Sealer {
     }
 
     /// `text`, sealed.
-    pub fn seal(&self, text: &str) -> Result<String, String> {
+    pub fn seal(&self, text: &str) -> Result<String, SealError> {
         let mut nonce = [0; NONCE];
         match &self.nonces {
-            Nonces::Random => getrandom::fill(&mut nonce).map_err(|error| error.to_string())?,
+            Nonces::Random => getrandom::fill(&mut nonce)?,
             #[cfg(test)]
             Nonces::Counted(next) => {
                 nonce[..8].copy_from_slice(&next.fetch_add(1, Ordering::Relaxed).to_le_bytes());
             }
             #[cfg(test)]
-            Nonces::Failing => return Err("no nonce".to_owned()),
+            Nonces::Failing => return Err(SealError::MissingNonce),
         }
-        let sealed = self
-            .cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: text.as_bytes(),
-                    aad: self.model.as_bytes(),
-                },
-            )
-            .map_err(|_| "reasoning couldn't be sealed".to_owned())?;
+        let sealed = self.cipher.encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: text.as_bytes(),
+                aad: self.model.as_bytes(),
+            },
+        )?;
         Ok(STANDARD.encode([&nonce[..], &sealed].concat()))
     }
 

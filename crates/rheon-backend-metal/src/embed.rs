@@ -13,7 +13,7 @@ use crate::{
     Backend, Batch, Buffer,
     access::Use,
     base::{self, Launch, Scalar, constant, view},
-    dispatch::{Arguments, Grid},
+    dispatch::{Arguments, Grid, ValidationError},
     kernels::{Family, Kernel},
 };
 
@@ -47,7 +47,7 @@ impl NGramIds for Backend {
             arguments
                 .buffer(first, view(map), Use::Read)
                 .constant(first + 1, constant(map.byte_len() / 4)?.to_ne_bytes())
-                .flag(self, first + 2, "a token past the map of n-gram ids")
+                .flag(self, first + 2, ValidationError::TokenMap)
         };
         let mut first = 0;
         for state in &*sequences {

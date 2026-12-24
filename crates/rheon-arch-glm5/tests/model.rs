@@ -4,6 +4,7 @@ use std::{
     assert_matches,
     cell::RefCell,
     collections::BTreeMap,
+    error::Error as _,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -13,22 +14,26 @@ use std::{
 };
 
 use rheon_arch_glm5::{
-    AttentionKind, Checkpoint, Choices, Config, FeedForwardKind, Glm5, GlmExperts, LatentSpec,
-    Parts, Preset, State,
+    AttentionKind, Checkpoint, Choices, Config, ConfigError, FeedForwardKind, Glm5, GlmExperts,
+    LatentSpec, Parts, Preset, State,
 };
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, Completion as _, Cut, DType, Dense, DeviceBuffer as _,
     Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, Priority,
-    Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step, TensorDesc,
-    TensorFile, TensorSource, TensorView, WeightArithmetic,
+    Profile, RecordArithmetic, RestoreError, Result, Sequence, SequenceState as _, Set, Step,
+    TensorDesc, TensorFile, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Passing, PlanCtx, Scored, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
     pass::{self, Pass, Takes},
+    quant::QuantError,
 };
+use rheon_decoder::DecoderError;
+use rheon_decoder::PlanError;
 use rheon_decoder::{Landing, Never};
 use rheon_experts::{Keep, OnDemand, Recording, Resident, SourceReader};
+use rheon_layers::base::load::LoadError;
 use rheon_layers::{
     attn::CacheRows,
     base::{ExactTerm, NoTerm, load},
@@ -41,6 +46,7 @@ use rheon_layers::{
 use rheon_parallel_expert::{Copied, Exchange, ExpertParallel, FromCatalog, Has, Placement, hear};
 use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_sched_single::{Held, Read as EngineRead, Settings as EngineSettings};
+use rheon_testing::cause;
 use rheon_transport::{
     Requests, Serves,
     inproc::{self, Requester, Server},
@@ -57,6 +63,20 @@ use rheon_arch_glm5::testing::{
 };
 
 type Store = loaded::Store<Backend>;
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The fixture rejected the operation.
+    #[error("refused")]
+    Refused,
+    /// Another rank owns the expert.
+    #[error("an expert of another rank")]
+    Owner,
+    /// The model settings differ.
+    #[error("other settings")]
+    Settings,
+}
+
 /// The model with terms `T`.
 type Termed<T> = loaded::Termed<Backend, T>;
 type Model = Termed<NoTerm>;
@@ -259,9 +279,9 @@ fn layers_that_guess_are_loaded_on_request() {
         .tensors
         .retain(|name, _| !name.contains("layers.3.eh_proj"));
     let refused = loaded::guessing_with::<Backend>(drafting(DType::F32), &missing);
-    assert_matches!(refused.map(|_| ()), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused.map(|_| ()), Err(Error::Request(_)));
     let none = loaded::guessing_with::<Backend>(loaded::config(DType::F32), &made::weights());
-    assert_matches!(none.map(|_| ()), Err(Error::InvalidConfig(_)));
+    assert_matches!(none.map(|_| ()), Err(Error::Request(_)));
 }
 
 fn config_reads_layers(catalog: &ExpertCatalog<Routed>) -> Vec<u16> {
@@ -905,7 +925,11 @@ fn a_missing_weight_is_named() {
         },
         (catalog(), loaded::experts::<Backend>()),
     );
-    assert_matches!(loaded.err(), Some(Error::InvalidConfig(e)) if e.contains("layers.1.self_attn.q_a_proj"));
+    assert_matches!(
+        loaded.err(), Some(Error::Request(cause))
+            if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(QuantError::MissingWeight { name })
+                if name == "model.language_model.layers.1.self_attn.q_a_proj")
+    );
 }
 
 #[test]
@@ -1164,6 +1188,10 @@ fn with(setting: &str) -> serde_json::Result<Config> {
 
 #[test]
 fn settings_that_are_not_built_are_refused() {
+    let mut invalid: serde_json::Value = serde_json::from_str(&document()).unwrap();
+    invalid["text_config"]["hidden_size"] = 0.into();
+    assert_matches!(Config::try_from(&invalid), Err(ConfigError::Sizes { what: "a model", sizes }) if sizes[0] == 0);
+
     for setting in [
         r#""attention_bias": true"#,
         r#""hidden_act": "gelu""#,
@@ -1211,10 +1239,10 @@ fn a_catalog_made_for_other_settings_is_refused() {
         .map(|_| ())
     };
     load(config(DType::F32)).unwrap();
-    assert_matches!(load(config(DType::BF16)), Err(Error::InvalidConfig(_)));
+    assert_matches!(load(config(DType::BF16)), Err(Error::Request(_)));
     let mut other = config(DType::F32);
     other.clamp = Some(1.0);
-    assert_matches!(load(other), Err(Error::InvalidConfig(_)));
+    assert_matches!(load(other), Err(Error::Request(_)));
     // A setting that isn't a number is still the same setting.
     let mut strange = config(DType::F32);
     strange.clamp = Some(f32::NAN);
@@ -1308,7 +1336,7 @@ fn choices_reach_the_matrices_that_the_expert_names() {
             *arithmetic = [fused; 3].into();
         }
     }
-    assert_matches!(model.accepts(&plan), Err(Error::InvalidConfig(_)));
+    assert_matches!(model.accepts(&plan), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -1331,7 +1359,7 @@ fn the_rank_of_the_query_is_checked_if_it_is_given() {
     };
     assert_matches!(load(r#""q_lora_rank": 3, "#), Some(Ok(())));
     assert_matches!(load(""), Some(Ok(())));
-    assert_matches!(load(r#""q_lora_rank": 4, "#), Some(Err(Error::Shape(_))));
+    assert_matches!(load(r#""q_lora_rank": 4, "#), Some(Err(Error::Mismatch(_))));
     assert!(load(r#""q_lora_rank": null, "#).is_none());
 }
 
@@ -1440,7 +1468,9 @@ fn a_checkpoint_of_another_model_is_refused() {
     let mut from = sequence(&one);
     decode(&one, &mut from, &TOKENS[..3]);
     let mut into = sequence(&other);
-    let refused = into.restore(from.checkpoint()).unwrap_err();
+    let Err(RestoreError::Incompatible(refused)) = into.restore(from.checkpoint()) else {
+        panic!("a checkpoint of another model should be incompatible")
+    };
     assert_eq!(into.position(), 0);
     // Nor does the state itself take it, so it can't be wrapped in a sequence of the other model.
     let refused = other.state().unwrap().restore(refused).unwrap_err();
@@ -1459,7 +1489,7 @@ fn a_sequence_of_another_model_is_refused() {
     let mut foreign = sequence(&other);
     let shape = StepShape::Decode { sequences: 1 };
     let got = step(&one, shape, &[1], &mut [&mut foreign], &[1], &[1]);
-    assert_matches!(got, Err(Error::InvalidConfig(_)));
+    assert_matches!(got, Err(Error::Contract(_)));
     assert_eq!(foreign.position(), 0);
 }
 
@@ -1487,7 +1517,10 @@ fn weights_with_swapped_axes_are_refused() {
             },
             (catalog(), loaded::experts::<Backend>()),
         );
-        assert_matches!(loaded.err(), Some(Error::Shape(e)) if e.contains(name.trim_end_matches(".weight")), "{name}");
+        let error = loaded.err().unwrap();
+        assert_matches!(cause::<LoadError>(&error),
+            LoadError::Tensor {name: key,..} | LoadError::Matrix {name:key,..}
+                if key.trim_end_matches(".weight") == name.trim_end_matches(".weight"), "{name}");
     }
     let mut weights = made::weights();
     let name = "model.language_model.layers.0.self_attn.q_conv1d.weight";
@@ -1502,7 +1535,7 @@ fn weights_with_swapped_axes_are_refused() {
         },
         (catalog(), loaded::experts::<Backend>()),
     );
-    assert_matches!(loaded.err(), Some(Error::Shape(_)));
+    assert_matches!(loaded.err(), Some(Error::Mismatch(_)));
 }
 
 #[test]
@@ -1546,7 +1579,7 @@ fn a_decay_offset_may_be_flat_or_by_head() {
         },
         (catalog(), loaded::experts::<Backend>()),
     );
-    assert_matches!(loaded.err(), Some(Error::Shape(_)));
+    assert_matches!(loaded.err(), Some(Error::Mismatch(_)));
 }
 
 #[test]
@@ -1574,7 +1607,7 @@ fn settings_changed_after_parsing_are_checked_when_loading() {
         |c| c.router.dtype = DType::BF16,
         |c| c.router.top = 0,
     ] {
-        assert_matches!(load(change), Some(Error::InvalidConfig(_)));
+        assert_matches!(load(change), Some(Error::Request(_)));
     }
 }
 
@@ -1607,7 +1640,7 @@ fn a_matrix_on_its_side_is_refused_even_with_one_row() {
         .err()
     };
     assert!(load([1, HIDDEN]).is_none());
-    assert_matches!(load([HIDDEN, 1]), Some(Error::Shape(_)));
+    assert_matches!(load([HIDDEN, 1]), Some(Error::Mismatch(_)));
 }
 
 #[test]
@@ -1616,21 +1649,21 @@ fn states_and_plans_check_the_settings_they_are_given() {
     no_block.latent.index.as_mut().unwrap().block = 0;
     let latent = LatentSpec::of(&no_block).unwrap();
     let layer = latent.layer(no_block.dtype, no_block.hidden);
-    assert_matches!(layer.state().err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(layer.state().err(), Some(Error::Request(_)));
 
     let mut deep = config(DType::F32);
     deep.layers = vec![deep.layers[0]; (1 << 15) + 1];
     let backend = Backend::new();
     let shape = StepShape::Decode { sequences: 1 };
     let plan = Model::plan(&deep, shape, &mut PlanCtx::new(&backend));
-    assert_matches!(plan.err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(plan.err(), Some(Error::Request(_)));
 
     // A layer that guesses after as many layers as a part can number, whose waiting row can't be numbered.
     let mut guessing = drafting(DType::F32);
     guessing.layers = vec![guessing.layers[0]; usize::from(u16::MAX)];
     guessing.guessing = true;
     let plan = Model::plan(&guessing, shape, &mut PlanCtx::new(&backend));
-    assert_matches!(plan.err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(plan.err(), Some(Error::Request(_)));
 }
 
 #[test]
@@ -1717,7 +1750,7 @@ fn a_step_with_a_writer_left_does_not_publish() {
             .finish(&mut [&mut sequence], &[1]);
         (got, sequence.position())
     };
-    assert_matches!(run(true), (Err(Error::Pinned), 0));
+    assert_matches!(run(true), (Err(Error::Pinned(_)), 0));
     assert_matches!(run(false), (Ok(_), 1));
 }
 
@@ -2014,13 +2047,13 @@ mod quantized {
         assert_eq!(name, EXPERT);
         let sideways =
             refused(|w| add_quantized(w, &format!("{EXPERT}.gate_proj"), WIDTHS.hidden, 32));
-        assert_matches!(sideways, Error::Shape(_));
+        assert_matches!(sideways, Error::Mismatch(_));
         let other = refused(|w| made::add(w, &format!("{EXPERT}.up_proj.scales"), &[32, 2]));
-        assert_matches!(other, Error::Shape(_));
+        assert_matches!(other, Error::Mismatch(_));
         let missing = refused(|w| {
             w.tensors.remove(&format!("{EXPERT}.down_proj.biases"));
         });
-        assert_matches!(missing, Error::InvalidConfig(_));
+        assert_matches!(missing, Error::Request(_));
     }
 
     const EXPERT: &str = "model.language_model.layers.1.mlp.experts.3";
@@ -2222,7 +2255,10 @@ mod quantized {
             let mut step = Step::new(&queue);
             step.stage(&mut sequence, tokens.len()).unwrap();
             let got = step.encode(&foreign, &(Arch(&model),), &mut values, &[&sequence]);
-            assert_matches!(got, Err(Error::InvalidConfig(e)) if e.contains("weights"));
+            assert_matches!(
+                cause::<PlanError>(&got.unwrap_err()),
+                PlanError::Weights { .. }
+            );
 
             // Nothing was encoded, so the same step takes the model's own plan; its routers aren't read here.
             let own_plan = Quantized::plan(own, shape, &mut PlanCtx::new(&backend)).unwrap();
@@ -2236,7 +2272,7 @@ mod quantized {
                     *arithmetic = other_choice(&kept);
                 }
             }
-            assert_matches!(model.accepts(&lost), Err(Error::InvalidConfig(_)));
+            assert_matches!(model.accepts(&lost), Err(Error::Contract(_)));
         }
     }
 
@@ -2460,7 +2496,7 @@ fn a_check_keeps_only_what_it_decided() {
     let rows: &[u32] = &[9, 2, 0];
     for finished in [1, 3] {
         let refused = guess_step_as(&model, &mut checked, (rows, 2, Some(8)), finished, &[]);
-        assert_matches!(refused, Err(Error::InvalidConfig(_)), "{finished}");
+        assert_matches!(refused, Err(Error::Contract(_)), "{finished}");
         assert_eq!(checked.position(), 5);
     }
     guess_step_as(&model, &mut checked, (rows, 2, Some(8)), 0, &[]).unwrap();
@@ -2482,7 +2518,7 @@ fn pairs_that_keep_no_row_are_refused() {
 
     let chunk = (&TOKENS[5..7], &[][..], StepShape::Prefill { tokens: 2 });
     let refused = run_step(&model, &(), &mut sequence, chunk, (2, &[]));
-    assert_matches!(refused, Err(Error::Shape(_)));
+    assert_matches!(refused, Err(Error::Mismatch(_)));
     assert_eq!(
         (
             sequence.position(),
@@ -2715,9 +2751,9 @@ fn a_failure_after_the_head_changes_nothing() {
     guess_step(&model, &mut checked, &TOKENS[..5], 5, None);
     let rows: &[u32] = &[9, 2, 0];
     let failed = decide_mid_step(&model, &mut checked, (rows, &[]), |_| {
-        Err(Error::Backend("refused".into()))
+        Err(Error::backend(FixtureError::Refused))
     });
-    assert_matches!(failed, Err(Error::Backend(_)));
+    assert_matches!(failed, Err(Error::Operation(_)));
     assert_eq!(
         (
             checked.position(),
@@ -2727,7 +2763,7 @@ fn a_failure_after_the_head_changes_nothing() {
     );
     // One token more than the step has room for: the extra layer's input refuses it.
     let failed = decide_mid_step(&model, &mut checked, (rows, &[1]), |_| Ok((3, 8)));
-    assert_matches!(failed, Err(Error::Shape(_)));
+    assert_matches!(failed, Err(Error::Mismatch(_)));
     assert_eq!(
         (
             checked.position(),
@@ -2885,8 +2921,9 @@ impl Serves for Serving {
             self.placement.owner(key) != self.rank
         };
         if asked.picks.picks.iter().any(theirs) {
-            self.link.fail(request, "an expert of another rank")?;
-            return Err(Error::InvalidConfig("an expert of another rank".into()));
+            let error = FixtureError::Owner;
+            self.link.fail(request, &error.to_string())?;
+            return Err(Error::request(error));
         }
         Ok(Some(request))
     }
@@ -3000,7 +3037,7 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
             has: &Has::of(&catalog, |_| true).unwrap(),
             agree: |theirs: &[u8]| match theirs {
                 b"glm" => Ok(()),
-                _ => Err(Error::InvalidConfig("other settings".into())),
+                _ => Err(Error::request(FixtureError::Settings)),
             },
             ready: |_: &rheon_parallel_expert::Told| Ok(()),
         };
@@ -3293,17 +3330,17 @@ mod terms {
         // A head's of a wider product.
         let mut wide = identity();
         wide.ends = Some((lora([VOCAB + 1, HIDDEN], 1, true), AddAt::Rounded));
-        assert_matches!(refused(wide), Err(Error::Shape(_)));
+        assert_matches!(refused(wide), Err(Error::Mismatch(_)));
         // A layer too few.
         let mut few = identity();
         few.parts.pop();
-        assert_matches!(refused(few), Err(Error::InvalidConfig(_)));
+        assert_matches!(refused(few), Err(Error::Request(_)));
         // A join's for a model without a layer that guesses.
         let alone = loaded::model::<Backend>(DType::F32);
         let mut joined = Terms::<LowRank>::empty(alone.loaded());
         joined.join = Some(Some((lora([HIDDEN, 2 * HIDDEN], 1, true), AddAt::Rounded)));
         let alone = alone.with_terms::<LowRank>(joined).map(|_| ());
-        assert_matches!(alone, Err(Error::InvalidConfig(_)));
+        assert_matches!(alone, Err(Error::Request(_)));
     }
 
     /// A layer with routed experts and no shared ones has no feed-forward layer of its own: it takes no terms of one.
@@ -3328,7 +3365,7 @@ mod terms {
         };
         gated.parts[3] = Work::Experts(1, Some(feed));
         let refused = model.with_terms::<LowRank>(gated).map(|_| ());
-        assert_matches!(refused, Err(Error::InvalidConfig(_)));
+        assert_matches!(refused, Err(Error::Request(_)));
     }
 
     #[test]
@@ -3346,10 +3383,8 @@ mod terms {
             1,
             &[],
         );
-        let Err(Error::InvalidConfig(why)) = ran.map(|_| ()) else {
-            panic!("a sequence of the model without terms ran");
-        };
-        assert!(why.contains("another model"), "{why}");
+        let error = ran.map(drop).unwrap_err();
+        assert_matches!(cause::<DecoderError>(&error), DecoderError::Sequence);
     }
 
     /// A term kind of no tensors, its records in metadata alone, written and read back: the same model.
@@ -3538,7 +3573,7 @@ mod terms {
             &x,
             &mut out,
         );
-        assert_matches!(got, Err(Error::Unsupported(_)));
+        assert_matches!(got, Err(Error::Capability(_)));
     }
 
     /// Terms written to a file and read back give the same records and the same model, at addresses of GLM-5's own.
@@ -3728,7 +3763,7 @@ mod terms {
         let refused = back(
             &backend, &mut batch, types, &matrix, slot, mismatched, asked,
         );
-        assert_matches!(refused, Err(Error::Shape(_)));
+        assert_matches!(refused, Err(Error::Mismatch(_)));
         let dc = Grown::finish(&backend, &mut batch, grads).unwrap();
         queue.commit(batch).wait_host().unwrap();
         assert_eq!(share.to_f32s(), vec![0.0; rows * inputs]);

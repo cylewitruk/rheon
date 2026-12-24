@@ -14,21 +14,22 @@ mod picks;
 mod reading;
 
 pub use attention::{
-    Attention, AttentionParams, AttentionTerms, AttentionWeights, HeadNorms, NoNorms, NoRotation,
-    PartialRotary, RmsHeads, RmsHeadsWeights, Rotary, Rotation, Which,
+    Attention, AttentionError, AttentionParams, AttentionTerms, AttentionWeights, HeadNorms,
+    NoNorms, NoRotation, PartialRotary, RmsHeads, RmsHeadsWeights, Rotary, Rotation, Which,
 };
 pub use back::{
-    HeadNormsBack, KeysBack, KeysLayer, LayerBack, MadeGrads, MixerBack, NormAgain, NormBack,
-    Remade, RotationBack, StatesBack, Turn, WrittenGrads,
+    AttentionBackError, HeadNormsBack, KeysBack, KeysLayer, LayerBack, MadeGrads, MixerBack,
+    NormAgain, NormBack, Remade, RotationBack, StatesBack, Turn, WrittenGrads,
 };
-pub use delta::{GatedDelta, GatedDeltaLayer, delta_state};
-pub use indexed::{Indexed, IndexedParams, IndexedTerms, IndexedWeights};
+pub use delta::{DeltaLayerError, GatedDelta, GatedDeltaLayer, delta_state};
+pub use indexed::{Indexed, IndexedError, IndexedParams, IndexedTerms, IndexedWeights};
 pub use keys::{
     GatedGrouped, GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights,
-    Keys, KeysCx, KeysSlots,
+    Keys, KeysCx, KeysError, KeysSlots,
 };
 pub use picks::{
-    Best, BlockScorer, BlockSelector, IndexedRows, Rectified, Weighted, best_blocks, pick_places,
+    Best, BlockScorer, BlockSelector, IndexedRows, PickError, Rectified, Weighted, best_blocks,
+    pick_places,
 };
 pub use reading::{Reading, ReadingSlots};
 pub use rheon_states::{Either, Or};
@@ -41,6 +42,26 @@ use rheon_core::{
 };
 use rheon_layers::base::{Keep, SlotVisit, Term};
 use rheon_states::{Held, State};
+
+/// Layer state, values passed between layers and mixer kind.
+#[derive(Debug, thiserror::Error)]
+pub enum MixerError {
+    /// The layer requires exactly one state.
+    #[error("a layer of one state, given {count}")]
+    States {
+        /// Number of entries.
+        count: usize,
+    },
+    /// The layer cannot pass step values.
+    #[error("a layer that passes no values of the step, given {passing:?}")]
+    Passing {
+        /// Step values read and written.
+        passing: Passing,
+    },
+    /// The settings, weights and state disagree on the mixer kind.
+    #[error("a layer's settings, weights and state are of two kinds")]
+    Kind,
+}
 
 /// A layer as [`Mixer::encode`] takes it: its weights, its terms, and where its terms keep what their backward reads, if anywhere.
 pub type MixerLayer<'a, 'r, 'k, B, Q, M, T> = (
@@ -88,7 +109,7 @@ pub fn one_use_mut<T>(uses: &mut [T]) -> Result<&mut T> {
 }
 
 fn several(count: usize) -> Error {
-    Error::InvalidConfig(format!("a layer of one state, given {count}"))
+    Error::request(MixerError::States { count })
 }
 
 /// Fails unless `passing` is none, for a layer that passes no values of the step.
@@ -96,9 +117,7 @@ pub fn passes_nothing(passing: Passing) -> Result<()> {
     if passing == Passing::NONE {
         Ok(())
     } else {
-        Err(Error::InvalidConfig(format!(
-            "a layer that passes no values of the step, given {passing:?}"
-        )))
+        Err(Error::request(MixerError::Passing { passing }))
     }
 }
 
@@ -437,5 +456,5 @@ const fn arms<'t, F, S>(
 }
 
 fn mixed() -> Error {
-    Error::InvalidConfig("a layer's settings, weights and state are of two kinds".into())
+    Error::request(MixerError::Kind)
 }

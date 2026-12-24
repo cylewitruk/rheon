@@ -7,6 +7,23 @@ use std::{
 
 use rheon_core::{Error, ParamKey, Result, params::Lent};
 
+/// A backward stage did not use a gradient as planned.
+#[derive(Debug, thiserror::Error)]
+pub enum LoanError {
+    /// The borrower did not return a gradient.
+    #[error("{key}, lent and not given back")]
+    Outstanding {
+        /// Requested key.
+        key: ParamKey,
+    },
+    /// No stage trained this record.
+    #[error("{key}, which no stage of the backward trains")]
+    Unused {
+        /// Requested key.
+        key: ParamKey,
+    },
+}
+
 /// A step's trained records' gradients in progress, by key, and the places of the gradient of what each sequence's step wrote of a
 /// state, lent to the stages that add to them.
 #[derive(Debug)]
@@ -31,14 +48,10 @@ impl<G, W> Folds<G, W> {
         let grads = (self.grads.into_inner()).unwrap_or_else(PoisonError::into_inner);
         let taken = (self.taken.into_inner()).unwrap_or_else(PoisonError::into_inner);
         if let Some(key) = taken.iter().find(|&key| !grads.contains_key(key)) {
-            return Err(Error::InvalidConfig(format!(
-                "{key}, lent and not given back"
-            )));
+            return Err(Error::contract(LoanError::Outstanding { key: key.clone() }));
         }
         if let Some(key) = grads.keys().find(|&key| !taken.contains(key)) {
-            return Err(Error::InvalidConfig(format!(
-                "{key}, which no stage of the backward trains"
-            )));
+            return Err(Error::contract(LoanError::Unused { key: key.clone() }));
         }
         Ok(grads)
     }

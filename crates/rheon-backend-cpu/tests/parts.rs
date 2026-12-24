@@ -28,6 +28,17 @@ fn recorded(case: &str, t: (&str, DType)) -> Case {
     common::case("reference_parts", case, t)
 }
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The remaining operations failed.
+    #[error("the rest")]
+    Rest,
+    /// A subsequent operation failed.
+    #[error("what comes after")]
+    Later,
+}
+
 /// What values of a case may be apart, relative to the largest of their row.
 fn limit(case: &Case) -> f32 {
     match case.dtype {
@@ -243,7 +254,7 @@ fn a_pick_out_of_range_is_an_error() {
     };
     let route = empty(&<Way as Routes<Backend>>::route(&params, 2));
     let got = Way::land(&Backend::new(), &params, &weights, &route, None);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
 }
 
 /// A table needs exactly the rows' tokens.
@@ -272,9 +283,13 @@ fn tokens_of_other_rows_are_refused() {
     let tokens = |bytes| Buffer::from_bytes(vec![0; bytes]);
     assert_eq!(land(Some(&tokens(8))).unwrap(), 2);
     for bytes in [4, 9, 12] {
-        assert_matches!(land(Some(&tokens(bytes))), Err(Error::Shape(_)), "{bytes}");
+        assert_matches!(
+            land(Some(&tokens(bytes))),
+            Err(Error::Mismatch(_)),
+            "{bytes}"
+        );
     }
-    assert_matches!(land(None), Err(Error::Shape(_)));
+    assert_matches!(land(None), Err(Error::Mismatch(_)));
 }
 
 type Two = fn(f32, f32) -> f32;
@@ -434,7 +449,7 @@ impl Formula for Broken {
     ) -> Result<Values<B>> {
         let gate = steps.product(0, x)?;
         steps.product(4, &gate)?;
-        Err(Error::Unsupported("the rest"))
+        Err(Error::capability(FixtureError::Rest))
     }
 }
 
@@ -484,16 +499,16 @@ fn a_formula_that_fails_leaves_nothing_in_the_batch() {
             demand(0)?,
             &mut after,
         );
-        assert_matches!(got, Err(Error::Unsupported("the rest")));
+        assert_matches!(got, Err(Error::Capability(_)));
         // Nor does it keep experts that it took, if it fails later.
         let taken = demand(1)?;
         let got: Result<()> = batch.atomically(|batch| {
             for expert in taken {
                 batch.retain(expert.lease);
             }
-            Err(Error::Unsupported("what comes after"))
+            Err(Error::capability(FixtureError::Later))
         });
-        assert_matches!(got, Err(Error::Unsupported("what comes after")));
+        assert_matches!(got, Err(Error::Capability(_)));
         demand(0).map(drop)
     });
     assert_eq!(read(DType::F32, &before), [4.0; HIDDEN]);

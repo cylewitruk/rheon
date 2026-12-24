@@ -2,8 +2,9 @@
 
 use std::assert_matches;
 
-use rheon_core::Error;
-use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, choose, draw, forced_logprobs};
+use rheon_sample::{
+    ChooseError, Chooser, Limit, Mode, Penalties, Sampling, choose, draw, forced_logprobs,
+};
 
 /// Random123's published known-answer vectors for Philox 4×32 with 10 rounds.
 #[test]
@@ -76,7 +77,7 @@ fn greedy_takes_the_highest_the_lower_id_of_a_tie() {
     // A NaN fails the choice; a positive infinity wins, the lowest of several.
     assert_matches!(
         choose(&[1.0, f32::NAN], &greedy(), &Limit::None, &[], 0),
-        Err(Error::Shape(_))
+        Err(ChooseError::NotNumbers)
     );
     assert_eq!(
         token(
@@ -105,15 +106,15 @@ fn limits_narrow_a_pick() {
     );
     assert_matches!(
         choose(&[f32::NAN, 1.0], &greedy(), &Limit::Banned(vec![0]), &[], 0),
-        Err(Error::Shape(_))
+        Err(ChooseError::NotNumbers)
     );
     assert_matches!(
         choose(&row, &greedy(), &Limit::Allowed(vec![]), &[], 0),
-        Err(Error::Shape(_))
+        Err(ChooseError::NothingLeft)
     );
     assert_matches!(
         choose(&row, &greedy(), &Limit::Forced(9), &[], 0),
-        Err(Error::InvalidConfig(_))
+        Err(ChooseError::Forced { token: 9, .. })
     );
     // A forced pick uses no draw and reads no score: even a row with a NaN gives it, with no log probabilities.
     let forced = choose(
@@ -225,7 +226,7 @@ fn top_k_top_p_and_min_p_cut_in_sorted_order() {
             &[],
             0
         ),
-        Err(Error::Shape(_))
+        Err(ChooseError::NothingLeft)
     );
 }
 

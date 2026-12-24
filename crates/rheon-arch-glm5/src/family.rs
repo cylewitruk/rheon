@@ -7,11 +7,10 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use rheon::{
-    Backend, DType, Dense, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles,
-    LayerNames, Listed, Profile, ReadBack, Result, TensorSource,
+    Backend, DType, Dense, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore,
+    FromFiles, LayerNames, Listed, Profile, ReadBack, Result, TensorSource,
     builder::{
         guesser::Routers,
-        parts::failed,
         store::{ExpertFiles, MakeStore, Saved},
         text::{HasText, HasTokenizer, tokenizer_json},
     },
@@ -27,12 +26,13 @@ use rheon::{
     settings::Section,
     tokens::Tokens,
 };
+use rheon_core::error::Cause;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use rheon::migrate::MigrateSettings;
 
-use crate::{Checkpoint, Config, FeedForwardKind, Glm5Ops, Parts, Preset, chat};
+use crate::{Checkpoint, Config, ConfigError, FeedForwardKind, Glm5Ops, Parts, Preset, chat};
 
 /// The reference's tuning of GLM-5.3-Flash on two Apple hosts, in TOML: the first of the settings' layers.
 pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
@@ -83,8 +83,12 @@ impl Family for Glm5Family {
         }
     }
 
+    fn config(document: &Value) -> Result<Config, Cause> {
+        Config::try_from(document).map_err(Cause::new)
+    }
+
     fn validate(config: &Config) -> Result<()> {
-        config.validate()
+        config.validate().map_err(ConfigError::into_execution)
     }
 
     /// Wherever a checkpoint keeps its text model, its experts each on their own or stacked as MLX stacks them.
@@ -231,7 +235,7 @@ impl<Q: FromFiles> FromFolder<Q> for Glm5 {
         (config, _): (Config, &Value),
         options: &ModelSettings,
     ) -> Result<Prepared<'a, T, Q>> {
-        let model = serde_json::to_value(options).map_err(failed)?;
+        let model = serde_json::to_value(options).map_err(Error::request)?;
         Ok(Prepared {
             folder,
             config,
@@ -333,7 +337,7 @@ pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T
     options: &ModelSettings,
     (store, settings): (S, &S::Settings),
 ) -> Result<Stored<B, Q, S::Store>> {
-    let (config, _) = tensors.config::<Glm5>()?;
+    let (config, _) = tensors.config::<Glm5>().map_err(Error::request)?;
     let (opened, catalog) = cataloged::<Glm5, Q, T>(tensors, options)?;
     let files = ExpertFiles {
         catalog: Arc::clone(&catalog),
@@ -376,10 +380,14 @@ mod tests {
     use std::assert_matches;
 
     use rheon::{
-        Error, builder::sections::RoutedSettings, cpu, family::Model as _, settings::Layers,
+        builder::{BuildError, BuildResult, ModelError, sections::RoutedSettings},
+        cpu,
+        family::Model as _,
+        settings::{Error as SettingsError, Layers},
     };
 
     use super::*;
+    use rheon_testing::cause;
 
     /// What a build and a migration read of `layers`, and what they leave unread.
     type Read = (
@@ -388,10 +396,10 @@ mod tests {
         Vec<String>,
     );
 
-    fn read(layers: Layers) -> Result<Read> {
-        let mut settings = layers.settings().map_err(failed)?;
+    fn read(layers: Layers) -> BuildResult<Read> {
+        let mut settings = layers.settings()?;
         let build = RoutedSettings::read(&mut settings)?;
-        let migrate = settings.section().map_err(failed)?;
+        let migrate = settings.section()?;
         Ok((build, migrate, settings.unread()))
     }
 
@@ -414,7 +422,13 @@ mod tests {
         assert_eq!(kept.encoding.as_deref(), Some("plain"));
         // The setting that `encoding` replaced is refused, naming it.
         let got = read(with_room().change("migrate.palette=false").unwrap()).map(drop);
-        assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
+        assert_matches!(
+            &got,
+            Err(BuildError::Settings(SettingsError::Removed {
+                path: "migrate.palette",
+                ..
+            }))
+        );
         // GPU times are written only where a host says.
         assert_eq!(build.backend.host.gpu_times, None);
         let timed = with_room().set("host.gpu_times", "/a/file".into()).unwrap();
@@ -494,19 +508,32 @@ mod tests {
             let other = config(&other);
             assert!(Glm5::fits(&other) && !Glm53Flash::fits(&other));
             Glm5::check(&other).unwrap();
-            Glm53Flash::check(&other).unwrap_err().to_string()
+            Glm53Flash::check(&other).unwrap_err()
         };
         let error = refused(&|text| {
             text["n_routed_experts"] = 256.into();
             text["intermediate_size"] = 8192.into();
         });
-        let named = "not GLM-5.3-Flash: its n_routed_experts is 288, and this config's 256";
-        assert!(error.contains(named), "{error}");
+        assert_matches!(
+            cause(&error),
+            ModelError::Size {
+                model: "GLM-5.3-Flash",
+                name: "n_routed_experts",
+                release: 288,
+                config: 256
+            }
+        );
         // So are as many dense layers elsewhere.
         let error = refused(&|text| {
             text["mlp_layer_types"][2] = "sparse".into();
             text["mlp_layer_types"][9] = "dense".into();
         });
-        assert!(error.contains("dense layers before the others"), "{error}");
+        assert_matches!(
+            cause(&error),
+            ModelError::Size {
+                name: "number of dense layers before the others",
+                ..
+            }
+        );
     }
 }

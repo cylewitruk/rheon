@@ -278,8 +278,8 @@ fn a_declaration_of_another_spec_is_refused() {
 
     assert_matches!(
         own.run_part(foreign, None, Passed::default()),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
-    assert_matches!(own.run(&layers), Err(Error::InvalidConfig(_)));
+    assert_matches!(own.run(&layers), Err(Error::Request(_)));
     assert!(own.runs().is_empty(), "nothing run");
 }

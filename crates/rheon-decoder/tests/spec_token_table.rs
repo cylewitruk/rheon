@@ -6,10 +6,12 @@ use std::{assert_matches, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    CombineOrder, Dense, Drive, Error, ExpertCatalog, Result, Sequence,
+    CombineOrder, Dense, Drive, ExpertCatalog, Result, Sequence,
     ir::{Block, PlanCtx, StepShape, ValueKind},
     lower::Arch,
 };
+use rheon_decoder::spec::Difference;
+use rheon_decoder::spec::ExpertSpecError;
 use rheon_decoder::{
     Decoder, Gated, Landing, Never, NoDraft, NoTokens, Routed, Table,
     spec::{
@@ -27,6 +29,7 @@ use rheon_layers::{
     residual::Plain,
 };
 use rheon_mixers::Attention;
+use rheon_testing::cause;
 
 use made::{
     Experts, How,
@@ -242,20 +245,28 @@ fn a_table_that_cant_pick_for_the_model_is_refused_before_the_decoders_weights_a
     // Part of a token's picks past every token's, a token too few, none, and an expert past the last.
     let partial: Vec<u16> = table().iter().chain(&[0]).copied().collect();
     let short = table()[..(VOCAB - 1) * TOP].to_vec();
-    for (entries, says) in [
-        (partial, "25 entries"),
-        (short, "for 12 tokens"),
-        (Vec::new(), "0 entries"),
-    ] {
-        assert_matches!(refused(entries), Err(Error::InvalidConfig(m)) if m.contains(says), "{says}");
+    for entries in [partial, short, Vec::new()] {
+        let count = entries.len();
+        let error = refused(entries).unwrap_err();
+        assert_matches!(cause::<ExpertSpecError>(&error),
+            ExpertSpecError::Table { entries, vocab: 12, .. } if *entries == count);
     }
     let mut past = table().to_vec();
     past[5] = u16::try_from(COUNT).unwrap();
-    assert_matches!(refused(past), Err(Error::InvalidConfig(m)) if m.contains("expert 4 of 4"));
+    assert_matches!(
+        cause::<ExpertSpecError>(&refused(past).unwrap_err()),
+        ExpertSpecError::Pick {
+            past: 4,
+            experts: 4
+        }
+    );
 
     // A bias to pick by, which no table takes.
     let bias = Route::pick(&route(TokenTable::given(table())), Some(vec![0.0; COUNT]));
-    assert_matches!(bias, Err(Error::InvalidConfig(m)) if m.contains("takes none"));
+    assert_matches!(
+        cause::<ExpertSpecError>(&bias.unwrap_err()),
+        ExpertSpecError::Bias
+    );
 }
 
 #[test]
@@ -269,5 +280,8 @@ fn ranks_compare_a_table_of_tokens_by_its_length() {
     spec::agree(&compared(table()), &compared(reversed)).unwrap();
     let longer: Arc<[u16]> = table().iter().chain(&[0, 1]).copied().collect();
     let error = spec::agree(&compared(table()), &compared(longer)).unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("pick.settings.entries"));
+    assert_eq!(
+        cause::<Difference>(&error).path,
+        "routes.route.settings.pick.settings.entries"
+    );
 }

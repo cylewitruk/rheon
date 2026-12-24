@@ -12,6 +12,7 @@ publish = false
 baselines = ["dep:rheon-decoder"]
 
 [dependencies]
+thiserror.workspace = true
 half.workspace = true
 rheon-core.workspace = true
 rheon-decoder = { workspace = true, optional = true }

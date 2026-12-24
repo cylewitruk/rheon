@@ -9,8 +9,13 @@ use std::{
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
 use rheon_experts::Ways;
 use rheon_experts_ssd::contiguous::{self, Manifest, Progress, Writing};
-use rheon_settings::{Section, Settings};
+use rheon_settings::{self as settings, Section, Settings};
 use serde::{Deserialize, Serialize};
+
+/// An explicit list and directory both select experts.
+#[derive(Debug, thiserror::Error)]
+#[error("migrate.experts and migrate.experts_of name experts both")]
+pub struct ConflictingSelection;
 
 /// A migration of the model's folder.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -58,13 +63,12 @@ impl Default for MigrateSettings {
 }
 
 /// Fails if `settings` hold one that a migration no longer reads, naming what replaced it.
-pub fn check_replaced(settings: &Settings) -> Result<()> {
+pub fn check_replaced(settings: &Settings) -> settings::Result<()> {
     if settings.has("migrate.palette") {
-        return Err(Error::InvalidConfig(
-            "migrate.palette is gone: migrate.encoding names the copy's encoding, such as \"paletted\", or \"plain\" to keep the \
-             source's"
-                .into(),
-        ));
+        return Err(settings::Error::Removed {
+            path: "migrate.palette",
+            reason: "migrate.encoding names the copy's encoding, such as \"paletted\", or \"plain\" to keep the source's",
+        });
     }
     Ok(())
 }
@@ -81,9 +85,7 @@ impl MigrateSettings {
         let key = |&[layer, expert]: &[u16; 2]| ExpertKey { layer, expert };
         let experts = match (&self.experts, &self.experts_of) {
             (Some(_), Some(_)) => {
-                return Err(Error::InvalidConfig(
-                    "migrate.experts and migrate.experts_of name experts both".into(),
-                ));
+                return Err(Error::request(ConflictingSelection));
             }
             (Some(listed), None) => Some(listed.iter().map(key).collect()),
             (None, Some(dir)) => Some(contiguous::experts_of(catalog, dir, ways)?),
@@ -254,7 +256,7 @@ mod tests {
             ..of
         };
         let got = both.writing(&catalog, &Ways::default(), None);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("both"));
+        assert_matches!(got, Err(Error::Request(_)));
     }
 
     #[test]
@@ -278,7 +280,13 @@ mod tests {
             layers.settings().unwrap()
         };
         let got = check_replaced(&given("migrate.palette=true"));
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
+        assert_matches!(
+            got,
+            Err(rheon_settings::Error::Removed {
+                path: "migrate.palette",
+                ..
+            })
+        );
         check_replaced(&given("store.unknown=1")).unwrap();
         check_replaced(&Settings::default()).unwrap();
     }

@@ -27,6 +27,44 @@ use crate::attention::{
     compress_rows, output, picks, window,
 };
 
+/// `DeepSeek` sparse mixer settings, state and passed values.
+#[derive(Debug, thiserror::Error)]
+pub enum AttentionError {
+    /// A window must hold at least one row.
+    #[error("a window of no rows")]
+    Window,
+    /// A token state was given to an attention layer.
+    #[error("an attention handed the n-grams' state")]
+    TokenState,
+    /// The layer expects ungrouped rows.
+    #[error("rows of a state of groups")]
+    Rows,
+    /// The layer expects compressed groups.
+    #[error("groups of a state of rows")]
+    Groups,
+    /// The window state is absent.
+    #[error("an attention of no states")]
+    MissingWindow,
+    /// The compressed entries are absent.
+    #[error("an attention without its entries")]
+    Entries,
+    /// The selected indices were not passed.
+    #[error("an attention without picks")]
+    Picks,
+    /// The state, parameters and passed values do not agree.
+    #[error("a DeepSeek-V4.1 attention of {params:?} given other states, weights or values")]
+    Inputs {
+        /// Operation settings.
+        params: Box<SparseParams>,
+    },
+    /// Index weights and settings must occur together.
+    #[error("an index's settings without its weights")]
+    Index,
+    /// No candidate list was passed.
+    #[error("an index without its candidates")]
+    Candidates,
+}
+
 /// What a DeepSeek-V4.1 keeps of a sequence, of each part: its n-grams' last ids, a layer's window, or a source's entries and keys
 /// (one to one, or of groups).
 pub type SparseState = Either<Recurrent, Either<Rows, Pooled>>;
@@ -81,8 +119,8 @@ impl SparseParams {
 
     /// Its window's state.
     pub fn window_state(&self) -> Result<RowsParams> {
-        let window = NonZeroUsize::new(self.window)
-            .ok_or_else(|| Error::InvalidConfig("a window of no rows".into()))?;
+        let window =
+            NonZeroUsize::new(self.window).ok_or_else(|| Error::request(AttentionError::Window))?;
         Ok(RowsParams {
             tensors: vec![self.rows(self.write.head)],
             window: Some(window),
@@ -207,9 +245,7 @@ fn arm<B: Backend>(
 ) -> Result<Or<Held<'_, B, Rows>, Held<'_, B, Pooled>>> {
     match held.split() {
         Or::Second(held) => Ok(held.split()),
-        Or::First(_) => Err(Error::InvalidConfig(
-            "an attention handed the n-grams' state".into(),
-        )),
+        Or::First(_) => Err(Error::contract(AttentionError::TokenState)),
     }
 }
 
@@ -220,7 +256,7 @@ fn rows_of<'a, B: Backend>(
     (uses.iter_mut())
         .map(|held| match arm(held.reborrow())? {
             Or::First(rows) => Ok(rows),
-            Or::Second(_) => Err(Error::InvalidConfig("rows of a state of groups".into())),
+            Or::Second(_) => Err(Error::contract(AttentionError::Rows)),
         })
         .collect()
 }
@@ -232,7 +268,7 @@ fn pooled_of<'a, B: Backend>(
     (uses.iter_mut())
         .map(|held| match arm(held.reborrow())? {
             Or::Second(pooled) => Ok(pooled),
-            Or::First(_) => Err(Error::InvalidConfig("groups of a state of rows".into())),
+            Or::First(_) => Err(Error::contract(AttentionError::Groups)),
         })
         .collect()
 }
@@ -331,7 +367,7 @@ impl Sparse {
         let t = params.write.dtype;
         let (window_uses, rest) = states
             .split_first_mut()
-            .ok_or_else(|| Error::InvalidConfig("an attention of no states".into()))?;
+            .ok_or_else(|| Error::contract(AttentionError::MissingWindow))?;
         let mut held = rows_of(window_uses)?;
         let places: Vec<_> = held.iter().map(|h| h.at).collect();
         let rows: usize = places.iter().map(|at| at.rows).sum();
@@ -373,7 +409,7 @@ impl Sparse {
         if params.reads_entries() {
             let uses = rest
                 .first_mut()
-                .ok_or_else(|| Error::InvalidConfig("an attention without its entries".into()))?;
+                .ok_or_else(|| Error::contract(AttentionError::Entries))?;
             let mut source = Source::of(uses, params.write.ratio)?;
             if let Some(made) = weights.source.as_ref().filter(|_| params.source) {
                 source.write::<Q>(b, batch, &params.write, (made, &weights.frequencies), x)?;
@@ -387,7 +423,7 @@ impl Sparse {
                     .reads
                     .first()
                     .copied()
-                    .ok_or_else(|| Error::InvalidConfig("an attention without picks".into()))?,
+                    .ok_or_else(|| Error::contract(AttentionError::Picks))?,
             };
             let sources = [
                 PickedSource::ascending(&window_sources, (&window_picks, params.window)),
@@ -479,9 +515,9 @@ impl<B: SparseOps<Q>, Q: QuantFormat> Mixer<B, Q> for Sparse {
         if fits && weighed && passing == params.passing() {
             Ok(())
         } else {
-            Err(Error::InvalidConfig(format!(
-                "a DeepSeek-V4.1 attention of {params:?} given other states, weights or values"
-            )))
+            Err(Error::request(AttentionError::Inputs {
+                params: Box::new(params.clone()),
+            }))
         }
     }
 
@@ -580,9 +616,7 @@ fn index<B: SparseOps<Q>, Q: QuantFormat>(
         (Some(index), Some(weights)) => (index, weights),
         (None, None) => return Ok(None),
         _ => {
-            return Err(Error::InvalidConfig(
-                "an index's settings without its weights".into(),
-            ));
+            return Err(Error::contract(AttentionError::Index));
         }
     };
     let allowed = match p.candidates {
@@ -590,7 +624,7 @@ fn index<B: SparseOps<Q>, Q: QuantFormat>(
             *passed
                 .reads
                 .last()
-                .ok_or_else(|| Error::InvalidConfig("an index without its candidates".into()))?,
+                .ok_or_else(|| Error::contract(AttentionError::Candidates))?,
         ),
         _ => None,
     };

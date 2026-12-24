@@ -20,6 +20,154 @@ use super::{
 };
 use crate::{DraftLayout, Layout, ProductsOf, Uses, Work, part_number};
 
+/// Declaration, ordering and state requirements of a decoder spec.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum ResolveError {
+    /// The description does not yet have a row type.
+    #[error("a spec whose rows' type isn't known yet")]
+    Unresolved,
+    /// Experts require routing settings.
+    #[error("a spec of experts without their routes")]
+    Routes,
+    /// The row type cannot be inferred.
+    #[error(
+        "the rows' type: the spec says none, and these tensors hold neither of its ends' tables; say it with `Spec::rows`"
+    )]
+    RowType,
+    /// The activation row is invalid.
+    #[error("rows of {hidden} values of {dtype:?}")]
+    Rows {
+        /// Hidden width.
+        hidden: usize,
+        /// Element type.
+        dtype: DType,
+    },
+    /// The residual shortcut is missing.
+    #[error("a spec without its shortcut")]
+    Shortcut,
+    /// The ends are missing.
+    #[error("a spec without its ends")]
+    Ends,
+    /// The final merge is missing.
+    #[error("a spec without its last merge")]
+    Last,
+    /// The draft lacks its final merge.
+    #[error("a layer that guesses without its last merge")]
+    DraftMerge,
+    /// A draft part cannot name its own states or pass values.
+    #[error(
+        "part {part} of a layer that guesses names states or passes values: its states are its own"
+    )]
+    DraftState {
+        /// Part index in the description.
+        part: usize,
+    },
+    /// Only mixers can name states.
+    #[error("part {at}, of kind {kind:?}, is given states: only a mixer's are")]
+    Kind {
+        /// Requested index.
+        at: usize,
+        /// Kind of the offending part.
+        kind: PartKind,
+    },
+    /// The part uses a state twice.
+    #[error("part {at} uses state `{name}` twice")]
+    Repeated {
+        /// Requested index.
+        at: usize,
+        /// Name in the input.
+        name: String,
+    },
+    /// Two parts write the same state.
+    #[error("state `{name}` written by two parts")]
+    Writers {
+        /// Name in the input.
+        name: String,
+    },
+    /// The part cannot read its private state.
+    #[error("part {part} reads a state of its own, which it can only write")]
+    OwnRead {
+        /// Part index in the description.
+        part: u16,
+    },
+    /// A named state has no writer.
+    #[error("part {part} uses state `{name}`, which no part writes")]
+    NoWriter {
+        /// Part index in the description.
+        part: u16,
+        /// Name in the input.
+        name: String,
+    },
+    /// A state is read before its writer runs.
+    #[error("part {part} reads state `{name}` in the step before its writer runs")]
+    EarlyRead {
+        /// Part index in the description.
+        part: u16,
+        /// Name in the input.
+        name: String,
+    },
+    /// A value is read before it is written.
+    #[error("part {part} reads value `{name}`, which no part before it writes")]
+    ValueRead {
+        /// Part index in the description.
+        part: u16,
+        /// Name in the input.
+        name: String,
+    },
+    /// A value has several writers.
+    #[error("value `{name}` written twice")]
+    ValueWritten {
+        /// Name in the input.
+        name: String,
+    },
+    /// Only mixers can pass step values.
+    #[error("part {part}, of kind {kind:?}, passes values of the step")]
+    Passing {
+        /// Part index in the description.
+        part: u16,
+        /// Kind of the offending part.
+        kind: PartKind,
+    },
+    /// The state index space is exhausted.
+    #[error("state index {at} exceeds the index space")]
+    States {
+        /// Requested index.
+        at: usize,
+    },
+    /// The value index space is exhausted.
+    #[error("value index {at} exceeds the index space")]
+    Values {
+        /// Requested index.
+        at: usize,
+    },
+    /// The declaration does not describe experts.
+    #[error("a part of experts that runs declaration {at}, of another kind")]
+    NotExperts {
+        /// Requested index.
+        at: u32,
+    },
+    /// An expert declaration has several runs.
+    #[error(
+        "declaration {at} of experts runs twice; experts that run in several passes aren't built"
+    )]
+    Shared {
+        /// Requested index.
+        at: u32,
+    },
+    /// A declaration has no entry name.
+    #[error("declaration {at} without the name of its entry into the streams")]
+    Entry {
+        /// Requested index.
+        at: usize,
+    },
+    /// Two expert declarations use the same layer.
+    #[error("two declarations of experts numbered {layer}")]
+    Duplicate {
+        /// Layer index.
+        layer: u16,
+    },
+}
+
 /// A spec, resolved: the parts it runs as the decoder's layout, the declaration each runs, which part writes each state, the numbers of
 /// its named states and values, the weights its products use, and its settings. It knows no backend; loading borrows it.
 pub struct Resolved<C: Choices> {
@@ -184,9 +332,9 @@ impl<C: Choices> Resolved<C> {
 
     /// Its rows, once their type is known.
     pub fn activations(&self) -> Result<Activations> {
-        let dtype = self.rows.ok_or_else(|| {
-            Error::InvalidConfig("a spec whose rows' type isn't known yet".into())
-        })?;
+        let dtype = self
+            .rows
+            .ok_or_else(|| Error::contract(ResolveError::Unresolved))?;
         Ok(Activations {
             dtype,
             width: self.hidden,
@@ -195,8 +343,7 @@ impl<C: Choices> Resolved<C> {
 
     /// How rows are routed to its experts. Fails for a spec that doesn't say.
     pub fn routes(&self) -> Result<&RoutesOf<C>> {
-        (self.routes.as_ref())
-            .ok_or_else(|| Error::InvalidConfig("a spec of experts without their routes".into()))
+        (self.routes.as_ref()).ok_or_else(|| Error::request(ResolveError::Routes))
     }
 
     /// The type of its rows: the one the spec says, or else the one `format` reads the first of its ends' tables that `source` holds
@@ -209,17 +356,11 @@ impl<C: Choices> Resolved<C> {
         let (hidden, prefix) = (self.hidden, self.within());
         let dtype = match self.rows {
             Some(dtype) => dtype,
-            None => (self.ends.stored_rows(format, source, prefix, hidden)?).ok_or_else(|| {
-                Error::InvalidConfig(
-                    "the rows' type: the spec says none, and these tensors hold neither of its ends' tables; say it with `Spec::rows`"
-                        .into(),
-                )
-            })?,
+            None => (self.ends.stored_rows(format, source, prefix, hidden)?)
+                .ok_or_else(|| Error::request(ResolveError::RowType))?,
         };
         if hidden == 0 || !dtype.is_float() {
-            return Err(Error::InvalidConfig(format!(
-                "rows of {hidden} values of {dtype:?}"
-            )));
+            return Err(Error::mismatch(ResolveError::Rows { hidden, dtype }));
         }
         Ok(dtype)
     }
@@ -389,10 +530,15 @@ impl<C: Choices> Spec<C> {
     /// part, or read in the step before its writer runs, or a state of a part's own that it reads; for a value read before it is
     /// written, or written twice; or for more parts than the decoder numbers, or states or values than a `u16` does.
     pub fn resolve(self) -> Result<Resolved<C>> {
-        let missing = |what: &str| Error::InvalidConfig(format!("a spec without its {what}"));
-        let shortcut = self.shortcut.ok_or_else(|| missing("shortcut"))?;
-        let ends = self.ends.ok_or_else(|| missing("ends"))?;
-        let last = self.last.ok_or_else(|| missing("last merge"))?;
+        let shortcut = self
+            .shortcut
+            .ok_or_else(|| Error::request(ResolveError::Shortcut))?;
+        let ends = self
+            .ends
+            .ok_or_else(|| Error::request(ResolveError::Ends))?;
+        let last = self
+            .last
+            .ok_or_else(|| Error::request(ResolveError::Last))?;
         let drafted = self.draft.iter().flat_map(|draft| &draft.declared);
         check_entries(&self.declared)?;
         check_experts(self.declared.iter().chain(drafted), self.routes.is_some())?;
@@ -496,9 +642,7 @@ impl<C: Choices> Drafted<C> {
     /// trunk's, the waiting row's after them. Fails for a part that names a state or passes values, or unless its first part alone
     /// reads the past, over pairs of its own ([`DraftLayout::check`]).
     fn resolve(self, parts: usize, states: usize) -> Result<ResolvedDraft<C>> {
-        let last = (self.last).ok_or_else(|| {
-            Error::InvalidConfig("a layer that guesses without its last merge".into())
-        })?;
+        let last = (self.last).ok_or_else(|| Error::request(ResolveError::DraftMerge))?;
         check_entries(&self.declared)?;
 
         // Its states are its own, so none is named; nor is a value, which no part of it passes.
@@ -508,10 +652,9 @@ impl<C: Choices> Drafted<C> {
             named || run.passed != Passed::default()
         };
         if let Some(at) = runs.iter().position(names) {
-            return Err(Error::InvalidConfig(format!(
-                "part {} of a layer that guesses names states or passes values: its states are its own",
-                parts + at
-            )));
+            return Err(Error::request(ResolveError::DraftState {
+                part: parts + at,
+            }));
         }
         let mut numbering = Numbering::from(states);
         let (mut layout, mut declared, mut ran) = (Layout::new(), Vec::new(), BTreeSet::new());
@@ -555,9 +698,7 @@ fn taken(runs: Vec<Run>, first: usize) -> Result<Vec<Taken>> {
             (PartKind::Mixer | PartKind::Tokens, None) => vec![UsedState::own()],
             (PartKind::Feed | PartKind::Experts, None) => Vec::new(),
             (kind, Some(_)) => {
-                return Err(Error::InvalidConfig(format!(
-                    "part {at}, of kind {kind:?}, is given states: only a mixer's are"
-                )));
+                return Err(Error::request(ResolveError::Kind { at, kind }));
             }
         };
         let mut named = BTreeSet::new();
@@ -565,9 +706,10 @@ fn taken(runs: Vec<Run>, first: usize) -> Result<Vec<Taken>> {
             if let StateRef::Named(name) = &used.state
                 && !named.insert(name)
             {
-                return Err(Error::InvalidConfig(format!(
-                    "part {at} uses state `{name}` twice"
-                )));
+                return Err(Error::request(ResolveError::Repeated {
+                    at,
+                    name: name.to_owned(),
+                }));
             }
         }
         Ok(Taken {
@@ -629,9 +771,9 @@ impl Numbering {
                     .insert(name.clone(), state_number(self.next + n)?)
                     .is_some()
             {
-                return Err(Error::InvalidConfig(format!(
-                    "state `{name}` written by two parts"
-                )));
+                return Err(Error::request(ResolveError::Writers {
+                    name: name.to_owned(),
+                }));
             }
         }
         Ok(())
@@ -648,20 +790,20 @@ impl Numbering {
         }
 
         let StateRef::Named(name) = &used.state else {
-            return Err(Error::InvalidConfig(format!(
-                "part {part} reads a state of its own, which it can only write"
-            )));
+            return Err(Error::request(ResolveError::OwnRead { part }));
         };
         let state = *self.states.get(name).ok_or_else(|| {
-            Error::InvalidConfig(format!(
-                "part {part} uses state `{name}`, which no part writes"
-            ))
+            Error::request(ResolveError::NoWriter {
+                part,
+                name: name.to_owned(),
+            })
         })?;
         // A part reads the step's rows of a state only after its writer; what is kept, whenever.
         if used.effect == Effect::ReadsStep && usize::from(state) >= self.next {
-            return Err(Error::InvalidConfig(format!(
-                "part {part} reads state `{name}` in the step before its writer runs"
-            )));
+            return Err(Error::request(ResolveError::EarlyRead {
+                part,
+                name: name.to_owned(),
+            }));
         }
         Ok(StateUse {
             state,
@@ -672,9 +814,10 @@ impl Numbering {
     /// The number of value `name`, which part `part` reads. Fails for one that no part before it writes.
     fn read(&self, part: u16, name: &str) -> Result<u16> {
         (self.values.0.get(name).copied()).ok_or_else(|| {
-            Error::InvalidConfig(format!(
-                "part {part} reads value `{name}`, which no part before it writes"
-            ))
+            Error::request(ResolveError::ValueRead {
+                part,
+                name: name.into(),
+            })
         })
     }
 
@@ -683,9 +826,9 @@ impl Numbering {
         let values = &mut self.values.0;
         let at = value_number(values.len())?;
         if values.insert(name.into(), at).is_some() {
-            return Err(Error::InvalidConfig(format!(
-                "value `{name}` written twice"
-            )));
+            return Err(Error::request(ResolveError::ValueWritten {
+                name: name.into(),
+            }));
         }
         Ok(at)
     }
@@ -702,9 +845,7 @@ fn work<C: Choices>(
 ) -> Result<Work<Uses, (), StateUse>> {
     let kind = run.part.kind;
     if kind != PartKind::Mixer && run.passed != Passed::default() {
-        return Err(Error::InvalidConfig(format!(
-            "part {part}, of kind {kind:?}, passes values of the step"
-        )));
+        return Err(Error::request(ResolveError::Passing { part, kind }));
     }
     let states = (run.states.iter())
         .map(|used| numbering.state(part, used))
@@ -745,12 +886,12 @@ const fn written(state: u16) -> StateUse {
 
 /// State `at`'s number. Fails past what a `u16` numbers.
 fn state_number(at: usize) -> Result<u16> {
-    u16::try_from(at).map_err(|_| Error::InvalidConfig("more states than a u16 numbers".into()))
+    u16::try_from(at).map_err(|_| Error::request(ResolveError::States { at }))
 }
 
 /// Value `at`'s number. Fails past what a `u16` numbers.
 fn value_number(at: usize) -> Result<u16> {
-    u16::try_from(at).map_err(|_| Error::InvalidConfig("more values than a u16 numbers".into()))
+    u16::try_from(at).map_err(|_| Error::request(ResolveError::Values { at }))
 }
 
 /// The part of experts that runs declaration `at` of `declared`, numbered in the store as declared; `ran`, those run so far. Fails for
@@ -761,14 +902,10 @@ fn experts_run<C: Choices>(
     ran: &mut BTreeSet<u32>,
 ) -> Result<Work<Uses, (), StateUse>> {
     let Some(Declaration::Experts(experts)) = declared.get(at as usize) else {
-        return Err(Error::InvalidConfig(format!(
-            "a part of experts that runs declaration {at}, of another kind"
-        )));
+        return Err(Error::request(ResolveError::NotExperts { at }));
     };
     if !ran.insert(at) {
-        return Err(Error::InvalidConfig(format!(
-            "declaration {at} of experts runs twice; experts that run in several passes aren't built"
-        )));
+        return Err(Error::request(ResolveError::Shared { at }));
     }
     Ok(Work::Experts(
         experts.key,
@@ -789,9 +926,7 @@ fn check_entries<C: Choices>(declared: &[Declaration<C>]) -> Result<()> {
         .into_iter()
         .position(|entry| entry.is_some_and(Option::is_none))
     {
-        Some(at) => Err(Error::InvalidConfig(format!(
-            "declaration {at} without the name of its entry into the streams"
-        ))),
+        Some(at) => Err(Error::request(ResolveError::Entry { at })),
         None => Ok(()),
     }
 }
@@ -805,15 +940,12 @@ fn check_experts<'d, C: Choices>(
     let mut keys = BTreeSet::new();
     for experts in declared.filter_map(Declaration::experts) {
         if !routed {
-            return Err(Error::InvalidConfig(
-                "a spec without its routes of its experts".into(),
-            ));
+            return Err(Error::request(ResolveError::Routes));
         }
         if !keys.insert(experts.key) {
-            return Err(Error::InvalidConfig(format!(
-                "two declarations of experts numbered {}",
-                experts.key
-            )));
+            return Err(Error::request(ResolveError::Duplicate {
+                layer: experts.key,
+            }));
         }
     }
     Ok(())

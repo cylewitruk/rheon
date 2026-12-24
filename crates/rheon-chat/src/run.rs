@@ -18,8 +18,8 @@ use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
 
 use crate::{
-    Cause, Conversation, Encoded, Error, Event, Format, Limits, Plain, Reader, Region, Result,
-    Settings, ToolChoice, tool::permitted,
+    Cause, ConfigError, Conversation, Encoded, Error, Event, Format, Limits, Plain, Reader, Region,
+    RequestError, Result, Settings, ToolChoice, tool::permitted,
 };
 
 /// How a request asks for tokens to be chosen; what it leaves out comes from the checkpoint.
@@ -77,27 +77,25 @@ impl Default for Defaults {
 impl Defaults {
     /// The defaults of the checkpoint in `folder`: its `generation_config.json`, its end tokens falling back to `fallback`'s.
     pub fn from_folder(folder: &Path, fallback: Fallback<'_>) -> Result<Self> {
-        let wrong = |what: String| Error::Request(format!("generation_config.json: {what}"));
-        let engine = |error: rheon_core::Error| Error::Request(error.to_string());
-        let generation = settings(folder, "generation_config.json")
-            .map_err(engine)?
-            .unwrap_or(Value::Null);
+        let wrong = |key, value: &Value| ConfigError::Sampling {
+            key,
+            value: Box::new(value.clone()),
+        };
+        let generation = settings(folder, "generation_config.json")?.unwrap_or(Value::Null);
         let defaults = Self::default();
-        let float = |key: &str, default: f32| -> Result<f32> {
+        let float = |key: &'static str, default: f32| -> Result<f32> {
             match &generation[key] {
                 Value::Null => Ok(default),
                 #[expect(clippy::cast_possible_truncation, reason = "sampling settings in f32")]
                 value => value
                     .as_f64()
                     .map(|x| x as f32)
-                    .ok_or_else(|| wrong(format!("{key} is {value}"))),
+                    .ok_or_else(|| wrong(key, value).into()),
             }
         };
         let do_sample = match &generation["do_sample"] {
             Value::Null => defaults.do_sample,
-            value => value
-                .as_bool()
-                .ok_or_else(|| wrong(format!("do_sample is {value}")))?,
+            value => value.as_bool().ok_or_else(|| wrong("do_sample", value))?,
         };
         let top_k = match &generation["top_k"] {
             Value::Null => defaults.top_k,
@@ -105,7 +103,7 @@ impl Defaults {
                 value
                     .as_u64()
                     .and_then(|k| u32::try_from(k).ok())
-                    .ok_or_else(|| wrong(format!("top_k is {value}")))?,
+                    .ok_or_else(|| wrong("top_k", value))?,
             ),
         };
         Ok(Self {
@@ -114,7 +112,7 @@ impl Defaults {
             top_p: float("top_p", defaults.top_p)?,
             top_k,
             min_p: float("min_p", defaults.min_p)?,
-            ends: ends_after(folder, &generation, fallback).map_err(engine)?,
+            ends: ends_after(folder, &generation, fallback)?,
         })
     }
 
@@ -354,12 +352,10 @@ pub fn prepare_raw<F: Format>(format: &F, prompt: &Raw, request: &Request) -> Re
         Raw::Ids(ids) => ids.clone(),
     };
     if ids.is_empty() {
-        return Err(Error::Request("the prompt is empty".into()));
+        return Err(RequestError::EmptyPrompt.into());
     }
     if let Some(id) = ids.iter().find(|&&id| !tokens.contains(id)) {
-        return Err(Error::Request(format!(
-            "the prompt's id {id} isn't in the vocabulary"
-        )));
+        return Err(RequestError::Token(*id).into());
     }
     let encoded = Encoded {
         prefix: ids.len(),
@@ -734,17 +730,17 @@ fn tool_limits<F: Format>(
     let (choice, parallel) = (&request.tool_choice, request.parallel_tool_calls);
     if tools.is_empty() {
         if !matches!(choice, ToolChoice::Auto | ToolChoice::None) {
-            return Err(Error::Request(
-                "a tool choice other than `auto` or `none` with no tools offered".into(),
-            ));
+            return Err(RequestError::NoTools.into());
         }
         return Ok(None);
     }
     permitted(choice, tools)?;
     if !format.holds(choice, parallel) {
-        return Err(Error::Request(format!(
-            "tool_choice {choice:?} with parallel_tool_calls {parallel}, which this family can't hold"
-        )));
+        return Err(RequestError::Choice {
+            choice: choice.clone(),
+            parallel,
+        }
+        .into());
     }
     format.limits(encoded, choice, tools, parallel)
 }
