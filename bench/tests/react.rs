@@ -93,10 +93,10 @@ fn recorded(slots: u32) -> Vec<Line> {
     lines(&recording)
 }
 
-/// `live` replayed on a store of `slots`, its clock reacting: its predicted time per token.
-fn predicted(live: &[Line], slots: u32) -> Tokens {
+/// `live` replayed on a store of `slots` at `pace`: its predicted time per token.
+fn predicted(live: &[Line], slots: u32, pace: Pace) -> Tokens {
     let (store, recording) = store(slots);
-    let replayed = reads::replay(live, &store, (Pace::Reacting, PATIENCE), &recording);
+    let replayed = reads::replay(live, &store, (pace, PATIENCE), &recording);
     assert!(replayed.complete(), "{:?}", replayed.divergence);
     assert_eq!(replayed.woken, 0);
     reads::tokens(&replayed.marks).unwrap()
@@ -106,28 +106,70 @@ fn predicted(live: &[Line], slots: u32) -> Tokens {
 /// alone spread up to 15% there.
 const CHANGE: f64 = 0.5;
 
+/// How often it is tried. A busy host stretches some runs' sleeps more than others', which spoils a try; a prediction that is wrong is
+/// wrong every time.
+const TRIES: usize = 5;
+
 /// `predicted` goes the way `live` does, and is within [`CHANGE`] of it.
 fn close(predicted: f64, live: f64) -> bool {
     predicted.signum() == live.signum() && (predicted - live).abs() <= live.abs() * CHANGE
 }
 
+/// What one try finds, replaying at `pace`: how many milliseconds a token takes more with little room than with room for every expert, live,
+/// then as each run's replay under the other's store predicts it.
+fn change(pace: Pace) -> Change {
+    let (all, few) = (recorded(ALL), recorded(FEW));
+    let [all_ms, few_ms] = [&all, &few].map(|lines| {
+        let tokens = reads::tokens(lines).unwrap();
+        assert_eq!(tokens.tokens, usize::from(TOKENS));
+        tokens.mean_ms
+    });
+    Change {
+        all_ms,
+        live: few_ms - all_ms,
+        from_all: predicted(&all, FEW, pace).mean_ms - all_ms,
+        from_few: few_ms - predicted(&few, ALL, pace).mean_ms,
+    }
+}
+
+/// What [`change`] finds.
+#[derive(Debug)]
+struct Change {
+    /// With room for every expert, live.
+    all_ms: f64,
+    live: f64,
+    from_all: f64,
+    from_few: f64,
+}
+
+impl Change {
+    /// Whether both predictions are close to the live change, which is large: little room misses often, and each miss waits a read.
+    fn predicted(&self) -> bool {
+        self.live > self.all_ms * 0.4
+            && close(self.from_all, self.live)
+            && close(self.from_few, self.live)
+    }
+}
+
 #[test]
 fn a_reacting_replay_predicts_the_change_in_time_per_token_under_another_store() {
-    let (all, few) = (recorded(ALL), recorded(FEW));
-    let [all_ms, few_ms] = [&all, &few].map(|lines| reads::tokens(lines).unwrap().mean_ms);
-    assert_eq!(
-        [&all, &few].map(|lines| reads::tokens(lines).unwrap().tokens),
-        [usize::from(TOKENS); 2]
-    );
-    // Little room misses often, and each miss waits a read: the two runs are far apart.
-    let live = few_ms - all_ms;
-    assert!(live > all_ms * 0.4, "{all_ms} against {few_ms}");
+    let mut spoiled = Vec::new();
+    for _ in 0..TRIES {
+        let change = change(Pace::Reacting);
+        if change.predicted() {
+            return;
+        }
+        spoiled.push(change);
+    }
+    panic!("no try predicted the change: {spoiled:#?}");
+}
 
-    // From the run with every expert held, the run with little room; and the other way.
-    let more = predicted(&all, FEW).mean_ms - all_ms;
-    let less = predicted(&few, ALL).mean_ms - few_ms;
-    assert!(close(more, live), "{more} ms a token more, live {live}");
-    assert!(close(less, -live), "{less} ms a token less, live {live}");
+/// Trying again lets no wrong prediction through: a clock that doesn't react keeps the recorded times, however busy the host is, so it
+/// predicts no change.
+#[test]
+fn a_replay_that_does_not_react_predicts_no_change() {
+    let change = change(Pace::Recorded);
+    assert!(!change.predicted(), "{change:?}");
 }
 
 #[test]
