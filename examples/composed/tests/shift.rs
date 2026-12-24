@@ -9,7 +9,7 @@ use rheon::{
     decoder::spec::{Composed, GatedSpec},
     ir::StepShape,
     layers::{base::NoTerm, ffn::SwigluArithmetic},
-    mixers::{Mixer, Passed},
+    mixers::{Passed, TokenMixer},
     states::{Access, Held, KeptPaired, KeptRows, Place, Rows, State},
 };
 use rheon_testing::{
@@ -112,7 +112,7 @@ fn shift(sequences: &mut [&mut Alone], x: &[Vec<f32>]) -> Vec<u32> {
             })
             .collect();
         let layer = (&matrix, &(), None);
-        <Shift as Mixer<Backend, Dense>>::encode::<NoTerm>(
+        <Shift as TokenMixer<Backend, Dense>>::encode::<NoTerm>(
             &b,
             batch,
             &params,
@@ -196,7 +196,7 @@ fn spec() -> rheon::decoder::spec::Spec<Shifted> {
     let feed = GatedSpec::new(made::INNER, SwigluArithmetic::DEFAULT);
     made::bare().layers(LAYERS, |layer| {
         layer
-            .mixer(ShiftSpec::default(), "shift")
+            .token_mixer(ShiftSpec::default(), "shift")
             .after("input_layernorm");
         layer
             .feed(feed.clone(), "mlp")

@@ -17,8 +17,8 @@ use rheon_layers::{
     ssm::{DeltaArithmetic, DeltaAttention, DeltaParams, DeltaWeights},
 };
 use rheon_mixers::{
-    Mixer, MixerLayer, MixerSlots, Passed, UsedStates, delta_state, one_use, one_use_mut,
-    passes_nothing,
+    Passed, TokenMixer, TokenMixerLayer, TokenMixerSlots, UsedStates, delta_state, one_use,
+    one_use_mut, passes_nothing,
 };
 use rheon_states::{
     Both, Held, Place, Pooled, PooledParams, Recurrent, RecurrentParams, RowTensor, Rows,
@@ -37,7 +37,7 @@ pub use parts::{LatentParts, latent_by_parts};
 
 /// GLM attention settings and recurrent state.
 #[derive(Debug, thiserror::Error)]
-pub enum MixerError {
+pub enum TokenMixerError {
     /// Latent attention needs an index.
     #[error("latent attention without an index")]
     Index,
@@ -143,15 +143,17 @@ impl LatentLayer {
     /// or if its sizes do ([`LatentSpec::check`]).
     pub fn state(&self) -> Result<(RowsParams, PooledParams)> {
         let p = &self.params;
-        let index = p.index.ok_or_else(|| Error::request(MixerError::Index))?;
+        let index = p
+            .index
+            .ok_or_else(|| Error::request(TokenMixerError::Index))?;
         latent_sizes(p.hidden, [p.heads, p.query, p.value, p.latent], &index)?;
 
         let row = |width| RowTensor {
             dtype: p.dtype,
             width,
         };
-        let block =
-            NonZeroUsize::new(index.block).ok_or_else(|| Error::request(MixerError::EmptyBlock))?;
+        let block = NonZeroUsize::new(index.block)
+            .ok_or_else(|| Error::request(TokenMixerError::EmptyBlock))?;
         let latents = RowsParams {
             tensors: vec![row(p.latent)],
             window: None,
@@ -210,7 +212,7 @@ fn latent_sizes(
     fits(&[i.heads, i.dim, hidden]).map_err(Error::request)?;
     fits(&[i.block, i.dim]).map_err(Error::request)?;
     if !i.topk.is_multiple_of(i.block) {
-        return Err(Error::request(MixerError::Block { index: *index }));
+        return Err(Error::request(TokenMixerError::Block { index: *index }));
     }
     Ok(())
 }
@@ -245,7 +247,7 @@ fn writes_own<P: PartialEq + Debug + Clone + Send + Sync + 'static>(
     Ok(())
 }
 
-impl<B, Q> Mixer<B, Q> for Delta
+impl<B, Q> TokenMixer<B, Q> for Delta
 where
     B: DeltaAttention<Q>,
     Q: QuantFormat,
@@ -280,7 +282,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &DeltaLayer,
-        (weights, (), _): MixerLayer<'_, '_, '_, B, Q, Self, T>,
+        (weights, (), _): TokenMixerLayer<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, Recurrent>,
@@ -304,7 +306,7 @@ where
 }
 
 /// None.
-impl<B, Q> MixerSlots<B, Q> for Delta
+impl<B, Q> TokenMixerSlots<B, Q> for Delta
 where
     B: DeltaAttention<Q>,
     Q: QuantFormat,
@@ -319,7 +321,7 @@ where
     }
 }
 
-impl<B, Q> Mixer<B, Q> for Latent
+impl<B, Q> TokenMixer<B, Q> for Latent
 where
     B: LatentParts<Q>,
     Q: QuantFormat,
@@ -354,7 +356,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &LatentLayer,
-        (weights, (), _): MixerLayer<'_, '_, '_, B, Q, Self, T>,
+        (weights, (), _): TokenMixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, Both<Rows, Pooled>>,
@@ -381,7 +383,7 @@ where
 }
 
 /// None.
-impl<B, Q> MixerSlots<B, Q> for Latent
+impl<B, Q> TokenMixerSlots<B, Q> for Latent
 where
     B: LatentParts<Q>,
     Q: QuantFormat,
@@ -410,12 +412,12 @@ pub fn latent_cache<'a, B: CopyRows>(
     // The kept latents and pooled keys where they are once their moves are recorded, beside the step's; the index's keys and
     // gates of the unfinished block, at most a block's, where they were.
     let [(latents, next_latents)] = <[_; 1]>::try_from(rows.into_written(backend, batch)?)
-        .map_err(|_| Error::contract(MixerError::Latents))?;
+        .map_err(|_| Error::contract(TokenMixerError::Latents))?;
     let (keys, gates) = (pooled.unfinished_of(0)?, pooled.unfinished_of(1)?);
     let kept_pooled = pooled.kept;
     let (raw, completed) = pooled.into_written_each(backend, batch)?;
     let [next_keys, next_gates] =
-        <[_; 2]>::try_from(raw).map_err(|_| Error::contract(MixerError::Unfinished))?;
+        <[_; 2]>::try_from(raw).map_err(|_| Error::contract(TokenMixerError::Unfinished))?;
     let (pooled_keys, next_pooled) = match completed.and_then(|pooled| pooled.into_iter().next()) {
         Some((kept, next)) => (kept, Some(next)),
         None => (kept_pooled.pooled_of(0).collect(), None),

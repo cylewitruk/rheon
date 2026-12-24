@@ -25,7 +25,7 @@ use rheon_experts_ssd::{
     contiguous::{self, Manifest, Progress},
 };
 use rheon_layers::moe::{Pick, Score};
-use rheon_mixers::Mixer;
+use rheon_mixers::TokenMixer;
 use rheon_predict::{Gate, Order};
 use rheon_settings::{self as settings, Sections, Settings};
 use rheon_states::States;
@@ -270,7 +270,7 @@ where
     M: decoder::Model<Config: Clone>,
     E: ExpertPart<B, M::Quant>,
     Decoder<M, B, E>: Drive<B, Config = M::Config, State = States<B, KeptOf<M, B>>>,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     M::Ends: Ends<B, M::Quant>,

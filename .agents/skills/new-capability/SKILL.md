@@ -13,7 +13,7 @@ bytes. Name the piece for its behavior. Keep model-specific constants and orders
 | Change | Where to work |
 | ---- | ---- |
 | Op or variant | Family module of `rheon-layers`, CPU reference in `rheon-backend-cpu`, device implementations in backends |
-| Mixer, residual or decoder part | `rheon-mixers`, `rheon_layers::residual` or `rheon-decoder` |
+| Token mixer, residual or decoder part | `rheon-mixers`, `rheon_layers::residual` or `rheon-decoder` |
 | Composed piece, route, rank agreement or exactness claim | Read [composed pieces](references/composed-pieces.md) for the relevant traits and proofs |
 | Replaceable engine strategy | A crate and a public slot. A setting that configures a piece is a value |
 | Builder choice | Implement its factory in `rheon::builder::{store, guesser, link, placement}` and supply settings. See [outside choices](../../../crates/rheon/tests/choices.rs) |

@@ -38,7 +38,7 @@ pub struct Alone;
 impl Model for Alone {
     type Config = ();
     type Quant = Dense;
-    type Mixer = Probe;
+    type TokenMixer = Probe;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = Plain;

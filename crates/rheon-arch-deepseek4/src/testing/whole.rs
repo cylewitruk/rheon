@@ -12,7 +12,7 @@ use rheon_core::{
 };
 use rheon_decoder::{
     Layout, Work,
-    spec::{LoadCx, LoadMixer as _, OpenTables, build_shared},
+    spec::{LoadCx, LoadTokenMixer as _, OpenTables, build_shared},
 };
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{

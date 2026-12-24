@@ -267,7 +267,7 @@ where
 fn spec<C, R, W, E>(c: &Config) -> Spec<C>
 where
     C: Choices<
-            Mixer = Made,
+            TokenMixer = Made,
             Experts = RoutedExperts<Swiglu, R, W, E>,
             Shortcut = Plain,
             Ends = Table,
@@ -283,7 +283,7 @@ where
 fn spec_of<C, R, W, E>(c: &Config, experts: &ExpertsSpec<GatedSpec>) -> Spec<C>
 where
     C: Choices<
-            Mixer = Made,
+            TokenMixer = Made,
             Experts = RoutedExperts<Swiglu, R, W, E>,
             Shortcut = Plain,
             Ends = Table,
@@ -293,7 +293,7 @@ where
     E: 'static,
 {
     bare(c).layers(c.layers, |layer| {
-        layer.mixer(attention(c), "attn").after("attn_norm");
+        layer.token_mixer(attention(c), "attn").after("attn_norm");
         layer.experts(experts.clone(), "").after("feed_norm");
     })
 }
@@ -367,7 +367,7 @@ fn by_hand<W: testing::Routing<Backend, Dense>>(source: &TensorFile) -> Stepped 
 fn composed<C, R, W, E>(spec: Spec<C>, source: &TensorFile) -> Result<Stepped>
 where
     C: Choices<
-            Mixer = Made,
+            TokenMixer = Made,
             Feed = Gated,
             Tokens = NoTokens,
             Join = NoDraft,
@@ -754,7 +754,7 @@ fn experts_without_a_folder_arent_read_from_disks() {
 fn reordered(c: &Config, keys: [u16; 2]) -> Spec<Landing> {
     let mut spec = bare::<Landing, _, _, _>(c);
     let layers = spec.declare_layers(c.layers, |layer| {
-        layer.mixer(attention(c), "attn").after("attn_norm");
+        layer.token_mixer(attention(c), "attn").after("attn_norm");
     });
     for (at, (layer, key)) in layers.iter().zip(keys).enumerate() {
         let name = format!("layers.{at}");
@@ -805,7 +805,7 @@ fn a_feed_beside_experts_adds_to_theirs() {
     let alone = composed(spec::<Landing, _, _, _>(&c), &file).unwrap();
     let beside = |file: &TensorFile| {
         let spec = bare::<Landing, _, _, _>(&c).layers(c.layers, |layer| {
-            layer.mixer(attention(&c), "attn").after("attn_norm");
+            layer.token_mixer(attention(&c), "attn").after("attn_norm");
             layer
                 .experts(experts(&c), "")
                 .beside(gated(&c), "shared")

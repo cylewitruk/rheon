@@ -24,7 +24,7 @@ use rheon_layers::{
 };
 use rheon_mixers::Or;
 
-use crate::{Config, ConfigError, FeedKind, LayerKind, Mixer, hash};
+use crate::{Config, ConfigError, FeedKind, LayerKind, TokenMixer, hash};
 
 /// Qwen4 composition and the selected decoder choices.
 #[derive(Debug, thiserror::Error)]
@@ -59,7 +59,7 @@ pub type Route = Packed<Softmax, Best, OfScores>;
 /// Qwen4 with experts' pieces: gated delta or indexed attention, routed experts by route `R` beside a shared one scaled by its gate,
 /// run as `W` says where routes stay on the device, gated streams, table ends, n-grams and a join of the layer that guesses.
 pub type Qwen4Choices<R = Route, W = Listed> = Composed<
-    Mixer,
+    TokenMixer,
     Scaled<Gated>,
     GatedStreams,
     Table<Copied>,
@@ -70,7 +70,7 @@ pub type Qwen4Choices<R = Route, W = Listed> = Composed<
 
 /// Dense Qwen4's: the same, but a gated feed in place of experts, and no n-grams.
 pub type DenseChoices =
-    Composed<Mixer, Gated, GatedStreams, Table<Copied>, NoTokens, StreamJoin, NoExperts>;
+    Composed<TokenMixer, Gated, GatedStreams, Table<Copied>, NoTokens, StreamJoin, NoExperts>;
 
 /// A Qwen4 with experts on backend `B`, with weights in format `Q`, whose experts come from store `S`, built of its spec, its n-gram
 /// tables in memory or of rows `H` that the host gathers.
@@ -93,7 +93,12 @@ pub type Qwen4Plain<B, Q> = Built<DenseChoices, B, Q, ()>;
 
 /// What differs between Qwen4's models: its routed one's choices ([`Qwen4Choices`]) and its dense one's ([`DenseChoices`]).
 pub trait Follows:
-    Choices<Mixer = Mixer, Shortcut = GatedStreams, Ends = Table<Copied>, Join = StreamJoin> + Sized
+    Choices<
+        TokenMixer = TokenMixer,
+        Shortcut = GatedStreams,
+        Ends = Table<Copied>,
+        Join = StreamJoin,
+    > + Sized
 {
     /// What follows a mixer, described: the same for every layer.
     type After: Clone;
@@ -347,7 +352,9 @@ fn spec_of<C: Follows>(c: &Config, home: Home, drafted: Drafted) -> Result<Spec<
             let Some(Some((mixer, under))) = mixers.next() else {
                 return;
             };
-            layer.mixer(mixer, under).after("attn_hyper_connection");
+            layer
+                .token_mixer(mixer, under)
+                .after("attn_hyper_connection");
             C::follows(layer, &after).after("mlp_hyper_connection");
         })
         .last("hyper_connection_mixer")
@@ -365,7 +372,7 @@ fn spec_of<C: Follows>(c: &Config, home: Home, drafted: Drafted) -> Result<Spec<
             spec = spec.draft(stream_join(c), Name::root(DRAFT), |draft| {
                 draft.layer("layers.0", |layer| {
                     layer
-                        .mixer(shifted, "self_attn")
+                        .token_mixer(shifted, "self_attn")
                         .after("attn_hyper_connection");
                     C::follows(layer, &after).after("mlp_hyper_connection");
                 });

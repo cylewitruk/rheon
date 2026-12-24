@@ -17,7 +17,7 @@ use rheon_core::{
     ir::{Effect, StateUse},
 };
 use rheon_decoder::spec::Named as _;
-use rheon_decoder::spec::{InMemory, LoadCx, LoadMixer as _, LoadTokens, agree, tree};
+use rheon_decoder::spec::{InMemory, LoadCx, LoadTokenMixer as _, LoadTokens, agree, tree};
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
     attn::{Frequencies, Weighting},

@@ -4,7 +4,7 @@ For the full contract see [composition](../../../../docs/design/composition.md#m
 [the outside example](../../../../examples/composed/src/lib.rs). Keep the builder independent of each new piece.
 
 - **Describe and load.** Implement `Describe` for the piece. Its backend-independent description names tensors and
-  tables (`Named`, `Named::tables`) and implements its slot's loader (`LoadMixer`, `LoadFeed`, `LoadShortcut`, `LoadEnds`,
+  tables (`Named`, `Named::tables`) and implements its slot's loader (`LoadTokenMixer`, `LoadFeed`, `LoadShortcut`, `LoadEnds`,
   `LoadTokens` or `LoadJoin`). Reuse `LoadCx` even when a family still loads other pieces by hand.
 - **Check the slot's extra requirements.** Attention has separate loaders for keys, reading, head norms and rotation.
   Token parts use `TokensChoice`. Check `NamedJoin` for the draft residual, `NamedShortcut` for a distinct last merge

@@ -1,6 +1,10 @@
 //! What reads the past.
 //!
-//! A [`Mixer`] says what a layer calculates of its rows and of a [`State`]. [`Attention`] is the ready-made one, which is made of
+//! A typical layer of a model does two things: it moves information between tokens, and it transforms each token by itself. A [`TokenMixer`]
+//! does the first: attention, which looks back at earlier tokens, or a recurrent layer, which keeps a memory of them. (The second is a
+//! feed-forward block, or routed experts.) Here a mixer is always one of tokens; what mixes the streams of a residual is another thing.
+//!
+//! It says what a layer calculates of its rows and of a [`State`]. [`Attention`] is the ready-made one, which is made of
 //! choices. Two kinds in one model are [`Either`], or [`Same`] if they share a state.
 
 #![forbid(unsafe_code)]
@@ -18,8 +22,8 @@ pub use attention::{
     NoNorms, NoRotation, PartialRotary, RmsHeads, RmsHeadsWeights, Rotary, Rotation, Which,
 };
 pub use back::{
-    AttentionBackError, HeadNormsBack, KeysBack, KeysLayer, LayerBack, MadeGrads, MixerBack,
-    NormAgain, NormBack, Remade, RotationBack, StatesBack, Turn, WrittenGrads,
+    AttentionBackError, HeadNormsBack, KeysBack, KeysLayer, LayerBack, MadeGrads, NormAgain,
+    NormBack, Remade, RotationBack, StatesBack, TokenMixerBack, Turn, WrittenGrads,
 };
 pub use delta::{DeltaLayerError, GatedDelta, GatedDeltaLayer, delta_state};
 pub use indexed::{Indexed, IndexedError, IndexedParams, IndexedTerms, IndexedWeights};
@@ -45,7 +49,7 @@ use rheon_states::{Held, State};
 
 /// Layer state, values passed between layers and mixer kind.
 #[derive(Debug, thiserror::Error)]
-pub enum MixerError {
+pub enum TokenMixerError {
     /// The layer requires exactly one state.
     #[error("a layer of one state, given {count}")]
     States {
@@ -63,10 +67,10 @@ pub enum MixerError {
     Kind,
 }
 
-/// A layer as [`Mixer::encode`] takes it: its weights, its terms, and where its terms keep what their backward reads, if anywhere.
-pub type MixerLayer<'a, 'r, 'k, B, Q, M, T> = (
-    &'a <M as Mixer<B, Q>>::Weights,
-    &'a <M as Mixer<B, Q>>::Terms<&'r <T as Term<B>>::Record>,
+/// A layer as [`TokenMixer::encode`] takes it: its weights, its terms, and where its terms keep what their backward reads, if anywhere.
+pub type TokenMixerLayer<'a, 'r, 'k, B, Q, M, T> = (
+    &'a <M as TokenMixer<B, Q>>::Weights,
+    &'a <M as TokenMixer<B, Q>>::Terms<&'r <T as Term<B>>::Record>,
     Option<&'k RefCell<Keep<B>>>,
 );
 
@@ -109,7 +113,7 @@ pub fn one_use_mut<T>(uses: &mut [T]) -> Result<&mut T> {
 }
 
 fn several(count: usize) -> Error {
-    Error::request(MixerError::States { count })
+    Error::request(TokenMixerError::States { count })
 }
 
 /// Fails unless `passing` is none, for a layer that passes no values of the step.
@@ -117,16 +121,17 @@ pub fn passes_nothing(passing: Passing) -> Result<()> {
     if passing == Passing::NONE {
         Ok(())
     } else {
-        Err(Error::request(MixerError::Passing { passing }))
+        Err(Error::request(TokenMixerError::Passing { passing }))
     }
 }
 
-/// What reads the past, with weights in format `Q`.
+/// What reads the past, attention or a recurrent layer, with weights in format `Q`: the part of a layer that moves information between
+/// tokens.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't run on `{B}` with weights in format `{Q}`",
-    label = "this doesn't implement `Mixer<{B}, {Q}>`"
+    label = "this doesn't implement `TokenMixer<{B}, {Q}>`"
 )]
-pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
+pub trait TokenMixer<B: Backend, Q: QuantFormat>: 'static {
     /// Sizes and settings.
     type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
     /// What it keeps of a sequence.
@@ -163,7 +168,7 @@ pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        layer: MixerLayer<'_, '_, '_, B, Q, Self, T>,
+        layer: TokenMixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, Self::State>,
@@ -172,12 +177,12 @@ pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
     ) -> Result<()>;
 }
 
-impl<B, Q, A, C> Mixer<B, Q> for Either<A, C>
+impl<B, Q, A, C> TokenMixer<B, Q> for Either<A, C>
 where
     B: Backend,
     Q: QuantFormat,
-    A: Mixer<B, Q>,
-    C: Mixer<B, Q>,
+    A: TokenMixer<B, Q>,
+    C: TokenMixer<B, Q>,
 {
     type Params = Or<A::Params, C::Params>;
     type State = Either<A::State, C::State>;
@@ -221,7 +226,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        (weights, terms, keep): MixerLayer<'_, '_, '_, B, Q, Self, T>,
+        (weights, terms, keep): TokenMixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, Self::State>,
@@ -258,12 +263,12 @@ where
 /// Two kinds of mixers that keep the same, so that one may read what the other wrote.
 pub struct Same<A, C>(PhantomData<(A, C)>);
 
-impl<B, Q, A, C> Mixer<B, Q> for Same<A, C>
+impl<B, Q, A, C> TokenMixer<B, Q> for Same<A, C>
 where
     B: Backend,
     Q: QuantFormat,
-    A: Mixer<B, Q>,
-    C: Mixer<B, Q, State = A::State>,
+    A: TokenMixer<B, Q>,
+    C: TokenMixer<B, Q, State = A::State>,
 {
     type Params = Or<A::Params, C::Params>;
     type State = A::State;
@@ -300,7 +305,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        (weights, terms, keep): MixerLayer<'_, '_, '_, B, Q, Self, T>,
+        (weights, terms, keep): TokenMixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, Self::State>,
@@ -323,10 +328,11 @@ where
 }
 
 /// The terms of a layer of one of two kinds, `A` or `C`.
-type ArmTerms<B, Q, A, C, R> = Or<<A as Mixer<B, Q>>::Terms<R>, <C as Mixer<B, Q>>::Terms<R>>;
+type ArmTerms<B, Q, A, C, R> =
+    Or<<A as TokenMixer<B, Q>>::Terms<R>, <C as TokenMixer<B, Q>>::Terms<R>>;
 
-/// A [`Mixer`] that names its terms' slots, for term files, in one order for a layer and its effects ([`SlotVisit`]).
-pub trait MixerSlots<B: Backend, Q: QuantFormat>: Mixer<B, Q> {
+/// A [`TokenMixer`] that names its terms' slots, for term files, in one order for a layer and its effects ([`SlotVisit`]).
+pub trait TokenMixerSlots<B: Backend, Q: QuantFormat>: TokenMixer<B, Q> {
     /// Visits each of `terms`' slots that a layer of `params` and `weights`, using its states as `effects` say, runs a product for, by
     /// name.
     fn slots<R: Send + Sync>(
@@ -337,12 +343,12 @@ pub trait MixerSlots<B: Backend, Q: QuantFormat>: Mixer<B, Q> {
     ) -> Result<()>;
 }
 
-impl<B, Q, A, C> MixerSlots<B, Q> for Either<A, C>
+impl<B, Q, A, C> TokenMixerSlots<B, Q> for Either<A, C>
 where
     B: Backend,
     Q: QuantFormat,
-    A: MixerSlots<B, Q>,
-    C: MixerSlots<B, Q>,
+    A: TokenMixerSlots<B, Q>,
+    C: TokenMixerSlots<B, Q>,
 {
     /// The loaded arm's, without a segment of their own.
     fn slots<R: Send + Sync>(
@@ -355,12 +361,12 @@ where
     }
 }
 
-impl<B, Q, A, C> MixerSlots<B, Q> for Same<A, C>
+impl<B, Q, A, C> TokenMixerSlots<B, Q> for Same<A, C>
 where
     B: Backend,
     Q: QuantFormat,
-    A: MixerSlots<B, Q>,
-    C: MixerSlots<B, Q, State = A::State>,
+    A: TokenMixerSlots<B, Q>,
+    C: TokenMixerSlots<B, Q, State = A::State>,
 {
     /// The loaded arm's, without a segment of their own.
     fn slots<R: Send + Sync>(
@@ -384,8 +390,8 @@ fn either_slots<B, Q, A, C, R>(
 where
     B: Backend,
     Q: QuantFormat,
-    A: MixerSlots<B, Q>,
-    C: MixerSlots<B, Q>,
+    A: TokenMixerSlots<B, Q>,
+    C: TokenMixerSlots<B, Q>,
     R: Send + Sync,
 {
     let terms = terms.get_or_insert_with(|| match weights {
@@ -406,8 +412,8 @@ fn borrow_either<B, Q, A, C, R>(
 where
     B: Backend,
     Q: QuantFormat,
-    A: Mixer<B, Q>,
-    C: Mixer<B, Q>,
+    A: TokenMixer<B, Q>,
+    C: TokenMixer<B, Q>,
     R: Send + Sync,
 {
     terms.map(|terms| match terms {
@@ -427,8 +433,8 @@ fn check_either<B, Q, A, C, T>(
 where
     B: Backend,
     Q: QuantFormat,
-    A: Mixer<B, Q>,
-    C: Mixer<B, Q>,
+    A: TokenMixer<B, Q>,
+    C: TokenMixer<B, Q>,
     T: Term<B>,
 {
     match (params, weights, terms) {
@@ -456,5 +462,5 @@ const fn arms<'t, F, S>(
 }
 
 fn mixed() -> Error {
-    Error::request(MixerError::Kind)
+    Error::request(TokenMixerError::Kind)
 }

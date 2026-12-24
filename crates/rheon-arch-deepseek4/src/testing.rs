@@ -86,7 +86,7 @@ pub fn authors_cuts() -> Vec<usize> {
 /// What each layer's attention of `layout` uses, in order.
 pub fn attention_uses(layout: &Layout) -> impl Iterator<Item = &Uses> {
     layout.iter().filter_map(|work| match work {
-        Work::Mixer(uses) => Some(uses),
+        Work::TokenMixer(uses) => Some(uses),
         _ => None,
     })
 }

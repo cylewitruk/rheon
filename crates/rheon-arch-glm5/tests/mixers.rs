@@ -22,8 +22,8 @@ use rheon_decoder::spec::Difference;
 use rheon_decoder::{
     NoFeed,
     spec::{
-        Compared, Composed, Desc, LoadCx, LoadMixer, Name, Named as _, PlainSpec, Spec, TableSpec,
-        Value, agree, tree,
+        Compared, Composed, Desc, LoadCx, LoadTokenMixer, Name, Named as _, PlainSpec, Spec,
+        TableSpec, Value, agree, tree,
     },
 };
 use rheon_layers::base::load::LoadError;
@@ -181,7 +181,7 @@ fn the_index_gate_is_read_apart_and_unquantized() {
         .layers(2, |declaring| {
             let described = mixers::attention(&c, layer).unwrap();
             declaring
-                .mixer(described, "self_attn")
+                .token_mixer(described, "self_attn")
                 .after("input_layernorm");
             layer += 1;
         });
@@ -199,7 +199,7 @@ fn the_index_gate_is_read_apart_and_unquantized() {
     let backend = Backend::new();
     let mut cx = cx(&backend, &format, made.tensors(), &c);
     let latent = LatentSpec::of(&c).unwrap();
-    LoadMixer::<_, _, Latent>::load(&latent, &mut cx, &attention_of(1)).unwrap();
+    LoadTokenMixer::<_, _, Latent>::load(&latent, &mut cx, &attention_of(1)).unwrap();
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn states_are_one_written_use_of_each_kind() {
     for layer in [0, 1] {
         let described = mixers::attention(&c, layer).unwrap();
         let states =
-            |uses: &[StateUse]| LoadMixer::<_, _, Attention>::states(&described, &cx, uses);
+            |uses: &[StateUse]| LoadTokenMixer::<_, _, Attention>::states(&described, &cx, uses);
 
         // One use, written: the layer's own state.
         let want = match described {
@@ -299,9 +299,9 @@ fn descriptions_made_directly_are_checked_before_loading() {
     ];
     for spec in deltas {
         assert_matches!(spec.check(), Err(Error::Request(_)), "{spec:?}");
-        let loaded = LoadMixer::<_, _, Delta>::load(&spec, &mut cx, "delta");
+        let loaded = LoadTokenMixer::<_, _, Delta>::load(&spec, &mut cx, "delta");
         assert_matches!(loaded.err(), Some(Error::Request(_)), "{spec:?}");
-        let states = LoadMixer::<_, _, Delta>::states(&spec, &cx, &writes);
+        let states = LoadTokenMixer::<_, _, Delta>::states(&spec, &cx, &writes);
         assert_matches!(states, Err(Error::Request(_)), "{spec:?}");
     }
 
@@ -330,15 +330,15 @@ fn descriptions_made_directly_are_checked_before_loading() {
     ];
     for spec in latents {
         assert_matches!(spec.check(HIDDEN), Err(Error::Request(_)), "{spec:?}");
-        let loaded = LoadMixer::<_, _, Latent>::load(&spec, &mut cx, "latent");
+        let loaded = LoadTokenMixer::<_, _, Latent>::load(&spec, &mut cx, "latent");
         assert_matches!(loaded.err(), Some(Error::Request(_)), "{spec:?}");
-        let states = LoadMixer::<_, _, Latent>::states(&spec, &cx, &writes);
+        let states = LoadTokenMixer::<_, _, Latent>::states(&spec, &cx, &writes);
         assert_matches!(states, Err(Error::Request(_)), "{spec:?}");
     }
 
     // An index that leaves out each row's unfinished block isn't supported.
     let untailed = index(|i| i.tail = false);
-    let loaded = LoadMixer::<_, _, Latent>::load(&untailed, &mut cx, "latent");
+    let loaded = LoadTokenMixer::<_, _, Latent>::load(&untailed, &mut cx, "latent");
     assert_matches!(loaded.err(), Some(Error::Capability(_)));
 }
 

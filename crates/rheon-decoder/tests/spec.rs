@@ -51,7 +51,7 @@ fn names(spec: &Spec<Dense>) -> Vec<(String, Option<String>)> {
         .declarations()
         .iter()
         .map(|declaration| match declaration {
-            Declaration::Mixer(declared) => (&declared.name, &declared.entry),
+            Declaration::TokenMixer(declared) => (&declared.name, &declared.entry),
             Declaration::Feed(declared) => (&declared.name, &declared.entry),
             Declaration::Experts(declared) => (&declared.name, &declared.entry),
             Declaration::Tokens(declared) => (&declared.name, &declared.entry),
@@ -71,7 +71,7 @@ fn an_ordinary_model_declares_each_layers_weights_and_runs_each_once() {
         })
         .layers(3, |layer| {
             layer
-                .mixer(attention(), "self_attn")
+                .token_mixer(attention(), "self_attn")
                 .after("input_layernorm");
             layer.feed(feed(), "mlp").after("post_attention_layernorm");
         })
@@ -118,7 +118,7 @@ fn layers_declared_once_run_twice_share_their_weights_and_not_their_states() {
     let mut spec = Spec::<Dense>::new(HIDDEN);
     let layers = spec.declare_layers(2, |layer| {
         layer
-            .mixer(attention(), "self_attn")
+            .token_mixer(attention(), "self_attn")
             .after("input_layernorm");
         layer.feed(feed(), "mlp").after("post_attention_layernorm");
     });
@@ -135,7 +135,9 @@ fn layers_declared_once_run_twice_share_their_weights_and_not_their_states() {
     assert!((0..4).all(|run| at(run) == at(run + 4)));
 
     // Every mixer's run has its states by default, a state of its own, pass after pass.
-    let mixers = runs.iter().filter(|run| run.part.kind() == PartKind::Mixer);
+    let mixers = runs
+        .iter()
+        .filter(|run| run.part.kind() == PartKind::TokenMixer);
     assert!(mixers.clone().count() == 4 && mixers.into_iter().all(|run| run.states.is_none()));
 }
 
@@ -149,7 +151,7 @@ fn what_a_layer_names_its_parts_use_and_pass_is_kept_by_every_run_of_it() {
     };
     let mut spec = Spec::<Dense>::new(HIDDEN).layers(1, |layer| {
         layer
-            .mixer(attention(), "self_attn")
+            .token_mixer(attention(), "self_attn")
             .after("input_layernorm")
             .uses(reads.clone())
             .passes(writes.clone());
@@ -157,7 +159,7 @@ fn what_a_layer_names_its_parts_use_and_pass_is_kept_by_every_run_of_it() {
     });
     let layers = spec.declare_layers(1, |layer| {
         layer
-            .mixer(attention(), "self_attn")
+            .token_mixer(attention(), "self_attn")
             .after("input_layernorm")
             .uses(reads.clone())
             .passes(writes.clone());
@@ -184,12 +186,12 @@ fn what_a_layer_names_its_parts_use_and_pass_is_kept_by_every_run_of_it() {
 #[test]
 fn declarations_of_equal_pieces_stay_apart() {
     let mut spec = Spec::<Dense>::new(HIDDEN);
-    let first = spec.declare_mixer(attention(), "a", "a_norm");
-    let second = spec.declare_mixer(attention(), "b", "b_norm");
+    let first = spec.declare_token_mixer(attention(), "a", "a_norm");
+    let second = spec.declare_token_mixer(attention(), "b", "b_norm");
     assert_ne!(first, second);
 
     // Equal descriptions, two declarations, each run as itself.
-    let [Declaration::Mixer(a), Declaration::Mixer(b)] = spec.declarations() else {
+    let [Declaration::TokenMixer(a), Declaration::TokenMixer(b)] = spec.declarations() else {
         panic!("two mixers");
     };
     assert_eq!(a.piece, b.piece);
@@ -203,7 +205,7 @@ fn declarations_of_equal_pieces_stay_apart() {
 #[test]
 fn a_part_run_alone_keeps_the_states_and_values_it_is_given() {
     let mut spec = Spec::<Dense>::new(HIDDEN);
-    let mixer = spec.declare_mixer(attention(), "self_attn", "input_layernorm");
+    let mixer = spec.declare_token_mixer(attention(), "self_attn", "input_layernorm");
     let feed = spec.declare_feed(feed(), "mlp", "post_attention_layernorm");
 
     // A mixer reading another part's state and writing a value; a feed reading it, as Gemma's per-layer input would be read, which
@@ -229,7 +231,7 @@ fn a_part_run_alone_keeps_the_states_and_values_it_is_given() {
 fn layers_declared_in_groups_are_numbered_on() {
     let ordinary = |layer: &mut Layer<'_, Dense>| {
         layer
-            .mixer(attention(), "self_attn")
+            .token_mixer(attention(), "self_attn")
             .after("input_layernorm");
     };
     let mut spec = Spec::<Dense>::new(HIDDEN)
@@ -271,7 +273,7 @@ fn ends_keep_both_names_tied_or_not_and_a_head_may_be_from_the_root() {
 fn a_declaration_of_another_spec_is_refused() {
     let mut own = Spec::<Dense>::new(HIDDEN);
     let mut other = Spec::<Dense>::new(HIDDEN);
-    let foreign = other.declare_mixer(attention(), "self_attn", "input_layernorm");
+    let foreign = other.declare_token_mixer(attention(), "self_attn", "input_layernorm");
     let layers = other.declare_layers(1, |layer| {
         layer.feed(feed(), "mlp");
     });

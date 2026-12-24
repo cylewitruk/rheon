@@ -8,7 +8,8 @@ use rheon_core::{
 use rheon_decoder::{
     ExactPiece,
     spec::{
-        Compared, Describe, LoadCx, LoadMixer, Named, Value, exact, joined, named, pooled_index,
+        Compared, Describe, LoadCx, LoadTokenMixer, Named, Value, exact, joined, named,
+        pooled_index,
     },
 };
 use rheon_layers::{
@@ -24,7 +25,7 @@ use rheon_states::{PooledParams, RecurrentParams, RowsParams};
 use serde_json::json;
 
 use super::{
-    Delta, DeltaLayer, Latent, LatentLayer, LatentParts, MixerError, delta_sizes, latent_sizes,
+    Delta, DeltaLayer, Latent, LatentLayer, LatentParts, TokenMixerError, delta_sizes, latent_sizes,
 };
 use crate::{AttentionKind, Choices, Config};
 
@@ -127,7 +128,9 @@ impl LatentSpec {
     /// That of a model of `config`, its weights as its profile chooses them ([`Choices`]). Fails without an index.
     pub fn of(config: &Config) -> Result<Self> {
         let l = &config.latent;
-        let index = l.index.ok_or_else(|| Error::request(MixerError::Index))?;
+        let index = l
+            .index
+            .ok_or_else(|| Error::request(TokenMixerError::Index))?;
         Ok(Self {
             heads: l.heads,
             query: l.query,
@@ -146,7 +149,7 @@ impl LatentSpec {
         let sizes = [self.heads, self.query, self.value, self.latent];
         latent_sizes(hidden, sizes, &self.index)?;
         if !self.index.tail {
-            return Err(Error::capability(MixerError::Tail));
+            return Err(Error::capability(TokenMixerError::Tail));
         }
         Ok(())
     }
@@ -221,14 +224,14 @@ impl Named for LatentSpec {
 fn writes_one(uses: &[StateUse]) -> Result<()> {
     let effect = one_use(uses)?.effect;
     if effect != Effect::Writes {
-        return Err(Error::request(MixerError::Written { effect }));
+        return Err(Error::request(TokenMixerError::Written { effect }));
     }
     Ok(())
 }
 
 /// Its own, which it writes. Its ranks are read off its low-rank products' matrices, each apart; its decays are exponentiated, and
 /// its convolutions turned to be read tap by tap, on the host.
-impl<B: DeltaAttention<Q>, Q: QuantFormat> LoadMixer<B, Q, Delta> for DeltaSpec {
+impl<B: DeltaAttention<Q>, Q: QuantFormat> LoadTokenMixer<B, Q, Delta> for DeltaSpec {
     fn states<T: TensorSource>(
         &self,
         cx: &LoadCx<'_, B, Q, T>,
@@ -287,7 +290,7 @@ impl<B: DeltaAttention<Q>, Q: QuantFormat> LoadMixer<B, Q, Delta> for DeltaSpec 
 
 /// Its own, which it writes. Its query's rank is read off its matrix, and checked against the description's if it has one; each
 /// head's key and value maps are rows of one matrix; its index's gate is read as stored, never quantized.
-impl<B: LatentParts<Q>, Q: QuantFormat> LoadMixer<B, Q, Latent> for LatentSpec {
+impl<B: LatentParts<Q>, Q: QuantFormat> LoadTokenMixer<B, Q, Latent> for LatentSpec {
     fn states<T: TensorSource>(
         &self,
         cx: &LoadCx<'_, B, Q, T>,
@@ -332,7 +335,7 @@ impl<B: LatentParts<Q>, Q: QuantFormat> LoadMixer<B, Q, Latent> for LatentSpec {
         let q_a = name("q_a_proj");
         let rank = l.rank(&q_a, hidden)?;
         if let Some(want) = self.query_rank.filter(|want| *want != rank) {
-            return Err(Error::mismatch(MixerError::Rank {
+            return Err(Error::mismatch(TokenMixerError::Rank {
                 name: q_a,
                 rank,
                 want,

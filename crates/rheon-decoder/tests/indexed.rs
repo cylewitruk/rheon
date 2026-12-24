@@ -37,7 +37,7 @@ type Layer = Attention<Grouped, Indexed, Softmax, NoNorms, NoRotation>;
 impl Model for Picked {
     type Config = u16;
     type Quant = Dense;
-    type Mixer = Layer;
+    type TokenMixer = Layer;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = Plain;
@@ -49,7 +49,9 @@ impl Model for Picked {
             state,
             effect: Effect::Writes,
         };
-        Ok((0..*layers).map(|l| Work::Mixer(used(l).into())).collect())
+        Ok((0..*layers)
+            .map(|l| Work::TokenMixer(used(l).into()))
+            .collect())
     }
 }
 
@@ -161,7 +163,7 @@ fn toy_with(layers: u16, index: PooledIndex, state: &PooledParams) -> Result<Toy
     };
     let parts = (0..layers).map(|l| {
         let (uses, params, weights) = work(l);
-        Part::mixer(uses, params, weights, PlainWeights { norm: ones() })
+        Part::token_mixer(uses, params, weights, PlainWeights { norm: ones() })
     });
     let state = |_| (Grouped::state(&ATTEND, None).unwrap(), state.clone());
     let embedding = Arc::new(matrix(VOCAB, HIDDEN, 7));

@@ -15,7 +15,7 @@ use rheon_layers::{
     },
     base::{GroupedLinear, NormParams, Product, SlotVisit, Term, load::u32s},
 };
-use rheon_mixers::{KeysCx, Mixer, MixerLayer, MixerSlots, Or, Passed, UsedStates};
+use rheon_mixers::{KeysCx, Or, Passed, TokenMixer, TokenMixerLayer, TokenMixerSlots, UsedStates};
 use rheon_states::{
     Either, Held, Place, Pooled, PooledParams, Recurrent, RecurrentParams, RowTensor, Rows,
     RowsParams, State,
@@ -326,7 +326,7 @@ fn queries<B: SparseOps<Q>, Q: QuantFormat>(
 }
 
 impl Sparse {
-    /// The heads' values of a layer of `params` and `weights`, for all sequences of a step, as [`Mixer::encode`] reads them, turned
+    /// The heads' values of a layer of `params` and `weights`, for all sequences of a step, as [`TokenMixer::encode`] reads them, turned
     /// back: `[rows, heads · head]`, before the grouped output.
     pub fn heads<B: SparseOps<Q>, Q: QuantFormat>(
         b: &B,
@@ -480,7 +480,7 @@ impl Sparse {
     }
 }
 
-impl<B: SparseOps<Q>, Q: QuantFormat> Mixer<B, Q> for Sparse {
+impl<B: SparseOps<Q>, Q: QuantFormat> TokenMixer<B, Q> for Sparse {
     type Params = SparseParams;
     type State = SparseState;
     type Weights = SparseWeights<B::Matrix, B>;
@@ -525,7 +525,7 @@ impl<B: SparseOps<Q>, Q: QuantFormat> Mixer<B, Q> for Sparse {
         b: &B,
         batch: &mut B::Batch,
         params: &SparseParams,
-        (weights, (), _): MixerLayer<'_, '_, '_, B, Q, Self, T>,
+        (weights, (), _): TokenMixerLayer<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, SparseState>,
@@ -645,7 +645,7 @@ fn index<B: SparseOps<Q>, Q: QuantFormat>(
     Ok(Some(picked.picks))
 }
 
-impl<B: SparseOps<Q>, Q: QuantFormat> MixerSlots<B, Q> for Sparse {
+impl<B: SparseOps<Q>, Q: QuantFormat> TokenMixerSlots<B, Q> for Sparse {
     fn slots<R: Send + Sync>(
         _: (&SparseParams, &Self::Weights),
         (): &mut (),

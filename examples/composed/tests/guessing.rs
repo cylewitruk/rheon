@@ -205,10 +205,10 @@ fn spec() -> Spec<Newer> {
         })
         .layers(2, |layer| {
             if layers.next() == Some(0) {
-                layer.mixer(Or::First(delta()), "linear_attn")
+                layer.token_mixer(Or::First(delta()), "linear_attn")
             } else {
                 layer.tokens(ngrams(), "ple");
-                layer.mixer(indexed(0), "self_attn")
+                layer.token_mixer(indexed(0), "self_attn")
             }
             .after("attn_hyper_connection");
             follows(layer);
@@ -217,7 +217,7 @@ fn spec() -> Spec<Newer> {
         .within("model")
         .draft(join, Name::root("mtp"), |draft| {
             draft.layer("layers.0", |layer| {
-                (layer.mixer(indexed(1), "self_attn")).after("attn_hyper_connection");
+                (layer.token_mixer(indexed(1), "self_attn")).after("attn_hyper_connection");
                 follows(layer);
             });
             draft.last("hyper_connection_mixer");

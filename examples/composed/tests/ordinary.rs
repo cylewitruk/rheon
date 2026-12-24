@@ -51,7 +51,7 @@ fn spec() -> Spec<Ordinary> {
     let feed = GatedSpec::new(made::INNER, SwigluArithmetic::DEFAULT);
     made::bare().layers(LAYERS, |layer| {
         layer
-            .mixer(attention.clone(), "self_attn")
+            .token_mixer(attention.clone(), "self_attn")
             .after("input_layernorm");
         layer
             .feed(feed.clone(), "mlp")

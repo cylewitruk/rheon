@@ -27,8 +27,8 @@ use rheon_layers::{
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer,
     GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, HeadNorms, Indexed, IndexedParams,
-    IndexedWeights, Keys, Mixer, NoNorms, NoRotation, Or, PartialRotary, Reading, RmsHeads,
-    RmsHeadsWeights, Rotary, Rotation, one_use,
+    IndexedWeights, Keys, NoNorms, NoRotation, Or, PartialRotary, Reading, RmsHeads,
+    RmsHeadsWeights, Rotary, Rotation, TokenMixer, one_use,
 };
 use rheon_states::{PooledParams, Recurrent, RecurrentParams, Rows, State};
 
@@ -183,10 +183,10 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> LoadCx<'_, B, Q, T> {
 }
 
 /// The settings of a state that mixer `M` keeps.
-pub type StateParamsOf<M, B, Q> = <<M as Mixer<B, Q>>::State as State<B>>::Params;
+pub type StateParamsOf<M, B, Q> = <<M as TokenMixer<B, Q>>::State as State<B>>::Params;
 
 /// The states of a model of choices `C` on `B` with weights in format `Q`: its mixer's.
-pub type SpecState<C, B, Q> = <<C as Choices>::Mixer as Mixer<B, Q>>::State;
+pub type SpecState<C, B, Q> = <<C as Choices>::TokenMixer as TokenMixer<B, Q>>::State;
 
 /// The settings and weights of the token part that choices `C` run on `B` with weights in `Q`, of rows `H` that the host gathers.
 type TokensLoaded<C, B, Q, H> = (
@@ -197,9 +197,9 @@ type TokensLoaded<C, B, Q, H> = (
 /// How a mixer's description loads mixer `M`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't load `{M}` on `{B}` with weights in format `{Q}`",
-    label = "this doesn't implement `LoadMixer<{B}, {Q}, {M}>`"
+    label = "this doesn't implement `LoadTokenMixer<{B}, {Q}, {M}>`"
 )]
-pub trait LoadMixer<B: Backend, Q: QuantFormat, M: Mixer<B, Q>>: Named {
+pub trait LoadTokenMixer<B: Backend, Q: QuantFormat, M: TokenMixer<B, Q>>: Named {
     /// The settings of each state that a run of it writes, in the order of `uses`, its states: none, one or several. Fails unless it
     /// writes as many as it keeps.
     fn states<T: TensorSource>(
@@ -429,14 +429,14 @@ pub enum LoadedDeclaration<
     H: TableRows = Infallible,
     K: ResidualKind = <C as Choices>::Shortcut,
 > where
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
 {
     /// A mixer's.
-    Mixer(
-        <C::Mixer as Mixer<B, Q>>::Params,
-        <C::Mixer as Mixer<B, Q>>::Weights,
+    TokenMixer(
+        <C::TokenMixer as TokenMixer<B, Q>>::Params,
+        <C::TokenMixer as TokenMixer<B, Q>>::Weights,
         K::Weights<B>,
     ),
     /// A feed's.
@@ -460,7 +460,7 @@ pub type FeedOf<F, B, Q> = (<F as Feed<B, Q>>::Params, <F as Feed<B, Q>>::Weight
 /// tables in memory or of rows `H` that the host gathers.
 pub struct LoadedSpec<C: Choices, B: Backend, Q: QuantFormat, H: TableRows = Infallible>
 where
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Shortcut: ResidualKind,
     C::Ends: Ends<B, Q>,
@@ -470,7 +470,7 @@ where
     /// The rows' type.
     pub dtype: DType,
     /// Each state's settings, by number.
-    pub states: Vec<StateParamsOf<C::Mixer, B, Q>>,
+    pub states: Vec<StateParamsOf<C::TokenMixer, B, Q>>,
     /// Each declaration's, by number.
     pub declarations: Vec<LoadedDeclaration<C, B, Q, H>>,
     /// How parts join the streams.
@@ -496,14 +496,14 @@ type JoinOf<J, B, Q> = (
 /// residual's settings, its join and its last merge.
 pub struct LoadedDraftSpec<C: Choices, B: Backend, Q: QuantFormat, H: TableRows = Infallible>
 where
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Shortcut: ResidualKind,
     C::Join: DraftJoin<B, Q>,
     TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
 {
     /// Each of its states' settings, in order: the waiting row's isn't among them.
-    pub states: Vec<StateParamsOf<C::Mixer, B, Q>>,
+    pub states: Vec<StateParamsOf<C::TokenMixer, B, Q>>,
     /// Each of its declarations', by number.
     pub declarations: Vec<DraftDeclaration<C, B, Q, H>>,
     /// How its parts join its streams.
@@ -529,13 +529,13 @@ where
     Q: QuantFormat,
     T: TensorSource,
     O: OpenTables,
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Shortcut: ResidualKind,
     C::Ends: Ends<B, Q>,
     C::Join: DraftJoin<B, Q>,
     TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
-    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
@@ -608,19 +608,19 @@ fn states_of<C, B, Q, T, O>(
     cx: &LoadCx<'_, B, Q, T>,
     (layout, declared, declarations): (&Layout, &[u32], &[Declaration<C>]),
     numbered: Range<usize>,
-) -> Result<Vec<StateParamsOf<C::Mixer, B, Q>>>
+) -> Result<Vec<StateParamsOf<C::TokenMixer, B, Q>>>
 where
     C: Choices,
     B: Backend,
     Q: QuantFormat,
     T: TensorSource,
     O: OpenTables,
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
-    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
 {
-    let mut states: Vec<Option<StateParamsOf<C::Mixer, B, Q>>> = Vec::new();
+    let mut states: Vec<Option<StateParamsOf<C::TokenMixer, B, Q>>> = Vec::new();
     states.resize_with(numbered.len(), || None);
     let mut put = |state: u16, params| {
         let at = usize::from(state).checked_sub(numbered.start);
@@ -635,7 +635,7 @@ where
     };
     for (work, &at) in layout.iter().zip(declared) {
         let (uses, declared) = match (work, &declarations[at as usize]) {
-            (Work::Mixer(uses), Declaration::Mixer(declared)) => (uses, declared),
+            (Work::TokenMixer(uses), Declaration::TokenMixer(declared)) => (uses, declared),
             (Work::Tokens(used), Declaration::Tokens(declared)) => {
                 put(used.state, declared.piece.state(cx)?)?;
                 continue;
@@ -681,10 +681,10 @@ where
     T: TensorSource,
     O: OpenTables,
     K: ResidualKind,
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
-    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
 {
@@ -693,9 +693,9 @@ where
         entry(cx, &name.full(prefix))
     };
     Ok(match declaration {
-        Declaration::Mixer(declared) => {
+        Declaration::TokenMixer(declared) => {
             let (params, weights) = declared.piece.load(cx, &declared.name.full(prefix))?;
-            LoadedDeclaration::Mixer(params, weights, entered(cx, &declared.entry)?)
+            LoadedDeclaration::TokenMixer(params, weights, entered(cx, &declared.entry)?)
         }
         Declaration::Feed(declared) => {
             let (params, weights) = declared.piece.load(cx, &declared.name.full(prefix))?;
@@ -740,7 +740,7 @@ impl<O: OpenTables> OpenTables for Opening<'_, O> {
 // ---- the pieces there are ----
 
 /// Attention of keys, a reading, norms and a rotation that have descriptions.
-impl<B, Q, K, A, N, R, DK, DA, DN, DR> LoadMixer<B, Q, Attention<K, A, Softmax, N, R>>
+impl<B, Q, K, A, N, R, DK, DA, DN, DR> LoadTokenMixer<B, Q, Attention<K, A, Softmax, N, R>>
     for AttentionSpec<DK, DA, (), DN, DR>
 where
     B: Linear<Q>,
@@ -749,7 +749,7 @@ where
     A: Reading<B, Q>,
     N: HeadNorms<B>,
     R: Rotation<B>,
-    Attention<K, A, Softmax, N, R>: Mixer<
+    Attention<K, A, Softmax, N, R>: TokenMixer<
             B,
             Q,
             Params = AttentionParams<A::Params, (), N::Params, R::Params>,
@@ -1348,14 +1348,14 @@ impl<D: Named> Named for ScaledSpec<D> {
 }
 
 /// The kind's own.
-impl<B, Q, A, C, DA, DC> LoadMixer<B, Q, Either<A, C>> for Or<DA, DC>
+impl<B, Q, A, C, DA, DC> LoadTokenMixer<B, Q, Either<A, C>> for Or<DA, DC>
 where
     B: Backend,
     Q: QuantFormat,
-    A: Mixer<B, Q>,
-    C: Mixer<B, Q>,
-    DA: LoadMixer<B, Q, A>,
-    DC: LoadMixer<B, Q, C>,
+    A: TokenMixer<B, Q>,
+    C: TokenMixer<B, Q>,
+    DA: LoadTokenMixer<B, Q, A>,
+    DC: LoadTokenMixer<B, Q, C>,
 {
     fn states<T: TensorSource>(
         &self,
@@ -1399,11 +1399,11 @@ impl<A: Named, C: Named> Named for Or<A, C> {
 }
 
 /// The convolution is turned to be read tap by tap.
-impl<B, Q> LoadMixer<B, Q, GatedDelta> for GatedDeltaSpec
+impl<B, Q> LoadTokenMixer<B, Q, GatedDelta> for GatedDeltaSpec
 where
     B: Linear<Q>,
     Q: QuantFormat,
-    GatedDelta: Mixer<
+    GatedDelta: TokenMixer<
             B,
             Q,
             Params = GatedDeltaLayer,

@@ -67,8 +67,8 @@ use rheon_decoder::{
     Decoder, DraftJoin, Ends, Feed, NoExperts, TokenPart,
     spec::{
         self, Built, Choices, ComparedChoices, DenseKind, Desc, Describe, Described,
-        DescribesExpert, DraftKind, ExpertsChoice, LoadEnds, LoadFeed, LoadJoin, LoadMixer,
-        LoadShortcut, LoadTokens, Map, Named, NamedJoin, NamedShortcut, Resolved, RouteChoice,
+        DescribesExpert, DraftKind, ExpertsChoice, LoadEnds, LoadFeed, LoadJoin, LoadShortcut,
+        LoadTokenMixer, LoadTokens, Map, Named, NamedJoin, NamedShortcut, Resolved, RouteChoice,
         RouteOn, RoutedExperts, RoutedKind, RowType, Spec, SpecState, TokenPartOf, Value,
     },
 };
@@ -78,7 +78,7 @@ use rheon_layers::{
     moe::{MakeRouted, MoeCombine, Pick, RunsExperts},
     residual::{Residual, ResidualKind},
 };
-use rheon_mixers::Mixer;
+use rheon_mixers::TokenMixer;
 use rheon_predict::{Gate, Order};
 use rheon_settings::Settings;
 
@@ -170,7 +170,7 @@ where
     T: Listed,
     F: Form,
     D: Dir,
-    Desc<C::Mixer>: Named,
+    Desc<C::TokenMixer>: Named,
     Desc<C::Feed>: Named,
     Desc<C::Tokens>: Named,
     Desc<C::Shortcut>: NamedShortcut,
@@ -253,11 +253,11 @@ where
     B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>> + ReadBack,
     Q: FromFiles,
     C: Choices<Experts = NoExperts, Shortcut: ResidualKind, Join: DraftJoin<B, Q>>,
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
     TokenPartOf<C, DiskRows>: TokenPart<B, Q, SpecState<C, B, Q>>,
-    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
@@ -570,7 +570,7 @@ where
     R: RouteChoice,
     W: 'static,
     E: 'static,
-    Desc<C::Mixer>: Named,
+    Desc<C::TokenMixer>: Named,
     Desc<C::Feed>: Named,
     Desc<C::Tokens>: Named,
     Desc<C::Shortcut>: NamedShortcut,
@@ -678,11 +678,11 @@ where
     R: RouteChoice + RouteOn<B, Params: Send + Sync, Weights: Send + Sync>,
     W: MakeRouted<B, Set<K, Q, E>, R>,
     E: RunsExperts<B, Set<K, Q, E>>,
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
     TokenPartOf<C, DiskRows>: TokenPart<B, Q, SpecState<C, B, Q>>,
-    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,

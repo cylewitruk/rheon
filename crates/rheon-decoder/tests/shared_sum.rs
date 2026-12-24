@@ -66,7 +66,7 @@ struct Summed;
 impl Model for Summed {
     type Config = Config;
     type Quant = Dense;
-    type Mixer = Probe;
+    type TokenMixer = Probe;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = Plain;

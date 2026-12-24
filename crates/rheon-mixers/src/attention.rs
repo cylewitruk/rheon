@@ -13,8 +13,8 @@ use rheon_layers::{
 use rheon_states::{Held, State};
 
 use crate::{
-    Grouped, Keys, KeysCx, KeysSlots, Mixer, MixerLayer, MixerSlots, Passed, Reading, ReadingSlots,
-    UsedStates, one_use, one_use_mut, passes_nothing,
+    Grouped, Keys, KeysCx, KeysSlots, Passed, Reading, ReadingSlots, TokenMixer, TokenMixerLayer,
+    TokenMixerSlots, UsedStates, one_use, one_use_mut, passes_nothing,
 };
 
 /// Invalid attention access.
@@ -81,7 +81,7 @@ pub struct AttentionTerms<K, A> {
     pub reading: A,
 }
 
-impl<B, Q, K, A, C, N, R> Mixer<B, Q> for Attention<K, A, C, N, R>
+impl<B, Q, K, A, C, N, R> TokenMixer<B, Q> for Attention<K, A, C, N, R>
 where
     B: Backend,
     Q: QuantFormat,
@@ -142,7 +142,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        (weights, terms, keep): MixerLayer<'_, '_, '_, B, Q, Self, T>,
+        (weights, terms, keep): TokenMixerLayer<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         x: &B::Buffer,
         states: UsedStates<'_, '_, B, Self::State>,
@@ -493,7 +493,7 @@ impl<B: Backend> Rotation<B> for NoRotation {
     }
 }
 
-impl<B, Q, K, A, C, N, R> MixerSlots<B, Q> for Attention<K, A, C, N, R>
+impl<B, Q, K, A, C, N, R> TokenMixerSlots<B, Q> for Attention<K, A, C, N, R>
 where
     B: Backend,
     Q: QuantFormat,

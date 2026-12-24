@@ -19,7 +19,7 @@ use rheon_decoder::{
     spec::{
         self, AttentionSpec, Choices, ComparedChoices as _, Composed, ConcatJoinSpec,
         DescribesShortcut as _, GateUp, GatedSpec, GatedStreamsSpec, GroupedSpec, HeadSizes,
-        HyperSpec, LoadCx, LoadEnds, LoadFeed, LoadMixer, LoadShortcut, Name, NamedJoin as _,
+        HyperSpec, LoadCx, LoadEnds, LoadFeed, LoadShortcut, LoadTokenMixer, Name, NamedJoin as _,
         PlainSpec, Running, Spec, TableSpec, build, joined,
     },
 };
@@ -173,7 +173,7 @@ fn ends() -> TableSpec {
 /// A layer of attention and a feed, each entering the streams by its own word, as DeepSeek-V4.1's layers do.
 fn spec<C>(arithmetic: HyperArithmetic) -> Spec<C>
 where
-    C: Choices<Mixer = Attention, Feed = Gated, Shortcut = HyperConnections, Ends = Table>,
+    C: Choices<TokenMixer = Attention, Feed = Gated, Shortcut = HyperConnections, Ends = Table>,
 {
     spec_of(hyper(arithmetic), &feed())
 }
@@ -181,13 +181,13 @@ where
 /// The same, joined by `hyper`, its feeds `feed`.
 fn spec_of<C>(hyper: HyperSpec, feed: &GatedSpec) -> Spec<C>
 where
-    C: Choices<Mixer = Attention, Feed = Gated, Shortcut = HyperConnections, Ends = Table>,
+    C: Choices<TokenMixer = Attention, Feed = Gated, Shortcut = HyperConnections, Ends = Table>,
 {
     Spec::new(HIDDEN)
         .joins(hyper)
         .ends(ends())
         .layers(LAYERS.into(), |layer| {
-            layer.mixer(attention(0), "attn").after("attn");
+            layer.token_mixer(attention(0), "attn").after("attn");
             layer.feed(feed.clone(), "ffn").after("ffn");
         })
         .last("norm")
@@ -207,7 +207,7 @@ fn guessing(arithmetic: HyperArithmetic, join: ConcatJoinSpec) -> Spec<SideBySid
     let draft = |draft: &mut spec::Drafting<SideBySide>| {
         draft.layer("", |layer| {
             layer
-                .mixer(attention(1), "self_attn")
+                .token_mixer(attention(1), "self_attn")
                 .after("input_layernorm");
             layer.feed(feed(), "mlp").after("post_attention_layernorm");
         });
@@ -298,7 +298,7 @@ struct ByHand;
 impl Model for ByHand {
     type Config = HyperArithmetic;
     type Quant = Dense;
-    type Mixer = Attention;
+    type TokenMixer = Attention;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = HyperConnections;
@@ -308,7 +308,7 @@ impl Model for ByHand {
     /// Attention, writing a state of its own, then a feed, in each layer.
     fn layout(_: &HyperArithmetic) -> rheon_core::Result<Layout> {
         let attention = |state| {
-            Work::Mixer(
+            Work::TokenMixer(
                 StateUse {
                     state,
                     effect: Effect::Writes,
@@ -364,7 +364,7 @@ fn loaded<M>(
 where
     M: Model<
             Quant = Dense,
-            Mixer = Attention,
+            TokenMixer = Attention,
             Feed = Gated,
             Tokens = NoTokens,
             Shortcut = HyperConnections,
@@ -395,11 +395,11 @@ where
             effect: Effect::Writes,
         };
         let attention = attention(0);
-        states.extend(LoadMixer::<_, _, Attention>::states(&attention, &cx, &[used]).unwrap());
+        states.extend(LoadTokenMixer::<_, _, Attention>::states(&attention, &cx, &[used]).unwrap());
         let attended =
-            LoadMixer::<_, _, Attention>::load(&attention, &mut cx, &format!("{at}.attn"));
+            LoadTokenMixer::<_, _, Attention>::load(&attention, &mut cx, &format!("{at}.attn"));
         let (params, weights) = attended.unwrap();
-        parts.push(Part::mixer(
+        parts.push(Part::token_mixer(
             used.into(),
             params,
             weights,
@@ -441,7 +441,7 @@ struct Guessing;
 impl Model for Guessing {
     type Config = HyperArithmetic;
     type Quant = Dense;
-    type Mixer = Attention;
+    type TokenMixer = Attention;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = HyperConnections;
@@ -459,7 +459,7 @@ impl Model for Guessing {
     /// Attention over pairs, writing a state after the trunk's, then a feed.
     fn draft(_: &HyperArithmetic) -> rheon_core::Result<Option<DraftLayout>> {
         Ok(Some(DraftLayout {
-            parts: vec![Work::Mixer(pairs().into()), Work::Feed(())],
+            parts: vec![Work::TokenMixer(pairs().into()), Work::Feed(())],
             waiting: LAYERS + 1,
         }))
     }
@@ -512,10 +512,10 @@ fn guessing_by_hand(arithmetic: HyperArithmetic, file: &TensorFile) -> Decoder<G
 
     let mut cx = LoadCx::new(loader, dtype, HIDDEN);
     let attention = attention(1);
-    let states = LoadMixer::<_, _, Attention>::states(&attention, &cx, &[pairs()]).unwrap();
-    let attended = LoadMixer::<_, _, Attention>::load(&attention, &mut cx, &at("self_attn"));
+    let states = LoadTokenMixer::<_, _, Attention>::states(&attention, &cx, &[pairs()]).unwrap();
+    let attended = LoadTokenMixer::<_, _, Attention>::load(&attention, &mut cx, &at("self_attn"));
     let (params, weights) = attended.unwrap();
-    let attended = Part::mixer(pairs().into(), params, weights, entry("input_layernorm"));
+    let attended = Part::token_mixer(pairs().into(), params, weights, entry("input_layernorm"));
     let (params, weights) = LoadFeed::<_, _, Gated>::load(&feed(), &mut cx, &at("mlp")).unwrap();
     let fed = Part::feed(params, weights, entry("post_attention_layernorm"));
 

@@ -24,7 +24,7 @@ use rheon_layers::{
 };
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Grouped, GroupedTerms,
-    GroupedWeights, Mixer, NoNorms, NoRotation, Or, Same,
+    GroupedWeights, NoNorms, NoRotation, Or, Same, TokenMixer,
 };
 use rheon_states::RowsParams;
 use rheon_testing::cause;
@@ -49,7 +49,7 @@ type Config = Vec<Option<(u16, bool)>>;
 impl Model for Tiny {
     type Config = Config;
     type Quant = Dense;
-    type Mixer = Same<First, Same<Second, Third>>;
+    type TokenMixer = Same<First, Same<Second, Third>>;
     type Feed = Echo;
     type Tokens = NoTokens;
     type Shortcut = Plain;
@@ -59,7 +59,7 @@ impl Model for Tiny {
     fn layout(config: &Config) -> Result<Layout> {
         let used = |&work: &Option<(u16, bool)>| match work {
             None => Work::Feed(()),
-            Some((state, writes)) => Work::Mixer(used(state, writes).into()),
+            Some((state, writes)) => Work::TokenMixer(used(state, writes).into()),
         };
         Ok(config.iter().map(used).collect())
     }
@@ -151,7 +151,7 @@ fn full(used: StateUse, keys: GroupedWeights<Matrix, Backend>) -> Tied {
         norms: (),
         rotation: table(),
     };
-    Work::Mixer((
+    Work::TokenMixer((
         used.into(),
         Or::First(params(())),
         Arc::new(Or::First(weights)),
@@ -174,7 +174,7 @@ fn sliding(
             norms: (),
             rotation: table(),
         };
-        return Work::Mixer((
+        return Work::TokenMixer((
             used.into(),
             Or::Second(Or::First(params)),
             Arc::new(Or::Second(Or::First(weights))),
@@ -187,7 +187,7 @@ fn sliding(
         norms: (),
         rotation: (),
     };
-    Work::Mixer((
+    Work::TokenMixer((
         used.into(),
         Or::Second(Or::Second(params)),
         Arc::new(Or::Second(Or::Second(weights))),
@@ -209,7 +209,7 @@ fn loaded<M>(states: Vec<RowsParams>, works: Vec<WorkOf<M, Backend>>) -> Loaded<
 where
     M: Model<
             Quant = Dense,
-            Mixer = <Tiny as Model>::Mixer,
+            TokenMixer = <Tiny as Model>::TokenMixer,
             Tokens = NoTokens,
             Shortcut = Plain,
             Ends = Table<Copied>,
@@ -430,10 +430,10 @@ fn layers_whose_settings_weights_or_effects_dont_fit_are_refused() {
         vec![full(used(0, true), keys(2, false, Some(3)))],
     ));
     // Settings of one kind and weights of another.
-    let Work::Mixer((own, _, weights)) = writer() else {
+    let Work::TokenMixer((own, _, weights)) = writer() else {
         unreachable!("a mixer");
     };
-    let mixed = Work::Mixer((own, Or::Second(Or::First(params(3))), weights));
+    let mixed = Work::TokenMixer((own, Or::Second(Or::First(params(3))), weights));
     refused(decoder(vec![Some((0, true))], 1, vec![mixed]));
     // A reader before its writer, two writers, and a state that nobody writes.
     refused(decoder(
@@ -464,11 +464,11 @@ fn layers_whose_settings_weights_or_effects_dont_fit_are_refused() {
     }
     // Sizes of heads that don't fit, and a reader of the kept rows alone that reads its own.
     let sized = |change: &dyn Fn(&mut AttendParams)| {
-        let Work::Mixer((own, Or::First(mut params), weights)) = writer() else {
+        let Work::TokenMixer((own, Or::First(mut params), weights)) = writer() else {
             unreachable!("full attention");
         };
         change(&mut params.attend);
-        Work::Mixer((own, Or::First(params), weights))
+        Work::TokenMixer((own, Or::First(params), weights))
     };
     for change in [
         &(|a: &mut AttendParams| a.heads = 3) as &dyn Fn(&mut AttendParams),
@@ -479,12 +479,12 @@ fn layers_whose_settings_weights_or_effects_dont_fit_are_refused() {
         let toy = decoder(vec![Some((0, true))], 1, vec![sized(change)]);
         assert!(toy.is_err());
     }
-    let Work::Mixer((_, params, weights)) = reader() else {
+    let Work::TokenMixer((_, params, weights)) = reader() else {
         unreachable!("a mixer");
     };
     let state_of = state(None);
     let check = |effect| {
-        <<Tiny as Model>::Mixer as Mixer<Backend, Dense>>::check(
+        <<Tiny as Model>::TokenMixer as TokenMixer<Backend, Dense>>::check(
             &params,
             &weights,
             &[(&state_of, effect)],
@@ -528,7 +528,7 @@ fn a_layer_that_reads_takes_no_terms_of_keys_or_values() {
         let mut keys = GroupedTerms::default();
         *[&mut keys.queries, &mut keys.keys, &mut keys.values][which] = lora();
         let attention = AttentionTerms { keys, reading: () };
-        terms.parts[part] = Work::Mixer(Some(Or::Second(Some(Or::First(attention)))));
+        terms.parts[part] = Work::TokenMixer(Some(Or::Second(Some(Or::First(attention)))));
         toy.with_terms(terms).map(|_| ())
     };
     with(0, 1).unwrap();
@@ -553,12 +553,12 @@ fn a_layer_may_read_nothing() {
     assert_ne!(bits(&of(0)), bits(&of(4)));
     let state = Grouped::state(&ATTEND, NonZeroUsize::new(4)).unwrap();
     for (window, fits) in [(0, true), (1, false)] {
-        let Work::Mixer((_, params, weights)) =
+        let Work::TokenMixer((_, params, weights)) =
             sliding(used(0, false), window, keys(2, false, Some(3)), true)
         else {
             unreachable!("a mixer");
         };
-        let got = <<Tiny as Model>::Mixer as Mixer<Backend, Dense>>::check(
+        let got = <<Tiny as Model>::TokenMixer as TokenMixer<Backend, Dense>>::check(
             &params,
             &weights,
             &[(&state, Effect::ReadsKept)],
@@ -624,7 +624,7 @@ mod either {
 
     struct Echoes;
 
-    impl Mixer<Backend, Dense> for Echoes {
+    impl TokenMixer<Backend, Dense> for Echoes {
         type Params = ();
         type State = Rows;
         type Weights = ();
@@ -678,7 +678,7 @@ mod either {
     impl Model for Two {
         type Config = Config;
         type Quant = Dense;
-        type Mixer = Either<Echoes, First>;
+        type TokenMixer = Either<Echoes, First>;
         type Feed = Echo;
         type Tokens = NoTokens;
         type Shortcut = Plain;
@@ -707,14 +707,14 @@ mod either {
             };
             let shortcut = PlainWeights { norm: ones() };
             if attends {
-                Part::mixer(
+                Part::token_mixer(
                     used.into(),
                     Or::Second(params(())),
                     Or::Second(weights),
                     shortcut,
                 )
             } else {
-                Part::mixer(used.into(), Or::First(()), Or::First(()), shortcut)
+                Part::token_mixer(used.into(), Or::First(()), Or::First(()), shortcut)
             }
         });
         let model = Loaded {
@@ -866,7 +866,7 @@ struct Declared<F>(PhantomData<fn() -> F>);
 impl<F: 'static> Model for Declared<F> {
     type Config = (Config, Vec<u32>);
     type Quant = Dense;
-    type Mixer = <Tiny as Model>::Mixer;
+    type TokenMixer = <Tiny as Model>::TokenMixer;
     type Feed = F;
     type Tokens = NoTokens;
     type Shortcut = Plain;

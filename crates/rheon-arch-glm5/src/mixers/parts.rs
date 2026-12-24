@@ -17,7 +17,7 @@ use rheon_layers::{
 };
 use rheon_mixers::{Best, IndexedRows, Weighted, best_blocks};
 
-use super::MixerError;
+use super::TokenMixerError;
 
 /// What a backend runs GLM-5's latent attention by parts with.
 pub trait LatentParts<Q: QuantFormat>:
@@ -76,10 +76,10 @@ pub fn latent_by_parts<B: LatentParts<Q>, Q: QuantFormat>(
     let total = check_latent(params, weights, rank, x, sequences, out)?;
     check_rounding(arithmetic.profile, sequences)?;
     let (Some(index), Some(index_weights)) = (params.index, &weights.index) else {
-        return Err(Error::capability(MixerError::ByParts));
+        return Err(Error::capability(TokenMixerError::ByParts));
     };
     if !index.tail {
-        return Err(Error::capability(MixerError::Tail));
+        return Err(Error::capability(TokenMixerError::Tail));
     }
     check_matrices(backend, params, weights, rank)?;
     let (dtype, profile) = (params.dtype, arithmetic.profile);
@@ -181,7 +181,7 @@ fn check_matrices<B: Linear<Q>, Q: QuantFormat>(
 ) -> Result<()> {
     let (p, w) = (params, weights);
     let (Some(PooledIndex { heads, dim, .. }), Some(index)) = (p.index, &w.index) else {
-        return Err(Error::mismatch(MixerError::Weights));
+        return Err(Error::mismatch(TokenMixerError::Weights));
     };
     let check = |name, matrix, want| check_matrix(name, backend.shape(matrix), want);
     check("q_a", &w.q_a, [rank, p.hidden])?;
@@ -306,7 +306,7 @@ fn keep<B: CopyRows + PoolGated>(
         };
         let (latent, key) = (params.latent * size, index.dim * size);
         backend.copy_rows(batch, latent, &[rows(&step.latents)], state.next_latents)?;
-        let held = (state.index.as_mut()).ok_or_else(|| Error::mismatch(MixerError::Cache))?;
+        let held = (state.index.as_mut()).ok_or_else(|| Error::mismatch(TokenMixerError::Cache))?;
         backend.copy_rows(batch, key, &[rows(&step.keys)], held.next_keys)?;
         backend.copy_rows(batch, key, &[rows(&step.gates)], held.next_gates)?;
         let written = [rows(&step.keys), rows(&step.gates)];
@@ -355,7 +355,7 @@ fn joined<B: CopyRows>(
             rows: span.rows,
         };
         let latents = join(b, batch, (dtype, params.latent), &state.latents, Some(step))?;
-        let held = (state.index.as_ref()).ok_or_else(|| Error::mismatch(MixerError::Cache))?;
+        let held = (state.index.as_ref()).ok_or_else(|| Error::mismatch(TokenMixerError::Cache))?;
         let completed = completed(index, held, span);
         let pooled = join(b, batch, (dtype, index.dim), &held.pooled, completed)?;
         Ok(Joined { latents, pooled })
@@ -491,7 +491,7 @@ fn indexed<'a, B: Backend>(
     joined: &'a [Joined<B>],
 ) -> Result<Vec<IndexedRows<'a, B>>> {
     let each = (sequences.iter().zip(spans).zip(joined)).map(|((state, &span), joined)| {
-        let held = (state.index.as_ref()).ok_or_else(|| Error::mismatch(MixerError::Cache))?;
+        let held = (state.index.as_ref()).ok_or_else(|| Error::mismatch(TokenMixerError::Cache))?;
         let pooled = then(&held.pooled, completed(index, held, span));
         Ok(IndexedRows {
             span,

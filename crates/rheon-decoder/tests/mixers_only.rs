@@ -56,7 +56,7 @@ struct MixersOnly;
 impl Model for MixersOnly {
     type Config = u16;
     type Quant = Dense;
-    type Mixer = GatedDelta;
+    type TokenMixer = GatedDelta;
     type Feed = NoFeed;
     type Tokens = NoTokens;
     type Shortcut = Plain;
@@ -68,7 +68,9 @@ impl Model for MixersOnly {
             state,
             effect: Effect::Writes,
         };
-        Ok((0..*layers).map(|l| Work::Mixer(used(l).into())).collect())
+        Ok((0..*layers)
+            .map(|l| Work::TokenMixer(used(l).into()))
+            .collect())
     }
 }
 
@@ -373,7 +375,7 @@ fn model<B: Runs>(layers: u16) -> Decoder<MixersOnly, B> {
             effect: Effect::Writes,
         };
         let seed = 10 * usize::from(l);
-        Part::mixer(
+        Part::token_mixer(
             used.into(),
             LAYER,
             made::delta::<B>(&LAYER.params, seed),

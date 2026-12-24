@@ -93,8 +93,8 @@ fn terms<'m>(model: &'m Moe, slot: &mut impl FnMut(&'m Matrix) -> Slot) -> Terms
     let mut parts = Vec::new();
     for part in loaded.parts.iter().chain(draft) {
         parts.push(match &part.work {
-            Work::Mixer((_, _, w)) if matches!(**w, Or::First(_)) => Work::Mixer(None),
-            Work::Mixer((_, _, w)) => {
+            Work::TokenMixer((_, _, w)) if matches!(**w, Or::First(_)) => Work::TokenMixer(None),
+            Work::TokenMixer((_, _, w)) => {
                 let Or::Second(w) = &**w else { unreachable!() };
                 let (grouped, index) = (&w.keys.grouped, &w.reading);
                 let queries = slot(&grouped.queries.matrix);
@@ -116,7 +116,7 @@ fn terms<'m>(model: &'m Moe, slot: &mut impl FnMut(&'m Matrix) -> Slot) -> Terms
                     queries: slot(&index.queries.matrix),
                     key: slot(&index.key.matrix),
                 };
-                Work::Mixer(Some(Or::Second(AttentionTerms { keys, reading })))
+                Work::TokenMixer(Some(Or::Second(AttentionTerms { keys, reading })))
             }
             Work::Feed((_, w)) => Work::Feed(feed(w, slot)),
             Work::Experts(layer, w) => {
@@ -624,13 +624,13 @@ fn a_file_of_some_slots_reaches_those_slots() {
     let loaded = plain.loaded();
     let attention = (loaded.parts.iter())
         .position(
-            |part| matches!(&part.work, Work::Mixer((_, _, w)) if matches!(**w, Or::Second(_))),
+            |part| matches!(&part.work, Work::TokenMixer((_, _, w)) if matches!(**w, Or::Second(_))),
         )
         .unwrap();
     let experts = (loaded.parts.iter())
         .position(|part| matches!(part.work, Work::Experts(_, Some(_))))
         .unwrap();
-    let (Work::Mixer((_, _, w)), Work::Experts(layer, Some((_, feed)))) =
+    let (Work::TokenMixer((_, _, w)), Work::Experts(layer, Some((_, feed)))) =
         (&loaded.parts[attention].work, &loaded.parts[experts].work)
     else {
         unreachable!()
@@ -659,7 +659,7 @@ fn a_file_of_some_slots_reaches_those_slots() {
         gates: None,
     };
     let reading = IndexedTerms::default();
-    typed.parts[attention] = Work::Mixer(Some(Or::Second(AttentionTerms { keys, reading })));
+    typed.parts[attention] = Work::TokenMixer(Some(Or::Second(AttentionTerms { keys, reading })));
     let feed = SwigluWeights {
         gate: record(gate, 702),
         ..SwigluWeights::default()

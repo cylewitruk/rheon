@@ -92,7 +92,9 @@ impl DraftLayout {
             (rest.iter()).all(|work| matches!(work, Work::Feed(()) | Work::Experts(..)))
         };
         match &self.parts[..] {
-            [Work::Mixer(uses), rest @ ..] if writes_pairs(uses) && rest_follow(rest) => Ok(()),
+            [Work::TokenMixer(uses), rest @ ..] if writes_pairs(uses) && rest_follow(rest) => {
+                Ok(())
+            }
             _ => Err(Error::request(JoinError::Past { first })),
         }
     }

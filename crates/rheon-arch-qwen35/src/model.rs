@@ -24,7 +24,7 @@ pub type FullAttention =
     Attention<GatedGrouped, All, rheon_layers::attn::Softmax, RmsHeads, PartialRotary>;
 
 /// What reads the past: gated delta attention, or attention over all rows.
-pub type Mixer = Either<GatedDelta, FullAttention>;
+pub type TokenMixer = Either<GatedDelta, FullAttention>;
 
 /// The routed experts of a layer, in format `Q`.
 pub type Experts<Q> = Set<Swiglu, Q, Own>;

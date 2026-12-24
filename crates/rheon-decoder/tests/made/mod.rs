@@ -30,7 +30,7 @@ use rheon_layers::{
     moe::{Own, Swiglu},
     ssm::{GatedDeltaParams, GatedDeltaWeights},
 };
-use rheon_mixers::{Attention, Mixer, Passed, UsedStates};
+use rheon_mixers::{Attention, Passed, TokenMixer, UsedStates};
 use rheon_states::{Access, KeptPaired, Paired, Rows, RowsParams, States};
 use rheon_testing::values::floats;
 
@@ -110,7 +110,7 @@ fn copy<B: CopyRows>(
 /// another part writes; else its input. Its states are of one tensor, as wide as its rows.
 pub struct Probe;
 
-impl Mixer<Backend, Dense> for Probe {
+impl TokenMixer<Backend, Dense> for Probe {
     type Params = usize;
     type State = Rows;
     type Weights = ();
@@ -520,7 +520,8 @@ pub fn retype(file: &mut TensorFile, name: &str, dtype: DType) {
 }
 
 /// What a sequence of a model of attention and gated feeds keeps.
-pub type AttentionStates = States<Backend, Paired<<Attention as Mixer<Backend, Dense>>::State>>;
+pub type AttentionStates =
+    States<Backend, Paired<<Attention as TokenMixer<Backend, Dense>>::State>>;
 
 /// What a sequence keeps after a step: each state's rows of keys, then of values, with their places.
 pub type Kept = Vec<[Vec<(usize, usize, Vec<u8>)>; 2]>;
@@ -548,7 +549,7 @@ pub fn steps<M>(model: &Decoder<M, Backend>, states: usize) -> Vec<(Vec<u32>, Ke
 where
     M: Model<
             Quant = Dense,
-            Mixer = Attention,
+            TokenMixer = Attention,
             Feed = Gated,
             Tokens = NoTokens,
             Ends = Table,
@@ -589,7 +590,7 @@ pub trait Fresh: Drive<Backend> {
 impl<M: Model, E: ExpertPart<Backend, M::Quant>> Fresh for Decoder<M, Backend, E>
 where
     Self: Drive<Backend, State = States<Backend, KeptOf<M, Backend>>>,
-    M::Mixer: Mixer<Backend, M::Quant>,
+    M::TokenMixer: TokenMixer<Backend, M::Quant>,
     M::Feed: Feed<Backend, M::Quant>,
     M::Tokens: TokenPart<Backend, M::Quant, StateOf<M, Backend>>,
     M::Ends: Ends<Backend, M::Quant>,

@@ -66,7 +66,7 @@ struct Relay;
 impl Model for Relay {
     type Config = Config;
     type Quant = Dense;
-    type Mixer = Either<GatedDelta, Probe>;
+    type TokenMixer = Either<GatedDelta, Probe>;
     type Feed = Echo;
     type Tokens = NGrams<HostRows>;
     type Shortcut = Plain;
@@ -113,12 +113,12 @@ impl Model for Relay {
         };
         let second = mixer(vec![writes(3)], vec![0], vec![]);
         Ok(vec![
-            Work::Mixer(first),
-            Work::Mixer(passing),
+            Work::TokenMixer(first),
+            Work::TokenMixer(passing),
             between,
             Work::Feed(()),
-            Work::Mixer(reader),
-            Work::Mixer(second),
+            Work::TokenMixer(reader),
+            Work::TokenMixer(second),
         ])
     }
 
@@ -130,7 +130,7 @@ impl Model for Relay {
             effect: Effect::Writes,
         };
         Ok((change >= 7).then(|| DraftLayout {
-            parts: vec![Work::Mixer(pairs.into())],
+            parts: vec![Work::TokenMixer(pairs.into())],
             waiting: PAIRS + 1,
         }))
     }
@@ -165,10 +165,10 @@ fn loaded(config: Config) -> Loaded<Relay, Backend> {
     };
     let p = ngrams(1, HIDDEN, END);
     let parts = layout.iter().map(|work| match work {
-        Work::Mixer(uses) => {
+        Work::TokenMixer(uses) => {
             // A probe that writes another number of values than its part says.
             let writes = uses.writes.len() + usize::from(config[1] == 6);
-            Part::mixer(uses.clone(), Or::Second(writes), Or::Second(()), joins())
+            Part::token_mixer(uses.clone(), Or::Second(writes), Or::Second(()), joins())
         }
         Work::Feed(()) => Part::feed((), (), joins()),
         Work::Experts(layer, _) => Part::experts(*layer, None, joins()),
@@ -228,12 +228,12 @@ fn plain() -> PlainParams {
 
 /// The layer that guesses of `config`, if it has one: a probe over pairs.
 fn guessing(config: Config) -> Option<LoadedDraft<Relay, Backend>> {
-    let Work::Mixer(uses) = Relay::draft(&config).unwrap()?.parts.remove(0) else {
+    let Work::TokenMixer(uses) = Relay::draft(&config).unwrap()?.parts.remove(0) else {
         unreachable!("a probe");
     };
     Some(LoadedDraft {
         states: vec![rows()],
-        parts: vec![Part::mixer(
+        parts: vec![Part::token_mixer(
             uses,
             Or::Second(0),
             Or::Second(()),

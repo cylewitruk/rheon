@@ -11,11 +11,11 @@ use rheon_layers::{
     base::{Linear, load::Loader},
     residual::{MixReads, Residual, ResidualKind, Streams as _},
 };
-use rheon_mixers::Mixer;
+use rheon_mixers::TokenMixer;
 
 use super::{
     Choices, Declaration, Desc, DescribesShortcut, DraftKind, ExpertsChoice as _, ExpertsOn,
-    InMemory, LoadCx, LoadEnds, LoadFeed, LoadJoin, LoadMixer, LoadShortcut, LoadTokens,
+    InMemory, LoadCx, LoadEnds, LoadFeed, LoadJoin, LoadShortcut, LoadTokenMixer, LoadTokens,
     LoadedDeclaration, OpenTables, Resolved, SpecState, TokenPartOf, load,
 };
 use crate::{
@@ -131,7 +131,7 @@ where
 {
     type Config = Running<C>;
     type Quant = Q;
-    type Mixer = C::Mixer;
+    type TokenMixer = C::TokenMixer;
     type Feed = C::Feed;
     type Tokens = TokenPartOf<C, H>;
     type Shortcut = C::Shortcut;
@@ -232,11 +232,11 @@ where
     B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>>,
     Q: QuantFormat,
     T: TensorSource,
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
     TokenPartOf<C, Infallible>: TokenPart<B, Q, SpecState<C, B, Q>>,
-    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, Infallible>, Infallible>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
@@ -266,11 +266,11 @@ where
     B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>>,
     Q: QuantFormat,
     T: TensorSource,
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
     TokenPartOf<C, Infallible>: TokenPart<B, Q, SpecState<C, B, Q>>,
-    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, Infallible>, Infallible>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
@@ -302,11 +302,11 @@ where
     Q: QuantFormat,
     T: TensorSource,
     O: OpenTables,
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
     TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
-    Desc<C::Mixer>: LoadMixer<B, Q, C::Mixer>,
+    Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
@@ -376,15 +376,15 @@ where
     Q: QuantFormat,
     H: TableRows,
     K: ResidualKind,
-    C::Mixer: Mixer<B, Q>,
+    C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
 {
     // A token part enters the streams by none; experts declared for their records alone keep their place, and no part runs them.
     let declarations: Vec<_> = (declarations.into_iter())
         .map(|declaration| match declaration {
-            LoadedDeclaration::Mixer(params, weights, entry) => Some((
-                Work::Mixer((params, Arc::new(weights))),
+            LoadedDeclaration::TokenMixer(params, weights, entry) => Some((
+                Work::TokenMixer((params, Arc::new(weights))),
                 Some(Arc::new(entry)),
             )),
             LoadedDeclaration::Feed(params, weights, entry) => Some((
@@ -409,8 +409,8 @@ where
             return Err(Error::contract(AssemblyError::Records { at, declared }));
         };
         let work = match (work, declaration) {
-            (Work::Mixer(uses), Work::Mixer((params, weights))) => {
-                Work::Mixer((uses.clone(), params.clone(), Arc::clone(weights)))
+            (Work::TokenMixer(uses), Work::TokenMixer((params, weights))) => {
+                Work::TokenMixer((uses.clone(), params.clone(), Arc::clone(weights)))
             }
             (Work::Feed(()), Work::Feed((params, weights))) => {
                 Work::Feed((params.clone(), Arc::clone(weights)))

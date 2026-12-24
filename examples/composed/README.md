@@ -12,8 +12,8 @@ It depends on the facade, `rheon`, by path, and uses only what it exports.
 
 | Type | Is | Plugs in through |
 | ---- | ---- | ---- |
-| `Shift` | Token shift in its general form, `out = W · [x_t, x_{t−1}]` of a `[hidden, 2·hidden]` matrix, zero before a sequence's first row; it keeps a sequence's last row | `rheon::mixers::Mixer`, with a `Rows` state of window 2, copies of rows and one product; it claims exact mode where the backend's products do (`rheon::decoder::ExactPiece`) |
-| `ShiftSpec` | Its description: its matrix's name, which ranks don't compare, so `Shift` is compared by its name alone | `rheon::decoder::spec::{Describe, Named, LoadMixer, Compared}` |
+| `Shift` | Token shift in its general form, `out = W · [x_t, x_{t−1}]` of a `[hidden, 2·hidden]` matrix, zero before a sequence's first row; it keeps a sequence's last row | `rheon::mixers::TokenMixer`, with a `Rows` state of window 2, copies of rows and one product; it claims exact mode where the backend's products do (`rheon::decoder::ExactPiece`) |
+| `ShiftSpec` | Its description: its matrix's name, which ranks don't compare, so `Shift` is compared by its name alone | `rheon::decoder::spec::{Describe, Named, LoadTokenMixer, Compared}` |
 | `Interleaved` | Rotary of adjacent channels, `2i` with `2i + 1`, where rheon's `Rotary` pairs halves; attention's rotation in `Attention<Grouped, All, Softmax, NoNorms, Interleaved>` | `rheon::mixers::Rotation`, with the backend's `Rotate` |
 | `InterleavedSpec` | Its description: its frequencies, whose table layers share | `rheon::decoder::spec::{Describe, Named, LoadRotation}` |
 
@@ -33,7 +33,7 @@ let spec = Spec::<Composed<Shift>>::new(hidden)
     .last("norm")
     .within("model")
     .layers(2, |layer| {
-        layer.mixer(ShiftSpec::default(), "shift").after("input_layernorm");
+        layer.token_mixer(ShiftSpec::default(), "shift").after("input_layernorm");
         layer.feed(feed.clone(), "mlp").after("post_attention_layernorm");
     });
 let mut ready = Engine::composed(spec)

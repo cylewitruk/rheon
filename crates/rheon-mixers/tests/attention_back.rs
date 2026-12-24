@@ -23,8 +23,9 @@ use rheon_layers::{
 };
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Either, GatedGrouped,
-    GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights, Mixer,
-    MixerBack, NoNorms, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, Rotary, Same, StatesBack,
+    GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights, NoNorms,
+    PartialRotary, Passed, RmsHeads, RmsHeadsWeights, Rotary, Same, StatesBack, TokenMixer,
+    TokenMixerBack,
 };
 use rheon_states::{Access, Held, Or, Place, Rows, RowsParams, State, StateBack};
 use rheon_testing::{
@@ -147,7 +148,7 @@ fn table(turned: usize) -> Arc<Buffer> {
 }
 
 /// A mixer whose state is rows, with its rows' type, settings, weights and terms.
-struct Layer<M: Mixer<Backend, Dense>> {
+struct Layer<M: TokenMixer<Backend, Dense>> {
     dtype: DType,
     params: M::Params,
     weights: M::Weights,
@@ -309,7 +310,7 @@ impl<S, K: Named<S>> Named<S> for AttentionTerms<K, ()> {
 /// A gradient in progress for each of `terms`' records that `trains` names.
 fn grads_of<M>(layer: &Layer<M>, trains: &[&str]) -> M::Terms<Grads>
 where
-    M: Mixer<Backend, Dense>,
+    M: TokenMixer<Backend, Dense>,
     M::Terms<LowRankRecord<Backend>>: Named<TermSlot<LowRankRecord<Backend>>>,
     M::Terms<Grads>: Named<TermSlot<Grads>>,
 {
@@ -357,7 +358,7 @@ fn forward<M>(
     x: &[f32],
 ) -> Result<(Vec<f32>, Steps)>
 where
-    M: Mixer<Backend, Dense, State = Rows>,
+    M: TokenMixer<Backend, Dense, State = Rows>,
 {
     forward_after(layer, layer, window, sequences, x)
 }
@@ -371,7 +372,7 @@ fn forward_after<M>(
     x: &[f32],
 ) -> Result<(Vec<f32>, Steps)>
 where
-    M: Mixer<Backend, Dense, State = Rows>,
+    M: TokenMixer<Backend, Dense, State = Rows>,
 {
     forward_as::<M, LowRank>((before, layer), window, sequences, (x, None))
 }
@@ -384,7 +385,7 @@ fn forward_as<M, T>(
     (x, keep): (&[f32], Option<&RefCell<Keep<Backend>>>),
 ) -> Result<(Vec<f32>, Steps)>
 where
-    M: Mixer<Backend, Dense, State = Rows>,
+    M: TokenMixer<Backend, Dense, State = Rows>,
     T: Term<Backend, Record = LowRankRecord<Backend>>,
 {
     let (b, t) = (Backend::new(), layer.dtype);
@@ -487,7 +488,7 @@ fn back<M>(
     dx: Ask<'_>,
 ) -> Result<Vec<f32>>
 where
-    M: MixerBack<Backend, Dense, State = Rows>,
+    M: TokenMixerBack<Backend, Dense, State = Rows>,
 {
     let b = Backend::new();
     let rows = x.len() / HIDDEN;
@@ -572,7 +573,7 @@ const ALL: [&str; 5] = ["queries", "keys", "values", "output", "gates"];
 /// `layer`'s gradients of `case` against autograd's, each within `tolerance`: the rows' and every term's. Gives the rows'.
 fn against_autograd<M>(case: &str, layer: &Layer<M>, tolerance: f32) -> Vec<f32>
 where
-    M: MixerBack<Backend, Dense, State = Rows>,
+    M: TokenMixerBack<Backend, Dense, State = Rows>,
     M::Terms<LowRankRecord<Backend>>: Named<TermSlot<LowRankRecord<Backend>>>,
     M::Terms<Grads>: Named<TermSlot<Grads>>,
 {
@@ -630,7 +631,7 @@ where
 /// The rows' gradient of `layer` on the fixture's `case`, its kept rows and step's rows rounded to `bf16` first.
 fn of_rounded_rows<M>(case: &str, layer: &Layer<M>) -> Vec<f32>
 where
-    M: MixerBack<Backend, Dense, State = Rows>,
+    M: TokenMixerBack<Backend, Dense, State = Rows>,
     M::Terms<LowRankRecord<Backend>>: Named<TermSlot<LowRankRecord<Backend>>>,
     M::Terms<Grads>: Named<TermSlot<Grads>>,
 {
@@ -683,7 +684,7 @@ fn attentions_gradients_in_bf16_are_near_autograds_in_f32() {
 /// `layer()`'s gradients of `case` against numerical ones: the rows' and every term's.
 fn against_numerical<M>(case: &str, layer: fn() -> Layer<M>)
 where
-    M: MixerBack<Backend, Dense, State = Rows>,
+    M: TokenMixerBack<Backend, Dense, State = Rows>,
     M::Terms<LowRankRecord<Backend>>: Named<TermSlot<LowRankRecord<Backend>>>,
     M::Terms<Grads>: Named<TermSlot<Grads>>,
 {
@@ -900,7 +901,7 @@ fn arm_back<M>(
     grads: &mut M::Terms<Grads>,
 ) -> Result<Vec<f32>>
 where
-    M: MixerBack<Backend, Dense, State: StateBack<Backend>>,
+    M: TokenMixerBack<Backend, Dense, State: StateBack<Backend>>,
 {
     let b = Backend::new();
     let mut held: Vec<_> = (kept.iter().zip(staged).zip(at))
@@ -990,8 +991,8 @@ macro_rules! runs_as_arm {
 #[test]
 fn either_runs_each_arm_backward() {
     type Both = Either<Plain, Gated>;
-    type PlainGrads = <Plain as Mixer<Backend, Dense>>::Terms<Grads>;
-    type GatedGrads = <Gated as Mixer<Backend, Dense>>::Terms<Grads>;
+    type PlainGrads = <Plain as TokenMixer<Backend, Dense>>::Terms<Grads>;
+    type GatedGrads = <Gated as TokenMixer<Backend, Dense>>::Terms<Grads>;
     runs_as_arm!(
         Both,
         First,
@@ -1013,8 +1014,8 @@ fn either_runs_each_arm_backward() {
 #[test]
 fn same_runs_each_arm_backward() {
     type Both = Same<Plain, Gated>;
-    type PlainGrads = <Plain as Mixer<Backend, Dense>>::Terms<Grads>;
-    type GatedGrads = <Gated as Mixer<Backend, Dense>>::Terms<Grads>;
+    type PlainGrads = <Plain as TokenMixer<Backend, Dense>>::Terms<Grads>;
+    type GatedGrads = <Gated as TokenMixer<Backend, Dense>>::Terms<Grads>;
     runs_as_arm!(Both, First, plain, "grouped", [], Second(GatedGrads));
     runs_as_arm!(Both, Second, gated, "gated", [], First(PlainGrads));
 }
@@ -1190,7 +1191,7 @@ fn a_writer_training_its_queries_alone_gives_their_gradients() {
 /// `layer`'s forward with terms `T` on rows `x`, reading what `steps` wrote, without writing.
 fn read_forward<M, T>(layer: &Layer<M>, steps: &Steps, x: &[f32]) -> Vec<f32>
 where
-    M: Mixer<Backend, Dense, State = Rows>,
+    M: TokenMixer<Backend, Dense, State = Rows>,
     T: Term<Backend, Record = LowRankRecord<Backend>>,
 {
     let b = Backend::new();

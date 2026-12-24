@@ -4,11 +4,11 @@ use std::{collections::BTreeMap, mem};
 
 use rheon_core::{Backend, Error, Result, ir::Effect};
 use rheon_layers::base::{SlotVisit, Term, TermSlot};
-use rheon_mixers::{Mixer, MixerSlots};
+use rheon_mixers::{TokenMixer, TokenMixerSlots};
 
 use super::{
-    FeedParams, FeedTerms, FeedWeights, MixerParams, MixerTerms, MixerWeights, Part, PartTerms,
-    StateOf,
+    FeedParams, FeedTerms, FeedWeights, Part, PartTerms, StateOf, TokenMixerParams,
+    TokenMixerTerms, TokenMixerWeights,
 };
 use crate::{Feed, FeedSlots, Model, TokenPart, Work, part_number};
 
@@ -94,13 +94,13 @@ pub enum SharedError {
 /// How a decoder reads each part's terms: a type of its own, chosen when its terms are installed.
 pub trait TermsOf<M: Model, B: Backend>: 'static {
     /// The terms of a mixer of `layer`: its own, or, where it runs a declaration that has terms, its own over the declaration's.
-    fn mixer<'t, R: Send + Sync>(
-        layer: (&MixerParams<M, B>, &MixerWeights<M, B>),
-        own: &'t MixerTerms<M, B, R>,
-        overlay: Option<Overlay<'t, MixerTerms<M, B, R>>>,
-    ) -> Result<MixerTerms<M, B, &'t R>>
+    fn token_mixer<'t, R: Send + Sync>(
+        layer: (&TokenMixerParams<M, B>, &TokenMixerWeights<M, B>),
+        own: &'t TokenMixerTerms<M, B, R>,
+        overlay: Option<Overlay<'t, TokenMixerTerms<M, B, R>>>,
+    ) -> Result<TokenMixerTerms<M, B, &'t R>>
     where
-        M::Mixer: Mixer<B, M::Quant>;
+        M::TokenMixer: TokenMixer<B, M::Quant>;
 
     /// The same, of a feed.
     fn feed<'t, R: Send + Sync>(
@@ -137,16 +137,16 @@ fn none_shared() -> Error {
 }
 
 impl<M: Model, B: Backend> TermsOf<M, B> for Own {
-    fn mixer<'t, R: Send + Sync>(
-        _: (&MixerParams<M, B>, &MixerWeights<M, B>),
-        own: &'t MixerTerms<M, B, R>,
-        overlay: Option<Overlay<'t, MixerTerms<M, B, R>>>,
-    ) -> Result<MixerTerms<M, B, &'t R>>
+    fn token_mixer<'t, R: Send + Sync>(
+        _: (&TokenMixerParams<M, B>, &TokenMixerWeights<M, B>),
+        own: &'t TokenMixerTerms<M, B, R>,
+        overlay: Option<Overlay<'t, TokenMixerTerms<M, B, R>>>,
+    ) -> Result<TokenMixerTerms<M, B, &'t R>>
     where
-        M::Mixer: Mixer<B, M::Quant>,
+        M::TokenMixer: TokenMixer<B, M::Quant>,
     {
         match overlay {
-            None => Ok(M::Mixer::borrow(own)),
+            None => Ok(M::TokenMixer::borrow(own)),
             Some(_) => Err(none_shared()),
         }
     }
@@ -168,29 +168,29 @@ impl<M: Model, B: Backend> TermsOf<M, B> for Own {
 
 impl<M: Model, B: Backend> TermsOf<M, B> for Overlaid
 where
-    M::Mixer: MixerSlots<B, M::Quant>,
+    M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
 {
     /// The declaration's slots that the part takes are moved into its own terms' places, matched by place: a piece walks its slots
     /// in one order for a layer and its effects ([`SlotVisit`]), and the places were matched by name when the terms were installed.
     /// Two walks with the part's effects, which allocate nothing for up to eight slots taken and paths of fewer than eight segments.
-    fn mixer<'t, R: Send + Sync>(
-        layer: (&MixerParams<M, B>, &MixerWeights<M, B>),
-        own: &'t MixerTerms<M, B, R>,
-        overlay: Option<Overlay<'t, MixerTerms<M, B, R>>>,
-    ) -> Result<MixerTerms<M, B, &'t R>>
+    fn token_mixer<'t, R: Send + Sync>(
+        layer: (&TokenMixerParams<M, B>, &TokenMixerWeights<M, B>),
+        own: &'t TokenMixerTerms<M, B, R>,
+        overlay: Option<Overlay<'t, TokenMixerTerms<M, B, R>>>,
+    ) -> Result<TokenMixerTerms<M, B, &'t R>>
     where
-        M::Mixer: Mixer<B, M::Quant>,
+        M::TokenMixer: TokenMixer<B, M::Quant>,
     {
-        let mut terms = M::Mixer::borrow(own);
+        let mut terms = M::TokenMixer::borrow(own);
         let Some(overlay) = overlay else {
             return Ok(terms);
         };
-        let mut shared = M::Mixer::borrow(overlay.terms);
+        let mut shared = M::TokenMixer::borrow(overlay.terms);
         let mut take = Take::new(overlay.taken);
-        M::Mixer::slots(layer, &mut shared, overlay.effects, &mut take)?;
+        M::TokenMixer::slots(layer, &mut shared, overlay.effects, &mut take)?;
         let mut put = take.put()?;
-        M::Mixer::slots(layer, &mut terms, overlay.effects, &mut put)?;
+        M::TokenMixer::slots(layer, &mut terms, overlay.effects, &mut put)?;
         put.finish()?;
         Ok(terms)
     }
@@ -346,7 +346,7 @@ impl Runs {
     /// parts of a declaration are of one kind.
     pub fn new<M: Model, B: Backend>(declared: &[u32], parts: &[Part<M, B>]) -> Result<Self>
     where
-        M::Mixer: Mixer<B, M::Quant>,
+        M::TokenMixer: TokenMixer<B, M::Quant>,
         M::Feed: Feed<B, M::Quant>,
         M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     {
@@ -379,12 +379,12 @@ impl Runs {
                 }));
             }
             // Only those run more than once, of a mixer or a feed, take terms of their own.
-            if at.len() < 2 || !matches!(first, Work::Mixer(_) | Work::Feed(_)) {
+            if at.len() < 2 || !matches!(first, Work::TokenMixer(_) | Work::Feed(_)) {
                 continue;
             }
             for &n in &at {
                 of_part[usize::from(n)] = Some(declaration);
-                if let Work::Mixer((uses, ..)) = &parts[usize::from(n)].work {
+                if let Work::TokenMixer((uses, ..)) = &parts[usize::from(n)].work {
                     effects[usize::from(n)] = uses.effects().into_boxed_slice();
                 }
             }
@@ -499,7 +499,7 @@ where
     M: Model,
     B: Backend,
     T: Term<B>,
-    M::Mixer: MixerSlots<B, M::Quant>,
+    M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
 {
@@ -572,13 +572,13 @@ where
     M: Model,
     B: Backend,
     T: Term<B>,
-    M::Mixer: Mixer<B, M::Quant>,
+    M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
 {
     match (&part.work, terms) {
-        (Work::Mixer((_, params, weights)), Work::Mixer(terms)) => {
-            M::Mixer::check_terms::<T>(backend, (params, weights), terms, effects)
+        (Work::TokenMixer((_, params, weights)), Work::TokenMixer(terms)) => {
+            M::TokenMixer::check_terms::<T>(backend, (params, weights), terms, effects)
         }
         (Work::Feed((params, weights)), Work::Feed(terms)) => {
             M::Feed::check_terms::<T>(backend, params, weights, terms)
@@ -596,7 +596,7 @@ fn walk<M, B, R: Send + Sync>(
 ) -> Result<Vec<(String, bool)>>
 where
     M: Model,
-    M::Mixer: MixerSlots<B, M::Quant>,
+    M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
     B: Backend,
@@ -607,9 +607,9 @@ where
         Ok(())
     };
     match (&parts[usize::from(at)].work, terms) {
-        (Work::Mixer((_, params, weights)), Work::Mixer(terms)) => {
-            let mut terms = M::Mixer::borrow(terms);
-            M::Mixer::slots((params, weights), &mut terms, runs.effects(at), &mut note)?;
+        (Work::TokenMixer((_, params, weights)), Work::TokenMixer(terms)) => {
+            let mut terms = M::TokenMixer::borrow(terms);
+            M::TokenMixer::slots((params, weights), &mut terms, runs.effects(at), &mut note)?;
         }
         (Work::Feed((params, weights)), Work::Feed(terms)) => {
             let mut terms = M::Feed::borrow(terms);

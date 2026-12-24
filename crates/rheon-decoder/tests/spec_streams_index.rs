@@ -13,7 +13,7 @@ use rheon_decoder::{
     Gated,
     spec::{
         AttentionSpec, Composed, GatedSpec, GatedStreamsSpec, GroupedSpec, HeadSizes, IndexedSpec,
-        LoadCx, LoadMixer, LoadReading, LoadShortcut, Name, NormWeight, Spec, TableSpec,
+        LoadCx, LoadReading, LoadShortcut, LoadTokenMixer, Name, NormWeight, Spec, TableSpec,
     },
 };
 use rheon_layers::residual::ResidualError;
@@ -118,7 +118,7 @@ fn gated_streams_name_an_entrys_injection_and_not_the_last_merges() {
         })
         .layers(1, |layer| {
             layer
-                .mixer(attention((), true), "self_attn")
+                .token_mixer(attention((), true), "self_attn")
                 .after("attn_hyper_connection");
             (layer.feed(GatedSpec::new(16, SwigluArithmetic::DEFAULT), "mlp"))
                 .after("mlp_hyper_connection");
@@ -153,7 +153,7 @@ fn an_index_writes_its_state_and_attention_over_all_rows_may_read_anothers() {
     // An index writes its pooled rows beside the keys; a run that only reads them is refused.
     let indexed = attention(index(), true);
     let states =
-        |effect| LoadMixer::<_, _, IndexedAttention>::states(&indexed, &cx, &[used(effect)]);
+        |effect| LoadTokenMixer::<_, _, IndexedAttention>::states(&indexed, &cx, &[used(effect)]);
     let [(keys, pooled)] = <[_; 1]>::try_from(states(Effect::Writes).unwrap()).unwrap();
     let attend = AttendParams {
         dtype: DType::F32,
@@ -180,10 +180,10 @@ fn an_index_writes_its_state_and_attention_over_all_rows_may_read_anothers() {
     // Attention over all rows that makes no keys reads another layer's, keeping nothing of its own.
     let reads = attention((), false);
     for effect in [Effect::ReadsStep, Effect::ReadsKept] {
-        let states = LoadMixer::<_, _, AllRows>::states(&reads, &cx, &[used(effect)]).unwrap();
+        let states = LoadTokenMixer::<_, _, AllRows>::states(&reads, &cx, &[used(effect)]).unwrap();
         assert!(states.is_empty(), "{effect:?}");
     }
-    let writes = LoadMixer::<_, _, AllRows>::states(&reads, &cx, &[used(Effect::Writes)]);
+    let writes = LoadTokenMixer::<_, _, AllRows>::states(&reads, &cx, &[used(Effect::Writes)]);
     assert_matches!(writes, Err(Error::Request(_)));
 }
 

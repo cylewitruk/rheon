@@ -13,6 +13,6 @@ mod spec;
 
 pub use config::{Config, ConfigError, LayerKind};
 pub use model::{
-    EmbeddingError, Experts, FullAttention, Mixer, Route, delta, names, shared, stacks,
+    EmbeddingError, Experts, FullAttention, Route, TokenMixer, delta, names, shared, stacks,
 };
 pub use spec::{Qwen35, Qwen35Choices, catalog, experts, load, routes, spec};

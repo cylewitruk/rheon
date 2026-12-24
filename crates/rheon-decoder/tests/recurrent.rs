@@ -39,7 +39,7 @@ type Full = Attention<Grouped, All, Softmax, NoNorms, NoRotation>;
 impl Model for Deltas {
     type Config = u16;
     type Quant = Dense;
-    type Mixer = Either<GatedDelta, Full>;
+    type TokenMixer = Either<GatedDelta, Full>;
     type Feed = Gated;
     type Tokens = NoTokens;
     type Shortcut = Plain;
@@ -51,7 +51,9 @@ impl Model for Deltas {
             state,
             effect: Effect::Writes,
         };
-        Ok((0..*layers).map(|l| Work::Mixer(used(l).into())).collect())
+        Ok((0..*layers)
+            .map(|l| Work::TokenMixer(used(l).into()))
+            .collect())
     }
 }
 
@@ -137,7 +139,7 @@ fn toy(layers: u16) -> Toy {
     };
     let parts = (0..layers).map(|l| {
         let (uses, params, weights) = work(l);
-        Part::mixer(uses, params, weights, PlainWeights { norm: ones() })
+        Part::token_mixer(uses, params, weights, PlainWeights { norm: ones() })
     });
     let state = |l: u16| {
         if l.is_multiple_of(2) {

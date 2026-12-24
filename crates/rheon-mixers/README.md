@@ -1,12 +1,13 @@
 # rheon-mixers
 
 What reads the past: ready-made layers that attend to, or keep a memory of, a sequence's earlier rows, and the contract one's own
-has to meet. Use it to compose a model's attention from choices, rather than write it.
+has to meet. Papers call them token mixers: the part of a layer that moves information between tokens, where a feed-forward block or
+experts transform each token by itself. Use it to compose a model's attention from choices, rather than write it.
 
 ## Where it fits
 
-A `Mixer<B, Q>` is the slot of a composed model that reads the past ([`rheon-decoder`](../rheon-decoder/README.md)'s
-`Model::Mixer`); it says what a layer calculates of its rows and of its [state](../rheon-states/README.md). Mixers are built from
+A `TokenMixer<B, Q>` is the slot of a composed model that reads the past ([`rheon-decoder`](../rheon-decoder/README.md)'s
+`Model::TokenMixer`); it says what a layer calculates of its rows and of its [state](../rheon-states/README.md). Mixers are built from
 the op families of [`rheon-layers`](../rheon-layers/README.md), not backend families of their own, so they run on any backend that
 has those. It depends on `rheon-core`, `rheon-layers` and `rheon-states`; Llama, Qwen3.5, Qwen4 and DeepSeek-V4.1 use it. The
 facade re-exports it as `rheon::mixers`. [Ready-made parts](../../docs/design/ready-made.md#reading-the-past) owns the subject.
@@ -26,13 +27,13 @@ As a model's choice, here Qwen4's (`rheon-arch-qwen4/src/model.rs`):
 pub type IndexedAttention = Attention<GatedGrouped, Indexed, Softmax, RmsHeads, PartialRotary>;
 
 /// What reads the past: gated delta attention, or indexed attention.
-pub type Mixer = Either<GatedDelta, IndexedAttention>;
+pub type TokenMixer = Either<GatedDelta, IndexedAttention>;
 ```
 
 ## State
 
 - **Built:** the mixers above; LoRA terms on `Attention`'s products, while `GatedDelta`, one kernel, takes none yet; and
-  `Attention`'s backward (`MixerBack`) for grouped and gated keys.
+  `Attention`'s backward (`TokenMixerBack`) for grouped and gated keys.
   `Indexed` runs where its index's pieces are: the CPU and Metal. Its picks are `best_blocks`, which scores a step's rows in groups
   and keeps their best by parts one chooses: a scorer (`Rectified`, Qwen4's; `Weighted`, GLM-5's) and a selector (`Best`). A call
   where no row ranks reads each row's places as ranges and makes no index queries.

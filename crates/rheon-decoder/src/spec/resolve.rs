@@ -63,7 +63,7 @@ pub enum ResolveError {
         part: usize,
     },
     /// Only mixers can name states.
-    #[error("part {at}, of kind {kind:?}, is given states: only a mixer's are")]
+    #[error("part {at}, of kind {kind:?}, is given states: only a token mixer can name them")]
     Kind {
         /// Requested index.
         at: usize,
@@ -412,7 +412,7 @@ impl<C: Choices> Resolved<C> {
     /// join's and last merge's, its residual named as its join says ([`NamedJoin`]).
     pub fn names(&self) -> BTreeSet<String>
     where
-        Desc<C::Mixer>: Named,
+        Desc<C::TokenMixer>: Named,
         Desc<C::Feed>: Named,
         Desc<C::Tokens>: Named,
         Desc<C::Shortcut>: NamedShortcut,
@@ -450,14 +450,14 @@ impl<C: Choices> Resolved<C> {
     /// The names of `declaration`'s piece's matrices in full, and its entry's name.
     fn named<'d>(&self, declaration: &'d Declaration<C>) -> (Vec<String>, Option<&'d Name>)
     where
-        Desc<C::Mixer>: Named,
+        Desc<C::TokenMixer>: Named,
         Desc<C::Feed>: Named,
         Desc<C::Tokens>: Named,
         Desc<C::Experts>: Named,
     {
         let within = self.within();
         match declaration {
-            Declaration::Mixer(declared) => {
+            Declaration::TokenMixer(declared) => {
                 let name = declared.name.full(within);
                 (declared.piece.names(Some(&name)), declared.entry.as_ref())
             }
@@ -694,8 +694,8 @@ fn taken(runs: Vec<Run>, first: usize) -> Result<Vec<Taken>> {
     let take = |(at, run): (usize, Run)| {
         let at = first + at;
         let states = match (run.part.kind, run.states) {
-            (PartKind::Mixer, Some(given)) => given,
-            (PartKind::Mixer | PartKind::Tokens, None) => vec![UsedState::own()],
+            (PartKind::TokenMixer, Some(given)) => given,
+            (PartKind::TokenMixer | PartKind::Tokens, None) => vec![UsedState::own()],
             (PartKind::Feed | PartKind::Experts, None) => Vec::new(),
             (kind, Some(_)) => {
                 return Err(Error::request(ResolveError::Kind { at, kind }));
@@ -844,7 +844,7 @@ fn work<C: Choices>(
     numbering: &mut Numbering,
 ) -> Result<Work<Uses, (), StateUse>> {
     let kind = run.part.kind;
-    if kind != PartKind::Mixer && run.passed != Passed::default() {
+    if kind != PartKind::TokenMixer && run.passed != Passed::default() {
         return Err(Error::request(ResolveError::Passing { part, kind }));
     }
     let states = (run.states.iter())
@@ -860,14 +860,14 @@ fn work<C: Choices>(
             };
             Work::Tokens(own)
         }
-        PartKind::Mixer => {
+        PartKind::TokenMixer => {
             let reads = (run.passed.reads.iter())
                 .map(|value| numbering.read(part, value))
                 .collect::<Result<_>>()?;
             let writes = (run.passed.writes.iter())
                 .map(|value| numbering.write(value))
                 .collect::<Result<_>>()?;
-            Work::Mixer(Uses {
+            Work::TokenMixer(Uses {
                 states,
                 reads,
                 writes,
@@ -917,7 +917,7 @@ fn experts_run<C: Choices>(
 /// a part of tokens, which enters them by none, and experts declared for their records alone, of which the decoder loads nothing.
 fn check_entries<C: Choices>(declared: &[Declaration<C>]) -> Result<()> {
     let entries = declared.iter().map(|declaration| match declaration {
-        Declaration::Mixer(declared) => Some(&declared.entry),
+        Declaration::TokenMixer(declared) => Some(&declared.entry),
         Declaration::Feed(declared) => Some(&declared.entry),
         Declaration::Experts(declared) => Some(&declared.entry),
         Declaration::Tokens(_) | Declaration::Records(_) => None,

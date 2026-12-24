@@ -187,9 +187,9 @@ fn spec<R: Route>(differs: Differs) -> Spec<Routed<R>> {
     };
     spec.layers(LAYERS, |layer| {
         if layers.next().unwrap() == 0 {
-            layer.mixer(Or::First(ShiftSpec::default()), "shift")
+            layer.token_mixer(Or::First(ShiftSpec::default()), "shift")
         } else {
-            layer.mixer(Or::Second(attention.clone()), "self_attn")
+            layer.token_mixer(Or::Second(attention.clone()), "self_attn")
         }
         .after("input_layernorm");
         layer
