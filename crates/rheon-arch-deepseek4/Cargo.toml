@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+autotests = false
 
 [features]
 # The made-up model, the authors' runs of it, and the model and its layers on any backend, for tests of what runs a model.
@@ -49,6 +50,9 @@ rheon-experts-ssd.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rheon = { workspace = true, features = ["backend-metal"] }
 rheon-backend-metal = { workspace = true, features = ["quant-fp"] }
+
+[[test]]
+name = "suite"
 
 [lints]
 workspace = true

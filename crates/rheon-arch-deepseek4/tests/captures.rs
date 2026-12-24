@@ -3,11 +3,9 @@
 //! shared index's scores and picks, at its own sizes and at those that Metal scores in lanes rather than tiles. The CPU's hold
 //! anywhere; Metal's on the kind of GPU they were recorded on.
 
-mod common;
-
 use std::collections::BTreeMap;
 
-use common::{T, authors_cuts, layers, weighting, whole};
+use crate::common::{T, authors_cuts, layers, weighting, whole};
 use rheon_arch_deepseek4::{CANDIDATES, Config, HOME, picks_name, records};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{

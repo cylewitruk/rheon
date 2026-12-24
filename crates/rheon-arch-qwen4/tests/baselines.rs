@@ -3,11 +3,9 @@
 //! taken whole, one kept in part, and decodes after them; its n-gram tables in memory and gathered by the host. The dense model also
 //! with a made-up layer that guesses, of weights made here.
 
-mod common;
-
 use std::sync::Arc;
 
-use common::{Runs, Source, config, dense_on, moe_on, moe_with, source, tokens};
+use crate::common::{self, Runs, Source, config, dense_on, moe_on, moe_with, source, tokens};
 use rheon_arch_qwen4::LayerKind;
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{DType, Dense, Drive, ReadBack, TensorDesc, TensorFile};

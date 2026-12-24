@@ -1,7 +1,5 @@
 //! Settings of each type: as their checkpoints write them, with settings left out, and refused.
 
-#![recursion_limit = "256"]
-
 use std::assert_matches;
 
 use rheon_arch_qwen4::{Config, ConfigError, FeedKind, LayerKind};

@@ -2,13 +2,11 @@
 //! entries and index keys of the groups its rows complete; against the authors' code, run as they run it, and within rheon whatever
 //! the cuts, checks and forks.
 
-mod common;
-
 use std::{assert_matches, num::NonZeroUsize, sync::Arc};
 
 use rheon_testing::values;
 
-use common::{
+use crate::common::{
     HEAD, HIDDEN, KEY, RATIOS, ROPE, T, WINDOW, authors_cuts, fixtures, inputs, layers, rows_of,
     whole,
 };

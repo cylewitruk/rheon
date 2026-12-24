@@ -48,7 +48,7 @@ cd examples/composed && cargo nextest run && cargo test --doc
 
 ## State
 
-Tested on the CPU, in CI (the `outside` job, on macOS: format, clippy, tests and doctests), on made-up weights:
+Tested on the CPU, in CI (the `examples` job, on Linux: format, clippy, tests and doctests), on made-up weights:
 
 - `Shift` alone gives its product by hand bit for bit, on values exact in any order, over sequences of other histories in one step,
   and keeps each sequence's last row.

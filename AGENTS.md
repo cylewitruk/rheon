@@ -97,7 +97,12 @@ capabilities are worth building (from measured effects), outputs to replay, and 
   compile-fail checks).
 - In a crate with features, run clippy on each feature alone and on none, not only on all: code that only one feature uses
   is dead without it, and `--all-features` hides that. CI's `features` job runs
-  `cargo hack clippy --workspace --each-feature --exclude-all-features --all-targets -- -D warnings`.
+  `cargo hack clippy --workspace --each-feature --exclude-all-features --all-targets -- -D warnings` on Linux, and `lint` the same
+  on macOS for the crates with code for it.
+- The tests of `rheon` and of a family's crate are one binary, `tests/suite.rs`. Name a new test file in it as a module, or it isn't
+  run.
+- CI runs a crate's tests on Linux, unless `MACOS_CRATES` in its workflow names the crate: one with code for macOS or bytes recorded
+  on it.
 - Tests that need a device say so: `#[ignore = "needs a CUDA device"]` for CUDA, `#![cfg(target_os = "macos")]` for Metal.
   Without the device, check the test itself by running it once with the CPU backend in the device's place. A test has
   passed only where it ran; say where.

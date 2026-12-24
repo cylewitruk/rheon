@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+autotests = false
 
 [features]
 # A backend, named for its crate.
@@ -78,68 +79,7 @@ jaccl-rs.workspace = true
 rheon-transport-jaccl = { workspace = true, features = ["fake"] }
 
 [[test]]
-name = "arena"
-required-features = ["testing", "backend-cpu", "quant-mlx"]
-
-[[test]]
-name = "choices"
-required-features = ["testing", "backend-cpu"]
-
-[[test]]
-name = "composed"
-required-features = ["testing", "backend-cpu", "quant-mlx"]
-
-[[test]]
-name = "detect"
-required-features = ["testing"]
-
-[[test]]
-name = "engine"
-required-features = ["testing", "backend-cpu"]
-
-[[test]]
-name = "experts_only"
-required-features = ["testing", "backend-cpu"]
-
-[[test]]
-name = "foreign"
-required-features = ["testing", "backend-cpu", "quant-mlx"]
-
-[[test]]
-name = "forms"
-required-features = ["testing", "backend-cpu", "quant-mlx"]
-
-[[test]]
-name = "given_config"
-required-features = ["testing", "backend-cpu"]
-
-[[test]]
-name = "made_up"
-required-features = ["testing", "backend-cpu"]
-
-[[test]]
-name = "made_up_routed"
-required-features = ["testing", "backend-cpu"]
-
-[[test]]
-name = "routed_spec"
-required-features = ["testing", "backend-cpu"]
-
-[[test]]
-name = "ranks"
-required-features = ["testing", "backend-cpu", "quant-mlx"]
-
-[[test]]
-name = "hosts"
-required-features = ["testing", "backend-cpu", "quant-mlx"]
-
-[[test]]
-name = "routed"
-required-features = ["testing", "backend-cpu", "quant-mlx"]
-
-[[test]]
-name = "tcp"
-required-features = ["testing", "backend-cpu"]
+name = "suite"
 
 [lints]
 workspace = true

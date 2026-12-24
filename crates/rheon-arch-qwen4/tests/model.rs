@@ -63,10 +63,8 @@ fn cut(mut config: Config, layers: usize) -> Config {
     config
 }
 
-mod common;
-
-use common::{
-    Asked, Moe, Plain, Routing, Source, bits, config, dense_on, document, encode, fixture,
+use crate::common::{
+    self, Asked, Moe, Plain, Routing, Source, bits, config, dense_on, document, encode, fixture,
     guessing, guessing_config, loaded, moe, off, resident, resolved, routed, run, source, tokens,
 };
 

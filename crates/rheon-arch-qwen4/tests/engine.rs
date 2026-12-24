@@ -23,9 +23,7 @@ use rheon_sched_single::{
     testing::{Drafting, Loaded, Subject},
 };
 
-mod common;
-
-use common::{
+use crate::common::{
     Moe, Source, config, every_expert, guessing_config, moe, resolved, routed, source, tokens,
 };
 use rheon_decoder::spec::{Built, HostRouter, InMemory};

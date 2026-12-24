@@ -51,10 +51,10 @@
 //! CPU's read in the test's scratch directory before Metal reads them:
 //!
 //! ```text
-//! cargo nextest run --release -p rheon-arch-deepseek4 --test cut --run-ignored only -j 1 \
-//!     -E 'test(bounds_are_measured)'
-//! cargo nextest run --release -p rheon-arch-deepseek4 --test cut --run-ignored only -j 1 \
-//!     -E 'not test(bounds_are_measured)'
+//! cargo nextest run --release -p rheon-arch-deepseek4 --test suite --run-ignored only -j 1 \
+//!     -E 'test(/^cut::/) and test(bounds_are_measured)'
+//! cargo nextest run --release -p rheon-arch-deepseek4 --test suite --run-ignored only -j 1 \
+//!     -E 'test(/^cut::/) and not test(bounds_are_measured)'
 //! ```
 
 #![cfg(target_os = "macos")]

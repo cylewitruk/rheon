@@ -62,8 +62,8 @@ id runs decode, several run a prompt chunk. Use the same steps for both captures
 ```bash
 export LLAMA_STEPS='[[1,7,3],[2],[8]]'
 for backend in cpu cuda; do
-    LLAMA_CAPTURE="$PWD/$backend.safetensors" cargo nextest run --release -p rheon-arch-llama --test devices \
-        --run-ignored only -E "test(=capture::$backend)"
+    LLAMA_CAPTURE="$PWD/$backend.safetensors" cargo nextest run --release -p rheon-arch-llama --test suite \
+        --run-ignored only -E "test(=devices::capture::$backend)"
 done
 ```
 

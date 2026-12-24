@@ -2,11 +2,9 @@
 //! bytes whatever its steps' cuts, checks and sequences beside; and its candidate blocks and their picks, the CPU's. Each test is
 //! written once, generic over the backend, and declared on each.
 
-mod common;
-
 use std::collections::BTreeMap;
 
-use common::{HEAD, WINDOW, layers, weighting, whole};
+use crate::common::{self, HEAD, WINDOW, layers, weighting, whole};
 use rheon_arch_deepseek4::{CandidateParams, IndexOps, Picked, candidates};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{

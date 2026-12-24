@@ -1,13 +1,11 @@
 //! Each layer's grouped output of the made-up DeepSeek-V4.1 (`fixtures/generate.py`), from its heads' values as the authors' code
 //! reads them.
 
-mod common;
-
 use std::ops::Range;
 
 use rheon_testing::values;
 
-use common::{HIDDEN, RATIOS, T, bf16_buffer, fixtures, format, rows_of};
+use crate::common::{self, HIDDEN, RATIOS, T, bf16_buffer, fixtures, format, rows_of};
 use rheon_arch_deepseek4::{Groups, OutputParams, OutputWeights, output};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{Backend as _, Completion as _, Queue as _, TensorDesc, TensorSource as _};

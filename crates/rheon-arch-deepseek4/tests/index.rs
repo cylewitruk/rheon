@@ -2,14 +2,12 @@
 //! candidate blocks, from each layer's own inputs and the source's index keys; against the authors' code, run as they run it, and
 //! within rheon whatever the cuts and the sequences beside.
 
-mod common;
-
 use std::{assert_matches, iter, sync::Arc};
 
 use rheon_testing::values;
 
-use common::{
-    HIDDEN, KEY, RATIOS, T, authors_cuts, bf16_buffer,
+use crate::common::{
+    self, HIDDEN, KEY, RATIOS, T, authors_cuts, bf16_buffer,
     compare::{block_scores, kept_blocks, picked_alike, picked_alike_by},
     fixtures, inputs, ints, layers, whole,
 };
