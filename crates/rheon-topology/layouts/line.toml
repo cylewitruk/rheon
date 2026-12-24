@@ -1,0 +1,35 @@
+# Four hosts in a line of one kind of network, which forwards inside it.
+
+[[hosts]]
+name = "a"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-b = { to = "b", wire = {} }
+
+[[hosts]]
+name = "b"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-a = { to = "a", wire = {} }
+ports.to-c = { to = "c", wire = {} }
+
+[[hosts]]
+name = "c"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-b = { to = "b", wire = {} }
+ports.to-d = { to = "d", wire = {} }
+
+[[hosts]]
+name = "d"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-c = { to = "c", wire = {} }

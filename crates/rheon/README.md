@@ -24,7 +24,7 @@ backend feature, and on the family's crate unless it composes the model in code.
   [`rheon-transport-jaccl`](../rheon-transport-jaccl) and [`rheon-cli`](../rheon-cli).
 
 [Composition](../../docs/design/composition.md#builder) owns the builder, [Crates](../../docs/design/crates.md) the layout and
-[Cluster](../../docs/design/cluster.md) the ranks. The rest is in [the crate's documentation](src/lib.rs).
+[Cluster](../../docs/design/cluster.md) the ranks and `rheon::cluster`, in which hosts describe themselves and what their ports lead to. The rest is in [the crate's documentation](src/lib.rs).
 
 | Feature | Brings |
 | ---- | ---- |

@@ -1760,6 +1760,7 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
+ "rheon-topology",
  "rheon-transport",
  "rheon-transport-jaccl",
  "rheon-weights-safetensors",
@@ -2274,6 +2275,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-topology"
+version = "0.1.0"
+dependencies = [
+ "rheon-settings",
+ "rheon-topology",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "rheon-train"
 version = "0.1.0"
 dependencies = [
@@ -2306,6 +2318,8 @@ dependencies = [
  "rheon",
  "rheon-backend-cpu",
  "rheon-core",
+ "rheon-testing",
+ "rheon-topology",
  "rheon-transport",
  "rheon-transport-jaccl",
  "serde_json",

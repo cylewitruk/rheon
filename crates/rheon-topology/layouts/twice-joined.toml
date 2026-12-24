@@ -1,0 +1,29 @@
+# Two networks between the same hosts.
+
+[[hosts]]
+name = "a"
+networks = ["fewest-hops", "direct"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.switch = { to = { switch = "switch-switch" }, wire = { kind = "direct" } }
+ports.cables-b = { to = "b", wire = {} }
+ports.cables-c = { to = "c", wire = {} }
+
+[[hosts]]
+name = "b"
+networks = ["fewest-hops", "direct"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.switch = { to = { switch = "switch-switch" }, wire = { kind = "direct" } }
+ports.cables-a = { to = "a", wire = {} }
+
+[[hosts]]
+name = "c"
+networks = ["fewest-hops", "direct"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.switch = { to = { switch = "switch-switch" }, wire = { kind = "direct" } }
+ports.cables-a = { to = "a", wire = {} }

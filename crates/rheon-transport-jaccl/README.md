@@ -18,11 +18,16 @@ links over a routed set through `builder::RoutedRdma::peers` (one value per logi
 any backend, with `link.routed_frames`, `link.measure`, `link.mapped` and `link.router_cpu`; `OnFabric` connects them on `jaccl-rs`'s
 in-process fabric for tests. A link of
 one's own implements the same traits instead: [`tcp.rs`](../rheon/tests/tcp.rs) is one over TCP. It depends on `jaccl-rs`,
-[`rheon`](../rheon) (for the builder's link traits), `rheon-core`, `rheon-transport` and `serde_json`. [Cluster](../../docs/design/cluster.md#transport) and its [without
+[`rheon`](../rheon) (for the builder's link traits), `rheon-core`, `rheon-topology`, `rheon-transport` and `serde_json`. [Cluster](../../docs/design/cluster.md#transport) and its [without
 copies](../../docs/design/cluster.md#without-copies) own the subject.
 
 Over a routed set (`Routed`), each rank connects once, with every other rank of the graph, and takes from its `Set` a `PeerLink` to
 each logical peer, which implements the same traits and copies. A rank with no logical peers only forwards (`Set::relay`).
+
+Where [hosts describe themselves](../rheon-topology), `JacclRouted` and `JacclPair` are the kinds of network that these two connect, one
+of all cables that hang together and one of each cable: the paths their messages take, and what a leg is held to, four requests under
+way, which each channel has room for. `Rdma` is what they find at a port: its device, and on Linux the address that stands for its end.
+Nothing connects them from there yet.
 
 The builder also offers `CopiedRdma` for a direct pair. It uses `Link::connect` with
 the same slots and environment as `ThunderboltRdma::from_env()`, copying both channels
@@ -64,7 +69,8 @@ documentation](src/lib.rs).
 
 Built: both channels, copied and without copies; links over a routed set, measured at start if asked. Tested in one process on
 `jaccl-rs`'s in-process transport, with the CPU backend's pinned memory (`tests/zero_copy.rs` and unit tests); routed sets on lines,
-stars and diamonds, with ranks that only forward, faults and closing (`routed.rs`' tests). The real links have no test in CI, as they
+stars and diamonds, with ranks that only forward, faults and closing (`routed.rs`' tests), and the paths of `JacclRouted` against
+those taken, by losing messages on each cable (`tests/layouts.rs`). The real links have no test in CI, as they
 need hosts. A routed set has run on four hosts, two on Apple silicon and two on x86-64 Linux, one reached through another, with a
 made-up model ([every byte checked](../../docs/benchmarks/routed-hosts/every-byte-on-four-hosts.md)); timing it is
 [next](https://github.com/cylewitruk/rheon/issues/411). The two-host link has run on two

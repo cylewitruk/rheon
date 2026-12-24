@@ -1,0 +1,46 @@
+# Five hosts, some joined: a line of four with a fifth beside its middle.
+
+[[hosts]]
+name = "a"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-b = { to = "b", wire = {} }
+
+[[hosts]]
+name = "b"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-a = { to = "a", wire = {} }
+ports.to-c = { to = "c", wire = {} }
+ports.to-e = { to = "e", wire = {} }
+
+[[hosts]]
+name = "c"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-b = { to = "b", wire = {} }
+ports.to-d = { to = "d", wire = {} }
+ports.to-e = { to = "e", wire = {} }
+
+[[hosts]]
+name = "d"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-c = { to = "c", wire = {} }
+
+[[hosts]]
+name = "e"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-b = { to = "b", wire = {} }
+ports.to-c = { to = "c", wire = {} }

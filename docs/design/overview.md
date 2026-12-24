@@ -72,6 +72,7 @@
    neighbours ([Numbers](numbers.md)). What is claimed is what tests have shown, for named paths and hardware.
 7. **Capabilities, not configurations.** A feature is a type that states what it needs from the rest of the engine. The
    compiler checks a composition; runtime configuration only sizes it.
-8. **Hardware is data.** Ranks, expert ownership (`Placement`), memory budgets, storage devices and links are given at
-   runtime. No code knows how many hosts there are or which one it runs on. A `Topology` that describes hosts, budgets,
-   storage and links, and from which placement is computed, is the intended source (not built).
+8. **Hardware is data.** Ranks, expert ownership (`Placement`), memory budgets, storage devices and links are given at runtime. No
+   code knows how many hosts there are or which one it runs on. Each [host](cluster.md#hosts-and-networks) describes itself,
+   its devices and what its ports lead to, and the networks follow; building an engine over that and computing placement from it isn't
+   built.

@@ -1,0 +1,35 @@
+# Three networks in a row: two hosts relay on the way to the last.
+
+[[hosts]]
+name = "a"
+networks = ["fewest-hops", "direct"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.first-b = { to = "b", wire = {} }
+
+[[hosts]]
+name = "b"
+networks = ["fewest-hops", "direct"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.first-a = { to = "a", wire = {} }
+ports.second = { to = { switch = "second-switch" }, wire = { kind = "direct" } }
+
+[[hosts]]
+name = "c"
+networks = ["fewest-hops", "direct"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.second = { to = { switch = "second-switch" }, wire = { kind = "direct" } }
+ports.third-d = { to = "d", wire = {} }
+
+[[hosts]]
+name = "d"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.third-c = { to = "c", wire = {} }

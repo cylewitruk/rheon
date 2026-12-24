@@ -1,0 +1,28 @@
+# A triangle with a slow side, which its transport takes all the same.
+
+[[hosts]]
+name = "a"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-b = { to = "b", wire = {} }
+ports.to-c = { to = "c", wire = {} }
+
+[[hosts]]
+name = "b"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-a = { to = "a", wire = {} }
+ports.to-c = { to = "c", wire = {} }
+
+[[hosts]]
+name = "c"
+networks = ["fewest-hops"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.to-b = { to = "b", wire = {} }
+ports.to-a = { to = "a", wire = {} }

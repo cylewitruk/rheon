@@ -5,7 +5,8 @@
 //! [`sample`], [`transport`], [`tokens`] and [`chat`]. [`ranks`] puts a rank together from them, alone or over links, and [`timed`]
 //! times an engine's decoding. The builder ([`Engine`], [`builder`]) puts them together for a model, and `migrate` copies a model's
 //! folder; both on Unix. A family is a crate of its own that depends on this one and implements the builder's contracts for its
-//! models ([`family`]); `builder::detect` tells which of a list of models a folder is.
+//! models ([`family`]); `builder::detect` tells which of a list of models a folder is. In [`cluster`] hosts describe
+//! themselves and what they are connected to; nothing builds an engine over them yet.
 //!
 //! A feature is named for the crate it brings:
 //!
@@ -24,6 +25,7 @@ pub use rheon_core::*;
 
 #[cfg(unix)]
 pub mod builder;
+pub mod cluster;
 #[cfg(unix)]
 pub mod migrate;
 pub mod ranks;

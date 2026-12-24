@@ -130,12 +130,72 @@ none; a rank with none only forwards (`Set::relay`).
   with ranks renumbered ([record](../benchmarks/routed-hosts/every-byte-on-four-hosts.md)); the CPU backend's experts give different
   bits on Linux and macOS, and Metal's differ from the CPU's.
 
+## Hosts and networks
+
+In `rheon-topology` each host says what is in it and what its own ports lead to, as values in code or in plain data
+([an example of both](../../crates/rheon-topology/README.md#how-it-is-used)). One function puts hosts together: nobody writes down how
+they are cabled as a whole. It says nothing of models or of who does what. Nothing joins hosts or builds an engine over them yet.
+
+| Term | Meaning |
+| ---- | ---- |
+| Host | A computer: its memory, devices, controllers, ports and disks |
+| Device | What computes: a GPU, or a host's cores. It works in its host's memory or has its own, whatever drives it |
+| Leader | The host whose ports are followed first, and whose kinds of network are used |
+| Port | Where a cable is plugged in. It says what that leads to, may be on a controller, and offers interfaces, each with what opens it: an RDMA device, an address |
+| Cable, switch | Two ports that lead to each other. All ports that lead to one switch are joined |
+| Link | Two ports that can talk: a cable's, or any two at a switch, of two hosts |
+| Network | Hosts that one transport connects, over cables or, in one machine, without. A host may be on several |
+| Lane | What messages queue for: one direction of a port, or what several ports share, such as a controller or a switch |
+| Path | From one host to another inside a network: stages in order, each the lanes used at the same time, then a delay |
+| Pair | Two hosts that a network leads between, both ways |
+| Ways | Directions over the pairs, from one host, for messages of one size |
+| Leg | One host asking another over a pair |
+| Route | Legs one after another. The hosts between them relay |
+| Profile | What any of it costs, by the same names. It may be empty |
+
+- **Each host says what it is and what its ports lead to.** Its description is the same in a file, in what it is to tell another host and
+  in a plan for hosts nobody has. Another host is only named. In code things are values: devices and ports are made from their host and
+  belong to it, and a port leads to one thing.
+- **A cable is two ends that agree.** Ends that name a port (`to = { host = "tower", port = "left" }`) are matched first, and one is
+  enough. Then those that name only a host, where one such port is left on each side. All else is refused, naming both: several cables of
+  which nothing says which is which, no way back, ends that disagree.
+- **Networks are found.** A link gets, for each interface that both its ports offer, the first kind in the leader's order that uses it and
+  that both hosts can connect; so one cable may carry several, such as RDMA and TCP beside each other, which share its lanes. A port that
+  leads somewhere and gets none is refused. A kind makes a network of each link, or of all that hang together. On one network two hosts
+  are joined once: of the links between two hosts, in the order of their ends, the first is for the first round of networks, the second
+  for the second, and those of a round that hang together are one.
+- **A port may say otherwise,** `network` and `kind` beside what opens an interface, as the other end of the cable does. All links that say
+  one network are one. Those are formed before the others are counted.
+- **A network is called** as its ports say, or by its kind and the first end of its first link, `jaccl-routed:desk.left`; by both ends
+  where several begin there. Kinds without ports join all hosts that can connect them, and are called as the kind is.
+- **Order never depends on who comes first.** Hosts: the leader's, then breadth first, from each by its ports' names, at a switch by hosts'
+  names, then who is left by name. A network's hosts are in that order. Networks: by their first links, then by kind and name, those
+  without ports last.
+- **Whom to wait for** is a function of the same data: whom the leader's ports lead to and whom it names itself, then whom those lead to
+  that are there. It tells who named each, and who is there that nobody needs. A switch isn't waited for.
+- **A network's kind says its paths** (`NetworkKind`), what it uses of a port, and how many requests under way and how large a message a
+  leg is held to. A transport's crate gives its kinds: `jaccl-routed` takes the fewest cables, as `jaccl-rs` does whatever their speeds,
+  and `jaccl-pair` is the two-host link. After resolving nothing asks what kind a network is.
+- **Costs are apart from what they are of.** A profile is to be measured; written by hand it makes hardware up, to plan and to test. An
+  hour's measurement changes no description.
+- **Ways lead away from who asks.** From one host, others are ordered by how soon a request and a reply as large get there and back,
+  each way at its own rate, with what forwarding costs (Dijkstra's algorithm; ties by the hosts' order). A pair
+  of hosts that are reached is a leg from the sooner to the later. So no route can loop, and every host that can be reached at all is
+  reached, whatever the costs. Any host may be asked for its ways. They hold directions and prices, not connections.
+- **Routes come one at a time,** the cheapest first by the same price, as there may be too many to list. Two legs through a host can beat
+  the one leg that a transport would take over a slow cable.
+- **Without costs there are ways all the same.** If ordering the hosts needs one that is missing, all goes by the number of legs, and the
+  missing cost is named. A lane without a rate limits nothing.
+- **What this doesn't show:** forwarding for one host's ways can't go round, but that several uses of one host, device or link go on
+  beside each other is for whoever combines them to show.
+- **Disks** say where they are mounted, so that what is read from a folder is known to be read from one of them.
+
 ## Not built
 
 Constraints the design leaves room for, not current behaviour:
 
-- **Hardware as data.** A runtime topology (hosts, memory budgets, storage devices, links) from which placement is
-  computed, or against which a given one is checked, when the engine is built.
+- **An engine over a cluster.** Workers on other hosts that join it, with experts placed and routes chosen by simulated time
+  ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then placement is given, and each link is made by hand.
 - **One failure domain per group.** A link fault or an expired deadline aborts every rank's jobs; a local error lets
   in-flight exchanges finish; buffers are freed only once nothing can still write them; recovery is a coordinated restart.
 - **Data parallelism by sequence** is a separate pass: each rank runs whole steps for its own sequences, with routed

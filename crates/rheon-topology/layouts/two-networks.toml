@@ -1,0 +1,26 @@
+# Two networks that share one host: the far host is reached only through it.
+
+[[hosts]]
+name = "a"
+networks = ["fewest-hops", "direct"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.cable-b = { to = "b", wire = {} }
+
+[[hosts]]
+name = "b"
+networks = ["fewest-hops", "direct"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.cable-a = { to = "a", wire = {} }
+ports.switch = { to = { switch = "switch-switch" }, wire = {} }
+
+[[hosts]]
+name = "c"
+networks = ["direct"]
+memory_gib = 48
+devices.gpu = { backend = "made-up", memory = "host" }
+disks.internal = "/"
+ports.switch = { to = { switch = "switch-switch" }, wire = {} }
